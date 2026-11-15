@@ -1,0 +1,41 @@
+-- Shared helpers, prepended to every script by store.ts (Redis Lua has no require).
+-- Time always comes from redis TIME, never from the calling task (spec 06 §5.3).
+local ENTRY_TTL = 86400   -- e:{cid}: 24 h, refreshed on every write
+local STATS_TTL = 3600    -- stats:{sec}: 1 h
+local ENTRY_FIELDS = { 'seq', 'status', 'firstTryAt', 'jti', 'admExp', 'admJwt', 'holdsUsed' }
+
+local function now_ms()
+  local t = redis.call('TIME')
+  return tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+end
+
+local function int_str(n)
+  return string.format('%.0f', n)
+end
+
+-- HINCRBY stats:{sec} field n. The key is derived from TIME, so it cannot be passed in KEYS;
+-- fine on a standalone/primary Redis (single slot is not required).
+local function bump(prefix, field, n)
+  local key = prefix .. 'stats:' .. redis.call('TIME')[1]
+  redis.call('HINCRBY', key, field, n)
+  redis.call('EXPIRE', key, STATS_TTL)
+end
+
+-- Returns a table keyed by ENTRY_FIELDS ('' for missing), or nil when the hash does not exist.
+local function read_entry(key)
+  if redis.call('EXISTS', key) == 0 then return nil end
+  local v = redis.call('HMGET', key, unpack(ENTRY_FIELDS))
+  local e = {}
+  for i, f in ipairs(ENTRY_FIELDS) do e[f] = v[i] or '' end
+  return e
+end
+
+local function entry_reply(kind, e)
+  local out = { kind }
+  for _, f in ipairs(ENTRY_FIELDS) do out[#out + 1] = e[f] end
+  return out
+end
+
+local function touch(key)
+  redis.call('EXPIRE', key, ENTRY_TTL)
+end

@@ -1,0 +1,107 @@
+-- redeem (spec 06 §7.3 steps 1–12). Step order matters.
+-- KEYS: 1 cfg, 2 e:{cid}, 3 rvc:{cid}, 4 serving, 5 activeClock, 6 passed, 7 active, 8 bucket1
+-- ARGV: 1 ticketSeq, 2 jti, 3 key prefix
+-- Reply: {'ADMITTED_EXISTING', admJwt} | {'RESERVED', jti, exp} | {'ERROR', code[, detailsJson]}
+
+local function err(code, details)
+  if details then return { 'ERROR', code, cjson.encode(details) } end
+  return { 'ERROR', code }
+end
+
+if redis.call('EXISTS', KEYS[1]) == 0 then return err('WR_RECOVERING') end
+local c = redis.call('HMGET', KEYS[1], 'state', 'hardPause', 'brakeFactor', 'rate', 'burst', 'maxActive',
+  'admissionTtlS', 'redeemWindowS')
+local state = c[1]
+if not state or state == 'RECOVERING' then return err('WR_RECOVERING') end
+if state == 'OFF' then return err('WR_OFF') end
+
+local now = now_ms()
+local ekey = KEYS[2]
+local e = read_entry(ekey)
+
+-- 1. revoked
+if redis.call('EXISTS', KEYS[3]) == 1 or (e and e.status == 'REVOKED') then return err('WR_REVOKED') end
+-- no record (never joined, or TTL gone): client re-joins (join branch 4 restores from PG)
+if not e then return err('WR_TICKET_EXPIRED', { reason = 'NO_ENTRY' }) end
+
+-- 2. already admitted and still valid: idempotent
+if e.status == 'ADMITTED' then
+  local exp = tonumber(e.admExp)
+  if exp and exp > now then
+    -- reserved but JWT not committed yet: caller retries
+    if e.admJwt == '' then return err('WR_BUSY') end
+    return { 'ADMITTED_EXISTING', e.admJwt }
+  end
+  -- admission ran out → USED_UP
+  redis.call('HSET', ekey, 'status', 'USED_UP')
+  touch(ekey)
+  e.status = 'USED_UP'
+end
+
+-- 3. finished numbers
+if e.status == 'USED_UP' or e.status == 'ABANDONED' or e.status == 'EXPIRED' then
+  return err('WR_TICKET_EXPIRED')
+end
+
+-- 4. pre-queue, not opened yet
+if e.seq == '' then return err('WR_NOT_YET') end
+local seq = tonumber(e.seq)
+
+-- 5. stale ticket; HTTP signs the right ticket from details.seq
+if tonumber(ARGV[1]) ~= seq then return err('WR_TICKET_STALE', { seq = seq }) end
+
+-- 6. not called yet (nobody is called before ACTIVE)
+local serving = tonumber(redis.call('GET', KEYS[4]) or '0')
+if state == 'PREQUEUE' or state == 'OPENING' or seq > serving then
+  return err('WR_NOT_YET', { serving = serving })
+end
+
+-- 7. paused
+local brake = tonumber(c[3]) or 0
+if c[2] == '1' or brake == 0 then return err('WR_PAUSED') end
+
+-- 8. redeem window, measured in activeClock (hardPause/RECOVERING do not count)
+local clock = tonumber(redis.call('GET', KEYS[5]) or '0')
+local hit = redis.call('ZRANGEBYSCORE', KEYS[6], seq, '+inf', 'LIMIT', 0, 1, 'WITHSCORES')
+-- no passed record (trimmed/lost): be lenient, start the window now
+local calledClock = tonumber(hit[1]) or clock
+local ref = tonumber(e.firstTryAt) or clock
+if ref - calledClock > tonumber(c[8]) * 1000 then
+  redis.call('HSET', ekey, 'status', 'EXPIRED')
+  touch(ekey)
+  return err('WR_TICKET_EXPIRED')
+end
+
+-- 9. first try of this number: once inside the window, 429 retries never expire it
+if e.firstTryAt == '' then
+  redis.call('HSET', ekey, 'firstTryAt', int_str(clock))
+  touch(ekey)
+end
+
+-- 10. checkout full (expired admissions do not count)
+if redis.call('ZCOUNT', KEYS[7], '(' .. int_str(now), '+inf') >= tonumber(c[6]) then
+  bump(ARGV[3], 'redeem429', 1)
+  return err('WR_BUSY')
+end
+
+-- 11. valve 1: token bucket, refill rate × brakeFactor per second, capacity burst
+local rate = (tonumber(c[4]) or 0) * brake
+local burst = tonumber(c[5]) or 0
+local b = redis.call('HMGET', KEYS[8], 'tokens', 'ts')
+local tokens, ts = tonumber(b[1]), tonumber(b[2])
+if not tokens or not ts then tokens, ts = burst, now end
+tokens = math.min(burst, tokens + math.max(0, now - ts) * rate / 1000)
+if tokens < 1 then
+  redis.call('HSET', KEYS[8], 'tokens', tostring(tokens), 'ts', int_str(now))
+  bump(ARGV[3], 'redeem429', 1)
+  return err('WR_BUSY')
+end
+redis.call('HSET', KEYS[8], 'tokens', tostring(tokens - 1), 'ts', int_str(now))
+
+-- 12. reserve: ADMITTED without JWT until commitAdmission
+local exp = int_str(now + tonumber(c[7]) * 1000)
+redis.call('ZADD', KEYS[7], exp, ARGV[2])
+redis.call('HSET', ekey, 'status', 'ADMITTED', 'jti', ARGV[2], 'admExp', exp, 'admJwt', '', 'holdsUsed', '0')
+touch(ekey)
+bump(ARGV[3], 'redeems', 1)
+return { 'RESERVED', ARGV[2], exp }
