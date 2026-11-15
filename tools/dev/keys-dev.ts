@@ -1,0 +1,31 @@
+import { randomBytes } from 'node:crypto';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { exportJWK, generateKeyPair } from 'jose';
+
+if (process.env.NODE_ENV === 'production') {
+  console.error('keys:dev refuses to run with NODE_ENV=production');
+  process.exit(1);
+}
+
+const ed25519 = async () => exportJWK((await generateKeyPair('EdDSA', { crv: 'Ed25519', extractable: true })).privateKey);
+
+const generated: Record<string, string> = {
+  WR_TICKET_KEYS: JSON.stringify({ 'wrt-dev-1': randomBytes(32).toString('base64'), 'wrt-dev-2': randomBytes(32).toString('base64') }),
+  WR_TICKET_ACTIVE_KID: 'wrt-dev-1',
+  WR_ADMISSION_KEYS: JSON.stringify([{ kid: 'wra-dev-1', privateJwk: await ed25519() }]),
+  WR_ADMISSION_ACTIVE_KID: 'wra-dev-1',
+  MOCK_IDENTITY_PRIVATE_JWK: JSON.stringify(await ed25519()),
+  MOCK_IDENTITY_KID: 'mid-dev-1',
+};
+
+const path = resolve(process.cwd(), '.env.local');
+const existing = existsSync(path) ? readFileSync(path, 'utf8').split('\n') : [];
+if (existing.at(-1) === '') existing.pop();
+const kept = existing.filter((l) => {
+  const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(l);
+  return !(m && m[1]! in generated);
+});
+const out = [...kept, ...Object.entries(generated).map(([k, v]) => `${k}='${v}'`)];
+writeFileSync(path, out.join('\n') + '\n', { mode: 0o600 });
+console.log(`wrote ${Object.keys(generated).join(', ')} to ${path}`);

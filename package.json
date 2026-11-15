@@ -3,7 +3,9 @@
   "private": true,
   "type": "module",
   "packageManager": "pnpm@10.34.9",
-  "engines": { "node": ">=24" },
+  "engines": {
+    "node": ">=24"
+  },
   "scripts": {
     "dev": "turbo run dev",
     "build": "turbo run build",
@@ -13,7 +15,7 @@
     "lint": "turbo run lint",
     "typecheck": "turbo run typecheck",
     "db:migrate": "pnpm -F @dticket/db migrate",
-    "keys:dev": "echo 'not yet implemented (Task 3)' && exit 1",
+    "keys:dev": "tsx tools/dev/keys-dev.ts",
     "dev:failover": "echo 'not yet implemented (later task)' && exit 1",
     "dev:order-paid": "echo 'not yet implemented (later task)' && exit 1",
     "dev:seed-session": "echo 'not yet implemented (later task)' && exit 1",
@@ -21,6 +23,8 @@
     "load": "echo 'not yet implemented (later task)' && exit 1"
   },
   "devDependencies": {
+    "jose": "^5.10.0",
+    "tsx": "^4.23.15",
     "turbo": "^2.3.0",
     "typescript": "^5.7.0",
     "vitest": "^3.0.0"

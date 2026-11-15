@@ -15,11 +15,14 @@
   "dependencies": {
     "@dticket/wr-core": "workspace:*",
     "ioredis": "^5.11.1",
-    "pg": "^8.13.0"
+    "jose": "^5.10.0",
+    "pg": "^8.13.0",
+    "zod": "^3.25.76"
   },
   "devDependencies": {
     "@dticket/config": "workspace:*",
     "@dticket/db": "workspace:*",
+    "@dticket/mock-identity": "workspace:*",
     "@dticket/testkit": "workspace:*",
     "@types/node": "^24.0.0",
     "@types/pg": "^8.11.0",
