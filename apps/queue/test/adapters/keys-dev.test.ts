@@ -39,10 +39,11 @@ describe('keys:dev', () => {
     expect(statSync(file).mode & 0o777).toBe(0o600);
     expect(run(dir).status).toBe(0);
     expect(readFileSync(file, 'utf8')).toBe(first);
+    const before = parse(file);
     expect(run(dir, {}, ['--force']).status).toBe(0);
     const forced = parse(file);
     expect(forced.FOO).toBe('bar');
-    expect(forced.WR_TICKET_KEYS).not.toBe(parse(file).WR_TICKET_KEYS + 'x');
+    expect(forced.WR_TICKET_KEYS).not.toBe(before.WR_TICKET_KEYS);
     expect(readFileSync(file, 'utf8')).not.toBe(first);
   });
   it('refuses in production', () => {

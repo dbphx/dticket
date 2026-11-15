@@ -37,9 +37,12 @@ export class JwksAccessTokenVerifier implements AccessTokenVerifier {
       if (typeof payload.sub !== 'string' || !payload.sub) throw new AuthError('token has no sub');
       return { customerId: payload.sub, claims: payload as Record<string, unknown> };
     } catch (e) {
+      if (e instanceof AuthError) throw e;
       // Infrastructure failures (JWKS fetch/timeout) must not look like plain bad tokens.
-      if (isInfraFailure(e)) (this.opts.onError ?? ((x) => console.error('JWKS fetch failure', x)))(e);
-      throw e instanceof AuthError ? e : new AuthError('invalid or expired token');
+      if (isInfraFailure(e)) {
+        try { (this.opts.onError ?? ((x) => console.error('JWKS fetch failure', x)))(e); } catch { /* a faulty logger must not turn a 401 into a 500 */ }
+      }
+      throw new AuthError('invalid or expired token');
     }
   }
 }

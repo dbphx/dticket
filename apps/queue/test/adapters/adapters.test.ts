@@ -179,6 +179,25 @@ describe('createAdapters', () => {
     await expect(ok.verify('Bearer garbage')).rejects.toMatchObject({ status: 401 });
     expect(onError).toHaveBeenCalledTimes(1);
   });
+  it('validly signed token without sub -> 401 and onError not called; throwing onError still 401s', async () => {
+    const { privateKey } = await generateKeyPair('EdDSA', { crv: 'Ed25519', extractable: true });
+    const { exportJWK } = await import('jose');
+    const jwk = { ...(await exportJWK(privateKey)) };
+    const app3 = await buildMockIdentity({ privateJwk: jwk, kid: 'k3' });
+    await app3.listen({ port: 0, host: '127.0.0.1' });
+    const a = app3.server.address();
+    const url = `http://127.0.0.1:${typeof a === 'object' && a ? a.port : 0}`;
+    try {
+      const t = await new SignJWT({}).setProtectedHeader({ alg: 'EdDSA', kid: 'k3' })
+        .setIssuer('mock-identity').setAudience('dticket').setIssuedAt().setExpirationTime('5m').sign(privateKey);
+      const onError = vi.fn();
+      const v = new JwksAccessTokenVerifier(`${url}/.well-known/jwks.json`, { issuer: 'mock-identity', audience: 'dticket', onError });
+      await expect(v.verify(`Bearer ${t}`)).rejects.toMatchObject({ status: 401, message: 'token has no sub' });
+      expect(onError).not.toHaveBeenCalled();
+      const throwing = new JwksAccessTokenVerifier('http://127.0.0.1:1/j.json', { issuer: 'mock-identity', audience: 'dticket', onError: () => { throw new Error('logger down'); } });
+      await expect(throwing.verify(`Bearer ${t}`)).rejects.toMatchObject({ status: 401 });
+    } finally { await app3.close(); }
+  });
   it('rejects invalid mode', () => {
     expect(() => createAdapters({ IDENTITY_MODE: 'bogus' })).toThrow();
   });
