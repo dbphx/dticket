@@ -61,6 +61,12 @@ export class WrRepo {
       `UPDATE waiting_room_session SET state = $2, updated_at = now() WHERE id = $1`, [id, state]);
   }
 
+  /** Bumps updated_at, so the controller's version sync (§6.1 step 3) picks it up. */
+  async setHardPause(id: string, value: boolean): Promise<void> {
+    await this.pool.query(
+      `UPDATE waiting_room_session SET hard_pause = $2, updated_at = now() WHERE id = $1`, [id, value]);
+  }
+
   /** Monotonic: never lowers the ceiling. */
   async raiseCeiling(sessionId: string, newCeiling: number): Promise<void> {
     await this.pool.query(

@@ -33,12 +33,16 @@ export interface WrCfg {
   state: WrState; sessionId: string; epoch: number; gen: number; version: number;
   rate: number; burst: number; maxActive: number; holdRate: number; holdBudget: number;
   admissionTtlS: number; redeemWindowS: number; brakeFactor: number; hardPause: boolean;
+  /** §6.4: false = admin override, brakeFactor stays 1. */
+  autoBrake: boolean;
   requirePhoneVerified: boolean; turnstileMode: 'managed' | 'strict'; messageVi: string | null; messageEn: string | null;
   opensAt: number; prequeueAt: number; closesAt: number | null;
 }
 
 export type StatsField = 'joins' | 'called' | 'redeems' | 'redeem429' | 'abandons' | 'holds' | 'hold429';
 const STATS_FIELDS: readonly StatsField[] = ['joins', 'called', 'redeems', 'redeem429', 'abandons', 'holds', 'hold429'];
+
+export interface Counters { issued: number; serving: number; ceiling: number; activeClock: number; activeCount: number }
 
 export const ENTRY_TTL_S = 86_400;
 
@@ -61,7 +65,7 @@ export function cfgToHash(c: WrCfg): Record<string, string> {
     state: c.state, sessionId: c.sessionId, epoch: String(c.epoch), gen: String(c.gen), version: String(c.version),
     rate: String(c.rate), burst: String(c.burst), maxActive: String(c.maxActive), holdRate: String(c.holdRate),
     holdBudget: String(c.holdBudget), admissionTtlS: String(c.admissionTtlS), redeemWindowS: String(c.redeemWindowS),
-    brakeFactor: String(c.brakeFactor), hardPause: c.hardPause ? '1' : '0',
+    brakeFactor: String(c.brakeFactor), hardPause: c.hardPause ? '1' : '0', autoBrake: c.autoBrake ? '1' : '0',
     requirePhoneVerified: c.requirePhoneVerified ? '1' : '0', turnstileMode: c.turnstileMode,
     messageVi: optStr(c.messageVi), messageEn: optStr(c.messageEn),
     opensAt: String(c.opensAt), prequeueAt: String(c.prequeueAt), closesAt: optNum(c.closesAt),
@@ -74,7 +78,7 @@ export function hashToCfg(h: Record<string, string>): WrCfg {
     state: h.state as WrState, sessionId: h.sessionId ?? '', epoch: n('epoch'), gen: n('gen'), version: n('version'),
     rate: n('rate'), burst: n('burst'), maxActive: n('maxActive'), holdRate: n('holdRate'), holdBudget: n('holdBudget'),
     admissionTtlS: n('admissionTtlS'), redeemWindowS: n('redeemWindowS'), brakeFactor: n('brakeFactor'),
-    hardPause: h.hardPause === '1', requirePhoneVerified: h.requirePhoneVerified === '1',
+    hardPause: h.hardPause === '1', autoBrake: h.autoBrake !== '0', requirePhoneVerified: h.requirePhoneVerified === '1',
     turnstileMode: h.turnstileMode === 'strict' ? 'strict' : 'managed',
     messageVi: parseOptStr(h.messageVi), messageEn: parseOptStr(h.messageEn),
     opensAt: n('opensAt'), prequeueAt: n('prequeueAt'), closesAt: parseOptNum(h.closesAt),
@@ -126,6 +130,10 @@ const SCRIPTS = {
   wrWriteCfg: { file: 'write_cfg', keys: 2 },
   wrAdvance: { file: 'advance', keys: 5 },
   wrSealPrequeue: { file: 'seal_prequeue', keys: 5 },
+  wrCounters: { file: 'counters', keys: 5 },
+  wrPruneActive: { file: 'prune_active', keys: 2 },
+  wrSetCeiling: { file: 'set_ceiling', keys: 2 },
+  wrWriteStatus: { file: 'write_status', keys: 2 },
 } as const;
 type ScriptName = keyof typeof SCRIPTS;
 const SCRIPT_SOURCE = Object.fromEntries(
@@ -264,5 +272,55 @@ export class WrStore {
       });
     }
     return sum;
+  }
+
+  // ---------- controller (Task 7) ----------
+
+  /** One consistent read of the tick counters; activeCount = ZCOUNT active (now +inf (Redis TIME). */
+  async counters(): Promise<Counters> {
+    const k = this.k;
+    const r = (await this.r.wrCounters(k.issued, k.serving, k.ceiling, k.activeClock, k.active)) as (string | number)[];
+    const [issued, serving, ceiling, activeClock, activeCount] = r.map(Number) as [number, number, number, number, number];
+    return { issued, serving, ceiling, activeClock, activeCount };
+  }
+
+  /** §6.1 step 6: drop expired members of `active`. Returns the number removed. */
+  async pruneActive(leaderId: string): Promise<number> {
+    const r = (await this.r.wrPruneActive(this.k.leader, this.k.active, leaderId)) as (string | number)[];
+    if (r[0] === 'NOT_LEADER') throw new NotLeaderError('pruneActive');
+    return Number(r[1]);
+  }
+
+  /** §5.5: raise-only. PG `issued_ceiling` must already hold `value`. Returns the ceiling now in Redis. */
+  async setCeiling(leaderId: string, value: number): Promise<number> {
+    const r = (await this.r.wrSetCeiling(this.k.leader, this.k.ceiling, leaderId, String(Math.floor(value)))) as string[];
+    if (r[0] === 'NOT_LEADER') throw new NotLeaderError('setCeiling');
+    return Number(r[1]);
+  }
+
+  async writeStatus(leaderId: string, json: string): Promise<boolean> {
+    return (await this.r.wrWriteStatus(this.k.leader, this.k.status, leaderId, json)) === 1;
+  }
+
+  async readStatus(): Promise<string | null> {
+    return this.r.get(this.k.status);
+  }
+
+  /** `jti` + `holdsUsed` of each `e:{cid}`, in input order; null where the entry is missing. */
+  async readEntryHoldsUsed(cids: string[]): Promise<({ jti: string | null; holdsUsed: number } | null)[]> {
+    if (cids.length === 0) return [];
+    const p = this.r.pipeline();
+    for (const c of cids) p.hmget(this.k.entry(c), 'jti', 'holdsUsed', 'status');
+    const res = (await p.exec()) ?? [];
+    return res.map(([err, v]) => {
+      if (err) throw err;
+      const [jti, holds, status] = v as (string | null)[];
+      if (status === null || status === undefined) return null;
+      return { jti: jti ? jti : null, holdsUsed: Number(holds || 0) };
+    });
+  }
+
+  async bootExists(): Promise<boolean> {
+    return (await this.r.exists(this.k.boot)) === 1;
   }
 }

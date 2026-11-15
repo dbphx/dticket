@@ -34,6 +34,17 @@ describe('session', () => {
     expect(await repo.liveSession()).toBeNull();
   });
 
+  it('setHardPause writes hard_pause and bumps updated_at', async () => {
+    const before = (await repo.liveSession())!.updatedAt.getTime();
+    await new Promise((r) => setTimeout(r, 5));
+    await repo.setHardPause(sid, true);
+    const s = (await repo.liveSession())!;
+    expect(s.hardPause).toBe(true);
+    expect(s.updatedAt.getTime()).toBeGreaterThan(before);
+    await repo.setHardPause(sid, false);
+    expect((await repo.liveSession())!.hardPause).toBe(false);
+  });
+
   it('raiseCeiling never decreases', async () => {
     await repo.raiseCeiling(sid, 100);
     await repo.raiseCeiling(sid, 40);

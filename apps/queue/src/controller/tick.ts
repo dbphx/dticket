@@ -1,0 +1,514 @@
+import {
+  computeBacklog, computeRedeemRatio, computeStep, nextBrake, toWrState,
+  type BrakeState, type SessionState, type WrState,
+} from '@dticket/wr-core';
+import type { MetricsProvider } from '../adapters/metrics.js';
+import type { EventAvailability, EventAvailabilitySource } from '../adapters/event-availability.js';
+import type { WrRepo } from '../pg/repo.js';
+import type { SessionRow } from '../pg/types.js';
+import type { Counters, WrCfg, WrStore } from '../redis/store.js';
+import type { OpeningJob, RecoveryJob, RecoveryReason } from './jobs.js';
+import { LEADER_TTL_MS, LeaderLock, defaultLeaderId } from './leader.js';
+import { buildOffStatus, buildStatus } from './status-builder.js';
+
+export interface Logger {
+  info(msg: string, meta?: unknown): void;
+  warn(msg: string, meta?: unknown): void;
+  error(msg: string, meta?: unknown): void;
+}
+
+const consoleLogger: Logger = {
+  info: (m, x) => console.info(`[controller] ${m}`, x ?? ''),
+  warn: (m, x) => console.warn(`[controller] ${m}`, x ?? ''),
+  error: (m, x) => console.error(`[controller] ${m}`, x ?? ''),
+};
+
+export interface ControllerDeps {
+  store: WrStore;
+  repo: WrRepo;
+  metrics: MetricsProvider;
+  opening: OpeningJob;
+  recovery: RecoveryJob;
+  events?: EventAvailabilitySource;
+  /** Wall clock in ms for transitions and stats windows. Lua keeps using Redis TIME. */
+  clock?: () => number;
+  id?: string;
+  logger?: Logger;
+  qid?: string;
+  leaderTtlMs?: number;
+  intervalMs?: number;
+}
+
+export interface TickReport {
+  leader: boolean;
+  state: WrState;
+  step: number;
+  serving: number;
+  issued: number;
+  brakeFactor: number;
+  transitioned?: [WrState, WrState];
+  openingTriggered?: boolean;
+  recovering?: boolean;
+  hardPause?: boolean;
+}
+
+/** audit_log.actor for actions the controller takes on its own. */
+export const SYSTEM_ACTOR = '00000000-0000-0000-0000-000000000000';
+const CEILING_LOW_WATER = 25_000;   // §5.5
+const CEILING_BLOCK = 50_000;
+const PG_OUTAGE_PAUSE_MS = 30_000;  // §9.2
+const EVERY_N_TICKS = 5;            // brake + holdsUsed sync
+const ADVANCE_WINDOW = 30;          // ticks averaged into advancePerSec
+/** Upper bound on one tick's activeClock increment, so a stalled process never jumps the window. */
+const MAX_DT_MS = 5_000;
+
+/**
+ * Spec 06 §6. One leader at a time drives the queue: a drift-compensated 1 s loop, each tick running
+ * the §6.1 steps against Redis (Lua, leader-checked) with PG as the durable copy.
+ */
+export class Controller {
+  readonly id: string;
+  /** Ticks that threw (Redis errors etc.). PG errors are absorbed and drive the outage brake instead. */
+  errorCount = 0;
+  /** Clock ms when this controller set hardPause because PG was unwritable; null otherwise. */
+  autoHardPausedAt: number | null = null;
+
+  private readonly store: WrStore;
+  private readonly repo: WrRepo;
+  private readonly metrics: MetricsProvider;
+  private readonly opening: OpeningJob;
+  private readonly recovery: RecoveryJob;
+  private readonly events?: EventAvailabilitySource;
+  private readonly clock: () => number;
+  private readonly log: Logger;
+  private readonly qid: string;
+  private readonly intervalMs: number;
+  private readonly lock: LeaderLock;
+
+  // loop
+  private running = false;
+  private timer: NodeJS.Timeout | null = null;
+  private inflight: Promise<void> | null = null;
+  private nextAt = 0;
+
+  // per-leadership memory
+  private leaderTicks = 0;
+  private lastTickAt: number | null = null;
+  private steps: number[] = [];
+  private brake: BrakeState | null = null;
+
+  // background jobs
+  private openingInFlight = false;
+  private recoveryInFlight = false;
+
+  // PG durability
+  private now = 0;
+  private pgDownSince: number | null = null;
+  private pgWriteFailed = false;
+  private pendingState: { sessionId: string; state: SessionState } | null = null;
+  private autoPausePending: { sessionId: string; failingSinceMs: number; pausedAtMs: number } | null = null;
+
+  constructor(d: ControllerDeps) {
+    this.store = d.store;
+    this.repo = d.repo;
+    this.metrics = d.metrics;
+    this.opening = d.opening;
+    this.recovery = d.recovery;
+    this.events = d.events;
+    this.clock = d.clock ?? Date.now;
+    this.log = d.logger ?? consoleLogger;
+    this.qid = d.qid ?? 'main';
+    this.intervalMs = d.intervalMs ?? 1_000;
+    this.id = d.id ?? defaultLeaderId();
+    this.lock = new LeaderLock(d.store, this.id, d.leaderTtlMs ?? LEADER_TTL_MS);
+  }
+
+  // ---------- loop ----------
+
+  start(): void {
+    if (this.running) return;
+    this.running = true;
+    this.nextAt = performance.now();
+    this.schedule(0);
+  }
+
+  async stop(): Promise<void> {
+    this.running = false;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+    await this.inflight;
+  }
+
+  private schedule(delayMs: number): void {
+    this.timer = setTimeout(() => void this.loop(), Math.max(0, delayMs));
+  }
+
+  private async loop(): Promise<void> {
+    if (!this.running) return;
+    this.inflight = this.safeTick();
+    await this.inflight;
+    this.inflight = null;
+    if (!this.running) return;
+    // drift compensation: aim at fixed slots; after a long stall, restart from now instead of bursting
+    const now = performance.now();
+    this.nextAt += this.intervalMs;
+    if (this.nextAt < now) this.nextAt = now;
+    this.schedule(this.nextAt - now);
+  }
+
+  private async safeTick(): Promise<void> {
+    try {
+      await this.tickOnce();
+    } catch (err) {
+      this.errorCount++;
+      this.log.error('controller tick failed', { err, errors: this.errorCount });
+    }
+  }
+
+  /** Mean actual step over the last 30 ticks (people called per second). */
+  advancePerSec(): number {
+    if (this.steps.length === 0) return 0;
+    return this.steps.reduce((a, b) => a + b, 0) / this.steps.length;
+  }
+
+  // ---------- one tick (§6.1) ----------
+
+  async tickOnce(): Promise<TickReport> {
+    const now = this.clock();
+    this.now = now;
+
+    // 1. leader
+    const { leader, gained } = await this.lock.ensure();
+    if (!leader) {
+      this.resetLeadership();
+      const cfg = await this.store.readCfg();
+      return { leader: false, state: cfg?.state ?? 'OFF', step: 0, serving: 0, issued: 0, brakeFactor: cfg?.brakeFactor ?? 1 };
+    }
+    if (gained) {
+      this.resetLeadership();
+      this.log.info('became leader', { id: this.id });
+    }
+    this.leaderTicks++;
+    const dtMs = this.lastTickAt === null ? this.intervalMs : Math.min(MAX_DT_MS, Math.max(0, now - this.lastTickAt));
+    this.lastTickAt = now;
+
+    // 2. recovery (§9.1) runs as a job; ticks keep renewing the lock and skip everything else meanwhile
+    if (this.recoveryInFlight || (await this.recovery.needed())) {
+      if (!this.recoveryInFlight) await this.startRecovery();
+      return { leader: true, state: 'RECOVERING', step: 0, serving: 0, issued: 0, brakeFactor: 1, recovering: true };
+    }
+
+    // 3. version sync. Pending PG writes first, so a PG that just came back sees them before we read it.
+    await this.flushAutoPause();
+    await this.flushPendingState();
+    const session = await this.pgRead(() => this.repo.liveSession(this.qid)); // undefined = PG unknown
+    if (session === null) {
+      await this.store.writeStatus(this.id, JSON.stringify(buildOffStatus(now, this.qid)));
+      this.pushStep(0);
+      return { leader: true, state: 'OFF', step: 0, serving: 0, issued: 0, brakeFactor: 1 };
+    }
+    let cfg = await this.store.readCfg();
+    if (session) cfg = await this.syncCfg(cfg, session);
+    if (!cfg) {
+      this.log.warn('no cfg in Redis and PG unreachable; idle tick');
+      this.pushStep(0);
+      return { leader: true, state: 'OFF', step: 0, serving: 0, issued: 0, brakeFactor: 1 };
+    }
+
+    // 6. prune active, then one consistent read of the counters
+    await this.store.pruneActive(this.id);
+    const c = await this.store.counters();
+
+    // 5. time-based transitions (§4.2)
+    const from = cfg.state;
+    let to: WrState | null = null;
+    let pgState: SessionState | null = null;
+    let openingTriggered = false;
+    if (from === 'OFF' && session?.state === 'SCHEDULED' && now >= cfg.prequeueAt) {
+      to = 'PREQUEUE'; pgState = 'PREQUEUE';
+    } else if ((from === 'PREQUEUE' && now >= cfg.opensAt) || from === 'OPENING') {
+      // The job seals the pre-queue and sets OPENING in one Lua (§6.2 step 1). Writing OPENING here first
+      // would let joins take numbers below the pre-queue block. OPENING without a running job = failover.
+      openingTriggered = this.triggerOpening();
+    } else if ((from === 'ACTIVE' || from === 'PAUSED') && cfg.closesAt !== null && now >= cfg.closesAt) {
+      to = 'DRAINING'; pgState = 'DRAINING';
+    } else if (from === 'DRAINING' && c.serving >= c.issued && c.activeCount === 0) {
+      to = 'OFF'; pgState = 'ENDED';
+    }
+    let transitioned: [WrState, WrState] | undefined;
+    if (to && pgState) {
+      const next: WrCfg = { ...cfg, state: to };
+      if (await this.store.writeCfg(next, this.id)) {
+        cfg = next;
+        transitioned = [from, to];
+        this.log.info('state transition', { from, to, sessionId: cfg.sessionId });
+        await this.writePgState(cfg.sessionId, pgState);
+      }
+    }
+
+    // 4 + 7. activeClock and N in one leader-checked Lua
+    let step = 0;
+    let serving = c.serving;
+    let activeClock = c.activeClock;
+    const st = cfg.state;
+    const advancing = st === 'ACTIVE' || st === 'DRAINING' || st === 'PAUSED';
+    if (advancing) {
+      // activeClock stops in hardPause and RECOVERING; RECOVERING never reaches here (step 2 / not advancing)
+      const counting = !cfg.hardPause;
+      const want = st === 'PAUSED' || cfg.hardPause ? 0 : await this.wantStep(cfg, c, now);
+      const r = await this.store.advance(this.id, want, dtMs, counting);
+      step = r.serving - c.serving;
+      serving = r.serving;
+      activeClock = r.activeClock;
+    }
+    this.pushStep(step);
+
+    // 8. ceiling (§5.5): PG first, then Redis
+    if (c.ceiling - c.issued < CEILING_LOW_WATER) {
+      const target = c.issued + CEILING_BLOCK;
+      const sid = cfg.sessionId;
+      if (await this.pgWrite(() => this.repo.raiseCeiling(sid, target))) await this.store.setCeiling(this.id, target);
+    }
+
+    // 9. status JSON (§7.1)
+    const events = await this.listEvents();
+    await this.store.writeStatus(this.id, JSON.stringify(
+      buildStatus(cfg, { serving, issued: c.issued, advancePerSec: this.advancePerSec() }, events, now, this.qid)));
+
+    // 10. serving log; every 5 ticks: brake (§6.4) and holdsUsed sync (§9.1)
+    if (advancing) {
+      const sid = cfg.sessionId;
+      await this.pgWrite(() => this.repo.appendServingLog({ sessionId: sid, activeClockMs: activeClock, serving, issued: c.issued }));
+    }
+    if (this.leaderTicks % EVERY_N_TICKS === 0) {
+      cfg = await this.updateBrake(cfg, now);
+      await this.syncHoldsUsed(cfg, now);
+    }
+
+    // §9.2: PG unwritable ≥ 30 s → hardPause (never cleared automatically)
+    cfg = await this.checkPgOutage(cfg, now);
+
+    // 11. metrics: no sink yet (spec §10); the TickReport is the hook.
+    const report: TickReport = {
+      leader: true, state: cfg.state, step, serving, issued: c.issued, brakeFactor: cfg.brakeFactor, hardPause: cfg.hardPause,
+    };
+    if (transitioned) report.transitioned = transitioned;
+    if (openingTriggered) report.openingTriggered = true;
+    return report;
+  }
+
+  // ---------- steps ----------
+
+  private resetLeadership(): void {
+    this.leaderTicks = 0;
+    this.lastTickAt = null;
+    this.steps = [];
+    this.brake = null;
+  }
+
+  private pushStep(step: number): void {
+    this.steps.push(step);
+    if (this.steps.length > ADVANCE_WINDOW) this.steps.shift();
+  }
+
+  private async startRecovery(): Promise<void> {
+    const reason = await this.recoveryReason();
+    this.recoveryInFlight = true;
+    this.log.warn('recovery needed', { reason });
+    let p: Promise<void>;
+    try {
+      p = this.recovery.run(reason);
+    } catch (err) {
+      p = Promise.reject(err);
+    }
+    p.catch((err) => this.log.error('recovery job failed', { err, reason }))
+      .finally(() => { this.recoveryInFlight = false; });
+  }
+
+  /** needed() only says yes/no; tell the job which §9.1 trigger we can see. */
+  private async recoveryReason(): Promise<RecoveryReason> {
+    if (!(await this.store.bootExists())) return 'BOOT_MISSING';
+    const sid = (await this.store.readCfg())?.sessionId;
+    if (sid) {
+      const last = await this.pgRead(() => this.repo.latestServing(sid));
+      if (last && (await this.store.counters()).issued < last.issued) return 'ISSUED_REGRESSED';
+    }
+    return 'FAILOVER_EVENT';
+  }
+
+  private triggerOpening(): boolean {
+    if (this.openingInFlight) return false;
+    this.openingInFlight = true;
+    let p: Promise<void>;
+    try {
+      p = this.opening.run();
+    } catch (err) {
+      p = Promise.reject(err);
+    }
+    p.catch((err) => this.log.error('opening job failed', { err }))
+      .finally(() => { this.openingInFlight = false; });
+    return true;
+  }
+
+  /** Step 3. `updated_at` (ms) is the version; runtime fields (state, brakeFactor, gen, epoch) stay Redis-owned. */
+  private async syncCfg(cfg: WrCfg | null, s: SessionRow): Promise<WrCfg | null> {
+    const version = s.updatedAt.getTime();
+    const same = cfg !== null && cfg.sessionId === s.id;
+    if (same && cfg.version >= version) return cfg;
+    const next: WrCfg = {
+      state: same ? cfg.state : toWrState(s.state),
+      sessionId: s.id,
+      epoch: same ? cfg.epoch : s.epoch,
+      gen: cfg?.gen ?? 0,
+      version,
+      rate: s.rate,
+      burst: s.burst ?? s.rate * 2,
+      maxActive: s.maxActive ?? s.rate * 300,
+      holdRate: s.holdRate,
+      holdBudget: s.holdBudget,
+      admissionTtlS: s.admissionTtlS,
+      redeemWindowS: s.redeemWindowS,
+      brakeFactor: same && s.autoBrake ? cfg.brakeFactor : 1,
+      hardPause: s.hardPause || this.autoPausePending !== null,
+      autoBrake: s.autoBrake,
+      requirePhoneVerified: s.requirePhoneVerified,
+      turnstileMode: s.turnstileMode,
+      messageVi: s.messageVi,
+      messageEn: s.messageEn,
+      opensAt: s.opensAt.getTime(),
+      prequeueAt: s.prequeueAt.getTime(),
+      closesAt: s.closesAt ? s.closesAt.getTime() : null,
+    };
+    if (!(await this.store.writeCfg(next, this.id))) return cfg;
+    if (!same) this.brake = null;
+    if (!next.hardPause) this.autoHardPausedAt = null; // an admin resumed
+    this.log.info('cfg synced from PG', { sessionId: s.id, version });
+    return next;
+  }
+
+  /** §6.3 */
+  private async wantStep(cfg: WrCfg, c: Counters, now: number): Promise<number> {
+    const t = Math.floor(now / 1000);
+    const [w120, w60] = await Promise.all([this.store.statsWindow(t - 120, t - 20), this.store.statsWindow(t - 60, t)]);
+    const redeemRatio = computeRedeemRatio(w120.redeems, w120.called, (now - cfg.opensAt) / 1000);
+    const backlog = computeBacklog(w60.called, w60.redeems, redeemRatio);
+    return computeStep({
+      rate: cfg.rate, brakeFactor: cfg.brakeFactor, redeemRatio, backlog,
+      active: c.activeCount, maxActive: cfg.maxActive, issued: c.issued, serving: c.serving,
+    });
+  }
+
+  /** §6.4. BrakeState lives in memory for the current leadership. */
+  private async updateBrake(cfg: WrCfg, now: number): Promise<WrCfg> {
+    let factor: number;
+    if (!cfg.autoBrake) {
+      this.brake = null;
+      factor = 1;
+    } else {
+      this.brake ??= {
+        factor: cfg.brakeFactor ?? 1, lastChangeMs: now,
+        zeroSinceMs: cfg.brakeFactor === 0 ? now : null, okSinceMs: null,
+      };
+      let h = null;
+      try {
+        h = await this.metrics.read();
+      } catch (err) {
+        this.log.warn('health read failed', { err });
+      }
+      this.brake = nextBrake(this.brake, h, now);
+      factor = this.brake.factor;
+    }
+    if (factor === cfg.brakeFactor) return cfg;
+    const next = { ...cfg, brakeFactor: factor };
+    if (!(await this.store.writeCfg(next, this.id))) return cfg;
+    this.log.warn('brakeFactor changed', { from: cfg.brakeFactor, to: factor });
+    return next;
+  }
+
+  /** §9.1: PG keeps holdsUsed within 5 s of Redis, only for the admission the entry currently holds. */
+  private async syncHoldsUsed(cfg: WrCfg, now: number): Promise<void> {
+    if (!cfg.sessionId) return;
+    const rows = await this.pgRead(() => this.repo.activeAdmissions(cfg.sessionId, new Date(now)));
+    if (!rows || rows.length === 0) return;
+    const vals = await this.store.readEntryHoldsUsed(rows.map((r) => r.customerId));
+    const changed = rows.flatMap((r, i) => {
+      const v = vals[i];
+      return v && v.jti === r.jti && v.holdsUsed !== r.holdsUsed ? [{ jti: r.jti, holdsUsed: v.holdsUsed }] : [];
+    });
+    if (changed.length > 0) await this.pgWrite(() => this.repo.syncHoldsUsed(changed));
+  }
+
+  private async listEvents(): Promise<EventAvailability[]> {
+    if (!this.events) return [];
+    try {
+      return await this.events.list();
+    } catch (err) {
+      this.log.warn('event availability failed', { err });
+      return [];
+    }
+  }
+
+  // ---------- PG durability (§9.2) ----------
+
+  private async writePgState(sessionId: string, state: SessionState): Promise<void> {
+    if (await this.pgWrite(() => this.repo.updateSessionState(sessionId, state))) this.pendingState = null;
+    else this.pendingState = { sessionId, state };
+  }
+
+  private async flushPendingState(): Promise<void> {
+    const p = this.pendingState;
+    if (p && (await this.pgWrite(() => this.repo.updateSessionState(p.sessionId, p.state)))) this.pendingState = null;
+  }
+
+  private async checkPgOutage(cfg: WrCfg, now: number): Promise<WrCfg> {
+    if (this.pgDownSince === null || !this.pgWriteFailed || now - this.pgDownSince < PG_OUTAGE_PAUSE_MS) return cfg;
+    if (cfg.hardPause) return cfg;
+    const next = { ...cfg, hardPause: true };
+    if (!(await this.store.writeCfg(next, this.id))) return cfg;
+    this.autoHardPausedAt = now;
+    this.autoPausePending = { sessionId: cfg.sessionId, failingSinceMs: this.pgDownSince, pausedAtMs: now };
+    this.log.error('PG unwritable for 30 s: hardPause set (P1); resume is manual', { failingSinceMs: this.pgDownSince });
+    return next;
+  }
+
+  /** Persist the automatic hardPause and its audit once PG accepts writes again. */
+  private async flushAutoPause(): Promise<void> {
+    const p = this.autoPausePending;
+    if (!p) return;
+    if (!(await this.pgWrite(() => this.repo.setHardPause(p.sessionId, true)))) return;
+    const details = { reason: 'PG_UNWRITABLE', failingSinceMs: p.failingSinceMs, pausedAtMs: p.pausedAtMs, leaderId: this.id };
+    if (!(await this.pgWrite(() => this.repo.audit(SYSTEM_ACTOR, 'WR_AUTO_HARD_PAUSE', p.sessionId, details)))) return;
+    this.autoPausePending = null;
+    this.log.info('auto hardPause persisted and audited', details);
+  }
+
+  private async pgWrite(fn: () => Promise<unknown>): Promise<boolean> {
+    try {
+      await fn();
+      this.pgDownSince = null;
+      this.pgWriteFailed = false;
+      return true;
+    } catch (err) {
+      this.pgFailed(err, true);
+      return false;
+    }
+  }
+
+  /** undefined = PG error (unknown). A read success only ends a streak no write has failed in. */
+  private async pgRead<T>(fn: () => Promise<T>): Promise<T | undefined> {
+    try {
+      const v = await fn();
+      if (!this.pgWriteFailed) this.pgDownSince = null;
+      return v;
+    } catch (err) {
+      this.pgFailed(err, false);
+      return undefined;
+    }
+  }
+
+  private pgFailed(err: unknown, write: boolean): void {
+    this.pgDownSince ??= this.now;
+    if (write) this.pgWriteFailed = true;
+    this.log.warn('PG call failed', { err, write, failingForMs: this.now - this.pgDownSince });
+  }
+}
