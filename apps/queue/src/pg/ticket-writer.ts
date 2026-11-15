@@ -37,7 +37,7 @@ export class TicketWriter {
     return this.count;
   }
 
-  private put(sessionId: string, row: TicketRow, since: number, enforceMax: boolean): void {
+  private put(sessionId: string, row: TicketRow, since: number, enforceMax: boolean, incomingIsOlder = false): void {
     let m = this.buf.get(sessionId);
     if (!m) this.buf.set(sessionId, (m = new Map()));
     const cur = m.get(row.customerId);
@@ -50,7 +50,9 @@ export class TicketWriter {
       return;
     }
     // Newest updatedAt wins; on a tie the later arrival wins. The oldest enqueue time is kept for lag.
-    const keep = row.updatedAt.getTime() >= cur.row.updatedAt.getTime() ? row : cur.row;
+    const d = row.updatedAt.getTime() - cur.row.updatedAt.getTime();
+    // On a tie the later arrival wins, except a restored (older) snapshot, which never beats what is buffered.
+    const keep = d > 0 || (d === 0 && !incomingIsOlder) ? row : cur.row;
     m.set(row.customerId, { row: keep, since: Math.min(cur.since, since) });
   }
 
@@ -95,7 +97,7 @@ export class TicketWriter {
 
   /** Puts unflushed rows back, merged with anything enqueued meanwhile (latest wins). */
   private restore(sessionId: string, items: Buffered[]): void {
-    for (const b of items) this.put(sessionId, b.row, b.since, false);
+    for (const b of items) this.put(sessionId, b.row, b.since, false, true);
   }
 
   start(): void {

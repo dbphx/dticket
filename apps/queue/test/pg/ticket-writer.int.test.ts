@@ -1,6 +1,6 @@
 import net from 'node:net';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { Pool } from 'pg';
+import { createPool } from '../../src/pg/pool.js';
 import { WrRepo } from '../../src/pg/repo.js';
 import { TicketWriter } from '../../src/pg/ticket-writer.js';
 import { seedSession, startPgCtx, stopPgCtx, ticket, truncateAll, type PgCtx } from './helpers.js';
@@ -102,6 +102,27 @@ describe('TicketWriter', () => {
     expect(w.size()).toBe(1);
   });
 
+  it('restore tie-break: on equal updatedAt the row enqueued during the failed flush stays', async () => {
+    let fail!: (e: Error) => void;
+    const bad = { upsertTicketsSync: () => new Promise<void>((_, rej) => { fail = rej; }) } as unknown as WrRepo;
+    const w = new TicketWriter(bad, { onError: () => {} });
+    const t = new Date();
+    const a = ticket({ status: 'WAITING', updatedAt: t });
+    w.enqueue(sid, a);
+    const f = w.flush();
+    await vi.waitFor(() => expect(fail).toBeTypeOf('function'));
+    w.enqueue(sid, { ...a, status: 'ADMITTED', updatedAt: t }); // same updatedAt, enqueued meanwhile
+    fail(new Error('down'));
+    await f;
+    let got: unknown[] = [];
+    const ok = { upsertTicketsSync: async (_s: string, rows: unknown[]) => { got = rows; } } as unknown as WrRepo;
+    const w2 = new TicketWriter(ok);
+    (w2 as any).buf = (w as any).buf; (w2 as any).count = (w as any).count;
+    await w2.flush();
+    expect(got).toHaveLength(1);
+    expect((got[0] as any).status).toBe('ADMITTED');
+  });
+
   it('keeps rows while PG is down and flushes them after it returns', async () => {
     const real = new URL(ctx.svc.url);
     const px = new Proxy(real, await Proxy.freePort());
@@ -109,8 +130,8 @@ describe('TicketWriter', () => {
     const via = new URL(ctx.svc.url);
     via.hostname = '127.0.0.1';
     via.port = String(px.port);
-    const pool = new Pool({ connectionString: via.toString(), connectionTimeoutMillis: 500 });
-    pool.on('error', () => {});
+    const poolErrors: unknown[] = [];
+    const pool = createPool(via.toString(), { connectionTimeoutMillis: 500, onError: (e) => poolErrors.push(e) });
     const errors: unknown[] = [];
     const w = new TicketWriter(new WrRepo(pool), { onError: (e) => errors.push(e) });
     try {
