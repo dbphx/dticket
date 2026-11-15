@@ -1,0 +1,461 @@
+<title>Bản thiết kế dticket</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700&family=Be+Vietnam+Pro:wght@400;500;600&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+/* Layout: một cột đọc ~1040px; phần đầu là "cuống vé" có đường răng cưa, các phần sau là bảng kỹ thuật gọn. */
+:root{
+  --bg:#F5F6FA; --surface:#FFFFFF; --sunk:#ECEEF5; --line:#D9DCE8;
+  --fg:#151827; --muted:#5B6179;
+  --accent:#E3A21A; --accent-ink:#8A5B00; --accent-soft:#FBEFD3;
+  --ok:#0F7A6C; --ok-soft:#DDF2EE; --bad:#B4372F; --bad-soft:#F8E1DF;
+  --f-display:"Bricolage Grotesque", "Be Vietnam Pro", system-ui, sans-serif;
+  --f-body:"Be Vietnam Pro", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --f-mono:"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){
+  --bg:#0F1220; --surface:#171B2D; --sunk:#12162A; --line:#2A3049;
+  --fg:#E7E9F3; --muted:#9AA0B8;
+  --accent:#F4B83E; --accent-ink:#F4C766; --accent-soft:#2E2715;
+  --ok:#4CC3AE; --ok-soft:#123029; --bad:#EE7C72; --bad-soft:#35191A; color-scheme:dark}}
+:root[data-theme="dark"]{
+  --bg:#0F1220; --surface:#171B2D; --sunk:#12162A; --line:#2A3049;
+  --fg:#E7E9F3; --muted:#9AA0B8;
+  --accent:#F4B83E; --accent-ink:#F4C766; --accent-soft:#2E2715;
+  --ok:#4CC3AE; --ok-soft:#123029; --bad:#EE7C72; --bad-soft:#35191A; color-scheme:dark}
+
+*{box-sizing:border-box}
+body{background:var(--bg);color:var(--fg);font:15px/1.65 var(--f-body);
+  padding-left:max(16px, env(safe-area-inset-left, 0px));padding-right:max(16px, env(safe-area-inset-right, 0px));padding-block:32px 64px}
+.wrap{max-width:1040px;margin:0 auto;display:flex;flex-direction:column;gap:56px}
+h1,h2,h3{font-family:var(--f-display);text-wrap:balance;line-height:1.15;margin:0}
+h2{font-size:1.75rem;font-weight:700}
+h3{font-size:1.05rem;font-weight:700}
+p{margin:0}
+code,.mono{font-family:var(--f-mono);font-size:.86em}
+code{background:var(--sunk);padding:.1em .35em;border-radius:4px}
+.eyebrow{font:600 .72rem/1 var(--f-mono);letter-spacing:.12em;text-transform:uppercase;color:var(--accent-ink)}
+.lede{color:var(--muted);max-width:68ch}
+section{display:flex;flex-direction:column;gap:20px}
+.sec-head{display:flex;flex-direction:column;gap:8px}
+
+/* Cuống vé */
+.ticket{display:grid;grid-template-columns:1fr 220px;background:var(--surface);border:1px solid var(--line);border-radius:14px;position:relative;overflow:hidden}
+.ticket-main{padding:32px 32px 28px;display:flex;flex-direction:column;gap:18px;min-width:0}
+.ticket h1{font-size:clamp(2.1rem,5vw,3.3rem);font-weight:700;letter-spacing:-.01em}
+.ticket h1 span{color:var(--accent-ink)}
+.ticket-stub{border-left:2px dashed var(--line);padding:28px 22px;display:flex;flex-direction:column;justify-content:space-between;gap:16px;background:var(--accent-soft)}
+.ticket::before,.ticket::after{content:"";position:absolute;right:209px;width:22px;height:22px;border-radius:50%;background:var(--bg);border:1px solid var(--line)}
+.ticket::before{top:-12px}.ticket::after{bottom:-12px}
+.meta{display:flex;flex-wrap:wrap;gap:8px 20px;font-size:.85rem;color:var(--muted)}
+.meta b{color:var(--fg);font-weight:600}
+.stub-label{font:600 .68rem/1.2 var(--f-mono);letter-spacing:.12em;text-transform:uppercase;color:var(--accent-ink)}
+.stub-code{font:600 1.05rem/1.3 var(--f-mono);word-break:break-all}
+.qr{width:100%;max-width:150px;aspect-ratio:1;align-self:flex-start}
+.status{display:inline-flex;align-items:center;gap:8px;font-size:.8rem;font-weight:600;padding:4px 10px;border-radius:999px;background:var(--accent-soft);color:var(--accent-ink);border:1px solid var(--accent);align-self:flex-start}
+.status i{width:7px;height:7px;border-radius:50%;background:var(--accent)}
+
+/* Lưới ba cột mục tiêu */
+.trio{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
+.col{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:20px;display:flex;flex-direction:column;gap:12px;min-width:0}
+.col ul{margin:0;padding-left:18px;display:flex;flex-direction:column;gap:6px}
+.col.goal h3{color:var(--ok)} .col.anti h3{color:var(--bad)}
+.col.anti{border-color:var(--bad);background:var(--bad-soft)}
+
+/* Hành trình */
+.journey{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:0;counter-reset:step;background:var(--surface);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.step{padding:18px 18px 20px;border-right:1px solid var(--line);border-bottom:1px solid var(--line);display:flex;flex-direction:column;gap:6px;min-width:0}
+.step:nth-child(4n){border-right:0}
+.step:nth-last-child(-n+4){border-bottom:0}
+.step-n{font:600 .75rem/1 var(--f-mono);color:var(--accent-ink)}
+.step h3{font-size:1rem}
+.step p{font-size:.88rem;color:var(--muted)}
+
+/* Sơ đồ */
+.figure{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:16px;overflow-x:auto}
+.figure svg{display:block;min-width:760px;width:100%;height:auto}
+.figure .mermaid{margin:0;background:transparent;min-width:640px}
+svg .box{fill:var(--sunk);stroke:var(--line)}
+svg .box-hot{fill:var(--accent-soft);stroke:var(--accent)}
+svg .box-ext{fill:var(--surface);stroke:var(--line);stroke-dasharray:4 3}
+svg text{fill:var(--fg);font-family:var(--f-body);font-size:13px}
+svg .t-title{font-family:var(--f-display);font-weight:700;font-size:14px}
+svg .t-sub{fill:var(--muted);font-size:11.5px}
+svg .wire{stroke:var(--muted);stroke-width:1.4;fill:none}
+svg .arrow{fill:var(--muted)}
+
+/* Bảng */
+.table-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+table{border-collapse:collapse;width:100%;font-size:.9rem}
+th,td{text-align:left;padding:11px 14px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font:600 .72rem/1.2 var(--f-mono);letter-spacing:.08em;text-transform:uppercase;color:var(--muted);background:var(--sunk)}
+tr:last-child td{border-bottom:0}
+td.id{font-family:var(--f-mono);font-weight:600;color:var(--accent-ink);white-space:nowrap}
+td.why{color:var(--muted)}
+
+/* Chống bán vượt */
+.two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:20px;display:flex;flex-direction:column;gap:12px;min-width:0}
+pre.sql{margin:0;background:var(--sunk);border-radius:8px;padding:14px 16px;overflow-x:auto;font:400 .8rem/1.6 var(--f-mono);color:var(--fg)}
+pre.sql .k{color:var(--accent-ink);font-weight:600}
+.locks{display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:.82rem}
+.lock{font-family:var(--f-mono);background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:4px 8px}
+.lock b{color:var(--accent-ink);margin-right:6px}
+.sep{color:var(--muted)}
+.note{font-size:.88rem;color:var(--muted)}
+
+/* Giai đoạn */
+.tabs{display:flex;flex-wrap:wrap;gap:8px}
+.tab{font:600 .85rem/1 var(--f-body);padding:10px 14px;border-radius:8px;border:1px solid var(--line);background:var(--surface);color:var(--fg);cursor:pointer}
+.tab[aria-selected="true"]{background:var(--fg);color:var(--bg);border-color:var(--fg)}
+.tab:focus-visible,.spec:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.phase{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:22px;display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:24px}
+.phase ul{margin:0;padding-left:18px;display:flex;flex-direction:column;gap:6px}
+.phase .target{background:var(--accent-soft);border-radius:8px;padding:16px;display:flex;flex-direction:column;gap:6px}
+
+/* Spec phân hệ */
+.specs{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:16px}
+.spec{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:18px 20px;display:flex;flex-direction:column;gap:10px;min-width:0}
+.spec-top{display:flex;justify-content:space-between;gap:12px;align-items:baseline}
+.spec-file{font:600 .78rem/1.3 var(--f-mono);color:var(--accent-ink);word-break:break-all}
+.spec-lines{font:400 .75rem/1 var(--f-mono);color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
+.spec ul{margin:0;padding-left:18px;font-size:.88rem;color:var(--muted);display:flex;flex-direction:column;gap:4px}
+
+/* Cần xác nhận */
+.asks{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;counter-reset:ask}
+.ask{display:grid;grid-template-columns:auto minmax(0,1fr);gap:12px;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+.ask::before{counter-increment:ask;content:counter(ask);font:600 .8rem/1 var(--f-mono);color:var(--accent-ink);background:var(--accent-soft);border-radius:6px;width:26px;height:26px;display:grid;place-items:center}
+.ask p{font-size:.9rem}
+.ask .tag{font:600 .7rem/1 var(--f-mono);letter-spacing:.06em;text-transform:uppercase;color:var(--bad);margin-left:6px}
+footer{font-size:.82rem;color:var(--muted);border-top:1px solid var(--line);padding-top:16px}
+
+@media (max-width:820px){
+  .ticket{grid-template-columns:1fr}
+  .ticket-stub{border-left:0;border-top:2px dashed var(--line);flex-direction:row;align-items:center}
+  .ticket::before,.ticket::after{display:none}
+  .qr{max-width:96px}
+  .trio,.two,.asks,.phase{grid-template-columns:1fr}
+  .journey{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .step:nth-child(4n){border-right:1px solid var(--line)}
+  .step:nth-child(2n){border-right:0}
+  .step:nth-last-child(-n+4){border-bottom:1px solid var(--line)}
+  .step:nth-last-child(-n+2){border-bottom:0}
+}
+@media (max-width:480px){
+  .ticket-main{padding:24px 20px}
+  .journey{grid-template-columns:1fr}
+  .step{border-right:0 !important}
+  .step:nth-last-child(-n+2){border-bottom:1px solid var(--line)}
+  .step:last-child{border-bottom:0}
+}
+@media (prefers-reduced-motion:no-preference){.tab{transition:background .15s,color .15s}}
+</style>
+
+<div class="wrap">
+
+<header class="ticket">
+  <div class="ticket-main">
+    <span class="eyebrow">Spec kỹ thuật · bản nháp chờ duyệt</span>
+    <h1>dticket<span>.</span> Hệ thống bán vé từ đầu đến cuối</h1>
+    <p class="lede">Một đơn vị tổ chức tự bán vé cho sự kiện của mình: hoà nhạc, hội thảo, thể thao, kịch. Khách tìm sự kiện, chọn vé hoặc chọn ghế, thanh toán qua VNPay hay MoMo, nhận vé QR, rồi quét vé ở cổng kể cả khi mất mạng.</p>
+    <div class="meta">
+      <span>Ngày <b>15/11/2026</b></span>
+      <span>Tham khảo <b>ticketbox.vn</b></span>
+      <span>Tài liệu <b>1 spec nền + 5 spec phân hệ</b></span>
+    </div>
+    <span class="status"><i></i>Chờ bạn duyệt trước khi viết kế hoạch triển khai</span>
+  </div>
+  <aside class="ticket-stub" aria-label="Ví dụ mã vé">
+    <div>
+      <div class="stub-label">Mã vé mẫu</div>
+      <div class="stub-code">DT-7K3M-9QXA2</div>
+    </div>
+    <svg class="qr" viewBox="0 0 21 21" role="img" aria-label="Hình minh hoạ mã QR">
+      <rect width="21" height="21" fill="var(--surface)"/>
+      <g fill="var(--fg)" id="qr"></g>
+    </svg>
+    <div class="stub-label">Ký số Ed25519 · quét offline</div>
+  </aside>
+</header>
+
+<section>
+  <div class="sec-head">
+    <span class="eyebrow">Phạm vi</span>
+    <h2>Làm gì, không làm gì</h2>
+  </div>
+  <div class="trio">
+    <div class="col goal">
+      <h3>Mục tiêu</h3>
+      <ul>
+        <li>Mua vé trọn vẹn trên web và mobile web.</li>
+        <li>Không bao giờ bán vượt, kể cả khi mở bán đồng loạt.</li>
+        <li>Chịu 50.000 người đồng thời, khoảng 3.000 đơn mỗi phút.</li>
+        <li>Ban tổ chức tự tạo sự kiện, sơ đồ ghế, giá, mã giảm giá.</li>
+        <li>Soát vé dưới 1 giây mỗi lượt, chạy được khi mất mạng.</li>
+      </ul>
+    </div>
+    <div class="col">
+      <h3>Không làm</h3>
+      <ul>
+        <li>Marketplace cho nhiều ban tổ chức.</li>
+        <li>App native cho người mua ở giai đoạn đầu.</li>
+        <li>Chợ bán lại vé. Chỉ có chuyển nhượng, ở P3.</li>
+        <li>Tự lưu dữ liệu thẻ. Mọi thanh toán thẻ đi qua trang của cổng.</li>
+      </ul>
+    </div>
+    <div class="col anti">
+      <h3>Coi là thất bại</h3>
+      <ul>
+        <li>Một ghế bán cho hai người.</li>
+        <li>Khách bị trừ tiền mà không có vé.</li>
+        <li>Hệ thống sập đúng phút mở bán.</li>
+        <li>Một vé chụp màn hình qua cổng hai lần.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="sec-head">
+    <span class="eyebrow">Hành trình mua vé</span>
+    <h2>Từ trang sự kiện đến cổng soát vé</h2>
+  </div>
+  <div class="journey">
+    <div class="step"><span class="step-n">01</span><h3>Tìm sự kiện</h3><p>Trang sự kiện dựng sẵn và phục vụ từ CDN, nên chịu được lúc đông người.</p></div>
+    <div class="step"><span class="step-n">02</span><h3>Phòng chờ</h3><p>Khi mở bán lớn, khách đăng nhập và bốc số. CDN công bố số đang gọi mỗi giây. Mỗi giây chỉ cho một số người vào.</p></div>
+    <div class="step"><span class="step-n">03</span><h3>Chọn vé hoặc ghế</h3><p>Chọn hạng vé đứng, hoặc chọn ghế trên sơ đồ. Có nút "chọn ghế tốt nhất".</p></div>
+    <div class="step"><span class="step-n">04</span><h3>Giữ chỗ 10 phút</h3><p>Ghế được khoá cho khách. Đồng hồ trên màn hình chỉ để hiển thị, server quyết định hết hạn.</p></div>
+    <div class="step"><span class="step-n">05</span><h3>Thanh toán</h3><p>Chuyển sang VNPay hoặc MoMo. Kết quả tính theo thông báo IPN của cổng, không theo trang quay về.</p></div>
+    <div class="step"><span class="step-n">06</span><h3>Xác nhận đơn</h3><p>Trong một transaction: đơn sang PAID, ghế sang đã bán, ghi sự kiện vào outbox.</p></div>
+    <div class="step"><span class="step-n">07</span><h3>Nhận vé QR</h3><p>Worker ký vé, gửi email kèm PDF, vé hiện trong mục "Vé của tôi".</p></div>
+    <div class="step"><span class="step-n">08</span><h3>Soát vé</h3><p>Điện thoại nhân viên kiểm chữ ký QR offline, chặn quét trùng, đồng bộ mỗi 5 giây khi có mạng.</p></div>
+  </div>
+</section>
+
+<section>
+  <div class="sec-head">
+    <span class="eyebrow">Kiến trúc</span>
+    <h2>Một backend chia module, Postgres là nguồn sự thật</h2>
+    <p class="lede">Một codebase TypeScript, chạy thành hai process: <code>api</code> nhận request và <code>worker</code> chạy job nền. Redis chỉ làm cache, phòng chờ và hàng đợi. Tồn kho, đơn và vé luôn nằm trong Postgres.</p>
+  </div>
+  <div class="figure">
+    <svg viewBox="0 0 980 470" role="img" aria-label="Sơ đồ kiến trúc dticket">
+      <defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrow" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+      <!-- clients -->
+      <rect class="box" x="20" y="20" width="200" height="56" rx="8"/><text class="t-title" x="36" y="44">web</text><text class="t-sub" x="36" y="63">Người mua · Next.js ISR/CSR</text>
+      <rect class="box" x="390" y="20" width="200" height="56" rx="8"/><text class="t-title" x="406" y="44">admin</text><text class="t-sub" x="406" y="63">Ban tổ chức · Next.js</text>
+      <rect class="box" x="760" y="20" width="200" height="56" rx="8"/><text class="t-title" x="776" y="44">checkin</text><text class="t-sub" x="776" y="63">Nhân viên cổng · PWA offline</text>
+      <!-- cdn -->
+      <rect class="box-ext" x="20" y="104" width="940" height="40" rx="8"/><text class="t-title" x="36" y="129">CloudFront + WAF</text><text class="t-sub" x="190" y="129">cache trang sự kiện, sơ đồ ghế, bitset ghế trống (1 giây) · chặn bot theo tốc độ</text>
+      <path class="wire" d="M120 76 V102" marker-end="url(#ar)"/><path class="wire" d="M490 76 V102" marker-end="url(#ar)"/><path class="wire" d="M860 76 V102" marker-end="url(#ar)"/>
+      <!-- api -->
+      <rect class="box-hot" x="240" y="178" width="500" height="96" rx="10"/>
+      <text class="t-title" x="258" y="202">api · NestJS modular monolith</text>
+      <text class="t-sub" x="258" y="224">identity · catalog · inventory · waiting-room · orders · payments</text>
+      <text class="t-sub" x="258" y="243">promotions · tickets · checkin · notifications · reporting · admin</text>
+      <text class="t-sub" x="258" y="262">REST /v1 · OpenAPI · Idempotency-Key</text>
+      <path class="wire" d="M490 144 V176" marker-end="url(#ar)"/>
+      <!-- payment gateways -->
+      <rect class="box-ext" x="770" y="190" width="190" height="72" rx="8"/><text class="t-title" x="786" y="214">Cổng thanh toán</text><text class="t-sub" x="786" y="233">VNPay · MoMo · ZaloPay (P3)</text><text class="t-sub" x="786" y="250">IPN ký HMAC</text>
+      <path class="wire" d="M770 226 H742" marker-end="url(#ar)"/>
+      <!-- data -->
+      <rect class="box" x="20" y="320" width="230" height="72" rx="8"/><text class="t-title" x="36" y="344">PostgreSQL 16</text><text class="t-sub" x="36" y="363">nguồn sự thật + outbox</text><text class="t-sub" x="36" y="380">qua PgBouncer · read replica</text>
+      <rect class="box" x="290" y="320" width="230" height="72" rx="8"/><text class="t-title" x="306" y="344">Redis (2 nhóm)</text><text class="t-sub" x="306" y="363">core: BullMQ, phòng chờ, rate limit</text><text class="t-sub" x="306" y="380">cache: trang, ISR, ghế trống</text>
+      <rect class="box-hot" x="560" y="320" width="220" height="72" rx="8"/><text class="t-title" x="576" y="344">worker · NestJS</text><text class="t-sub" x="576" y="363">hết hạn giữ chỗ, ký vé, email</text><text class="t-sub" x="576" y="380">đối soát, outbox relay</text>
+      <path class="wire" d="M360 274 V300 H135 V318" marker-end="url(#ar)"/>
+      <path class="wire" d="M450 274 V318" marker-end="url(#ar)"/>
+      <path class="wire" d="M560 356 H522" marker-end="url(#ar)"/>
+      <path class="wire" d="M670 320 V300 H250" />
+      <!-- externals -->
+      <rect class="box-ext" x="560" y="414" width="400" height="40" rx="8"/><text class="t-sub" x="576" y="439">S3 (ảnh, PDF vé) · SES email · SMS brandname · hoá đơn điện tử (P3)</text>
+      <path class="wire" d="M670 392 V412" marker-end="url(#ar)"/>
+    </svg>
+  </div>
+</section>
+
+<section>
+  <div class="sec-head">
+    <span class="eyebrow">12 quyết định chính</span>
+    <h2>Những lựa chọn tôi đã chốt</h2>
+    <p class="lede">Đây là lựa chọn của người thiết kế. Bạn có thể đổi bất kỳ dòng nào.</p>
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>#</th><th>Quyết định</th><th>Lý do</th></tr></thead>
+      <tbody>
+        <tr><td class="id">D1</td><td>Modular monolith, chưa tách microservices</td><td class="why">Đội nhỏ. Ranh giới module rõ để tách sau nếu cần.</td></tr>
+        <tr><td class="id">D2</td><td>TypeScript toàn bộ: NestJS, Next.js, monorepo pnpm + Turborepo</td><td class="why">Một ngôn ngữ, dùng chung kiểu dữ liệu giữa frontend và backend.</td></tr>
+        <tr><td class="id">D3</td><td>PostgreSQL 16 là nguồn sự thật, Redis chỉ là cache và hàng đợi</td><td class="why">Tồn kho đúng nhờ transaction của Postgres.</td></tr>
+        <tr><td class="id">D4</td><td>Chống bán vượt bằng câu <code>UPDATE</code> có điều kiện</td><td class="why">Đơn giản, đúng tuyệt đối. Loại vé quá nóng thì chia bucket.</td></tr>
+        <tr><td class="id">D5</td><td>Phòng chờ ảo: một hàng chung cho mọi sự kiện, bốc số và công bố số đang gọi qua CDN, hai van chặn tải, đăng nhập trước khi xếp hàng, đóng hẳn khi có sự cố</td><td class="why">Bảo vệ DB khỏi đỉnh tải. Lỗi hạ tầng không thành cửa mở cho bot.</td></tr>
+        <tr><td class="id">D6</td><td>VNPay + MoMo ở MVP, ZaloPay ở P3, chung một interface</td><td class="why">Phổ biến nhất ở Việt Nam, VNPay phủ cả thẻ và QR ngân hàng.</td></tr>
+        <tr><td class="id">D7</td><td>Vé QR ký Ed25519, khoá trong Secrets Manager mã hoá KMS, chỉ worker ký</td><td class="why">Soát vé không cần mạng, vé giả không qua được chữ ký.</td></tr>
+        <tr><td class="id">D8</td><td>Ứng dụng soát vé là PWA, xuất tĩnh lên S3</td><td class="why">Không cần lên App Store, chạy trên điện thoại của nhân viên.</td></tr>
+        <tr><td class="id">D9</td><td>Job nền BullMQ, sự kiện nội bộ qua transactional outbox</td><td class="why">Không mất email hay lệnh phát vé khi process chết giữa chừng.</td></tr>
+        <tr><td class="id">D10</td><td>AWS Singapore: ECS Fargate, RDS, ElastiCache, S3, CloudFront</td><td class="why">Dịch vụ quản lý sẵn. Vấn đề lưu dữ liệu tại Việt Nam cần luật sư xác nhận.</td></tr>
+        <tr><td class="id">D11</td><td>Đăng nhập bằng OTP hoặc Google, không cho mua khi chưa đăng nhập, phải xác minh số điện thoại</td><td class="why">Ít bước khi mua, vẫn giới hạn được số vé mỗi người.</td></tr>
+        <tr><td class="id">D12</td><td>Tiền lưu bằng số nguyên VND, gửi qua JSON dạng chuỗi</td><td class="why">VND không có phần lẻ, tránh lỗi làm tròn.</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section>
+  <div class="sec-head">
+    <span class="eyebrow">Không bán vượt</span>
+    <h2>Một ghế, một người mua</h2>
+    <p class="lede">Mỗi lần giữ chỗ là một câu UPDATE chỉ thành công khi còn chỗ. Database có thêm ràng buộc CHECK, nên dù code sai thì DB vẫn từ chối bán vượt.</p>
+  </div>
+  <div class="two">
+    <div class="card">
+      <h3>Vé đứng (GA)</h3>
+<pre class="sql"><span class="k">UPDATE</span> ticket_type
+   <span class="k">SET</span> held_count = held_count + $qty
+ <span class="k">WHERE</span> id = $id
+   <span class="k">AND</span> held_count + sold_count + $qty
+       &lt;= capacity
+<span class="k">RETURNING</span> id;  <span class="k">--</span> 0 dòng = hết vé</pre>
+      <p class="note">Trên khoảng 60 lượt cập nhật mỗi giây vào một loại vé, sức chứa được chia thành 4, 8 hoặc 16 bucket, mỗi bucket có cùng ràng buộc. Đợt mở bán đỉnh (khoảng 180 lượt mỗi giây) dùng 8 bucket.</p>
+    </div>
+    <div class="card">
+      <h3>Vé có ghế</h3>
+<pre class="sql"><span class="k">WITH</span> picked <span class="k">AS</span> (
+  <span class="k">SELECT</span> id <span class="k">FROM</span> show_seat
+   <span class="k">WHERE</span> show_id=$show <span class="k">AND</span> id = <span class="k">ANY</span>($seats)
+     <span class="k">AND</span> status='available'
+   <span class="k">ORDER BY</span> id <span class="k">FOR UPDATE SKIP LOCKED</span>)
+<span class="k">UPDATE</span> show_seat s <span class="k">SET</span> status='held', hold_id=$hold
+  <span class="k">FROM</span> picked <span class="k">WHERE</span> s.id = picked.id
+<span class="k">RETURNING</span> s.id;  <span class="k">--</span> thiếu ghế = rollback</pre>
+      <p class="note">Sắp ghế theo id trước khi khoá, nên hai người chọn các ghế chồng nhau không bị kẹt chờ nhau.</p>
+    </div>
+  </div>
+  <div class="card">
+    <h3>Thứ tự khoá chung cho mọi transaction</h3>
+    <div class="locks">
+      <span class="lock"><b>1</b>order</span><span class="sep">→</span>
+      <span class="lock"><b>2</b>payment_attempt</span><span class="sep">→</span>
+      <span class="lock"><b>3</b>customer_show_quota</span><span class="sep">→</span>
+      <span class="lock"><b>4</b>hold</span><span class="sep">→</span>
+      <span class="lock"><b>5</b>ticket_type ↑id</span><span class="sep">→</span>
+      <span class="lock"><b>6</b>show_seat ↑id</span><span class="sep">→</span>
+      <span class="lock"><b>7</b>promotion</span>
+    </div>
+    <p class="note">Thanh toán, hết hạn giữ chỗ và hoàn tiền đều khoá theo đúng thứ tự này. Đây là cách hệ thống tránh deadlock khi IPN của cổng đến đúng lúc job hết hạn chạy.</p>
+  </div>
+</section>
+
+<section>
+  <div class="sec-head">
+    <span class="eyebrow">Đơn hàng</span>
+    <h2>Trạng thái của một đơn</h2>
+    <p class="lede">Một lần thanh toán lỗi không huỷ đơn. Tiền về muộn sau khi đơn hết hạn thì hệ thống thử giữ lại đúng chỗ cũ. Nếu chỗ đó đã bán cho người khác, hệ thống tự hoàn tiền.</p>
+  </div>
+  <div class="figure">
+<pre class="mermaid">
+stateDiagram-v2
+  direction LR
+  [*] --> PENDING_PAYMENT: tạo đơn + giữ chỗ
+  PENDING_PAYMENT --> PAID: IPN thành công
+  PENDING_PAYMENT --> EXPIRED: hết 10 phút
+  PENDING_PAYMENT --> CANCELLED: khách huỷ / 5 lần lỗi
+  EXPIRED --> PAID: tiền về muộn, còn chỗ
+  PAID --> FULFILLED: tickets.issued
+  FULFILLED --> REFUNDED: hoàn tiền
+  FULFILLED --> PARTIALLY_REFUNDED: hoàn một phần
+</pre>
+  </div>
+</section>
+
+<section>
+  <div class="sec-head">
+    <span class="eyebrow">Lộ trình</span>
+    <h2>Bốn giai đoạn phát hành</h2>
+  </div>
+  <div class="tabs" role="tablist" aria-label="Giai đoạn">
+    <button class="tab" role="tab" id="tab-p0" aria-controls="phase" aria-selected="false" data-p="0">P0 · Nền móng</button>
+    <button class="tab" role="tab" id="tab-p1" aria-controls="phase" aria-selected="true" data-p="1">P1 · MVP bán vé</button>
+    <button class="tab" role="tab" id="tab-p2" aria-controls="phase" aria-selected="false" data-p="2">P2 · Mở bán lớn</button>
+    <button class="tab" role="tab" id="tab-p3" aria-controls="phase" aria-selected="false" data-p="3">P3 · Vận hành đầy đủ</button>
+  </div>
+  <div class="phase" id="phase" role="tabpanel">
+    <ul id="phase-items"></ul>
+    <div class="target"><span class="eyebrow">Xong khi</span><p id="phase-target"></p></div>
+  </div>
+</section>
+
+<section>
+  <div class="sec-head">
+    <span class="eyebrow">Spec phân hệ</span>
+    <h2>Sáu tài liệu chi tiết</h2>
+    <p class="lede">Năm agent viết song song, cùng bám spec nền. Khi có mâu thuẫn thì spec nền thắng. Các điểm lệch nhau giữa các tài liệu đã được gộp về spec nền.</p>
+  </div>
+  <div class="specs">
+    <article class="spec"><div class="spec-top"><span class="spec-file">01-catalog-inventory.md</span><span class="spec-lines">1013 dòng</span></div><h3>Sự kiện, ghế, tồn kho, phòng chờ</h3><ul><li>DDL đầy đủ cho sự kiện, suất, loại vé, ghế</li><li>Tìm kiếm tiếng Việt không dấu</li><li>Ghế trống gửi dạng bitset, cache 1 giây</li><li>Phòng chờ: xếp ngẫu nhiên người đến trước giờ mở bán</li></ul></article>
+    <article class="spec"><div class="spec-top"><span class="spec-file">02-orders-payments.md</span><span class="spec-lines">1026 dòng</span></div><h3>Đơn hàng, thanh toán, hoàn tiền</h3><ul><li>Tính giá bằng hàm thuần, dùng <code>bigint</code></li><li>Mọi nguồn kết quả thanh toán đi qua một hàm duy nhất</li><li>Kiểm lại cổng lúc +2, +5, +15, +60 phút, đối soát hằng ngày</li><li>Hoá đơn điện tử qua VNPT, Viettel hoặc MISA</li></ul></article>
+    <article class="spec"><div class="spec-top"><span class="spec-file">03-tickets-checkin.md</span><span class="spec-lines">589 dòng</span></div><h3>Vé QR, soát vé, thông báo</h3><ul><li>QR khoảng 116 byte, mã hoá base45</li><li>Thiết bị gắn với một suất và một cổng</li><li>Hai máy offline cùng quét một vé: lần quét sớm nhất thắng</li><li>Email SES, SMS brandname, Zalo ZNS tuỳ chọn</li></ul></article>
+    <article class="spec"><div class="spec-top"><span class="spec-file">04-frontend-apps.md</span><span class="spec-lines">790 dòng</span></div><h3>Web mua vé, trang quản trị, phân quyền</h3><ul><li>Wireframe trang sự kiện, chọn ghế trên mobile, checkout</li><li>Trình sửa sơ đồ ghế: nhập CSV, sinh lưới, chọn vùng</li><li>6 vai trò, 28 quyền, bắt buộc 2FA cho nhân viên</li><li>Báo cáo làm mới mỗi 60 giây</li></ul></article>
+    <article class="spec"><div class="spec-top"><span class="spec-file">06-waiting-room.md</span><span class="spec-lines">mới</span></div><h3>Phòng chờ ảo</h3><ul><li>Một hàng chung, bốc số, CDN gánh tải cho 200.000 người chờ</li><li>Van 1: 70 người/giây. Van 2: 150 lượt tạo đơn/giây</li><li>Redis mất dữ liệu: dựng lại từ Postgres, không ai mất chỗ</li><li>Runbook ngày mở bán, 16 ca test, 7 kịch bản tải</li></ul></article>
+    <article class="spec"><div class="spec-top"><span class="spec-file">05-platform-nfr.md</span><span class="spec-lines">792 dòng</span></div><h3>Hạ tầng, bảo mật, vận hành</h3><ul><li>Node 24, pnpm 10, docker-compose có mock VNPay/MoMo</li><li>Ngừng deploy từ 24 giờ trước đến 6 giờ sau mỗi đợt mở bán</li><li>8 kịch bản k6, tiêu chí: 0 vé bán vượt</li><li>Khoảng 3.200 USD/tháng, thêm khoảng 550 USD mỗi đợt mở bán lớn</li></ul></article>
+  </div>
+</section>
+
+<section>
+  <div class="sec-head">
+    <span class="eyebrow">Cần bạn xác nhận</span>
+    <h2>Giả định tôi tự đặt</h2>
+    <p class="lede">Nếu điểm nào sai, thiết kế sẽ đổi theo. Hai điểm cuối cần chuyên gia bên ngoài.</p>
+  </div>
+  <div class="asks">
+    <div class="ask"><p>Đỉnh tải 50.000 người đồng thời, 3.000 đơn mỗi phút. Nếu sự kiện thường chỉ vài nghìn vé, P2 có thể lùi lại.</p></div>
+    <div class="ask"><p>Có cả sự kiện ngồi theo ghế và sự kiện đứng.</p></div>
+    <div class="ask"><p>Tối đa 10 vé mỗi đơn, có thể giới hạn tổng số vé mỗi tài khoản cho một suất.</p></div>
+    <div class="ask"><p>Phí dịch vụ và phí thanh toán có thể cộng vào giá cho khách, tuỳ sự kiện.</p></div>
+    <div class="ask"><p>Vé không ghi tên người tham dự ở MVP. Vé định danh để P3.</p></div>
+    <div class="ask"><p>Đội phát triển 3 đến 6 kỹ sư TypeScript.</p></div>
+    <div class="ask"><p>Đặt dữ liệu ở AWS Singapore, cùng GA4, Sentry, Google OAuth, theo Luật Bảo vệ dữ liệu cá nhân 2026.<span class="tag">Luật sư</span></p></div>
+    <div class="ask"><p>Thời điểm xuất hoá đơn điện tử: lúc thanh toán hay lúc sự kiện diễn ra.<span class="tag">Tư vấn thuế</span></p></div>
+  </div>
+</section>
+
+<footer>Tài liệu gốc: <code>docs/superpowers/specs/2026-11-15-dticket-design.md</code> và thư mục <code>docs/superpowers/specs/dticket/</code>. Việc tiếp theo, sau khi bạn duyệt: kế hoạch triển khai chi tiết cho P0 và lõi giữ chỗ.</footer>
+</div>
+
+<script>
+(function(){
+  // QR minh hoạ: ba ô định vị + điểm giả ngẫu nhiên cố định
+  var g=document.getElementById('qr'), s=7, out='';
+  function finder(x,y){out+='<rect x="'+x+'" y="'+y+'" width="7" height="7"/><rect x="'+(x+1)+'" y="'+(y+1)+'" width="5" height="5" fill="var(--surface)"/><rect x="'+(x+2)+'" y="'+(y+2)+'" width="3" height="3"/>';}
+  finder(0,0);finder(14,0);finder(0,14);
+  var seed=20261115;function rnd(){seed=(seed*1103515245+12345)%2147483648;return seed/2147483648;}
+  for(var y=0;y<21;y++)for(var x=0;x<21;x++){
+    var inF=(x<8&&y<8)||(x>12&&y<8)||(x<8&&y>12); if(inF)continue;
+    if(rnd()>0.52)out+='<rect x="'+x+'" y="'+y+'" width="1" height="1"/>';
+  }
+  g.innerHTML=out;
+
+  var phases=[
+    {items:['Monorepo, CI, môi trường local và staging','Tài khoản AWS tách theo môi trường, deploy qua GitHub OIDC','Schema database, đăng nhập (identity), khung trang quản trị','Mock cổng thanh toán cho dev và load test','Bắt đầu thủ tục hợp đồng với VNPay và MoMo'],target:'Một bản "hello world" chạy trên staging qua pipeline tự động.'},
+    {items:['Sự kiện, vé đứng và vé có ghế, giữ chỗ, đơn hàng','Thanh toán VNPay và MoMo','Vé QR qua email và mục "Vé của tôi"','Mã giảm giá cơ bản, một mã mỗi đơn','Tự hoàn tiền khi tiền về muộn hoặc thanh toán trùng','PWA soát vé offline, báo cáo doanh thu, xuất CSV người tham dự'],target:'Bán được một sự kiện thật cỡ vừa, đến 5.000 vé.'},
+    {items:['Phòng chờ ảo','Load test 50.000 người đồng thời','Chống bot: Turnstile, giới hạn tốc độ','Giới hạn số vé mỗi người'],target:'Mở bán một concert lớn an toàn.'},
+    {items:['Giao diện hoàn tiền cho admin, hoàn hàng loạt khi huỷ suất','Chuyển nhượng vé','Mã giảm giá nâng cao, ZaloPay','Hoá đơn điện tử, báo cáo nâng cao, xuất dữ liệu'],target:'Thay thế hoàn toàn nền tảng bán vé bên thứ ba.'}
+  ];
+  var tabs=[].slice.call(document.querySelectorAll('.tab'));
+  function show(i){
+    tabs.forEach(function(t,j){t.setAttribute('aria-selected',j===i?'true':'false');t.tabIndex=j===i?0:-1;});
+    document.getElementById('phase').setAttribute('aria-labelledby','tab-p'+i);
+    document.getElementById('phase-items').innerHTML=phases[i].items.map(function(x){return '<li>'+x+'</li>';}).join('');
+    document.getElementById('phase-target').textContent=phases[i].target;
+    try{localStorage.setItem('dticket-phase',String(i));}catch(e){}
+  }
+  tabs.forEach(function(t,i){
+    t.addEventListener('click',function(){show(i);});
+    t.addEventListener('keydown',function(e){
+      if(e.key==='ArrowRight'||e.key==='ArrowLeft'){var n=(i+(e.key==='ArrowRight'?1:3))%4;show(n);tabs[n].focus();}
+    });
+  });
+  var start=1;try{var v=parseInt(localStorage.getItem('dticket-phase'),10);if(v>=0&&v<4)start=v;}catch(e){}
+  show(start);
+})();
+</script>

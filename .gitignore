@@ -1,0 +1,8 @@
+node_modules
+dist
+.env.local
+.turbo
+coverage
+playwright-report
+test-results
+.superpowers/
