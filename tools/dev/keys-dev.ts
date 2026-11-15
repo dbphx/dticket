@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { exportJWK, generateKeyPair } from 'jose';
 
@@ -19,13 +19,17 @@ const generated: Record<string, string> = {
   MOCK_IDENTITY_KID: 'mid-dev-1',
 };
 
+const force = process.argv.includes('--force');
 const path = resolve(process.cwd(), '.env.local');
 const existing = existsSync(path) ? readFileSync(path, 'utf8').split('\n') : [];
 if (existing.at(-1) === '') existing.pop();
-const kept = existing.filter((l) => {
-  const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(l);
-  return !(m && m[1]! in generated);
-});
-const out = [...kept, ...Object.entries(generated).map(([k, v]) => `${k}='${v}'`)];
+const keyOf = (l: string) => /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(l)?.[1];
+const present = new Set(existing.map(keyOf).filter((k): k is string => !!k));
+const toWrite = Object.entries(generated).filter(([k]) => force || !present.has(k));
+const kept = existing.filter((l) => { const k = keyOf(l); return !(k && toWrite.some(([w]) => w === k)); });
+const out = [...kept, ...toWrite.map(([k, v]) => `${k}='${v}'`)];
 writeFileSync(path, out.join('\n') + '\n', { mode: 0o600 });
-console.log(`wrote ${Object.keys(generated).join(', ')} to ${path}`);
+chmodSync(path, 0o600);
+const skipped = Object.keys(generated).filter((k) => !toWrite.some(([w]) => w === k));
+console.log(`wrote ${toWrite.map(([k]) => k).join(', ') || '(nothing)'} to ${path}`);
+if (skipped.length) console.log(`kept existing (use --force to rotate): ${skipped.join(', ')}`);

@@ -52,7 +52,7 @@ async function run() {
     kid: process.env.MOCK_IDENTITY_KID,
     logger: true,
   });
-  await app.listen({ port: Number(process.env.PORT ?? 4010), host: process.env.HOST ?? '0.0.0.0' });
+  await app.listen({ port: Number(process.env.PORT ?? 4010), host: process.env.HOST ?? '127.0.0.1' });
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {

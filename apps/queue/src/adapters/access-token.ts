@@ -5,6 +5,13 @@ export class AuthError extends Error {
   constructor(message = 'unauthorized') { super(message); this.name = 'AuthError'; }
 }
 
+/** True for JWKS fetch/timeout/network failures, false for ordinary token rejections (jose ERR_JWT_*, ERR_JWS_*, ...). */
+function isInfraFailure(e: unknown): boolean {
+  const code = (e as { code?: unknown } | null)?.code;
+  if (code === 'ERR_JWKS_TIMEOUT' || code === 'ERR_JOSE_GENERIC') return true;
+  return !(typeof code === 'string' && code.startsWith('ERR_J'));
+}
+
 export interface AccessTokenVerifier {
   verify(bearer: string): Promise<{ customerId: string; claims: Record<string, unknown> }>;
 }
@@ -12,7 +19,10 @@ export interface AccessTokenVerifier {
 /** Shared by mock and real identity: verifies an EdDSA access token against a remote JWKS. */
 export class JwksAccessTokenVerifier implements AccessTokenVerifier {
   private readonly jwks;
-  constructor(jwksUrl: string, private readonly opts: { issuer: string; audience: string }) {
+  constructor(
+    jwksUrl: string,
+    private readonly opts: { issuer: string; audience: string; onError?: (e: unknown) => void },
+  ) {
     this.jwks = createRemoteJWKSet(new URL(jwksUrl));
   }
 
@@ -27,6 +37,8 @@ export class JwksAccessTokenVerifier implements AccessTokenVerifier {
       if (typeof payload.sub !== 'string' || !payload.sub) throw new AuthError('token has no sub');
       return { customerId: payload.sub, claims: payload as Record<string, unknown> };
     } catch (e) {
+      // Infrastructure failures (JWKS fetch/timeout) must not look like plain bad tokens.
+      if (isInfraFailure(e)) (this.opts.onError ?? ((x) => console.error('JWKS fetch failure', x)))(e);
       throw e instanceof AuthError ? e : new AuthError('invalid or expired token');
     }
   }

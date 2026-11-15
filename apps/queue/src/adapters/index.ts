@@ -31,6 +31,15 @@ export interface Adapters {
 /** Picks the mock or real implementation of each adapter by *_MODE env. Defaults to mock. */
 export function createAdapters(env: Record<string, string | undefined>): Adapters {
   const e = envSchema.parse(env);
+  if (env.NODE_ENV === 'production') {
+    const problems: string[] = [];
+    for (const k of ['IDENTITY_MODE', 'TURNSTILE_MODE', 'METRICS_MODE', 'STAFF_AUTH_MODE'] as const) {
+      if (env[k] === undefined || env[k] === '') problems.push(`${k} is unset`);
+      else if (env[k] === 'mock') problems.push(`${k}=mock`);
+    }
+    if (!env.IDENTITY_JWKS_URL) problems.push('IDENTITY_JWKS_URL is unset');
+    if (problems.length) throw new Error(`refusing to start in production with mock/unset adapters: ${problems.join(', ')}`);
+  }
 
   let accessToken: AccessTokenVerifier;
   if (e.IDENTITY_MODE === 'mock') {

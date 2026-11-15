@@ -155,6 +155,30 @@ describe('createAdapters', () => {
     expect(a.customers).toBeInstanceOf(RealCustomerDirectory);
     expect(() => createAdapters({ IDENTITY_MODE: 'real' })).toThrow(/IDENTITY_ISSUER/);
   });
+  it('production fails closed on unset/mock modes and missing JWKS URL', () => {
+    expect(() => createAdapters({ NODE_ENV: 'production' })).toThrow(/IDENTITY_MODE is unset.*IDENTITY_JWKS_URL is unset/);
+    expect(() => createAdapters({ NODE_ENV: 'production', IDENTITY_MODE: 'real', TURNSTILE_MODE: 'real', METRICS_MODE: 'real', STAFF_AUTH_MODE: 'mock',
+      IDENTITY_JWKS_URL: 'http://x/j', IDENTITY_ISSUER: 'i', IDENTITY_AUDIENCE: 'a', TURNSTILE_SECRET: 's' })).toThrow(/STAFF_AUTH_MODE=mock/);
+    expect(() => createAdapters({ NODE_ENV: 'production', IDENTITY_MODE: 'real', TURNSTILE_MODE: 'real', METRICS_MODE: 'real', STAFF_AUTH_MODE: 'real',
+      IDENTITY_ISSUER: 'i', IDENTITY_AUDIENCE: 'a', TURNSTILE_SECRET: 's' })).toThrow(/IDENTITY_JWKS_URL is unset/);
+  });
+  it('production with all real modes and JWKS URL is accepted', () => {
+    expect(() => createAdapters({ NODE_ENV: 'production', IDENTITY_MODE: 'real', TURNSTILE_MODE: 'real', METRICS_MODE: 'real', STAFF_AUTH_MODE: 'real',
+      IDENTITY_JWKS_URL: 'http://x/j', IDENTITY_ISSUER: 'i', IDENTITY_AUDIENCE: 'a', TURNSTILE_SECRET: 's' })).not.toThrow();
+  });
+  it('non-production keeps mock defaults', () => {
+    expect(() => createAdapters({ NODE_ENV: 'development' })).not.toThrow();
+  });
+  it('JWKS outage calls onError and still 401s; bad token does not call onError', async () => {
+    const onError = vi.fn();
+    const down = new JwksAccessTokenVerifier('http://127.0.0.1:1/jwks.json', { issuer: 'mock-identity', audience: 'dticket', onError });
+    const { accessToken } = await mint();
+    await expect(down.verify(`Bearer ${accessToken}`)).rejects.toMatchObject({ status: 401 });
+    expect(onError).toHaveBeenCalledTimes(1);
+    const ok = new JwksAccessTokenVerifier(`${base}/.well-known/jwks.json`, { issuer: 'mock-identity', audience: 'dticket', onError });
+    await expect(ok.verify('Bearer garbage')).rejects.toMatchObject({ status: 401 });
+    expect(onError).toHaveBeenCalledTimes(1);
+  });
   it('rejects invalid mode', () => {
     expect(() => createAdapters({ IDENTITY_MODE: 'bogus' })).toThrow();
   });
