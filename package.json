@@ -12,7 +12,7 @@
     "test:int": "turbo run test:int",
     "lint": "turbo run lint",
     "typecheck": "turbo run typecheck",
-    "db:migrate": "echo 'not yet implemented (Task 2)' && exit 1",
+    "db:migrate": "pnpm -F @dticket/db migrate",
     "keys:dev": "echo 'not yet implemented (Task 3)' && exit 1",
     "dev:failover": "echo 'not yet implemented (later task)' && exit 1",
     "dev:order-paid": "echo 'not yet implemented (later task)' && exit 1",

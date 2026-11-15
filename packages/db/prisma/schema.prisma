@@ -1,0 +1,154 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model WaitingRoomSession {
+  id                   String    @id @db.Uuid
+  queueId              String    @default("main") @map("queue_id")
+  epoch                Int
+  state                String
+  prequeueAt           DateTime  @map("prequeue_at") @db.Timestamptz(6)
+  opensAt              DateTime  @map("opens_at") @db.Timestamptz(6)
+  closesAt             DateTime? @map("closes_at") @db.Timestamptz(6)
+  rate                 Int
+  burst                Int?
+  maxActive            Int?      @map("max_active")
+  holdRate             Int       @default(150) @map("hold_rate")
+  holdBudget           Int       @default(6) @map("hold_budget")
+  admissionTtlS        Int       @default(900) @map("admission_ttl_s")
+  redeemWindowS        Int       @default(600) @map("redeem_window_s")
+  autoBrake            Boolean   @default(true) @map("auto_brake")
+  hardPause            Boolean   @default(false) @map("hard_pause")
+  requirePhoneVerified Boolean   @default(true) @map("require_phone_verified")
+  turnstileMode        String    @default("managed") @map("turnstile_mode")
+  messageVi            String?   @map("message_vi")
+  messageEn            String?   @map("message_en")
+  issuedCeiling        BigInt    @default(0) @map("issued_ceiling")
+  createdBy            String    @map("created_by") @db.Uuid
+  createdAt            DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt            DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+
+  tickets    WaitingRoomTicket[]
+  admissions WaitingRoomAdmission[]
+
+  @@unique([queueId, epoch])
+  @@map("waiting_room_session")
+}
+
+model WaitingRoomTicket {
+  sessionId        String   @map("session_id") @db.Uuid
+  customerId       String   @map("customer_id") @db.Uuid
+  seq              BigInt?
+  status           String
+  firstTryAtClock  BigInt?  @map("first_try_at_clock")
+  joinedAt         DateTime @map("joined_at") @db.Timestamptz(6)
+  updatedAt        DateTime @map("updated_at") @db.Timestamptz(6)
+  clientIp         String?  @map("client_ip") @db.Inet
+  deviceHash       String?  @map("device_hash")
+
+  session WaitingRoomSession @relation(fields: [sessionId], references: [id])
+
+  @@id([sessionId, customerId])
+  @@index([sessionId, seq], map: "wrt_session_seq")
+  @@map("waiting_room_ticket")
+}
+
+model WaitingRoomAdmission {
+  jti         String    @id @db.Uuid
+  sessionId   String    @map("session_id") @db.Uuid
+  customerId  String    @map("customer_id") @db.Uuid
+  seq         BigInt
+  kid         String
+  token       String
+  redeemedAt  DateTime  @map("redeemed_at") @db.Timestamptz(6)
+  expiresAt   DateTime  @map("expires_at") @db.Timestamptz(6)
+  holdsUsed   Int       @default(0) @map("holds_used")
+  releasedAt  DateTime? @map("released_at") @db.Timestamptz(6)
+  revokedAt   DateTime? @map("revoked_at") @db.Timestamptz(6)
+
+  session WaitingRoomSession @relation(fields: [sessionId], references: [id])
+
+  @@unique([sessionId, customerId, seq])
+  @@map("waiting_room_admission")
+}
+
+model WaitingRoomRevocation {
+  sessionId  String   @map("session_id") @db.Uuid
+  customerId String   @map("customer_id") @db.Uuid
+  reason     String
+  byStaff    String   @map("by_staff") @db.Uuid
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@id([sessionId, customerId])
+  @@map("waiting_room_revocation")
+}
+
+model WaitingRoomServingLog {
+  sessionId     String   @map("session_id") @db.Uuid
+  activeClockMs BigInt   @map("active_clock_ms")
+  serving       BigInt
+  issued        BigInt
+  at            DateTime @db.Timestamptz(6)
+
+  @@id([sessionId, activeClockMs])
+  @@map("waiting_room_serving_log")
+}
+
+model WaitingRoomOpenBatch {
+  sessionId String @map("session_id") @db.Uuid
+  batchNo   Int    @map("batch_no")
+  baseSeq   BigInt @map("base_seq")
+  size      Int
+  seed      Bytes
+  status    String
+
+  @@id([sessionId, batchNo])
+  @@map("waiting_room_open_batch")
+}
+
+model WaitingRoomFlag {
+  id         String   @id @db.Uuid
+  sessionId  String   @map("session_id") @db.Uuid
+  customerId String   @map("customer_id") @db.Uuid
+  rule       String
+  score      Int
+  details    Json
+  status     String   @default("OPEN")
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@map("waiting_room_flag")
+}
+
+model Outbox {
+  id        String   @id @db.Uuid
+  aggregate String
+  type      String
+  payload   Json
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@map("outbox")
+}
+
+model WaitingRoomOutboxCursor {
+  consumer      String    @id
+  lastId        String?   @map("last_id") @db.Uuid
+  lastCreatedAt DateTime? @map("last_created_at") @db.Timestamptz(6)
+
+  @@map("waiting_room_outbox_cursor")
+}
+
+model AuditLog {
+  id        String   @id @db.Uuid
+  actor     String   @db.Uuid
+  action    String
+  target    String
+  details   Json
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@map("audit_log")
+}
