@@ -80,7 +80,76 @@ describe('leader (§6.1 step 1, §9.2)', () => {
   });
 });
 
+describe('job ctx (fix round 1, Important #2)', () => {
+  it('jobs get the leader id and a signal aborted on lost leadership and on stop()', async () => {
+    await insertSession(e.pg.pool, { state: 'PREQUEUE' });
+    const hn = makeController(e); // clock = opensAt → opening triggered
+    await hn.c.tickOnce();
+    const ctx = hn.opening.ctx!;
+    expect(ctx.leaderId).toBe('ctl-A');
+    expect(ctx.signal.aborted).toBe(false);
+    await e.r.redis.set(e.h.k.leader, 'ctl-B', 'PX', 10_000);
+    expect((await hn.c.tickOnce()).leader).toBe(false);
+    expect(ctx.signal.aborted).toBe(true);
+
+    await e.r.redis.del(e.h.k.leader);
+    const hr = makeController(e, { id: 'ctl-R' });
+    hr.recovery.need = true;
+    await hr.c.tickOnce();
+    expect(hr.recovery.ctx?.leaderId).toBe('ctl-R');
+    expect(hr.recovery.ctx?.signal.aborted).toBe(false);
+    await hr.c.stop();
+    expect(hr.recovery.ctx?.signal.aborted).toBe(true);
+  });
+
+  it('createController passes an explicit id', async () => {
+    const { createController } = await import('../../src/controller/controller.module.js');
+    const hn = makeController(e);
+    const c = createController({
+      redis: e.r.redis, pool: e.pg.pool, metrics: hn.metrics, opening: hn.opening, recovery: hn.recovery, id: 'ctl-X',
+    });
+    expect(c.id).toBe('ctl-X');
+  });
+});
+
 describe('loop', () => {
+  it('start() after stop() with a tick in flight never runs two loops (Minor #5)', async () => {
+    await insertSession(e.pg.pool, { state: 'ACTIVE', opensAt: Date.now() - 10_000 });
+    const hn = makeController(e, { clock: Date.now, intervalMs: 50 });
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const orig = hn.c.tickOnce.bind(hn.c);
+    let active = 0;
+    let maxActive = 0;
+    let calls = 0;
+    let first = true;
+    vi.spyOn(hn.c, 'tickOnce').mockImplementation(async () => {
+      calls++;
+      active++;
+      maxActive = Math.max(maxActive, active);
+      try {
+        if (first) { first = false; await gate; }
+        return await orig();
+      } finally {
+        active--;
+      }
+    });
+    hn.c.start();
+    await until(async () => calls === 1, 2_000);
+    const stopping = hn.c.stop();
+    hn.c.start();
+    await new Promise((r) => setTimeout(r, 100));
+    expect(calls).toBe(1); // the new loop waits for the in-flight tick
+    release();
+    await stopping;
+    calls = 0;
+    await new Promise((r) => setTimeout(r, 500));
+    await hn.c.stop();
+    expect(maxActive).toBe(1);
+    expect(calls).toBeGreaterThanOrEqual(5);
+    expect(calls).toBeLessThanOrEqual(13); // one loop at 50 ms ≈ 10; two would be ≈ 20
+  }, 15_000);
+
   it('a tick error is logged and counted and never kills the loop; stop() awaits the in-flight tick', async () => {
     await insertSession(e.pg.pool, { state: 'ACTIVE', opensAt: Date.now() - 10_000 });
     await e.h.setIssued(1_000_000);

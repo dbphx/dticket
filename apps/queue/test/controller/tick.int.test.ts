@@ -40,6 +40,8 @@ describe('state transitions by time (§4.2)', () => {
     r = await hn.c.tickOnce();
     expect(hn.opening.calls).toBe(1);
     expect(r.openingTriggered).toBe(true);
+    expect(hn.opening.ctx?.leaderId).toBe('ctl-A');
+    expect(hn.opening.ctx?.signal.aborted).toBe(false);
     // the job seals and moves the state itself; the controller does not write OPENING first (W6)
     expect((await cfg()).state).toBe('PREQUEUE');
 
@@ -214,6 +216,7 @@ describe('recovery (§6.1 step 2)', () => {
     const r = await hn.c.tickOnce();
     expect(r.recovering).toBe(true);
     expect(hn.recovery.runs).toEqual(['BOOT_MISSING']);
+    expect(hn.recovery.ctx?.leaderId).toBe('ctl-A');
     expect(await e.r.redis.get(e.h.k.serving)).toBeNull();
     expect(await e.r.store.readCfg()).toBeNull();
   });
@@ -366,5 +369,102 @@ describe('PG outage (§9.2)', () => {
     vi.spyOn(e.repo, 'appendServingLog').mockRejectedValue(new Error('pg down'));
     await ticks(hn, 20);
     expect((await cfg()).hardPause).toBe(false);
+  });
+});
+
+describe('concurrent cfg writers (fix round 1, Important #1)', () => {
+  it('a seal landing between readCfg and the brake write is not reverted', async () => {
+    await insertSession(e.pg.pool, { state: 'PREQUEUE' });
+    const hn = makeController(e, { t: T0 - MIN }); // before opensAt: the controller itself does not trigger the job
+    vi.spyOn(hn.metrics, 'read').mockImplementation(async () => {
+      await e.r.store.sealPrequeue('ctl-A'); // the opening job, mid-tick
+      return { api5xxPct: 3, holdP95Ms: 100, pgCpu: 10, ts: hn.clock.t };
+    });
+    await hn.c.tickOnce();
+    expect((await cfg()).state).toBe('PREQUEUE');
+    await e.r.store.join('pre-1', null); // needs the seeded cfg
+    await ticks(hn, 4); // 5th tick: brake evaluation after the seal
+    const c = await cfg();
+    expect(c.state).toBe('OPENING');
+    expect(c.brakeFactor).toBe(0);
+    expect(await e.r.redis.smembers(e.h.k.preSnap)).toEqual(['pre-1']);
+  });
+
+  it('ACTIVE (+gen) landing between readCfg and the sync write is kept', async () => {
+    const sid = await insertSession(e.pg.pool, { state: 'OPENING' });
+    const hn = makeController(e, { t: T0 + 1_000 });
+    await hn.c.tickOnce();
+    expect(await cfg()).toMatchObject({ state: 'OPENING', gen: 0 });
+    await e.pg.pool.query(
+      `UPDATE waiting_room_session SET message_vi = 'mới', updated_at = now() + interval '1 second' WHERE id = $1`, [sid]);
+    const orig = e.r.store.readCfg.bind(e.r.store);
+    vi.spyOn(e.r.store, 'readCfg').mockImplementationOnce(async () => {
+      const snap = await orig();
+      await e.r.redis.hset(e.h.k.cfg, { state: 'ACTIVE', gen: '1' }); // the opening job finishing
+      return snap;
+    });
+    await ticks(hn, 1);
+    expect(await cfg()).toMatchObject({ state: 'ACTIVE', gen: 1, messageVi: 'mới' });
+  });
+
+  it('a time-based transition is a CAS: a concurrent state change wins', async () => {
+    const sid = await insertSession(e.pg.pool, { state: 'ACTIVE', closesAt: T0 + MIN });
+    const hn = makeController(e, { t: T0 + 30_000 });
+    await hn.c.tickOnce();
+    const orig = e.r.store.counters.bind(e.r.store);
+    vi.spyOn(e.r.store, 'counters').mockImplementationOnce(async () => {
+      await e.r.redis.hset(e.h.k.cfg, 'state', 'PAUSED'); // admin pause, mid-tick
+      return orig();
+    });
+    hn.clock.set(T0 + MIN);
+    const r = await hn.c.tickOnce();
+    expect(r.transitioned).toBeUndefined();
+    expect((await cfg()).state).toBe('PAUSED');
+    expect((await pgSession(sid)).state).toBe('ACTIVE');
+    // next tick sees PAUSED past closesAt and drains normally
+    expect((await ticks(hn, 1)).transitioned).toEqual(['PAUSED', 'DRAINING']);
+  });
+});
+
+describe('PG state catch-up (fix round 1, Minor #3)', () => {
+  it('re-writes PG when Redis already made a forward transition the PG write missed', async () => {
+    const sid = await insertSession(e.pg.pool, { state: 'ACTIVE', closesAt: T0 + MIN });
+    await e.h.setIssued(100);
+    const [s] = await e.r.redis.time();
+    await e.r.redis.zadd(e.h.k.active, (Number(s) + 600) * 1000, 'jti-live'); // keeps DRAINING open
+    const hn = makeController(e, { t: T0 + MIN });
+    vi.spyOn(e.repo, 'updateSessionState').mockRejectedValueOnce(new Error('pg blip'));
+    expect((await hn.c.tickOnce()).transitioned).toEqual(['ACTIVE', 'DRAINING']);
+    expect((await pgSession(sid)).state).toBe('ACTIVE');
+    await ticks(hn, 1);
+    expect((await pgSession(sid)).state).toBe('DRAINING');
+
+    // DRAINING→ENDED with a failed PG write: the live session (still DRAINING in PG) is ended next tick
+    expect(await e.r.redis.get(e.h.k.serving)).toBe('100');
+    await e.r.redis.del(e.h.k.active);
+    vi.spyOn(e.repo, 'updateSessionState').mockRejectedValueOnce(new Error('pg blip'));
+    expect((await ticks(hn, 1)).transitioned).toEqual(['DRAINING', 'OFF']);
+    expect((await pgSession(sid)).state).toBe('DRAINING');
+    await ticks(hn, 1);
+    expect((await pgSession(sid)).state).toBe('ENDED');
+  });
+
+  it('a former leader drops its pending auto-pause instead of writing PG later', async () => {
+    const sid = await insertSession(e.pg.pool, { state: 'ACTIVE' });
+    await e.h.setIssued(100_000);
+    const hn = makeController(e, { t: T0 + 10_000 });
+    await hn.c.tickOnce();
+    for (const m of ['liveSession', 'appendServingLog', 'raiseCeiling', 'syncHoldsUsed', 'activeAdmissions', 'audit', 'setHardPause'] as const) {
+      vi.spyOn(e.repo, m).mockImplementation((() => Promise.reject(new Error('pg down'))) as never);
+    }
+    await ticks(hn, 31);
+    expect((await cfg()).hardPause).toBe(true);
+    await e.r.redis.set(e.h.k.leader, 'ctl-B', 'PX', 60_000); // lost leadership
+    expect((await ticks(hn, 1)).leader).toBe(false);
+    vi.restoreAllMocks();
+    await e.r.redis.del(e.h.k.leader);
+    await ticks(hn, 2); // leader again, PG back
+    expect((await e.pg.pool.query(`SELECT count(*)::int n FROM audit_log`)).rows[0].n).toBe(0);
+    expect((await pgSession(sid)).hard_pause).toBe(false);
   });
 });

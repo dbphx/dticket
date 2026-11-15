@@ -97,3 +97,50 @@ describe('cfg autoBrake', () => {
     expect((await store.readCfg())?.autoBrake).toBe(true);
   });
 });
+
+describe('patchCfg (field-scoped, never state/gen/epoch)', () => {
+  it('HSETs only the given fields, leader-gated', async () => {
+    await h.patchCfg({ state: 'OPENING', gen: 4 });
+    expect(await store.patchCfg('L', { brakeFactor: 0.3, hardPause: true, messageVi: null, closesAt: 123 })).toBe(true);
+    expect(await store.readCfg()).toEqual(defaultCfg({ state: 'OPENING', gen: 4, brakeFactor: 0.3, hardPause: true, closesAt: 123 }));
+    expect(await store.patchCfg('X', { brakeFactor: 0.9 })).toBe(false);
+    expect((await store.readCfg())?.brakeFactor).toBe(0.3);
+    expect(await store.patchCfg('L', {})).toBe(true);
+  });
+
+  it('rejects state, gen and epoch (type level and at runtime)', async () => {
+    // @ts-expect-error state is not patchable
+    await expect(store.patchCfg('L', { state: 'ACTIVE' })).rejects.toThrow(/state/);
+    // @ts-expect-error gen is not patchable
+    await expect(store.patchCfg('L', { gen: 9 })).rejects.toThrow(/gen/);
+    // @ts-expect-error epoch is not patchable
+    await expect(store.patchCfg('L', { epoch: 9 })).rejects.toThrow(/epoch/);
+    expect((await store.readCfg())?.state).toBe('ACTIVE');
+  });
+
+  it('does not create a partial cfg when cfg is missing', async () => {
+    await ctx.redis.del(h.k.cfg);
+    expect(await store.patchCfg('L', { brakeFactor: 0.5 })).toBe(false);
+    expect(await ctx.redis.exists(h.k.cfg)).toBe(0);
+  });
+});
+
+describe('transition (CAS on from-state)', () => {
+  it('moves state only when the current state equals from; applies extra fields', async () => {
+    expect(await store.transition('L', 'PREQUEUE', 'OPENING')).toBe(false);
+    expect((await store.readCfg())?.state).toBe('ACTIVE');
+    expect(await store.transition('L', 'ACTIVE', 'DRAINING', { hardPause: true })).toBe(true);
+    expect(await store.readCfg()).toEqual(defaultCfg({ state: 'DRAINING', hardPause: true }));
+  });
+
+  it('throws NotLeaderError for a non-leader and leaves state alone', async () => {
+    await expect(store.transition('X', 'ACTIVE', 'DRAINING')).rejects.toBeInstanceOf(NotLeaderError);
+    expect((await store.readCfg())?.state).toBe('ACTIVE');
+  });
+
+  it('fails when cfg is missing', async () => {
+    await ctx.redis.del(h.k.cfg);
+    expect(await store.transition('L', 'ACTIVE', 'DRAINING')).toBe(false);
+    expect(await ctx.redis.exists(h.k.cfg)).toBe(0);
+  });
+});

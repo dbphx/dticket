@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 
 /** One entry of `status.events` (spec 06 §7.1), from the availability of spec 01. */
@@ -42,4 +43,4 @@ export class FileEventAvailability implements EventAvailabilitySource {
 }
 
 /** `tools/dev/events.json` at the repo root (dev default for FileEventAvailability). */
-export const DEV_EVENTS_PATH = new URL('../../../../tools/dev/events.json', import.meta.url).pathname;
+export const DEV_EVENTS_PATH = fileURLToPath(new URL('../../../../tools/dev/events.json', import.meta.url));

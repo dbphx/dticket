@@ -6,8 +6,8 @@ import type { MetricsProvider } from '../adapters/metrics.js';
 import type { EventAvailability, EventAvailabilitySource } from '../adapters/event-availability.js';
 import type { WrRepo } from '../pg/repo.js';
 import type { SessionRow } from '../pg/types.js';
-import type { Counters, WrCfg, WrStore } from '../redis/store.js';
-import type { OpeningJob, RecoveryJob, RecoveryReason } from './jobs.js';
+import type { CfgPatch, Counters, WrCfg, WrStore } from '../redis/store.js';
+import type { JobCtx, OpeningJob, RecoveryJob, RecoveryReason } from './jobs.js';
 import { LEADER_TTL_MS, LeaderLock, defaultLeaderId } from './leader.js';
 import { buildOffStatus, buildStatus } from './status-builder.js';
 
@@ -87,6 +87,8 @@ export class Controller {
 
   // loop
   private running = false;
+  /** Bumped by start()/stop(); a loop whose generation is stale exits (no two loops, ever). */
+  private loopGen = 0;
   private timer: NodeJS.Timeout | null = null;
   private inflight: Promise<void> | null = null;
   private nextAt = 0;
@@ -96,6 +98,8 @@ export class Controller {
   private lastTickAt: number | null = null;
   private steps: number[] = [];
   private brake: BrakeState | null = null;
+  /** Aborted when leadership is lost or on stop(); handed to jobs (JobCtx.signal). */
+  private leaderAbort: AbortController | null = null;
 
   // background jobs
   private openingInFlight = false;
@@ -105,7 +109,6 @@ export class Controller {
   private now = 0;
   private pgDownSince: number | null = null;
   private pgWriteFailed = false;
-  private pendingState: { sessionId: string; state: SessionState } | null = null;
   private autoPausePending: { sessionId: string; failingSinceMs: number; pausedAtMs: number } | null = null;
 
   constructor(d: ControllerDeps) {
@@ -128,32 +131,39 @@ export class Controller {
   start(): void {
     if (this.running) return;
     this.running = true;
+    const gen = ++this.loopGen;
     this.nextAt = performance.now();
-    this.schedule(0);
+    this.schedule(gen, 0);
   }
 
   async stop(): Promise<void> {
     this.running = false;
+    this.loopGen++;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
+    this.leaderAbort?.abort();
+    this.leaderAbort = null;
     await this.inflight;
   }
 
-  private schedule(delayMs: number): void {
-    this.timer = setTimeout(() => void this.loop(), Math.max(0, delayMs));
+  private schedule(gen: number, delayMs: number): void {
+    this.timer = setTimeout(() => void this.loop(gen), Math.max(0, delayMs));
   }
 
-  private async loop(): Promise<void> {
-    if (!this.running) return;
-    this.inflight = this.safeTick();
-    await this.inflight;
-    this.inflight = null;
-    if (!this.running) return;
+  private async loop(gen: number): Promise<void> {
+    // a tick from a previous start() may still be running: never overlap it
+    while (this.inflight) await this.inflight;
+    if (!this.running || gen !== this.loopGen) return;
+    const tick = this.safeTick();
+    this.inflight = tick;
+    await tick;
+    if (this.inflight === tick) this.inflight = null;
+    if (!this.running || gen !== this.loopGen) return;
     // drift compensation: aim at fixed slots; after a long stall, restart from now instead of bursting
     const now = performance.now();
     this.nextAt += this.intervalMs;
     if (this.nextAt < now) this.nextAt = now;
-    this.schedule(this.nextAt - now);
+    this.schedule(gen, this.nextAt - now);
   }
 
   private async safeTick(): Promise<void> {
@@ -188,6 +198,7 @@ export class Controller {
       this.resetLeadership();
       this.log.info('became leader', { id: this.id });
     }
+    this.leaderAbort ??= new AbortController();
     this.leaderTicks++;
     const dtMs = this.lastTickAt === null ? this.intervalMs : Math.min(MAX_DT_MS, Math.max(0, now - this.lastTickAt));
     this.lastTickAt = now;
@@ -200,7 +211,6 @@ export class Controller {
 
     // 3. version sync. Pending PG writes first, so a PG that just came back sees them before we read it.
     await this.flushAutoPause();
-    await this.flushPendingState();
     const session = await this.pgRead(() => this.repo.liveSession(this.qid)); // undefined = PG unknown
     if (session === null) {
       await this.store.writeStatus(this.id, JSON.stringify(buildOffStatus(now, this.qid)));
@@ -208,7 +218,12 @@ export class Controller {
       return { leader: true, state: 'OFF', step: 0, serving: 0, issued: 0, brakeFactor: 1 };
     }
     let cfg = await this.store.readCfg();
-    if (session) cfg = await this.syncCfg(cfg, session);
+    if (session) {
+      cfg = await this.syncCfg(cfg, session);
+      // re-read: the opening job / admin may have moved state or gen since the snapshot above
+      cfg = await this.store.readCfg();
+      if (cfg) await this.reconcilePgState(cfg, session);
+    }
     if (!cfg) {
       this.log.warn('no cfg in Redis and PG unreachable; idle tick');
       this.pushStep(0);
@@ -237,12 +252,15 @@ export class Controller {
     }
     let transitioned: [WrState, WrState] | undefined;
     if (to && pgState) {
-      const next: WrCfg = { ...cfg, state: to };
-      if (await this.store.writeCfg(next, this.id)) {
-        cfg = next;
+      // CAS on the from-state: a concurrent writer (opening job, admin) wins and we retry next tick
+      if (await this.store.transition(this.id, from, to)) {
+        cfg = { ...cfg, state: to };
         transitioned = [from, to];
         this.log.info('state transition', { from, to, sessionId: cfg.sessionId });
-        await this.writePgState(cfg.sessionId, pgState);
+        const sid = cfg.sessionId;
+        await this.pgWrite(() => this.repo.updateSessionState(sid, pgState)); // missed → reconcilePgState
+      } else {
+        this.log.warn('transition lost a race; state changed concurrently', { from, to });
       }
     }
 
@@ -300,6 +318,10 @@ export class Controller {
   // ---------- steps ----------
 
   private resetLeadership(): void {
+    this.leaderAbort?.abort();
+    this.leaderAbort = null;
+    // whatever we still owed PG belongs to the leadership we lost; the next leader works from PG/Redis
+    this.autoPausePending = null;
     this.leaderTicks = 0;
     this.lastTickAt = null;
     this.steps = [];
@@ -317,7 +339,7 @@ export class Controller {
     this.log.warn('recovery needed', { reason });
     let p: Promise<void>;
     try {
-      p = this.recovery.run(reason);
+      p = this.recovery.run(reason, this.jobCtx());
     } catch (err) {
       p = Promise.reject(err);
     }
@@ -336,12 +358,17 @@ export class Controller {
     return 'FAILOVER_EVENT';
   }
 
+  private jobCtx(): JobCtx {
+    this.leaderAbort ??= new AbortController();
+    return { leaderId: this.id, signal: this.leaderAbort.signal };
+  }
+
   private triggerOpening(): boolean {
     if (this.openingInFlight) return false;
     this.openingInFlight = true;
     let p: Promise<void>;
     try {
-      p = this.opening.run();
+      p = this.opening.run(this.jobCtx());
     } catch (err) {
       p = Promise.reject(err);
     }
@@ -350,16 +377,17 @@ export class Controller {
     return true;
   }
 
-  /** Step 3. `updated_at` (ms) is the version; runtime fields (state, brakeFactor, gen, epoch) stay Redis-owned. */
+  /**
+   * Step 3. `updated_at` (ms) is the version. For the same session only the PG-owned params are
+   * patched (never state/gen/epoch, nor brakeFactor unless autoBrake is off). A missing cfg or a new
+   * session is seeded with a full writeCfg.
+   */
   private async syncCfg(cfg: WrCfg | null, s: SessionRow): Promise<WrCfg | null> {
     const version = s.updatedAt.getTime();
     const same = cfg !== null && cfg.sessionId === s.id;
     if (same && cfg.version >= version) return cfg;
-    const next: WrCfg = {
-      state: same ? cfg.state : toWrState(s.state),
+    const params = {
       sessionId: s.id,
-      epoch: same ? cfg.epoch : s.epoch,
-      gen: cfg?.gen ?? 0,
       version,
       rate: s.rate,
       burst: s.burst ?? s.rate * 2,
@@ -368,7 +396,6 @@ export class Controller {
       holdBudget: s.holdBudget,
       admissionTtlS: s.admissionTtlS,
       redeemWindowS: s.redeemWindowS,
-      brakeFactor: same && s.autoBrake ? cfg.brakeFactor : 1,
       hardPause: s.hardPause || this.autoPausePending !== null,
       autoBrake: s.autoBrake,
       requirePhoneVerified: s.requirePhoneVerified,
@@ -378,9 +405,18 @@ export class Controller {
       opensAt: s.opensAt.getTime(),
       prequeueAt: s.prequeueAt.getTime(),
       closesAt: s.closesAt ? s.closesAt.getTime() : null,
-    };
-    if (!(await this.store.writeCfg(next, this.id))) return cfg;
-    if (!same) this.brake = null;
+    } satisfies CfgPatch;
+    let next: WrCfg;
+    if (same) {
+      const patch: CfgPatch = s.autoBrake ? params : { ...params, brakeFactor: 1 };
+      if (!(await this.store.patchCfg(this.id, patch))) return cfg;
+      next = { ...cfg, ...patch };
+    } else {
+      // seeding: nothing else owns this cfg yet
+      next = { ...params, state: toWrState(s.state), epoch: s.epoch, gen: cfg?.gen ?? 0, brakeFactor: 1 };
+      if (!(await this.store.writeCfg(next, this.id))) return cfg;
+      this.brake = null;
+    }
     if (!next.hardPause) this.autoHardPausedAt = null; // an admin resumed
     this.log.info('cfg synced from PG', { sessionId: s.id, version });
     return next;
@@ -419,8 +455,8 @@ export class Controller {
       factor = this.brake.factor;
     }
     if (factor === cfg.brakeFactor) return cfg;
+    if (!(await this.store.patchCfg(this.id, { brakeFactor: factor }))) return cfg;
     const next = { ...cfg, brakeFactor: factor };
-    if (!(await this.store.writeCfg(next, this.id))) return cfg;
     this.log.warn('brakeFactor changed', { from: cfg.brakeFactor, to: factor });
     return next;
   }
@@ -450,21 +486,28 @@ export class Controller {
 
   // ---------- PG durability (§9.2) ----------
 
-  private async writePgState(sessionId: string, state: SessionState): Promise<void> {
-    if (await this.pgWrite(() => this.repo.updateSessionState(sessionId, state))) this.pendingState = null;
-    else this.pendingState = { sessionId, state };
-  }
-
-  private async flushPendingState(): Promise<void> {
-    const p = this.pendingState;
-    if (p && (await this.pgWrite(() => this.repo.updateSessionState(p.sessionId, p.state)))) this.pendingState = null;
+  /**
+   * PG catches up with a forward transition Redis already made (the PG write after the CAS failed,
+   * or the leader died in between). Only the controller-owned transitions; nothing ever moves back.
+   */
+  private async reconcilePgState(cfg: WrCfg, s: SessionRow): Promise<void> {
+    if (cfg.sessionId !== s.id) return;
+    let want: SessionState | null = null;
+    if (cfg.state === 'PREQUEUE' && s.state === 'SCHEDULED') want = 'PREQUEUE';
+    else if (cfg.state === 'DRAINING' && (s.state === 'ACTIVE' || s.state === 'PAUSED')) want = 'DRAINING';
+    else if (cfg.state === 'OFF' && s.state === 'DRAINING') want = 'ENDED';
+    if (!want) return;
+    const state = want;
+    if (await this.pgWrite(() => this.repo.updateSessionState(s.id, state))) {
+      this.log.info('PG session state caught up', { sessionId: s.id, from: s.state, to: state });
+    }
   }
 
   private async checkPgOutage(cfg: WrCfg, now: number): Promise<WrCfg> {
     if (this.pgDownSince === null || !this.pgWriteFailed || now - this.pgDownSince < PG_OUTAGE_PAUSE_MS) return cfg;
     if (cfg.hardPause) return cfg;
+    if (!(await this.store.patchCfg(this.id, { hardPause: true }))) return cfg;
     const next = { ...cfg, hardPause: true };
-    if (!(await this.store.writeCfg(next, this.id))) return cfg;
     this.autoHardPausedAt = now;
     this.autoPausePending = { sessionId: cfg.sessionId, failingSinceMs: this.pgDownSince, pausedAtMs: now };
     this.log.error('PG unwritable for 30 s: hardPause set (P1); resume is manual', { failingSinceMs: this.pgDownSince });

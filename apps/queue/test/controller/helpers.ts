@@ -4,7 +4,7 @@ import type { Pool } from 'pg';
 import { WrRepo } from '../../src/pg/repo.js';
 import { DevMetrics } from '../../src/adapters/metrics.js';
 import { Controller, type ControllerDeps, type Logger } from '../../src/controller/tick.js';
-import type { OpeningJob, RecoveryJob } from '../../src/controller/jobs.js';
+import type { JobCtx, OpeningJob, RecoveryJob } from '../../src/controller/jobs.js';
 import { startCtx, stopCtx, helpers, type Ctx as RedisCtx, type Helpers } from '../redis/helpers.js';
 import { startPgCtx, stopPgCtx, truncateAll, type PgCtx } from '../pg/helpers.js';
 
@@ -59,9 +59,11 @@ export async function insertSession(pool: Pool, o: SessionOver = {}): Promise<st
 
 export class FakeOpening implements OpeningJob {
   calls = 0;
+  ctx: JobCtx | null = null;
   private pending: { resolve: () => void; reject: (e: Error) => void } | null = null;
-  run(): Promise<void> {
+  run(ctx: JobCtx): Promise<void> {
     this.calls++;
+    this.ctx = ctx;
     return new Promise((resolve, reject) => (this.pending = { resolve, reject }));
   }
   resolve() { this.pending?.resolve(); this.pending = null; }
@@ -71,8 +73,12 @@ export class FakeOpening implements OpeningJob {
 export class FakeRecovery implements RecoveryJob {
   need = false;
   runs: string[] = [];
+  ctx: JobCtx | null = null;
   async needed() { return this.need; }
-  async run(reason: 'BOOT_MISSING' | 'ISSUED_REGRESSED' | 'FAILOVER_EVENT') { this.runs.push(reason); }
+  async run(reason: 'BOOT_MISSING' | 'ISSUED_REGRESSED' | 'FAILOVER_EVENT', ctx: JobCtx) {
+    this.runs.push(reason);
+    this.ctx = ctx;
+  }
 }
 
 export class FakeClock {

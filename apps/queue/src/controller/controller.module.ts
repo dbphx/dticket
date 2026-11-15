@@ -23,12 +23,14 @@ export interface ControllerRoleOptions {
   events?: EventAvailabilitySource;
   qid?: string;
   logger?: Logger;
+  /** Leader id; defaults to `${hostname}-${pid}-${random}`. */
+  id?: string;
 }
 
 export function createController(o: ControllerRoleOptions): Controller {
   const qid = o.qid ?? 'main';
   return new Controller({
     store: new WrStore(o.redis, qid), repo: new WrRepo(o.pool), metrics: o.metrics,
-    opening: o.opening, recovery: o.recovery, events: o.events, qid, logger: o.logger,
+    opening: o.opening, recovery: o.recovery, events: o.events, qid, logger: o.logger, id: o.id,
   });
 }

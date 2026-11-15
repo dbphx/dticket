@@ -42,6 +42,21 @@ export interface WrCfg {
 export type StatsField = 'joins' | 'called' | 'redeems' | 'redeem429' | 'abandons' | 'holds' | 'hold429';
 const STATS_FIELDS: readonly StatsField[] = ['joins', 'called', 'redeems', 'redeem429', 'abandons', 'holds', 'hold429'];
 
+/** Fields a tick may write outside a transition. state/gen/epoch are excluded on purpose (see patchCfg). */
+export type CfgPatch = Partial<Omit<WrCfg, 'state' | 'gen' | 'epoch'>>;
+const UNPATCHABLE = new Set(['state', 'gen', 'epoch']);
+
+/** Same encoding as cfgToHash: null → '', booleans '1'/'0'. */
+function patchToFlat(p: CfgPatch): string[] {
+  const out: string[] = [];
+  for (const [k, v] of Object.entries(p)) {
+    if (v === undefined) continue;
+    if (UNPATCHABLE.has(k)) throw new Error(`patchCfg: field ${k} is not patchable`);
+    out.push(k, v === null ? '' : typeof v === 'boolean' ? (v ? '1' : '0') : String(v));
+  }
+  return out;
+}
+
 export interface Counters { issued: number; serving: number; ceiling: number; activeClock: number; activeCount: number }
 
 export const ENTRY_TTL_S = 86_400;
@@ -131,6 +146,8 @@ const SCRIPTS = {
   wrAdvance: { file: 'advance', keys: 5 },
   wrSealPrequeue: { file: 'seal_prequeue', keys: 5 },
   wrCounters: { file: 'counters', keys: 5 },
+  wrPatchCfg: { file: 'patch_cfg', keys: 2 },
+  wrTransition: { file: 'transition', keys: 2 },
   wrPruneActive: { file: 'prune_active', keys: 2 },
   wrSetCeiling: { file: 'set_ceiling', keys: 2 },
   wrWriteStatus: { file: 'write_status', keys: 2 },
@@ -162,6 +179,10 @@ export class WrStore {
     return Object.keys(h).length === 0 ? null : hashToCfg(h);
   }
 
+  /**
+   * Full overwrite of every cfg field, incl. state and gen. Only for seeding: a missing cfg, a new
+   * session, or recovery (Task 8). Tick paths use patchCfg / transition, never this.
+   */
   async writeCfg(cfg: WrCfg, leaderId: string): Promise<boolean> {
     const flat = Object.entries(cfgToHash(cfg)).flat();
     return (await this.r.wrWriteCfg(this.k.leader, this.k.cfg, leaderId, ...flat)) === 1;
@@ -275,6 +296,20 @@ export class WrStore {
   }
 
   // ---------- controller (Task 7) ----------
+
+  /** Leader-gated HSET of only `fields`. Rejects state/gen/epoch. false = not leader or cfg missing. */
+  async patchCfg(leaderId: string, fields: CfgPatch): Promise<boolean> {
+    const flat = patchToFlat(fields);
+    return (await this.r.wrPatchCfg(this.k.leader, this.k.cfg, leaderId, ...flat)) === 1;
+  }
+
+  /** CAS: sets state `to` (+ `extra`) only if the current state is `from`. false = state differs / cfg missing. */
+  async transition(leaderId: string, from: WrState, to: WrState, extra: CfgPatch = {}): Promise<boolean> {
+    const flat = patchToFlat(extra);
+    const r = (await this.r.wrTransition(this.k.leader, this.k.cfg, leaderId, from, to, ...flat)) as string[];
+    if (r[0] === 'NOT_LEADER') throw new NotLeaderError('transition');
+    return r[0] === 'OK';
+  }
 
   /** One consistent read of the tick counters; activeCount = ZCOUNT active (now +inf (Redis TIME). */
   async counters(): Promise<Counters> {
