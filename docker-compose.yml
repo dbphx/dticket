@@ -1,0 +1,29 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: dticket
+      POSTGRES_PASSWORD: dticket
+      POSTGRES_DB: dticket
+    ports: ["5432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dticket -d dticket"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--maxmemory-policy", "noeviction"]
+    ports: ["6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  nginx:
+    image: nginx:1.27-alpine
+    ports: ["8080:80"]
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    volumes:
+      - ./infra/local/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./apps/waiting-page/dist:/usr/share/nginx/html:ro

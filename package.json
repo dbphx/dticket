@@ -1,0 +1,28 @@
+{
+  "name": "dticket",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.34.9",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "dev": "turbo run dev",
+    "build": "turbo run build",
+    "test": "pnpm run test:unit && pnpm run test:int",
+    "test:unit": "turbo run test:unit",
+    "test:int": "turbo run test:int",
+    "lint": "turbo run lint",
+    "typecheck": "turbo run typecheck",
+    "db:migrate": "echo 'not yet implemented (Task 2)' && exit 1",
+    "keys:dev": "echo 'not yet implemented (Task 3)' && exit 1",
+    "dev:failover": "echo 'not yet implemented (later task)' && exit 1",
+    "dev:order-paid": "echo 'not yet implemented (later task)' && exit 1",
+    "dev:seed-session": "echo 'not yet implemented (later task)' && exit 1",
+    "e2e": "echo 'not yet implemented (later task)' && exit 1",
+    "load": "echo 'not yet implemented (later task)' && exit 1"
+  },
+  "devDependencies": {
+    "turbo": "^2.3.0",
+    "typescript": "^5.7.0",
+    "vitest": "^3.0.0"
+  }
+}
