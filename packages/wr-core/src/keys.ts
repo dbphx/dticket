@@ -25,6 +25,10 @@ export function wrKeys(qid: string) {
     health: `${p}health`,
     leader: `${p}leader`,
     openLock: `${p}openLock`,
+    /** HASH {base, size}: written by the seal (§6.2 step 1) so a rerun of the opening job can read the block. */
+    openSeal: `${p}openSeal`,
+    /** HASH {from, to}: numbers skipped by recovery (§5.5), jumped over by the tick (§6.3). */
+    gap: `${p}gap`,
     status: `${p}status`,
   } as const;
 }

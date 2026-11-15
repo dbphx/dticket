@@ -9,6 +9,7 @@ import type { SessionRow } from '../pg/types.js';
 import type { CfgPatch, Counters, WrCfg, WrStore } from '../redis/store.js';
 import type { JobCtx, OpeningJob, RecoveryJob, RecoveryReason } from './jobs.js';
 import { LEADER_TTL_MS, LeaderLock, defaultLeaderId } from './leader.js';
+import { sessionParams } from './session-cfg.js';
 import { buildOffStatus, buildStatus } from './status-builder.js';
 
 export interface Logger {
@@ -273,8 +274,11 @@ export class Controller {
     if (advancing) {
       // activeClock stops in hardPause and RECOVERING; RECOVERING never reaches here (step 2 / not advancing)
       const counting = !cfg.hardPause;
-      const want = st === 'PAUSED' || cfg.hardPause ? 0 : await this.wantStep(cfg, c, now);
-      const r = await this.store.advance(this.id, want, dtMs, counting);
+      const frozen = st === 'PAUSED' || cfg.hardPause;
+      // §6.3 last note: inside the recovery gap (numbers nobody holds) jump to its end in one step
+      const skip = frozen ? 0 : await this.gapSkip(c.serving);
+      const want = frozen || skip > 0 ? 0 : await this.wantStep(cfg, c, now);
+      const r = await this.store.advance(this.id, want, dtMs, counting, skip);
       step = r.serving - c.serving;
       serving = r.serving;
       activeClock = r.activeClock;
@@ -386,26 +390,7 @@ export class Controller {
     const version = s.updatedAt.getTime();
     const same = cfg !== null && cfg.sessionId === s.id;
     if (same && cfg.version >= version) return cfg;
-    const params = {
-      sessionId: s.id,
-      version,
-      rate: s.rate,
-      burst: s.burst ?? s.rate * 2,
-      maxActive: s.maxActive ?? s.rate * 300,
-      holdRate: s.holdRate,
-      holdBudget: s.holdBudget,
-      admissionTtlS: s.admissionTtlS,
-      redeemWindowS: s.redeemWindowS,
-      hardPause: s.hardPause || this.autoPausePending !== null,
-      autoBrake: s.autoBrake,
-      requirePhoneVerified: s.requirePhoneVerified,
-      turnstileMode: s.turnstileMode,
-      messageVi: s.messageVi,
-      messageEn: s.messageEn,
-      opensAt: s.opensAt.getTime(),
-      prequeueAt: s.prequeueAt.getTime(),
-      closesAt: s.closesAt ? s.closesAt.getTime() : null,
-    } satisfies CfgPatch;
+    const params = { ...sessionParams(s), hardPause: s.hardPause || this.autoPausePending !== null } satisfies CfgPatch;
     let next: WrCfg;
     if (same) {
       const patch: CfgPatch = s.autoBrake ? params : { ...params, brakeFactor: 1 };
@@ -414,12 +399,26 @@ export class Controller {
     } else {
       // seeding: nothing else owns this cfg yet
       next = { ...params, state: toWrState(s.state), epoch: s.epoch, gen: cfg?.gen ?? 0, brakeFactor: 1 };
-      if (!(await this.store.writeCfg(next, this.id))) return cfg;
+      // a different session: the old session's keys carry no epoch, so they all go (between sessions only)
+      const seeded = cfg === null
+        ? await this.store.writeCfg(next, this.id)
+        : await this.store.resetForSession(this.id, next);
+      if (!seeded) return cfg;
+      if (cfg !== null) this.log.info('new session: Redis keys of the previous session reset', { from: cfg.sessionId, to: s.id });
       this.brake = null;
     }
     if (!next.hardPause) this.autoHardPausedAt = null; // an admin resumed
     this.log.info('cfg synced from PG', { sessionId: s.id, version });
     return next;
+  }
+
+  /** Numbers to jump this tick when N sits in `gap` (§5.5, §6.3); the gap is dropped once reached. */
+  private async gapSkip(serving: number): Promise<number> {
+    const gap = await this.store.readGap();
+    if (!gap) return 0;
+    if (serving + 1 < gap.from) return 0;
+    await this.store.clearGap(this.id);
+    return serving + 1 <= gap.to ? gap.to - serving : 0;
   }
 
   /** §6.3 */

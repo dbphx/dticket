@@ -36,6 +36,13 @@ local function entry_reply(kind, e)
   return out
 end
 
+-- Every entry write ends with touch: refresh the TTL and stamp updatedAt (Redis TIME ms), which
+-- recovery compares with waiting_room_ticket.updated_at to keep whichever copy is newer (§9.1).
 local function touch(key)
+  redis.call('HSET', key, 'updatedAt', int_str(now_ms()))
   redis.call('EXPIRE', key, ENTRY_TTL)
+end
+
+local function is_leader(key, id)
+  return redis.call('GET', key) == id
 end

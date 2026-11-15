@@ -11,6 +11,7 @@ export * from './turnstile.js';
 export * from './metrics.js';
 export * from './staff-auth.js';
 export * from './event-availability.js';
+export * from './redis-events.js';
 
 const mode = z.enum(['mock', 'real']).default('mock');
 const envSchema = z.object({

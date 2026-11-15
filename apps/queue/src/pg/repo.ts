@@ -112,12 +112,60 @@ export class WrRepo {
     return new Set(r.rows.map((x) => x.customer_id as string));
   }
 
+  async isRevoked(sessionId: string, cid: string): Promise<boolean> {
+    const r = await this.pool.query(
+      `SELECT 1 FROM waiting_room_revocation WHERE session_id = $1 AND customer_id = $2`, [sessionId, cid]);
+    return r.rows.length > 0;
+  }
+
+  /** Revoked admissions still inside their lifetime (§9.1: `rv:{jti}` lives until `expires_at`). */
+  async revokedAdmissions(sessionId: string, now: Date): Promise<{ jti: string; customerId: string; expiresAt: Date }[]> {
+    const r = await this.pool.query(
+      `SELECT jti, customer_id, expires_at FROM waiting_room_admission
+       WHERE session_id = $1 AND revoked_at IS NOT NULL AND expires_at > $2`, [sessionId, now]);
+    return r.rows.map((x) => ({ jti: x.jti, customerId: x.customer_id, expiresAt: x.expires_at }));
+  }
+
+  /** Highest seq any ticket or admission of the session holds (0 if none). */
+  async maxIssuedSeq(sessionId: string): Promise<number> {
+    const r = await this.pool.query(
+      `SELECT GREATEST(
+         (SELECT max(seq) FROM waiting_room_ticket WHERE session_id = $1),
+         (SELECT max(seq) FROM waiting_room_admission WHERE session_id = $1)) AS m`, [sessionId]);
+    return Number(r.rows[0]?.m ?? 0);
+  }
+
+  /**
+   * §6.2 step 4, PG half: `seq` + WAITING for one lot of the pre-queue, synchronous. Only seq, status
+   * and updated_at change (client_ip / device_hash / first_try stay); a non-PRE row the writer has made
+   * newer since (the customer left) is kept. Rows the 1 s writer has not flushed yet are inserted.
+   */
+  async assignOpenSeqs(sessionId: string, rows: { cid: string; seq: number }[], at: Date): Promise<void> {
+    if (rows.length === 0) return;
+    await this.pool.query(
+      `INSERT INTO waiting_room_ticket (session_id, customer_id, seq, status, joined_at, updated_at)
+       SELECT $1::uuid, t.cid, t.seq, 'WAITING', $4, $4 FROM unnest($2::uuid[], $3::bigint[]) AS t(cid, seq)
+       ON CONFLICT (session_id, customer_id) DO UPDATE SET
+         seq = EXCLUDED.seq, status = 'WAITING', updated_at = EXCLUDED.updated_at
+       WHERE waiting_room_ticket.status = 'PRE' OR waiting_room_ticket.updated_at <= EXCLUDED.updated_at`,
+      [sessionId, rows.map((x) => x.cid), rows.map((x) => x.seq), at]);
+  }
+
   async activeAdmissions(sessionId: string, now: Date): Promise<AdmissionRow[]> {
     const r = await this.pool.query(
       `SELECT * FROM waiting_room_admission
        WHERE session_id = $1 AND expires_at > $2 AND released_at IS NULL AND revoked_at IS NULL
        ORDER BY seq`, [sessionId, now]);
     return r.rows.map(toAdmission);
+  }
+
+  /** The customer's live admission, if any (join branch 4 must not hand out a second one). */
+  async activeAdmissionFor(sessionId: string, cid: string, now: Date): Promise<AdmissionRow | null> {
+    const r = await this.pool.query(
+      `SELECT * FROM waiting_room_admission
+       WHERE session_id = $1 AND customer_id = $2 AND expires_at > $3 AND released_at IS NULL AND revoked_at IS NULL
+       ORDER BY expires_at DESC LIMIT 1`, [sessionId, cid, now]);
+    return r.rows[0] ? toAdmission(r.rows[0]) : null;
   }
 
   async syncHoldsUsed(rows: { jti: string; holdsUsed: number }[]): Promise<void> {

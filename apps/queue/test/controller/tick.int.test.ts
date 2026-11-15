@@ -468,3 +468,36 @@ describe('PG state catch-up (fix round 1, Minor #3)', () => {
     expect((await pgSession(sid)).hard_pause).toBe(false);
   });
 });
+
+describe('Task 8: gap skip and new-session reset', () => {
+  it('§6.3: N inside the recovery gap jumps to its end in one tick, uncounted; gap then removed', async () => {
+    await insertSession(e.pg.pool, { state: 'ACTIVE' });
+    await e.h.setIssued(60_000);
+    await e.h.setServing(30);
+    await e.r.redis.hset(e.h.k.gap, { from: '31', to: '50030' });
+    const hn = makeController(e, { t: T0 + 10_000 });
+    const r = await hn.c.tickOnce();
+    expect(r).toMatchObject({ step: 50_000, serving: 50_030 });
+    expect(await e.r.redis.exists(e.h.k.gap)).toBe(0);
+    const t = sec(T0 + 10_000);
+    expect(Number((await e.r.redis.hget(e.h.k.stats(t), 'called')) ?? 0)).toBe(0); // gap numbers are nobody
+    expect((await ticks(hn, 1)).step).toBe(88); // back to the normal step
+  });
+
+  it('a new session in PG resets every key of the old one (no epoch on keys), keeping the leader', async () => {
+    const old = await insertSession(e.pg.pool, { state: 'ACTIVE', epoch: 7 });
+    await e.h.setIssued(500);
+    const hn = makeController(e, { t: T0 + 10_000 });
+    await hn.c.tickOnce();
+    await e.h.putEntry('old-cid', { seq: 3 });
+    await e.pg.pool.query(`UPDATE waiting_room_session SET state='ENDED' WHERE id=$1`, [old]);
+    const sid = await insertSession(e.pg.pool, { state: 'SCHEDULED', epoch: 8, prequeueAt: T0 + 60 * MIN, opensAt: T0 + 75 * MIN });
+    const bootBefore = await e.r.redis.get(e.h.k.boot);
+    const r = await ticks(hn, 1);
+    expect(r).toMatchObject({ leader: true, state: 'OFF', issued: 0 });
+    expect(await cfg()).toMatchObject({ sessionId: sid, epoch: 8, state: 'OFF' });
+    expect(await e.r.store.getEntry('old-cid')).toBeNull();
+    expect(await e.r.redis.get(e.h.k.leader)).toBe('ctl-A');
+    expect(await e.r.redis.get(e.h.k.boot)).not.toBe(bootBefore);
+  });
+});

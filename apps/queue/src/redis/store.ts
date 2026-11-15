@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { Redis } from 'ioredis';
 import { wrKeys, type EntryStatus, type WrErrorCode, type WrKeys, type WrState } from '@dticket/wr-core';
@@ -60,6 +61,20 @@ function patchToFlat(p: CfgPatch): string[] {
 export interface Counters { issued: number; serving: number; ceiling: number; activeClock: number; activeCount: number }
 
 export const ENTRY_TTL_S = 86_400;
+
+/** One e:{cid} rebuilt from waiting_room_ticket (§9.1). */
+export interface RestoreTicket { cid: string; updatedAtMs: number; seq: number | null; status: EntryStatus; firstTryAt: number | null }
+/** One live admission from waiting_room_admission (§9.1). */
+export interface RestoreAdmission { cid: string; jti: string; seq: number; admExp: number; admJwt: string; holdsUsed: number }
+export type RestoreRevocation = { kind: 'cid'; id: string; ttlMs: number } | { kind: 'jti'; id: string; ttlMs: number };
+export interface Gap { from: number; to: number }
+
+/** Checks a Lua reply of the form {'NOT_LEADER'} | {'OK', ...}. */
+function okOrThrow(op: string, r: unknown): (string | number)[] {
+  const a = r as (string | number)[];
+  if (a[0] === 'NOT_LEADER') throw new NotLeaderError(op);
+  return a;
+}
 
 export class NotLeaderError extends Error {
   constructor(op: string) {
@@ -144,13 +159,26 @@ const SCRIPTS = {
   wrRenewLeader: { file: 'leader', keys: 1 },
   wrWriteCfg: { file: 'write_cfg', keys: 2 },
   wrAdvance: { file: 'advance', keys: 5 },
-  wrSealPrequeue: { file: 'seal_prequeue', keys: 5 },
+  wrSealPrequeue: { file: 'seal_prequeue', keys: 6 },
   wrCounters: { file: 'counters', keys: 5 },
   wrPatchCfg: { file: 'patch_cfg', keys: 2 },
   wrTransition: { file: 'transition', keys: 2 },
   wrPruneActive: { file: 'prune_active', keys: 2 },
   wrSetCeiling: { file: 'set_ceiling', keys: 2 },
   wrWriteStatus: { file: 'write_status', keys: 2 },
+  // Task 8: opening (§6.2) and recovery (§9.1)
+  wrAssignOpen: { file: 'assign_open', keys: 1 },
+  wrFinishOpening: { file: 'finish_opening', keys: 2 },
+  wrForceState: { file: 'force_state', keys: 2 },
+  wrUnlinkKeys: { file: 'unlink_keys', keys: 1 },
+  wrSeedSession: { file: 'seed_session', keys: 3 },
+  wrSetBoot: { file: 'set_boot', keys: 2 },
+  wrOpenLock: { file: 'open_lock', keys: 1 },
+  wrRestoreCounters: { file: 'restore_counters', keys: 5 },
+  wrRestorePassed: { file: 'restore_passed', keys: 2 },
+  wrRestoreEntries: { file: 'restore_entries', keys: 3 },
+  wrRestoreAdmissions: { file: 'restore_admissions', keys: 2 },
+  wrRestoreRevocations: { file: 'restore_revocations', keys: 3 },
 } as const;
 type ScriptName = keyof typeof SCRIPTS;
 const SCRIPT_SOURCE = Object.fromEntries(
@@ -257,11 +285,15 @@ export class WrStore {
     return (await this.r.wrRenewLeader(this.k.leader, id, ttlMs)) === 1;
   }
 
-  async advance(leaderId: string, step: number, dtMs: number, counting: boolean): Promise<{ serving: number; activeClock: number }> {
+  /** `skip`: numbers nobody holds (recovery gap), moved over before `step` and not counted as called. */
+  async advance(
+    leaderId: string, step: number, dtMs: number, counting: boolean, skip = 0,
+  ): Promise<{ serving: number; activeClock: number }> {
     const k = this.k;
     const r = (await this.r.wrAdvance(
       k.leader, k.issued, k.serving, k.activeClock, k.passed,
       leaderId, Math.max(0, Math.floor(step)), Math.max(0, Math.round(dtMs)), counting ? '1' : '0', k.prefix,
+      Math.max(0, Math.floor(skip)),
     )) as string[];
     if (r[0] === 'NOT_LEADER') throw new NotLeaderError('advance');
     return { serving: Number(r[1]), activeClock: Number(r[2]) };
@@ -269,7 +301,7 @@ export class WrStore {
 
   async sealPrequeue(leaderId: string): Promise<{ base: number; size: number } | null> {
     const k = this.k;
-    const r = (await this.r.wrSealPrequeue(k.leader, k.cfg, k.pre, k.preSnap, k.issued, leaderId)) as string[];
+    const r = (await this.r.wrSealPrequeue(k.leader, k.cfg, k.pre, k.preSnap, k.issued, k.openSeal, leaderId)) as string[];
     switch (r[0]) {
       case 'NOOP': return null;
       case 'NOT_LEADER': throw new NotLeaderError('sealPrequeue');
@@ -357,5 +389,163 @@ export class WrStore {
 
   async bootExists(): Promise<boolean> {
     return (await this.r.exists(this.k.boot)) === 1;
+  }
+  // ---------- opening job (Task 8, §6.2) ----------
+
+  /** The block the seal reserved, written in the same Lua as the seal. null once the job cleaned up. */
+  async readOpenSeal(): Promise<{ base: number; size: number } | null> {
+    const h = await this.r.hgetall(this.k.openSeal);
+    return h.base === undefined ? null : { base: Number(h.base), size: Number(h.size) };
+  }
+
+  /** Every member of pre:snap (SSCAN; may contain duplicates, the caller dedupes). */
+  async scanPreSnap(): Promise<string[]> {
+    const out: string[] = [];
+    let cursor = '0';
+    do {
+      const [next, batch] = await this.r.sscan(this.k.preSnap, cursor, 'COUNT', 5000);
+      out.push(...batch);
+      cursor = next;
+    } while (cursor !== '0');
+    return out;
+  }
+
+  /** status + seq of each e:{cid}, in input order; null where the entry is missing. */
+  async entryStatuses(cids: string[]): Promise<({ status: EntryStatus; seq: number | null } | null)[]> {
+    if (cids.length === 0) return [];
+    const p = this.r.pipeline();
+    for (const c of cids) p.hmget(this.k.entry(c), 'status', 'seq');
+    const res = (await p.exec()) ?? [];
+    return res.map(([err, v]) => {
+      if (err) throw err;
+      const [status, seq] = v as (string | null)[];
+      return status ? { status: status as EntryStatus, seq: parseOptNum(seq ?? undefined) } : null;
+    });
+  }
+
+  /** §6.2 step 4, Redis half: seq + WAITING for entries still PRE. Returns how many were set. */
+  async assignOpen(leaderId: string, rows: { cid: string; seq: number }[]): Promise<number> {
+    if (rows.length === 0) return 0;
+    const flat = rows.flatMap((x) => [x.cid, String(x.seq)]);
+    return Number(okOrThrow('assignOpen', await this.r.wrAssignOpen(this.k.leader, leaderId, this.k.prefix, ...flat))[1]);
+  }
+
+  /** §6.2 step 5: CAS OPENING → ACTIVE, gen + 1. false = state was not OPENING. */
+  async finishOpening(leaderId: string): Promise<boolean> {
+    return okOrThrow('finishOpening', await this.r.wrFinishOpening(this.k.leader, this.k.cfg, leaderId))[0] === 'OK';
+  }
+
+  /** SET openLock NX PX. Re-entrant for the same holder (a rerun by the same leader after a crash). */
+  async acquireOpenLock(id: string, ttlMs: number): Promise<boolean> {
+    if ((await this.r.set(this.k.openLock, id, 'PX', ttlMs, 'NX')) === 'OK') return true;
+    return (await this.r.wrOpenLock(this.k.openLock, id, 'renew', ttlMs)) === 1;
+  }
+
+  async renewOpenLock(id: string, ttlMs: number): Promise<boolean> {
+    return (await this.r.wrOpenLock(this.k.openLock, id, 'renew', ttlMs)) === 1;
+  }
+
+  async releaseOpenLock(id: string): Promise<void> {
+    await this.r.wrOpenLock(this.k.openLock, id, 'release', 0);
+  }
+
+  /** Leader-gated UNLINK; returns how many keys existed. */
+  async unlinkKeys(leaderId: string, keys: string[]): Promise<number> {
+    if (keys.length === 0) return 0;
+    return Number(okOrThrow('unlinkKeys', await this.r.wrUnlinkKeys(this.k.leader, leaderId, ...keys))[1]);
+  }
+
+  // ---------- recovery (Task 8, §9.1) ----------
+
+  /** Sets cfg.state whatever it is, gen + 1. Returns the new gen, or null when cfg is missing. */
+  async forceState(leaderId: string, state: WrState): Promise<number | null> {
+    const r = okOrThrow('forceState', await this.r.wrForceState(this.k.leader, this.k.cfg, leaderId, state));
+    return r[0] === 'OK' ? Number(r[1]) : null;
+  }
+
+  async setBoot(leaderId: string, value: string = randomUUID()): Promise<boolean> {
+    return (await this.r.wrSetBoot(this.k.leader, this.k.boot, leaderId, value)) === 1;
+  }
+
+  async readGap(): Promise<Gap | null> {
+    const h = await this.r.hgetall(this.k.gap);
+    return h.from === undefined ? null : { from: Number(h.from), to: Number(h.to) };
+  }
+
+  async clearGap(leaderId: string): Promise<void> {
+    await this.unlinkKeys(leaderId, [this.k.gap]);
+  }
+
+  /**
+   * serving/activeClock raised to PG's values, issued := max(issued, ceilingFloor), and the gap after
+   * `knownIssued` (the highest number PG knows was handed out) recorded. PG ceiling must already be raised.
+   */
+  async restoreCounters(
+    leaderId: string, v: { serving: number; activeClock: number; ceilingFloor: number; knownIssued: number },
+  ): Promise<{ oldIssued: number; issued: number }> {
+    const k = this.k;
+    const r = okOrThrow('restoreCounters', await this.r.wrRestoreCounters(
+      k.leader, k.serving, k.activeClock, k.issued, k.gap,
+      leaderId, String(v.serving), String(v.activeClock), String(v.ceilingFloor), String(v.knownIssued)));
+    return { oldIssued: Number(r[1]), issued: Number(r[2]) };
+  }
+
+  /** `passed` members in advance.lua's format (16-digit zero-padded activeClock), score = serving. */
+  async restorePassed(leaderId: string, rows: { activeClockMs: number; serving: number }[]): Promise<void> {
+    if (rows.length === 0) return;
+    const flat = rows.flatMap((x) => [String(x.activeClockMs).padStart(16, '0'), String(x.serving)]);
+    if ((await this.r.wrRestorePassed(this.k.leader, this.k.passed, leaderId, ...flat)) !== 1) {
+      throw new NotLeaderError('restorePassed');
+    }
+  }
+
+  /** Returns how many entries were (re)written from PG. */
+  async restoreEntries(leaderId: string, rows: RestoreTicket[]): Promise<number> {
+    if (rows.length === 0) return 0;
+    const flat = rows.flatMap((x) => [x.cid, String(x.updatedAtMs), optNum(x.seq), x.status, optNum(x.firstTryAt)]);
+    const k = this.k;
+    return Number(okOrThrow('restoreEntries',
+      await this.r.wrRestoreEntries(k.leader, k.pre, k.preSnap, leaderId, k.prefix, ...flat))[1]);
+  }
+
+  async restoreAdmissions(leaderId: string, rows: RestoreAdmission[]): Promise<number> {
+    if (rows.length === 0) return 0;
+    const flat = rows.flatMap((x) => [x.cid, x.jti, String(x.seq), String(x.admExp), x.admJwt, String(x.holdsUsed)]);
+    const k = this.k;
+    return Number(okOrThrow('restoreAdmissions',
+      await this.r.wrRestoreAdmissions(k.leader, k.active, leaderId, k.prefix, ...flat))[1]);
+  }
+
+  async restoreRevocations(leaderId: string, rows: RestoreRevocation[]): Promise<void> {
+    if (rows.length === 0) return;
+    const flat = rows.flatMap((x) => [x.kind === 'cid' ? 'c' : 'j', x.id, String(Math.max(1, Math.floor(x.ttlMs)))]);
+    const k = this.k;
+    okOrThrow('restoreRevocations', await this.r.wrRestoreRevocations(k.leader, k.pre, k.active, leaderId, k.prefix, ...flat));
+  }
+
+  /**
+   * New session (keys carry no epoch): delete every `wr:{qid}:*` key except `leader` and `openLock`,
+   * then write the full cfg and a new boot. Runs ONLY between sessions (the old one is ENDED, so no
+   * join/redeem writes race the SCAN). SCAN + leader-gated UNLINK in batches, then a leader-gated seed.
+   * false = not the leader (nothing deleted, or the deletion stopped at the batch where leadership was lost).
+   */
+  async resetForSession(leaderId: string, cfg: WrCfg): Promise<boolean> {
+    const k = this.k;
+    if ((await this.r.get(k.leader)) !== leaderId) return false;
+    const keep = new Set<string>([k.leader, k.openLock]);
+    const pattern = `${k.prefix.replace(/[*?[\]\\]/g, (c) => `\\${c}`)}*`;
+    let cursor = '0';
+    try {
+      do {
+        const [next, keys] = await this.r.scan(cursor, 'MATCH', pattern, 'COUNT', 1000);
+        cursor = next;
+        await this.unlinkKeys(leaderId, keys.filter((x) => !keep.has(x)));
+      } while (cursor !== '0');
+    } catch (err) {
+      if (err instanceof NotLeaderError) return false;
+      throw err;
+    }
+    const flat = Object.entries(cfgToHash(cfg)).flat();
+    return (await this.r.wrSeedSession(k.leader, k.cfg, k.boot, leaderId, randomUUID(), ...flat)) === 1;
   }
 }
