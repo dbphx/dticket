@@ -14,12 +14,15 @@
   },
   "dependencies": {
     "@dticket/wr-core": "workspace:*",
-    "ioredis": "^5.11.1"
+    "ioredis": "^5.11.1",
+    "pg": "^8.13.0"
   },
   "devDependencies": {
     "@dticket/config": "workspace:*",
+    "@dticket/db": "workspace:*",
     "@dticket/testkit": "workspace:*",
     "@types/node": "^24.0.0",
+    "@types/pg": "^8.11.0",
     "typescript": "^5.7.0",
     "vitest": "^3.0.0"
   }

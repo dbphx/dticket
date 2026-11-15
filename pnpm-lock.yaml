@@ -26,16 +26,25 @@ importers:
       ioredis:
         specifier: ^5.11.1
         version: 5.11.1
+      pg:
+        specifier: ^8.13.0
+        version: 8.23.1
     devDependencies:
       '@dticket/config':
         specifier: workspace:*
         version: link:../../packages/config
+      '@dticket/db':
+        specifier: workspace:*
+        version: link:../../packages/db
       '@dticket/testkit':
         specifier: workspace:*
         version: link:../../packages/testkit
       '@types/node':
         specifier: ^24.0.0
         version: 24.19.2
+      '@types/pg':
+        specifier: ^8.11.0
+        version: 8.23.1
       typescript:
         specifier: ^5.7.0
         version: 5.9.3

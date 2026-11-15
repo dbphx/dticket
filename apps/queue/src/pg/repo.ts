@@ -1,0 +1,221 @@
+import { randomUUID } from 'node:crypto';
+import type { Pool } from 'pg';
+import type { SessionState } from '@dticket/wr-core';
+import type { AdmissionRow, OpenBatchRow, SessionRow, TicketRow } from './types.js';
+
+const num = (v: unknown): number => Number(v);
+const numOrNull = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
+
+function toSession(r: any): SessionRow {
+  return {
+    id: r.id, queueId: r.queue_id, epoch: r.epoch, state: r.state,
+    prequeueAt: r.prequeue_at, opensAt: r.opens_at, closesAt: r.closes_at,
+    rate: r.rate, burst: r.burst, maxActive: r.max_active,
+    holdRate: r.hold_rate, holdBudget: r.hold_budget,
+    admissionTtlS: r.admission_ttl_s, redeemWindowS: r.redeem_window_s,
+    autoBrake: r.auto_brake, hardPause: r.hard_pause,
+    requirePhoneVerified: r.require_phone_verified, turnstileMode: r.turnstile_mode,
+    messageVi: r.message_vi, messageEn: r.message_en,
+    issuedCeiling: num(r.issued_ceiling), createdBy: r.created_by,
+    createdAt: r.created_at, updatedAt: r.updated_at,
+  };
+}
+
+function toTicket(r: any): TicketRow {
+  return {
+    customerId: r.customer_id, seq: numOrNull(r.seq), status: r.status,
+    firstTryAtClock: numOrNull(r.first_try_at_clock),
+    joinedAt: r.joined_at, updatedAt: r.updated_at,
+    clientIp: r.client_ip, deviceHash: r.device_hash,
+  };
+}
+
+function toAdmission(r: any): AdmissionRow {
+  return {
+    jti: r.jti, sessionId: r.session_id, customerId: r.customer_id, seq: num(r.seq),
+    kid: r.kid, token: r.token, redeemedAt: r.redeemed_at, expiresAt: r.expires_at,
+    holdsUsed: r.holds_used, releasedAt: r.released_at, revokedAt: r.revoked_at,
+  };
+}
+
+function toBatch(r: any): OpenBatchRow {
+  return {
+    sessionId: r.session_id, batchNo: r.batch_no, baseSeq: num(r.base_seq),
+    size: r.size, seed: r.seed, status: r.status,
+  };
+}
+
+const RESTORE_BATCH = 5000;
+
+export class WrRepo {
+  constructor(private readonly pool: Pool) {}
+
+  async liveSession(qid = 'main'): Promise<SessionRow | null> {
+    const r = await this.pool.query(
+      `SELECT * FROM waiting_room_session WHERE queue_id = $1 AND state <> 'ENDED'`, [qid]);
+    return r.rows[0] ? toSession(r.rows[0]) : null;
+  }
+
+  async updateSessionState(id: string, state: SessionState): Promise<void> {
+    await this.pool.query(
+      `UPDATE waiting_room_session SET state = $2, updated_at = now() WHERE id = $1`, [id, state]);
+  }
+
+  /** Monotonic: never lowers the ceiling. */
+  async raiseCeiling(sessionId: string, newCeiling: number): Promise<void> {
+    await this.pool.query(
+      `UPDATE waiting_room_session SET issued_ceiling = GREATEST(issued_ceiling, $2) WHERE id = $1`,
+      [sessionId, newCeiling]);
+  }
+
+  async insertAdmission(a: AdmissionRow): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO waiting_room_admission
+        (jti, session_id, customer_id, seq, kid, token, redeemed_at, expires_at, holds_used, released_at, revoked_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+      [a.jti, a.sessionId, a.customerId, a.seq, a.kid, a.token, a.redeemedAt, a.expiresAt,
+        a.holdsUsed, a.releasedAt, a.revokedAt]);
+  }
+
+  async revoke(sessionId: string, customerIds: string[], reason: string, by: string): Promise<void> {
+    if (customerIds.length === 0) return;
+    const c = await this.pool.connect();
+    try {
+      await c.query('BEGIN');
+      await c.query(
+        `INSERT INTO waiting_room_revocation (session_id, customer_id, reason, by_staff)
+         SELECT $1, cid, $3, $4 FROM unnest($2::uuid[]) AS cid
+         ON CONFLICT (session_id, customer_id) DO NOTHING`,
+        [sessionId, customerIds, reason, by]);
+      await c.query(
+        `UPDATE waiting_room_admission SET revoked_at = now()
+         WHERE session_id = $1 AND customer_id = ANY($2::uuid[]) AND revoked_at IS NULL`,
+        [sessionId, customerIds]);
+      await c.query('COMMIT');
+    } catch (e) {
+      await c.query('ROLLBACK').catch(() => {});
+      throw e;
+    } finally {
+      c.release();
+    }
+  }
+
+  async revokedCustomers(sessionId: string): Promise<Set<string>> {
+    const r = await this.pool.query(
+      `SELECT customer_id FROM waiting_room_revocation WHERE session_id = $1`, [sessionId]);
+    return new Set(r.rows.map((x) => x.customer_id as string));
+  }
+
+  async activeAdmissions(sessionId: string, now: Date): Promise<AdmissionRow[]> {
+    const r = await this.pool.query(
+      `SELECT * FROM waiting_room_admission
+       WHERE session_id = $1 AND expires_at > $2 AND released_at IS NULL AND revoked_at IS NULL
+       ORDER BY seq`, [sessionId, now]);
+    return r.rows.map(toAdmission);
+  }
+
+  async syncHoldsUsed(rows: { jti: string; holdsUsed: number }[]): Promise<void> {
+    if (rows.length === 0) return;
+    await this.pool.query(
+      `UPDATE waiting_room_admission a SET holds_used = v.h
+       FROM unnest($1::uuid[], $2::int[]) AS v(jti, h) WHERE a.jti = v.jti`,
+      [rows.map((x) => x.jti), rows.map((x) => x.holdsUsed)]);
+  }
+
+  async markReleased(jti: string): Promise<void> {
+    await this.pool.query(
+      `UPDATE waiting_room_admission SET released_at = now() WHERE jti = $1 AND released_at IS NULL`, [jti]);
+  }
+
+  async appendServingLog(r: { sessionId: string; activeClockMs: number; serving: number; issued: number }): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO waiting_room_serving_log (session_id, active_clock_ms, serving, issued, at)
+       VALUES ($1,$2,$3,$4, now()) ON CONFLICT (session_id, active_clock_ms) DO NOTHING`,
+      [r.sessionId, r.activeClockMs, r.serving, r.issued]);
+  }
+
+  async servingLog(sessionId: string, sinceClockMs: number): Promise<{ activeClockMs: number; serving: number }[]> {
+    const r = await this.pool.query(
+      `SELECT active_clock_ms, serving FROM waiting_room_serving_log
+       WHERE session_id = $1 AND active_clock_ms > $2 ORDER BY active_clock_ms`, [sessionId, sinceClockMs]);
+    return r.rows.map((x) => ({ activeClockMs: num(x.active_clock_ms), serving: num(x.serving) }));
+  }
+
+  async latestServing(sessionId: string): Promise<{ serving: number; issued: number; activeClockMs: number } | null> {
+    const r = await this.pool.query(
+      `SELECT active_clock_ms, serving, issued FROM waiting_room_serving_log
+       WHERE session_id = $1 ORDER BY active_clock_ms DESC LIMIT 1`, [sessionId]);
+    const x = r.rows[0];
+    return x ? { serving: num(x.serving), issued: num(x.issued), activeClockMs: num(x.active_clock_ms) } : null;
+  }
+
+  async ticket(sessionId: string, cid: string): Promise<TicketRow | null> {
+    const r = await this.pool.query(
+      `SELECT * FROM waiting_room_ticket WHERE session_id = $1 AND customer_id = $2`, [sessionId, cid]);
+    return r.rows[0] ? toTicket(r.rows[0]) : null;
+  }
+
+  /** Keyset-paginated by customer_id, 5,000 rows per batch. */
+  async *ticketsForRestore(sessionId: string): AsyncIterable<TicketRow[]> {
+    let after: string | null = null;
+    for (;;) {
+      const r: { rows: any[] } = await this.pool.query(
+        `SELECT * FROM waiting_room_ticket
+         WHERE session_id = $1 AND ($2::uuid IS NULL OR customer_id > $2::uuid)
+         ORDER BY customer_id LIMIT $3`, [sessionId, after, RESTORE_BATCH]);
+      if (r.rows.length === 0) return;
+      yield r.rows.map(toTicket);
+      if (r.rows.length < RESTORE_BATCH) return;
+      after = r.rows[r.rows.length - 1].customer_id as string;
+    }
+  }
+
+  /** Idempotent; an older `updated_at` never overwrites a newer row. */
+  async upsertTicketsSync(sessionId: string, rows: TicketRow[]): Promise<void> {
+    if (rows.length === 0) return;
+    await this.pool.query(
+      `INSERT INTO waiting_room_ticket
+         (session_id, customer_id, seq, status, first_try_at_clock, joined_at, updated_at, client_ip, device_hash)
+       SELECT $1::uuid, t.* FROM unnest(
+         $2::uuid[], $3::bigint[], $4::text[], $5::bigint[], $6::timestamptz[], $7::timestamptz[], $8::inet[], $9::text[]
+       ) AS t(customer_id, seq, status, first_try_at_clock, joined_at, updated_at, client_ip, device_hash)
+       ON CONFLICT (session_id, customer_id) DO UPDATE SET
+         seq = EXCLUDED.seq, status = EXCLUDED.status, first_try_at_clock = EXCLUDED.first_try_at_clock,
+         updated_at = EXCLUDED.updated_at, client_ip = EXCLUDED.client_ip, device_hash = EXCLUDED.device_hash
+       WHERE waiting_room_ticket.updated_at <= EXCLUDED.updated_at`,
+      [sessionId,
+        rows.map((r) => r.customerId), rows.map((r) => r.seq), rows.map((r) => r.status),
+        rows.map((r) => r.firstTryAtClock), rows.map((r) => r.joinedAt), rows.map((r) => r.updatedAt),
+        rows.map((r) => r.clientIp), rows.map((r) => r.deviceHash)]);
+  }
+
+  /** Latest batch of the session (highest batch_no), or null. */
+  async openBatch(sessionId: string): Promise<OpenBatchRow | null> {
+    const r = await this.pool.query(
+      `SELECT * FROM waiting_room_open_batch WHERE session_id = $1 ORDER BY batch_no DESC LIMIT 1`, [sessionId]);
+    return r.rows[0] ? toBatch(r.rows[0]) : null;
+  }
+
+  /** First reservation wins; always returns the stored row. */
+  async reserveOpenBatch(b: OpenBatchRow): Promise<OpenBatchRow> {
+    await this.pool.query(
+      `INSERT INTO waiting_room_open_batch (session_id, batch_no, base_seq, size, seed, status)
+       VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (session_id, batch_no) DO NOTHING`,
+      [b.sessionId, b.batchNo, b.baseSeq, b.size, b.seed, b.status]);
+    const r = await this.pool.query(
+      `SELECT * FROM waiting_room_open_batch WHERE session_id = $1 AND batch_no = $2`, [b.sessionId, b.batchNo]);
+    return toBatch(r.rows[0]);
+  }
+
+  async markOpenBatchAssigned(sessionId: string, batchNo: number): Promise<void> {
+    await this.pool.query(
+      `UPDATE waiting_room_open_batch SET status = 'ASSIGNED' WHERE session_id = $1 AND batch_no = $2`,
+      [sessionId, batchNo]);
+  }
+
+  async audit(actor: string, action: string, target: string, details: object): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO audit_log (id, actor, action, target, details) VALUES ($1,$2,$3,$4,$5)`,
+      [randomUUID(), actor, action, target, JSON.stringify(details)]);
+  }
+}
