@@ -18,6 +18,8 @@ export interface SessionRow {
   redeemWindowS: number;
   autoBrake: boolean;
   hardPause: boolean;
+  /** Set by an admin `resume`; the sync clears an automatic hard-pause only when this is newer (Task 10). */
+  hardPauseClearedAt: Date | null;
   requirePhoneVerified: boolean;
   turnstileMode: 'managed' | 'strict';
   messageVi: string | null;

@@ -16,9 +16,9 @@
     "typecheck": "turbo run typecheck",
     "db:migrate": "pnpm -F @dticket/db migrate",
     "keys:dev": "tsx tools/dev/keys-dev.ts",
-    "dev:failover": "echo 'not yet implemented (later task)' && exit 1",
-    "dev:order-paid": "echo 'not yet implemented (later task)' && exit 1",
-    "dev:seed-session": "tsx tools/dev/seed-session.ts",
+    "dev:failover": "tsx --env-file-if-exists=.env.example --env-file-if-exists=.env --env-file-if-exists=.env.local tools/dev/failover.ts",
+    "dev:order-paid": "tsx --env-file-if-exists=.env.example --env-file-if-exists=.env --env-file-if-exists=.env.local tools/dev/order-paid.ts",
+    "dev:seed-session": "tsx --env-file-if-exists=.env.example --env-file-if-exists=.env --env-file-if-exists=.env.local tools/dev/seed-session.ts",
     "e2e": "echo 'not yet implemented (later task)' && exit 1",
     "load": "echo 'not yet implemented (later task)' && exit 1"
   },

@@ -7,6 +7,7 @@ import type { Entry, PendingAdmission, RedeemOutcome, WrCfg } from '../redis/sto
 import { recovering, wrError, ApiError } from './api-error.js';
 import { BacklogEstimator } from './backlog.js';
 import { consoleLog, type HttpDeps } from './deps.js';
+import type { FlagRecorder } from './flag-recorder.js';
 import { ticketCookie, type Caller } from './request.js';
 
 export const POLL_AFTER_MS = 3000;
@@ -50,7 +51,7 @@ export class QueueService {
   private readonly k;
   private readonly backlog: BacklogEstimator;
 
-  constructor(private readonly d: HttpDeps) {
+  constructor(private readonly d: HttpDeps, private readonly flags?: FlagRecorder) {
     this.log = d.log ?? consoleLog;
     this.k = wrKeys(d.qid);
     this.backlog = new BacklogEstimator(d.store);
@@ -91,6 +92,12 @@ export class QueueService {
   // ---------- POST /wr/v1/join (§7.2) ----------
 
   async join(cfg: WrCfg, who: Caller, body: Record<string, unknown>): Promise<JoinResult> {
+    const r = await this.joinOnce(cfg, who, body);
+    this.flag(() => this.flags?.onJoin(cfg, who));
+    return r;
+  }
+
+  private async joinOnce(cfg: WrCfg, who: Caller, body: Record<string, unknown>): Promise<JoinResult> {
     await this.rateLimitJoin(who.cid);
     // step 2 up front from cfg (cheap, and before the identity/turnstile calls); the Lua re-checks it
     if (cfg.state === 'OFF' || cfg.state === 'DRAINING' || cfg.state === 'RECOVERING') throw stateError(cfg.state);
@@ -175,7 +182,9 @@ export class QueueService {
       && !(await this.d.adapters.turnstile.verify(asString(body.turnstileToken), 'wr-redeem', who.ip ?? ''))) {
       throw wrError('BOT_CHECK_FAILED');
     }
-    return this.redeemOnce(cfg, who, t, false);
+    const r = await this.redeemOnce(cfg, who, t, false);
+    this.flag(() => this.flags?.onRedeem(cfg, who, t.seq as number));
+    return r;
   }
 
   private async redeemOnce(cfg: WrCfg, who: Caller, t: TicketPayload, healed: boolean): Promise<RedeemResult> {
@@ -363,12 +372,15 @@ export class QueueService {
   // ---------- GET /wr/v1/me (§7.4) ----------
 
   async me(cfg: WrCfg, who: Caller, tickets: unknown[]): Promise<EntryView> {
+    // revoked is final for the session (§4.3): no ticket, no admission
+    if (await this.d.store.cidRevoked(who.cid)) throw wrError('WR_REVOKED');
     let e = await this.d.store.getEntry(who.cid);
     if (!e) {
       const t = tickets.map((x) => this.validTicket(x, who.cid, cfg)).find((x) => x !== null);
       e = await this.restore(cfg, who.cid, t?.seq ?? null);
     }
     if (!e) throw wrError('WR_TICKET_EXPIRED', { reason: 'NO_ENTRY' }, { status: 404 });
+    if (e.status === 'REVOKED') throw wrError('WR_REVOKED');
     const live = e.status === 'ADMITTED' && e.admExp !== null && e.admExp > Date.now();
     return {
       ticket: this.signTicketFor(cfg, who.cid, e.seq),
@@ -387,6 +399,15 @@ export class QueueService {
   }
 
   // ---------- helpers ----------
+
+  /** §8.2 flagging is detached and best effort: it must never fail or slow the request. */
+  private flag(fn: () => void): void {
+    try {
+      fn();
+    } catch (err) {
+      this.log.warn('flag recorder failed', { err });
+    }
+  }
 
   /** EntryRestorer; a PG failure means we cannot tell → 503, never "new customer". */
   private async restore(cfg: WrCfg, cid: string, ticketSeq: number | null): Promise<Entry | null> {

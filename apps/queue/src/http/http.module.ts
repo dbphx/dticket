@@ -3,7 +3,10 @@ import { Module, type DynamicModule, type Type } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { consoleLog, HTTP_DEPS, type HttpDeps } from './deps.js';
+import { AdminService } from '../admin/admin.service.js';
+import { AdminRoutes } from './admin.routes.js';
 import { ErrorFilter } from './error-filter.js';
+import { FlagRecorder } from './flag-recorder.js';
 import { DevInternalRoutes, InternalRoutes } from './internal.routes.js';
 import { QueueRoutes } from './queue.routes.js';
 import { QueueService } from './queue.service.js';
@@ -17,14 +20,22 @@ export type { HttpDeps } from './deps.js';
 @Module({})
 export class HttpModule {
   static forRoot(deps: HttpDeps): DynamicModule {
-    const controllers: Type[] = [StatusRoutes, QueueRoutes, InternalRoutes];
+    // AdminRoutes: deliberate deviation from spec 06 §7.7 (which puts admin on `api`); the logic lives in
+    // AdminService so it can move there later.
+    const controllers: Type[] = [StatusRoutes, QueueRoutes, InternalRoutes, AdminRoutes];
     if (deps.nodeEnv !== 'production') controllers.push(DevInternalRoutes);
     return {
       module: HttpModule,
       controllers,
       providers: [
         { provide: HTTP_DEPS, useValue: deps },
-        { provide: QueueService, useFactory: (d: HttpDeps) => new QueueService(d), inject: [HTTP_DEPS] },
+        FlagRecorder,
+        { provide: QueueService, useFactory: (d: HttpDeps, f: FlagRecorder) => new QueueService(d, f), inject: [HTTP_DEPS, FlagRecorder] },
+        {
+          provide: AdminService,
+          useFactory: (d: HttpDeps) => new AdminService({ repo: d.repo, store: d.store, qid: d.qid, log: d.log }),
+          inject: [HTTP_DEPS],
+        },
         { provide: StatusService, useFactory: (d: HttpDeps) => new StatusService(d), inject: [HTTP_DEPS] },
         WriterLifecycle,
       ],

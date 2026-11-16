@@ -11,7 +11,7 @@ export function defaultCfg(over: Partial<WrCfg> = {}): WrCfg {
     rate: 70, burst: 140, maxActive: 21000, holdRate: 150, holdBudget: 6,
     admissionTtlS: 900, redeemWindowS: 600, brakeFactor: 1, hardPause: false, autoBrake: true,
     requirePhoneVerified: true, turnstileMode: 'managed', messageVi: null, messageEn: null,
-    opensAt: 1_763_640_000_000, prequeueAt: 1_763_639_100_000, closesAt: null,
+    opensAt: 1_763_640_000_000, prequeueAt: 1_763_639_100_000, closesAt: null, autoHardPausedAt: null,
     ...over,
   };
 }

@@ -38,6 +38,11 @@ export interface ControllerDeps {
   qid?: string;
   leaderTtlMs?: number;
   intervalMs?: number;
+  /**
+   * Started/stopped with the controller (e.g. OrderConsumer, §7.6). They run in this process and gate
+   * themselves on `isLeader`.
+   */
+  sidecars?: { start(): void; stop(): Promise<void> }[];
 }
 
 export interface TickReport {
@@ -58,6 +63,7 @@ export const SYSTEM_ACTOR = '00000000-0000-0000-0000-000000000000';
 const CEILING_LOW_WATER = 25_000;   // §5.5
 const CEILING_BLOCK = 50_000;
 const PG_OUTAGE_PAUSE_MS = 30_000;  // §9.2
+const WRITER_LAG_PAUSE_MS = 30_000; // §9.2: ticket writer (queue-http) lag
 const EVERY_N_TICKS = 5;            // brake + holdsUsed sync
 const ADVANCE_WINDOW = 30;          // ticks averaged into advancePerSec
 /** Upper bound on one tick's activeClock increment, so a stalled process never jumps the window. */
@@ -110,7 +116,8 @@ export class Controller {
   private now = 0;
   private pgDownSince: number | null = null;
   private pgWriteFailed = false;
-  private autoPausePending: { sessionId: string; failingSinceMs: number; pausedAtMs: number } | null = null;
+  private autoPausePending: { sessionId: string; pausedAtMs: number; details: Record<string, unknown> } | null = null;
+  private readonly sidecars: { start(): void; stop(): Promise<void> }[];
 
   constructor(d: ControllerDeps) {
     this.store = d.store;
@@ -125,6 +132,12 @@ export class Controller {
     this.intervalMs = d.intervalMs ?? 1_000;
     this.id = d.id ?? defaultLeaderId();
     this.lock = new LeaderLock(d.store, this.id, d.leaderTtlMs ?? LEADER_TTL_MS);
+    this.sidecars = d.sidecars ?? [];
+  }
+
+  /** True while this instance holds the leader lock (as of its last tick). */
+  get isLeader(): boolean {
+    return this.lock.isHeld;
   }
 
   // ---------- loop ----------
@@ -135,6 +148,7 @@ export class Controller {
     const gen = ++this.loopGen;
     this.nextAt = performance.now();
     this.schedule(gen, 0);
+    for (const s of this.sidecars) s.start();
   }
 
   async stop(): Promise<void> {
@@ -144,7 +158,7 @@ export class Controller {
     this.timer = null;
     this.leaderAbort?.abort();
     this.leaderAbort = null;
-    await this.inflight;
+    await Promise.all([this.inflight, ...this.sidecars.map((s) => s.stop())]);
   }
 
   private schedule(gen: number, delayMs: number): void {
@@ -220,6 +234,7 @@ export class Controller {
 
     // 3. version sync
     if (session === null) {
+      await this.endIfPgEnded();
       await this.store.writeStatus(this.id, JSON.stringify(buildOffStatus(now, this.qid)));
       this.pushStep(0);
       return { leader: true, state: 'OFF', step: 0, serving: 0, issued: 0, brakeFactor: 1 };
@@ -229,6 +244,8 @@ export class Controller {
       cfg = await this.syncCfg(cfg, session);
       // re-read: the opening job / admin may have moved state or gen since the snapshot above
       cfg = await this.store.readCfg();
+      // admin state changes (PG only) reach Redis through the leader's CAS transition
+      if (cfg && (await this.applyPgState(cfg, session))) cfg = await this.store.readCfg();
       if (cfg) await this.reconcilePgState(cfg, session);
     }
     if (!cfg) {
@@ -248,7 +265,8 @@ export class Controller {
     let openingTriggered = false;
     if (from === 'OFF' && session?.state === 'SCHEDULED' && now >= cfg.prequeueAt) {
       to = 'PREQUEUE'; pgState = 'PREQUEUE';
-    } else if ((from === 'PREQUEUE' && now >= cfg.opensAt) || from === 'OPENING') {
+    } else if ((from === 'PREQUEUE' && (now >= cfg.opensAt || session?.state === 'OPENING')) || from === 'OPENING') {
+      // (PG OPENING while Redis PREQUEUE = an admin `open` before opensAt)
       // The job seals the pre-queue and sets OPENING in one Lua (§6.2 step 1). Writing OPENING here first
       // would let joins take numbers below the pre-queue block. OPENING without a running job = failover.
       openingTriggered = this.triggerOpening();
@@ -310,6 +328,7 @@ export class Controller {
     if (this.leaderTicks % EVERY_N_TICKS === 0) {
       cfg = await this.updateBrake(cfg, now);
       await this.syncHoldsUsed(cfg, now);
+      cfg = await this.checkWriterLag(cfg, now);
     }
 
     // §9.2: PG unwritable ≥ 30 s → hardPause (never cleared automatically)
@@ -395,7 +414,10 @@ export class Controller {
     const version = s.updatedAt.getTime();
     const same = cfg !== null && cfg.sessionId === s.id;
     if (same && cfg.version >= version) return cfg;
-    const params = { ...sessionParams(s), hardPause: s.hardPause || this.autoPausePending !== null } satisfies CfgPatch;
+    const hardPause = this.syncedHardPause(same ? cfg : null, s);
+    const params: CfgPatch = { ...sessionParams(s), hardPause };
+    // an automatic pause ends only with it (an admin resume newer than the pause)
+    if (same && cfg.autoHardPausedAt != null && !hardPause) params.autoHardPausedAt = null;
     let next: WrCfg;
     if (same) {
       const patch: CfgPatch = s.autoBrake ? params : { ...params, brakeFactor: 1 };
@@ -403,7 +425,7 @@ export class Controller {
       next = { ...cfg, ...patch };
     } else {
       // seeding: nothing else owns this cfg yet
-      next = { ...params, state: toWrState(s.state), epoch: s.epoch, gen: cfg?.gen ?? 0, brakeFactor: 1 };
+      next = { ...sessionParams(s), hardPause, state: toWrState(s.state), epoch: s.epoch, gen: cfg?.gen ?? 0, brakeFactor: 1 };
       // a different session: the old session's keys carry no epoch, so they all go (between sessions only)
       const seeded = cfg === null
         ? await this.store.writeCfg(next, this.id)
@@ -415,6 +437,50 @@ export class Controller {
     if (!next.hardPause) this.autoHardPausedAt = null; // an admin resumed
     this.log.info('cfg synced from PG', { sessionId: s.id, version });
     return next;
+  }
+
+  /**
+   * hardPause to sync from PG. PG `hard_pause` wins when true. When false, an automatic hard-pause in Redis
+   * (`autoHardPausedAt`) is kept unless PG holds an admin resume (`hard_pause_cleared_at`) newer than it:
+   * an unrelated admin edit, or an auto-pause a dead leader never persisted, must not silently un-pause.
+   */
+  private syncedHardPause(cfg: WrCfg | null, s: SessionRow): boolean {
+    if (s.hardPause || this.autoPausePending !== null) return true;
+    if (!cfg || !cfg.hardPause || cfg.autoHardPausedAt == null) return false;
+    const cleared = s.hardPauseClearedAt?.getTime() ?? null;
+    return !(cleared !== null && cleared > cfg.autoHardPausedAt);
+  }
+
+  /**
+   * Admin actions write PG `state` only (Task 10). The allowed directions reach Redis through the
+   * leader-gated CAS: OFF → PREQUEUE (open-prequeue; or `open` from SCHEDULED, the opening job follows on
+   * the next tick), ACTIVE ⇄ PAUSED, ACTIVE/PAUSED → DRAINING. PREQUEUE → OPENING belongs to the opening
+   * job (step 5), → ENDED to endIfPgEnded. Anything else is left to the controller's own transitions.
+   */
+  private async applyPgState(cfg: WrCfg, s: SessionRow): Promise<boolean> {
+    if (cfg.sessionId !== s.id) return false;
+    const from = cfg.state;
+    let to: WrState | null = null;
+    if (from === 'OFF' && (s.state === 'PREQUEUE' || s.state === 'OPENING')) to = 'PREQUEUE';
+    else if (from === 'ACTIVE' && s.state === 'PAUSED') to = 'PAUSED';
+    else if (from === 'PAUSED' && s.state === 'ACTIVE') to = 'ACTIVE';
+    else if ((from === 'ACTIVE' || from === 'PAUSED') && s.state === 'DRAINING') to = 'DRAINING';
+    if (!to) return false;
+    if (!(await this.store.transition(this.id, from, to))) return false;
+    this.log.info('state applied from PG (admin)', { from, to, sessionId: s.id });
+    return true;
+  }
+
+  /** No live session in PG: if Redis still runs a session PG has ENDED (admin `end`), CAS it to OFF. */
+  private async endIfPgEnded(): Promise<void> {
+    const cfg = await this.store.readCfg();
+    if (!cfg || cfg.state === 'OFF' || !cfg.sessionId) return;
+    const sid = cfg.sessionId;
+    const row = await this.pgRead(() => this.repo.sessionById(sid));
+    if (row?.state !== 'ENDED') return;
+    if (await this.store.transition(this.id, cfg.state, 'OFF')) {
+      this.log.info('session ended in PG: Redis state OFF', { from: cfg.state, sessionId: sid });
+    }
   }
 
   /** §6.3 */
@@ -453,6 +519,10 @@ export class Controller {
     if (!(await this.store.patchCfg(this.id, { brakeFactor: factor }))) return cfg;
     const next = { ...cfg, brakeFactor: factor };
     this.log.warn('brakeFactor changed', { from: cfg.brakeFactor, to: factor });
+    // §11.3: the report lists brake events (best effort; a failure feeds the PG outage streak)
+    const sid = cfg.sessionId;
+    const details = { from: cfg.brakeFactor, to: factor, autoBrake: cfg.autoBrake };
+    if (sid) await this.pgWrite(() => this.repo.audit(SYSTEM_ACTOR, 'WR_BRAKE', sid, details));
     return next;
   }
 
@@ -500,21 +570,48 @@ export class Controller {
 
   private async checkPgOutage(cfg: WrCfg, now: number): Promise<WrCfg> {
     if (this.pgDownSince === null || !this.pgWriteFailed || now - this.pgDownSince < PG_OUTAGE_PAUSE_MS) return cfg;
-    if (cfg.hardPause) return cfg;
-    if (!(await this.store.patchCfg(this.id, { hardPause: true }))) return cfg;
-    const next = { ...cfg, hardPause: true };
-    this.autoHardPausedAt = now;
-    this.autoPausePending = { sessionId: cfg.sessionId, failingSinceMs: this.pgDownSince, pausedAtMs: now };
-    this.log.error('PG unwritable for 30 s: hardPause set (P1); resume is manual', { failingSinceMs: this.pgDownSince });
+    const failingSinceMs = this.pgDownSince;
+    const next = await this.autoHardPause(cfg, now, { reason: 'PG_UNWRITABLE', failingSinceMs });
+    if (next !== cfg) this.log.error('PG unwritable for 30 s: hardPause set (P1); resume is manual', { failingSinceMs });
     return next;
+  }
+
+  /** §9.2: the ticket writers (queue-http, `wr:{qid}:writerLag`) are > 30 s behind → same auto hard-pause. */
+  private async checkWriterLag(cfg: WrCfg, now: number): Promise<WrCfg> {
+    if (cfg.hardPause || cfg.state === 'OFF') return cfg;
+    let lag: number;
+    try {
+      lag = await this.store.maxWriterLagMs();
+    } catch (err) {
+      this.log.warn('writer lag read failed', { err });
+      return cfg;
+    }
+    if (lag <= WRITER_LAG_PAUSE_MS) return cfg;
+    const next = await this.autoHardPause(cfg, now, { reason: 'WRITER_LAG', writerLagMs: lag });
+    if (next !== cfg) this.log.error('ticket writer lag > 30 s: hardPause set (P1); resume is manual', { writerLagMs: lag });
+    return next;
+  }
+
+  /**
+   * hardPause + autoHardPausedAt in Redis (patchCfg); the PG write and its audit stay pending until PG
+   * accepts them (flushAutoPause). Never cleared automatically: only an admin resume newer than
+   * `autoHardPausedAt` clears it (syncedHardPause).
+   */
+  private async autoHardPause(cfg: WrCfg, now: number, details: Record<string, unknown>): Promise<WrCfg> {
+    if (cfg.hardPause) return cfg;
+    if (!(await this.store.patchCfg(this.id, { hardPause: true, autoHardPausedAt: now }))) return cfg;
+    this.autoHardPausedAt = now;
+    this.autoPausePending = { sessionId: cfg.sessionId, pausedAtMs: now, details };
+    return { ...cfg, hardPause: true, autoHardPausedAt: now };
   }
 
   /** Persist the automatic hardPause and its audit once PG accepts writes again. */
   private async flushAutoPause(): Promise<void> {
     const p = this.autoPausePending;
     if (!p) return;
-    if (!(await this.pgWrite(() => this.repo.setHardPause(p.sessionId, true)))) return;
-    const details = { reason: 'PG_UNWRITABLE', failingSinceMs: p.failingSinceMs, pausedAtMs: p.pausedAtMs, leaderId: this.id };
+    // conditional: an admin resume newer than the pause wins over this late write
+    if (!(await this.pgWrite(() => this.repo.persistAutoHardPause(p.sessionId, new Date(p.pausedAtMs))))) return;
+    const details = { ...p.details, pausedAtMs: p.pausedAtMs, leaderId: this.id };
     if (!(await this.pgWrite(() => this.repo.audit(SYSTEM_ACTOR, 'WR_AUTO_HARD_PAUSE', p.sessionId, details)))) return;
     this.autoPausePending = null;
     this.log.info('auto hardPause persisted and audited', details);

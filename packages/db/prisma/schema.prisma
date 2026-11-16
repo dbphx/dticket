@@ -24,6 +24,7 @@ model WaitingRoomSession {
   redeemWindowS        Int       @default(600) @map("redeem_window_s")
   autoBrake            Boolean   @default(true) @map("auto_brake")
   hardPause            Boolean   @default(false) @map("hard_pause")
+  hardPauseClearedAt   DateTime? @map("hard_pause_cleared_at") @db.Timestamptz(6)
   requirePhoneVerified Boolean   @default(true) @map("require_phone_verified")
   turnstileMode        String    @default("managed") @map("turnstile_mode")
   messageVi            String?   @map("message_vi")
@@ -121,6 +122,8 @@ model WaitingRoomFlag {
   status     String   @default("OPEN")
   createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
+  @@unique([sessionId, customerId, rule], map: "wrf_one_per_rule")
+  @@index([sessionId, status], map: "wrf_session_status")
   @@map("waiting_room_flag")
 }
 
@@ -131,6 +134,7 @@ model Outbox {
   payload   Json
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
+  @@index([type, createdAt, id], map: "outbox_type_created")
   @@map("outbox")
 }
 
@@ -150,5 +154,6 @@ model AuditLog {
   details   Json
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
+  @@index([target, createdAt], map: "audit_log_target")
   @@map("audit_log")
 }

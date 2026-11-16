@@ -6,8 +6,8 @@ export const WRITER_LAG_TTL_S = 30;
 
 /**
  * The http role owns the TicketWriter: started on bootstrap, stopped with a final flush on close.
- * Publishes its lag to `wr:{qid}:writerLag` (HASH {instanceId: lagMs}, TTL 30 s) for the auto-pause a
- * later task wires up (§9.2).
+ * Publishes its lag to `wr:{qid}:writerLag` (HASH {instanceId: 'lagMs:publishedAtMs'}, TTL 30 s); the
+ * controller hard-pauses when the freshest max exceeds 30 s (§9.2).
  */
 @Injectable()
 export class WriterLifecycle implements OnApplicationBootstrap, OnApplicationShutdown {
@@ -24,7 +24,9 @@ export class WriterLifecycle implements OnApplicationBootstrap, OnApplicationShu
   async publishLag(): Promise<void> {
     const key = wrKeys(this.d.qid).writerLag;
     try {
-      await this.d.redis.multi().hset(key, this.d.instanceId, String(this.d.writer.lagMs())).expire(key, WRITER_LAG_TTL_S).exec();
+      // `lagMs:publishedAtMs`: the controller ignores fields an instance stopped refreshing (store.maxWriterLagMs)
+      const value = `${this.d.writer.lagMs()}:${Date.now()}`;
+      await this.d.redis.multi().hset(key, this.d.instanceId, value).expire(key, WRITER_LAG_TTL_S).exec();
     } catch (err) {
       (this.d.log ?? consoleLog).warn('writer lag publish failed', { err });
     }

@@ -514,8 +514,9 @@ describe('ticket writer lifecycle', () => {
     const t = await token(e);
     expect((await join(t.auth)).statusCode).toBe(200);
     await new Promise((res) => setTimeout(res, 150));
-    const lag = await e.r.redis.hget('wr:main:writerLag', 'http-test');
-    expect(Number(lag)).toBeGreaterThanOrEqual(0);
+    const [lag, at] = (await e.r.redis.hget('wr:main:writerLag', 'http-test'))!.split(':').map(Number);
+    expect(lag).toBeGreaterThanOrEqual(0);
+    expect(Math.abs(Date.now() - at!)).toBeLessThan(5_000);
     const ttl = await e.r.redis.ttl('wr:main:writerLag');
     expect(ttl).toBeGreaterThan(0);
     expect(ttl).toBeLessThanOrEqual(30);

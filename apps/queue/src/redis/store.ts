@@ -52,6 +52,11 @@ export interface WrCfg {
   autoBrake: boolean;
   requirePhoneVerified: boolean; turnstileMode: 'managed' | 'strict'; messageVi: string | null; messageEn: string | null;
   opensAt: number; prequeueAt: number; closesAt: number | null;
+  /**
+   * Clock ms of an automatic hard-pause (PG outage / writer lag, §9.2); null/absent = none. The version
+   * sync keeps hardPause while this is set, unless PG `hard_pause_cleared_at` (an admin resume) is newer.
+   */
+  autoHardPausedAt?: number | null;
 }
 
 export type StatsField = 'joins' | 'called' | 'redeems' | 'redeem429' | 'abandons' | 'holds' | 'hold429';
@@ -75,6 +80,10 @@ function patchToFlat(p: CfgPatch): string[] {
 export interface Counters { issued: number; serving: number; ceiling: number; activeClock: number; activeCount: number }
 
 export const ENTRY_TTL_S = 86_400;
+/** A writerLag field not refreshed for this long belongs to an instance that stopped publishing. */
+export const WRITER_LAG_STALE_MS = 30_000;
+/** rvc:{cid} lifetime (§7.7): longer than any session's tail. */
+export const RVC_TTL_MS = 86_400_000;
 /** A failover event nobody consumed (no live session) goes stale after 10 min. */
 const FAILOVER_EVENT_TTL_S = 600;
 
@@ -116,6 +125,7 @@ export function cfgToHash(c: WrCfg): Record<string, string> {
     requirePhoneVerified: c.requirePhoneVerified ? '1' : '0', turnstileMode: c.turnstileMode,
     messageVi: optStr(c.messageVi), messageEn: optStr(c.messageEn),
     opensAt: String(c.opensAt), prequeueAt: String(c.prequeueAt), closesAt: optNum(c.closesAt),
+    autoHardPausedAt: optNum(c.autoHardPausedAt ?? null),
   };
 }
 
@@ -129,6 +139,7 @@ export function hashToCfg(h: Record<string, string>): WrCfg {
     turnstileMode: h.turnstileMode === 'strict' ? 'strict' : 'managed',
     messageVi: parseOptStr(h.messageVi), messageEn: parseOptStr(h.messageEn),
     opensAt: n('opensAt'), prequeueAt: n('prequeueAt'), closesAt: parseOptNum(h.closesAt),
+    autoHardPausedAt: parseOptNum(h.autoHardPausedAt),
   };
 }
 
@@ -202,6 +213,9 @@ const SCRIPTS = {
   wrCompareDel: { file: 'compare_del', keys: 1 },
   wrSettleAdmission: { file: 'settle_admission', keys: 2 },
   wrReleaseReservation: { file: 'release_reservation', keys: 2 },
+  // Task 10: admin revoke and the order consumer (non-leader: the customer's own keys only)
+  wrRevokeCustomer: { file: 'revoke_customer', keys: 4 },
+  wrReleaseActive: { file: 'release_active', keys: 2 },
 } as const;
 type ScriptName = keyof typeof SCRIPTS;
 const SCRIPT_SOURCE = Object.fromEntries(
@@ -441,6 +455,55 @@ export class WrStore {
       if (status === null || status === undefined) return null;
       return { jti: jti ? jti : null, holdsUsed: Number(holds || 0) };
     });
+  }
+
+  // ---------- admin / order consumer (Task 10) ----------
+
+  /**
+   * §7.7 revoke, Redis half (PG first). rvc:{cid} 24 h, entry REVOKED, the entry's jti and `jtis` (the
+   * customer's live admissions in PG) out of `active` with rv:{jti} for their remaining lifetime.
+   */
+  async revokeCustomer(cid: string, jtis: { jti: string; ttlMs: number }[]): Promise<void> {
+    const k = this.k;
+    const flat = jtis.flatMap((x) => [x.jti, String(Math.max(0, Math.floor(x.ttlMs)))]);
+    await this.r.wrRevokeCustomer(k.entry(cid), k.rvCid(cid), k.active, k.pre, cid, String(RVC_TTL_MS), k.prefix, ...flat);
+  }
+
+  /** §7.6 order.paid: ZREM active jti, only while e:{cid}.jti is that jti. */
+  async releaseActive(cid: string, jti: string): Promise<boolean> {
+    return (await this.r.wrReleaseActive(this.k.entry(cid), this.k.active, jti)) === 1;
+  }
+
+  /**
+   * Max ticket-writer lag over the http instances (0 when none). Fields are `lagMs:publishedAtMs`
+   * (WriterLifecycle); one older than `staleMs` is ignored: the hash TTL is refreshed by every live
+   * publisher, so a dead instance's last report would otherwise count forever.
+   */
+  async maxWriterLagMs(nowMs: number = Date.now(), staleMs = WRITER_LAG_STALE_MS): Promise<number> {
+    const h = await this.r.hgetall(this.k.writerLag);
+    let max = 0;
+    for (const v of Object.values(h)) {
+      const [lag, at] = v.split(':').map(Number);
+      if (!Number.isFinite(lag) || !Number.isFinite(at) || nowMs - at! > staleMs) continue;
+      max = Math.max(max, lag!);
+    }
+    return max;
+  }
+
+  /** Sum of one stats:{sec} field (e.g. 'statusOrigin', written outside Lua) for sec in [fromSec, toSec]. */
+  async statsFieldWindow(field: string, fromSec: number, toSec: number): Promise<number> {
+    if (toSec < fromSec) return 0;
+    const p = this.r.pipeline();
+    for (let s = fromSec; s <= toSec; s++) p.hget(this.k.stats(s), field);
+    const res = (await p.exec()) ?? [];
+    return res.reduce((sum, [err, v]) => {
+      if (err) throw err;
+      return sum + (v === null ? 0 : Number(v));
+    }, 0);
+  }
+
+  async preCount(): Promise<number> {
+    return this.r.scard(this.k.pre);
   }
 
   // ---------- failover bridge (Task 9, §9.1) ----------

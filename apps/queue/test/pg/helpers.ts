@@ -24,7 +24,7 @@ export async function truncateAll(pool: Pool): Promise<void> {
   await pool.query(
     `TRUNCATE waiting_room_ticket, waiting_room_admission, waiting_room_revocation,
       waiting_room_serving_log, waiting_room_open_batch, waiting_room_flag, audit_log,
-      waiting_room_session CASCADE`,
+      outbox, waiting_room_outbox_cursor, waiting_room_session CASCADE`,
   );
 }
 

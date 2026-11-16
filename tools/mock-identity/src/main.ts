@@ -32,9 +32,14 @@ export async function buildMockIdentity(opts: MockIdentityOpts = {}) {
   });
 
   app.post('/dev/token', async (req) => {
-    const b = (req.body ?? {}) as { customerId?: string; phoneVerified?: boolean; blocked?: boolean };
+    const b = (req.body ?? {}) as { customerId?: string; phoneVerified?: boolean; blocked?: boolean; accountCreatedAt?: number };
     const customerId = typeof b.customerId === 'string' && b.customerId ? b.customerId : uuidv7();
-    const accessToken = await new SignJWT({ phone_verified: b.phoneVerified ?? true, blocked: b.blocked ?? false })
+    const claims: Record<string, unknown> = { phone_verified: b.phoneVerified ?? true, blocked: b.blocked ?? false };
+    // account age (seconds since epoch) for the waiting room's NEW_ACCOUNT_BURST rule; omitted = unknown
+    if (typeof b.accountCreatedAt === 'number' && Number.isFinite(b.accountCreatedAt)) {
+      claims.account_created_at = Math.floor(b.accountCreatedAt);
+    }
+    const accessToken = await new SignJWT(claims)
       .setProtectedHeader({ alg: 'EdDSA', kid })
       .setIssuer(MOCK_ISSUER).setAudience(MOCK_AUDIENCE).setSubject(customerId)
       .setIssuedAt().setExpirationTime(Math.floor(Date.now() / 1000) + (opts.ttlSeconds ?? 900))

@@ -149,7 +149,8 @@ describe('advance (§6.1 steps 4, 7, 10; §6.3)', () => {
     await hn.c.tickOnce();
     expect(await e.r.redis.get(e.h.k.serving)).toBe('88');
 
-    await e.h.patchCfg({ state: 'PAUSED' });
+    // admin pause (Task 10: PG only; the sync applies it)
+    await e.pg.pool.query(`UPDATE waiting_room_session SET state = 'PAUSED', updated_at = clock_timestamp() WHERE id = $1`, [sid]);
     const p = await ticks(hn, 2);
     expect(p).toMatchObject({ state: 'PAUSED', step: 0, serving: 88 });
     expect(await e.r.redis.get(e.h.k.activeClock)).toBe('3000'); // window keeps running in PAUSED
@@ -198,7 +199,7 @@ describe('version sync (§6.1 step 3)', () => {
     await hn.c.tickOnce();
     await e.h.patchCfg({ state: 'PAUSED', gen: 4, brakeFactor: 0.5, epoch: 7 });
     await e.pg.pool.query(
-      `UPDATE waiting_room_session SET rate = 100, message_vi = 'xin chào', burst = 500, updated_at = now() + interval '1 second' WHERE id = $1`, [sid]);
+      `UPDATE waiting_room_session SET state = 'PAUSED', rate = 100, message_vi = 'xin chào', burst = 500, updated_at = now() + interval '1 second' WHERE id = $1`, [sid]);
     await ticks(hn, 1);
     const c = await cfg();
     expect(c).toMatchObject({ state: 'PAUSED', gen: 4, brakeFactor: 0.5, rate: 100, burst: 500, maxActive: 30_000, messageVi: 'xin chào' });
@@ -351,8 +352,14 @@ describe('PG outage (§9.2)', () => {
     expect((await cfg()).hardPause).toBe(true);
     expect((await e.pg.pool.query(`SELECT count(*)::int n FROM audit_log`)).rows[0].n).toBe(1);
 
-    // an admin resume (PG hard_pause=false, newer updated_at) is honoured
+    // PG hard_pause=false alone (newer updated_at) is not a resume: the auto-pause stays (T10 safety fix)
     await e.repo.setHardPause(sid, false);
+    await ticks(hn, 1);
+    expect((await cfg()).hardPause).toBe(true);
+    // an admin resume (hard_pause_cleared_at after the pause) is honoured
+    await e.pg.pool.query(
+      `UPDATE waiting_room_session SET hard_pause_cleared_at = $2, updated_at = clock_timestamp() WHERE id = $1`,
+      [sid, new Date(hn.clock.t)]);
     await ticks(hn, 1);
     expect((await cfg()).hardPause).toBe(false);
   });
@@ -413,14 +420,16 @@ describe('concurrent cfg writers (fix round 1, Important #1)', () => {
     await hn.c.tickOnce();
     const orig = e.r.store.counters.bind(e.r.store);
     vi.spyOn(e.r.store, 'counters').mockImplementationOnce(async () => {
-      await e.r.redis.hset(e.h.k.cfg, 'state', 'PAUSED'); // admin pause, mid-tick
+      // admin pause landing mid-tick (PG, then the CAS of another tick/instance)
+      await e.pg.pool.query(`UPDATE waiting_room_session SET state = 'PAUSED' WHERE id = $1`, [sid]);
+      await e.r.redis.hset(e.h.k.cfg, 'state', 'PAUSED');
       return orig();
     });
     hn.clock.set(T0 + MIN);
     const r = await hn.c.tickOnce();
     expect(r.transitioned).toBeUndefined();
     expect((await cfg()).state).toBe('PAUSED');
-    expect((await pgSession(sid)).state).toBe('ACTIVE');
+    expect((await pgSession(sid)).state).toBe('PAUSED');
     // next tick sees PAUSED past closesAt and drains normally
     expect((await ticks(hn, 1)).transitioned).toEqual(['PAUSED', 'DRAINING']);
   });

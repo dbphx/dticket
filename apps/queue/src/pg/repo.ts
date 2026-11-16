@@ -1,19 +1,19 @@
 import { randomUUID } from 'node:crypto';
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import type { SessionState } from '@dticket/wr-core';
 import type { AdmissionRow, OpenBatchRow, SessionRow, TicketRow } from './types.js';
 
 const num = (v: unknown): number => Number(v);
 const numOrNull = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
 
-function toSession(r: any): SessionRow {
+export function toSession(r: any): SessionRow {
   return {
     id: r.id, queueId: r.queue_id, epoch: r.epoch, state: r.state,
     prequeueAt: r.prequeue_at, opensAt: r.opens_at, closesAt: r.closes_at,
     rate: r.rate, burst: r.burst, maxActive: r.max_active,
     holdRate: r.hold_rate, holdBudget: r.hold_budget,
     admissionTtlS: r.admission_ttl_s, redeemWindowS: r.redeem_window_s,
-    autoBrake: r.auto_brake, hardPause: r.hard_pause,
+    autoBrake: r.auto_brake, hardPause: r.hard_pause, hardPauseClearedAt: r.hard_pause_cleared_at ?? null,
     requirePhoneVerified: r.require_phone_verified, turnstileMode: r.turnstile_mode,
     messageVi: r.message_vi, messageEn: r.message_en,
     issuedCeiling: num(r.issued_ceiling), createdBy: r.created_by,
@@ -47,8 +47,43 @@ function toBatch(r: any): OpenBatchRow {
 
 const RESTORE_BATCH = 5000;
 
+/** Optional fields of a new session; omitted ones take the column default (NULL burst/maxActive = derived). */
+export interface NewSession {
+  prequeueAt: Date; opensAt: Date; closesAt?: Date | null; rate: number; createdBy: string; queueId?: string;
+  burst?: number | null; maxActive?: number | null; holdRate?: number; holdBudget?: number;
+  admissionTtlS?: number; redeemWindowS?: number; autoBrake?: boolean; requirePhoneVerified?: boolean;
+  turnstileMode?: 'managed' | 'strict'; messageVi?: string | null; messageEn?: string | null;
+}
+
+/** One revoked admission (rv:{jti} lives until expiresAt). */
+export interface RevokedAdmission { jti: string; customerId: string; expiresAt: Date }
+
+/** createdAt is PG text (microseconds kept; a JS Date would round them away and replay the row). */
+export interface OutboxCursor { id: string; createdAt: string }
+
 export class WrRepo {
-  constructor(private readonly pool: Pool) {}
+  constructor(readonly pool: Pool) {}
+
+  /** Runs `fn` in one transaction (BEGIN/COMMIT, ROLLBACK on throw). */
+  async tx<T>(fn: (c: PoolClient) => Promise<T>): Promise<T> {
+    const c = await this.pool.connect();
+    try {
+      await c.query('BEGIN');
+      const out = await fn(c);
+      await c.query('COMMIT');
+      return out;
+    } catch (e) {
+      await c.query('ROLLBACK').catch(() => {});
+      throw e;
+    } finally {
+      c.release();
+    }
+  }
+
+  async sessionById(id: string): Promise<SessionRow | null> {
+    const r = await this.pool.query(`SELECT * FROM waiting_room_session WHERE id = $1`, [id]);
+    return r.rows[0] ? toSession(r.rows[0]) : null;
+  }
 
   async liveSession(qid = 'main'): Promise<SessionRow | null> {
     const r = await this.pool.query(
@@ -57,18 +92,24 @@ export class WrRepo {
   }
 
   /**
-   * New SCHEDULED session with the queue's next epoch (dev seeding; Task 10's admin route will reuse it).
-   * Fails on the one-live-session unique index if a non-ENDED session exists.
+   * New SCHEDULED session with the queue's next epoch (max + 1). Fails on the one-live-session unique
+   * index (`wrs_one_live`, 23505) if a non-ENDED session exists. `c`: run inside a caller's transaction.
    */
-  async createSession(s: {
-    prequeueAt: Date; opensAt: Date; closesAt?: Date | null; rate: number; createdBy: string; queueId?: string;
-  }): Promise<SessionRow> {
-    const r = await this.pool.query(
-      `INSERT INTO waiting_room_session (id, queue_id, epoch, state, prequeue_at, opens_at, closes_at, rate, created_by)
-       SELECT $1, $2, COALESCE(max(epoch), 0) + 1, 'SCHEDULED', $3, $4, $5, $6, $7
+  async createSession(s: NewSession, c: Pick<Pool, 'query'> = this.pool): Promise<SessionRow> {
+    const r = await c.query(
+      `INSERT INTO waiting_room_session
+         (id, queue_id, epoch, state, prequeue_at, opens_at, closes_at, rate, burst, max_active,
+          hold_rate, hold_budget, admission_ttl_s, redeem_window_s, auto_brake, require_phone_verified,
+          turnstile_mode, message_vi, message_en, created_by)
+       SELECT $1, $2, COALESCE(max(epoch), 0) + 1, 'SCHEDULED', $3, $4, $5, $6, $7, $8,
+          COALESCE($9, 150), COALESCE($10, 6), COALESCE($11, 900), COALESCE($12, 600), COALESCE($13, true),
+          COALESCE($14, true), COALESCE($15, 'managed'), $16, $17, $18
        FROM waiting_room_session WHERE queue_id = $2
        RETURNING *`,
-      [randomUUID(), s.queueId ?? 'main', s.prequeueAt, s.opensAt, s.closesAt ?? null, s.rate, s.createdBy]);
+      [randomUUID(), s.queueId ?? 'main', s.prequeueAt, s.opensAt, s.closesAt ?? null, s.rate,
+        s.burst ?? null, s.maxActive ?? null, s.holdRate ?? null, s.holdBudget ?? null, s.admissionTtlS ?? null,
+        s.redeemWindowS ?? null, s.autoBrake ?? null, s.requirePhoneVerified ?? null, s.turnstileMode ?? null,
+        s.messageVi ?? null, s.messageEn ?? null, s.createdBy]);
     return toSession(r.rows[0]);
   }
 
@@ -81,6 +122,17 @@ export class WrRepo {
   async setHardPause(id: string, value: boolean): Promise<void> {
     await this.pool.query(
       `UPDATE waiting_room_session SET hard_pause = $2, updated_at = now() WHERE id = $1`, [id, value]);
+  }
+
+  /**
+   * Persists an automatic hard-pause (§9.2) unless an admin resumed after it (`hard_pause_cleared_at`
+   * newer than `pausedAt`): a flush that arrives late must not re-pause what an admin already resumed.
+   */
+  async persistAutoHardPause(id: string, pausedAt: Date): Promise<boolean> {
+    const r = await this.pool.query(
+      `UPDATE waiting_room_session SET hard_pause = true, updated_at = now()
+       WHERE id = $1 AND (hard_pause_cleared_at IS NULL OR hard_pause_cleared_at <= $2)`, [id, pausedAt]);
+    return (r.rowCount ?? 0) > 0;
   }
 
   /** Monotonic: never lowers the ceiling. */
@@ -107,27 +159,34 @@ export class WrRepo {
     return r.rows[0] ? toAdmission(r.rows[0]) : null;
   }
 
-  async revoke(sessionId: string, customerIds: string[], reason: string, by: string): Promise<void> {
-    if (customerIds.length === 0) return;
-    const c = await this.pool.connect();
-    try {
-      await c.query('BEGIN');
+  /**
+   * §7.7 revoke, PG half, one transaction: waiting_room_revocation rows, `revoked_at` on the customers'
+   * live admissions (returned, for rv:{jti}), their OPEN flags → REVOKED, and the optional audit row.
+   */
+  async revoke(
+    sessionId: string, customerIds: string[], reason: string, by: string,
+    audit?: { action: string; details: object },
+  ): Promise<RevokedAdmission[]> {
+    if (customerIds.length === 0) return [];
+    return this.tx(async (c) => {
       await c.query(
         `INSERT INTO waiting_room_revocation (session_id, customer_id, reason, by_staff)
          SELECT $1, cid, $3, $4 FROM unnest($2::uuid[]) AS cid
          ON CONFLICT (session_id, customer_id) DO NOTHING`,
         [sessionId, customerIds, reason, by]);
-      await c.query(
+      const r = await c.query(
         `UPDATE waiting_room_admission SET revoked_at = now()
-         WHERE session_id = $1 AND customer_id = ANY($2::uuid[]) AND revoked_at IS NULL`,
+         WHERE session_id = $1 AND customer_id = ANY($2::uuid[]) AND revoked_at IS NULL
+           AND released_at IS NULL AND expires_at > now()
+         RETURNING jti, customer_id, expires_at`,
         [sessionId, customerIds]);
-      await c.query('COMMIT');
-    } catch (e) {
-      await c.query('ROLLBACK').catch(() => {});
-      throw e;
-    } finally {
-      c.release();
-    }
+      await c.query(
+        `UPDATE waiting_room_flag SET status = 'REVOKED'
+         WHERE session_id = $1 AND customer_id = ANY($2::uuid[]) AND status = 'OPEN'`,
+        [sessionId, customerIds]);
+      if (audit) await this.audit(by, audit.action, sessionId, audit.details, c);
+      return r.rows.map((x) => ({ jti: x.jti, customerId: x.customer_id, expiresAt: x.expires_at }));
+    });
   }
 
   async revokedCustomers(sessionId: string): Promise<Set<string>> {
@@ -227,9 +286,27 @@ export class WrRepo {
       [rows.map((x) => x.jti), rows.map((x) => x.holdsUsed)]);
   }
 
-  async markReleased(jti: string): Promise<void> {
-    await this.pool.query(
+  async markReleased(jti: string, c: Pick<Pool, 'query'> = this.pool): Promise<void> {
+    await c.query(
       `UPDATE waiting_room_admission SET released_at = now() WHERE jti = $1 AND released_at IS NULL`, [jti]);
+  }
+
+  /** §7.6: markReleased for each jti and the consumer's outbox cursor, in one transaction. */
+  async markReleasedAndAdvance(jtis: string[], consumer: string, cursor: OutboxCursor): Promise<void> {
+    await this.tx(async (c) => {
+      for (const jti of jtis) await this.markReleased(jti, c);
+      await c.query(
+        `INSERT INTO waiting_room_outbox_cursor (consumer, last_id, last_created_at) VALUES ($1, $2, $3::timestamptz)
+         ON CONFLICT (consumer) DO UPDATE SET last_id = EXCLUDED.last_id, last_created_at = EXCLUDED.last_created_at`,
+        [consumer, cursor.id, cursor.createdAt]);
+    });
+  }
+
+  async outboxCursor(consumer: string): Promise<OutboxCursor | null> {
+    const r = await this.pool.query(
+      `SELECT last_id, last_created_at::text AS last_created_at FROM waiting_room_outbox_cursor WHERE consumer = $1`, [consumer]);
+    const x = r.rows[0];
+    return x && x.last_id ? { id: x.last_id, createdAt: x.last_created_at } : null;
   }
 
   async appendServingLog(r: { sessionId: string; activeClockMs: number; serving: number; issued: number }): Promise<void> {
@@ -323,8 +400,8 @@ export class WrRepo {
       [sessionId, batchNo]);
   }
 
-  async audit(actor: string, action: string, target: string, details: object): Promise<void> {
-    await this.pool.query(
+  async audit(actor: string, action: string, target: string, details: object, c: Pick<Pool, 'query'> = this.pool): Promise<void> {
+    await c.query(
       `INSERT INTO audit_log (id, actor, action, target, details) VALUES ($1,$2,$3,$4,$5)`,
       [randomUUID(), actor, action, target, JSON.stringify(details)]);
   }

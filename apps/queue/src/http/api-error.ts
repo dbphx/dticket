@@ -1,7 +1,7 @@
 import { HTTP_STATUS, type WrErrorCode } from '@dticket/wr-core';
 
 /** Response codes outside spec 06 §7.8. */
-export type ExtraCode = 'UNAUTHENTICATED' | 'BAD_REQUEST' | 'NOT_FOUND' | 'INTERNAL';
+export type ExtraCode = 'UNAUTHENTICATED' | 'BAD_REQUEST' | 'NOT_FOUND' | 'CONFLICT' | 'INTERNAL';
 
 const MESSAGES: Partial<Record<WrErrorCode | ExtraCode, string>> = {
   WR_OFF: 'The waiting room is not open.',
@@ -21,6 +21,7 @@ const MESSAGES: Partial<Record<WrErrorCode | ExtraCode, string>> = {
   UNAUTHENTICATED: 'Authentication required.',
   BAD_REQUEST: 'Bad request.',
   NOT_FOUND: 'Not found.',
+  CONFLICT: 'The request conflicts with the current state.',
   INTERNAL: 'Internal error.',
 };
 

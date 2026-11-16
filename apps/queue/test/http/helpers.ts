@@ -64,7 +64,9 @@ export async function makeApp(e: HttpEnv, over: Partial<HttpDeps> = {}): Promise
   return { app, deps, writer: deps.writer, metrics: adapters.metrics as DevMetrics, logs };
 }
 
-export async function token(e: HttpEnv, o: { customerId?: string; phoneVerified?: boolean; blocked?: boolean } = {}) {
+export async function token(
+  e: HttpEnv, o: { customerId?: string; phoneVerified?: boolean; blocked?: boolean; accountCreatedAt?: number } = {},
+) {
   const r = await e.identity.inject({ method: 'POST', url: '/dev/token', payload: { customerId: o.customerId ?? randomUUID(), ...o } });
   const b = r.json() as { accessToken: string; customerId: string };
   return { cid: b.customerId, auth: `Bearer ${b.accessToken}` };

@@ -47,6 +47,43 @@ describe('join (§7.2 step 5)', () => {
     expect(await ctx.redis.get(h.k.issued)).toBe('1');
   });
 
+  it('rvc key + missing entry + ticketSeq → REVOKED (branch 1 beats branch 4)', async () => {
+    await h.revokeCid('c9');
+    expect(await ctx.redis.exists(h.k.entry('c9'))).toBe(0);
+    expect(await store.join('c9', 42)).toEqual({ kind: 'REVOKED' });
+    expect(await ctx.redis.exists(h.k.entry('c9'))).toBe(0);
+  });
+
+  it('revokeCustomer (non-leader Lua): rvc 24 h, entry REVOKED, own jti out of active, rv:{jti} for its lifetime', async () => {
+    const now = Date.now();
+    await h.putEntry('c1', { seq: 3, status: 'ADMITTED', jti: 'j1', admExp: now + 300_000, admJwt: 'x' });
+    await ctx.redis.zadd(h.k.active, now + 300_000, 'j1', now + 300_000, 'j-other');
+    await ctx.redis.sadd(h.k.pre, 'c1');
+    await store.revokeCustomer('c1', [{ jti: 'j-pg', ttlMs: 120_000 }]);
+    expect((await store.getEntry('c1'))?.status).toBe('REVOKED');
+    expect(await ctx.redis.pttl(h.k.rvCid('c1'))).toBeGreaterThan(86_000_000);
+    expect(await ctx.redis.zrange(h.k.active, 0, -1)).toEqual(['j-other']);
+    const ttl1 = await ctx.redis.pttl(h.k.rvJti('j1'));
+    expect(ttl1).toBeGreaterThan(290_000);
+    expect(ttl1).toBeLessThanOrEqual(300_000);
+    expect(await ctx.redis.pttl(h.k.rvJti('j-pg'))).toBeGreaterThan(110_000);
+    expect(await ctx.redis.sismember(h.k.pre, 'c1')).toBe(0);
+    // no entry: still rvc, nothing else created
+    await store.revokeCustomer('c2', []);
+    expect(await ctx.redis.exists(h.k.entry('c2'))).toBe(0);
+    expect(await store.join('c2', null)).toEqual({ kind: 'REVOKED' });
+  });
+
+  it('releaseActive (non-leader Lua): ZREM only when e:{cid}.jti matches', async () => {
+    const now = Date.now();
+    await h.putEntry('c1', { seq: 3, status: 'ADMITTED', jti: 'j1', admExp: now + 300_000, admJwt: 'x' });
+    await ctx.redis.zadd(h.k.active, now + 300_000, 'j1', now + 300_000, 'j2');
+    expect(await store.releaseActive('c1', 'j2')).toBe(false);
+    expect(await store.releaseActive('c1', 'j1')).toBe(true);
+    expect(await ctx.redis.zrange(h.k.active, 0, -1)).toEqual(['j2']);
+    expect((await store.getEntry('c1'))?.status).toBe('ADMITTED');
+  });
+
   it('W4c: expired user rejoins and can redeem new ticket (firstTryAt cleared)', async () => {
     const a = await store.join('c1', null);
     expect(seqOf(a)).toBe(1);
