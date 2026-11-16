@@ -35,13 +35,13 @@ function onSignals(stop: () => Promise<void>): void {
 
 // http: a PG call must fail fast rather than wait silently (redeem INSERTs synchronously, and a
 // reservation older than 5 s without a PG row is treated as stranded by the next request).
-const HTTP_PG_CONNECT_TIMEOUT_MS = 3_000;
+// (connect timeout and pool size: PG_CONNECT_TIMEOUT_MS / PG_POOL_MAX, config.ts)
 const HTTP_PG_QUERY_TIMEOUT_MS = 3_000;
 
 async function runHttp(cfg: AppConfig): Promise<void> {
   const redis = createRedis(cfg.redisUrl);
   const pool = createPool(cfg.databaseUrl, {
-    connectionTimeoutMillis: HTTP_PG_CONNECT_TIMEOUT_MS, queryTimeoutMillis: HTTP_PG_QUERY_TIMEOUT_MS,
+    max: cfg.pgPoolMax, connectionTimeoutMillis: cfg.pgConnectTimeoutMs, queryTimeoutMillis: HTTP_PG_QUERY_TIMEOUT_MS,
   });
   const store = new WrStore(redis, cfg.qid);
   const repo = new WrRepo(pool);
@@ -62,7 +62,7 @@ async function runHttp(cfg: AppConfig): Promise<void> {
 
 async function runController(cfg: AppConfig): Promise<void> {
   const redis = createRedis(cfg.redisUrl);
-  const pool = createPool(cfg.databaseUrl);
+  const pool = createPool(cfg.databaseUrl, { max: cfg.pgPoolMax, connectionTimeoutMillis: cfg.pgConnectTimeoutMs });
   // mock metrics: /internal/dev/health (in queue-http) writes wr:{qid}:health, read here
   const metrics = cfg.adapters.metrics instanceof DevMetrics ? new RedisHealthMetrics(redis, cfg.qid) : cfg.adapters.metrics;
   const ctl = createController({

@@ -207,6 +207,14 @@ describe('admissions, revocations, serving log, audit', () => {
     expect(await repo.activeAdmissions(sid, new Date())).toEqual([]);
   });
 
+  it('S4: activeAdmissionHolds reads only customer_id, jti and holds_used of the live admissions', async () => {
+    const live = adm({ holdsUsed: 2 });
+    await repo.insertAdmission(live);
+    await repo.insertAdmission(adm({ seq: 4, expiresAt: new Date(Date.now() - 1000) }));
+    expect(await repo.activeAdmissionHolds(sid, new Date()))
+      .toEqual([{ customerId: live.customerId, jti: live.jti, holdsUsed: 2 }]);
+  });
+
   it('revoke marks admissions and records revocations', async () => {
     const a = adm();
     await repo.insertAdmission(a);

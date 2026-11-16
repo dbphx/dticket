@@ -75,6 +75,18 @@ describe('loadConfig', () => {
     expect(() => loadConfig({ ...env, INTERNAL_TOKEN: 'x'.repeat(32) })).toThrow(/mock/);
   });
 
+  it('S4: PG pool size and connect timeout (http default 25 / 3 s, controller 10 / none)', async () => {
+    const http = { ...base, ...(await admissionEnv()), WR_ROLE: 'http' };
+    expect(loadConfig(http)).toMatchObject({ pgPoolMax: 25, pgConnectTimeoutMs: 3_000 });
+    expect(loadConfig({ ...http, PG_POOL_MAX: '40', PG_CONNECT_TIMEOUT_MS: '1500' }))
+      .toMatchObject({ pgPoolMax: 40, pgConnectTimeoutMs: 1_500 });
+    const ctl = { DATABASE_URL: base.DATABASE_URL, REDIS_URL: base.REDIS_URL, WR_ROLE: 'controller' };
+    expect(loadConfig(ctl)).toMatchObject({ pgPoolMax: 10, pgConnectTimeoutMs: undefined });
+    expect(loadConfig({ ...ctl, PG_POOL_MAX: '5' }).pgPoolMax).toBe(5);
+    expect(() => loadConfig({ ...ctl, PG_POOL_MAX: '0' })).toThrow(/PG_POOL_MAX/);
+    expect(() => loadConfig({ ...ctl, PG_CONNECT_TIMEOUT_MS: 'x' })).toThrow(/PG_CONNECT_TIMEOUT_MS/);
+  });
+
   it('trusted proxy: 1 hop by default, CIDRs win, CloudFront header opt-in', () => {
     const env = { DATABASE_URL: base.DATABASE_URL, REDIS_URL: base.REDIS_URL, WR_ROLE: 'controller' };
     expect(loadConfig(env)).toMatchObject({ trustProxy: 1, trustCloudfrontHeader: false });

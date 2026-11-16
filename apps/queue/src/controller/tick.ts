@@ -543,7 +543,7 @@ export class Controller {
   /** §9.1: PG keeps holdsUsed within 5 s of Redis, only for the admission the entry currently holds. */
   private async syncHoldsUsed(cfg: WrCfg, now: number): Promise<void> {
     if (!cfg.sessionId) return;
-    const rows = await this.pgRead(() => this.repo.activeAdmissions(cfg.sessionId, new Date(now)));
+    const rows = await this.pgRead(() => this.repo.activeAdmissionHolds(cfg.sessionId, new Date(now)));
     if (!rows || rows.length === 0) return;
     const vals = await this.store.readEntryHoldsUsed(rows.map((r) => r.customerId));
     const changed = rows.flatMap((r, i) => {

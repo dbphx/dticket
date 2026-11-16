@@ -277,6 +277,15 @@ export class WrRepo {
     return r.rows.map(toAdmission);
   }
 
+  /** S4: the controller's 5 s holdsUsed sync needs only these columns (never the JWT). */
+  async activeAdmissionHolds(sessionId: string, now: Date): Promise<{ customerId: string; jti: string; holdsUsed: number }[]> {
+    const r = await this.pool.query(
+      `SELECT customer_id, jti, holds_used FROM waiting_room_admission
+       WHERE session_id = $1 AND expires_at > $2 AND released_at IS NULL AND revoked_at IS NULL
+       ORDER BY seq`, [sessionId, now]);
+    return r.rows.map((x) => ({ customerId: x.customer_id as string, jti: x.jti as string, holdsUsed: Number(x.holds_used) }));
+  }
+
   /** The customer's live admission, if any (join branch 4 must not hand out a second one). */
   async activeAdmissionFor(sessionId: string, cid: string, now: Date): Promise<AdmissionRow | null> {
     const r = await this.pool.query(

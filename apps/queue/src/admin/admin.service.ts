@@ -329,9 +329,17 @@ export class AdminService {
   // ---------- live (§10.1) ----------
 
   async live(id: string): Promise<LiveStats> {
-    const s = await this.sessionOr404(id);
-    const cfg = await this.store.readCfg();
-    if (!cfg || cfg.sessionId !== id) return { sessionId: id, live: false, state: s.state };
+    // S4: Redis first. When Redis runs this session the gauges are the point of /live, so a saturated
+    // PG pool only blanks pgState; otherwise PG answers (a PG outage → 503 via the error filter).
+    const cfg = z.string().uuid().safeParse(id).success ? await this.store.readCfg() : null;
+    if (!cfg || cfg.sessionId !== id) {
+      const s = await this.sessionOr404(id);
+      return { sessionId: id, live: false, state: s.state };
+    }
+    const s = await this.repo.sessionById(id).catch((err: unknown) => {
+      this.log.warn('live: PG session read failed', { err });
+      return null;
+    });
     const now = this.clock();
     const sec = Math.floor(now / 1000);
     const [c, pre, w10, w120, w60, origin, hold503, writerLagMs, flagsOpen] = await Promise.all([
@@ -353,7 +361,7 @@ export class AdminService {
     const effectiveRate = effective(cfg);
     const waiting = Math.max(0, c.issued - c.serving);
     return {
-      sessionId: id, live: true, state: cfg.state, pgState: s.state, gen: cfg.gen, version: cfg.version,
+      sessionId: id, live: true, state: cfg.state, pgState: s?.state ?? null, gen: cfg.gen, version: cfg.version,
       issued: c.issued, serving: c.serving, waiting, preCount: pre,
       joinsPerSec: per(w10.joins), calledPerSec: per(w10.called), redeemsPerSec: per(w10.redeems),
       redeem429PerSec: per(w10.redeem429), abandonsPerSec: per(w10.abandons),

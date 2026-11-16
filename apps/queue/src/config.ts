@@ -24,7 +24,16 @@ const schema = z.object({
     .optional(),
   TRUST_CLOUDFRONT_HEADER: z.enum(['true', 'false'], { errorMap: () => ({ message: 'TRUST_CLOUDFRONT_HEADER must be "true" or "false"' }) })
     .default('false'),
+  PG_POOL_MAX: z.coerce.number({ invalid_type_error: 'PG_POOL_MAX must be a number' })
+    .int('PG_POOL_MAX must be an integer').min(1, 'PG_POOL_MAX must be >= 1').optional(),
+  PG_CONNECT_TIMEOUT_MS: z.coerce.number({ invalid_type_error: 'PG_CONNECT_TIMEOUT_MS must be a number' })
+    .int('PG_CONNECT_TIMEOUT_MS must be an integer').min(1, 'PG_CONNECT_TIMEOUT_MS must be >= 1').optional(),
 });
+
+/** S4 (benchmark B2): queue-http serves the synchronous admission INSERTs, so its pool is larger. */
+const PG_POOL_MAX_DEFAULT = { http: 25, controller: 10 } as const;
+/** http: a PG call must fail fast rather than wait (see main.ts). The controller waits (no timeout). */
+const PG_CONNECT_TIMEOUT_MS_HTTP = 3_000;
 
 export interface AppConfig {
   role: 'http' | 'controller';
@@ -39,6 +48,10 @@ export interface AppConfig {
   /** Hops (TRUST_PROXY_HOPS, default 1) or CIDRs (TRUST_PROXY_CIDRS, wins when set). */
   trustProxy: number | string[];
   trustCloudfrontHeader: boolean;
+  /** PG pool size (PG_POOL_MAX; default 25 for http, 10 for the controller). */
+  pgPoolMax: number;
+  /** PG connect timeout in ms (PG_CONNECT_TIMEOUT_MS; default 3000 for http, none for the controller). */
+  pgConnectTimeoutMs: number | undefined;
   /** Admin routes on queue-http (ADMIN_ENABLED; default true outside production, false in production). */
   adminEnabled: boolean;
   adapters: Adapters;
@@ -84,6 +97,8 @@ export function loadConfig(rawEnv: Env): AppConfig {
       ? d.TRUST_PROXY_CIDRS.split(',').map((x) => x.trim()).filter(Boolean)
       : d.TRUST_PROXY_HOPS,
     trustCloudfrontHeader: d.TRUST_CLOUDFRONT_HEADER === 'true',
+    pgPoolMax: d.PG_POOL_MAX ?? PG_POOL_MAX_DEFAULT[d.WR_ROLE],
+    pgConnectTimeoutMs: d.PG_CONNECT_TIMEOUT_MS ?? (d.WR_ROLE === 'http' ? PG_CONNECT_TIMEOUT_MS_HTTP : undefined),
     adminEnabled: d.ADMIN_ENABLED ? d.ADMIN_ENABLED === 'true' : !prod,
   };
 }

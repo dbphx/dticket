@@ -18,6 +18,21 @@ export function isRedisOutage(err: unknown): boolean {
     || err.message.startsWith('Stream isn\'t writeable');
 }
 
+/** pg SQLSTATEs meaning "PG cannot serve right now" (shutdown, too many connections, starting up). */
+const PG_UNAVAILABLE_SQLSTATES = new Set(['57P01', '57P02', '57P03', '53300', '53400', '08000', '08001', '08003', '08004', '08006']);
+
+/**
+ * S4: node-postgres pool / connection failures (pool exhausted past connectionTimeoutMillis, query_timeout,
+ * dropped connection) are an outage → 503, never 500.
+ */
+export function isPgOutage(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const code = (err as { code?: unknown }).code;
+  if (typeof code === 'string' && PG_UNAVAILABLE_SQLSTATES.has(code)) return true;
+  return /^(timeout exceeded when trying to connect|Connection terminated|Query read timeout|Client has encountered a connection error)/
+    .test(err.message);
+}
+
 interface Rendered { status: number; code: string; message: string; details?: object; retryAfterS?: number; setCookie?: string }
 
 /** `{error:{code,message,details}}` for every failure (spec 06 §7.8, base spec §6). */
@@ -47,6 +62,10 @@ export class ErrorFilter implements ExceptionFilter {
     }
     if (isRedisOutage(err)) {
       this.log.warn('redis unavailable', { err: (err as Error).message });
+      return { status: 503, code: 'WR_RECOVERING', message: messageFor('WR_RECOVERING'), retryAfterS: 5 };
+    }
+    if (isPgOutage(err)) {
+      this.log.warn('postgres unavailable', { err: (err as Error).message });
       return { status: 503, code: 'WR_RECOVERING', message: messageFor('WR_RECOVERING'), retryAfterS: 5 };
     }
     if (err instanceof AuthError) return { status: 401, code: 'UNAUTHENTICATED', message: messageFor('UNAUTHENTICATED') };

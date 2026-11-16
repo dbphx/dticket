@@ -424,6 +424,22 @@ describe('live and report', () => {
     expect(r.json()).toMatchObject({ live: false, state: 'SCHEDULED' });
   });
 
+  it('S4: live reads Redis first; a PG pool timeout blanks pgState, and with no Redis cfg answers 503 (not 500)', async () => {
+    const s = await create({ rate: 100 });
+    await e.h.setCfg({ sessionId: s.id, state: 'ACTIVE', rate: 100 }, 60_000);
+    const pgDown = () => vi.spyOn(e.repo.pool, 'query').mockRejectedValue(new Error('timeout exceeded when trying to connect'));
+    pgDown();
+    const r = await api('GET', `${BASE}/${s.id}/live`);
+    expect(r.statusCode, r.body).toBe(200);
+    expect(r.json()).toMatchObject({ live: true, state: 'ACTIVE', pgState: null, flagsOpen: null });
+    vi.restoreAllMocks();
+    await e.r.redis.del(e.h.k.cfg);
+    pgDown();
+    const r2 = await api('GET', `${BASE}/${s.id}/live`);
+    expect(r2.statusCode, r2.body).toBe(503);
+    expect(r2.headers['retry-after']).toBeDefined();
+  });
+
   it('report: §11.3 from PG', async () => {
     const s = await create();
     const sid = s.id;
