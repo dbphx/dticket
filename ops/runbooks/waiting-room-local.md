@@ -1,0 +1,143 @@
+# Runbook local — Phòng chờ ảo (waiting room)
+
+> Bản local của `06-waiting-room.md` §11.2. Dùng để dựng hệ thống trên máy dev, diễn tập một đợt mở bán, mô phỏng sự cố Redis và đọc số liệu `live()`. Không thay cho runbook staging/production (CloudFront, ElastiCache, CloudWatch thật).
+> Số liệu benchmark đo trên máy local: `docs/benchmarks/2026-11-15-waiting-room-local.md`.
+
+## 1. Dựng hệ thống
+
+Có hai cách dựng. Cả hai dùng chung `docker-compose.yml` (postgres:16, redis:7, nginx giả CDN ở `:8080`).
+
+| | `pnpm dev` (phát triển) | Bench stack (load test) |
+|---|---|---|
+| Lệnh | `pnpm dev` | `pnpm load:stack` (= `tools/loadtest/wr/run-stack.sh`) |
+| Node | `tsx` (watch), log mặc định | `node <pkg>/dist/main.mjs` (bundle esbuild, `tools/loadtest/wr/build.mjs`), `LOG_LEVEL=warn` |
+| queue-http | 1 process `:3000` | 2 process `:3000`, `:3001`, nginx cân bằng tải |
+| nginx | `infra/local/nginx.conf` | `tools/loadtest/wr/nginx.bench.conf` (keepalive upstream, 40k connection, stale khi origin 5xx) |
+| Dừng | Ctrl-C, `docker compose down` | `pnpm load:stop` |
+
+Cả hai chạy `NODE_ENV=development`: production từ chối adapter mock (identity, Turnstile, metrics, staff auth) theo thiết kế.
+
+Trước lần đầu: `pnpm install`, rồi `pnpm keys:dev` (tạo khoá ký ticket/admission và khoá mock-identity vào `.env.local`; cả hai lệnh dựng đều tự gọi).
+
+Kiểm tra nhanh sau khi dựng:
+
+```bash
+curl -s localhost:8080/wr/v1/status | jq .state          # "OFF" khi chưa có session
+curl -s localhost:3000/wr/v1/.well-known/jwks.json | jq '.keys[0].kid'
+curl -s -XPOST localhost:4010/dev/token -H 'content-type: application/json' -d '{}' | jq -r .customerId
+```
+
+Cổng: mock-identity `:4010`, queue-http `:3000` (bench: thêm `:3001`), api-stub `:4020`, nginx `:8080`, PG `:5432`, Redis `:6379`. Log của bench stack nằm ở `tools/loadtest/wr/results/logs/`.
+
+## 2. Tạo và điều khiển session
+
+Admin API tạm nằm trên queue-http (chưa chuyển sang `api`), gọi **thẳng `:3000`** (nginx không proxy `/admin`), header `X-Dev-Staff: <uuid bất kỳ>`.
+
+```bash
+A=http://localhost:3000/admin/v1/waiting-room/sessions
+H=(-H 'x-dev-staff: 00000000-0000-4000-8000-000000000001' -H 'content-type: application/json')
+
+# Mỗi queue chỉ có một session đang sống: kết thúc session cũ nếu có
+curl -s "$A" "${H[@]}" | jq '.sessions[] | select(.state != "ENDED") | .id'
+curl -s -XPOST "$A/<id>/actions/end" "${H[@]}" -d '{"force":true,"reason":"reset"}'
+
+# Tạo session (giờ là ISO hoặc epoch ms). Mặc định prequeueAt = opensAt − 15 phút, rate 70, holdRate 150
+SID=$(curl -s -XPOST "$A" "${H[@]}" -d "{\"opensAt\":\"$(date -u -v+10M +%FT%TZ)\",\"rate\":70}" | jq -r .id)
+
+# Chuyển trạng thái bằng tay (không cần chờ giờ): SCHEDULED → PREQUEUE → OPENING → ACTIVE
+curl -s -XPOST "$A/$SID/actions/open-prequeue" "${H[@]}" -d '{}'
+curl -s -XPOST "$A/$SID/actions/open" "${H[@]}" -d '{}'
+
+# Đổi tham số. Đổi rate quá ±50 % phải kèm "confirm": true
+curl -s -XPATCH "$A/$SID" "${H[@]}" -d '{"rate":300,"confirm":true}'
+curl -s -XPATCH "$A/$SID" "${H[@]}" -d '{"holdRate":100,"messageVi":"Hạng GA đã hết vé."}'
+
+# pause | hard-pause | resume | drain | end
+curl -s -XPOST "$A/$SID/actions/pause" "${H[@]}" -d '{}'
+```
+
+Thay đổi ghi vào PG; controller áp vào Redis trong ≤ 1 nhịp (1 s). Muốn chắc đã áp dụng, đọc `live().state` (mục 4), không đọc PG.
+
+Có sẵn: `pnpm dev:seed-session [--replace]` tạo session mở sau 2 phút, pre-queue đã mở từ 1 phút trước.
+
+## 3. Làm khách hàng bằng tay
+
+```bash
+T=$(curl -s -XPOST localhost:4010/dev/token -H 'content-type: application/json' -d '{"phoneVerified":true}' | jq -r .accessToken)
+J=$(curl -s -XPOST localhost:8080/wr/v1/join -H "authorization: Bearer $T" -H 'content-type: application/json' -d '{"turnstileToken":"pass"}')
+echo "$J" | jq '{status, seq}'
+curl -s -XPOST localhost:8080/wr/v1/redeem -H "authorization: Bearer $T" -H 'content-type: application/json' \
+  -d "{\"ticket\":$(echo "$J" | jq .ticket)}" | jq .
+# với admission vừa nhận:
+curl -s -XPOST localhost:8080/v1/me/orders -H "authorization: Bearer $T" -H "x-admission-token: <admission>" -i
+pnpm dev:order-paid <customerId>   # giả lập 02 báo đơn đã thanh toán → giải phóng suất active
+```
+
+Trang chờ thật: `http://localhost:8080/waiting` (đăng nhập qua `localhost:4010/dev/login`).
+
+## 4. Đọc số liệu `live()`
+
+```bash
+watch -n 2 "curl -s $A/$SID/live -H 'x-dev-staff: 00000000-0000-4000-8000-000000000001' | jq '{state,gen,issued,serving,waiting,preCount,redeemsPerSec,effectiveRate,brakeFactor,backlog,activeAdmissions,holdsPerSec,holdGlobal503PerSec,statusOriginRps,writerLagMs}'"
+```
+
+| Trường | Ý nghĩa (§10.1) | Bình thường | Cần làm gì khi lệch |
+|---|---|---|---|
+| `live` | Redis đang chạy đúng session này | `true` | `false` khi Redis mất `cfg` (đang khôi phục) hoặc session khác |
+| `state`, `gen` | trạng thái trong Redis, số thế hệ | `gen` tăng khi mở cửa xong và khi khôi phục | `RECOVERING` quá 60 s: xem log controller |
+| `issued`, `serving`, `waiting`, `preCount` | số đã phát, số đang gọi, người còn chờ, nhóm vào trước | | |
+| `redeemsPerSec`, `calledPerSec`, `joinsPerSec` | trung bình 10 s | `redeemsPerSec` ≈ `effectiveRate` khi đủ người | thấp hơn nhiều: thiếu người được gọi (`backlog` nhỏ) hoặc đã chạm `maxActive` |
+| `effectiveRate`, `brakeFactor` | `rate × brakeFactor` | `brakeFactor = 1` | < 1: phanh đang giảm tốc (§6.4) |
+| `backlog`, `redeemRatio` | người đã gọi mà chưa đổi vé | ≤ `effectiveRate × 10` | |
+| `activeAdmissions`, `maxActive` | người đang trong checkout | < 90 % `maxActive` | ≥ 90 %: bước đẩy N dừng |
+| `holdsPerSec`, `holdBudget429PerSec`, `holdGlobal503PerSec` | van 2 | `holdsPerSec ≤ holdRate` | `holdGlobal503PerSec` cao kéo dài: giảm `rate` (§11.2) |
+| `statusOriginRps` | `/status` thực sự tới origin | ~1 req/s qua nginx | > 50: cache không hoạt động |
+| `writerLagMs` | độ trễ batch ghi `waiting_room_ticket` | < 2 000 ms | > 30 000 ms: controller tự `hardPause` |
+
+`GET $A/$SID/report` cho báo cáo sau đợt (§11.3), `GET $A/$SID/flags` cho cờ nghi bot.
+
+## 5. Diễn tập sự cố
+
+### Redis failover / mất dữ liệu (§9.1)
+
+```bash
+pnpm dev:failover           # chỉ gửi sự kiện FAILOVER (như SNS ElastiCache) → controller đối soát
+pnpm dev:failover --flush   # FLUSHALL Redis trước, rồi gửi sự kiện (mất dữ liệu)
+```
+
+Cần `INTERNAL_TOKEN` (có sẵn trong `.env.example`). Theo dõi `live()`: `live:false` hoặc `state: RECOVERING` → `ACTIVE` lại, `gen` tăng. Trong lúc khôi phục, queue-http trả `503 WR_RECOVERING`; `/status` vẫn ra bản cũ từ cache (bench nginx; `infra/local/nginx.conf` thì không, xem báo cáo benchmark mục bất thường). Sau đó kiểm tra PG không có admission trùng:
+
+```bash
+docker compose exec -T postgres psql -U dticket -c \
+  "SELECT customer_id, count(*) FROM waiting_room_admission WHERE session_id='$SID' GROUP BY 1 HAVING count(*) > 1;"
+```
+
+### Phanh sức khoẻ (§6.4)
+
+```bash
+# hold p95 600 ms → brakeFactor × 0.7 trong ≤ 5 s (đánh giá mỗi 5 nhịp)
+curl -s -XPOST localhost:3000/internal/dev/health -H 'content-type: application/json' -d '{"holdP95Ms":600,"pgCpu":20,"api5xxPct":0}'
+# api 5xx > 2 % → brakeFactor = 0 (dừng gọi số và đổi vé mới)
+curl -s -XPOST localhost:3000/internal/dev/health -H 'content-type: application/json' -d '{"holdP95Ms":100,"pgCpu":20,"api5xxPct":5}'
+# bình thường: tăng +0.1 mỗi 30 s. Health cũ hơn 30 s thì phanh giữ nguyên
+curl -s -XPOST localhost:3000/internal/dev/health -H 'content-type: application/json' -d '{"holdP95Ms":100,"pgCpu":20,"api5xxPct":0}'
+```
+
+Route `/internal/dev/*` chỉ có khi `NODE_ENV != production`. Ghi đè tay: `PATCH {"autoBrake": false}`.
+
+### Controller đứng
+
+`kill -STOP <pid controller>` rồi `kill -CONT`: `serving` ngừng tăng, `/status` vẫn ra (cache), không ai mất chỗ.
+
+## 6. Load test (k6)
+
+```bash
+pnpm load:stack
+pnpm load wr-steady                       # 10 000 VU poll /status (mặc định local = 1/20 staging)
+K6_VUS=2000 pnpm load wr-steady           # K6_VUS / K6_DURATION đổi quy mô
+pnpm load wr-hold-abuse
+pnpm load wr-redis-failover               # tự chạy `pnpm dev:failover --flush` ở giây 90
+pnpm load:stop
+```
+
+Kịch bản: `prequeue-storm`, `open`, `steady`, `redeem-spike`, `hold-abuse`, `brake`, `redis-failover` (§12.2). Chi tiết tham số: `tools/loadtest/wr/README.md`. Kết quả (gitignore): `tools/loadtest/wr/results/<run>.{summary.json,json.gz,analysis.json,k6.log,resources.log}`.

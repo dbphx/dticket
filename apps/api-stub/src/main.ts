@@ -18,7 +18,8 @@ export interface ApiStubDeps {
   identityJwksUrl: string;
   identityIssuer?: string;
   identityAudience?: string;
-  logger?: boolean;
+  /** Fastify logger: true = info (every request), or a level (LOG_LEVEL, e.g. the load test's `warn`). */
+  logger?: boolean | { level: string };
 }
 
 const errorBody = (code: string, message: string, details: object = {}) => ({ error: { code, message, details } });
@@ -79,7 +80,7 @@ async function run() {
   const app = await buildApiStub({
     guard,
     identityJwksUrl: env.MOCK_IDENTITY_JWKS ?? env.IDENTITY_JWKS_URL ?? 'http://localhost:4010/.well-known/jwks.json',
-    logger: true,
+    logger: env.LOG_LEVEL ? { level: env.LOG_LEVEL } : true,
   });
   await app.listen({ port: Number(env.API_STUB_PORT ?? 4020), host: env.HOST ?? '127.0.0.1' });
 }

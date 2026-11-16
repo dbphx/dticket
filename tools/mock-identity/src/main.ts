@@ -6,7 +6,8 @@ import { fileURLToPath } from 'node:url';
 export interface MockIdentityOpts {
   privateJwk?: JWK;
   kid?: string;
-  logger?: boolean;
+  /** Fastify logger: true = info (every request), or a level (LOG_LEVEL). */
+  logger?: boolean | { level: string };
   /** Token lifetime in seconds (default 900 = 15 min). Tests may pass a negative value to mint expired tokens. */
   ttlSeconds?: number;
 }
@@ -137,7 +138,7 @@ async function run() {
   const app = await buildMockIdentity({
     privateJwk: raw ? (JSON.parse(raw) as JWK) : undefined,
     kid: process.env.MOCK_IDENTITY_KID,
-    logger: true,
+    logger: process.env.LOG_LEVEL ? { level: process.env.LOG_LEVEL } : true,
   });
   await app.listen({ port: Number(process.env.PORT ?? 4010), host: process.env.HOST ?? '127.0.0.1' });
 }

@@ -1,0 +1,8 @@
+# Overlay for the load-test stack: `docker compose -f docker-compose.yml -f tools/loadtest/wr/docker-compose.bench.yml`.
+# Only nginx changes (bench config: two queue-http upstreams, keepalive, more connections).
+services:
+  nginx:
+    volumes:
+      - ./tools/loadtest/wr/nginx.bench.conf:/etc/nginx/nginx.conf:ro
+    ulimits:
+      nofile: { soft: 200000, hard: 200000 }

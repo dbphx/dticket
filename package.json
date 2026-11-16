@@ -20,7 +20,9 @@
     "dev:order-paid": "tsx --env-file-if-exists=.env.example --env-file-if-exists=.env --env-file-if-exists=.env.local tools/dev/order-paid.ts",
     "dev:seed-session": "tsx --env-file-if-exists=.env.example --env-file-if-exists=.env --env-file-if-exists=.env.local tools/dev/seed-session.ts",
     "e2e": "pnpm -F @dticket/waiting-page build && playwright test",
-    "load": "echo 'not yet implemented (later task)' && exit 1"
+    "load": "bash tools/loadtest/wr/run-scenario.sh",
+    "load:stack": "bash tools/loadtest/wr/run-stack.sh",
+    "load:stop": "bash tools/loadtest/wr/stop-stack.sh"
   },
   "devDependencies": {
     "@playwright/test": "~1.58.2",
