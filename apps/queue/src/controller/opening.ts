@@ -125,7 +125,11 @@ export class WrOpeningJob implements OpeningJob {
 
     // 2. reserve the batch; the stored row (base, size, seed) wins over what this run would pick
     const { batch, superseded } = await this.reserve(sid, seal);
-    if (session.state !== 'OPENING') await this.repo.updateSessionState(sid, 'OPENING');
+    // CAS: an admin `end` meanwhile wins; the controller then brings Redis to OFF (endIfPgEnded)
+    if (!(await this.repo.updateSessionState(sid, 'OPENING', ['PREQUEUE', 'OPENING']))) {
+      this.log.warn('opening: PG state changed by someone else; stopping', { sessionId: sid });
+      return;
+    }
     await this.ensureCeiling(id, session);
 
     // 3 + 4. shuffle and persist (PG first, then Redis), lot by lot
@@ -147,11 +151,20 @@ export class WrOpeningJob implements OpeningJob {
     await this.store.unlinkKeys(id, [k.preSnap, k.openSeal]);
     await this.hooks.beforeActive?.();
     if (stopped()) return;
+    // narrow the window: do not flip Redis to ACTIVE for a session an admin already ended
+    if ((await this.repo.sessionById(sid))?.state !== 'OPENING') {
+      this.log.warn('opening: PG state is no longer OPENING; not moving to ACTIVE', { sessionId: sid });
+      return;
+    }
     if (!(await this.store.finishOpening(id))) {
       this.log.warn('opening: state is no longer OPENING; not moving to ACTIVE');
       return;
     }
-    await this.repo.updateSessionState(sid, 'ACTIVE');
+    if (!(await this.repo.updateSessionState(sid, 'ACTIVE', ['OPENING']))) {
+      // Redis already says ACTIVE; PG (the admin's ENDED) wins and the next tick converges Redis to it
+      this.log.warn('opening: PG state changed during finish; Redis converges on the next tick', { sessionId: sid });
+      return;
+    }
     const details = {
       seed: batch ? batch.seed.toString('hex') : null, size: batch?.size ?? 0,
       baseSeq: batch?.baseSeq ?? null, batchNo: batch?.batchNo ?? null,

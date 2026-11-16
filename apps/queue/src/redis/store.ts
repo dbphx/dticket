@@ -490,6 +490,26 @@ export class WrStore {
     return max;
   }
 
+  /** Redis TIME in ms: the one clock both pause stamps (autoHardPausedAt, hard_pause_cleared_at) use. */
+  async redisTimeMs(): Promise<number> {
+    const [sec, us] = await this.r.time();
+    return Number(sec) * 1000 + Math.floor(Number(us) / 1000);
+  }
+
+  /** releaseActive for many (customer, jti) pairs in one pipeline. Returns how many were removed. */
+  async releaseActiveMany(rows: { customerId: string; jti: string }[]): Promise<number> {
+    if (rows.length === 0) return 0;
+    const p = this.r.pipeline() as unknown as Record<ScriptName, (...a: string[]) => unknown> & {
+      exec(): Promise<[Error | null, unknown][] | null>;
+    };
+    for (const x of rows) p.wrReleaseActive(this.k.entry(x.customerId), this.k.active, x.jti);
+    const res = (await p.exec()) ?? [];
+    return res.reduce((n, [err, v]) => {
+      if (err) throw err;
+      return n + Number(v);
+    }, 0);
+  }
+
   /** Sum of one stats:{sec} field (e.g. 'statusOrigin', written outside Lua) for sec in [fromSec, toSec]. */
   async statsFieldWindow(field: string, fromSec: number, toSec: number): Promise<number> {
     if (toSec < fromSec) return 0;

@@ -262,18 +262,20 @@ export class Controller {
     const from = cfg.state;
     let to: WrState | null = null;
     let pgState: SessionState | null = null;
+    let pgFrom: SessionState[] = [];
     let openingTriggered = false;
     if (from === 'OFF' && session?.state === 'SCHEDULED' && now >= cfg.prequeueAt) {
-      to = 'PREQUEUE'; pgState = 'PREQUEUE';
+      to = 'PREQUEUE'; pgState = 'PREQUEUE'; pgFrom = ['SCHEDULED'];
     } else if ((from === 'PREQUEUE' && (now >= cfg.opensAt || session?.state === 'OPENING')) || from === 'OPENING') {
       // (PG OPENING while Redis PREQUEUE = an admin `open` before opensAt)
       // The job seals the pre-queue and sets OPENING in one Lua (§6.2 step 1). Writing OPENING here first
       // would let joins take numbers below the pre-queue block. OPENING without a running job = failover.
       openingTriggered = this.triggerOpening();
     } else if ((from === 'ACTIVE' || from === 'PAUSED') && cfg.closesAt !== null && now >= cfg.closesAt) {
-      to = 'DRAINING'; pgState = 'DRAINING';
+      to = 'DRAINING'; pgState = 'DRAINING'; pgFrom = ['ACTIVE', 'PAUSED'];
     } else if (from === 'DRAINING' && c.serving >= c.issued && c.activeCount === 0) {
-      to = 'OFF'; pgState = 'ENDED';
+      // ACTIVE/PAUSED too: the DRAINING write may have been missed (reconcilePgState not yet run)
+      to = 'OFF'; pgState = 'ENDED'; pgFrom = ['DRAINING', 'ACTIVE', 'PAUSED'];
     }
     let transitioned: [WrState, WrState] | undefined;
     if (to && pgState) {
@@ -283,7 +285,11 @@ export class Controller {
         transitioned = [from, to];
         this.log.info('state transition', { from, to, sessionId: cfg.sessionId });
         const sid = cfg.sessionId;
-        await this.pgWrite(() => this.repo.updateSessionState(sid, pgState)); // missed → reconcilePgState
+        // CAS in PG too: an admin change (e.g. `end`) wins and the next tick converges Redis to it.
+        // A PG error → reconcilePgState retries.
+        let applied = true;
+        await this.pgWrite(async () => { applied = await this.repo.updateSessionState(sid, pgState, pgFrom); });
+        if (!applied) this.log.warn('PG state changed concurrently (admin); Redis follows next tick', { sessionId: sid, to: pgState });
       } else {
         this.log.warn('transition lost a race; state changed concurrently', { from, to });
       }
@@ -563,7 +569,10 @@ export class Controller {
     else if (cfg.state === 'OFF' && s.state === 'DRAINING') want = 'ENDED';
     if (!want) return;
     const state = want;
-    if (await this.pgWrite(() => this.repo.updateSessionState(s.id, state))) {
+    // CAS on the state this snapshot saw: an admin write since then wins
+    let applied = false;
+    const ok = await this.pgWrite(async () => { applied = await this.repo.updateSessionState(s.id, state, [s.state]); });
+    if (ok && applied) {
       this.log.info('PG session state caught up', { sessionId: s.id, from: s.state, to: state });
     }
   }
@@ -571,7 +580,7 @@ export class Controller {
   private async checkPgOutage(cfg: WrCfg, now: number): Promise<WrCfg> {
     if (this.pgDownSince === null || !this.pgWriteFailed || now - this.pgDownSince < PG_OUTAGE_PAUSE_MS) return cfg;
     const failingSinceMs = this.pgDownSince;
-    const next = await this.autoHardPause(cfg, now, { reason: 'PG_UNWRITABLE', failingSinceMs });
+    const next = await this.autoHardPause(cfg, { reason: 'PG_UNWRITABLE', failingSinceMs });
     if (next !== cfg) this.log.error('PG unwritable for 30 s: hardPause set (P1); resume is manual', { failingSinceMs });
     return next;
   }
@@ -587,7 +596,7 @@ export class Controller {
       return cfg;
     }
     if (lag <= WRITER_LAG_PAUSE_MS) return cfg;
-    const next = await this.autoHardPause(cfg, now, { reason: 'WRITER_LAG', writerLagMs: lag });
+    const next = await this.autoHardPause(cfg, { reason: 'WRITER_LAG', writerLagMs: lag });
     if (next !== cfg) this.log.error('ticket writer lag > 30 s: hardPause set (P1); resume is manual', { writerLagMs: lag });
     return next;
   }
@@ -597,8 +606,11 @@ export class Controller {
    * accepts them (flushAutoPause). Never cleared automatically: only an admin resume newer than
    * `autoHardPausedAt` clears it (syncedHardPause).
    */
-  private async autoHardPause(cfg: WrCfg, now: number, details: Record<string, unknown>): Promise<WrCfg> {
+  private async autoHardPause(cfg: WrCfg, details: Record<string, unknown>): Promise<WrCfg> {
     if (cfg.hardPause) return cfg;
+    // Redis TIME, not this host's clock: AdminService stamps hard_pause_cleared_at from the same clock, so
+    // "resume newer than the pause" never depends on skew between the controller and http hosts
+    const now = await this.store.redisTimeMs();
     if (!(await this.store.patchCfg(this.id, { hardPause: true, autoHardPausedAt: now }))) return cfg;
     this.autoHardPausedAt = now;
     this.autoPausePending = { sessionId: cfg.sessionId, pausedAtMs: now, details };

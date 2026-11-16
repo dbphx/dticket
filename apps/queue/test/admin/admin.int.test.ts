@@ -46,6 +46,20 @@ describe('auth', () => {
   });
 });
 
+describe('gating (M4)', () => {
+  it('ADMIN_ENABLED=false, or production without it, does not register the admin routes', async () => {
+    await a.app.close();
+    a = await makeApp(e, { adminEnabled: false });
+    expect((await api('GET', BASE)).statusCode).toBe(404);
+    await a.app.close();
+    a = await makeApp(e, { nodeEnv: 'production' });
+    expect((await api('GET', BASE)).statusCode).toBe(404);
+    await a.app.close();
+    a = await makeApp(e, { nodeEnv: 'production', adminEnabled: true });
+    expect((await api('GET', BASE)).statusCode).toBe(200);
+  });
+});
+
 describe('sessions', () => {
   it('create: prequeueAt defaults to opensAt − 15 min, epoch = max+1, burst/maxActive NULL, audited', async () => {
     const s = await create();
@@ -155,6 +169,29 @@ describe('actions', () => {
       'WR_SESSION_CREATE', 'WR_OPEN_PREQUEUE', 'WR_OPEN', 'WR_PAUSE', 'WR_RESUME', 'WR_HARD_PAUSE', 'WR_RESUME', 'WR_DRAIN',
     ]);
     expect((await audits()).every((x) => x.actor === STAFF)).toBe(true);
+  });
+
+  it('M3: resume reports writerLagMs and refuses (409 CAUSE_PERSISTS) while it is still > 30 s, unless force', async () => {
+    const s = await create();
+    await setState(s.id, 'ACTIVE');
+    await action(s.id, 'hard-pause');
+    await e.r.redis.hset(e.h.k.writerLag, 'h1', `45000:${Date.now()}`);
+    let r = await action(s.id, 'resume');
+    expect(r.statusCode).toBe(409);
+    expect(r.json().error.details).toMatchObject({ reason: 'CAUSE_PERSISTS', writerLagMs: 45000 });
+    expect((await pgSession(s.id)).hard_pause).toBe(true);
+    r = await action(s.id, 'resume', { force: true });
+    expect(r.statusCode).toBe(200);
+    expect(r.json()).toMatchObject({ state: 'ACTIVE', hardPause: false, writerLagMs: 45000 });
+    // M2: the resume stamp is Redis TIME (the clock autoHardPausedAt uses)
+    const cleared = (await pgSession(s.id)).hard_pause_cleared_at.getTime();
+    const [sec, us] = await e.r.redis.time();
+    expect(Math.abs(Number(sec) * 1000 + Math.floor(Number(us) / 1000) - cleared)).toBeLessThan(2_000);
+    await e.r.redis.del(e.h.k.writerLag);
+    await action(s.id, 'hard-pause');
+    r = await action(s.id, 'resume');
+    expect(r.statusCode).toBe(200);
+    expect(r.json().writerLagMs).toBe(0);
   });
 
   it('open-prequeue / open pull prequeueAt / opensAt forward to now', async () => {

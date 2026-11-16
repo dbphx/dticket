@@ -4,7 +4,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import { WrOpeningJob, type OpeningHooks } from '../../src/controller/opening.js';
 import { cfgToHash } from '../../src/redis/store.js';
 import { defaultCfg } from '../redis/helpers.js';
-import { insertSession, reset, startEnv, stopEnv, type Env } from './helpers.js';
+import { insertSession, makeController, reset, startEnv, stopEnv, type Env } from './helpers.js';
 
 let e: Env;
 beforeAll(async () => { e = await startEnv(); }, 180_000);
@@ -241,4 +241,50 @@ describe('opening job (§6.2)', () => {
     expect((await e.r.store.readCfg())!.state).toBe('ACTIVE');
     expect(new Set((await seqMap(pre)).values()).size).toBe(11_000);
   }, 60_000);
+});
+
+describe('admin end during OPENING (Task 10 fix 1: CAS state writes)', () => {
+  const endInPg = (sid: string) =>
+    e.pg.pool.query(`UPDATE waiting_room_session SET state = 'ENDED', updated_at = clock_timestamp() WHERE id = $1`, [sid]);
+  const pgState = async (sid: string) =>
+    (await e.pg.pool.query('SELECT state FROM waiting_room_session WHERE id = $1', [sid])).rows[0].state;
+
+  it('end landing as the job finishes: PG stays ENDED and Redis converges to OFF', async () => {
+    const sid = await prequeue(uuids(20));
+    const orig = e.r.store.finishOpening.bind(e.r.store);
+    // the admin ends the session between the job's last PG check and its Redis finish
+    vi.spyOn(e.r.store, 'finishOpening').mockImplementationOnce(async (id: string) => {
+      await endInPg(sid);
+      return orig(id);
+    });
+    await new WrOpeningJob({ store: e.r.store, repo: e.repo }).run(ctx());
+    expect(await pgState(sid)).toBe('ENDED');
+    expect((await e.r.store.readCfg())!.state).toBe('ACTIVE'); // flipped before the PG CAS failed
+    const hn = makeController(e);
+    await hn.c.tickOnce();
+    expect((await e.r.store.readCfg())!.state).toBe('OFF');
+    expect(await pgState(sid)).toBe('ENDED');
+  });
+
+  it('end before the finish: Redis never goes ACTIVE', async () => {
+    const sid = await prequeue(uuids(20));
+    await new WrOpeningJob({ store: e.r.store, repo: e.repo, hooks: { beforeActive: () => endInPg(sid).then(() => {}) } }).run(ctx());
+    expect(await pgState(sid)).toBe('ENDED');
+    expect((await e.r.store.readCfg())!.state).toBe('OPENING');
+    await makeController(e).c.tickOnce();
+    expect((await e.r.store.readCfg())!.state).toBe('OFF');
+  });
+
+  it('timed transitions do not resurrect an ENDED session (SCHEDULED + prequeueAt)', async () => {
+    const sid = await insertSession(e.pg.pool, { state: 'SCHEDULED' });
+    const hn = makeController(e, { t: Date.UTC(2026, 11, 1, 3, 0, 0) - 20 * 60_000 });
+    await hn.c.tickOnce(); // seeds OFF
+    const orig = e.r.store.counters.bind(e.r.store);
+    vi.spyOn(e.r.store, 'counters').mockImplementationOnce(async () => { await endInPg(sid); return orig(); });
+    hn.clock.set(Date.UTC(2026, 11, 1, 3, 0, 0) - 10 * 60_000); // past prequeueAt
+    await hn.c.tickOnce();
+    expect(await pgState(sid)).toBe('ENDED');
+    await hn.c.tickOnce();
+    expect((await e.r.store.readCfg())!.state).toBe('OFF');
+  });
 });

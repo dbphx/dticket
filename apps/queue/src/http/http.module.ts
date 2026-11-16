@@ -22,7 +22,8 @@ export class HttpModule {
   static forRoot(deps: HttpDeps): DynamicModule {
     // AdminRoutes: deliberate deviation from spec 06 §7.7 (which puts admin on `api`); the logic lives in
     // AdminService so it can move there later.
-    const controllers: Type[] = [StatusRoutes, QueueRoutes, InternalRoutes, AdminRoutes];
+    const controllers: Type[] = [StatusRoutes, QueueRoutes, InternalRoutes];
+    if (deps.adminEnabled ?? deps.nodeEnv !== 'production') controllers.push(AdminRoutes);
     if (deps.nodeEnv !== 'production') controllers.push(DevInternalRoutes);
     return {
       module: HttpModule,

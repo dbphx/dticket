@@ -113,9 +113,16 @@ export class WrRepo {
     return toSession(r.rows[0]);
   }
 
-  async updateSessionState(id: string, state: SessionState): Promise<void> {
-    await this.pool.query(
-      `UPDATE waiting_room_session SET state = $2, updated_at = now() WHERE id = $1`, [id, state]);
+  /**
+   * CAS: moves the session to `state` only while its PG state is one of `from`. false = someone else
+   * (an admin action, typically `end`) changed it first; the caller must not assume its transition
+   * happened. A blind write here could resurrect an ENDED session.
+   */
+  async updateSessionState(id: string, state: SessionState, from: readonly SessionState[]): Promise<boolean> {
+    const r = await this.pool.query(
+      `UPDATE waiting_room_session SET state = $2, updated_at = now() WHERE id = $1 AND state = ANY($3::text[])`,
+      [id, state, from]);
+    return (r.rowCount ?? 0) > 0;
   }
 
   /** Bumps updated_at, so the controller's version sync (§6.1 step 3) picks it up. */
@@ -286,15 +293,22 @@ export class WrRepo {
       [rows.map((x) => x.jti), rows.map((x) => x.holdsUsed)]);
   }
 
-  async markReleased(jti: string, c: Pick<Pool, 'query'> = this.pool): Promise<void> {
-    await c.query(
+  async markReleased(jti: string): Promise<void> {
+    await this.pool.query(
       `UPDATE waiting_room_admission SET released_at = now() WHERE jti = $1 AND released_at IS NULL`, [jti]);
   }
 
-  /** §7.6: markReleased for each jti and the consumer's outbox cursor, in one transaction. */
-  async markReleasedAndAdvance(jtis: string[], consumer: string, cursor: OutboxCursor): Promise<void> {
+  /**
+   * §7.6: released_at for `jtis` (bulk, idempotent) and the consumer's outbox cursor (null = unchanged),
+   * in one transaction.
+   */
+  async markReleasedAndAdvance(jtis: string[], consumer: string, cursor: OutboxCursor | null): Promise<void> {
     await this.tx(async (c) => {
-      for (const jti of jtis) await this.markReleased(jti, c);
+      if (jtis.length > 0) {
+        await c.query(
+          `UPDATE waiting_room_admission SET released_at = now() WHERE jti = ANY($1::uuid[]) AND released_at IS NULL`, [jtis]);
+      }
+      if (!cursor) return;
       await c.query(
         `INSERT INTO waiting_room_outbox_cursor (consumer, last_id, last_created_at) VALUES ($1, $2, $3::timestamptz)
          ON CONFLICT (consumer) DO UPDATE SET last_id = EXCLUDED.last_id, last_created_at = EXCLUDED.last_created_at`,

@@ -33,6 +33,11 @@ export interface HttpDeps {
   trustProxy?: number | string[];
   /** Prefer CloudFront-Viewer-Address (only behind CloudFront, which overwrites it). */
   trustCloudfrontHeader?: boolean;
+  /**
+   * Register the admin routes (§7.7, temporarily on queue-http). Undefined = on unless nodeEnv is
+   * 'production'. Production deployments that set it must also restrict /admin/* at the edge.
+   */
+  adminEnabled?: boolean;
   /** Default 5 000. */
   writerLagIntervalMs?: number;
   log?: Logger;

@@ -25,6 +25,8 @@ const DEFAULT_PREQUEUE_LEAD_MS = 15 * MIN; // §4.1: prequeueAt = opensAt − 15
 const RATE_CONFIRM_RATIO = 0.5;            // §7.7: a rate change of more than ±50 % needs confirm=true
 const STATS_WINDOW_S = 10;                 // §10.1: per-second gauges are 10 s averages
 const MAX_REVOKE = 1_000;
+/** Same limit the controller auto-pauses on (§9.2): resuming while it still holds just re-pauses. */
+const WRITER_LAG_LIMIT_MS = 30_000;
 
 export const ADMIN_ACTIONS = ['open-prequeue', 'open', 'pause', 'hard-pause', 'resume', 'drain', 'end'] as const;
 export type AdminAction = (typeof ADMIN_ACTIONS)[number];
@@ -234,12 +236,24 @@ export class AdminService {
    */
   async action(
     id: string, a: AdminAction | string, staffId: string, opts: { force?: boolean; reason?: string } = {},
-  ): Promise<SessionRow> {
+  ): Promise<SessionRow & { writerLagMs?: number | null }> {
     if (!(ADMIN_ACTIONS as readonly string[]).includes(a)) throw new ApiError('BAD_REQUEST', 400, { reason: 'UNKNOWN_ACTION', action: a });
     const o = parse(actionOptsSchema, opts);
-    const at = new Date(this.clock());
+    const at = new Date(await this.redisNow());
     const name = a as AdminAction;
     let extra: Record<string, unknown> = {};
+    let writerLagMs: number | null | undefined;
+    if (name === 'resume') {
+      // M3: an automatic pause from writer lag comes straight back while the lag persists
+      writerLagMs = await this.store.maxWriterLagMs().catch((err: unknown) => {
+        this.log.warn('resume: writer lag unreadable', { err });
+        return null;
+      });
+      extra = { writerLagMs, force: o.force ?? false };
+      if (writerLagMs !== null && writerLagMs > WRITER_LAG_LIMIT_MS && !o.force) {
+        throw conflict({ reason: 'CAUSE_PERSISTS', writerLagMs, limitMs: WRITER_LAG_LIMIT_MS });
+      }
+    }
     if (name === 'end') {
       const s = await this.sessionOr404(id);
       const q = await this.queued(s);
@@ -265,7 +279,8 @@ export class AdminService {
         from: cur.state, to: t.to, hardPause: t.hardPause ?? cur.hardPause, ...extra, ...(o.reason ? { reason: o.reason } : {}),
       }, c);
       this.log.info('admin action', { action: name, sessionId: id, from: cur.state, to: t.to, staffId });
-      return toSession(r.rows[0]);
+      const row = toSession(r.rows[0]);
+      return writerLagMs === undefined ? row : { ...row, writerLagMs };
     });
   }
 
@@ -438,6 +453,20 @@ export class AdminService {
   }
 
   // ---------- helpers ----------
+
+  /**
+   * Redis TIME (M2): hard_pause_cleared_at must come from the clock autoHardPausedAt uses, so the sync's
+   * "resume newer than the pause" comparison never depends on host clock skew. Falls back to the local
+   * clock (logged) when Redis is unreachable.
+   */
+  private async redisNow(): Promise<number> {
+    try {
+      return await this.store.redisTimeMs();
+    } catch (err) {
+      this.log.warn('Redis TIME unreadable; using the local clock', { err });
+      return this.clock();
+    }
+  }
 
   private async sessionOr404(id: string): Promise<SessionRow> {
     if (!z.string().uuid().safeParse(id).success) throw notFound();

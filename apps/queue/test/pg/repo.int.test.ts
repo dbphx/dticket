@@ -30,7 +30,7 @@ describe('session', () => {
     expect(s?.issuedCeiling).toBe(0);
     expect(s?.opensAt).toBeInstanceOf(Date);
     expect(await repo.liveSession('other')).toBeNull();
-    await repo.updateSessionState(sid, 'ENDED');
+    await repo.updateSessionState(sid, 'ENDED', ['SCHEDULED', 'PREQUEUE', 'OPENING', 'ACTIVE', 'PAUSED', 'DRAINING']);
     expect(await repo.liveSession()).toBeNull();
   });
 
@@ -227,7 +227,7 @@ describe('createSession (dev:seed-session)', () => {
     const prevEpoch = (await repo.liveSession())!.epoch;
     await expect(repo.createSession({ prequeueAt: new Date(), opensAt: new Date(), rate: 70, createdBy: randomUUID() }))
       .rejects.toThrow();
-    await repo.updateSessionState(sid, 'ENDED');
+    await repo.updateSessionState(sid, 'ENDED', ['SCHEDULED', 'PREQUEUE', 'OPENING', 'ACTIVE', 'PAUSED', 'DRAINING']);
     const opensAt = new Date(Date.now() + 120_000);
     const s = await repo.createSession({ prequeueAt: new Date(Date.now() - 60_000), opensAt, rate: 50, createdBy: randomUUID() });
     expect(s).toMatchObject({ state: 'SCHEDULED', queueId: 'main', epoch: prevEpoch + 1, rate: 50, opensAt });

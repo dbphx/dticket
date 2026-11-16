@@ -148,11 +148,15 @@ describe('hard pause', () => {
       'activeAdmissions', 'audit', 'persistAutoHardPause', 'latestServing'] as const) {
       vi.spyOn(e.repo, m).mockImplementation(down as never);
     }
+    const t0 = Date.now();
     await ticks(hn, 31);
     const c = await cfg();
     expect(c.hardPause).toBe(true);
-    expect(c.autoHardPausedAt).toBe(hn.clock.t);
-    const pausedAt = hn.clock.t;
+    // M2: Redis TIME (shared with AdminService's resume stamp), not the controller's clock
+    expect(c.autoHardPausedAt).toBeGreaterThanOrEqual(t0 - 2000);
+    expect(c.autoHardPausedAt).toBeLessThanOrEqual(Date.now() + 2000);
+    expect(hn.c.autoHardPausedAt).toBe(c.autoHardPausedAt);
+    const pausedAt = c.autoHardPausedAt!;
     // while PG was "down" for the controller, an admin resumed (newer than the pause)
     await pgSet(sid, `hard_pause = false, hard_pause_cleared_at = $2`, new Date(pausedAt + 1000));
     vi.restoreAllMocks();
@@ -178,7 +182,7 @@ describe('writer-lag auto-pause (§9.2, T7/T9 handoff)', () => {
     await ticks(hn, 5);
     const c = await cfg();
     expect(c.hardPause).toBe(true);
-    expect(c.autoHardPausedAt).toBeGreaterThan(T0);
+    expect(Math.abs(c.autoHardPausedAt! - Date.now())).toBeLessThan(5_000); // Redis TIME (M2)
     expect(hn.c.autoHardPausedAt).toBe(c.autoHardPausedAt);
     await ticks(hn, 1);
     expect((await pgState(sid)).hard_pause).toBe(true);

@@ -135,7 +135,8 @@ describe('StaffAuth', () => {
     }
   });
   it('real not implemented', async () => {
-    await expect(new RealStaffAuth().verify({ headers: {} })).rejects.toThrow(/not implemented/);
+    // an AuthError (→ 401), never a plain Error (→ 500)
+    await expect(new RealStaffAuth().verify({ headers: {} })).rejects.toBeInstanceOf(AuthError);
   });
 });
 

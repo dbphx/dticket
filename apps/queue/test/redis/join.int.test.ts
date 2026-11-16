@@ -65,7 +65,7 @@ describe('join (§7.2 step 5)', () => {
     expect(await ctx.redis.zrange(h.k.active, 0, -1)).toEqual(['j-other']);
     const ttl1 = await ctx.redis.pttl(h.k.rvJti('j1'));
     expect(ttl1).toBeGreaterThan(290_000);
-    expect(ttl1).toBeLessThanOrEqual(300_000);
+    expect(ttl1).toBeLessThanOrEqual(301_000); // admExp is host time, the Lua uses Redis TIME (small skew)
     expect(await ctx.redis.pttl(h.k.rvJti('j-pg'))).toBeGreaterThan(110_000);
     expect(await ctx.redis.sismember(h.k.pre, 'c1')).toBe(0);
     // no entry: still rvc, nothing else created

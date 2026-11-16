@@ -25,7 +25,7 @@ async function admitted(sid: string) {
   const jti = randomUUID();
   const exp = Date.now() + 600_000;
   await e.repo.insertAdmission({
-    jti, sessionId: sid, customerId: cid, seq: 1, kid: 'k', token: 'jwt', redeemedAt: new Date(),
+    jti, sessionId: sid, customerId: cid, seq: 1, kid: 'k', token: 'jwt', redeemedAt: new Date(Date.now() - 120_000),
     expiresAt: new Date(exp), holdsUsed: 0, releasedAt: null, revokedAt: null,
   });
   await e.h.putEntry(cid, { seq: 1, status: 'ADMITTED', jti, admExp: exp, admJwt: 'jwt' });
@@ -99,6 +99,50 @@ describe('OrderConsumer (§7.6)', () => {
     expect(await cursor()).toBeUndefined();
     expect(await c.pollOnce()).toBe(1);
     expect(await released(x.jti)).not.toBeNull();
+  });
+
+  it('a row committed late, with created_at older than the cursor, is still released (30 s overlap re-read)', async () => {
+    const sid = await insertSession(e.pg.pool, { state: 'ACTIVE' });
+    const x = await admitted(sid);
+    const y = await admitted(sid);
+    const c = makeConsumer();
+    await insertOrderEvent(e.pg.pool, 'order.paid', { customerId: x.cid });
+    await e.pg.pool.query(`UPDATE outbox SET created_at = now() - interval '5 seconds'`);
+    expect(await c.pollOnce()).toBe(1);
+    // y's order transaction began before x's (created_at = its start) but commits only now
+    const late = await insertOrderEvent(e.pg.pool, 'order.paid', { customerId: y.cid });
+    await e.pg.pool.query(`UPDATE outbox SET created_at = now() - interval '20 seconds' WHERE id = $1`, [late]);
+    await c.pollOnce();
+    expect(await inActive(y.jti)).toBe(false);
+    expect(await released(y.jti)).not.toBeNull();
+    // beyond the 30 s overlap it is out of reach (documented limit)
+    const z = await admitted(sid);
+    const lost = await insertOrderEvent(e.pg.pool, 'order.paid', { customerId: z.cid });
+    await e.pg.pool.query(`UPDATE outbox SET created_at = now() - interval '60 seconds' WHERE id = $1`, [lost]);
+    await c.pollOnce();
+    expect(await released(z.jti)).toBeNull();
+  });
+
+  it('the overlap never releases an admission redeemed after the payment (the customer re-joined)', async () => {
+    const sid = await insertSession(e.pg.pool, { state: 'ACTIVE' });
+    const x = await admitted(sid);
+    const c = makeConsumer();
+    await insertOrderEvent(e.pg.pool, 'order.paid', { customerId: x.cid });
+    await e.pg.pool.query(`UPDATE outbox SET created_at = now() - interval '5 seconds'`);
+    expect(await c.pollOnce()).toBe(1);
+    // a second admission after the paid order: the next polls re-read that order, but must not free this one
+    await e.pg.pool.query(`UPDATE waiting_room_admission SET seq = 0 WHERE jti = $1`, [x.jti]);
+    const jti2 = randomUUID();
+    const exp = Date.now() + 600_000;
+    await e.repo.insertAdmission({
+      jti: jti2, sessionId: sid, customerId: x.cid, seq: 1, kid: 'k', token: 'jwt2', redeemedAt: new Date(),
+      expiresAt: new Date(exp), holdsUsed: 0, releasedAt: null, revokedAt: null,
+    });
+    await e.h.putEntry(x.cid, { seq: 1, status: 'ADMITTED', jti: jti2, admExp: exp, admJwt: 'jwt2' });
+    await e.r.redis.zadd(e.h.k.active, exp, jti2);
+    expect(await c.pollOnce()).toBe(0);
+    expect(await inActive(jti2)).toBe(true);
+    expect(await released(jti2)).toBeNull();
   });
 
   it('ZREM only when e:{cid}.jti matches; unknown customers just advance the cursor', async () => {

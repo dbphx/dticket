@@ -18,7 +18,8 @@ export class MockStaffAuth implements StaffAuth {
 
 export class RealStaffAuth implements StaffAuth {
   async verify(_req: StaffRequest): Promise<never> {
-    // TODO(spec 04): staff JWT + step-up 2FA.
-    throw new Error('not implemented: staff auth (spec 04)');
+    // TODO(spec 04): staff JWT + step-up 2FA. Until then every staff request is unauthenticated (401),
+    // never a 500.
+    throw new AuthError('staff auth not implemented (spec 04)');
   }
 }

@@ -33,6 +33,11 @@ describe('loadAdmissionSigner', () => {
   });
 });
 
+const prodAdapters = {
+  IDENTITY_MODE: 'real', TURNSTILE_MODE: 'real', METRICS_MODE: 'real', STAFF_AUTH_MODE: 'real',
+  IDENTITY_JWKS_URL: 'http://x/j', IDENTITY_ISSUER: 'i', IDENTITY_AUDIENCE: 'a', TURNSTILE_SECRET: 's',
+};
+
 describe('loadConfig', () => {
   it('http role: parses env and builds keys', async () => {
     const c = loadConfig({ ...base, ...(await admissionEnv()), WR_ROLE: 'http' });
@@ -40,6 +45,16 @@ describe('loadConfig', () => {
     expect(c.port).toBe(3000);
     expect(c.signer?.activeKid).toBe('a1');
     expect(c.ring?.activeKid).toBe('t1');
+  });
+
+  it('ADMIN_ENABLED: on by default outside production, off in production unless set', async () => {
+    const env = { ...base, ...(await admissionEnv()), WR_ROLE: 'http' };
+    expect(loadConfig(env).adminEnabled).toBe(true);
+    expect(loadConfig({ ...env, ADMIN_ENABLED: 'false' }).adminEnabled).toBe(false);
+    const ctl = { DATABASE_URL: base.DATABASE_URL, REDIS_URL: base.REDIS_URL, WR_ROLE: 'controller' };
+    expect(loadConfig({ ...ctl, NODE_ENV: 'production', ...prodAdapters }).adminEnabled).toBe(false);
+    expect(loadConfig({ ...ctl, NODE_ENV: 'production', ...prodAdapters, ADMIN_ENABLED: 'true' }).adminEnabled).toBe(true);
+    expect(() => loadConfig({ ...env, ADMIN_ENABLED: 'yes' })).toThrow(/ADMIN_ENABLED/);
   });
 
   it('controller role does not need signing keys', () => {

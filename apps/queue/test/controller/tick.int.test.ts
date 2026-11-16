@@ -336,7 +336,7 @@ describe('PG outage (§9.2)', () => {
     const r = await ticks(hn, 1); // streak reaches 30 s
     expect(r.hardPause).toBe(true);
     expect((await cfg()).hardPause).toBe(true);
-    expect(hn.c.autoHardPausedAt).toBe(hn.clock.t);
+    expect(Math.abs(hn.c.autoHardPausedAt! - Date.now())).toBeLessThan(5_000); // Redis TIME
     const serving = r.serving;
     expect((await ticks(hn, 2)).serving).toBe(serving); // no numbers called while hard-paused
 
@@ -359,7 +359,7 @@ describe('PG outage (§9.2)', () => {
     // an admin resume (hard_pause_cleared_at after the pause) is honoured
     await e.pg.pool.query(
       `UPDATE waiting_room_session SET hard_pause_cleared_at = $2, updated_at = clock_timestamp() WHERE id = $1`,
-      [sid, new Date(hn.clock.t)]);
+      [sid, new Date(Date.now() + 1000)]);
     await ticks(hn, 1);
     expect((await cfg()).hardPause).toBe(false);
   });

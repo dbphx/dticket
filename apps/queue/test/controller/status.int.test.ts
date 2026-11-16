@@ -103,7 +103,7 @@ describe('controller status (§6.1 step 9)', () => {
     await hn.c.tickOnce();
     expect(await status()).toMatchObject({ state: 'OFF', ep: 7, opensAt: '2026-12-01T10:00:00+07:00' });
 
-    await e.repo.updateSessionState(sid, 'ENDED');
+    await e.repo.updateSessionState(sid, 'ENDED', ['SCHEDULED', 'PREQUEUE', 'OPENING', 'ACTIVE', 'PAUSED', 'DRAINING']);
     await ticks(hn, 1);
     expect(await status()).toEqual(buildOffStatus(hn.clock.t));
   });
