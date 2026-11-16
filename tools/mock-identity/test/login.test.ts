@@ -19,9 +19,28 @@ describe('GET /dev/login (Task 12 ruling 1)', () => {
 
   it('does not reflect the return URL into the HTML (read client-side from the query)', async () => {
     const app = await buildMockIdentity();
-    const evil = '"><script>alert(1)</script>';
+    const evil = 'http://localhost:8080/"><script>alert(1)</script>';
     const r = await app.inject({ method: 'GET', url: '/dev/login?return=' + encodeURIComponent(evil) });
+    expect(r.statusCode).toBe(200);
     expect(r.body).not.toContain('<script>alert(1)</script>');
+    await app.close();
+  });
+
+  it('allows only localhost / 127.0.0.1 return URLs (any port); anything else → 400', async () => {
+    const app = await buildMockIdentity();
+    for (const ok of ['http://localhost:8080/waiting', 'http://127.0.0.1:5173/x?y=1', 'https://localhost/']) {
+      const r = await app.inject({ method: 'GET', url: '/dev/login?return=' + encodeURIComponent(ok) });
+      expect(r.statusCode, ok).toBe(200);
+    }
+    for (const bad of [
+      'https://evil.example/', 'http://localhost.evil.example/', 'http://127.0.0.1.nip.io/', 'http://user@evil.example/',
+      'javascript:alert(1)', '//evil.example/', '/relative', 'ftp://localhost/', '',
+    ]) {
+      const r = await app.inject({ method: 'GET', url: '/dev/login?return=' + encodeURIComponent(bad) });
+      expect(r.statusCode, bad).toBe(400);
+      expect(r.body).not.toContain('/dev/token');
+    }
+    expect((await app.inject({ method: 'GET', url: '/dev/login' })).statusCode).toBe(400);
     await app.close();
   });
 

@@ -39,6 +39,10 @@ export interface QueueClientOpts {
   channel: BroadcastChannel;
   fetch?: typeof fetch;
   random?: () => number;
+  /** The signed-in account (access token `sub`); the stored ticket is keyed by it. */
+  subject?: () => string | null;
+  /** `serverTime` (ms) of an origin response, with when the request started and the answer arrived. */
+  onServerTime?: (serverTimeMs: number, sentAtMs: number, receivedAtMs: number) => void;
 }
 
 export class QueueClient {
@@ -55,21 +59,26 @@ export class QueueClient {
 
   // ---------- ticket (localStorage, every access guarded) ----------
 
+  /** The stored ticket, only if it belongs to the signed-in account (review minor: keyed by `sub`). */
   ticket(): TicketView | null {
+    const sub = this.o.subject?.() ?? null;
+    let v: TicketView | null;
     try {
       const raw = this.o.storage.getItem(TICKET_KEY);
-      if (raw === null) return this.mem;
-      const v = JSON.parse(raw) as TicketView;
-      return v && typeof v.ticket === 'string' ? v : null;
+      v = raw === null ? this.mem : (JSON.parse(raw) as TicketView);
     } catch {
-      return this.mem;
+      v = this.mem;
     }
+    if (!v || typeof v.ticket !== 'string') return null;
+    return v.sub === sub ? v : null;
   }
 
-  setTicket(v: TicketView | null): void {
-    this.mem = v;
+  /** Stores the ticket for the signed-in account. The admission JWT never goes to shared storage. */
+  setTicket(v: Omit<TicketView, 'sub'> | null): void {
+    const t: TicketView | null = v ? { sub: this.o.subject?.() ?? null, ticket: v.ticket, seq: v.seq, status: v.status } : null;
+    this.mem = t;
     try {
-      if (v) this.o.storage.setItem(TICKET_KEY, JSON.stringify(v));
+      if (t) this.o.storage.setItem(TICKET_KEY, JSON.stringify(t));
       else this.o.storage.removeItem(TICKET_KEY);
     } catch {
       // kept in memory only
@@ -77,7 +86,7 @@ export class QueueClient {
   }
 
   private keep(r: JoinResp): JoinResp {
-    this.setTicket({ ticket: r.ticket, seq: r.seq, status: r.status, admission: r.admission ?? null });
+    this.setTicket({ ticket: r.ticket, seq: r.seq, status: r.status });
     return r;
   }
 
@@ -86,6 +95,7 @@ export class QueueClient {
   private async call<T>(method: string, path: string, body?: unknown, extra: Record<string, string> = {}): Promise<T> {
     const headers: Record<string, string> = { authorization: `Bearer ${await this.o.accessToken()}`, ...extra };
     if (body !== undefined) headers['content-type'] = 'application/json';
+    const sentAt = Date.now();
     const res = await this.f(`${this.o.base}${path}`, {
       method, headers, credentials: 'same-origin', body: body === undefined ? undefined : JSON.stringify(body),
     });
@@ -96,6 +106,8 @@ export class QueueClient {
     } catch {
       data = null;
     }
+    const st = (data as { serverTime?: unknown } | null)?.serverTime;
+    if (typeof st === 'number') this.o.onServerTime?.(st, sentAt, Date.now());
     if (!res.ok) {
       const e = (data as { error?: { code?: string; details?: Record<string, unknown> } } | null)?.error;
       throw new WrApiError(res.status, e?.code ?? `HTTP_${res.status}`, e?.details ?? {});
@@ -128,7 +140,7 @@ export class QueueClient {
       const cur = this.ticket();
       try {
         const r = await this.call<RedeemResp>('POST', '/wr/v1/redeem', { ticket: cur?.ticket ?? '', turnstileToken: MOCK_TURNSTILE_TOKEN });
-        this.setTicket({ ticket: cur?.ticket ?? '', seq: cur?.seq ?? null, status: 'ADMITTED', admission: r.admission });
+        this.setTicket({ ticket: cur?.ticket ?? '', seq: cur?.seq ?? null, status: 'ADMITTED' });
         return r;
       } catch (e) {
         if (e instanceof WrApiError && e.code === 'WR_TICKET_STALE' && typeof e.details.ticket === 'string' && attempt < 2) {
@@ -150,7 +162,7 @@ export class QueueClient {
 
   private markStatus(status: TicketView['status']): TicketView {
     const cur = this.ticket();
-    return { ticket: cur?.ticket ?? '', seq: cur?.seq ?? null, status, admission: null };
+    return { ticket: cur?.ticket ?? '', seq: cur?.seq ?? null, status };
   }
 
   // ---------- status poll (leader only) ----------

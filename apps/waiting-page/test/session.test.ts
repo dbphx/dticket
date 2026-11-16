@@ -1,22 +1,52 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_RETURN, memoryStorage, safeReturn, sget, sset } from '../src/session.js';
+import { ADMISSION_KEY, DEFAULT_RETURN, memoryStorage, purgeExpiredAdmission, readAdmission, safeReturn, sget, sset, takeAdmission, tokenSubject } from '../src/session.js';
 
 const O = 'http://localhost:8080';
+const DEF = `${O}${DEFAULT_RETURN}`;
 
-describe('safeReturn', () => {
+describe('safeReturn (absolute same-origin URL, never protocol-relative)', () => {
   it('defaults to the demo checkout', () => {
     expect(DEFAULT_RETURN).toBe('/demo-checkout.html');
-    expect(safeReturn(null, O)).toBe('/demo-checkout.html');
-    expect(safeReturn('', O)).toBe('/demo-checkout.html');
+    expect(safeReturn(null, O)).toBe(DEF);
+    expect(safeReturn('', O)).toBe(DEF);
   });
-  it('keeps same-origin paths with query and hash', () => {
-    expect(safeReturn('/events/abc?x=1#y', O)).toBe('/events/abc?x=1#y');
-    expect(safeReturn(`${O}/checkout`, O)).toBe('/checkout');
+
+  it('keeps same-origin paths with query and hash, as an absolute URL', () => {
+    expect(safeReturn('/events/abc?x=1#y', O)).toBe(`${O}/events/abc?x=1#y`);
+    expect(safeReturn(`${O}/checkout`, O)).toBe(`${O}/checkout`);
   });
-  it('refuses other origins and protocol tricks (no open redirect)', () => {
-    for (const bad of ['https://evil.example/', '//evil.example/x', '/\\evil.example', 'javascript:alert(1)', 'http://localhost:9999/x']) {
-      expect(safeReturn(bad, O)).toBe('/demo-checkout.html');
+
+  it('refuses other origins and protocol tricks', () => {
+    for (const bad of ['https://evil.example/', '//evil.example/x', '/\\evil.example', '\\\\evil.example',
+      'javascript:alert(1)', 'http://localhost:9999/x', 'data:text/html,x']) {
+      expect(safeReturn(bad, O), bad).toBe(DEF);
     }
+  });
+
+  it('refuses paths that normalise to "//host" (dot segments, backslashes, encoded dots)', () => {
+    for (const bad of [
+      '/.//evil.com', '/..//evil.com', '/%2e//evil.com', '/%2E%2E//evil.com', '/./..//evil.com',
+      '/.\\/evil.com', '/..\\\\evil.com', '/%2e\\/evil.com', '/a/..//evil.com',
+    ]) {
+      const r = safeReturn(bad, O);
+      expect(r, bad).toBe(DEF);
+    }
+  });
+
+  it('whatever comes in, the result is on our origin', () => {
+    for (const raw of ['/%2f%2fevil.com', '/ok', '/.//x', '///evil.com', '/%5c%5cevil.com']) {
+      expect(new URL(safeReturn(raw, O)).origin, raw).toBe(O);
+    }
+  });
+});
+
+describe('tokenSubject', () => {
+  const jwt = (p: object) => `e30.${btoa(JSON.stringify(p)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')}.sig`;
+  it('reads sub from the access token payload (no verification)', () => {
+    expect(tokenSubject(jwt({ sub: 'c-1' }))).toBe('c-1');
+    expect(tokenSubject(jwt({}))).toBeNull();
+    expect(tokenSubject('garbage')).toBeNull();
+    expect(tokenSubject(null)).toBeNull();
   });
 });
 
@@ -27,5 +57,38 @@ describe('guarded storage', () => {
     broken.setItem = () => { throw new Error('quota'); };
     expect(sget(broken, 'k')).toBeNull();
     expect(() => sset(broken, 'k', 'v')).not.toThrow();
+  });
+});
+
+describe('stored admission (sessionStorage dt_wr_admission)', () => {
+  const NOW = Date.parse('2026-12-01T10:00:00Z');
+  it('is read while live, cleared once expired or unreadable', () => {
+    const s = memoryStorage();
+    sset(s, ADMISSION_KEY, JSON.stringify({ admission: 'a', expiresAt: '2026-12-01T10:10:00Z' }));
+    expect(readAdmission(s, NOW)).toEqual({ admission: 'a', expiresAt: '2026-12-01T10:10:00Z' });
+    expect(readAdmission(s, Date.parse('2026-12-01T10:10:00Z'))).toBeNull();
+    expect(sget(s, ADMISSION_KEY)).toBeNull();
+    sset(s, ADMISSION_KEY, '{bad');
+    expect(readAdmission(s, NOW)).toBeNull();
+    expect(sget(s, ADMISSION_KEY)).toBeNull();
+  });
+  it('without expiresAt it is not trusted', () => {
+    const s = memoryStorage();
+    sset(s, ADMISSION_KEY, JSON.stringify({ admission: 'a', expiresAt: null }));
+    expect(readAdmission(s, NOW)).toBeNull();
+  });
+  it('takeAdmission returns it once and clears it (used)', () => {
+    const s = memoryStorage();
+    sset(s, ADMISSION_KEY, JSON.stringify({ admission: 'a', expiresAt: '2026-12-01T10:10:00Z' }));
+    expect(takeAdmission(s, NOW)?.admission).toBe('a');
+    expect(takeAdmission(s, NOW)).toBeNull();
+  });
+  it('purgeExpiredAdmission keeps a live one and drops an expired one', () => {
+    const s = memoryStorage();
+    sset(s, ADMISSION_KEY, JSON.stringify({ admission: 'a', expiresAt: '2026-12-01T10:10:00Z' }));
+    purgeExpiredAdmission(s, NOW);
+    expect(sget(s, ADMISSION_KEY)).not.toBeNull();
+    purgeExpiredAdmission(s, NOW + 3_600_000);
+    expect(sget(s, ADMISSION_KEY)).toBeNull();
   });
 });

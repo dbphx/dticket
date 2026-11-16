@@ -22,6 +22,8 @@ export interface Strings {
   etaLabel: string;
   called: string;
   calledDetail: string;
+  otherTab: string;
+  openHere: string;
   admitted: string;
   paused: string;
   pausedDetail: string;
@@ -69,6 +71,8 @@ export const VI: Strings = {
   etaLabel: 'Thời gian chờ ước tính',
   called: 'Đến lượt bạn!',
   calledDetail: 'Đang chuyển bạn tới trang mua vé…',
+  otherTab: 'Đã mở trang thanh toán ở tab khác',
+  openHere: 'Mở ở tab này',
   admitted: 'Đến lượt bạn!',
   paused: 'Tạm dừng cho vào',
   pausedDetail: 'Ban tổ chức đang tạm dừng. Bạn vẫn giữ nguyên vị trí.',
@@ -123,6 +127,8 @@ export const EN: Strings = {
   etaLabel: 'Estimated wait',
   called: "It's your turn!",
   calledDetail: 'Taking you to checkout…',
+  otherTab: 'Checkout is open in another tab',
+  openHere: 'Open it in this tab',
   admitted: "It's your turn!",
   paused: 'Admissions paused',
   pausedDetail: 'The organiser has paused admissions. You keep your place.',

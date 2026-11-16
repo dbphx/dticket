@@ -49,14 +49,33 @@ export async function buildMockIdentity(opts: MockIdentityOpts = {}) {
 
   // Task 12 ruling 1: a dev login page for the static waiting page. It mints a token through /dev/token
   // and goes back to `return` with `#token=<accessToken>` (the fragment never reaches a server log).
-  // `return` is read client-side from the query string and must be an http(s) URL; it is never echoed
-  // into the HTML.
-  app.get('/dev/login', async (_req, reply) => {
+  // `return` must be an http(s) URL on localhost / 127.0.0.1 (any port), checked here (400 otherwise) and
+  // again by the page script, so a minted token is never handed to another host. It is read client-side
+  // from the query string and never echoed into the HTML.
+  app.get('/dev/login', async (req, reply) => {
+    const ret = (req.query as Record<string, unknown> | undefined)?.return;
+    if (!isLocalReturn(ret)) {
+      return reply.code(400).type('text/plain; charset=utf-8')
+        .send('return must be an http(s) URL on localhost or 127.0.0.1');
+    }
     reply.header('cache-control', 'no-store').type('text/html; charset=utf-8');
     return DEV_LOGIN_HTML;
   });
 
   return app;
+}
+
+const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1']);
+
+/** /dev/login only returns tokens to the local machine. */
+export function isLocalReturn(raw: unknown): boolean {
+  if (typeof raw !== 'string' || !raw) return false;
+  try {
+    const u = new URL(raw);
+    return (u.protocol === 'http:' || u.protocol === 'https:') && LOCAL_HOSTS.has(u.hostname);
+  } catch {
+    return false;
+  }
 }
 
 const DEV_LOGIN_HTML = `<!doctype html>
@@ -91,9 +110,9 @@ const DEV_LOGIN_HTML = `<!doctype html>
 (function () {
   var ret = new URLSearchParams(location.search).get('return') || '';
   var target = null;
-  try { var u = new URL(ret); if (u.protocol === 'http:' || u.protocol === 'https:') target = u; } catch (e) {}
+  try { var u = new URL(ret); if ((u.protocol === 'http:' || u.protocol === 'https:') && (u.hostname === 'localhost' || u.hostname === '127.0.0.1')) target = u; } catch (e) {}
   var err = document.getElementById('err');
-  if (!target) err.textContent = 'Thiếu hoặc sai tham số return (phải là URL http/https).';
+  if (!target) err.textContent = 'Thiếu hoặc sai tham số return (phải là URL http/https trên localhost hoặc 127.0.0.1).';
   document.getElementById('f').addEventListener('submit', function (ev) {
     ev.preventDefault();
     if (!target) return;

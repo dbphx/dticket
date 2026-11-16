@@ -1,7 +1,7 @@
 // Tiny stand-in for the real checkout (ruling 7): POST /v1/me/orders with the access token and the
 // admission token the waiting page left in sessionStorage, then show the outcome.
 import { pickStrings } from './i18n.js';
-import { ACCESS_KEY, ADMISSION_KEY, memoryStorage, sget } from './session.js';
+import { ACCESS_KEY, memoryStorage, sget, takeAdmission } from './session.js';
 
 const t = pickStrings(navigator.language);
 const out = document.getElementById('result')!;
@@ -18,12 +18,8 @@ try {
 
 async function run(): Promise<void> {
   const access = sget(session, ACCESS_KEY);
-  let admission: string | null = null;
-  try {
-    admission = (JSON.parse(sget(session, ADMISSION_KEY) ?? 'null') as { admission?: string } | null)?.admission ?? null;
-  } catch {
-    admission = null;
-  }
+  // used once: read and cleared; an expired one is dropped (review fix 3)
+  const admission = takeAdmission(session, Date.now())?.admission ?? null;
   if (!access || !admission) {
     out.textContent = t.checkout.noAdmission;
     document.body.dataset.result = 'NO_ADMISSION';

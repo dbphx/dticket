@@ -30,6 +30,8 @@ export class LiveAnnouncer {
 export interface UiHandlers {
   onJoin(): void;
   onLeave(): void;
+  /** A follower tab: take the admission another tab received and open checkout here instead. */
+  onOpenHere(): void;
 }
 
 export interface UiExtras {
@@ -37,6 +39,8 @@ export interface UiExtras {
   notice?: string | null;
   seq?: number | null;
   busy?: boolean;
+  /** Our turn, and another tab of this account already opened checkout. */
+  otherTab?: boolean;
 }
 
 function $(id: string): HTMLElement {
@@ -55,7 +59,7 @@ export class Ui {
   private readonly els = {
     headline: $('headline'), detail: $('detail'), note: $('note'), waiting: $('waiting'), progress: $('progress'),
     bar: $('bar'), eta: $('eta'), message: $('message'), events: $('events'), error: $('error'),
-    join: $('join') as HTMLButtonElement, leave: $('leave') as HTMLButtonElement, confirm: $('confirm'),
+    join: $('join') as HTMLButtonElement, openHere: $('open-here') as HTMLButtonElement, leave: $('leave') as HTMLButtonElement, confirm: $('confirm'),
     confirmText: $('confirm-text'), confirmYes: $('confirm-yes') as HTMLButtonElement, confirmNo: $('confirm-no') as HTMLButtonElement,
   };
   private lastEvents = '';
@@ -69,7 +73,9 @@ export class Ui {
     this.els.confirmNo.textContent = t.leaveNo;
     this.els.leave.textContent = t.leave;
     this.els.progress.setAttribute('aria-label', t.progressLabel);
+    this.els.openHere.textContent = t.openHere;
     this.els.join.addEventListener('click', () => h.onJoin());
+    this.els.openHere.addEventListener('click', () => h.onOpenHere());
     // in-page confirm (ruling 7: never window.confirm)
     this.els.leave.addEventListener('click', () => {
       this.els.confirm.hidden = false;
@@ -90,9 +96,12 @@ export class Ui {
     document.body.dataset.view = vm.kind;
     if (x.seq != null) document.body.dataset.seq = String(x.seq);
     else delete document.body.dataset.seq;
+    if (x.otherTab) document.body.dataset.otherTab = '1';
+    else delete document.body.dataset.otherTab;
 
     e.headline.textContent = vm.headline;
-    show(e.detail, x.notice ?? vm.detail);
+    show(e.detail, x.otherTab ? this.t.otherTab : x.notice ?? vm.detail);
+    e.openHere.hidden = !x.otherTab;
     show(e.note, vm.note);
     show(e.message, vm.message);
     show(e.error, x.error);
@@ -131,7 +140,8 @@ export class Ui {
     e.leave.hidden = !vm.canLeave;
     if (!vm.canLeave) e.confirm.hidden = true;
 
-    const liveText = vm.kind === 'WAITING' && vm.eta ? `${vm.headline}. ${this.t.etaLabel}: ${vm.eta}` : vm.headline;
-    this.live.update(vm.kind, liveText);
+    const liveText = vm.kind === 'WAITING' && vm.eta ? `${vm.headline}. ${this.t.etaLabel}: ${vm.eta}`
+      : x.otherTab ? `${vm.headline} ${this.t.otherTab}` : vm.headline;
+    this.live.update(x.otherTab ? 'ADMITTED' : vm.kind, liveText);
   }
 }

@@ -70,7 +70,7 @@ describe('cfg gate (§7 preamble)', () => {
     for (const [method, url] of [['POST', '/wr/v1/join'], ['POST', '/wr/v1/redeem'], ['GET', '/wr/v1/me'], ['DELETE', '/wr/v1/me']] as const) {
       const r = await a.app.inject({ method, url, payload: method === 'POST' ? {} : undefined });
       expect(r.statusCode, url).toBe(401);
-      expect(r.json()).toEqual({ error: { code: 'UNAUTHENTICATED', message: expect.any(String) } });
+      expect(r.json()).toEqual({ error: { code: 'UNAUTHENTICATED', message: expect.any(String) }, serverTime: expect.any(Number) });
     }
     expect((await a.app.inject({ method: 'GET', url: '/wr/v1/status' })).statusCode).toBe(200);
     expect((await a.app.inject({ method: 'GET', url: '/wr/v1/.well-known/jwks.json' })).statusCode).toBe(200);
@@ -143,7 +143,7 @@ describe('POST /wr/v1/join (§7.2)', () => {
     expect(r.statusCode).toBe(200);
     const b = r.json();
     const entry = (await e.r.store.getEntry(t.cid))!;
-    expect(b).toEqual({ ticket: expect.any(String), status: 'WAITING', seq: entry.seq, admission: null, pollAfterMs: 3000 });
+    expect(b).toEqual({ ticket: expect.any(String), status: 'WAITING', seq: entry.seq, admission: null, pollAfterMs: 3000, serverTime: expect.any(Number) });
     const p = verifyTicket(b.ticket, e.ring);
     expect(p).toMatchObject({ v: 1, kid: 'wrt-1', qid: 'main', ep: 7, cid: t.cid, seq: entry.seq });
     expect(cookieOf(r, 'dt_wrt')).toBe(`dt_wrt=${b.ticket}; Secure; SameSite=Lax; Path=/wr`);
@@ -257,7 +257,7 @@ describe('POST /wr/v1/redeem (§7.3)', () => {
     r = await redeem(c.auth, { ticket: c.ticket });
     expect(r.statusCode).toBe(200);
     const b = r.json();
-    expect(b).toEqual({ admission: expect.any(String), expiresAt: expect.any(String) });
+    expect(b).toEqual({ admission: expect.any(String), expiresAt: expect.any(String), serverTime: expect.any(Number) });
     const claims = decodeJwt(b.admission);
     const rows = await e.pg.pool.query('SELECT * FROM waiting_room_admission WHERE customer_id = $1', [c.cid]);
     expect(rows.rows).toHaveLength(1);
@@ -334,7 +334,7 @@ describe('POST /wr/v1/redeem (§7.3)', () => {
     const j = (await join(t.auth)).json();
     let r = await redeem(t.auth, { ticket: j.ticket });
     expect(r.statusCode).toBe(409);
-    expect(r.json()).toEqual({ error: { code: 'WR_NOT_YET', message: expect.any(String), details: { serving: 0 } } });
+    expect(r.json()).toEqual({ error: { code: 'WR_NOT_YET', message: expect.any(String), details: { serving: 0 } }, serverTime: expect.any(Number) });
 
     // WR_TICKET_STALE 409: details.ticket is a signed ticket for the current seq, cookie refreshed
     await e.h.setServing(j.seq);
@@ -392,7 +392,7 @@ describe('POST /wr/v1/redeem (§7.3)', () => {
     vi.spyOn(e.r.store, 'redeem').mockRejectedValueOnce(new Error('boom'));
     const r = await redeem(c.auth, { ticket: c.ticket });
     expect(r.statusCode).toBe(500);
-    expect(r.json()).toEqual({ error: { code: 'INTERNAL', message: expect.any(String) } });
+    expect(r.json()).toEqual({ error: { code: 'INTERNAL', message: expect.any(String) }, serverTime: expect.any(Number) });
     expect(a.logs.lines.some((l) => l.level === 'error' && l.msg === 'unhandled error')).toBe(true);
   });
 });
@@ -504,6 +504,30 @@ describe('GET /wr/v1/status (§7.1) and jwks', () => {
     expect(r.statusCode).toBe(200);
     expect(r.headers['cache-control']).toBe('public, max-age=600');
     expect(r.json()).toEqual(e.signer.jwks());
+  });
+});
+
+describe('serverTime (Task 12 fix: client clock from origin responses, never from cached /status)', () => {
+  const near = (v: unknown, t0: number, t1: number) => typeof v === 'number' && v >= t0 && v <= t1;
+
+  it('join, me, redeem and error bodies carry serverTime (ms); /status does not', async () => {
+    await seed(e);
+    await e.r.redis.set(e.h.k.status, '{"state":"ACTIVE"}');
+    a = await makeApp(e);
+    const t0 = Date.now();
+    const c = await joinCalled();
+    const j = await join(c.auth);
+    const me = await a.app.inject({ method: 'GET', url: '/wr/v1/me', headers: { authorization: c.auth } });
+    const rd = await redeem(c.auth, { ticket: c.ticket });
+    const err = await a.app.inject({ method: 'GET', url: '/wr/v1/me' }); // 401
+    const st = await a.app.inject({ method: 'GET', url: '/wr/v1/status' });
+    const t1 = Date.now();
+    for (const [name, r] of [['join', j], ['me', me], ['redeem', rd], ['401', err]] as const) {
+      expect(near(r.json().serverTime, t0, t1), `${name}: ${r.body}`).toBe(true);
+    }
+    expect(rd.statusCode).toBe(200);
+    expect(err.statusCode).toBe(401);
+    expect(st.json().serverTime).toBeUndefined();
   });
 });
 

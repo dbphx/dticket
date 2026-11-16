@@ -45,11 +45,13 @@ export interface RedeemResp {
   expiresAt: string;
 }
 
-/** What the page knows about its own place in the queue (shared between tabs via localStorage). */
+/**
+ * What the page knows about its own place in the queue, shared between tabs via localStorage and keyed by
+ * the account (`sub`). Never holds the admission JWT.
+ */
 export interface TicketView {
+  sub?: string | null;
   ticket: string;
   seq: number | null;
   status: EntryStatus;
-  /** Admission JWT when status = ADMITTED and it is still live. */
-  admission?: string | null;
 }

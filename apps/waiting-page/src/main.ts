@@ -1,9 +1,12 @@
-// Waiting page entry (spec 06 §7, §9.2; spec 04 "/waiting"; Task 12 rulings 1–9).
+// Waiting page entry (spec 06 §7, §9.2; spec 04 "/waiting"; Task 12 rulings 1–9 and review fixes).
+import { AdmissionCoordinator, backoffMs, isTransient, type AdmissionInfo } from './admission.js';
 import { ServerClock } from './clock.js';
 import { pickStrings } from './i18n.js';
 import { GenWatcher, QueueClient, TICKET_KEY, WrApiError } from './queue-client.js';
-import { ACCESS_KEY, ADMISSION_KEY, memoryStorage, safeReturn, sdel, sget, sset } from './session.js';
-import type { RedeemResp, StatusJson } from './types.js';
+import {
+  ACCESS_KEY, ADMISSION_KEY, memoryStorage, purgeExpiredAdmission, safeReturn, sdel, sget, sset, tokenSubject,
+} from './session.js';
+import type { StatusJson } from './types.js';
 import { Ui } from './ui.js';
 import { view } from './view.js';
 
@@ -11,12 +14,11 @@ const LOGIN_URL: string = import.meta.env.VITE_LOGIN_URL || 'http://localhost:40
 const GEN_DELAY_MS = 20_000;
 /** `?fastgen=1` (e2e hook): only ever shortens the gen-change delay, to 0–1 s. */
 const FASTGEN_DELAY_MS = 1_000;
-const RETRY_MS = 3_000;
-const RECOVERING_RETRY_MS = 5_000;
 /** A PRE ticket while the queue is already ACTIVE: ask again if no gen change brought us a number. */
 const PRE_RECHECK_MS = 25_000;
 
 const params = new URLSearchParams(location.search);
+/** Always an absolute URL on this origin (review fix 1). */
 const ret = safeReturn(params.get('return'), location.origin);
 const fastgen = params.get('fastgen') === '1';
 const strings = pickStrings(navigator.language);
@@ -33,6 +35,7 @@ try {
 } catch {
   session = memoryStorage();
 }
+purgeExpiredAdmission(session, Date.now());
 
 /** Ruling 2: the token arrives once in the fragment, then lives in sessionStorage only. */
 function takeToken(): string | null {
@@ -55,6 +58,8 @@ const client = new QueueClient({
     if (!token) throw new WrApiError(401, 'UNAUTHENTICATED');
     return token;
   },
+  subject: () => tokenSubject(token),
+  onServerTime: (st, sent, received) => clock.observeServerTime(st, sent, received),
 });
 
 let status: StatusJson | null = null;
@@ -64,8 +69,6 @@ let bootstrapping = false;
 let autoJoinTried = false;
 let leftByUser = false;
 let joining = false;
-let redeeming = false;
-let redeemNotBefore = 0;
 let leaving = false;
 let navigating = false;
 let lastMeAt = 0;
@@ -92,9 +95,6 @@ function messageFor(e: unknown): string {
   return strings.genericError;
 }
 
-const transient = (e: unknown) =>
-  !(e instanceof WrApiError) || e.status >= 500 || e.code === 'WR_RECOVERING' || e.code === 'WR_PAUSED';
-
 async function me(): Promise<void> {
   lastMeAt = Date.now();
   try {
@@ -116,13 +116,13 @@ async function bootstrap(): Promise<void> {
   if (bootstrapping || bootstrapped) return;
   bootstrapping = true;
   try {
-    for (;;) {
+    for (let attempt = 0; ; attempt++) {
       try {
         await me();
         break;
       } catch (e) {
-        if (!transient(e)) break;
-        await sleep(RETRY_MS);
+        if (!isTransient(e)) break;
+        await sleep(backoffMs(attempt));
       }
     }
     bootstrapped = true;
@@ -139,18 +139,18 @@ async function join(auto: boolean): Promise<void> {
   notice = null;
   render();
   try {
-    for (;;) {
+    for (let attempt = 0; ; attempt++) {
       try {
         await client.join(); // TODO(spec 06 §8.1): real Turnstile widget; the mock token is sent meanwhile
         leftByUser = false;
         return;
       } catch (e) {
         if (e instanceof WrApiError && e.status === 401) return goLogin();
-        if (!auto || !transient(e)) {
+        if (!auto || !isTransient(e)) {
           error = messageFor(e);
           return;
         }
-        await sleep(e instanceof WrApiError && e.code === 'WR_RECOVERING' ? RECOVERING_RETRY_MS : RETRY_MS);
+        await sleep(backoffMs(attempt));
       }
     }
   } finally {
@@ -159,7 +159,8 @@ async function join(auto: boolean): Promise<void> {
   }
 }
 
-function admit(r: RedeemResp | { admission: string; expiresAt: string | null }): void {
+/** This tab takes the admission to checkout (leader on success, or a follower's "Mở ở tab này"). */
+function admit(a: AdmissionInfo): void {
   if (navigating) return;
   document.title = strings.admittedTitle;
   try {
@@ -167,48 +168,25 @@ function admit(r: RedeemResp | { admission: string; expiresAt: string | null }):
   } catch {
     // vibrate may be blocked (no user gesture); not important
   }
-  sset(session, ADMISSION_KEY, JSON.stringify({ admission: r.admission, expiresAt: r.expiresAt }));
+  sset(session, ADMISSION_KEY, JSON.stringify({ admission: a.admission, expiresAt: a.expiresAt }));
   go(ret);
 }
 
-/** Ruling 7: seq ≤ serving → redeem; 429 → wait details.retryAfterMs; stale ticket handled in the client. */
-async function redeem(): Promise<void> {
-  if (redeeming || navigating || Date.now() < redeemNotBefore) return;
-  redeeming = true;
-  try {
-    for (;;) {
-      try {
-        admit(await client.redeem());
-        return;
-      } catch (e) {
-        if (!(e instanceof WrApiError)) { await sleep(RETRY_MS); continue; }
-        if (e.status === 401) return goLogin();
-        if (e.status === 429) {
-          const ms = typeof e.details.retryAfterMs === 'number' ? e.details.retryAfterMs : 1_000;
-          await sleep(ms);
-          continue;
-        }
-        if (e.code === 'WR_NOT_YET') {
-          // our status copy ran ahead of the server's view, or a pre-queue ticket: re-sync, retry later
-          redeemNotBefore = Date.now() + RETRY_MS;
-          void me().catch(() => {});
-          return;
-        }
-        if (transient(e)) { await sleep(RETRY_MS); continue; }
-        if (e.code === 'WR_TICKET_INVALID') {
-          redeemNotBefore = Date.now() + RETRY_MS;
-          void me().catch(() => {});
-          return;
-        }
-        error = e.code === 'WR_TICKET_EXPIRED' || e.code === 'WR_REVOKED' ? null : messageFor(e);
-        return;
-      }
-    }
-  } finally {
-    redeeming = false;
+/** Review fix 3: only the leader redeems; the other tabs are told and offer to open checkout there. */
+const admission = new AdmissionCoordinator({
+  redeem: () => client.redeem(),
+  isLeader: () => client.isLeader(),
+  channel,
+  onAdmitted: (r) => admit(r),
+  onOtherTab: () => render(),
+  onAuth: () => goLogin(),
+  onNotYet: () => void me().catch(() => {}),
+  onError: (e) => {
+    error = e instanceof WrApiError && (e.code === 'WR_TICKET_EXPIRED' || e.code === 'WR_REVOKED') ? null : messageFor(e);
     render();
-  }
-}
+  },
+});
+admission.start();
 
 async function leave(): Promise<void> {
   if (leaving) return;
@@ -227,12 +205,23 @@ async function leave(): Promise<void> {
   }
 }
 
-const ui = new Ui(strings, { onJoin: () => void join(false), onLeave: () => void leave() });
+const ui = new Ui(strings, {
+  onJoin: () => void join(false),
+  onLeave: () => void leave(),
+  onOpenHere: () => {
+    const a = admission.otherTab();
+    if (a) admit(a);
+  },
+});
 
 function render(): void {
   const ticket = client.ticket();
   const vm = view(status, ticket, clock, { strings, pollFailed });
-  ui.render(vm, { error, notice: vm.kind === 'JOIN' || vm.kind === 'PREQUEUE' ? notice : null, seq: ticket?.seq ?? null, busy: joining || leaving });
+  const turn = vm.kind === 'CALLED' || vm.kind === 'ADMITTED';
+  ui.render(vm, {
+    error, notice: vm.kind === 'JOIN' || vm.kind === 'PREQUEUE' ? notice : null, seq: ticket?.seq ?? null,
+    busy: joining || leaving, otherTab: turn && admission.otherTab() !== null,
+  });
   if (!status || navigating) return;
 
   if (vm.kind === 'OFF') return go(ret); // Review#4: straight back, no login needed
@@ -241,11 +230,8 @@ function render(): void {
     void bootstrap();
     return;
   }
-  if (vm.kind === 'ADMITTED') {
-    if (ticket?.admission) admit({ admission: ticket.admission, expiresAt: null });
-    else void redeem();
-  } else if (vm.kind === 'CALLED') {
-    void redeem();
+  if (turn) {
+    admission.want(); // no-op unless this tab leads and no other tab took the admission
   } else if (vm.kind === 'PREQUEUE' && !ticket && !autoJoinTried && !leftByUser) {
     autoJoinTried = true; // ruling 7: in PREQUEUE, join right after login
     void join(true);
@@ -258,19 +244,19 @@ function render(): void {
 const genWatcher = new GenWatcher(async () => {
   // the leader re-reads its entry; other tabs follow through the shared ticket (storage event)
   if (!client.isLeader() || !token || !bootstrapped) return;
-  for (let i = 0; i < 3; i++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     try {
       await me();
       return;
     } catch (e) {
-      if (!transient(e)) return;
-      await sleep(RETRY_MS);
+      if (!isTransient(e)) return;
+      await sleep(backoffMs(attempt));
     }
   }
 }, { maxDelayMs: fastgen ? FASTGEN_DELAY_MS : GEN_DELAY_MS });
 
 const stopPolling = client.pollStatus((s, at) => {
-  clock.observe(s.updatedAt, at);
+  clock.observe(s.updatedAt, at); // low-confidence fallback; ignored once serverTime samples exist
   status = s;
   pollFailed = false;
   genWatcher.observe(s.gen);
@@ -281,7 +267,7 @@ const stopPolling = client.pollStatus((s, at) => {
 });
 
 window.addEventListener('storage', (e) => { if (e.key === TICKET_KEY || e.key === null) render(); });
-window.addEventListener('pagehide', () => { stopPolling(); genWatcher.stop(); });
+window.addEventListener('pagehide', () => { stopPolling(); genWatcher.stop(); admission.stop(); });
 // back/forward cache: the poll and leader election were stopped on pagehide; start clean
 window.addEventListener('pageshow', (e) => { if (e.persisted) location.reload(); });
 setInterval(render, 1_000); // countdown, staleness

@@ -33,7 +33,8 @@ export class ErrorFilter implements ExceptionFilter {
     reply.header('cache-control', 'no-store');
     const error: Record<string, unknown> = { code: r.code, message: r.message };
     if (r.details !== undefined) error.details = r.details;
-    void reply.status(r.status).send({ error });
+    // serverTime: the waiting page's clock source (Task 12 fix); error bodies are never cached (no-store)
+    void reply.status(r.status).send({ error, serverTime: Date.now() });
   }
 
   private render(err: unknown): Rendered {

@@ -4,6 +4,12 @@ import { HTTP_DEPS, type HttpDeps } from './deps.js';
 import { QueueService } from './queue.service.js';
 import { admissionCookie, authenticate, cookie, ticketCookie } from './request.js';
 
+/**
+ * Task 12 fix: origin responses carry `serverTime` (ms), the waiting page's clock source. Never added to
+ * /status, which a CDN may serve stale.
+ */
+const stamped = <T extends object>(body: T): T & { serverTime: number } => ({ ...body, serverTime: Date.now() });
+
 const obj = (b: unknown): Record<string, unknown> => (b && typeof b === 'object' ? (b as Record<string, unknown>) : {});
 
 /** Spec 06 §7.2–7.5. Order on every route: cfg gate (503 WR_RECOVERING), then the bearer token. */
@@ -21,7 +27,7 @@ export class QueueRoutes {
     const who = await authenticate(this.d.adapters.accessToken, req, this.d);
     const r = await this.svc.join(cfg, who, obj(body));
     reply.header('set-cookie', ticketCookie(r.ticket));
-    return r;
+    return stamped(r);
   }
 
   @Post('redeem')
@@ -31,7 +37,7 @@ export class QueueRoutes {
     const who = await authenticate(this.d.adapters.accessToken, req, this.d);
     const r = await this.svc.redeem(cfg, who, obj(body));
     reply.header('set-cookie', admissionCookie(r.admission, (r.expiresAtMs - Date.now()) / 1000));
-    return { admission: r.admission, expiresAt: new Date(r.expiresAtMs).toISOString() };
+    return stamped({ admission: r.admission, expiresAt: new Date(r.expiresAtMs).toISOString() });
   }
 
   @Get('me')
@@ -40,7 +46,7 @@ export class QueueRoutes {
     const who = await authenticate(this.d.adapters.accessToken, req, this.d);
     const r = await this.svc.me(cfg, who, [cookie(req, 'dt_wrt'), req.headers['x-queue-ticket']]);
     reply.header('set-cookie', ticketCookie(r.ticket));
-    return r;
+    return stamped(r);
   }
 
   @Delete('me')

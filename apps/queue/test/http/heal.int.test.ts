@@ -115,7 +115,7 @@ describe('ambiguous INSERT (review 2)', () => {
     });
     const r = await post('/wr/v1/redeem', c.auth, { ticket: c.ticket });
     expect(r.statusCode).toBe(200);
-    expect(r.json()).toEqual({ admission: 'earlier-token', expiresAt: exp.toISOString() });
+    expect(r.json()).toEqual({ admission: 'earlier-token', expiresAt: exp.toISOString(), serverTime: expect.any(Number) });
     expect(await e.r.redis.zrange(e.h.k.active, 0, -1)).toEqual([jti]);
     expect(await e.r.store.getEntry(c.cid)).toMatchObject({ status: 'ADMITTED', jti, admJwt: 'earlier-token' });
     expect(await admissionRows(c.cid)).toHaveLength(1);

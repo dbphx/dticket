@@ -3,7 +3,12 @@ import type { ServerClock } from './clock.js';
 import { VI, type Strings } from './i18n.js';
 import type { StatusJson, TicketView } from './types.js';
 
-/** `updatedAt` older than this (by server time) → "Đang kết nối lại…" (§7.1). */
+/**
+ * `updatedAt` older than this (by server time) → "Đang kết nối lại…" (§7.1). By design an origin outage
+ * shorter than about 15 s shows no reconnecting message: the CDN keeps serving the last body
+ * (stale-if-error) and the queue resumes before anyone needs telling. A failed poll (no body at all)
+ * shows it at once.
+ */
 export const STALE_AFTER_MS = 15_000;
 
 export type ViewKind =

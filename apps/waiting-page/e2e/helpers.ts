@@ -99,6 +99,18 @@ export function redisFlushAll(): void {
   if (!out.includes('OK')) throw new Error(`FLUSHALL: ${out}`);
 }
 
+/** W16b needs `lsof` and POSIX signals (macOS/Linux) to find and pause the controller process. */
+export function canPauseController(): boolean {
+  if (process.platform === 'win32') return false;
+  try {
+    execFileSync('lsof', ['-v'], { stdio: 'ignore', timeout: 5_000 });
+    return true;
+  } catch (e) {
+    // `lsof -v` exits non-zero on some systems but still exists; ENOENT means it is missing
+    return (e as { code?: string }).code !== 'ENOENT';
+  }
+}
+
 function sh(cmd: string, args: string[]): string {
   try {
     return execFileSync(cmd, args, { encoding: 'utf8', timeout: 10_000 });

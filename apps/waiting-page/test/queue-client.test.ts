@@ -52,10 +52,10 @@ function statusFetch() {
   });
 }
 
-function makeTab(bus: Bus, fetchImpl: typeof fetch, storage: Storage = new MemStorage()) {
+function makeTab(bus: Bus, fetchImpl: typeof fetch, storage: Storage = new MemStorage(), extra: Partial<ConstructorParameters<typeof QueueClient>[0]> = {}) {
   return new QueueClient({
     base: '', accessToken: async () => 'tok', storage, channel: new FakeChannel(bus) as unknown as BroadcastChannel,
-    fetch: fetchImpl,
+    fetch: fetchImpl, subject: () => 'c1', ...extra,
   });
 }
 
@@ -222,13 +222,13 @@ describe('QueueClient API calls', () => {
     const r = await c.join('pass');
     expect(r.status).toBe('PRE');
     expect(f.mock.calls[0]![0]).toBe('/wr/v1/join');
-    expect(JSON.parse(storage.getItem(TICKET_KEY)!)).toMatchObject({ ticket: ticketFor(null), seq: null, status: 'PRE' });
+    expect(JSON.parse(storage.getItem(TICKET_KEY)!)).toMatchObject({ sub: 'c1', ticket: ticketFor(null), seq: null, status: 'PRE' });
     expect(c.ticket()).toMatchObject({ seq: null, status: 'PRE' });
   });
 
   it('join sends existingTicket when one is stored', async () => {
     const storage = new MemStorage();
-    storage.setItem(TICKET_KEY, JSON.stringify({ ticket: ticketFor(5), seq: 5, status: 'WAITING' }));
+    storage.setItem(TICKET_KEY, JSON.stringify({ sub: 'c1', ticket: ticketFor(5), seq: 5, status: 'WAITING' }));
     const f = vi.fn(async (_u: string | URL | Request, init?: RequestInit) => {
       expect(JSON.parse(String(init?.body)).existingTicket).toBe(ticketFor(5));
       return json(200, { ticket: ticketFor(5), status: 'WAITING', seq: 5, admission: null, pollAfterMs: 3000 });
@@ -246,7 +246,7 @@ describe('QueueClient API calls', () => {
 
   it('redeem on WR_TICKET_STALE stores details.ticket and retries with it', async () => {
     const storage = new MemStorage();
-    storage.setItem(TICKET_KEY, JSON.stringify({ ticket: ticketFor(5), seq: 5, status: 'WAITING' }));
+    storage.setItem(TICKET_KEY, JSON.stringify({ sub: 'c1', ticket: ticketFor(5), seq: 5, status: 'WAITING' }));
     const bodies: unknown[] = [];
     const f = vi.fn(async (_u: string | URL | Request, init?: RequestInit) => {
       bodies.push(JSON.parse(String(init?.body)));
@@ -265,7 +265,7 @@ describe('QueueClient API calls', () => {
 
   it('me() sends the stored ticket in X-Queue-Ticket; a 404 NO_ENTRY clears the stored ticket', async () => {
     const storage = new MemStorage();
-    storage.setItem(TICKET_KEY, JSON.stringify({ ticket: ticketFor(5), seq: 5, status: 'WAITING' }));
+    storage.setItem(TICKET_KEY, JSON.stringify({ sub: 'c1', ticket: ticketFor(5), seq: 5, status: 'WAITING' }));
     const f = vi.fn(async (_u: string | URL | Request, init?: RequestInit) => {
       expect((init?.headers as Record<string, string>)['x-queue-ticket']).toBe(ticketFor(5));
       return json(404, { error: { code: 'WR_TICKET_EXPIRED', details: { reason: 'NO_ENTRY' } } });
@@ -277,7 +277,7 @@ describe('QueueClient API calls', () => {
 
   it('leave() calls DELETE /wr/v1/me and forgets the ticket', async () => {
     const storage = new MemStorage();
-    storage.setItem(TICKET_KEY, JSON.stringify({ ticket: ticketFor(5), seq: 5, status: 'WAITING' }));
+    storage.setItem(TICKET_KEY, JSON.stringify({ sub: 'c1', ticket: ticketFor(5), seq: 5, status: 'WAITING' }));
     const f = vi.fn(async (u: string | URL | Request, init?: RequestInit) => {
       expect(u).toBe('/wr/v1/me');
       expect(init?.method).toBe('DELETE');
@@ -296,5 +296,60 @@ describe('QueueClient API calls', () => {
     const c = makeTab(new Bus(), f as unknown as typeof fetch, broken);
     await expect(c.me()).resolves.toMatchObject({ seq: 1 });
     expect(c.ticket()).toMatchObject({ seq: 1 }); // kept in memory
+  });
+
+  it('a ticket stored for another account is ignored and never sent as existingTicket', async () => {
+    const storage = new MemStorage();
+    storage.setItem(TICKET_KEY, JSON.stringify({ sub: 'someone-else', ticket: ticketFor(5), seq: 5, status: 'WAITING' }));
+    const f = vi.fn(async (_u: string | URL | Request, init?: RequestInit) => {
+      expect(JSON.parse(String(init?.body))).toEqual({ turnstileToken: 'pass' });
+      return json(200, { ticket: ticketFor(8), status: 'WAITING', seq: 8, admission: null });
+    });
+    const c = makeTab(new Bus(), f as unknown as typeof fetch, storage);
+    expect(c.ticket()).toBeNull();
+    await c.join('pass');
+    expect(JSON.parse(storage.getItem(TICKET_KEY)!)).toMatchObject({ sub: 'c1', seq: 8 });
+  });
+
+  it('me() does not send another account\'s ticket either; a ticket without sub is ignored', async () => {
+    const storage = new MemStorage();
+    storage.setItem(TICKET_KEY, JSON.stringify({ ticket: ticketFor(5), seq: 5, status: 'WAITING' }));
+    const f = vi.fn(async (_u: string | URL | Request, init?: RequestInit) => {
+      expect((init?.headers as Record<string, string>)['x-queue-ticket']).toBeUndefined();
+      return json(200, { ticket: ticketFor(5), status: 'WAITING', seq: 5, admission: null });
+    });
+    await makeTab(new Bus(), f as unknown as typeof fetch, storage).me();
+    expect(f).toHaveBeenCalledOnce();
+  });
+
+  it('never writes the admission JWT to localStorage (shared by every tab)', async () => {
+    const storage = new MemStorage();
+    const f = vi.fn(async () => json(200, { ticket: ticketFor(3), status: 'ADMITTED', seq: 3, admission: 'secret.jwt.x' }));
+    const c = makeTab(new Bus(), f as unknown as typeof fetch, storage);
+    const r = await c.me();
+    expect(r.admission).toBe('secret.jwt.x');
+    expect(storage.getItem(TICKET_KEY)).not.toContain('secret.jwt.x');
+    expect(c.ticket()).toMatchObject({ status: 'ADMITTED', seq: 3 });
+  });
+
+  it('onServerTime receives serverTime with the request start and receipt times, from ok and error bodies', async () => {
+    const seen: [number, number, number][] = [];
+    let n = 0;
+    const f = vi.fn(async () => (++n === 1
+      ? json(200, { ticket: ticketFor(1), status: 'WAITING', seq: 1, admission: null, serverTime: 123_456 })
+      : json(429, { error: { code: 'WR_BUSY', details: { retryAfterMs: 500 } }, serverTime: 223_456 })));
+    const c = makeTab(new Bus(), f as unknown as typeof fetch, new MemStorage(), {
+      onServerTime: (st, sent, recv) => seen.push([st, sent, recv]),
+    });
+    const t0 = Date.now();
+    await c.me();
+    await expect(c.redeem()).rejects.toMatchObject({ code: 'WR_BUSY' });
+    const t1 = Date.now();
+    expect(seen.map((x) => x[0])).toEqual([123_456, 223_456]);
+    for (const [, sent, recv] of seen) {
+      expect(sent).toBeGreaterThanOrEqual(t0);
+      expect(recv).toBeGreaterThanOrEqual(sent);
+      expect(recv).toBeLessThanOrEqual(t1);
+    }
   });
 });
