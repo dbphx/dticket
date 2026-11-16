@@ -20,6 +20,8 @@ export interface GuardTuning {
   redisTimeoutMs: number;
   /** JWKS cache, default 10 min (§5.2). */
   jwksCacheMaxAgeMs: number;
+  /** JWKS fetch timeout, default 500 ms (a failure falls back to the last good JWKS). */
+  jwksTimeoutMs: number;
   /** Spacing between two holds of one admission, default 3000 ms. */
   holdSpacingMs: number;
   /** Bound on the in-process per-jti budget, default 100 000. */
@@ -28,7 +30,7 @@ export interface GuardTuning {
 
 const DEFAULT_TUNING: GuardTuning = {
   stateCacheMs: 1_000, pgStateCacheMs: 5_000, revocationCacheMs: 1_000, pgRevocationRefreshMs: 30_000,
-  redisTimeoutMs: 250, jwksCacheMaxAgeMs: 600_000, holdSpacingMs: 3_000, localBudgetMaxEntries: 100_000,
+  redisTimeoutMs: 250, jwksCacheMaxAgeMs: 600_000, jwksTimeoutMs: 500, holdSpacingMs: 3_000, localBudgetMaxEntries: 100_000,
 };
 
 export interface GuardDeps {
@@ -73,7 +75,9 @@ export function createAdmissionGuard(deps: GuardDeps): AdmissionGuard {
     redis: deps.redis, pg: deps.pg, qid, clock, cacheMs: t.stateCacheMs, pgCacheMs: t.pgStateCacheMs,
     redisTimeoutMs: t.redisTimeoutMs, logger: log,
   });
-  const verifier = new AdmissionVerifier({ jwksUrl: deps.jwksUrl, clock, jwksCacheMaxAgeMs: t.jwksCacheMaxAgeMs, logger: log });
+  const verifier = new AdmissionVerifier({
+    jwksUrl: deps.jwksUrl, clock, jwksCacheMaxAgeMs: t.jwksCacheMaxAgeMs, jwksTimeoutMs: t.jwksTimeoutMs, logger: log,
+  });
   const revocations = new RevocationChecker({
     redis: deps.redis, pg: deps.pg, qid, clock, cacheMs: t.revocationCacheMs, pgRefreshMs: t.pgRevocationRefreshMs,
     redisTimeoutMs: t.redisTimeoutMs, logger: log,
@@ -104,14 +108,20 @@ export function createAdmissionGuard(deps: GuardDeps): AdmissionGuard {
     // 4. revocation
     let revoked: boolean;
     try {
-      revoked = await revocations.isRevoked(a.jti, a.sub, snap.sessionId);
+      // rv:/rvc: are only trusted when the state was read from a Redis that has not lost its data and is
+      // not RECOVERING (recovery restores revocations last, §9.1); otherwise the PG list is checked too
+      const pgAuthoritative = snap.source !== 'redis' || snap.state === 'RECOVERING' || snap.bootMissing;
+      revoked = await revocations.isRevoked(a.jti, a.sub, snap.sessionId, { pgAuthoritative });
     } catch (err) {
       if (err instanceof RevocationUnknownError) throw new WrError('INVENTORY_BUSY', { retryAfterS: 1 });
       throw err;
     }
     if (revoked) throw new WrError('ADMISSION_INVALID');
     // 5–6. valve 2
-    await valve.check(a.sub, a.jti, { holdBudget: snap.holdBudget, holdRate: snap.holdRate });
+    await valve.check(a.sub, a.jti, {
+      limits: { holdBudget: snap.holdBudget, holdRate: snap.holdRate },
+      recovering: snap.state === 'RECOVERING' || snap.bootMissing,
+    });
   };
   return Object.assign(guard, { stateResolver, valve, revocations });
 }

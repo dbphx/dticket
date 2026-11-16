@@ -2,7 +2,8 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createAdmissionGuard, type GuardDeps } from '../src/index.js';
-import { admit, deadRedis, k, killableRedis, rejects, reset, seedLive, startEnv, stopEnv, type Env } from './env.js';
+import { SignJWT } from 'jose';
+import { admit, deadRedis, k, killableRedis, rejects, reset, seedLive, startEnv, startIssuer, stopEnv, type Env } from './env.js';
 
 let e: Env;
 beforeAll(async () => { e = await startEnv(); }, 180_000);
@@ -158,5 +159,108 @@ describe('W13: Redis down', () => {
     await g(req(a.cid, a.token));
     t += 30_000;
     await rejects(() => g(req(a.cid, a.token)), 'ADMISSION_INVALID');
+  });
+});
+
+const revokeInPg = (sid: string, cid: string) => e.pool.query(
+  `INSERT INTO waiting_room_revocation (session_id, customer_id, reason, by_staff) VALUES ($1, $2, 'bot', $3)`,
+  [sid, cid, randomUUID()],
+);
+
+describe('fix 1: revocation while Redis cannot be trusted (data loss / recovery)', () => {
+  it('FLUSHALL, revocation only in PG → the revoked token is ADMISSION_INVALID; an innocent one still passes', async () => {
+    const sid = await seedLive(e, { epoch: 7 });
+    const bot = await admit(e, { sessionId: sid });
+    const ok = await admit(e, { sessionId: sid });
+    await revokeInPg(sid, bot.cid);
+    await e.redis.flushall(); // Redis is up but empty: no cfg, no boot, no rv:/rvc:, no e:{cid}
+    const g = guardOf();
+    await rejects(() => g(req(bot.cid, bot.token)), 'ADMISSION_INVALID');
+    await g(req(ok.cid, ok.token)); // e:{cid} missing → in-process budget, Redis bucket
+  });
+
+  it('cfg RECOVERING (boot present): PG revocation still blocks although rv:/rvc: are not restored yet', async () => {
+    const sid = await seedLive(e, { state: 'RECOVERING' });
+    const bot = await admit(e, { sessionId: sid });
+    await e.pool.query(`UPDATE waiting_room_admission SET revoked_at = now() WHERE jti = $1`, [bot.jti]);
+    await rejects(() => guardOf()(req(bot.cid, bot.token)), 'ADMISSION_INVALID');
+  });
+
+  it('cfg ACTIVE but boot missing (cfg rewritten before recovery finished): PG revocation still blocks', async () => {
+    const sid = await seedLive(e);
+    const bot = await admit(e, { sessionId: sid });
+    await revokeInPg(sid, bot.cid);
+    await e.redis.del(k.boot);
+    await rejects(() => guardOf()(req(bot.cid, bot.token)), 'ADMISSION_INVALID');
+  });
+
+  it('healthy Redis (boot present, not RECOVERING) trusts rv:/rvc: alone', async () => {
+    const sid = await seedLive(e);
+    const a = await admit(e, { sessionId: sid });
+    await revokeInPg(sid, a.cid); // PG-only revocation: Redis is authoritative here (admin writes both)
+    await guardOf()(req(a.cid, a.token));
+  });
+});
+
+describe('fix 2: half-restored entries', () => {
+  it('RECOVERING: empty entry jti → passes on the in-process budget; another non-empty jti → 503 INVENTORY_BUSY', async () => {
+    const sid = await seedLive(e, { state: 'RECOVERING' });
+    const g = guardOf();
+    const half = await admit(e, { sessionId: sid, entry: { jti: '' } });
+    await g(req(half.cid, half.token));
+    const moved = await admit(e, { sessionId: sid });
+    await e.redis.hset(k.entry(moved.cid), 'jti', randomUUID());
+    await rejects(() => g(req(moved.cid, moved.token)), 'INVENTORY_BUSY');
+  });
+
+  it('holdBudget from cfg reaches the Lua through the resolved state', async () => {
+    const sid = await seedLive(e, { holdBudget: 1 });
+    const a = await admit(e, { sessionId: sid, holdsUsed: 1 });
+    await rejects(() => guardOf()(req(a.cid, a.token)), 'HOLD_BUDGET_EXCEEDED');
+  });
+});
+
+describe('fix 3: JWKS last good', () => {
+  it('JWKS server down after the first fetch, cache expired → valid token passes, forged one is INVALID', async () => {
+    const issuer = await startIssuer();
+    const sid = await seedLive(e);
+    const g = guardOf({ jwksUrl: issuer.jwksUrl, tuning: { ...NO_CACHE, jwksCacheMaxAgeMs: 50 } });
+    const first = await admit(e, { sessionId: sid });
+    await g(req(first.cid, await issuer.sign({ sub: first.cid, ep: 7, jti: first.jti })));
+    await issuer.server.close();
+    await new Promise((r) => setTimeout(r, 120)); // past cacheMaxAge: jose must refetch, and fails
+    const a = await admit(e, { sessionId: sid });
+    const t0 = Date.now();
+    await g(req(a.cid, await issuer.sign({ sub: a.cid, ep: 7, jti: a.jti })));
+    const b = await admit(e, { sessionId: sid });
+    await g(req(b.cid, await issuer.sign({ sub: b.cid, ep: 7, jti: b.jti })));
+    expect(Date.now() - t0).toBeLessThan(2_000);
+    const forged = await issuer.sign({ sub: b.cid, ep: 7, jti: b.jti }, { rogue: true });
+    await rejects(() => g(req(b.cid, forged)), 'ADMISSION_INVALID');
+  });
+
+  it('no JWKS ever fetched and the fetch fails → 503 INVENTORY_BUSY, not INVALID', async () => {
+    const sid = await seedLive(e);
+    const a = await admit(e, { sessionId: sid });
+    const g = guardOf({ jwksUrl: 'http://127.0.0.1:1/wr/v1/.well-known/jwks.json' });
+    await rejects(() => g(req(a.cid, a.token)), 'INVENTORY_BUSY');
+  });
+
+  it('alg:none and HS256 signed with the public key bytes → ADMISSION_INVALID', async () => {
+    const sid = await seedLive(e);
+    const a = await admit(e, { sessionId: sid });
+    const g = guardOf();
+    await g(req(a.cid, a.token)); // JWKS fetched
+    const now = Math.floor(Date.now() / 1000);
+    const claims = { iss: 'dticket-wr', aud: 'dticket-api', sub: a.cid, jti: a.jti, ep: 7, qid: 'main', seq: 1, iat: now, nbf: now, exp: now + 900 };
+    const b64 = (o: object) => Buffer.from(JSON.stringify(o)).toString('base64url');
+    const none = `${b64({ alg: 'none', typ: 'JWT' })}.${b64(claims)}.`;
+    await rejects(() => g(req(a.cid, none)), 'ADMISSION_INVALID');
+    const pubBytes = Buffer.from(e.issuer.publicJwk.x!, 'base64url');
+    const hs = await new SignJWT(claims).setProtectedHeader({ alg: 'HS256', kid: 'wra-1' }).sign(pubBytes);
+    await rejects(() => g(req(a.cid, hs)), 'ADMISSION_INVALID');
+    const hsJson = await new SignJWT(claims).setProtectedHeader({ alg: 'HS256', kid: 'wra-1' })
+      .sign(new TextEncoder().encode(JSON.stringify(e.issuer.publicJwk)));
+    await rejects(() => g(req(a.cid, hsJson)), 'ADMISSION_INVALID');
   });
 });

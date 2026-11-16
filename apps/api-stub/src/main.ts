@@ -34,7 +34,7 @@ export async function buildApiStub(d: ApiStubDeps) {
     try {
       if (!token) throw new Error('missing bearer');
       const { payload } = await jwtVerify(token, jwks, {
-        issuer: d.identityIssuer ?? 'mock-identity', audience: d.identityAudience ?? 'dticket',
+        algorithms: ['EdDSA'], issuer: d.identityIssuer ?? 'mock-identity', audience: d.identityAudience ?? 'dticket',
       });
       if (typeof payload.sub !== 'string' || !payload.sub) throw new Error('no sub');
       req.customerId = payload.sub;

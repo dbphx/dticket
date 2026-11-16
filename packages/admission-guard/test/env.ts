@@ -21,6 +21,7 @@ export interface Claims {
 export interface Issuer {
   server: FastifyInstance;
   jwksUrl: string;
+  publicJwk: JWK;
   sign(c: Claims, o?: { rogue?: boolean; kid?: string }): Promise<string>;
 }
 
@@ -41,6 +42,7 @@ export async function startIssuer(): Promise<Issuer> {
   const port = (server.server.address() as AddressInfo).port;
   return {
     server,
+    publicJwk: { ...pub, kid: 'wra-1', alg: 'EdDSA', use: 'sig' },
     jwksUrl: `http://127.0.0.1:${port}/wr/v1/.well-known/jwks.json`,
     async sign(c, o = {}) {
       const now = Math.floor(Date.now() / 1000);
@@ -116,6 +118,7 @@ export async function seedLive(e: Env, o: LiveOpts = {}): Promise<string> {
       o.holdRate ?? 150, o.holdBudget ?? 6, randomUUID()],
   );
   if (!o.noRedisCfg) {
+    await e.redis.set(k.boot, 'test-boot');
     await e.redis.hset(k.cfg, {
       state: o.state ?? 'ACTIVE', epoch: String(epoch), sessionId: id, gen: '1', version: '1',
       holdRate: String(o.holdRate ?? 150), holdBudget: String(o.holdBudget ?? 6),

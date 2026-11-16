@@ -69,6 +69,7 @@ beforeEach(async () => {
 afterEach(() => app?.close());
 
 async function seedCfg(o: { state?: string; holdRate?: number } = {}) {
+  await redis.set(k.boot, 'test-boot');
   await redis.hset(k.cfg, { state: o.state ?? 'ACTIVE', epoch: '7', sessionId: randomUUID(), holdRate: String(o.holdRate ?? 150), holdBudget: '6' });
 }
 async function buyer(cid = randomUUID()) {

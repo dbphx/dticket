@@ -12,12 +12,19 @@ export interface LiveSession { id: string; epoch: number; holdBudget: number; ho
 /** Reads the live session from PG, cached in process (5 s by default). Throws when PG fails. */
 export class LiveSessionReader {
   private cache: { at: number; value: LiveSession | null } | null = null;
+  private inflight: Promise<LiveSession | null> | null = null;
 
   constructor(private readonly o: { pg: Pool; qid: string; clock: Clock; cacheMs: number }) {}
 
   async get(): Promise<LiveSession | null> {
     const now = this.o.clock();
     if (this.cache && now - this.cache.at < this.o.cacheMs) return this.cache.value;
+    // single flight: a burst of requests on a cold cache makes one PG query, not one each
+    this.inflight ??= this.load(now).finally(() => { this.inflight = null; });
+    return this.inflight;
+  }
+
+  private async load(now: number): Promise<LiveSession | null> {
     const r = await this.o.pg.query(
       `SELECT id, epoch, hold_budget, hold_rate FROM waiting_room_session
         WHERE queue_id = $1 AND state <> 'ENDED' AND prequeue_at <= now()
@@ -45,6 +52,11 @@ export interface StateSnapshot {
   holdBudget: number;
   holdRate: number;
   source: 'redis' | 'last' | 'pg' | 'unknown';
+  /**
+   * `wr:{qid}:boot` was absent in the same read (source 'redis' only): Redis lost its data and recovery
+   * has not finished, so rv:/rvc:/e:{cid} may be missing or partial.
+   */
+  bootMissing: boolean;
 }
 
 export interface StateResolverOpts {
@@ -74,11 +86,15 @@ export class StateResolver {
   private readonly timeoutMs: number;
   private readonly sessions: LiveSessionReader;
   private readonly log: GuardLogger;
+  private readonly bootKey: string;
   private cached: { at: number; snap: StateSnapshot } | null = null;
+  private inflight: Promise<StateSnapshot> | null = null;
   private lastGood: StateSnapshot | null = null;
 
   constructor(private readonly o: StateResolverOpts) {
-    this.cfgKey = wrKeys(o.qid ?? 'main').cfg;
+    const k = wrKeys(o.qid ?? 'main');
+    this.cfgKey = k.cfg;
+    this.bootKey = k.boot;
     this.clock = o.clock ?? Date.now;
     this.cacheMs = o.cacheMs ?? 1_000;
     this.timeoutMs = o.redisTimeoutMs ?? 250;
@@ -94,23 +110,35 @@ export class StateResolver {
   async snapshot(): Promise<StateSnapshot> {
     const now = this.clock();
     if (this.cached && now - this.cached.at < this.cacheMs) return this.cached.snap;
-    const snap = await this.resolve();
-    this.cached = { at: now, snap };
-    return snap;
+    this.inflight ??= this.resolve()
+      .then((snap) => { this.cached = { at: now, snap }; return snap; })
+      .finally(() => { this.inflight = null; });
+    return this.inflight;
   }
 
   private async resolve(): Promise<StateSnapshot> {
     let v: (string | null)[];
+    let boot: number;
     try {
-      v = await withTimeout(
-        this.o.redis.hmget(this.cfgKey, 'state', 'epoch', 'sessionId', 'holdBudget', 'holdRate'), this.timeoutMs, 'cfg read');
+      const res = await withTimeout(
+        this.o.redis.pipeline()
+          .hmget(this.cfgKey, 'state', 'epoch', 'sessionId', 'holdBudget', 'holdRate')
+          .exists(this.bootKey)
+          .exec(),
+        this.timeoutMs, 'cfg read');
+      if (!res) throw new Error('cfg read: empty pipeline reply');
+      for (const [e] of res) if (e) throw e;
+      v = res[0]![1] as (string | null)[];
+      boot = res[1]![1] as number;
     } catch (err) {
       this.log.warn('admission guard: Redis unreachable, state from fallback', { err: String(err) });
       const last = this.lastGood;
       if (last && last.state !== 'OFF') {
         // gated a moment ago: stay gated; the epoch follows PG (§7.9 step 3 with Redis down)
         const live = await this.sessions.get().catch(() => null);
-        return { ...last, epoch: live?.epoch ?? last.epoch, source: 'last' };
+        return {
+          ...last, epoch: live ? live.epoch : last.epoch, sessionId: live ? live.id : last.sessionId, source: 'last',
+        };
       }
       return this.fromPg(last);
     }
@@ -119,6 +147,7 @@ export class StateResolver {
     const snap: StateSnapshot = {
       state: state as WrState, epoch: epoch ? num(epoch, NaN) : null, sessionId: sessionId || null,
       holdBudget: num(holdBudget, DEFAULT_HOLD_BUDGET), holdRate: num(holdRate, DEFAULT_HOLD_RATE), source: 'redis',
+      bootMissing: boot === 0,
     };
     if (snap.epoch !== null && !Number.isFinite(snap.epoch)) snap.epoch = null;
     this.lastGood = snap;
@@ -129,14 +158,21 @@ export class StateResolver {
     try {
       const live = await this.sessions.get();
       if (!live) {
-        return { state: 'OFF', epoch: null, sessionId: null, holdBudget: DEFAULT_HOLD_BUDGET, holdRate: DEFAULT_HOLD_RATE, source: 'pg' };
+        return {
+          state: 'OFF', epoch: null, sessionId: null, holdBudget: DEFAULT_HOLD_BUDGET, holdRate: DEFAULT_HOLD_RATE,
+          source: 'pg', bootMissing: false,
+        };
       }
-      return { state: 'ACTIVE', epoch: live.epoch, sessionId: live.id, holdBudget: live.holdBudget, holdRate: live.holdRate, source: 'pg' };
+      return {
+        state: 'ACTIVE', epoch: live.epoch, sessionId: live.id, holdBudget: live.holdBudget, holdRate: live.holdRate,
+        source: 'pg', bootMissing: false,
+      };
     } catch (err) {
       this.log.error('admission guard: PG unreachable too, gating with no known session', { err: String(err) });
       return {
         state: 'ACTIVE', epoch: last?.epoch ?? null, sessionId: last?.sessionId ?? null,
         holdBudget: last?.holdBudget ?? DEFAULT_HOLD_BUDGET, holdRate: last?.holdRate ?? DEFAULT_HOLD_RATE, source: 'unknown',
+        bootMissing: false,
       };
     }
   }

@@ -7,7 +7,7 @@ import { Lru, silentLogger, withTimeout, type Clock, type GuardLogger } from './
 // Read at runtime next to the package (runs from source like the rest of the monorepo). A dist build
 // would have to copy lua/ alongside.
 const HOLD_BUDGET_LUA = readFileSync(new URL('../lua/hold_budget.lua', import.meta.url), 'utf8');
-const CMD = 'wrGuardHoldBudget';
+const CMD = 'wrGuardHoldBudget2';
 
 export interface HoldLimits { holdBudget: number; holdRate: number }
 
@@ -17,7 +17,7 @@ export interface HoldValveOpts {
   clock?: Clock;
   /** Number of api tasks: the in-process global limiter gets holdRate / apiTaskCount (§7.9 step 6). */
   apiTaskCount: number;
-  /** Limits for the in-process fallback when check() gets none (the Redis path reads cfg itself). */
+  /** Limits when check() gets none (defaults holdBudget 6, holdRate 150). */
   limits?: () => HoldLimits;
   /** Minimum spacing between two holds of one admission (default 3000 ms). */
   spacingMs?: number;
@@ -28,6 +28,16 @@ export interface HoldValveOpts {
 }
 
 type Reply = [string, string?];
+
+export interface HoldCheckOpts {
+  /** From the guard's resolved state (cfg, or the PG session while cfg is missing). */
+  limits?: HoldLimits;
+  /**
+   * The room is RECOVERING: an entry holding another jti may be a half-restored one (§9.1), so the
+   * mismatch is answered with a transient 503 instead of ADMISSION_INVALID.
+   */
+  recovering?: boolean;
+}
 
 /** Valve 2 (§7.9 steps 5–6): per admission (hold_budget.lua on e:{sub}) then global (bucket2). */
 export class HoldValve {
@@ -44,7 +54,7 @@ export class HoldValve {
 
   constructor(private readonly o: HoldValveOpts) {
     const r = o.redis as HoldValve['r'];
-    if (typeof r[CMD] !== 'function') r.defineCommand(CMD, { numberOfKeys: 3, lua: HOLD_BUDGET_LUA });
+    if (typeof r[CMD] !== 'function') r.defineCommand(CMD, { numberOfKeys: 2, lua: HOLD_BUDGET_LUA });
     this.r = r;
     this.k = wrKeys(o.qid ?? 'main');
     this.clock = o.clock ?? Date.now;
@@ -56,13 +66,14 @@ export class HoldValve {
 
   /**
    * Resolves when one hold is granted. Throws WrError HOLD_BUDGET_EXCEEDED {retryAfterMs} (null = budget used
-   * up), INVENTORY_BUSY (global bucket empty), or ADMISSION_INVALID (e:{sub} holds another jti).
+   * up), INVENTORY_BUSY (global bucket empty, or a jti mismatch while recovering), or ADMISSION_INVALID
+   * (e:{sub} holds another, non-empty jti).
    */
-  async check(sub: string, jti: string, limits?: HoldLimits): Promise<void> {
-    const lim = limits ?? this.o.limits?.() ?? { holdBudget: DEFAULT_HOLD_BUDGET, holdRate: DEFAULT_HOLD_RATE };
+  async check(sub: string, jti: string, o: HoldCheckOpts = {}): Promise<void> {
+    const lim = o.limits ?? this.o.limits?.() ?? { holdBudget: DEFAULT_HOLD_BUDGET, holdRate: DEFAULT_HOLD_RATE };
     let reply: Reply;
     try {
-      reply = await this.lua(sub, jti, false);
+      reply = await this.lua(sub, jti, false, lim);
     } catch (err) {
       this.log.warn('admission guard: Redis unreachable, valve 2 in process', { err: String(err) });
       return this.checkLocal(jti, lim, () => this.takeLocalToken(lim));
@@ -74,12 +85,15 @@ export class HoldValve {
         throw new WrError('HOLD_BUDGET_EXCEEDED', { retryAfterMs: ms >= 0 ? ms : null });
       }
       case 'BUSY': throw busy();
-      case 'JTI_MISMATCH': throw new WrError('ADMISSION_INVALID');
+      case 'JTI_MISMATCH':
+        if (o.recovering) throw busy();
+        throw new WrError('ADMISSION_INVALID');
       case 'NO_ENTRY':
-        // Redis lost the entry (recovery restores it): the budget runs in process, the bucket stays global
+        // Redis lost the entry, or holds it without its jti yet (recovery restores it): the budget runs in
+        // process, the bucket stays global
         return this.checkLocal(jti, lim, async () => {
           try {
-            return (await this.lua(sub, jti, true))[0] === 'OK';
+            return (await this.lua(sub, jti, true, lim))[0] === 'OK';
           } catch {
             return this.takeLocalToken(lim);
           }
@@ -88,10 +102,15 @@ export class HoldValve {
     }
   }
 
-  private async lua(sub: string, jti: string, skipEntry: boolean): Promise<Reply> {
+  /**
+   * NB: withTimeout only stops waiting. A Lua call that times out is not cancelled and may still commit
+   * in Redis, while this request goes on to the in-process valve: during an incident a hold can be counted
+   * in both places, so limits are slightly looser than nominal (accepted, §7.9 step 5).
+   */
+  private async lua(sub: string, jti: string, skipEntry: boolean, lim: HoldLimits): Promise<Reply> {
     const k = this.k;
     return (await withTimeout(
-      this.r[CMD](k.cfg, k.entry(sub), k.bucket2, jti, k.prefix, skipEntry ? '1' : '0', this.spacing),
+      this.r[CMD](k.entry(sub), k.bucket2, jti, k.prefix, skipEntry ? '1' : '0', this.spacing, lim.holdBudget, lim.holdRate),
       this.timeoutMs, 'hold_budget.lua',
     )) as Reply;
   }

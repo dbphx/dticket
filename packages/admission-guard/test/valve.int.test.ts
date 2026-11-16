@@ -50,10 +50,10 @@ describe('W14: per admission', () => {
     expect(await statsSum('hold429')).toBe(rejected);
   }, 30_000);
 
-  it('holdsUsed >= holdBudget → HOLD_BUDGET_EXCEEDED; holdBudget is read from cfg', async () => {
-    const sid = await seedLive(e, { holdBudget: 3 });
+  it('holdsUsed >= holdBudget → HOLD_BUDGET_EXCEEDED; holdBudget comes from the caller (ARGV)', async () => {
+    const sid = await seedLive(e, { holdBudget: 6 });
     const a = await admit(e, { sessionId: sid, holdsUsed: 2 });
-    const v = valveOf();
+    const v = valveOf({ limits: { holdBudget: 3, holdRate: 150 } });
     await v.check(a.cid, a.jti);
     expect(await entry(a.cid)).toMatchObject({ holdsUsed: '3', lastHoldJti: a.jti });
     await e.redis.hdel(k.entry(a.cid), 'lastHoldAt'); // spacing out of the way
@@ -62,13 +62,32 @@ describe('W14: per admission', () => {
     expect((await entry(a.cid)).holdsUsed).toBe('3');
   });
 
-  it('holdBudget defaults to 6 when cfg lacks it', async () => {
-    const sid = await seedLive(e);
-    await e.redis.hdel(k.cfg, 'holdBudget', 'holdRate');
+  it('holdBudget defaults to 6 when no limits are given', async () => {
+    const sid = await seedLive(e, { holdBudget: 1 });
     const a = await admit(e, { sessionId: sid, holdsUsed: 5 });
-    await valveOf().check(a.cid, a.jti);
+    const v = new HoldValve({ redis: e.redis, apiTaskCount: 1, redisTimeoutMs: 300 });
+    await v.check(a.cid, a.jti);
     await e.redis.hdel(k.entry(a.cid), 'lastHoldAt');
-    await rejects(() => valveOf().check(a.cid, a.jti), 'HOLD_BUDGET_EXCEEDED');
+    await rejects(() => v.check(a.cid, a.jti), 'HOLD_BUDGET_EXCEEDED');
+  });
+
+  it('entry with an empty jti (restore_entries before restore_admissions) → in-process budget, not INVALID', async () => {
+    const sid = await seedLive(e);
+    const a = await admit(e, { sessionId: sid, entry: { jti: '' } });
+    const v = valveOf();
+    await v.check(a.cid, a.jti);
+    expect((await entry(a.cid)).holdsUsed).toBe('0'); // the half-restored entry is left alone
+    await rejects(() => v.check(a.cid, a.jti), 'HOLD_BUDGET_EXCEEDED'); // in-process 3 s spacing
+    expect(await statsSum('holds')).toBe(1); // the Redis bucket still counted it
+  });
+
+  it('non-empty jti mismatch while RECOVERING → transient INVENTORY_BUSY, outside recovery ADMISSION_INVALID', async () => {
+    const sid = await seedLive(e);
+    const a = await admit(e, { sessionId: sid });
+    const other = randomUUID();
+    const busy = await rejects(() => valveOf().check(a.cid, other, { recovering: true }), 'INVENTORY_BUSY');
+    expect(busy.details).toEqual({ retryAfterS: 1 });
+    await rejects(() => valveOf().check(a.cid, other), 'ADMISSION_INVALID');
   });
 
   it('a new admission (Task 4 reset holdsUsed, left lastHoldAt) is not held back by the old jti spacing', async () => {
@@ -103,8 +122,8 @@ describe('W14: per admission', () => {
 
 describe('global bucket2', () => {
   it('refills at holdRate/s with capacity holdRate; empty → INVENTORY_BUSY, counted as hold503', async () => {
-    const sid = await seedLive(e, { holdRate: 5 });
-    const v = valveOf();
+    const sid = await seedLive(e);
+    const v = valveOf({ limits: { holdBudget: 6, holdRate: 5 } });
     const results: string[] = [];
     for (let i = 0; i < 8; i++) {
       const a = await admit(e, { sessionId: sid });
@@ -119,9 +138,9 @@ describe('global bucket2', () => {
   });
 
   it('a 503 does not burn the customer budget (global check runs before holdsUsed++)', async () => {
-    const sid = await seedLive(e, { holdRate: 1 });
+    const sid = await seedLive(e);
     const filler = await admit(e, { sessionId: sid });
-    const v = valveOf();
+    const v = valveOf({ limits: { holdBudget: 6, holdRate: 1 } });
     await v.check(filler.cid, filler.jti); // bucket now empty
     const a = await admit(e, { sessionId: sid });
     await rejects(() => v.check(a.cid, a.jti), 'INVENTORY_BUSY');
@@ -134,16 +153,17 @@ describe('global bucket2', () => {
   });
 
   it('a 429 does not take a global token', async () => {
-    const sid = await seedLive(e, { holdRate: 1 });
+    const sid = await seedLive(e);
+    const limits = { holdBudget: 6, holdRate: 1 };
     const a = await admit(e, { sessionId: sid, holdsUsed: 6 });
-    await rejects(() => valveOf().check(a.cid, a.jti), 'HOLD_BUDGET_EXCEEDED');
+    await rejects(() => valveOf({ limits }).check(a.cid, a.jti), 'HOLD_BUDGET_EXCEEDED');
     const b = await admit(e, { sessionId: sid });
-    await valveOf().check(b.cid, b.jti);
+    await valveOf({ limits }).check(b.cid, b.jti);
   });
 
   it('missing e:{sub} (Redis lost the entry) → in-process budget, still under the Redis bucket', async () => {
-    const sid = await seedLive(e, { holdRate: 1 });
-    const v = valveOf();
+    const sid = await seedLive(e);
+    const v = valveOf({ limits: { holdBudget: 6, holdRate: 1 } });
     const cid = randomUUID();
     const jti = randomUUID();
     await v.check(cid, jti);
