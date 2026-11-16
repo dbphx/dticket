@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { RedisEvent } from '../adapters/redis-events.js';
 import { readFileSync } from 'node:fs';
 import type { Redis } from 'ioredis';
 import { wrKeys, type EntryStatus, type WrErrorCode, type WrKeys, type WrState } from '@dticket/wr-core';
@@ -61,6 +62,8 @@ function patchToFlat(p: CfgPatch): string[] {
 export interface Counters { issued: number; serving: number; ceiling: number; activeClock: number; activeCount: number }
 
 export const ENTRY_TTL_S = 86_400;
+/** A failover event nobody consumed (no live session) goes stale after 10 min. */
+const FAILOVER_EVENT_TTL_S = 600;
 
 /** One e:{cid} rebuilt from waiting_room_ticket (§9.1). */
 export interface RestoreTicket { cid: string; updatedAtMs: number; seq: number | null; status: EntryStatus; firstTryAt: number | null }
@@ -182,6 +185,8 @@ const SCRIPTS = {
   wrRestoreEntries: { file: 'restore_entries', keys: 3 },
   wrRestoreAdmissions: { file: 'restore_admissions', keys: 2 },
   wrRestoreRevocations: { file: 'restore_revocations', keys: 3 },
+  // Task 9: http → controller failover bridge
+  wrCompareDel: { file: 'compare_del', keys: 1 },
 } as const;
 type ScriptName = keyof typeof SCRIPTS;
 const SCRIPT_SOURCE = Object.fromEntries(
@@ -271,8 +276,9 @@ export class WrStore {
     await this.r.wrRollbackAdmission(this.k.entry(cid), this.k.active, jti);
   }
 
-  async leave(cid: string): Promise<void> {
-    await this.r.wrLeave(this.k.entry(cid), this.k.pre, cid, this.k.prefix);
+  /** true = PRE/WAITING → ABANDONED happened; false = nothing to leave. */
+  async leave(cid: string): Promise<boolean> {
+    return (await this.r.wrLeave(this.k.entry(cid), this.k.pre, cid, this.k.prefix)) === 1;
   }
 
   async getEntry(cid: string): Promise<Entry | null> {
@@ -391,6 +397,33 @@ export class WrStore {
       if (status === null || status === undefined) return null;
       return { jti: jti ? jti : null, holdsUsed: Number(holds || 0) };
     });
+  }
+
+  // ---------- failover bridge (Task 9, §9.1) ----------
+  // POST /internal/redis-events lands on queue-http, the RedisEventSink lives in the controller:
+  // http writes the event here, the controller's recovery check takes it every tick.
+
+  async publishFailoverEvent(ev: RedisEvent): Promise<void> {
+    await this.r.set(this.k.failoverEvent, JSON.stringify({ ...ev, id: randomUUID() }), 'EX', FAILOVER_EVENT_TTL_S);
+  }
+
+  /** Reads and clears the pending event (compare-delete: an event written meanwhile survives). */
+  async takeFailoverEvent(): Promise<RedisEvent | null> {
+    const raw = await this.r.get(this.k.failoverEvent);
+    if (raw === null) return null;
+    await this.clearFailoverEvent(raw);
+    try {
+      const v = JSON.parse(raw) as { type?: unknown; at?: unknown };
+      const type = v.type === 'REBOOT' ? 'REBOOT' : 'FAILOVER';
+      return { type, at: Number.isFinite(v.at) ? Number(v.at) : Date.now() };
+    } catch {
+      return { type: 'FAILOVER', at: Date.now() }; // unreadable still means "something happened"
+    }
+  }
+
+  /** DEL only if the key still holds `raw`. */
+  async clearFailoverEvent(raw: string): Promise<boolean> {
+    return (await this.r.wrCompareDel(this.k.failoverEvent, raw)) === 1;
   }
 
   async bootExists(): Promise<boolean> {

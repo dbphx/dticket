@@ -221,3 +221,16 @@ describe('admissions, revocations, serving log, audit', () => {
     expect(r.rows[0]).toMatchObject({ actor, action: 'wr.pause', details: { why: 'test' } });
   });
 });
+
+describe('createSession (dev:seed-session)', () => {
+  it('creates a SCHEDULED session with the next epoch; refuses a second live one', async () => {
+    const prevEpoch = (await repo.liveSession())!.epoch;
+    await expect(repo.createSession({ prequeueAt: new Date(), opensAt: new Date(), rate: 70, createdBy: randomUUID() }))
+      .rejects.toThrow();
+    await repo.updateSessionState(sid, 'ENDED');
+    const opensAt = new Date(Date.now() + 120_000);
+    const s = await repo.createSession({ prequeueAt: new Date(Date.now() - 60_000), opensAt, rate: 50, createdBy: randomUUID() });
+    expect(s).toMatchObject({ state: 'SCHEDULED', queueId: 'main', epoch: prevEpoch + 1, rate: 50, opensAt });
+    expect((await repo.liveSession())?.id).toBe(s.id);
+  });
+});

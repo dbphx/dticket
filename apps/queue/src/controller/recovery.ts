@@ -83,6 +83,9 @@ export class WrRecoveryJob implements RecoveryJob {
       }
     }
     if (!session) return false;
+    // failover/reboot reported to queue-http (POST /internal/redis-events) reaches us through Redis
+    const ev = await this.store.takeFailoverEvent();
+    if (ev) this.sink.onEvent(ev);
     if (!(await this.store.bootExists())) return true;
     if (this.sink.pending()) return true;
     if ((await this.store.readCfg())?.state === 'RECOVERING') return true;

@@ -6,7 +6,7 @@
   "main": "src/main.ts",
   "types": "src/main.ts",
   "scripts": {
-    "dev": "tsx src/main.ts",
+    "dev": "tsx --env-file-if-exists=../../.env.local src/main.ts",
     "test": "pnpm run test:unit",
     "test:unit": "vitest run --passWithNoTests --exclude '**/node_modules/**'",
     "typecheck": "tsc --noEmit",

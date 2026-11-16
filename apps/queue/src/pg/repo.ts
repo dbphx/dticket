@@ -56,6 +56,22 @@ export class WrRepo {
     return r.rows[0] ? toSession(r.rows[0]) : null;
   }
 
+  /**
+   * New SCHEDULED session with the queue's next epoch (dev seeding; Task 10's admin route will reuse it).
+   * Fails on the one-live-session unique index if a non-ENDED session exists.
+   */
+  async createSession(s: {
+    prequeueAt: Date; opensAt: Date; closesAt?: Date | null; rate: number; createdBy: string; queueId?: string;
+  }): Promise<SessionRow> {
+    const r = await this.pool.query(
+      `INSERT INTO waiting_room_session (id, queue_id, epoch, state, prequeue_at, opens_at, closes_at, rate, created_by)
+       SELECT $1, $2, COALESCE(max(epoch), 0) + 1, 'SCHEDULED', $3, $4, $5, $6, $7
+       FROM waiting_room_session WHERE queue_id = $2
+       RETURNING *`,
+      [randomUUID(), s.queueId ?? 'main', s.prequeueAt, s.opensAt, s.closesAt ?? null, s.rate, s.createdBy]);
+    return toSession(r.rows[0]);
+  }
+
   async updateSessionState(id: string, state: SessionState): Promise<void> {
     await this.pool.query(
       `UPDATE waiting_room_session SET state = $2, updated_at = now() WHERE id = $1`, [id, state]);

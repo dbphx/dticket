@@ -30,6 +30,12 @@ export function wrKeys(qid: string) {
     /** ZSET of recovery gaps (§5.5), member 'from:to', score from; advance.lua jumps them (§6.3). */
     gap: `${p}gap`,
     status: `${p}status`,
+    /** STRING JSON {type, at, id}: failover/reboot event written by queue-http, consumed by the controller (§9.1). */
+    failoverEvent: `${p}failoverEvent`,
+    /** HASH {<http instance id>: ticket writer lag ms}, TTL 30 s (§9.2). */
+    writerLag: `${p}writerLag`,
+    /** STRING counter: join rate limit per account (§7.2 step 1). */
+    rlJoin: (cid: string) => `${p}rl:join:${cid}`,
   } as const;
 }
 

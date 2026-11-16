@@ -7,7 +7,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "dev": "turbo run dev",
+    "dev": "pnpm keys:dev && docker compose up -d --wait && pnpm db:migrate && concurrently -k -n identity,http,ctl -c blue,green,magenta \"pnpm -F @dticket/mock-identity dev\" \"pnpm -F @dticket/queue dev:http\" \"pnpm -F @dticket/queue dev:controller\"",
     "build": "turbo run build",
     "test": "pnpm run test:unit && pnpm run test:int",
     "test:unit": "turbo run test:unit",
@@ -18,11 +18,12 @@
     "keys:dev": "tsx tools/dev/keys-dev.ts",
     "dev:failover": "echo 'not yet implemented (later task)' && exit 1",
     "dev:order-paid": "echo 'not yet implemented (later task)' && exit 1",
-    "dev:seed-session": "echo 'not yet implemented (later task)' && exit 1",
+    "dev:seed-session": "tsx tools/dev/seed-session.ts",
     "e2e": "echo 'not yet implemented (later task)' && exit 1",
     "load": "echo 'not yet implemented (later task)' && exit 1"
   },
   "devDependencies": {
+    "concurrently": "^10.0.7",
     "jose": "^5.10.0",
     "tsx": "^4.23.15",
     "turbo": "^2.3.0",
