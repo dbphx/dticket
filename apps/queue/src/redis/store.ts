@@ -333,8 +333,10 @@ export class WrStore {
   }
 
   /** Ends an uncommitted reservation as USED_UP / REVOKED and frees its `active` slot. See release_reservation.lua. */
-  async releaseReservation(cid: string, jti: string, status: 'USED_UP' | 'REVOKED'): Promise<boolean> {
-    return (await this.r.wrReleaseReservation(this.k.entry(cid), this.k.active, jti, status)) === 1;
+  /** The status applied (REVOKED stays REVOKED even when USED_UP is asked for), or null = no-op. */
+  async releaseReservation(cid: string, jti: string, status: 'USED_UP' | 'REVOKED'): Promise<'USED_UP' | 'REVOKED' | null> {
+    const r = await this.r.wrReleaseReservation(this.k.entry(cid), this.k.active, jti, status);
+    return r === 'USED_UP' || r === 'REVOKED' ? r : null;
   }
 
   /** true = PRE/WAITING → ABANDONED happened; false = nothing to leave. */

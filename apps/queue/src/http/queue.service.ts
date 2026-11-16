@@ -247,9 +247,11 @@ export class QueueService {
     const expMs = row.expiresAt.getTime();
     if (row.releasedAt || expMs <= Date.now()) {
       // M-2: spent (bought, or ran out): the number is used up and the jti never goes back into `active`
-      await this.d.store.releaseReservation(who.cid, p.jti, 'USED_UP');
+      // S1: an entry revoked meanwhile stays REVOKED; the writer gets the status actually applied
+      const applied = await this.d.store.releaseReservation(who.cid, p.jti, 'USED_UP');
       const e = await this.d.store.getEntry(who.cid);
-      if (e) this.enqueue(cfg, who, e);
+      if (e) this.enqueue(cfg, who, applied && e.status !== applied ? { ...e, status: applied } : e);
+      if (applied === 'REVOKED' || e?.status === 'REVOKED') throw wrError('WR_REVOKED');
       return 'USED_UP';
     }
     if (!(await this.d.store.settleAdmission(who.cid, p.jti, { jti: row.jti, expMs, token: row.token }))) {

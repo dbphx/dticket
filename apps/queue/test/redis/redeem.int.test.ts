@@ -319,14 +319,23 @@ describe('redeem (§7.3 steps 1–12)', () => {
   it('Task 9 fix 2: releaseReservation ends an uncommitted reservation and frees its slot', async () => {
     await called('c1', 1);
     await store.redeem('c1', 1, 'j1');
-    expect(await store.releaseReservation('c1', 'other', 'USED_UP')).toBe(false);
-    expect(await store.releaseReservation('c1', 'j1', 'USED_UP')).toBe(true);
+    expect(await store.releaseReservation('c1', 'other', 'USED_UP')).toBeNull();
+    expect(await store.releaseReservation('c1', 'j1', 'USED_UP')).toBe('USED_UP');
     expect(await ctx.redis.zcard(h.k.active)).toBe(0);
     expect(await store.getEntry('c1')).toMatchObject({ status: 'USED_UP', seq: 1, jti: null, admJwt: null });
     await called('c2', 1);
     await store.redeem('c2', 1, 'j2');
     await store.commitAdmission('c2', 'j2', 'jwt');
-    expect(await store.releaseReservation('c2', 'j2', 'REVOKED')).toBe(false); // committed: untouched
+    expect(await store.releaseReservation('c2', 'j2', 'REVOKED')).toBeNull(); // committed: untouched
     expect(await ctx.redis.zrange(h.k.active, 0, -1)).toEqual(['j2']);
+  });
+
+  it('S1: releaseReservation never turns REVOKED into USED_UP; it returns the status it applied', async () => {
+    await called('c1', 1);
+    await store.redeem('c1', 1, 'j1');
+    await ctx.redis.hset(h.k.entry('c1'), 'status', 'REVOKED'); // revoked while the reservation was open
+    expect(await store.releaseReservation('c1', 'j1', 'USED_UP')).toBe('REVOKED');
+    expect(await ctx.redis.zcard(h.k.active)).toBe(0);
+    expect(await store.getEntry('c1')).toMatchObject({ status: 'REVOKED', jti: null, admJwt: null });
   });
 });
