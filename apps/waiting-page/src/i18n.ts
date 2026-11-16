@@ -1,0 +1,160 @@
+// UI strings. Vietnamese is the default; English when navigator.language says so.
+
+export interface Strings {
+  lang: 'vi' | 'en';
+  docTitle: string;
+  admittedTitle: string;
+  countdown: (mmss: string) => string;
+  prequeueNote: string;
+  inPrequeue: string;
+  join: string;
+  rejoin: string;
+  leave: string;
+  leaveConfirm: string;
+  leaveYes: string;
+  leaveNo: string;
+  left: string;
+  opening: string;
+  joinPrompt: string;
+  position: (n: string) => string;
+  eta: (lo: number, hi: number) => string;
+  etaUnderMinute: string;
+  etaLabel: string;
+  called: string;
+  calledDetail: string;
+  admitted: string;
+  paused: string;
+  pausedDetail: string;
+  draining: string;
+  reconnecting: string;
+  reconnectingDetail: string;
+  revoked: string;
+  expired: string;
+  expiredDetail: string;
+  off: string;
+  dontReload: string;
+  soldOut: string;
+  low: string;
+  progressLabel: string;
+  errors: Record<string, string>;
+  genericError: string;
+  checkout: {
+    title: string;
+    creating: string;
+    created: (orderId: string) => string;
+    failed: (code: string) => string;
+    noAdmission: string;
+  };
+}
+
+export const VI: Strings = {
+  lang: 'vi',
+  docTitle: 'Phòng chờ — dticket',
+  admittedTitle: '✅ Đến lượt bạn — dticket',
+  countdown: (t) => `Còn ${t} tới giờ mở bán`,
+  prequeueNote: 'Vào sớm không có lợi thế — mọi người vào trước giờ mở được xếp ngẫu nhiên',
+  inPrequeue: 'Bạn đã ở trong hàng chờ. Khi mở bán, bạn sẽ được xếp thứ tự.',
+  join: 'Vào hàng chờ',
+  rejoin: 'Vào lại hàng chờ',
+  leave: 'Rời hàng',
+  leaveConfirm: 'Rời hàng? Bạn sẽ mất lượt hiện tại và phải xếp lại từ cuối.',
+  leaveYes: 'Rời hàng',
+  leaveNo: 'Ở lại',
+  left: 'Bạn đã rời hàng chờ.',
+  opening: 'Đang xếp thứ tự…',
+  joinPrompt: 'Vào hàng chờ để mua vé.',
+  position: (n) => `Có ${n} người trước bạn`,
+  eta: (lo, hi) => `khoảng ${lo}–${hi} phút`,
+  etaUnderMinute: 'dưới 1 phút',
+  etaLabel: 'Thời gian chờ ước tính',
+  called: 'Đến lượt bạn!',
+  calledDetail: 'Đang chuyển bạn tới trang mua vé…',
+  admitted: 'Đến lượt bạn!',
+  paused: 'Tạm dừng cho vào',
+  pausedDetail: 'Ban tổ chức đang tạm dừng. Bạn vẫn giữ nguyên vị trí.',
+  draining: 'Hàng chờ đã đóng, không nhận thêm người mới.',
+  reconnecting: 'Đang kết nối lại…',
+  reconnectingDetail: 'Bạn không mất lượt. Trang sẽ tự cập nhật.',
+  revoked: 'Quyền vào hàng của bạn đã bị thu hồi.',
+  expired: 'Lượt của bạn đã hết hạn.',
+  expiredDetail: 'Bạn có thể vào lại hàng chờ.',
+  off: 'Phòng chờ đang tắt.',
+  dontReload: 'Đừng tải lại trang — bạn sẽ không mất lượt.',
+  soldOut: 'Hết vé',
+  low: 'Sắp hết',
+  progressLabel: 'Tiến độ hàng chờ',
+  errors: {
+    PHONE_NOT_VERIFIED: 'Bạn cần xác minh số điện thoại trước khi vào hàng.',
+    ACCOUNT_BLOCKED: 'Tài khoản của bạn đang bị khoá.',
+    BOT_CHECK_FAILED: 'Không qua được bước kiểm tra chống bot. Vui lòng thử lại.',
+    RATE_LIMITED: 'Bạn thao tác quá nhanh. Vui lòng thử lại sau ít phút.',
+    WR_CLOSED: 'Hàng chờ đã đóng, không nhận thêm người mới.',
+    WR_REVOKED: 'Quyền vào hàng của bạn đã bị thu hồi.',
+  },
+  genericError: 'Có lỗi xảy ra. Vui lòng thử lại.',
+  checkout: {
+    title: 'Tạo đơn (demo)',
+    creating: 'Đang tạo đơn…',
+    created: (id) => `Đã tạo đơn ${id}`,
+    failed: (code) => `Không tạo được đơn: ${code}`,
+    noAdmission: 'Không có lượt vào (admission). Hãy vào hàng chờ trước.',
+  },
+};
+
+export const EN: Strings = {
+  lang: 'en',
+  docTitle: 'Waiting room — dticket',
+  admittedTitle: "✅ It's your turn — dticket",
+  countdown: (t) => `${t} until the sale opens`,
+  prequeueNote: 'Joining early gives no advantage — everyone who joins before opening is ordered at random',
+  inPrequeue: "You're in the queue. When the sale opens you'll get your place.",
+  join: 'Join the queue',
+  rejoin: 'Join again',
+  leave: 'Leave the queue',
+  leaveConfirm: 'Leave the queue? You lose your place and would start again at the back.',
+  leaveYes: 'Leave',
+  leaveNo: 'Stay',
+  left: 'You left the queue.',
+  opening: 'Assigning places…',
+  joinPrompt: 'Join the queue to buy tickets.',
+  position: (n) => `${n} people ahead of you`,
+  eta: (lo, hi) => `about ${lo}–${hi} min`,
+  etaUnderMinute: 'under 1 minute',
+  etaLabel: 'Estimated wait',
+  called: "It's your turn!",
+  calledDetail: 'Taking you to checkout…',
+  admitted: "It's your turn!",
+  paused: 'Admissions paused',
+  pausedDetail: 'The organiser has paused admissions. You keep your place.',
+  draining: 'The queue is closed to new customers.',
+  reconnecting: 'Reconnecting…',
+  reconnectingDetail: "You won't lose your place. This page updates by itself.",
+  revoked: 'Your access to this sale has been revoked.',
+  expired: 'Your turn has expired.',
+  expiredDetail: 'You can join the queue again.',
+  off: 'The waiting room is off.',
+  dontReload: "Don't reload — you won't lose your place.",
+  soldOut: 'Sold out',
+  low: 'Few left',
+  progressLabel: 'Queue progress',
+  errors: {
+    PHONE_NOT_VERIFIED: 'Please verify your phone number before joining.',
+    ACCOUNT_BLOCKED: 'Your account is blocked.',
+    BOT_CHECK_FAILED: 'The bot check failed. Please try again.',
+    RATE_LIMITED: 'Too many attempts. Please try again in a few minutes.',
+    WR_CLOSED: 'The queue is closed to new customers.',
+    WR_REVOKED: 'Your access to this sale has been revoked.',
+  },
+  genericError: 'Something went wrong. Please try again.',
+  checkout: {
+    title: 'Create order (demo)',
+    creating: 'Creating order…',
+    created: (id) => `Order created ${id}`,
+    failed: (code) => `Could not create the order: ${code}`,
+    noAdmission: 'No admission found. Join the queue first.',
+  },
+};
+
+export function pickStrings(language: string | undefined | null): Strings {
+  return language && /^en\b/i.test(language) ? EN : VI;
+}

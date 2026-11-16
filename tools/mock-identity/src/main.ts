@@ -47,8 +47,71 @@ export async function buildMockIdentity(opts: MockIdentityOpts = {}) {
     return { accessToken, customerId };
   });
 
+  // Task 12 ruling 1: a dev login page for the static waiting page. It mints a token through /dev/token
+  // and goes back to `return` with `#token=<accessToken>` (the fragment never reaches a server log).
+  // `return` is read client-side from the query string and must be an http(s) URL; it is never echoed
+  // into the HTML.
+  app.get('/dev/login', async (_req, reply) => {
+    reply.header('cache-control', 'no-store').type('text/html; charset=utf-8');
+    return DEV_LOGIN_HTML;
+  });
+
   return app;
 }
+
+const DEV_LOGIN_HTML = `<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Đăng nhập (giả lập) — dticket</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 28rem; margin: 3rem auto; padding: 0 1rem; color: #1a1a1a; }
+  label { display: block; margin: .75rem 0 .25rem; }
+  input[type=text] { width: 100%; padding: .5rem; font: inherit; box-sizing: border-box; }
+  button { margin-top: 1rem; padding: .6rem 1.2rem; font: inherit; }
+  :focus-visible { outline: 3px solid #0b5fff; outline-offset: 2px; }
+  .err { color: #b00020; }
+</style>
+</head>
+<body>
+<h1>Đăng nhập (giả lập)</h1>
+<p>Chỉ dùng khi phát triển: cấp access token từ mock-identity.</p>
+<form id="f">
+  <label for="customerId">customerId (UUID, để trống để tạo mới)</label>
+  <input type="text" id="customerId" name="customerId" autocomplete="off">
+  <label><input type="checkbox" id="phoneVerified" name="phoneVerified" checked> Đã xác minh số điện thoại (phoneVerified)</label>
+  <label for="accountCreatedAt">accountCreatedAt (giây từ epoch, tuỳ chọn)</label>
+  <input type="text" id="accountCreatedAt" name="accountCreatedAt" inputmode="numeric" autocomplete="off">
+  <button type="submit" id="submit">Đăng nhập</button>
+  <p id="err" class="err" role="alert"></p>
+</form>
+<script>
+(function () {
+  var ret = new URLSearchParams(location.search).get('return') || '';
+  var target = null;
+  try { var u = new URL(ret); if (u.protocol === 'http:' || u.protocol === 'https:') target = u; } catch (e) {}
+  var err = document.getElementById('err');
+  if (!target) err.textContent = 'Thiếu hoặc sai tham số return (phải là URL http/https).';
+  document.getElementById('f').addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    if (!target) return;
+    var body = { phoneVerified: document.getElementById('phoneVerified').checked };
+    var cid = document.getElementById('customerId').value.trim();
+    if (cid) body.customerId = cid;
+    var at = document.getElementById('accountCreatedAt').value.trim();
+    if (at) body.accountCreatedAt = Number(at);
+    fetch('/dev/token', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+      .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+      .then(function (j) { target.hash = ''; location.assign(target.toString() + '#token=' + encodeURIComponent(j.accessToken)); })
+      .catch(function (e) { err.textContent = 'Không lấy được token: ' + e.message; });
+  });
+})();
+</script>
+</body>
+</html>
+`;
 
 async function run() {
   const raw = process.env.MOCK_IDENTITY_PRIVATE_JWK;

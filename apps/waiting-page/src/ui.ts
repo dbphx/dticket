@@ -1,0 +1,137 @@
+// DOM rendering of a ViewModel. All text goes through textContent (no HTML injection from status.message
+// or event titles).
+import type { Strings } from './i18n.js';
+import type { ViewKind, ViewModel } from './view.js';
+
+/** Position updates reach screen readers at most this often (ruling 8); state changes go at once. */
+export const LIVE_THROTTLE_MS = 30_000;
+
+export class LiveAnnouncer {
+  private lastKind: ViewKind | null = null;
+  private lastAt = -Infinity;
+  private lastText = '';
+
+  constructor(private readonly el: HTMLElement, private readonly now: () => number = Date.now) {}
+
+  update(kind: ViewKind, text: string): void {
+    const t = this.now();
+    const changedKind = kind !== this.lastKind;
+    if (text === this.lastText && !changedKind) return;
+    if (!changedKind && t - this.lastAt < LIVE_THROTTLE_MS) return;
+    // countdown headlines tick every second: announce PREQUEUE only when entering it
+    if (!changedKind && kind === 'PREQUEUE') return;
+    this.lastKind = kind;
+    this.lastAt = t;
+    this.lastText = text;
+    this.el.textContent = text;
+  }
+}
+
+export interface UiHandlers {
+  onJoin(): void;
+  onLeave(): void;
+}
+
+export interface UiExtras {
+  error?: string | null;
+  notice?: string | null;
+  seq?: number | null;
+  busy?: boolean;
+}
+
+function $(id: string): HTMLElement {
+  const el = document.getElementById(id);
+  if (!el) throw new Error(`#${id} missing`);
+  return el;
+}
+
+function show(el: HTMLElement, text: string | null | undefined): void {
+  el.hidden = !text;
+  el.textContent = text ?? '';
+}
+
+export class Ui {
+  private readonly live: LiveAnnouncer;
+  private readonly els = {
+    headline: $('headline'), detail: $('detail'), note: $('note'), waiting: $('waiting'), progress: $('progress'),
+    bar: $('bar'), eta: $('eta'), message: $('message'), events: $('events'), error: $('error'),
+    join: $('join') as HTMLButtonElement, leave: $('leave') as HTMLButtonElement, confirm: $('confirm'),
+    confirmText: $('confirm-text'), confirmYes: $('confirm-yes') as HTMLButtonElement, confirmNo: $('confirm-no') as HTMLButtonElement,
+  };
+  private lastEvents = '';
+
+  constructor(private readonly t: Strings, h: UiHandlers) {
+    this.live = new LiveAnnouncer($('live'));
+    document.documentElement.lang = t.lang;
+    document.title = t.docTitle;
+    this.els.confirmText.textContent = t.leaveConfirm;
+    this.els.confirmYes.textContent = t.leaveYes;
+    this.els.confirmNo.textContent = t.leaveNo;
+    this.els.leave.textContent = t.leave;
+    this.els.progress.setAttribute('aria-label', t.progressLabel);
+    this.els.join.addEventListener('click', () => h.onJoin());
+    // in-page confirm (ruling 7: never window.confirm)
+    this.els.leave.addEventListener('click', () => {
+      this.els.confirm.hidden = false;
+      this.els.confirmNo.focus();
+    });
+    this.els.confirmNo.addEventListener('click', () => this.closeConfirm());
+    this.els.confirmYes.addEventListener('click', () => { this.closeConfirm(); h.onLeave(); });
+    this.els.confirm.addEventListener('keydown', (e) => { if (e.key === 'Escape') this.closeConfirm(); });
+  }
+
+  private closeConfirm(): void {
+    this.els.confirm.hidden = true;
+    if (!this.els.leave.hidden) this.els.leave.focus();
+  }
+
+  render(vm: ViewModel, x: UiExtras = {}): void {
+    const e = this.els;
+    document.body.dataset.view = vm.kind;
+    if (x.seq != null) document.body.dataset.seq = String(x.seq);
+    else delete document.body.dataset.seq;
+
+    e.headline.textContent = vm.headline;
+    show(e.detail, x.notice ?? vm.detail);
+    show(e.note, vm.note);
+    show(e.message, vm.message);
+    show(e.error, x.error);
+
+    const waiting = vm.progress !== null && (vm.kind === 'WAITING' || vm.kind === 'PAUSED' || vm.kind === 'CALLED');
+    e.waiting.hidden = !waiting;
+    if (waiting) {
+      const pct = Math.round((vm.progress ?? 0) * 100);
+      e.bar.style.width = `${pct}%`;
+      e.progress.setAttribute('aria-valuenow', String(pct));
+      show(e.eta, vm.eta ? `${this.t.etaLabel}: ${vm.eta}` : null);
+    }
+
+    const evKey = JSON.stringify(vm.events);
+    if (evKey !== this.lastEvents) {
+      this.lastEvents = evKey;
+      e.events.replaceChildren(...vm.events.map((ev) => {
+        const li = document.createElement('li');
+        const name = document.createElement('span');
+        name.textContent = ev.title;
+        li.append(name);
+        if (ev.badge) {
+          const b = document.createElement('span');
+          b.className = ev.soldOut ? 'badge soldout' : 'badge';
+          b.textContent = ev.badge;
+          li.append(b);
+        }
+        return li;
+      }));
+      e.events.hidden = vm.events.length === 0;
+    }
+
+    e.join.hidden = !vm.canJoin;
+    e.join.textContent = vm.kind === 'EXPIRED' ? this.t.rejoin : this.t.join;
+    e.join.disabled = !!x.busy;
+    e.leave.hidden = !vm.canLeave;
+    if (!vm.canLeave) e.confirm.hidden = true;
+
+    const liveText = vm.kind === 'WAITING' && vm.eta ? `${vm.headline}. ${this.t.etaLabel}: ${vm.eta}` : vm.headline;
+    this.live.update(vm.kind, liveText);
+  }
+}

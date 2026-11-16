@@ -19,10 +19,11 @@
     "dev:failover": "tsx --env-file-if-exists=.env.example --env-file-if-exists=.env --env-file-if-exists=.env.local tools/dev/failover.ts",
     "dev:order-paid": "tsx --env-file-if-exists=.env.example --env-file-if-exists=.env --env-file-if-exists=.env.local tools/dev/order-paid.ts",
     "dev:seed-session": "tsx --env-file-if-exists=.env.example --env-file-if-exists=.env --env-file-if-exists=.env.local tools/dev/seed-session.ts",
-    "e2e": "echo 'not yet implemented (later task)' && exit 1",
+    "e2e": "pnpm -F @dticket/waiting-page build && playwright test",
     "load": "echo 'not yet implemented (later task)' && exit 1"
   },
   "devDependencies": {
+    "@playwright/test": "~1.58.2",
     "concurrently": "^10.0.7",
     "jose": "^5.10.0",
     "tsx": "^4.23.15",

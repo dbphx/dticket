@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>Phòng chờ — dticket</title>
+  <link rel="stylesheet" href="/src/style.css">
+</head>
+<body data-view="RECOVERING">
+  <main class="card" aria-labelledby="headline">
+    <p class="brand">dticket · Phòng chờ</p>
+    <h1 id="headline">Đang kết nối…</h1>
+    <p id="detail" hidden></p>
+    <section id="waiting" hidden>
+      <div class="progress" id="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+        <div class="bar" id="bar"></div>
+      </div>
+      <p id="eta" hidden></p>
+    </section>
+    <p id="note" class="note" hidden></p>
+    <p id="message" class="message" hidden></p>
+    <ul id="events" class="events" hidden></ul>
+    <p id="error" class="error" role="alert" hidden></p>
+    <div class="actions">
+      <button type="button" id="join" class="primary" hidden>Vào hàng chờ</button>
+      <button type="button" id="leave" class="secondary" hidden>Rời hàng</button>
+    </div>
+    <div id="confirm" class="confirm" role="dialog" aria-modal="true" aria-labelledby="confirm-text" hidden>
+      <p id="confirm-text"></p>
+      <div class="actions">
+        <button type="button" id="confirm-yes" class="danger">Rời hàng</button>
+        <button type="button" id="confirm-no" class="secondary">Ở lại</button>
+      </div>
+    </div>
+    <div id="live" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+  </main>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

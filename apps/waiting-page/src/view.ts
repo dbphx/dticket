@@ -1,0 +1,111 @@
+// The pure state → screen mapping (ruling 6). No DOM, no timers: ui.ts renders the ViewModel.
+import type { ServerClock } from './clock.js';
+import { VI, type Strings } from './i18n.js';
+import type { StatusJson, TicketView } from './types.js';
+
+/** `updatedAt` older than this (by server time) → "Đang kết nối lại…" (§7.1). */
+export const STALE_AFTER_MS = 15_000;
+
+export type ViewKind =
+  | 'OFF' | 'PREQUEUE' | 'OPENING' | 'JOIN' | 'WAITING' | 'CALLED' | 'ADMITTED'
+  | 'PAUSED' | 'DRAINING' | 'RECOVERING' | 'REVOKED' | 'EXPIRED';
+
+export interface EventBadge { title: string; badge: string | null; soldOut: boolean }
+
+export interface ViewModel {
+  kind: ViewKind;
+  headline: string;
+  detail: string | null;
+  note: string | null;
+  /** People ahead (seq − serving), when waiting with a number. */
+  position: number | null;
+  eta: string | null;
+  /** 0..1, when waiting with a number. */
+  progress: number | null;
+  canJoin: boolean;
+  canLeave: boolean;
+  /** Leave the page for `return` now (OFF, ADMITTED). */
+  redirect: boolean;
+  message: string | null;
+  events: EventBadge[];
+}
+
+export interface ViewOpts {
+  strings?: Strings;
+  /** The latest status poll failed (origin down, 5xx, network). */
+  pollFailed?: boolean;
+}
+
+export function formatCountdown(ms: number): string {
+  const total = Math.max(0, Math.ceil(ms / 1000));
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+/** ETA ≈ position / advancePerSec, shown as a rounded minute range ("khoảng 3–5 phút"). */
+export function etaText(position: number, advancePerSec: number, t: Strings): string | null {
+  if (!(advancePerSec > 0) || position <= 0) return null;
+  const min = position / advancePerSec / 60;
+  if (min < 1) return t.etaUnderMinute;
+  const lo = Math.floor(min);
+  const hi = Math.max(lo + 1, Math.ceil(min * 1.3));
+  return t.eta(lo, hi);
+}
+
+export function view(s: StatusJson | null, ticket: TicketView | null, clock: ServerClock, opts: ViewOpts = {}): ViewModel {
+  const t = opts.strings ?? VI;
+  const base: ViewModel = {
+    kind: 'RECOVERING', headline: t.reconnecting, detail: t.reconnectingDetail, note: null,
+    position: null, eta: null, progress: null, canJoin: false, canLeave: false, redirect: false,
+    message: s ? (t.lang === 'en' ? s.message.en ?? s.message.vi : s.message.vi) : null,
+    events: (s?.events ?? []).map((e) => ({
+      title: e.title,
+      badge: e.status === 'SOLD_OUT' ? t.soldOut : e.status === 'LOW' ? t.low : null,
+      soldOut: e.status === 'SOLD_OUT',
+    })),
+  };
+  const vm = (p: Partial<ViewModel>): ViewModel => ({ ...base, detail: null, ...p });
+
+  if (!s) return base;
+  if (s.state === 'OFF') return vm({ kind: 'OFF', headline: t.off, redirect: true });
+
+  // the customer's own outcome wins over the queue state
+  if (ticket?.status === 'REVOKED') return vm({ kind: 'REVOKED', headline: t.revoked });
+  if (ticket?.status === 'ADMITTED') return vm({ kind: 'ADMITTED', headline: t.admitted, redirect: true });
+  if (ticket?.status === 'EXPIRED' || ticket?.status === 'USED_UP') {
+    return vm({ kind: 'EXPIRED', headline: t.expired, detail: t.expiredDetail, canJoin: s.state !== 'DRAINING' });
+  }
+  const mine = ticket && (ticket.status === 'PRE' || ticket.status === 'WAITING') ? ticket : null;
+
+  const stale = clock.now() - Date.parse(s.updatedAt) > STALE_AFTER_MS;
+  if (opts.pollFailed || s.state === 'RECOVERING' || stale) return { ...base, canLeave: !!mine };
+
+  if (s.state === 'PREQUEUE') {
+    const left = s.opensAt ? Date.parse(s.opensAt) - clock.now() : 0;
+    return vm({
+      kind: 'PREQUEUE', headline: t.countdown(formatCountdown(left)), detail: mine ? t.inPrequeue : null,
+      note: t.prequeueNote, canJoin: !mine, canLeave: !!mine,
+    });
+  }
+  if (s.state === 'OPENING' || (mine && mine.seq === null)) {
+    return vm({ kind: 'OPENING', headline: t.opening, detail: t.dontReload, canLeave: !!mine });
+  }
+
+  // ACTIVE, PAUSED, DRAINING
+  if (!mine) {
+    if (s.state === 'DRAINING') return vm({ kind: 'DRAINING', headline: t.draining });
+    return vm({ kind: 'JOIN', headline: t.joinPrompt, canJoin: true });
+  }
+  const seq = mine.seq as number;
+  if (seq <= s.serving) return vm({ kind: 'CALLED', headline: t.called, detail: t.calledDetail, progress: 1 });
+  const position = seq - s.serving;
+  const waitingFields = {
+    position, progress: Math.min(1, Math.max(0, s.serving / seq)), canLeave: true,
+    eta: etaText(position, s.advancePerSec, t),
+  };
+  if (s.state === 'PAUSED' || s.hardPause) {
+    return vm({ kind: 'PAUSED', headline: t.paused, detail: t.pausedDetail, ...waitingFields, eta: null });
+  }
+  return vm({ kind: 'WAITING', headline: t.position(position.toLocaleString(t.lang === 'en' ? 'en-US' : 'vi-VN')), detail: t.dontReload, ...waitingFields });
+}

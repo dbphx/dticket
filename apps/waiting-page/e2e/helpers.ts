@@ -1,0 +1,163 @@
+// E2E helpers: admin API (queue-http :3000, X-Dev-Staff), mock-identity tokens, Redis FLUSHALL through
+// docker compose, and pausing the controller process.
+import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { expect, type Page } from '@playwright/test';
+
+export const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
+export const QUEUE_URL = process.env.E2E_QUEUE_URL ?? 'http://localhost:3000';
+export const EDGE_URL = process.env.E2E_BASE_URL ?? 'http://localhost:8080';
+export const IDENTITY_URL = process.env.E2E_IDENTITY_URL ?? 'http://127.0.0.1:4010';
+const STAFF_ID = '00000000-0000-4000-8000-0000000000e2';
+
+export interface Session { id: string; state: string; epoch: number }
+export interface LiveStats { live: boolean; state: string; serving?: number; issued?: number; gen?: number; [k: string]: unknown }
+
+async function admin<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const r = await fetch(`${QUEUE_URL}/admin/v1/waiting-room/sessions${path}`, {
+    method,
+    headers: { 'x-dev-staff': STAFF_ID, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await r.text();
+  if (!r.ok) throw new Error(`admin ${method} ${path} → ${r.status} ${text}`);
+  return (text ? JSON.parse(text) : undefined) as T;
+}
+
+/** Ends every live session (force), so each test starts from OFF. */
+export async function endLiveSessions(): Promise<void> {
+  const { sessions } = await admin<{ sessions: Session[] }>('GET', '');
+  for (const s of sessions.filter((x) => x.state !== 'ENDED')) {
+    await admin('POST', `/${s.id}/actions/end`, { force: true, reason: 'e2e cleanup' });
+  }
+}
+
+export async function createSession(input: Record<string, unknown>): Promise<Session> {
+  return admin<Session>('POST', '', input);
+}
+
+export async function action(id: string, name: 'open-prequeue' | 'open' | 'pause' | 'resume' | 'drain' | 'end', body: object = {}): Promise<Session> {
+  return admin<Session>('POST', `/${id}/actions/${name}`, body);
+}
+
+export async function patchSession(id: string, patch: Record<string, unknown>): Promise<Session> {
+  return admin<Session>('PATCH', `/${id}`, patch);
+}
+
+export async function liveStats(id: string): Promise<LiveStats> {
+  return admin<LiveStats>('GET', `/${id}/live`);
+}
+
+/** Waits until the controller has applied `state` to Redis (it syncs PG once per 1 s tick). */
+export async function waitForState(id: string, state: string, timeoutMs = 30_000): Promise<LiveStats> {
+  let last: LiveStats | null = null;
+  await expect.poll(async () => {
+    last = await liveStats(id);
+    return last.live ? last.state : `not live (${last.state})`;
+  }, { timeout: timeoutMs, intervals: [200] }).toBe(state);
+  return last!;
+}
+
+/** Waits until the edge (nginx cache) serves `state` (for epoch `ep`, when given) twice in a row. */
+export async function waitForEdgeState(state: string, ep?: number, timeoutMs = 15_000): Promise<void> {
+  const want = ep === undefined ? state : `${state}@${ep}`;
+  let streak = 0;
+  await expect.poll(async () => {
+    const r = await fetch(`${EDGE_URL}/wr/v1/status`);
+    const s = r.ok ? (await r.json()) as { state: string; ep: number | null } : null;
+    const got = !s ? `HTTP ${r.status}` : ep === undefined ? s.state : `${s.state}@${s.ep}`;
+    streak = got === want ? streak + 1 : 0;
+    return streak >= 2 ? got : `${got} (streak ${streak})`;
+  }, { timeout: timeoutMs, intervals: [500] }).toBe(want);
+}
+
+export async function token(customerId: string = randomUUID()): Promise<string> {
+  const r = await fetch(`${IDENTITY_URL}/dev/token`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ customerId }),
+  });
+  if (!r.ok) throw new Error(`/dev/token → ${r.status}`);
+  return ((await r.json()) as { accessToken: string }).accessToken;
+}
+
+/** A filler customer joining through the edge, like a browser would (mock Turnstile 'pass'). */
+export async function apiJoin(accessToken: string): Promise<{ seq: number | null; status: string }> {
+  const r = await fetch(`${EDGE_URL}/wr/v1/join`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${accessToken}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ turnstileToken: 'pass' }),
+  });
+  if (!r.ok) throw new Error(`join → ${r.status} ${await r.text()}`);
+  return (await r.json()) as { seq: number | null; status: string };
+}
+
+/** Ruling 11: `docker compose exec -T redis redis-cli FLUSHALL`, DOCKER_HOST passed through. */
+export function redisFlushAll(): void {
+  const out = execFileSync('docker', ['compose', 'exec', '-T', 'redis', 'redis-cli', 'FLUSHALL'], {
+    cwd: REPO_ROOT, env: process.env, encoding: 'utf8', timeout: 30_000,
+  });
+  if (!out.includes('OK')) throw new Error(`FLUSHALL: ${out}`);
+}
+
+function sh(cmd: string, args: string[]): string {
+  try {
+    return execFileSync(cmd, args, { encoding: 'utf8', timeout: 10_000 });
+  } catch (e) {
+    return (e as { stdout?: string }).stdout ?? '';
+  }
+}
+
+/**
+ * The queue controller's processes (tsx wrapper + node child): node processes running from apps/queue
+ * that are neither the queue-http listener on :3000 nor its tsx parent. (macOS hides other processes'
+ * environment, so WR_ROLE cannot be read from `ps`.)
+ */
+export function controllerPids(): number[] {
+  const httpPid = Number(sh('lsof', ['-nP', '-iTCP:3000', '-sTCP:LISTEN', '-t']).trim().split('\n')[0]);
+  if (!httpPid) throw new Error('queue-http is not listening on :3000');
+  const rows = sh('ps', ['-axww', '-o', 'pid=,ppid=,command=']).split('\n')
+    .map((l) => l.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/)).filter((m): m is RegExpMatchArray => !!m)
+    .map((m) => ({ pid: Number(m[1]), ppid: Number(m[2]), cmd: m[3]! }));
+  const httpParent = rows.find((r) => r.pid === httpPid)?.ppid;
+  const queueDir = `${REPO_ROOT}apps/queue`.replace(/\/$/, '');
+  const pids = rows
+    .filter((r) => /node/.test(r.cmd) && /tsx/.test(r.cmd) && r.pid !== httpPid && r.pid !== httpParent)
+    .filter((r) => sh('lsof', ['-a', '-p', String(r.pid), '-d', 'cwd', '-Fn']).split('\n').includes(`n${queueDir}`))
+    .map((r) => r.pid);
+  if (pids.length === 0) throw new Error('queue controller process not found (is `pnpm dev` running?)');
+  return pids;
+}
+
+/**
+ * Holds the controller still (SIGSTOP) while `fn` runs, then lets it go (SIGCONT, always). Used by W16b to
+ * keep the post-FLUSHALL outage open long enough to observe: a real recovery with 200k entries takes up
+ * to 60 s (§9.1), the dev one well under a second.
+ */
+export async function withControllerStopped<T>(fn: () => Promise<T>): Promise<T> {
+  const pids = controllerPids();
+  for (const p of pids) process.kill(p, 'SIGSTOP');
+  try {
+    return await fn();
+  } finally {
+    for (const p of pids) {
+      try { process.kill(p, 'SIGCONT'); } catch { /* gone */ }
+    }
+  }
+}
+
+/** Drives the mock-identity login page the waiting page redirects to (ruling 1). */
+export async function loginVia(page: Page, customerId: string): Promise<void> {
+  await page.waitForURL(/\/dev\/login\?return=/, { timeout: 15_000 });
+  await expect(page.getByRole('heading', { name: 'Đăng nhập (giả lập)' })).toBeVisible();
+  await page.locator('#customerId').fill(customerId);
+  await expect(page.locator('#phoneVerified')).toBeChecked();
+  await page.locator('#submit').click();
+  await page.waitForURL((u) => u.port === '8080' && u.pathname === '/waiting', { timeout: 15_000 });
+  // the token is taken from the fragment once and removed from the URL
+  await expect.poll(() => new URL(page.url()).hash).toBe('');
+}
+
+/** Payload of a JWT (no verification: test assertions only). */
+export function jwtPayload(jwt: string): Record<string, unknown> {
+  return JSON.parse(Buffer.from(jwt.split('.')[1]!, 'base64url').toString('utf8')) as Record<string, unknown>;
+}
