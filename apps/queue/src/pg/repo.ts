@@ -262,9 +262,10 @@ export class WrRepo {
   async revertTickets(sessionId: string, rows: { cid: string; status: string; seq: number | null }[], at: Date): Promise<void> {
     if (rows.length === 0) return;
     await this.pool.query(
-      `UPDATE waiting_room_ticket t SET status = v.status, seq = v.seq, updated_at = $5
+      `UPDATE waiting_room_ticket t SET status = v.status, seq = v.seq, updated_at = GREATEST(t.updated_at, $5)
        FROM unnest($2::uuid[], $3::text[], $4::bigint[]) AS v(cid, status, seq)
-       WHERE t.session_id = $1 AND t.customer_id = v.cid`,
+       -- S2: a row the ticket writer flushed after this revert's snapshot is newer: leave it
+       WHERE t.session_id = $1 AND t.customer_id = v.cid AND t.updated_at <= $5`,
       [sessionId, rows.map((x) => x.cid), rows.map((x) => x.status), rows.map((x) => x.seq), at]);
   }
 

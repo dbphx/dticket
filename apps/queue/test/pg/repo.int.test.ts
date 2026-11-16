@@ -107,6 +107,22 @@ describe('tickets', () => {
     expect(await repo.assignOpenSeqs(sid, [{ cid: pre.customerId, seq: 5 }], new Date(t0 + 1000))).toEqual(new Set());
   });
 
+  it('S2: revertTickets never overwrites a newer flushed row nor moves updated_at back', async () => {
+    const t0 = Date.now();
+    const pre = ticket({ status: 'PRE', seq: null, updatedAt: new Date(t0) });
+    await repo.upsertTicketsSync(sid, [pre]);
+    await repo.assignOpenSeqs(sid, [{ cid: pre.customerId, seq: 3 }], new Date(t0 + 1000));
+    // the writer flushed a newer state (ADMITTED at t0+5s) before the opening's revert (stamped t0+2s) ran
+    await repo.upsertTicketsSync(sid, [{ ...pre, status: 'ADMITTED', seq: 3, updatedAt: new Date(t0 + 5000) }]);
+    await repo.revertTickets(sid, [{ cid: pre.customerId, status: 'ABANDONED', seq: 3 }], new Date(t0 + 2000));
+    const got = await repo.ticket(sid, pre.customerId);
+    expect(got).toMatchObject({ status: 'ADMITTED', seq: 3 });
+    expect(got!.updatedAt.getTime()).toBe(t0 + 5000);
+    // a revert newer than the row still applies
+    await repo.revertTickets(sid, [{ cid: pre.customerId, status: 'ABANDONED', seq: 3 }], new Date(t0 + 6000));
+    expect(await repo.ticket(sid, pre.customerId)).toMatchObject({ status: 'ABANDONED', seq: 3 });
+  });
+
   it('assignOpenSeqs returns only the rows it wrote; revertTickets restores the Redis status', async () => {
     const t0 = Date.now();
     const left = ticket({ status: 'ABANDONED', seq: null, updatedAt: new Date(t0 + 10_000) }); // newer than the opening
