@@ -1,0 +1,81 @@
+# Waiting room — quyết định (rulings) và lỗi nhỏ để lại
+
+Trích từ ledger SDD khi hoàn tất nhánh feat/waiting-room (2026-11-16). Mỗi dòng: quyết định — lý do — chi phí nếu sai.
+
+## Rulings
+- Task 1: review ✅ approved, 0 crit/important. Ruling: reviewer Minor 'cache key includes Authorization' is a real spec gap (06 §7.1 public status) — fix round 1 sent to implementer with 3 minors (hoist headers, smoke→.int.test.ts, turbo test:int cache false). Ruling: Docker-dependent tests are always *.int.test.ts — cost if wrong: rename only.
+- Task 1: fix round 1 commit 6e03c2a; scoped re-review dispatched (haiku). Ruling: plan's 'T2 ∥ T3' overridden — implementers run sequentially (skill forbids parallel implementers) — cost: wall-clock only.
+- Task 2: dispatched implementer (sonnet), BASE 6e03c2a. Ruling: schema test named schema.int.test.ts (Docker) — consistent with T1 ruling.
+- Ruling: cfg missing → join STATE RECOVERING / redeem WR_RECOVERING — spec fail-closed — cost: none
+- Ruling: ADMITTED with empty admJwt (between reserve and commit) → WR_BUSY — avoids returning null token — cost: one client retry
+- Ruling: passed trimmed by rank (keep 7201) since score=N not time — cost: window holds ~2h at 1 tick/s only
+- Ruling: Lua returns only codes for 429; retryAfterMs computed in HTTP — keeps Lua simple
+- Ruling: keys.ts in wr-core (pre-flight)
+- User request (15/11): after building waiting room + related parts, benchmark load. Ruling: Task 13 dispatch must additionally produce docs/benchmarks/2026-11-15-waiting-room-local.md with measured numbers (max concurrent waiters, origin rps on /status, p95/p99 per endpoint, admission rate vs configured rate, hold valve accuracy, first bottleneck + machine specs) — local-machine caveat stated.
+- Ruling: PG session has no version column → use updated_at ms as cfg.version — spec §6.1 step 3 — cost: none
+- Ruling: PG-outage auto hardPause driven by controller's own PG write failures (TicketWriter lag lives in http process, deferred) — cost: writer-lag-only outages not auto-paused
+- Ruling: PAUSED advances with step 0 so activeClock still counts — §4.2 table (window "chạy" in PAUSED)
+- Ruling: gap skipping deferred to T8
+- Ruling: seal also stores openSeal{base,size} so reruns recover base — needed for crash-safety — cost: one extra key
+- Ruling: dropped (non-PRE) cids still consume reserved numbers → gaps; acceptable
+- Ruling: PG never holds RECOVERING; PG state = restore target — durable truth — cost: PG doesn't show recovery in progress (Redis/status does)
+- Ruling: recovery merges entries by updatedAt (Redis kept if newer)
+- Ruling: gap skipping via wr:main:gap in tick
+- Ruling: store.resetForSession clears previous session keys on new session (keys carry no epoch)
+- Ruling: EntryRestorer.restoreEntryFromPg for T9 join branch 4 / GET me
+- Ruling: invalid existingTicket on join is ignored (treated as absent), not an error — avoids locking users out after epoch change
+- Ruling: no per-IP app rate limit (CGNAT); 5/min/account only
+- Ruling: http→controller failover bridge via Redis key wr:main:failoverEvent (sink lives in controller process)
+- Ruling: writer lag published to wr:main:writerLag (TTL 30s) for later auto-pause wiring
+- Ruling: /status 503 when session exists but status/cfg missing (CDN serves stale)
+- Ruling: admin writes PG-only; controller sync applies state changes via CAS in allowed directions — keeps leader-only Redis writes
+- Ruling: resolve T7 safety minor here: hard_pause_cleared_at column; sync never clears an auto hard-pause unless admin resume newer than autoHardPausedAt
+- Ruling: OrderConsumer runs in controller role while leader, cursor advanced in same PG tx as markReleased
+- Ruling: writer-lag >30s → auto hard-pause (T7/T9 handoff closed here)
+- Ruling: flags evaluated async; account age via token claim account_created_at (mock-identity extended)
+- Ruling: Redis cfg missing while PG session live ⇒ gated; never OFF under uncertainty
+- Ruling: Redis down ⇒ epoch from PG; revocation list from PG every 30s; per-jti LRU budget; per-task global bucket holdRate/apiTaskCount
+- Ruling: lastHoldAt spacing keyed by lastHoldJti (T4 handoff closed without touching queue)
+- Ruling: entry jti ≠ token jti ⇒ ADMISSION_INVALID (stale admission), not budget error
+- Ruling: global bucket checked before consuming per-admission hold (no burn on 503)
+- Ruling: api-stub on :4020 behind nginx /v1/
+- Ruling: mock-identity /dev/login page returns #token fragment; page keeps token in sessionStorage
+- Ruling: Turnstile mocked with 'pass' (TODO real widget)
+- Ruling: ?fastgen=1 test hook only shortens gen→me() delay to 0–1s
+- Ruling: default return = /demo-checkout.html calling guarded POST /v1/me/orders
+- Ruling: e2e assumes `pnpm dev` already running; globalSetup checks reachability
+- Ruling: S5 (A3 retry storm) — implement only the fallback (raise 429 redeem retryAfterMs floor to 2 s), not the ratio-formula change to spec §6.3 — the formula change is a spec amendment for the user to approve — if wrong, retry storm persists until user approves formula change (benchmark redeem-spike stays FAIL).
+- Ruling: B4 (opening 9 s at 100k) deferred to staging re-measure as launch gate — laptop CPU saturated by k6 — if wrong, opening job needs parallel lots before launch.
+- Ruling: accept fixer's M1 deviation (Redis OFF + PG OPENING → PG ENDED, not ACTIVE) — ACTIVE would strand PG with nothing to advance it — if wrong, a session that should end ends anyway (correct outcome).
+- Ruling: S5 left unimplemented, surfaced to user — any retry-floor/formula change is a spec §6.3/§7.3 amendment — redeem-spike stays FAIL until approved.
+
+## Lỗi nhỏ để lại (deferred / parked)
+- Task 2: complete (commits 6e03c2a..58f1584, review clean). Parked minors for final review: CHECK/FK coverage gaps in schema.int.test.ts, loose /check/i match, schema.prisma comment that migration.sql is authoritative, CLI DATABASE_URL fallback.
+- Task 3: complete (commits 58f1584..b0859de, review clean). Parked minors: computeStep NaN guard on redeemRatio; brake okSinceMs survives stale-data gap + future ts accepted; base64url signature malleability (non-exploitable); unused devDeps; untested signed-but-malformed payloads; shuffle buffer realloc.
+- Task 4: complete (commits b0859de..aa2ce95, review clean). Parked minors: seal NOOP before leader check; seal non-null on 2nd call when m=0/snap deleted; unchecked casts / partial cfg → Lua error not fail-closed; commitAdmission returns void (lost race hidden); timing-sensitive refill test; stats key not in KEYS (cluster).
+- Task 5: minor (deferred): restore bypasses maxBuffer; stop() final-flush failure loses rows (log size); no tests for enqueue-during-flush / concurrent flush; row mappers typed any; upsertTicketsSync throws on duplicate customerIds in one call (§6.2 open job must dedupe — HANDOFF→T8); proxy test localhost/IPv6 + 10ms lag margin.
+- Task 5: complete (commits aa2ce95..d541e09, review clean after round 1). minor (deferred): tie-break test pokes private state; put() comment wording.
+- Task 6: minor (deferred): mock-identity accepts non-UUID customerId; AdmissionSigner doesn't check exp>iat; turnstile ip unvalidated.
+- Task 6: minor (deferred): ERR_JWKS_INVALID (non-JSON JWKS) not reported as infra; keys-dev partial pre-existing keys mismatch no warning; non-prod test only asserts no-throw.
+- Task 6: complete (commits d541e09..1678776, review clean after round 2). minor (deferred): onError exceptions swallowed silently (no fallback log).
+- Task 7: minor (deferred): brake applies one tick late (§6.1 order, accepted); no status written during recovery (T8 should write status); recovery test only first tick; leader/loop tests real timers.
+- Task 7: minor (deferred): transition throws NotLeaderError without immediate abort (next tick aborts); renewLeader throwing on Redis error doesn't abort.
+- Task 8: minor (deferred): entry merge compares Redis TIME vs PG app clock; no test for admission.revoked_at path.
+- Task 8: minor (deferred): stale-run PG writes not leader-gated (updated_at ordering only); interrupted recovery burns another 50k block.
+- Task 8: complete (commits 2e18745..9bf4bde, review clean after round 2). minor (deferred): flushAutoPause deferred during recovery; revertTickets unconditional UPDATE can move updated_at backwards / overwrite newer row (use GREATEST + guard).
+- Task 9: minor (deferred): failover event take-before-recover tiny loss window; SNS can't set custom header (needs Lambda/EventBridge) + SubscriptionConfirmation; admission key rotation re-sign on ADMITTED_EXISTING not implemented.
+- Task 9: minor (deferred): GET /me doesn't self-heal; CloudFront-Viewer-Address requires origin locked to CloudFront (doc in .env.example).
+- Task 9: complete (commits 9bf4bde..48ac0c6, review clean after round 2). minor (deferred): settle logs ROLLED_BACK after no-op rollback; release_reservation USED_UP can overwrite REVOKED in hash (rvc still blocks); rollback skips ZREM when entry hash gone (prune handles); firstTryAt not enqueued when commitWithRetry throws.
+- Task 10: minor (deferred): end() TOCTOU; revoke during in-flight recovery may hold a slot until expiry; fl:dev/fl:fast not session-scoped and accounts 1–3 not flagged; 0002 CREATE INDEX not CONCURRENTLY on shared outbox; live() count of OPEN flags could grow.
+- Task 10: complete (commits 48ac0c6..08d3ea6, review clean after round 1). minor (deferred): resume checks lag before state validity; Redis OPENING + PG SCHEDULED edge (opening CAS fails forever); outbox overlap rescans 30s every 500ms; RealStaffAuth 401 not 503.
+- Task 11: minor (deferred): addition (b) NO_ENTRY in-process budget looseness ≤ apiTaskCount×holdBudget during recovery (accepted).
+- Task 12: minor (deferred): background-tab timer throttling → leader flapping (consider Web Locks).
+- Task 12: complete (commits e65c78c..09b5632, review clean after round 1). minor (deferred): late-opened leader tab may re-redeem + auto-navigate (2nd order, limited by van 2); redundant backslash check.
+- Task 13: minor (deferred): metric name wr_live_status_origin_rps vs brief wr_status_origin_rps
+- Task 13: minor (deferred): verdict rule contradiction — open 50k PASS despite k6 join/me p95 thresholds failing
+- Task 13: minor (deferred): prequeue-storm 100k PASS but 5723 iterations dropped (94k joins delivered)
+- Task 13: minor (deferred): steady.js:44 token index by idInTest-1 (same class fixed in open.js)
+- Task 13: minor (deferred): OrbStack DOCKER_HOST default, fixed dticket_default network, BSD date in runbook; unused MAX_ACTIVE
+- Task 13: minor (deferred): hold-abuse k6 threshold blind to B1 (counts Redis grants only)
+- Task 13: minor (deferred): status age assumes synced clocks
+- Final fix re-review: all 8 ADDRESSED, no new Critical/Important. Parked minors: S2 clock-skew revert skip; Redis PAUSED+PG OPENING unpause; revocation 30s PG list while breaker open; WR_REVOKED path skips revoked() helper; recovery rerun window ~1 tick; M3 unknown-kid fetch rate when JWKS down.
