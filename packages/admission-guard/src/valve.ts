@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import type { Redis } from 'ioredis';
 import { WrError, wrKeys, type WrKeys } from '@dticket/wr-core';
 import { DEFAULT_HOLD_BUDGET, DEFAULT_HOLD_RATE } from './state.js';
-import { Lru, silentLogger, withTimeout, type Clock, type GuardLogger } from './util.js';
+import { Lru, RedisBreaker, redisDown, silentLogger, withTimeout, type Clock, type GuardLogger } from './util.js';
 
 // Read at runtime next to the package (runs from source like the rest of the monorepo). A dist build
 // would have to copy lua/ alongside.
@@ -24,6 +24,8 @@ export interface HoldValveOpts {
   redisTimeoutMs?: number;
   /** Bound on the in-process per-jti budget LRU (default 100 000). */
   localMaxEntries?: number;
+  /** Shared with the other guard parts (createAdmissionGuard); default: one of its own. */
+  breaker?: RedisBreaker;
   logger?: GuardLogger;
 }
 
@@ -51,6 +53,7 @@ export class HoldValve {
   private readonly local: Lru<string, { used: number; lastAt: number }>;
   /** In-process global bucket (Redis down). */
   private bucket: { tokens: number; ts: number } | null = null;
+  private readonly breaker: RedisBreaker;
 
   constructor(private readonly o: HoldValveOpts) {
     const r = o.redis as HoldValve['r'];
@@ -62,6 +65,7 @@ export class HoldValve {
     this.timeoutMs = o.redisTimeoutMs ?? 250;
     this.local = new Lru(o.localMaxEntries ?? 100_000);
     this.log = o.logger ?? silentLogger;
+    this.breaker = o.breaker ?? new RedisBreaker({ clock: this.clock });
   }
 
   /**
@@ -71,12 +75,21 @@ export class HoldValve {
    */
   async check(sub: string, jti: string, o: HoldCheckOpts = {}): Promise<void> {
     const lim = o.limits ?? this.o.limits?.() ?? { holdBudget: DEFAULT_HOLD_BUDGET, holdRate: DEFAULT_HOLD_RATE };
+    const local = () => this.checkLocal(jti, lim, () => this.takeLocalToken(lim));
+    // breaker open: Redis counts as down, do not wait on it per request
+    if (this.breaker.isOpen()) return local();
     let reply: Reply;
     try {
       reply = await this.lua(sub, jti, false, lim);
     } catch (err) {
+      if (!this.down(err)) {
+        // M2: alive but slow. The abandoned Lua may still commit, so also taking an in-process token would
+        // let holds through on top of bucket2: fail closed instead
+        this.log.warn('admission guard: Redis slow, valve 2 answers INVENTORY_BUSY', { err: String(err) });
+        throw busy();
+      }
       this.log.warn('admission guard: Redis unreachable, valve 2 in process', { err: String(err) });
-      return this.checkLocal(jti, lim, () => this.takeLocalToken(lim));
+      return local();
     }
     switch (reply[0]) {
       case 'OK': return;
@@ -94,25 +107,35 @@ export class HoldValve {
         return this.checkLocal(jti, lim, async () => {
           try {
             return (await this.lua(sub, jti, true, lim))[0] === 'OK';
-          } catch {
-            return this.takeLocalToken(lim);
+          } catch (err) {
+            // slow (not down): no in-process token on top of a Lua that may still commit → 503
+            return this.down(err) ? this.takeLocalToken(lim) : false;
           }
         });
       default: throw new Error(`hold_budget.lua: unexpected reply ${String(reply[0])}`);
     }
   }
 
+  /** Records the failure in the breaker; true = Redis is down (in-process fallback allowed). */
+  private down(err: unknown): boolean {
+    this.breaker.failure();
+    return redisDown(this.r, err, this.breaker);
+  }
+
   /**
    * NB: withTimeout only stops waiting. A Lua call that times out is not cancelled and may still commit
-   * in Redis, while this request goes on to the in-process valve: during an incident a hold can be counted
-   * in both places, so limits are slightly looser than nominal (accepted, §7.9 step 5).
+   * in Redis. So a timeout on a ready connection answers 503 (M2); only a connection that is down (or an
+   * open breaker) moves to the in-process valve, where an abandoned call can still double-count a hold
+   * (accepted, §7.9 step 5).
    */
   private async lua(sub: string, jti: string, skipEntry: boolean, lim: HoldLimits): Promise<Reply> {
     const k = this.k;
-    return (await withTimeout(
+    const reply = (await withTimeout(
       this.r[CMD](k.entry(sub), k.bucket2, jti, k.prefix, skipEntry ? '1' : '0', this.spacing, lim.holdBudget, lim.holdRate),
       this.timeoutMs, 'hold_budget.lua',
     )) as Reply;
+    this.breaker.success();
+    return reply;
   }
 
   /** Same rules as the Lua: budget check, then the global token, then commit (no burn on a 503). */

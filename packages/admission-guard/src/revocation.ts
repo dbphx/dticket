@@ -1,7 +1,7 @@
 import type { Redis } from 'ioredis';
 import type { Pool } from 'pg';
 import { wrKeys, type WrKeys } from '@dticket/wr-core';
-import { silentLogger, withTimeout, type Clock, type GuardLogger } from './util.js';
+import { RedisBreaker, redisDown, silentLogger, withTimeout, type Clock, type GuardLogger } from './util.js';
 
 interface PgSet { at: number; sessionId: string; cids: Set<string>; jtis: Set<string> }
 
@@ -22,8 +22,13 @@ export interface RevocationOpts {
   redisTimeoutMs?: number;
   /** Bound on the per-value cache; it is cleared when it grows past this. */
   maxCached?: number;
+  /** Shared with the other guard parts (createAdmissionGuard); default: one of its own. */
+  breaker?: RedisBreaker;
   logger?: GuardLogger;
 }
+
+/** M2: Redis slow (not down): the PG list stands in only while it is this fresh. */
+const SLOW_PG_MAX_AGE_MS = 5_000;
 
 /** §7.9 step 4: rv:{jti}, rvc:{sub}; Redis down → in-memory set loaded from PG every 30 s. */
 export class RevocationChecker {
@@ -37,6 +42,7 @@ export class RevocationChecker {
   private readonly cache = new Map<string, { at: number; revoked: boolean }>();
   private pgSet: PgSet | null = null;
   private pgLoading: { sessionId: string; p: Promise<PgSet> } | null = null;
+  private readonly breaker: RedisBreaker;
 
   constructor(private readonly o: RevocationOpts) {
     this.k = wrKeys(o.qid ?? 'main');
@@ -46,6 +52,7 @@ export class RevocationChecker {
     this.timeoutMs = o.redisTimeoutMs ?? 250;
     this.maxCached = o.maxCached ?? 100_000;
     this.log = o.logger ?? silentLogger;
+    this.breaker = o.breaker ?? new RedisBreaker({ clock: this.clock });
   }
 
   /**
@@ -64,12 +71,24 @@ export class RevocationChecker {
     const cc = this.fresh(`c:${cid}`, now);
     if (cj === true || cc === true) return true;
     if (cj === false && cc === false) return o.pgAuthoritative ? inPg() : false;
+    if (this.breaker.isOpen()) return inPg();
     let v: (string | null)[];
     try {
       v = await withTimeout(this.o.redis.mget(this.k.rvJti(jti), this.k.rvCid(cid)), this.timeoutMs, 'revocation read');
+      this.breaker.success();
     } catch (err) {
-      this.log.warn('admission guard: Redis unreachable, revocation from PG list', { err: String(err) });
-      return inPg();
+      this.breaker.failure();
+      if (redisDown(this.o.redis, err, this.breaker)) {
+        this.log.warn('admission guard: Redis unreachable, revocation from PG list', { err: String(err) });
+        return inPg();
+      }
+      // M2: alive but slow. A list up to 30 s old would miss a fresh revoke: only a recent one will do
+      const cur = this.pgSet;
+      if (cur && cur.sessionId === sessionId && now - cur.at < SLOW_PG_MAX_AGE_MS) {
+        return cur.jtis.has(jti.toLowerCase()) || cur.cids.has(cid.toLowerCase());
+      }
+      this.log.warn('admission guard: Redis slow and no fresh PG revocation list: fail closed', { err: String(err) });
+      throw new RevocationUnknownError();
     }
     if (this.cache.size > this.maxCached) this.cache.clear();
     this.cache.set(`j:${jti}`, { at: now, revoked: v[0] !== null });

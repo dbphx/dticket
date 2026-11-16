@@ -1,9 +1,10 @@
 // §7.9 steps 5–6 (W14): valve 2 per admission (hold_budget.lua) and global (bucket2), plus the
 // in-process fallbacks when Redis is down.
 import { randomUUID } from 'node:crypto';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { createAdmissionGuard, HoldValve } from '../src/index.js';
-import { admit, deadRedis, FakeClock, k, rejects, reset, seedLive, startEnv, stopEnv, type Env } from './env.js';
+import { Redis } from 'ioredis';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { createAdmissionGuard, HoldValve, RevocationChecker, RevocationUnknownError } from '../src/index.js';
+import { admit, deadRedis, FakeClock, k, killableRedis, rejects, reset, seedLive, startEnv, stopEnv, type Env } from './env.js';
 
 let e: Env;
 beforeAll(async () => { e = await startEnv(); }, 180_000);
@@ -201,5 +202,76 @@ describe('Redis down: in-process valve', () => {
     clock.add(200); // 5/s → one token back
     await v.check('c7', 'j7'); // j7 got a 503 before: no spacing, no budget spent
     await rejects(() => v.check('c6', 'j6'), 'INVENTORY_BUSY');
+  });
+});
+
+describe('M2: slow Redis is not "Redis down"', () => {
+  const CMD = 'wrGuardHoldBudget2';
+  /** A connected (status 'ready') client whose hold Lua / MGET answer only after `delayMs`. */
+  async function slowRedis(delayMs: number): Promise<Env['redis'] & { slow: boolean }> {
+    const r = new Redis(e.redisSvc.url) as unknown as Env['redis'] & { slow: boolean } & Record<string, (...a: unknown[]) => Promise<unknown>>;
+    await new Promise((resolve) => r.once('ready', resolve));
+    r.slow = true;
+    const wrap = (name: string) => {
+      const orig = (r[name] as (...a: unknown[]) => Promise<unknown>).bind(r);
+      r[name] = async (...a: unknown[]) => { if (r.slow) await sleep(delayMs); return orig(...a); };
+    };
+    if (typeof r[CMD] !== 'function') new HoldValve({ redis: r, apiTaskCount: 1 }); // defines the command
+    wrap(CMD);
+    wrap('mget');
+    slowClients.push(r);
+    return r;
+  }
+  const slowClients: { disconnect(): void }[] = [];
+  afterEach(() => { for (const c of slowClients.splice(0)) c.disconnect(); });
+  const localState = (v: HoldValve) => v as unknown as { bucket: unknown; local: { size: number } };
+
+  it('ready but slow (Lua 300 ms, timeout 100 ms) → 503 INVENTORY_BUSY; the in-process valve is untouched', async () => {
+    const sid = await seedLive(e);
+    const a = await admit(e, { sessionId: sid });
+    const r = await slowRedis(300);
+    const v = new HoldValve({ redis: r, apiTaskCount: 1, redisTimeoutMs: 100, limits: () => ({ holdBudget: 6, holdRate: 150 }) });
+    const err = await rejects(() => v.check(a.cid, a.jti), 'INVENTORY_BUSY');
+    expect(err.details).toEqual({ retryAfterS: 1 });
+    expect(localState(v).bucket).toBeNull();
+    expect(localState(v).local.size).toBe(0);
+  });
+
+  it('5 slow failures within 2 s open the breaker: the next check runs in process', async () => {
+    const sid = await seedLive(e);
+    const a = await admit(e, { sessionId: sid });
+    const r = await slowRedis(300);
+    const v = new HoldValve({ redis: r, apiTaskCount: 1, redisTimeoutMs: 50, limits: () => ({ holdBudget: 6, holdRate: 150 }) });
+    for (let i = 0; i < 4; i++) await rejects(() => v.check(a.cid, a.jti), 'INVENTORY_BUSY');
+    expect(localState(v).bucket).toBeNull();
+    await v.check(a.cid, a.jti); // 5th failure opens the breaker → in-process valve
+    expect(localState(v).bucket).not.toBeNull();
+  });
+
+  it('connection gone (status end) → in-process fallback is still used', async () => {
+    const r = await killableRedis(e);
+    const v = new HoldValve({ redis: r, apiTaskCount: 1, redisTimeoutMs: 100, limits: () => ({ holdBudget: 6, holdRate: 150 }) });
+    r.disconnect();
+    await sleep(20);
+    expect(r.status).toBe('end');
+    await v.check('c1', randomUUID());
+    expect(localState(v).bucket).not.toBeNull();
+  });
+
+  it('revocation: slow Redis uses the PG list only while it is < 5 s old, else fails closed', async () => {
+    const sid = await seedLive(e);
+    const a = await admit(e, { sessionId: sid });
+    const clock = new FakeClock();
+    const r = await slowRedis(300);
+    const rc = new RevocationChecker({ redis: r, pg: e.pool, clock: clock.now, cacheMs: 0, redisTimeoutMs: 100 });
+    // no PG list yet → unknown (503), even though PG is reachable: never a list up to 30 s stale
+    await expect(rc.isRevoked(a.jti, a.cid, sid)).rejects.toBeInstanceOf(RevocationUnknownError);
+    r.slow = false;
+    expect(await rc.isRevoked(a.jti, a.cid, sid, { pgAuthoritative: true })).toBe(false); // loads the PG list
+    r.slow = true;
+    clock.add(4_000);
+    expect(await rc.isRevoked(a.jti, a.cid, sid)).toBe(false); // list 4 s old: used
+    clock.add(2_000);
+    await expect(rc.isRevoked(a.jti, a.cid, sid)).rejects.toBeInstanceOf(RevocationUnknownError);
   });
 });

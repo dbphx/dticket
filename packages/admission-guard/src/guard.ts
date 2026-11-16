@@ -5,7 +5,7 @@ import { RevocationChecker, RevocationUnknownError } from './revocation.js';
 import { StateResolver } from './state.js';
 import { HoldValve } from './valve.js';
 import { AdmissionVerifier, extractToken, parseCookies } from './verify.js';
-import { silentLogger, type Clock, type GuardLogger } from './util.js';
+import { RedisBreaker, silentLogger, type Clock, type GuardLogger } from './util.js';
 
 export interface GuardTuning {
   /** cfg state cache (§7.9 step 1), default 1000 ms. */
@@ -16,7 +16,10 @@ export interface GuardTuning {
   revocationCacheMs: number;
   /** PG revocation list refresh while Redis is down, default 30 000 ms. */
   pgRevocationRefreshMs: number;
-  /** Any single Redis call slower than this counts as "Redis down", default 250 ms. */
+  /**
+   * Redis call timeout, default 250 ms. A timeout on a connected client is "slow" (503); only a lost
+   * connection, or 5 failures within 2 s (breaker, open 5 s), count as "Redis down" (in-process fallbacks).
+   */
   redisTimeoutMs: number;
   /** JWKS cache, default 10 min (§5.2). */
   jwksCacheMaxAgeMs: number;
@@ -78,13 +81,15 @@ export function createAdmissionGuard(deps: GuardDeps): AdmissionGuard {
   const verifier = new AdmissionVerifier({
     jwksUrl: deps.jwksUrl, clock, jwksCacheMaxAgeMs: t.jwksCacheMaxAgeMs, jwksTimeoutMs: t.jwksTimeoutMs, logger: log,
   });
+  // M2: one breaker for the guard's Redis calls: a burst of failures anywhere means Redis is down
+  const breaker = new RedisBreaker({ clock });
   const revocations = new RevocationChecker({
     redis: deps.redis, pg: deps.pg, qid, clock, cacheMs: t.revocationCacheMs, pgRefreshMs: t.pgRevocationRefreshMs,
-    redisTimeoutMs: t.redisTimeoutMs, logger: log,
+    redisTimeoutMs: t.redisTimeoutMs, breaker, logger: log,
   });
   const valve = new HoldValve({
     redis: deps.redis, qid, clock, apiTaskCount: deps.apiTaskCount, spacingMs: t.holdSpacingMs,
-    redisTimeoutMs: t.redisTimeoutMs, localMaxEntries: t.localBudgetMaxEntries, logger: log,
+    redisTimeoutMs: t.redisTimeoutMs, localMaxEntries: t.localBudgetMaxEntries, breaker, logger: log,
   });
 
   const guard = async (req: GuardRequest): Promise<void> => {
