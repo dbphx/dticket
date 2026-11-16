@@ -1,5 +1,5 @@
 // Spec 06 §6.2: crash-safe opening job (W6, W7).
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WrOpeningJob, type OpeningHooks } from '../../src/controller/opening.js';
 import { cfgToHash } from '../../src/redis/store.js';
@@ -47,17 +47,23 @@ async function pgSeqMap(sid: string): Promise<Map<string, number | null>> {
 }
 
 const uuids = (n: number) => Array.from({ length: n }, () => randomUUID());
+/** Deterministic UUID-shaped ids, so a statistical test cannot flake (fixed cids + fixed seed). */
+const fixedUuids = (n: number, tag: string) => Array.from({ length: n }, (_, i) => {
+  const h = createHash('sha256').update(`${tag}:${i}`).digest('hex');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`;
+});
 
 describe('opening job (§6.2)', () => {
   it('W6: pre users all get smaller seqs than users who joined during OPENING; ≈uniform (chi-square)', async () => {
-    const pre = uuids(10_000);
+    const pre = fixedUuids(10_000, 'w6');
     await prequeue(pre, 3);
     const late = uuids(500);
     const hooks: OpeningHooks = {
       // 500 people arrive while the job is shuffling
       afterSeal: async () => { await Promise.all(late.map((c) => e.r.store.join(c, null))); },
     };
-    await new WrOpeningJob({ store: e.r.store, repo: e.repo, hooks }).run(ctx());
+    const seed = createHash('sha256').update('w6-seed').digest(); // fixed: the test is deterministic
+    await new WrOpeningJob({ store: e.r.store, repo: e.repo, hooks, seed: () => seed }).run(ctx());
 
     const preSeqs = await seqMap(pre);
     const lateSeqs = await seqMap(late);
@@ -183,6 +189,24 @@ describe('opening job (§6.2)', () => {
     await e.r.redis.set(e.h.k.leader, 'ctl-B', 'PX', 10_000);
     await expect(new WrOpeningJob({ store: e.r.store, repo: e.repo }).run(ctx())).resolves.toBeUndefined();
     expect((await e.r.store.readCfg())!.state).toBe('PREQUEUE');
+  });
+
+  it('openLock is per run: a concurrent run of the same leader neither runs nor releases the lock', async () => {
+    const pre = uuids(5);
+    await prequeue(pre);
+    let lockDuring: string | null = null;
+    const hooks: OpeningHooks = {
+      afterSeal: async () => {
+        await new WrOpeningJob({ store: e.r.store, repo: e.repo }).run(ctx()); // same leaderId
+        lockDuring = await e.r.redis.get(e.h.k.openLock);
+      },
+    };
+    await new WrOpeningJob({ store: e.r.store, repo: e.repo, hooks }).run(ctx());
+    expect(lockDuring).toMatch(new RegExp(`^${L}:`));
+    expect((await e.r.store.readCfg())!.state).toBe('ACTIVE');
+    expect(await e.r.redis.get(e.h.k.openLock)).toBeNull();
+    const audit = (await e.pg.pool.query(`SELECT count(*)::int AS n FROM audit_log WHERE action='WR_OPENING'`)).rows[0];
+    expect(audit.n).toBe(1);
   });
 
   it('stops cleanly between lots when the signal aborts; a rerun finishes', async () => {

@@ -13,6 +13,8 @@ export interface JobCtx {
   signal: AbortSignal;
 }
 
+import type { SessionRow } from '../pg/types.js';
+
 /** Spec 06 §6.2. Holds `openLock`, seals the pre-queue, moves the state to ACTIVE. Safe to re-run. */
 export interface OpeningJob {
   run(ctx: JobCtx): Promise<void>;
@@ -22,6 +24,7 @@ export type RecoveryReason = 'BOOT_MISSING' | 'ISSUED_REGRESSED' | 'FAILOVER_EVE
 
 /** Spec 06 §9.1. */
 export interface RecoveryJob {
-  needed(): Promise<boolean>;
+  /** `session`: the live session the tick already read (null = none). Omitted → the job reads it. */
+  needed(session?: SessionRow | null): Promise<boolean>;
   run(reason: RecoveryReason, ctx: JobCtx): Promise<void>;
 }

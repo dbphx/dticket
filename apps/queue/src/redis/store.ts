@@ -68,6 +68,7 @@ export interface RestoreTicket { cid: string; updatedAtMs: number; seq: number |
 export interface RestoreAdmission { cid: string; jti: string; seq: number; admExp: number; admJwt: string; holdsUsed: number }
 export type RestoreRevocation = { kind: 'cid'; id: string; ttlMs: number } | { kind: 'jti'; id: string; ttlMs: number };
 export interface Gap { from: number; to: number }
+export interface OpenSeal { base: number; size: number; resume: boolean; ovBase: number | null }
 
 /** Checks a Lua reply of the form {'NOT_LEADER'} | {'OK', ...}. */
 function okOrThrow(op: string, r: unknown): (string | number)[] {
@@ -158,7 +159,7 @@ const SCRIPTS = {
   wrLeave: { file: 'leave', keys: 2 },
   wrRenewLeader: { file: 'leader', keys: 1 },
   wrWriteCfg: { file: 'write_cfg', keys: 2 },
-  wrAdvance: { file: 'advance', keys: 5 },
+  wrAdvance: { file: 'advance', keys: 6 },
   wrSealPrequeue: { file: 'seal_prequeue', keys: 6 },
   wrCounters: { file: 'counters', keys: 5 },
   wrPatchCfg: { file: 'patch_cfg', keys: 2 },
@@ -168,6 +169,8 @@ const SCRIPTS = {
   wrWriteStatus: { file: 'write_status', keys: 2 },
   // Task 8: opening (§6.2) and recovery (§9.1)
   wrAssignOpen: { file: 'assign_open', keys: 1 },
+  wrResumeSeal: { file: 'resume_seal', keys: 5 },
+  wrReserveOverflow: { file: 'reserve_overflow', keys: 3 },
   wrFinishOpening: { file: 'finish_opening', keys: 2 },
   wrForceState: { file: 'force_state', keys: 2 },
   wrUnlinkKeys: { file: 'unlink_keys', keys: 1 },
@@ -285,15 +288,18 @@ export class WrStore {
     return (await this.r.wrRenewLeader(this.k.leader, id, ttlMs)) === 1;
   }
 
-  /** `skip`: numbers nobody holds (recovery gap), moved over before `step` and not counted as called. */
+  /**
+   * `skipGaps`: when N+1 lies in a recovery gap (numbers nobody holds), jump over it (and adjacent
+   * gaps) instead of stepping; the jump is not counted as called and the gaps are removed in the same Lua.
+   */
   async advance(
-    leaderId: string, step: number, dtMs: number, counting: boolean, skip = 0,
+    leaderId: string, step: number, dtMs: number, counting: boolean, skipGaps = false,
   ): Promise<{ serving: number; activeClock: number }> {
     const k = this.k;
     const r = (await this.r.wrAdvance(
-      k.leader, k.issued, k.serving, k.activeClock, k.passed,
+      k.leader, k.issued, k.serving, k.activeClock, k.passed, k.gap,
       leaderId, Math.max(0, Math.floor(step)), Math.max(0, Math.round(dtMs)), counting ? '1' : '0', k.prefix,
-      Math.max(0, Math.floor(skip)),
+      skipGaps ? '1' : '0',
     )) as string[];
     if (r[0] === 'NOT_LEADER') throw new NotLeaderError('advance');
     return { serving: Number(r[1]), activeClock: Number(r[2]) };
@@ -392,10 +398,33 @@ export class WrStore {
   }
   // ---------- opening job (Task 8, §6.2) ----------
 
-  /** The block the seal reserved, written in the same Lua as the seal. null once the job cleaned up. */
-  async readOpenSeal(): Promise<{ base: number; size: number } | null> {
+  /**
+   * The block the seal reserved, written in the same Lua as the seal. null once the job cleaned up.
+   * `resume`: written by resumeSeal (Redis lost the snapshot; members go onto the block's free numbers).
+   * `ovBase`/`ovSize`: overflow block reserved by reserveOverflow.
+   */
+  async readOpenSeal(): Promise<OpenSeal | null> {
     const h = await this.r.hgetall(this.k.openSeal);
-    return h.base === undefined ? null : { base: Number(h.base), size: Number(h.size) };
+    if (h.base === undefined) return null;
+    return {
+      base: Number(h.base), size: Number(h.size), resume: h.resume === '1',
+      ovBase: h.ovBase === undefined ? null : Number(h.ovBase),
+    };
+  }
+
+  /** See resume_seal.lua. false = openSeal already existed (nothing done). */
+  async resumeSeal(leaderId: string, base: number, size: number): Promise<boolean> {
+    const k = this.k;
+    const r = okOrThrow('resumeSeal', await this.r.wrResumeSeal(
+      k.leader, k.cfg, k.pre, k.preSnap, k.openSeal, leaderId, String(base), String(size)));
+    if (r[0] === 'BAD_STATE') throw new Error(`resumeSeal: state ${r[1] || '(missing)'}`);
+    return r[0] === 'OK';
+  }
+
+  /** Reserves (once; stored in openSeal) `n` fresh numbers after issued. Returns the base (first = base+1). */
+  async reserveOverflow(leaderId: string, n: number): Promise<number> {
+    const k = this.k;
+    return Number(okOrThrow('reserveOverflow', await this.r.wrReserveOverflow(k.leader, k.openSeal, k.issued, leaderId, String(n)))[1]);
   }
 
   /** Every member of pre:snap (SSCAN; may contain duplicates, the caller dedupes). */
@@ -423,11 +452,12 @@ export class WrStore {
     });
   }
 
-  /** §6.2 step 4, Redis half: seq + WAITING for entries still PRE. Returns how many were set. */
-  async assignOpen(leaderId: string, rows: { cid: string; seq: number }[]): Promise<number> {
-    if (rows.length === 0) return 0;
+  /** §6.2 step 4, Redis half: seq + WAITING for entries still PRE. `skipped`: cids no longer PRE. */
+  async assignOpen(leaderId: string, rows: { cid: string; seq: number }[]): Promise<{ assigned: number; skipped: string[] }> {
+    if (rows.length === 0) return { assigned: 0, skipped: [] };
     const flat = rows.flatMap((x) => [x.cid, String(x.seq)]);
-    return Number(okOrThrow('assignOpen', await this.r.wrAssignOpen(this.k.leader, leaderId, this.k.prefix, ...flat))[1]);
+    const r = okOrThrow('assignOpen', await this.r.wrAssignOpen(this.k.leader, leaderId, this.k.prefix, ...flat));
+    return { assigned: Number(r[1]), skipped: r.slice(2).map(String) };
   }
 
   /** §6.2 step 5: CAS OPENING → ACTIVE, gen + 1. false = state was not OPENING. */
@@ -435,10 +465,9 @@ export class WrStore {
     return okOrThrow('finishOpening', await this.r.wrFinishOpening(this.k.leader, this.k.cfg, leaderId))[0] === 'OK';
   }
 
-  /** SET openLock NX PX. Re-entrant for the same holder (a rerun by the same leader after a crash). */
-  async acquireOpenLock(id: string, ttlMs: number): Promise<boolean> {
-    if ((await this.r.set(this.k.openLock, id, 'PX', ttlMs, 'NX')) === 'OK') return true;
-    return (await this.r.wrOpenLock(this.k.openLock, id, 'renew', ttlMs)) === 1;
+  /** SET openLock NX PX. `token` is per run, so one run can never renew or release another's lock. */
+  async acquireOpenLock(token: string, ttlMs: number): Promise<boolean> {
+    return (await this.r.set(this.k.openLock, token, 'PX', ttlMs, 'NX')) === 'OK';
   }
 
   async renewOpenLock(id: string, ttlMs: number): Promise<boolean> {
@@ -467,13 +496,13 @@ export class WrStore {
     return (await this.r.wrSetBoot(this.k.leader, this.k.boot, leaderId, value)) === 1;
   }
 
-  async readGap(): Promise<Gap | null> {
-    const h = await this.r.hgetall(this.k.gap);
-    return h.from === undefined ? null : { from: Number(h.from), to: Number(h.to) };
-  }
-
-  async clearGap(leaderId: string): Promise<void> {
-    await this.unlinkKeys(leaderId, [this.k.gap]);
+  /** Recovery gaps (ZSET member 'from:to', score from), ascending. advance.lua consumes them. */
+  async readGaps(): Promise<Gap[]> {
+    const m = await this.r.zrange(this.k.gap, 0, -1);
+    return m.map((x) => {
+      const [from, to] = x.split(':');
+      return { from: Number(from), to: Number(to) };
+    });
   }
 
   /**
@@ -525,8 +554,9 @@ export class WrStore {
 
   /**
    * New session (keys carry no epoch): delete every `wr:{qid}:*` key except `leader` and `openLock`,
-   * then write the full cfg and a new boot. Runs ONLY between sessions (the old one is ENDED, so no
-   * join/redeem writes race the SCAN). SCAN + leader-gated UNLINK in batches, then a leader-gated seed.
+   * then write the full cfg and a new boot. Runs ONLY between sessions. cfg goes first, so join/redeem
+   * fail closed (WR_RECOVERING) while the SCAN runs. SCAN + leader-gated UNLINK in batches, then a
+   * leader-gated seed. Also used by recovery when Redis holds another session's cfg.
    * false = not the leader (nothing deleted, or the deletion stopped at the batch where leadership was lost).
    */
   async resetForSession(leaderId: string, cfg: WrCfg): Promise<boolean> {
@@ -536,6 +566,7 @@ export class WrStore {
     const pattern = `${k.prefix.replace(/[*?[\]\\]/g, (c) => `\\${c}`)}*`;
     let cursor = '0';
     try {
+      await this.unlinkKeys(leaderId, [k.cfg]);
       do {
         const [next, keys] = await this.r.scan(cursor, 'MATCH', pattern, 'COUNT', 1000);
         cursor = next;

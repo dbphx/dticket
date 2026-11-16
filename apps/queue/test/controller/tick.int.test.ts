@@ -474,7 +474,7 @@ describe('Task 8: gap skip and new-session reset', () => {
     await insertSession(e.pg.pool, { state: 'ACTIVE' });
     await e.h.setIssued(60_000);
     await e.h.setServing(30);
-    await e.r.redis.hset(e.h.k.gap, { from: '31', to: '50030' });
+    await e.r.redis.zadd(e.h.k.gap, 31, '31:50030');
     const hn = makeController(e, { t: T0 + 10_000 });
     const r = await hn.c.tickOnce();
     expect(r).toMatchObject({ step: 50_000, serving: 50_030 });

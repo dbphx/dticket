@@ -7,7 +7,7 @@ import { EntryRestorer, WrRecoveryJob } from '../../src/controller/recovery.js';
 import { cfgToHash } from '../../src/redis/store.js';
 import type { TicketRow } from '../../src/pg/types.js';
 import { defaultCfg, seqOf } from '../redis/helpers.js';
-import { insertSession, reset, startEnv, stopEnv, type Env } from './helpers.js';
+import { T0, insertSession, makeController, reset, startEnv, stopEnv, type Env } from './helpers.js';
 
 let e: Env;
 beforeAll(async () => { e = await startEnv(); }, 180_000);
@@ -128,6 +128,8 @@ describe('W11: FLUSHALL → recovery', () => {
 
     const cfg = (await e.r.store.readCfg())!;
     expect(cfg).toMatchObject({ state: 'ACTIVE', sessionId: sid });
+    // cfg was lost: gen restarts from the clock (seconds), so it is new to every client
+    expect(cfg.gen).toBeGreaterThan(Math.floor(Date.now() / 1000) - 60);
     expect((await e.repo.liveSession())!.state).toBe('ACTIVE'); // RECOVERING never reached PG
     expect(await e.r.redis.exists(e.h.k.boot)).toBe(1);
     expect(await recovery.needed()).toBe(false);
@@ -138,7 +140,7 @@ describe('W11: FLUSHALL → recovery', () => {
     expect(await e.r.redis.get(e.h.k.issued)).toBe('50030');
     expect(Number(await e.r.redis.get(e.h.k.ceiling))).toBe(100_030);
     expect((await e.repo.liveSession())!.issuedCeiling).toBe(100_030);
-    expect(await e.r.redis.hgetall(e.h.k.gap)).toEqual({ from: '31', to: '50030' });
+    expect(await e.r.store.readGaps()).toEqual([{ from: 31, to: 50_030 }]);
 
     // nobody loses their number
     for (const c of cids) {
@@ -231,9 +233,46 @@ describe('W11: FLUSHALL → recovery', () => {
     expect(all.every((s) => typeof s === 'number')).toBe(true);
     expect(new Set(all).size).toBe(6_001);
     for (const c of pre) expect((await e.repo.ticket(sid, c))!.seq).toBe(after.get(c));
+    // the remaining pre-queue customers got the free numbers of their batch: still ahead of OPENING joiners
+    const duringSeq = (await e.r.store.getEntry(during))!.seq!;
+    const remaining = pre.filter((c) => before.get(c) === null).map((c) => after.get(c)!);
+    expect(remaining).toHaveLength(1_000);
+    expect(Math.max(...remaining)).toBeLessThan(duringSeq);
+    expect([...after.values()].every((s) => s >= 1 && s <= 6_000)).toBe(true);
     const late = seqOf(await e.r.store.join(randomUUID(), null));
     expect(late).toBeGreaterThan(Math.max(...all));
   }, 60_000);
+
+  it('interrupted recovery then a rerun keeps both gaps; one tick jumps N over both', async () => {
+    const sid = await insertSession(e.pg.pool, { state: 'ACTIVE', opensAt: T0 });
+    await seedRedis(sid, 'ACTIVE');
+    await e.repo.raiseCeiling(sid, 50_030);
+    await e.repo.appendServingLog({ sessionId: sid, activeClockMs: 5_000, serving: 30, issued: 30 });
+    await flushAll();
+
+    const ac = new AbortController();
+    const orig = e.r.store.setCeiling.bind(e.r.store);
+    const spy = vi.spyOn(e.r.store, 'setCeiling').mockImplementationOnce(async (l, v) => {
+      const r = await orig(l, v);
+      ac.abort(); // the leader is lost right after the counters were restored
+      return r;
+    });
+    await jobs().recovery.run('BOOT_MISSING', ctx(ac.signal));
+    spy.mockRestore();
+    expect((await e.r.store.readCfg())!.state).toBe('RECOVERING');
+    expect(await e.r.store.readGaps()).toEqual([{ from: 31, to: 50_030 }]);
+
+    const { recovery } = jobs();
+    expect(await recovery.needed()).toBe(true);
+    await recovery.run('BOOT_MISSING', ctx());
+    expect(await e.r.store.readGaps()).toEqual([{ from: 31, to: 50_030 }, { from: 50_031, to: 100_030 }]);
+    expect(await e.r.redis.get(e.h.k.issued)).toBe('100030');
+
+    const hn = makeController(e, { t: T0 + 10_000, id: L });
+    const r = await hn.c.tickOnce();
+    expect(r).toMatchObject({ state: 'ACTIVE', serving: 100_030 });
+    expect(await e.r.store.readGaps()).toEqual([]);
+  });
 });
 
 describe('W12: failover without key loss', () => {
@@ -270,7 +309,7 @@ describe('W12: failover without key loss', () => {
     expect(await e.r.redis.zscore(e.h.k.active, jti)).not.toBeNull();
     expect((await e.r.store.getEntry(leaver))!.status).toBe('ABANDONED');
     expect(await e.r.redis.get(e.h.k.issued)).toBe('50010');
-    expect(await e.r.redis.hgetall(e.h.k.gap)).toEqual({ from: '11', to: '50010' });
+    expect(await e.r.store.readGaps()).toEqual([{ from: 11, to: 50_010 }]);
   });
 });
 
@@ -315,6 +354,14 @@ describe('EntryRestorer (join branch 4) and Review#2', () => {
     expect(await e.r.store.join(cid, 6)).toEqual({ kind: 'NEED_PG_RESTORE' });
     expect(await new EntryRestorer(e.r.store, e.repo).restoreEntryFromPg(sid, cid, 6)).toBeNull();
     expect(await e.r.store.join(cid, null)).toMatchObject({ kind: 'NEW', entry: { seq: 1, status: 'WAITING' } });
+  });
+
+  it('resetForSession removes cfg before scanning, so joins fail closed meanwhile', async () => {
+    await seedRedis(randomUUID(), 'ACTIVE');
+    const unlink = vi.spyOn(e.r.store, 'unlinkKeys');
+    expect(await e.r.store.resetForSession(L, defaultCfg({ sessionId: 'new' }))).toBe(true);
+    expect(unlink.mock.calls[0]![1]).toEqual([e.h.k.cfg]);
+    expect((await e.r.store.readCfg())!.sessionId).toBe('new');
   });
 
   it('resetForSession is leader-gated', async () => {

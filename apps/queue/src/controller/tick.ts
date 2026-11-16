@@ -204,15 +204,18 @@ export class Controller {
     const dtMs = this.lastTickAt === null ? this.intervalMs : Math.min(MAX_DT_MS, Math.max(0, now - this.lastTickAt));
     this.lastTickAt = now;
 
+    // Pending PG writes first, so a PG that just came back sees them before we read it. The session read
+    // serves both the recovery check (2) and the version sync (3).
+    await this.flushAutoPause();
+    const session = await this.pgRead(() => this.repo.liveSession(this.qid)); // undefined = PG unknown
+
     // 2. recovery (§9.1) runs as a job; ticks keep renewing the lock and skip everything else meanwhile
-    if (this.recoveryInFlight || (await this.recovery.needed())) {
+    if (this.recoveryInFlight || (session && (await this.recovery.needed(session)))) {
       if (!this.recoveryInFlight) await this.startRecovery();
       return { leader: true, state: 'RECOVERING', step: 0, serving: 0, issued: 0, brakeFactor: 1, recovering: true };
     }
 
-    // 3. version sync. Pending PG writes first, so a PG that just came back sees them before we read it.
-    await this.flushAutoPause();
-    const session = await this.pgRead(() => this.repo.liveSession(this.qid)); // undefined = PG unknown
+    // 3. version sync
     if (session === null) {
       await this.store.writeStatus(this.id, JSON.stringify(buildOffStatus(now, this.qid)));
       this.pushStep(0);
@@ -275,10 +278,9 @@ export class Controller {
       // activeClock stops in hardPause and RECOVERING; RECOVERING never reaches here (step 2 / not advancing)
       const counting = !cfg.hardPause;
       const frozen = st === 'PAUSED' || cfg.hardPause;
-      // §6.3 last note: inside the recovery gap (numbers nobody holds) jump to its end in one step
-      const skip = frozen ? 0 : await this.gapSkip(c.serving);
-      const want = frozen || skip > 0 ? 0 : await this.wantStep(cfg, c, now);
-      const r = await this.store.advance(this.id, want, dtMs, counting, skip);
+      const want = frozen ? 0 : await this.wantStep(cfg, c, now);
+      // §6.3 last note: inside a recovery gap (numbers nobody holds) advance.lua jumps to its end instead
+      const r = await this.store.advance(this.id, want, dtMs, counting, !frozen);
       step = r.serving - c.serving;
       serving = r.serving;
       activeClock = r.activeClock;
@@ -410,15 +412,6 @@ export class Controller {
     if (!next.hardPause) this.autoHardPausedAt = null; // an admin resumed
     this.log.info('cfg synced from PG', { sessionId: s.id, version });
     return next;
-  }
-
-  /** Numbers to jump this tick when N sits in `gap` (§5.5, §6.3); the gap is dropped once reached. */
-  private async gapSkip(serving: number): Promise<number> {
-    const gap = await this.store.readGap();
-    if (!gap) return 0;
-    if (serving + 1 < gap.from) return 0;
-    await this.store.clearGap(this.id);
-    return serving + 1 <= gap.to ? gap.to - serving : 0;
   }
 
   /** §6.3 */

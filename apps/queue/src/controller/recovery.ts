@@ -4,6 +4,7 @@
 import { toWrState, type EntryStatus, type SessionState, type WrState } from '@dticket/wr-core';
 import type { RedisEventSink } from '../adapters/redis-events.js';
 import type { WrRepo } from '../pg/repo.js';
+import type { SessionRow } from '../pg/types.js';
 import { NotLeaderError, type Entry, type RestoreRevocation, type WrStore } from '../redis/store.js';
 import type { JobCtx, OpeningJob, RecoveryJob, RecoveryReason } from './jobs.js';
 import { cfgFromSession } from './session-cfg.js';
@@ -71,19 +72,27 @@ export class WrRecoveryJob implements RecoveryJob {
    * yet, Redis `issued` below the latest serving log row, or Redis left in RECOVERING (a run that was
    * aborted, possibly on another instance).
    */
-  async needed(): Promise<boolean> {
-    let session;
-    try {
-      session = await this.repo.liveSession(this.qid);
-    } catch (err) {
-      this.log.warn('recovery.needed: PG unreachable; cannot recover now', { err });
-      return false;
+  async needed(given?: SessionRow | null): Promise<boolean> {
+    let session = given;
+    if (session === undefined) {
+      try {
+        session = await this.repo.liveSession(this.qid);
+      } catch (err) {
+        this.log.warn('recovery.needed: PG unreachable; cannot recover now', { err });
+        return false;
+      }
     }
     if (!session) return false;
     if (!(await this.store.bootExists())) return true;
     if (this.sink.pending()) return true;
     if ((await this.store.readCfg())?.state === 'RECOVERING') return true;
-    const last = await this.repo.latestServing(session.id);
+    let last;
+    try {
+      last = await this.repo.latestServing(session.id);
+    } catch (err) {
+      this.log.warn('recovery.needed: serving log unreadable', { err });
+      return false;
+    }
     return last !== null && (await this.store.counters()).issued < last.issued;
   }
 
@@ -109,12 +118,15 @@ export class WrRecoveryJob implements RecoveryJob {
     const sid = session.id;
     this.log.warn('recovery started', { reason, sessionId: sid, pgState: session.state });
 
-    // 1. RECOVERING (+gen). cfg lost → seed it whole from the session.
+    // 1. RECOVERING (+gen). cfg lost → seed it whole from the session, with a gen clients have never
+    // seen (seconds since epoch). cfg of another session → its keys go first (they carry no epoch).
     const cfg = await this.store.readCfg();
     if (cfg && cfg.sessionId === sid) {
       await this.store.forceState(id, 'RECOVERING');
-    } else if (!(await this.store.writeCfg(cfgFromSession(session, { state: 'RECOVERING', gen: 1, brakeFactor: 1 }), id))) {
-      throw new NotLeaderError('writeCfg');
+    } else {
+      const seed = cfgFromSession(session, { state: 'RECOVERING', gen: Math.floor(this.clock() / 1000), brakeFactor: 1 });
+      const ok = cfg ? await this.store.resetForSession(id, seed) : await this.store.writeCfg(seed, id);
+      if (!ok) throw new NotLeaderError('seed cfg');
     }
     if (aborted()) return;
 
@@ -196,7 +208,7 @@ export class WrRecoveryJob implements RecoveryJob {
     const details = {
       reason, durationMs: this.clock() - t0, restoredEntries, restoredAdmissions: admissions.length,
       entriesWritten, revocations: revoked.length, state: target, issuedBefore: before.issued, issued: c.issued,
-      gap: await this.store.readGap(),
+      gaps: await this.store.readGaps(),
     };
     await this.repo.audit(SYSTEM_ACTOR, 'WR_RECOVERY', sid, details);
     // P1 alert: no alert sink yet (spec §10); the error-level log line is the hook.

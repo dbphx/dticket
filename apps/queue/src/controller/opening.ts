@@ -1,10 +1,10 @@
 // Spec 06 §6.2: the opening job. Seals the pre-queue, shuffles it fairly with a stored seed, writes the
 // numbers to PG (synchronously) and then Redis, and moves the queue to ACTIVE. Every step can be re-run.
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { seededShuffle } from '@dticket/wr-core';
 import type { WrRepo } from '../pg/repo.js';
 import type { OpenBatchRow, SessionRow } from '../pg/types.js';
-import { NotLeaderError, type WrStore } from '../redis/store.js';
+import { NotLeaderError, type OpenSeal, type WrStore } from '../redis/store.js';
 import type { JobCtx, OpeningJob } from './jobs.js';
 import { SYSTEM_ACTOR, type Logger } from './tick.js';
 
@@ -64,20 +64,21 @@ export class WrOpeningJob implements OpeningJob {
   }
 
   /**
-   * Holds `openLock` (PX 10 s, renewed every 2 s) for the whole run; returns at once if another holder
-   * has it. Stops quietly (no throw) on abort, on losing the lock and on losing leadership; the job is
+   * Holds `openLock` (PX 10 s, renewed every 2 s) for the whole run, under a per-run token, so a
+   * concurrent run's cleanup can never release this run's lock. Returns at once if anyone holds it. Stops quietly (no throw) on abort, on losing the lock and on losing leadership; the job is
    * re-run by whichever instance leads next. Any other error propagates to the controller.
    */
   async run(ctx: JobCtx): Promise<void> {
     if (ctx.signal.aborted) return;
     const id = ctx.leaderId;
-    if (!(await this.store.acquireOpenLock(id, this.lockTtlMs))) {
+    const token = `${id}:${randomUUID()}`;
+    if (!(await this.store.acquireOpenLock(token, this.lockTtlMs))) {
       this.log.info('opening: openLock held by another instance');
       return;
     }
     let lockLost = false;
     const timer = setInterval(() => {
-      this.store.renewOpenLock(id, this.lockTtlMs)
+      this.store.renewOpenLock(token, this.lockTtlMs)
         .then((ok) => { if (!ok) lockLost = true; })
         .catch((err) => this.log.warn('opening: openLock renew failed', { err }));
     }, this.lockRenewMs);
@@ -93,7 +94,7 @@ export class WrOpeningJob implements OpeningJob {
       throw err;
     } finally {
       clearInterval(timer);
-      await this.store.releaseOpenLock(id).catch(() => {});
+      await this.store.releaseOpenLock(token).catch(() => {});
     }
   }
 
@@ -107,8 +108,17 @@ export class WrOpeningJob implements OpeningJob {
     if (cfg.state !== 'PREQUEUE' && cfg.state !== 'OPENING') return;
     const sid = session.id;
 
-    // 1. seal (state OPENING, block reserved, pre → pre:snap, openSeal) — or, on a rerun, read openSeal
-    const seal = (await this.store.sealPrequeue(id)) ?? (await this.store.readOpenSeal());
+    // 1. seal (state OPENING, block reserved, pre → pre:snap, openSeal) — or, on a rerun, read openSeal.
+    // OPENING + no openSeal + a RESERVED batch in PG = Redis lost the snapshot: resume that batch
+    // (its free numbers) instead of sealing a fresh block above everyone who joined during OPENING.
+    if (cfg.state === 'OPENING' && !(await this.store.readOpenSeal())) {
+      const latest = await this.repo.openBatch(sid);
+      if (latest?.status === 'RESERVED' && (await this.store.resumeSeal(id, latest.baseSeq - 1, latest.size))) {
+        this.log.warn('opening: resuming a reserved batch after Redis data loss', { batchNo: latest.batchNo });
+      }
+    }
+    await this.store.sealPrequeue(id); // null (NOOP) when openSeal exists
+    const seal = await this.store.readOpenSeal();
     if (!seal) throw new Error('opening: OPENING without openSeal after seal');
     await this.hooks.afterSeal?.();
     if (stopped()) return;
@@ -121,16 +131,19 @@ export class WrOpeningJob implements OpeningJob {
     // 3 + 4. shuffle and persist (PG first, then Redis), lot by lot
     let assigned = 0;
     let dropped = 0;
+    let overflow = 0;
     if (batch && batch.status === 'RESERVED') {
-      const r = await this.assign(id, sid, batch, stopped);
+      const r = await this.assign(id, session, batch, seal, stopped);
       if (!r) return; // aborted between lots
-      ({ assigned, dropped } = r);
+      ({ assigned, dropped, overflow } = r);
+      if (stopped()) return;
       await this.repo.markOpenBatchAssigned(sid, batch.batchNo);
     }
     if (superseded) await this.repo.markOpenBatchAssigned(sid, superseded.batchNo);
 
     // 5. cleanup, then OPENING → ACTIVE (+gen)
     const k = this.store.k;
+    if (stopped()) return;
     await this.store.unlinkKeys(id, [k.preSnap, k.openSeal]);
     await this.hooks.beforeActive?.();
     if (stopped()) return;
@@ -142,7 +155,7 @@ export class WrOpeningJob implements OpeningJob {
     const details = {
       seed: batch ? batch.seed.toString('hex') : null, size: batch?.size ?? 0,
       baseSeq: batch?.baseSeq ?? null, batchNo: batch?.batchNo ?? null,
-      assigned, dropped, durationMs: this.clock() - t0,
+      assigned, dropped, resumed: seal.resume, overflow, durationMs: this.clock() - t0,
     };
     await this.repo.audit(SYSTEM_ACTOR, 'WR_OPENING', sid, details);
     this.log.info('opening done', details);
@@ -178,38 +191,77 @@ export class WrOpeningJob implements OpeningJob {
     if (c.ceiling < want) await this.store.setCeiling(id, want);
   }
 
+  /**
+   * Target number of each shuffled customer, in shuffle order (undefined = no number, dropped).
+   * Normal: baseSeq + i, never past the block. Resume: the block's free numbers (block minus seqs PG
+   * holds for customers outside the snapshot, so a rerun computes the same list), in order; only what
+   * does not fit goes to an overflow block above issued (reserved once, stored in openSeal).
+   */
+  private async targets(
+    id: string, session: SessionRow, batch: OpenBatchRow, seal: OpenSeal, snap: string[],
+  ): Promise<{ seqs: number[]; overflow: number }> {
+    if (!seal.resume) {
+      return { seqs: snap.slice(0, batch.size).map((_, i) => batch.baseSeq + i), overflow: 0 };
+    }
+    const inSnap = new Set(snap);
+    const last = batch.baseSeq + batch.size - 1;
+    const taken = new Set((await this.repo.seqsInRange(session.id, batch.baseSeq, last))
+      .filter((r) => !inSnap.has(r.customerId)).map((r) => r.seq));
+    const seqs: number[] = [];
+    for (let s = batch.baseSeq; s <= last && seqs.length < snap.length; s++) if (!taken.has(s)) seqs.push(s);
+    const overflow = snap.length - seqs.length;
+    if (overflow > 0) {
+      const ob = seal.ovBase ?? (await this.store.reserveOverflow(id, overflow));
+      for (let j = 0; j < overflow; j++) seqs.push(ob + 1 + j);
+      await this.ensureCeiling(id, session);
+      this.log.warn('opening: resumed set larger than the free numbers; overflow block', { overflow, base: ob });
+    }
+    return { seqs, overflow };
+  }
+
   /** Returns null when stopped between lots. */
   private async assign(
-    id: string, sid: string, batch: OpenBatchRow, stopped: () => boolean,
-  ): Promise<{ assigned: number; dropped: number } | null> {
+    id: string, session: SessionRow, batch: OpenBatchRow, seal: OpenSeal, stopped: () => boolean,
+  ): Promise<{ assigned: number; dropped: number; overflow: number } | null> {
+    const sid = session.id;
     const cids = [...new Set(await this.store.scanPreSnap())].sort(bytewise);
-    if (cids.length !== batch.size) {
+    if (!seal.resume && cids.length !== batch.size) {
       this.log.error('opening: pre:snap does not match the batch size', { snap: cids.length, size: batch.size });
     }
     // the permutation depends only on the sealed set and the seed, never on who left since: a rerun
     // assigns the same numbers. Customers who are no longer PRE keep their number unused (a gap).
     const order = seededShuffle(cids, batch.seed);
-    const end = batch.baseSeq + batch.size; // exclusive
+    const { seqs, overflow } = await this.targets(id, session, batch, seal, order);
     let assigned = 0;
     let dropped = 0;
     for (let i = 0, lot = 0; i < order.length; i += LOT, lot++) {
       if (stopped()) return null;
-      const slice = order.slice(i, i + LOT).map((cid, j) => ({ cid, seq: batch.baseSeq + i + j }));
+      const slice = order.slice(i, i + LOT).map((cid, j) => ({ cid, seq: seqs[i + j] }));
       const st = await this.store.entryStatuses(slice.map((x) => x.cid));
       const todo: { cid: string; seq: number }[] = [];
       slice.forEach((x, j) => {
         const s = st[j];
-        if (x.seq >= end) dropped++; // never spill into numbers handed out during OPENING
-        else if (s?.status === 'PRE') todo.push(x);
+        if (x.seq === undefined) dropped++; // never spill into numbers handed out during OPENING
+        else if (s?.status === 'PRE') todo.push({ cid: x.cid, seq: x.seq });
         else if (s && s.seq === x.seq) assigned++; // done by an earlier run
         else dropped++; // left after the seal, revoked, or entry gone
       });
-      await this.repo.assignOpenSeqs(sid, todo, new Date(this.clock()));
-      const n = await this.store.assignOpen(id, todo);
-      assigned += n;
-      dropped += todo.length - n;
+      // PG first; only the rows PG accepted go to Redis (a newer non-PRE PG row means the customer left)
+      const written = await this.repo.assignOpenSeqs(sid, todo, new Date(this.clock()));
+      const toRedis = todo.filter((x) => written.has(x.cid));
+      dropped += todo.length - toRedis.length;
+      const r = await this.store.assignOpen(id, toRedis);
+      assigned += r.assigned;
+      dropped += r.skipped.length;
+      if (r.skipped.length > 0) {
+        // left between the status read and the Lua: PG says WAITING, Redis ABANDONED → give PG Redis's view
+        const now = await this.store.entryStatuses(r.skipped);
+        await this.repo.revertTickets(sid, r.skipped.map((cid, j) => ({
+          cid, status: now[j]?.status ?? 'ABANDONED', seq: now[j]?.seq ?? null,
+        })), new Date(this.clock()));
+      }
       await this.hooks.afterLot?.(lot);
     }
-    return { assigned, dropped };
+    return { assigned, dropped, overflow };
   }
 }

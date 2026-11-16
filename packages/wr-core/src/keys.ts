@@ -27,7 +27,7 @@ export function wrKeys(qid: string) {
     openLock: `${p}openLock`,
     /** HASH {base, size}: written by the seal (§6.2 step 1) so a rerun of the opening job can read the block. */
     openSeal: `${p}openSeal`,
-    /** HASH {from, to}: numbers skipped by recovery (§5.5), jumped over by the tick (§6.3). */
+    /** ZSET of recovery gaps (§5.5), member 'from:to', score from; advance.lua jumps them (§6.3). */
     gap: `${p}gap`,
     status: `${p}status`,
   } as const;

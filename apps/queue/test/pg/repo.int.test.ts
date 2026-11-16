@@ -73,6 +73,35 @@ describe('tickets', () => {
     expect(n.rows[0].n).toBe(1);
   });
 
+  it('upsertTicketsSync never turns a numbered row back into a PRE/null-seq row, even if newer', async () => {
+    const t0 = Date.now();
+    const pre = ticket({ status: 'PRE', seq: null, updatedAt: new Date(t0) });
+    await repo.upsertTicketsSync(sid, [pre]);
+    expect(await repo.assignOpenSeqs(sid, [{ cid: pre.customerId, seq: 7 }], new Date(t0 + 1000)))
+      .toEqual(new Set([pre.customerId]));
+    // the writer flushes a PRE snapshot taken after the opening's write
+    await repo.upsertTicketsSync(sid, [{ ...pre, updatedAt: new Date(t0 + 5000) }]);
+    expect(await repo.ticket(sid, pre.customerId)).toMatchObject({ status: 'WAITING', seq: 7 });
+    // a numbered update still goes through
+    await repo.upsertTicketsSync(sid, [{ ...pre, status: 'ABANDONED', seq: 7, updatedAt: new Date(t0 + 6000) }]);
+    expect(await repo.ticket(sid, pre.customerId)).toMatchObject({ status: 'ABANDONED', seq: 7 });
+  });
+
+  it('assignOpenSeqs returns only the rows it wrote; revertTickets restores the Redis status', async () => {
+    const t0 = Date.now();
+    const left = ticket({ status: 'ABANDONED', seq: null, updatedAt: new Date(t0 + 10_000) }); // newer than the opening
+    const waiting = ticket({ status: 'PRE', seq: null, updatedAt: new Date(t0) });
+    await repo.upsertTicketsSync(sid, [left, waiting]);
+    const fresh = randomUUID(); // not flushed by the writer yet
+    const got = await repo.assignOpenSeqs(sid,
+      [{ cid: left.customerId, seq: 1 }, { cid: waiting.customerId, seq: 2 }, { cid: fresh, seq: 3 }], new Date(t0 + 1000));
+    expect(got).toEqual(new Set([waiting.customerId, fresh]));
+    expect(await repo.ticket(sid, left.customerId)).toMatchObject({ status: 'ABANDONED', seq: null });
+    expect(await repo.seqsInRange(sid, 1, 3)).toHaveLength(2);
+    await repo.revertTickets(sid, [{ cid: fresh, status: 'ABANDONED', seq: null }], new Date(t0 + 2000));
+    expect(await repo.ticket(sid, fresh)).toMatchObject({ status: 'ABANDONED', seq: null });
+  });
+
   it('stores null seq, ip and device hash and reads them back', async () => {
     const a = ticket({ seq: null, clientIp: '10.1.2.3', deviceHash: 'dh' });
     await repo.upsertTicketsSync(sid, [a]);

@@ -140,15 +140,38 @@ export class WrRepo {
    * and updated_at change (client_ip / device_hash / first_try stay); a non-PRE row the writer has made
    * newer since (the customer left) is kept. Rows the 1 s writer has not flushed yet are inserted.
    */
-  async assignOpenSeqs(sessionId: string, rows: { cid: string; seq: number }[], at: Date): Promise<void> {
-    if (rows.length === 0) return;
-    await this.pool.query(
+  async assignOpenSeqs(sessionId: string, rows: { cid: string; seq: number }[], at: Date): Promise<Set<string>> {
+    if (rows.length === 0) return new Set();
+    const r = await this.pool.query(
       `INSERT INTO waiting_room_ticket (session_id, customer_id, seq, status, joined_at, updated_at)
        SELECT $1::uuid, t.cid, t.seq, 'WAITING', $4, $4 FROM unnest($2::uuid[], $3::bigint[]) AS t(cid, seq)
        ON CONFLICT (session_id, customer_id) DO UPDATE SET
          seq = EXCLUDED.seq, status = 'WAITING', updated_at = EXCLUDED.updated_at
-       WHERE waiting_room_ticket.status = 'PRE' OR waiting_room_ticket.updated_at <= EXCLUDED.updated_at`,
+       WHERE waiting_room_ticket.status = 'PRE' OR waiting_room_ticket.updated_at <= EXCLUDED.updated_at
+       RETURNING customer_id`,
       [sessionId, rows.map((x) => x.cid), rows.map((x) => x.seq), at]);
+    return new Set(r.rows.map((x) => x.customer_id as string));
+  }
+
+  /** Tickets of the session holding a seq in [from, to] (opening resume: which block numbers are taken). */
+  async seqsInRange(sessionId: string, from: number, to: number): Promise<{ customerId: string; seq: number }[]> {
+    const r = await this.pool.query(
+      `SELECT customer_id, seq FROM waiting_room_ticket WHERE session_id = $1 AND seq BETWEEN $2 AND $3`,
+      [sessionId, from, to]);
+    return r.rows.map((x) => ({ customerId: x.customer_id, seq: num(x.seq) }));
+  }
+
+  /**
+   * Undo assignOpenSeqs for customers the Redis half skipped (they left between the status read and the
+   * Lua): PG gets Redis's status and seq back, so both copies agree.
+   */
+  async revertTickets(sessionId: string, rows: { cid: string; status: string; seq: number | null }[], at: Date): Promise<void> {
+    if (rows.length === 0) return;
+    await this.pool.query(
+      `UPDATE waiting_room_ticket t SET status = v.status, seq = v.seq, updated_at = $5
+       FROM unnest($2::uuid[], $3::text[], $4::bigint[]) AS v(cid, status, seq)
+       WHERE t.session_id = $1 AND t.customer_id = v.cid`,
+      [sessionId, rows.map((x) => x.cid), rows.map((x) => x.status), rows.map((x) => x.seq), at]);
   }
 
   async activeAdmissions(sessionId: string, now: Date): Promise<AdmissionRow[]> {
@@ -224,7 +247,10 @@ export class WrRepo {
     }
   }
 
-  /** Idempotent; an older `updated_at` never overwrites a newer row. */
+  /**
+   * Idempotent; an older `updated_at` never overwrites a newer row, and a numbered row is never turned
+   * back into an unnumbered one (a late PRE snapshot from the writer must not undo the opening's seq).
+   */
   async upsertTicketsSync(sessionId: string, rows: TicketRow[]): Promise<void> {
     if (rows.length === 0) return;
     await this.pool.query(
@@ -236,7 +262,8 @@ export class WrRepo {
        ON CONFLICT (session_id, customer_id) DO UPDATE SET
          seq = EXCLUDED.seq, status = EXCLUDED.status, first_try_at_clock = EXCLUDED.first_try_at_clock,
          updated_at = EXCLUDED.updated_at, client_ip = EXCLUDED.client_ip, device_hash = EXCLUDED.device_hash
-       WHERE waiting_room_ticket.updated_at <= EXCLUDED.updated_at`,
+       WHERE waiting_room_ticket.updated_at <= EXCLUDED.updated_at
+         AND (waiting_room_ticket.seq IS NULL OR EXCLUDED.seq IS NOT NULL)`,
       [sessionId,
         rows.map((r) => r.customerId), rows.map((r) => r.seq), rows.map((r) => r.status),
         rows.map((r) => r.firstTryAtClock), rows.map((r) => r.joinedAt), rows.map((r) => r.updatedAt),
