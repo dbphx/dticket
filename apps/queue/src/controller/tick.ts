@@ -272,10 +272,11 @@ export class Controller {
       // would let joins take numbers below the pre-queue block. OPENING without a running job = failover.
       openingTriggered = this.triggerOpening();
     } else if ((from === 'ACTIVE' || from === 'PAUSED') && cfg.closesAt !== null && now >= cfg.closesAt) {
-      to = 'DRAINING'; pgState = 'DRAINING'; pgFrom = ['ACTIVE', 'PAUSED'];
+      // OPENING: backstop for a missed OPENING → ACTIVE write (reconcilePgState normally fixes it first)
+      to = 'DRAINING'; pgState = 'DRAINING'; pgFrom = ['ACTIVE', 'PAUSED', 'OPENING'];
     } else if (from === 'DRAINING' && c.serving >= c.issued && c.activeCount === 0) {
       // ACTIVE/PAUSED too: the DRAINING write may have been missed (reconcilePgState not yet run)
-      to = 'OFF'; pgState = 'ENDED'; pgFrom = ['DRAINING', 'ACTIVE', 'PAUSED'];
+      to = 'OFF'; pgState = 'ENDED'; pgFrom = ['DRAINING', 'ACTIVE', 'PAUSED', 'OPENING'];
     }
     let transitioned: [WrState, WrState] | undefined;
     if (to && pgState) {
@@ -467,7 +468,14 @@ export class Controller {
     if (cfg.sessionId !== s.id) return false;
     const from = cfg.state;
     let to: WrState | null = null;
-    if (from === 'OFF' && (s.state === 'PREQUEUE' || s.state === 'OPENING')) to = 'PREQUEUE';
+    if (from === 'OFF' && s.state === 'PREQUEUE') to = 'PREQUEUE';
+    else if (from === 'OFF' && s.state === 'OPENING') {
+      // an admin `open` from SCHEDULED — unless the opening already ran (a batch exists): then Redis OFF
+      // means the session ended while PG missed OPENING → ACTIVE, and reopening it would resurrect it
+      // (reconcilePgState ends it in PG instead)
+      const batch = await this.pgRead(() => this.repo.openBatch(s.id));
+      if (batch === null) to = 'PREQUEUE';
+    }
     else if (from === 'ACTIVE' && s.state === 'PAUSED') to = 'PAUSED';
     else if (from === 'PAUSED' && s.state === 'ACTIVE') to = 'ACTIVE';
     else if ((from === 'ACTIVE' || from === 'PAUSED') && s.state === 'DRAINING') to = 'DRAINING';
@@ -564,9 +572,18 @@ export class Controller {
   private async reconcilePgState(cfg: WrCfg, s: SessionRow): Promise<void> {
     if (cfg.sessionId !== s.id) return;
     let want: SessionState | null = null;
-    if (cfg.state === 'PREQUEUE' && s.state === 'SCHEDULED') want = 'PREQUEUE';
+    let openingReconciled = false;
+    if ((cfg.state === 'PREQUEUE' || cfg.state === 'OPENING') && s.state === 'SCHEDULED') want = 'PREQUEUE';
     else if (cfg.state === 'DRAINING' && (s.state === 'ACTIVE' || s.state === 'PAUSED')) want = 'DRAINING';
     else if (cfg.state === 'OFF' && s.state === 'DRAINING') want = 'ENDED';
+    else if (s.state === 'OPENING' && !this.openingInFlight) {
+      // Redis finished the opening (finishOpening) but PG missed OPENING → ACTIVE (crash / leader loss in
+      // between). Nothing re-runs the job from ACTIVE, so PG is caught up here. Redis OFF: the session has
+      // since ended in Redis (applyPgState did not reopen it because a batch exists) → ENDED.
+      if (cfg.state === 'ACTIVE' || cfg.state === 'PAUSED' || cfg.state === 'DRAINING') want = 'ACTIVE';
+      else if (cfg.state === 'OFF' && (await this.pgRead(() => this.repo.openBatch(s.id)))) want = 'ENDED';
+      openingReconciled = want !== null;
+    }
     if (!want) return;
     const state = want;
     // CAS on the state this snapshot saw: an admin write since then wins
@@ -574,6 +591,10 @@ export class Controller {
     const ok = await this.pgWrite(async () => { applied = await this.repo.updateSessionState(s.id, state, [s.state]); });
     if (ok && applied) {
       this.log.info('PG session state caught up', { sessionId: s.id, from: s.state, to: state });
+      if (openingReconciled) {
+        const details = { from: s.state, to: state, redisState: cfg.state, leaderId: this.id };
+        await this.pgWrite(() => this.repo.audit(SYSTEM_ACTOR, 'WR_OPENING_RECONCILED', s.id, details));
+      }
     }
   }
 

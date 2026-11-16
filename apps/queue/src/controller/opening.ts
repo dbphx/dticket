@@ -16,6 +16,8 @@ export interface OpeningHooks {
   afterLot?(lot: number): void | Promise<void>;
   /** After cleanup (pre:snap, openSeal gone), before OPENING → ACTIVE. */
   beforeActive?(): void | Promise<void>;
+  /** After Redis went ACTIVE (finishOpening), before the PG OPENING → ACTIVE write. */
+  afterFinish?(): void | Promise<void>;
 }
 
 export interface OpeningDeps {
@@ -160,10 +162,15 @@ export class WrOpeningJob implements OpeningJob {
       this.log.warn('opening: state is no longer OPENING; not moving to ACTIVE');
       return;
     }
+    await this.hooks.afterFinish?.();
+    // a crash here leaves Redis ACTIVE / PG OPENING: the controller's reconcilePgState catches PG up
     if (!(await this.repo.updateSessionState(sid, 'ACTIVE', ['OPENING']))) {
-      // Redis already says ACTIVE; PG (the admin's ENDED) wins and the next tick converges Redis to it
-      this.log.warn('opening: PG state changed during finish; Redis converges on the next tick', { sessionId: sid });
-      return;
+      // the controller may have caught PG up already (reconcile): the opening still succeeded, audit it
+      if ((await this.repo.sessionById(sid))?.state !== 'ACTIVE') {
+        // Redis already says ACTIVE; PG (the admin's ENDED) wins and the next tick converges Redis to it
+        this.log.warn('opening: PG state changed during finish; Redis converges on the next tick', { sessionId: sid });
+        return;
+      }
     }
     const details = {
       seed: batch ? batch.seed.toString('hex') : null, size: batch?.size ?? 0,

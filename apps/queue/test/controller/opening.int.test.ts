@@ -4,7 +4,8 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import { WrOpeningJob, type OpeningHooks } from '../../src/controller/opening.js';
 import { cfgToHash } from '../../src/redis/store.js';
 import { defaultCfg } from '../redis/helpers.js';
-import { insertSession, makeController, reset, startEnv, stopEnv, type Env } from './helpers.js';
+import { AdminService } from '../../src/admin/admin.service.js';
+import { insertSession, makeController, reset, startEnv, stopEnv, ticks, type Env } from './helpers.js';
 
 let e: Env;
 beforeAll(async () => { e = await startEnv(); }, 180_000);
@@ -286,5 +287,78 @@ describe('admin end during OPENING (Task 10 fix 1: CAS state writes)', () => {
     expect(await pgState(sid)).toBe('ENDED');
     await hn.c.tickOnce();
     expect((await e.r.store.readCfg())!.state).toBe('OFF');
+  });
+});
+
+describe('M1: crash between Redis ACTIVE and PG ACTIVE', () => {
+  const pgState = async (sid: string) =>
+    (await e.pg.pool.query('SELECT state FROM waiting_room_session WHERE id = $1', [sid])).rows[0].state;
+  const audits = async (sid: string, action: string) =>
+    (await e.pg.pool.query('SELECT details FROM audit_log WHERE target = $1 AND action = $2', [sid, action])).rows;
+  const boom = () => { throw new Error('crash after finish'); };
+
+  it('next leader tick sets PG ACTIVE (audited); admin hard-pause works; closesAt ends the session in PG for good', async () => {
+    const sid = await prequeue(uuids(20));
+    await expect(new WrOpeningJob({ store: e.r.store, repo: e.repo, hooks: { afterFinish: boom } }).run(ctx()))
+      .rejects.toThrow('crash after finish');
+    expect((await e.r.store.readCfg())!.state).toBe('ACTIVE');
+    expect(await pgState(sid)).toBe('OPENING');
+
+    const hn = makeController(e);
+    await hn.c.tickOnce();
+    expect(await pgState(sid)).toBe('ACTIVE');
+    expect(await audits(sid, 'WR_OPENING_RECONCILED')).toHaveLength(1);
+
+    const admin = new AdminService({ repo: e.repo, store: e.r.store });
+    await admin.action(sid, 'hard-pause', randomUUID());
+    expect(await pgState(sid)).toBe('PAUSED');
+    await admin.action(sid, 'resume', randomUUID());
+    expect(await pgState(sid)).toBe('ACTIVE');
+
+    const closesAt = hn.clock.t + 60_000;
+    await e.pg.pool.query(
+      `UPDATE waiting_room_session SET closes_at = $2, updated_at = clock_timestamp() WHERE id = $1`, [sid, new Date(closesAt)]);
+    await hn.c.tickOnce(); // syncs cfg (closesAt) and applies the resume
+    expect((await e.r.store.readCfg())!.state).toBe('ACTIVE');
+    hn.clock.set(closesAt + 1_000);
+    for (let i = 0; i < 5 && (await e.r.store.readCfg())!.state !== 'OFF'; i++) await ticks(hn, 1);
+    expect((await e.r.store.readCfg())!.state).toBe('OFF');
+    expect(await pgState(sid)).toBe('ENDED');
+    await ticks(hn, 3); // never reopened
+    expect((await e.r.store.readCfg())!.state).toBe('OFF');
+    expect(await pgState(sid)).toBe('ENDED');
+    expect(hn.opening.calls).toBe(0);
+  }, 30_000);
+
+  it('the controller catching PG up while the job is between its halves: the job still writes WR_OPENING', async () => {
+    const sid = await prequeue(uuids(10));
+    const afterFinish = async () => { await e.repo.updateSessionState(sid, 'ACTIVE', ['OPENING']); };
+    await new WrOpeningJob({ store: e.r.store, repo: e.repo, hooks: { afterFinish } }).run(ctx());
+    expect(await pgState(sid)).toBe('ACTIVE');
+    expect(await audits(sid, 'WR_OPENING')).toHaveLength(1);
+  });
+
+  it('Redis OPENING + PG SCHEDULED (PG PREQUEUE write lost) → PG PREQUEUE, so the job can finish', async () => {
+    const sid = await prequeue(uuids(10));
+    await e.r.store.sealPrequeue(L);
+    await e.pg.pool.query(`UPDATE waiting_room_session SET state = 'SCHEDULED' WHERE id = $1`, [sid]);
+    const hn = makeController(e);
+    await hn.c.tickOnce();
+    expect(await pgState(sid)).toBe('PREQUEUE');
+    await new WrOpeningJob({ store: e.r.store, repo: e.repo }).run(ctx());
+    expect((await e.r.store.readCfg())!.state).toBe('ACTIVE');
+    expect(await pgState(sid)).toBe('ACTIVE');
+  });
+
+  it('Redis OFF + PG OPENING after the opening ran (left by the old bug) → PG ENDED, never reopened', async () => {
+    const sid = await prequeue(uuids(10));
+    await new WrOpeningJob({ store: e.r.store, repo: e.repo }).run(ctx());
+    await e.pg.pool.query(`UPDATE waiting_room_session SET state = 'OPENING' WHERE id = $1`, [sid]);
+    await e.r.redis.hset(e.h.k.cfg, 'state', 'OFF');
+    const hn = makeController(e);
+    await ticks(hn, 2);
+    expect(await pgState(sid)).toBe('ENDED');
+    expect((await e.r.store.readCfg())!.state).toBe('OFF');
+    expect(hn.opening.calls).toBe(0);
   });
 });

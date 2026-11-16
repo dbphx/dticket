@@ -139,7 +139,7 @@ export interface SessionReport {
 
 /** audit_log actions the report lists as brake / pause / recovery events (§11.3). */
 const REPORT_EVENTS = [
-  'WR_OPENING', 'WR_BRAKE', 'WR_AUTO_HARD_PAUSE', 'WR_RECOVERY', 'WR_OPEN_PREQUEUE', 'WR_OPEN', 'WR_PAUSE',
+  'WR_OPENING', 'WR_OPENING_RECONCILED', 'WR_BRAKE', 'WR_AUTO_HARD_PAUSE', 'WR_RECOVERY', 'WR_OPEN_PREQUEUE', 'WR_OPEN', 'WR_PAUSE',
   'WR_HARD_PAUSE', 'WR_RESUME', 'WR_DRAIN', 'WR_END',
 ];
 
