@@ -243,6 +243,37 @@ describe('W11: FLUSHALL → recovery', () => {
     expect(late).toBeGreaterThan(Math.max(...all));
   }, 60_000);
 
+  it('OPENING, no OPENING joiner flushed: resumed seqs stay out of the gap and N walks through them', async () => {
+    const sid = await insertSession(e.pg.pool, { state: 'PREQUEUE', opensAt: T0 });
+    await seedRedis(sid, 'PREQUEUE');
+    await e.repo.raiseCeiling(sid, 1_000_000);
+    await e.r.redis.set(e.h.k.ceiling, '1000000');
+    const pre = uuids(6_000);
+    for (let i = 0; i < pre.length; i += 1000) await Promise.all(pre.slice(i, i + 1000).map((c) => e.r.store.join(c, null)));
+    await writeTickets(sid, pre);
+    const crash = new WrOpeningJob({ store: e.r.store, repo: e.repo, hooks: { afterLot: () => { throw new Error('crash'); } } });
+    await expect(crash.run(ctx())).rejects.toThrow('crash');
+    const remaining = new Set<string>();
+    for (const c of pre) if ((await e.repo.ticket(sid, c))!.seq === null) remaining.add(c);
+    expect(remaining.size).toBe(1_000);
+
+    await flushAll();
+    await jobs().recovery.run('BOOT_MISSING', ctx());
+    expect((await e.r.store.readCfg())!.state).toBe('ACTIVE');
+    const seqs = await Promise.all([...remaining].map(async (c) => (await e.r.store.getEntry(c))!.seq!));
+    expect(Math.min(...seqs)).toBe(5_001);
+    expect(Math.max(...seqs)).toBe(6_000);
+    for (const g of await e.r.store.readGaps()) expect(g.from).toBeGreaterThan(6_000);
+
+    // N reaches the end of lot 0; the next ticks call 5001.. normally instead of jumping
+    await e.h.setServing(5_000);
+    const hn = makeController(e, { t: T0 + 10_000, id: L });
+    const r = await hn.c.tickOnce();
+    expect(r.serving).toBe(5_088);
+    const passed = await e.r.redis.zrangebyscore(e.h.k.passed, 5_001, 6_000, 'WITHSCORES');
+    expect(passed[1]).toBe('5088'); // first record past 5000 is one normal step, not the gap's end
+  }, 60_000);
+
   it('interrupted recovery then a rerun keeps both gaps; one tick jumps N over both', async () => {
     const sid = await insertSession(e.pg.pool, { state: 'ACTIVE', opensAt: T0 });
     await seedRedis(sid, 'ACTIVE');

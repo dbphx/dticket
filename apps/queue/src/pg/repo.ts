@@ -146,8 +146,12 @@ export class WrRepo {
       `INSERT INTO waiting_room_ticket (session_id, customer_id, seq, status, joined_at, updated_at)
        SELECT $1::uuid, t.cid, t.seq, 'WAITING', $4, $4 FROM unnest($2::uuid[], $3::bigint[]) AS t(cid, seq)
        ON CONFLICT (session_id, customer_id) DO UPDATE SET
-         seq = EXCLUDED.seq, status = 'WAITING', updated_at = EXCLUDED.updated_at
+         seq = EXCLUDED.seq, status = 'WAITING',
+         -- monotonic: a rerun on a lagging clock must not move the row's time back
+         updated_at = GREATEST(waiting_room_ticket.updated_at, EXCLUDED.updated_at)
        WHERE waiting_room_ticket.status = 'PRE' OR waiting_room_ticket.updated_at <= EXCLUDED.updated_at
+          -- a rerun on a lagging clock: the row is already ours, still report it so Redis gets assigned
+          OR (waiting_room_ticket.status = 'WAITING' AND waiting_room_ticket.seq = EXCLUDED.seq)
        RETURNING customer_id`,
       [sessionId, rows.map((x) => x.cid), rows.map((x) => x.seq), at]);
     return new Set(r.rows.map((x) => x.customer_id as string));
@@ -249,7 +253,8 @@ export class WrRepo {
 
   /**
    * Idempotent; an older `updated_at` never overwrites a newer row, and a numbered row is never turned
-   * back into an unnumbered one (a late PRE snapshot from the writer must not undo the opening's seq).
+   * back into PRE (a late PRE snapshot from the writer must not undo the opening's seq). Other
+   * seq → null updates (e.g. ABANDONED after a crash between the opening's PG and Redis writes) apply.
    */
   async upsertTicketsSync(sessionId: string, rows: TicketRow[]): Promise<void> {
     if (rows.length === 0) return;
@@ -263,7 +268,7 @@ export class WrRepo {
          seq = EXCLUDED.seq, status = EXCLUDED.status, first_try_at_clock = EXCLUDED.first_try_at_clock,
          updated_at = EXCLUDED.updated_at, client_ip = EXCLUDED.client_ip, device_hash = EXCLUDED.device_hash
        WHERE waiting_room_ticket.updated_at <= EXCLUDED.updated_at
-         AND (waiting_room_ticket.seq IS NULL OR EXCLUDED.seq IS NOT NULL)`,
+         AND NOT (EXCLUDED.status = 'PRE' AND waiting_room_ticket.seq IS NOT NULL)`,
       [sessionId,
         rows.map((r) => r.customerId), rows.map((r) => r.seq), rows.map((r) => r.status),
         rows.map((r) => r.firstTryAtClock), rows.map((r) => r.joinedAt), rows.map((r) => r.updatedAt),

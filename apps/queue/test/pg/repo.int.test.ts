@@ -87,6 +87,26 @@ describe('tickets', () => {
     expect(await repo.ticket(sid, pre.customerId)).toMatchObject({ status: 'ABANDONED', seq: 7 });
   });
 
+  it('upsertTicketsSync accepts a newer non-PRE row without seq over a numbered one (left before Redis got the seq)', async () => {
+    const t0 = Date.now();
+    const pre = ticket({ status: 'PRE', seq: null, updatedAt: new Date(t0) });
+    await repo.upsertTicketsSync(sid, [pre]);
+    await repo.assignOpenSeqs(sid, [{ cid: pre.customerId, seq: 9 }], new Date(t0 + 1000));
+    await repo.upsertTicketsSync(sid, [{ ...pre, status: 'ABANDONED', seq: null, updatedAt: new Date(t0 + 2000) }]);
+    expect(await repo.ticket(sid, pre.customerId)).toMatchObject({ status: 'ABANDONED', seq: null });
+  });
+
+  it('assignOpenSeqs on a lagging clock still reports a row it already numbered with the same seq', async () => {
+    const t0 = Date.now();
+    const pre = ticket({ status: 'PRE', seq: null, updatedAt: new Date(t0) });
+    await repo.upsertTicketsSync(sid, [pre]);
+    await repo.assignOpenSeqs(sid, [{ cid: pre.customerId, seq: 4 }], new Date(t0 + 5000));
+    // rerun on another instance whose clock is 4 s behind
+    expect(await repo.assignOpenSeqs(sid, [{ cid: pre.customerId, seq: 4 }], new Date(t0 + 1000)))
+      .toEqual(new Set([pre.customerId]));
+    expect(await repo.assignOpenSeqs(sid, [{ cid: pre.customerId, seq: 5 }], new Date(t0 + 1000))).toEqual(new Set());
+  });
+
   it('assignOpenSeqs returns only the rows it wrote; revertTickets restores the Redis status', async () => {
     const t0 = Date.now();
     const left = ticket({ status: 'ABANDONED', seq: null, updatedAt: new Date(t0 + 10_000) }); // newer than the opening

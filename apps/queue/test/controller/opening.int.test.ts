@@ -209,6 +209,26 @@ describe('opening job (§6.2)', () => {
     expect(audit.n).toBe(1);
   });
 
+  it('crash between the PG and Redis halves of a lot, then the customer leaves: PG ends ABANDONED', async () => {
+    const pre = uuids(10);
+    const sid = await prequeue(pre);
+    const spy = vi.spyOn(e.r.store, 'assignOpen').mockRejectedValueOnce(new Error('crash'));
+    await expect(new WrOpeningJob({ store: e.r.store, repo: e.repo }).run(ctx())).rejects.toThrow('crash');
+    spy.mockRestore();
+    const gone = pre[0]!;
+    expect((await e.repo.ticket(sid, gone))!.status).toBe('WAITING'); // PG got the seq, Redis did not
+    await e.r.store.leave(gone);
+    const en = (await e.r.store.getEntry(gone))!;
+    // the 1 s writer flushes the leave
+    await e.repo.upsertTicketsSync(sid, [{ customerId: gone, seq: en.seq, status: en.status, firstTryAtClock: null,
+      joinedAt: new Date(), updatedAt: new Date(), clientIp: null, deviceHash: null }]);
+    await new WrOpeningJob({ store: e.r.store, repo: e.repo }).run(ctx());
+    expect(await e.repo.ticket(sid, gone)).toMatchObject({ status: 'ABANDONED', seq: null });
+    expect((await e.r.store.readCfg())!.state).toBe('ACTIVE');
+    const others = await seqMap(pre.slice(1));
+    expect(new Set(others.values()).size).toBe(9);
+  });
+
   it('stops cleanly between lots when the signal aborts; a rerun finishes', async () => {
     const pre = uuids(11_000);
     const sid = await prequeue(pre);

@@ -204,15 +204,18 @@ export class Controller {
     const dtMs = this.lastTickAt === null ? this.intervalMs : Math.min(MAX_DT_MS, Math.max(0, now - this.lastTickAt));
     this.lastTickAt = now;
 
+    // 2. recovery (§9.1) runs as a job; ticks keep renewing the lock and skip everything else meanwhile
+    // (no PG reads while it runs)
+    const recovering: TickReport = { leader: true, state: 'RECOVERING', step: 0, serving: 0, issued: 0, brakeFactor: 1, recovering: true };
+    if (this.recoveryInFlight) return recovering;
+
     // Pending PG writes first, so a PG that just came back sees them before we read it. The session read
-    // serves both the recovery check (2) and the version sync (3).
+    // serves both the recovery check and the version sync (3).
     await this.flushAutoPause();
     const session = await this.pgRead(() => this.repo.liveSession(this.qid)); // undefined = PG unknown
-
-    // 2. recovery (§9.1) runs as a job; ticks keep renewing the lock and skip everything else meanwhile
-    if (this.recoveryInFlight || (session && (await this.recovery.needed(session)))) {
-      if (!this.recoveryInFlight) await this.startRecovery();
-      return { leader: true, state: 'RECOVERING', step: 0, serving: 0, issued: 0, brakeFactor: 1, recovering: true };
+    if (session && (await this.recovery.needed(session))) {
+      await this.startRecovery();
+      return recovering;
     }
 
     // 3. version sync

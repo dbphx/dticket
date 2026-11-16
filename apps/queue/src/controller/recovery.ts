@@ -145,7 +145,12 @@ export class WrRecoveryJob implements RecoveryJob {
     const issued = Math.max(before.issued, session.issuedCeiling);
     const ceiling = issued + CEILING_BLOCK;
     await this.repo.raiseCeiling(sid, ceiling);
-    const knownIssued = Math.max(last?.issued ?? 0, await this.repo.maxIssuedSeq(sid));
+    // highest number anybody may hold: serving log, tickets/admissions in PG, and the whole latest
+    // opening block (a resumed opening hands its free numbers out after this step; they must not be
+    // inside the gap, or N would jump over those customers)
+    const batch = await this.repo.openBatch(sid);
+    const knownIssued = Math.max(
+      last?.issued ?? 0, await this.repo.maxIssuedSeq(sid), batch ? batch.baseSeq + batch.size - 1 : 0);
     await this.store.restoreCounters(id, {
       serving: last?.serving ?? 0, activeClock: last?.activeClockMs ?? 0, ceilingFloor: session.issuedCeiling, knownIssued,
     });
