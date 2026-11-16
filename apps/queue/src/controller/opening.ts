@@ -119,6 +119,9 @@ export class WrOpeningJob implements OpeningJob {
         this.log.warn('opening: resuming a reserved batch after Redis data loss', { batchNo: latest.batchNo });
       }
     }
+    // S3: the seal moves issued by SCARD(pre) at once, so raise the ceiling first (PG, then Redis): joins
+    // right after the seal must not hit the ceiling (503 WR_RECOVERING) before ensureCeiling below runs
+    if (cfg.state === 'PREQUEUE') await this.ceilingBeforeSeal(id, session);
     await this.store.sealPrequeue(id); // null (NOOP) when openSeal exists
     const seal = await this.store.readOpenSeal();
     if (!seal) throw new Error('opening: OPENING without openSeal after seal');
@@ -207,6 +210,14 @@ export class WrOpeningJob implements OpeningJob {
   private async ensureCeiling(id: string, session: SessionRow): Promise<void> {
     const c = await this.store.counters();
     const want = Math.max(c.issued + CEILING_BLOCK, session.issuedCeiling);
+    if (session.issuedCeiling < want) await this.repo.raiseCeiling(session.id, want);
+    if (c.ceiling < want) await this.store.setCeiling(id, want);
+  }
+
+  /** §5.5 before the seal: ceiling ≥ issued + SCARD(pre) + 50 000, PG first. Joins racing the SCARD fit in the block. */
+  private async ceilingBeforeSeal(id: string, session: SessionRow): Promise<void> {
+    const [c, pre] = await Promise.all([this.store.counters(), this.store.preCount()]);
+    const want = Math.max(c.issued + pre + CEILING_BLOCK, session.issuedCeiling);
     if (session.issuedCeiling < want) await this.repo.raiseCeiling(session.id, want);
     if (c.ceiling < want) await this.store.setCeiling(id, want);
   }

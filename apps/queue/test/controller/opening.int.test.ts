@@ -290,6 +290,23 @@ describe('admin end during OPENING (Task 10 fix 1: CAS state writes)', () => {
   });
 });
 
+describe('S3: ceiling raised before the seal', () => {
+  it('a join right after sealing a pre-queue bigger than the ceiling gap gets a number (no WR_RECOVERING)', async () => {
+    const sid = await prequeue(uuids(60));
+    // the ceiling the controller kept in PREQUEUE (issued 0 + block), here smaller than the pre-queue
+    await e.pg.pool.query('UPDATE waiting_room_session SET issued_ceiling = 40 WHERE id = $1', [sid]);
+    await e.r.redis.set(e.h.k.ceiling, '40');
+    let joined: Awaited<ReturnType<typeof e.r.store.join>> | null = null;
+    const hooks: OpeningHooks = { afterSeal: async () => { joined = await e.r.store.join(randomUUID(), null); } };
+    await new WrOpeningJob({ store: e.r.store, repo: e.repo, hooks }).run(ctx());
+    expect(joined!.kind).toBe('NEW');
+    expect((joined as unknown as { entry: { seq: number } }).entry.seq).toBe(61);
+    const pgCeiling = Number((await e.pg.pool.query('SELECT issued_ceiling FROM waiting_room_session WHERE id = $1', [sid])).rows[0].issued_ceiling);
+    expect(pgCeiling).toBeGreaterThanOrEqual(60 + 50_000);
+    expect(Number(await e.r.redis.get(e.h.k.ceiling))).toBeLessThanOrEqual(pgCeiling); // PG first
+  });
+});
+
 describe('M1: crash between Redis ACTIVE and PG ACTIVE', () => {
   const pgState = async (sid: string) =>
     (await e.pg.pool.query('SELECT state FROM waiting_room_session WHERE id = $1', [sid])).rows[0].state;
