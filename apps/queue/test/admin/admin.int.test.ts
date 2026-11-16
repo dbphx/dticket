@@ -394,7 +394,8 @@ describe('live and report', () => {
     await e.r.redis.sadd(e.h.k.pre, 'p1', 'p2');
     await e.r.redis.zadd(e.h.k.active, Date.now() + 60_000, 'j1', Date.now() + 60_000, 'j2');
     const sec = Math.floor(Date.now() / 1000);
-    await e.r.redis.hset(e.h.k.stats(sec - 1), 'joins', 30, 'called', 50, 'redeems', 20, 'statusOrigin', 40);
+    await e.r.redis.hset(e.h.k.stats(sec - 1), 'joins', 30, 'called', 50, 'redeems', 20, 'statusOrigin', 40,
+      'holds', 70, 'hold429', 10, 'hold503', 25); // valve 2 counters written by packages/admission-guard
     await e.r.redis.hset(e.h.k.writerLag, 'h1', `1200:${Date.now()}`, 'h2', `800:${Date.now()}`, 'gone', `99999:${Date.now() - 60_000}`);
     const r = await api('GET', `${BASE}/${s.id}/live`);
     expect(r.statusCode, r.body).toBe(200);
@@ -408,6 +409,9 @@ describe('live and report', () => {
     expect(m.calledPerSec).toBeCloseTo(5);
     expect(m.redeemsPerSec).toBeCloseTo(2);
     expect(m.statusOriginRps).toBeCloseTo(4);
+    expect(m.holdsPerSec).toBeCloseTo(7);
+    expect(m.holdBudget429PerSec).toBeCloseTo(1);
+    expect(m.holdGlobal503PerSec).toBeCloseTo(2.5);
     expect(typeof m.redeemRatio).toBe('number');
     expect(typeof m.backlog).toBe('number');
     expect(m.etaLastSeconds).toBe(6);

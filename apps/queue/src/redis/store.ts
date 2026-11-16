@@ -4,7 +4,10 @@ import { readFileSync } from 'node:fs';
 import type { Redis } from 'ioredis';
 import { wrKeys, type EntryStatus, type WrErrorCode, type WrKeys, type WrState } from '@dticket/wr-core';
 
-/** Customer entry `e:{cid}` (spec 06 §4.3). Task 11 adds `lastHoldAt` to the same hash. */
+/**
+ * Customer entry `e:{cid}` (spec 06 §4.3). packages/admission-guard (hold_budget.lua) also writes
+ * `lastHoldAt` / `lastHoldJti` to the same hash; they are not part of this view.
+ */
 export interface Entry {
   seq: number | null;
   status: EntryStatus;

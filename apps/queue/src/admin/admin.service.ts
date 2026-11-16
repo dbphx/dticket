@@ -334,12 +334,14 @@ export class AdminService {
     if (!cfg || cfg.sessionId !== id) return { sessionId: id, live: false, state: s.state };
     const now = this.clock();
     const sec = Math.floor(now / 1000);
-    const [c, pre, w10, w120, w60, origin, writerLagMs, flagsOpen] = await Promise.all([
+    const [c, pre, w10, w120, w60, origin, hold503, writerLagMs, flagsOpen] = await Promise.all([
       this.store.counters(), this.store.preCount(),
       this.store.statsWindow(sec - STATS_WINDOW_S + 1, sec),
       this.store.statsWindow(sec - 120, sec - 20),
       this.store.statsWindow(sec - 60, sec),
       this.store.statsFieldWindow('statusOrigin', sec - STATS_WINDOW_S + 1, sec),
+      // written by packages/admission-guard (hold_budget.lua) on a global valve 2 reject
+      this.store.statsFieldWindow('hold503', sec - STATS_WINDOW_S + 1, sec),
       this.store.maxWriterLagMs(),
       // the Redis gauges are the point of /live: a PG hiccup only blanks this one
       this.repo.pool.query(`SELECT count(*)::int AS n FROM waiting_room_flag WHERE session_id = $1 AND status = 'OPEN'`, [id])
@@ -358,8 +360,7 @@ export class AdminService {
       redeemRatio, backlog,
       activeAdmissions: c.activeCount, maxActive: cfg.maxActive,
       holdsPerSec: per(w10.holds), holdBudget429PerSec: per(w10.hold429),
-      // TODO(Task 11): wr_hold_global_503 once the guard (§7.9) counts it
-      holdGlobal503PerSec: null,
+      holdGlobal503PerSec: per(hold503),
       brakeFactor: cfg.brakeFactor, rate: cfg.rate, effectiveRate,
       etaLastSeconds: effectiveRate > 0 ? Math.ceil(waiting / effectiveRate) : null,
       statusOriginRps: per(origin),
