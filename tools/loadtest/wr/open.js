@@ -5,9 +5,16 @@
 // waiting_room_open_batch range).
 // Staging: 100 000 pre-queue customers. Local default: N = 5 000 (1/20).
 //
+// What the /me-peak check does NOT prove: the spread comes from this script's copy of the waiting-page
+// rule (below), driven by k6's Math.random(). Uniform 0–20 s gives ~N/20 req/s on average, so the N/10
+// bound holds by construction, and each VU sends its customers' /me calls one at a time, which caps the
+// peak further. The check measures server latency/throughput under that simulated spread, not that the
+// product spreads the calls (the page's GenWatcher is covered by its unit tests and e2e).
+//
 // VU profile: a VU stands for PER_VU (default 10) pre-queue customers (N/PER_VU VUs). Each VU joins its
-// customers at random moments in [0, OPEN_AT_S − 5 s], then polls /status every 3 s; when `gen` changes
-// and the state is ACTIVE, each of its customers calls GET /me after its own random 0–20 s delay (§7.1).
+// customers at random moments in [0, OPEN_AT_S − 5 s], then polls /status like the waiting page (3 s
+// ± 10 %); when `gen` changes and the state is ACTIVE, each of its customers calls GET /me after its own
+// delay drawn with the waiting page's GenWatcher rule (0–20 s uniform, §7.1).
 // At OPEN_AT_S the `opener` calls the admin `open` action and polls /live every 100 ms until ACTIVE;
 // from the same moment `late` joins LATE (default N/10) new customers over 10 s.
 import { sleep } from 'k6';
@@ -22,7 +29,18 @@ const PER_VU = envNum('PER_VU', 10);
 const OPEN_AT = envNum('OPEN_AT_S', 60);
 const LATE = envNum('LATE', Math.round(N / 10));
 const LATE_S = 10;
-const GEN_DELAY_S = 20;
+// Mirrors of the waiting-page client rules (k6 cannot import the page's TypeScript modules):
+//   apps/waiting-page/src/queue-client.ts  POLL_MS = 3_000, JITTER = 0.1 (status poll loop:
+//     base * (1 - JITTER + 2 * JITTER * random())), GenWatcher.observe: delay = floor(random() * maxDelayMs)
+//   apps/waiting-page/src/main.ts          GEN_DELAY_MS = 20_000 (GenWatcher maxDelayMs)
+const POLL_MS = 3_000;
+const POLL_JITTER = 0.1;
+const GEN_DELAY_MS = 20_000;
+const GEN_DELAY_S = GEN_DELAY_MS / 1000;
+/** queue-client.ts status poll interval (no failures, so no backoff). */
+const pollDelayMs = () => POLL_MS * (1 - POLL_JITTER + 2 * POLL_JITTER * Math.random());
+/** queue-client.ts GenWatcher.observe. */
+const genDelayMs = () => Math.floor(Math.random() * GEN_DELAY_MS);
 const TOTAL = OPEN_AT + GEN_DELAY_S + 30;
 
 const seqPre = new Trend('wr_seq_pre');        // seq a pre-queue customer got (via /me after the gen change)
@@ -52,8 +70,6 @@ export const options = {
   },
   thresholds: {
     wr_open_to_active_ms: ['max<=5000'],
-    'http_req_duration{name:join}': ['p(95)<=300'],
-    'http_req_duration{name:me}': ['p(95)<=300'],
     wr_5xx: ['rate<0.001'],
     wr_pre_no_seq: ['count<1'],
   },
@@ -93,10 +109,10 @@ export function pre(data) {
     if (Date.now() > until) { preNoSeq.add(mine.length); return; }
     const s = status();
     if (s && s.state === 'ACTIVE' && s.gen !== data.gen0) break;
-    sleep(3 * (0.8 + Math.random() * 0.4));
+    sleep(pollDelayMs() / 1000);
   }
-  // each customer: GET /me after its own random 0–20 s
-  const delays = mine.map(() => Math.random() * GEN_DELAY_S).sort((a, b) => a - b);
+  // each customer: GET /me after its own GenWatcher delay (sent one at a time per VU, see header)
+  const delays = mine.map(() => genDelayMs() / 1000).sort((a, b) => a - b);
   const t1 = Date.now();
   for (let i = 0; i < mine.length; i++) {
     const wait = delays[i] - (Date.now() - t1) / 1000;

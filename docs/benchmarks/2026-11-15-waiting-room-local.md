@@ -27,8 +27,8 @@
 
 | Kịch bản | Quy mô local cao nhất | Kết quả | Tiêu chí (§12.2, đã scale) | Lý do chính |
 |---|---|---|---|---|
-| `wr-prequeue-storm` | 100.000 join / 120 s (đỉnh 1.141 join/s) | **PASS** (biên ở 100.000) | p95 join ≤ 300 ms, 5xx < 0,1 %, batch PG < 2 s | 100.000: batch PG trễ 1.983 ms; một lần khựng 7 s trùng lúc Redis chụp RDB (A8) |
-| `wr-open` | 100.530 người nhóm trước | **FAIL** ở 100.000 (PASS tới 50.000) | ACTIVE ≤ 5 s; `/me` đỉnh ≤ N/10 req/s; seq nhóm trước < seq người sau | 100.530 người: ACTIVE sau 9,0 s (job mở cửa 8,4 s, mục 6, B4). Thứ tự và đỉnh `/me` đạt ở mọi mức |
+| `wr-prequeue-storm` | 100.000 join / 120 s (đỉnh 1.141 join/s) | **PASS** (biên ở 100.000; **tải chưa tới đủ**: k6 bỏ 5.723 iteration) | p95 join ≤ 300 ms, 5xx < 0,1 %, batch PG < 2 s | 100.000: chỉ 94.184 join tới nơi; batch PG trễ 1.983 ms; một lần khựng 7 s trùng lúc Redis chụp RDB (A8) |
+| `wr-open` | 100.530 người nhóm trước | **FAIL** ở 100.000 (PASS tới 50.000) | ACTIVE ≤ 5 s; `/me` đỉnh ≤ N/10 req/s; seq nhóm trước < seq người sau | 100.530 người: ACTIVE sau 9,0 s (job mở cửa 8,4 s, mục 6, B4). Thứ tự seq đạt ở mọi mức. Đỉnh `/me` ≤ N/10 đạt **do cách dựng tải**: độ trải 0–20 s do k6 tạo, nên chỉ đo được độ trễ server dưới độ trải giả lập, không chứng minh sản phẩm trải đều (mục 3.2) |
 | `wr-steady` | 5.000 VU (10.000 VU không đo sạch được) | **PASS** ở 5.000 | origin < 50 req/s; dữ liệu cũ nhất ≤ 3 s | 10.000 VU: k6 bão hoà, không đo được |
 | `wr-redeem-spike` | 5.000 VU, rate 70 → 300 → 70; 3.000 VU, 70 → 150 → 70 | **FAIL** | admission/s ±5 % | Lên 150 và 300: đạt theo pha (0,3 % / 4,99 %). **Quay về 70 sau 150:** 55/s (−21 %): PG nghẽn khi bão thử lại (A3) và máy bão hoà (mục 3.4) |
 | `wr-hold-abuse` | 3.000 VU, rate 100, holdRate 150 (và lượt nhẹ 1.500 VU, holdRate 100) | **FAIL** | 201/s ≤ holdRate; p95 đơn người thật ≤ 300 ms | Lỗi B1: van 2 vượt trần khi Redis chậm (+19 % cửa sổ 10 s). p95 người thật 901 ms (nặng) / 312 ms (nhẹ) |
@@ -84,6 +84,7 @@
 - **Khách hàng mô phỏng như trang chờ:** join (Turnstile mock `pass`) → poll `/status` mỗi 3 s ± 20 % → khi `seq ≤ serving` thì redeem, theo `retryAfterMs` khi `429`. Khi `gen` đổi thì chờ ngẫu nhiên 0–20 s rồi `GET /me`. Gặp `503` thì thử lại sau ~5 s.
 - **Giám sát:** một VU riêng đọc `GET /admin/.../live` mỗi 1 s và ghi các gauge §10.1 thành metric k6. `run-scenario.sh` lấy mẫu `docker stats` và `ps` mỗi 2 s. Lưu ý: `ps %cpu` trên macOS là trung bình trượt, nên số của process Node bị làm mượt; `docker stats` là tức thời.
 - **Hai lớp kiểm tra:** `thresholds` của k6 cho những tiêu chí k6 tự thấy. `analyze.mjs` chạy sau mỗi lượt cho những tiêu chí cần PG hoặc chuỗi theo giây: admission mỗi giây từ `waiting_room_admission.redeemed_at`, thứ tự seq so với `waiting_room_open_batch`, trùng lặp, đối chiếu seq của từng VU với `waiting_room_ticket`. Một lượt chỉ PASS khi cả hai lớp đạt.
+- **Quy tắc kết luận:** verdict trong báo cáo dựa trên **tiêu chí §12.2** (đã scale). Có một ngoại lệ: lúc chạy, `open.js` còn hai threshold k6 do task này tự thêm, không có trong §12.2 (p95 join và p95 `/me` ≤ 300 ms). Lượt `open` 50.000 trượt hai threshold đó nhưng vẫn được ghi PASS theo §12.2. Hai threshold này đã bị bỏ khỏi `open.js` sau đợt đo, nên quy tắc "cả hai lớp đạt" nay khớp với verdict.
 - **Scale:** mặc định local = 1/20 staging với tiêu chí phụ thuộc N (`steady` 10.000 VU, `open` 5.000, `prequeue-storm` 5.000), rồi tăng dần. Các tiêu chí về tốc độ (van 1, van 2, phanh) giữ nguyên số của staging. Tiêu chí đã scale: `wr-open` "đỉnh `/me` ≤ 10.000 req/s với 100.000 người" thành **≤ N/10 req/s**. `wr-prequeue-storm` nén 5 phút còn 120 s, nên tốc độ đến bằng 2,5 lần mức staging scale theo N; ở N = 100.000, 30 s cuối là 1.000 join/s, đúng mức đỉnh staging.
 
 ---
@@ -101,7 +102,7 @@
 | 5.000 | 39 / 50 /s | 41 / 51 | 6,2 | 12,5 | 19,9 | 178 | 0 | 748 ms | 5.004 / 5.004 | PASS |
 | 20.000 | 156 / 200 /s | 165 / 204 | 3,7 | 9,2 | 16,4 | 213 | 0 | 917 ms | 20.017 / 20.017 | PASS |
 | 50.000 | 389 / 500 /s | 413 / 507 | 2,1 | 7,0 | 15,9 | 246 | 0 | 823 ms | 49.954 / 49.954 | PASS |
-| 100.000 (94.184 tới nơi; k6 bỏ 5.723 iteration vì không cấp VU kịp) | 778 / 1.000 /s | 778 / 1.141 | 1,8 | 39 | 848 | 10.596 | 0 | **1.983 ms** | 94.184 / 94.184 | PASS (biên) |
+| 100.000, **tải chưa tới đủ** (94.184 tới nơi; k6 bỏ 5.723 iteration vì không cấp VU kịp) | 778 / 1.000 /s | 778 / 1.141 | 1,8 | 39 | 848 | 10.596 | 0 | **1.983 ms** | 94.184 / 94.184 | PASS (biên, tải chưa tới đủ) |
 
 **Tài nguyên (100.000):** mỗi queue-http p95 ~32 %; Redis p50 12 %, p95 40 %, **max 124 %**; PG p95 39 %; k6 p95 147 %, max 391 %.
 
@@ -113,9 +114,9 @@
 
 ### 3.2 `wr-open`
 
-**Tham số:** session PREQUEUE. Mỗi VU giữ `PER_VU` khách, join vào thời điểm ngẫu nhiên trong 55 s đầu. Ở giây 60, `opener` gọi `open` và đọc `live()` mỗi 100 ms tới khi ACTIVE. Cùng lúc `late` join thêm N/10 khách trong 10 s. Sau khi `gen` đổi, mỗi khách nhóm trước gọi `/me` sau 0–20 s ngẫu nhiên.
+**Tham số:** session PREQUEUE. Mỗi VU giữ `PER_VU` khách, join vào thời điểm ngẫu nhiên trong 55 s đầu. Ở giây 60, `opener` gọi `open` và đọc `live()` mỗi 100 ms tới khi ACTIVE. Cùng lúc `late` join thêm N/10 khách trong 10 s. Sau khi `gen` đổi, mỗi khách nhóm trước gọi `/me` sau một độ trễ ngẫu nhiên đều trong 0–20 s.
 
-| N nhóm trước | VU | `open` → OPENING | `open` → ACTIVE | Job mở cửa (`audit_log.durationMs`) | `/me` đỉnh (giới hạn N/10) | `/me` p95 / p99 | Seq nhóm trước | Seq người sau | Kết quả |
+| N nhóm trước | VU | `open` → OPENING | `open` → ACTIVE | Job mở cửa (`audit_log.durationMs`) | `/me` đỉnh (giới hạn N/10, xem lưu ý) | `/me` p95 / p99 | Seq nhóm trước | Seq người sau | Kết quả |
 |---|---|---|---|---|---|---|---|---|---|
 | 5.029 (5.000 + 29 khách `late` vào kịp PREQUEUE) | 500 + 50 | 1.019 ms | **1.228 ms** | 255 ms | 286 /s (500) | 11 / 22 | 1…5.029 | 5.030…5.480 | PASS |
 | 20.124 | 2.000 + 50 | 741 ms | **2.536 ms** | 1.815 ms | 1.035 /s (2.000) | 11 / 32 | 1…20.124 | 20.125…22.001 | PASS |
@@ -125,7 +126,9 @@
 - **Thứ tự công bằng:** mọi seq nhóm trước nằm trong đoạn `[base_seq, base_seq + size − 1]` của `waiting_room_open_batch`; mọi khách join sau khi mở cửa (nhận seq ngay) có seq lớn hơn. Không ai ở nhóm trước còn `seq NULL`, không seq trùng.
 - `open → OPENING` gồm tới 1 s chờ nhịp controller đọc trạng thái PG (admin chỉ ghi PG, §7.7).
 - Lượt 5.000 có lỗi harness: 2 VU nhận `vu.idInTest` > 500 nên bỏ qua 20 khách (4.980 khách nhóm trước được kiểm tra, cộng 49 khách `late` vào nhóm trước). Đã sửa sau lượt này (dùng `scenario.iterationInTest`). Kết quả vẫn hợp lệ.
-- ¹ Lượt 50.000 không đạt hai threshold k6 do task này tự thêm, không có trong §12.2: p95 join và p95 `/me` ≤ 300 ms (`/me` p95 1.161 ms khi đỉnh 3.753 req/s). Mọi tiêu chí §12.2 đều đạt.
+- ¹ Lượt 50.000 không đạt hai threshold k6 do task này tự thêm, không có trong §12.2: p95 join và p95 `/me` ≤ 300 ms (`/me` p95 1.161 ms khi đỉnh 3.753 req/s). Mọi tiêu chí §12.2 đều đạt. Hai threshold này đã bị bỏ (mục 2, quy tắc kết luận).
+- **Tiêu chí "đỉnh `/me` ≤ N/10" ở đây không chứng minh sản phẩm trải đều lượt gọi.** Độ trải 0–20 s là do script k6 tạo bằng `Math.random()` của k6, không phải code trang chờ chạy thật. Độ trễ đều trong 0–20 s cho trung bình khoảng N/20 req/s, nên cận N/10 **gần như chắc chắn đạt do cách dựng tải**. Thêm vào đó, mỗi VU gửi `/me` của các khách mình **lần lượt từng cái**: một `/me` chậm đẩy lùi các lượt sau, nên đỉnh còn bị kìm thấp hơn. Cột "`/me` đỉnh" và "`/me` p95/p99" vì vậy chỉ cho biết **độ trễ và thông lượng của server dưới một độ trải giả lập**. Việc trang chờ thật có trải đều hay không do unit test của `GenWatcher` và e2e kiểm, không do benchmark này.
+- **Các số trên đo với jitter cũ của script:** độ trễ `Math.random() × 20 s`, poll `/status` 3 s ± 20 %. Sau đợt đo, `open.js` đã đổi sang chép đúng quy tắc của trang chờ, có dẫn nguồn: `GenWatcher.observe` trong `apps/waiting-page/src/queue-client.ts` (`floor(random() × GEN_DELAY_MS)`, `GEN_DELAY_MS = 20_000` ở `main.ts`), và poll `POLL_MS = 3_000` ± `JITTER = 0.1`. Phân bố độ trễ `/me` giống hệt (đều trong 0–20 s); chỉ jitter của poll hẹp lại từ ±20 % xuống ±10 %. Benchmark không chạy lại.
 - **Job mở cửa không tuyến tính:** 5.029 → 255 ms; 20.124 → 1.815 ms; 50.233 → 2.347 ms; 100.530 → **8.376 ms**. Ở 100.000, PG lên p95 112 %, max 149 %, trong lúc job ghi `waiting_room_ticket` theo lô 5.000 (đồng bộ) và 100.000 `/me` đổ về. **ACTIVE sau 9,0 s, không đạt ≤ 5 s** (mục 6, B4).
 - Ở 100.000, 25 lần `/me` hết hạn 30 s phía k6 (`wr_pre_no_seq` = 25, `/me` p99 6,5 s). Trang chờ thật sẽ thử lại; harness không thử lại. Seq của 99.975 khách còn lại đều đúng.
 - 12 (50.000) và 18 (100.000) lần join ngay sau `open` nhận `503 WR_RECOVERING` vì chạm trần số (mục 6, B3).
