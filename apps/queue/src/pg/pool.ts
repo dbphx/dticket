@@ -3,6 +3,8 @@ import pg from 'pg';
 export interface PoolOpts {
   max?: number;
   connectionTimeoutMillis?: number;
+  /** Client-side per-query timeout (pg `query_timeout`). */
+  queryTimeoutMillis?: number;
   /** Called on idle-client errors (PG restart/failover). Defaults to console.error. Always attached so pg's 'error' event never crashes the process. */
   onError?: (e: Error) => void;
 }
@@ -13,6 +15,7 @@ export function createPool(connectionString: string, opts: PoolOpts = {}): pg.Po
     connectionString,
     max: opts.max ?? 10,
     connectionTimeoutMillis: opts.connectionTimeoutMillis,
+    query_timeout: opts.queryTimeoutMillis,
   });
   const onError = opts.onError ?? ((e: Error) => console.error('[pg pool] idle client error', e));
   pool.on('error', onError);

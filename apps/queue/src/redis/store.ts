@@ -201,6 +201,7 @@ const SCRIPTS = {
   // Task 9: http → controller failover bridge
   wrCompareDel: { file: 'compare_del', keys: 1 },
   wrSettleAdmission: { file: 'settle_admission', keys: 2 },
+  wrReleaseReservation: { file: 'release_reservation', keys: 2 },
 } as const;
 type ScriptName = keyof typeof SCRIPTS;
 const SCRIPT_SOURCE = Object.fromEntries(
@@ -309,8 +310,14 @@ export class WrStore {
     return (await this.r.exists(this.k.rvCid(cid))) === 1;
   }
 
-  async rollbackAdmission(cid: string, jti: string): Promise<void> {
-    await this.r.wrRollbackAdmission(this.k.entry(cid), this.k.active, jti);
+  /** Undoes an UNCOMMITTED reservation only; false = no-op (committed meanwhile, or not current). */
+  async rollbackAdmission(cid: string, jti: string): Promise<boolean> {
+    return (await this.r.wrRollbackAdmission(this.k.entry(cid), this.k.active, jti)) === 1;
+  }
+
+  /** Ends an uncommitted reservation as USED_UP / REVOKED and frees its `active` slot. See release_reservation.lua. */
+  async releaseReservation(cid: string, jti: string, status: 'USED_UP' | 'REVOKED'): Promise<boolean> {
+    return (await this.r.wrReleaseReservation(this.k.entry(cid), this.k.active, jti, status)) === 1;
   }
 
   /** true = PRE/WAITING → ABANDONED happened; false = nothing to leave. */

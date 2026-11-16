@@ -252,15 +252,19 @@ describe('redeem (§7.3 steps 1–12)', () => {
     await ctx.redis.expire(key, 100);
     expect((await store.redeem('c1', 1, 'j1')).kind).toBe('RESERVED');
     expect(await ctx.redis.ttl(key)).toBeGreaterThanOrEqual(minTtl);
+    // rollback only undoes an uncommitted reservation (Task 9 fix 2), so it runs before the commit
     await ctx.redis.expire(key, 100);
-    await store.commitAdmission('c1', 'j1', 'jwt');
+    expect(await store.rollbackAdmission('c1', 'j1')).toBe(true);
     expect(await ctx.redis.ttl(key)).toBeGreaterThanOrEqual(minTtl);
+    expect((await store.redeem('c1', 1, 'j2')).kind).toBe('RESERVED');
     await ctx.redis.expire(key, 100);
-    await store.rollbackAdmission('c1', 'j1');
+    await store.commitAdmission('c1', 'j2', 'jwt');
     expect(await ctx.redis.ttl(key)).toBeGreaterThanOrEqual(minTtl);
-    await ctx.redis.expire(key, 100);
-    await store.leave('c1');
-    expect(await ctx.redis.ttl(key)).toBeGreaterThanOrEqual(minTtl);
+    await store.join('c2', null);
+    const key2 = h.k.entry('c2');
+    await ctx.redis.expire(key2, 100);
+    await store.leave('c2');
+    expect(await ctx.redis.ttl(key2)).toBeGreaterThanOrEqual(minTtl);
   });
 
   it('counts redeems and redeem429 in per-second stats', async () => {
@@ -296,5 +300,33 @@ describe('redeem (§7.3 steps 1–12)', () => {
     expect(await store.getEntry('c1')).toMatchObject({ status: 'ADMITTED', jti: 'pg', admExp: exp, admJwt: 't' });
     expect(await store.pendingAdmission('c1')).toBeNull();
     expect(await store.commitAdmission('c1', 'res', 'x')).toBe(false);
+  });
+
+  it('Task 9 fix 2: rollback after commit is a no-op (entry and active untouched)', async () => {
+    await called('c1', 1);
+    expect((await store.redeem('c1', 1, 'j1')).kind).toBe('RESERVED');
+    expect(await store.commitAdmission('c1', 'j1', 'jwt-1')).toBe(true);
+    expect(await store.rollbackAdmission('c1', 'j1')).toBe(false);
+    expect(await ctx.redis.zrange(h.k.active, 0, -1)).toEqual(['j1']);
+    expect(await store.getEntry('c1')).toMatchObject({ status: 'ADMITTED', jti: 'j1', admJwt: 'jwt-1' });
+    // an uncommitted reservation still rolls back
+    await called('c2', 1);
+    await store.redeem('c2', 1, 'j2');
+    expect(await store.rollbackAdmission('c2', 'j2')).toBe(true);
+    expect(await ctx.redis.zrange(h.k.active, 0, -1)).toEqual(['j1']);
+  });
+
+  it('Task 9 fix 2: releaseReservation ends an uncommitted reservation and frees its slot', async () => {
+    await called('c1', 1);
+    await store.redeem('c1', 1, 'j1');
+    expect(await store.releaseReservation('c1', 'other', 'USED_UP')).toBe(false);
+    expect(await store.releaseReservation('c1', 'j1', 'USED_UP')).toBe(true);
+    expect(await ctx.redis.zcard(h.k.active)).toBe(0);
+    expect(await store.getEntry('c1')).toMatchObject({ status: 'USED_UP', seq: 1, jti: null, admJwt: null });
+    await called('c2', 1);
+    await store.redeem('c2', 1, 'j2');
+    await store.commitAdmission('c2', 'j2', 'jwt');
+    expect(await store.releaseReservation('c2', 'j2', 'REVOKED')).toBe(false); // committed: untouched
+    expect(await ctx.redis.zrange(h.k.active, 0, -1)).toEqual(['j2']);
   });
 });

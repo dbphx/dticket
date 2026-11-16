@@ -246,3 +246,143 @@ describe('Redis outage errors (minor)', () => {
     }
   });
 });
+
+/** A promise you resolve from outside. */
+function gate() {
+  let open!: () => void;
+  const p = new Promise<void>((r) => (open = r));
+  return { p, open };
+}
+async function until(cond: () => boolean, ms = 5_000) {
+  const end = Date.now() + ms;
+  while (!cond()) {
+    if (Date.now() > end) throw new Error('until: timed out');
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+describe('fix round 2', () => {
+  it('I-1: R1 stalls in INSERT, R2 decides rollback, R1 commits, then R2 rolls back → no-op; one live jti', async () => {
+    await seed(e);
+    a = await makeApp(e);
+    const c = await called();
+    const realInsert = e.repo.insertAdmission.bind(e.repo);
+    const realRollback = e.r.store.rollbackAdmission.bind(e.r.store);
+    const insertGate = gate();
+    const rollbackGate = gate();
+    let inInsert = false;
+    let inRollback = false;
+    vi.spyOn(e.repo, 'insertAdmission').mockImplementation(async (row) => {
+      inInsert = true;
+      await insertGate.p;
+      return realInsert(row);
+    });
+    vi.spyOn(e.r.store, 'rollbackAdmission').mockImplementation(async (cid, jti) => {
+      inRollback = true;
+      await rollbackGate.p;
+      return realRollback(cid, jti);
+    });
+
+    const r1 = post('/wr/v1/redeem', c.auth, { ticket: c.ticket });
+    await until(() => inInsert);
+    await e.r.redis.hset(e.h.k.entry(c.cid), 'resAt', String(Date.now() - 6_000)); // R1 looks stranded
+    const r2 = post('/wr/v1/redeem', c.auth, { ticket: c.ticket });
+    await until(() => inRollback); // R2 found no PG row and decided to roll back
+    insertGate.open();
+    const res1 = await r1;
+    expect(res1.statusCode).toBe(200);
+    // valve 1 is empty now: if the stale rollback reset the committed entry, R2's re-redeem could not
+    // repair it (429) and `active` would be one short while the customer holds a valid token
+    await e.r.redis.hset(e.h.k.bucket1, 'tokens', '0', 'ts', String(Date.now() + 60_000));
+    rollbackGate.open();
+    const res2 = await r2;
+    expect(res2.statusCode).toBe(200);
+    const token1 = res1.json().admission;
+    expect(res2.json().admission).toBe(token1);
+    const jti1 = decodeJwt(token1).jti!;
+    expect(await e.r.redis.zrange(e.h.k.active, 0, -1)).toEqual([jti1]);
+    expect(await e.r.store.getEntry(c.cid)).toMatchObject({ status: 'ADMITTED', jti: jti1, admJwt: token1 });
+    expect(await admissionRows(c.cid)).toHaveLength(1);
+  });
+
+  async function pgAdmission(sid: string, cid: string, seq: number, over: { expiresAt?: Date; releasedAt?: Date; revokedAt?: Date } = {}) {
+    const jti = randomUUID();
+    await e.repo.insertAdmission({
+      jti, sessionId: sid, customerId: cid, seq, kid: 'wra-1', token: `tok-${jti}`, redeemedAt: new Date(),
+      expiresAt: over.expiresAt ?? new Date(Date.now() + 600_000), holdsUsed: 0,
+      releasedAt: over.releasedAt ?? null, revokedAt: over.revokedAt ?? null,
+    });
+    return jti;
+  }
+
+  it('M-2: a released PG admission is used up: 410 USED_UP, jti not put back into active', async () => {
+    const sid = await seed(e);
+    a = await makeApp(e);
+    const c = await called();
+    const jti = await pgAdmission(sid, c.cid, c.seq, { releasedAt: new Date() });
+    const r = await post('/wr/v1/redeem', c.auth, { ticket: c.ticket });
+    expect(r.statusCode).toBe(410);
+    expect(r.json().error.details).toEqual({ reason: 'USED_UP' });
+    expect(await e.r.redis.zcard(e.h.k.active)).toBe(0);
+    expect((await e.r.redis.zrange(e.h.k.active, 0, -1))).not.toContain(jti);
+    expect(await e.r.store.getEntry(c.cid)).toMatchObject({ status: 'USED_UP', seq: c.seq });
+    await a.writer.flush();
+    expect(await e.repo.ticket(sid, c.cid)).toMatchObject({ status: 'USED_UP' });
+  });
+
+  it('M-4: a revoked PG admission → 403 and the reservation leaves active', async () => {
+    const sid = await seed(e);
+    a = await makeApp(e);
+    const c = await called();
+    await pgAdmission(sid, c.cid, c.seq, { revokedAt: new Date() });
+    const r = await post('/wr/v1/redeem', c.auth, { ticket: c.ticket });
+    expect(r.statusCode).toBe(403);
+    expect(r.json().error.code).toBe('WR_REVOKED');
+    expect(await e.r.redis.zcard(e.h.k.active)).toBe(0);
+  });
+
+  it('M-4: commit answers 0 after a revocation → the reserved jti leaves active', async () => {
+    await seed(e);
+    a = await makeApp(e);
+    const c = await called();
+    vi.spyOn(e.r.store, 'commitAdmission').mockImplementationOnce(async (cid) => {
+      await e.h.revokeCid(cid);
+      await e.r.redis.hset(e.h.k.entry(cid), 'status', 'REVOKED');
+      return false;
+    });
+    expect((await post('/wr/v1/redeem', c.auth, { ticket: c.ticket })).statusCode).toBe(403);
+    expect(await e.r.redis.zcard(e.h.k.active)).toBe(0);
+  });
+
+  it('M-5: join over an expired PG admission → USED_UP, re-queued with a new seq in the same request', async () => {
+    const sid = await seed(e);
+    a = await makeApp(e);
+    const c = await called();
+    // a stranded reservation for c.seq whose admission in PG has already run out
+    await e.r.store.redeem(c.cid, c.seq, randomUUID());
+    await pgAdmission(sid, c.cid, c.seq, { expiresAt: new Date(Date.now() - 60_000) });
+    const r = await post('/wr/v1/join', c.auth, { existingTicket: c.ticket });
+    expect(r.statusCode).toBe(200);
+    const b = r.json();
+    expect(b.status).toBe('WAITING');
+    expect(b.seq).toBeGreaterThan(c.seq);
+    expect(await e.r.redis.zcard(e.h.k.active)).toBe(0);
+  });
+
+  it('M-3: RESERVED + firstTryAt with a full writer: enqueued once, after commit; the reservation is not stranded', async () => {
+    await seed(e);
+    a = await makeApp(e);
+    const c = await called();
+    const enq = vi.spyOn(a.writer, 'enqueue').mockImplementation(() => { throw new Error('TicketWriter buffer full'); });
+    const r = await post('/wr/v1/redeem', c.auth, { ticket: c.ticket });
+    expect(r.statusCode).toBe(503);
+    expect(enq).toHaveBeenCalledTimes(1);
+    expect(enq.mock.calls[0]![1]).toMatchObject({ status: 'ADMITTED', firstTryAtClock: expect.any(Number) });
+    // committed, not stranded: the retry gets the same admission
+    enq.mockRestore();
+    const again = await post('/wr/v1/redeem', c.auth, { ticket: c.ticket });
+    expect(again.statusCode).toBe(200);
+    expect(again.json().admission).toBe((await admissionRows(c.cid))[0].token);
+  });
+});
+
