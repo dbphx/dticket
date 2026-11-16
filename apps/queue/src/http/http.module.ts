@@ -34,7 +34,10 @@ export class HttpModule {
 
 /** Builds and initialises the app (routes registered, writer started); the caller listens or injects. */
 export async function createHttpApp(deps: HttpDeps, opts: { nestLogs?: boolean } = {}): Promise<NestFastifyApplication> {
-  const adapter = new FastifyAdapter({ trustProxy: true, bodyLimit: 16 * 1024 });
+  const tp = deps.trustProxy ?? 1;
+  // hop count as a function (same as proxy-addr's numeric form; the adapter's option type omits numbers)
+  const trustProxy = typeof tp === 'number' ? (_addr: string, hop: number) => hop < tp : tp;
+  const adapter = new FastifyAdapter({ trustProxy, bodyLimit: 16 * 1024 });
   const app = await NestFactory.create<NestFastifyApplication>(HttpModule.forRoot(deps), adapter, {
     logger: opts.nestLogs ? ['log', 'warn', 'error'] : false,
     abortOnError: false,

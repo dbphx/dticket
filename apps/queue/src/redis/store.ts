@@ -26,10 +26,23 @@ export type JoinOutcome =
   | { kind: 'CEILING_REACHED' }
   | { kind: 'STATE'; state: WrState };
 
-export type RedeemOutcome =
+/** Side effects redeem.lua reports so HTTP can persist them to waiting_room_ticket (§9.1). */
+export interface RedeemMeta {
+  /** activeClock ms, present only when this call set firstTryAt (step 9). */
+  firstTryAt?: number;
+  /** Step 2 flipped a lapsed ADMITTED to USED_UP. */
+  usedUp?: true;
+}
+
+export type RedeemOutcome = RedeemMeta & (
   | { kind: 'ADMITTED_EXISTING'; admJwt: string }
   | { kind: 'RESERVED'; jti: string; exp: number }
-  | { kind: 'ERROR'; code: WrErrorCode; details?: object };
+  /** Reserved but the JWT was never committed: in flight, or stranded by a crash/commit failure. */
+  | { kind: 'PENDING'; jti: string; reservedAt: number; seq: number }
+  | { kind: 'ERROR'; code: WrErrorCode; details?: object });
+
+/** A reservation without a committed JWT (see RedeemOutcome PENDING). */
+export interface PendingAdmission { jti: string; seq: number; reservedAt: number }
 
 export interface WrCfg {
   state: WrState; sessionId: string; epoch: number; gen: number; version: number;
@@ -187,6 +200,7 @@ const SCRIPTS = {
   wrRestoreRevocations: { file: 'restore_revocations', keys: 3 },
   // Task 9: http → controller failover bridge
   wrCompareDel: { file: 'compare_del', keys: 1 },
+  wrSettleAdmission: { file: 'settle_admission', keys: 2 },
 } as const;
 type ScriptName = keyof typeof SCRIPTS;
 const SCRIPT_SOURCE = Object.fromEntries(
@@ -256,20 +270,43 @@ export class WrStore {
       k.cfg, k.entry(cid), k.rvCid(cid), k.serving, k.activeClock, k.passed, k.active, k.bucket1,
       String(ticketSeq), jti, k.prefix,
     )) as string[];
+    const m = JSON.parse(r[r.length - 1] ?? '{}') as { firstTryAt?: string; usedUp?: number };
+    const meta: RedeemMeta = {};
+    if (m.firstTryAt !== undefined) meta.firstTryAt = Number(m.firstTryAt);
+    if (m.usedUp) meta.usedUp = true;
     switch (r[0]) {
-      case 'ADMITTED_EXISTING': return { kind: 'ADMITTED_EXISTING', admJwt: r[1]! };
-      case 'RESERVED': return { kind: 'RESERVED', jti: r[1]!, exp: Number(r[2]) };
+      case 'ADMITTED_EXISTING': return { kind: 'ADMITTED_EXISTING', admJwt: r[1]!, ...meta };
+      case 'RESERVED': return { kind: 'RESERVED', jti: r[1]!, exp: Number(r[2]), ...meta };
+      case 'PENDING': return { kind: 'PENDING', jti: r[1]!, reservedAt: Number(r[2]), seq: Number(r[3]), ...meta };
       case 'ERROR': {
-        const out: RedeemOutcome = { kind: 'ERROR', code: r[1] as WrErrorCode };
-        if (r[2] !== undefined) out.details = JSON.parse(r[2]) as object;
+        const out: RedeemOutcome = { kind: 'ERROR', code: r[1] as WrErrorCode, ...meta };
+        if (r[2]) out.details = JSON.parse(r[2]) as object;
         return out;
       }
       default: throw new Error(`redeem.lua: unexpected reply ${JSON.stringify(r)}`);
     }
   }
 
-  async commitAdmission(cid: string, jti: string, admJwt: string): Promise<void> {
-    await this.r.wrCommitAdmission(this.k.entry(cid), jti, admJwt);
+  /** false = the entry no longer holds that reservation (revoked / rolled back meanwhile). */
+  async commitAdmission(cid: string, jti: string, admJwt: string): Promise<boolean> {
+    return (await this.r.wrCommitAdmission(this.k.entry(cid), jti, admJwt)) === 1;
+  }
+
+  /** Reservation `oldJti` takes the admission PG holds (jti/exp/token). See settle_admission.lua. */
+  async settleAdmission(cid: string, oldJti: string, a: { jti: string; expMs: number; token: string }): Promise<boolean> {
+    return (await this.r.wrSettleAdmission(this.k.entry(cid), this.k.active, oldJti, a.jti, String(a.expMs), a.token)) === 1;
+  }
+
+  /** The reservation of an ADMITTED entry whose JWT is not committed; null otherwise. */
+  async pendingAdmission(cid: string): Promise<PendingAdmission | null> {
+    const [status, jti, admJwt, seq, resAt, updatedAt] = await this.r.hmget(
+      this.k.entry(cid), 'status', 'jti', 'admJwt', 'seq', 'resAt', 'updatedAt');
+    if (status !== 'ADMITTED' || !jti || admJwt || !seq) return null;
+    return { jti, seq: Number(seq), reservedAt: Number(resAt || updatedAt || 0) };
+  }
+
+  async cidRevoked(cid: string): Promise<boolean> {
+    return (await this.r.exists(this.k.rvCid(cid))) === 1;
   }
 
   async rollbackAdmission(cid: string, jti: string): Promise<void> {

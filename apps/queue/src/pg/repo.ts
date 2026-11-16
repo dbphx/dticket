@@ -99,6 +99,14 @@ export class WrRepo {
         a.holdsUsed, a.releasedAt, a.revokedAt]);
   }
 
+  /** The admission of (session, customer, seq) in any state; the UNIQUE key allows at most one. */
+  async admissionForSeq(sessionId: string, cid: string, seq: number): Promise<AdmissionRow | null> {
+    const r = await this.pool.query(
+      `SELECT * FROM waiting_room_admission WHERE session_id = $1 AND customer_id = $2 AND seq = $3`,
+      [sessionId, cid, seq]);
+    return r.rows[0] ? toAdmission(r.rows[0]) : null;
+  }
+
   async revoke(sessionId: string, customerIds: string[], reason: string, by: string): Promise<void> {
     if (customerIds.length === 0) return;
     const c = await this.pool.connect();

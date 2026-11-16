@@ -5,6 +5,19 @@ import { AuthError } from '../adapters/access-token.js';
 import type { Logger } from '../controller/tick.js';
 import { ApiError, messageFor } from './api-error.js';
 
+const REDIS_CODES = new Set(['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'ENOTFOUND', 'EHOSTUNREACH']);
+
+/** ioredis connection loss / failover: the queue cannot tell its state → 503, never 500 (§7 preamble). */
+export function isRedisOutage(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const code = (err as { code?: unknown }).code;
+  if (typeof code === 'string' && REDIS_CODES.has(code)) return true;
+  if (err.name === 'MaxRetriesPerRequestError') return true;
+  return /^(READONLY|LOADING|MASTERDOWN|CLUSTERDOWN|TRYAGAIN)\b/.test(err.message)
+    || err.message.startsWith('Connection is closed')
+    || err.message.startsWith('Stream isn\'t writeable');
+}
+
 interface Rendered { status: number; code: string; message: string; details?: object; retryAfterS?: number; setCookie?: string }
 
 /** `{error:{code,message,details}}` for every failure (spec 06 §7.8, base spec §6). */
@@ -30,6 +43,10 @@ export class ErrorFilter implements ExceptionFilter {
     if (err instanceof WrError) {
       const status = HTTP_STATUS[err.code];
       return { status, code: err.code, message: messageFor(err.code), details: err.details, retryAfterS: status === 503 ? 5 : undefined };
+    }
+    if (isRedisOutage(err)) {
+      this.log.warn('redis unavailable', { err: (err as Error).message });
+      return { status: 503, code: 'WR_RECOVERING', message: messageFor('WR_RECOVERING'), retryAfterS: 5 };
     }
     if (err instanceof AuthError) return { status: 401, code: 'UNAUTHENTICATED', message: messageFor('UNAUTHENTICATED') };
     if (err instanceof HttpException) {

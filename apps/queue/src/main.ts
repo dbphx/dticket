@@ -41,7 +41,8 @@ async function runHttp(cfg: AppConfig): Promise<void> {
   const app = await createHttpApp({
     redis, store, repo, ring: cfg.ring!, signer: cfg.signer!, adapters: cfg.adapters,
     writer: new TicketWriter(repo), restorer: new EntryRestorer(store, repo),
-    internalToken: cfg.internalToken, nodeEnv: cfg.nodeEnv, instanceId: `${hostname()}-${process.pid}`, qid: cfg.qid,
+    internalToken: cfg.internalToken, nodeEnv: cfg.nodeEnv,
+    trustProxy: cfg.trustProxy, trustCloudfrontHeader: cfg.trustCloudfrontHeader, instanceId: `${hostname()}-${process.pid}`, qid: cfg.qid,
   }, { nestLogs: true });
   onSignals(async () => {
     await app.close(); // stops accepting, then the TicketWriter's final flush

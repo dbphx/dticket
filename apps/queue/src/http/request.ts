@@ -17,10 +17,19 @@ const header = (req: FastifyRequest, name: string): string | undefined => {
   return Array.isArray(v) ? v[0] : v;
 };
 
-/** First X-Forwarded-For entry, else the socket address; null unless it is an IP (the PG column is inet). */
-export function clientIp(req: FastifyRequest): string | null {
-  const first = header(req, 'x-forwarded-for')?.split(',')[0]?.trim();
-  const ip = first || req.socket?.remoteAddress || '';
+/**
+ * The caller's IP: CloudFront-Viewer-Address ("ip:port") when trusted, else req.ip, which Fastify derives
+ * from X-Forwarded-For only as far as `trustProxy` allows (a client cannot spoof it). null unless it is
+ * an IP (the PG column is inet).
+ */
+export function clientIp(req: FastifyRequest, trustCloudfrontHeader = false): string | null {
+  if (trustCloudfrontHeader) {
+    const v = header(req, 'cloudfront-viewer-address')?.trim();
+    const i = v ? v.lastIndexOf(':') : -1;
+    const ip = i > 0 ? v!.slice(0, i) : '';
+    if (isIP(ip)) return ip;
+  }
+  const ip = req.ip ?? '';
   return isIP(ip) ? ip : null;
 }
 
@@ -40,10 +49,12 @@ export function cookie(req: FastifyRequest, name: string): string | undefined {
 }
 
 /** Spec 06 §7: every route but /status and jwks needs an identity access token whose sub is a customer id. */
-export async function authenticate(verifier: AccessTokenVerifier, req: FastifyRequest): Promise<Caller> {
+export async function authenticate(
+  verifier: AccessTokenVerifier, req: FastifyRequest, opts: { trustCloudfrontHeader?: boolean } = {},
+): Promise<Caller> {
   const { customerId, claims } = await verifier.verify(header(req, 'authorization') ?? '');
   if (!UUID.test(customerId)) throw new AuthError('token subject is not a customer id');
-  return { cid: customerId.toLowerCase(), claims, ip: clientIp(req), deviceHash: deviceHash(req) };
+  return { cid: customerId.toLowerCase(), claims, ip: clientIp(req, opts.trustCloudfrontHeader), deviceHash: deviceHash(req) };
 }
 
 export const ticketCookie = (ticket: string) => `dt_wrt=${ticket}; Secure; SameSite=Lax; Path=/wr`;

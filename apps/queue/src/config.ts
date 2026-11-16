@@ -17,6 +17,11 @@ const schema = z.object({
   HOST: z.string().min(1).default('0.0.0.0'),
   NODE_ENV: z.string().optional(),
   INTERNAL_TOKEN: z.string().optional(),
+  TRUST_PROXY_HOPS: z.coerce.number({ invalid_type_error: 'TRUST_PROXY_HOPS must be a number' })
+    .int('TRUST_PROXY_HOPS must be an integer').min(0, 'TRUST_PROXY_HOPS must be >= 0').default(1),
+  TRUST_PROXY_CIDRS: z.string().optional(),
+  TRUST_CLOUDFRONT_HEADER: z.enum(['true', 'false'], { errorMap: () => ({ message: 'TRUST_CLOUDFRONT_HEADER must be "true" or "false"' }) })
+    .default('false'),
 });
 
 export interface AppConfig {
@@ -29,6 +34,9 @@ export interface AppConfig {
   /** Guards POST /internal/redis-events; unset = the route always answers 401. */
   internalToken: string | undefined;
   qid: 'main';
+  /** Hops (TRUST_PROXY_HOPS, default 1) or CIDRs (TRUST_PROXY_CIDRS, wins when set). */
+  trustProxy: number | string[];
+  trustCloudfrontHeader: boolean;
   adapters: Adapters;
   /** http role only. */
   ring?: TicketKeyring;
@@ -68,6 +76,10 @@ export function loadConfig(rawEnv: Env): AppConfig {
   return {
     role: d.WR_ROLE, port: d.PORT, host: d.HOST, databaseUrl: d.DATABASE_URL, redisUrl: d.REDIS_URL,
     nodeEnv: d.NODE_ENV, internalToken: d.INTERNAL_TOKEN, qid: 'main', adapters, ring, signer,
+    trustProxy: d.TRUST_PROXY_CIDRS
+      ? d.TRUST_PROXY_CIDRS.split(',').map((x) => x.trim()).filter(Boolean)
+      : d.TRUST_PROXY_HOPS,
+    trustCloudfrontHeader: d.TRUST_CLOUDFRONT_HEADER === 'true',
   };
 }
 

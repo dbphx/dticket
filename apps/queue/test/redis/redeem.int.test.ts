@@ -73,7 +73,7 @@ describe('redeem (§7.3 steps 1–12)', () => {
       expect(await store.redeem('c', 99, 'x')).toMatchObject({ code: 'WR_TICKET_EXPIRED' });
     }
     // an ADMITTED entry whose admission ran out counts as USED_UP
-    await h.putEntry('c2', { seq: 1, status: 'ADMITTED', jti: 'jc', admExp: Date.now() - 1, admJwt: 'j' });
+    await h.putEntry('c2', { seq: 1, status: 'ADMITTED', jti: 'jc', admExp: Date.now() - 60_000, admJwt: 'j' });
     expect(await store.redeem('c2', 1, 'x')).toMatchObject({ code: 'WR_TICKET_EXPIRED' });
     expect((await store.getEntry('c2'))?.status).toBe('USED_UP');
 
@@ -160,11 +160,11 @@ describe('redeem (§7.3 steps 1–12)', () => {
     await ctx.redis.hset(h.k.bucket1, { tokens: '0', ts: String(Date.now() - 3_600_000) });
     expect((await store.redeem('c1', 1, 'j1')).kind).toBe('RESERVED');
     expect((await store.redeem('c2', 2, 'j2')).kind).toBe('RESERVED');
-    expect(await store.redeem('c3', 3, 'j3')).toEqual({ kind: 'ERROR', code: 'WR_BUSY' });
+    expect(await store.redeem('c3', 3, 'j3')).toMatchObject({ kind: 'ERROR', code: 'WR_BUSY' });
     // effective rate 5/s → one token per 200 ms
     await new Promise((res) => setTimeout(res, 260));
     expect((await store.redeem('c3', 3, 'j3')).kind).toBe('RESERVED');
-    expect(await store.redeem('c4', 4, 'j4')).toEqual({ kind: 'ERROR', code: 'WR_BUSY' });
+    expect(await store.redeem('c4', 4, 'j4')).toMatchObject({ kind: 'ERROR', code: 'WR_BUSY' });
   });
 
   it('W9: hard pause does not consume redeemWindow (activeClock frozen)', async () => {
@@ -187,14 +187,14 @@ describe('redeem (§7.3 steps 1–12)', () => {
   it('429 retries never expire once first try is inside window', async () => {
     await setCfg({ state: 'ACTIVE', maxActive: 0 });
     await called('c1', 1, 0, 500_000);
-    expect(await store.redeem('c1', 1, 'j')).toEqual({ kind: 'ERROR', code: 'WR_BUSY' });
+    expect(await store.redeem('c1', 1, 'j')).toMatchObject({ kind: 'ERROR', code: 'WR_BUSY' });
     expect((await store.getEntry('c1'))?.firstTryAt).toBe(500_000);
     await h.setActiveClock(5_000_000);
-    expect(await store.redeem('c1', 1, 'j')).toEqual({ kind: 'ERROR', code: 'WR_BUSY' });
+    expect(await store.redeem('c1', 1, 'j')).toMatchObject({ kind: 'ERROR', code: 'WR_BUSY' });
     expect((await store.getEntry('c1'))?.firstTryAt).toBe(500_000);
     // also via an empty bucket (step 11)
     await h.patchCfg({ maxActive: 10, rate: 0, burst: 0 });
-    expect(await store.redeem('c1', 1, 'j')).toEqual({ kind: 'ERROR', code: 'WR_BUSY' });
+    expect(await store.redeem('c1', 1, 'j')).toMatchObject({ kind: 'ERROR', code: 'WR_BUSY' });
     await h.patchCfg({ rate: 70, burst: 140 });
     await ctx.redis.del(h.k.bucket1);
     expect(await store.redeem('c1', 1, 'j')).toMatchObject({ kind: 'RESERVED' });
@@ -209,15 +209,16 @@ describe('redeem (§7.3 steps 1–12)', () => {
     await ctx.redis.zadd(h.k.active, Date.now() - 1_000, 'old');
     expect((await store.redeem('c1', 1, 'j1')).kind).toBe('RESERVED');
     await h.putEntry('c2', { seq: 1, status: 'WAITING' });
-    expect(await store.redeem('c2', 1, 'j2')).toEqual({ kind: 'ERROR', code: 'WR_BUSY' });
+    expect(await store.redeem('c2', 1, 'j2')).toMatchObject({ kind: 'ERROR', code: 'WR_BUSY' });
   });
 
   it('redeem idempotent: second call returns same admJwt after commitAdmission', async () => {
     await called('c1', 1);
     const r = await store.redeem('c1', 1, 'j1');
     expect(r.kind).toBe('RESERVED');
-    // between reserve and commit: busy, nothing new reserved
-    expect(await store.redeem('c1', 1, 'j2')).toEqual({ kind: 'ERROR', code: 'WR_BUSY' });
+    // between reserve and commit: PENDING (HTTP settles it from PG), nothing new reserved
+    expect(await store.redeem('c1', 1, 'j2')).toEqual({ kind: 'PENDING', jti: 'j1', seq: 1, reservedAt: expect.any(Number) });
+    expect(await store.pendingAdmission('c1')).toEqual({ jti: 'j1', seq: 1, reservedAt: expect.any(Number) });
     await store.commitAdmission('c1', 'j1', 'jwt-1');
     expect(await store.redeem('c1', 1, 'j3')).toEqual({ kind: 'ADMITTED_EXISTING', admJwt: 'jwt-1' });
     expect(await store.redeem('c1', 1, 'j4')).toEqual({ kind: 'ADMITTED_EXISTING', admJwt: 'jwt-1' });
@@ -274,5 +275,26 @@ describe('redeem (§7.3 steps 1–12)', () => {
     expect(w.redeem429).toBe(1);
     const ttl = await ctx.redis.ttl(h.k.stats(s));
     expect(ttl === -2 || (ttl > 3500 && ttl <= 3600)).toBe(true);
+  });
+
+  it('Task 9 fix: meta reports a newly set firstTryAt and the ADMITTED → USED_UP flip', async () => {
+    await called('c1', 1, 0, 5_000);
+    await ctx.redis.hset(h.k.bucket1, 'tokens', '0', 'ts', String(Date.now() + 60_000));
+    expect(await store.redeem('c1', 1, 'j1')).toEqual({ kind: 'ERROR', code: 'WR_BUSY', firstTryAt: 5_000 });
+    expect(await store.redeem('c1', 1, 'j1')).toEqual({ kind: 'ERROR', code: 'WR_BUSY' });
+    await h.putEntry('c2', { seq: 1, status: 'ADMITTED', jti: 'old', admExp: Date.now() - 60_000, admJwt: 'jwt' });
+    expect(await store.redeem('c2', 1, 'x')).toEqual({ kind: 'ERROR', code: 'WR_TICKET_EXPIRED', usedUp: true });
+  });
+
+  it('Task 9 fix: settleAdmission swaps the reservation for the PG admission, only while it is current', async () => {
+    await called('c1', 1);
+    expect((await store.redeem('c1', 1, 'res')).kind).toBe('RESERVED');
+    const exp = Date.now() + 500_000;
+    expect(await store.settleAdmission('c1', 'other', { jti: 'pg', expMs: exp, token: 't' })).toBe(false);
+    expect(await store.settleAdmission('c1', 'res', { jti: 'pg', expMs: exp, token: 't' })).toBe(true);
+    expect(await ctx.redis.zrange(h.k.active, 0, -1)).toEqual(['pg']);
+    expect(await store.getEntry('c1')).toMatchObject({ status: 'ADMITTED', jti: 'pg', admExp: exp, admJwt: 't' });
+    expect(await store.pendingAdmission('c1')).toBeNull();
+    expect(await store.commitAdmission('c1', 'res', 'x')).toBe(false);
   });
 });

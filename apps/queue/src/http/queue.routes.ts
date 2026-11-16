@@ -18,7 +18,7 @@ export class QueueRoutes {
   @HttpCode(200)
   async join(@Req() req: FastifyRequest, @Res({ passthrough: true }) reply: FastifyReply, @Body() body: unknown) {
     const cfg = await this.svc.requireCfg();
-    const who = await authenticate(this.d.adapters.accessToken, req);
+    const who = await authenticate(this.d.adapters.accessToken, req, this.d);
     const r = await this.svc.join(cfg, who, obj(body));
     reply.header('set-cookie', ticketCookie(r.ticket));
     return r;
@@ -28,7 +28,7 @@ export class QueueRoutes {
   @HttpCode(200)
   async redeem(@Req() req: FastifyRequest, @Res({ passthrough: true }) reply: FastifyReply, @Body() body: unknown) {
     const cfg = await this.svc.requireCfg();
-    const who = await authenticate(this.d.adapters.accessToken, req);
+    const who = await authenticate(this.d.adapters.accessToken, req, this.d);
     const r = await this.svc.redeem(cfg, who, obj(body));
     reply.header('set-cookie', admissionCookie(r.admission, (r.expiresAtMs - Date.now()) / 1000));
     return { admission: r.admission, expiresAt: new Date(r.expiresAtMs).toISOString() };
@@ -37,7 +37,7 @@ export class QueueRoutes {
   @Get('me')
   async me(@Req() req: FastifyRequest, @Res({ passthrough: true }) reply: FastifyReply) {
     const cfg = await this.svc.requireCfg();
-    const who = await authenticate(this.d.adapters.accessToken, req);
+    const who = await authenticate(this.d.adapters.accessToken, req, this.d);
     const r = await this.svc.me(cfg, who, [cookie(req, 'dt_wrt'), req.headers['x-queue-ticket']]);
     reply.header('set-cookie', ticketCookie(r.ticket));
     return r;
@@ -47,7 +47,7 @@ export class QueueRoutes {
   @HttpCode(204)
   async leave(@Req() req: FastifyRequest): Promise<void> {
     const cfg = await this.svc.requireCfg();
-    const who = await authenticate(this.d.adapters.accessToken, req);
+    const who = await authenticate(this.d.adapters.accessToken, req, this.d);
     await this.svc.leave(cfg, who);
   }
 }

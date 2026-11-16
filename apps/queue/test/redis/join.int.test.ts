@@ -128,7 +128,7 @@ describe('join (§7.2 step 5)', () => {
       kind: 'ADMITTED',
       entry: { seq: 3, status: 'ADMITTED', firstTryAt: null, jti: 'j', admExp: exp, admJwt: 'jwt', holdsUsed: 0 },
     });
-    await h.putEntry('c2', { seq: 4, status: 'ADMITTED', jti: 'k', admExp: Date.now() - 1, admJwt: 'jwt' });
+    await h.putEntry('c2', { seq: 4, status: 'ADMITTED', jti: 'k', admExp: Date.now() - 60_000, admJwt: 'jwt' });
     const r = await store.join('c2', 4);
     expect(r).toMatchObject({ kind: 'NEW', entry: { seq: 1, status: 'WAITING', jti: null } });
   });

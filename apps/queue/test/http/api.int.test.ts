@@ -149,7 +149,7 @@ describe('POST /wr/v1/join (§7.2)', () => {
     expect(cookieOf(r, 'dt_wrt')).toBe(`dt_wrt=${b.ticket}; Secure; SameSite=Lax; Path=/wr`);
     // the NEW entry is queued for waiting_room_ticket with IP + device hash
     await a.writer.flush();
-    expect(await e.repo.ticket(sid, t.cid)).toMatchObject({ seq: entry.seq, status: 'WAITING', clientIp: '203.0.113.9', deviceHash: 'dh-1' });
+    expect(await e.repo.ticket(sid, t.cid)).toMatchObject({ seq: entry.seq, status: 'WAITING', clientIp: '10.0.0.1', deviceHash: 'dh-1' });
   });
 
   it('join in PREQUEUE returns PRE with seq null', async () => {
@@ -188,11 +188,12 @@ describe('POST /wr/v1/join (§7.2)', () => {
     expect(r.json().error.code).toBe('WR_RECOVERING');
   });
 
-  it('ADMITTED but JWT not committed yet → 429 WR_BUSY with retryAfterMs 500–1000 (never a null token)', async () => {
+  it('ADMITTED but JWT not committed yet → 429 WR_BUSY with retryAfterMs 500–1000 (never a null token), while the reservation is in flight', async () => {
     await seed(e);
     a = await makeApp(e);
     const t = await token(e);
     await e.h.putEntry(t.cid, { seq: 3, status: 'ADMITTED', jti: randomUUID(), admExp: Date.now() + 600_000, admJwt: null });
+    await e.r.redis.hset(e.h.k.entry(t.cid), 'resAt', String(Date.now())); // reserved just now, no PG row yet
     const r = await join(t.auth);
     expect(r.statusCode).toBe(429);
     const err = r.json().error;

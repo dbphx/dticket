@@ -3,7 +3,7 @@ import { decodeJwt } from 'jose';
 import { v7 as uuidv7 } from 'uuid';
 import { retryAfterMs, signTicket, verifyTicket, wrKeys, type TicketPayload, type WrState } from '@dticket/wr-core';
 import type { Logger } from '../controller/tick.js';
-import type { Entry, RedeemOutcome, WrCfg } from '../redis/store.js';
+import type { Entry, PendingAdmission, RedeemOutcome, WrCfg } from '../redis/store.js';
 import { recovering, wrError, ApiError } from './api-error.js';
 import { BacklogEstimator } from './backlog.js';
 import { consoleLog, type HttpDeps } from './deps.js';
@@ -13,6 +13,17 @@ export const POLL_AFTER_MS = 3000;
 const JOIN_LIMIT = 5;          // per account per minute (§7.2 step 1)
 const JOIN_WINDOW_S = 60;
 const MAX_TICKET_LEN = 2048;
+/** A reservation without a committed JWT older than this is stranded (its request died), not in flight. */
+const STRANDED_AFTER_MS = 5_000;
+const COMMIT_ATTEMPTS = 3;
+const COMMIT_BACKOFF_MS = [50, 150];
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** WR_BUSY for a reservation still in flight: retry in 0.5–1 s. */
+const inFlightBusy = () => wrError('WR_BUSY', { retryAfterMs: 500 + Math.floor(Math.random() * 501) }, { retryAfterS: 1 });
+
+/** settle(): the admission PG holds, or what happened to the reservation instead. */
+type Settled = RedeemResult | 'ROLLED_BACK' | 'IN_FLIGHT';
 
 export interface EntryView {
   ticket: string;
@@ -101,20 +112,31 @@ export class QueueService {
       out = await this.d.store.join(who.cid, restored ? t!.seq : null);
     }
 
+    // reserved by a redeem whose JWT is not committed: settle it from PG; never hand out a null token
+    if (out.kind === 'ADMITTED' && !out.entry.admJwt) {
+      const p = await this.d.store.pendingAdmission(who.cid);
+      const r: Settled = p ? await this.settle(cfg, who, p) : 'IN_FLIGHT';
+      if (r === 'IN_FLIGHT') throw inFlightBusy();
+      if (r !== 'ROLLED_BACK') {
+        return {
+          ticket: this.signTicketFor(cfg, who.cid, out.entry.seq), status: 'ADMITTED', seq: out.entry.seq,
+          admission: r.admission, pollAfterMs: POLL_AFTER_MS,
+        };
+      }
+      // stranded reservation rolled back: the customer is WAITING on the same number again
+      out = await this.d.store.join(who.cid, out.entry.seq);
+      if (out.kind === 'ADMITTED' && !out.entry.admJwt) throw inFlightBusy();
+    }
+
     switch (out.kind) {
       case 'STATE': throw stateError(out.state);
       case 'REVOKED': throw wrError('WR_REVOKED');
       case 'CEILING_REACHED': throw recovering();
       case 'NEED_PG_RESTORE': throw recovering(); // a concurrent writer removed e:{cid} again
       case 'ADMITTED':
-        // reserved by a redeem whose JWT is not committed yet: never hand out a null token
-        if (!out.entry.admJwt) {
-          const ms = 500 + Math.floor(Math.random() * 501);
-          throw wrError('WR_BUSY', { retryAfterMs: ms }, { retryAfterS: 1 });
-        }
         break;
       case 'NEW':
-        this.enqueue(cfg, who, out.entry, true);
+        this.enqueue(cfg, who, out.entry);
         break;
       case 'EXISTING':
         break;
@@ -146,20 +168,77 @@ export class QueueService {
       && !(await this.d.adapters.turnstile.verify(asString(body.turnstileToken), 'wr-redeem', who.ip ?? ''))) {
       throw wrError('BOT_CHECK_FAILED');
     }
+    return this.redeemOnce(cfg, who, t, false);
+  }
+
+  private async redeemOnce(cfg: WrCfg, who: Caller, t: TicketPayload, healed: boolean): Promise<RedeemResult> {
     const jti = uuidv7();
     // seq 0 is never issued: a pre-queue ticket after opening gets WR_TICKET_STALE with the right one
     const out = await this.d.store.redeem(who.cid, t.seq ?? 0, jti);
+    // §9.1: a newly set firstTryAt (or the USED_UP flip) must reach PG whatever the outcome, or a Redis
+    // loss would restart the customer's redeem window
+    if (out.firstTryAt !== undefined || out.usedUp) {
+      const e = await this.d.store.getEntry(who.cid);
+      if (e) this.enqueue(cfg, who, e);
+    }
     switch (out.kind) {
       case 'ADMITTED_EXISTING': {
         const e = await this.d.store.getEntry(who.cid);
         const exp = e?.admJwt === out.admJwt && e.admExp ? e.admExp : (decodeJwt(out.admJwt).exp ?? 0) * 1000;
         return { admission: out.admJwt, expiresAtMs: exp };
       }
+      case 'PENDING': {
+        const r = await this.settle(cfg, who, out);
+        if (r === 'IN_FLIGHT') throw inFlightBusy();
+        if (r !== 'ROLLED_BACK') return r;
+        // stranded reservation undone (firstTryAt kept): redeem again, once
+        if (healed) throw inFlightBusy();
+        return this.redeemOnce(cfg, who, t, true);
+      }
       case 'RESERVED':
         return this.issueAdmission(cfg, who, t.seq as number, out.jti, out.exp);
       case 'ERROR':
         throw await this.redeemError(cfg, who, out);
     }
+  }
+
+  /**
+   * Review fix 1(b)/2: a reservation whose JWT never reached Redis. PG is the truth:
+   * - a row for (session, customer, seq) exists → the entry takes its jti/exp/token (jti swapped in `active`
+   *   when it differs, e.g. an earlier attempt's INSERT committed) and the token is returned;
+   * - no row and the reservation is older than 5 s → its request died: roll it back (firstTryAt stays);
+   * - no row, younger → still in flight.
+   * Never marks anything revoked or released in PG.
+   */
+  private async settle(cfg: WrCfg, who: Caller, p: PendingAdmission): Promise<Settled> {
+    let row;
+    try {
+      row = await this.d.repo.admissionForSeq(cfg.sessionId, who.cid, p.seq);
+    } catch (err) {
+      this.log.warn('settle: PG lookup failed', { err });
+      throw recovering();
+    }
+    if (!row) {
+      if (Date.now() - p.reservedAt < STRANDED_AFTER_MS) return 'IN_FLIGHT';
+      await this.d.store.rollbackAdmission(who.cid, p.jti);
+      this.log.warn('settle: stranded reservation rolled back', { cid: who.cid, jti: p.jti });
+      return 'ROLLED_BACK';
+    }
+    if (row.revokedAt) throw wrError('WR_REVOKED');
+    const expMs = row.expiresAt.getTime();
+    if (!(await this.d.store.settleAdmission(who.cid, p.jti, { jti: row.jti, expMs, token: row.token }))) {
+      // someone else moved the entry on: answer from what it holds now
+      const e = await this.d.store.getEntry(who.cid);
+      if (e?.status === 'REVOKED' || (await this.d.store.cidRevoked(who.cid))) throw wrError('WR_REVOKED');
+      if (e?.status === 'ADMITTED' && e.admJwt && e.admExp) return { admission: e.admJwt, expiresAtMs: e.admExp };
+      throw recovering();
+    }
+    this.log.warn('settle: admission settled from PG', { cid: who.cid, reserved: p.jti, jti: row.jti });
+    const e = await this.d.store.getEntry(who.cid);
+    if (e) this.enqueue(cfg, who, e);
+    // the seq's admission already ran out: the number is used up (the next redeem flips it to USED_UP)
+    if (expMs <= Date.now()) throw wrError('WR_TICKET_EXPIRED', { reason: 'USED_UP' });
+    return { admission: row.token, expiresAtMs: expMs };
   }
 
   /** Sign, INSERT synchronously, then commit the JWT to Redis. Sign/insert failure → rollback + 503. */
@@ -175,19 +254,51 @@ export class QueueService {
         redeemedAt: new Date(), expiresAt: new Date(expMs), holdsUsed: 0, releasedAt: null, revokedAt: null,
       });
     } catch (err) {
-      this.log.error('redeem: admission sign/insert failed; rolling back', { err, jti });
+      // Ambiguous: the INSERT may have committed (lost reply), or an earlier attempt's row holds this seq
+      // (23505). If PG has an admission for the seq, adopt it; otherwise undo the reservation.
+      this.log.error('redeem: admission sign/insert failed', { err, jti });
+      const r = await this.settle(cfg, who, { jti, seq, reservedAt: Date.now() }).catch((e: unknown) => {
+        if (e instanceof ApiError && e.code !== 'WR_RECOVERING') throw e;
+        return 'IN_FLIGHT' as const;
+      });
+      if (r !== 'IN_FLIGHT' && r !== 'ROLLED_BACK') return r;
       try {
         await this.d.store.rollbackAdmission(who.cid, jti);
       } catch (rbErr) {
-        // the reservation stays until admExp; join/redeem answer WR_BUSY meanwhile
+        // the reservation stays; the next join/redeem settles it (stranded after 5 s)
         this.log.error('redeem: rollback failed', { err: rbErr, jti });
       }
       throw recovering();
     }
-    await this.d.store.commitAdmission(who.cid, jti, jwt);
+    await this.commitWithRetry(who, jti, jwt);
     const e = await this.d.store.getEntry(who.cid);
-    this.enqueue(cfg, who, e ?? { seq, status: 'ADMITTED', firstTryAt: null, jti, admExp: expMs, admJwt: jwt, holdsUsed: 0 }, false);
+    this.enqueue(cfg, who, e ?? { seq, status: 'ADMITTED', firstTryAt: null, jti, admExp: expMs, admJwt: jwt, holdsUsed: 0 });
     return { admission: jwt, expiresAtMs: expMs };
+  }
+
+  /**
+   * The PG row exists, so a failure here must not roll back: retry, then 503 (the next join/redeem settles
+   * the entry from PG). false from Lua = the reservation is gone (revoked meanwhile, or settled elsewhere).
+   */
+  private async commitWithRetry(who: Caller, jti: string, jwt: string): Promise<void> {
+    let ok = false;
+    for (let i = 0; ; i++) {
+      try {
+        ok = await this.d.store.commitAdmission(who.cid, jti, jwt);
+        break;
+      } catch (err) {
+        if (i + 1 >= COMMIT_ATTEMPTS) {
+          this.log.error('redeem: commitAdmission failed; left for self-heal', { err, jti });
+          throw recovering();
+        }
+        await sleep(COMMIT_BACKOFF_MS[i] ?? 150);
+      }
+    }
+    if (ok) return;
+    const e = await this.d.store.getEntry(who.cid);
+    if (e?.status === 'REVOKED' || (await this.d.store.cidRevoked(who.cid))) throw wrError('WR_REVOKED');
+    if (e?.status === 'ADMITTED' && e.jti === jti && e.admJwt === jwt) return;
+    throw recovering();
   }
 
   private async redeemError(cfg: WrCfg, who: Caller, out: Extract<RedeemOutcome, { kind: 'ERROR' }>): Promise<ApiError> {
@@ -211,7 +322,7 @@ export class QueueService {
       case 'WR_TICKET_EXPIRED': {
         if (typeof details.reason === 'string') return wrError('WR_TICKET_EXPIRED', { reason: details.reason });
         const e = await this.d.store.getEntry(who.cid);
-        if (e?.status === 'EXPIRED') this.enqueue(cfg, who, e, false);
+        if (e?.status === 'EXPIRED') this.enqueue(cfg, who, e);
         return wrError('WR_TICKET_EXPIRED', { reason: e?.status ?? 'NO_ENTRY' });
       }
       default:
@@ -242,7 +353,7 @@ export class QueueService {
   async leave(cfg: WrCfg, who: Caller): Promise<void> {
     if (!(await this.d.store.leave(who.cid))) return;
     const e = await this.d.store.getEntry(who.cid);
-    if (e) this.enqueue(cfg, who, e, false);
+    if (e) this.enqueue(cfg, who, e);
   }
 
   // ---------- helpers ----------
@@ -258,7 +369,7 @@ export class QueueService {
   }
 
   /** Ruling 8: every entry change goes to waiting_room_ticket; a full buffer → 503. */
-  private enqueue(cfg: WrCfg, who: Caller, e: Entry, joined: boolean): void {
+  private enqueue(cfg: WrCfg, who: Caller, e: Entry): void {
     const now = new Date();
     try {
       this.d.writer.enqueue(cfg.sessionId, {
@@ -267,7 +378,7 @@ export class QueueService {
         joinedAt: now, updatedAt: now, clientIp: who.ip, deviceHash: who.deviceHash,
       });
     } catch (err) {
-      this.log.error('ticket writer enqueue failed', { err, joined });
+      this.log.error('ticket writer enqueue failed', { err });
       throw recovering();
     }
   }

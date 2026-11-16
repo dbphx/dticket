@@ -1,11 +1,21 @@
 -- redeem (spec 06 §7.3 steps 1–12). Step order matters.
 -- KEYS: 1 cfg, 2 e:{cid}, 3 rvc:{cid}, 4 serving, 5 activeClock, 6 passed, 7 active, 8 bucket1
 -- ARGV: 1 ticketSeq, 2 jti, 3 key prefix
--- Reply: {'ADMITTED_EXISTING', admJwt} | {'RESERVED', jti, exp} | {'ERROR', code[, detailsJson]}
+-- Reply (last element is always metaJson):
+--   {'ADMITTED_EXISTING', admJwt, meta} | {'RESERVED', jti, exp, meta}
+-- | {'PENDING', jti, reservedAtMs, seq, meta}   (reserved, JWT never committed: HTTP self-heals)
+-- | {'ERROR', code, detailsJson or '', meta}
+-- meta: {firstTryAt = '<clock>'} when step 9 set it now, {usedUp = 1} when step 2 flipped to USED_UP.
+-- HTTP persists both to waiting_room_ticket whatever the outcome (§7.3, §9.1).
+
+local meta = {}
+local function out(t)
+  t[#t + 1] = cjson.encode(meta)
+  return t
+end
 
 local function err(code, details)
-  if details then return { 'ERROR', code, cjson.encode(details) } end
-  return { 'ERROR', code }
+  return out({ 'ERROR', code, details and cjson.encode(details) or '' })
 end
 
 if redis.call('EXISTS', KEYS[1]) == 0 then return err('WR_RECOVERING') end
@@ -28,14 +38,18 @@ if not e then return err('WR_TICKET_EXPIRED', { reason = 'NO_ENTRY' }) end
 if e.status == 'ADMITTED' then
   local exp = tonumber(e.admExp)
   if exp and exp > now then
-    -- reserved but JWT not committed yet: caller retries
-    if e.admJwt == '' then return err('WR_BUSY') end
-    return { 'ADMITTED_EXISTING', e.admJwt }
+    -- reserved but JWT not committed (in flight, or stranded by a crash): HTTP settles it from PG
+    if e.admJwt == '' then
+      local r = redis.call('HMGET', ekey, 'resAt', 'updatedAt')
+      return out({ 'PENDING', e.jti, r[1] or r[2] or '0', e.seq })
+    end
+    return out({ 'ADMITTED_EXISTING', e.admJwt })
   end
   -- admission ran out → USED_UP
   redis.call('HSET', ekey, 'status', 'USED_UP')
   touch(ekey)
   e.status = 'USED_UP'
+  meta.usedUp = 1
 end
 
 -- 3. finished numbers
@@ -76,6 +90,7 @@ end
 if e.firstTryAt == '' then
   redis.call('HSET', ekey, 'firstTryAt', int_str(clock))
   touch(ekey)
+  meta.firstTryAt = int_str(clock)
 end
 
 -- 10. checkout full (expired admissions do not count)
@@ -101,7 +116,8 @@ redis.call('HSET', KEYS[8], 'tokens', tostring(tokens - 1), 'ts', int_str(now))
 -- 12. reserve: ADMITTED without JWT until commitAdmission
 local exp = int_str(now + tonumber(c[7]) * 1000)
 redis.call('ZADD', KEYS[7], exp, ARGV[2])
-redis.call('HSET', ekey, 'status', 'ADMITTED', 'jti', ARGV[2], 'admExp', exp, 'admJwt', '', 'holdsUsed', '0')
+redis.call('HSET', ekey, 'status', 'ADMITTED', 'jti', ARGV[2], 'admExp', exp, 'admJwt', '', 'holdsUsed', '0',
+  'resAt', int_str(now))
 touch(ekey)
 bump(ARGV[3], 'redeems', 1)
-return { 'RESERVED', ARGV[2], exp }
+return out({ 'RESERVED', ARGV[2], exp })

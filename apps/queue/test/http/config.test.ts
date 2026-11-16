@@ -59,4 +59,13 @@ describe('loadConfig', () => {
     expect(() => loadConfig(env)).toThrow(/INTERNAL_TOKEN/);
     expect(() => loadConfig({ ...env, INTERNAL_TOKEN: 'x'.repeat(32) })).toThrow(/mock/);
   });
+
+  it('trusted proxy: 1 hop by default, CIDRs win, CloudFront header opt-in', () => {
+    const env = { DATABASE_URL: base.DATABASE_URL, REDIS_URL: base.REDIS_URL, WR_ROLE: 'controller' };
+    expect(loadConfig(env)).toMatchObject({ trustProxy: 1, trustCloudfrontHeader: false });
+    expect(loadConfig({ ...env, TRUST_PROXY_HOPS: '2' }).trustProxy).toBe(2);
+    expect(loadConfig({ ...env, TRUST_PROXY_CIDRS: '10.0.0.0/8, 172.16.0.0/12' }).trustProxy).toEqual(['10.0.0.0/8', '172.16.0.0/12']);
+    expect(loadConfig({ ...env, TRUST_CLOUDFRONT_HEADER: 'true' }).trustCloudfrontHeader).toBe(true);
+    expect(() => loadConfig({ ...env, TRUST_CLOUDFRONT_HEADER: 'yes' })).toThrow(/TRUST_CLOUDFRONT_HEADER/);
+  });
 });

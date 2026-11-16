@@ -26,6 +26,13 @@ export interface HttpDeps {
   /** Field name in `wr:{qid}:writerLag`. */
   instanceId: string;
   qid: 'main';
+  /**
+   * Fastify trustProxy: hops (default 1 = the local nginx / one ALB) or trusted proxy CIDRs. The client IP
+   * is req.ip, i.e. the address the trusted proxy appended, never a client-supplied X-Forwarded-For entry.
+   */
+  trustProxy?: number | string[];
+  /** Prefer CloudFront-Viewer-Address (only behind CloudFront, which overwrites it). */
+  trustCloudfrontHeader?: boolean;
   /** Default 5 000. */
   writerLagIntervalMs?: number;
   log?: Logger;
