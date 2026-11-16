@@ -125,13 +125,12 @@ describe('global bucket2', () => {
   it('refills at holdRate/s with capacity holdRate; empty → INVENTORY_BUSY, counted as hold503', async () => {
     const sid = await seedLive(e);
     const v = valveOf({ limits: { holdBudget: 6, holdRate: 5 } });
-    const results: string[] = [];
-    for (let i = 0; i < 8; i++) {
-      const a = await admit(e, { sessionId: sid });
-      results.push(await v.check(a.cid, a.jti).then(() => 'OK', (err: { code: string }) => err.code));
-    }
+    // all admissions first, then the 8 checks at once: slow setup between checks must not refill the bucket
+    const adms = [];
+    for (let i = 0; i < 8; i++) adms.push(await admit(e, { sessionId: sid }));
+    const results = await Promise.all(adms.map((a) => v.check(a.cid, a.jti).then(() => 'OK', (err: { code: string }) => err.code)));
     expect(results.filter((r) => r === 'OK')).toHaveLength(5);
-    expect(results.slice(5)).toEqual(['INVENTORY_BUSY', 'INVENTORY_BUSY', 'INVENTORY_BUSY']);
+    expect(results.filter((r) => r === 'INVENTORY_BUSY')).toHaveLength(3);
     expect(await statsSum('hold503')).toBe(3);
     await sleep(450); // 5/s → 2 tokens back
     const later = await admit(e, { sessionId: sid });

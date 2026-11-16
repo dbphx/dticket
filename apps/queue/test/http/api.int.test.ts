@@ -475,9 +475,14 @@ describe('GET /wr/v1/status (§7.1) and jwks', () => {
     // every origin hit is counted
     const sec = Math.floor(Date.now() / 1000);
     let n = 0;
-    for (const s of [sec - 1, sec]) n += Number((await e.r.redis.hget(e.h.k.stats(s), 'statusOrigin')) ?? 0);
+    let counted: number | null = null; // the second that holds the count (the hit may land in sec − 1)
+    for (const s of [sec - 1, sec]) {
+      const v = Number((await e.r.redis.hget(e.h.k.stats(s), 'statusOrigin')) ?? 0);
+      n += v;
+      if (v > 0) counted = s;
+    }
     expect(n).toBe(1);
-    expect(await e.r.redis.ttl(e.h.k.stats(sec))).toBeGreaterThan(3000);
+    expect(await e.r.redis.ttl(e.h.k.stats(counted!))).toBeGreaterThan(3000);
   });
 
   it('no live session → OFF status (with cache header); session but no status key → 503', async () => {

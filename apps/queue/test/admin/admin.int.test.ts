@@ -195,14 +195,19 @@ describe('actions', () => {
   });
 
   it('open-prequeue / open pull prequeueAt / opensAt forward to now', async () => {
+    // the stamps are Redis TIME (AdminService.redisNow): compare on that clock, not this host's
+    const redisNow = async () => {
+      const [sec, us] = await e.r.redis.time();
+      return Number(sec) * 1000 + Math.floor(Number(us) / 1000);
+    };
     const s = await create();
-    const t0 = Date.now();
+    const t0 = await redisNow();
     await action(s.id, 'open-prequeue');
-    expect((await pgSession(s.id)).prequeue_at.getTime()).toBeLessThanOrEqual(Date.now());
+    expect((await pgSession(s.id)).prequeue_at.getTime()).toBeLessThanOrEqual(await redisNow());
     await action(s.id, 'open');
     const row = await pgSession(s.id);
-    expect(row.opens_at.getTime()).toBeGreaterThanOrEqual(t0 - 1000);
-    expect(row.opens_at.getTime()).toBeLessThanOrEqual(Date.now());
+    expect(row.opens_at.getTime()).toBeGreaterThanOrEqual(t0);
+    expect(row.opens_at.getTime()).toBeLessThanOrEqual(await redisNow());
   });
 
   it('end with queued users requires force and reason', async () => {
