@@ -1,8 +1,10 @@
 // §7.9 steps 2–4 (W13): token, verify, revocation; plus OFF pass-through and the Redis-down fallbacks.
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { createAdmissionGuard, type GuardDeps } from '../src/index.js';
-import { SignJWT } from 'jose';
+import type { AddressInfo } from 'node:net';
+import Fastify from 'fastify';
+import { AdmissionVerifier, createAdmissionGuard, type GuardDeps } from '../src/index.js';
+import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { admit, deadRedis, k, killableRedis, rejects, reset, seedLive, startEnv, startIssuer, stopEnv, type Env } from './env.js';
 
 let e: Env;
@@ -262,5 +264,64 @@ describe('fix 3: JWKS last good', () => {
     const hsJson = await new SignJWT(claims).setProtectedHeader({ alg: 'HS256', kid: 'wra-1' })
       .sign(new TextEncoder().encode(JSON.stringify(e.issuer.publicJwk)));
     await rejects(() => g(req(a.cid, hsJson)), 'ADMISSION_INVALID');
+  });
+});
+
+describe('M3: token errors never pin the verifier to a stale JWKS', () => {
+  /** JWKS server whose key set can rotate and which can answer 500 ("down"). */
+  async function rotatingIssuer() {
+    const pair = async (kid: string) => {
+      const { privateKey, publicKey } = await generateKeyPair('EdDSA', { crv: 'Ed25519', extractable: true });
+      return { kid, privateKey, jwk: { ...(await exportJWK(publicKey)), kid, alg: 'EdDSA', use: 'sig' } };
+    };
+    const keys = [await pair('wra-1')];
+    const st = { down: false };
+    const server = Fastify();
+    server.get('/jwks', async (_req, reply) => (st.down ? reply.code(500).send('down') : { keys: keys.map((x) => x.jwk) }));
+    await server.listen({ port: 0, host: '127.0.0.1' });
+    const url = `http://127.0.0.1:${(server.server.address() as AddressInfo).port}/jwks`;
+    const sign = async (kid: string, header: Record<string, unknown> = {}) => {
+      const key = keys.find((x) => x.kid === kid)!;
+      const now = Math.floor(Date.now() / 1000);
+      return new SignJWT({ ep: 7, qid: 'main', seq: 1 }).setProtectedHeader({ alg: 'EdDSA', kid, ...header })
+        .setIssuer('dticket-wr').setAudience('dticket-api').setSubject(randomUUID()).setJti(randomUUID())
+        .setIssuedAt(now).setNotBefore(now).setExpirationTime(now + 900)
+        // the signer may declare any crit extension; the verifier does not know it
+        .sign(key.privateKey, { crit: Object.fromEntries(((header.crit as string[] | undefined) ?? []).map((c) => [c, true])) });
+    };
+    return { server, url, st, sign, rotate: async (kid: string) => { keys.push(await pair(kid)); } };
+  }
+  const failedAt = (v: AdmissionVerifier) => (v as unknown as { remoteFailedAt: number }).remoteFailedAt;
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  it('a token with an unknown crit header → ADMISSION_INVALID, and it does not count as a JWKS failure', async () => {
+    const iss = await rotatingIssuer();
+    try {
+      const v = new AdmissionVerifier({ jwksUrl: iss.url });
+      await v.verify(await iss.sign('wra-1')); // JWKS fetched
+      const before = failedAt(v);
+      const crit = await iss.sign('wra-1', { crit: ['x-dticket-unknown'], 'x-dticket-unknown': 1 });
+      await rejects(() => v.verify(crit), 'ADMISSION_INVALID');
+      expect(failedAt(v)).toBe(before);
+    } finally {
+      await iss.server.close();
+    }
+  });
+
+  it('after an earlier JWKS outage, a token with a new kid (key rotation) still verifies', async () => {
+    const iss = await rotatingIssuer();
+    try {
+      const v = new AdmissionVerifier({ jwksUrl: iss.url, jwksCacheMaxAgeMs: 50 });
+      await v.verify(await iss.sign('wra-1'));
+      iss.st.down = true;
+      await sleep(80); // past cacheMaxAge: the refetch gets a 500
+      await v.verify(await iss.sign('wra-1')); // passes on the last good set; remoteFailedAt set
+      expect(failedAt(v)).toBeGreaterThan(0);
+      iss.st.down = false;
+      await iss.rotate('wra-2');
+      await v.verify(await iss.sign('wra-2')); // within the 5 s backoff: local set misses the kid → remote once
+    } finally {
+      await iss.server.close();
+    }
   });
 });

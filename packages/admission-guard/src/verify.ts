@@ -40,18 +40,23 @@ export function parseCookies(header: HeaderValue): Record<string, string> {
   return out;
 }
 
-/** Token problems (M1). Anything else (fetch failure, timeout, non-200, bad JWKS) is infrastructure. */
-const TOKEN_INVALID_CODES = new Set([
-  'ERR_JWT_CLAIM_VALIDATION_FAILED', 'ERR_JWS_SIGNATURE_VERIFICATION_FAILED', 'ERR_JWS_INVALID', 'ERR_JWT_INVALID',
-  'ERR_JOSE_ALG_NOT_ALLOWED', 'ERR_JWKS_NO_MATCHING_KEY',
-]);
+/**
+ * M3: the JWKS fetch failing (timeout, unparsable set, non-200 / bad JSON = ERR_JOSE_GENERIC, raised only by
+ * the JWKS fetch). Only these, Node system errors (code not starting `ERR_J`) and code-less errors count as
+ * infrastructure; every other jose error (ERR_JWT_* / ERR_JWS_* / ERR_JWE_* / ERR_JOSE_* / ERR_JWKS_*) is
+ * about the token and must never move the verifier onto the last good set (a forged token could pin it).
+ */
+const INFRA_CODES = new Set(['ERR_JWKS_TIMEOUT', 'ERR_JWKS_INVALID', 'ERR_JOSE_GENERIC']);
 
 type Outcome = 'expired' | 'invalid' | 'infra';
 function classify(err: unknown): Outcome {
-  const code = (err as { code?: unknown }).code;
+  const code = (err as { code?: unknown } | null)?.code;
   if (code === 'ERR_JWT_EXPIRED') return 'expired';
-  return typeof code === 'string' && TOKEN_INVALID_CODES.has(code) ? 'invalid' : 'infra';
+  if (typeof code !== 'string' || INFRA_CODES.has(code) || !code.startsWith('ERR_J')) return 'infra';
+  return 'invalid';
 }
+
+const noMatchingKey = (err: unknown) => (err as { code?: unknown } | null)?.code === 'ERR_JWKS_NO_MATCHING_KEY';
 
 /** A JWKS refetch failed this recently → go straight to the last good set (no per-request fetch timeout). */
 const REMOTE_BACKOFF_MS = 5_000;
@@ -83,25 +88,23 @@ export class AdmissionVerifier {
   }
 
   async verify(token: string): Promise<VerifiedAdmission> {
-    const viaLocal = this.lastGood() && Date.now() - this.remoteFailedAt < REMOTE_BACKOFF_MS;
+    const viaLocal = this.lastGood() !== null && this.clock() - this.remoteFailedAt < REMOTE_BACKOFF_MS;
     let payload: JWTPayload;
     try {
       payload = await this.attempt(token, viaLocal ? this.lastGood()! : this.jwks);
     } catch (err) {
-      const c = classify(err);
-      if (c === 'expired') throw new WrError('ADMISSION_EXPIRED');
-      if (c === 'invalid') throw new WrError('ADMISSION_INVALID');
-      this.log.warn('admission guard: JWKS / verification infrastructure failure', { err: String(err), viaLocal });
-      if (!viaLocal) this.remoteFailedAt = Date.now();
-      const last = viaLocal ? null : this.lastGood();
-      if (!last) throw new WrError('INVENTORY_BUSY', { retryAfterS: 1 });
-      try {
-        payload = await this.attempt(token, last);
-      } catch (err2) {
-        const c2 = classify(err2);
-        if (c2 === 'expired') throw new WrError('ADMISSION_EXPIRED');
-        if (c2 === 'invalid') throw new WrError('ADMISSION_INVALID');
-        throw new WrError('INVENTORY_BUSY', { retryAfterS: 1 });
+      // M3: the last good set may predate a key rotation: an unknown kid gets one try against the remote set
+      if (viaLocal && noMatchingKey(err)) {
+        payload = await this.remoteRetry(token);
+      } else {
+        const c = classify(err);
+        if (c === 'expired') throw new WrError('ADMISSION_EXPIRED');
+        if (c === 'invalid') throw new WrError('ADMISSION_INVALID');
+        this.log.warn('admission guard: JWKS / verification infrastructure failure', { err: String(err), viaLocal });
+        if (!viaLocal) this.remoteFailedAt = this.clock();
+        const last = viaLocal ? null : this.lastGood();
+        if (!last) throw new WrError('INVENTORY_BUSY', { retryAfterS: 1 });
+        payload = await this.attemptOrThrow(token, last);
       }
     }
     const { sub, jti, ep, seq, exp } = payload as Record<string, unknown>;
@@ -110,6 +113,30 @@ export class AdmissionVerifier {
       throw new WrError('ADMISSION_INVALID');
     }
     return { sub, jti, ep, exp, seq: typeof seq === 'number' ? seq : undefined };
+  }
+
+  /** Remote set once more (viaLocal missed the kid). Success clears the backoff; an infra failure renews it. */
+  private async remoteRetry(token: string): Promise<JWTPayload> {
+    try {
+      const p = await this.attempt(token, this.jwks);
+      this.remoteFailedAt = Number.NEGATIVE_INFINITY;
+      return p;
+    } catch (err) {
+      const c = classify(err);
+      if (c === 'infra') {
+        this.remoteFailedAt = this.clock();
+        this.log.warn('admission guard: JWKS refetch for an unknown kid failed', { err: String(err) });
+      }
+      throw toWrError(c);
+    }
+  }
+
+  private async attemptOrThrow(token: string, keys: JWTVerifyGetKey): Promise<JWTPayload> {
+    try {
+      return await this.attempt(token, keys);
+    } catch (err) {
+      throw toWrError(classify(err));
+    }
   }
 
   private async attempt(token: string, keys: JWTVerifyGetKey): Promise<JWTPayload> {
@@ -127,4 +154,10 @@ export class AdmissionVerifier {
     if (this.local?.jwks !== j) this.local = { jwks: j, set: createLocalJWKSet(j) };
     return this.local.set;
   }
+}
+
+function toWrError(c: Outcome): WrError {
+  if (c === 'expired') return new WrError('ADMISSION_EXPIRED');
+  if (c === 'invalid') return new WrError('ADMISSION_INVALID');
+  return new WrError('INVENTORY_BUSY', { retryAfterS: 1 });
 }
