@@ -1,0 +1,292 @@
+{
+  "keys": {
+    "prefix": "wr:main:",
+    "cfg": "wr:main:cfg",
+    "boot": "wr:main:boot",
+    "issued": "wr:main:issued",
+    "ceiling": "wr:main:ceiling",
+    "serving": "wr:main:serving",
+    "activeClock": "wr:main:activeClock",
+    "passed": "wr:main:passed",
+    "pre": "wr:main:pre",
+    "preSnap": "wr:main:pre:snap",
+    "active": "wr:main:active",
+    "bucket1": "wr:main:bucket1",
+    "bucket2": "wr:main:bucket2",
+    "health": "wr:main:health",
+    "leader": "wr:main:leader",
+    "openLock": "wr:main:openLock",
+    "openSeal": "wr:main:openSeal",
+    "gap": "wr:main:gap",
+    "status": "wr:main:status",
+    "failoverEvent": "wr:main:failoverEvent",
+    "writerLag": "wr:main:writerLag"
+  },
+  "keyFns": {
+    "entry": "wr:main:e:c1",
+    "rvJti": "wr:main:rv:j1",
+    "rvCid": "wr:main:rvc:c1",
+    "stats": "wr:main:stats:1763640000",
+    "rlJoin": "wr:main:rl:join:c1"
+  },
+  "shuffle": {
+    "seedHex": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+    "items": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19
+    ],
+    "out": [
+      7,
+      11,
+      16,
+      9,
+      2,
+      15,
+      4,
+      10,
+      19,
+      1,
+      5,
+      6,
+      17,
+      18,
+      14,
+      0,
+      13,
+      8,
+      12,
+      3
+    ]
+  },
+  "step": [
+    {
+      "input": {
+        "rate": 70,
+        "brakeFactor": 1,
+        "redeemRatio": 0.5,
+        "backlog": 0,
+        "active": 0,
+        "maxActive": 21000,
+        "issued": 1000000,
+        "serving": 0
+      },
+      "out": 140
+    },
+    {
+      "input": {
+        "rate": 10,
+        "brakeFactor": 1,
+        "redeemRatio": 0.3,
+        "backlog": 0,
+        "active": 0,
+        "maxActive": 21000,
+        "issued": 1000000,
+        "serving": 0
+      },
+      "out": 34
+    },
+    {
+      "input": {
+        "rate": 70,
+        "brakeFactor": 1,
+        "redeemRatio": 0.5,
+        "backlog": 701,
+        "active": 0,
+        "maxActive": 21000,
+        "issued": 1000000,
+        "serving": 0
+      },
+      "out": 0
+    },
+    {
+      "input": {
+        "rate": 70,
+        "brakeFactor": 1,
+        "redeemRatio": 0.5,
+        "backlog": 0,
+        "active": 0,
+        "maxActive": 21000,
+        "issued": 100,
+        "serving": 90
+      },
+      "out": 10
+    },
+    {
+      "input": {
+        "rate": 33.3,
+        "brakeFactor": 0.7,
+        "redeemRatio": 0.65,
+        "backlog": 100,
+        "active": 5000,
+        "maxActive": 21000,
+        "issued": 1000000,
+        "serving": 0
+      },
+      "out": 36
+    }
+  ],
+  "ticket": {
+    "kid": "k1",
+    "keyHex": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+    "payload": {
+      "v": 1,
+      "kid": "k1",
+      "qid": "main",
+      "ep": 7,
+      "cid": "c1",
+      "seq": 10,
+      "iat": 1763640000
+    },
+    "token": "eyJ2IjoxLCJraWQiOiJrMSIsInFpZCI6Im1haW4iLCJlcCI6NywiY2lkIjoiYzEiLCJzZXEiOjEwLCJpYXQiOjE3NjM2NDAwMDB9.tK9cyA251eZTmZZcAgTCd1iwHKqb6asnJSXA_dXtads",
+    "payloadNullSeq": {
+      "v": 1,
+      "kid": "k1",
+      "qid": "main",
+      "ep": 7,
+      "cid": "c1",
+      "seq": null,
+      "iat": 1763640000
+    },
+    "tokenNullSeq": "eyJ2IjoxLCJraWQiOiJrMSIsInFpZCI6Im1haW4iLCJlcCI6NywiY2lkIjoiYzEiLCJzZXEiOm51bGwsImlhdCI6MTc2MzY0MDAwMH0.8lMrOqpysIinx4R5_kM-c9IrT25G48PbGhJtzamtzL0"
+  },
+  "retry": [
+    {
+      "backlog": 0,
+      "effRate": 100,
+      "rand": 0,
+      "out": 350
+    },
+    {
+      "backlog": 0,
+      "effRate": 100,
+      "rand": 0.25,
+      "out": 425
+    },
+    {
+      "backlog": 0,
+      "effRate": 100,
+      "rand": 0.5,
+      "out": 500
+    },
+    {
+      "backlog": 0,
+      "effRate": 100,
+      "rand": 1,
+      "out": 650
+    },
+    {
+      "backlog": 1000000,
+      "effRate": 10,
+      "rand": 0,
+      "out": 3500
+    },
+    {
+      "backlog": 1000000,
+      "effRate": 10,
+      "rand": 0.25,
+      "out": 4250
+    },
+    {
+      "backlog": 1000000,
+      "effRate": 10,
+      "rand": 0.5,
+      "out": 5000
+    },
+    {
+      "backlog": 1000000,
+      "effRate": 10,
+      "rand": 1,
+      "out": 6500
+    },
+    {
+      "backlog": 3,
+      "effRate": 0,
+      "rand": 0,
+      "out": 2100
+    },
+    {
+      "backlog": 3,
+      "effRate": 0,
+      "rand": 0.25,
+      "out": 2550
+    },
+    {
+      "backlog": 3,
+      "effRate": 0,
+      "rand": 0.5,
+      "out": 3000
+    },
+    {
+      "backlog": 3,
+      "effRate": 0,
+      "rand": 1,
+      "out": 3900
+    },
+    {
+      "backlog": 2000,
+      "effRate": 1000,
+      "rand": 0,
+      "out": 1400
+    },
+    {
+      "backlog": 2000,
+      "effRate": 1000,
+      "rand": 0.25,
+      "out": 1700
+    },
+    {
+      "backlog": 2000,
+      "effRate": 1000,
+      "rand": 0.5,
+      "out": 2000
+    },
+    {
+      "backlog": 2000,
+      "effRate": 1000,
+      "rand": 1,
+      "out": 2600
+    },
+    {
+      "backlog": 1234,
+      "effRate": 77,
+      "rand": 0,
+      "out": 3500
+    },
+    {
+      "backlog": 1234,
+      "effRate": 77,
+      "rand": 0.25,
+      "out": 4250
+    },
+    {
+      "backlog": 1234,
+      "effRate": 77,
+      "rand": 0.5,
+      "out": 5000
+    },
+    {
+      "backlog": 1234,
+      "effRate": 77,
+      "rand": 1,
+      "out": 6500
+    }
+  ]
+}

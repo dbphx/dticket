@@ -1,0 +1,36 @@
+package core
+
+import "strconv"
+
+// Keys holds the Redis key names for one queue (spec 06 §5.3), all prefixed "wr:{qid}:".
+type Keys struct {
+	Prefix, Cfg, Boot, Issued, Ceiling, Serving, ActiveClock, Passed, Pre, PreSnap string
+	Active, Bucket1, Bucket2, Health, Leader, OpenLock                             string
+	// OpenSeal is a HASH {base,size} written by the seal (§6.2 step 1).
+	OpenSeal string
+	// Gap is a ZSET of recovery gaps (§5.5), member 'from:to', score from.
+	Gap, Status string
+	// FailoverEvent is a STRING JSON {type,at,id} (§9.1).
+	FailoverEvent string
+	// WriterLag is a HASH {<http instance id>: ticket writer lag ms}, TTL 30 s (§9.2).
+	WriterLag string
+}
+
+func NewKeys(qid string) Keys {
+	p := "wr:" + qid + ":"
+	return Keys{
+		Prefix: p, Cfg: p + "cfg", Boot: p + "boot", Issued: p + "issued", Ceiling: p + "ceiling",
+		Serving: p + "serving", ActiveClock: p + "activeClock", Passed: p + "passed", Pre: p + "pre",
+		PreSnap: p + "pre:snap", Active: p + "active", Bucket1: p + "bucket1", Bucket2: p + "bucket2",
+		Health: p + "health", Leader: p + "leader", OpenLock: p + "openLock", OpenSeal: p + "openSeal",
+		Gap: p + "gap", Status: p + "status", FailoverEvent: p + "failoverEvent", WriterLag: p + "writerLag",
+	}
+}
+
+func (k Keys) Entry(cid string) string { return k.Prefix + "e:" + cid }
+func (k Keys) RvJti(jti string) string { return k.Prefix + "rv:" + jti }
+func (k Keys) RvCid(cid string) string { return k.Prefix + "rvc:" + cid }
+func (k Keys) Stats(sec int64) string  { return k.Prefix + "stats:" + strconv.FormatInt(sec, 10) }
+
+// RlJoin is the STRING counter for the per-account join rate limit (§7.2 step 1).
+func (k Keys) RlJoin(cid string) string { return k.Prefix + "rl:join:" + cid }
