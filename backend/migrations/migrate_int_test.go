@@ -61,3 +61,78 @@ func TestExpectedColumnsCountMatchesSQL(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, len(expected), strings.Count(string(b), "CREATE TABLE "))
 }
+
+// freshDB creates an empty database next to the testkit one and returns its URL.
+func freshDB(t *testing.T, name string) string {
+	t.Helper()
+	ctx := context.Background()
+	base := testkit.StartPG(t)
+	conn, err := pgx.Connect(ctx, base)
+	require.NoError(t, err)
+	defer conn.Close(ctx)
+	_, err = conn.Exec(ctx, "CREATE DATABASE "+name)
+	require.NoError(t, err)
+	cfg, err := pgx.ParseConfig(base)
+	require.NoError(t, err)
+	return strings.Replace(base, "/"+cfg.Database+"?", "/"+name+"?", 1)
+}
+
+// prismaMigrate reproduces `pnpm db:migrate` (Prisma): the migration SQL plus _prisma_migrations rows.
+func prismaMigrate(t *testing.T, url string, files ...string) {
+	t.Helper()
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, url)
+	require.NoError(t, err)
+	defer conn.Close(ctx)
+	_, err = conn.Exec(ctx, `CREATE TABLE _prisma_migrations (id varchar(36) PRIMARY KEY, checksum varchar(64) NOT NULL,
+    finished_at timestamptz, migration_name varchar(255) NOT NULL, logs text, rolled_back_at timestamptz,
+    started_at timestamptz NOT NULL DEFAULT now(), applied_steps_count integer NOT NULL DEFAULT 0)`)
+	require.NoError(t, err)
+	for i, f := range files {
+		b, err := migrations.FS.ReadFile(f)
+		require.NoError(t, err)
+		up, _, _ := strings.Cut(string(b), "-- +goose Down")
+		_, err = conn.Exec(ctx, up)
+		require.NoError(t, err, f)
+		name := "000" + strings.TrimPrefix(strings.TrimSuffix(f, ".sql"), "0000")
+		_, err = conn.Exec(ctx, `INSERT INTO _prisma_migrations (id, checksum, finished_at, migration_name, applied_steps_count)
+      VALUES ($1, 'x', now(), $2, 1)`, strings.Repeat("0", 35)+string(rune('1'+i)), name)
+		require.NoError(t, err)
+	}
+}
+
+func gooseVersions(t *testing.T, url string) []int64 {
+	t.Helper()
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, url)
+	require.NoError(t, err)
+	defer conn.Close(ctx)
+	rows, err := conn.Query(ctx, `SELECT version_id FROM goose_db_version WHERE is_applied ORDER BY id`)
+	require.NoError(t, err)
+	v, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	require.NoError(t, err)
+	return v
+}
+
+// A dev database migrated by Prisma (`pnpm db:migrate` before the Go port) is adopted: its applied
+// migrations are recorded in goose_db_version instead of being re-run (they would fail on CREATE TABLE).
+func TestUpAdoptsPrismaMigratedDB(t *testing.T) {
+	url := freshDB(t, "prisma_full")
+	prismaMigrate(t, url, "00001_waiting_room.sql", "00002_admin.sql")
+	require.NoError(t, migrations.Up(context.Background(), url))
+	require.Equal(t, []int64{0, 1, 2}, gooseVersions(t, url))
+	require.NoError(t, migrations.Up(context.Background(), url), "second Up is a no-op")
+}
+
+func TestUpAdoptsPartialPrismaDB(t *testing.T) {
+	url := freshDB(t, "prisma_partial")
+	prismaMigrate(t, url, "00001_waiting_room.sql")
+	require.NoError(t, migrations.Up(context.Background(), url))
+	require.Equal(t, []int64{0, 1, 2}, gooseVersions(t, url))
+	conn, err := pgx.Connect(context.Background(), url)
+	require.NoError(t, err)
+	defer conn.Close(context.Background())
+	var n int
+	require.NoError(t, conn.QueryRow(context.Background(), `SELECT count(*) FROM information_schema.tables WHERE table_name='audit_log'`).Scan(&n))
+	require.Equal(t, 1, n, "0002 applied by goose")
+}

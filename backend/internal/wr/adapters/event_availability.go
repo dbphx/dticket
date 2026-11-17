@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 )
@@ -101,3 +102,15 @@ var DevEventsPath = func() string {
 	root := filepath.Join(filepath.Dir(file), "..", "..", "..", "..")
 	return filepath.Join(root, "tools", "dev", "events.json")
 }()
+
+// DevEventsPathEnv overrides DevEventsPath (built binaries and containers, where the source location of
+// this file is meaningless).
+const DevEventsPathEnv = "WR_DEV_EVENTS_PATH"
+
+// DevEventsPathFrom is env[WR_DEV_EVENTS_PATH] when set, else DevEventsPath.
+func DevEventsPathFrom(env map[string]string) string {
+	if p := strings.TrimSpace(env[DevEventsPathEnv]); p != "" {
+		return p
+	}
+	return DevEventsPath
+}

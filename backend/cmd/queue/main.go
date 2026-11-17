@@ -1,0 +1,270 @@
+// Command queue is the waiting-room process (port of apps/queue/src/main.ts): WR_ROLE=http (queue-http,
+// the public /wr/v1 API, internal and admin routes) or WR_ROLE=controller (the tick loop). Spec 06 §3.
+//
+// Configuration is the process environment (internal/wr/config). With -envfile (dev only), the repo's
+// .env.example, .env and .env.local are loaded first with the TS dev scripts' precedence (node
+// --env-file-if-exists in that order): process env > .env.local > .env > .env.example. The repo root is -root, or else the nearest ancestor of the working directory that holds
+// .env.example.
+//
+// SIGTERM / SIGINT: the http role stops accepting and drains (http.Server.Shutdown), then flushes the
+// flag recorder and the TicketWriter (httpapi.Server.Close); the controller stops its loop, jobs and
+// sidecars (Controller.Stop). Everything must finish within ShutdownTimeout or the process exits 1.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
+
+	"github.com/dticket/backend/internal/platform"
+	"github.com/dticket/backend/internal/wr/adapters"
+	"github.com/dticket/backend/internal/wr/config"
+	"github.com/dticket/backend/internal/wr/controller"
+	"github.com/dticket/backend/internal/wr/httpapi"
+	"github.com/dticket/backend/internal/wr/pg"
+	"github.com/dticket/backend/internal/wr/store"
+)
+
+// ShutdownTimeout is the whole shutdown budget (TS SHUTDOWN_TIMEOUT_MS).
+const ShutdownTimeout = 15 * time.Second
+
+// ControllerStopTimeout bounds Controller.Stop, leaving headroom inside ShutdownTimeout to close the pools.
+const ControllerStopTimeout = 10 * time.Second
+
+func main() {
+	envfile := flag.Bool("envfile", false, "dev: load <root>/.env.example, .env, .env.local (process env wins)")
+	root := flag.String("root", "", "repo root for -envfile (default: nearest ancestor of the cwd with .env.example)")
+	flag.Parse()
+
+	if *envfile {
+		if err := loadEnvFiles(*root); err != nil {
+			fmt.Fprintln(os.Stderr, "[queue] env files:", err)
+			os.Exit(1)
+		}
+	}
+	env := environ()
+	log := platform.NewLogger(env["LOG_LEVEL"])
+	cfg, err := config.Load(env)
+	if err != nil {
+		log.Error("invalid configuration", "err", err.Error())
+		os.Exit(1)
+	}
+
+	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	go func() {
+		<-ctx.Done()
+		stopSignals() // a second signal kills the process (TS: process.once)
+		// hard stop if something ignores its deadline (TS: setTimeout → process.exit(1))
+		time.AfterFunc(ShutdownTimeout+time.Second, func() {
+			log.Error("shutdown timed out")
+			os.Exit(1)
+		})
+	}()
+	if err := run(ctx, cfg, runOptions{Log: log, Lifecycle: platform.NewLogger("info"), Env: env}); err != nil {
+		log.Error("queue "+cfg.Role+" failed", "err", err.Error())
+		os.Exit(1)
+	}
+}
+
+func environ() map[string]string {
+	m := map[string]string{}
+	for _, kv := range os.Environ() {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			m[k] = v
+		}
+	}
+	return m
+}
+
+func loadEnvFiles(root string) error {
+	if root == "" {
+		dir, err := os.Getwd()
+		if err != nil {
+			return err
+		}
+		for {
+			if _, err := os.Stat(filepath.Join(dir, ".env.example")); err == nil {
+				root = dir
+				break
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				return errors.New("no .env.example in the working directory or its ancestors; pass -root")
+			}
+			dir = parent
+		}
+	}
+	// node --env-file semantics: a later file overrides an earlier one, the process env overrides all.
+	// LoadEnvFiles never overrides, so it gets the files in reverse.
+	return platform.LoadEnvFiles(filepath.Join(root, ".env.local"), filepath.Join(root, ".env"), filepath.Join(root, ".env.example"))
+}
+
+type runOptions struct {
+	Log *slog.Logger
+	// Lifecycle logs start/stop lines whatever LOG_LEVEL is (TS console.info); nil = Log.
+	Lifecycle *slog.Logger
+	// Env is the raw environment (WR_DEV_EVENTS_PATH); nil = none.
+	Env map[string]string
+	// Listener: the http role serves on it instead of listening on cfg.Host:cfg.Port (tests).
+	Listener net.Listener
+}
+
+// run starts cfg.Role and blocks until ctx is done (the signal), then shuts down within ShutdownTimeout.
+// It returns an error when startup fails or shutdown does not complete in time.
+func run(ctx context.Context, cfg config.Config, o runOptions) error {
+	if o.Log == nil {
+		o.Log = slog.Default()
+	}
+	if o.Lifecycle == nil {
+		o.Lifecycle = o.Log
+	}
+	if cfg.Role == "http" {
+		return runHTTP(ctx, cfg, o)
+	}
+	return runController(ctx, cfg, o)
+}
+
+func connect(ctx context.Context, cfg config.Config) (*redis.Client, *pgxpool.Pool, error) {
+	rdb, err := platform.NewRedis(cfg.RedisURL)
+	if err != nil {
+		return nil, nil, err
+	}
+	var connectTimeout time.Duration
+	if cfg.PgConnectTimeoutMs != nil {
+		connectTimeout = time.Duration(*cfg.PgConnectTimeoutMs) * time.Millisecond
+	}
+	pool, err := platform.NewPGPool(ctx, cfg.DatabaseURL, int32(cfg.PgPoolMax), connectTimeout)
+	if err != nil {
+		_ = rdb.Close()
+		return nil, nil, err
+	}
+	return rdb, pool, nil
+}
+
+func instanceID() string {
+	h, _ := os.Hostname()
+	return h + "-" + strconv.Itoa(os.Getpid())
+}
+
+func runHTTP(ctx context.Context, cfg config.Config, o runOptions) error {
+	log := o.Log
+	if cfg.Ring == nil || cfg.Signer == nil {
+		return errors.New("http role without signing keys")
+	}
+	rdb, pool, err := connect(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	defer rdb.Close()
+
+	st := store.New(rdb, cfg.Qid)
+	repo := pg.NewRepo(pool)
+	hops := cfg.TrustProxyHops
+	admin := cfg.AdminEnabled
+	srv, err := httpapi.NewServer(httpapi.Deps{
+		Redis: rdb, Store: st, Repo: repo, Ring: *cfg.Ring, Signer: httpapi.NewSigner(cfg.Signer), Adapters: cfg.Adapters,
+		Writer: pg.NewTicketWriter(repo, log),
+		// PG reads of the restorer get the same 3 s deadline as every other PG call on the http path
+		Restorer:      controller.NewEntryRestorer(st, httpapi.NewDeadlineRepo(repo, 0), nil),
+		InternalToken: cfg.InternalToken, NodeEnv: cfg.NodeEnv, InstanceID: instanceID(), Qid: cfg.Qid,
+		TrustProxyHops: &hops, TrustProxyCIDRs: cfg.TrustProxyCIDRs, TrustCloudfrontHeader: cfg.TrustCloudfrontHeader,
+		AdminEnabled: &admin, AdminRepo: repo, AdminStore: st, Log: log,
+	})
+	if err != nil {
+		return err
+	}
+
+	ln := o.Listener
+	if ln == nil {
+		ln, err = net.Listen("tcp", net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port)))
+		if err != nil {
+			_ = srv.Close(context.Background())
+			return err
+		}
+	}
+	// Fastify defaults: no request timeout, keep-alive 72 s (nginx keeps upstream connections open)
+	hs := &http.Server{Handler: srv, ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 72 * time.Second}
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- hs.Serve(ln) }()
+	o.Lifecycle.Info("queue http listening", "addr", ln.Addr().String())
+
+	select {
+	case <-ctx.Done():
+	case err := <-serveErr:
+		_ = srv.Close(context.Background())
+		return fmt.Errorf("http server: %w", err)
+	}
+	o.Lifecycle.Info("queue http shutting down")
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ShutdownTimeout)
+	defer cancel()
+	// stop accepting and drain first, then the final flags/TicketWriter flush (TS app.close())
+	errShutdown := hs.Shutdown(sctx)
+	errClose := srv.Close(sctx)
+	if err := errors.Join(errShutdown, errClose); err != nil {
+		return fmt.Errorf("shutdown: %w", err)
+	}
+	if sctx.Err() != nil {
+		return fmt.Errorf("shutdown: %w", sctx.Err())
+	}
+	o.Lifecycle.Info("queue http stopped")
+	return nil
+}
+
+func runController(ctx context.Context, cfg config.Config, o runOptions) error {
+	log := o.Log
+	rdb, pool, err := connect(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	defer rdb.Close()
+
+	// mock metrics: /internal/dev/health (in queue-http) writes wr:{qid}:health, read here
+	metrics := cfg.Adapters.Metrics
+	if _, dev := metrics.(*adapters.DevMetrics); dev {
+		metrics = adapters.NewRedisHealthMetrics(rdb, cfg.Qid)
+	}
+	var events adapters.EventAvailabilitySource
+	if cfg.NodeEnv != "production" {
+		// TODO(spec 01): real availability source; the dev file until then
+		events = adapters.NewFileEventAvailability(adapters.DevEventsPathFrom(o.Env), nil)
+	}
+	// RedisEvents stays nil (a private sink, TS `new RedisEventSink()`): POST /internal/redis-events runs in
+	// another process and reaches the controller through Redis.
+	ctl, err := controller.NewRole(controller.RoleOptions{
+		Redis: rdb, Pool: pool, Metrics: metrics, Events: events, Qid: cfg.Qid, Logger: log,
+	})
+	if err != nil {
+		return err
+	}
+	// the loop lives until Stop, not until the signal
+	if err := ctl.Start(context.WithoutCancel(ctx)); err != nil {
+		return err
+	}
+	o.Lifecycle.Info("queue controller started", "id", ctl.ID())
+
+	<-ctx.Done()
+	o.Lifecycle.Info("queue controller shutting down", "id", ctl.ID())
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ControllerStopTimeout)
+	defer cancel()
+	if err := ctl.Stop(sctx); err != nil {
+		return fmt.Errorf("shutdown: %w", err)
+	}
+	o.Lifecycle.Info("queue controller stopped", "id", ctl.ID())
+	return nil
+}

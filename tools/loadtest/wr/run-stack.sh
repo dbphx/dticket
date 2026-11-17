@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Starts the load-test ("bench") stack: postgres + redis + nginx (bench config) in docker, then the Node
-# services from bundled JavaScript (node <pkg>/dist/main.mjs, no tsx, no watch):
-#   mock-identity :4010, queue-http :3000 and :3001, one queue-controller, api-stub :4020.
+# Starts the load-test ("bench") stack: postgres + redis + nginx (bench config) in docker, then the
+# services: queue-http :3000 and :3001 and one queue-controller from the Go binary (backend/bin/queue,
+# `go build`), mock-identity :4010 and api-stub :4020 from bundled JavaScript (node <pkg>/dist/main.mjs,
+# no tsx, no watch). WR_QUEUE_IMPL=ts runs the TypeScript queue (apps/queue/dist/main.mjs) instead.
 # NODE_ENV=development (production refuses the mock adapters), LOG_LEVEL=warn.
 # PIDs go to tools/loadtest/wr/.stack/pids, logs to tools/loadtest/wr/results/logs/.
 # Stop everything with tools/loadtest/wr/stop-stack.sh.
@@ -14,6 +15,7 @@ LOGS="$WR/results/logs"
 export DOCKER_HOST="${DOCKER_HOST:-unix://$HOME/.orbstack/run/docker.sock}"
 COMPOSE=(docker compose -f "$ROOT/docker-compose.yml" -f "$WR/docker-compose.bench.yml")
 HTTP_PORTS="${WR_HTTP_PORTS:-3000 3001}"
+QUEUE_IMPL="${WR_QUEUE_IMPL:-go}"
 
 cd "$ROOT"
 mkdir -p "$STACK" "$LOGS"
@@ -25,7 +27,8 @@ fi
 echo "== keys, build"
 pnpm -s keys:dev >/dev/null
 pnpm -s build >/dev/null              # turbo build (waiting-page dist served by nginx)
-node "$WR/build.mjs"                  # bundles queue, api-stub, mock-identity into dist/main.mjs
+node "$WR/build.mjs"                  # bundles queue (TS), api-stub, mock-identity into dist/main.mjs
+(cd "$ROOT/backend" && go build -o bin/ ./cmd/queue)   # Go queue → backend/bin/queue
 
 echo "== docker (postgres, redis, nginx bench config)"
 "${COMPOSE[@]}" up -d --wait --force-recreate nginx postgres redis
@@ -46,12 +49,25 @@ start() { # name, cwd, env..., -- node args...
   popd >/dev/null
 }
 
-echo "== node services"
+start_go() { # name, env... (the Go queue loads the same env files itself with -envfile)
+  local name="$1"; shift
+  env "$@" "$ROOT/backend/bin/queue" -envfile -root "$ROOT" >"$LOGS/$name.log" 2>&1 </dev/null &
+  echo "$! $name" >>"$STACK/pids"
+}
+
+echo "== services (queue: $QUEUE_IMPL)"
 start mock-identity "$ROOT/tools/mock-identity" PORT=4010 -- dist/main.mjs
-for p in $HTTP_PORTS; do
-  start "queue-http-$p" "$ROOT/apps/queue" WR_ROLE=http PORT="$p" QUEUE_HTTP_PORT="$p" -- dist/main.mjs
-done
-start queue-controller "$ROOT/apps/queue" WR_ROLE=controller -- dist/main.mjs
+if [[ "$QUEUE_IMPL" == "ts" ]]; then
+  for p in $HTTP_PORTS; do
+    start "queue-http-$p" "$ROOT/apps/queue" WR_ROLE=http PORT="$p" QUEUE_HTTP_PORT="$p" -- dist/main.mjs
+  done
+  start queue-controller "$ROOT/apps/queue" WR_ROLE=controller -- dist/main.mjs
+else
+  for p in $HTTP_PORTS; do
+    start_go "queue-http-$p" WR_ROLE=http PORT="$p" QUEUE_HTTP_PORT="$p"
+  done
+  start_go queue-controller WR_ROLE=controller
+fi
 start api-stub "$ROOT/apps/api-stub" API_STUB_PORT=4020 -- dist/main.mjs
 
 wait_http() { # url, label
@@ -71,7 +87,7 @@ for _ in $(seq 1 60); do curl -s -o /dev/null http://127.0.0.1:4020/v1/me/orders
 [[ $ok == 1 ]] || { echo "!! api-stub did not come up" >&2; exit 1; }
 echo "   up: api-stub"
 sleep 2
-grep -q "controller .* started" "$LOGS/queue-controller.log" && echo "   up: queue-controller"
+grep -q "controller.* started" "$LOGS/queue-controller.log" && echo "   up: queue-controller"
 
 echo "== bench stack running"
 cat "$STACK/pids"

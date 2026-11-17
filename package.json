@@ -7,14 +7,15 @@
     "node": ">=24"
   },
   "scripts": {
-    "dev": "pnpm keys:dev && docker compose up -d --wait && pnpm db:migrate && concurrently -k -n identity,http,ctl,api -c blue,green,magenta,yellow \"pnpm -F @dticket/mock-identity dev\" \"pnpm -F @dticket/queue dev:http\" \"pnpm -F @dticket/queue dev:controller\" \"pnpm -F @dticket/api-stub dev\"",
+    "dev": "pnpm keys:dev && docker compose up -d --wait && pnpm db:migrate && pnpm go:build && concurrently -k -n identity,http,ctl,api -c blue,green,magenta,yellow \"pnpm -F @dticket/mock-identity dev\" \"WR_ROLE=http ./backend/bin/queue -envfile\" \"WR_ROLE=controller ./backend/bin/queue -envfile\" \"pnpm -F @dticket/api-stub dev\"",
     "build": "turbo run build",
     "test": "pnpm run test:unit && pnpm run test:int",
     "test:unit": "turbo run test:unit",
     "test:int": "turbo run test:int",
     "lint": "turbo run lint",
     "typecheck": "turbo run typecheck",
-    "db:migrate": "pnpm -F @dticket/db migrate",
+    "db:migrate": "go run ./backend/cmd/migrate",
+    "go:build": "go build -o backend/bin/ ./backend/cmd/...",
     "keys:dev": "tsx tools/dev/keys-dev.ts",
     "dev:failover": "tsx --env-file-if-exists=.env.example --env-file-if-exists=.env --env-file-if-exists=.env.local tools/dev/failover.ts",
     "dev:order-paid": "tsx --env-file-if-exists=.env.example --env-file-if-exists=.env --env-file-if-exists=.env.local tools/dev/order-paid.ts",

@@ -399,6 +399,12 @@ func TestDevEventsPathPointsAtRepoFile(t *testing.T) {
 	require.NotEmpty(t, l, DevEventsPath)
 }
 
+func TestDevEventsPathFromEnvOverride(t *testing.T) {
+	require.Equal(t, DevEventsPath, DevEventsPathFrom(map[string]string{}))
+	require.Equal(t, DevEventsPath, DevEventsPathFrom(map[string]string{DevEventsPathEnv: "  "}))
+	require.Equal(t, "/srv/events.json", DevEventsPathFrom(map[string]string{DevEventsPathEnv: "/srv/events.json"}))
+}
+
 func TestRedisEventSink(t *testing.T) {
 	var s RedisEventSink
 	require.False(t, s.Pending())

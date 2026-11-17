@@ -1,7 +1,7 @@
 # Runbook local — Phòng chờ ảo (waiting room)
 
 > Bản local của `06-waiting-room.md` §11.2. Dùng để dựng hệ thống trên máy dev, diễn tập một đợt mở bán, mô phỏng sự cố Redis và đọc số liệu `live()`. Không thay cho runbook staging/production (CloudFront, ElastiCache, CloudWatch thật).
-> Số liệu benchmark đo trên máy local: `docs/benchmarks/2026-11-15-waiting-room-local.md`.
+> Số liệu benchmark đo trên máy local: `docs/benchmarks/2026-11-15-waiting-room-local.md` (bản TS), `docs/benchmarks/2026-11-17-waiting-room-go-local.md` (bản Go, so với TS).
 
 ## 1. Dựng hệ thống
 
@@ -10,14 +10,24 @@ Có hai cách dựng. Cả hai dùng chung `docker-compose.yml` (postgres:16, re
 | | `pnpm dev` (phát triển) | Bench stack (load test) |
 |---|---|---|
 | Lệnh | `pnpm dev` | `pnpm load:stack` (= `tools/loadtest/wr/run-stack.sh`) |
-| Node | `tsx` (watch), log mặc định | `node <pkg>/dist/main.mjs` (bundle esbuild, `tools/loadtest/wr/build.mjs`), `LOG_LEVEL=warn` |
+| Queue (Go) | `pnpm go:build` (→ `backend/bin/queue`) rồi `WR_ROLE=http\|controller backend/bin/queue -envfile`; build lại sau khi sửa code Go (không watch) | `go build` → `backend/bin/queue -envfile -root <repo>`, `LOG_LEVEL=warn`. `WR_QUEUE_IMPL=ts` chạy lại bản TS (`apps/queue/dist/main.mjs`) để so sánh |
+| Node (mock-identity, api-stub) | `tsx`, log mặc định | `node <pkg>/dist/main.mjs` (bundle esbuild, `tools/loadtest/wr/build.mjs`), `LOG_LEVEL=warn` |
 | queue-http | 1 process `:3000` | 2 process `:3000`, `:3001`, nginx cân bằng tải |
 | nginx | `infra/local/nginx.conf` | `tools/loadtest/wr/nginx.bench.conf` (keepalive upstream, 40k connection, stale khi origin 5xx) |
 | Dừng | Ctrl-C, `docker compose down` | `pnpm load:stop` |
 
 Cả hai chạy `NODE_ENV=development`: production từ chối adapter mock (identity, Turnstile, metrics, staff auth) theo thiết kế.
 
-Trước lần đầu: `pnpm install`, rồi `pnpm keys:dev` (tạo khoá ký ticket/admission và khoá mock-identity vào `.env.local`; cả hai lệnh dựng đều tự gọi).
+Trước lần đầu: `pnpm install`, Go ≥ 1.26, rồi `pnpm keys:dev` (tạo khoá ký ticket/admission và khoá mock-identity vào `.env.local`; cả hai lệnh dựng đều tự gọi).
+
+Queue chạy từ binary Go (`backend/cmd/queue`, port của `apps/queue/src/main.ts`):
+
+- `-envfile` nạp `.env.example`, `.env`, `.env.local` ở thư mục gốc repo (tìm ngược từ thư mục hiện tại tới chỗ có `.env.example`, hoặc chỉ định `-root <repo>`). Thứ tự ưu tiên giống `node --env-file`: biến môi trường của process > `.env.local` > `.env` > `.env.example`. Production không dùng `-envfile`, chỉ đọc biến môi trường.
+- `WR_DEV_EVENTS_PATH` thay đường dẫn `tools/dev/events.json` (danh sách sự kiện mock của `/status`) khi chạy binary ở chỗ khác repo.
+- Log JSON (`log/slog`) ra stdout, mức theo `LOG_LEVEL` (mặc định `info`); dòng khởi động/dừng luôn in.
+- SIGTERM/SIGINT: queue-http ngừng nhận kết nối và chờ request đang chạy (`http.Server.Shutdown`), rồi ghi nốt cờ nghi bot và batch ticket còn trong bộ đệm; controller dừng vòng tick, job và order consumer (tối đa 10 s). Tổng cộng phải xong trong 15 s, quá thì thoát mã 1.
+- `pnpm db:migrate` = `go run ./backend/cmd/migrate` (goose, bảng `goose_db_version`). DB đã migrate bằng Prisma trước đây được nhận lại tự động: các migration Prisma đã chạy được ghi vào `goose_db_version`, không chạy lại.
+- Repo có `go.work` ở gốc (`use ./backend`) để `go run ./backend/...` và gopls chạy được từ thư mục gốc.
 
 Kiểm tra nhanh sau khi dựng:
 
@@ -28,6 +38,8 @@ curl -s -XPOST localhost:4010/dev/token -H 'content-type: application/json' -d '
 ```
 
 Cổng: mock-identity `:4010`, queue-http `:3000` (bench: thêm `:3001`), api-stub `:4020`, nginx `:8080`, PG `:5432`, Redis `:6379`. Log của bench stack nằm ở `tools/loadtest/wr/results/logs/`.
+
+Docker: các script dùng OrbStack. Nếu docker context mặc định không phải OrbStack, đặt `DOCKER_HOST=unix://$HOME/.orbstack/run/docker.sock` trước `pnpm dev` (bench script tự đặt).
 
 ## 2. Tạo và điều khiển session
 
@@ -127,7 +139,7 @@ Route `/internal/dev/*` chỉ có khi `NODE_ENV != production`. Ghi đè tay: `P
 
 ### Controller đứng
 
-`kill -STOP <pid controller>` rồi `kill -CONT`: `serving` ngừng tăng, `/status` vẫn ra (cache), không ai mất chỗ.
+`kill -STOP <pid controller>` rồi `kill -CONT` (pid: process `backend/bin/queue` không nghe cổng `:3000`; `lsof -nP -iTCP:3000 -sTCP:LISTEN -t` cho pid của queue-http): `serving` ngừng tăng, `/status` vẫn ra (cache), không ai mất chỗ.
 
 ## 6. Load test (k6)
 
@@ -140,4 +152,4 @@ pnpm load wr-redis-failover               # tự chạy `pnpm dev:failover --flu
 pnpm load:stop
 ```
 
-Kịch bản: `prequeue-storm`, `open`, `steady`, `redeem-spike`, `hold-abuse`, `brake`, `redis-failover` (§12.2). Chi tiết tham số: `tools/loadtest/wr/README.md`. Kết quả (gitignore): `tools/loadtest/wr/results/<run>.{summary.json,json.gz,analysis.json,k6.log,resources.log}`.
+Kịch bản: `prequeue-storm`, `open`, `steady`, `redeem-spike`, `hold-abuse`, `brake`, `redis-failover` (§12.2). Demo 1.000 người (`ccu.js`) chạy trên `pnpm dev`, không trên bench stack (xem `docs/benchmarks/2026-11-17-waiting-room-go-local.md` mục CCU cho lệnh k6). Chi tiết tham số: `tools/loadtest/wr/README.md`. Kết quả (gitignore): `tools/loadtest/wr/results/<run>.{summary.json,json.gz,analysis.json,k6.log,resources.log}`.
