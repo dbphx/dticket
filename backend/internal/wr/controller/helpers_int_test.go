@@ -109,17 +109,24 @@ func startEnv(t *testing.T) *env {
 // run is one TS `it`: the beforeEach reset (restoreAllMocks + empty Redis with a boot key + empty tables).
 func (e *env) run(t *testing.T, name string, fn func(t *testing.T)) {
 	t.Run(name, func(t *testing.T) {
-		e.sst.reset()
-		e.srp.reset()
-		e.log.reset()
-		require.NoError(t, e.rdb.FlushDB(bg).Err())
-		require.NoError(t, e.rdb.Set(bg, e.k.Boot, "test-boot", 0).Err())
-		_, err := e.pool.Exec(bg, `TRUNCATE waiting_room_ticket, waiting_room_admission, waiting_room_revocation,
-      waiting_room_serving_log, waiting_room_open_batch, waiting_room_flag, audit_log,
-      outbox, waiting_room_outbox_cursor, waiting_room_session CASCADE`)
-		require.NoError(t, err)
+		e.reset(t)
 		fn(t)
 	})
+}
+
+// reset is the TS reset(e): restoreAllMocks + empty Redis (with a boot key, so recovery is not needed) and
+// empty tables.
+func (e *env) reset(t *testing.T) {
+	t.Helper()
+	e.sst.reset()
+	e.srp.reset()
+	e.log.reset()
+	require.NoError(t, e.rdb.FlushDB(bg).Err())
+	require.NoError(t, e.rdb.Set(bg, e.k.Boot, "test-boot", 0).Err())
+	_, err := e.pool.Exec(bg, `TRUNCATE waiting_room_ticket, waiting_room_admission, waiting_room_revocation,
+      waiting_room_serving_log, waiting_room_open_batch, waiting_room_flag, audit_log,
+      outbox, waiting_room_outbox_cursor, waiting_room_session CASCADE`)
+	require.NoError(t, err)
 }
 
 type sessOver struct {

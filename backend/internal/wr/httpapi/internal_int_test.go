@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/dticket/backend/internal/wr/adapters"
+	"github.com/dticket/backend/internal/wr/controller"
 )
 
 func TestInternal(t *testing.T) {
@@ -77,7 +78,7 @@ func TestInternal(t *testing.T) {
 		require.Equal(t, 401, r.code)
 	})
 
-	t.Run("SNS failover → key in Redis → the controller's take picks it up, clears it with a compare", func(t *testing.T) {
+	t.Run("SNS failover → key in Redis → recovery.needed() picks it up, clears it with a compare", func(t *testing.T) {
 		e.seed(t, "")
 		require.NoError(t, e.rdb.Set(bg, e.k.Boot, "b", 0).Err())
 		a := e.makeApp(t, nil)
@@ -86,18 +87,20 @@ func TestInternal(t *testing.T) {
 		require.JSONEq(t, `{"accepted":true,"type":"FAILOVER"}`, string(r.body))
 		n, _ := e.rdb.Exists(bg, "wr:main:failoverEvent").Result()
 		require.Equal(t, int64(1), n)
-		// TS: WrRecoveryJob.needed() (Task 8). Its bridge half: takeFailoverEvent → sink.onEvent.
 		sink := &adapters.RedisEventSink{}
-		ev, err := e.st.TakeFailoverEvent(bg)
+		recovery := controller.NewRecoveryJob(controller.RecoveryDeps{Store: e.st, Repo: e.repo, Sink: sink,
+			Opening: controller.NewOpeningJob(controller.OpeningDeps{Store: e.st, Repo: e.repo})})
+		need, err := recovery.NeededLive(bg)
 		require.NoError(t, err)
-		require.NotNil(t, ev)
-		sink.OnEvent(*ev)
+		require.True(t, need)
 		require.True(t, sink.Pending())
 		require.Equal(t, "FAILOVER", sink.Last().Type)
 		n, _ = e.rdb.Exists(bg, "wr:main:failoverEvent").Result()
 		require.Zero(t, n)
 		sink.ClearAll()
-		require.False(t, sink.Pending())
+		need, err = recovery.NeededLive(bg)
+		require.NoError(t, err)
+		require.False(t, need)
 	})
 
 	t.Run("SNS posts text/plain: the JSON string body is accepted", func(t *testing.T) {

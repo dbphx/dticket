@@ -18,6 +18,8 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 
+	"github.com/dticket/backend/internal/wr/adapters"
+	"github.com/dticket/backend/internal/wr/controller"
 	"github.com/dticket/backend/internal/wr/core"
 	"github.com/dticket/backend/internal/wr/pg"
 	"github.com/dticket/backend/internal/wr/store"
@@ -191,10 +193,12 @@ func TestHeal(t *testing.T) {
 		require.NoError(t, e.repo.AppendServingLog(bg, pg.ServingLogRow{SessionID: sid, ActiveClockMs: 1_000, Serving: c.seq, Issued: c.seq}))
 		require.NoError(t, e.repo.AppendServingLog(bg, pg.ServingLogRow{SessionID: sid, ActiveClockMs: 701_000, Serving: c.seq, Issued: c.seq}))
 		require.NoError(t, e.rdb.FlushAll(bg).Err())
-		// TS runs WrRecoveryJob.run('BOOT_MISSING') here; the Go recovery job is Task 8. This replays the
-		// steps that matter for the http layer from the same PG rows: cfg, serving log (2a), counters (2b),
-		// entries from waiting_room_ticket (2c), boot.
-		recoverFromPG(t, e, sid)
+		ok, err := e.st.AcquireLeader(bg, "L", time.Minute)
+		require.NoError(t, err)
+		require.True(t, ok)
+		recovery := controller.NewRecoveryJob(controller.RecoveryDeps{Store: e.st, Repo: e.repo, Sink: &adapters.RedisEventSink{},
+			Opening: controller.NewOpeningJob(controller.OpeningDeps{Store: e.st, Repo: e.repo})})
+		require.NoError(t, recovery.Run(bg, controller.RecoveryBootMissing, controller.JobCtx{LeaderID: "L"}))
 		en := e.entry(t, c.cid)
 		require.Equal(t, core.EntryWaiting, en.Status)
 		require.Equal(t, int64(101_000), *en.FirstTryAt)
@@ -405,44 +409,3 @@ func TestHeal(t *testing.T) {
 }
 
 func i(v int) *int { return &v }
-
-// recoverFromPG replays recovery steps 1, 2a–2c and 3 (spec 06 §9.1) with the store primitives, standing in
-// for controller.WrRecoveryJob until Task 8 ports it.
-func recoverFromPG(t *testing.T, e *env, sid string) {
-	t.Helper()
-	ok, err := e.st.AcquireLeader(bg, "L", time.Minute)
-	require.NoError(t, err)
-	require.True(t, ok)
-	c := defaultCfg()
-	c.SessionID = sid
-	ok, err = e.st.WriteCfg(bg, c, "L")
-	require.NoError(t, err)
-	require.True(t, ok)
-	last, err := e.repo.LatestServing(bg, sid)
-	require.NoError(t, err)
-	pts, err := e.repo.ServingLog(bg, sid, last.ActiveClockMs-2*3_600_000)
-	require.NoError(t, err)
-	rows := make([]store.PassedRow, 0, len(pts))
-	for _, p := range pts {
-		rows = append(rows, store.PassedRow{ActiveClockMs: p.ActiveClockMs, Serving: p.Serving})
-	}
-	require.NoError(t, e.st.RestorePassed(bg, "L", rows))
-	require.NoError(t, e.repo.RaiseCeiling(bg, sid, 1_000_000))
-	_, _, err = e.st.RestoreCounters(bg, "L", store.RestoreCountersArgs{Serving: last.Serving, ActiveClock: last.ActiveClockMs, KnownIssued: last.Issued})
-	require.NoError(t, err)
-	_, err = e.st.SetCeiling(bg, "L", 1_000_000)
-	require.NoError(t, err)
-	for lot, err := range e.repo.TicketsForRestore(bg, sid) {
-		require.NoError(t, err)
-		rt := make([]store.RestoreTicket, 0, len(lot))
-		for _, x := range lot {
-			rt = append(rt, store.RestoreTicket{Cid: x.CustomerID, UpdatedAtMs: x.UpdatedAt.UnixMilli(), Seq: x.Seq,
-				Status: x.Status, FirstTryAt: x.FirstTryAtClock})
-		}
-		_, err = e.st.RestoreEntries(bg, "L", rt)
-		require.NoError(t, err)
-	}
-	ok, err = e.st.SetBoot(bg, "L", "")
-	require.NoError(t, err)
-	require.True(t, ok)
-}

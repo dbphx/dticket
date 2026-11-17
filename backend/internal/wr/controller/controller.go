@@ -373,11 +373,11 @@ type RoleOptions struct {
 	Redis   *redis.Client
 	Pool    *pgxpool.Pool
 	Metrics adapters.MetricsProvider
-	// Opening / Recovery: the TS defaults are WrOpeningJob / WrRecoveryJob (Task 8). Until then both are
-	// required.
+	// Opening / Recovery: nil = WrOpeningJob / WrRecoveryJob on this role's store and repo.
 	Opening  OpeningJob
 	Recovery RecoveryJob
-	// RedisEvents: failover/reboot events (§9.1) for the default recovery job (Task 8).
+	// RedisEvents: failover/reboot events (§9.1) for the default recovery job; nil = a private sink.
+	// `POST /internal/redis-events` reaches the controller through Redis (failoverEvent), not this sink.
 	RedisEvents *adapters.RedisEventSink
 	Events      adapters.EventAvailabilitySource
 	Qid         string
@@ -392,8 +392,8 @@ type RoleOptions struct {
 // NewRole wires the `controller` role (WR_ROLE=controller): store, repo, the controller and one
 // OrderConsumer sidecar that polls only while this instance leads.
 func NewRole(o RoleOptions) (*Controller, error) {
-	if o.Opening == nil || o.Recovery == nil {
-		return nil, errors.New("controller: Opening and Recovery jobs are required (default jobs: Task 8)")
+	if o.Redis == nil || o.Pool == nil {
+		return nil, errors.New("controller: Redis and Pool are required")
 	}
 	qid := o.Qid
 	if qid == "" {
@@ -401,6 +401,15 @@ func NewRole(o RoleOptions) (*Controller, error) {
 	}
 	st := store.New(o.Redis, qid)
 	repo := pg.NewRepo(o.Pool)
+	opening := o.Opening
+	if opening == nil {
+		opening = NewOpeningJob(OpeningDeps{Store: st, Repo: repo, Qid: qid, Logger: o.Logger})
+	}
+	recovery := o.Recovery
+	if recovery == nil {
+		recovery = NewRecoveryJob(RecoveryDeps{Store: st, Repo: repo, Opening: opening, Sink: o.RedisEvents, Qid: qid,
+			Logger: o.Logger})
+	}
 	src := o.OrderEvents
 	if src == nil {
 		src = adapters.NewPgOutboxSource(o.Pool)
@@ -411,7 +420,7 @@ func NewRole(o RoleOptions) (*Controller, error) {
 		IsLeader: func() bool { return ctl != nil && ctl.IsLeader() },
 	})
 	ctl = New(Deps{
-		Store: st, Repo: repo, Metrics: o.Metrics, Opening: o.Opening, Recovery: o.Recovery, Events: o.Events,
+		Store: st, Repo: repo, Metrics: o.Metrics, Opening: opening, Recovery: recovery, Events: o.Events,
 		Qid: qid, Logger: o.Logger, ID: o.ID, Clock: o.Clock, Sidecars: []Sidecar{orders},
 	})
 	return ctl, nil
