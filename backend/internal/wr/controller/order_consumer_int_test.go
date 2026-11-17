@@ -1,0 +1,243 @@
+//go:build int
+
+package controller
+
+// Port of apps/queue/test/controller/order-consumer.int.test.ts. Spec 06 §7.6: order.paid frees the
+// checkout slot (ZREM active jti + released_at); expired/cancelled do not.
+
+import (
+	"context"
+	"errors"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/require"
+
+	"github.com/dticket/backend/internal/wr/adapters"
+	"github.com/dticket/backend/internal/wr/core"
+	"github.com/dticket/backend/internal/wr/pg"
+	"github.com/dticket/backend/internal/wr/store"
+)
+
+func TestOrderConsumer(t *testing.T) {
+	e := startEnv(t)
+
+	admitted := func(t *testing.T, sid string) (cid, jti string) {
+		cid, jti = uuid.NewString(), uuid.NewString()
+		exp := time.Now().UnixMilli() + 600_000
+		require.NoError(t, e.repo.InsertAdmission(bg, pg.AdmissionRow{
+			JTI: jti, SessionID: sid, CustomerID: cid, Seq: 1, KID: "k", Token: "jwt",
+			RedeemedAt: time.Now().Add(-120 * time.Second), ExpiresAt: time.UnixMilli(exp),
+		}))
+		tok := "jwt"
+		e.putEntry(t, cid, store.Entry{Seq: i64p(1), Status: core.EntryAdmitted, Jti: &jti, AdmExp: &exp, AdmJwt: &tok})
+		require.NoError(t, e.rdb.ZAdd(bg, e.k.Active, redis.Z{Score: float64(exp), Member: jti}).Err())
+		return cid, jti
+	}
+	released := func(t *testing.T, jti string) *time.Time {
+		var at *time.Time
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT released_at FROM waiting_room_admission WHERE jti = $1`, jti).Scan(&at))
+		return at
+	}
+	inActive := func(t *testing.T, jti string) bool {
+		_, err := e.rdb.ZScore(bg, e.k.Active, jti).Result()
+		if errors.Is(err, redis.Nil) {
+			return false
+		}
+		require.NoError(t, err)
+		return true
+	}
+	// cursor returns last_id, or nil when the consumer has no cursor row
+	cursor := func(t *testing.T) *string {
+		var id *string
+		err := e.pool.QueryRow(bg, `SELECT last_id FROM waiting_room_outbox_cursor WHERE consumer = 'waiting-room'`).Scan(&id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		require.NoError(t, err)
+		return id
+	}
+	insertEvent := func(t *testing.T, typ string, payload any) string {
+		id, err := adapters.InsertOrderEvent(bg, e.pool, typ, payload, "")
+		require.NoError(t, err)
+		return id
+	}
+	exec := func(t *testing.T, sql string, args ...any) {
+		_, err := e.pool.Exec(bg, sql, args...)
+		require.NoError(t, err)
+	}
+	makeConsumer := func(t *testing.T, isLeader func() bool) *OrderConsumer {
+		if isLeader == nil {
+			isLeader = func() bool { return true }
+		}
+		c := NewOrderConsumer(OrderConsumerDeps{Store: e.st, Repo: e.srp, Source: adapters.NewPgOutboxSource(e.pool), IsLeader: isLeader})
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(bg, 5*time.Second)
+			defer cancel()
+			require.NoError(t, c.Stop(ctx))
+		})
+		return c
+	}
+	poll := func(t *testing.T, c *OrderConsumer) int {
+		n, err := c.PollOnce(bg)
+		require.NoError(t, err)
+		return n
+	}
+	waitFor := func(t *testing.T, d time.Duration, cond func() bool) time.Duration {
+		start := time.Now()
+		for time.Since(start) < d {
+			if cond() {
+				return time.Since(start)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatalf("condition not met within %s", d)
+		return 0
+	}
+
+	e.run(t, "order.paid outbox row → active slot released within 2s; order.expired does NOT release", func(t *testing.T) {
+		sid := e.insertSession(t, sessOver{State: "ACTIVE"})
+		paidCid, paidJti := admitted(t, sid)
+		otherCid, otherJti := admitted(t, sid)
+		makeConsumer(t, nil).Start(bg)
+		insertEvent(t, "order.expired", map[string]any{"customerId": otherCid, "orderId": uuid.NewString()})
+		insertEvent(t, "order.cancelled", map[string]any{"customerId": otherCid, "orderId": uuid.NewString()})
+		insertEvent(t, "order.paid", map[string]any{"customerId": paidCid, "orderId": uuid.NewString()})
+		took := waitFor(t, 2*time.Second, func() bool { return !inActive(t, paidJti) && released(t, paidJti) != nil })
+		require.Less(t, took, 2*time.Second)
+		require.True(t, inActive(t, otherJti))
+		require.Nil(t, released(t, otherJti))
+		// entry keeps its admission (the token stays valid until exp; only the slot is freed)
+		en, err := e.st.GetEntry(bg, paidCid)
+		require.NoError(t, err)
+		require.Equal(t, core.EntryAdmitted, en.Status)
+		require.NotNil(t, cursor(t))
+	})
+
+	e.run(t, "processes each event once: the cursor advances with markReleased; a restart does not reprocess", func(t *testing.T) {
+		sid := e.insertSession(t, sessOver{State: "ACTIVE"})
+		cid, jti := admitted(t, sid)
+		c1 := makeConsumer(t, nil)
+		insertEvent(t, "order.paid", map[string]any{"customerId": cid})
+		exec(t, `UPDATE outbox SET created_at = now() - interval '5 seconds'`)
+		require.Equal(t, 1, poll(t, c1))
+		require.Equal(t, 0, poll(t, c1))
+		first := released(t, jti)
+		require.NotNil(t, first)
+		e.srp.reset()
+		c2 := makeConsumer(t, nil)
+		require.Equal(t, 0, poll(t, c2))
+		require.Equal(t, 0, e.srp.count("MarkReleasedAndAdvance"))
+		require.True(t, released(t, jti).Equal(*first))
+	})
+
+	e.run(t, "a failed PG transaction keeps the cursor (retried later; ZREM is idempotent)", func(t *testing.T) {
+		sid := e.insertSession(t, sessOver{State: "ACTIVE"})
+		cid, jti := admitted(t, sid)
+		c := makeConsumer(t, nil)
+		insertEvent(t, "order.paid", map[string]any{"customerId": cid})
+		exec(t, `UPDATE outbox SET created_at = now() - interval '5 seconds'`)
+		e.srp.fail(1, "MarkReleasedAndAdvance")
+		_, err := c.PollOnce(bg)
+		require.ErrorIs(t, err, errPgDown)
+		require.Nil(t, cursor(t))
+		require.Equal(t, 1, poll(t, c))
+		require.NotNil(t, released(t, jti))
+	})
+
+	e.run(t, "a row committed late, with created_at older than the cursor, is still released (30 s overlap re-read)", func(t *testing.T) {
+		sid := e.insertSession(t, sessOver{State: "ACTIVE"})
+		xc, _ := admitted(t, sid)
+		yc, yj := admitted(t, sid)
+		c := makeConsumer(t, nil)
+		insertEvent(t, "order.paid", map[string]any{"customerId": xc})
+		exec(t, `UPDATE outbox SET created_at = now() - interval '5 seconds'`)
+		require.Equal(t, 1, poll(t, c))
+		// y's order transaction began before x's (created_at = its start) but commits only now
+		late := insertEvent(t, "order.paid", map[string]any{"customerId": yc})
+		exec(t, `UPDATE outbox SET created_at = now() - interval '20 seconds' WHERE id = $1`, late)
+		poll(t, c)
+		require.False(t, inActive(t, yj))
+		require.NotNil(t, released(t, yj))
+		// beyond the 30 s overlap it is out of reach (documented limit)
+		zc, zj := admitted(t, sid)
+		lost := insertEvent(t, "order.paid", map[string]any{"customerId": zc})
+		exec(t, `UPDATE outbox SET created_at = now() - interval '60 seconds' WHERE id = $1`, lost)
+		poll(t, c)
+		require.Nil(t, released(t, zj))
+	})
+
+	e.run(t, "the overlap never releases an admission redeemed after the payment (the customer re-joined)", func(t *testing.T) {
+		sid := e.insertSession(t, sessOver{State: "ACTIVE"})
+		xc, xj := admitted(t, sid)
+		c := makeConsumer(t, nil)
+		insertEvent(t, "order.paid", map[string]any{"customerId": xc})
+		exec(t, `UPDATE outbox SET created_at = now() - interval '5 seconds'`)
+		require.Equal(t, 1, poll(t, c))
+		// a second admission after the paid order: the next polls re-read that order, but must not free this one
+		exec(t, `UPDATE waiting_room_admission SET seq = 0 WHERE jti = $1`, xj)
+		jti2 := uuid.NewString()
+		exp := time.Now().UnixMilli() + 600_000
+		require.NoError(t, e.repo.InsertAdmission(bg, pg.AdmissionRow{
+			JTI: jti2, SessionID: sid, CustomerID: xc, Seq: 1, KID: "k", Token: "jwt2", RedeemedAt: time.Now(), ExpiresAt: time.UnixMilli(exp),
+		}))
+		tok := "jwt2"
+		e.putEntry(t, xc, store.Entry{Seq: i64p(1), Status: core.EntryAdmitted, Jti: &jti2, AdmExp: &exp, AdmJwt: &tok})
+		require.NoError(t, e.rdb.ZAdd(bg, e.k.Active, redis.Z{Score: float64(exp), Member: jti2}).Err())
+		require.Equal(t, 0, poll(t, c))
+		require.True(t, inActive(t, jti2))
+		require.Nil(t, released(t, jti2))
+	})
+
+	e.run(t, "ZREM only when e:{cid}.jti matches; unknown customers just advance the cursor", func(t *testing.T) {
+		sid := e.insertSession(t, sessOver{State: "ACTIVE"})
+		xc, xj := admitted(t, sid)
+		require.NoError(t, e.rdb.HSet(bg, e.k.Entry(xc), "jti", uuid.NewString()).Err()) // entry moved on to another admission
+		c := makeConsumer(t, nil)
+		insertEvent(t, "order.paid", map[string]any{"customerId": xc})
+		insertEvent(t, "order.paid", map[string]any{"customerId": uuid.NewString()})
+		insertEvent(t, "order.paid", map[string]any{"nonsense": true})
+		exec(t, `UPDATE outbox SET created_at = now() - interval '5 seconds'`)
+		require.Equal(t, 3, poll(t, c))
+		require.True(t, inActive(t, xj))
+		require.NotNil(t, released(t, xj))
+	})
+
+	e.run(t, "only polls while leader", func(t *testing.T) {
+		sid := e.insertSession(t, sessOver{State: "ACTIVE"})
+		xc, xj := admitted(t, sid)
+		var leader atomic.Bool
+		makeConsumer(t, leader.Load).Start(bg)
+		insertEvent(t, "order.paid", map[string]any{"customerId": xc})
+		time.Sleep(1_500 * time.Millisecond)
+		require.True(t, inActive(t, xj))
+		leader.Store(true)
+		waitFor(t, 2*time.Second, func() bool { return !inActive(t, xj) })
+	})
+
+	e.run(t, "createController runs it in the controller lifecycle: consumes once the controller leads, stops with it", func(t *testing.T) {
+		sid := e.insertSession(t, sessOver{State: "ACTIVE"})
+		xc, xj := admitted(t, sid)
+		require.NoError(t, e.rdb.Set(bg, e.k.Leader, "someone-else", 1_500*time.Millisecond).Err()) // another leader for a moment
+		ctl, err := NewRole(RoleOptions{
+			Redis: e.rdb, Pool: e.pool, Metrics: &adapters.DevMetrics{}, ID: "ctl-orders",
+			Opening: &fakeOpening{}, Recovery: &fakeRecovery{}, Logger: discardLogger(),
+		})
+		require.NoError(t, err)
+		require.NoError(t, ctl.Start(bg))
+		defer func() {
+			ctx, cancel := context.WithTimeout(bg, 5*time.Second)
+			defer cancel()
+			require.NoError(t, ctl.Stop(ctx))
+		}()
+		insertEvent(t, "order.paid", map[string]any{"customerId": xc})
+		time.Sleep(time.Second)
+		require.False(t, ctl.IsLeader())
+		require.True(t, inActive(t, xj))
+		waitFor(t, 4*time.Second, func() bool { return ctl.IsLeader() && !inActive(t, xj) })
+	})
+}
