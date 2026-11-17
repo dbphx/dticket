@@ -1,0 +1,16 @@
+{
+  "name": "err_unauthenticated_join",
+  "note": "no bearer token (POST)",
+  "status": 401,
+  "headers": {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store"
+  },
+  "body": {
+    "error": {
+      "code": "UNAUTHENTICATED",
+      "message": "Authentication required."
+    },
+    "serverTime": 0
+  }
+}

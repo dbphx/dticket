@@ -1,0 +1,7 @@
+{
+  "name": "internal_health",
+  "note": "dev health",
+  "status": 204,
+  "headers": {},
+  "body": null
+}

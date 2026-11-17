@@ -1,0 +1,19 @@
+{
+  "name": "err_redeem_no_entry",
+  "note": "410 NO_ENTRY",
+  "status": 410,
+  "headers": {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store"
+  },
+  "body": {
+    "error": {
+      "code": "WR_TICKET_EXPIRED",
+      "message": "This ticket is no longer valid; join the queue again.",
+      "details": {
+        "reason": "NO_ENTRY"
+      }
+    },
+    "serverTime": 0
+  }
+}

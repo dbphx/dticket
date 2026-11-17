@@ -1,0 +1,34 @@
+{
+  "name": "status_active",
+  "note": "controller-built status JSON served verbatim",
+  "status": 200,
+  "headers": {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "public, s-maxage=1, stale-while-revalidate=2, stale-if-error=300"
+  },
+  "body": {
+    "qid": "main",
+    "ep": 7,
+    "gen": 1,
+    "state": "ACTIVE",
+    "hardPause": false,
+    "serving": 5,
+    "issued": 9,
+    "advancePerSec": 1.3,
+    "opensAt": "<opensAt>",
+    "redeemWindowSec": 600,
+    "message": {
+      "vi": null,
+      "en": null
+    },
+    "events": [
+      {
+        "eventId": "e1",
+        "slug": "s",
+        "title": "T",
+        "status": "ON_SALE"
+      }
+    ],
+    "updatedAt": "<updatedAt>"
+  }
+}

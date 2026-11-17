@@ -1,0 +1,17 @@
+{
+  "name": "err_rate_limited",
+  "note": "6th join in a minute",
+  "status": 429,
+  "headers": {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
+    "retry-after": "<n>"
+  },
+  "body": {
+    "error": {
+      "code": "RATE_LIMITED",
+      "message": "Too many requests."
+    },
+    "serverTime": 0
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "name": "err_method_not_found",
+  "note": "unknown method",
+  "status": 404,
+  "headers": {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store"
+  },
+  "body": {
+    "error": {
+      "code": "NOT_FOUND",
+      "message": "Cannot PUT /wr/v1/join"
+    },
+    "serverTime": 0
+  }
+}

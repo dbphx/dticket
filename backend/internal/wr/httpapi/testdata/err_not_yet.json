@@ -1,0 +1,19 @@
+{
+  "name": "err_not_yet",
+  "note": "serving 0",
+  "status": 409,
+  "headers": {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store"
+  },
+  "body": {
+    "error": {
+      "code": "WR_NOT_YET",
+      "message": "Your number has not been called yet.",
+      "details": {
+        "serving": 0
+      }
+    },
+    "serverTime": 0
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "name": "err_ticket_invalid",
+  "note": "bad ticket",
+  "status": 400,
+  "headers": {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store"
+  },
+  "body": {
+    "error": {
+      "code": "WR_TICKET_INVALID",
+      "message": "The queue ticket is invalid."
+    },
+    "serverTime": 0
+  }
+}

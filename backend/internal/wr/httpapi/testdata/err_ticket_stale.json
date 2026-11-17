@@ -1,0 +1,22 @@
+{
+  "name": "err_ticket_stale",
+  "note": "stale ticket",
+  "status": 409,
+  "headers": {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
+    "set-cookie": [
+      "dt_wrt=<value>; Secure; SameSite=Lax; Path=/wr"
+    ]
+  },
+  "body": {
+    "error": {
+      "code": "WR_TICKET_STALE",
+      "message": "This ticket is out of date; use the ticket in details.",
+      "details": {
+        "ticket": "<ticket>"
+      }
+    },
+    "serverTime": 0
+  }
+}

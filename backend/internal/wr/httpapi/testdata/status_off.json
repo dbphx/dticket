@@ -1,0 +1,27 @@
+{
+  "name": "status_off",
+  "note": "no live session: buildOffStatus",
+  "status": 200,
+  "headers": {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "public, s-maxage=1, stale-while-revalidate=2, stale-if-error=300"
+  },
+  "body": {
+    "qid": "main",
+    "ep": null,
+    "gen": null,
+    "state": "OFF",
+    "hardPause": false,
+    "serving": 0,
+    "issued": 0,
+    "advancePerSec": 0,
+    "opensAt": null,
+    "redeemWindowSec": null,
+    "message": {
+      "vi": null,
+      "en": null
+    },
+    "events": [],
+    "updatedAt": "<updatedAt>"
+  }
+}

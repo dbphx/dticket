@@ -1,0 +1,21 @@
+{
+  "name": "jwks",
+  "note": "admission JWKS",
+  "status": 200,
+  "headers": {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "public, max-age=600"
+  },
+  "body": {
+    "keys": [
+      {
+        "kty": "OKP",
+        "crv": "Ed25519",
+        "x": "<x>",
+        "kid": "<kid>",
+        "alg": "EdDSA",
+        "use": "sig"
+      }
+    ]
+  }
+}

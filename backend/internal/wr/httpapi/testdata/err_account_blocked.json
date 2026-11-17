@@ -1,0 +1,16 @@
+{
+  "name": "err_account_blocked",
+  "note": "blocked",
+  "status": 403,
+  "headers": {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store"
+  },
+  "body": {
+    "error": {
+      "code": "ACCOUNT_BLOCKED",
+      "message": "This account is blocked."
+    },
+    "serverTime": 0
+  }
+}

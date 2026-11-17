@@ -1,0 +1,12 @@
+{
+  "name": "internal_events_sns_text",
+  "note": "SNS posts text/plain",
+  "status": 202,
+  "headers": {
+    "content-type": "application/json; charset=utf-8"
+  },
+  "body": {
+    "accepted": true,
+    "type": "FAILOVER"
+  }
+}

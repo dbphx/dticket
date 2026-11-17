@@ -1,0 +1,19 @@
+{
+  "name": "join_admitted",
+  "note": "join while ADMITTED",
+  "status": 200,
+  "headers": {
+    "content-type": "application/json; charset=utf-8",
+    "set-cookie": [
+      "dt_wrt=<value>; Secure; SameSite=Lax; Path=/wr"
+    ]
+  },
+  "body": {
+    "ticket": "<ticket>",
+    "status": "ADMITTED",
+    "seq": 0,
+    "admission": "<admission>",
+    "pollAfterMs": 3000,
+    "serverTime": 0
+  }
+}

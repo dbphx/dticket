@@ -1,0 +1,11 @@
+{
+  "name": "internal_events_ignored",
+  "note": "not ours",
+  "status": 200,
+  "headers": {
+    "content-type": "application/json; charset=utf-8"
+  },
+  "body": {
+    "ignored": true
+  }
+}

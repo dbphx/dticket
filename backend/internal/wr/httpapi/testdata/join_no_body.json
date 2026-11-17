@@ -1,0 +1,16 @@
+{
+  "name": "join_no_body",
+  "note": "no body at all",
+  "status": 403,
+  "headers": {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store"
+  },
+  "body": {
+    "error": {
+      "code": "BOT_CHECK_FAILED",
+      "message": "The bot check failed."
+    },
+    "serverTime": 0
+  }
+}

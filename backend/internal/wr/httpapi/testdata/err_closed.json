@@ -1,0 +1,16 @@
+{
+  "name": "err_closed",
+  "note": "cfg state DRAINING",
+  "status": 409,
+  "headers": {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store"
+  },
+  "body": {
+    "error": {
+      "code": "WR_CLOSED",
+      "message": "The waiting room no longer accepts new customers."
+    },
+    "serverTime": 0
+  }
+}

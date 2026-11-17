@@ -1,0 +1,16 @@
+{
+  "name": "join_text_plain",
+  "note": "text/plain body is accepted as a string (treated as {})",
+  "status": 403,
+  "headers": {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store"
+  },
+  "body": {
+    "error": {
+      "code": "BOT_CHECK_FAILED",
+      "message": "The bot check failed."
+    },
+    "serverTime": 0
+  }
+}

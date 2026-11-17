@@ -1,0 +1,16 @@
+{
+  "name": "redeem_ok",
+  "note": "first redeem",
+  "status": 200,
+  "headers": {
+    "content-type": "application/json; charset=utf-8",
+    "set-cookie": [
+      "dt_wr=<value>; HttpOnly; Secure; SameSite=Lax; Path=/v1; Max-Age=<n>"
+    ]
+  },
+  "body": {
+    "admission": "<admission>",
+    "expiresAt": "<expiresAt>",
+    "serverTime": 0
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "name": "internal_events_accepted",
+  "note": "{type}",
+  "status": 202,
+  "headers": {
+    "content-type": "application/json; charset=utf-8"
+  },
+  "body": {
+    "accepted": true,
+    "type": "REBOOT"
+  }
+}

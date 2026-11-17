@@ -1,0 +1,16 @@
+{
+  "name": "err_bad_json",
+  "note": "malformed JSON",
+  "status": 400,
+  "headers": {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store"
+  },
+  "body": {
+    "error": {
+      "code": "BAD_REQUEST",
+      "message": "Body is not valid JSON but content-type is set to 'application/json'"
+    },
+    "serverTime": 0
+  }
+}

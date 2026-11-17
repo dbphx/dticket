@@ -1,0 +1,16 @@
+{
+  "name": "err_me_revoked",
+  "note": "me revoked",
+  "status": 403,
+  "headers": {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store"
+  },
+  "body": {
+    "error": {
+      "code": "WR_REVOKED",
+      "message": "Access to this sale has been revoked."
+    },
+    "serverTime": 0
+  }
+}

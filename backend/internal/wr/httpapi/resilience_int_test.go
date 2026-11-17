@@ -1,0 +1,147 @@
+//go:build int
+
+package httpapi
+
+// Review Focus #1 (client disconnect mid-redeem) and the http-role PG deadline (TS pool query_timeout 3 s).
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/stretchr/testify/require"
+
+	"github.com/dticket/backend/internal/wr/core"
+)
+
+// settledOrRolledBack: the admission row exists and the entry holds its JWT, or nothing was admitted
+// (no row, entry WAITING, `active` empty). Never a reservation without a row.
+func settledOrRolledBack(t *testing.T, e *env, c caller) (settled bool, ok bool) {
+	rows := e.admissionRows(t, c.cid)
+	en := e.entry(t, c.cid)
+	if len(rows) == 1 && en.Status == core.EntryAdmitted && en.AdmJwt != nil && *en.AdmJwt == rows[0].token &&
+		len(e.activeMembers(t)) == 1 {
+		return true, true
+	}
+	if len(rows) == 0 && en.Status == core.EntryWaiting && en.Jti == nil && len(e.activeMembers(t)) == 0 {
+		return false, true
+	}
+	return false, false
+}
+
+func TestRedeemSurvivesClientCancel(t *testing.T) {
+	e := startEnv(t)
+
+	t.Run("request context cancelled right after the reservation (in process)", func(t *testing.T) {
+		e.seed(t, "")
+		ctx, cancel := context.WithCancel(bg)
+		defer cancel()
+		a := e.makeApp(t, func(d *Deps) { d.AfterReserve = func(string, string) { cancel() } })
+		c := e.joinCalled(t, a)
+		r := a.inject(ctx, "POST", "/wr/v1/redeem", map[string]any{"ticket": c.ticket}, authH(c.auth))
+		require.Error(t, ctx.Err(), "the hook cancelled the request")
+		settled, ok := settledOrRolledBack(t, e, c)
+		require.True(t, ok, "reservation without an admission row (status %d: %s)", r.code, r.body)
+		// the post-reservation work ran to completion on a detached context
+		require.True(t, settled)
+		require.Equal(t, 200, r.code, string(r.body))
+	})
+
+	t.Run("client disconnects over a real connection right after the reservation", func(t *testing.T) {
+		e.seed(t, "")
+		ctx, cancel := context.WithCancel(bg)
+		defer cancel()
+		reserved := make(chan struct{})
+		a := e.makeApp(t, func(d *Deps) {
+			d.AfterReserve = func(string, string) {
+				cancel()
+				<-reserved // let the client see the disconnect before the handler goes on
+			}
+		})
+		c := e.joinCalled(t, a)
+		srv := httptest.NewServer(a.srv)
+		defer srv.Close()
+		req, err := http.NewRequestWithContext(ctx, "POST", srv.URL+"/wr/v1/redeem", strings.NewReader(`{"ticket":"`+c.ticket+`"}`))
+		require.NoError(t, err)
+		req.Header.Set("content-type", "application/json")
+		req.Header.Set("authorization", c.auth)
+		_, err = srv.Client().Do(req)
+		require.Error(t, err)
+		close(reserved)
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			settled, ok := settledOrRolledBack(t, e, c)
+			if ok {
+				require.True(t, settled, "the admission was rolled back although nothing failed")
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("after 5 s: a reservation without an admission row")
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	})
+}
+
+func TestHTTPPGDeadline(t *testing.T) {
+	e := startEnv(t)
+	require.Equal(t, 3*time.Second, HTTPPGQueryTimeout)
+
+	t.Run("a hung admission INSERT fails after 3 s like the TS query_timeout: 503 WR_RECOVERING, reservation rolled back", func(t *testing.T) {
+		e.seed(t, "")
+		a := e.makeApp(t, nil)
+		c := e.joinCalled(t, a)
+		tx, err := e.pool.Begin(bg)
+		require.NoError(t, err)
+		_, err = tx.Exec(bg, `LOCK TABLE waiting_room_admission IN ACCESS EXCLUSIVE MODE`)
+		require.NoError(t, err)
+		unlock := releaseAfter(tx, 12*time.Second) // without a deadline the request would hang on the lock
+		start := time.Now()
+		r := a.redeem(c.auth, map[string]any{"ticket": c.ticket})
+		took := time.Since(start)
+		unlock()
+		require.Equal(t, 503, r.code, string(r.body))
+		require.Equal(t, "WR_RECOVERING", r.errCode(t))
+		require.Equal(t, "5", r.header.Get("Retry-After"))
+		// INSERT (3 s) then the settle lookup (3 s), as TS: two query timeouts
+		require.GreaterOrEqual(t, took, 3*time.Second)
+		require.Less(t, took, 9*time.Second)
+		settled, ok := settledOrRolledBack(t, e, c)
+		require.True(t, ok)
+		require.False(t, settled)
+		r = a.redeem(c.auth, map[string]any{"ticket": c.ticket})
+		require.Equal(t, 200, r.code, string(r.body))
+	})
+
+	t.Run("a hung session lookup on /status is bounded too (served from Redis)", func(t *testing.T) {
+		e.seed(t, "")
+		require.NoError(t, e.rdb.Set(bg, e.k.Status, `{"state":"ACTIVE"}`, 0).Err())
+		a := e.makeApp(t, nil)
+		tx, err := e.pool.Begin(bg)
+		require.NoError(t, err)
+		_, err = tx.Exec(bg, `LOCK TABLE waiting_room_session IN ACCESS EXCLUSIVE MODE`)
+		require.NoError(t, err)
+		unlock := releaseAfter(tx, 12*time.Second)
+		start := time.Now()
+		r := a.do("GET", "/wr/v1/status", nil, nil)
+		took := time.Since(start)
+		unlock()
+		require.Equal(t, 200, r.code, string(r.body))
+		require.JSONEq(t, `{"state":"ACTIVE"}`, string(r.body))
+		require.Less(t, took, 5*time.Second)
+	})
+}
+
+// releaseAfter rolls tx back after d (a safety net so a missing deadline fails the test instead of hanging
+// it); the returned func rolls back now. Either way only once.
+func releaseAfter(tx pgx.Tx, d time.Duration) func() {
+	var once sync.Once
+	release := func() { once.Do(func() { _ = tx.Rollback(bg) }) }
+	timer := time.AfterFunc(d, release)
+	return func() { timer.Stop(); release() }
+}

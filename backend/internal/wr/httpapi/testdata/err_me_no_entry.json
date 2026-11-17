@@ -1,0 +1,19 @@
+{
+  "name": "err_me_no_entry",
+  "note": "me with no entry anywhere: 404",
+  "status": 404,
+  "headers": {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store"
+  },
+  "body": {
+    "error": {
+      "code": "WR_TICKET_EXPIRED",
+      "message": "This ticket is no longer valid; join the queue again.",
+      "details": {
+        "reason": "NO_ENTRY"
+      }
+    },
+    "serverTime": 0
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "name": "err_internal_health_bad",
+  "note": "zod issues",
+  "status": 400,
+  "headers": {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store"
+  },
+  "body": {
+    "error": {
+      "code": "BAD_REQUEST",
+      "message": "Bad request.",
+      "details": {
+        "issues": [
+          "holdP95Ms: Expected number, received string",
+          "pgCpu: Required",
+          "api5xxPct: Required"
+        ]
+      }
+    },
+    "serverTime": 0
+  }
+}

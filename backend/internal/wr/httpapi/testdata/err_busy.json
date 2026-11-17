@@ -1,0 +1,20 @@
+{
+  "name": "err_busy",
+  "note": "bucket empty",
+  "status": 429,
+  "headers": {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
+    "retry-after": "<n>"
+  },
+  "body": {
+    "error": {
+      "code": "WR_BUSY",
+      "message": "Checkout is busy; retry after the given delay.",
+      "details": {
+        "retryAfterMs": 0
+      }
+    },
+    "serverTime": 0
+  }
+}
