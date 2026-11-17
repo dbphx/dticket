@@ -17,6 +17,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/dticket/backend/internal/wr/adapters"
+	"github.com/dticket/backend/internal/wr/admin"
 	"github.com/dticket/backend/internal/wr/core"
 )
 
@@ -170,6 +171,10 @@ func render(err error, log *slog.Logger) rendered {
 	var ae *ApiError
 	if errors.As(err, &ae) {
 		return rendered{ae.Status, ae.Code, ae.Error(), ae.Details, ae.RetryAfterS, ae.SetCookie}
+	}
+	var adm *admin.Error
+	if errors.As(err, &adm) {
+		return rendered{status: adm.Status, code: adm.Code, message: MessageFor(adm.Code), details: adm.Details}
 	}
 	var we *core.WrError
 	if errors.As(err, &we) {

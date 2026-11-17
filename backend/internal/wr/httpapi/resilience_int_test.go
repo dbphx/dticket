@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 
@@ -134,6 +135,33 @@ func TestHTTPPGDeadline(t *testing.T) {
 		require.Equal(t, 200, r.code, string(r.body))
 		require.JSONEq(t, `{"state":"ACTIVE"}`, string(r.body))
 		require.Less(t, took, 5*time.Second)
+	})
+
+	t.Run("admin PG calls get the same 3 s deadline: a read and a write transaction answer 503, not hang", func(t *testing.T) {
+		sid := e.seed(t, "")
+		a := e.makeApp(t, nil)
+		tx, err := e.pool.Begin(bg)
+		require.NoError(t, err)
+		_, err = tx.Exec(bg, `LOCK TABLE waiting_room_session IN ACCESS EXCLUSIVE MODE`)
+		require.NoError(t, err)
+		unlock := releaseAfter(tx, 20*time.Second)
+		defer unlock()
+		h := map[string]string{"x-dev-staff": uuid.NewString()}
+		for _, req := range []struct {
+			method, url string
+			body        any
+		}{
+			{"GET", adminBase + "/" + sid, nil},
+			{"PATCH", adminBase + "/" + sid, map[string]any{"messageVi": "x"}},
+		} {
+			start := time.Now()
+			r := a.do(req.method, req.url, req.body, h)
+			took := time.Since(start)
+			require.Equal(t, 503, r.code, string(r.body))
+			require.Equal(t, "WR_RECOVERING", r.errCode(t))
+			require.GreaterOrEqual(t, took, 3*time.Second, req.method)
+			require.Less(t, took, 5*time.Second, req.method)
+		}
 	})
 }
 

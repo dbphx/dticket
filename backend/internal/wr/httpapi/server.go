@@ -13,6 +13,8 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+
+	"github.com/dticket/backend/internal/wr/admin"
 )
 
 // BodyLimit is Fastify's bodyLimit on queue-http (http.module.ts).
@@ -29,6 +31,8 @@ type Server struct {
 	status  *StatusService
 	flags   *FlagRecorder
 	writerL *WriterLifecycle
+	// admin is nil when the admin routes are off.
+	admin *admin.Service
 }
 
 // NewServer builds the routes and starts the writer, the writer-lag publisher and the flag flusher.
@@ -50,9 +54,13 @@ func NewServer(d Deps) (*Server, error) {
 	if d.WriterLagInterval <= 0 {
 		d.WriterLagInterval = 5 * time.Second
 	}
+	adm, err := newAdmin(d)
+	if err != nil {
+		return nil, err
+	}
 	repo := NewDeadlineRepo(d.Repo, d.PGTimeout)
 	d.Repo = repo
-	s := &Server{d: d, log: d.Log.With("role", "queue-http"), tp: tp}
+	s := &Server{d: d, log: d.Log.With("role", "queue-http"), tp: tp, admin: adm}
 	s.flags = newFlagRecorder(d, repo, s.log)
 	s.svc = newQueueService(d, s.flags, s.log)
 	s.status = newStatusService(d, s.log)
@@ -61,6 +69,29 @@ func NewServer(d Deps) (*Server, error) {
 	s.writerL.start()
 	s.flags.start()
 	return s, nil
+}
+
+// newAdmin builds the admin service when the routes are on (TS: adminEnabled ?? nodeEnv !== 'production').
+// Its PG calls run under the http role's PGTimeout like every other http-path query.
+func newAdmin(d Deps) (*admin.Service, error) {
+	on := d.NodeEnv != "production"
+	if d.AdminEnabled != nil {
+		on = *d.AdminEnabled
+	}
+	if !on {
+		return nil, nil
+	}
+	repo, st := d.AdminRepo, d.AdminStore
+	if repo == nil {
+		repo, _ = d.Repo.(admin.Repo)
+	}
+	if st == nil {
+		st, _ = d.Store.(admin.Store)
+	}
+	if repo == nil || st == nil {
+		return nil, errors.New("httpapi: admin routes enabled but Deps.AdminRepo / Deps.AdminStore are not set")
+	}
+	return admin.New(admin.Deps{Repo: repo, Store: st, Qid: d.Qid, Logger: d.Log.With("role", "queue-http"), PGTimeout: d.PGTimeout}), nil
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.router.ServeHTTP(w, r) }
@@ -97,6 +128,16 @@ func (s *Server) routes() chi.Router {
 	r.Post("/internal/redis-events", s.withBody(s.postRedisEvent))
 	if s.d.NodeEnv != "production" {
 		r.Post("/internal/dev/health", s.withBody(s.postDevHealth))
+	}
+
+	// Spec 06 §7.7 admin API: deliberate deviation, served by queue-http (the spec puts it on `api`).
+	if s.admin != nil {
+		admin.Register(r, s.admin, admin.HTTP{
+			ParseBody:  parseBody,
+			WriteJSON:  writeJSON,
+			WriteError: func(w http.ResponseWriter, err error) { writeError(w, err, s.log) },
+			StaffAuth:  s.d.Adapters.StaffAuth,
+		})
 	}
 	return r
 }

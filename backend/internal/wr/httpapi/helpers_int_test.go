@@ -477,6 +477,7 @@ func (e *env) makeApp(t *testing.T, over func(*Deps)) *app {
 		Redis: e.rdb, Store: a.st, Repo: a.repo, Ring: e.ring, Signer: a.signer, Adapters: ad, Writer: a.writer,
 		Restorer: controller.NewEntryRestorer(e.st, NewDeadlineRepo(e.repo, 0), nil), InternalToken: "itok", NodeEnv: "test",
 		InstanceID: "http-test", Qid: "main", WriterLagInterval: time.Hour, Log: log,
+		AdminRepo: e.repo, AdminStore: e.st,
 	}
 	if over != nil {
 		over(&d)

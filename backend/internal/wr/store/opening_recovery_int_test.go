@@ -250,9 +250,10 @@ func TestRecovery(t *testing.T) {
 		require.EqualValues(t, 1, e.rdb.Exists(ctx, e.k.FailoverEvent).Val())
 	})
 
-	e.run(t, "maxWriterLagMs ignores stale and malformed fields; redisTimeMs; preCount; statsFieldWindow", func(t *testing.T) {
+	e.run(t, "maxWriterLagMs ignores stale, malformed and non-finite fields; redisTimeMs; preCount; statsFieldWindow", func(t *testing.T) {
 		now := time.Now().UnixMilli()
-		require.NoError(t, e.rdb.HSet(ctx, e.k.WriterLag, "a", fmt.Sprintf("120:%d", now), "b", fmt.Sprintf("900:%d", now-60_000), "c", "bad", "d", fmt.Sprintf("40:%d", now)).Err())
+		require.NoError(t, e.rdb.HSet(ctx, e.k.WriterLag, "a", fmt.Sprintf("120:%d", now), "b", fmt.Sprintf("900:%d", now-60_000), "c", "bad", "d", fmt.Sprintf("40:%d", now),
+			"e", fmt.Sprintf("NaN:%d", now), "f", fmt.Sprintf("Infinity:%d", now), "g", "50000:NaN").Err())
 		lag, err := s.MaxWriterLagMs(ctx, now, store.WriterLagStaleMs)
 		require.NoError(t, err)
 		require.EqualValues(t, 120, lag)

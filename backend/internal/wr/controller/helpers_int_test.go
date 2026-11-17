@@ -369,6 +369,18 @@ func (s *spyRepo) LatestServing(ctx context.Context, sid string) (*pg.LatestServ
 	}
 	return s.Repo.LatestServing(ctx, sid)
 }
+func (s *spyRepo) PersistAutoHardPause(ctx context.Context, id string, pausedAt time.Time) (bool, error) {
+	if err := s.hit("PersistAutoHardPause"); err != nil {
+		return false, err
+	}
+	return s.Repo.PersistAutoHardPause(ctx, id, pausedAt)
+}
+func (s *spyRepo) ActiveAdmissionHolds(ctx context.Context, sid string, now time.Time) ([]pg.AdmissionHold, error) {
+	if err := s.hit("ActiveAdmissionHolds"); err != nil {
+		return nil, err
+	}
+	return s.Repo.ActiveAdmissionHolds(ctx, sid, now)
+}
 func (s *spyRepo) MarkReleasedAndAdvance(ctx context.Context, jtis []string, consumer string, cur *pg.OutboxCursor) error {
 	if err := s.hit("MarkReleasedAndAdvance"); err != nil {
 		return err

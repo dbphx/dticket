@@ -737,6 +737,13 @@ func (s *Store) MaxWriterLagMs(ctx context.Context, nowMs, staleMs int64) (int64
 	if err != nil {
 		return 0, err
 	}
+	return maxWriterLag(h, nowMs, staleMs), nil
+}
+
+func finite(f float64) bool { return !math.IsNaN(f) && !math.IsInf(f, 0) }
+
+// maxWriterLag is the pure half of MaxWriterLagMs.
+func maxWriterLag(h map[string]string, nowMs, staleMs int64) int64 {
 	var maxLag float64
 	for _, v := range h {
 		parts := strings.Split(v, ":")
@@ -745,12 +752,13 @@ func (s *Store) MaxWriterLagMs(ctx context.Context, nowMs, staleMs int64) (int64
 		}
 		lag, err1 := strconv.ParseFloat(parts[0], 64)
 		at, err2 := strconv.ParseFloat(parts[1], 64)
-		if err1 != nil || err2 != nil || math.IsInf(lag, 0) || math.IsInf(at, 0) || float64(nowMs)-at > float64(staleMs) {
+		// Number.isFinite: ParseFloat also accepts "NaN" / "Inf" / "Infinity"
+		if err1 != nil || err2 != nil || !finite(lag) || !finite(at) || float64(nowMs)-at > float64(staleMs) {
 			continue
 		}
 		maxLag = math.Max(maxLag, lag)
 	}
-	return int64(maxLag), nil
+	return int64(maxLag)
 }
 
 // RedisTimeMs is Redis TIME in ms: the one clock both pause stamps (autoHardPausedAt, hard_pause_cleared_at) use.

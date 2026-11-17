@@ -11,6 +11,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/dticket/backend/internal/wr/adapters"
+	"github.com/dticket/backend/internal/wr/admin"
 	"github.com/dticket/backend/internal/wr/core"
 	"github.com/dticket/backend/internal/wr/keys"
 	"github.com/dticket/backend/internal/wr/pg"
@@ -102,8 +103,13 @@ type Deps struct {
 	TrustProxyCIDRs []string
 	// TrustCloudfrontHeader prefers CloudFront-Viewer-Address (only behind CloudFront, which overwrites it).
 	TrustCloudfrontHeader bool
-	// AdminEnabled: admin routes (Task 9); nil = on unless NodeEnv is production.
+	// AdminEnabled: admin routes (spec 06 §7.7, internal/wr/admin); nil = on unless NodeEnv is production.
+	// Production deployments that set it must also restrict /admin/* at the edge.
 	AdminEnabled *bool
+	// AdminRepo / AdminStore are the admin API's PG and Redis; nil = Repo / Store when they implement
+	// admin.Repo / admin.Store (*pg.Repo and *store.Store do). Admin PG calls get the PGTimeout deadline.
+	AdminRepo  admin.Repo
+	AdminStore admin.Store
 	// WriterLagInterval: 0 = 5 s.
 	WriterLagInterval time.Duration
 	// PGTimeout: deadline of every PG call on the http path; 0 = HTTPPGQueryTimeout.

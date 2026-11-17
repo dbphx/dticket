@@ -1,0 +1,149 @@
+package admin
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/dticket/backend/internal/wr/core"
+	"github.com/dticket/backend/internal/wr/pg"
+)
+
+func TestParseCreate(t *testing.T) {
+	in, is := parseCreate(map[string]any{"opensAt": "2026-12-01T10:00:00+07:00"})
+	require.Empty(t, is)
+	require.Equal(t, time.Date(2026, 12, 1, 3, 0, 0, 0, time.UTC), in.OpensAt)
+	require.Equal(t, 70, in.Rate) // default
+	require.False(t, in.Burst.Set)
+
+	in, is = parseCreate(map[string]any{"opensAt": float64(1_800_000_000_123), "burst": nil, "messageVi": nil, "closesAt": nil})
+	require.Empty(t, is)
+	require.Equal(t, int64(1_800_000_000_123), in.OpensAt.UnixMilli())
+	require.True(t, in.Burst.Set && in.Burst.Null)
+	require.Nil(t, in.Burst.ptr())
+	require.True(t, in.ClosesAt.Set && in.ClosesAt.Null)
+
+	for body, want := range map[string][]string{
+		`{}`:                                  {"opensAt: Invalid input"},
+		`{"opensAt":true}`:                    {"opensAt: Invalid input"},
+		`{"opensAt":"2026-12-01"}`:            {"opensAt: Invalid datetime"},
+		`{"opensAt":"2026-02-29T10:00:00Z"}`:  {"opensAt: Invalid datetime"},
+		`{"opensAt":-1}`:                      {"opensAt: Number must be greater than or equal to 0"},
+		`{"opensAt":0,"rate":0}`:              {"rate: Number must be greater than or equal to 1"},
+		`{"opensAt":0,"rate":2001}`:           {"rate: Number must be less than or equal to 2000"},
+		`{"opensAt":0,"rate":1.5}`:            {"rate: Expected integer, received float"},
+		`{"opensAt":0,"rate":"7"}`:            {"rate: Expected number, received string"},
+		`{"opensAt":0,"turnstileMode":"x"}`:   {"turnstileMode: Invalid enum value. Expected 'managed' | 'strict', received 'x'"},
+		`{"opensAt":0,"autoBrake":1}`:         {"autoBrake: Expected boolean, received number"},
+		`{"opensAt":0,"state":"A","epoch":9}`: {"(body): Unrecognized key(s) in object: 'epoch', 'state'"},
+		`{"opensAt":0,"admissionTtlS":59}`:    {"admissionTtlS: Number must be greater than or equal to 60"},
+		`{"opensAt":0,"holdBudget":1001}`:     {"holdBudget: Number must be less than or equal to 1000"},
+		`{"opensAt":0,"messageEn":"` + strings.Repeat("é", 2001) + `"}`: {"messageEn: String must contain at most 2000 character(s)"},
+	} {
+		var b map[string]any
+		require.NoError(t, json.Unmarshal([]byte(body), &b))
+		_, is := parseCreate(b)
+		require.Equal(t, want, []string(is), body)
+	}
+}
+
+func TestParseDatetime(t *testing.T) {
+	for s, want := range map[string]int64{
+		"2026-12-01T03:00Z":           time.Date(2026, 12, 1, 3, 0, 0, 0, time.UTC).UnixMilli(),
+		"2026-12-01T03:00:00.123456Z": time.Date(2026, 12, 1, 3, 0, 0, 123e6, time.UTC).UnixMilli(),
+		"2026-12-01T10:00:00.5+0700":  time.Date(2026, 12, 1, 3, 0, 0, 500e6, time.UTC).UnixMilli(),
+		"2028-02-29T00:00:00-01:30":   time.Date(2028, 2, 29, 1, 30, 0, 0, time.UTC).UnixMilli(),
+	} {
+		require.True(t, datetimeRe.MatchString(s), s)
+		got, ok := parseDatetime(s)
+		require.True(t, ok, s)
+		require.Equal(t, want, got.UnixMilli(), s)
+	}
+}
+
+func TestParsePatchKeepsSchemaOrderAndNulls(t *testing.T) {
+	in, is := parsePatch(map[string]any{"prequeueAt": float64(5), "maxActive": nil, "rate": float64(80), "confirm": true})
+	require.Empty(t, is)
+	var keys []string
+	for _, f := range in.Fields {
+		keys = append(keys, f.Key)
+	}
+	require.Equal(t, []string{"rate", "maxActive", "prequeueAt"}, keys)
+	require.Nil(t, in.Fields[1].Value)
+	require.True(t, in.Confirm.Value)
+	_, is = parsePatch(map[string]any{"state": "ACTIVE"})
+	require.Equal(t, []string{"(body): Unrecognized key(s) in object: 'state'"}, []string(is))
+}
+
+func TestParseRevokeAndActionOpts(t *testing.T) {
+	_, is := parseRevoke(map[string]any{"customerIds": []any{}, "reason": "x"})
+	require.Equal(t, []string{"customerIds: Array must contain at least 1 element(s)"}, []string(is))
+	_, is = parseRevoke(map[string]any{"customerIds": []any{"nope", 3.0}})
+	require.Equal(t, []string{"customerIds.0: Invalid uuid", "customerIds.1: Expected string, received number", "reason: Required"}, []string(is))
+	in, is := parseRevoke(map[string]any{"customerIds": []any{"A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11"}, "reason": "  r \n"})
+	require.Empty(t, is)
+	require.Equal(t, "r", in.Reason)
+
+	_, is = parseActionOpts(map[string]any{"reason": "   "})
+	require.Equal(t, []string{"reason: String must contain at least 1 character(s)"}, []string(is))
+	o, is := parseActionOpts(map[string]any{"force": true, "reason": " sold out "})
+	require.Empty(t, is)
+	require.True(t, o.Force)
+	require.Equal(t, "sold out", *o.Reason)
+}
+
+func TestTransitionFor(t *testing.T) {
+	type c struct {
+		action string
+		from   core.SessionState
+		ok     bool
+		to     core.SessionState
+		hp     *bool
+	}
+	for _, x := range []c{
+		{"open-prequeue", core.SessionScheduled, true, core.SessionPrequeue, nil},
+		{"open-prequeue", core.SessionPrequeue, false, "", nil},
+		{"open", core.SessionPrequeue, true, core.SessionOpening, nil},
+		{"pause", core.SessionActive, true, core.SessionPaused, nil},
+		{"pause", core.SessionScheduled, false, "", nil},
+		{"hard-pause", core.SessionPaused, true, core.SessionPaused, bp(true)},
+		{"resume", core.SessionPaused, true, core.SessionActive, bp(false)},
+		{"resume", core.SessionDraining, true, core.SessionDraining, bp(false)},
+		{"resume", core.SessionScheduled, false, "", nil},
+		{"drain", core.SessionPaused, true, core.SessionDraining, nil},
+		{"end", core.SessionScheduled, true, core.SessionEnded, nil},
+		{"end", core.SessionEnded, false, "", nil},
+	} {
+		tr, ok := transitionFor(x.action, &pg.SessionRow{State: x.from})
+		require.Equal(t, x.ok, ok, "%s from %s", x.action, x.from)
+		if ok {
+			require.Equal(t, x.to, tr.to)
+			require.Equal(t, x.hp, tr.hardPause)
+		}
+	}
+}
+
+func TestSessionJSON(t *testing.T) {
+	at := time.Date(2026, 12, 1, 3, 0, 0, 123_456_789, time.UTC)
+	row := &pg.SessionRow{ID: "s", QueueID: "main", Epoch: 2, State: core.SessionActive, PrequeueAt: at, OpensAt: at,
+		CreatedAt: at, UpdatedAt: at, TurnstileMode: "managed"}
+	b, err := json.Marshal(ToSession(row))
+	require.NoError(t, err)
+	require.Contains(t, string(b), `"opensAt":"2026-12-01T03:00:00.123Z"`)
+	require.Contains(t, string(b), `"closesAt":null,`)
+	require.Contains(t, string(b), `"burst":null,`)
+	require.NotContains(t, string(b), "writerLagMs")
+
+	b, _ = json.Marshal(ActionResult{Session: ToSession(row)})
+	require.NotContains(t, string(b), "writerLagMs")
+	b, _ = json.Marshal(ActionResult{Session: ToSession(row), HasWriterLag: true})
+	require.True(t, strings.HasSuffix(string(b), `,"writerLagMs":null}`), string(b))
+	lag := int64(45000)
+	b, _ = json.Marshal(ActionResult{Session: ToSession(row), HasWriterLag: true, WriterLagMs: &lag})
+	require.True(t, strings.HasSuffix(string(b), `,"writerLagMs":45000}`), string(b))
+	var m map[string]any
+	require.NoError(t, json.Unmarshal(b, &m))
+}

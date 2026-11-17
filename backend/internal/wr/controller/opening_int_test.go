@@ -358,11 +358,13 @@ func TestOpening(t *testing.T) {
 		require.Equal(t, "ACTIVE", e.pgSessionState(t, sid))
 		require.Len(t, e.auditDetails(t, "WR_OPENING_RECONCILED", sid), 1)
 
-		// AdminService.action (Task 9) stand-in: the same PG CAS on the allowed from-states
+		// the real admin.Service.Action (PG CAS on the allowed from-states, audited)
 		e.adminAction(t, sid, "hard-pause")
 		require.Equal(t, "PAUSED", e.pgSessionState(t, sid))
 		e.adminAction(t, sid, "resume")
 		require.Equal(t, "ACTIVE", e.pgSessionState(t, sid))
+		require.Len(t, e.auditDetails(t, "WR_HARD_PAUSE", sid), 1)
+		require.Len(t, e.auditDetails(t, "WR_RESUME", sid), 1)
 
 		closesAt := hn.clock.t() + 60_000
 		_, err = e.pool.Exec(bg, `UPDATE waiting_room_session SET closes_at = $2, updated_at = clock_timestamp() WHERE id = $1`,
@@ -420,24 +422,13 @@ func TestOpening(t *testing.T) {
 	})
 }
 
-// adminAction stands in for AdminService.action('hard-pause' | 'resume') until the admin port (Task 9):
-// the PG CAS on the allowed from-states (admin.service.ts transitionFor), stamped with the Redis clock.
+// adminAction runs the real admin.Service.Action (hard-pause | resume) as staff on this env's PG and
+// Redis. admin imports controller, so this package's internal tests cannot import it: AdminActionForTest
+// is set by admin_action_ext_int_test.go (package controller_test).
 func (e *env) adminAction(t *testing.T, sid, action string) {
 	t.Helper()
-	at, err := e.st.RedisTimeMs(bg)
-	require.NoError(t, err)
-	var q string
-	switch action {
-	case "hard-pause":
-		q = `UPDATE waiting_room_session SET state = 'PAUSED', hard_pause = true, updated_at = clock_timestamp()
-       WHERE id = $1 AND state IN ('ACTIVE','PAUSED') AND $2::timestamptz IS NOT NULL`
-	case "resume":
-		q = `UPDATE waiting_room_session SET state = 'ACTIVE', hard_pause = false, hard_pause_cleared_at = $2,
-         updated_at = clock_timestamp() WHERE id = $1 AND state = 'PAUSED'`
-	default:
-		t.Fatalf("adminAction: %s not supported", action)
-	}
-	tag, err := e.pool.Exec(bg, q, sid, time.UnixMilli(at))
-	require.NoError(t, err)
-	require.EqualValues(t, 1, tag.RowsAffected(), "admin %s: BAD_STATE", action)
+	require.NotNil(t, AdminActionForTest, "admin_action_ext_int_test.go did not register AdminActionForTest")
+	state, err := AdminActionForTest(bg, e.repo, e.st, sid, action)
+	require.NoError(t, err, "admin %s", action)
+	require.NotEmpty(t, state)
 }
