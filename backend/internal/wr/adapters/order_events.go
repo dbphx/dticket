@@ -1,0 +1,141 @@
+package adapters
+
+// Order events from spec 02's transactional outbox (spec 06 §7.6). Only order.paid matters to the waiting
+// room; order.expired / order.cancelled never free a checkout slot, so they are not even read.
+
+import (
+	"context"
+	"encoding/json"
+	"strconv"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+const OrderPaid = "order.paid"
+
+// OrderEventCursor: CreatedAt is created_at as PG text, which keeps the microseconds that a time.Time round
+// trip through millis would drop (the cursor compares on them).
+type OrderEventCursor struct {
+	ID        string
+	CreatedAt string
+}
+
+type OrderRelease struct{ CustomerID, Jti string }
+
+// OrderPaidBatch is one poll of order.paid.
+type OrderPaidBatch struct {
+	// Count of new events after the cursor in this batch.
+	Count int
+	// Last is the cursor after this batch; nil = no new events.
+	Last *OrderEventCursor
+	// Releases are live admissions (of the given session) that the batch or the overlap window has paid for.
+	Releases []OrderRelease
+}
+
+type OrderEventSource interface {
+	PollPaid(ctx context.Context, cursor *OrderEventCursor, sessionID *string, limit int) (OrderPaidBatch, error)
+}
+
+// OutboxOverlapMs is the re-read window behind the cursor (see PgOutboxSource).
+const OutboxOverlapMs = 30_000
+
+const uuidPattern = `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`
+
+// PgOutboxSource reads the shared outbox table, one set-based query per batch.
+//
+// outbox.created_at is DEFAULT now(), i.e. the START of the writing transaction: a row whose transaction
+// commits late carries a created_at older than rows already consumed, so a plain keyset cursor would step
+// over it and the customer's slot would stay held until the admission expires (<= 900 s). Each poll
+// therefore also re-reads [cursor.created_at - 30 s, cursor]. Re-reads are idempotent and cheap: only
+// admissions still unreleased, unrevoked and unexpired in the live session match, and only those redeemed
+// before the paying order began. LIMIT: an order transaction that commits more than 30 s after it began is
+// still missed. Rows younger than SettleMs wait one more poll.
+type PgOutboxSource struct {
+	pool      *pgxpool.Pool
+	SettleMs  float64
+	OverlapMs float64
+}
+
+func NewPgOutboxSource(pool *pgxpool.Pool) *PgOutboxSource {
+	return &PgOutboxSource{pool: pool, SettleMs: 300, OverlapMs: OutboxOverlapMs}
+}
+
+const pollPaidSQL = `WITH batch AS (
+         SELECT id, created_at, payload->>'customerId' AS cid FROM outbox
+         WHERE type = $7
+           AND ($1::timestamptz IS NULL OR (created_at, id) > ($1::timestamptz, $2::uuid))
+           AND created_at < now() - make_interval(secs => $5::double precision / 1000)
+         ORDER BY created_at, id LIMIT $3
+       ), overlap AS (
+         SELECT id, created_at, payload->>'customerId' AS cid FROM outbox
+         WHERE type = $7 AND $1::timestamptz IS NOT NULL
+           AND created_at >= $1::timestamptz - make_interval(secs => $6::double precision / 1000)
+           AND (created_at, id) <= ($1::timestamptz, $2::uuid)
+       ), ev AS (
+         SELECT created_at, CASE WHEN cid ~* $8 THEN cid::uuid END AS cid FROM batch
+         UNION ALL
+         SELECT created_at, CASE WHEN cid ~* $8 THEN cid::uuid END AS cid FROM overlap
+       ), rel AS (
+         SELECT DISTINCT a.jti, a.customer_id FROM ev
+         JOIN waiting_room_admission a ON a.customer_id = ev.cid
+         WHERE a.session_id = $4::uuid AND a.released_at IS NULL AND a.revoked_at IS NULL
+           AND a.expires_at > now() AND a.redeemed_at <= ev.created_at
+       ), last AS (
+         SELECT id, created_at FROM batch ORDER BY created_at DESC, id DESC LIMIT 1
+       )
+       SELECT 'r' AS k, jti::text AS a, customer_id::text AS b FROM rel
+       UNION ALL SELECT 'l', id::text, created_at::text FROM last
+       UNION ALL SELECT 'n', count(*)::text, NULL FROM batch`
+
+func (s *PgOutboxSource) PollPaid(ctx context.Context, cursor *OrderEventCursor, sessionID *string, limit int) (OrderPaidBatch, error) {
+	var createdAt, id *string
+	if cursor != nil {
+		createdAt, id = &cursor.CreatedAt, &cursor.ID
+	}
+	rows, err := s.pool.Query(ctx, pollPaidSQL, createdAt, id, limit, sessionID, s.SettleMs, s.OverlapMs, OrderPaid, uuidPattern)
+	if err != nil {
+		return OrderPaidBatch{}, err
+	}
+	defer rows.Close()
+	out := OrderPaidBatch{Releases: []OrderRelease{}}
+	for rows.Next() {
+		var k, a string
+		var b *string
+		if err := rows.Scan(&k, &a, &b); err != nil {
+			return OrderPaidBatch{}, err
+		}
+		switch k {
+		case "r":
+			if b != nil {
+				out.Releases = append(out.Releases, OrderRelease{Jti: a, CustomerID: *b})
+			}
+		case "l":
+			if b != nil {
+				out.Last = &OrderEventCursor{ID: a, CreatedAt: *b}
+			}
+		default:
+			n, err := strconv.Atoi(a)
+			if err != nil {
+				return OrderPaidBatch{}, err
+			}
+			out.Count = n
+		}
+	}
+	return out, rows.Err()
+}
+
+// InsertOrderEvent is dev/test: what spec 02 writes when an order is paid (tools/dev/order-paid.ts).
+// An empty aggregate defaults to "order".
+func InsertOrderEvent(ctx context.Context, pool *pgxpool.Pool, typ string, payload any, aggregate string) (string, error) {
+	if aggregate == "" {
+		aggregate = "order"
+	}
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	id := uuid.NewString()
+	_, err = pool.Exec(ctx, `INSERT INTO outbox (id, aggregate, type, payload) VALUES ($1, $2, $3, $4)`, id, aggregate, typ, string(b))
+	return id, err
+}

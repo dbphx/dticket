@@ -1,0 +1,178 @@
+package config
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func admissionEnv(t *testing.T) map[string]string {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	k := []map[string]any{{"kid": "a1", "privateJwk": map[string]string{
+		"kty": "OKP", "crv": "Ed25519",
+		"x": base64.RawURLEncoding.EncodeToString(pub), "d": base64.RawURLEncoding.EncodeToString(priv.Seed()),
+	}}}
+	raw, err := json.Marshal(k)
+	require.NoError(t, err)
+	return map[string]string{"WR_ADMISSION_KEYS": string(raw), "WR_ADMISSION_ACTIVE_KID": "a1"}
+}
+
+func merge(ms ...map[string]string) map[string]string {
+	out := map[string]string{}
+	for _, m := range ms {
+		for k, v := range m {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func base(t *testing.T) map[string]string {
+	t.Helper()
+	b := make([]byte, 32)
+	_, _ = rand.Read(b)
+	keys, _ := json.Marshal(map[string]string{"t1": base64.StdEncoding.EncodeToString(b)})
+	return map[string]string{
+		"DATABASE_URL": "postgres://u:p@localhost:5432/d", "REDIS_URL": "redis://localhost:6379",
+		"WR_TICKET_KEYS": string(keys), "WR_TICKET_ACTIVE_KID": "t1",
+	}
+}
+
+var prodAdapters = map[string]string{
+	"IDENTITY_MODE": "real", "TURNSTILE_MODE": "real", "METRICS_MODE": "real", "STAFF_AUTH_MODE": "real",
+	"IDENTITY_JWKS_URL": "http://x/j", "IDENTITY_ISSUER": "i", "IDENTITY_AUDIENCE": "a", "TURNSTILE_SECRET": "s",
+}
+
+func ctl(t *testing.T) map[string]string {
+	b := base(t)
+	return map[string]string{"DATABASE_URL": b["DATABASE_URL"], "REDIS_URL": b["REDIS_URL"], "WR_ROLE": "controller"}
+}
+
+func TestHTTPRoleParsesEnvAndBuildsKeys(t *testing.T) {
+	c, err := Load(merge(base(t), admissionEnv(t), map[string]string{"WR_ROLE": "http"}))
+	require.NoError(t, err)
+	require.Equal(t, "http", c.Role)
+	require.Equal(t, 3000, c.Port)
+	require.Equal(t, "0.0.0.0", c.Host)
+	require.Equal(t, "main", c.Qid)
+	require.Equal(t, "a1", c.Signer.ActiveKid)
+	require.Equal(t, "t1", c.Ring.ActiveKid)
+	require.NotNil(t, c.Adapters.AccessToken)
+}
+
+func TestAdminEnabledDefaults(t *testing.T) {
+	env := merge(base(t), admissionEnv(t), map[string]string{"WR_ROLE": "http"})
+	c, err := Load(env)
+	require.NoError(t, err)
+	require.True(t, c.AdminEnabled)
+	c, err = Load(merge(env, map[string]string{"ADMIN_ENABLED": "false"}))
+	require.NoError(t, err)
+	require.False(t, c.AdminEnabled)
+
+	prod := merge(ctl(t), map[string]string{"NODE_ENV": "production"}, prodAdapters)
+	c, err = Load(prod)
+	require.NoError(t, err)
+	require.False(t, c.AdminEnabled)
+	c, err = Load(merge(prod, map[string]string{"ADMIN_ENABLED": "true"}))
+	require.NoError(t, err)
+	require.True(t, c.AdminEnabled)
+	_, err = Load(merge(env, map[string]string{"ADMIN_ENABLED": "yes"}))
+	require.ErrorContains(t, err, "ADMIN_ENABLED")
+}
+
+func TestControllerRoleDoesNotNeedSigningKeys(t *testing.T) {
+	c, err := Load(ctl(t))
+	require.NoError(t, err)
+	require.Equal(t, "controller", c.Role)
+	require.Nil(t, c.Signer)
+	require.Nil(t, c.Ring)
+}
+
+func TestFailsWithMessageNamingEveryProblem(t *testing.T) {
+	_, err := Load(map[string]string{"WR_ROLE": "nope"})
+	require.Error(t, err)
+	require.Regexp(t, `(?s)WR_ROLE.*DATABASE_URL.*REDIS_URL`, err.Error())
+	require.Contains(t, err.Error(), "invalid configuration:")
+	_, err = Load(merge(base(t), map[string]string{"WR_ROLE": "http"}))
+	require.ErrorContains(t, err, "WR_ADMISSION_KEYS")
+	_, err = Load(merge(base(t), map[string]string{"WR_ROLE": "http", "PORT": "abc"}))
+	require.ErrorContains(t, err, "PORT")
+}
+
+func TestProductionRequiresInternalTokenAndRealAdapters(t *testing.T) {
+	env := merge(base(t), admissionEnv(t), map[string]string{"WR_ROLE": "http", "NODE_ENV": "production"})
+	_, err := Load(env)
+	require.ErrorContains(t, err, "INTERNAL_TOKEN")
+	_, err = Load(merge(env, map[string]string{"INTERNAL_TOKEN": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}))
+	require.ErrorContains(t, err, "mock")
+	_, err = Load(merge(env, prodAdapters, map[string]string{"INTERNAL_TOKEN": "short"}))
+	require.ErrorContains(t, err, "INTERNAL_TOKEN")
+	_, err = Load(merge(env, prodAdapters, map[string]string{"INTERNAL_TOKEN": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}))
+	require.NoError(t, err)
+}
+
+func intp(n int) *int { return &n }
+
+func TestPGPoolAndConnectTimeout(t *testing.T) {
+	http := merge(base(t), admissionEnv(t), map[string]string{"WR_ROLE": "http"})
+	c, err := Load(http)
+	require.NoError(t, err)
+	require.Equal(t, 25, c.PgPoolMax)
+	require.Equal(t, intp(3000), c.PgConnectTimeoutMs)
+	c, err = Load(merge(http, map[string]string{"PG_POOL_MAX": "40", "PG_CONNECT_TIMEOUT_MS": "1500"}))
+	require.NoError(t, err)
+	require.Equal(t, 40, c.PgPoolMax)
+	require.Equal(t, intp(1500), c.PgConnectTimeoutMs)
+
+	c, err = Load(ctl(t))
+	require.NoError(t, err)
+	require.Equal(t, 10, c.PgPoolMax)
+	require.Nil(t, c.PgConnectTimeoutMs)
+	c, err = Load(merge(ctl(t), map[string]string{"PG_POOL_MAX": "5"}))
+	require.NoError(t, err)
+	require.Equal(t, 5, c.PgPoolMax)
+	_, err = Load(merge(ctl(t), map[string]string{"PG_POOL_MAX": "0"}))
+	require.ErrorContains(t, err, "PG_POOL_MAX")
+	_, err = Load(merge(ctl(t), map[string]string{"PG_CONNECT_TIMEOUT_MS": "x"}))
+	require.ErrorContains(t, err, "PG_CONNECT_TIMEOUT_MS")
+}
+
+func TestTrustedProxy(t *testing.T) {
+	c, err := Load(ctl(t))
+	require.NoError(t, err)
+	require.Equal(t, 1, c.TrustProxyHops)
+	require.Nil(t, c.TrustProxyCIDRs)
+	require.False(t, c.TrustCloudfrontHeader)
+	c, err = Load(merge(ctl(t), map[string]string{"TRUST_PROXY_HOPS": "2"}))
+	require.NoError(t, err)
+	require.Equal(t, 2, c.TrustProxyHops)
+	c, err = Load(merge(ctl(t), map[string]string{"TRUST_PROXY_CIDRS": "10.0.0.0/8, 172.16.0.0/12"}))
+	require.NoError(t, err)
+	require.Equal(t, []string{"10.0.0.0/8", "172.16.0.0/12"}, c.TrustProxyCIDRs)
+	c, err = Load(merge(ctl(t), map[string]string{"TRUST_CLOUDFRONT_HEADER": "true"}))
+	require.NoError(t, err)
+	require.True(t, c.TrustCloudfrontHeader)
+	_, err = Load(merge(ctl(t), map[string]string{"TRUST_CLOUDFRONT_HEADER": "yes"}))
+	require.ErrorContains(t, err, "TRUST_CLOUDFRONT_HEADER")
+}
+
+func TestPortFallbackAndBlankValues(t *testing.T) {
+	c, err := Load(merge(ctl(t), map[string]string{"QUEUE_HTTP_PORT": "4001"}))
+	require.NoError(t, err)
+	require.Equal(t, 4001, c.Port)
+	c, err = Load(merge(ctl(t), map[string]string{"PORT": "4002", "QUEUE_HTTP_PORT": "4001"}))
+	require.NoError(t, err)
+	require.Equal(t, 4002, c.Port)
+	c, err = Load(merge(ctl(t), map[string]string{"PORT": "", "QUEUE_HTTP_PORT": "4001", "HOST": ""}))
+	require.NoError(t, err)
+	require.Equal(t, 4001, c.Port, "a blank PORT is unset")
+	require.Equal(t, "0.0.0.0", c.Host)
+	_, err = Load(merge(ctl(t), map[string]string{"PORT": "70000"}))
+	require.ErrorContains(t, err, "PORT must be 1..65535")
+}

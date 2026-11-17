@@ -1,0 +1,414 @@
+package adapters
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/dticket/backend/internal/wr/core"
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/stretchr/testify/require"
+)
+
+var ctx = context.Background()
+
+// mockIdentity stands in for the TS mock-identity service: a JWKS endpoint and a token mint.
+type mockIdentity struct {
+	srv  *httptest.Server
+	priv ed25519.PrivateKey
+	kid  string
+	ttl  time.Duration
+	hits atomic.Int32
+}
+
+func newMockIdentity(t *testing.T, kid string, ttl time.Duration) *mockIdentity {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	m := &mockIdentity{priv: priv, kid: kid, ttl: ttl}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/.well-known/jwks.json", func(w http.ResponseWriter, r *http.Request) {
+		m.hits.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]string{{
+			"kty": "OKP", "crv": "Ed25519", "x": base64.RawURLEncoding.EncodeToString(pub), "kid": kid, "alg": "EdDSA", "use": "sig",
+		}}})
+	})
+	m.srv = httptest.NewServer(mux)
+	t.Cleanup(m.srv.Close)
+	return m
+}
+
+func (m *mockIdentity) jwksURL() string { return m.srv.URL + "/.well-known/jwks.json" }
+
+// mint mirrors POST /dev/token of mock-identity (phone_verified defaults true, blocked false).
+func (m *mockIdentity) mint(t *testing.T, extra map[string]any) (token, customerID string) {
+	t.Helper()
+	customerID = "cust-1"
+	claims := jwt.MapClaims{
+		"iss": "mock-identity", "aud": "dticket", "sub": customerID,
+		"phone_verified": true, "blocked": false,
+		"iat": time.Now().Unix(), "exp": time.Now().Add(m.ttl).Unix(),
+	}
+	for k, v := range extra {
+		if v == nil {
+			delete(claims, k)
+		} else {
+			claims[k] = v
+		}
+	}
+	if s, ok := claims["sub"].(string); ok {
+		customerID = s
+	}
+	tok := jwt.NewWithClaims(jwt.SigningMethodEdDSA, claims)
+	tok.Header["kid"] = m.kid
+	s, err := tok.SignedString(m.priv)
+	require.NoError(t, err)
+	return s, customerID
+}
+
+func verifier(m *mockIdentity) *JwksAccessTokenVerifier {
+	return NewJwksAccessTokenVerifier(m.jwksURL(), JwksVerifierOptions{Issuer: "mock-identity", Audience: "dticket"})
+}
+
+func requireAuth401(t *testing.T, err error) {
+	t.Helper()
+	var ae *AuthError
+	require.True(t, errors.As(err, &ae), "want *AuthError, got %v", err)
+	require.Equal(t, 401, ae.Status())
+}
+
+func TestJwksVerifier_MockIdentityTokenVerifiesViaJWKSURL(t *testing.T) {
+	m := newMockIdentity(t, "k1", time.Hour)
+	tok, cid := m.mint(t, map[string]any{"phone_verified": false})
+	r, err := verifier(m).Verify(ctx, "Bearer "+tok)
+	require.NoError(t, err)
+	require.Equal(t, cid, r.CustomerID)
+	require.Equal(t, false, r.Claims["phone_verified"])
+	require.Equal(t, false, r.Claims["blocked"])
+}
+
+func TestJwksVerifier_UsesGivenCustomerID(t *testing.T) {
+	m := newMockIdentity(t, "k1", time.Hour)
+	tok, _ := m.mint(t, map[string]any{"sub": "abc"})
+	r, err := verifier(m).Verify(ctx, "Bearer "+tok)
+	require.NoError(t, err)
+	require.Equal(t, "abc", r.CustomerID)
+}
+
+func TestJwksVerifier_ExpiredTokenIs401(t *testing.T) {
+	old := newMockIdentity(t, "k1", -60*time.Second)
+	tok, _ := old.mint(t, nil)
+	_, err := verifier(old).Verify(ctx, "Bearer "+tok)
+	requireAuth401(t, err)
+}
+
+func TestJwksVerifier_ForeignKeyIs401(t *testing.T) {
+	m := newMockIdentity(t, "k1", time.Hour)
+	foreign := newMockIdentity(t, "x", time.Hour)
+	tok, _ := foreign.mint(t, nil)
+	_, err := verifier(m).Verify(ctx, "Bearer "+tok)
+	requireAuth401(t, err)
+}
+
+func TestJwksVerifier_MissingGarbageMalformedHeaderIs401(t *testing.T) {
+	m := newMockIdentity(t, "k1", time.Hour)
+	for _, h := range []string{"", "Bearer", "Bearer garbage", "Basic abc"} {
+		_, err := verifier(m).Verify(ctx, h)
+		requireAuth401(t, err)
+	}
+}
+
+func TestJwksVerifier_WrongAudienceIs401(t *testing.T) {
+	m := newMockIdentity(t, "k1", time.Hour)
+	tok, _ := m.mint(t, nil)
+	v := NewJwksAccessTokenVerifier(m.jwksURL(), JwksVerifierOptions{Issuer: "mock-identity", Audience: "other"})
+	_, err := v.Verify(ctx, "Bearer "+tok)
+	requireAuth401(t, err)
+}
+
+func TestJwksVerifier_BlockedFlagIsCarried(t *testing.T) {
+	m := newMockIdentity(t, "k1", time.Hour)
+	tok, _ := m.mint(t, map[string]any{"blocked": true})
+	r, err := verifier(m).Verify(ctx, "Bearer "+tok)
+	require.NoError(t, err)
+	info, err := MockCustomerDirectory{}.Get(ctx, r.CustomerID, r.Claims)
+	require.NoError(t, err)
+	require.Equal(t, CustomerInfo{PhoneVerified: true, Blocked: true}, info)
+}
+
+func TestJwksVerifier_CachesByKidAndRefreshesUnknownKidAtMostEvery30s(t *testing.T) {
+	m := newMockIdentity(t, "k1", time.Hour)
+	now := time.Unix(1_000_000, 0)
+	v := NewJwksAccessTokenVerifier(m.jwksURL(), JwksVerifierOptions{Issuer: "mock-identity", Audience: "dticket", Now: func() time.Time { return now }})
+	tok, _ := m.mint(t, nil)
+	for i := 0; i < 3; i++ {
+		_, err := v.Verify(ctx, "Bearer "+tok)
+		require.NoError(t, err)
+	}
+	require.EqualValues(t, 1, m.hits.Load(), "known kid is served from the cache")
+
+	other := newMockIdentity(t, "unknown", time.Hour)
+	foreign, _ := other.mint(t, nil)
+	_, err := v.Verify(ctx, "Bearer "+foreign)
+	requireAuth401(t, err)
+	require.EqualValues(t, 1, m.hits.Load(), "unknown kid within 30 s of the last fetch does not refetch")
+	now = now.Add(31 * time.Second)
+	_, err = v.Verify(ctx, "Bearer "+foreign)
+	requireAuth401(t, err)
+	require.EqualValues(t, 2, m.hits.Load(), "first unknown kid refreshes")
+	_, err = v.Verify(ctx, "Bearer "+foreign)
+	requireAuth401(t, err)
+	require.EqualValues(t, 2, m.hits.Load(), "second unknown kid within 30 s does not refetch")
+	now = now.Add(31 * time.Second)
+	_, err = v.Verify(ctx, "Bearer "+foreign)
+	requireAuth401(t, err)
+	require.EqualValues(t, 3, m.hits.Load(), "after the cooldown it refreshes again")
+}
+
+func TestCustomerDirectory_MockReadsClaimsDefaultsFalse(t *testing.T) {
+	d := MockCustomerDirectory{}
+	i, _ := d.Get(ctx, "c", map[string]any{"phone_verified": true, "blocked": false})
+	require.Equal(t, CustomerInfo{PhoneVerified: true}, i)
+	i, _ = d.Get(ctx, "c", map[string]any{})
+	require.Equal(t, CustomerInfo{}, i)
+}
+
+func TestCustomerDirectory_RealNotImplemented(t *testing.T) {
+	_, err := RealCustomerDirectory{}.Get(ctx, "c", nil)
+	require.EqualError(t, err, "not implemented: identity customer lookup (spec 04)")
+}
+
+func TestTurnstile_MockPassOnly(t *testing.T) {
+	tv := MockTurnstileVerifier{}
+	require.True(t, tv.Verify(ctx, "pass", TurnstileJoin, "1.1.1.1"))
+	require.False(t, tv.Verify(ctx, "nope", TurnstileJoin, "1.1.1.1"))
+	require.False(t, tv.Verify(ctx, "", TurnstileJoin, "1.1.1.1"))
+}
+
+type fakeDoer struct {
+	calls  []*http.Request
+	bodies []string
+	fn     func() (*http.Response, error)
+}
+
+func (f *fakeDoer) Do(r *http.Request) (*http.Response, error) {
+	f.calls = append(f.calls, r)
+	b, _ := io.ReadAll(r.Body)
+	f.bodies = append(f.bodies, string(b))
+	return f.fn()
+}
+
+func resp(status int, body string) func() (*http.Response, error) {
+	return func() (*http.Response, error) {
+		return &http.Response{StatusCode: status, Body: io.NopCloser(bytes.NewBufferString(body))}, nil
+	}
+}
+
+func TestTurnstile_RealPostsToSiteverifyAndChecksAction(t *testing.T) {
+	f := &fakeDoer{fn: resp(200, `{"success":true,"action":"wr-join"}`)}
+	tv := NewRealTurnstileVerifier("sec", f)
+	require.True(t, tv.Verify(ctx, "tok", TurnstileJoin, "9.9.9.9"))
+	require.Len(t, f.calls, 1)
+	require.Equal(t, "https://challenges.cloudflare.com/turnstile/v0/siteverify", f.calls[0].URL.String())
+	require.Equal(t, http.MethodPost, f.calls[0].Method)
+	require.Equal(t, "application/x-www-form-urlencoded", f.calls[0].Header.Get("Content-Type"))
+	form, err := url.ParseQuery(f.bodies[0])
+	require.NoError(t, err)
+	require.Equal(t, url.Values{"secret": {"sec"}, "response": {"tok"}, "remoteip": {"9.9.9.9"}}, form)
+}
+
+func TestTurnstile_RealFailsClosed(t *testing.T) {
+	mk := func(fn func() (*http.Response, error)) *RealTurnstileVerifier {
+		return NewRealTurnstileVerifier("s", &fakeDoer{fn: fn})
+	}
+	require.False(t, mk(resp(200, `{"success":true,"action":"wr-redeem"}`)).Verify(ctx, "t", TurnstileJoin, "i"))
+	require.False(t, mk(resp(200, `{"success":false}`)).Verify(ctx, "t", TurnstileJoin, "i"))
+	require.False(t, mk(resp(500, "x")).Verify(ctx, "t", TurnstileJoin, "i"))
+	require.False(t, mk(func() (*http.Response, error) { return nil, errors.New("net") }).Verify(ctx, "t", TurnstileJoin, "i"))
+	f := &fakeDoer{fn: resp(200, `{}`)}
+	require.False(t, NewRealTurnstileVerifier("s", f).Verify(ctx, "", TurnstileJoin, "i"))
+	require.Empty(t, f.calls)
+}
+
+func TestMetrics_DevMetricsHoldsValue(t *testing.T) {
+	m := &DevMetrics{}
+	h, err := m.Read(ctx)
+	require.NoError(t, err)
+	require.Nil(t, h)
+	want := core.Health{HoldP95Ms: 1, PgCpu: 2, Api5xxPct: 3, Ts: 4}
+	m.Set(want)
+	h, err = m.Read(ctx)
+	require.NoError(t, err)
+	require.Equal(t, &want, h)
+}
+
+func TestMetrics_RealNotImplemented(t *testing.T) {
+	_, err := RealMetrics{}.Read(ctx)
+	require.EqualError(t, err, "not implemented: CloudWatch metrics (spec 05 §7)")
+}
+
+const staffID = "0190a6c2-1b2c-7d3e-8f40-123456789abc"
+
+func TestStaffAuth_MockAcceptsUUIDHeader(t *testing.T) {
+	id, err := MockStaffAuth{}.Verify(ctx, http.Header{"X-Dev-Staff": {staffID}})
+	require.NoError(t, err)
+	require.Equal(t, staffID, id)
+}
+
+func TestStaffAuth_MockRejectsMissingNonUUIDAndArray(t *testing.T) {
+	for _, h := range []http.Header{{}, {"X-Dev-Staff": {"nope"}}, {"X-Dev-Staff": {staffID, staffID}}} {
+		_, err := MockStaffAuth{}.Verify(ctx, h)
+		requireAuth401(t, err)
+	}
+}
+
+func TestStaffAuth_RealIsAuthErrorNever500(t *testing.T) {
+	_, err := RealStaffAuth{}.Verify(ctx, http.Header{})
+	requireAuth401(t, err)
+}
+
+func TestNew_PicksMockPerMode(t *testing.T) {
+	m := newMockIdentity(t, "k1", time.Hour)
+	a, err := New(map[string]string{"IDENTITY_MODE": "mock", "TURNSTILE_MODE": "mock", "METRICS_MODE": "mock", "STAFF_AUTH_MODE": "mock", "IDENTITY_JWKS_URL": m.jwksURL()})
+	require.NoError(t, err)
+	require.IsType(t, MockTurnstileVerifier{}, a.Turnstile)
+	require.IsType(t, &DevMetrics{}, a.Metrics)
+	tok, _ := m.mint(t, nil)
+	r, err := a.AccessToken.Verify(ctx, "Bearer "+tok)
+	require.NoError(t, err)
+	require.NotEmpty(t, r.CustomerID)
+}
+
+func TestNew_RealTurnstileRequiresSecretRealModesSelected(t *testing.T) {
+	_, err := New(map[string]string{"TURNSTILE_MODE": "real"})
+	require.ErrorContains(t, err, "TURNSTILE_SECRET")
+	a, err := New(map[string]string{"IDENTITY_MODE": "real", "TURNSTILE_MODE": "real", "TURNSTILE_SECRET": "s", "METRICS_MODE": "real", "STAFF_AUTH_MODE": "real",
+		"IDENTITY_JWKS_URL": "http://x/jwks", "IDENTITY_ISSUER": "i", "IDENTITY_AUDIENCE": "a"})
+	require.NoError(t, err)
+	require.IsType(t, &RealTurnstileVerifier{}, a.Turnstile)
+	require.IsType(t, RealCustomerDirectory{}, a.Customers)
+	_, err = New(map[string]string{"IDENTITY_MODE": "real"})
+	require.ErrorContains(t, err, "IDENTITY_ISSUER")
+}
+
+func TestNew_ProductionFailsClosed(t *testing.T) {
+	_, err := New(map[string]string{"NODE_ENV": "production"})
+	require.Error(t, err)
+	require.Regexp(t, `(?s)IDENTITY_MODE is unset.*IDENTITY_JWKS_URL is unset`, err.Error())
+	_, err = New(map[string]string{"NODE_ENV": "production", "IDENTITY_MODE": "real", "TURNSTILE_MODE": "real", "METRICS_MODE": "real", "STAFF_AUTH_MODE": "mock",
+		"IDENTITY_JWKS_URL": "http://x/j", "IDENTITY_ISSUER": "i", "IDENTITY_AUDIENCE": "a", "TURNSTILE_SECRET": "s"})
+	require.ErrorContains(t, err, "STAFF_AUTH_MODE=mock")
+	_, err = New(map[string]string{"NODE_ENV": "production", "IDENTITY_MODE": "real", "TURNSTILE_MODE": "real", "METRICS_MODE": "real", "STAFF_AUTH_MODE": "real",
+		"IDENTITY_ISSUER": "i", "IDENTITY_AUDIENCE": "a", "TURNSTILE_SECRET": "s"})
+	require.ErrorContains(t, err, "IDENTITY_JWKS_URL is unset")
+}
+
+func TestNew_ProductionAllRealAccepted(t *testing.T) {
+	_, err := New(map[string]string{"NODE_ENV": "production", "IDENTITY_MODE": "real", "TURNSTILE_MODE": "real", "METRICS_MODE": "real", "STAFF_AUTH_MODE": "real",
+		"IDENTITY_JWKS_URL": "http://x/j", "IDENTITY_ISSUER": "i", "IDENTITY_AUDIENCE": "a", "TURNSTILE_SECRET": "s"})
+	require.NoError(t, err)
+}
+
+func TestNew_NonProductionKeepsMockDefaults(t *testing.T) {
+	_, err := New(map[string]string{"NODE_ENV": "development"})
+	require.NoError(t, err)
+}
+
+func TestJwksVerifier_OutageCallsOnErrorBadTokenDoesNot(t *testing.T) {
+	m := newMockIdentity(t, "k1", time.Hour)
+	var n atomic.Int32
+	onError := func(error) { n.Add(1) }
+	down := NewJwksAccessTokenVerifier("http://127.0.0.1:1/jwks.json", JwksVerifierOptions{Issuer: "mock-identity", Audience: "dticket", OnError: onError})
+	tok, _ := m.mint(t, nil)
+	_, err := down.Verify(ctx, "Bearer "+tok)
+	requireAuth401(t, err)
+	require.EqualValues(t, 1, n.Load())
+	ok := NewJwksAccessTokenVerifier(m.jwksURL(), JwksVerifierOptions{Issuer: "mock-identity", Audience: "dticket", OnError: onError})
+	_, err = ok.Verify(ctx, "Bearer garbage")
+	requireAuth401(t, err)
+	require.EqualValues(t, 1, n.Load())
+}
+
+func TestJwksVerifier_NoSubIs401WithoutOnErrorAndThrowingOnErrorStill401(t *testing.T) {
+	m := newMockIdentity(t, "k3", time.Hour)
+	tok, _ := m.mint(t, map[string]any{"sub": nil})
+	var n atomic.Int32
+	v := NewJwksAccessTokenVerifier(m.jwksURL(), JwksVerifierOptions{Issuer: "mock-identity", Audience: "dticket", OnError: func(error) { n.Add(1) }})
+	_, err := v.Verify(ctx, "Bearer "+tok)
+	requireAuth401(t, err)
+	require.EqualError(t, err, "token has no sub")
+	require.EqualValues(t, 0, n.Load())
+	throwing := NewJwksAccessTokenVerifier("http://127.0.0.1:1/j.json", JwksVerifierOptions{Issuer: "mock-identity", Audience: "dticket",
+		OnError: func(error) { panic("logger down") }})
+	_, err = throwing.Verify(ctx, "Bearer "+tok)
+	requireAuth401(t, err)
+}
+
+func TestNew_RejectsInvalidMode(t *testing.T) {
+	_, err := New(map[string]string{"IDENTITY_MODE": "bogus"})
+	require.Error(t, err)
+}
+
+// --- event availability / redis event sink (no TS counterpart in adapters.test.ts; covered by the ported behaviour) ---
+
+func TestFileEventAvailability_CachesFiveSecondsKeepsLastGood(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "events.json")
+	write := func(s string) { require.NoError(t, os.WriteFile(p, []byte(s), 0o600)) }
+	write(`[{"eventId":"e1","slug":"s","title":"T","status":"LOW"}]`)
+	var now int64 = 1000
+	f := NewFileEventAvailability(p, func() int64 { return now })
+	l, err := f.List(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []EventAvailability{{EventID: "e1", Slug: "s", Title: "T", Status: "LOW"}}, l)
+	write(`[]`)
+	now += 4999
+	l, _ = f.List(ctx)
+	require.Len(t, l, 1, "cached")
+	now += 1
+	l, _ = f.List(ctx)
+	require.Empty(t, l, "refreshed")
+	write(`[{"eventId":"e1","slug":"s","title":"T","status":"BOGUS"}]`)
+	now += 5000
+	l, err = f.List(ctx)
+	require.NoError(t, err)
+	require.Empty(t, l, "invalid file keeps the last good list")
+	require.NoError(t, os.Remove(p))
+	now += 5000
+	l, err = NewFileEventAvailability(p, func() int64 { return now }).List(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, l)
+	require.Empty(t, l)
+}
+
+func TestDevEventsPathPointsAtRepoFile(t *testing.T) {
+	l, err := NewFileEventAvailability(DevEventsPath, nil).List(ctx)
+	require.NoError(t, err)
+	require.NotEmpty(t, l, DevEventsPath)
+}
+
+func TestRedisEventSink(t *testing.T) {
+	var s RedisEventSink
+	require.False(t, s.Pending())
+	s.OnEvent(RedisEvent{Type: "FAILOVER", At: 1})
+	require.True(t, s.Pending())
+	mark := s.Mark()
+	s.OnEvent(RedisEvent{Type: "REBOOT", At: 2})
+	s.Clear(mark)
+	require.True(t, s.Pending(), "an event that arrived during recovery is not lost")
+	require.Equal(t, RedisEvent{Type: "REBOOT", At: 2}, *s.Last())
+	s.ClearAll()
+	require.False(t, s.Pending())
+}

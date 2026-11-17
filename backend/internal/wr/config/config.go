@@ -1,0 +1,218 @@
+// Package config parses the process environment once at startup; anything wrong stops the process with
+// one message naming every problem (port of apps/queue/src/config.ts).
+package config
+
+import (
+	"fmt"
+	"math"
+	"net/url"
+	"strconv"
+	"strings"
+
+	"github.com/dticket/backend/internal/wr/adapters"
+	"github.com/dticket/backend/internal/wr/core"
+	"github.com/dticket/backend/internal/wr/keys"
+)
+
+const (
+	pgPoolMaxHTTP         = 25
+	pgPoolMaxController   = 10
+	pgConnectTimeoutHTTP  = 3_000
+	internalTokenMinChars = 16
+)
+
+type Config struct {
+	// Role is "http" or "controller".
+	Role        string
+	Port        int
+	Host        string
+	DatabaseURL string
+	RedisURL    string
+	NodeEnv     string
+	// InternalToken guards POST /internal/redis-events; empty = the route always answers 401.
+	InternalToken string
+	Qid           string
+	// TrustProxyHops is TRUST_PROXY_HOPS (default 1). TrustProxyCIDRs wins when non-nil (TRUST_PROXY_CIDRS set,
+	// possibly to an empty list).
+	TrustProxyHops        int
+	TrustProxyCIDRs       []string
+	TrustCloudfrontHeader bool
+	// PgPoolMax defaults to 25 for http and 10 for the controller.
+	PgPoolMax int
+	// PgConnectTimeoutMs defaults to 3000 for http; nil (no timeout) for the controller.
+	PgConnectTimeoutMs *int
+	// AdminEnabled defaults to true outside production, false in production.
+	AdminEnabled bool
+	Adapters     adapters.Adapters
+	// Ring and Signer are set for the http role only.
+	Ring   *core.TicketKeyring
+	Signer *keys.AdmissionSigner
+}
+
+// parseNum mimics zod's z.coerce.number() + .int() + .min(): it returns the value and the error messages.
+func parseNum(name, raw string, min, max *int) (int, []string) {
+	f, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil || math.IsNaN(f) {
+		return 0, []string{name + " must be a number"}
+	}
+	var msgs []string
+	if f != math.Trunc(f) || math.IsInf(f, 0) {
+		msgs = append(msgs, name+" must be an integer")
+	}
+	n := int(f)
+	if min != nil && f < float64(*min) {
+		if max != nil {
+			msgs = append(msgs, fmt.Sprintf("%s must be %d..%d", name, *min, *max))
+		} else {
+			msgs = append(msgs, fmt.Sprintf("%s must be >= %d", name, *min))
+		}
+	}
+	if max != nil && f > float64(*max) {
+		msgs = append(msgs, fmt.Sprintf("%s must be %d..%d", name, *min, *max))
+	}
+	return n, msgs
+}
+
+func ip(n int) *int { return &n }
+
+func validURL(s string) bool {
+	u, err := url.Parse(s)
+	return err == nil && u.Scheme != ""
+}
+
+// Load parses env (blank values count as unset). The error lists every problem.
+func Load(rawEnv map[string]string) (Config, error) {
+	env := make(map[string]string, len(rawEnv))
+	for k, v := range rawEnv {
+		if v != "" {
+			env[k] = v
+		}
+	}
+	var problems []string
+	var c Config
+	c.Qid = "main"
+
+	role := env["WR_ROLE"]
+	if role != "http" && role != "controller" {
+		problems = append(problems, `WR_ROLE must be "http" or "controller"`)
+	}
+	c.Role = role
+	for _, k := range []string{"DATABASE_URL", "REDIS_URL"} {
+		v, ok := env[k]
+		switch {
+		case !ok:
+			problems = append(problems, k+" is required")
+		case !validURL(v):
+			problems = append(problems, k+" must be a URL")
+		}
+	}
+	c.DatabaseURL, c.RedisURL = env["DATABASE_URL"], env["REDIS_URL"]
+
+	c.Port = 3000
+	portRaw, hasPort := env["PORT"]
+	if !hasPort {
+		portRaw, hasPort = env["QUEUE_HTTP_PORT"]
+	}
+	if hasPort {
+		n, msgs := parseNum("PORT", portRaw, ip(1), ip(65535))
+		problems = append(problems, msgs...)
+		c.Port = n
+	}
+	c.Host = "0.0.0.0"
+	if h, ok := env["HOST"]; ok {
+		c.Host = h
+	}
+	c.NodeEnv = env["NODE_ENV"]
+	c.InternalToken = env["INTERNAL_TOKEN"]
+
+	c.TrustProxyHops = 1
+	if v, ok := env["TRUST_PROXY_HOPS"]; ok {
+		n, msgs := parseNum("TRUST_PROXY_HOPS", v, ip(0), nil)
+		problems = append(problems, msgs...)
+		c.TrustProxyHops = n
+	}
+	adminSet := false
+	if v, ok := env["ADMIN_ENABLED"]; ok {
+		if v != "true" && v != "false" {
+			problems = append(problems, `ADMIN_ENABLED must be "true" or "false"`)
+		}
+		adminSet = true
+	}
+	if v, ok := env["TRUST_CLOUDFRONT_HEADER"]; ok {
+		if v != "true" && v != "false" {
+			problems = append(problems, `TRUST_CLOUDFRONT_HEADER must be "true" or "false"`)
+		}
+		c.TrustCloudfrontHeader = v == "true"
+	}
+	poolSet, timeoutSet := false, false
+	var pool, timeout int
+	if v, ok := env["PG_POOL_MAX"]; ok {
+		var msgs []string
+		pool, msgs = parseNum("PG_POOL_MAX", v, ip(1), nil)
+		problems = append(problems, msgs...)
+		poolSet = true
+	}
+	if v, ok := env["PG_CONNECT_TIMEOUT_MS"]; ok {
+		var msgs []string
+		timeout, msgs = parseNum("PG_CONNECT_TIMEOUT_MS", v, ip(1), nil)
+		problems = append(problems, msgs...)
+		timeoutSet = true
+	}
+
+	prod := env["NODE_ENV"] == "production"
+	if v, ok := env["TRUST_PROXY_CIDRS"]; ok {
+		c.TrustProxyCIDRs = []string{}
+		for _, s := range strings.Split(v, ",") {
+			if s = strings.TrimSpace(s); s != "" {
+				c.TrustProxyCIDRs = append(c.TrustProxyCIDRs, s)
+			}
+		}
+	}
+
+	ad, err := adapters.New(env)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+	c.Adapters = ad
+	if role == "http" {
+		ring, err := keys.LoadTicketKeyring(env)
+		if err != nil {
+			problems = append(problems, err.Error())
+		} else {
+			c.Ring = &ring
+		}
+		signer, err := keys.LoadAdmissionSigner(env)
+		if err != nil {
+			problems = append(problems, err.Error())
+		} else {
+			c.Signer = signer
+		}
+		if prod && len(env["INTERNAL_TOKEN"]) < internalTokenMinChars {
+			problems = append(problems, "INTERNAL_TOKEN (>= 16 chars) is required in production")
+		}
+	}
+	if len(problems) > 0 {
+		return Config{}, fmt.Errorf("invalid configuration:\n  - %s", strings.Join(problems, "\n  - "))
+	}
+
+	switch {
+	case poolSet:
+		c.PgPoolMax = pool
+	case role == "http":
+		c.PgPoolMax = pgPoolMaxHTTP
+	default:
+		c.PgPoolMax = pgPoolMaxController
+	}
+	switch {
+	case timeoutSet:
+		c.PgConnectTimeoutMs = ip(timeout)
+	case role == "http":
+		c.PgConnectTimeoutMs = ip(pgConnectTimeoutHTTP)
+	}
+	if adminSet {
+		c.AdminEnabled = env["ADMIN_ENABLED"] == "true"
+	} else {
+		c.AdminEnabled = !prod
+	}
+	return c, nil
+}
