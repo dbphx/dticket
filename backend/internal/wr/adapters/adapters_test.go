@@ -412,3 +412,46 @@ func TestRedisEventSink(t *testing.T) {
 	s.ClearAll()
 	require.False(t, s.Pending())
 }
+
+func TestJwksVerifier_FailedFetchDoesNotStartCooldown(t *testing.T) {
+	m := newMockIdentity(t, "k1", time.Hour)
+	var fail atomic.Bool
+	fail.Store(true)
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if fail.Load() {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
+		resp, err := http.Get(m.jwksURL())
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	defer front.Close()
+	var n atomic.Int32
+	now := time.Unix(1_000_000, 0)
+	v := NewJwksAccessTokenVerifier(front.URL, JwksVerifierOptions{Issuer: "mock-identity", Audience: "dticket",
+		OnError: func(error) { n.Add(1) }, Now: func() time.Time { return now }})
+	tok, _ := m.mint(t, nil)
+	_, err := v.Verify(ctx, "Bearer "+tok)
+	requireAuth401(t, err)
+	require.EqualValues(t, 1, n.Load())
+	fail.Store(false)
+	_, err = v.Verify(ctx, "Bearer "+tok) // same instant: no cooldown after a failure
+	require.NoError(t, err)
+}
+
+func TestJwksVerifier_CancelledRequestContextDoesNotPoisonFetch(t *testing.T) {
+	m := newMockIdentity(t, "k1", time.Hour)
+	v := verifier(m)
+	tok, _ := m.mint(t, nil)
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err := v.Verify(cctx, "Bearer "+tok)
+	require.NoError(t, err, "fetch is independent of the caller's context")
+	_, err = v.Verify(ctx, "Bearer "+tok)
+	require.NoError(t, err)
+}

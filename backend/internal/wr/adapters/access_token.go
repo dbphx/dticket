@@ -152,11 +152,12 @@ func (v *JwksAccessTokenVerifier) keyFor(ctx context.Context, kid string) (ed255
 	if v.attempted && now.Sub(v.lastAttempt) < JWKSCooldown {
 		return nil, nil
 	}
-	v.attempted, v.lastAttempt = true, now
-	keys, err := v.fetch(ctx)
+	// The fetch must not depend on one caller's request context; the cooldown starts only after a success.
+	keys, err := v.fetch(context.WithoutCancel(ctx))
 	if err != nil {
 		return nil, err
 	}
+	v.attempted, v.lastAttempt = true, now
 	v.keys = keys
 	k, _ := pick()
 	return k, nil
