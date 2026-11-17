@@ -114,7 +114,8 @@ func (s *StatusService) countOrigin(ctx context.Context, now int64) {
 // ---------- routes: public, no auth, no cfg gate (§7) ----------
 
 func (s *Server) getStatus(w http.ResponseWriter, r *http.Request) {
-	body, err := s.status.Body(r.Context()) // fails before any 200 header is set
+	// detached: a dropped client must not cache "PG unknown" for everyone for 1 s
+	body, err := s.status.Body(detached(r)) // fails before any 200 header is set
 	if err != nil {
 		writeError(w, err, s.log)
 		return

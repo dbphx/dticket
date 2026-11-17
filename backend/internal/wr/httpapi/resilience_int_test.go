@@ -254,3 +254,17 @@ func TestCloseFlushesWriterBeforeFlags(t *testing.T) {
 	require.Less(t, time.Since(start), 2*time.Second)
 	require.NotNil(t, e.ticketRow(t, sid, c.cid), "the writer's final flush ran")
 }
+
+// A client that drops /wr/v1/status mid-request must not make the server cache "PG unknown" for 1 s: the
+// PG lookup runs on the detached context like every other route.
+func TestStatusClientCancelDoesNotPoisonSessionCache(t *testing.T) {
+	e := startEnv(t)
+	e.reset(t) // no live session in PG → OFF
+	a := e.makeApp(t, nil)
+	ctx, cancel := context.WithCancel(bg)
+	cancel()
+	_ = a.inject(ctx, "GET", "/wr/v1/status", nil, nil)
+	r := a.do("GET", "/wr/v1/status", nil, nil)
+	require.Equal(t, 200, r.code, string(r.body))
+	require.Equal(t, "OFF", r.json(t)["state"])
+}
