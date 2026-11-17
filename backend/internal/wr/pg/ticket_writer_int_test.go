@@ -166,6 +166,22 @@ func TestTicketWriter(t *testing.T) {
 		require.EqualValues(t, "ADMITTED", rec.rows[0].Status)
 	})
 
+	t.Run("a hung upsert is bounded by the flush timeout, rows are restored and a later flush succeeds", func(t *testing.T) {
+		u := &hangUpserter{release: make(chan struct{})}
+		w := newTicketWriter(u, quiet, WithFlushTimeout(100*time.Millisecond))
+		sid := uuid.NewString()
+		require.NoError(t, w.Enqueue(sid, ticket(nil)))
+		start := time.Now()
+		err := w.Flush(ctx)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Less(t, time.Since(start), 2*time.Second)
+		require.Equal(t, 1, w.Size())
+		close(u.release)
+		require.NoError(t, w.Flush(ctx))
+		require.Equal(t, 0, w.Size())
+		require.Len(t, u.rows, 1)
+	})
+
 	t.Run("concurrent Enqueue with background flush is race free", func(t *testing.T) {
 		e := top.reset(t)
 		w := NewTicketWriter(e.repo, quiet, WithInterval(5*time.Millisecond))
@@ -250,4 +266,20 @@ type recordingUpserter struct{ rows []TicketRow }
 func (r *recordingUpserter) UpsertTicketsSync(_ context.Context, _ string, rows []TicketRow) error {
 	r.rows = append(r.rows, rows...)
 	return nil
+}
+
+// hangUpserter blocks until its ctx ends (a black-holed connection) unless released.
+type hangUpserter struct {
+	release chan struct{}
+	rows    []TicketRow
+}
+
+func (h *hangUpserter) UpsertTicketsSync(ctx context.Context, _ string, rows []TicketRow) error {
+	select {
+	case <-h.release:
+		h.rows = append(h.rows, rows...)
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }

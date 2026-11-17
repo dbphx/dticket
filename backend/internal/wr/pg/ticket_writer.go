@@ -13,6 +13,7 @@ const (
 	ticketChunk          = 5000
 	defaultFlushInterval = time.Second
 	defaultMaxBuffer     = 500_000
+	defaultFlushTimeout  = 3 * time.Second
 )
 
 // ErrBufferFull is returned by Enqueue when the buffer holds maxBuffer rows (the HTTP layer maps it to 503).
@@ -32,15 +33,21 @@ type buffered struct {
 type WriterOption func(*TicketWriter)
 
 func WithInterval(d time.Duration) WriterOption { return func(w *TicketWriter) { w.interval = d } }
-func WithMaxBuffer(n int) WriterOption          { return func(w *TicketWriter) { w.maxBuffer = n } }
+
+// WithFlushTimeout bounds each chunk upsert (TS: the http pool's 3 s query_timeout).
+func WithFlushTimeout(d time.Duration) WriterOption {
+	return func(w *TicketWriter) { w.flushTimeout = d }
+}
+func WithMaxBuffer(n int) WriterOption { return func(w *TicketWriter) { w.maxBuffer = n } }
 
 // TicketWriter batches ticket upserts to PG. It keeps rows in memory while PG is down and retries on the
 // next interval. Safe for concurrent use.
 type TicketWriter struct {
-	up        ticketUpserter
-	log       *slog.Logger
-	interval  time.Duration
-	maxBuffer int
+	up           ticketUpserter
+	log          *slog.Logger
+	interval     time.Duration
+	maxBuffer    int
+	flushTimeout time.Duration
 
 	mu    sync.Mutex // guards buf, count
 	buf   map[string]map[string]buffered
@@ -61,7 +68,7 @@ func newTicketWriter(up ticketUpserter, log *slog.Logger, opts ...WriterOption) 
 	if log == nil {
 		log = slog.Default()
 	}
-	w := &TicketWriter{up: up, log: log, interval: defaultFlushInterval, maxBuffer: defaultMaxBuffer,
+	w := &TicketWriter{up: up, log: log, interval: defaultFlushInterval, maxBuffer: defaultMaxBuffer, flushTimeout: defaultFlushTimeout,
 		buf: map[string]map[string]buffered{}}
 	for _, o := range opts {
 		o(w)
@@ -161,7 +168,10 @@ func (w *TicketWriter) doFlush(ctx context.Context) error {
 			for j, b := range chunk {
 				rows[j] = b.row
 			}
-			if err := w.up.UpsertTicketsSync(ctx, sessionID, rows); err != nil {
+			uctx, cancel := context.WithTimeout(ctx, w.flushTimeout)
+			err := w.up.UpsertTicketsSync(uctx, sessionID, rows)
+			cancel()
+			if err != nil {
 				firstErr = err
 				w.log.Error("TicketWriter flush failed", "err", err)
 				w.restore(sessionID, items[i:])
