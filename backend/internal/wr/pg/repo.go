@@ -40,9 +40,10 @@ func (r *Repo) Tx(ctx context.Context, fn func(q Querier) error) error {
 	if err != nil {
 		return err
 	}
+	// Rollback after Commit is a no-op; it runs on error and on a panic in fn (releasing the connection
+	// and its locks) and must survive a cancelled ctx.
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
 	if err := fn(tx); err != nil {
-		// rollback must survive a cancelled ctx
-		_ = tx.Rollback(context.WithoutCancel(ctx))
 		return err
 	}
 	return tx.Commit(ctx)
