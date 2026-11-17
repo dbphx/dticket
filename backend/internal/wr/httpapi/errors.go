@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -124,6 +125,13 @@ func isRedisOutage(err error) bool {
 	var opErr *net.OpError
 	var dnsErr *net.DNSError
 	if errors.As(err, &opErr) || errors.As(err, &dnsErr) {
+		return true
+	}
+	// G1: a command that outlives go-redis's 3 s read timeout can surface as a bare "i/o timeout"
+	// (os.ErrDeadlineExceeded, no *net.OpError around it). ioredis has no command timeout, so in TS a slow
+	// Redis never produced a 500; here it is the same outage → 503.
+	var netErr net.Error
+	if errors.Is(err, os.ErrDeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
 		return true
 	}
 	msg := err.Error()

@@ -6,8 +6,11 @@ package httpapi
 
 import (
 	"context"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -15,9 +18,11 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dticket/backend/internal/wr/core"
+	"github.com/dticket/backend/internal/wr/store"
 )
 
 // settledOrRolledBack: the admission row exists and the entry holds its JWT, or nothing was admitted
@@ -172,4 +177,55 @@ func releaseAfter(tx pgx.Tx, d time.Duration) func() {
 	release := func() { once.Do(func() { _ = tx.Rollback(bg) }) }
 	timer := time.AfterFunc(d, release)
 	return func() { timer.Stop(); release() }
+}
+
+// G1 (benchmark): a Redis that stalls past go-redis's 3 s read timeout is an outage → 503 WR_RECOVERING with
+// Retry-After 5, never 500 INTERNAL (§7 preamble; TS/ioredis never times out a command).
+func TestRedisStallIs503(t *testing.T) {
+	e := startEnv(t)
+	require503 := func(t *testing.T, a *app, rs ...*resp) {
+		t.Helper()
+		for _, r := range rs {
+			require.Equal(t, 503, r.code, string(r.body))
+			require.Equal(t, "WR_RECOVERING", r.errCode(t))
+			require.Equal(t, "5", r.header.Get("Retry-After"))
+		}
+		require.False(t, a.logs.has(slog.LevelError, "unhandled error"))
+	}
+
+	t.Run("bare i/o timeout as go-redis surfaced it in the failover run (wrRedeem: i/o timeout)", func(t *testing.T) {
+		e.seed(t, "")
+		a := e.makeApp(t, nil)
+		c := e.joinCalled(t, a)
+		a.st.redeem = func(context.Context, string, int64, string) (store.RedeemOutcome, error) {
+			return store.RedeemOutcome{}, fmt.Errorf("wrRedeem: %w", os.ErrDeadlineExceeded)
+		}
+		red := a.redeem(c.auth, map[string]any{"ticket": c.ticket})
+		a.st.readCfg = func(context.Context) (*store.WrCfg, error) { return nil, os.ErrDeadlineExceeded }
+		me := a.me(c.auth)
+		require503(t, a, red, me)
+	})
+
+	t.Run("a real Redis stall (CLIENT PAUSE) longer than the read timeout and its retries", func(t *testing.T) {
+		e.seed(t, "")
+		a := e.makeApp(t, nil)
+		c := e.joinCalled(t, a)
+		pauser := redis.NewClient(&redis.Options{Addr: e.rdb.Options().Addr})
+		defer pauser.Close()
+		const pause = 15 * time.Second
+		require.NoError(t, pauser.Do(bg, "CLIENT", "PAUSE", pause.Milliseconds(), "ALL").Err())
+		pausedAt := time.Now()
+		defer func() { // let the pause run out so the cleanup (FLUSHDB, app close) works
+			if d := pause - time.Since(pausedAt); d > 0 {
+				time.Sleep(d + 100*time.Millisecond)
+			}
+		}()
+		var wg sync.WaitGroup
+		var me, red *resp
+		wg.Add(2)
+		go func() { defer wg.Done(); me = a.me(c.auth) }()
+		go func() { defer wg.Done(); red = a.redeem(c.auth, map[string]any{"ticket": c.ticket}) }()
+		wg.Wait()
+		require503(t, a, red, me)
+	})
 }

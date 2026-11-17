@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"syscall"
 	"testing"
@@ -161,9 +163,15 @@ func TestOutageClassification(t *testing.T) {
 		errors.New("MASTERDOWN x"), errors.New("CLUSTERDOWN x"), errors.New("TRYAGAIN x"),
 		&net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}, fmt.Errorf("w: %w", syscall.ECONNRESET), io.EOF,
 		redis.ErrClosed, redis.ErrPoolTimeout,
+		// G1: go-redis read timeout surfaced without a *net.OpError ("wrRedeem: i/o timeout", "i/o timeout")
+		fmt.Errorf("wrRedeem: %w", os.ErrDeadlineExceeded), os.ErrDeadlineExceeded, timeoutNetErr{},
 	} {
 		require.True(t, isRedisOutage(err), err.Error())
 	}
+	r := render(fmt.Errorf("wrRedeem: %w", os.ErrDeadlineExceeded), slog.New(slog.DiscardHandler))
+	require.Equal(t, 503, r.status)
+	require.Equal(t, "WR_RECOVERING", r.code)
+	require.Equal(t, 5, *r.retryAfterS)
 	require.False(t, isRedisOutage(errors.New("boom")))
 	require.False(t, isRedisOutage(errors.New("ERR READONLY later in the text")))
 
@@ -176,3 +184,10 @@ func TestOutageClassification(t *testing.T) {
 	require.False(t, isPgOutage(&pgconn.PgError{Code: "23505"}))
 	require.False(t, isPgOutage(errors.New("boom")))
 }
+
+// timeoutNetErr is a net.Error reporting Timeout() without wrapping os.ErrDeadlineExceeded.
+type timeoutNetErr struct{}
+
+func (timeoutNetErr) Error() string   { return "timeout" }
+func (timeoutNetErr) Timeout() bool   { return true }
+func (timeoutNetErr) Temporary() bool { return true }
