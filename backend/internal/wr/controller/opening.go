@@ -339,17 +339,21 @@ func (j *WrOpeningJob) open(ctx context.Context, id string, stopped func() bool)
 		j.log.Warn("opening: state is no longer OPENING; not moving to ACTIVE")
 		return nil
 	}
+	// Point of no return: Redis is ACTIVE. The PG write, the WR_OPENING audit and the log line must not be
+	// lost to a leadership/stop cancel of ctx, so they run detached with their own deadline.
+	fctx, cancel := afterPointOfNoReturn(ctx)
+	defer cancel()
 	if err := runHook(ctx, j.hooks.AfterFinish); err != nil {
 		return err
 	}
 	// a crash here leaves Redis ACTIVE / PG OPENING: the controller's reconcilePgState catches PG up
-	ok, err = j.repo.UpdateSessionState(ctx, sid, core.SessionActive, []core.SessionState{core.SessionOpening})
+	ok, err = j.repo.UpdateSessionState(fctx, sid, core.SessionActive, []core.SessionState{core.SessionOpening})
 	if err != nil {
 		return err
 	}
 	if !ok {
 		// the controller may have caught PG up already (reconcile): the opening still succeeded, audit it
-		s, err := j.repo.SessionByID(ctx, sid)
+		s, err := j.repo.SessionByID(fctx, sid)
 		if err != nil {
 			return err
 		}
@@ -368,11 +372,19 @@ func (j *WrOpeningJob) open(ctx context.Context, id string, stopped func() bool)
 		details["seed"], details["size"] = hex.EncodeToString(batch.Seed), batch.Size
 		details["baseSeq"], details["batchNo"] = batch.BaseSeq, batch.BatchNo
 	}
-	if err := j.repo.Audit(ctx, SystemActor, "WR_OPENING", sid, details, nil); err != nil {
+	if err := j.repo.Audit(fctx, SystemActor, "WR_OPENING", sid, details, nil); err != nil {
 		return err
 	}
 	j.log.Info("opening done", mapAttrs(details)...)
 	return nil
+}
+
+// PostCommitWriteTimeout bounds the writes that follow a job's point of no return (FinishOpening,
+// recovery's ForceState(target)); they run detached from the leadership context.
+const PostCommitWriteTimeout = 3 * time.Second
+
+func afterPointOfNoReturn(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), PostCommitWriteTimeout)
 }
 
 func runHook(ctx context.Context, h func(ctx context.Context) error) error {

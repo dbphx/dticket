@@ -395,6 +395,18 @@ func TestOpening(t *testing.T) {
 		require.Len(t, e.auditDetails(t, "WR_OPENING", sid), 1)
 	})
 
+	e.run(t, "leadership ctx cancelled right after FinishOpening: PG ACTIVE and the WR_OPENING audit still land", func(t *testing.T) {
+		sid := e.prequeue(t, uuids(10), 0)
+		ctx, cancel := context.WithCancel(bg)
+		defer cancel()
+		job := e.opening(hooks(OpeningHooks{AfterFinish: func(context.Context) error { cancel(); return nil }}))
+		require.NoError(t, job.Run(ctx, jc()))
+		require.Error(t, ctx.Err())
+		require.Equal(t, core.StateActive, e.cfg(t).State)
+		require.Equal(t, "ACTIVE", e.pgSessionState(t, sid))
+		require.Len(t, e.auditDetails(t, "WR_OPENING", sid), 1)
+	})
+
 	e.run(t, "M1: Redis OPENING + PG SCHEDULED (PG PREQUEUE write lost) → PG PREQUEUE, so the job can finish", func(t *testing.T) {
 		sid := e.prequeue(t, uuids(10), 0)
 		_, err := e.st.SealPrequeue(bg, L)

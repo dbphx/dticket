@@ -70,6 +70,24 @@ func TestRecovery(t *testing.T) {
 		require.True(t, j.needed(t))
 	})
 
+	e.run(t, "leadership ctx cancelled right after ForceState(target): status and the WR_RECOVERY audit still land", func(t *testing.T) {
+		sid := e.insertSession(t, sessOver{State: "ACTIVE"})
+		e.seedRedis(t, sid, core.StateActive, 3)
+		e.flushAll(t)
+		ctx, cancel := context.WithCancel(bg)
+		defer cancel()
+		j := e.jobs(func(d *RecoveryDeps) {
+			d.Store = cancelAfterForce{RecoveryStore: d.Store, target: core.StateActive, cancel: cancel}
+		})
+		require.NoError(t, j.recovery.Run(ctx, RecoveryBootMissing, jc()))
+		require.Error(t, ctx.Err())
+		require.Equal(t, core.StateActive, e.cfg(t).State)
+		require.Len(t, e.auditDetails(t, "WR_RECOVERY", sid), 1)
+		n, err := e.rdb.Exists(bg, e.k.Status).Result()
+		require.NoError(t, err)
+		require.EqualValues(t, 1, n, "the status snapshot was written")
+	})
+
 	// ---------- W11: FLUSHALL → recovery ----------
 
 	e.run(t, "W11 ACTIVE: nobody loses seq; new seqs > all old; no duplicate admission; revoked stays revoked; redeemWindow correct", func(t *testing.T) {
@@ -564,4 +582,19 @@ func (r *cmdRecorder) args(i int) []any {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.cmds[i]
+}
+
+// cancelAfterForce cancels the job's context right after the ForceState(target) point of no return.
+type cancelAfterForce struct {
+	RecoveryStore
+	target core.WrState
+	cancel func()
+}
+
+func (s cancelAfterForce) ForceState(ctx context.Context, id string, st core.WrState) (int64, bool, error) {
+	g, ok, err := s.RecoveryStore.ForceState(ctx, id, st)
+	if st == s.target {
+		s.cancel()
+	}
+	return g, ok, err
 }

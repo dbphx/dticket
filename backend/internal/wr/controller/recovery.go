@@ -477,6 +477,10 @@ func (j *WrRecoveryJob) recover(ctx context.Context, reason RecoveryReason, jc J
 		return err
 	}
 	j.sink.Clear(mark)
+	// Point of no return: Redis is back in the target state. The status snapshot, the WR_RECOVERY audit and
+	// the P1 log must not be lost to a leadership/stop cancel of ctx.
+	ctx, cancel := afterPointOfNoReturn(ctx)
+	defer cancel()
 
 	cfgNow, err := j.store.ReadCfg(ctx)
 	if err != nil {
