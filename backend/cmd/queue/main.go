@@ -58,6 +58,8 @@ func main() {
 	}
 	env := environ()
 	log := platform.NewLogger(env["LOG_LEVEL"])
+	// adapters without an injected logger (JWKS fetch failures) log through slog.Default: keep it JSON on stdout
+	slog.SetDefault(log)
 	cfg, err := config.Load(env)
 	if err != nil {
 		log.Error("invalid configuration", "err", err.Error())

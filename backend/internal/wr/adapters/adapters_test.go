@@ -446,7 +446,8 @@ func TestJwksVerifier_FailedFetchDoesNotStartCooldown(t *testing.T) {
 	requireAuth401(t, err)
 	require.EqualValues(t, 1, n.Load())
 	fail.Store(false)
-	_, err = v.Verify(ctx, "Bearer "+tok) // same instant: no cooldown after a failure
+	now = now.Add(JWKSFailureBackoff) // a failure starts only the short negative cache, not the 30 s cooldown
+	_, err = v.Verify(ctx, "Bearer "+tok)
 	require.NoError(t, err)
 }
 
