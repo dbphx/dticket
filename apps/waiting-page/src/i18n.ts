@@ -38,6 +38,9 @@ export interface Strings {
   soldOut: string;
   low: string;
   progressLabel: string;
+  room: string;
+  yourNumber: string;
+  nowServing: string;
   errors: Record<string, string>;
   genericError: string;
   checkout: {
@@ -87,6 +90,9 @@ export const VI: Strings = {
   soldOut: 'Hết vé',
   low: 'Sắp hết',
   progressLabel: 'Tiến độ hàng chờ',
+  room: 'Phòng chờ',
+  yourNumber: 'Số của bạn',
+  nowServing: 'Đang gọi tới số',
   errors: {
     PHONE_NOT_VERIFIED: 'Bạn cần xác minh số điện thoại trước khi vào hàng.',
     ACCOUNT_BLOCKED: 'Tài khoản của bạn đang bị khoá.',
@@ -143,6 +149,9 @@ export const EN: Strings = {
   soldOut: 'Sold out',
   low: 'Few left',
   progressLabel: 'Queue progress',
+  room: 'Waiting room',
+  yourNumber: 'Your number',
+  nowServing: 'Now serving',
   errors: {
     PHONE_NOT_VERIFIED: 'Please verify your phone number before joining.',
     ACCOUNT_BLOCKED: 'Your account is blocked.',

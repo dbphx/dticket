@@ -60,9 +60,11 @@ export class Ui {
     headline: $('headline'), detail: $('detail'), note: $('note'), waiting: $('waiting'), progress: $('progress'),
     bar: $('bar'), eta: $('eta'), message: $('message'), events: $('events'), error: $('error'),
     join: $('join') as HTMLButtonElement, openHere: $('open-here') as HTMLButtonElement, leave: $('leave') as HTMLButtonElement, confirm: $('confirm'),
+    mySeq: $('my-seq'), serving: $('serving'),
     confirmText: $('confirm-text'), confirmYes: $('confirm-yes') as HTMLButtonElement, confirmNo: $('confirm-no') as HTMLButtonElement,
   };
   private lastEvents = '';
+  private lastServing = '';
 
   constructor(private readonly t: Strings, h: UiHandlers) {
     this.live = new LiveAnnouncer($('live'));
@@ -74,6 +76,9 @@ export class Ui {
     this.els.leave.textContent = t.leave;
     this.els.progress.setAttribute('aria-label', t.progressLabel);
     this.els.openHere.textContent = t.openHere;
+    $('room').textContent = t.room;
+    $('lbl-mine').textContent = t.yourNumber;
+    $('lbl-serving').textContent = t.nowServing;
     this.els.join.addEventListener('click', () => h.onJoin());
     this.els.openHere.addEventListener('click', () => h.onOpenHere());
     // in-page confirm (ruling 7: never window.confirm)
@@ -113,6 +118,21 @@ export class Ui {
       e.bar.style.width = `${pct}%`;
       e.progress.setAttribute('aria-valuenow', String(pct));
       show(e.eta, vm.eta ? `${this.t.etaLabel}: ${vm.eta}` : null);
+      const fmt = (n: number) => n.toLocaleString(this.t.lang === 'en' ? 'en-US' : 'vi-VN');
+      const seq = x.seq ?? null;
+      // serving = seq − people ahead; once called, the board has reached our number
+      const serving = seq === null ? null : vm.position !== null ? seq - vm.position : seq;
+      e.mySeq.textContent = seq === null ? '—' : fmt(seq);
+      const servingText = serving === null ? '—' : fmt(serving);
+      if (servingText !== this.lastServing) {
+        e.serving.textContent = servingText;
+        if (this.lastServing) {
+          e.serving.classList.remove('tick');
+          void e.serving.offsetWidth; // restart the CSS animation
+          e.serving.classList.add('tick');
+        }
+        this.lastServing = servingText;
+      }
     }
 
     const evKey = JSON.stringify(vm.events);
