@@ -119,7 +119,8 @@ func TestShutdownFlushesWriter(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- run(runCtx, cfg, runOptions{Log: slog.New(slog.DiscardHandler), Listener: ln})
+		// no background flush during the test: only the shutdown's final flush can put the rows in PG
+		done <- run(runCtx, cfg, runOptions{Log: slog.New(slog.DiscardHandler), Listener: ln, WriterInterval: time.Hour})
 	}()
 
 	base := "http://" + ln.Addr().String()
@@ -135,6 +136,12 @@ func TestShutdownFlushesWriter(t *testing.T) {
 		require.Equal(t, 200, res.StatusCode, string(b))
 	}
 
+	// longer than the default 1 s writer interval: a background flush would have written the rows by now
+	time.Sleep(1500 * time.Millisecond)
+	var n int
+	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM waiting_room_ticket WHERE session_id = $1`, sid).Scan(&n))
+	require.Equal(t, 0, n, "the 50 tickets are still buffered when SIGTERM arrives")
+
 	start := time.Now()
 	cancel() // SIGTERM
 	select {
@@ -145,7 +152,6 @@ func TestShutdownFlushesWriter(t *testing.T) {
 	}
 	require.Less(t, time.Since(start), ShutdownTimeout)
 
-	var n int
 	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM waiting_room_ticket WHERE session_id = $1`, sid).Scan(&n))
 	require.Equal(t, 50, n)
 

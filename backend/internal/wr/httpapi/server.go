@@ -99,11 +99,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.router.Se
 // Flags is the flag recorder (tests settle and flush it).
 func (s *Server) Flags() *FlagRecorder { return s.flags }
 
-// Close stops the background work: flag evaluations settle and flush, the writer flushes a last time.
+// Close stops the background work: the writer flushes a last time first (tickets are durable queue
+// positions), then flag evaluations settle and flush, best effort, for whatever is left of ctx.
 // The caller stops accepting connections first (http.Server.Shutdown).
 func (s *Server) Close(ctx context.Context) error {
+	err := s.writerL.stopAll(ctx)
 	s.flags.stop(ctx)
-	return s.writerL.stopAll(ctx)
+	return err
 }
 
 func (s *Server) routes() chi.Router {

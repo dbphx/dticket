@@ -1,9 +1,12 @@
 package main
 
 import (
+	"context"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -41,4 +44,42 @@ func TestLoadEnvFilesFindsRootFromCwd(t *testing.T) {
 	t.Cleanup(func() { _ = os.Unsetenv("Q_T_ROOT") })
 	require.NoError(t, loadEnvFiles(""))
 	require.Equal(t, "found", os.Getenv("Q_T_ROOT"))
+}
+
+// hangingServer is an http.Server whose Shutdown never drains (a stuck long request): it returns only when
+// its ctx is done.
+type hangingServer struct{}
+
+func (hangingServer) Shutdown(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+
+func TestShutdownHTTP_DrainHasASubBudgetAndCloseGetsTheRest(t *testing.T) {
+	const drain, total = 200 * time.Millisecond, 600 * time.Millisecond
+	var closeErrAtStart error
+	var closeLeft time.Duration
+	start := time.Now()
+	err := shutdownHTTP(context.Background(), hangingServer{}, func(ctx context.Context) error {
+		closeErrAtStart = ctx.Err()
+		dl, ok := ctx.Deadline()
+		require.True(t, ok)
+		closeLeft = time.Until(dl)
+		return nil
+	}, drain, total)
+	took := time.Since(start)
+	require.Error(t, err, "the drain did not finish: shutdown reports it")
+	require.NoError(t, closeErrAtStart, "Close (final TicketWriter flush) gets a live ctx even when the drain timed out")
+	require.InDelta(t, float64(total-drain), float64(closeLeft), float64(100*time.Millisecond))
+	require.Less(t, took, total)
+}
+
+func TestShutdownHTTP_CleanDrain(t *testing.T) {
+	called := false
+	err := shutdownHTTP(context.Background(), &http.Server{}, func(ctx context.Context) error {
+		called = true
+		require.NoError(t, ctx.Err())
+		return nil
+	}, time.Second, 2*time.Second)
+	require.NoError(t, err)
+	require.True(t, called)
+	require.Equal(t, 10*time.Second, HTTPDrainTimeout)
+	require.Less(t, HTTPDrainTimeout, ShutdownTimeout)
 }

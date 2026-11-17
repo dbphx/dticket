@@ -114,7 +114,13 @@ func (f *FlagRecorder) start() {
 func (f *FlagRecorder) stop(ctx context.Context) {
 	f.quitOnce.Do(func() { close(f.quit) })
 	f.loop.Wait()
-	f.Settle()
+	settled := make(chan struct{})
+	go func() { f.Settle(); close(settled) }()
+	select {
+	case <-settled:
+	case <-ctx.Done():
+		f.log.Warn("flags: evaluations still running at shutdown; flushing what settled")
+	}
 	f.Flush(ctx)
 }
 

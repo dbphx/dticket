@@ -229,3 +229,28 @@ func TestRedisStallIs503(t *testing.T) {
 		require503(t, a, red, me)
 	})
 }
+
+// Shutdown ordering: the TicketWriter's final flush (tickets = durable queue positions) runs before the
+// best-effort flag settle/flush, and a flag evaluation that never settles cannot hold Close past its ctx.
+func TestCloseFlushesWriterBeforeFlags(t *testing.T) {
+	e := startEnv(t)
+	sid := e.seed(t, "")
+	a := e.makeApp(t, nil)
+	c := e.joinCalled(t, a) // buffered: writer interval 1 h
+	require.Nil(t, e.ticketRow(t, sid, c.cid))
+
+	a.srv.Flags().inflight.Add(1) // an evaluation stuck until released
+	defer a.srv.Flags().inflight.Done()
+	ctx, cancel := context.WithTimeout(bg, time.Second)
+	defer cancel()
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() { done <- a.srv.Close(ctx) }()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close did not return within its ctx: a stuck flag evaluation holds shutdown")
+	}
+	require.Less(t, time.Since(start), 2*time.Second)
+	require.NotNil(t, e.ticketRow(t, sid, c.cid), "the writer's final flush ran")
+}

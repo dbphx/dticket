@@ -6,8 +6,8 @@
 // --env-file-if-exists in that order): process env > .env.local > .env > .env.example. The repo root is -root, or else the nearest ancestor of the working directory that holds
 // .env.example.
 //
-// SIGTERM / SIGINT: the http role stops accepting and drains (http.Server.Shutdown), then flushes the
-// flag recorder and the TicketWriter (httpapi.Server.Close); the controller stops its loop, jobs and
+// SIGTERM / SIGINT: the http role stops accepting and drains (http.Server.Shutdown, at most
+// HTTPDrainTimeout), then flushes the TicketWriter and the flag recorder (httpapi.Server.Close); the controller stops its loop, jobs and
 // sidecars (Controller.Stop). Everything must finish within ShutdownTimeout or the process exits 1.
 package main
 
@@ -41,6 +41,9 @@ import (
 
 // ShutdownTimeout is the whole shutdown budget (TS SHUTDOWN_TIMEOUT_MS).
 const ShutdownTimeout = 15 * time.Second
+
+// HTTPDrainTimeout is the part of ShutdownTimeout http.Server.Shutdown may use; the final flush gets the rest.
+const HTTPDrainTimeout = 10 * time.Second
 
 // ControllerStopTimeout bounds Controller.Stop, leaving headroom inside ShutdownTimeout to close the pools.
 const ControllerStopTimeout = 10 * time.Second
@@ -123,6 +126,8 @@ type runOptions struct {
 	Env map[string]string
 	// Listener: the http role serves on it instead of listening on cfg.Host:cfg.Port (tests).
 	Listener net.Listener
+	// WriterInterval overrides the TicketWriter's background flush interval (tests); 0 = the default.
+	WriterInterval time.Duration
 }
 
 // run starts cfg.Role and blocks until ctx is done (the signal), then shuts down within ShutdownTimeout.
@@ -176,11 +181,15 @@ func runHTTP(ctx context.Context, cfg config.Config, o runOptions) error {
 
 	st := store.New(rdb, cfg.Qid)
 	repo := pg.NewRepo(pool)
+	var writerOpts []pg.WriterOption
+	if o.WriterInterval > 0 {
+		writerOpts = append(writerOpts, pg.WithInterval(o.WriterInterval))
+	}
 	hops := cfg.TrustProxyHops
 	admin := cfg.AdminEnabled
 	srv, err := httpapi.NewServer(httpapi.Deps{
 		Redis: rdb, Store: st, Repo: repo, Ring: *cfg.Ring, Signer: httpapi.NewSigner(cfg.Signer), Adapters: cfg.Adapters,
-		Writer: pg.NewTicketWriter(repo, log),
+		Writer: pg.NewTicketWriter(repo, log, writerOpts...),
 		// PG reads of the restorer get the same 3 s deadline as every other PG call on the http path
 		Restorer:      controller.NewEntryRestorer(st, httpapi.NewDeadlineRepo(repo, 0), nil),
 		InternalToken: cfg.InternalToken, NodeEnv: cfg.NodeEnv, InstanceID: instanceID(), Qid: cfg.Qid,
@@ -212,18 +221,35 @@ func runHTTP(ctx context.Context, cfg config.Config, o runOptions) error {
 		return fmt.Errorf("http server: %w", err)
 	}
 	o.Lifecycle.Info("queue http shutting down")
-	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ShutdownTimeout)
+	if err := shutdownHTTP(ctx, hs, srv.Close, HTTPDrainTimeout, ShutdownTimeout); err != nil {
+		return err
+	}
+	o.Lifecycle.Info("queue http stopped")
+	return nil
+}
+
+type httpShutdowner interface {
+	Shutdown(ctx context.Context) error
+}
+
+// shutdownHTTP stops accepting and drains (hs.Shutdown, at most drain), then runs closeFn — the final
+// TicketWriter flush, then flags — on a fresh context holding the rest of the total budget, so a slow
+// drain cannot starve the flush (TS app.close()).
+func shutdownHTTP(ctx context.Context, hs httpShutdowner, closeFn func(context.Context) error, drain, total time.Duration) error {
+	deadline := time.Now().Add(total)
+	base := context.WithoutCancel(ctx)
+	dctx, cancelDrain := context.WithTimeout(base, drain)
+	errShutdown := hs.Shutdown(dctx)
+	cancelDrain()
+	cctx, cancel := context.WithDeadline(base, deadline)
 	defer cancel()
-	// stop accepting and drain first, then the final flags/TicketWriter flush (TS app.close())
-	errShutdown := hs.Shutdown(sctx)
-	errClose := srv.Close(sctx)
+	errClose := closeFn(cctx)
 	if err := errors.Join(errShutdown, errClose); err != nil {
 		return fmt.Errorf("shutdown: %w", err)
 	}
-	if sctx.Err() != nil {
-		return fmt.Errorf("shutdown: %w", sctx.Err())
+	if cctx.Err() != nil {
+		return fmt.Errorf("shutdown: %w", cctx.Err())
 	}
-	o.Lifecycle.Info("queue http stopped")
 	return nil
 }
 
