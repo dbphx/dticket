@@ -171,13 +171,13 @@ function entryFromReply(r: string[]): Entry {
 }
 
 // ---------- Lua loading ----------
-// Scripts are read at runtime from ./lua next to this module (resolved via import.meta.url).
-// The package runs from source (main: src/index.ts, like the rest of the monorepo), so no copy
-// step exists. If a build to dist/ is ever added, it must copy src/redis/lua/*.lua alongside.
+// Scripts are shared with the Go service and live in backend/internal/wr/store/lua (resolved via
+// import.meta.url). The package runs from source (main: src/index.ts, like the rest of the monorepo), so
+// no copy step exists. If a build to dist/ is ever added, it must copy those files alongside.
 
 const COMMON = readLua('common');
 function readLua(name: string): string {
-  return readFileSync(new URL(`./lua/${name}.lua`, import.meta.url), 'utf8');
+  return readFileSync(new URL(`../../../../backend/internal/wr/store/lua/${name}.lua`, import.meta.url), 'utf8');
 }
 
 const SCRIPTS = {
