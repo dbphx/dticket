@@ -144,14 +144,43 @@ func clientIP(r *http.Request, tp trustProxy, trustCloudfrontHeader bool) *strin
 	return nil
 }
 
+// latin1 decodes a raw header value the way Node does (one char per byte). Go's net/http passes obs-text
+// bytes (0x80–0xFF) through unchanged, so a raw value may be invalid UTF-8; the decoded string never is,
+// and PG text columns accept it.
+func latin1(raw string) string {
+	rs := make([]rune, len(raw))
+	for i := 0; i < len(raw); i++ {
+		rs[i] = rune(raw[i])
+	}
+	return string(rs)
+}
+
+// jsTrim is String.prototype.trim for latin1 text: ASCII whitespace and NBSP (U+00A0), not U+0085.
+func jsTrim(s string) string {
+	return strings.TrimFunc(s, func(r rune) bool {
+		switch r {
+		case ' ', '\t', '\n', '\v', '\f', '\r', '\u00a0':
+			return true
+		}
+		return false
+	})
+}
+
+// truncRunes keeps the first n chars (TS slice(0, n); latin1 chars are single UTF-16 units).
+func truncRunes(s string, n int) string {
+	rs := []rune(s)
+	if len(rs) > n {
+		return string(rs[:n])
+	}
+	return s
+}
+
 func deviceHash(r *http.Request) *string {
-	v := strings.TrimSpace(r.Header.Get("X-Device-Hash"))
+	v := jsTrim(latin1(r.Header.Get("X-Device-Hash")))
 	if v == "" {
 		return nil
 	}
-	if len(v) > 128 {
-		v = v[:128]
-	}
+	v = truncRunes(v, 128)
 	return &v
 }
 

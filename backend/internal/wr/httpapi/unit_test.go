@@ -9,8 +9,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"syscall"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/redis/go-redis/v9"
@@ -110,6 +112,28 @@ func TestCookieAndDeviceHash(t *testing.T) {
 	r.Header.Set("X-Device-Hash", string(long))
 	require.Len(t, *deviceHash(r), 128)
 	require.Equal(t, "dt_wr=j; HttpOnly; Secure; SameSite=Lax; Path=/v1; Max-Age=0", admissionCookie("j", -5))
+}
+
+// Node decodes header values as latin1 (one char per byte), so the PG text written is always valid UTF-8.
+func TestDeviceHashLatin1(t *testing.T) {
+	r := httptest.NewRequest("GET", "/", nil)
+	r.Header["X-Device-Hash"] = []string{"ab\xffcd"}
+	got := *deviceHash(r)
+	require.Equal(t, "ab\u00ffcd", got)
+	require.True(t, utf8.ValidString(got))
+
+	// 200 bytes of UTF-8 "é" (0xC3 0xA9) → 200 latin1 chars "Ã©…" → first 128 chars, never cut mid-rune
+	r.Header["X-Device-Hash"] = []string{strings.Repeat("é", 100)}
+	got = *deviceHash(r)
+	require.True(t, utf8.ValidString(got))
+	require.Equal(t, 128, utf8.RuneCountInString(got))
+	require.Equal(t, strings.Repeat("\u00c3\u00a9", 64), got)
+
+	// JS trim(): NBSP (0xA0) is whitespace, U+0085 is not
+	r.Header["X-Device-Hash"] = []string{"\xa0 x\x85\t"}
+	require.Equal(t, "x\u0085", *deviceHash(r))
+	r.Header["X-Device-Hash"] = []string{" \xa0 "}
+	require.Nil(t, deviceHash(r))
 	require.Equal(t, "dt_wr=j; HttpOnly; Secure; SameSite=Lax; Path=/v1; Max-Age=899", admissionCookie("j", 899.9))
 }
 

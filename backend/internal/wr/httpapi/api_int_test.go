@@ -193,6 +193,19 @@ func TestAPI(t *testing.T) {
 		require.Equal(t, "dh-1", *row.DeviceHash)
 	})
 
+	t.Run("a non-UTF-8 X-Device-Hash is stored latin1-decoded (as Node does) and never blocks the writer", func(t *testing.T) {
+		sid := e.seed(t, "")
+		a := e.makeApp(t, nil)
+		cid, auth := e.token(t)
+		r := a.join(auth, nil, "x-device-hash", "ab\xffcd")
+		require.Equal(t, 200, r.code)
+		other, oauth := e.token(t)
+		require.Equal(t, 200, a.join(oauth, nil).code)
+		require.NoError(t, a.writer.Flush(bg))
+		require.Equal(t, "ab\u00ffcd", *e.ticketRow(t, sid, cid).DeviceHash)
+		require.NotNil(t, e.ticketRow(t, sid, other))
+	})
+
 	t.Run("join in PREQUEUE returns PRE with seq null", func(t *testing.T) {
 		sid := e.seed(t, "PREQUEUE", withState(core.StatePrequeue))
 		a := e.makeApp(t, nil)
