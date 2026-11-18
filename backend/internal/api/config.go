@@ -14,8 +14,16 @@ type Config struct {
 	Port         int    // API_PORT, legacy API_STUB_PORT, default 4020
 	DatabaseURL  string // DATABASE_URL
 	RedisURL     string // REDIS_URL
-	WrJwksURL    string // WR_JWKS_URL (admission tokens); empty = derived by the guard task
+	WrJwksURL    string // WR_JWKS_URL (admission tokens), default http://localhost:$QUEUE_HTTP_PORT/wr/v1/.well-known/jwks.json
 	ApiTaskCount int    // API_TASK_COUNT, api tasks sharing holdRate when Redis is down
+
+	// Buyer access tokens (Authorization: Bearer) as the queue verifies them (wr/adapters): IDENTITY_MODE
+	// mock (default; refused in production) = tools/mock-identity's iss/aud, real = IDENTITY_ISSUER /
+	// IDENTITY_AUDIENCE. Moving to the Go identity is an env change only.
+	IdentityMode  string // IDENTITY_MODE: mock | real
+	BuyerIssuer   string // mock: mock-identity; real: IdentityIssuer
+	BuyerAudience string // mock: dticket; real: IdentityAudience
+	BuyerJwksURL  string // IDENTITY_JWKS_URL, else MOCK_IDENTITY_JWKS, default http://localhost:4010/.well-known/jwks.json
 
 	IdentityIssuer   string // IDENTITY_ISSUER, default dticket-identity
 	IdentityAudience string // IDENTITY_AUDIENCE, default web
@@ -76,6 +84,13 @@ func LoadConfig(env map[string]string) (Config, error) {
 		c.RedisURL = "redis://localhost:6379"
 	}
 	c.WrJwksURL = get("WR_JWKS_URL")
+	if c.WrJwksURL == "" {
+		qp := get("QUEUE_HTTP_PORT")
+		if qp == "" {
+			qp = "3000"
+		}
+		c.WrJwksURL = "http://localhost:" + qp + "/wr/v1/.well-known/jwks.json"
+	}
 	c.IdentityIssuer = get("IDENTITY_ISSUER")
 	if c.IdentityIssuer == "" {
 		c.IdentityIssuer = "dticket-identity"
@@ -101,6 +116,22 @@ func LoadConfig(env map[string]string) (Config, error) {
 		return Config{}, errors.New("IDENTITY_DEV=1 is refused when APP_ENV=production")
 	}
 	c.CookieInsecure = get("COOKIE_INSECURE") == "1"
+	c.IdentityMode = get("IDENTITY_MODE")
+	switch c.IdentityMode {
+	case "", "mock":
+		if prod {
+			return Config{}, errors.New("IDENTITY_MODE must be real when APP_ENV=production")
+		}
+		c.IdentityMode, c.BuyerIssuer, c.BuyerAudience = "mock", "mock-identity", "dticket"
+	case "real":
+		c.BuyerIssuer, c.BuyerAudience = c.IdentityIssuer, c.IdentityAudience
+	default:
+		return Config{}, fmt.Errorf("IDENTITY_MODE: unknown %q (mock | real)", c.IdentityMode)
+	}
+	c.BuyerJwksURL = get("IDENTITY_JWKS_URL", "MOCK_IDENTITY_JWKS")
+	if c.BuyerJwksURL == "" {
+		c.BuyerJwksURL = "http://localhost:4010/.well-known/jwks.json"
+	}
 	c.OtpPepper = get("OTP_PEPPER")
 	if c.OtpPepper == "" {
 		if prod {

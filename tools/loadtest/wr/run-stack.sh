@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Starts the load-test ("bench") stack: postgres + redis + nginx (bench config) in docker, then the
 # services: queue-http :3000 and :3001 and one queue-controller from the Go binary (backend/bin/queue,
-# `go build`), mock-identity :4010 and api-stub :4020 from bundled JavaScript (node <pkg>/dist/main.mjs,
-# no tsx, no watch). WR_QUEUE_IMPL=ts runs the TypeScript queue (apps/queue/dist/main.mjs) instead.
+# `go build`), the orders api :4020 from the Go binary (backend/bin/api), mock-identity :4010 from bundled
+# JavaScript (node <pkg>/dist/main.mjs, no tsx, no watch). WR_QUEUE_IMPL=ts runs the TypeScript queue
+# (apps/queue/dist/main.mjs) instead; WR_API_IMPL=ts runs the TypeScript api-stub (apps/api-stub/dist/main.mjs).
 # NODE_ENV=development (production refuses the mock adapters), LOG_LEVEL=warn.
 # PIDs go to tools/loadtest/wr/.stack/pids, logs to tools/loadtest/wr/results/logs/.
 # Stop everything with tools/loadtest/wr/stop-stack.sh.
@@ -16,6 +17,7 @@ export DOCKER_HOST="${DOCKER_HOST:-unix://$HOME/.orbstack/run/docker.sock}"
 COMPOSE=(docker compose -f "$ROOT/docker-compose.yml" -f "$WR/docker-compose.bench.yml")
 HTTP_PORTS="${WR_HTTP_PORTS:-3000 3001}"
 QUEUE_IMPL="${WR_QUEUE_IMPL:-go}"
+API_IMPL="${WR_API_IMPL:-go}"
 
 cd "$ROOT"
 mkdir -p "$STACK" "$LOGS"
@@ -28,7 +30,7 @@ echo "== keys, build"
 pnpm -s keys:dev >/dev/null
 pnpm -s build >/dev/null              # turbo build (waiting-page dist served by nginx)
 node "$WR/build.mjs"                  # bundles queue (TS), api-stub, mock-identity into dist/main.mjs
-(cd "$ROOT/backend" && go build -o bin/ ./cmd/queue)   # Go queue → backend/bin/queue
+(cd "$ROOT/backend" && go build -o bin/ ./cmd/queue ./cmd/api)   # Go queue, api → backend/bin/
 
 echo "== docker (postgres, redis, nginx bench config)"
 "${COMPOSE[@]}" up -d --wait --force-recreate nginx postgres redis
@@ -49,13 +51,13 @@ start() { # name, cwd, env..., -- node args...
   popd >/dev/null
 }
 
-start_go() { # name, env... (the Go queue loads the same env files itself with -envfile)
-  local name="$1"; shift
-  env "$@" "$ROOT/backend/bin/queue" -envfile -root "$ROOT" >"$LOGS/$name.log" 2>&1 </dev/null &
+start_go() { # binary, name, env... (the Go binaries load the same env files themselves with -envfile)
+  local bin="$1" name="$2"; shift 2
+  env "$@" "$ROOT/backend/bin/$bin" -envfile -root "$ROOT" >"$LOGS/$name.log" 2>&1 </dev/null &
   echo "$! $name" >>"$STACK/pids"
 }
 
-echo "== services (queue: $QUEUE_IMPL)"
+echo "== services (queue: $QUEUE_IMPL, api: $API_IMPL)"
 start mock-identity "$ROOT/tools/mock-identity" PORT=4010 -- dist/main.mjs
 if [[ "$QUEUE_IMPL" == "ts" ]]; then
   for p in $HTTP_PORTS; do
@@ -64,11 +66,15 @@ if [[ "$QUEUE_IMPL" == "ts" ]]; then
   start queue-controller "$ROOT/apps/queue" WR_ROLE=controller -- dist/main.mjs
 else
   for p in $HTTP_PORTS; do
-    start_go "queue-http-$p" WR_ROLE=http PORT="$p" QUEUE_HTTP_PORT="$p"
+    start_go queue "queue-http-$p" WR_ROLE=http PORT="$p" QUEUE_HTTP_PORT="$p"
   done
-  start_go queue-controller WR_ROLE=controller
+  start_go queue queue-controller WR_ROLE=controller
 fi
-start api-stub "$ROOT/apps/api-stub" API_STUB_PORT=4020 -- dist/main.mjs
+if [[ "$API_IMPL" == "ts" ]]; then
+  start api-stub "$ROOT/apps/api-stub" API_STUB_PORT=4020 -- dist/main.mjs
+else
+  start_go api api API_PORT=4020
+fi
 
 wait_http() { # url, label
   for _ in $(seq 1 60); do
@@ -81,11 +87,11 @@ wait_http() { # url, label
 wait_http http://127.0.0.1:4010/.well-known/jwks.json mock-identity
 for p in $HTTP_PORTS; do wait_http "http://127.0.0.1:$p/wr/v1/.well-known/jwks.json" "queue-http :$p"; done
 wait_http http://127.0.0.1:8080/wr/v1/status "nginx :8080 → queue-http"
-# api-stub answers 401 without a token: any HTTP answer means it is listening
+# the api answers 401 without a token: any HTTP answer means it is listening
 ok=0
 for _ in $(seq 1 60); do curl -s -o /dev/null http://127.0.0.1:4020/v1/me/orders/x && { ok=1; break; }; sleep 0.5; done
-[[ $ok == 1 ]] || { echo "!! api-stub did not come up" >&2; exit 1; }
-echo "   up: api-stub"
+[[ $ok == 1 ]] || { echo "!! api ($API_IMPL) did not come up" >&2; exit 1; }
+echo "   up: api ($API_IMPL)"
 sleep 2
 grep -q "controller.* started" "$LOGS/queue-controller.log" && echo "   up: queue-controller"
 

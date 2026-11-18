@@ -1,0 +1,152 @@
+//go:build int
+
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+
+	"github.com/dticket/backend/internal/api"
+	"github.com/dticket/backend/internal/platform"
+	"github.com/dticket/backend/internal/testkit"
+	"github.com/dticket/backend/internal/wr/core"
+)
+
+type signer struct {
+	url  string
+	kid  string
+	priv ed25519.PrivateKey
+}
+
+func keyServer(t *testing.T, path, kid string) *signer {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	body, _ := json.Marshal(map[string]any{"keys": []map[string]string{{
+		"kty": "OKP", "crv": "Ed25519", "x": base64.RawURLEncoding.EncodeToString(pub), "kid": kid, "alg": "EdDSA", "use": "sig",
+	}}})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("content-type", "application/json")
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(srv.Close)
+	return &signer{url: srv.URL + path, kid: kid, priv: priv}
+}
+
+func (s *signer) sign(t *testing.T, c jwt.MapClaims) string {
+	t.Helper()
+	tk := jwt.NewWithClaims(jwt.SigningMethodEdDSA, c)
+	tk.Header["kid"] = s.kid
+	out, err := tk.SignedString(s.priv)
+	require.NoError(t, err)
+	return out
+}
+
+// TestRunGuardRedisDown: cmd/api wires the orders route behind buyer auth and the guard, and the guard's
+// Redis client is tuned (guard.TuneRedisOptions): once Redis is gone (container stopped, connection
+// refused) an admitted buyer is served by the in-process fallbacks (201), not answered 503 because the
+// refused connection was retried past the 250 ms Redis timeout and classed "slow" (Task 2 finding 3).
+func TestRunGuardRedisDown(t *testing.T) {
+	ctx := context.Background()
+	var purl, rurl string
+	var stopRedis func()
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); purl = testkit.StartPG(t) }()
+	go func() { defer wg.Done(); rurl, stopRedis = testkit.StartRedisStoppable(t) }()
+	wg.Wait()
+	if purl == "" || rurl == "" {
+		t.FailNow()
+	}
+	identity := keyServer(t, "/.well-known/jwks.json", "mid-1")
+	queue := keyServer(t, "/wr/v1/.well-known/jwks.json", "wra-1")
+
+	// seed: a live PG session, the Redis cfg, two admitted buyers (entry in Redis, admission row in PG)
+	pool, err := platform.NewPGPool(ctx, purl, 2, 3*time.Second)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	rdb, err := platform.NewRedis(rurl)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rdb.Close() })
+	k := core.NewKeys("main")
+	sid := uuid.NewString()
+	pre := time.Now().Add(-20 * time.Minute)
+	_, err = pool.Exec(ctx, `INSERT INTO waiting_room_session (id, queue_id, epoch, state, prequeue_at, opens_at, rate, hold_rate, hold_budget, created_by)
+		VALUES ($1, 'main', 7, 'ACTIVE', $2, $3, 70, 150, 6, $4)`, sid, pre, pre.Add(15*time.Minute), uuid.NewString())
+	require.NoError(t, err)
+	require.NoError(t, rdb.Set(ctx, k.Boot, "test-boot", 0).Err())
+	require.NoError(t, rdb.HSet(ctx, k.Cfg, "state", "ACTIVE", "epoch", "7", "sessionId", sid, "holdRate", "150", "holdBudget", "6").Err())
+
+	type buyer struct{ auth, token string }
+	admit := func(seq int) buyer {
+		cid, jti := uuid.NewString(), uuid.NewString()
+		now := time.Now().Unix()
+		require.NoError(t, rdb.HSet(ctx, k.Entry(cid), "status", "ADMITTED", "jti", jti, "holdsUsed", "0", "seq", "1").Err())
+		tok := queue.sign(t, jwt.MapClaims{"qid": "main", "ep": 7, "seq": 1, "iss": "dticket-wr", "aud": "dticket-api",
+			"sub": cid, "jti": jti, "iat": now, "nbf": now, "exp": now + 900})
+		_, err := pool.Exec(ctx, `INSERT INTO waiting_room_admission (jti, session_id, customer_id, seq, kid, token, redeemed_at, expires_at)
+			VALUES ($1, $2, $3, $4, 'wra-1', $5, now(), to_timestamp($6))`, jti, sid, cid, seq, tok, now+900)
+		require.NoError(t, err)
+		bt := identity.sign(t, jwt.MapClaims{"iss": "mock-identity", "aud": "dticket", "sub": cid, "iat": now, "exp": now + 900})
+		return buyer{auth: "Bearer " + bt, token: tok}
+	}
+	a, b := admit(1), admit(2)
+
+	cfg, err := api.LoadConfig(map[string]string{
+		"DATABASE_URL": purl, "REDIS_URL": rurl, "WR_JWKS_URL": queue.url, "IDENTITY_JWKS_URL": identity.url,
+	})
+	require.NoError(t, err)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	rctx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- run(rctx, cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), ln) }()
+	t.Cleanup(func() {
+		cancel()
+		require.NoError(t, <-done)
+	})
+	base := "http://" + ln.Addr().String()
+
+	order := func(by buyer) (int, string) {
+		req, _ := http.NewRequest(http.MethodPost, base+"/v1/me/orders", strings.NewReader("{}"))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", by.auth)
+		req.Header.Set("X-Admission-Token", by.token)
+		res, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer res.Body.Close()
+		body, _ := io.ReadAll(res.Body)
+		return res.StatusCode, string(body)
+	}
+
+	// unauthenticated → 401 (auth runs before the guard)
+	res, err := http.Post(base+"/v1/me/orders", "application/json", strings.NewReader("{}"))
+	require.NoError(t, err)
+	_ = res.Body.Close()
+	require.Equal(t, 401, res.StatusCode)
+
+	code, body := order(a)
+	require.Equal(t, 201, code, body)
+
+	stopRedis()
+	start := time.Now()
+	code, body = order(b)
+	require.Equal(t, 201, code, "Redis down must use the in-process fallback, not 503: %s", body)
+	require.Less(t, time.Since(start), 2*time.Second)
+}

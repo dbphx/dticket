@@ -7,7 +7,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "dev": "pnpm keys:dev && docker compose up -d --wait && pnpm db:migrate && pnpm go:build && concurrently -k -n identity,http,ctl,api -c blue,green,magenta,yellow \"pnpm -F @dticket/mock-identity dev\" \"WR_ROLE=http ./backend/bin/queue -envfile\" \"WR_ROLE=controller ./backend/bin/queue -envfile\" \"pnpm -F @dticket/api-stub dev\"",
+    "dev": "pnpm keys:dev && docker compose up -d --wait && pnpm db:migrate && pnpm go:build && concurrently -k -n identity,http,ctl,api -c blue,green,magenta,yellow \"pnpm -F @dticket/mock-identity dev\" \"WR_ROLE=http ./backend/bin/queue -envfile\" \"WR_ROLE=controller ./backend/bin/queue -envfile\" \"./backend/bin/api -envfile\"",
     "build": "turbo run build",
     "test": "pnpm run test:unit && pnpm run test:int",
     "test:unit": "turbo run test:unit",

@@ -19,7 +19,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/redis/go-redis/v9"
+
 	"github.com/dticket/backend/internal/api"
+	"github.com/dticket/backend/internal/guard"
+	"github.com/dticket/backend/internal/orders"
 	"github.com/dticket/backend/internal/platform"
 )
 
@@ -98,7 +102,17 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	}
 	defer rdb.Close()
 
-	h := api.NewServer(api.Deps{Pool: pool, Redis: rdb, Log: log})
+	// the guard gets its own Redis client, tuned for its down / slow split (B1, guard.TuneRedisOptions)
+	grdb, err := newGuardRedis(cfg.RedisURL)
+	if err != nil {
+		return fmt.Errorf("guard redis: %w", err)
+	}
+	defer grdb.Close()
+	g := guard.New(guard.Deps{Redis: grdb, Pool: pool, JwksURL: cfg.WrJwksURL, ApiTaskCount: cfg.ApiTaskCount, Log: log})
+	// buyer access tokens: IDENTITY_JWKS_URL (mock-identity until the Go identity takes over, by env)
+	auth := api.NewRemoteBuyerAuth(cfg.BuyerJwksURL, cfg.BuyerIssuer, cfg.BuyerAudience)
+
+	h := api.NewServer(api.Deps{Pool: pool, Redis: rdb, Log: log, Orders: orders.New(auth, g)})
 	if ln == nil {
 		if ln, err = net.Listen("tcp", ":"+strconv.Itoa(cfg.Port)); err != nil {
 			return err
@@ -121,4 +135,17 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 		return fmt.Errorf("shutdown: %w", err)
 	}
 	return nil
+}
+
+// newGuardRedis builds the admission guard's own Redis client with guard.TuneRedisOptions (no command
+// retry, one dial attempt, DialTimeout 80 % of the guard's Redis timeout). go-redis defaults would retry a
+// refused connection for ~400 ms, past the 250 ms timeout: Redis down would be classed "slow" and answer
+// 503 instead of taking the in-process / PG fallbacks.
+func newGuardRedis(url string) (*redis.Client, error) {
+	opt, err := redis.ParseURL(url)
+	if err != nil {
+		return nil, fmt.Errorf("parse redis url: %w", err)
+	}
+	guard.TuneRedisOptions(opt, guard.DefaultTuning().RedisTimeout)
+	return redis.NewClient(opt), nil
 }

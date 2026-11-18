@@ -297,3 +297,32 @@ Bản sửa trước của mục này khẳng định G3 "không nằm trong que
 ### 6.4 Kết quả thô của phần này
 
 `tools/loadtest/wr/results/redeem-spike-20261117-173052-go-diag1`, `…-20261117-173518-go-diag2`, `…-20261118-085456-go-diag3`, `…-20261118-085824-go-diag4-compose`. Log mẫu hàng đợi listen nằm ở scratchpad của phiên (`tcp-go-diag*.log`), không commit.
+
+## 7. `wr-hold-abuse` với `api` Go (GO-API-3, 2026-11-18)
+
+Bench stack giờ chạy `backend/bin/api` (Go) trên :4020 thay cho `api-stub` TS (`WR_API_IMPL=ts` để chạy lại bản TS). Van 2 là `internal/guard` với bản sửa B1: timeout Redis trên client đang kết nối là "chậm" (503 `INVENTORY_BUSY`), không vào breaker và không lấy token in-process. Client Redis của guard dùng `guard.TuneRedisOptions` (không retry lệnh, 1 lần dial, DialTimeout 200 ms). Queue Go, mock-identity TS, kịch bản mặc định (3.000 VU, rate 100, holdRate 150, holdBudget 6).
+
+Lượt `hold-abuse-20261118-164235-go-api`. loadavg trước lượt **10,5** (1 phút); trong lượt lên tới ~48 (k6 + stack cùng máy).
+
+| Kiểm tra | TS `…20261116-124216` | queue Go + api-stub TS `…20261117-165138-go` | **queue Go + api Go** `…20261118-164235-go-api` |
+|---|---|---|---|
+| 201/s trung bình (cận 150) | 155,4 | 162,4 | **138,8** |
+| 201/s max một giây (≤ 2 × holdRate = 300) | 356 | 359 | **233** |
+| Cửa sổ 10 s xấu nhất ≤ 1.650 | **FAIL** 1.966 | **FAIL** 1.977 | **PASS 1.644** |
+| Đơn bot / admission ≤ holdBudget 6 | 8,17 (6.964 / 852) | 9,66 (8.096 / 838) | **5,87 (4.956 / 845)** |
+| p95 / p99 đơn người thật (ms, mục tiêu p95 ≤ 300) | 901 / 1.758 | 663 / 1.778 | **594 / 1.063** (vẫn FAIL) |
+| `POST /v1/me/orders` 503 | 42.728 | 50.831 | 55.311 |
+| `wr_live_holds_per_sec` max ≤ 165 | 162 | 159,7 | 162 |
+| Người thật nhận 429 `HOLD_BUDGET_EXCEEDED` (`wr_unexpected` real_order) | 52 | 1 | **460** |
+
+**Gate B1: PASS.** Cửa sổ 10 s 1.644 ≤ 1.650 và bot 5,87 đơn/admission ≤ 6. Bản TS và bản api-stub TS đều vượt cả hai cận. Log api Go không có dòng `Redis unreachable … in process` nào: Redis không sập, nên không có token in-process cộng đè lên bucket Redis.
+
+**Cái giá của B1, cần theo dõi:**
+
+- Log api có **2.716** dòng `Redis slow, valve 2 answers INVENTORY_BUSY` và **1.727** dòng `Redis slow and no fresh PG revocation list: fail closed`. Khoảng 4.443 trong 55.311 lần 503 là 503 "chậm". Phần còn lại là bucket chung hết token (thiết kế; `wr_live_hold_global_503_per_sec` tới 437).
+- Lệnh `hold_budget.lua` bị bỏ chờ sau 250 ms **vẫn có thể commit** trong Redis. Khi đó người mua nhận 503, nhưng `holdsUsed` và `lastHoldAt` đã tăng. Lần thử lại sau 1 s trúng khoảng cách 3 s và nhận 429 `HOLD_BUDGET_EXCEEDED`. 460 người thật gặp đúng chuỗi này (TS: 52, queue Go + api-stub TS: 1). Script k6 coi đó là lỗi và bỏ cuộc (`wr_real_order_gave_up` 3.243, so với 2.624 / 2.598). Đây cũng là lý do 201/s trung bình (138,8) thấp hơn holdRate: một phần token bị lệnh "chậm" đã commit tiêu mất.
+- p95 đơn người thật vẫn quá 300 ms, như mọi lượt trước, vì máy bão hoà (loadavg ~48 trong lượt).
+
+Đề xuất (không làm trong GO-API-3): đo lại trên Linux/staging. Nếu số 503 "chậm" và 429 sau 503 còn cao, cân nhắc nới `RedisTimeout` của van 2, hoặc trả 429 có `retryAfterMs` đúng thay vì 503 khi lệnh Lua bị bỏ chờ đã commit.
+
+Kết quả thô: `tools/loadtest/wr/results/hold-abuse-20261118-164235-go-api.*` (gitignored, như các lượt khác). Log api của lượt được lưu ở scratchpad của phiên, không commit.
