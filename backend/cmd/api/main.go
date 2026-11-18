@@ -23,6 +23,7 @@ import (
 
 	"github.com/dticket/backend/internal/api"
 	"github.com/dticket/backend/internal/guard"
+	"github.com/dticket/backend/internal/identity"
 	"github.com/dticket/backend/internal/orders"
 	"github.com/dticket/backend/internal/platform"
 )
@@ -109,10 +110,16 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	}
 	defer grdb.Close()
 	g := guard.New(guard.Deps{Redis: grdb, Pool: pool, JwksURL: cfg.WrJwksURL, ApiTaskCount: cfg.ApiTaskCount, Log: log})
-	// buyer access tokens: IDENTITY_JWKS_URL (mock-identity until the Go identity takes over, by env)
-	auth := api.NewRemoteBuyerAuth(cfg.BuyerJwksURL, cfg.BuyerIssuer, cfg.BuyerAudience)
+	signer, err := newSigner(cfg, log)
+	if err != nil {
+		return err
+	}
+	id := identity.New(identity.Options{Pool: pool, Redis: rdb, Log: log, Signer: signer, Pepper: cfg.OtpPepper,
+		Dev: cfg.IdentityDev, CookieInsecure: cfg.CookieInsecure})
+	// buyer access tokens are this process's own: verified against the in-process key, no JWKS fetch
+	auth := api.NewBuyerAuth(api.BuyerAuthOptions{Issuer: cfg.IdentityIssuer, Audience: cfg.IdentityAudience, Keys: id.Keys, Log: log})
 
-	h := api.NewServer(api.Deps{Pool: pool, Redis: rdb, Log: log, Orders: orders.New(auth, g)})
+	h := api.NewServer(api.Deps{Pool: pool, Redis: rdb, Log: log, Identity: id, Orders: orders.New(auth, g)})
 	if ln == nil {
 		if ln, err = net.Listen("tcp", ":"+strconv.Itoa(cfg.Port)); err != nil {
 			return err
@@ -135,6 +142,16 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 		return fmt.Errorf("shutdown: %w", err)
 	}
 	return nil
+}
+
+// newSigner loads IDENTITY_PRIVATE_JWK; without it (dev / test only, LoadConfig enforces that) the key is
+// generated per boot, so tokens die with the process.
+func newSigner(cfg api.Config, log *slog.Logger) (*identity.Signer, error) {
+	if cfg.PrivateJWK != "" {
+		return identity.NewSigner(cfg.PrivateJWK, cfg.Kid, cfg.IdentityIssuer, cfg.IdentityAudience)
+	}
+	log.Warn("IDENTITY_PRIVATE_JWK unset: using an ephemeral signing key (dev only; run pnpm keys:dev)")
+	return identity.GenerateSigner(cfg.Kid, cfg.IdentityIssuer, cfg.IdentityAudience)
 }
 
 // newGuardRedis builds the admission guard's own Redis client with guard.TuneRedisOptions (no command

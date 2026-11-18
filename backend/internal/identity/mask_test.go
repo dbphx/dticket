@@ -1,0 +1,36 @@
+package identity
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestNormalizeDestination(t *testing.T) {
+	ok := map[[2]string]string{
+		{"email", "  Alice@Gmail.COM "}: "alice@gmail.com",
+		{"sms", "+84912345678"}:         "+84912345678",
+		{"sms", "+84 91 234 5678"}:      "+84912345678",
+		{"sms", "0912-345-678"}:         "+84912345678",
+		{"sms", "84912345678"}:          "+84912345678",
+	}
+	for in, want := range ok {
+		got, err := NormalizeDestination(in[0], in[1])
+		require.NoError(t, err, in)
+		require.Equal(t, want, got, in)
+	}
+	for _, in := range [][2]string{
+		{"email", ""}, {"email", "nope"}, {"email", "a@b"}, {"email", "a b@c.de"},
+		{"sms", "+14155550100"}, {"sms", "+4479460000"}, {"sms", "+8491234"}, {"sms", "abc"}, {"sms", ""},
+		{"fax", "x"},
+	} {
+		_, err := NormalizeDestination(in[0], in[1])
+		require.Error(t, err, in)
+	}
+}
+
+func TestMaskDestination(t *testing.T) {
+	require.Equal(t, "a***@gmail.com", MaskDestination("email", "alice@gmail.com"))
+	require.Equal(t, "a***@x.vn", MaskDestination("email", "a@x.vn"))
+	require.Equal(t, "+84 91*** **78", MaskDestination("sms", "+84912345678"))
+}

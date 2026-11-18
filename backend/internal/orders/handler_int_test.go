@@ -124,7 +124,7 @@ func (e *env) reset(t *testing.T) {
 	tun.RedisTimeout = redisTimeout
 	g := guard.New(guard.Deps{Redis: e.rdb, Pool: e.pool, JwksURL: e.queue.url, ApiTaskCount: 1, Tuning: &tun,
 		Log: slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))})
-	auth := api.NewRemoteBuyerAuth(e.identity.url, "mock-identity", "dticket")
+	auth := api.NewRemoteBuyerAuth(e.identity.url, "mock-identity", "dticket", slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn})))
 	e.h = api.NewServer(api.Deps{Orders: New(auth, g)})
 }
 

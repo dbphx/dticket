@@ -1,0 +1,219 @@
+// Package identity is the buyer identity module of the api (spec 04 §4): OTP login (email / SMS),
+// sessions with rotating refresh tokens, the access-token JWKS, and dev-only endpoints (IDENTITY_DEV=1).
+package identity
+
+import (
+	"crypto/ed25519"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
+
+	"github.com/dticket/backend/internal/api"
+)
+
+// RefreshCookie is the buyer refresh-token cookie (Path=/v1/auth, HttpOnly, SameSite=Strict, Secure).
+const (
+	RefreshCookie     = "dt_rt"
+	refreshCookiePath = "/v1/auth"
+	maxBody           = 16 << 10
+)
+
+// Options wire the module.
+type Options struct {
+	Pool   *pgxpool.Pool
+	Redis  *redis.Client
+	Log    *slog.Logger
+	Signer *Signer
+	// Pepper is OTP_PEPPER: the HMAC key of code and destination hashes.
+	Pepper string
+	// Dev mounts /dev/token, /dev/otp/last and /dev/login (IDENTITY_DEV=1; config refuses it outside dev).
+	Dev bool
+	// CookieInsecure drops Secure from dt_rt (COOKIE_INSECURE=1, dev over plain http).
+	CookieInsecure bool
+	// Now overrides the clock (tests).
+	Now func() time.Time
+}
+
+// Module is the identity api.Module.
+type Module struct {
+	pool     *pgxpool.Pool
+	rdb      *redis.Client
+	log      *slog.Logger
+	signer   *Signer
+	pepper   []byte
+	dev      bool
+	insecure bool
+	now      func() time.Time
+	lim      *limiter
+}
+
+var _ api.Module = (*Module)(nil)
+
+func New(o Options) *Module {
+	if o.Log == nil {
+		o.Log = slog.Default()
+	}
+	if o.Now == nil {
+		o.Now = time.Now
+	}
+	return &Module{pool: o.Pool, rdb: o.Redis, log: o.Log, signer: o.Signer, pepper: []byte(o.Pepper),
+		dev: o.Dev, insecure: o.CookieInsecure, now: o.Now, lim: &limiter{rdb: o.Redis}}
+}
+
+// Keys is the in-process key lookup for api.BuyerAuthOptions.Keys.
+func (m *Module) Keys(kid string) (ed25519.PublicKey, error) { return m.signer.PublicKey(kid) }
+
+func (m *Module) Mount(r chi.Router) {
+	r.Get("/v1/auth/.well-known/jwks.json", m.jwks)
+	r.Post("/v1/auth/otp/request", m.otpRequest)
+	r.Post("/v1/auth/otp/verify", m.otpVerify)
+	r.Post("/v1/auth/refresh", m.refresh)
+	r.Post("/v1/auth/logout", m.logout)
+	if m.dev {
+		m.mountDev(r)
+	}
+}
+
+func (m *Module) jwks(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Cache-Control", "public, max-age=60")
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(m.signer.JWKS())
+}
+
+func (m *Module) otpRequest(w http.ResponseWriter, r *http.Request) {
+	var in OtpRequest
+	if !decode(w, r, &in) {
+		return
+	}
+	out, err := m.RequestOtp(r.Context(), in, clientIP(r), r.UserAgent())
+	if err != nil {
+		m.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (m *Module) otpVerify(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		ChallengeID string `json:"challengeId"`
+		Code        string `json:"code"`
+	}
+	if !decode(w, r, &in) {
+		return
+	}
+	if in.ChallengeID == "" || in.Code == "" {
+		m.fail(w, r, validation("code", "challengeId and code are required"))
+		return
+	}
+	res, err := m.VerifyOtp(r.Context(), in.ChallengeID, in.Code, clientIP(r), r.UserAgent())
+	if err != nil {
+		m.fail(w, r, err)
+		return
+	}
+	m.setRefreshCookie(w, res)
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (m *Module) refresh(w http.ResponseWriter, r *http.Request) {
+	res, err := m.Refresh(r.Context(), refreshToken(r), clientIP(r), r.UserAgent())
+	if err != nil {
+		var ae *apiError
+		if errors.As(err, &ae) && ae.Code == errRefreshInvalid.Code {
+			m.clearRefreshCookie(w)
+		}
+		m.fail(w, r, err)
+		return
+	}
+	m.setRefreshCookie(w, res)
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (m *Module) logout(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		All bool `json:"all"`
+	}
+	if r.ContentLength != 0 && !decode(w, r, &in) {
+		return
+	}
+	if err := m.Logout(r.Context(), refreshToken(r), in.All); err != nil {
+		m.fail(w, r, err)
+		return
+	}
+	m.clearRefreshCookie(w)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func refreshToken(r *http.Request) string {
+	c, err := r.Cookie(RefreshCookie)
+	if err != nil {
+		return ""
+	}
+	return c.Value
+}
+
+func (m *Module) setRefreshCookie(w http.ResponseWriter, res LoginResult) {
+	if res.refreshToken == "" {
+		return
+	}
+	maxAge := int(res.refreshUntil.Sub(m.now()) / time.Second)
+	http.SetCookie(w, &http.Cookie{Name: RefreshCookie, Value: res.refreshToken, Path: refreshCookiePath, MaxAge: maxAge,
+		HttpOnly: true, Secure: !m.insecure, SameSite: http.SameSiteStrictMode})
+}
+
+func (m *Module) clearRefreshCookie(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{Name: RefreshCookie, Value: "", Path: refreshCookiePath, MaxAge: -1,
+		HttpOnly: true, Secure: !m.insecure, SameSite: http.SameSiteStrictMode})
+}
+
+// fail renders an apiError, or logs anything else and answers 500 INTERNAL.
+func (m *Module) fail(w http.ResponseWriter, r *http.Request, err error) {
+	var ae *apiError
+	if errors.As(err, &ae) {
+		if ae.RetryAfter > 0 {
+			w.Header().Set("Retry-After", strconv.FormatInt(retrySeconds(ae.RetryAfter), 10))
+		}
+		var details any
+		if ae.Details != nil {
+			details = ae.Details
+		}
+		api.RenderError(w, ae.Status, ae.Code, ae.Message, details)
+		return
+	}
+	m.log.Error("identity request failed", "path", r.URL.Path, "err", err.Error())
+	api.RenderError(w, http.StatusInternalServerError, "INTERNAL", "Internal error.", nil)
+}
+
+// decode reads a JSON body (at most 16 KiB); on failure it answers 400 VALIDATION_FAILED.
+func decode(w http.ResponseWriter, r *http.Request, v any) bool {
+	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody)).Decode(v)
+	if err == nil || errors.Is(err, io.EOF) {
+		return true
+	}
+	api.RenderError(w, http.StatusBadRequest, "VALIDATION_FAILED", "Invalid JSON body.", nil)
+	return false
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// clientIP is the peer address. The api is reached directly (dev) or behind a proxy that is not yet
+// trusted for X-Forwarded-For; per-IP limits then apply to the proxy (see the task report).
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}

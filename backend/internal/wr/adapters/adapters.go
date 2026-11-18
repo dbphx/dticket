@@ -69,7 +69,16 @@ func New(env map[string]string) (Adapters, error) {
 
 	var a Adapters
 	if modes["IDENTITY_MODE"] == "mock" {
-		a.AccessToken = NewJwksAccessTokenVerifier(jwksURL, JwksVerifierOptions{Issuer: "mock-identity", Audience: "dticket"})
+		// dev tokens: tools/mock-identity (mock-identity / dticket) unless IDENTITY_ISSUER / IDENTITY_AUDIENCE
+		// name another dev issuer (the api's identity module: dticket-identity / web)
+		iss, aud := env["IDENTITY_ISSUER"], env["IDENTITY_AUDIENCE"]
+		if iss == "" {
+			iss = "mock-identity"
+		}
+		if aud == "" {
+			aud = "dticket"
+		}
+		a.AccessToken = NewJwksAccessTokenVerifier(jwksURL, JwksVerifierOptions{Issuer: iss, Audience: aud})
 		a.Customers = MockCustomerDirectory{}
 	} else {
 		if env["IDENTITY_ISSUER"] == "" || env["IDENTITY_AUDIENCE"] == "" {

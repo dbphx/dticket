@@ -37,10 +37,11 @@ func NewBuyerAuth(o BuyerAuthOptions) *BuyerAuth {
 	return &BuyerAuth{o: o}
 }
 
-// NewRemoteBuyerAuth verifies against a remote JWKS (IDENTITY_JWKS_URL, e.g. tools/mock-identity).
-func NewRemoteBuyerAuth(jwksURL, issuer, audience string) *BuyerAuth {
+// NewRemoteBuyerAuth verifies against a remote JWKS (e.g. tools/mock-identity in tests); JWKS fetch
+// failures are logged through log (nil = slog.Default()).
+func NewRemoteBuyerAuth(jwksURL, issuer, audience string, log *slog.Logger) *BuyerAuth {
 	set := jwks.New(jwksURL, jwks.Options{})
-	return NewBuyerAuth(BuyerAuthOptions{Issuer: issuer, Audience: audience, Keys: set.Key})
+	return NewBuyerAuth(BuyerAuthOptions{Issuer: issuer, Audience: audience, Keys: set.Key, Log: log})
 }
 
 // Verify returns the token's sub, or an error when the token is not a valid buyer token.

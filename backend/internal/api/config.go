@@ -17,25 +17,22 @@ type Config struct {
 	WrJwksURL    string // WR_JWKS_URL (admission tokens), default http://localhost:$QUEUE_HTTP_PORT/wr/v1/.well-known/jwks.json
 	ApiTaskCount int    // API_TASK_COUNT, api tasks sharing holdRate when Redis is down
 
-	// Buyer access tokens (Authorization: Bearer) as the queue verifies them (wr/adapters): IDENTITY_MODE
-	// mock (default; refused in production) = tools/mock-identity's iss/aud, real = IDENTITY_ISSUER /
-	// IDENTITY_AUDIENCE. Moving to the Go identity is an env change only.
-	IdentityMode  string // IDENTITY_MODE: mock | real
-	BuyerIssuer   string // mock: mock-identity; real: IdentityIssuer
-	BuyerAudience string // mock: dticket; real: IdentityAudience
-	BuyerJwksURL  string // IDENTITY_JWKS_URL, else MOCK_IDENTITY_JWKS, default http://localhost:4010/.well-known/jwks.json
-
+	// Buyer access tokens are issued by the identity module in this process (iss/aud below) and verified
+	// against its own key; the queue verifies them through IDENTITY_JWKS_URL (this api's JWKS route).
 	IdentityIssuer   string // IDENTITY_ISSUER, default dticket-identity
 	IdentityAudience string // IDENTITY_AUDIENCE, default web
 	OtpMode          string // OTP_MODE: log (real is refused until a provider exists)
-	OtpPepper        string // OTP_PEPPER
-	IdentityDev      bool   // IDENTITY_DEV=1: /dev/token, /dev/otp/last; refused in production
-	CookieInsecure   bool   // COOKIE_INSECURE=1: dt_rt without Secure (dev)
-	PrivateJWK       string // IDENTITY_PRIVATE_JWK, else MOCK_IDENTITY_PRIVATE_JWK (Ed25519 JWK JSON)
-	Kid              string // IDENTITY_KID, else MOCK_IDENTITY_KID
+	OtpPepper        string // OTP_PEPPER; required unless DevEnv (then a public dev default)
+	IdentityDev      bool   // IDENTITY_DEV=1: /dev/token, /dev/otp/last, /dev/login; only when DevEnv
+	CookieInsecure   bool   // COOKIE_INSECURE=1: dt_rt without Secure; only when DevEnv
+	PrivateJWK       string // IDENTITY_PRIVATE_JWK (Ed25519 private JWK JSON); required unless DevEnv (then ephemeral)
+	Kid              string // IDENTITY_KID, default dticket-identity-1
 
 	LogLevel string // LOG_LEVEL
-	AppEnv   string // APP_ENV, else NODE_ENV
+	AppEnv   string // APP_ENV
+	// DevEnv: APP_ENV is development or test (and NODE_ENV is not production). Only then are the dev
+	// conveniences (IDENTITY_DEV, COOKIE_INSECURE, the dev OTP pepper, an ephemeral signing key) accepted.
+	DevEnv bool
 }
 
 const devPepper = "dev-otp-pepper-change-me"
@@ -109,38 +106,34 @@ func LoadConfig(env map[string]string) (Config, error) {
 	default:
 		return Config{}, fmt.Errorf("OTP_MODE: unknown %q", c.OtpMode)
 	}
-	c.AppEnv = get("APP_ENV", "NODE_ENV")
-	prod := c.AppEnv == "production"
+	c.AppEnv = get("APP_ENV")
+	switch c.AppEnv {
+	case "development", "test":
+		c.DevEnv = get("NODE_ENV") != "production"
+	}
 	c.IdentityDev = get("IDENTITY_DEV") == "1"
-	if c.IdentityDev && prod {
-		return Config{}, errors.New("IDENTITY_DEV=1 is refused when APP_ENV=production")
+	if c.IdentityDev && !c.DevEnv {
+		return Config{}, fmt.Errorf("IDENTITY_DEV=1 is only accepted with APP_ENV=development or test (APP_ENV=%q)", c.AppEnv)
 	}
 	c.CookieInsecure = get("COOKIE_INSECURE") == "1"
-	c.IdentityMode = get("IDENTITY_MODE")
-	switch c.IdentityMode {
-	case "", "mock":
-		if prod {
-			return Config{}, errors.New("IDENTITY_MODE must be real when APP_ENV=production")
-		}
-		c.IdentityMode, c.BuyerIssuer, c.BuyerAudience = "mock", "mock-identity", "dticket"
-	case "real":
-		c.BuyerIssuer, c.BuyerAudience = c.IdentityIssuer, c.IdentityAudience
-	default:
-		return Config{}, fmt.Errorf("IDENTITY_MODE: unknown %q (mock | real)", c.IdentityMode)
-	}
-	c.BuyerJwksURL = get("IDENTITY_JWKS_URL", "MOCK_IDENTITY_JWKS")
-	if c.BuyerJwksURL == "" {
-		c.BuyerJwksURL = "http://localhost:4010/.well-known/jwks.json"
+	if c.CookieInsecure && !c.DevEnv {
+		return Config{}, fmt.Errorf("COOKIE_INSECURE=1 is only accepted with APP_ENV=development or test (APP_ENV=%q)", c.AppEnv)
 	}
 	c.OtpPepper = get("OTP_PEPPER")
 	if c.OtpPepper == "" {
-		if prod {
-			return Config{}, errors.New("OTP_PEPPER is required when APP_ENV=production")
+		if !c.DevEnv {
+			return Config{}, errors.New("OTP_PEPPER is required unless APP_ENV=development or test")
 		}
 		c.OtpPepper = devPepper
 	}
-	c.PrivateJWK = get("IDENTITY_PRIVATE_JWK", "MOCK_IDENTITY_PRIVATE_JWK")
-	c.Kid = get("IDENTITY_KID", "MOCK_IDENTITY_KID")
+	c.PrivateJWK = get("IDENTITY_PRIVATE_JWK")
+	if c.PrivateJWK == "" && !c.DevEnv {
+		return Config{}, errors.New("IDENTITY_PRIVATE_JWK is required unless APP_ENV=development or test")
+	}
+	c.Kid = get("IDENTITY_KID")
+	if c.Kid == "" {
+		c.Kid = "dticket-identity-1"
+	}
 	c.LogLevel = get("LOG_LEVEL")
 	return c, nil
 }

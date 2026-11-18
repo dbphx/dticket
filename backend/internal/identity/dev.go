@@ -1,0 +1,183 @@
+package identity
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"math"
+	"net/http"
+	"net/url"
+	"strings"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
+
+	"github.com/dticket/backend/internal/api"
+)
+
+// mountDev registers the IDENTITY_DEV=1 routes. They mint tokens without authentication: never on in
+// production (config refuses IDENTITY_DEV outside APP_ENV=development|test).
+func (m *Module) mountDev(r chi.Router) {
+	r.Post("/dev/token", m.devToken)
+	r.Get("/dev/otp/last", m.devOtpLast)
+	r.Get("/dev/login", m.devLogin)
+}
+
+// devToken is tools/mock-identity POST /dev/token: body {customerId?, phoneVerified?, blocked?,
+// accountCreatedAt?} → {accessToken, customerId}. No customer or session row is written (sid is random).
+func (m *Module) devToken(w http.ResponseWriter, r *http.Request) {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	if err != nil {
+		api.RenderError(w, http.StatusBadRequest, "VALIDATION_FAILED", "Invalid body.", nil)
+		return
+	}
+	var b map[string]any
+	if len(strings.TrimSpace(string(raw))) > 0 {
+		if err := json.Unmarshal(raw, &b); err != nil {
+			api.RenderError(w, http.StatusBadRequest, "VALIDATION_FAILED", "Invalid JSON body.", nil)
+			return
+		}
+	}
+	customerID, _ := b["customerId"].(string)
+	if customerID == "" {
+		id, err := uuid.NewV7()
+		if err != nil {
+			m.fail(w, r, err)
+			return
+		}
+		customerID = id.String()
+	}
+	c := AccessClaims{Sub: customerID, PhoneVerified: true}
+	if v, ok := b["phoneVerified"].(bool); ok {
+		c.PhoneVerified = v
+	}
+	if v, ok := b["blocked"].(bool); ok {
+		c.Blocked = v
+	}
+	if v, ok := b["accountCreatedAt"].(float64); ok && !math.IsInf(v, 0) && !math.IsNaN(v) {
+		at := int64(math.Floor(v))
+		c.AccountCreatedAt = &at
+	}
+	sid, err := uuid.NewV7()
+	if err != nil {
+		m.fail(w, r, err)
+		return
+	}
+	c.Sid = sid.String()
+	tok, err := m.signer.Mint(c, m.now(), AccessTokenTTL)
+	if err != nil {
+		m.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"accessToken": tok, "customerId": customerID})
+}
+
+// devOtpLast answers the last code issued to ?destination= (tests): {challengeId, code, expiresAt}.
+func (m *Module) devOtpLast(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query().Get("destination")
+	ch := ChannelSMS
+	if strings.Contains(q, "@") {
+		ch = ChannelEmail
+	}
+	dest, err := NormalizeDestination(ch, q)
+	if err != nil {
+		m.fail(w, r, validation("destination", err.Error()))
+		return
+	}
+	raw, err := m.rdb.Get(r.Context(), m.devLastKey(dest)).Bytes()
+	if errors.Is(err, redis.Nil) {
+		api.RenderError(w, http.StatusNotFound, "NOT_FOUND", "No code issued for this destination.", nil)
+		return
+	}
+	if err != nil {
+		m.fail(w, r, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_, _ = w.Write(raw)
+}
+
+// devLogin is the dev login page of tools/mock-identity (Task 12 ruling 1) until the web app has /login:
+// it mints a token through /dev/token and goes back to `return` with #token=<accessToken>. `return`
+// must be an http(s) URL on localhost / 127.0.0.1 (checked here, 400 otherwise, and again by the page
+// script); it is read client-side and never echoed into the HTML.
+func (m *Module) devLogin(w http.ResponseWriter, r *http.Request) {
+	if !IsLocalReturn(r.URL.Query().Get("return")) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, "return must be an http(s) URL on localhost or 127.0.0.1")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = io.WriteString(w, devLoginHTML)
+}
+
+// IsLocalReturn: /dev/login only returns tokens to the local machine.
+func IsLocalReturn(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	h := u.Hostname()
+	return h == "localhost" || h == "127.0.0.1"
+}
+
+const devLoginHTML = `<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Đăng nhập (giả lập) — dticket</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 28rem; margin: 3rem auto; padding: 0 1rem; color: #1a1a1a; }
+  label { display: block; margin: .75rem 0 .25rem; }
+  input[type=text] { width: 100%; padding: .5rem; font: inherit; box-sizing: border-box; }
+  button { margin-top: 1rem; padding: .6rem 1.2rem; font: inherit; }
+  :focus-visible { outline: 3px solid #0b5fff; outline-offset: 2px; }
+  .err { color: #b00020; }
+</style>
+</head>
+<body>
+<h1>Đăng nhập (giả lập)</h1>
+<p>Chỉ dùng khi phát triển: cấp access token từ identity (IDENTITY_DEV) của api.</p>
+<form id="f">
+  <label for="customerId">customerId (UUID, để trống để tạo mới)</label>
+  <input type="text" id="customerId" name="customerId" autocomplete="off">
+  <label><input type="checkbox" id="phoneVerified" name="phoneVerified" checked> Đã xác minh số điện thoại (phoneVerified)</label>
+  <label for="accountCreatedAt">accountCreatedAt (giây từ epoch, tuỳ chọn)</label>
+  <input type="text" id="accountCreatedAt" name="accountCreatedAt" inputmode="numeric" autocomplete="off">
+  <button type="submit" id="submit">Đăng nhập</button>
+  <p id="err" class="err" role="alert"></p>
+</form>
+<script>
+(function () {
+  var ret = new URLSearchParams(location.search).get('return') || '';
+  var target = null;
+  try { var u = new URL(ret); if ((u.protocol === 'http:' || u.protocol === 'https:') && (u.hostname === 'localhost' || u.hostname === '127.0.0.1')) target = u; } catch (e) {}
+  var err = document.getElementById('err');
+  if (!target) err.textContent = 'Thiếu hoặc sai tham số return (phải là URL http/https trên localhost hoặc 127.0.0.1).';
+  document.getElementById('f').addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    if (!target) return;
+    var body = { phoneVerified: document.getElementById('phoneVerified').checked };
+    var cid = document.getElementById('customerId').value.trim();
+    if (cid) body.customerId = cid;
+    var at = document.getElementById('accountCreatedAt').value.trim();
+    if (at) body.accountCreatedAt = Number(at);
+    fetch('/dev/token', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+      .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+      .then(function (j) { target.hash = ''; location.assign(target.toString() + '#token=' + encodeURIComponent(j.accessToken)); })
+      .catch(function (e) { err.textContent = 'Không lấy được token: ' + e.message; });
+  });
+})();
+</script>
+</body>
+</html>
+`

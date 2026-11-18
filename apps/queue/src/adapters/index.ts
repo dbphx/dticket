@@ -45,7 +45,8 @@ export function createAdapters(env: Record<string, string | undefined>): Adapter
 
   let accessToken: AccessTokenVerifier;
   if (e.IDENTITY_MODE === 'mock') {
-    accessToken = new JwksAccessTokenVerifier(e.IDENTITY_JWKS_URL, { issuer: 'mock-identity', audience: 'dticket' });
+    // dev tokens: tools/mock-identity unless IDENTITY_ISSUER / IDENTITY_AUDIENCE name another dev issuer (the Go api identity)
+    accessToken = new JwksAccessTokenVerifier(e.IDENTITY_JWKS_URL, { issuer: e.IDENTITY_ISSUER || 'mock-identity', audience: e.IDENTITY_AUDIENCE || 'dticket' });
   } else {
     if (!e.IDENTITY_ISSUER || !e.IDENTITY_AUDIENCE) throw new Error('IDENTITY_ISSUER and IDENTITY_AUDIENCE are required when IDENTITY_MODE=real');
     accessToken = new JwksAccessTokenVerifier(e.IDENTITY_JWKS_URL, { issuer: e.IDENTITY_ISSUER, audience: e.IDENTITY_AUDIENCE });

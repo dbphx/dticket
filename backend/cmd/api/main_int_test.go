@@ -74,7 +74,6 @@ func TestRunGuardRedisDown(t *testing.T) {
 	if purl == "" || rurl == "" {
 		t.FailNow()
 	}
-	identity := keyServer(t, "/.well-known/jwks.json", "mid-1")
 	queue := keyServer(t, "/wr/v1/.well-known/jwks.json", "wra-1")
 
 	// seed: a live PG session, the Redis cfg, two admitted buyers (entry in Redis, admission row in PG)
@@ -93,23 +92,8 @@ func TestRunGuardRedisDown(t *testing.T) {
 	require.NoError(t, rdb.Set(ctx, k.Boot, "test-boot", 0).Err())
 	require.NoError(t, rdb.HSet(ctx, k.Cfg, "state", "ACTIVE", "epoch", "7", "sessionId", sid, "holdRate", "150", "holdBudget", "6").Err())
 
-	type buyer struct{ auth, token string }
-	admit := func(seq int) buyer {
-		cid, jti := uuid.NewString(), uuid.NewString()
-		now := time.Now().Unix()
-		require.NoError(t, rdb.HSet(ctx, k.Entry(cid), "status", "ADMITTED", "jti", jti, "holdsUsed", "0", "seq", "1").Err())
-		tok := queue.sign(t, jwt.MapClaims{"qid": "main", "ep": 7, "seq": 1, "iss": "dticket-wr", "aud": "dticket-api",
-			"sub": cid, "jti": jti, "iat": now, "nbf": now, "exp": now + 900})
-		_, err := pool.Exec(ctx, `INSERT INTO waiting_room_admission (jti, session_id, customer_id, seq, kid, token, redeemed_at, expires_at)
-			VALUES ($1, $2, $3, $4, 'wra-1', $5, now(), to_timestamp($6))`, jti, sid, cid, seq, tok, now+900)
-		require.NoError(t, err)
-		bt := identity.sign(t, jwt.MapClaims{"iss": "mock-identity", "aud": "dticket", "sub": cid, "iat": now, "exp": now + 900})
-		return buyer{auth: "Bearer " + bt, token: tok}
-	}
-	a, b := admit(1), admit(2)
-
 	cfg, err := api.LoadConfig(map[string]string{
-		"DATABASE_URL": purl, "REDIS_URL": rurl, "WR_JWKS_URL": queue.url, "IDENTITY_JWKS_URL": identity.url,
+		"DATABASE_URL": purl, "REDIS_URL": rurl, "WR_JWKS_URL": queue.url, "APP_ENV": "test", "IDENTITY_DEV": "1",
 	})
 	require.NoError(t, err)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -122,6 +106,37 @@ func TestRunGuardRedisDown(t *testing.T) {
 		require.NoError(t, <-done)
 	})
 	base := "http://" + ln.Addr().String()
+
+	// buyer tokens come from the api's own identity module (POST /dev/token, IDENTITY_DEV=1) and are
+	// verified in process
+	devToken := func(cid string) string {
+		res, err := http.Post(base+"/dev/token", "application/json", strings.NewReader(`{"customerId":"`+cid+`"}`))
+		require.NoError(t, err)
+		defer res.Body.Close()
+		require.Equal(t, 200, res.StatusCode)
+		var out struct{ AccessToken, CustomerID string }
+		require.NoError(t, json.NewDecoder(res.Body).Decode(&out))
+		require.Equal(t, cid, out.CustomerID)
+		return out.AccessToken
+	}
+	jw, err := http.Get(base + "/v1/auth/.well-known/jwks.json")
+	require.NoError(t, err)
+	_ = jw.Body.Close()
+	require.Equal(t, 200, jw.StatusCode)
+
+	type buyer struct{ auth, token string }
+	admit := func(seq int) buyer {
+		cid, jti := uuid.NewString(), uuid.NewString()
+		now := time.Now().Unix()
+		require.NoError(t, rdb.HSet(ctx, k.Entry(cid), "status", "ADMITTED", "jti", jti, "holdsUsed", "0", "seq", "1").Err())
+		tok := queue.sign(t, jwt.MapClaims{"qid": "main", "ep": 7, "seq": 1, "iss": "dticket-wr", "aud": "dticket-api",
+			"sub": cid, "jti": jti, "iat": now, "nbf": now, "exp": now + 900})
+		_, err := pool.Exec(ctx, `INSERT INTO waiting_room_admission (jti, session_id, customer_id, seq, kid, token, redeemed_at, expires_at)
+			VALUES ($1, $2, $3, $4, 'wra-1', $5, now(), to_timestamp($6))`, jti, sid, cid, seq, tok, now+900)
+		require.NoError(t, err)
+		return buyer{auth: "Bearer " + devToken(cid), token: tok}
+	}
+	a, b := admit(1), admit(2)
 
 	order := func(by buyer) (int, string) {
 		req, _ := http.NewRequest(http.MethodPost, base+"/v1/me/orders", strings.NewReader("{}"))

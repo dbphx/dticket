@@ -47,7 +47,7 @@ func identityJWKS(t *testing.T) (url string, mint func(c jwt.MapClaims) string) 
 
 func TestBuyerAuth(t *testing.T) {
 	url, mint := identityJWKS(t)
-	a := NewRemoteBuyerAuth(url, "mock-identity", "dticket")
+	a := NewRemoteBuyerAuth(url, "mock-identity", "dticket", nil)
 	var seen string
 	h := a.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seen = CustomerID(r.Context())

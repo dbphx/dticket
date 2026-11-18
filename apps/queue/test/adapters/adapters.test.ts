@@ -148,6 +148,12 @@ describe('createAdapters', () => {
     const { accessToken } = await mint();
     expect((await a.accessToken.verify(`Bearer ${accessToken}`)).customerId).toBeTruthy();
   });
+  it('mock identity mode honours IDENTITY_ISSUER / IDENTITY_AUDIENCE (Go api identity dev tokens)', async () => {
+    const a = createAdapters({ IDENTITY_MODE: 'mock', IDENTITY_JWKS_URL: `${base}/.well-known/jwks.json`, IDENTITY_ISSUER: 'dticket-identity', IDENTITY_AUDIENCE: 'web' });
+    expect(a.customers).toBeInstanceOf(MockCustomerDirectory);
+    const { accessToken } = await mint(); // mock-identity / dticket
+    await expect(a.accessToken.verify(`Bearer ${accessToken}`)).rejects.toBeInstanceOf(AuthError);
+  });
   it('real turnstile requires secret; real modes selected', () => {
     expect(() => createAdapters({ TURNSTILE_MODE: 'real' })).toThrow(/TURNSTILE_SECRET/);
     const a = createAdapters({ IDENTITY_MODE: 'real', TURNSTILE_MODE: 'real', TURNSTILE_SECRET: 's', METRICS_MODE: 'real', STAFF_AUTH_MODE: 'real',

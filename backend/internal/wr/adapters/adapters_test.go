@@ -292,6 +292,23 @@ func TestNew_PicksMockPerMode(t *testing.T) {
 	require.NotEmpty(t, r.CustomerID)
 }
 
+// IDENTITY_MODE=mock with IDENTITY_ISSUER / IDENTITY_AUDIENCE set verifies those (the api's Go identity
+// issues dev tokens as dticket-identity / web); unset keeps mock-identity / dticket. The customer
+// directory stays the claims-based mock.
+func TestNew_MockIdentityHonoursIssuerAudienceEnv(t *testing.T) {
+	m := newMockIdentity(t, "k1", time.Hour)
+	a, err := New(map[string]string{"IDENTITY_MODE": "mock", "IDENTITY_JWKS_URL": m.jwksURL(),
+		"IDENTITY_ISSUER": "dticket-identity", "IDENTITY_AUDIENCE": "web"})
+	require.NoError(t, err)
+	require.IsType(t, MockCustomerDirectory{}, a.Customers)
+	tok, _ := m.mint(t, map[string]any{"iss": "dticket-identity", "aud": "web"})
+	_, err = a.AccessToken.Verify(ctx, "Bearer "+tok)
+	require.NoError(t, err)
+	tok, _ = m.mint(t, nil) // mock-identity / dticket
+	_, err = a.AccessToken.Verify(ctx, "Bearer "+tok)
+	requireAuth401(t, err)
+}
+
 func TestNew_RealTurnstileRequiresSecretRealModesSelected(t *testing.T) {
 	_, err := New(map[string]string{"TURNSTILE_MODE": "real"})
 	require.ErrorContains(t, err, "TURNSTILE_SECRET")
