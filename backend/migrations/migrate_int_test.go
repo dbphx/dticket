@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dticket/backend/internal/testkit"
@@ -120,7 +121,7 @@ func TestUpAdoptsPrismaMigratedDB(t *testing.T) {
 	url := freshDB(t, "prisma_full")
 	prismaMigrate(t, url, "00001_waiting_room.sql", "00002_admin.sql")
 	require.NoError(t, migrations.Up(context.Background(), url))
-	require.Equal(t, []int64{0, 1, 2}, gooseVersions(t, url))
+	require.Equal(t, []int64{0, 1, 2, 3, 4}, gooseVersions(t, url))
 	require.NoError(t, migrations.Up(context.Background(), url), "second Up is a no-op")
 }
 
@@ -128,11 +129,54 @@ func TestUpAdoptsPartialPrismaDB(t *testing.T) {
 	url := freshDB(t, "prisma_partial")
 	prismaMigrate(t, url, "00001_waiting_room.sql")
 	require.NoError(t, migrations.Up(context.Background(), url))
-	require.Equal(t, []int64{0, 1, 2}, gooseVersions(t, url))
+	require.Equal(t, []int64{0, 1, 2, 3, 4}, gooseVersions(t, url))
 	conn, err := pgx.Connect(context.Background(), url)
 	require.NoError(t, err)
 	defer conn.Close(context.Background())
 	var n int
 	require.NoError(t, conn.QueryRow(context.Background(), `SELECT count(*) FROM information_schema.tables WHERE table_name='audit_log'`).Scan(&n))
 	require.Equal(t, 1, n, "0002 applied by goose")
+}
+
+func TestMigrationsCreateIdentityCatalog(t *testing.T) {
+	ctx := context.Background()
+	url := testkit.StartPG(t)
+	conn, err := pgx.Connect(ctx, url)
+	require.NoError(t, err)
+	defer conn.Close(ctx)
+	for _, tbl := range []string{"customer", "session", "otp_challenge", "category", "venue", "event", "show", "ticket_type"} {
+		var n int
+		require.NoError(t, conn.QueryRow(ctx, `SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_name=$1`, tbl).Scan(&n))
+		require.Equal(t, 1, n, tbl)
+	}
+	require.NoError(t, migrations.Seed(ctx, url))
+	var show string
+	require.NoError(t, conn.QueryRow(ctx, `SELECT id FROM show LIMIT 1`).Scan(&show))
+	_, err = conn.Exec(ctx, `INSERT INTO ticket_type (show_id, seq_no, code, name, price, mode, capacity, held_count, sold_count, sale_starts_at, sale_ends_at)
+    VALUES ($1, 99, 'OVER', 'over', 1, 'GA', 10, 6, 5, now(), now() + interval '1 day')`, show)
+	var pgErr *pgconn.PgError
+	require.ErrorAs(t, err, &pgErr)
+	require.Equal(t, "ticket_type_no_oversell", pgErr.ConstraintName)
+	_, err = conn.Exec(ctx, `INSERT INTO ticket_type (show_id, seq_no, code, name, price, mode, capacity, held_count, sold_count, sale_starts_at, sale_ends_at)
+    VALUES ($1, 99, 'FULL', 'full', 1, 'GA', 10, 6, 4, now(), now() + interval '1 day')`, show)
+	require.NoError(t, err)
+}
+
+func TestSeedIdempotent(t *testing.T) {
+	ctx := context.Background()
+	url := testkit.StartPG(t)
+	require.NoError(t, migrations.Seed(ctx, url))
+	require.NoError(t, migrations.Seed(ctx, url))
+	conn, err := pgx.Connect(ctx, url)
+	require.NoError(t, err)
+	defer conn.Close(ctx)
+	var events, onSale, future, shows, types int
+	require.NoError(t, conn.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE status='ON_SALE'),
+    count(*) FILTER (WHERE status='PUBLISHED' AND sale_opens_at > now()) FROM event`).Scan(&events, &onSale, &future))
+	require.Equal(t, 3, events)
+	require.Equal(t, 2, onSale)
+	require.Equal(t, 1, future)
+	require.NoError(t, conn.QueryRow(ctx, `SELECT (SELECT count(*) FROM show), (SELECT count(*) FROM ticket_type)`).Scan(&shows, &types))
+	require.GreaterOrEqual(t, shows, 3)
+	require.Equal(t, 2*shows, types)
 }

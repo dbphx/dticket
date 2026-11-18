@@ -1,0 +1,83 @@
+package api
+
+import (
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
+)
+
+// Module is a feature area that registers its routes on the router (guard, identity, catalog, orders).
+type Module interface {
+	Mount(r chi.Router)
+}
+
+// Deps are the server's collaborators. Each later task fills one Module field (nil = not mounted).
+type Deps struct {
+	Pool  *pgxpool.Pool
+	Redis *redis.Client
+	Log   *slog.Logger
+
+	Guard    Module
+	Identity Module
+	Catalog  Module
+	Orders   Module
+}
+
+// NewServer returns the api router: /healthz, request logging, the JSON error renderer for 404/405,
+// and the mounted modules.
+func NewServer(d Deps) http.Handler {
+	log := d.Log
+	if log == nil {
+		log = slog.Default()
+	}
+	r := chi.NewRouter()
+	r.Use(middleware.RequestID, requestLog(log), middleware.Recoverer)
+	r.NotFound(func(w http.ResponseWriter, _ *http.Request) {
+		RenderError(w, http.StatusNotFound, "NOT_FOUND", "not found", nil)
+	})
+	r.MethodNotAllowed(func(w http.ResponseWriter, _ *http.Request) {
+		RenderError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed", nil)
+	})
+	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	})
+	for _, m := range []Module{d.Guard, d.Identity, d.Catalog, d.Orders} {
+		if m != nil {
+			m.Mount(r)
+		}
+	}
+	return r
+}
+
+// RenderError writes the contract error body {"error":{"code","message","details"}}; nil details = {}.
+func RenderError(w http.ResponseWriter, status int, code, message string, details any) {
+	if details == nil {
+		details = map[string]any{}
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": code, "message": message, "details": details}})
+}
+
+func requestLog(log *slog.Logger) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
+			start := time.Now()
+			next.ServeHTTP(ww, r)
+			status := ww.Status()
+			if status == 0 {
+				status = http.StatusOK
+			}
+			log.Info("request", "method", r.Method, "path", r.URL.Path, "status", status,
+				"bytes", ww.BytesWritten(), "ms", time.Since(start).Milliseconds(), "request_id", middleware.GetReqID(r.Context()))
+		})
+	}
+}

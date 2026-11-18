@@ -94,3 +94,19 @@ func adoptPrisma(ctx context.Context, db *sql.DB) error {
 	}
 	return tx.Commit()
 }
+
+//go:embed seed/dev.sql
+var devSeedSQL string
+
+// Seed applies the dev seed data (seed/dev.sql). Idempotent; never run by Up. Needs the migrated schema.
+func Seed(ctx context.Context, url string) error {
+	db, err := sql.Open("pgx", url)
+	if err != nil {
+		return fmt.Errorf("open: %w", err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, devSeedSQL); err != nil {
+		return fmt.Errorf("seed: %w", err)
+	}
+	return nil
+}
