@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -23,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/dticket/backend/internal/platform"
+	"github.com/dticket/backend/internal/platform/proxyaddr"
 	"github.com/dticket/backend/internal/testkit"
 )
 
@@ -65,7 +67,7 @@ func startEnv(t *testing.T) *env {
 	return &env{pool: pool, rdb: rdb}
 }
 
-func (e *env) reset(t *testing.T) {
+func (e *env) reset(t *testing.T, mods ...func(*Options)) {
 	t.Helper()
 	require.NoError(t, e.rdb.FlushDB(bg).Err())
 	_, err := e.pool.Exec(bg, `TRUNCATE session, otp_challenge, customer CASCADE`)
@@ -74,8 +76,12 @@ func (e *env) reset(t *testing.T) {
 	e.signer, err = GenerateSigner("idk-1", "dticket-identity", "web")
 	require.NoError(t, err)
 	e.logs = &bytes.Buffer{}
-	m := New(Options{Pool: e.pool, Redis: e.rdb, Signer: e.signer, Pepper: "test-pepper", Dev: true,
-		Log: slog.New(slog.NewJSONHandler(&syncWriter{w: e.logs}, nil)), Now: e.clk.Now})
+	o := Options{Pool: e.pool, Redis: e.rdb, Signer: e.signer, Pepper: "test-pepper", Dev: true, OtpMode: "log",
+		Log: slog.New(slog.NewJSONHandler(&syncWriter{w: e.logs}, nil)), Now: e.clk.Now}
+	for _, f := range mods {
+		f(&o)
+	}
+	m := New(o)
 	r := chi.NewRouter()
 	m.Mount(r)
 	e.h = r
@@ -108,6 +114,7 @@ func (r resp) errCode() string {
 
 type reqOpt struct {
 	ip     string
+	xff    string
 	cookie string
 }
 
@@ -125,7 +132,10 @@ func (e *env) do(method, path string, body any, o reqOpt) resp {
 	}
 	req.Header.Set("User-Agent", "identity-test")
 	if o.ip != "" {
-		req.RemoteAddr = o.ip + ":5555"
+		req.RemoteAddr = net.JoinHostPort(o.ip, "5555")
+	}
+	if o.xff != "" {
+		req.Header.Set("X-Forwarded-For", o.xff)
 	}
 	if o.cookie != "" {
 		req.AddCookie(&http.Cookie{Name: "dt_rt", Value: o.cookie})
@@ -316,7 +326,6 @@ func TestIdentity(t *testing.T) {
 	t.Run("TestOtpDestinationLock", func(t *testing.T) {
 		e.reset(t)
 		dest := "lock@example.com"
-		var open string
 		for i := 0; i < 3; i++ {
 			require.Equal(t, 200, e.request(dest, reqOpt{}).code, i)
 			id, code := e.lastCode(t, dest)
@@ -333,8 +342,6 @@ func TestIdentity(t *testing.T) {
 		require.InDelta(t, 15*60-61, ra, 2)
 		// other destinations are not affected
 		require.Equal(t, 200, e.request("other@example.com", reqOpt{}).code)
-		open, _ = e.lastCode(t, "other@example.com")
-		_ = open
 
 		e.clk.Add(15 * time.Minute)
 		r = e.request(dest, reqOpt{})
@@ -361,6 +368,75 @@ func TestIdentity(t *testing.T) {
 		require.Equal(t, 429, r.code, r.raw)
 		require.Equal(t, "OTP_LOCKED", r.errCode())
 		require.NotEmpty(t, r.header.Get("Retry-After"))
+	})
+
+	// review I1: the code reaches the log only in OTP_MODE=log
+	t.Run("TestOtpCodeNotLoggedOutsideLogMode", func(t *testing.T) {
+		for _, mode := range []string{"", "real"} {
+			e.reset(t, func(o *Options) { o.OtpMode = mode })
+			require.Equal(t, 200, e.request("quiet@example.com", reqOpt{}).code)
+			_, code := e.lastCode(t, "quiet@example.com")
+			require.Contains(t, e.logs.String(), `"msg":"otp issued"`, mode)
+			require.Contains(t, e.logs.String(), `"destination_masked":"q***@example.com"`, mode)
+			require.NotContains(t, e.logs.String(), code, mode)
+			require.NotContains(t, e.logs.String(), `"code"`, mode)
+		}
+	})
+
+	// review Minor 3: a challenge left (expired or superseded, never consumed) after 1+ wrong codes counts
+	// as a failed challenge when the next one for the destination is requested
+	t.Run("TestOtpAbandonedChallengesLock", func(t *testing.T) {
+		e.reset(t)
+		dest := "aband@example.com"
+		for i := 0; i < 3; i++ {
+			require.Equal(t, 200, e.request(dest, reqOpt{}).code, i)
+			id, code := e.lastCode(t, dest)
+			require.Equal(t, "OTP_INVALID", e.verify(id, wrong(code)).errCode())
+			e.clk.Add(5*time.Minute + time.Second) // expires unused
+		}
+		r := e.request(dest, reqOpt{})
+		require.Equal(t, 429, r.code, r.raw)
+		require.Equal(t, "OTP_LOCKED", r.errCode())
+
+		// a challenge with no wrong code, or one consumed after a wrong code, does not count
+		e.reset(t)
+		dest = "fine@example.com"
+		for i := 0; i < 4; i++ {
+			require.Equal(t, 200, e.request(dest, reqOpt{}).code, i)
+			id, code := e.lastCode(t, dest)
+			if i%2 == 0 {
+				require.Equal(t, "OTP_INVALID", e.verify(id, wrong(code)).errCode())
+				require.Equal(t, 200, e.verify(id, code).code)
+			}
+			e.clk.Add(61 * time.Second)
+		}
+		require.Equal(t, 200, e.request(dest, reqOpt{}).code)
+	})
+
+	// review Minor 1: per-IP limits use the trusted X-Forwarded-For hop (TRUST_PROXY_HOPS), IPv6 by /64
+	t.Run("TestOtpPerIPBehindProxy", func(t *testing.T) {
+		e.reset(t, func(o *Options) { o.TrustProxy = proxyaddr.Hops(1) })
+		for i := 0; i < 20; i++ {
+			require.Equal(t, 200, e.request(fmt.Sprintf("px%d@example.com", i), reqOpt{ip: "127.0.0.1", xff: "203.0.113.5"}).code, i)
+		}
+		r := e.request("px20@example.com", reqOpt{ip: "127.0.0.1", xff: "6.6.6.6, 203.0.113.5"})
+		require.Equal(t, 429, r.code, "a spoofed left entry does not escape the limit")
+		require.Equal(t, 200, e.request("px20@example.com", reqOpt{ip: "127.0.0.1", xff: "203.0.113.6"}).code, "another client behind the same proxy")
+
+		for i := 0; i < 20; i++ {
+			xff := fmt.Sprintf("2001:db8:5:6::%x", i+1)
+			require.Equal(t, 200, e.request(fmt.Sprintf("v6-%d@example.com", i), reqOpt{ip: "127.0.0.1", xff: xff}).code, i)
+		}
+		r = e.request("v6-20@example.com", reqOpt{ip: "127.0.0.1", xff: "2001:db8:5:6:ffff::1"})
+		require.Equal(t, 429, r.code, "same /64")
+		require.Equal(t, 200, e.request("v6-20@example.com", reqOpt{ip: "127.0.0.1", xff: "2001:db8:5:7::1"}).code)
+
+		// without trusted hops the socket address is the client (XFF ignored)
+		e.reset(t)
+		for i := 0; i < 20; i++ {
+			require.Equal(t, 200, e.request(fmt.Sprintf("s%d@example.com", i), reqOpt{ip: "127.0.0.1", xff: fmt.Sprintf("203.0.113.%d", i)}).code, i)
+		}
+		require.Equal(t, 429, e.request("s20@example.com", reqOpt{ip: "127.0.0.1", xff: "198.51.100.1"}).code)
 	})
 
 	t.Run("TestOtpRateLimits", func(t *testing.T) {

@@ -149,8 +149,12 @@ func (m *Module) Refresh(ctx context.Context, token, ip, userAgent string) (Logi
 		return LoginResult{}, errRefreshInvalid
 	}
 	if !now.Before(expires) || !now.Before(absolute) {
-		if _, err := tx.Exec(ctx, `UPDATE session SET revoked_at = $2, revoke_reason = 'expired', updated_at = $2 WHERE id = $1`, id, now); err == nil {
-			_ = tx.Commit(ctx)
+		_, err := tx.Exec(ctx, `UPDATE session SET revoked_at = $2, revoke_reason = 'expired', updated_at = $2 WHERE id = $1`, id, now)
+		if err == nil {
+			err = tx.Commit(ctx)
+		}
+		if err != nil { // the answer stays REFRESH_INVALID; the row is only bookkeeping
+			m.log.Error("revoke expired session", "session_id", id, "err", err.Error())
 		}
 		return LoginResult{}, errRefreshInvalid
 	}

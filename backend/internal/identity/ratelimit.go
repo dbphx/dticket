@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/netip"
 	"strconv"
 	"time"
 
@@ -89,9 +90,9 @@ func (l *limiter) hit(ctx context.Context, now time.Time, destHash, ip string) (
 		keys = append(keys, l.destKey("rl:"+w.name, destHash))
 		args = append(args, w.size.Milliseconds(), w.limit)
 	}
-	if ip != "" {
+	if k := ipKey(ip); k != "" {
 		for _, w := range ipWindows {
-			keys = append(keys, keyPrefix+"otp:rl:"+w.name+":"+ip)
+			keys = append(keys, keyPrefix+"otp:rl:"+w.name+":"+k)
 			args = append(args, w.size.Milliseconds(), w.limit)
 		}
 	}
@@ -144,4 +145,19 @@ func member(now time.Time) string {
 	b := make([]byte, 8)
 	_, _ = rand.Read(b)
 	return strconv.FormatInt(now.UnixMilli(), 10) + ":" + hex.EncodeToString(b)
+}
+
+// ipKey is the per-IP limit key: IPv4 as is (4-in-6 unmapped), IPv6 by its /64 (one subscriber's
+// allocation; per /128 would be trivial to rotate). "" = not an IP (no per-IP limit).
+func ipKey(ip string) string {
+	a, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ""
+	}
+	a = a.Unmap().WithZone("")
+	if a.Is4() {
+		return a.String()
+	}
+	p, _ := a.Prefix(64)
+	return p.String()
 }

@@ -85,11 +85,13 @@ func requestLog(log *slog.Logger) func(http.Handler) http.Handler {
 }
 
 // recoverer replaces chi's plain-text middleware.Recoverer: a panic is logged through slog (with the
-// stack) and answered with the JSON error contract, 500 INTERNAL. http.ErrAbortHandler is re-panicked
+// stack) and answered with the JSON error contract, 500 INTERNAL, unless the response has already
+// started (then it is only logged). http.ErrAbortHandler is re-panicked
 // (net/http's way of aborting a response on purpose).
 func recoverer(log *slog.Logger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
 			defer func() {
 				rec := recover()
 				if rec == nil {
@@ -100,11 +102,12 @@ func recoverer(log *slog.Logger) func(http.Handler) http.Handler {
 				}
 				log.Error("panic", "err", fmt.Sprint(rec), "method", r.Method, "path", r.URL.Path,
 					"request_id", middleware.GetReqID(r.Context()), "stack", string(debug.Stack()))
-				if r.Header.Get("Connection") != "Upgrade" {
-					RenderError(w, http.StatusInternalServerError, "INTERNAL", "Internal error.", nil)
+				// once the response has started, writing again would corrupt it: log only
+				if ww.Status() == 0 && r.Header.Get("Connection") != "Upgrade" {
+					RenderError(ww, http.StatusInternalServerError, "INTERNAL", "Internal error.", nil)
 				}
 			}()
-			next.ServeHTTP(w, r)
+			next.ServeHTTP(ww, r)
 		})
 	}
 }

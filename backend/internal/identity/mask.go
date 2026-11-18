@@ -56,8 +56,9 @@ func MaskDestination(channel, dest string) string {
 	if channel == ChannelEmail {
 		local, domain, _ := strings.Cut(dest, "@")
 		first := ""
-		if local != "" {
-			first = local[:1]
+		for _, r := range local { // first rune, not first byte (a cut multi-byte char is invalid UTF-8)
+			first = string(r)
+			break
 		}
 		return first + "***@" + domain
 	}

@@ -26,6 +26,7 @@ import (
 	"github.com/dticket/backend/internal/identity"
 	"github.com/dticket/backend/internal/orders"
 	"github.com/dticket/backend/internal/platform"
+	"github.com/dticket/backend/internal/platform/proxyaddr"
 )
 
 // ShutdownTimeout bounds the http drain.
@@ -114,8 +115,12 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	if err != nil {
 		return err
 	}
+	tp, err := proxyaddr.New(&cfg.TrustProxyHops, cfg.TrustProxyCIDRs)
+	if err != nil {
+		return err
+	}
 	id := identity.New(identity.Options{Pool: pool, Redis: rdb, Log: log, Signer: signer, Pepper: cfg.OtpPepper,
-		Dev: cfg.IdentityDev, CookieInsecure: cfg.CookieInsecure})
+		Dev: cfg.IdentityDev, CookieInsecure: cfg.CookieInsecure, OtpMode: cfg.OtpMode, TrustProxy: tp})
 	// buyer access tokens are this process's own: verified against the in-process key, no JWKS fetch
 	auth := api.NewBuyerAuth(api.BuyerAuthOptions{Issuer: cfg.IdentityIssuer, Audience: cfg.IdentityAudience, Keys: id.Keys, Log: log})
 

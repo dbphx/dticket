@@ -23,6 +23,7 @@ const generated: Record<string, string> = {
   APP_ENV: 'development',
   IDENTITY_DEV: '1', // /dev/token, /dev/otp/last, /dev/login
   COOKIE_INSECURE: '1', // dt_rt without Secure over plain http
+  TRUST_PROXY_HOPS: '1', // nginx :8080 proxies /v1/ to the api (and /wr/ to the queue, whose default is 1 too)
   IDENTITY_JWKS_URL: 'http://localhost:4020/v1/auth/.well-known/jwks.json',
   IDENTITY_ISSUER: 'dticket-identity',
   IDENTITY_AUDIENCE: 'web',

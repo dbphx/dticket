@@ -16,6 +16,8 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/dticket/backend/internal/platform/proxyaddr"
+
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
@@ -61,7 +63,7 @@ func TestClientIP(t *testing.T) {
 		}
 		return *p
 	}
-	hops := func(n int) trustProxy { return trustProxy{hops: n} }
+	hops := func(n int) trustProxy { return proxyaddr.Hops(n) }
 	cidrs := func(s ...string) trustProxy {
 		tp, err := newTrustProxy(nil, s)
 		require.NoError(t, err)

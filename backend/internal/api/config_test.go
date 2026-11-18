@@ -72,10 +72,33 @@ func TestLoadConfigRejects(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, c.IdentityDev)
 
-	c, err = LoadConfig(map[string]string{"APP_ENV": "production", "OTP_PEPPER": "p", "IDENTITY_PRIVATE_JWK": "{}"})
+	// I1: OTP_MODE=log (codes in the log) only in a dev env; with no provider yet a non-dev api does not boot
+	for _, e := range []map[string]string{
+		{"APP_ENV": "production", "OTP_PEPPER": "p", "IDENTITY_PRIVATE_JWK": "{}"},
+		{"APP_ENV": "staging", "OTP_PEPPER": "p", "IDENTITY_PRIVATE_JWK": "{}", "OTP_MODE": "log"},
+		{"OTP_PEPPER": "p", "IDENTITY_PRIVATE_JWK": "{}", "OTP_MODE": "log"},
+	} {
+		_, err = LoadConfig(e)
+		require.ErrorContains(t, err, "OTP_MODE=log", e)
+	}
+	c, err = LoadConfig(map[string]string{"APP_ENV": "development", "OTP_MODE": "log"})
 	require.NoError(t, err)
-	require.False(t, c.DevEnv)
-	require.Equal(t, "p", c.OtpPepper)
+	require.Equal(t, "log", c.OtpMode)
+}
+
+func TestLoadConfigTrustProxy(t *testing.T) {
+	c, err := LoadConfig(testEnv)
+	require.NoError(t, err)
+	require.Equal(t, 0, c.TrustProxyHops, "the api trusts no proxy unless told")
+	require.Nil(t, c.TrustProxyCIDRs)
+	c, err = LoadConfig(with(map[string]string{"TRUST_PROXY_HOPS": "1", "TRUST_PROXY_CIDRS": "10.0.0.0/8, loopback"}))
+	require.NoError(t, err)
+	require.Equal(t, 1, c.TrustProxyHops)
+	require.Equal(t, []string{"10.0.0.0/8", "loopback"}, c.TrustProxyCIDRs)
+	for _, bad := range []map[string]string{{"TRUST_PROXY_HOPS": "-1"}, {"TRUST_PROXY_HOPS": "x"}, {"TRUST_PROXY_CIDRS": "nope/99"}} {
+		_, err = LoadConfig(with(bad))
+		require.Error(t, err, bad)
+	}
 }
 
 // T1-M2: with no explicit dev environment (APP_ENV and NODE_ENV unset, or anything but development/test)

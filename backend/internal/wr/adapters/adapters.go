@@ -15,7 +15,8 @@ type Adapters struct {
 	StaffAuth   StaffAuth
 }
 
-const defaultJWKSURL = "http://localhost:4010/.well-known/jwks.json"
+// defaultJWKSURL is the api's identity JWKS (cmd/api, :4020); tools/mock-identity (:4010) only by env.
+const defaultJWKSURL = "http://localhost:4020/v1/auth/.well-known/jwks.json"
 
 func modeOf(env map[string]string, k string) (string, error) {
 	v, ok := env[k]

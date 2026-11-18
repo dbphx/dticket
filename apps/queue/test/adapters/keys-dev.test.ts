@@ -37,6 +37,7 @@ describe('keys:dev', () => {
     expect(env.APP_ENV).toBe('development');
     expect(env.IDENTITY_DEV).toBe('1');
     expect(env.COOKIE_INSECURE).toBe('1');
+    expect(env.TRUST_PROXY_HOPS).toBe('1');
     expect(env.IDENTITY_JWKS_URL).toBe('http://localhost:4020/v1/auth/.well-known/jwks.json');
     expect(env.IDENTITY_ISSUER).toBe('dticket-identity');
     expect(env.IDENTITY_AUDIENCE).toBe('web');

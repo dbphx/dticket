@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/dticket/backend/internal/platform/proxyaddr"
 )
 
 // Config is the api process configuration, read from the environment by LoadConfig.
@@ -27,6 +29,11 @@ type Config struct {
 	CookieInsecure   bool   // COOKIE_INSECURE=1: dt_rt without Secure; only when DevEnv
 	PrivateJWK       string // IDENTITY_PRIVATE_JWK (Ed25519 private JWK JSON); required unless DevEnv (then ephemeral)
 	Kid              string // IDENTITY_KID, default dticket-identity-1
+
+	// Client IP for per-IP limits (proxyaddr, the queue's semantics): TRUST_PROXY_HOPS (default 0: the
+	// socket address; dev sets 1 for nginx :8080), or TRUST_PROXY_CIDRS (comma list, wins when set).
+	TrustProxyHops  int
+	TrustProxyCIDRs []string
 
 	LogLevel string // LOG_LEVEL
 	AppEnv   string // APP_ENV
@@ -129,6 +136,25 @@ func LoadConfig(env map[string]string) (Config, error) {
 	c.PrivateJWK = get("IDENTITY_PRIVATE_JWK")
 	if c.PrivateJWK == "" && !c.DevEnv {
 		return Config{}, errors.New("IDENTITY_PRIVATE_JWK is required unless APP_ENV=development or test")
+	}
+	if c.OtpMode == "log" && !c.DevEnv {
+		return Config{}, fmt.Errorf("OTP_MODE=log prints OTP codes to the log: only accepted with APP_ENV=development or test (APP_ENV=%q)", c.AppEnv)
+	}
+	if c.TrustProxyHops, err = atoi(0, "TRUST_PROXY_HOPS", "TRUST_PROXY_HOPS"); err != nil {
+		return Config{}, err
+	}
+	if c.TrustProxyHops < 0 {
+		return Config{}, errors.New("TRUST_PROXY_HOPS must be >= 0")
+	}
+	if v := get("TRUST_PROXY_CIDRS"); v != "" {
+		for _, p := range strings.Split(v, ",") {
+			if p = strings.TrimSpace(p); p != "" {
+				c.TrustProxyCIDRs = append(c.TrustProxyCIDRs, p)
+			}
+		}
+		if _, err := proxyaddr.New(nil, c.TrustProxyCIDRs); err != nil {
+			return Config{}, fmt.Errorf("TRUST_PROXY_CIDRS: %w", err)
+		}
 	}
 	c.Kid = get("IDENTITY_KID")
 	if c.Kid == "" {

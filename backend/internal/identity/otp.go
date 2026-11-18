@@ -156,6 +156,12 @@ func (m *Module) RequestOtp(ctx context.Context, in OtpRequest, ip, userAgent st
 		return OtpChallenge{}, rateLimited(d)
 	}
 
+	if lock, err := m.countAbandoned(ctx, now, dh, dhx); err != nil {
+		return OtpChallenge{}, err
+	} else if lock > 0 {
+		return OtpChallenge{}, otpLocked(lock)
+	}
+
 	uid, err := uuid.NewV7()
 	if err != nil {
 		return OtpChallenge{}, err
@@ -184,9 +190,34 @@ func (m *Module) RequestOtp(ctx context.Context, in OtpRequest, ip, userAgent st
 			return OtpChallenge{}, fmt.Errorf("dev otp: %w", err)
 		}
 	}
-	// OTP_MODE=log (the only mode until a provider exists)
-	m.log.Info("otp issued", "destination_masked", masked, "code", code)
+	if m.otpMode == "log" { // dev only (config refuses OTP_MODE=log outside APP_ENV=development|test)
+		m.log.Info("otp issued", "destination_masked", masked, "code", code)
+	} else {
+		m.log.Info("otp issued", "destination_masked", masked)
+	}
 	return OtpChallenge{ChallengeID: id, ExpiresAt: isoMs(expires), ResendAfter: int64(ResendAfter / time.Second)}, nil
+}
+
+// countAbandoned: the destination's previous challenge, when it was never consumed and got 1 to
+// max-1 wrong codes (expired or superseded), is a failed challenge too; it is counted here, once, when
+// the next challenge is requested. Exhausted challenges were already counted at their last wrong code;
+// a consumed one ended the run of failures. Returns the lock when this count locked the destination.
+func (m *Module) countAbandoned(ctx context.Context, now time.Time, dh []byte, dhx string) (time.Duration, error) {
+	var attempts, maxAttempts int
+	var consumed *time.Time
+	err := m.pool.QueryRow(ctx, `SELECT attempts, max_attempts, consumed_at FROM otp_challenge
+		WHERE destination_hash = $1 AND purpose = 'login' ORDER BY created_at DESC, id DESC LIMIT 1`, dh).
+		Scan(&attempts, &maxAttempts, &consumed)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("previous otp_challenge: %w", err)
+	}
+	if consumed != nil || attempts == 0 || attempts >= maxAttempts {
+		return 0, nil
+	}
+	return m.lim.failed(ctx, now, dhx)
 }
 
 // LoginResult is the answer of a successful verify / refresh.

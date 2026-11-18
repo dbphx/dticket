@@ -76,3 +76,26 @@ func TestServerPanicIsJSON500(t *testing.T) {
 	require.Contains(t, buf.String(), "kaboom")
 	require.Contains(t, buf.String(), `"status":500`, "the request log sees the 500")
 }
+
+type latePanic struct{}
+
+func (latePanic) Mount(r chi.Router) {
+	r.Get("/v1/late", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte("partial"))
+		panic("after write")
+	})
+}
+
+// A panic after the response has started is only logged: nothing more is written.
+func TestServerPanicAfterWriteLogsOnly(t *testing.T) {
+	var buf bytes.Buffer
+	h := NewServer(Deps{Log: slog.New(slog.NewJSONHandler(&buf, nil)), Orders: latePanic{}})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/late", nil))
+	require.Equal(t, http.StatusAccepted, rec.Code)
+	require.Equal(t, "partial", rec.Body.String())
+	require.Contains(t, buf.String(), `"msg":"panic"`)
+	require.Contains(t, buf.String(), "after write")
+}

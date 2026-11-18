@@ -8,7 +8,6 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"strconv"
 	"time"
@@ -18,6 +17,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/dticket/backend/internal/api"
+	"github.com/dticket/backend/internal/platform/proxyaddr"
 )
 
 // RefreshCookie is the buyer refresh-token cookie (Path=/v1/auth, HttpOnly, SameSite=Strict, Secure).
@@ -39,6 +39,11 @@ type Options struct {
 	Dev bool
 	// CookieInsecure drops Secure from dt_rt (COOKIE_INSECURE=1, dev over plain http).
 	CookieInsecure bool
+	// OtpMode is OTP_MODE. Only "log" prints the code (config accepts it only in a dev env); any other
+	// value logs the issue without the code.
+	OtpMode string
+	// TrustProxy picks the client IP for per-IP limits (TRUST_PROXY_HOPS / _CIDRS; zero = the socket).
+	TrustProxy proxyaddr.TrustProxy
 	// Now overrides the clock (tests).
 	Now func() time.Time
 }
@@ -52,6 +57,8 @@ type Module struct {
 	pepper   []byte
 	dev      bool
 	insecure bool
+	otpMode  string
+	tp       proxyaddr.TrustProxy
 	now      func() time.Time
 	lim      *limiter
 }
@@ -66,7 +73,7 @@ func New(o Options) *Module {
 		o.Now = time.Now
 	}
 	return &Module{pool: o.Pool, rdb: o.Redis, log: o.Log, signer: o.Signer, pepper: []byte(o.Pepper),
-		dev: o.Dev, insecure: o.CookieInsecure, now: o.Now, lim: &limiter{rdb: o.Redis}}
+		dev: o.Dev, insecure: o.CookieInsecure, otpMode: o.OtpMode, tp: o.TrustProxy, now: o.Now, lim: &limiter{rdb: o.Redis}}
 }
 
 // Keys is the in-process key lookup for api.BuyerAuthOptions.Keys.
@@ -94,7 +101,7 @@ func (m *Module) otpRequest(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &in) {
 		return
 	}
-	out, err := m.RequestOtp(r.Context(), in, clientIP(r), r.UserAgent())
+	out, err := m.RequestOtp(r.Context(), in, m.clientIP(r), r.UserAgent())
 	if err != nil {
 		m.fail(w, r, err)
 		return
@@ -114,7 +121,7 @@ func (m *Module) otpVerify(w http.ResponseWriter, r *http.Request) {
 		m.fail(w, r, validation("code", "challengeId and code are required"))
 		return
 	}
-	res, err := m.VerifyOtp(r.Context(), in.ChallengeID, in.Code, clientIP(r), r.UserAgent())
+	res, err := m.VerifyOtp(r.Context(), in.ChallengeID, in.Code, m.clientIP(r), r.UserAgent())
 	if err != nil {
 		m.fail(w, r, err)
 		return
@@ -124,7 +131,7 @@ func (m *Module) otpVerify(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *Module) refresh(w http.ResponseWriter, r *http.Request) {
-	res, err := m.Refresh(r.Context(), refreshToken(r), clientIP(r), r.UserAgent())
+	res, err := m.Refresh(r.Context(), refreshToken(r), m.clientIP(r), r.UserAgent())
 	if err != nil {
 		var ae *apiError
 		if errors.As(err, &ae) && ae.Code == errRefreshInvalid.Code {
@@ -208,12 +215,6 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-// clientIP is the peer address. The api is reached directly (dev) or behind a proxy that is not yet
-// trusted for X-Forwarded-For; per-IP limits then apply to the proxy (see the task report).
-func clientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
-}
+// clientIP is the client address behind the trusted proxies (proxyaddr, the queue's TRUST_PROXY_HOPS
+// semantics: X-Forwarded-For walked back from the socket while the hop is trusted).
+func (m *Module) clientIP(r *http.Request) string { return m.tp.RequestIP(r) }

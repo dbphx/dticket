@@ -2,6 +2,7 @@ package identity
 
 import (
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/require"
 )
@@ -33,4 +34,18 @@ func TestMaskDestination(t *testing.T) {
 	require.Equal(t, "a***@gmail.com", MaskDestination("email", "alice@gmail.com"))
 	require.Equal(t, "a***@x.vn", MaskDestination("email", "a@x.vn"))
 	require.Equal(t, "+84 91*** **78", MaskDestination("sms", "+84912345678"))
+	// cut on runes, not bytes (a cut "é" would be invalid UTF-8 and fail the PG insert)
+	got := MaskDestination("email", "élise@x.vn")
+	require.Equal(t, "é***@x.vn", got)
+	require.True(t, utf8.ValidString(got))
+}
+
+// Per-IP keys: IPv4 as is (also 4-in-6), IPv6 by its /64.
+func TestIPKey(t *testing.T) {
+	require.Equal(t, "198.51.100.7", ipKey("198.51.100.7"))
+	require.Equal(t, "198.51.100.7", ipKey("::ffff:198.51.100.7"))
+	require.Equal(t, "2001:db8:1:2::/64", ipKey("2001:db8:1:2:aaaa:bbbb:cccc:dddd"))
+	require.Equal(t, ipKey("2001:db8:1:2::1"), ipKey("2001:db8:1:2:ffff::9"))
+	require.NotEqual(t, ipKey("2001:db8:1:2::1"), ipKey("2001:db8:1:3::1"))
+	require.Equal(t, "", ipKey("garbage"))
 }

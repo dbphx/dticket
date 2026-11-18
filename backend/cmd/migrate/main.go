@@ -1,5 +1,5 @@
 // Command migrate applies the embedded goose migrations to DATABASE_URL; with -seed it then loads the
-// idempotent dev seed data (never use against production).
+// idempotent dev seed data, only with APP_ENV=development or test.
 package main
 
 import (
@@ -41,12 +41,15 @@ func main() {
 	}
 }
 
-// seedAllowed refuses the dev seed when APP_ENV or NODE_ENV is production.
+// seedAllowed: the dev seed only runs with APP_ENV=development or test (never with NODE_ENV=production).
 func seedAllowed(env map[string]string) error {
-	for _, k := range []string{"APP_ENV", "NODE_ENV"} {
-		if strings.TrimSpace(env[k]) == "production" {
-			return errors.New("-seed is refused when " + k + "=production (dev seed data)")
-		}
+	if strings.TrimSpace(env["NODE_ENV"]) == "production" {
+		return errors.New("-seed is refused when NODE_ENV=production (dev seed data)")
 	}
-	return nil
+	switch app := strings.TrimSpace(env["APP_ENV"]); app {
+	case "development", "test":
+		return nil
+	default:
+		return fmt.Errorf("-seed needs APP_ENV=development or test (APP_ENV=%q): dev seed data", app)
+	}
 }

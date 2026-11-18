@@ -479,3 +479,7 @@ func TestJwksVerifier_CancelledRequestContextDoesNotPoisonFetch(t *testing.T) {
 	_, err = v.Verify(ctx, "Bearer "+tok)
 	require.NoError(t, err)
 }
+
+func TestDefaultJWKSURLIsTheApiIdentity(t *testing.T) {
+	require.Equal(t, "http://localhost:4020/v1/auth/.well-known/jwks.json", defaultJWKSURL)
+}

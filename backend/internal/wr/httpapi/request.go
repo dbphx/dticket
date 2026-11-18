@@ -2,15 +2,14 @@ package httpapi
 
 import (
 	"context"
-	"fmt"
 	"math"
-	"net"
 	"net/http"
 	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
 
+	"github.com/dticket/backend/internal/platform/proxyaddr"
 	"github.com/dticket/backend/internal/wr/adapters"
 )
 
@@ -25,101 +24,14 @@ type Caller struct {
 	DeviceHash *string
 }
 
-// ---------- trusted proxy (Fastify trustProxy / proxy-addr) ----------
+// ---------- trusted proxy (Fastify trustProxy / proxy-addr): internal/platform/proxyaddr ----------
 
-// trustProxy is Fastify's trustProxy: a hop count, or a list of trusted proxy addresses/CIDRs.
-type trustProxy struct {
-	hops     int
-	prefixes []netip.Prefix // non-nil: CIDR mode
-}
-
-// proxy-addr's named ranges.
-var namedRanges = map[string][]string{
-	"linklocal":   {"169.254.0.0/16", "fe80::/10"},
-	"loopback":    {"127.0.0.1/8", "::1/128"},
-	"uniquelocal": {"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"},
-}
+type trustProxy = proxyaddr.TrustProxy
 
 // newTrustProxy: cidrs non-nil wins (TRUST_PROXY_CIDRS); hops nil = 1 (the TS default).
-func newTrustProxy(hops *int, cidrs []string) (trustProxy, error) {
-	if cidrs == nil {
-		h := 1
-		if hops != nil {
-			h = *hops
-		}
-		return trustProxy{hops: h}, nil
-	}
-	tp := trustProxy{prefixes: []netip.Prefix{}}
-	for _, c := range cidrs {
-		vals := []string{c}
-		if named, ok := namedRanges[c]; ok {
-			vals = named
-		}
-		for _, v := range vals {
-			if strings.Contains(v, "/") {
-				p, err := netip.ParsePrefix(v)
-				if err != nil {
-					return trustProxy{}, fmt.Errorf("invalid trusted proxy %q: %w", c, err)
-				}
-				tp.prefixes = append(tp.prefixes, p.Masked())
-				continue
-			}
-			a, err := netip.ParseAddr(v)
-			if err != nil {
-				return trustProxy{}, fmt.Errorf("invalid trusted proxy %q: %w", c, err)
-			}
-			tp.prefixes = append(tp.prefixes, netip.PrefixFrom(a, a.BitLen()))
-		}
-	}
-	return tp, nil
-}
+func newTrustProxy(hops *int, cidrs []string) (trustProxy, error) { return proxyaddr.New(hops, cidrs) }
 
-func (tp trustProxy) trusted(addr string, hop int) bool {
-	if tp.prefixes == nil {
-		return hop < tp.hops
-	}
-	a, err := netip.ParseAddr(addr)
-	if err != nil {
-		return false
-	}
-	for _, p := range tp.prefixes {
-		if p.Contains(a) || (a.Is4In6() && p.Addr().Is4() && p.Contains(a.Unmap())) {
-			return true
-		}
-	}
-	return false
-}
-
-func socketAddr(r *http.Request) string {
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		return host
-	}
-	return r.RemoteAddr
-}
-
-// requestIP is Fastify's req.ip: proxy-addr over [socket, ...X-Forwarded-For reversed], walking back while
-// the address is trusted. A client can only prepend entries, which are never reached past an untrusted hop.
-func requestIP(r *http.Request, tp trustProxy) string {
-	addrs := []string{socketAddr(r)}
-	var xff []string
-	for _, v := range r.Header.Values("X-Forwarded-For") {
-		for _, p := range strings.Split(v, ",") {
-			if p = strings.TrimSpace(p); p != "" {
-				xff = append(xff, p)
-			}
-		}
-	}
-	for i := len(xff) - 1; i >= 0; i-- {
-		addrs = append(addrs, xff[i])
-	}
-	for i := 0; i < len(addrs)-1; i++ {
-		if !tp.trusted(addrs[i], i) {
-			addrs = addrs[:i+1]
-			break
-		}
-	}
-	return addrs[len(addrs)-1]
-}
+func requestIP(r *http.Request, tp trustProxy) string { return tp.RequestIP(r) }
 
 // isIP is node:net isIP (no zone: the PG column is inet).
 func isIP(s string) bool {
