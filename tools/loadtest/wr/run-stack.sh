@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Starts the load-test ("bench") stack: postgres + redis + nginx (bench config) in docker, then the
 # services: queue-http :3000 and :3001 and one queue-controller from the Go binary (backend/bin/queue,
-# `go build`), the orders api :4020 from the Go binary (backend/bin/api), mock-identity :4010 from bundled
-# JavaScript (node <pkg>/dist/main.mjs, no tsx, no watch). WR_QUEUE_IMPL=ts runs the TypeScript queue
-# (apps/queue/dist/main.mjs) instead; WR_API_IMPL=ts runs the TypeScript api-stub (apps/api-stub/dist/main.mjs).
+# `go build`), the api :4020 from the Go binary (backend/bin/api: identity, which issues the buyer tokens,
+# and orders). WR_QUEUE_IMPL=ts runs the TypeScript queue (apps/queue/dist/main.mjs) instead;
+# WR_API_IMPL=ts runs the TypeScript api-stub (apps/api-stub/dist/main.mjs) plus mock-identity :4010 from
+# bundled JavaScript (node <pkg>/dist/main.mjs), and points the queue / api-stub / gen-tokens at :4010.
 # NODE_ENV=development (production refuses the mock adapters), LOG_LEVEL=warn.
 # PIDs go to tools/loadtest/wr/.stack/pids, logs to tools/loadtest/wr/results/logs/.
 # Stop everything with tools/loadtest/wr/stop-stack.sh.
@@ -38,6 +39,15 @@ pnpm -s db:migrate
 
 ENVFILES=(--env-file-if-exists="$ROOT/.env.example" --env-file-if-exists="$ROOT/.env" --env-file-if-exists="$ROOT/.env.local")
 export NODE_ENV=development LOG_LEVEL=warn
+if [[ "$API_IMPL" == "ts" ]]; then
+  # buyer tokens from tools/mock-identity: every process (and gen-tokens via the .stack/env file) uses it
+  export IDENTITY_JWKS_URL=http://localhost:4010/.well-known/jwks.json MOCK_IDENTITY_JWKS=http://localhost:4010/.well-known/jwks.json
+  export IDENTITY_ISSUER=mock-identity IDENTITY_AUDIENCE=dticket
+  echo "IDENTITY_URL=http://127.0.0.1:4010" >"$STACK/env"
+else
+  # the Go api issues buyer tokens (IDENTITY_DEV=1 for POST /dev/token, from .env.local)
+  echo "IDENTITY_URL=http://127.0.0.1:4020" >"$STACK/env"
+fi
 
 start() { # name, cwd, env..., -- node args...
   local name="$1" dir="$2"; shift 2
@@ -58,7 +68,7 @@ start_go() { # binary, name, env... (the Go binaries load the same env files the
 }
 
 echo "== services (queue: $QUEUE_IMPL, api: $API_IMPL)"
-start mock-identity "$ROOT/tools/mock-identity" PORT=4010 -- dist/main.mjs
+[[ "$API_IMPL" == "ts" ]] && start mock-identity "$ROOT/tools/mock-identity" PORT=4010 -- dist/main.mjs
 if [[ "$QUEUE_IMPL" == "ts" ]]; then
   for p in $HTTP_PORTS; do
     start "queue-http-$p" "$ROOT/apps/queue" WR_ROLE=http PORT="$p" QUEUE_HTTP_PORT="$p" -- dist/main.mjs
@@ -84,7 +94,7 @@ wait_http() { # url, label
   echo "!! $2 did not come up ($1); see $LOGS" >&2
   return 1
 }
-wait_http http://127.0.0.1:4010/.well-known/jwks.json mock-identity
+[[ "$API_IMPL" == "ts" ]] && wait_http http://127.0.0.1:4010/.well-known/jwks.json mock-identity
 for p in $HTTP_PORTS; do wait_http "http://127.0.0.1:$p/wr/v1/.well-known/jwks.json" "queue-http :$p"; done
 wait_http http://127.0.0.1:8080/wr/v1/status "nginx :8080 → queue-http"
 # the api answers 401 without a token: any HTTP answer means it is listening
@@ -92,6 +102,7 @@ ok=0
 for _ in $(seq 1 60); do curl -s -o /dev/null http://127.0.0.1:4020/v1/me/orders/x && { ok=1; break; }; sleep 0.5; done
 [[ $ok == 1 ]] || { echo "!! api ($API_IMPL) did not come up" >&2; exit 1; }
 echo "   up: api ($API_IMPL)"
+[[ "$API_IMPL" == "ts" ]] || wait_http http://127.0.0.1:4020/v1/auth/.well-known/jwks.json "api identity"
 sleep 2
 grep -q "controller.* started" "$LOGS/queue-controller.log" && echo "   up: queue-controller"
 

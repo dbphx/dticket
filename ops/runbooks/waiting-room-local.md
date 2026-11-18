@@ -11,14 +11,14 @@ Có hai cách dựng. Cả hai dùng chung `docker-compose.yml` (postgres:16, re
 |---|---|---|
 | Lệnh | `pnpm dev` | `pnpm load:stack` (= `tools/loadtest/wr/run-stack.sh`) |
 | Queue (Go) | `pnpm go:build` (→ `backend/bin/queue`) rồi `WR_ROLE=http\|controller backend/bin/queue -envfile`; build lại sau khi sửa code Go (không watch) | `go build` → `backend/bin/queue -envfile -root <repo>`, `LOG_LEVEL=warn`. `WR_QUEUE_IMPL=ts` chạy lại bản TS (`apps/queue/dist/main.mjs`) để so sánh |
-| Node (mock-identity, api-stub) | `tsx`, log mặc định | `node <pkg>/dist/main.mjs` (bundle esbuild, `tools/loadtest/wr/build.mjs`), `LOG_LEVEL=warn` |
+| Node (mock-identity, api-stub: chỉ khi `WR_API_IMPL=ts`) | `tsx`, log mặc định | `node <pkg>/dist/main.mjs` (bundle esbuild, `tools/loadtest/wr/build.mjs`), `LOG_LEVEL=warn` |
 | queue-http | 1 process `:3000` | 2 process `:3000`, `:3001`, nginx cân bằng tải |
 | nginx | `infra/local/nginx.conf` | `tools/loadtest/wr/nginx.bench.conf` (keepalive upstream, 40k connection, stale khi origin 5xx) |
 | Dừng | Ctrl-C, `docker compose down` | `pnpm load:stop` |
 
 Cả hai chạy `NODE_ENV=development`: production từ chối adapter mock (identity, Turnstile, metrics, staff auth) theo thiết kế.
 
-Trước lần đầu: `pnpm install`, Go ≥ 1.26, rồi `pnpm keys:dev` (tạo khoá ký ticket/admission và khoá mock-identity vào `.env.local`; cả hai lệnh dựng đều tự gọi).
+Trước lần đầu: `pnpm install`, Go ≥ 1.26, rồi `pnpm keys:dev` (tạo khoá ký ticket/admission, khoá ký access token + `OTP_PEPPER` của identity trong api Go, `APP_ENV=development`, `IDENTITY_DEV=1` vào `.env.local`; cả hai lệnh dựng đều tự gọi).
 
 Queue chạy từ binary Go (`backend/cmd/queue`, port của `apps/queue/src/main.ts`):
 
@@ -34,10 +34,10 @@ Kiểm tra nhanh sau khi dựng:
 ```bash
 curl -s localhost:8080/wr/v1/status | jq .state          # "OFF" khi chưa có session
 curl -s localhost:3000/wr/v1/.well-known/jwks.json | jq '.keys[0].kid'
-curl -s -XPOST localhost:4010/dev/token -H 'content-type: application/json' -d '{}' | jq -r .customerId
+curl -s -XPOST localhost:4020/dev/token -H 'content-type: application/json' -d '{}' | jq -r .customerId
 ```
 
-Cổng: mock-identity `:4010`, queue-http `:3000` (bench: thêm `:3001`), api-stub `:4020`, nginx `:8080`, PG `:5432`, Redis `:6379`. Log của bench stack nằm ở `tools/loadtest/wr/results/logs/`.
+Cổng: queue-http `:3000` (bench: thêm `:3001`), api Go `:4020` (identity + orders; `WR_API_IMPL=ts`: api-stub `:4020` + mock-identity `:4010`), nginx `:8080`, PG `:5432`, Redis `:6379`. Log của bench stack nằm ở `tools/loadtest/wr/results/logs/`.
 
 Docker: các script dùng OrbStack. Nếu docker context mặc định không phải OrbStack, đặt `DOCKER_HOST=unix://$HOME/.orbstack/run/docker.sock` trước `pnpm dev` (bench script tự đặt).
 
@@ -75,7 +75,7 @@ Có sẵn: `pnpm dev:seed-session [--replace]` tạo session mở sau 2 phút, p
 ## 3. Làm khách hàng bằng tay
 
 ```bash
-T=$(curl -s -XPOST localhost:4010/dev/token -H 'content-type: application/json' -d '{"phoneVerified":true}' | jq -r .accessToken)
+T=$(curl -s -XPOST localhost:4020/dev/token -H 'content-type: application/json' -d '{"phoneVerified":true}' | jq -r .accessToken)
 J=$(curl -s -XPOST localhost:8080/wr/v1/join -H "authorization: Bearer $T" -H 'content-type: application/json' -d '{"turnstileToken":"pass"}')
 echo "$J" | jq '{status, seq}'
 curl -s -XPOST localhost:8080/wr/v1/redeem -H "authorization: Bearer $T" -H 'content-type: application/json' \
@@ -85,7 +85,7 @@ curl -s -XPOST localhost:8080/v1/me/orders -H "authorization: Bearer $T" -H "x-a
 pnpm dev:order-paid <customerId>   # giả lập 02 báo đơn đã thanh toán → giải phóng suất active
 ```
 
-Trang chờ thật: `http://localhost:8080/waiting` (đăng nhập qua `localhost:4010/dev/login`).
+Trang chờ thật: `http://localhost:8080/waiting` (đăng nhập qua `localhost:4020/dev/login`).
 
 ## 4. Đọc số liệu `live()`
 

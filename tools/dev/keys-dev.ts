@@ -3,8 +3,8 @@ import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { exportJWK, generateKeyPair } from 'jose';
 
-if (process.env.NODE_ENV === 'production') {
-  console.error('keys:dev refuses to run with NODE_ENV=production');
+if (process.env.NODE_ENV === 'production' || process.env.APP_ENV === 'production') {
+  console.error('keys:dev refuses to run with NODE_ENV=production or APP_ENV=production');
   process.exit(1);
 }
 
@@ -15,8 +15,17 @@ const generated: Record<string, string> = {
   WR_TICKET_ACTIVE_KID: 'wrt-dev-1',
   WR_ADMISSION_KEYS: JSON.stringify([{ kid: 'wra-dev-1', privateJwk: await ed25519() }]),
   WR_ADMISSION_ACTIVE_KID: 'wra-dev-1',
-  MOCK_IDENTITY_PRIVATE_JWK: JSON.stringify(await ed25519()),
-  MOCK_IDENTITY_KID: 'mid-dev-1',
+  // Go api identity (backend/internal/identity): it issues buyer access tokens on :4020; the queue verifies
+  // them through its JWKS. APP_ENV=development enables the dev conveniences below (refused elsewhere).
+  IDENTITY_PRIVATE_JWK: JSON.stringify(await ed25519()),
+  IDENTITY_KID: 'idk-dev-1',
+  OTP_PEPPER: randomBytes(32).toString('base64url'),
+  APP_ENV: 'development',
+  IDENTITY_DEV: '1', // /dev/token, /dev/otp/last, /dev/login
+  COOKIE_INSECURE: '1', // dt_rt without Secure over plain http
+  IDENTITY_JWKS_URL: 'http://localhost:4020/v1/auth/.well-known/jwks.json',
+  IDENTITY_ISSUER: 'dticket-identity',
+  IDENTITY_AUDIENCE: 'web',
 };
 
 const force = process.argv.includes('--force');
@@ -31,5 +40,5 @@ const out = [...kept, ...toWrite.map(([k, v]) => `${k}='${v}'`)];
 writeFileSync(path, out.join('\n') + '\n', { mode: 0o600 });
 chmodSync(path, 0o600);
 const skipped = Object.keys(generated).filter((k) => !toWrite.some(([w]) => w === k));
-console.log(`wrote ${toWrite.map(([k]) => k).join(', ') || '(nothing)'} to ${path}`);
+console.log(`wrote ${toWrite.map(([k]) => k).join(', ') || '(nothing)'} to ${path}`); // names only, never values
 if (skipped.length) console.log(`kept existing (use --force to rotate): ${skipped.join(', ')}`);

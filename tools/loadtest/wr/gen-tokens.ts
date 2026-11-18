@@ -1,10 +1,11 @@
-// Buyer access tokens for the k6 scenarios: N calls to mock-identity POST /dev/token, in parallel, each
+// Buyer access tokens for the k6 scenarios: N calls to POST /dev/token (the Go api identity on :4020 with
+// IDENTITY_DEV=1, or tools/mock-identity on :4010 for WR_API_IMPL=ts: set IDENTITY_URL), in parallel, each
 // with a fresh uuidv7 customerId and phoneVerified=true. Writes tools/loadtest/wr/tokens.json (gitignored)
 // as [{ "c": customerId, "t": accessToken }]; k6 loads it with SharedArray.
 //
 //   tsx tools/loadtest/wr/gen-tokens.ts [N=10000] [--concurrency=64] [--out=path]
 //
-// mock-identity tokens live 15 min, so run-scenario.sh regenerates the file before each run.
+// access tokens live 15 min, so run-scenario.sh regenerates the file before each run.
 import { randomBytes } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -14,7 +15,7 @@ const opt = (name: string, def: string) => args.find((a) => a.startsWith(`--${na
 const n = Number(args.find((a) => /^\d+$/.test(a)) ?? 10_000);
 const concurrency = Number(opt('concurrency', '64'));
 const out = opt('out', fileURLToPath(new URL('./tokens.json', import.meta.url)));
-const identity = process.env.IDENTITY_URL ?? 'http://127.0.0.1:4010';
+const identity = process.env.IDENTITY_URL ?? 'http://127.0.0.1:4020';
 
 /** RFC 9562 uuidv7: 48-bit ms timestamp, version 7, variant 10, random rest. */
 function uuidv7(): string {

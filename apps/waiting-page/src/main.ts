@@ -10,7 +10,7 @@ import type { StatusJson } from './types.js';
 import { Ui } from './ui.js';
 import { view } from './view.js';
 
-const LOGIN_URL: string = import.meta.env.VITE_LOGIN_URL || 'http://localhost:4010/dev/login';
+const LOGIN_URL: string = import.meta.env.VITE_LOGIN_URL || 'http://localhost:4020/dev/login';
 const GEN_DELAY_MS = 20_000;
 /** `?fastgen=1` (e2e hook): only ever shortens the gen-change delay, to 0–1 s. */
 const FASTGEN_DELAY_MS = 1_000;

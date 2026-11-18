@@ -2,8 +2,9 @@
 
 Runs against the whole local stack; the tests never start it.
 
-1. `pnpm dev` must be running (compose: postgres, redis, nginx :8080; mock-identity :4010; queue http
-   :3000 + controller; api-stub :4020). Docker commands use `DOCKER_HOST` from your environment (e.g.
+1. `pnpm dev` must be running (compose: postgres, redis, nginx :8080; queue http :3000 + controller; the
+   Go api :4020 with identity, `IDENTITY_DEV=1` from `pnpm keys:dev`: buyer tokens from `POST /dev/token`,
+   the login page at `/dev/login`). Docker commands use `DOCKER_HOST` from your environment (e.g.
    OrbStack: `DOCKER_HOST=unix:///Users/<you>/.orbstack/run/docker.sock`).
 2. nginx serves `apps/waiting-page/dist`. `pnpm e2e` builds it first (`pnpm -F @dticket/waiting-page build`);
    if you run `playwright test` directly, build it yourself.

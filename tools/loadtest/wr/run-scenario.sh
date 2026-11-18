@@ -2,7 +2,7 @@
 # pnpm load wr-<scenario> [extra k6 args]
 #
 # Runs one k6 scenario in Docker (grafana/k6, pinned) against the bench stack (run-stack.sh):
-#   1. regenerates tokens.json (mock-identity tokens live 15 min) with TOKENS customers;
+#   1. regenerates tokens.json (access tokens live 15 min) with TOKENS customers, from the stack's issuer;
 #   2. samples CPU/memory of every process (docker stats + ps) every 2 s into results/<run>.resources.log;
 #   3. runs k6 with --summary-export results/<run>.summary.json and --out json=results/<run>.json.gz;
 #      wr-redis-failover also runs `pnpm dev:failover --flush` FAILOVER_AT_S seconds in;
@@ -36,7 +36,9 @@ TOKENS="${TOKENS:-$def_tokens}"
 mkdir -p "$RES"
 run="$name-$(date +%Y%m%d-%H%M%S)${RUN_TAG:+-$RUN_TAG}"
 echo "== run $run (tokens $TOKENS)"
-(cd "$ROOT" && npx tsx "$WR/gen-tokens.ts" "$TOKENS") || exit 1
+# token issuer of the running stack (run-stack.sh: Go api :4020, or mock-identity :4010 for WR_API_IMPL=ts)
+if [[ -z "${IDENTITY_URL:-}" && -f "$WR/.stack/env" ]]; then IDENTITY_URL="$(sed -n 's/^IDENTITY_URL=//p' "$WR/.stack/env")"; fi
+(cd "$ROOT" && IDENTITY_URL="${IDENTITY_URL:-http://127.0.0.1:4020}" npx tsx "$WR/gen-tokens.ts" "$TOKENS") || exit 1
 
 # --- resource sampler ---
 pids=$(awk '{print $1}' "$WR/.stack/pids" | paste -sd, -)

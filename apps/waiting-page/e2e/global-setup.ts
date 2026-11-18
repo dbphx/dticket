@@ -2,7 +2,8 @@
 const checks: [string, string][] = [
   ['nginx → queue-http  GET /wr/v1/status', 'http://localhost:8080/wr/v1/status'],
   ['queue-http          GET :3000/wr/v1/status', 'http://localhost:3000/wr/v1/status'],
-  ['mock-identity       GET :4010/.well-known/jwks.json', 'http://127.0.0.1:4010/.well-known/jwks.json'],
+  ['api identity        GET :4020/v1/auth/.well-known/jwks.json', 'http://127.0.0.1:4020/v1/auth/.well-known/jwks.json'],
+  ['api dev login       GET :4020/dev/login (IDENTITY_DEV=1)', 'http://127.0.0.1:4020/dev/login?return=http://localhost:8080/waiting'],
   ['waiting page        GET /waiting', 'http://localhost:8080/waiting'],
 ];
 
@@ -21,7 +22,7 @@ export default async function globalSetup(): Promise<void> {
   }
   if (failed.length) {
     throw new Error(
-      'The local stack is not reachable. Start it first with `pnpm dev` (compose + queue + mock-identity + api-stub),\n'
+      'The local stack is not reachable. Start it first with `pnpm dev` (compose + Go queue + Go api with identity),\n'
       + 'then run `pnpm e2e`.\n  - ' + failed.join('\n  - '),
     );
   }

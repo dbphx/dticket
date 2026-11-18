@@ -1,5 +1,5 @@
-// Task 12 e2e against the running local stack (`pnpm dev`): nginx :8080 → queue-http, api-stub,
-// mock-identity. Sessions are created through the admin API; nothing here slows the controller tick.
+// Task 12 e2e against the running local stack (`pnpm dev`): nginx :8080 → queue-http, the Go api
+// (orders + identity dev endpoints). Sessions are created through the admin API; nothing here slows the controller tick.
 // See README.md here: `pnpm dev` must be running; `pnpm e2e` builds dist/ first.
 //
 // Platform note: W16b pauses the queue controller with SIGSTOP/SIGCONT and finds its process with `lsof`
@@ -82,7 +82,7 @@ test('W16: prequeue → open → called → redeem → POST /v1/me/orders 201, w
   const joinsA: string[] = [];
   page.on('request', (r) => { if (new URL(r.url()).pathname === '/wr/v1/join') joinsA.push(r.method()); });
 
-  // not logged in → mock-identity login → back with #token
+  // not logged in → dev login (api /dev/login) → back with #token
   await page.goto(WAITING_URL);
   await loginVia(page, cid);
 

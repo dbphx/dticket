@@ -1,4 +1,4 @@
-// E2E helpers: admin API (queue-http :3000, X-Dev-Staff), mock-identity tokens, Redis FLUSHALL through
+// E2E helpers: admin API (queue-http :3000, X-Dev-Staff), buyer tokens from the api's POST /dev/token, Redis FLUSHALL through
 // docker compose, and pausing the controller process.
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -8,7 +8,7 @@ import { expect, type Page } from '@playwright/test';
 export const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
 export const QUEUE_URL = process.env.E2E_QUEUE_URL ?? 'http://localhost:3000';
 export const EDGE_URL = process.env.E2E_BASE_URL ?? 'http://localhost:8080';
-export const IDENTITY_URL = process.env.E2E_IDENTITY_URL ?? 'http://127.0.0.1:4010';
+export const IDENTITY_URL = process.env.E2E_IDENTITY_URL ?? 'http://127.0.0.1:4020';
 const STAFF_ID = '00000000-0000-4000-8000-0000000000e2';
 
 export interface Session { id: string; state: string; epoch: number }
@@ -163,7 +163,7 @@ export async function withControllerStopped<T>(fn: () => Promise<T>): Promise<T>
   }
 }
 
-/** Drives the mock-identity login page the waiting page redirects to (ruling 1). */
+/** Drives the dev login page (api GET /dev/login, IDENTITY_DEV=1) the waiting page redirects to (ruling 1). */
 export async function loginVia(page: Page, customerId: string): Promise<void> {
   await page.waitForURL(/\/dev\/login\?return=/, { timeout: 15_000 });
   await expect(page.getByRole('heading', { name: 'Đăng nhập (giả lập)' })).toBeVisible();

@@ -24,6 +24,7 @@ if [[ -f "$STACK/pids" ]]; then
   done <"$STACK/pids"
   rm -f "$STACK/pids"
 fi
+rm -f "$STACK/env"
 
 # k6 containers started by run-scenario.sh carry this label
 ids=$(docker ps -q --filter label=dticket.loadtest=wr)
