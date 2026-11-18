@@ -164,7 +164,7 @@ func (m *Module) setRefreshCookie(w http.ResponseWriter, res LoginResult) {
 	if res.refreshToken == "" {
 		return
 	}
-	maxAge := int(res.refreshUntil.Sub(m.now()) / time.Second)
+	maxAge := int((res.refreshUntil.Sub(m.now()) + time.Second/2) / time.Second) // round: no 2591999 from sub-ms skew
 	http.SetCookie(w, &http.Cookie{Name: RefreshCookie, Value: res.refreshToken, Path: refreshCookiePath, MaxAge: maxAge,
 		HttpOnly: true, Secure: !m.insecure, SameSite: http.SameSiteStrictMode})
 }

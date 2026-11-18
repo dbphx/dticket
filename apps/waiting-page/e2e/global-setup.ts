@@ -3,7 +3,7 @@ const checks: [string, string][] = [
   ['nginx → queue-http  GET /wr/v1/status', 'http://localhost:8080/wr/v1/status'],
   ['queue-http          GET :3000/wr/v1/status', 'http://localhost:3000/wr/v1/status'],
   ['api identity        GET :4020/v1/auth/.well-known/jwks.json', 'http://127.0.0.1:4020/v1/auth/.well-known/jwks.json'],
-  ['api dev login       GET :4020/dev/login (IDENTITY_DEV=1)', 'http://127.0.0.1:4020/dev/login?return=http://localhost:8080/waiting'],
+  ['api dev login       GET :4020/dev/login (IDENTITY_DEV=1)', 'http://127.0.0.1:4020/dev/login?return=http://localhost:8080/'],
   ['waiting page        GET /waiting', 'http://localhost:8080/waiting'],
 ];
 
