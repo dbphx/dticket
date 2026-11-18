@@ -1,0 +1,121 @@
+//go:build int
+
+package catalog
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/stretchr/testify/require"
+
+	"github.com/dticket/backend/internal/api"
+	"github.com/dticket/backend/internal/testkit"
+	"github.com/dticket/backend/migrations"
+)
+
+func setup(t *testing.T) (http.Handler, *pgxpool.Pool) {
+	t.Helper()
+	ctx := context.Background()
+	url := testkit.StartPG(t)
+	require.NoError(t, migrations.Seed(ctx, url))
+	pool, err := pgxpool.New(ctx, url)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	return api.NewServer(api.Deps{Pool: pool, Catalog: New(NewRepo(pool), nil)}), pool
+}
+
+func get(h http.Handler, path string) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+	return rec
+}
+
+type listBody struct {
+	Items []map[string]any `json:"items"`
+}
+
+func TestListOnSale(t *testing.T) {
+	h, _ := setup(t)
+	rec := get(h, "/v1/events?status=on_sale")
+	require.Equal(t, 200, rec.Code)
+	require.Equal(t, "public, max-age=15", rec.Header().Get("Cache-Control"))
+	var b listBody
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &b))
+	require.Len(t, b.Items, 2)
+	require.Equal(t, "dem-nhac-mua-ha", b.Items[0]["slug"])
+	require.Equal(t, "lien-hoan-am-nhac-thanh-pho", b.Items[1]["slug"])
+	require.Equal(t, "ON_SALE", b.Items[0]["status"])
+	require.EqualValues(t, 500000, b.Items[0]["minPrice"])
+	for _, k := range []string{"title", "summary", "organizerName", "saleOpensAt", "firstShowAt", "provinceCode"} {
+		require.Contains(t, b.Items[0], k)
+	}
+
+	// no filter: PUBLISHED too
+	require.NoError(t, json.Unmarshal(get(h, "/v1/events").Body.Bytes(), &b))
+	require.Len(t, b.Items, 3)
+
+	rec = get(h, "/v1/events?status=bogus")
+	require.Equal(t, 400, rec.Code)
+	require.Contains(t, rec.Body.String(), `"BAD_REQUEST"`)
+}
+
+func TestListExcludesUnlisted(t *testing.T) {
+	h, pool := setup(t)
+	_, err := pool.Exec(context.Background(), `UPDATE event SET is_listed = false WHERE slug = 'dem-nhac-mua-ha'`)
+	require.NoError(t, err)
+	var b listBody
+	require.NoError(t, json.Unmarshal(get(h, "/v1/events?status=on_sale").Body.Bytes(), &b))
+	require.Len(t, b.Items, 1)
+	require.Equal(t, "lien-hoan-am-nhac-thanh-pho", b.Items[0]["slug"])
+}
+
+func TestEventDetail(t *testing.T) {
+	h, pool := setup(t)
+	ctx := context.Background()
+	// GA availability = capacity - held - sold; a PAUSED type is hidden; VIP sorts after GA
+	_, err := pool.Exec(ctx, `UPDATE ticket_type SET held_count = 100, sold_count = 50 WHERE code = 'GA' AND show_id = '01900000-0000-7000-8000-000000000022'`)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `UPDATE ticket_type SET status = 'PAUSED' WHERE code = 'VIP' AND show_id = '01900000-0000-7000-8000-000000000023'`)
+	require.NoError(t, err)
+
+	rec := get(h, "/v1/events/lien-hoan-am-nhac-thanh-pho")
+	require.Equal(t, 200, rec.Code)
+	require.Equal(t, "public, max-age=15", rec.Header().Get("Cache-Control"))
+	var d struct {
+		Slug  string
+		Shows []struct {
+			ID, Name, StartsAt, VenueName string
+			TicketTypes                   []struct {
+				Code, Name string
+				Price      int64
+				Available  *int
+			}
+		}
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &d))
+	require.Equal(t, "lien-hoan-am-nhac-thanh-pho", d.Slug)
+	require.Len(t, d.Shows, 2)
+	require.Equal(t, "Đêm 1", d.Shows[0].Name)
+	require.Equal(t, "Đêm 2", d.Shows[1].Name)
+	require.Equal(t, "Nhà thi đấu Phú Thọ", d.Shows[0].VenueName)
+	require.Regexp(t, `^\d{4}-\d\d-\d\dT.*Z$`, d.Shows[0].StartsAt)
+	tt := d.Shows[0].TicketTypes
+	require.Len(t, tt, 2)
+	require.Equal(t, "GA", tt[0].Code)
+	require.Equal(t, "VIP", tt[1].Code)
+	require.EqualValues(t, 500000, tt[0].Price)
+	require.Equal(t, 850, *tt[0].Available)
+	require.Equal(t, 200, *tt[1].Available)
+	require.Len(t, d.Shows[1].TicketTypes, 1)
+}
+
+func TestEventNotFound(t *testing.T) {
+	h, _ := setup(t)
+	rec := get(h, "/v1/events/khong-co")
+	require.Equal(t, 404, rec.Code)
+	require.Contains(t, rec.Body.String(), `"EVENT_NOT_FOUND"`)
+}

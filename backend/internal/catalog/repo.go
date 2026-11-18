@@ -1,0 +1,153 @@
+// Package catalog is the public, read-only catalog API: list events and show event detail.
+package catalog
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// Repo reads the catalog tables.
+type Repo struct{ pool *pgxpool.Pool }
+
+func utc(t *time.Time) {
+	if t != nil {
+		*t = t.UTC()
+	}
+}
+
+func NewRepo(pool *pgxpool.Pool) *Repo { return &Repo{pool: pool} }
+
+// ErrNotFound: no such (visible) event.
+var ErrNotFound = errors.New("event not found")
+
+// EventSummary is one listing row.
+type EventSummary struct {
+	Slug          string     `json:"slug"`
+	Title         string     `json:"title"`
+	Summary       string     `json:"summary"`
+	OrganizerName string     `json:"organizerName"`
+	SaleOpensAt   *time.Time `json:"saleOpensAt"`
+	FirstShowAt   *time.Time `json:"firstShowAt"`
+	ProvinceCode  *string    `json:"provinceCode"`
+	Status        string     `json:"status"`
+	MinPrice      *int64     `json:"minPrice"`
+}
+
+type TicketTypeView struct {
+	Code      string `json:"code"`
+	Name      string `json:"name"`
+	Price     int64  `json:"price"`
+	Available *int   `json:"available"` // null for SEATED
+}
+
+type ShowView struct {
+	ID          string           `json:"id"`
+	Name        *string          `json:"name"`
+	StartsAt    time.Time        `json:"startsAt"`
+	VenueName   string           `json:"venueName"`
+	TicketTypes []TicketTypeView `json:"ticketTypes"`
+}
+
+// EventDetail is an event with its scheduled shows.
+type EventDetail struct {
+	EventSummary
+	DescriptionHTML string     `json:"descriptionHtml"`
+	Tags            []string   `json:"tags"`
+	AgeMin          *int16     `json:"ageMin"`
+	Shows           []ShowView `json:"shows"`
+}
+
+const summaryCols = `e.slug, e.title, e.summary, e.organizer_name, e.sale_opens_at, e.first_show_at, e.province_code, e.status::text,
+  (SELECT min(tt.price) FROM show s JOIN ticket_type tt ON tt.show_id = s.id
+    WHERE s.event_id = e.id AND s.status = 'SCHEDULED' AND tt.status = 'ACTIVE')`
+
+// List returns listed events with one of statuses (event_status names), ordered by first_show_at.
+func (r *Repo) List(ctx context.Context, statuses []string) ([]EventSummary, error) {
+	rows, err := r.pool.Query(ctx, `SELECT `+summaryCols+` FROM event e
+    WHERE e.is_listed AND e.status::text = ANY($1) ORDER BY e.first_show_at NULLS LAST, e.slug`, statuses)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []EventSummary{}
+	for rows.Next() {
+		var e EventSummary
+		if err := rows.Scan(&e.Slug, &e.Title, &e.Summary, &e.OrganizerName, &e.SaleOpensAt, &e.FirstShowAt, &e.ProvinceCode, &e.Status, &e.MinPrice); err != nil {
+			return nil, err
+		}
+		utc(e.SaleOpensAt)
+		utc(e.FirstShowAt)
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// Get returns a non-draft event by slug with its SCHEDULED shows and ACTIVE ticket types.
+func (r *Repo) Get(ctx context.Context, slug string) (*EventDetail, error) {
+	var d EventDetail
+	var id string
+	err := r.pool.QueryRow(ctx, `SELECT `+summaryCols+`, e.description_html, e.tags, e.age_min, e.id::text FROM event e
+    WHERE e.slug = $1 AND e.status <> 'DRAFT'`, slug).Scan(&d.Slug, &d.Title, &d.Summary, &d.OrganizerName, &d.SaleOpensAt,
+		&d.FirstShowAt, &d.ProvinceCode, &d.Status, &d.MinPrice, &d.DescriptionHTML, &d.Tags, &d.AgeMin, &id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	utc(d.SaleOpensAt)
+	utc(d.FirstShowAt)
+	if d.Tags == nil {
+		d.Tags = []string{}
+	}
+	d.Shows = []ShowView{}
+	srows, err := r.pool.Query(ctx, `SELECT s.id::text, s.name, s.starts_at, v.name FROM show s JOIN venue v ON v.id = s.venue_id
+    WHERE s.event_id = $1 AND s.status = 'SCHEDULED' ORDER BY s.starts_at, s.id`, id)
+	if err != nil {
+		return nil, err
+	}
+	byID := map[string]int{}
+	for srows.Next() {
+		var s ShowView
+		if err := srows.Scan(&s.ID, &s.Name, &s.StartsAt, &s.VenueName); err != nil {
+			srows.Close()
+			return nil, err
+		}
+		s.StartsAt = s.StartsAt.UTC()
+		s.TicketTypes = []TicketTypeView{}
+		byID[s.ID] = len(d.Shows)
+		d.Shows = append(d.Shows, s)
+	}
+	srows.Close()
+	if err := srows.Err(); err != nil {
+		return nil, err
+	}
+	trows, err := r.pool.Query(ctx, `SELECT tt.show_id::text, tt.code, tt.name, tt.price,
+      CASE WHEN tt.mode = 'GA' THEN greatest(tt.capacity - tt.held_count - tt.sold_count, 0) END
+    FROM ticket_type tt JOIN show s ON s.id = tt.show_id
+    WHERE s.event_id = $1 AND s.status = 'SCHEDULED' AND tt.status = 'ACTIVE' ORDER BY tt.sort_order, tt.seq_no`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer trows.Close()
+	for trows.Next() {
+		var showID string
+		var t TicketTypeView
+		var avail *int32
+		if err := trows.Scan(&showID, &t.Code, &t.Name, &t.Price, &avail); err != nil {
+			return nil, err
+		}
+		if avail != nil {
+			a := int(*avail)
+			t.Available = &a
+		}
+		if i, ok := byID[showID]; ok {
+			d.Shows[i].TicketTypes = append(d.Shows[i].TicketTypes, t)
+		}
+	}
+	return &d, trows.Err()
+}

@@ -22,6 +22,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/dticket/backend/internal/api"
+	"github.com/dticket/backend/internal/catalog"
 	"github.com/dticket/backend/internal/guard"
 	"github.com/dticket/backend/internal/identity"
 	"github.com/dticket/backend/internal/orders"
@@ -124,7 +125,7 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	// buyer access tokens are this process's own: verified against the in-process key, no JWKS fetch
 	auth := api.NewBuyerAuth(api.BuyerAuthOptions{Issuer: cfg.IdentityIssuer, Audience: cfg.IdentityAudience, Keys: id.Keys, Log: log})
 
-	h := api.NewServer(api.Deps{Pool: pool, Redis: rdb, Log: log, Identity: id, Orders: orders.New(auth, g)})
+	h := api.NewServer(api.Deps{Pool: pool, Redis: rdb, Log: log, Identity: id, Catalog: catalog.New(catalog.NewRepo(pool), log), Orders: orders.New(auth, g)})
 	if ln == nil {
 		if ln, err = net.Listen("tcp", ":"+strconv.Itoa(cfg.Port)); err != nil {
 			return err
