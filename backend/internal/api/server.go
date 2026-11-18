@@ -2,8 +2,10 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"runtime/debug"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -37,7 +39,7 @@ func NewServer(d Deps) http.Handler {
 		log = slog.Default()
 	}
 	r := chi.NewRouter()
-	r.Use(middleware.RequestID, requestLog(log), middleware.Recoverer)
+	r.Use(middleware.RequestID, requestLog(log), recoverer(log))
 	r.NotFound(func(w http.ResponseWriter, _ *http.Request) {
 		RenderError(w, http.StatusNotFound, "NOT_FOUND", "not found", nil)
 	})
@@ -78,6 +80,31 @@ func requestLog(log *slog.Logger) func(http.Handler) http.Handler {
 			}
 			log.Info("request", "method", r.Method, "path", r.URL.Path, "status", status,
 				"bytes", ww.BytesWritten(), "ms", time.Since(start).Milliseconds(), "request_id", middleware.GetReqID(r.Context()))
+		})
+	}
+}
+
+// recoverer replaces chi's plain-text middleware.Recoverer: a panic is logged through slog (with the
+// stack) and answered with the JSON error contract, 500 INTERNAL. http.ErrAbortHandler is re-panicked
+// (net/http's way of aborting a response on purpose).
+func recoverer(log *slog.Logger) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer func() {
+				rec := recover()
+				if rec == nil {
+					return
+				}
+				if rec == http.ErrAbortHandler {
+					panic(rec)
+				}
+				log.Error("panic", "err", fmt.Sprint(rec), "method", r.Method, "path", r.URL.Path,
+					"request_id", middleware.GetReqID(r.Context()), "stack", string(debug.Stack()))
+				if r.Header.Get("Connection") != "Upgrade" {
+					RenderError(w, http.StatusInternalServerError, "INTERNAL", "Internal error.", nil)
+				}
+			}()
+			next.ServeHTTP(w, r)
 		})
 	}
 }
