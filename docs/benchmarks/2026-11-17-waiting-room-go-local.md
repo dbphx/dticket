@@ -243,7 +243,11 @@ Phần này bổ sung, **không thay** các số ở trên. Binary Go đã gồm
 - lỗi trần `wrRedeem: i/o timeout` (đúng dạng đã thấy trong lượt failover) → 503 `WR_RECOVERING`, `Retry-After: 5`;
 - Redis thật bị `CLIENT PAUSE` 15 s → cũng ra 503.
 
-**Không chạy lại `wr-redis-failover`** vì máy đang quá tải (mục 6.3).
+**Đo lại `wr-redis-failover` (2026-11-18, lượt `redis-failover-20261118-155545-go-g1check`, loadavg ~11–14): PASS, 0 × HTTP 500** (lượt gốc có 25). Log queue-http không có dòng `unhandled error` nào. Mọi kiểm tra tính đúng đều đạt: seqLost 0, admittedLost 0 (300/300), không trùng, 19.256 join khớp PG. Flush → ACTIVE mất 2.488 ms.
+
+Có 1.476 × 503, là phản hồi đúng hợp đồng trong lúc RECOVERING.
+
+Lượt này còn có 1.816 × 502. Đây là lỗi `no live upstreams` của nginx, xảy ra sau 11 lần `connect() failed (111: Connection refused)` tới host-gateway của OrbStack, cùng kiểu đã thấy ở diag3/diag4 (mục 6.2). Lỗi nằm ở đường mạng nginx → host. Queue không log lỗi nào trong lúc đó.
 
 ### 6.2 G3 (112 join hết hạn 30 s ở đầu `redeem-spike`): điều tra, không sửa code
 
