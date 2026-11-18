@@ -195,7 +195,7 @@ Phản ứng 3,9 s nằm trong lưới đánh giá 5 nhịp (tối đa ~5 s sau 
 |---|---|---|---|
 | **G1** | **Medium** (lệch hợp đồng §7) | **Timeout đọc Redis trả `500 INTERNAL` thay vì `503 WR_RECOVERING`.** go-redis mặc định `ReadTimeout` 3 s. Khi lệnh vượt timeout, lỗi trả về chỉ có chữ `i/o timeout` (bị bọc `wrRedeem: …`). `isRedisOutage` (`backend/internal/wr/httpapi/errors.go`) chỉ nhận `*net.OpError`, các errno và vài chuỗi, nên lỗi rơi xuống nhánh `unhandled error` → 500. Bản TS: ioredis không đặt command timeout nên không có lỗi này. Hướng sửa (chưa làm): coi `os.ErrDeadlineExceeded` / `net.Error.Timeout()` là sự cố Redis, kèm test | `redis-failover-20261117-165855-go`: http 500 = 24 redeem + 1 `/me`. Log `queue-http-*`: 25 dòng `"msg":"unhandled error"` (17:00–17:01), 24 với `"err":"wrRedeem: i/o timeout"` và 1 với `"err":"i/o timeout"`. Cùng lúc có `cfg read failed: i/o timeout`. Redis CPU max 141 % trong khôi phục |
 | G2 | Low (chưa rõ) | Một lần khựng ~2 s ở `prequeue-storm` 50k (join p99 184 ms, TS 16 ms) | Giây 09:17:52–53 UTC, không trùng RDB, không có log cảnh báo |
-| G3 | Low (chưa rõ) | Đợt 5.000 kết nối đồng thời ở đầu `redeem-spike`: 112 join quá 30 s (TS 3). Cả hai bên có đuôi 12–28 s cùng kiểu | phân bố theo giây ở mục 3.4 |
+| G3 | Low (chưa rõ, xem 6.2) | Đợt 5.000 kết nối đồng thời ở đầu `redeem-spike`: 112 join quá 30 s (TS 3). Cả hai bên có đuôi 12–28 s cùng kiểu | phân bố theo giây ở mục 3.4 |
 | G4 | Low (chưa phân tích) | PG CPU cao hơn TS ở `brake` (p95 79 %, max 176 %; TS 18 / 29 %), `redis-failover` (135 / 206 %; TS 47 / 79 %) và một mẫu 470 % ở `hold-abuse`. Pool lớn hơn (25 so với 10) cho phép nhiều truy vấn song song hơn. Chưa bật `pg_stat_statements` | mục 2, bảng container |
 | G5 | Info | `TicketWriter flush failed: deadlock detected (40P01)` khi hai queue-http upsert cùng dòng ticket. **Bản TS cũng có** (log TS lưu ở `results/logs-ts-20261116/`: 2 + 2 dòng). Lần flush sau ghi lại, nên không mất dòng (kiểm tra "seq khớp PG" đạt) | log Go: 22 dòng `TicketWriter flush failed` trên mọi lượt |
 
@@ -271,12 +271,13 @@ Kết luận:
 - Chỉ listener 8080 của OrbStack bị đầy: tới 106/128 ở diag1.
 - Ở diag3 và diag4, số join timeout giảm từ 112 xuống 1. Nhưng nginx lại ghi 76 lần `connect() failed (111: Connection refused)` tới upstream `0.250.250.254:3000/3001`, tức proxy host-gateway của OrbStack. Sau đó nginx đánh dấu upstream hỏng và trả **37.764 lần `no live upstreams`** (502). Lỗi này xảy ra cả khi k6 đi qua mạng compose.
 
-**Nguyên nhân G3:** đường mạng cục bộ (OrbStack port-forward / host-gateway, backlog 128) bị đợt 5.000 kết nối đồng thời dồn vào. Nó không nằm trong queue Go, và không phụ thuộc pool go-redis hay pgx:
+**Kết luận G3: chưa xác định được nguyên nhân (inconclusive).**
 
-- pool không cạn: mỗi instance giữ 87 kết nối Redis và 24 kết nối PG khi chịu tải, không có lỗi pool timeout;
-- listener của queue không bao giờ có hàng chờ.
+- **67/112** request lỗi kẹt chủ yếu ở pha kết nối TCP, tức đường mạng cục bộ trước nginx (listener 8080 của OrbStack, backlog 128). Phần này không thuộc queue Go.
+- **~45/112** request lỗi đã kết nối xong nhưng phải chờ phản hồi quá 30 s, sau nginx. Bên TS chỉ có 3 lỗi kiểu này. **Chưa loại trừ được** khả năng queue Go nghẽn khi tải dồn. Bằng chứng gián tiếp nghiêng về đường mạng (pool không cạn, listener queue luôn 0/128, server không log lỗi, các lượt đo lại chỉ còn 1 timeout), nhưng các lượt đo lại lại hỏng theo kiểu khác (502 `no live upstreams` vì host-gateway từ chối kết nối). Vì vậy chúng không thay được lượt gốc để so với TS.
+- Số request vượt 30 s thay đổi rất mạnh theo tải nền: hôm nay `BTLEServer` chiếm 100 % một nhân, loadavg 40–90. Chênh lệch 112 so với 3 **chưa đủ** để quy cho bản Go, nhưng cũng **chưa đủ** để kết luận bản Go vô can.
 
-Số lượng request vượt 30 s thay đổi rất mạnh theo tải nền của máy: hôm nay `BTLEServer` chiếm 100 % một nhân, loadavg 40–90. Vì vậy chênh lệch 112 so với 3 giữa hai lượt gốc không đủ để quy cho bản Go.
+Bản sửa trước của mục này khẳng định G3 "không nằm trong queue Go". Khẳng định đó vượt quá những gì bằng chứng cho thấy, nên đã được rút lại.
 
 **Không đổi cấu hình client.** Không có bằng chứng nào cho thấy cấu hình là nguyên nhân.
 
