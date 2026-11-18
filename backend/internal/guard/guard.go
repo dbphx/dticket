@@ -1,0 +1,206 @@
+// Package guard is the AdmissionGuard (spec 06 §7.9, port of packages/admission-guard) for
+// POST /v1/me/orders: state → token → verify → revocation → valve 2 per admission → valve 2 global (the
+// last two are one atomic Lua; a global 503 burns no budget).
+//
+// Redis failures (B1): only a connection-class error (refused / reset / closed, READONLY | LOADING |
+// MASTERDOWN, see classify) or an open breaker counts as "Redis down" and moves a step to its in-process
+// or PG fallback. A timeout on a connected client is "slow": the step answers 503 INVENTORY_BUSY, never
+// counts toward the breaker and never takes an in-process token.
+package guard
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
+
+	"github.com/dticket/backend/internal/wr/core"
+)
+
+// Tuning: every field is used as given (0 cache = no cache); start from DefaultTuning().
+type Tuning struct {
+	// StateCache: cfg state cache (§7.9 step 1), default 1 s.
+	StateCache time.Duration
+	// PgStateCache: PG live-session cache (state + epoch fallback), default 5 s.
+	PgStateCache time.Duration
+	// RevocationCache: rv:{jti} / rvc:{sub} per-value cache, default 1 s.
+	RevocationCache time.Duration
+	// PgRevocationRefresh: PG revocation list refresh while Redis is down, default 30 s.
+	PgRevocationRefresh time.Duration
+	// RedisTimeout: Redis call timeout, default 250 ms. A timeout is "slow" (503), never "down" (B1).
+	RedisTimeout time.Duration
+	// JwksCacheMaxAge: JWKS cache, default 10 min (§5.2).
+	JwksCacheMaxAge time.Duration
+	// JwksTimeout: JWKS fetch timeout, default 500 ms (a failure falls back to the last good JWKS).
+	JwksTimeout time.Duration
+	// HoldSpacing: spacing between two holds of one admission, default 3 s.
+	HoldSpacing time.Duration
+	// LocalBudgetMaxEntries bounds the in-process per-jti budget, default 100 000.
+	LocalBudgetMaxEntries int
+}
+
+func DefaultTuning() Tuning {
+	return Tuning{
+		StateCache: time.Second, PgStateCache: 5 * time.Second, RevocationCache: time.Second,
+		PgRevocationRefresh: 30 * time.Second, RedisTimeout: 250 * time.Millisecond, JwksCacheMaxAge: 10 * time.Minute,
+		JwksTimeout: 500 * time.Millisecond, HoldSpacing: 3 * time.Second, LocalBudgetMaxEntries: 100_000,
+	}
+}
+
+type Deps struct {
+	// Redis: a client set up with TuneRedisOptions, so that "no connection" fails fast as a down error
+	// instead of outliving RedisTimeout (which would make it "slow").
+	Redis redis.UniversalClient
+	Pool  *pgxpool.Pool
+	// JwksURL: the queue's GET /wr/v1/.well-known/jwks.json.
+	JwksURL string
+	Qid     string // default "main"
+	// ApiTaskCount: api tasks sharing holdRate when Redis is down (§7.9 step 6).
+	ApiTaskCount int
+	Now          func() time.Time
+	Log          *slog.Logger
+	// Tuning: nil = DefaultTuning().
+	Tuning *Tuning
+	// HTTPClient for the JWKS fetch (tests); nil = default.
+	HTTPClient *http.Client
+}
+
+// TuneRedisOptions fits a go-redis client to the guard's down / slow split (B1). go-redis defaults retry a
+// failed command (MaxRetries 3) and a failed dial (5 attempts, 100 ms apart): a refused connection would
+// then surface only after ~400 ms, past RedisTimeout, and count as "slow" (503) instead of "down"
+// (in-process / PG fallbacks). With this a lost connection fails within one dial: no command retry, one
+// dial attempt, DialTimeout 80 % of redisTimeout.
+func TuneRedisOptions(o *redis.Options, redisTimeout time.Duration) {
+	if redisTimeout <= 0 {
+		redisTimeout = DefaultTuning().RedisTimeout
+	}
+	o.MaxRetries = -1
+	o.DialerRetries = 1
+	if d := redisTimeout * 4 / 5; o.DialTimeout <= 0 || o.DialTimeout > d {
+		o.DialTimeout = d
+	}
+}
+
+type Guard struct {
+	State       *StateResolver
+	Verifier    *Verifier
+	Revocations *RevocationChecker
+	Valve       *HoldValve
+	Breaker     *Breaker
+	log         *slog.Logger
+}
+
+func New(d Deps) *Guard {
+	t := DefaultTuning()
+	if d.Tuning != nil {
+		t = *d.Tuning
+	}
+	if d.Qid == "" {
+		d.Qid = "main"
+	}
+	if d.Now == nil {
+		d.Now = time.Now
+	}
+	log := logOrDiscard(d.Log)
+	// M2: one breaker for the guard's Redis calls: a burst of connection failures anywhere means Redis is down
+	breaker := NewBreaker(d.Now)
+	return &Guard{
+		State: NewStateResolver(StateResolverOptions{Redis: d.Redis, Pool: d.Pool, Qid: d.Qid, Now: d.Now,
+			Cache: t.StateCache, PgCache: t.PgStateCache, RedisTimeout: t.RedisTimeout, Log: log}),
+		Verifier: NewVerifier(VerifierOptions{JwksURL: d.JwksURL, Now: d.Now, MaxAge: t.JwksCacheMaxAge,
+			FetchTimeout: t.JwksTimeout, HTTPClient: d.HTTPClient, Log: log}),
+		Revocations: NewRevocationChecker(RevocationOptions{Redis: d.Redis, Pool: d.Pool, Qid: d.Qid, Now: d.Now,
+			Cache: t.RevocationCache, PgRefresh: t.PgRevocationRefresh, RedisTimeout: t.RedisTimeout, Breaker: breaker, Log: log}),
+		Valve: NewHoldValve(HoldValveOptions{Redis: d.Redis, Qid: d.Qid, Now: d.Now, ApiTaskCount: d.ApiTaskCount,
+			Spacing: t.HoldSpacing, RedisTimeout: t.RedisTimeout, LocalMaxEntries: t.LocalBudgetMaxEntries, Breaker: breaker, Log: log}),
+		Breaker: breaker,
+		log:     log,
+	}
+}
+
+// Check returns nil when the request may create a hold, else a *core.WrError. customerID is the
+// authenticated buyer (identity token sub).
+func (g *Guard) Check(ctx context.Context, r *http.Request, customerID string) error {
+	err := g.check(ctx, r, customerID)
+	if err == nil {
+		return nil
+	}
+	var we *core.WrError
+	if errors.As(err, &we) {
+		return we
+	}
+	// a cancelled / expired request context, or an unexpected Redis reply: transient, fail closed
+	g.log.Warn("admission guard: unexpected failure, answering INVENTORY_BUSY", "err", err.Error())
+	return busy()
+}
+
+func (g *Guard) check(ctx context.Context, r *http.Request, customerID string) error {
+	// 1. state
+	snap, err := g.State.Snapshot(ctx)
+	if err != nil {
+		return err
+	}
+	if snap.State == core.StateOff {
+		return nil
+	}
+	// 2. token
+	token := ExtractToken(r)
+	if token == "" {
+		return core.NewWrError(core.ErrAdmissionRequired, map[string]any{
+			"queueUrl": "/waiting?return=" + encodeURIComponent(r.URL.RequestURI())})
+	}
+	// 3. verify
+	a, err := g.Verifier.Verify(ctx, token)
+	if err != nil {
+		return err
+	}
+	if snap.Epoch == nil {
+		// neither Redis nor PG can name the session: cannot check ep → fail closed, transiently
+		g.log.Error("admission guard: no epoch known, refusing holds")
+		return busy()
+	}
+	if a.Ep != *snap.Epoch || !strings.EqualFold(a.Sub, customerID) {
+		return core.NewWrError(core.ErrAdmissionInvalid, nil)
+	}
+	// 4. revocation: rv:/rvc: are only trusted when the state was read from a Redis that has not lost its
+	// data and is not RECOVERING (recovery restores revocations last, §9.1); otherwise PG is checked too
+	recovering := snap.State == core.StateRecovering || snap.BootMissing
+	pgAuthoritative := snap.Source != SourceRedis || recovering
+	revoked, err := g.Revocations.IsRevoked(ctx, a.Jti, a.Sub, snap.SessionID, pgAuthoritative)
+	if errors.Is(err, ErrRevocationUnknown) {
+		return busy()
+	}
+	if err != nil {
+		return err
+	}
+	if revoked {
+		return core.NewWrError(core.ErrAdmissionInvalid, nil)
+	}
+	// 5–6. valve 2
+	return g.Valve.Check(ctx, a.Sub, a.Jti, HoldCheckOpts{
+		Limits: &HoldLimits{HoldBudget: snap.HoldBudget, HoldRate: snap.HoldRate}, Recovering: recovering})
+}
+
+// Middleware guards a handler (POST /v1/me/orders). customerID returns the authenticated buyer (run the
+// auth middleware first). A guard refusal is answered here with Render.
+func Middleware(g *Guard, customerID func(*http.Request) string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			err := g.Check(r.Context(), r, customerID(r))
+			if err == nil {
+				next.ServeHTTP(w, r)
+				return
+			}
+			we, ok := err.(*core.WrError) // Check only returns *core.WrError
+			if !ok {
+				we = busy()
+			}
+			Render(w, we)
+		})
+	}
+}

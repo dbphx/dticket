@@ -5,19 +5,16 @@ package adapters
 
 import (
 	"context"
-	"crypto/ed25519"
-	"encoding/base64"
-	"encoding/json"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+
+	"github.com/dticket/backend/internal/platform/jwks"
 )
 
 // AuthError is a 401: the caller is not (or no longer) authenticated.
@@ -42,16 +39,16 @@ type AccessTokenVerifier interface {
 }
 
 // JWKSCooldown is the minimum gap between JWKS refreshes triggered by an unknown kid.
-const JWKSCooldown = 30 * time.Second
+const JWKSCooldown = jwks.DefaultCooldown
 
 // JWKSFetchTimeout bounds one JWKS fetch.
-const JWKSFetchTimeout = 5 * time.Second
+const JWKSFetchTimeout = jwks.DefaultFetchTimeout
 
 // JWKSCacheMaxAge: a key set older than this is refetched before use (jose cacheMaxAge).
-const JWKSCacheMaxAge = 10 * time.Minute
+const JWKSCacheMaxAge = jwks.DefaultMaxAge
 
 // JWKSFailureBackoff: after a failed fetch no new fetch starts for this long (negative cache).
-const JWKSFailureBackoff = 5 * time.Second
+const JWKSFailureBackoff = jwks.DefaultFailureBackoff
 
 type JwksVerifierOptions struct {
 	Issuer   string
@@ -67,25 +64,12 @@ type JwksVerifierOptions struct {
 }
 
 // JwksAccessTokenVerifier verifies an EdDSA access token against a remote JWKS (port of jose
-// createRemoteJWKSet). Keys are cached by kid and read without blocking on a fetch; all callers that need
-// a refresh share one pending fetch. An unknown kid refreshes at most once per JWKSCooldown, a key set
-// older than JWKSCacheMaxAge is refetched before use (if that fails the stale set keeps being served), and
-// no fetch starts within JWKSFailureBackoff of a failed one.
+// createRemoteJWKSet, see package jwks): keys cached by kid, one shared pending fetch, an unknown kid
+// refreshes at most once per JWKSCooldown, a set older than JWKSCacheMaxAge is refetched before use (if
+// that fails the stale set keeps being served), and no fetch starts within JWKSFailureBackoff of a failed one.
 type JwksAccessTokenVerifier struct {
-	url  string
 	opts JwksVerifierOptions
-
-	mu        sync.RWMutex
-	keys      map[string]ed25519.PublicKey
-	fetchedAt time.Time   // last successful fetch; zero = never
-	failedAt  time.Time   // last failed fetch; zero = none
-	flight    *jwksFlight // the pending fetch, if any
-}
-
-// jwksFlight is one shared fetch; err is valid once done is closed.
-type jwksFlight struct {
-	done chan struct{}
-	err  error
+	set  *jwks.Set
 }
 
 var _ AccessTokenVerifier = (*JwksAccessTokenVerifier)(nil)
@@ -97,129 +81,11 @@ func NewJwksAccessTokenVerifier(jwksURL string, opts JwksVerifierOptions) *JwksA
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-	return &JwksAccessTokenVerifier{url: jwksURL, opts: opts, keys: map[string]ed25519.PublicKey{}}
+	set := jwks.New(jwksURL, jwks.Options{HTTPClient: opts.HTTPClient, Now: opts.Now})
+	return &JwksAccessTokenVerifier{opts: opts, set: set}
 }
 
 var bearerRe = regexp.MustCompile(`(?i)^Bearer\s+(\S+)$`)
-
-type jwkEntry struct {
-	Kty string `json:"kty"`
-	Crv string `json:"crv"`
-	X   string `json:"x"`
-	Kid string `json:"kid"`
-}
-
-func (v *JwksAccessTokenVerifier) fetch(ctx context.Context) (map[string]ed25519.PublicKey, error) {
-	ctx, cancel := context.WithTimeout(ctx, JWKSFetchTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, v.url, nil)
-	if err != nil {
-		return nil, err
-	}
-	res, err := v.opts.HTTPClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("jwks fetch: HTTP %d", res.StatusCode)
-	}
-	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-	if err != nil {
-		return nil, err
-	}
-	var doc struct {
-		Keys []jwkEntry `json:"keys"`
-	}
-	if err := json.Unmarshal(body, &doc); err != nil {
-		return nil, fmt.Errorf("jwks fetch: invalid JSON: %w", err)
-	}
-	out := map[string]ed25519.PublicKey{}
-	for _, k := range doc.Keys {
-		if k.Kty != "OKP" || k.Crv != "Ed25519" {
-			continue
-		}
-		x, err := base64.RawURLEncoding.DecodeString(k.X)
-		if err != nil || len(x) != ed25519.PublicKeySize {
-			continue
-		}
-		out[k.Kid] = ed25519.PublicKey(x)
-	}
-	return out, nil
-}
-
-func pickKey(keys map[string]ed25519.PublicKey, kid string) ed25519.PublicKey {
-	if k, ok := keys[kid]; ok {
-		return k
-	}
-	if kid == "" && len(keys) == 1 {
-		for _, k := range keys {
-			return k
-		}
-	}
-	return nil
-}
-
-// lookup picks the key for kid from the current set and says whether a fetch is due. Callers hold v.mu.
-func (v *JwksAccessTokenVerifier) lookup(now time.Time, kid string) (ed25519.PublicKey, bool) {
-	k := pickKey(v.keys, kid)
-	if !v.failedAt.IsZero() && now.Sub(v.failedAt) < JWKSFailureBackoff {
-		return k, false
-	}
-	never := v.fetchedAt.IsZero()
-	if never || now.Sub(v.fetchedAt) >= JWKSCacheMaxAge {
-		return k, true
-	}
-	return k, k == nil && now.Sub(v.fetchedAt) >= JWKSCooldown
-}
-
-// keyFor returns the key for kid (nil when there is none) and the JWKS infrastructure failure, if a fetch
-// this call waited for failed. Both can be set: a failed refresh of a stale set still serves the stale key.
-func (v *JwksAccessTokenVerifier) keyFor(kid string) (ed25519.PublicKey, error) {
-	v.mu.RLock()
-	k, due := v.lookup(v.opts.Now(), kid)
-	v.mu.RUnlock()
-	if !due {
-		return k, nil
-	}
-
-	v.mu.Lock()
-	f := v.flight
-	if f == nil {
-		// re-check: a fetch may have completed between the two locks
-		if k, due = v.lookup(v.opts.Now(), kid); !due {
-			v.mu.Unlock()
-			return k, nil
-		}
-		f = &jwksFlight{done: make(chan struct{})}
-		v.flight = f
-		go v.runFlight(f)
-	}
-	v.mu.Unlock()
-
-	// Waiters do not abandon on their own context: the fetch is bounded by JWKSFetchTimeout, and a
-	// cancelled request must not turn into a spurious "no key" (the result is shared).
-	<-f.done
-	v.mu.RLock()
-	k = pickKey(v.keys, kid)
-	v.mu.RUnlock()
-	return k, f.err
-}
-
-// runFlight performs one fetch on behalf of every waiter. It never depends on a caller's context.
-func (v *JwksAccessTokenVerifier) runFlight(f *jwksFlight) {
-	keys, err := v.fetch(context.Background())
-	v.mu.Lock()
-	if err == nil {
-		v.keys, v.fetchedAt, v.failedAt = keys, v.opts.Now(), time.Time{}
-	} else {
-		v.failedAt = v.opts.Now()
-	}
-	v.flight = nil
-	f.err = err
-	v.mu.Unlock()
-	close(f.done)
-}
 
 func (v *JwksAccessTokenVerifier) Verify(ctx context.Context, bearer string) (AccessIdentity, error) {
 	m := bearerRe.FindStringSubmatch(strings.TrimSpace(bearer))
@@ -230,7 +96,7 @@ func (v *JwksAccessTokenVerifier) Verify(ctx context.Context, bearer string) (Ac
 	var infra error
 	_, err := jwt.ParseWithClaims(m[1], claims, func(t *jwt.Token) (any, error) {
 		kid, _ := t.Header["kid"].(string)
-		k, err := v.keyFor(kid)
+		k, err := v.set.Key(kid)
 		if err != nil {
 			infra = err
 		}

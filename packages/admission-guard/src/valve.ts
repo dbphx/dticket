@@ -4,9 +4,9 @@ import { WrError, wrKeys, type WrKeys } from '@dticket/wr-core';
 import { DEFAULT_HOLD_BUDGET, DEFAULT_HOLD_RATE } from './state.js';
 import { Lru, RedisBreaker, redisDown, silentLogger, withTimeout, type Clock, type GuardLogger } from './util.js';
 
-// Read at runtime next to the package (runs from source like the rest of the monorepo). A dist build
+// Read at runtime from the Go guard (backend/internal/guard/lua, which embeds it; runs from source). A dist build
 // would have to copy lua/ alongside.
-const HOLD_BUDGET_LUA = readFileSync(new URL('../lua/hold_budget.lua', import.meta.url), 'utf8');
+const HOLD_BUDGET_LUA = readFileSync(new URL('../../../backend/internal/guard/lua/hold_budget.lua', import.meta.url), 'utf8');
 const CMD = 'wrGuardHoldBudget2';
 
 export interface HoldLimits { holdBudget: number; holdRate: number }

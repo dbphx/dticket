@@ -52,3 +52,26 @@ func StartRedis(t testing.TB) string {
 	}
 	return url
 }
+
+// StartRedisStoppable is StartRedis plus a stop func that stops the container (Redis goes away; its
+// port no longer accepts connections). The container is still terminated at cleanup.
+func StartRedisStoppable(t testing.TB) (url string, stop func()) {
+	t.Helper()
+	ctx := context.Background()
+	c, err := tcredis.Run(ctx, "redis:7-alpine",
+		testcontainers.WithCmdArgs("--maxmemory-policy", "noeviction"),
+		testcontainers.WithWaitStrategy(wait.ForLog("Ready to accept connections").WithStartupTimeout(60*time.Second)))
+	if err != nil {
+		t.Fatalf("start redis: %v", err)
+	}
+	t.Cleanup(func() { _ = testcontainers.TerminateContainer(c) })
+	url, err = c.ConnectionString(ctx)
+	if err != nil {
+		t.Fatalf("redis url: %v", err)
+	}
+	return url, func() {
+		if err := c.Stop(ctx, nil); err != nil {
+			t.Fatalf("stop redis: %v", err)
+		}
+	}
+}
