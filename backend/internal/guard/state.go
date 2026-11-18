@@ -140,8 +140,9 @@ type StateResolverOptions struct {
 }
 
 // StateResolver: §7.9 step 1. Never answers OFF unless Redis cfg says OFF or PG has no live session.
-// B1: the Redis-down fallbacks (last state, PG) run only when Redis is really down (classify); a slow
-// Redis answers INVENTORY_BUSY instead.
+// Any failed cfg read (down, slow or unexpected) uses the fallback (last state read, else PG), as TS and
+// §7.9 step 1. The state step feeds no breaker and takes no token, so B1 does not apply here; a result
+// from a slow / unexpected failure is not cached, so the next request tries Redis again.
 type StateResolver struct {
 	o        StateResolverOptions
 	k        core.Keys
@@ -180,7 +181,7 @@ func (s *StateResolver) State(ctx context.Context) (core.WrState, error) {
 	return snap.State, err
 }
 
-// Snapshot returns the resolved state. The only error is a *core.WrError INVENTORY_BUSY (Redis slow).
+// Snapshot returns the resolved state. The only error is the caller's context ending while it waits.
 func (s *StateResolver) Snapshot(ctx context.Context) (StateSnapshot, error) {
 	now := s.o.Now()
 	s.mu.Lock()
@@ -194,14 +195,14 @@ func (s *StateResolver) Snapshot(ctx context.Context) (StateSnapshot, error) {
 		c = newCall[StateSnapshot]()
 		s.flight = c
 		go func() {
-			snap, err := s.resolve(context.WithoutCancel(ctx))
+			snap, cache := s.resolve(context.WithoutCancel(ctx))
 			s.mu.Lock()
-			if err == nil {
+			if cache {
 				s.cachedAt, s.cached = now, &snap
 			}
 			s.flight = nil
 			s.mu.Unlock()
-			c.finish(snap, err)
+			c.finish(snap, nil)
 		}()
 	}
 	s.mu.Unlock()
@@ -213,7 +214,8 @@ type cfgRead struct {
 	boot int64
 }
 
-func (s *StateResolver) resolve(ctx context.Context) (StateSnapshot, error) {
+// resolve returns the snapshot and whether it may be cached (not after a slow / unexpected Redis failure).
+func (s *StateResolver) resolve(ctx context.Context) (StateSnapshot, bool) {
 	r, err := withTimeout(ctx, s.o.RedisTimeout, "cfg read", func(ctx context.Context) (cfgRead, error) {
 		pipe := s.o.Redis.Pipeline()
 		hm := pipe.HMGet(ctx, s.k.Cfg, "state", "epoch", "sessionId", "holdBudget", "holdRate")
@@ -224,12 +226,12 @@ func (s *StateResolver) resolve(ctx context.Context) (StateSnapshot, error) {
 		return cfgRead{v: hm.Val(), boot: ex.Val()}, nil
 	})
 	if err != nil {
-		if down, _ := classify(err); !down {
-			// B1: alive but slow (or an unexpected error): not proof that Redis is down → fail closed
-			s.log.Warn("admission guard: Redis slow on the cfg read, answering INVENTORY_BUSY", "err", err.Error())
-			return StateSnapshot{}, busy()
+		down, _ := classify(err)
+		if down {
+			s.log.Warn("admission guard: Redis unreachable, state from fallback", "err", err.Error())
+		} else {
+			s.log.Warn("admission guard: Redis slow on the cfg read, state from fallback (not cached)", "err", err.Error())
 		}
-		s.log.Warn("admission guard: Redis unreachable, state from fallback", "err", err.Error())
 		s.mu.Lock()
 		last := s.lastGood
 		s.mu.Unlock()
@@ -241,9 +243,9 @@ func (s *StateResolver) resolve(ctx context.Context) (StateSnapshot, error) {
 				ep := live.Epoch
 				snap.Epoch, snap.SessionID = &ep, live.ID
 			}
-			return snap, nil
+			return snap, down
 		}
-		return s.fromPg(ctx, last), nil
+		return s.fromPg(ctx, last), down
 	}
 	str := func(i int) string {
 		if v, ok := r.v[i].(string); ok {
@@ -256,7 +258,7 @@ func (s *StateResolver) resolve(ctx context.Context) (StateSnapshot, error) {
 		s.mu.Lock()
 		last := s.lastGood
 		s.mu.Unlock()
-		return s.fromPg(ctx, last), nil // cfg missing: gated iff PG has a live session
+		return s.fromPg(ctx, last), true // cfg missing: gated iff PG has a live session
 	}
 	snap := StateSnapshot{
 		State: core.WrState(state), SessionID: str(2), Source: SourceRedis, BootMissing: r.boot == 0,
@@ -270,7 +272,7 @@ func (s *StateResolver) resolve(ctx context.Context) (StateSnapshot, error) {
 	cp := snap
 	s.lastGood = &cp
 	s.mu.Unlock()
-	return snap, nil
+	return snap, true
 }
 
 func (s *StateResolver) fromPg(ctx context.Context, last *StateSnapshot) StateSnapshot {

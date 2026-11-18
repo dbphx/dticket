@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"context"
 	_ "embed"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -23,6 +24,10 @@ import (
 var holdBudgetLua string
 
 var holdBudgetScript = redis.NewScript(holdBudgetLua)
+
+// errUnexpectedReply: hold_budget.lua answered something this code does not know (script / code drift).
+// A bug, not a Redis condition: it never counts as slow or down.
+var errUnexpectedReply = errors.New("hold_budget.lua: unexpected reply")
 
 // HoldLimits come from the guard's resolved state (cfg, or the PG session while cfg is missing).
 type HoldLimits struct {
@@ -118,6 +123,9 @@ func (v *HoldValve) Check(ctx context.Context, sub, jti string, o HoldCheckOpts)
 		return v.checkLocal(jti, lim, localToken)
 	}
 	reply, err := v.lua(ctx, sub, jti, false, lim)
+	if errors.Is(err, errUnexpectedReply) {
+		return err
+	}
 	if err != nil {
 		if !v.down(err) {
 			// M2 / B1: alive but slow. The abandoned Lua may still commit, so also taking an in-process
@@ -149,6 +157,9 @@ func (v *HoldValve) Check(ctx context.Context, sub, jti string, o HoldCheckOpts)
 		// in process, the bucket stays global
 		return v.checkLocal(jti, lim, func() (bool, error) {
 			r, err := v.lua(ctx, sub, jti, true, lim)
+			if errors.Is(err, errUnexpectedReply) {
+				return false, err
+			}
 			if err != nil {
 				// slow (not down): no in-process token on top of a Lua that may still commit → 503
 				if v.down(err) {
@@ -159,7 +170,7 @@ func (v *HoldValve) Check(ctx context.Context, sub, jti string, o HoldCheckOpts)
 			return r.status == "OK", nil
 		})
 	}
-	return fmt.Errorf("hold_budget.lua: unexpected reply %q", reply.status)
+	return fmt.Errorf("%w %q", errUnexpectedReply, reply.status)
 }
 
 // down: true = Redis is down (in-process fallback allowed). B1: only a connection-class error is
@@ -196,7 +207,7 @@ func (v *HoldValve) lua(ctx context.Context, sub, jti string, skipEntry bool, li
 	v.breaker.Success()
 	arr, ok := res.([]any)
 	if !ok || len(arr) == 0 {
-		return luaReply{}, fmt.Errorf("hold_budget.lua: unexpected reply %v", res)
+		return luaReply{}, fmt.Errorf("%w %v", errUnexpectedReply, res)
 	}
 	r := luaReply{}
 	r.status, _ = arr[0].(string)

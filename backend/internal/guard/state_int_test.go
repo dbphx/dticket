@@ -164,19 +164,54 @@ func TestState(t *testing.T) {
 		require.Equal(t, int64(8), *snap(t, s).Epoch)
 	})
 
-	// ---------- B1: slow is not down ----------
-	run("B1: Redis slow (CLIENT PAUSE) → INVENTORY_BUSY, never the PG / last-state fallback", func(t *testing.T) {
-		e.seedLive(t, liveOpts{state: "OFF"}) // PG has a live session: a PG fallback would answer ACTIVE
+	// ---------- slow cfg read: same fallback as down (§7.9 step 1), result not cached ----------
+	pause := func(t *testing.T) time.Time {
+		t.Helper()
+		require.NoError(t, clientOf(t, e.redisURL).Do(bg, "CLIENT", "PAUSE", "1000").Err())
+		return time.Now()
+	}
+	afterPause := func(start time.Time) { time.Sleep(time.Until(start.Add(1_100 * time.Millisecond))) }
+	run("slow cfg read, room OFF (cfg OFF, no live PG session) → OFF from PG: the request passes", func(t *testing.T) {
+		e.seedLive(t, liveOpts{state: "OFF"})
+		_, err := e.pool.Exec(bg, `UPDATE waiting_room_session SET state = 'ENDED'`)
+		require.NoError(t, err)
 		rdb := e.killableRedis(t)
 		s, c := resolver(rdb, nil, nil)
 		require.Equal(t, core.StateOff, state(t, s))
 		c.AddMs(1_100)
-		admin := clientOf(t, e.redisURL)
-		require.NoError(t, admin.Do(bg, "CLIENT", "PAUSE", "1000").Err())
-		_, err := s.Snapshot(bg)
-		we := rejects(t, err, core.ErrInventoryBusy)
-		require.Equal(t, map[string]any{"retryAfterS": 1}, we.Details)
-		time.Sleep(1_100 * time.Millisecond)
-		require.Equal(t, core.StateOff, state(t, s)) // nothing cached from the slow read
+		g := New(Deps{Redis: rdb, Pool: e.pool, JwksURL: e.issuer.jwksURL, ApiTaskCount: 1, Tuning: noCache()})
+		start := pause(t)
+		sn := snap(t, s)
+		require.Equal(t, core.StateOff, sn.State)
+		require.Equal(t, SourcePG, sn.Source)
+		// the guard: no token, Redis paused, room OFF → passes (not INVENTORY_BUSY)
+		require.NoError(t, g.Check(bg, req("", ""), "c1"))
+		afterPause(start)
+	})
+	run("slow cfg read, room ACTIVE → last known state keeps gating; the slow result is not cached", func(t *testing.T) {
+		e.seedLive(t, liveOpts{epoch: i64(7)})
+		rdb := e.killableRedis(t)
+		s, c := resolver(rdb, nil, nil)
+		require.Equal(t, SourceRedis, snap(t, s).Source)
+		c.AddMs(1_100)
+		start := pause(t)
+		sn := snap(t, s)
+		require.Equal(t, core.StateActive, sn.State)
+		require.Equal(t, SourceLast, sn.Source)
+		require.Equal(t, int64(7), *sn.Epoch)
+		afterPause(start)
+		// same fake time (inside the 1 s cache window): a cached slow result would still say "last"
+		require.Equal(t, SourceRedis, snap(t, s).Source)
+	})
+	run("slow cfg read before any read, room ACTIVE in PG → gated from PG", func(t *testing.T) {
+		e.seedLive(t, liveOpts{epoch: i64(9)})
+		rdb := e.killableRedis(t)
+		s, _ := resolver(rdb, nil, nil)
+		start := pause(t)
+		sn := snap(t, s)
+		require.Equal(t, core.StateActive, sn.State)
+		require.Equal(t, SourcePG, sn.Source)
+		require.Equal(t, int64(9), *sn.Epoch)
+		afterPause(start)
 	})
 }

@@ -134,8 +134,13 @@ func (g *Guard) Check(ctx context.Context, r *http.Request, customerID string) e
 	if errors.As(err, &we) {
 		return we
 	}
-	// a cancelled / expired request context, or an unexpected Redis reply: transient, fail closed
-	g.log.Warn("admission guard: unexpected failure, answering INVENTORY_BUSY", "err", err.Error())
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		// the request's own context ended while the guard waited
+		g.log.Warn("admission guard: request context ended, answering INVENTORY_BUSY", "err", err.Error())
+		return busy()
+	}
+	// a bug (e.g. an unexpected hold_budget.lua reply): still fail closed, but loudly
+	g.log.Error("admission guard: unexpected failure, answering INVENTORY_BUSY", "err", err.Error())
 	return busy()
 }
 
