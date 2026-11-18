@@ -229,3 +229,66 @@ docker run --rm -i --add-host=host.docker.internal:host-gateway -v "$PWD/tools/l
 ```
 
 Các lượt `prequeue-storm` 100k và `open` 50k / 100k, cũng như `steady` 10k và `redeem-spike` 150, **không chạy lại** với bản Go.
+
+---
+
+## 6. Đo lại sau đợt sửa GO-11 (2026-11-17 tối → 2026-11-18)
+
+Phần này bổ sung, **không thay** các số ở trên. Binary Go đã gồm mọi bản sửa GO-11: JWKS single-flight, timeout Redis → 503, shutdown, v.v.
+
+### 6.1 G1 (timeout đọc Redis trả 500): đã sửa
+
+`isRedisOutage` nay nhận cả `os.ErrDeadlineExceeded` và mọi `net.Error` có `Timeout()`. Test `TestRedisStallIs503` có hai trường hợp:
+
+- lỗi trần `wrRedeem: i/o timeout` (đúng dạng đã thấy trong lượt failover) → 503 `WR_RECOVERING`, `Retry-After: 5`;
+- Redis thật bị `CLIENT PAUSE` 15 s → cũng ra 503.
+
+**Không chạy lại `wr-redis-failover`** vì máy đang quá tải (mục 6.3).
+
+### 6.2 G3 (112 join hết hạn 30 s ở đầu `redeem-spike`): điều tra, không sửa code
+
+**Bằng chứng từ lượt gốc** (`redeem-spike-20261117-164819-go`). Tách thời gian theo pha của từng request trong `json.gz` (script `k6phase.py`, ở scratchpad của phiên):
+
+- 112 join lỗi gồm 102 `request timeout` (k6 error 1050) và 10 `dial: i/o timeout` (1211).
+- Ở 67/112 request lỗi, pha chiếm nhiều thời gian nhất là **kết nối TCP** từ k6 tới `host.docker.internal:8080`. Pha này trung bình ~3 s, khớp với backoff gửi lại SYN. Bên TS: cả 3 lỗi đều nằm ở pha chờ phản hồi.
+- Trong lúc đó server Go không log lỗi nào và không có `ErrPoolTimeout`.
+
+Như vậy phần lớn các request hỏng ở đoạn mạng **trước** nginx: listener cổng 8080 của OrbStack trên macOS có `maxqlen` 128.
+
+**Đo lại có lấy mẫu** hàng đợi listen mỗi giây (`netstat -Lan`, bộ đếm `listen queue overflow`):
+
+| Lượt | Đường đi của k6 | loadavg máy (đầu → cuối) | join lỗi 0 (timeout) | join 502 | Ghi chú |
+|---|---|---|---|---|---|
+| gốc `…164819-go` | host `:8080` | không ghi | 112 | 0 | |
+| `…173052-go-diag1` | host `:8080` | ~20 | 897 | 0 | bộ lấy mẫu nặng (`netstat -an`) làm nhiễu, cả Redis/PG đều timeout 3 s → bỏ |
+| `…173518-go-diag2` | host `:8080` | 15 → 96 | 114 | 0 | **máy ngủ giữa lượt** (k6 chạy 15.314 s) → bỏ |
+| `…085456-go-diag3` | host `:8080` | 37 → 93 | **1** | 13.727 | |
+| `…085824-go-diag4-compose` | mạng compose (`K6_NET=compose`) | 81 → 66 | **1** | 15.937 | |
+
+Kết luận:
+
+- **Hàng đợi listen của queue Go (`*.3000`, `*.3001`) luôn 0/128.** Bộ đếm overflow của macOS giữ 0 trong mọi lượt.
+- Chỉ listener 8080 của OrbStack bị đầy: tới 106/128 ở diag1.
+- Ở diag3 và diag4, số join timeout giảm từ 112 xuống 1. Nhưng nginx lại ghi 76 lần `connect() failed (111: Connection refused)` tới upstream `0.250.250.254:3000/3001`, tức proxy host-gateway của OrbStack. Sau đó nginx đánh dấu upstream hỏng và trả **37.764 lần `no live upstreams`** (502). Lỗi này xảy ra cả khi k6 đi qua mạng compose.
+
+**Nguyên nhân G3:** đường mạng cục bộ (OrbStack port-forward / host-gateway, backlog 128) bị đợt 5.000 kết nối đồng thời dồn vào. Nó không nằm trong queue Go, và không phụ thuộc pool go-redis hay pgx:
+
+- pool không cạn: mỗi instance giữ 87 kết nối Redis và 24 kết nối PG khi chịu tải, không có lỗi pool timeout;
+- listener của queue không bao giờ có hàng chờ.
+
+Số lượng request vượt 30 s thay đổi rất mạnh theo tải nền của máy: hôm nay `BTLEServer` chiếm 100 % một nhân, loadavg 40–90. Vì vậy chênh lệch 112 so với 3 giữa hai lượt gốc không đủ để quy cho bản Go.
+
+**Không đổi cấu hình client.** Không có bằng chứng nào cho thấy cấu hình là nguyên nhân.
+
+**Đề xuất:** đo lại G3 trên Linux hoặc staging, với k6 chạy ngoài máy chủ của stack, trước khi kết luận về đuôi độ trễ.
+
+### 6.3 G2 (khựng ~2 s ở `prequeue-storm` 50k): chưa rõ, không đo lại
+
+- Trong lượt gốc, cả 505 join > 150 ms đều có pha chiếm nhiều thời gian nhất là **chờ phản hồi** (blocked/connect max 48 ms, waiting p50 314 ms, max 1.568 ms). 215 join trong số đó bắt đầu ở giây 09:17:53.
+- Vậy lần khựng nằm sau khi kết nối tới nginx đã mở. Nó nằm ở nginx → upstream (proxy host-gateway như trên) hoặc trong queue.
+- Không có số đo phía server để tách hai khả năng này. Log Go không có cảnh báo nào.
+- Với tải nền hiện tại (loadavg 40–90), một lượt đo lại 50k sẽ không so được với số cũ, nên **không chạy lại**. Mục này để mở (Low).
+
+### 6.4 Kết quả thô của phần này
+
+`tools/loadtest/wr/results/redeem-spike-20261117-173052-go-diag1`, `…-20261117-173518-go-diag2`, `…-20261118-085456-go-diag3`, `…-20261118-085824-go-diag4-compose`. Log mẫu hàng đợi listen nằm ở scratchpad của phiên (`tcp-go-diag*.log`), không commit.
