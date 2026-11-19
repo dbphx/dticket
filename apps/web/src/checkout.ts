@@ -61,8 +61,15 @@ async function create(): Promise<void> {
   result.textContent = t.checkout.creating;
   document.body.dataset.result = 'PENDING';
   // signed out in this tab and no refresh cookie: log in first, the admission stays where it is
-  if (!api.token() && !(await api.refresh())) {
-    location.replace(loginUrl(location.pathname + location.search));
+  try {
+    if (!api.token() && !(await api.refresh())) {
+      location.replace(loginUrl(location.pathname + location.search));
+      return;
+    }
+  } catch (e) {
+    showError(e); // the refresh itself failed (network / 5xx): not signed out, offer a retry
+    posting = false;
+    retry.disabled = false;
     return;
   }
   const adm = takeAdmission(storage, Date.now());
@@ -73,8 +80,11 @@ async function create(): Promise<void> {
     saveOrder(storage, slug, r.data);
     showOrder(r.data);
   } catch (e) {
-    if (e instanceof ApiError && e.code === 'UNAUTHENTICATED') {
-      if (adm) putBackAdmission(storage, adm);
+    const code = e instanceof ApiError ? e.code : '';
+    // The admission is spent only when the guard judged it (queue codes) or the order exists. Signed out,
+    // busy, network or 5xx: keep it so "Thử lại" (or the page after login) sends it again.
+    if (adm && !QUEUE_CODES.has(code)) putBackAdmission(storage, adm);
+    if (code === 'UNAUTHENTICATED') {
       location.replace(loginUrl(location.pathname + location.search));
       return;
     }

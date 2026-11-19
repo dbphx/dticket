@@ -187,4 +187,4 @@ $('change').addEventListener('click', () => {
 void api.refresh().then((ok) => {
   if (ok) location.replace(next);
   else step('destination');
-});
+}, () => step('destination')); // api unreachable: the form shows the error on submit

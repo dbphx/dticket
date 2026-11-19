@@ -26,7 +26,7 @@ Queue chạy từ binary Go (`backend/cmd/queue`, port của `apps/queue/src/mai
 - `WR_DEV_EVENTS_PATH` thay đường dẫn `tools/dev/events.json` (danh sách sự kiện mock của `/status`) khi chạy binary ở chỗ khác repo.
 - Log JSON (`log/slog`) ra stdout, mức theo `LOG_LEVEL` (mặc định `info`); dòng khởi động/dừng luôn in.
 - SIGTERM/SIGINT: queue-http ngừng nhận kết nối và chờ request đang chạy (`http.Server.Shutdown`), rồi ghi nốt cờ nghi bot và batch ticket còn trong bộ đệm; controller dừng vòng tick, job và order consumer (tối đa 10 s). Tổng cộng phải xong trong 15 s, quá thì thoát mã 1.
-- `pnpm db:migrate` = `go run ./backend/cmd/migrate` (goose, bảng `goose_db_version`). DB đã migrate bằng Prisma trước đây được nhận lại tự động: các migration Prisma đã chạy được ghi vào `goose_db_version`, không chạy lại.
+- `pnpm db:migrate` = `go run ./backend/cmd/migrate` (goose, bảng `goose_db_version`); `pnpm db:seed` = như trên kèm `-seed` (`APP_ENV=development`, dữ liệu mẫu idempotent). DB đã migrate bằng Prisma trước đây được nhận lại tự động: các migration Prisma đã chạy được ghi vào `goose_db_version`, không chạy lại.
 - Repo có `go.work` ở gốc (`use ./backend`) để `go run ./backend/...` và gopls chạy được từ thư mục gốc.
 
 Kiểm tra nhanh sau khi dựng:
@@ -85,7 +85,12 @@ curl -s -XPOST localhost:8080/v1/me/orders -H "authorization: Bearer $T" -H "x-a
 pnpm dev:order-paid <customerId>   # giả lập 02 báo đơn đã thanh toán → giải phóng suất active
 ```
 
-Trang chờ thật: `http://localhost:8080/waiting` (đăng nhập qua `localhost:4020/dev/login`).
+Web người mua (`apps/web`) và trang chờ cùng origin `:8080`:
+
+- `http://localhost:8080/` → `/events` (sự kiện đang bán) → `/events/{slug}` → "Mua vé" → `/waiting?return=/checkout/{slug}` → `/checkout/{slug}` tạo đơn (`POST /v1/me/orders` kèm admission).
+- Đăng nhập ở `/login?next=` bằng OTP. Với `OTP_MODE=log`, mã in trong log api (`"msg":"otp issued"`) hoặc lấy qua `curl -s 'localhost:4020/dev/otp/last?destination=0912345678' | jq .code`. Trang chờ chưa đăng nhập tự chuyển sang `/login?next=/waiting?...`.
+- `pnpm dev` chạy `pnpm db:seed` (migrate + dữ liệu mẫu: 2 sự kiện ON_SALE, 1 PUBLISHED) và `pnpm pages:build` (build `apps/waiting-page` + `apps/web`, nginx mount `dist/`). Sửa giao diện thì chạy lại `pnpm pages:build`.
+- `pages:build` đặt `VITE_DEV_TOKEN_FRAGMENT=1`: chỉ bản dev/e2e của trang chờ nhận token qua `/waiting#token=<jwt>` (e2e dùng với `POST /dev/token`). Bản build production (`pnpm build`) bỏ qua fragment này (chống gắn phiên của người khác) nhưng vẫn xoá nó khỏi URL. `localhost:4020/dev/login` vẫn còn nhưng không còn là đường đăng nhập của trang chờ.
 
 ## 4. Đọc số liệu `live()`
 

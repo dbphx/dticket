@@ -17,6 +17,7 @@
   --stub: #fbf8f1;
   --stub-ink: #1d2420;
   --danger: #b3261e;
+  --danger-ink: #ffffff; /* text on --danger: 6.5:1 */
   --warn: #9a5a00;
   --focus: #0f6b55;
   --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
@@ -27,7 +28,7 @@
   :root {
     --bg: #0d1311; --bg-glow: #13201b; --card: #161e1b; --fg: #e5ece8; --muted: #98a7a0; --line: #26312d;
     --accent: #45c39d; --accent-ink: #06231a; --accent-soft: #173229; --board: #080c0b; --board-ink: #b9c6c0;
-    --led: #ffb627; --stub: #ece6d8; --stub-ink: #1d2420; --danger: #ff8a80; --warn: #f0a346; --focus: #6fdcb9;
+    --led: #ffb627; --stub: #ece6d8; --stub-ink: #1d2420; --danger: #ff8a80; --danger-ink: #2b0a07; --warn: #f0a346; --focus: #6fdcb9;
     color-scheme: dark;
   }
 }
@@ -127,17 +128,17 @@ button:active, .btn:active { transform: translateY(1px); }
 .secondary:hover { color: var(--fg); border-color: var(--muted); }
 .linkish { background: none; border: 0; padding: 4px 0; color: var(--accent); text-decoration: underline; text-underline-offset: 3px; font-weight: 500; }
 .linkish:disabled { color: var(--muted); text-decoration: none; cursor: default; }
-button:disabled { opacity: .6; cursor: progress; }
-.linkish:disabled { opacity: 1; cursor: default; }
-.btn[aria-disabled="true"] { background: var(--line); color: var(--muted); pointer-events: none; }
+button:disabled { cursor: progress; }
+/* busy: lighter fill, text keeps >= 4.5:1 (4.7 light, 5.8 dark); no opacity, which dropped it to 2.8 */
+.primary:disabled { background: color-mix(in srgb, var(--accent) 85%, var(--card)); }
+.linkish:disabled { cursor: default; }
+.btn[aria-disabled="true"] { background: var(--line); color: var(--fg); pointer-events: none; } /* informative ("Chưa mở bán"): 12:1 */
 :focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
 
 /* notices */
 .error { color: var(--danger); font-weight: 600; }
-.message { padding: 12px 14px; border-radius: 10px; background: var(--accent-soft); font-size: .95rem; }
 .badge { font-size: .72rem; font-weight: 700; padding: 2px 9px; border-radius: 99px; background: var(--accent-soft); color: var(--accent); white-space: nowrap; letter-spacing: .02em; }
-.badge.soldout { background: var(--danger); color: #fff; }
-.badge.soon { background: color-mix(in srgb, var(--warn) 15%, transparent); color: var(--warn); }
+.badge.soldout { background: var(--danger); color: var(--danger-ink); } /* 6.5:1 light, 8.0:1 dark */
 
 /* events list: each event is a ticket, the date on the board, the details on the stub */
 .page-head { margin: 28px 0 0; display: flex; flex-direction: column; gap: 6px; }
@@ -198,9 +199,6 @@ button:disabled { opacity: .6; cursor: progress; }
 }
 .note { font-size: .85rem; color: var(--muted); }
 
-/* skeleton while loading */
-.skeleton { height: 1em; border-radius: 6px; background: linear-gradient(90deg, var(--line), var(--accent-soft), var(--line)); background-size: 200% 100%; animation: shimmer 1.4s linear infinite; }
-@keyframes shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
 
 .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 [hidden] { display: none !important; }

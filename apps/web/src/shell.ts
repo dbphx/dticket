@@ -1,4 +1,5 @@
 // What every page shares: strings, the api client on this tab's storage, the top bar.
+import { clearBuyerState } from './admission.js';
 import { Api } from './api.js';
 import { pickStrings, type Strings } from './i18n.js';
 import { loginUrl } from './nav.js';
@@ -32,22 +33,29 @@ export function shell(page: 'login' | 'events' | 'event' | 'checkout', title: st
   document.title = `${title} — dticket`;
 
   const nav = $('nav');
-  nav.replaceChildren();
-  const events = el('a', { href: '/events', text: t.nav.events });
-  if (page === 'events') events.setAttribute('aria-current', 'page');
-  nav.append(events);
-  if (page !== 'login') {
+  const renderNav = () => {
+    nav.replaceChildren();
+    const events = el('a', { href: '/events', text: t.nav.events });
+    if (page === 'events') events.setAttribute('aria-current', 'page');
+    nav.append(events);
+    if (page === 'login') return;
     if (api.token()) {
       const out = el('button', { type: 'button', id: 'logout', text: t.nav.logout });
       out.addEventListener('click', async () => {
         out.setAttribute('disabled', '');
         await api.logout();
+        clearBuyerState(storage);
         location.assign('/events');
       });
       nav.append(out);
     } else {
       nav.append(el('a', { href: loginUrl(location.pathname + location.search), id: 'login-link', text: t.nav.login }));
     }
+  };
+  renderNav();
+  // signed in through the refresh cookie only (new tab): show it once the silent refresh succeeds
+  if (page !== 'login' && !api.token()) {
+    api.refresh().then((ok) => { if (ok) renderNav(); }, () => {});
   }
   return { t, api, storage };
 }

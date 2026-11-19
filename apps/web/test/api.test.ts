@@ -90,6 +90,27 @@ describe('Api', () => {
     expect(s.getItem(ACCESS_KEY)).toBeNull();
   });
 
+  it('a refresh that fails on the network or with 5xx keeps the token and surfaces the error (not signed out)', async () => {
+    for (const fail of [new TypeError('offline'), json(502, { error: { code: 'INTERNAL' } })]) {
+      const s = memoryStorage();
+      s.setItem(ACCESS_KEY, 'old');
+      const f = fake(json(401, { error: { code: 'UNAUTHENTICATED' } }), fail);
+      const api = new Api({ storage: s, fetch: f.fn });
+      const e = (await api.call('GET', '/x', { auth: true }).catch((x: unknown) => x)) as ApiError;
+      expect(e).toBeInstanceOf(ApiError);
+      expect(e.code).not.toBe('UNAUTHENTICATED');
+      expect(['NETWORK', 'INTERNAL']).toContain(e.code);
+      expect(s.getItem(ACCESS_KEY)).toBe('old');
+    }
+  });
+
+  it('refresh(): false only on 401, throws on network errors', async () => {
+    const f = fake(json(401, { error: { code: 'REFRESH_INVALID' } }), new TypeError('offline'));
+    const api = new Api({ storage: memoryStorage(), fetch: f.fn });
+    await expect(api.refresh()).resolves.toBe(false);
+    await expect(api.refresh()).rejects.toMatchObject({ code: 'NETWORK' });
+  });
+
   it('no token yet: tries the refresh cookie first', async () => {
     const s = memoryStorage();
     const f = fake(json(200, { accessToken: 'fresh' }), json(200, { ok: 1 }));

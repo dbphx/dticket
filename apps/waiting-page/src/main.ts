@@ -4,7 +4,7 @@ import { ServerClock } from './clock.js';
 import { pickStrings } from './i18n.js';
 import { GenWatcher, QueueClient, TICKET_KEY, WrApiError } from './queue-client.js';
 import {
-  ACCESS_KEY, ADMISSION_KEY, loginTarget, memoryStorage, purgeExpiredAdmission, safeReturn, sdel, sget, sset, tokenSubject,
+  ACCESS_KEY, ADMISSION_KEY, handoffToken, loginTarget, memoryStorage, purgeExpiredAdmission, safeReturn, sdel, sget, sset, tokenSubject,
 } from './session.js';
 import type { StatusJson } from './types.js';
 import { Ui } from './ui.js';
@@ -38,19 +38,18 @@ try {
 }
 purgeExpiredAdmission(session, Date.now());
 
+/** Dev/e2e builds only (`pnpm pages:build` sets it): accept the `#token=` hand-off. */
+const DEV_TOKEN_FRAGMENT = import.meta.env.VITE_DEV_TOKEN_FRAGMENT === '1';
+
 /**
- * Ruling 2: the token lives in sessionStorage only (ACCESS_KEY, written by the web /login page). A `#token=`
- * fragment (dev hand-off, e2e) is still taken once and moved there.
+ * Ruling 2: the token lives in sessionStorage only (ACCESS_KEY, written by the web /login page). In dev
+ * builds a `#token=` fragment is taken once and moved there; any build strips it from the URL.
  */
 function takeToken(): string | null {
-  const h = location.hash.startsWith('#') ? location.hash.slice(1) : '';
-  const fromHash = h ? new URLSearchParams(h).get('token') : null;
-  if (fromHash) {
-    sset(session, ACCESS_KEY, fromHash);
-    history.replaceState(history.state, '', location.pathname + location.search);
-    return fromHash;
-  }
-  return sget(session, ACCESS_KEY);
+  const { token: fromHash, strip } = handoffToken(location.hash, DEV_TOKEN_FRAGMENT);
+  if (strip) history.replaceState(history.state, '', location.pathname + location.search);
+  if (fromHash) sset(session, ACCESS_KEY, fromHash);
+  return fromHash ?? sget(session, ACCESS_KEY);
 }
 
 let token = takeToken();

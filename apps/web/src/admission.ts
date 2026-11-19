@@ -49,3 +49,18 @@ export function readOrder(s: Storage, slug: string): StoredOrder | null {
     return null;
   }
 }
+
+/** Logout: nothing of this account's purchase state stays in the tab for the next one. */
+export function clearBuyerState(s: Storage): void {
+  sdel(s, ADMISSION_KEY);
+  const keys: string[] = [];
+  try {
+    for (let i = 0; i < s.length; i++) {
+      const k = s.key(i);
+      if (k?.startsWith(ORDER_PREFIX)) keys.push(k);
+    }
+  } catch {
+    // storage unavailable: nothing stored either
+  }
+  for (const k of keys) sdel(s, k);
+}

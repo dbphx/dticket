@@ -6,6 +6,18 @@ export const ADMISSION_KEY = 'dt_wr_admission';
 /** No `return`: the buyer web's events list (apps/web; it replaced the demo checkout). */
 export const DEFAULT_RETURN = '/events';
 
+/**
+ * The `#token=` hand-off (dev / e2e only). `allow` is the build flag VITE_DEV_TOKEN_FRAGMENT=1: a production
+ * build never takes a token from the URL (a crafted link would sign the victim into someone else's account),
+ * but it still strips the fragment so the token does not linger in the address bar or history.
+ */
+export function handoffToken(hash: string, allow: boolean): { token: string | null; strip: boolean } {
+  const h = hash.startsWith('#') ? hash.slice(1) : hash;
+  const t = h ? new URLSearchParams(h).get('token') : null;
+  if (!t) return { token: null, strip: false };
+  return { token: allow ? t : null, strip: true };
+}
+
 /** The web login page (`/login?next=`), coming back to this waiting page URL (path + query, same origin). */
 export function loginTarget(loginUrl: string, pathname: string, search: string): string {
   return `${loginUrl}?next=${encodeURIComponent(pathname + search)}`;

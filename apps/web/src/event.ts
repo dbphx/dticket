@@ -92,7 +92,8 @@ async function load(): Promise<void> {
     render(r.data);
   } catch (e) {
     if (e instanceof ApiError && e.status === 404) return notFound();
-    $('title').textContent = t.event.notFound;
+    document.title = `${t.event.loadFailed} — dticket`;
+    $('title').textContent = t.event.loadFailed;
     const err = $('error');
     err.textContent = errorMessage(t, e);
     err.hidden = false;

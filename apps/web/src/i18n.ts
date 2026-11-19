@@ -5,7 +5,6 @@ type D = Record<string, unknown>;
 
 export interface Strings {
   lang: 'vi' | 'en';
-  brand: string;
   nav: { events: string; login: string; logout: string };
   login: {
     title: string;
@@ -34,7 +33,6 @@ export interface Strings {
     empty: string;
     from: (price: string) => string;
     onSale: string;
-    open: string;
   };
   event: {
     back: string;
@@ -50,6 +48,7 @@ export interface Strings {
     soldOutAll: string;
     about: string;
     notFound: string;
+    loadFailed: string;
     notFoundLead: string;
     seeOthers: string;
     queueNote: string;
@@ -71,7 +70,6 @@ export interface Strings {
   errors: Record<string, (d: D, retryAfterS: number | null) => string>;
   network: string;
   generic: (ref: string) => string;
-  wait: (s: number) => string;
 }
 
 function waitVi(s: number): string {
@@ -92,7 +90,6 @@ const queueEn = () => 'This event is busy: please go through the waiting room.';
 
 export const VI: Strings = {
   lang: 'vi',
-  brand: 'dticket',
   nav: { events: 'Sự kiện', login: 'Đăng nhập', logout: 'Đăng xuất' },
   login: {
     title: 'Đăng nhập',
@@ -121,7 +118,6 @@ export const VI: Strings = {
     empty: 'Hiện chưa có sự kiện nào đang mở bán.',
     from: (p) => `Từ ${p}`,
     onSale: 'Đang bán',
-    open: 'Xem',
   },
   event: {
     back: '← Tất cả sự kiện',
@@ -137,6 +133,7 @@ export const VI: Strings = {
     soldOutAll: 'Đã bán hết',
     about: 'Giới thiệu',
     notFound: 'Không tìm thấy sự kiện',
+    loadFailed: 'Không tải được sự kiện',
     notFoundLead: 'Sự kiện đã bị gỡ hoặc chưa được công bố.',
     seeOthers: 'Xem các sự kiện khác',
     queueNote: 'Khi đông người, bạn sẽ vào phòng chờ trước khi mua.',
@@ -173,12 +170,10 @@ export const VI: Strings = {
   },
   network: 'Mất kết nối. Kiểm tra mạng rồi thử lại.',
   generic: (ref) => `Đã có lỗi xảy ra. Mã tham chiếu: ${ref}.`,
-  wait: waitVi,
 };
 
 export const EN: Strings = {
   lang: 'en',
-  brand: 'dticket',
   nav: { events: 'Events', login: 'Sign in', logout: 'Sign out' },
   login: {
     title: 'Sign in',
@@ -207,7 +202,6 @@ export const EN: Strings = {
     empty: 'No events are on sale right now.',
     from: (p) => `From ${p}`,
     onSale: 'On sale',
-    open: 'View',
   },
   event: {
     back: '← All events',
@@ -223,6 +217,7 @@ export const EN: Strings = {
     soldOutAll: 'Sold out',
     about: 'About',
     notFound: 'Event not found',
+    loadFailed: 'Could not load the event',
     notFoundLead: 'This event was removed or is not published yet.',
     seeOthers: 'See other events',
     queueNote: 'When it is busy you go through the waiting room first.',
@@ -260,7 +255,6 @@ export const EN: Strings = {
   },
   network: 'Connection lost. Check your network and try again.',
   generic: (ref) => `Something went wrong. Reference: ${ref}.`,
-  wait: waitEn,
 };
 
 export function pickStrings(language: string | undefined | null): Strings {

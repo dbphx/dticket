@@ -61,7 +61,11 @@ export class Api {
     sdel(this.storage, ACCESS_KEY);
   }
 
-  /** POST /v1/auth/refresh with the dt_rt cookie; one request at a time. True when a new token was stored. */
+  /**
+   * POST /v1/auth/refresh with the dt_rt cookie; one request at a time. True when a new token was stored,
+   * false when the api says the session is gone (401). Network errors and 5xx are thrown: the buyer is not
+   * signed out by a blip, the caller shows an error and keeps the current token.
+   */
   refresh(): Promise<boolean> {
     this.inflight ??= (async () => {
       try {
@@ -70,8 +74,9 @@ export class Api {
         if (!t) return false;
         this.setToken(t);
         return true;
-      } catch {
-        return false;
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 401) return false;
+        throw e;
       } finally {
         this.inflight = null;
       }

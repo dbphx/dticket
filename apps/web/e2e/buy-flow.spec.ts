@@ -38,7 +38,8 @@ test('buy flow: OTP login → events → event → Mua vé → waiting room → 
   await expect(page.locator('#resend')).toBeDisabled();
   const otp = await lastOtp(phone);
   expect(otp.code).toMatch(/^\d{6}$/);
-  await code.fill(otp.code); // 6 digits submit by themselves
+  // pasted with a space, as SMS apps format it: non-digits are dropped, then 6 digits submit by themselves
+  await code.fill(`${otp.code.slice(0, 3)} ${otp.code.slice(3)}`);
 
   // 2. events on sale: the 2 seeded
   await page.waitForURL((u) => u.pathname === '/events');
@@ -87,6 +88,16 @@ test('buy flow: OTP login → events → event → Mua vé → waiting room → 
   await page.reload();
   await expect(page.locator('#order-id')).toHaveText(shown!);
   expect(orders).toHaveLength(1);
+
+  // a new tab has no access token but the dt_rt cookie: the nav shows "Đăng xuất" after the silent refresh
+  const tab = await page.context().newPage();
+  await tab.goto('/events');
+  await expect(tab.locator('#logout')).toBeVisible();
+  // logout clears this tab's purchase state (order memo, admission)
+  await page.locator('#logout').click();
+  await page.waitForURL((u) => u.pathname === '/events');
+  expect(await page.evaluate(() => Object.keys(sessionStorage).filter((k) => k.startsWith('dt_order:') || k === 'dt_wr_admission' || k === 'dt_access'))).toEqual([]);
+  await tab.close();
 });
 
 test('signed out: /checkout/{slug} → /login?next=; / → /events; unknown event → not found', async ({ page }) => {

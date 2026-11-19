@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ADMISSION_KEY, DEFAULT_RETURN, loginTarget, memoryStorage, purgeExpiredAdmission, readAdmission, safeReturn, sget, sset, takeAdmission, tokenSubject } from '../src/session.js';
+import { ADMISSION_KEY, DEFAULT_RETURN, handoffToken, loginTarget, memoryStorage, purgeExpiredAdmission, readAdmission, safeReturn, sget, sset, takeAdmission, tokenSubject } from '../src/session.js';
 
 const O = 'http://localhost:8080';
 const DEF = `${O}${DEFAULT_RETURN}`;
@@ -98,5 +98,19 @@ describe('loginTarget (web /login?next=, Plan 2 Task 6)', () => {
     expect(loginTarget('/login', '/waiting', '?return=/checkout/abc&fastgen=1'))
       .toBe('/login?next=%2Fwaiting%3Freturn%3D%2Fcheckout%2Fabc%26fastgen%3D1');
     expect(loginTarget('/login', '/waiting', '')).toBe('/login?next=%2Fwaiting');
+  });
+});
+
+describe('handoffToken (#token= fragment, dev/e2e only: VITE_DEV_TOKEN_FRAGMENT=1)', () => {
+  it('dev build: takes the token and strips the fragment', () => {
+    expect(handoffToken('#token=abc.def', true)).toEqual({ token: 'abc.def', strip: true });
+  });
+  it('production build: ignores the token (no login fixation) but still strips it from the URL', () => {
+    expect(handoffToken('#token=abc.def', false)).toEqual({ token: null, strip: true });
+  });
+  it('no token in the fragment: nothing to take or strip', () => {
+    expect(handoffToken('', true)).toEqual({ token: null, strip: false });
+    expect(handoffToken('#', false)).toEqual({ token: null, strip: false });
+    expect(handoffToken('#other=1', true)).toEqual({ token: null, strip: false });
   });
 });

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ADMISSION_KEY, putBackAdmission, readAdmission, readOrder, saveOrder, takeAdmission } from '../src/admission.js';
+import { ADMISSION_KEY, clearBuyerState, putBackAdmission, readAdmission, readOrder, saveOrder, takeAdmission } from '../src/admission.js';
 import { memoryStorage } from '../src/storage.js';
 
 const NOW = Date.parse('2026-11-18T10:00:00Z');
@@ -44,5 +44,20 @@ describe('order memo per event (a reload shows the order instead of posting agai
     expect(readOrder(s, 'b')).toBeNull();
     s.setItem('dt_order:c', '{bad');
     expect(readOrder(s, 'c')).toBeNull();
+  });
+});
+
+describe('clearBuyerState (logout)', () => {
+  it('drops the admission and every order memo, keeps the rest', () => {
+    const s = memoryStorage();
+    s.setItem(ADMISSION_KEY, live);
+    saveOrder(s, 'a', { orderId: 'o1', status: 'PENDING_PAYMENT' });
+    saveOrder(s, 'b', { orderId: 'o2', status: 'PENDING_PAYMENT' });
+    s.setItem('other', 'x');
+    clearBuyerState(s);
+    expect(s.getItem(ADMISSION_KEY)).toBeNull();
+    expect(readOrder(s, 'a')).toBeNull();
+    expect(readOrder(s, 'b')).toBeNull();
+    expect(s.getItem('other')).toBe('x');
   });
 });
