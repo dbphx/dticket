@@ -120,9 +120,8 @@ function sh(cmd: string, args: string[]): string {
 }
 
 /**
- * The queue controller's processes. Go queue (`pnpm dev` today): the `backend/bin/queue` process that is
- * not the queue-http listener on :3000. TS queue: tsx wrapper + node child running from apps/queue that
- * are neither the listener nor its tsx parent. (macOS hides other processes' environment, so WR_ROLE
+ * The queue controller's processes (`pnpm dev`): the `backend/bin/queue` process that is not the
+ * queue-http listener on :3000. (macOS hides other processes' environment, so WR_ROLE
  * cannot be read from `ps`.)
  */
 export function controllerPids(): number[] {
@@ -130,20 +129,13 @@ export function controllerPids(): number[] {
   if (!httpPid) throw new Error('queue-http is not listening on :3000');
   const rows = sh('ps', ['-axww', '-o', 'pid=,ppid=,command=']).split('\n')
     .map((l) => l.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/)).filter((m): m is RegExpMatchArray => !!m)
-    .map((m) => ({ pid: Number(m[1]), ppid: Number(m[2]), cmd: m[3]! }));
-  const httpParent = rows.find((r) => r.pid === httpPid)?.ppid;
+    .map((m) => ({ pid: Number(m[1]), cmd: m[3]! }));
   // the executable itself (not the shell / concurrently command lines that mention it)
   const goPids = rows
     .filter((r) => r.pid !== httpPid && /(^|\/)backend\/bin\/queue$/.test(r.cmd.split(/\s+/)[0]!))
     .map((r) => r.pid);
-  if (goPids.length > 0) return goPids;
-  const queueDir = `${REPO_ROOT}apps/queue`.replace(/\/$/, '');
-  const pids = rows
-    .filter((r) => /node/.test(r.cmd) && /tsx/.test(r.cmd) && r.pid !== httpPid && r.pid !== httpParent)
-    .filter((r) => sh('lsof', ['-a', '-p', String(r.pid), '-d', 'cwd', '-Fn']).split('\n').includes(`n${queueDir}`))
-    .map((r) => r.pid);
-  if (pids.length === 0) throw new Error('queue controller process not found (is `pnpm dev` running?)');
-  return pids;
+  if (goPids.length === 0) throw new Error('queue controller process not found (is `pnpm dev` running?)');
+  return goPids;
 }
 
 /**

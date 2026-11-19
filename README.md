@@ -10,6 +10,12 @@ Ticketing with a virtual waiting room. Backend in Go (`backend/`: `cmd/queue`, `
   binaries on the host. Stop with Ctrl-C, then `docker compose --profile dev down`.
 - `pnpm load:stack` / `pnpm load:stop`: the load-test stack (`tools/loadtest/wr/README.md`).
 
+## Tests
+
+- Go: `cd backend && make test` (unit), `make test-int` (testcontainers, OrbStack), `make lint` (`go vet`).
+- Frontends: `pnpm build`, `pnpm test` (vitest in `apps/web`, `apps/waiting-page`).
+- E2E: `pnpm e2e` (Playwright) against a running `pnpm dev`.
+
 ## Compose (whole stack in containers)
 
 ```bash

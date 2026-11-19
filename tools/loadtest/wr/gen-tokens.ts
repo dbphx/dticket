@@ -1,5 +1,5 @@
 // Buyer access tokens for the k6 scenarios: N calls to POST /dev/token (the Go api identity on :4020 with
-// IDENTITY_DEV=1, or tools/mock-identity on :4010 for WR_API_IMPL=ts: set IDENTITY_URL), in parallel, each
+// IDENTITY_DEV=1; IDENTITY_URL overrides), in parallel, each
 // with a fresh uuidv7 customerId and phoneVerified=true. Writes tools/loadtest/wr/tokens.json (gitignored)
 // as [{ "c": customerId, "t": accessToken }]; k6 loads it with SharedArray.
 //

@@ -36,7 +36,7 @@ TOKENS="${TOKENS:-$def_tokens}"
 mkdir -p "$RES"
 run="$name-$(date +%Y%m%d-%H%M%S)${RUN_TAG:+-$RUN_TAG}"
 echo "== run $run (tokens $TOKENS)"
-# token issuer of the running stack (run-stack.sh: Go api :4020, or mock-identity :4010 for WR_API_IMPL=ts)
+# token issuer of the running stack (run-stack.sh: the Go api :4020)
 if [[ -z "${IDENTITY_URL:-}" && -f "$WR/.stack/env" ]]; then IDENTITY_URL="$(sed -n 's/^IDENTITY_URL=//p' "$WR/.stack/env")"; fi
 (cd "$ROOT" && IDENTITY_URL="${IDENTITY_URL:-http://127.0.0.1:4020}" npx tsx "$WR/gen-tokens.ts" "$TOKENS") || exit 1
 

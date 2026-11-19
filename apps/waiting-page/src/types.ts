@@ -1,4 +1,4 @@
-// Wire shapes of the queue API (spec 06 §7.1–7.5; apps/queue/src/http/*).
+// Wire shapes of the queue API (spec 06 §7.1–7.5; backend/internal/wr/httpapi).
 
 export type WrState = 'OFF' | 'PREQUEUE' | 'OPENING' | 'ACTIVE' | 'PAUSED' | 'DRAINING' | 'RECOVERING';
 export type EntryStatus = 'PRE' | 'WAITING' | 'ADMITTED' | 'USED_UP' | 'ABANDONED' | 'EXPIRED' | 'REVOKED';
