@@ -326,3 +326,83 @@ Lượt `hold-abuse-20261118-164235-go-api`. loadavg trước lượt **10,5** (
 Đề xuất (không làm trong GO-API-3): đo lại trên Linux/staging. Nếu số 503 "chậm" và 429 sau 503 còn cao, cân nhắc nới `RedisTimeout` của van 2, hoặc trả 429 có `retryAfterMs` đúng thay vì 503 khi lệnh Lua bị bỏ chờ đã commit.
 
 Kết quả thô: `tools/loadtest/wr/results/hold-abuse-20261118-164235-go-api.*` (gitignored, như các lượt khác). Log api của lượt được lưu ở scratchpad của phiên, không commit.
+
+## 8. Toàn bộ Go: queue + api + identity (GO-API-8, 2026-11-19)
+
+Backend TS đã bị xoá (commit `GO-API-8 chore`). Bench stack giờ chỉ còn binary Go: `queue` (http :3000, :3001 và controller), `api` :4020 (identity phát token người mua, catalog, orders, van 2). Không còn `WR_QUEUE_IMPL` / `WR_API_IMPL`. Cùng kịch bản, cùng tham số như mục 5 (`RUN_TAG=go-all…`).
+
+> **Đọc trước: lượt đo này không dùng được để so hiệu năng.** Máy rất bận suốt buổi: Chrome và `BTLEServer` chiếm nhiều nhân, loadavg 1 phút từ 10 lên 83 ngay trong lượt chạy. Quy tắc là chờ tối đa 5 phút cho tới khi load 1 phút ≤ 20, quá thì vẫn chạy và đánh dấu nhiễu. Ba lượt đầu chạy khi load còn > 20. Các lượt sau bắt đầu dưới 20 nhưng lên 30–83 trong lúc chạy. Khoảng 15:11 OrbStack/docker bị treo: k6 của `hold-abuse` ngừng ghi kết quả và `docker ps` / `docker stats` không trả lời. Lượt đó bị huỷ, còn `brake` và `redis-failover` **không chạy**. Ngân sách ~90 phút đã hết.
+
+### 8.1 Kết quả theo kịch bản
+
+| Kịch bản | TS (2026-11-16) | queue Go + api-stub TS (2026-11-17) | **Toàn bộ Go (2026-11-19)** | loadavg 1 phút đầu → cuối | Ghi chú |
+|---|---|---|---|---|---|
+| `prequeue-storm` 5k | PASS | PASS | **PASS** | 61,8 → 27,1 (nhiễu) | join p95 12,5 / 9,2 / **26,3** ms |
+| `prequeue-storm` 50k | PASS | PASS | **FAIL** | 28,0 → 56,8 (nhiễu) | 105 × 503 (0,22 %) và **29 join PRE không có trong PG** (8.3) |
+| `open` 5k | PASS | PASS | **PASS** (kiểm tra PG), k6 `wr_5xx` trượt | 24,1 → 40,7 (nhiễu) | 689 join 502 nginx `no live upstreams` |
+| `open` 20k | PASS | PASS | **PASS** (kiểm tra PG), k6 `wr_5xx` và `wr_pre_no_seq` trượt | 18,7 → 30,8 | 4.732 `/me` + 27 join 502 nginx |
+| `steady` 5k | PASS | PASS | **FAIL** (dữ liệu `/status` cũ nhất 28,7 s, ngưỡng 3 s) | 15,1 → **82,0** | origin max 3,7 req/s (đạt, < 50) |
+| `redeem-spike` | FAIL | FAIL (chỉ threshold k6) | **FAIL** (cả kiểm tra PG) | 17,0 → **83,5** | pha 70 đầu chỉ 64,95/s (7,2 %), cửa sổ 10 s 14,1 %; pha 300 đúng 300,0/s |
+| `hold-abuse` | FAIL | FAIL; api Go (mục 7): **PASS** gate B1 | **huỷ**, không có kết quả | 10,6 → (docker treo) | |
+| `brake` | PASS | PASS | **không chạy** | — | |
+| `redis-failover` | PASS | PASS (G1 đã sửa, 6.1) | **không chạy** | — | |
+
+### 8.2 Độ trễ (ms, k6: p50 / p95 / p99)
+
+| Kịch bản | Endpoint | TS | Go + api-stub TS | Toàn bộ Go |
+|---|---|---|---|---|
+| storm 5k | join | 6,2 / 12,5 / 19,9 | 4,4 / 9,2 / 15,7 | 5,1 / 26,3 / 193,1 |
+| storm 50k | join | 2,1 / 7,0 / 15,9 | 1,8 / 13,7 / 184,4 | 4,3 / 254,2 / 895,2 |
+| open 5k | `/me` | 3,4 / 11,3 / 21,8 | 2,5 / 11,9 / 24,5 | 4,2 / 25,9 / 69,0 |
+| open 20k | `/me` | 2,2 / 11,1 / 31,7 | 2,0 / 8,9 / 25,7 | 7,6 / 534 / 1.051 |
+| open 20k | join | 3,0 / 14,8 / 46,7 | 2,3 / 19,4 / 203,1 | 6,2 / 81,1 / 595 |
+| steady 5k | `/status` | 0,57 / 3,6 / 25,5 | 0,82 / 6,2 / 19,9 | 53 / 1.086 / 4.568 |
+| redeem-spike | redeem | 770 / 5.354 / 7.529 | 579 / 2.372 / 3.331 | 856 / 3.616 / 7.824 |
+| redeem-spike | join | 1.030 / 3.958 / 6.876 | 760 / 2.521 / 6.023 | 947 / 10.793 / 26.854 |
+
+Đuôi độ trễ xấu đi rõ, nhưng CPU của chính các process queue lại **thấp** (8.4). Ví dụ ở `steady`, queue-http dùng p95 5 % CPU, trong khi `/status` có p50 53 ms (lượt trước 0,8 ms) và nginx là container phải làm việc. Request chủ yếu được trả từ cache nginx, không tới queue. Độ trễ tăng vì k6, nginx và đường mạng OrbStack không có đủ CPU, không phải vì queue chậm. `redeem-spike` có 1.488 request timeout ở phía k6 (status 0), cộng 15 × 503, ra 1.503 lần "5xx" theo k6.
+
+### 8.3 Kiểm tra tính đúng
+
+| Kiểm tra | Kết quả toàn bộ Go |
+|---|---|
+| storm 5k: mọi join PRE có trong PG | PASS 5.001 / 5.001, batch PG trễ tối đa 997 ms |
+| storm 50k: mọi join PRE có trong PG | **FAIL: k6 47.032 join PRE (Redis `preCount` cũng 47.032), PG 47.003. Thiếu 29 dòng** (đếm lại PG sau lượt: vẫn 47.003) |
+| open 5k / 20k: mọi người nhóm trước có seq, không trùng | PASS 4.352 / 20.164, `pgStillPre` 0 |
+| open 5k / 20k: seq nhóm trước < seq người sau | PASS (`preOutsideBatch` 0, `postInsideBatch` 0) |
+| open: ACTIVE ≤ 5 s sau `open` | PASS 2.598 / 2.155 ms (lượt trước 908 / 1.782 ms) |
+| redeem-spike: `brakeFactor` giữ 1 | PASS |
+| redeem-spike: admission/s ±5 % (PG) | FAIL ở pha 70 đầu (64,95/s); pha 300 và pha 70 cuối đạt (0 %) |
+| failover: không ai mất chỗ, không trùng | không đo lần này (lượt 2026-11-18 ở 6.1 đạt) |
+
+**29 dòng thiếu ở storm 50k là điểm mới, chưa rõ nguyên nhân (G6, cần điều tra).**
+
+- Khoảng 14:39:56–57, cả hai queue-http cùng lúc gặp `TicketWriter flush failed: timeout: context deadline exceeded` (deadline PG 3 s), `flags: batch write failed; dropped` và 82 dòng `redis unavailable … i/o timeout`. Ngay sau đó, ở giây 07:39:58 UTC, 105 join trả 503.
+- `TicketWriter` đọc trong code thì không làm mất dòng: lô lỗi được `restore` lại và lần flush sau ghi lại; câu upsert không lọc dòng PRE mới. Vì vậy chưa giải thích được 29 dòng thiếu.
+- Một giả thuyết: một số join đã commit trong Redis nhưng phản hồi Lua bị timeout, nên trả 503 và không vào hàng ghi. Giả thuyết này **không** khớp với `preCount` bằng đúng số join 200 của k6.
+- Entry Redis của session đã bị xoá ở lượt sau, nên không đối chiếu được từng khách.
+- Lượt Go + api-stub (2026-11-17) đạt 49.838 / 49.838.
+
+### 8.4 Tài nguyên (`ps`: CPU % p50 / p95 / max · RSS max MiB)
+
+| Kịch bản | queue-http :3000 | queue-http :3001 | controller | api |
+|---|---|---|---|---|
+| storm 5k | 2,2 / 2,8 / 3,1 · 27 | 1,9 / 2,6 / 2,8 · 25 | 0 / 0,4 / 0,4 · 19 | ~0 · 15 |
+| storm 50k | 12,3 / 14,8 / 15,1 · 43 | 12,3 / 14,6 / 15,6 · 40 | 0 / 0,2 / 0,3 · 18 | ~0 · 17 |
+| open 5k | 4,0 / 7,8 / 8,0 · 34 | 3,8 / 7,6 / 7,8 · 33 | 0,1 / 1,4 / 10,2 · 22 | ~0 · 22 |
+| open 20k | 8,6 / 16,0 / 19,7 · 55 | 8,6 / 15,3 / 32,7 · 40 | 0 / 1,2 / 2,5 · 20 | ~0 · 9 |
+| steady 5k | 0,2 / 5,2 / 5,8 · 33 | 0 / 5,0 / 5,1 · 32 | 0,2 / 0,9 / 1,3 · 19 | ~0 · 11 |
+| redeem-spike | 14,2 / 27,8 / 29,0 · 124 | 13,5 / 33,9 / 40,8 · 116 | 0,2 / 2,6 / 3,8 · 39 | ~0 · 10 |
+
+- RSS và CPU của queue nằm trong cùng khoảng với lượt Go + api-stub ở mục 2. Ví dụ RSS max 24 / 39 / 149 MiB ở storm 5k / 50k / spike; lần này 27 / 43 / 124 MiB.
+- Ở các kịch bản này, api chỉ phục vụ `POST /dev/token` lúc sinh token trước mỗi lượt, nên CPU gần 0 và RSS 9–22 MiB.
+- Tải thật của api (van 2, đơn hàng) chỉ có ở `hold-abuse`, và lượt đó bị huỷ. Số đo api dưới tải vẫn là mục 7 (gate B1 PASS).
+
+### 8.5 Verdict
+
+- **Không kết luận được về hiệu năng từ lượt này.** Máy quá tải: loadavg 15–83 trong lượt, nginx trả 502 do proxy host-gateway của OrbStack (cùng kiểu đã thấy ở 6.1 và 6.2), cuối cùng docker treo. Ba kịch bản (`hold-abuse`, `brake`, `redis-failover`) không có kết quả. Các FAIL ở `steady` và `redeem-spike` đi kèm queue dùng ít CPU và k6 timeout, nên khớp với máy thiếu CPU hơn là queue chậm. Nhưng chừng đó chưa đủ để loại trừ nguyên nhân phía server.
+- **Tính đúng:** mọi kiểm tra tính đúng dựa trên PG của `open` 5k / 20k đều đạt. **Riêng storm 50k thiếu 29 dòng ticket trong PG cho join đã trả 200 PRE.** Đây là phát hiện thật, chưa có nguyên nhân (G6). Phải điều tra trước khi coi bản Go là thay thế hoàn toàn.
+- **Tài nguyên:** queue Go giữ mức RSS và CPU như lượt Go + api-stub. Không thấy dấu hiệu hồi quy do gộp identity/orders vào api Go.
+- **Đề xuất:** chạy lại đủ 7 kịch bản trên máy rảnh (đóng Chrome, khởi động lại OrbStack) hoặc trên Linux. Riêng `prequeue-storm` 50k chạy kèm đối chiếu khách Redis ↔ PG ngay sau lượt.
+
+Kết quả thô: `tools/loadtest/wr/results/*-20261119-*-go-all*` (gitignored): `prequeue-storm-…143157-go-all-5k`, `…143921-go-all-50k`, `open-…144657-go-all-5k`, `…145259-go-all-20k`, `steady-…145659-go-all-5k`, `redeem-spike-…150318-go-all`, `hold-abuse-…150924-go-all` (dở dang, không có analysis). Log service: `results/logs/` (bị lượt sau ghi đè).
