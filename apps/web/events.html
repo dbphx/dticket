@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f1513">
+  
+  <title>Sự kiện — dticket</title>
+  <link rel="stylesheet" href="/src/style.css">
+</head>
+<body>
+<div class="wrap wide">
+  <header class="top"><a class="logo" href="/events">d<b>ticket</b></a><nav class="nav" id="nav" aria-label="dticket"></nav></header>
+  <main aria-labelledby="title">
+    <div class="page-head">
+      <h1 id="title">Sự kiện đang mở bán</h1>
+      <p class="lead" id="lead">Chọn sự kiện để xem suất diễn và loại vé.</p>
+    </div>
+    <p class="muted empty" id="status" role="status">Đang tải…</p>
+    <ul class="event-list" id="list" aria-labelledby="title"></ul>
+  </main>
+</div>
+<script type="module" src="/src/events.ts"></script>
+</body>
+</html>

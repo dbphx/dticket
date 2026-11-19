@@ -1,0 +1,133 @@
+// Client for the dticket api on the same origin (nginx :8080 → api /v1/). The access token lives in this
+// tab's sessionStorage under the waiting page's key; the refresh token is the HttpOnly dt_rt cookie
+// (Path=/v1/auth), so a 401 is answered by one POST /v1/auth/refresh and one retry.
+import { sdel, sget, sset } from './storage.js';
+
+/** Same key as apps/waiting-page/src/session.ts ACCESS_KEY: the waiting page reads the token from here. */
+export const ACCESS_KEY = 'dt_access';
+
+export class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    readonly details: Record<string, unknown> = {},
+    readonly retryAfterS: number | null = null,
+  ) {
+    super(code);
+    this.name = 'ApiError';
+  }
+}
+
+export interface ApiOptions {
+  storage: Storage;
+  fetch?: typeof fetch;
+  base?: string;
+}
+
+export interface CallOptions {
+  auth?: boolean;
+  body?: unknown;
+  headers?: Record<string, string>;
+}
+
+export interface LoginAnswer {
+  accessToken: string;
+  expiresIn?: number;
+  customer?: { id: string };
+  isNewCustomer?: boolean;
+}
+
+export class Api {
+  private readonly storage: Storage;
+  private readonly f: typeof fetch;
+  private readonly base: string;
+  private inflight: Promise<boolean> | null = null;
+
+  constructor(o: ApiOptions) {
+    this.storage = o.storage;
+    this.f = o.fetch ?? ((...a) => globalThis.fetch(...a));
+    this.base = o.base ?? '';
+  }
+
+  token(): string | null {
+    return sget(this.storage, ACCESS_KEY);
+  }
+
+  setToken(t: string): void {
+    sset(this.storage, ACCESS_KEY, t);
+  }
+
+  clearToken(): void {
+    sdel(this.storage, ACCESS_KEY);
+  }
+
+  /** POST /v1/auth/refresh with the dt_rt cookie; one request at a time. True when a new token was stored. */
+  refresh(): Promise<boolean> {
+    this.inflight ??= (async () => {
+      try {
+        const r = await this.send('POST', '/v1/auth/refresh', {});
+        const t = (r.data as LoginAnswer | null)?.accessToken;
+        if (!t) return false;
+        this.setToken(t);
+        return true;
+      } catch {
+        return false;
+      } finally {
+        this.inflight = null;
+      }
+    })();
+    return this.inflight;
+  }
+
+  async call<T = unknown>(method: string, path: string, o: CallOptions = {}): Promise<{ status: number; data: T }> {
+    if (!o.auth) return this.send<T>(method, path, o);
+    if (!this.token() && !(await this.refresh())) throw new ApiError(401, 'UNAUTHENTICATED');
+    try {
+      return await this.send<T>(method, path, o, this.token());
+    } catch (e) {
+      if (!(e instanceof ApiError) || e.status !== 401) throw e;
+    }
+    if (!(await this.refresh())) {
+      this.clearToken();
+      throw new ApiError(401, 'UNAUTHENTICATED');
+    }
+    return this.send<T>(method, path, o, this.token());
+  }
+
+  async logout(): Promise<void> {
+    try {
+      await this.send('POST', '/v1/auth/logout', {});
+    } catch {
+      // the local token goes anyway
+    }
+    this.clearToken();
+  }
+
+  private async send<T>(method: string, path: string, o: CallOptions, bearer?: string | null): Promise<{ status: number; data: T }> {
+    const headers: Record<string, string> = { accept: 'application/json', ...o.headers };
+    if (bearer) headers.authorization = `Bearer ${bearer}`;
+    if (o.body !== undefined) headers['content-type'] = 'application/json';
+    let res: Response;
+    try {
+      res = await this.f(this.base + path, {
+        method, headers, credentials: 'same-origin',
+        body: o.body === undefined ? undefined : JSON.stringify(o.body),
+      });
+    } catch {
+      throw new ApiError(0, 'NETWORK');
+    }
+    const text = await res.text().catch(() => '');
+    let data: unknown = null;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      data = null;
+    }
+    if (res.ok) return { status: res.status, data: data as T };
+    const err = (data as { error?: { code?: unknown; details?: unknown } } | null)?.error;
+    const code = typeof err?.code === 'string' && err.code ? err.code : `HTTP_${res.status}`;
+    const details = err?.details && typeof err.details === 'object' ? err.details as Record<string, unknown> : {};
+    const ra = Number(res.headers.get('retry-after'));
+    throw new ApiError(res.status, code, details, Number.isFinite(ra) && ra > 0 ? ra : null);
+  }
+}

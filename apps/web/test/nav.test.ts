@@ -1,0 +1,60 @@
+import { describe, expect, it } from 'vitest';
+import { DEFAULT_NEXT, loginUrl, safeNext, slugFrom, waitingUrl } from '../src/nav.js';
+
+const O = 'http://localhost:8080';
+
+describe('safeNext (same-origin path only, no open redirect)', () => {
+  it('defaults to /events', () => {
+    expect(DEFAULT_NEXT).toBe('/events');
+    expect(safeNext(null, O)).toBe('/events');
+    expect(safeNext(undefined, O)).toBe('/events');
+    expect(safeNext('', O)).toBe('/events');
+  });
+
+  it('keeps same-origin paths with query and hash, as a path', () => {
+    expect(safeNext('/waiting?return=%2Fcheckout%2Fdem-nhac-mua-ha', O)).toBe('/waiting?return=%2Fcheckout%2Fdem-nhac-mua-ha');
+    expect(safeNext('/events/abc?x=1#y', O)).toBe('/events/abc?x=1#y');
+    expect(safeNext(`${O}/checkout/abc`, O)).toBe('/checkout/abc');
+    expect(safeNext('events', O)).toBe('/events');
+  });
+
+  it('refuses other origins and protocol tricks', () => {
+    for (const bad of ['https://evil.example/', '//evil.example/x', '/\\evil.example', '\\\\evil.example',
+      'javascript:alert(1)', 'http://localhost:9999/x', 'data:text/html,x', 'http://127.0.0.1:8080/events']) {
+      expect(safeNext(bad, O), bad).toBe('/events');
+    }
+  });
+
+  it('refuses paths that normalise to "//host" (dot segments, backslashes, encoded dots)', () => {
+    for (const bad of ['/.//evil.com', '/..//evil.com', '/%2e//evil.com', '/%2E%2E//evil.com', '/a/..//evil.com',
+      '/.\\/evil.com', '/%2e\\/evil.com']) {
+      expect(safeNext(bad, O), bad).toBe('/events');
+    }
+  });
+
+  it('never sends the user back to /login (loop)', () => {
+    expect(safeNext('/login', O)).toBe('/events');
+    expect(safeNext('/login?next=%2Flogin', O)).toBe('/events');
+    expect(safeNext('/login/', O)).toBe('/events');
+  });
+});
+
+describe('URL builders', () => {
+  it('loginUrl encodes next', () => {
+    expect(loginUrl('/checkout/abc?x=1')).toBe('/login?next=%2Fcheckout%2Fabc%3Fx%3D1');
+  });
+
+  it('waitingUrl returns to the checkout of the event', () => {
+    expect(waitingUrl('dem-nhac-mua-ha')).toBe('/waiting?return=/checkout/dem-nhac-mua-ha');
+  });
+
+  it('slugFrom reads a valid slug after the prefix, else null', () => {
+    expect(slugFrom('/events/dem-nhac-mua-ha', '/events/')).toBe('dem-nhac-mua-ha');
+    expect(slugFrom('/events/dem-nhac-mua-ha/', '/events/')).toBe('dem-nhac-mua-ha');
+    expect(slugFrom('/checkout/a1-b2', '/checkout/')).toBe('a1-b2');
+    expect(slugFrom('/events/', '/events/')).toBeNull();
+    expect(slugFrom('/events/Bad_Slug', '/events/')).toBeNull();
+    expect(slugFrom('/events/a/b', '/events/')).toBeNull();
+    expect(slugFrom('/other/abc', '/events/')).toBeNull();
+  });
+});

@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f1513">
+  <meta name="robots" content="noindex">
+  <title>Tạo đơn hàng — dticket</title>
+  <link rel="stylesheet" href="/src/style.css">
+</head>
+<body>
+<div class="wrap">
+  <header class="top"><a class="logo" href="/events">d<b>ticket</b></a><nav class="nav" id="nav" aria-label="dticket"></nav></header>
+  <main class="card" aria-labelledby="title">
+    <p class="eyebrow" id="event-title"></p>
+    <h1 id="title">Tạo đơn hàng</h1>
+    <p id="result" role="status" aria-live="polite">Đang tạo đơn…</p>
+    <div class="ticket" id="order" hidden>
+      <div class="stub"><span class="lbl" id="order-lbl">Mã đơn</span><span class="mono-id" id="order-id"></span></div>
+      <div class="board"><span class="lbl" id="status-lbl">Trạng thái</span><span class="num led ok" id="order-status"></span></div>
+    </div>
+    <p class="lead" id="detail" hidden></p>
+    <p class="error" id="error" role="alert" hidden></p>
+    <div class="actions">
+      <a class="btn primary" id="to-queue" href="#" hidden>Vào hàng chờ</a>
+      <button type="button" class="primary" id="retry" hidden>Thử lại</button>
+      <a class="btn secondary" id="to-events" href="/events">Về danh sách sự kiện</a>
+    </div>
+  </main>
+</div>
+<script type="module" src="/src/checkout.ts"></script>
+</body>
+</html>

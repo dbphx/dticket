@@ -1,0 +1,103 @@
+// /events/{slug}: event detail, shows with ticket types, "Mua vé" → /waiting?return=/checkout/{slug}.
+import { ApiError } from './api.js';
+import { formatDateTime, formatPrice } from './format.js';
+import { errorMessage } from './i18n.js';
+import { slugFrom, waitingUrl } from './nav.js';
+import { sanitizeHtml } from './sanitize.js';
+import { $, el, shell } from './shell.js';
+
+interface TicketType { code: string; name: string; price: number; available: number | null }
+interface Show { id: string; name: string | null; startsAt: string; venueName: string; ticketTypes: TicketType[] }
+interface EventDetail {
+  slug: string; title: string; summary: string; organizerName: string; saleOpensAt: string | null;
+  firstShowAt: string | null; status: string; minPrice: number | null; descriptionHtml: string; tags: string[];
+  ageMin: number | null; shows: Show[];
+}
+
+const { t, api } = shell('event', 'Sự kiện');
+$('back').textContent = t.event.back;
+$('shows-h').textContent = t.event.shows;
+$('about-h').textContent = t.event.about;
+const main = $('main');
+const slug = slugFrom(location.pathname, '/events/');
+
+function notFound(): void {
+  document.title = `${t.event.notFound} — dticket`;
+  $('title').textContent = t.event.notFound;
+  const err = $('error');
+  err.className = 'lead';
+  err.replaceChildren(t.event.notFoundLead, ' ', el('a', { href: '/events', text: t.event.seeOthers }));
+  err.hidden = false;
+  main.setAttribute('aria-busy', 'false');
+}
+
+function show(s: Show): HTMLElement {
+  const head = el('div', { class: 'show-head' },
+    el('span', { class: 'show-when', text: formatDateTime(s.startsAt, t.lang) }),
+    el('span', { class: 'muted', text: [s.name, s.venueName].filter(Boolean).join(' · ') }));
+  const rows = s.ticketTypes.map((tt) => {
+    const out = tt.available === 0;
+    return el('li', { 'data-code': tt.code },
+      el('span', { text: tt.name }),
+      el('span', { class: out ? 'badge soldout' : 'badge', text: out ? t.event.soldOut : t.event.available }),
+      el('span', { class: 'price', text: formatPrice(tt.price, t.lang) }));
+  });
+  return el('div', { class: 'show', 'data-show': s.id }, head, el('ul', { class: 'tt', 'aria-label': t.event.tickets }, ...rows));
+}
+
+function render(e: EventDetail): void {
+  document.title = `${e.title} — dticket`;
+  $('eyebrow').textContent = e.tags[0] ?? e.organizerName;
+  $('title').textContent = e.title;
+  const facts: string[] = [];
+  if (e.firstShowAt) facts.push(`📅 ${formatDateTime(e.firstShowAt, t.lang)}`);
+  if (e.shows[0]) facts.push(`📍 ${e.shows[0].venueName}`);
+  facts.push(t.event.by(e.organizerName));
+  if (e.ageMin) facts.push(`${e.ageMin}+`);
+  $('facts').replaceChildren(...facts.map((f) => el('li', { text: f })));
+
+  const shows = $('shows');
+  shows.replaceChildren(...e.shows.map(show));
+  $('shows-sec').hidden = e.shows.length === 0;
+
+  const about = $('about');
+  const desc = e.descriptionHtml?.trim() ? sanitizeHtml(e.descriptionHtml, document) : el('p', { text: e.summary });
+  about.replaceChildren(desc);
+  $('about-sec').hidden = !about.textContent?.trim();
+
+  const buy = $('buy') as HTMLAnchorElement;
+  buy.textContent = t.event.buy;
+  $('from-lbl').textContent = e.minPrice !== null ? t.event.from('').trim() : '';
+  $('from').textContent = e.minPrice !== null ? formatPrice(e.minPrice, t.lang) : '';
+  const note = $('buy-note');
+  if (e.status === 'ON_SALE') {
+    buy.href = waitingUrl(e.slug);
+    buy.removeAttribute('aria-disabled');
+    note.textContent = t.event.queueNote;
+  } else {
+    buy.removeAttribute('href');
+    buy.setAttribute('aria-disabled', 'true');
+    buy.textContent = e.status === 'SOLD_OUT' ? t.event.soldOutAll : t.event.notOnSale;
+    note.textContent = e.saleOpensAt && e.status !== 'SOLD_OUT' ? t.event.opensAt(formatDateTime(e.saleOpensAt, t.lang)) : '';
+  }
+  $('buybar').hidden = false;
+  document.body.classList.add('has-buybar');
+  main.setAttribute('aria-busy', 'false');
+}
+
+async function load(): Promise<void> {
+  if (!slug) return notFound();
+  try {
+    const r = await api.call<EventDetail>('GET', `/v1/events/${slug}`);
+    render(r.data);
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 404) return notFound();
+    $('title').textContent = t.event.notFound;
+    const err = $('error');
+    err.textContent = errorMessage(t, e);
+    err.hidden = false;
+    main.setAttribute('aria-busy', 'false');
+  }
+}
+
+void load();

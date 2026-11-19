@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f1513">
+  <meta name="robots" content="noindex">
+  <title>Đăng nhập — dticket</title>
+  <link rel="stylesheet" href="/src/style.css">
+</head>
+<body data-step="checking">
+<div class="wrap">
+  <header class="top"><a class="logo" href="/events">d<b>ticket</b></a><nav class="nav" id="nav" aria-label="dticket"></nav></header>
+  <main class="card" aria-labelledby="title">
+    <div class="ticket" aria-hidden="true">
+      <div class="stub"><span class="lbl" id="stub-lbl">Vé vào cửa</span><span class="num">dticket</span></div>
+      <div class="board"><span class="lbl" id="board-lbl">Trạng thái</span><span class="num led" id="board">CHỜ MÃ</span></div>
+    </div>
+    <h1 id="title">Đăng nhập</h1>
+    <p class="lead" id="lead">Nhận mã một lần qua email hoặc tin nhắn. Không cần mật khẩu.</p>
+    <p class="muted" id="checking">Đang kiểm tra phiên đăng nhập…</p>
+
+    <form id="dest-form" novalidate hidden>
+      <div class="field">
+        <label for="destination" id="destination-lbl">Email hoặc số điện thoại</label>
+        <input type="text" id="destination" name="destination" autocomplete="username" inputmode="email" autocapitalize="off" spellcheck="false" required aria-describedby="destination-hint dest-error">
+        <span class="hint" id="destination-hint">Số điện thoại Việt Nam, ví dụ 0912 345 678</span>
+      </div>
+      <p class="error" id="dest-error" role="alert" hidden></p>
+      <div class="actions"><button type="submit" class="primary" id="send">Gửi mã</button></div>
+    </form>
+
+    <form id="code-form" novalidate hidden>
+      <div class="field">
+        <label for="code" id="code-lbl">Mã 6 số</label>
+        <input type="text" id="code" name="code" class="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required aria-describedby="code-error">
+      </div>
+      <p class="error" id="code-error" role="alert" hidden></p>
+      <div class="actions"><button type="submit" class="primary" id="verify">Xác nhận</button></div>
+      <div class="actions" style="justify-content: space-between">
+        <button type="button" class="linkish" id="resend" disabled>Gửi lại sau 60s</button>
+        <button type="button" class="linkish" id="change">Đổi email/số điện thoại</button>
+      </div>
+    </form>
+    <div id="live" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+  </main>
+</div>
+<script type="module" src="/src/login.ts"></script>
+</body>
+</html>

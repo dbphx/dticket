@@ -1,0 +1,40 @@
+// Same-origin navigation targets (no open redirect) and the app's URL shapes.
+
+export const DEFAULT_NEXT = '/events';
+const SLUG_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
+
+/**
+ * `next` as a same-origin path (path + query + hash). The input is resolved and normalised by URL first,
+ * so dot segments, backslashes and encoded dots ("/.//evil.com", "/%2e//evil.com") are judged by what
+ * they become (the waiting page's safeReturn rules). A target that is /login itself falls back too.
+ */
+export function safeNext(raw: string | null | undefined, origin: string): string {
+  if (!raw) return DEFAULT_NEXT;
+  if (raw.includes('\\')) return DEFAULT_NEXT;
+  let u: URL;
+  try {
+    u = new URL(raw, origin + '/');
+  } catch {
+    return DEFAULT_NEXT;
+  }
+  if (u.origin !== origin || (u.protocol !== 'http:' && u.protocol !== 'https:')) return DEFAULT_NEXT;
+  if (u.pathname.startsWith('//') || u.pathname.includes('\\')) return DEFAULT_NEXT;
+  if (u.pathname === '/login' || u.pathname.startsWith('/login/')) return DEFAULT_NEXT;
+  return u.pathname + u.search + u.hash;
+}
+
+export function loginUrl(next: string): string {
+  return `/login?next=${encodeURIComponent(next)}`;
+}
+
+/** "Mua vé": through the waiting room, back to this event's checkout (a no-op pass-through when it is off). */
+export function waitingUrl(slug: string): string {
+  return `/waiting?return=/checkout/${slug}`;
+}
+
+/** The slug in `/events/{slug}` or `/checkout/{slug}` (one segment, optional trailing slash), else null. */
+export function slugFrom(pathname: string, prefix: string): string | null {
+  if (!pathname.startsWith(prefix)) return null;
+  const s = pathname.slice(prefix.length).replace(/\/$/, '');
+  return SLUG_RE.test(s) ? s : null;
+}
