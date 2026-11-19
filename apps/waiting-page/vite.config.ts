@@ -4,7 +4,7 @@ import { defineConfig } from 'vitest/config';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
 
-// Static waiting page (spec 06, 04 "/waiting"): two entries, served by nginx from dist/ (base "/").
+// Static waiting page (spec 06, 04 "/waiting"): one entry, served by nginx from dist/ (base "/").
 export default defineConfig({
   base: '/',
   build: {
@@ -13,7 +13,6 @@ export default defineConfig({
     rollupOptions: {
       input: {
         index: resolve(root, 'index.html'),
-        'demo-checkout': resolve(root, 'demo-checkout.html'),
       },
     },
   },

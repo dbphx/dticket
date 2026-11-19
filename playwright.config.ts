@@ -1,9 +1,8 @@
 import { defineConfig, devices } from '@playwright/test';
 
-// E2E against the whole local stack (Task 12). `pnpm e2e` assumes `pnpm dev` is already running; the
-// global setup only checks that it is reachable.
+// E2E against the whole local stack (Task 12; web buy flow: Plan 2 Task 6). `pnpm e2e` assumes `pnpm dev`
+// is already running (it seeds the catalog); the global setup only checks that it is reachable.
 export default defineConfig({
-  testDir: 'apps/waiting-page/e2e',
   testMatch: '**/*.spec.ts',
   globalSetup: './apps/waiting-page/e2e/global-setup.ts',
   fullyParallel: false,
@@ -17,5 +16,9 @@ export default defineConfig({
     locale: 'vi-VN', // the page picks its strings from navigator.language
     trace: 'retain-on-failure',
   },
-  projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'], locale: 'vi-VN' } }],
+  // one shared stack: the projects run one after the other (workers: 1)
+  projects: [
+    { name: 'waiting', testDir: 'apps/waiting-page/e2e', use: { ...devices['Desktop Chrome'], locale: 'vi-VN' } },
+    { name: 'web', testDir: 'apps/web/e2e', use: { ...devices['Desktop Chrome'], locale: 'vi-VN' } },
+  ],
 });

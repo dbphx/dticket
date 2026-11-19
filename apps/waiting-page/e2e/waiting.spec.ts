@@ -11,7 +11,9 @@ import {
   waitForEdgeState, waitForState, withControllerStopped,
 } from './helpers.js';
 
-const WAITING_URL = '/waiting?return=%2Fdemo-checkout.html&fastgen=1';
+/** The waiting page returns to the web checkout of a seeded ON_SALE event (apps/web, Plan 2 Task 6). */
+const CHECKOUT_PATH = '/checkout/dem-nhac-mua-ha';
+const WAITING_URL = `/waiting?return=${encodeURIComponent(CHECKOUT_PATH)}&fastgen=1`;
 const MIN = 60_000;
 
 function countStatusPolls(page: Page): { n: number } {
@@ -35,10 +37,10 @@ function watchOrders(page: Page): string[] {
   return tokens;
 }
 
-/** Ends on the demo checkout with exactly one order; returns the admission it was created with. */
+/** Ends on the web checkout with exactly one order; returns the admission it was created with. */
 async function expectOrderCreated(page: Page, orders: string[]): Promise<string> {
-  await page.waitForURL('**/demo-checkout.html', { timeout: 60_000 });
-  await expect(page.locator('#result')).toHaveText(/^Đã tạo đơn [0-9a-f-]{36}$/, { timeout: 15_000 });
+  await page.waitForURL(`**${CHECKOUT_PATH}`, { timeout: 60_000 });
+  await expect(page.locator('#order-id')).toHaveText(/^[0-9a-f-]{36}$/, { timeout: 15_000 });
   await expect(page.locator('body')).toHaveAttribute('data-result', '201');
   expect(orders).toHaveLength(1);
   expect(orders[0]).toBeTruthy();
@@ -57,10 +59,10 @@ test('Review#4: no session → redirected to return URL immediately', async ({ p
   await endLiveSessions();
   await waitForEdgeState('OFF');
   const toLogin: string[] = [];
-  page.on('request', (r) => { if (r.url().includes('/dev/login')) toLogin.push(r.url()); });
+  page.on('request', (r) => { if (new URL(r.url()).pathname === '/login') toLogin.push(r.url()); });
   const t0 = Date.now();
-  await page.goto('/waiting?return=%2Fdemo-checkout.html%3Fr4%3D1');
-  await page.waitForURL('**/demo-checkout.html?r4=1', { timeout: 5_000 });
+  await page.goto('/waiting?return=%2Fevents%3Fr4%3D1');
+  await page.waitForURL('**/events?r4=1', { timeout: 5_000 });
   expect(Date.now() - t0).toBeLessThan(5_000);
   expect(toLogin).toEqual([]); // OFF never asks the visitor to log in
 });
@@ -82,7 +84,7 @@ test('W16: prequeue → open → called → redeem → POST /v1/me/orders 201, w
   const joinsA: string[] = [];
   page.on('request', (r) => { if (new URL(r.url()).pathname === '/wr/v1/join') joinsA.push(r.method()); });
 
-  // not logged in → dev login (api /dev/login) → back with #token
+  // not logged in → web /login?next= → back (token handed over as #token)
   await page.goto(WAITING_URL);
   await loginVia(page, cid);
 
@@ -213,7 +215,7 @@ test('W16c: one account, two tabs, called → only the leader redeems → exactl
 
   // exactly one tab goes to checkout and creates the order; the other says so and stays
   await expect.poll(() => orders.length, { timeout: 30_000 }).toBe(1);
-  const onCheckout = [a, b].filter((p) => p.url().includes('/demo-checkout.html'));
+  const onCheckout = [a, b].filter((p) => p.url().includes(CHECKOUT_PATH));
   expect(onCheckout).toHaveLength(1);
   const leader = onCheckout[0]!;
   const follower = leader === a ? b : a;

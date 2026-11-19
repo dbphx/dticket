@@ -7,7 +7,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "dev": "pnpm keys:dev && docker compose up -d --wait && pnpm db:migrate && pnpm go:build && concurrently -k -n http,ctl,api -c green,magenta,yellow \"WR_ROLE=http ./backend/bin/queue -envfile\" \"WR_ROLE=controller ./backend/bin/queue -envfile\" \"./backend/bin/api -envfile\"",
+    "dev": "pnpm keys:dev && pnpm pages:build && docker compose up -d --wait && pnpm db:seed && pnpm go:build && concurrently -k -n http,ctl,api -c green,magenta,yellow \"WR_ROLE=http ./backend/bin/queue -envfile\" \"WR_ROLE=controller ./backend/bin/queue -envfile\" \"./backend/bin/api -envfile\"",
     "build": "turbo run build",
     "test": "pnpm run test:unit && pnpm run test:int",
     "test:unit": "turbo run test:unit",
@@ -15,12 +15,14 @@
     "lint": "turbo run lint",
     "typecheck": "turbo run typecheck",
     "db:migrate": "go run ./backend/cmd/migrate",
+    "db:seed": "APP_ENV=development go run ./backend/cmd/migrate -seed",
+    "pages:build": "pnpm -F @dticket/waiting-page -F @dticket/web build",
     "go:build": "go build -o backend/bin/ ./backend/cmd/...",
     "keys:dev": "tsx tools/dev/keys-dev.ts",
     "dev:failover": "tsx --env-file-if-exists=.env.example --env-file-if-exists=.env --env-file-if-exists=.env.local tools/dev/failover.ts",
     "dev:order-paid": "tsx --env-file-if-exists=.env.example --env-file-if-exists=.env --env-file-if-exists=.env.local tools/dev/order-paid.ts",
     "dev:seed-session": "tsx --env-file-if-exists=.env.example --env-file-if-exists=.env --env-file-if-exists=.env.local tools/dev/seed-session.ts",
-    "e2e": "pnpm -F @dticket/waiting-page build && playwright test",
+    "e2e": "pnpm pages:build && playwright test",
     "load": "bash tools/loadtest/wr/run-scenario.sh",
     "load:stack": "bash tools/loadtest/wr/run-stack.sh",
     "load:stop": "bash tools/loadtest/wr/stop-stack.sh"

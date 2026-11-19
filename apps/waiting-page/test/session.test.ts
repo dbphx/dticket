@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { ADMISSION_KEY, DEFAULT_RETURN, memoryStorage, purgeExpiredAdmission, readAdmission, safeReturn, sget, sset, takeAdmission, tokenSubject } from '../src/session.js';
+import { ADMISSION_KEY, DEFAULT_RETURN, loginTarget, memoryStorage, purgeExpiredAdmission, readAdmission, safeReturn, sget, sset, takeAdmission, tokenSubject } from '../src/session.js';
 
 const O = 'http://localhost:8080';
 const DEF = `${O}${DEFAULT_RETURN}`;
 
 describe('safeReturn (absolute same-origin URL, never protocol-relative)', () => {
-  it('defaults to the demo checkout', () => {
-    expect(DEFAULT_RETURN).toBe('/demo-checkout.html');
+  it('defaults to the events list (the web app)', () => {
+    expect(DEFAULT_RETURN).toBe('/events');
     expect(safeReturn(null, O)).toBe(DEF);
     expect(safeReturn('', O)).toBe(DEF);
   });
@@ -90,5 +90,13 @@ describe('stored admission (sessionStorage dt_wr_admission)', () => {
     expect(sget(s, ADMISSION_KEY)).not.toBeNull();
     purgeExpiredAdmission(s, NOW + 3_600_000);
     expect(sget(s, ADMISSION_KEY)).toBeNull();
+  });
+});
+
+describe('loginTarget (web /login?next=, Plan 2 Task 6)', () => {
+  it('sends the waiting page path and query as next', () => {
+    expect(loginTarget('/login', '/waiting', '?return=/checkout/abc&fastgen=1'))
+      .toBe('/login?next=%2Fwaiting%3Freturn%3D%2Fcheckout%2Fabc%26fastgen%3D1');
+    expect(loginTarget('/login', '/waiting', '')).toBe('/login?next=%2Fwaiting');
   });
 });

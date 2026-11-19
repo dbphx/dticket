@@ -163,16 +163,28 @@ export async function withControllerStopped<T>(fn: () => Promise<T>): Promise<T>
   }
 }
 
-/** Drives the dev login page (api GET /dev/login, IDENTITY_DEV=1) the waiting page redirects to (ruling 1). */
+/**
+ * The waiting page sends a signed-out tab to the web login (`/login?next=/waiting?...`). Tests that need a
+ * known customer id skip the OTP form: they mint a token for `customerId` (POST /dev/token) and follow
+ * `next` with the `#token=` hand-off the waiting page still accepts (it moves it to sessionStorage).
+ * The OTP form itself is covered by apps/web/e2e/buy-flow.spec.ts.
+ */
 export async function loginVia(page: Page, customerId: string): Promise<void> {
-  await page.waitForURL(/\/dev\/login\?return=/, { timeout: 15_000 });
-  await expect(page.getByRole('heading', { name: 'Đăng nhập (giả lập)' })).toBeVisible();
-  await page.locator('#customerId').fill(customerId);
-  await expect(page.locator('#phoneVerified')).toBeChecked();
-  await page.locator('#submit').click();
+  await page.waitForURL((u) => u.pathname === '/login' && u.searchParams.has('next'), { timeout: 15_000 });
+  await expect(page.getByRole('heading', { name: 'Đăng nhập' })).toBeVisible();
+  const next = new URL(page.url()).searchParams.get('next')!;
+  expect(next.startsWith('/waiting')).toBe(true);
+  await page.goto(`${next}#token=${encodeURIComponent(await token(customerId))}`);
   await page.waitForURL((u) => u.port === '8080' && u.pathname === '/waiting', { timeout: 15_000 });
   // the token is taken from the fragment once and removed from the URL
   await expect.poll(() => new URL(page.url()).hash).toBe('');
+}
+
+/** Last OTP issued to `destination` (api GET /dev/otp/last, IDENTITY_DEV=1). */
+export async function lastOtp(destination: string): Promise<{ challengeId: string; code: string }> {
+  const r = await fetch(`${IDENTITY_URL}/dev/otp/last?destination=${encodeURIComponent(destination)}`);
+  if (!r.ok) throw new Error(`/dev/otp/last → ${r.status} ${await r.text()}`);
+  return (await r.json()) as { challengeId: string; code: string };
 }
 
 /** Payload of a JWT (no verification: test assertions only). */

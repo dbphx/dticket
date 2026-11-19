@@ -27,3 +27,4 @@ services:
     volumes:
       - ./infra/local/nginx.conf:/etc/nginx/nginx.conf:ro
       - ./apps/waiting-page/dist:/usr/share/nginx/html:ro
+      - ./apps/web/dist:/usr/share/nginx/web:ro

@@ -43,13 +43,6 @@ export interface Strings {
   nowServing: string;
   errors: Record<string, string>;
   genericError: string;
-  checkout: {
-    title: string;
-    creating: string;
-    created: (orderId: string) => string;
-    failed: (code: string) => string;
-    noAdmission: string;
-  };
 }
 
 export const VI: Strings = {
@@ -102,13 +95,6 @@ export const VI: Strings = {
     WR_REVOKED: 'Quyền vào hàng của bạn đã bị thu hồi.',
   },
   genericError: 'Có lỗi xảy ra. Vui lòng thử lại.',
-  checkout: {
-    title: 'Tạo đơn (demo)',
-    creating: 'Đang tạo đơn…',
-    created: (id) => `Đã tạo đơn ${id}`,
-    failed: (code) => `Không tạo được đơn: ${code}`,
-    noAdmission: 'Không có lượt vào (admission). Hãy vào hàng chờ trước.',
-  },
 };
 
 export const EN: Strings = {
@@ -161,13 +147,6 @@ export const EN: Strings = {
     WR_REVOKED: 'Your access to this sale has been revoked.',
   },
   genericError: 'Something went wrong. Please try again.',
-  checkout: {
-    title: 'Create order (demo)',
-    creating: 'Creating order…',
-    created: (id) => `Order created ${id}`,
-    failed: (code) => `Could not create the order: ${code}`,
-    noAdmission: 'No admission found. Join the queue first.',
-  },
 };
 
 export function pickStrings(language: string | undefined | null): Strings {

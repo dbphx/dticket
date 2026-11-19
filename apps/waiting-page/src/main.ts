@@ -4,13 +4,14 @@ import { ServerClock } from './clock.js';
 import { pickStrings } from './i18n.js';
 import { GenWatcher, QueueClient, TICKET_KEY, WrApiError } from './queue-client.js';
 import {
-  ACCESS_KEY, ADMISSION_KEY, memoryStorage, purgeExpiredAdmission, safeReturn, sdel, sget, sset, tokenSubject,
+  ACCESS_KEY, ADMISSION_KEY, loginTarget, memoryStorage, purgeExpiredAdmission, safeReturn, sdel, sget, sset, tokenSubject,
 } from './session.js';
 import type { StatusJson } from './types.js';
 import { Ui } from './ui.js';
 import { view } from './view.js';
 
-const LOGIN_URL: string = import.meta.env.VITE_LOGIN_URL || 'http://localhost:4020/dev/login';
+/** The web login page on this origin (apps/web /login?next=); it stores the token under ACCESS_KEY. */
+const LOGIN_URL: string = import.meta.env.VITE_LOGIN_URL || '/login';
 const GEN_DELAY_MS = 20_000;
 /** `?fastgen=1` (e2e hook): only ever shortens the gen-change delay, to 0–1 s. */
 const FASTGEN_DELAY_MS = 1_000;
@@ -37,7 +38,10 @@ try {
 }
 purgeExpiredAdmission(session, Date.now());
 
-/** Ruling 2: the token arrives once in the fragment, then lives in sessionStorage only. */
+/**
+ * Ruling 2: the token lives in sessionStorage only (ACCESS_KEY, written by the web /login page). A `#token=`
+ * fragment (dev hand-off, e2e) is still taken once and moved there.
+ */
 function takeToken(): string | null {
   const h = location.hash.startsWith('#') ? location.hash.slice(1) : '';
   const fromHash = h ? new URLSearchParams(h).get('token') : null;
@@ -86,8 +90,7 @@ function go(url: string): void {
 function goLogin(): void {
   sdel(session, ACCESS_KEY);
   token = null;
-  const here = location.origin + location.pathname + location.search;
-  go(`${LOGIN_URL}?return=${encodeURIComponent(here)}`);
+  go(loginTarget(LOGIN_URL, location.pathname, location.search));
 }
 
 function messageFor(e: unknown): string {

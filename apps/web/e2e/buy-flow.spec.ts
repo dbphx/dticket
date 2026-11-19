@@ -1,0 +1,100 @@
+// Buyer web flow (Plan 2 Task 6) against the running local stack (`pnpm dev`, catalog seeded):
+// OTP login (code from /dev/otp/last) → events on sale (the 2 seeded) → event → "Mua vé" → waiting page
+// (session open, ACTIVE) → admitted → /checkout/{slug} → POST /v1/me/orders 201 with the admission token.
+import { expect, test } from '@playwright/test';
+import {
+  action, createSession, endLiveSessions, jwtPayload, lastOtp, waitForEdgeState, waitForState,
+} from '../../waiting-page/e2e/helpers.js';
+
+const MIN = 60_000;
+
+test.describe.configure({ mode: 'serial' });
+
+test.afterAll(async () => {
+  await endLiveSessions();
+});
+
+test('buy flow: OTP login → events → event → Mua vé → waiting room → checkout creates the order', async ({ page }) => {
+  // an open waiting room, so "Mua vé" really goes through the queue
+  await endLiveSessions();
+  const now = Date.now();
+  const s = await createSession({ prequeueAt: now + 5 * MIN, opensAt: now + 10 * MIN, rate: 200 });
+  await action(s.id, 'open-prequeue');
+  await waitForState(s.id, 'PREQUEUE');
+  await action(s.id, 'open');
+  await waitForState(s.id, 'ACTIVE');
+  await waitForEdgeState('ACTIVE', s.epoch);
+
+  // 1. login: destination → code (fresh number each run: 1 code / 60 s per destination)
+  const phone = `09${String(Math.floor(Math.random() * 1e8)).padStart(8, '0')}`;
+  await page.goto('/login?next=%2Fevents');
+  await expect(page.getByRole('heading', { name: 'Đăng nhập' })).toBeVisible();
+  await page.getByLabel('Email hoặc số điện thoại').fill(phone);
+  await page.getByRole('button', { name: 'Gửi mã' }).click();
+  await expect(page.getByRole('heading', { name: 'Nhập mã xác thực' })).toBeVisible();
+  const code = page.locator('#code');
+  await expect(code).toHaveAttribute('autocomplete', 'one-time-code');
+  await expect(page.locator('#resend')).toHaveText(/^Gửi lại sau \d+s$/);
+  await expect(page.locator('#resend')).toBeDisabled();
+  const otp = await lastOtp(phone);
+  expect(otp.code).toMatch(/^\d{6}$/);
+  await code.fill(otp.code); // 6 digits submit by themselves
+
+  // 2. events on sale: the 2 seeded
+  await page.waitForURL((u) => u.pathname === '/events');
+  const access = await page.evaluate(() => sessionStorage.getItem('dt_access'));
+  expect(access).toBeTruthy();
+  const sub = jwtPayload(access!).sub;
+  const cards = page.locator('.event-card');
+  await expect(cards).toHaveCount(2);
+  await expect(page.getByRole('link', { name: /Đêm nhạc Mùa Hạ/ })).toBeVisible();
+
+  // 3. event detail: shows and ticket types
+  await page.getByRole('link', { name: /Đêm nhạc Mùa Hạ/ }).click();
+  await page.waitForURL('**/events/dem-nhac-mua-ha');
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Đêm nhạc Mùa Hạ');
+  await expect(page.locator('.tt li')).toHaveCount(2);
+  await expect(page.locator('.tt li[data-code="VIP"]')).toContainText('1.500.000');
+  const buy = page.getByRole('link', { name: 'Mua vé' });
+  await expect(buy).toHaveAttribute('href', '/waiting?return=/checkout/dem-nhac-mua-ha');
+
+  // 4. "Mua vé" → waiting room (signed in already: same tab token) → join → called → admitted
+  const orders: { status: number; admission: string | undefined }[] = [];
+  page.on('response', (r) => {
+    if (r.request().method() === 'POST' && new URL(r.url()).pathname === '/v1/me/orders') {
+      orders.push({ status: r.status(), admission: r.request().headers()['x-admission-token'] });
+    }
+  });
+  await buy.click();
+  await page.waitForURL((u) => u.pathname === '/waiting');
+  await expect(page.locator('body')).toHaveAttribute('data-view', /^(JOIN|WAITING|OPENING|CALLED|ADMITTED)$/);
+  if ((await page.locator('body').getAttribute('data-view')) === 'JOIN') await page.locator('#join').click();
+
+  // 5. checkout creates the order with the admission token
+  await page.waitForURL('**/checkout/dem-nhac-mua-ha', { timeout: 60_000 });
+  await expect(page.locator('body')).toHaveAttribute('data-result', '201');
+  await expect(page.locator('#order-id')).toHaveText(/^[0-9a-f-]{36}$/);
+  await expect(page.locator('#order-status')).toHaveText('CHỜ THANH TOÁN');
+  await expect(page.locator('#event-title')).toHaveText('Đêm nhạc Mùa Hạ');
+  expect(orders).toHaveLength(1);
+  expect(orders[0]!.status).toBe(201);
+  const claims = jwtPayload(orders[0]!.admission!);
+  expect(claims.sub).toBe(sub); // the admission belongs to the OTP-logged-in customer
+  expect(await page.evaluate(() => sessionStorage.getItem('dt_wr_admission'))).toBeNull();
+
+  // a reload shows the same order and does not post again
+  const shown = await page.locator('#order-id').textContent();
+  await page.reload();
+  await expect(page.locator('#order-id')).toHaveText(shown!);
+  expect(orders).toHaveLength(1);
+});
+
+test('signed out: /checkout/{slug} → /login?next=; / → /events; unknown event → not found', async ({ page }) => {
+  await page.goto('/checkout/dem-nhac-mua-ha');
+  await page.waitForURL((u) => u.pathname === '/login' && u.searchParams.get('next') === '/checkout/dem-nhac-mua-ha');
+  await page.goto('/');
+  await page.waitForURL((u) => u.pathname === '/events');
+  const r = await page.goto('/events/khong-ton-tai');
+  expect(r?.status()).toBe(200); // CSR page; the 404 is the api's
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Không tìm thấy sự kiện');
+});

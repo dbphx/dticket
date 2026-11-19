@@ -3,7 +3,13 @@
 
 export const ACCESS_KEY = 'dt_access';
 export const ADMISSION_KEY = 'dt_wr_admission';
-export const DEFAULT_RETURN = '/demo-checkout.html';
+/** No `return`: the buyer web's events list (apps/web; it replaced the demo checkout). */
+export const DEFAULT_RETURN = '/events';
+
+/** The web login page (`/login?next=`), coming back to this waiting page URL (path + query, same origin). */
+export function loginTarget(loginUrl: string, pathname: string, search: string): string {
+  return `${loginUrl}?next=${encodeURIComponent(pathname + search)}`;
+}
 
 export function sget(s: Storage, k: string): string | null {
   try {
