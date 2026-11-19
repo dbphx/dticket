@@ -1,3 +1,8 @@
+# Two ways to run the stack (ops/runbooks/waiting-room-local.md):
+#   pnpm dev   postgres + redis + nginx (profile dev) here, the Go binaries on the host (`docker compose --profile dev up`)
+#   pnpm full:up   everything in containers: `docker compose -p dticket-full --profile full up -d --build --wait`
+#              (own project name: own containers and volumes, so `down -v` never touches the dev data).
+#              Same host ports as `pnpm dev` (:8080, :5432, :6379, :3000, :4020): never both at once.
 services:
   postgres:
     image: postgres:16-alpine
@@ -20,7 +25,9 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
+  # `pnpm dev` edge: nginx with the host's Go processes behind it (profile dev: the `full` profile has its own)
   nginx:
+    profiles: ["dev"]
     image: nginx:1.27-alpine
     ports: ["8080:80"]
     extra_hosts: ["host.docker.internal:host-gateway"]
@@ -28,3 +35,105 @@ services:
       - ./infra/local/nginx.conf:/etc/nginx/nginx.conf:ro
       - ./apps/waiting-page/dist:/usr/share/nginx/html:ro
       - ./apps/web/dist:/usr/share/nginx/web:ro
+
+  # ---- profile full: the whole stack in containers ----
+  keys: # one-shot: dev signing keys (Go twin of `pnpm keys:dev`) into the keys volume; kept on later runs
+    profiles: ["full"]
+    build: { context: ., dockerfile: backend/Dockerfile, args: { BIN: keys } }
+    image: dticket-keys:local
+    command: ["-out", "/keys/.env.local"]
+    volumes: ["keys:/keys"]
+  migrate: # one-shot: goose Up, then the idempotent dev seed
+    profiles: ["full"]
+    build: { context: ., dockerfile: backend/Dockerfile, args: { BIN: migrate } }
+    image: dticket-migrate:local
+    command: ["-seed"]
+    environment:
+      DATABASE_URL: postgres://dticket:dticket@postgres:5432/dticket
+      APP_ENV: development
+    depends_on:
+      postgres: { condition: service_healthy }
+  queue-http:
+    profiles: ["full"]
+    build: { context: ., dockerfile: backend/Dockerfile, args: { BIN: queue } }
+    image: dticket-queue:local
+    # keys from the volume (-envfile -root /keys loads /keys/.env.local); the environment below wins over it
+    command: ["-envfile", "-root", "/keys"]
+    deploy: { replicas: 2 }
+    environment: &queue-env
+      WR_ROLE: http
+      DATABASE_URL: postgres://dticket:dticket@postgres:5432/dticket
+      REDIS_URL: redis://redis:6379
+      QUEUE_HTTP_PORT: "3000"
+      INTERNAL_TOKEN: dev-internal-token-change-me
+      TRUST_PROXY_HOPS: "1" # behind the web nginx
+      IDENTITY_MODE: mock
+      TURNSTILE_MODE: mock
+      METRICS_MODE: mock
+      STAFF_AUTH_MODE: mock
+      IDENTITY_JWKS_URL: http://api:4020/v1/auth/.well-known/jwks.json
+      IDENTITY_ISSUER: dticket-identity
+      IDENTITY_AUDIENCE: web
+      WR_DEV_EVENTS_PATH: /etc/dticket/events.json
+    volumes: ["keys:/keys:ro"]
+    healthcheck:
+      test: ["CMD", "/app", "-healthcheck"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    depends_on: &after-setup
+      keys: { condition: service_completed_successfully }
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+  queue-controller: # 2 replicas: one wins the leader lock ("became leader"), the other stands by
+    profiles: ["full"]
+    build: { context: ., dockerfile: backend/Dockerfile, args: { BIN: queue } }
+    image: dticket-queue:local
+    command: ["-envfile", "-root", "/keys"]
+    deploy: { replicas: 2 }
+    environment:
+      <<: *queue-env
+      WR_ROLE: controller
+    volumes:
+      - "keys:/keys:ro"
+      - ./tools/dev/events.json:/etc/dticket/events.json:ro
+    depends_on: *after-setup
+  api:
+    profiles: ["full"]
+    build: { context: ., dockerfile: backend/Dockerfile, args: { BIN: api } }
+    image: dticket-api:local
+    command: ["-envfile", "-root", "/keys"]
+    ports: ["127.0.0.1:4020:4020"] # dev endpoints (/dev/token, /dev/otp/last) for the e2e helpers
+    environment:
+      API_PORT: "4020"
+      DATABASE_URL: postgres://dticket:dticket@postgres:5432/dticket
+      REDIS_URL: redis://redis:6379
+      WR_JWKS_URL: http://queue-http:3000/wr/v1/.well-known/jwks.json
+      API_TASK_COUNT: "1"
+      OTP_MODE: log
+      TRUST_PROXY_HOPS: "1" # behind the web nginx
+    volumes: ["keys:/keys:ro"]
+    healthcheck:
+      test: ["CMD", "/app", "-healthcheck"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    depends_on: *after-setup
+  web: # the edge: nginx with both Vite apps baked in (apps/web/Dockerfile) and infra/compose/nginx.conf
+    profiles: ["full"]
+    build: { context: ., dockerfile: apps/web/Dockerfile }
+    image: dticket-web:local
+    ports:
+      - "8080:80"
+      - "127.0.0.1:3000:3000" # queue-http (admin API) for dev tooling, like `pnpm dev`'s :3000
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/waiting"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    depends_on:
+      queue-http: { condition: service_healthy }
+      api: { condition: service_healthy }
+
+volumes:
+  keys:

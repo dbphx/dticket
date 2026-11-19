@@ -51,6 +51,7 @@ const ControllerStopTimeout = 10 * time.Second
 func main() {
 	envfile := flag.Bool("envfile", false, "dev: load <root>/.env.example, .env, .env.local (process env wins)")
 	root := flag.String("root", "", "repo root for -envfile (default: nearest ancestor of the cwd with .env.example)")
+	healthcheck := flag.Bool("healthcheck", false, "GET this host's http role (PORT / QUEUE_HTTP_PORT) /wr/v1/.well-known/jwks.json; exit 0 on 2xx (container HEALTHCHECK)")
 	flag.Parse()
 
 	if *envfile {
@@ -60,6 +61,9 @@ func main() {
 		}
 	}
 	env := environ()
+	if *healthcheck {
+		os.Exit(runHealthcheck(env))
+	}
 	log := platform.NewLogger(env["LOG_LEVEL"])
 	// adapters without an injected logger (JWKS fetch failures) log through slog.Default: keep it JSON on stdout
 	slog.SetDefault(log)
@@ -83,6 +87,16 @@ func main() {
 		log.Error("queue "+cfg.Role+" failed", "err", err.Error())
 		os.Exit(1)
 	}
+}
+
+// runHealthcheck probes the http role on 127.0.0.1 (a static route: no Redis or PG round trip).
+func runHealthcheck(env map[string]string) int {
+	url := platform.LocalHealthURL(env, 3000, "/wr/v1/.well-known/jwks.json", "PORT", "QUEUE_HTTP_PORT")
+	if err := platform.Healthcheck(url, 2*time.Second); err != nil {
+		fmt.Fprintln(os.Stderr, "[queue] unhealthy:", err)
+		return 1
+	}
+	return 0
 }
 
 func environ() map[string]string {

@@ -36,6 +36,7 @@ const ShutdownTimeout = 15 * time.Second
 func main() {
 	envfile := flag.Bool("envfile", false, "dev: load <root>/.env.example, .env, .env.local (process env wins)")
 	root := flag.String("root", "", "repo root for -envfile (default: nearest ancestor of the cwd with .env.example)")
+	healthcheck := flag.Bool("healthcheck", false, "GET this host's API_PORT /healthz; exit 0 on 2xx (container HEALTHCHECK)")
 	flag.Parse()
 
 	if *envfile {
@@ -45,6 +46,13 @@ func main() {
 		}
 	}
 	env := environ()
+	if *healthcheck {
+		if err := platform.Healthcheck(platform.LocalHealthURL(env, 4020, "/healthz", "API_PORT", "API_STUB_PORT"), 2*time.Second); err != nil {
+			fmt.Fprintln(os.Stderr, "[api] unhealthy:", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	log := platform.NewLogger(env["LOG_LEVEL"])
 	slog.SetDefault(log)
 	cfg, err := api.LoadConfig(env)

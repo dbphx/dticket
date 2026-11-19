@@ -7,7 +7,9 @@
     "node": ">=24"
   },
   "scripts": {
-    "dev": "pnpm keys:dev && pnpm pages:build && docker compose up -d --wait && pnpm db:seed && pnpm go:build && concurrently -k -n http,ctl,api -c green,magenta,yellow \"WR_ROLE=http ./backend/bin/queue -envfile\" \"WR_ROLE=controller ./backend/bin/queue -envfile\" \"./backend/bin/api -envfile\"",
+    "dev": "pnpm keys:dev && pnpm pages:build && docker compose --profile dev up -d --wait && pnpm db:seed && pnpm go:build && concurrently -k -n http,ctl,api -c green,magenta,yellow \"WR_ROLE=http ./backend/bin/queue -envfile\" \"WR_ROLE=controller ./backend/bin/queue -envfile\" \"./backend/bin/api -envfile\"",
+    "full:up": "docker compose -p dticket-full --profile full up -d --build --wait",
+    "full:down": "docker compose -p dticket-full --profile full down",
     "build": "turbo run build",
     "test": "pnpm run test:unit && pnpm run test:int",
     "test:unit": "turbo run test:unit",

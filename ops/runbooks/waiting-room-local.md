@@ -5,7 +5,7 @@
 
 ## 1. Dựng hệ thống
 
-Có hai cách dựng. Cả hai dùng chung `docker-compose.yml` (postgres:16, redis:7, nginx giả CDN ở `:8080`).
+Có hai cách dựng chạy binary trên máy (bảng dưới), cả hai dùng `docker-compose.yml` (postgres:16, redis:7, nginx giả CDN ở `:8080`, service `nginx` nằm trong profile `dev`). Cách thứ ba chạy toàn bộ trong container: mục 1.1 "compose".
 
 | | `pnpm dev` (phát triển) | Bench stack (load test) |
 |---|---|---|
@@ -14,7 +14,7 @@ Có hai cách dựng. Cả hai dùng chung `docker-compose.yml` (postgres:16, re
 | Node (mock-identity, api-stub: chỉ khi `WR_API_IMPL=ts`) | `tsx`, log mặc định | `node <pkg>/dist/main.mjs` (bundle esbuild, `tools/loadtest/wr/build.mjs`), `LOG_LEVEL=warn` |
 | queue-http | 1 process `:3000` | 2 process `:3000`, `:3001`, nginx cân bằng tải |
 | nginx | `infra/local/nginx.conf` | `tools/loadtest/wr/nginx.bench.conf` (keepalive upstream, 40k connection, stale khi origin 5xx) |
-| Dừng | Ctrl-C, `docker compose down` | `pnpm load:stop` |
+| Dừng | Ctrl-C, `docker compose --profile dev down` (thiếu `--profile dev` thì nginx còn chạy) | `pnpm load:stop` |
 
 Cả hai chạy `NODE_ENV=development`: production từ chối adapter mock (identity, Turnstile, metrics, staff auth) theo thiết kế.
 
@@ -40,6 +40,23 @@ curl -s -XPOST localhost:4020/dev/token -H 'content-type: application/json' -d '
 Cổng: queue-http `:3000` (bench: thêm `:3001`), api Go `:4020` (identity + orders; `WR_API_IMPL=ts`: api-stub `:4020` + mock-identity `:4010`), nginx `:8080`, PG `:5432`, Redis `:6379`. Log của bench stack nằm ở `tools/loadtest/wr/results/logs/`.
 
 Docker: các script dùng OrbStack. Nếu docker context mặc định không phải OrbStack, đặt `DOCKER_HOST=unix://$HOME/.orbstack/run/docker.sock` trước `pnpm dev` (bench script tự đặt).
+
+### 1.1 Compose (cả hệ thống trong container)
+
+`pnpm full:up` = `docker compose -p dticket-full --profile full up -d --build --wait`; dừng: `pnpm full:down` (thêm `-v` để xoá dữ liệu và khoá dev).
+
+- Project riêng `dticket-full`: container, network, volume (postgres, `keys`) tách khỏi project `dticket` của `pnpm dev`, nên `down -v` không đụng dữ liệu dev. Mọi lệnh khác cũng cần `-p dticket-full --profile full` (vd. `docker compose -p dticket-full --profile full logs queue-controller`).
+- Cùng cổng host với `pnpm dev` (`:8080`, `:5432`, `:6379`, `:3000`, `:4020`): không chạy song song. Trước khi dựng: dừng `pnpm dev` (Ctrl-C) hoặc `pnpm load:stop`, rồi `docker compose --profile dev stop`.
+- Service:
+  - `keys` (one-shot): `backend/cmd/keys`, bản Go của `pnpm keys:dev` (cùng tên biến), ghi `/keys/.env.local` vào volume `keys`; lần sau giữ nguyên khoá (`-force` để xoay). Không cần Node.
+  - `migrate` (one-shot): goose `Up` rồi `-seed` (`APP_ENV=development`).
+  - `queue-http` ×2, `queue-controller` ×2, `api`: đọc khoá bằng `-envfile -root /keys`, phần còn lại từ `environment` trong compose (thắng file khoá). `TRUST_PROXY_HOPS=1` (sau nginx). Controller đọc `tools/dev/events.json` (mount, `WR_DEV_EVENTS_PATH`).
+  - `web`: nginx với hai bản build Vite (`apps/web`, `apps/waiting-page`) và `infra/compose/nginx.conf` (cùng route với `infra/local/nginx.conf`, upstream là tên service). `:8080` công khai; `127.0.0.1:3000` chuyển thẳng tới queue-http (admin API, `/internal/dev/*`) cho e2e và curl như `pnpm dev`. api công bố `127.0.0.1:4020` (`/dev/token`, `/dev/otp/last`).
+- Image: `backend/Dockerfile` (`golang:1.26` → `gcr.io/distroless/static-debian12:nonroot`, `CGO_ENABLED=0`, `-trimpath -ldflags="-s -w"`, `ARG BIN=queue|api|migrate|keys`; Lua và migration nhúng sẵn): queue 16.3 MB, api 15.5 MB, migrate 11.8 MB, keys 4.3 MB. `apps/web/Dockerfile`: node 24 + pnpm (corepack) build bằng `pnpm pages:build`, rồi `nginx:1.27-alpine` (49.8 MB).
+- **Chỉ dùng local:** image web build với `VITE_DEV_TOKEN_FRAGMENT=1` (nhận `#token=` dev), api chạy `APP_ENV=development`, `IDENTITY_DEV=1`, `OTP_MODE=log` (mã OTP in ra log: `docker compose -p dticket-full --profile full logs api | grep "otp issued"`).
+- Healthcheck: distroless không có shell/curl, nên `queue -healthcheck` (GET `127.0.0.1:$QUEUE_HTTP_PORT/wr/v1/.well-known/jwks.json`) và `api -healthcheck` (GET `/healthz`) thoát 0/1. Controller không có cổng HTTP, không có healthcheck.
+- Bầu leader: `docker compose -p dticket-full --profile full logs queue-controller | grep "became leader"` ra đúng một dòng; `docker stop dticket-full-queue-controller-1` (nếu nó là leader) thì vài giây sau replica kia in `became leader`.
+- Kiểm tra: `curl -s 'localhost:8080/v1/events?status=on_sale' | jq '.items | length'` → 2; e2e mua vé: `pnpm exec playwright test --project=web apps/web/e2e/buy-flow.spec.ts`. Bộ e2e `waiting` (W16b) dùng `docker compose exec redis` của project mặc định và tìm pid controller bằng `lsof`: chỉ chạy được với `pnpm dev`.
 
 ## 2. Tạo và điều khiển session
 

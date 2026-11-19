@@ -1,0 +1,16 @@
+# Build context of backend/Dockerfile and apps/web/Dockerfile (both use the repo root).
+**/node_modules
+**/dist
+**/.turbo
+**/coverage
+.git
+.superpowers
+.env
+.env.*
+!.env.example
+docs
+test-results
+playwright-report
+backend/bin
+tools/loadtest/wr/results
+tools/loadtest/wr/.stack

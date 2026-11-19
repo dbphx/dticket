@@ -31,6 +31,6 @@ ids=$(docker ps -q --filter label=dticket.loadtest=wr)
 [[ -n "$ids" ]] && docker rm -f $ids >/dev/null && echo "removed k6 container(s)"
 
 if [[ "${KEEP_DOCKER:-0}" != "1" ]]; then
-  docker compose -f "$ROOT/docker-compose.yml" -f "$WR/docker-compose.bench.yml" down --remove-orphans
+  docker compose -f "$ROOT/docker-compose.yml" -f "$WR/docker-compose.bench.yml" --profile dev down --remove-orphans # nginx: profile dev
 fi
 echo "bench stack stopped"
