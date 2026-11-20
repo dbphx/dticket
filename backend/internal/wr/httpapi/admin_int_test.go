@@ -545,6 +545,35 @@ func TestAdmin(t *testing.T) {
 		require.Equal(t, 401, a.do("POST", u+gone+"/unblock", map[string]any{"reason": "r"}, nil).code)
 	})
 
+	// round 4 / M4: admin writes take application/json only (a cross-site form can send text/plain or a
+	// form encoding, never JSON without a preflight); a bodyless POST still works
+	run("admin writes refuse a non-JSON body with 415", func(t *testing.T, a *app) {
+		cid := uuid.NewString()
+		_, err := e.pool.Exec(bg, `INSERT INTO customer (id, email) VALUES ($1, $2)`, cid, cid+"@x.vn")
+		require.NoError(t, err)
+		u := "/admin/v1/waiting-room/customers/" + cid + "/block"
+		for _, ct := range []string{"text/plain", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x", ""} {
+			h := staffH()
+			if ct != "" {
+				h["content-type"] = ct
+			}
+			r := a.do("POST", u, `{"reason":"csrf"}`, h)
+			require.Equal(t, 415, r.code, "%q: %s", ct, r.body)
+			require.Equal(t, "UNSUPPORTED_MEDIA_TYPE", r.errCode(t))
+			r = a.do("POST", adminBase, `{"opensAt":1900000000000}`, h)
+			require.Equal(t, 415, r.code, ct)
+		}
+		var st string
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT status FROM customer WHERE id = $1`, cid).Scan(&st))
+		require.Equal(t, "active", st, "nothing was written")
+		h := staffH()
+		h["content-type"] = "application/json; charset=utf-8"
+		require.Equal(t, 200, a.do("POST", u, `{"reason":"json"}`, h).code)
+		// no body, no content type: an action without options
+		id := sid(a.create(t, nil))
+		require.NotEqual(t, 415, a.do("POST", adminBase+"/"+id+"/actions/pause", nil, staffH()).code)
+	})
+
 	run("block customer validates: unknown 404, bad id / reason 400, no staff 401", func(t *testing.T, a *app) {
 		u := "/admin/v1/waiting-room/customers/"
 		require.Equal(t, 404, a.api("POST", u+uuid.NewString()+"/block", map[string]any{"reason": "r"}).code)

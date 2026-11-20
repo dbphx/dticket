@@ -384,9 +384,8 @@ test('SEC-09 join flood from one customer → 429 RATE_LIMITED after 5/min; one 
 test('SEC-10 multi-account farm: > 8 accounts per IP → IP_FANOUT, > 3 per device_hash → DEVICE_FANOUT; flagged only, never revoked', async () => {
   test.setTimeout(180_000);
   const s = await openSession();
-  // the activity index is global (10 min per IP, 24 h per device); start from a clean slate
-  await redisDelPattern('wr:main:fl:ip:*');
-  await redisDelPattern('wr:main:fl:dev:*');
+  // the activity index is per session (wr:main:fl:{sessionId}:{kind}:{value}); start from a clean slate anyway
+  await redisDelPattern('wr:main:fl:*');
 
   // (a) through the edge: a spoofed X-Forwarded-For is ignored (TRUST_PROXY_HOPS=1: nginx appends the real peer)
   const host: Buyer[] = [];
@@ -438,7 +437,7 @@ test('SEC-10 multi-account farm: > 8 accounts per IP → IP_FANOUT, > 3 per devi
 test('SEC-11 SUPERHUMAN_REDEEM: several accounts from one IP redeem < 300 ms after being called → flagged; a human is not', async () => {
   test.setTimeout(120_000);
   const s = await openSession({ rate: 50 }, { paused: true });
-  await redisDelPattern('wr:main:fl:fast:*');
+  await redisDelPattern('wr:main:fl:*'); // per session: wr:main:fl:{sessionId}:fast:{ip|dev}:…
   const bots = await Promise.all(Array.from({ length: 4 }, () => joined()));
   const human = await joined();
   // bots hammer /redeem every 25 ms; the numbers are called on the first tick after resume
@@ -1054,3 +1053,68 @@ test('SEC-19e NUL byte in an admin message → 400, never 500', async () => {
   }
 });
 
+
+test('SEC-19f long multi-byte User-Agent on otp/request and otp/verify → no 500', async () => {
+  // round 4 I3: clip cut the User-Agent at byte 512 mid-rune → invalid UTF-8 → 22021 → 500
+  await clearOtpIpLimit();
+  const ua = 'a'.repeat(511) + 'é'.repeat(60);
+  const dest = freshEmail();
+  const rq = await otpRequest(dest, 'email', { 'user-agent': ua });
+  expect(rq.status, rq.text).toBe(200);
+  const { challengeId, code } = await lastCode(dest);
+  const v = await otpVerify(challengeId, code, { 'user-agent': ua });
+  expect(v.status, v.text).toBe(200);
+});
+
+const CUSTOMERS = `${QUEUE_URL}/admin/v1/waiting-room/customers`;
+const staffJSON = { 'x-dev-staff': STAFF };
+
+test('SEC-20 a blocked customer is stopped at once with no session running: orders, OTP login, refresh, join; unblock restores', async () => {
+  test.setTimeout(120_000);
+  await endLiveSessions();
+  await clearOtpIpLimit();
+  const login = await otpLogin(freshEmail());
+  // no waiting-room session: the guard does not gate, the order goes through
+  expect((await order(login.accessToken)).status).toBe(201);
+
+  const b = await admin('POST', `/${login.customerId}/block`, { reason: 'SEC-20 fraud' }, staffJSON, CUSTOMERS);
+  expect(b.status, b.text).toBe(200);
+  expect(b.body.locked).toBe(true);
+  expect(b.body.sessionId, 'no session was running: only the global marker and PG').toBeNull();
+
+  // the still-valid access token (blocked=false, up to 15 min left) is refused at the api within the 1 s cache
+  await expect.poll(async () => (await order(login.accessToken)).status, { timeout: 5_000, intervals: [250] }).toBe(403);
+  expectErr(await order(login.accessToken), 403, 'ACCOUNT_BLOCKED', 'orders');
+  // no refresh (identity sessions revoked), no new login (403 ACCOUNT_LOCKED, no token)
+  expect((await refresh(login.rt)).status).toBe(401);
+  await clearDestinationLimits(login.destination, ['d60s']);
+  const rq = await otpRequest(login.destination);
+  expect(rq.status, rq.text).toBe(200);
+  const { challengeId, code } = await lastCode(login.destination);
+  const v = await otpVerify(challengeId, code);
+  expectErr(v, 403, 'ACCOUNT_LOCKED', 'otp verify');
+  expect(v.body?.accessToken).toBeUndefined();
+  expect(setRefreshCookie(v)).toBeNull();
+  // a session opened later: the queue reads the same marker (no rvc was ever written for it)
+  await openSession();
+  expectErr(await join(login.accessToken), 403, 'ACCOUNT_BLOCKED', 'join');
+
+  // reversible: unblock (audited) → login works again
+  const u = await admin('POST', `/${login.customerId}/unblock`, { reason: 'SEC-20 appeal' }, staffJSON, CUSTOMERS);
+  expect(u.status, u.text).toBe(200);
+  expect(u.body.locked).toBe(false);
+  await clearDestinationLimits(login.destination, ['d60s']);
+  const again = await otpLogin(login.destination);
+  expect(again.accessToken).toBeTruthy();
+  const audits = await psql(`SELECT action FROM audit_log WHERE target = '${login.customerId}' ORDER BY created_at`);
+  expect(audits.map((r) => r[0])).toEqual(['CUSTOMER_BLOCK', 'CUSTOMER_UNBLOCK']);
+  await endLiveSessions();
+});
+
+test('SEC-20b admin writes take application/json only (415 for text/plain and forms, nothing written)', async () => {
+  const login = await devToken();
+  for (const ct of ['text/plain', 'application/x-www-form-urlencoded']) {
+    const r = await req('POST', `${CUSTOMERS}/${login.cid}/block`, { raw: '{"reason":"csrf"}', headers: { ...staffJSON, 'content-type': ct } });
+    expectErr(r, 415, 'UNSUPPORTED_MEDIA_TYPE', ct);
+  }
+});

@@ -2,6 +2,7 @@ package admin
 
 import (
 	"context"
+	"mime"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
@@ -150,6 +151,10 @@ func (rt *routes) read(fn func(ctx context.Context, r *http.Request, staff strin
 // write parses the body first (Fastify runs its content-type parser before the handler), then staff auth.
 func (rt *routes) write(status int, fn func(ctx context.Context, r *http.Request, staff string, body any) (any, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if err := jsonOnly(r); err != nil {
+			rt.h.WriteError(w, err)
+			return
+		}
 		raw, err := rt.h.ParseBody(r)
 		if err != nil {
 			rt.h.WriteError(w, err)
@@ -171,6 +176,20 @@ func (rt *routes) write(status int, fn func(ctx context.Context, r *http.Request
 		}
 		rt.h.WriteJSON(w, status, v)
 	}
+}
+
+// jsonOnly (round 4 M4): an admin write with a body must be application/json. A cross-site form can only
+// send text/plain or a form encoding without a CORS preflight, so this keeps the admin writes safe should
+// staff auth ever ride on a cookie. A bodyless request (no Content-Length, no Content-Type) is fine.
+func jsonOnly(r *http.Request) error {
+	ct := r.Header.Get("Content-Type")
+	if ct == "" && r.ContentLength == 0 {
+		return nil
+	}
+	if mt, _, err := mime.ParseMediaType(ct); err == nil && mt == "application/json" {
+		return nil
+	}
+	return &Error{Code: "UNSUPPORTED_MEDIA_TYPE", Status: http.StatusUnsupportedMediaType}
 }
 
 // schemaInput is `obj(body)` fed to a zod object schema: a non-object body is {} (obj), except an array,
