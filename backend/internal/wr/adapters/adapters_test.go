@@ -366,17 +366,18 @@ func TestNew_ProductionAllRealAccepted(t *testing.T) {
 }
 
 func TestNew_MockDefaultsOnlyInDevelopmentOrTest(t *testing.T) {
-	for _, v := range []string{"development", "test"} {
+	for _, v := range []string{"development", "test", " Development "} {
 		_, err := New(map[string]string{"APP_ENV": v})
 		require.NoError(t, err, v)
 	}
-	// NODE_ENV=development alone is not enough: APP_ENV must say so
-	_, err := New(map[string]string{"NODE_ENV": "development"})
-	require.ErrorContains(t, err, "mock adapters need APP_ENV=development or test")
-	_, err = New(map[string]string{"APP_ENV": "staging"})
-	require.ErrorContains(t, err, "STAFF_AUTH_MODE=mock")
-	_, err = New(map[string]string{"APP_ENV": "production"})
-	require.ErrorContains(t, err, "refusing to start in production")
+	// anything that is not explicitly development / test is production
+	for _, env := range []map[string]string{{"NODE_ENV": "development"}, {"APP_ENV": "staging"}, {"APP_ENV": "production"}, {}} {
+		_, err := New(env)
+		require.ErrorContains(t, err, "refusing to start in production", env)
+	}
+	require.False(t, IsProduction(map[string]string{"APP_ENV": " TEST "}))
+	require.True(t, IsProduction(map[string]string{"APP_ENV": "prod"}))
+	require.True(t, IsProduction(map[string]string{"APP_ENV": "test", "NODE_ENV": " Production"}))
 }
 
 func TestJwksVerifier_OutageCallsOnErrorBadTokenDoesNot(t *testing.T) {

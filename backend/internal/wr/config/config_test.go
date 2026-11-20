@@ -177,40 +177,42 @@ func TestPortFallbackAndBlankValues(t *testing.T) {
 	require.ErrorContains(t, err, "PORT must be 1..65535")
 }
 
-// Round 3: one production switch for the queue, the api's (APP_ENV or NODE_ENV), and mock adapters only in an
-// explicit development / test environment.
+// Round 3/4: one production switch for the queue, normalised (trimmed, lower-cased): only an explicit
+// APP_ENV=development or test (and NODE_ENV not production) is non-production; anything else, or nothing,
+// is production for every production-only check (mock adapters, INTERNAL_TOKEN, admin default, dev routes).
 func TestProductionSwitchAndMockAdaptersFailClosed(t *testing.T) {
 	noEnv := func(m map[string]string) map[string]string { delete(m, "APP_ENV"); return m }
+	httpEnv := func(extra map[string]string) map[string]string {
+		return merge(base(t), admissionEnv(t), prodAdapters, map[string]string{"WR_ROLE": "http"}, extra)
+	}
 
-	// APP_ENV=production alone is production: mock staff auth refused, admin off, INTERNAL_TOKEN required
-	_, err := Load(merge(ctl(t), map[string]string{"APP_ENV": "production"}))
-	require.ErrorContains(t, err, "refusing to start in production with mock/unset adapters")
-	c, err := Load(merge(ctl(t), prodAdapters, map[string]string{"APP_ENV": "production"}))
-	require.NoError(t, err)
-	require.False(t, c.AdminEnabled)
-	require.Equal(t, "production", c.NodeEnv, "the production switch the routes read")
-	_, err = Load(merge(base(t), admissionEnv(t), prodAdapters, map[string]string{"WR_ROLE": "http", "APP_ENV": "production"}))
-	require.ErrorContains(t, err, "INTERNAL_TOKEN (>= 16 chars) is required in production")
-
-	// mock adapters need APP_ENV=development|test; unset or anything else refuses to boot
-	for _, env := range []map[string]string{noEnv(ctl(t)), merge(ctl(t), map[string]string{"APP_ENV": "staging"}),
-		merge(ctl(t), map[string]string{"APP_ENV": "Development"})} {
+	// production by APP_ENV alone, by an unknown value, or with no APP_ENV at all
+	for _, v := range []string{"production", "Production", " prod ", "staging", ""} {
+		env := httpEnv(map[string]string{"APP_ENV": v})
+		if v == "" {
+			env = noEnv(env)
+		}
 		_, err := Load(env)
-		require.ErrorContains(t, err, "STAFF_AUTH_MODE=mock", env["APP_ENV"])
-		require.ErrorContains(t, err, "APP_ENV=development or test")
+		require.ErrorContains(t, err, "INTERNAL_TOKEN (>= 16 chars) is required in production", "APP_ENV=%q", v)
+		c, err := Load(merge(env, map[string]string{"INTERNAL_TOKEN": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}))
+		require.NoError(t, err, "APP_ENV=%q", v)
+		require.False(t, c.AdminEnabled, "APP_ENV=%q", v)
+		require.Equal(t, "production", c.NodeEnv, "the production switch the routes read")
+		_, err = Load(merge(env, map[string]string{"STAFF_AUTH_MODE": "mock", "INTERNAL_TOKEN": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}))
+		require.ErrorContains(t, err, "refusing to start in production with mock/unset adapters: STAFF_AUTH_MODE=mock")
 	}
 	for _, mode := range []string{"IDENTITY_MODE", "TURNSTILE_MODE", "METRICS_MODE", "STAFF_AUTH_MODE"} {
 		_, err := Load(merge(noEnv(ctl(t)), prodAdapters, map[string]string{mode: "mock"}))
 		require.ErrorContains(t, err, mode+"=mock")
 	}
-	// development and test boot with mocks; real adapters boot anywhere
-	for _, v := range []string{"development", "test"} {
-		_, err := Load(merge(ctl(t), map[string]string{"APP_ENV": v}))
+	// development and test (normalised) boot with mocks, admin on, no INTERNAL_TOKEN needed
+	for _, v := range []string{"development", "test", " Development ", "TEST"} {
+		c, err := Load(merge(base(t), admissionEnv(t), map[string]string{"WR_ROLE": "http", "APP_ENV": v}))
 		require.NoError(t, err, v)
+		require.True(t, c.AdminEnabled, v)
+		require.NotEqual(t, "production", c.NodeEnv, v)
 	}
-	_, err = Load(merge(noEnv(ctl(t)), prodAdapters))
-	require.NoError(t, err)
 	// NODE_ENV=production wins over a dev APP_ENV, as in the api
-	_, err = Load(merge(ctl(t), map[string]string{"APP_ENV": "development", "NODE_ENV": "production"}))
+	_, err := Load(merge(ctl(t), map[string]string{"APP_ENV": "development", "NODE_ENV": "production"}))
 	require.ErrorContains(t, err, "refusing to start in production")
 }

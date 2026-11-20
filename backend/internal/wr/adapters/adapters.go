@@ -29,15 +29,19 @@ func modeOf(env map[string]string, k string) (string, error) {
 	return v, nil
 }
 
-// IsProduction is the production switch, the same as the api's: APP_ENV=production or NODE_ENV=production.
-func IsProduction(env map[string]string) bool {
-	return env["APP_ENV"] == "production" || env["NODE_ENV"] == "production"
+func normEnv(v string) string { return strings.ToLower(strings.TrimSpace(v)) }
+
+// IsDevelopment: APP_ENV is explicitly development or test (trimmed, any case) and NODE_ENV is not
+// production.
+func IsDevelopment(env map[string]string) bool {
+	app := normEnv(env["APP_ENV"])
+	return (app == "development" || app == "test") && normEnv(env["NODE_ENV"]) != "production"
 }
 
-// IsDevelopment: APP_ENV is explicitly development or test, and not production by NODE_ENV.
-func IsDevelopment(env map[string]string) bool {
-	return (env["APP_ENV"] == "development" || env["APP_ENV"] == "test") && !IsProduction(env)
-}
+// IsProduction is the production switch for every production-only check of the queue (mock adapters,
+// INTERNAL_TOKEN, admin routes default, /internal/dev/*, the dev events file): fail closed, anything that
+// is not explicitly development / test (unset, unknown, "prod", NODE_ENV=production) is production.
+func IsProduction(env map[string]string) bool { return !IsDevelopment(env) }
 
 // New picks the mock or real implementation of each adapter by *_MODE env. Defaults to mock. Mock modes
 // are accepted only with APP_ENV=development or test; in production (IsProduction) every mode must be set
@@ -75,20 +79,8 @@ func New(env map[string]string) (Adapters, error) {
 			problems = append(problems, "IDENTITY_JWKS_URL is unset")
 		}
 		if len(problems) > 0 {
-			return zero, fmt.Errorf("refusing to start in production with mock/unset adapters: %s", strings.Join(problems, ", "))
-		}
-	} else if !IsDevelopment(env) {
-		// fail closed: a mock (or unset, which defaults to mock) adapter outside an explicit dev / test
-		// environment would run e.g. mock staff auth, where any UUID header is staff
-		var mocks []string
-		for _, k := range []string{"IDENTITY_MODE", "TURNSTILE_MODE", "METRICS_MODE", "STAFF_AUTH_MODE"} {
-			if modes[k] == "mock" {
-				mocks = append(mocks, k+"=mock")
-			}
-		}
-		if len(mocks) > 0 {
-			return zero, fmt.Errorf("mock adapters need APP_ENV=development or test (APP_ENV=%q): %s",
-				env["APP_ENV"], strings.Join(mocks, ", "))
+			return zero, fmt.Errorf("refusing to start in production with mock/unset adapters: %s (production unless APP_ENV is development or test)",
+				strings.Join(problems, ", "))
 		}
 	}
 
