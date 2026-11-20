@@ -225,7 +225,7 @@ func TestReconcileTickets(t *testing.T) {
 	})
 
 	// round 2 / I3: only per-row data errors (22, 23 but 23503) may skip rows, and never a whole page
-	for _, code := range []string{"25006", "42501", "42P01", "23503", "22P02"} {
+	for _, code := range []string{"25006", "42501", "42P01", "23503"} {
 		e.run(t, "error "+code+" on every row keeps the cursor and the page", func(t *testing.T) {
 			hn, sid := setup(t)
 			joinN(t, 10)
@@ -245,6 +245,50 @@ func TestReconcileTickets(t *testing.T) {
 			require.Equal(t, 10, pgCount(t, sid))
 		})
 	}
+
+	// round 4 / I1: a row PG refuses for its data is skipped even alone in the last page of the feed; it must
+	// not hold back every later write
+	e.run(t, "a lone poisoned row at the end of the feed is skipped; later rows still reach PG", func(t *testing.T) {
+		hn, sid := setup(t)
+		joinN(t, 3)
+		_, err := hn.c.ReconcileTickets(bg)
+		require.NoError(t, err)
+		poison, _ := join(t) // the only new member: a one-row page
+		hn.c.repo = &hookRepo{Repo: e.srp, upsert: func(rows []pg.TicketRow) error {
+			for _, r := range rows {
+				if r.CustomerID == poison {
+					return &pgconn.PgError{Code: "23514", Message: "check violation"}
+				}
+			}
+			return e.srp.UpsertTicketsSync(bg, sid, rows)
+		}}
+		before := hn.c.ReconcileSkipped()
+		_, err = hn.c.ReconcileTickets(bg)
+		require.NoError(t, err)
+		require.Nil(t, row(t, sid, poison))
+		require.Equal(t, before+1, hn.c.ReconcileSkipped(), "counted")
+		require.True(t, hn.logs.has(slog.LevelError, "ticket reconcile: rows skipped"))
+		later, _ := join(t)
+		_, err = hn.c.ReconcileTickets(bg)
+		require.NoError(t, err)
+		require.NotNil(t, row(t, sid, later), "the feed moved past the poisoned row")
+	})
+
+	e.run(t, "a data error on every row of a page skips them all and moves on", func(t *testing.T) {
+		hn, _ := setup(t)
+		joinN(t, 4)
+		hn.c.repo = &hookRepo{Repo: e.srp, upsert: func([]pg.TicketRow) error {
+			return &pgconn.PgError{Code: "22P02", Message: "invalid input"}
+		}}
+		n, err := hn.c.ReconcileTickets(bg)
+		require.NoError(t, err)
+		require.Zero(t, n)
+		require.EqualValues(t, 4, hn.c.ReconcileSkipped())
+		cur, ok, err := e.st.ReconcileCursor(bg)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Greater(t, cur.Ms, int64(0))
+	})
 
 	// round 2 / M3: the session can change between reading the entries and the upsert
 	e.run(t, "a session switch after GetEntries writes nothing", func(t *testing.T) {

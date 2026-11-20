@@ -138,9 +138,9 @@ func reconcilable(cfg *store.WrCfg) bool {
 
 // upsertReconciled writes one page. Anything but a per-row data error (class 22, class 23 except 23503)
 // returns the error and the page is retried next pass: a failover (25006), a permission or schema error,
-// a connection or timeout must never advance the cursor. A data error retries the page row by row; rows PG
-// refuses for their data are logged and skipped, but if every row fails the error is returned (the page
-// is retried, nothing is dropped).
+// a connection or timeout must never advance the cursor. A data error retries the page row by row; a row
+// PG refuses for its data is skipped (logged at Error, counted in ReconcileSkipped), also when it is the
+// only row or every row of the page: one poisoned entry must not hold back every later write (round 4 I1).
 func (c *Controller) upsertReconciled(ctx context.Context, sid string, rows []pg.TicketRow) (int, error) {
 	if len(rows) == 0 {
 		return 0, nil
@@ -166,12 +166,15 @@ func (c *Controller) upsertReconciled(ctx context.Context, sid string, rows []pg
 			return ok, rerr
 		}
 	}
-	if ok == 0 {
-		return 0, err
+	if len(skipped) > 0 {
+		c.reconcileSkipped.Add(int64(len(skipped)))
+		c.log.Error("ticket reconcile: rows skipped", "session", sid, "cids", skipped, "err", err)
 	}
-	c.log.Error("ticket reconcile: rows skipped", "session", sid, "cids", skipped, "err", err)
 	return ok, nil
 }
+
+// ReconcileSkipped counts ticket rows the reconcile skipped because PG refused their data (metric hook).
+func (c *Controller) ReconcileSkipped() int64 { return c.reconcileSkipped.Load() }
 
 // rowDataError: PG refused this row's data (22 data exception, 23 integrity except 23503, a missing
 // referenced row, which another write may create).

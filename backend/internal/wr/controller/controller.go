@@ -112,6 +112,8 @@ type Controller struct {
 
 	// errorCount: ticks that failed (Redis errors etc.). PG errors are absorbed and drive the outage brake.
 	errorCount atomic.Int64
+	// reconcileSkipped: ticket rows the Redis → PG reconcile skipped (PG refused their data)
+	reconcileSkipped atomic.Int64
 
 	// loop
 	mu       sync.Mutex // guards running, stopLoop, hardStop, loopDone
