@@ -113,6 +113,7 @@ func (r resp) errCode() string {
 }
 
 type reqOpt struct {
+	ua     string
 	ip     string
 	xff    string
 	cookie string
@@ -131,6 +132,9 @@ func (e *env) do(method, path string, body any, o reqOpt) resp {
 		req.Header.Set("Content-Type", "application/json") // the auth POSTs take JSON only (I3)
 	}
 	req.Header.Set("User-Agent", "identity-test")
+	if o.ua != "" {
+		req.Header.Set("User-Agent", o.ua)
+	}
 	if o.ip != "" {
 		req.RemoteAddr = net.JoinHostPort(o.ip, "5555")
 	}
@@ -270,6 +274,18 @@ func TestIdentity(t *testing.T) {
 		require.Equal(t, "+84912345678", cs["phone"])
 		claims = parseWithJWKS(t, []byte(j.raw), vs.body["accessToken"].(string), "dticket-identity", "web")
 		require.Equal(t, true, claims["phone_verified"])
+	})
+
+	// round 4 / I3: a long multi-byte User-Agent was cut mid-rune at 512 bytes → invalid UTF-8 → 22021 → 500
+	t.Run("TestOtpLongMultibyteUserAgent", func(t *testing.T) {
+		e.reset(t)
+		ua := strings.Repeat("a", 511) + strings.Repeat("é", 50)
+		dest := "ua-" + strconv.Itoa(int(time.Now().UnixNano()%1e6)) + "@x.vn"
+		r := e.request(dest, reqOpt{ua: ua})
+		require.Equal(t, 200, r.code, r.raw)
+		id, code := e.lastCode(t, dest)
+		v := e.do("POST", "/v1/auth/otp/verify", map[string]any{"challengeId": id, "code": code}, reqOpt{ua: ua})
+		require.Equal(t, 200, v.code, v.raw)
 	})
 
 	t.Run("TestOtpRequestNoEnumeration", func(t *testing.T) {

@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"strings"
 	"testing"
 	"unicode/utf8"
 
@@ -51,4 +52,14 @@ func TestIPKey(t *testing.T) {
 	require.Equal(t, ipKey("2001:db8:1:2::1"), ipKey("2001:db8:1:2:ffff::9"))
 	require.NotEqual(t, ipKey("2001:db8:1:2::1"), ipKey("2001:db8:1:3::1"))
 	require.Equal(t, "", ipKey("garbage"))
+}
+
+// round 4 / I3: clip cuts on a rune boundary and drops invalid UTF-8
+func TestClipKeepsValidUTF8(t *testing.T) {
+	for _, in := range []string{strings.Repeat("a", 511) + "é", strings.Repeat("é", 400), "x\xffy" + strings.Repeat("ư", 300)} {
+		got := clip(in)
+		require.True(t, utf8.ValidString(got), "%q", got[len(got)-4:])
+		require.LessOrEqual(t, len(got), 512)
+	}
+	require.Equal(t, "short", clip("short"))
 }

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -399,10 +400,16 @@ func upsertCustomer(ctx context.Context, tx pgx.Tx, channel, dest string, now ti
 	return c, isNew, nil
 }
 
+// clip keeps at most 512 bytes of valid UTF-8 (user_agent columns): invalid sequences are dropped and the
+// cut falls on a rune boundary (a byte cut mid-rune failed the INSERT with 22021 → 500, round 4 I3).
 func clip(s string) string {
 	s = strings.ToValidUTF8(s, "")
-	if len(s) > 512 {
-		return s[:512]
+	if len(s) <= 512 {
+		return s
 	}
-	return s
+	n := 512
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
