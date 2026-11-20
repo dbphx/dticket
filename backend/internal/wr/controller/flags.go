@@ -1,4 +1,4 @@
-// Package controller is the waiting-room controller role (apps/queue/src/controller). This file: spec 06
+// Package controller is the waiting-room controller role. This file: spec 06
 // §8.2 bot-detection rules. Pure: they only produce flags, never revoke. The recent-activity counts come
 // from the Redis index the http role keeps (httpapi flag recorder).
 package controller

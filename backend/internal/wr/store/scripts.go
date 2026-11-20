@@ -8,8 +8,8 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// The Lua files are shared with the TypeScript service (apps/queue/src/redis/store.ts reads this
-// same directory), so their contents must not change independently of either store.
+// The Lua files in lua/ are the store's own (Go only since the TS service was retired); hold_budget.lua in
+// internal/guard writes to the same e:{cid} hash, so keep the two in step.
 //
 //go:embed lua/*.lua
 var luaFS embed.FS

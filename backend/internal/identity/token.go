@@ -87,7 +87,7 @@ func (s *Signer) PublicKey(kid string) (ed25519.PublicKey, error) {
 	return s.pub, nil
 }
 
-// AccessClaims are the buyer access-token claims beyond iss/aud/iat/exp (spec 04 §4.2, mock-identity).
+// AccessClaims are the buyer access-token claims beyond iss/aud/iat/exp (spec 04 §4.2).
 type AccessClaims struct {
 	Sub              string
 	Sid              string

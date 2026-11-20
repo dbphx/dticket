@@ -15,7 +15,7 @@ type Adapters struct {
 	StaffAuth   StaffAuth
 }
 
-// defaultJWKSURL is the api's identity JWKS (cmd/api, :4020); tools/mock-identity (:4010) only by env.
+// defaultJWKSURL is the api's identity JWKS (cmd/api, :4020); another JWKS only by env.
 const defaultJWKSURL = "http://localhost:4020/v1/auth/.well-known/jwks.json"
 
 func modeOf(env map[string]string, k string) (string, error) {
@@ -70,7 +70,7 @@ func New(env map[string]string) (Adapters, error) {
 
 	var a Adapters
 	if modes["IDENTITY_MODE"] == "mock" {
-		// dev tokens: tools/mock-identity (mock-identity / dticket) unless IDENTITY_ISSUER / IDENTITY_AUDIENCE
+		// mock mode: issuer / audience default to mock-identity / dticket (test key servers) unless IDENTITY_ISSUER / IDENTITY_AUDIENCE
 		// name another dev issuer (the api's identity module: dticket-identity / web)
 		iss, aud := env["IDENTITY_ISSUER"], env["IDENTITY_AUDIENCE"]
 		if iss == "" {

@@ -24,7 +24,7 @@ func (m *Module) mountDev(r chi.Router) {
 	r.Get("/dev/login", m.devLogin)
 }
 
-// devToken is tools/mock-identity POST /dev/token: body {customerId?, phoneVerified?, blocked?,
+// devToken is POST /dev/token (dev only): body {customerId?, phoneVerified?, blocked?,
 // accountCreatedAt?} → {accessToken, customerId}. No customer or session row is written (sid is random).
 func (m *Module) devToken(w http.ResponseWriter, r *http.Request) {
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
@@ -99,7 +99,7 @@ func (m *Module) devOtpLast(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(raw)
 }
 
-// devLogin is the dev login page of tools/mock-identity (Task 12 ruling 1) until the web app has /login:
+// devLogin is a dev-only login page (Task 12 ruling 1), kept beside the web app's /login:
 // it mints a token through /dev/token and goes back to `return` with #token=<accessToken>. `return`
 // must be an http(s) URL on localhost / 127.0.0.1 (checked here, 400 otherwise, and again by the page
 // script); it is read client-side and never echoed into the HTML.

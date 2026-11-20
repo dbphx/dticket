@@ -1,4 +1,4 @@
-// Package admin is spec 06 §7.7, the waiting-room admin API (apps/queue/src/admin/admin.service.ts):
+// Package admin is spec 06 §7.7, the waiting-room admin API:
 // sessions, actions, revoke, live stats, flags, report.
 //
 // DEVIATION (TS controller ruling, Task 10): the spec puts these routes on `api` under
@@ -599,7 +599,7 @@ func (s *Service) Live(ctx context.Context, id string) (any, error) {
 	wg.Go(func() { w120, errs[3] = s.store.StatsWindow(ctx, sec-120, sec-20) })
 	wg.Go(func() { w60, errs[4] = s.store.StatsWindow(ctx, sec-60, sec) })
 	wg.Go(func() { origin, errs[5] = s.store.StatsFieldWindow(ctx, "statusOrigin", sec-statsWindowS+1, sec) })
-	// written by packages/admission-guard (hold_budget.lua) on a global valve 2 reject
+	// written by the api's AdmissionGuard (internal/guard, hold_budget.lua) on a global valve 2 reject
 	wg.Go(func() { hold503, errs[6] = s.store.StatsFieldWindow(ctx, "hold503", sec-statsWindowS+1, sec) })
 	wg.Go(func() { lag, errs[7] = s.store.MaxWriterLagMs(ctx, time.Now().UnixMilli(), store.WriterLagStaleMs) })
 	// the Redis gauges are the point of /live: a PG hiccup only blanks this one

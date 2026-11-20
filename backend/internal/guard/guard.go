@@ -1,4 +1,4 @@
-// Package guard is the AdmissionGuard (spec 06 §7.9, port of packages/admission-guard) for
+// Package guard is the AdmissionGuard (spec 06 §7.9) for
 // POST /v1/me/orders: state → token → verify → revocation → valve 2 per admission → valve 2 global (the
 // last two are one atomic Lua; a global 503 burns no budget).
 //

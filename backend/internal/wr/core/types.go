@@ -1,4 +1,4 @@
-// Package core is the pure waiting-room library ported from packages/wr-core.
+// Package core is the pure waiting-room library (types, keys, tickets, pacing math).
 package core
 
 type WrState string

@@ -17,8 +17,9 @@ import (
 	"github.com/dticket/backend/internal/wr/core"
 )
 
-// hold_budget.lua is shared with the TS guard (packages/admission-guard/src/valve.ts reads this file) until
-// that package is retired; its contents must not change independently of either side.
+// hold_budget.lua is embedded unchanged from the retired TS guard and is now owned by Go; it writes
+// holdsUsed / lastHoldAt / lastHoldJti to the queue's e:{cid} hash, so a change must keep store.Entry and
+// the queue's Lua in step.
 //
 //go:embed lua/hold_budget.lua
 var holdBudgetLua string

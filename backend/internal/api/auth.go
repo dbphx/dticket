@@ -14,7 +14,7 @@ import (
 	"github.com/dticket/backend/internal/platform/jwks"
 )
 
-// BuyerAuthOptions configure buyer access-token verification (port of apps/api-stub authenticate).
+// BuyerAuthOptions configure buyer access-token verification.
 type BuyerAuthOptions struct {
 	Issuer   string
 	Audience string
@@ -37,7 +37,7 @@ func NewBuyerAuth(o BuyerAuthOptions) *BuyerAuth {
 	return &BuyerAuth{o: o}
 }
 
-// NewRemoteBuyerAuth verifies against a remote JWKS (e.g. tools/mock-identity in tests); JWKS fetch
+// NewRemoteBuyerAuth verifies against a remote JWKS (e.g. a test key server); JWKS fetch
 // failures are logged through log (nil = slog.Default()).
 func NewRemoteBuyerAuth(jwksURL, issuer, audience string, log *slog.Logger) *BuyerAuth {
 	set := jwks.New(jwksURL, jwks.Options{})

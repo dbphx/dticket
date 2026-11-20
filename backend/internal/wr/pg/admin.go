@@ -1,7 +1,6 @@
 package pg
 
-// The PG half of the admin API (apps/queue/src/admin/admin.service.ts). The SQL is the service's own,
-// verbatim; it lives here so every waiting-room query stays in this package.
+// The PG half of the admin API (internal/wr/admin). The SQL lives here so every waiting-room query stays in this package.
 
 import (
 	"context"

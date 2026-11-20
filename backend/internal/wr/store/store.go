@@ -1,5 +1,4 @@
-// Package store is the waiting room's Redis store (apps/queue/src/redis/store.ts). The Lua scripts in
-// lua/ are shared with the TypeScript service; every call goes through redis.Script so a flushed script
+// Package store is the waiting room's Redis store. The Lua scripts live in lua/; every call goes through redis.Script so a flushed script
 // cache (restart, failover) falls back from EVALSHA to EVAL.
 package store
 
@@ -36,7 +35,7 @@ var ErrNotLeader = errors.New("caller is not the leader")
 
 func notLeader(op string) error { return fmt.Errorf("%s: %w", op, ErrNotLeader) }
 
-// Entry is the customer entry e:{cid} (spec 06 §4.3). packages/admission-guard (hold_budget.lua) also
+// Entry is the customer entry e:{cid} (spec 06 §4.3). the api's AdmissionGuard (internal/guard, hold_budget.lua) also
 // writes lastHoldAt / lastHoldJti to the same hash; they are not part of this view.
 type Entry struct {
 	Seq    *int64

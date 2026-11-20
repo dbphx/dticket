@@ -1,7 +1,7 @@
 // wr-brake (§12.2, §6.4): hold p95 rises to 600 ms. Pass: brakeFactor drops within ≤ 10 s and then
 // recovers gradually (+0.1 per 30 s).
 //
-// Local deviation: api-stub has no latency knob and there is no CloudWatch; the "hold p95" the brake reads
+// Local deviation: the api's orders stand-in has no latency knob and there is no CloudWatch; the "hold p95" the brake reads
 // comes from POST /internal/dev/health (the dev MetricsProvider, Redis-backed so the controller sees it).
 // So this scenario injects the *measured* p95 = 600 ms through that route rather than real slowness on the
 // hold path. It verifies the controller's reaction and the admission throttling, not the measurement.

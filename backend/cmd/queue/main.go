@@ -1,4 +1,4 @@
-// Command queue is the waiting-room process (port of apps/queue/src/main.ts): WR_ROLE=http (queue-http,
+// Command queue is the waiting-room process: WR_ROLE=http (queue-http,
 // the public /wr/v1 API, internal and admin routes) or WR_ROLE=controller (the tick loop). Spec 06 §3.
 //
 // Configuration is the process environment (internal/wr/config). With -envfile (dev only), the repo's

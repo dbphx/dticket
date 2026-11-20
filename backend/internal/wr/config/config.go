@@ -1,5 +1,5 @@
 // Package config parses the process environment once at startup; anything wrong stops the process with
-// one message naming every problem (port of apps/queue/src/config.ts).
+// one message naming every problem.
 package config
 
 import (

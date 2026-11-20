@@ -1,4 +1,4 @@
-// Package httpapi is the queue-http role (apps/queue/src/http): the public waiting-room API (spec 06
+// Package httpapi is the queue-http role: the public waiting-room API (spec 06
 // §7.1–7.5), the internal routes, and the http-owned background work (ticket writer, writer lag, flags).
 package httpapi
 

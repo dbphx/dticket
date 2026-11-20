@@ -1,5 +1,5 @@
-// Package pg is the PostgreSQL repository of the waiting room and its batched ticket writer
-// (apps/queue/src/pg). Timestamps are time.Time in UTC; bigint columns are int64; TS null is a pointer.
+// Package pg is the PostgreSQL repository of the waiting room and its batched ticket writer.
+// Timestamps are time.Time in UTC; bigint columns are int64; TS null is a pointer.
 package pg
 
 import (

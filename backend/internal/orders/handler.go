@@ -1,4 +1,4 @@
-// Package orders is the orders API stand-in (port of apps/api-stub, spec 02) so the waiting room can be
+// Package orders is the orders API stand-in (spec 02) so the waiting room can be
 // exercised end to end. POST /v1/me/orders is the only route behind the AdmissionGuard (spec 06 §7.9
 // scope); viewing (and paying / cancelling) an order is never gated.
 package orders
