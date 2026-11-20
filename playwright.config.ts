@@ -25,5 +25,10 @@ export default defineConfig({
     ...(process.env.E2E_CHAOS === '1'
       ? [{ name: 'chaos', testDir: 'e2e/chaos', timeout: 20 * 60_000, use: { ...devices['Desktop Chrome'], locale: 'vi-VN' } }]
       : []),
+    // Security / abuse suite (e2e/security/README.md): forged tokens, farms, OTP brute force, CSRF, hardening.
+    // Opt-in only (`pnpm e2e:security` sets E2E_SECURITY=1) against `pnpm full:up`; never part of `pnpm e2e`.
+    ...(process.env.E2E_SECURITY === '1'
+      ? [{ name: 'security', testDir: 'e2e/security', timeout: 5 * 60_000, use: { ...devices['Desktop Chrome'], locale: 'vi-VN' } }]
+      : []),
   ],
 });
