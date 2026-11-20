@@ -338,7 +338,8 @@ test('SEC-08 join needs a valid access token; phone_verified=false and blocked=t
   expectErr(await join((await devToken({ blocked: true })).token), 403, 'ACCOUNT_BLOCKED', 'blocked');
   expect((await join(good.token)).status).toBe(200);
 
-  // the real identity: an email login has no verified phone; an SMS login does; a locked customer's refreshed token is blocked
+  // the real identity: an email login has no verified phone; an SMS login does; a locked customer gets no new
+  // token (round 5: refresh answers 403 ACCOUNT_LOCKED) and its current one is refused (the PG locked set, ≤ 2 s)
   const email = await otpLogin(freshEmail());
   expectErr(await join(email.accessToken), 403, 'PHONE_NOT_VERIFIED', 'email login');
   const sms = await otpLogin(freshPhone());
@@ -346,9 +347,10 @@ test('SEC-08 join needs a valid access token; phone_verified=false and blocked=t
   await psql(`UPDATE customer SET status = 'locked' WHERE id = '${sms.customerId}'`);
   try {
     const rf = await refresh(sms.rt);
-    expect(rf.status).toBe(200);
-    expect(jwtParts(rf.body.accessToken).payload.blocked).toBe(true);
-    expectErr(await join(rf.body.accessToken), 403, 'ACCOUNT_BLOCKED', 'locked customer, refreshed token');
+    expectErr(rf, 403, 'ACCOUNT_LOCKED', 'refresh of a locked customer');
+    expect(rf.body?.accessToken).toBeUndefined();
+    await sleep(3_500); // one PG refresh (≤ 2 s) + the decision cache (1 s); join is limited to 5/min per account
+    expectErr(await join(sms.accessToken), 403, 'ACCOUNT_BLOCKED', 'locked customer, current token');
   } finally {
     await psql(`UPDATE customer SET status = 'active' WHERE id = '${sms.customerId}'`);
   }
