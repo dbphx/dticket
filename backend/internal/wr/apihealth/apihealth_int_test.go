@@ -118,9 +118,13 @@ func TestReaderMinimumSample(t *testing.T) {
 	c := newClock()
 	r := NewReader(ReaderOptions{Redis: rdb, Now: c.now})
 
-	// 30 checkouts, 1 failed (3.3 %): below the 50-request floor and below 5 errors → not a 5xx rate
+	// 30 checkouts, 1 failed (3.3 %): below the 50-request floor and below 5 errors → no rate, but not
+	// healthy either: hold (nil), so a low-traffic broken checkout is not released
 	pod(t, rdb, "a", c.now(), 30, 1, 30)
-	require.Zero(t, read(t, r).Api5xxPct)
+	require.Nil(t, read(t, r))
+	// below the floor without errors: healthy
+	pod(t, rdb, "a", c.now(), 30, 0, 30)
+	require.Equal(t, &core.Health{Ts: c.now().UnixMilli()}, read(t, r))
 
 	// 5 errors are enough on their own, whatever the volume
 	pod(t, rdb, "a", c.now(), 10, 5, 30)

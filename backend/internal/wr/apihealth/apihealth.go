@@ -6,7 +6,8 @@
 // into one core.Health for core.NextBrake: api5xxPct over all their order requests, holdP95Ms from the
 // pooled histogram (weighted by request count). Neither counts below a minimum sample (MinSample
 // requests fleet-wide in the window; MinErrors 5xx count on their own): one failure or one slow request in
-// a quiet minute must not brake a sale.
+// a quiet minute must not brake a sale. Below the floor with some 5xx the Reader holds (nil), it does not
+// report healthy.
 //
 // A dead api cannot report its own 5xx. So when every pod has been silent for DeadAfter, the Reader
 // answers api5xxPct = 100 with a fresh ts (checkout is down), and the brake goes to 0. That is
@@ -374,8 +375,13 @@ func (r *Reader) Read(ctx context.Context) (*core.Health, error) {
 	r.mu.Unlock()
 	if live > 0 {
 		h := &core.Health{Ts: newest}
-		if total >= MinSample || err5xx >= MinErrors {
+		switch {
+		case total >= MinSample || err5xx >= MinErrors:
 			h.Api5xxPct = Sample{Total: total, Err5xx: err5xx}.Api5xxPct()
+		case err5xx > 0:
+			// too few requests to judge, but some failed: hold (a low-traffic broken checkout must not be
+			// reported healthy and released)
+			return nil, nil
 		}
 		if total >= MinSample {
 			h.HoldP95Ms = hist.P95Ms()
