@@ -1073,9 +1073,9 @@ test('SEC-20 a blocked customer is stopped at once with no session running: orde
   test.setTimeout(120_000);
   await endLiveSessions();
   await clearOtpIpLimit();
-  const login = await otpLogin(freshEmail());
-  // no waiting-room session: the guard does not gate, the order goes through
-  expect((await order(login.accessToken)).status).toBe(201);
+  const login = await otpLogin(freshPhone()); // SMS: phone_verified, so join reaches the block check
+  // no waiting-room session: the guard does not gate (once its 1 s state cache sees OFF), the order goes through
+  await expect.poll(async () => (await order(login.accessToken)).status, { timeout: 10_000, intervals: [500] }).toBe(201);
 
   const b = await admin('POST', `/${login.customerId}/block`, { reason: 'SEC-20 fraud' }, staffJSON, CUSTOMERS);
   expect(b.status, b.text).toBe(200);
