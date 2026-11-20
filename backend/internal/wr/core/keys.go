@@ -19,6 +19,8 @@ type Keys struct {
 	// Touched is the entry change feed, a ZSET {cid: updatedAt} written by touch (common.lua) and read by
 	// the controller's Redis→PG ticket reconcile (chaos CH-14).
 	Touched string
+	// TouchedCursor is a STRING "<ms>:<cid>", the reconcile's position in Touched (leader-written).
+	TouchedCursor string
 }
 
 func NewKeys(qid string) Keys {
@@ -29,7 +31,7 @@ func NewKeys(qid string) Keys {
 		PreSnap: p + "pre:snap", Active: p + "active", Bucket1: p + "bucket1", Bucket2: p + "bucket2",
 		Health: p + "health", Leader: p + "leader", OpenLock: p + "openLock", OpenSeal: p + "openSeal",
 		Gap: p + "gap", Status: p + "status", FailoverEvent: p + "failoverEvent", WriterLag: p + "writerLag",
-		ApiHealth: p + "apiHealth", Touched: p + "touched",
+		ApiHealth: p + "apiHealth", Touched: p + "touched", TouchedCursor: p + "touchedCursor",
 	}
 }
 

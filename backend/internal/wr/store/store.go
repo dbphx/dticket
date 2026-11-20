@@ -537,20 +537,73 @@ func (s *Store) GetEntries(ctx context.Context, cids []string) ([]*Entry, error)
 	return out, nil
 }
 
-// TouchedSince returns the cids of the change feed (touch, common.lua) written at or after sinceMs (Redis
-// TIME), and the newest stamp read (0 = none). One read: a script that runs after it stamps a later time.
-func (s *Store) TouchedSince(ctx context.Context, sinceMs int64) ([]string, int64, error) {
-	zs, err := s.r.ZRangeByScoreWithScores(ctx, s.K.Touched, &redis.ZRangeBy{Min: strconv.FormatInt(sinceMs, 10), Max: "+inf"}).Result()
+// Touched is one member of the change feed (touch, common.lua): a cid and its entry's updatedAt.
+type Touched struct {
+	Ms  int64
+	Cid string
+}
+
+// TouchedCursor is a position in the feed: (Ms, Cid) in the ZSET's own order (score, then member). The
+// zero value is the start.
+type TouchedCursor struct {
+	Ms  int64
+	Cid string
+}
+
+func (c TouchedCursor) String() string { return strconv.FormatInt(c.Ms, 10) + ":" + c.Cid }
+
+// TouchedPage returns up to limit members strictly after `after`, in (score, member) order: first the
+// rest of after.Ms (members sharing one ms: read whole, then filtered), then higher scores with LIMIT.
+func (s *Store) TouchedPage(ctx context.Context, after TouchedCursor, limit int64) ([]Touched, error) {
+	var out []Touched
+	min := "-inf"
+	if after.Ms > 0 || after.Cid != "" {
+		ms := strconv.FormatInt(after.Ms, 10)
+		zs, err := s.r.ZRangeArgsWithScores(ctx, redis.ZRangeArgs{Key: s.K.Touched, Start: ms, Stop: ms, ByScore: true}).Result()
+		if err != nil {
+			return nil, err
+		}
+		for _, z := range zs {
+			if cid := z.Member.(string); cid > after.Cid && int64(len(out)) < limit {
+				out = append(out, Touched{Ms: after.Ms, Cid: cid})
+			}
+		}
+		min = "(" + ms
+	}
+	if rest := limit - int64(len(out)); rest > 0 {
+		zs, err := s.r.ZRangeArgsWithScores(ctx, redis.ZRangeArgs{Key: s.K.Touched, Start: min, Stop: "+inf",
+			ByScore: true, Count: rest}).Result()
+		if err != nil {
+			return nil, err
+		}
+		for _, z := range zs {
+			out = append(out, Touched{Ms: int64(z.Score), Cid: z.Member.(string)})
+		}
+	}
+	return out, nil
+}
+
+// ReconcileCursor reads the persisted reconcile cursor (false = none: start of the feed).
+func (s *Store) ReconcileCursor(ctx context.Context) (TouchedCursor, bool, error) {
+	v, err := s.r.Get(ctx, s.K.TouchedCursor).Result()
+	if errors.Is(err, redis.Nil) {
+		return TouchedCursor{}, false, nil
+	}
 	if err != nil {
-		return nil, 0, err
+		return TouchedCursor{}, false, err
 	}
-	cids := make([]string, len(zs))
-	var maxMs int64
-	for i, z := range zs {
-		cids[i] = z.Member.(string)
-		maxMs = max(maxMs, int64(z.Score))
+	msStr, cid, ok := strings.Cut(v, ":")
+	ms, perr := strconv.ParseInt(msStr, 10, 64)
+	if !ok || perr != nil {
+		return TouchedCursor{}, false, nil // unreadable: start over (idempotent)
 	}
-	return cids, maxMs, nil
+	return TouchedCursor{Ms: ms, Cid: cid}, true, nil
+}
+
+// SetReconcileCursor persists the cursor if leaderID holds the lock and cfg still names sessionID.
+func (s *Store) SetReconcileCursor(ctx context.Context, leaderID, sessionID string, c TouchedCursor) error {
+	_, err := s.run(ctx, wrSetTouchedCursor, []string{s.K.Leader, s.K.Cfg, s.K.TouchedCursor}, leaderID, sessionID, c.String())
+	return err
 }
 
 // TrimTouched drops feed members stamped before beforeMs.

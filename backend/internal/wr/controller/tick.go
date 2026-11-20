@@ -316,7 +316,6 @@ func (c *Controller) resetLeadership() {
 	c.lastTickAt = nil
 	c.steps = nil
 	c.brake = nil
-	c.reconcile.set(0)
 }
 
 func (c *Controller) pushStep(step int64) {

@@ -37,7 +37,9 @@ type Store interface {
 	RedisTimeMs(ctx context.Context) (int64, error)
 	BootExists(ctx context.Context) (bool, error)
 	// ticket reconcile (reconcile.go)
-	TouchedSince(ctx context.Context, sinceMs int64) ([]string, int64, error)
+	TouchedPage(ctx context.Context, after store.TouchedCursor, limit int64) ([]store.Touched, error)
+	ReconcileCursor(ctx context.Context) (store.TouchedCursor, bool, error)
+	SetReconcileCursor(ctx context.Context, leaderID, sessionID string, c store.TouchedCursor) error
 	GetEntries(ctx context.Context, cids []string) ([]*store.Entry, error)
 	TrimTouched(ctx context.Context, beforeMs int64) error
 }
@@ -128,7 +130,6 @@ type Controller struct {
 	openingInFlight   atomic.Bool
 	recoveryInFlight  atomic.Bool
 	reconcileInFlight atomic.Bool
-	reconcile         reconcileCursor // Redis → PG ticket reconcile, per leadership
 
 	// Everything below is touched by the tick only (one at a time, tickMu / direct TickOnce calls).
 

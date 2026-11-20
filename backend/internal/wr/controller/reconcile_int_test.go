@@ -7,10 +7,14 @@ package controller
 // through the same idempotent upsert, so PG is at most one period behind Redis.
 
 import (
+	"context"
+	"errors"
+	"log/slog"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 
@@ -114,6 +118,111 @@ func TestReconcileTickets(t *testing.T) {
 		require.Nil(t, row(t, sid, cid))
 	})
 
+	// I3: a pass is paged; each page's success moves the persisted cursor, so a failure keeps the work before it
+	joinN := func(t *testing.T, n int) []string {
+		t.Helper()
+		cids := make([]string, n)
+		for i := range cids {
+			cids[i], _ = join(t)
+		}
+		return cids
+	}
+	pgCount := func(t *testing.T, sid string) int {
+		t.Helper()
+		var n int
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT count(*)::int FROM waiting_room_ticket WHERE session_id = $1`, sid).Scan(&n))
+		return n
+	}
+	e.run(t, "a failed page keeps the pages before it; the next pass resumes after them", func(t *testing.T) {
+		hn, sid := setup(t)
+		joinN(t, 2*reconcilePage+200)
+		calls := 0
+		var seen []pg.TicketRow
+		hr := &hookRepo{Repo: e.srp, upsert: func(rows []pg.TicketRow) error {
+			calls++
+			if calls == 2 {
+				return errors.New("conn closed")
+			}
+			seen = append(seen, rows...)
+			return e.srp.UpsertTicketsSync(bg, sid, rows)
+		}}
+		hn.c.repo = hr
+		n, err := hn.c.ReconcileTickets(bg)
+		require.Error(t, err)
+		require.Equal(t, reconcilePage, n)
+		first := len(seen)
+		n, err = hn.c.ReconcileTickets(bg)
+		require.NoError(t, err)
+		require.Equal(t, reconcilePage+200, n, "page 1 is not read again")
+		require.Len(t, seen, first+reconcilePage+200)
+		require.Equal(t, 2*reconcilePage+200, pgCount(t, sid))
+	})
+
+	e.run(t, "a row PG refuses for good is skipped, not retried forever", func(t *testing.T) {
+		hn, sid := setup(t)
+		cids := joinN(t, 10)
+		poison := cids[4]
+		hn.c.repo = &hookRepo{Repo: e.srp, upsert: func(rows []pg.TicketRow) error {
+			for _, r := range rows {
+				if r.CustomerID == poison {
+					return &pgconn.PgError{Code: "22P02", Message: "invalid input"}
+				}
+			}
+			return e.srp.UpsertTicketsSync(bg, sid, rows)
+		}}
+		n, err := hn.c.ReconcileTickets(bg)
+		require.NoError(t, err)
+		require.Equal(t, 9, n)
+		require.Equal(t, 9, pgCount(t, sid))
+		require.True(t, hn.logs.has(slog.LevelError, "ticket reconcile: rows skipped"))
+	})
+
+	e.run(t, "a session switch mid-pass stops the pass (M3)", func(t *testing.T) {
+		hn, sid := setup(t)
+		joinN(t, reconcilePage+50)
+		calls := 0
+		hn.c.repo = &hookRepo{Repo: e.srp, upsert: func(rows []pg.TicketRow) error {
+			calls++
+			if calls == 1 {
+				// the next session was seeded between two pages
+				require.NoError(t, e.rdb.HSet(bg, e.k.Cfg, "sessionId", uuid.NewString()).Err())
+			}
+			return e.srp.UpsertTicketsSync(bg, sid, rows)
+		}}
+		n, err := hn.c.ReconcileTickets(bg)
+		require.NoError(t, err)
+		require.Equal(t, reconcilePage, n)
+		require.Equal(t, 1, calls)
+	})
+
+	e.run(t, "a new leader resumes from the persisted cursor, however old (M1)", func(t *testing.T) {
+		_, sid := setup(t)
+		old := time.Now().Add(-2 * time.Minute).UnixMilli()
+		var cids []string
+		for range 3 {
+			cid := uuid.NewString()
+			seq := int64(len(cids) + 1)
+			e.putEntry(t, cid, store.Entry{Seq: &seq, Status: core.EntryWaiting})
+			require.NoError(t, e.rdb.HSet(bg, e.k.Entry(cid), "updatedAt", old).Err())
+			require.NoError(t, e.rdb.ZAdd(bg, e.k.Touched, zMember(old, cid)).Err())
+			cids = append(cids, cid)
+		}
+		// the old leader died before its pass; ctl-B takes over
+		require.NoError(t, e.rdb.Del(bg, e.k.Leader).Err())
+		b := e.makeController(t, t0+10_000, func(d *Deps) { d.ID = "ctl-B" })
+		b.tick(t)
+		require.True(t, b.c.IsLeader())
+		_, err := b.c.ReconcileTickets(bg)
+		require.NoError(t, err)
+		for _, cid := range cids {
+			require.NotNil(t, row(t, sid, cid))
+		}
+		cur, ok, err := e.st.ReconcileCursor(bg)
+		require.NoError(t, err)
+		require.True(t, ok, "the cursor is in Redis for the next leader")
+		require.Greater(t, cur.Ms, int64(0))
+	})
+
 	e.run(t, "the tick runs a pass every 5 ticks", func(t *testing.T) {
 		hn, sid := setup(t)
 		cid, _ := join(t)
@@ -123,3 +232,13 @@ func TestReconcileTickets(t *testing.T) {
 }
 
 func zMember(score int64, m string) redis.Z { return redis.Z{Score: float64(score), Member: m} }
+
+// hookRepo replaces UpsertTicketsSync; everything else goes to the embedded Repo.
+type hookRepo struct {
+	Repo
+	upsert func(rows []pg.TicketRow) error
+}
+
+func (h *hookRepo) UpsertTicketsSync(_ context.Context, _ string, rows []pg.TicketRow) error {
+	return h.upsert(rows)
+}

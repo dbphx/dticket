@@ -8,10 +8,12 @@ package store_test
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/dticket/backend/internal/wr/core"
+	"github.com/dticket/backend/internal/wr/store"
 )
 
 func TestTouchedFeed(t *testing.T) {
@@ -46,16 +48,8 @@ func TestTouchedFeed(t *testing.T) {
 		require.ElementsMatch(t, []string{"c1", "c2"}, members)
 	})
 
-	e.run(t, "TouchedSince reads the cids changed at or after a stamp; TrimTouched drops older ones", func(t *testing.T) {
+	e.run(t, "TrimTouched drops members stamped before a time", func(t *testing.T) {
 		require.NoError(t, e.rdb.ZAdd(ctx, e.k.Touched, zm(100, "a"), zm(200, "b"), zm(200, "c"), zm(300, "d")).Err())
-		cids, maxMs, err := s.TouchedSince(ctx, 200)
-		require.NoError(t, err)
-		require.ElementsMatch(t, []string{"b", "c", "d"}, cids)
-		require.EqualValues(t, 300, maxMs)
-		none, maxMs, err := s.TouchedSince(ctx, 301)
-		require.NoError(t, err)
-		require.Empty(t, none)
-		require.EqualValues(t, 0, maxMs)
 		require.NoError(t, s.TrimTouched(ctx, 200))
 		left, err := e.rdb.ZRange(ctx, e.k.Touched, 0, -1).Result()
 		require.NoError(t, err)
@@ -70,5 +64,55 @@ func TestTouchedFeed(t *testing.T) {
 		require.Equal(t, core.EntryWaiting, got[0].Status)
 		require.NotZero(t, got[0].UpdatedAt)
 		require.Nil(t, got[1])
+	})
+
+	e.run(t, "TouchedPage pages the feed by (score, member), strictly after the cursor", func(t *testing.T) {
+		require.NoError(t, e.rdb.ZAdd(ctx, e.k.Touched, zm(100, "a"), zm(100, "b"), zm(100, "c"), zm(200, "d"), zm(300, "e")).Err())
+		ids := func(ms []store.Touched) []string {
+			out := []string{}
+			for _, m := range ms {
+				out = append(out, m.Cid)
+			}
+			return out
+		}
+		p1, err := s.TouchedPage(ctx, store.TouchedCursor{}, 2)
+		require.NoError(t, err)
+		require.Equal(t, []string{"a", "b"}, ids(p1))
+		require.EqualValues(t, 100, p1[1].Ms)
+		p2, err := s.TouchedPage(ctx, store.TouchedCursor{Ms: 100, Cid: "b"}, 2)
+		require.NoError(t, err)
+		require.Equal(t, []string{"c", "d"}, ids(p2))
+		p3, err := s.TouchedPage(ctx, store.TouchedCursor{Ms: 200, Cid: "d"}, 2)
+		require.NoError(t, err)
+		require.Equal(t, []string{"e"}, ids(p3))
+		end, err := s.TouchedPage(ctx, store.TouchedCursor{Ms: 300, Cid: "e"}, 2)
+		require.NoError(t, err)
+		require.Empty(t, end)
+		// more members on one score than the limit: the page continues inside that score, then past it
+		p4, err := s.TouchedPage(ctx, store.TouchedCursor{Ms: 100, Cid: "a"}, 1)
+		require.NoError(t, err)
+		require.Equal(t, []string{"b"}, ids(p4))
+		p5, err := s.TouchedPage(ctx, store.TouchedCursor{Ms: 100, Cid: "c"}, 1)
+		require.NoError(t, err)
+		require.Equal(t, []string{"d"}, ids(p5))
+	})
+
+	e.run(t, "the reconcile cursor persists per session, written only by the leader of that session", func(t *testing.T) {
+		_, ok, err := s.ReconcileCursor(ctx)
+		require.NoError(t, err)
+		require.False(t, ok)
+		e.leader(t, "L", time.Minute)
+		e.patchCfg(t, "sessionId", "s1")
+		cur := store.TouchedCursor{Ms: 1_763_640_000_123, Cid: "c-1"}
+		require.NoError(t, s.SetReconcileCursor(ctx, "L", "s1", cur))
+		got, ok, err := s.ReconcileCursor(ctx)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, cur, got)
+		// another session's pass (cfg reset meanwhile) or a deposed leader cannot write it
+		require.NoError(t, s.SetReconcileCursor(ctx, "L", "s0", store.TouchedCursor{Ms: 1}))
+		require.NoError(t, s.SetReconcileCursor(ctx, "X", "s1", store.TouchedCursor{Ms: 2}))
+		got, _, _ = s.ReconcileCursor(ctx)
+		require.Equal(t, cur, got)
 	})
 }

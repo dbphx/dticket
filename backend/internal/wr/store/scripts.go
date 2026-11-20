@@ -52,10 +52,11 @@ const (
 	wrReleaseReservation scriptName = "wrReleaseReservation"
 	wrRevokeCustomer     scriptName = "wrRevokeCustomer"
 	wrReleaseActive      scriptName = "wrReleaseActive"
+	wrSetTouchedCursor   scriptName = "wrSetTouchedCursor"
 )
 
-// scriptFiles maps each script to its file in lua/ (same table as SCRIPTS in store.ts; the KEYS count
-// of the TS table is implied by the keys slice passed to each call).
+// scriptFiles maps each script to its file in lua/ (the KEYS count is implied by the keys slice passed to
+// each call).
 var scriptFiles = map[scriptName]string{
 	wrJoin: "join", wrRedeem: "redeem", wrCommitAdmission: "commit_admission",
 	wrRollbackAdmission: "rollback_admission", wrRestoreEntry: "restore_entry", wrLeave: "leave",
@@ -69,7 +70,7 @@ var scriptFiles = map[scriptName]string{
 	wrRestoreAdmissions: "restore_admissions", wrRestoreRevocations: "restore_revocations",
 	wrCompareDel: "compare_del", wrSettleAdmission: "settle_admission",
 	wrReleaseReservation: "release_reservation", wrRevokeCustomer: "revoke_customer",
-	wrReleaseActive: "release_active",
+	wrReleaseActive: "release_active", wrSetTouchedCursor: "set_touched_cursor",
 }
 
 func readLua(name string) string {
