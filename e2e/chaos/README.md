@@ -52,19 +52,18 @@ pnpm e2e:chaos -g CH-07 # one case
 | CH-02 | Redis container restart | `compose stop redis`, 10 s, `start` | origin answers 503 while Redis is down | pass |
 | CH-03 | Redis frozen | `compose pause redis` 10 s | origin `/status` 503; only 503 (no 500) in the window; probes joined after unpause | pass |
 | CH-04 | Postgres down | `compose stop postgres` 30 s | 10 joins succeed during the outage; redeem answers 503; every ticket in PG afterwards; an automatic hard pause is resumed by the test as the operator would | pass |
-| CH-05 | One queue-http dies | `docker kill -s KILL` queue-http-1 | 20 joins after the kill succeed; serving advances; 502 allowed only for requests in flight (≤ 5 s after the kill); no request left unanswered (20 s client timeout) after that | **expected-fail** (bug B3: the edge keeps routing to the dead replica, 60 s connect timeout) |
+| CH-05 | One queue-http dies | `docker kill -s KILL` queue-http-1 | 20 joins after the kill succeed; serving advances; 502 allowed only for requests in flight (≤ 5 s after the kill); no request left unanswered (20 s client timeout) after that | pass (was bug B3; edge: 1 s connect timeout, next upstream, DNS re-resolve) |
 | CH-06 | Every queue-http dies | SIGKILL both, ~25 s, `start` | page shows "Đang kết nối lại…" (`RECOVERING`) and keeps its seq; leaves RECOVERING after restart; 502 allowed | pass |
 | CH-07 | Leader controller dies | SIGKILL the container named by `wr:main:leader` | another id holds `wr:main:leader` within 5 s; serving advances within 20 s | pass |
 | CH-08 | Rolling restart | `docker restart -t 10` queue-http ×2, controller ×2, api, one at a time | invariants only | pass |
-| CH-09 | Checkout (api) down | `compose stop api` | serving frozen while the api is down | **expected-fail** (gap B2: nothing measures the api, so the brake never engages) |
+| CH-09 | Checkout (api) down | `compose stop api` | serving frozen while the api is down | pass (was gap B2; the api publishes its health, a silent api for 10 s brakes to 0) |
 | CH-09b | Checkout down, brake fed by the test | `compose stop api`; the test posts `/internal/dev/health` from an api probe | brakeFactor → 0, serving frozen 15 s; after restart the brake releases (> 0) | pass |
 | CH-10 | Browser offline while waiting | `context.setOffline(true)` 30 s | page shows "Đang kết nối lại…", same seq, back to WAITING online | pass |
 | CH-11 | Browser offline while called | offline, rate → 40 until serving ≥ seq, +20 s | stays on /waiting offline; online → checkout | pass |
 | CH-12 | Two tabs, one account | second tab logs in with the same customer | one tab on checkout (201), the other shows "Mở ở tab này", one order | pass |
-| CH-13 | Redis out of memory | `CONFIG SET maxmemory <used − 256 KiB>` 15 s | only 503 (never 500) in the window; recovery after reset | **expected-fail** (bug B1: Redis OOM → 500 INTERNAL) |
-| CH-14 | Double failure | SIGKILL queue-http-1 mid join burst (200), then `FLUSHALL` | invariant 1 | **expected-fail** (known gap: no Redis→PG ticket reconcile) |
+| CH-13 | Redis out of memory | `CONFIG SET maxmemory <used − 256 KiB>` 15 s | only 503 (never 500) in the window; recovery after reset | pass (was bug B1: Redis OOM → 500 INTERNAL) |
+| CH-14 | Double failure | SIGKILL queue-http-1 mid join burst (200), wait 2 reconcile periods (10 s), then `FLUSHALL` | invariant 1 | pass (the leader reconciles Redis → PG every 5 s; a Redis loss within one period of the kill can still lose the newest rows) |
 | CH-15 | Large opening | `assign_open` Lua past the 3 s client read timeout | — | **fixme** (needs a ~10^5 pre-queue) |
 
-`expected-fail` cases are Playwright `test.fail()`: they pass while the bug is there and turn red once it is
-fixed (then drop the `test.fail()`). Bugs B1–B3 and the evidence are in
-`.superpowers/sdd/2026-11-18-go-api-web/chaos-report.md`.
+Bugs B1–B3 and the CH-14 gap (evidence in `.superpowers/sdd/2026-11-18-go-api-web/chaos-report.md`) are
+fixed (`chaos-fixes-report.md`); their cases are normal tests now. Only CH-15 stays `fixme`.

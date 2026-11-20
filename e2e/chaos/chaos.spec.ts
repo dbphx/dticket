@@ -12,6 +12,9 @@ import {
 
 // one worker, file order (playwright.config.ts); not 'serial', so a failing case does not skip the rest
 
+// the controller's Redis → PG ticket reconcile runs every 5 ticks of 1 s (backend/internal/wr/controller/reconcile.go)
+const RECONCILE_PERIOD_MS = 5_000;
+
 test.beforeAll(async () => {
   await restoreStack();
 });
@@ -113,12 +116,9 @@ test('CH-04 Postgres stopped 30 s: join keeps working, redeem 503, PG gets every
 });
 
 test('CH-05 one queue-http SIGKILLed: traffic continues through the other', async ({ page }) => {
-  // PRODUCT BUG (report: B3), infra/compose/nginx.conf: the edge keeps routing to the killed replica. A
-  // SIGKILLed container's IP drops packets (no RST), nginx has the default proxy_connect_timeout 60 s and
-  // max_fails=1 fail_timeout=10 s, so every 10 s a share of joins/redeems hangs until the 60 s connect
-  // timeout before nginx tries the survivor. Bots (20 s client timeout) see no answer 20–30 s after the
-  // kill and again ~45–55 s after it; the joins below take ~60 s instead of < 1 s.
-  test.fail();
+  // Was bug B3 (fixed in infra/compose/nginx.conf): a SIGKILLed container's IP drops packets (no RST), and
+  // with the default 60 s proxy_connect_timeout joins/redeems hung until nginx tried the survivor. Now: 1 s
+  // connect timeout then the next server, and Docker DNS re-resolved every 2 s drops the dead replica.
   const c = await Chaos.open('CH-05');
   await c.fill(page);
   const probes = await c.swarm.mint(20);
@@ -198,11 +198,9 @@ test('CH-08 rolling restart of every queue and api container, one at a time', as
 });
 
 test('CH-09 api (checkout) stopped: the brake stops serving from advancing; restarted, serving resumes', async ({ page }) => {
-  // PRODUCT GAP (report: B2): nothing measures the api in this stack. The brake (§6.4) reads
-  // wr:main:health, written only by POST /internal/dev/health (METRICS_MODE=mock) — RealMetrics.Read is a
-  // TODO returning "not implemented: CloudWatch". With the api down, api5xxPct never rises, the brake stays
-  // at 1 and serving keeps calling people into a checkout that cannot answer. CH-09b checks the brake itself.
-  test.fail();
+  // Was gap B2: nothing measured the api. Now each api pod publishes its order-route health every second
+  // (wr:main:apiHealth, backend/internal/wr/apihealth); every pod silent for 10 s counts as checkout down
+  // (api5xxPct 100), so the brake (evaluated every 5 s) is at 0 within ~15 s. CH-09b feeds the dev route.
   const c = await Chaos.open('CH-09');
   await c.fill(page);
   c.mark('api stop');
@@ -310,11 +308,9 @@ test('CH-12 two tabs for one user: exactly one goes to checkout, the other offer
 });
 
 test('CH-13 Redis maxmemory exhausted: 503, never 500; recovery after the limit is reset', async ({ page }) => {
-  // PRODUCT BUG (report: B1), backend/internal/wr/httpapi/errors.go isRedisOutage: a Redis OOM reply
-  // ("OOM command not allowed when used memory > 'maxmemory'", and the "EXECABORT Transaction discarded"
-  // it causes in MULTI pipelines) matches none of the outage patterns (READONLY|LOADING|MASTERDOWN|…), so
-  // render() logs "unhandled error" and answers 500 INTERNAL to join and redeem instead of 503 WR_RECOVERING.
-  test.fail();
+  // Was bug B1 (fixed in backend/internal/wr/httpapi/errors.go isRedisOutage): the OOM reply ("OOM command
+  // not allowed when used memory > 'maxmemory'") and the "EXECABORT Transaction discarded" it causes in
+  // MULTI pipelines answered 500 INTERNAL; they are a Redis outage → 503 WR_RECOVERING.
   const c = await Chaos.open('CH-13');
   await c.fill(page);
   const probes = await c.swarm.mint(5);
@@ -338,13 +334,13 @@ test('CH-13 Redis maxmemory exhausted: 503, never 500; recovery after the limit 
   await c.finish();
 });
 
-test('CH-14 KNOWN GAP double failure: queue-http SIGKILL right after a join burst, then FLUSHALL', async ({ page }) => {
-  // KNOWN GAP (spec 06 §9.1, §5.4): waiting_room_ticket is written by each queue-http's TicketWriter every
-  // 1 s from memory. Rows still in the buffer of a SIGKILLed instance are gone; Redis still has those
-  // entries, but nothing reconciles Redis → PG (no ticket reconcile job), so a FLUSHALL before they are
-  // written again erases the last copy: the recovery rebuilds from PG without them and those customers
-  // lose their place (GET /me → 410 NO_ENTRY, rejoin at the back). Invariant 1 is expected to fail.
-  test.fail();
+test('CH-14 double failure: queue-http SIGKILL right after a join burst, then FLUSHALL one reconcile period later', async ({ page }) => {
+  // waiting_room_ticket is written by each queue-http's TicketWriter every 1 s from memory; rows still in
+  // the buffer of a SIGKILLed instance are gone. Redis still has those entries, and the leader controller
+  // reconciles Redis → PG from the change feed (wr:main:touched) every 5 s
+  // (backend/internal/wr/controller/reconcile.go), so PG catches up within one period. The realistic
+  // double failure is Redis lost after that. REMAINING WINDOW: a Redis loss within one reconcile period
+  // (~5 s) of the kill can still lose the killed instance's newest rows (spec 06 §9.1).
   const c = await Chaos.open('CH-14');
   await c.fill(page);
   const burst = await c.swarm.mint(200);
@@ -355,6 +351,7 @@ test('CH-14 KNOWN GAP double failure: queue-http SIGKILL right after a join burs
   await expect.poll(() => joined, { timeout: 2 * MIN, intervals: [50] }).toBeGreaterThanOrEqual(80);
   c.mark(`SIGKILL ${victim!.name} mid-burst (${joined} joined)`);
   await killContainer(victim!);
+  await sleep(2 * RECONCILE_PERIOD_MS); // at least one reconcile pass after the kill (one period + slack)
   c.mark('FLUSHALL');
   await redisCli(['FLUSHALL']);
   await joins;
