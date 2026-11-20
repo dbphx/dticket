@@ -595,6 +595,7 @@ func (r *Repo) TicketsForRestore(ctx context.Context, sessionID string) iter.Seq
 // UpsertTicketsSync is idempotent; an older updated_at never overwrites a newer row, and a numbered row is
 // never turned back into PRE (a late PRE snapshot from the writer must not undo the opening's seq). Other
 // seq -> null updates (e.g. ABANDONED after a crash between the opening's PG and Redis writes) apply.
+// A row without client_ip / device_hash (the controller's Redis→PG reconcile) keeps the stored ones.
 func (r *Repo) UpsertTicketsSync(ctx context.Context, sessionID string, rows []TicketRow) error {
 	if len(rows) == 0 {
 		return nil
@@ -616,7 +617,9 @@ func (r *Repo) UpsertTicketsSync(ctx context.Context, sessionID string, rows []T
        ) AS t(customer_id, seq, status, first_try_at_clock, joined_at, updated_at, client_ip, device_hash)
        ON CONFLICT (session_id, customer_id) DO UPDATE SET
          seq = EXCLUDED.seq, status = EXCLUDED.status, first_try_at_clock = EXCLUDED.first_try_at_clock,
-         updated_at = EXCLUDED.updated_at, client_ip = EXCLUDED.client_ip, device_hash = EXCLUDED.device_hash
+         updated_at = EXCLUDED.updated_at,
+         client_ip = COALESCE(EXCLUDED.client_ip, waiting_room_ticket.client_ip),
+         device_hash = COALESCE(EXCLUDED.device_hash, waiting_room_ticket.device_hash)
        WHERE waiting_room_ticket.updated_at <= EXCLUDED.updated_at
          AND NOT (EXCLUDED.status = 'PRE' AND waiting_room_ticket.seq IS NOT NULL)`,
 		sessionID, cids, seqs, status, firsts, joined, updated, ips, devs)

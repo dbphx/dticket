@@ -47,6 +47,8 @@ type Entry struct {
 	AdmExp    *int64
 	AdmJwt    *string
 	HoldsUsed int64
+	// UpdatedAt is the Redis TIME ms of the entry's last write (touch); 0 = unknown.
+	UpdatedAt int64
 }
 
 type JoinKind string
@@ -510,6 +512,50 @@ func (s *Store) ReleaseReservation(ctx context.Context, cid, jti string, status 
 // Leave: true = PRE/WAITING → ABANDONED happened; false = nothing to leave.
 func (s *Store) Leave(ctx context.Context, cid string) (bool, error) {
 	return s.runBool(ctx, wrLeave, []string{s.K.Entry(cid), s.K.Pre}, cid, s.K.Prefix)
+}
+
+// GetEntries reads many entries in one pipeline; nil for a missing one.
+func (s *Store) GetEntries(ctx context.Context, cids []string) ([]*Entry, error) {
+	if len(cids) == 0 {
+		return nil, nil
+	}
+	pipe := s.r.Pipeline()
+	cmds := make([]*redis.MapStringStringCmd, len(cids))
+	for i, cid := range cids {
+		cmds[i] = pipe.HGetAll(ctx, s.K.Entry(cid))
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return nil, err
+	}
+	out := make([]*Entry, len(cids))
+	for i, c := range cmds {
+		if h := c.Val(); len(h) > 0 {
+			e := hashToEntry(h)
+			out[i] = &e
+		}
+	}
+	return out, nil
+}
+
+// TouchedSince returns the cids of the change feed (touch, common.lua) written at or after sinceMs (Redis
+// TIME), and the newest stamp read (0 = none). One read: a script that runs after it stamps a later time.
+func (s *Store) TouchedSince(ctx context.Context, sinceMs int64) ([]string, int64, error) {
+	zs, err := s.r.ZRangeByScoreWithScores(ctx, s.K.Touched, &redis.ZRangeBy{Min: strconv.FormatInt(sinceMs, 10), Max: "+inf"}).Result()
+	if err != nil {
+		return nil, 0, err
+	}
+	cids := make([]string, len(zs))
+	var maxMs int64
+	for i, z := range zs {
+		cids[i] = z.Member.(string)
+		maxMs = max(maxMs, int64(z.Score))
+	}
+	return cids, maxMs, nil
+}
+
+// TrimTouched drops feed members stamped before beforeMs.
+func (s *Store) TrimTouched(ctx context.Context, beforeMs int64) error {
+	return s.r.ZRemRangeByScore(ctx, s.K.Touched, "-inf", "("+strconv.FormatInt(beforeMs, 10)).Err()
 }
 
 func (s *Store) GetEntry(ctx context.Context, cid string) (*Entry, error) {

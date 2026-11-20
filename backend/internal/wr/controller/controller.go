@@ -36,6 +36,10 @@ type Store interface {
 	MaxWriterLagMs(ctx context.Context, nowMs, staleMs int64) (int64, error)
 	RedisTimeMs(ctx context.Context) (int64, error)
 	BootExists(ctx context.Context) (bool, error)
+	// ticket reconcile (reconcile.go)
+	TouchedSince(ctx context.Context, sinceMs int64) ([]string, int64, error)
+	GetEntries(ctx context.Context, cids []string) ([]*store.Entry, error)
+	TrimTouched(ctx context.Context, beforeMs int64) error
 }
 
 // Repo is the PG surface the tick uses (*pg.Repo). The controller role's pool has no query timeout
@@ -52,6 +56,7 @@ type Repo interface {
 	LatestServing(ctx context.Context, sessionID string) (*pg.LatestServing, error)
 	OpenBatch(ctx context.Context, sessionID string) (*pg.OpenBatchRow, error)
 	PersistAutoHardPause(ctx context.Context, id string, pausedAt time.Time) (bool, error)
+	UpsertTicketsSync(ctx context.Context, sessionID string, rows []pg.TicketRow) error
 }
 
 // Sidecar is started/stopped with the controller (e.g. OrderConsumer, §7.6). It runs in this process and
@@ -116,12 +121,14 @@ type Controller struct {
 	tickFn func(ctx context.Context) (TickReport, error)
 
 	// background jobs
-	jobs             sync.WaitGroup
-	leaderMu         sync.Mutex
-	leaderCtx        context.Context // cancelled when leadership is lost or on Stop; handed to jobs
-	leaderCancel     context.CancelFunc
-	openingInFlight  atomic.Bool
-	recoveryInFlight atomic.Bool
+	jobs              sync.WaitGroup
+	leaderMu          sync.Mutex
+	leaderCtx         context.Context // cancelled when leadership is lost or on Stop; handed to jobs
+	leaderCancel      context.CancelFunc
+	openingInFlight   atomic.Bool
+	recoveryInFlight  atomic.Bool
+	reconcileInFlight atomic.Bool
+	reconcile         reconcileCursor // Redis → PG ticket reconcile, per leadership
 
 	// Everything below is touched by the tick only (one at a time, tickMu / direct TickOnce calls).
 

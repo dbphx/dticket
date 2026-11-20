@@ -16,6 +16,9 @@ type Keys struct {
 	WriterLag string
 	// ApiHealth is a HASH {<api pod id>: JSON {ts,total,err5xx,p95Ms}}, the brake's input (§6.4, apihealth).
 	ApiHealth string
+	// Touched is the entry change feed, a ZSET {cid: updatedAt} written by touch (common.lua) and read by
+	// the controller's Redis→PG ticket reconcile (chaos CH-14).
+	Touched string
 }
 
 func NewKeys(qid string) Keys {
@@ -26,7 +29,7 @@ func NewKeys(qid string) Keys {
 		PreSnap: p + "pre:snap", Active: p + "active", Bucket1: p + "bucket1", Bucket2: p + "bucket2",
 		Health: p + "health", Leader: p + "leader", OpenLock: p + "openLock", OpenSeal: p + "openSeal",
 		Gap: p + "gap", Status: p + "status", FailoverEvent: p + "failoverEvent", WriterLag: p + "writerLag",
-		ApiHealth: p + "apiHealth",
+		ApiHealth: p + "apiHealth", Touched: p + "touched",
 	}
 }
 

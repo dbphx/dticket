@@ -80,7 +80,7 @@ func readLua(name string) string {
 	return string(b)
 }
 
-// scripts is built once: common.lua + "\n" + body, exactly as store.ts concatenates them.
+// scripts is built once: common.lua + "\n" + body.
 var scripts = func() map[scriptName]*redis.Script {
 	common := readLua("common")
 	m := make(map[scriptName]*redis.Script, len(scriptFiles))

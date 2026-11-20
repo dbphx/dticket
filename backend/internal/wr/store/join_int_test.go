@@ -122,7 +122,7 @@ func TestJoin(t *testing.T) {
 		b := e.join(t, "c1", i64(1))
 		require.Equal(t, store.JoinNew, b.Kind)
 		require.EqualValues(t, 2, seqOf(t, b))
-		require.Equal(t, store.Entry{Seq: i64(2), Status: core.EntryWaiting}, *b.Entry)
+		require.Equal(t, store.Entry{Seq: i64(2), Status: core.EntryWaiting}, unstamped(*b.Entry))
 
 		e.setServing(t, 2)
 		e.addPassed(t, 800_000, 2)
@@ -135,13 +135,13 @@ func TestJoin(t *testing.T) {
 		e.setCfg(t, 1_000_000, func(c *store.WrCfg) { c.State = core.StatePrequeue })
 		r := e.join(t, "c1", nil)
 		require.Equal(t, store.JoinNew, r.Kind)
-		require.Equal(t, store.Entry{Status: core.EntryPre}, *r.Entry)
+		require.Equal(t, store.Entry{Status: core.EntryPre}, unstamped(*r.Entry))
 		require.True(t, e.rdb.SIsMember(ctx, e.k.Pre, "c1").Val())
 		require.Zero(t, e.rdb.Exists(ctx, e.k.Issued).Val())
 		// reload while still in the pre-queue returns the same record
 		again := e.join(t, "c1", nil)
 		require.Equal(t, store.JoinExisting, again.Kind)
-		require.Equal(t, store.Entry{Status: core.EntryPre}, *again.Entry)
+		require.Equal(t, store.Entry{Status: core.EntryPre}, unstamped(*again.Entry))
 	})
 
 	e.run(t, "join when e missing and ticketSeq given is NEED_PG_RESTORE", func(t *testing.T) {
@@ -150,7 +150,7 @@ func TestJoin(t *testing.T) {
 		require.NoError(t, s.RestoreEntry(ctx, "c1", store.Entry{Seq: i64(5), Status: core.EntryWaiting}))
 		r := e.join(t, "c1", i64(5))
 		require.Equal(t, store.JoinExisting, r.Kind)
-		require.Equal(t, store.Entry{Seq: i64(5), Status: core.EntryWaiting}, *r.Entry)
+		require.Equal(t, store.Entry{Seq: i64(5), Status: core.EntryWaiting}, unstamped(*r.Entry))
 		require.Greater(t, e.rdb.TTL(ctx, e.k.Entry("c1")).Val(), 86_000*time.Second)
 	})
 

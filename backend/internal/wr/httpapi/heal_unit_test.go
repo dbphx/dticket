@@ -211,3 +211,27 @@ func TestSettleNotOkButAdmittedEnqueuesTheEntry(t *testing.T) {
 	require.Len(t, w.rows, 1)
 	require.Equal(t, core.EntryAdmitted, w.rows[0].Status)
 }
+
+// Gap 9 / final-review Minor: the PG row carries the entry's Redis updatedAt (touch), not the queue's wall
+// clock, so the controller's Redis→PG reconcile and recovery compare like with like.
+func TestEnqueueStampsTheEntryUpdatedAt(t *testing.T) {
+	w := &fakeWriter{}
+	at := int64(1_763_640_000_123)
+	st := &fakeStore{join: func(string, *int64) (store.JoinOutcome, error) {
+		return store.JoinOutcome{Kind: store.JoinNew, Entry: &store.Entry{Status: core.EntryPre, UpdatedAt: at}}, nil
+	}}
+	_, err := healService(t, st, nil, w).Join(context.Background(), healCfg, healCaller(), map[string]any{"turnstileToken": "pass"})
+	require.NoError(t, err)
+	require.Len(t, w.rows, 1)
+	require.Equal(t, at, w.rows[0].UpdatedAt.UnixMilli())
+
+	// no stamp (an entry built in Go): the wall clock, as before
+	w2 := &fakeWriter{}
+	st.join = func(string, *int64) (store.JoinOutcome, error) {
+		return store.JoinOutcome{Kind: store.JoinNew, Entry: &store.Entry{Status: core.EntryPre}}, nil
+	}
+	before := time.Now()
+	_, err = healService(t, st, nil, w2).Join(context.Background(), healCfg, healCaller(), map[string]any{"turnstileToken": "pass"})
+	require.NoError(t, err)
+	require.False(t, w2.rows[0].UpdatedAt.Before(before.Truncate(time.Millisecond)))
+}

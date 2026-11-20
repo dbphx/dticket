@@ -126,6 +126,12 @@ func (e *env) redisNowMs(t *testing.T) int64 {
 	return tm.UnixMilli()
 }
 
+// unstamped drops UpdatedAt (Redis TIME of the last write) for whole-entry comparisons.
+func unstamped(e store.Entry) store.Entry {
+	e.UpdatedAt = 0
+	return e
+}
+
 func (e *env) getEntry(t *testing.T, cid string) *store.Entry {
 	t.Helper()
 	en, err := e.s.GetEntry(ctx, cid)

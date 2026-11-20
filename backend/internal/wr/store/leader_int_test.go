@@ -174,7 +174,7 @@ func TestSealPrequeue(t *testing.T) {
 		// pre-queue members reloading still see their PRE record
 		r := e.join(t, "a", nil)
 		require.Equal(t, store.JoinExisting, r.Kind)
-		require.Equal(t, store.Entry{Status: core.EntryPre}, *r.Entry)
+		require.Equal(t, store.Entry{Status: core.EntryPre}, unstamped(*r.Entry))
 	})
 
 	e.run(t, "empty pre-queue: {base, size: 0}, no rename", func(t *testing.T) {

@@ -773,10 +773,16 @@ func (s *QueueService) tryEnqueueCurrent(ctx context.Context, cfg *store.WrCfg, 
 // enqueue (ruling 8): every entry change goes to waiting_room_ticket; a full buffer → 503.
 func (s *QueueService) enqueue(cfg *store.WrCfg, who Caller, e store.Entry) error {
 	now := time.Now()
+	// updated_at is the entry's Redis updatedAt (touch): recovery and the controller's Redis→PG reconcile
+	// compare it with Redis, so both copies must use Redis TIME. An entry built in Go has none: wall clock.
+	updated := now
+	if e.UpdatedAt > 0 {
+		updated = time.UnixMilli(e.UpdatedAt)
+	}
 	err := s.d.Writer.Enqueue(cfg.SessionID, pg.TicketRow{
 		CustomerID: who.Cid, Seq: e.Seq, Status: e.Status, FirstTryAtClock: e.FirstTryAt,
 		// joined_at is only written on INSERT (the upsert never updates it)
-		JoinedAt: now, UpdatedAt: now, ClientIP: who.IP, DeviceHash: who.DeviceHash,
+		JoinedAt: now, UpdatedAt: updated, ClientIP: who.IP, DeviceHash: who.DeviceHash,
 	})
 	if err != nil {
 		s.log.Error("ticket writer enqueue failed", "err", err.Error())

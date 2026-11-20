@@ -36,7 +36,7 @@ const (
 	ceilingBlock     = 50_000
 	pgOutagePauseMs  = 30_000 // §9.2
 	writerLagPauseMs = 30_000 // §9.2: ticket writer (queue-http) lag
-	everyNTicks      = 5      // brake + holdsUsed sync
+	everyNTicks      = 5      // brake + holdsUsed sync + ticket reconcile
 	advanceWindow    = 30     // ticks averaged into advancePerSec
 	maxDtMs          = 5_000  // upper bound on one tick's activeClock increment: a stalled process never jumps the window
 )
@@ -281,6 +281,8 @@ func (c *Controller) TickOnce(ctx context.Context) (TickReport, error) {
 		if cur, err = c.checkWriterLag(ctx, cur); err != nil {
 			return TickReport{}, err
 		}
+		// chaos CH-14: Redis → PG for entries the writers may not have flushed (reconcile.go)
+		c.kickReconcile()
 	}
 
 	// §9.2: PG unwritable ≥ 30 s → hardPause (never cleared automatically)
@@ -314,6 +316,7 @@ func (c *Controller) resetLeadership() {
 	c.lastTickAt = nil
 	c.steps = nil
 	c.brake = nil
+	c.reconcile.set(0)
 }
 
 func (c *Controller) pushStep(step int64) {

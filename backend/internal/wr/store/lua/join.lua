@@ -52,6 +52,6 @@ local fresh = { seq = seq, status = status, firstTryAt = '', jti = '', admExp = 
 redis.call('DEL', KEYS[2])
 redis.call('HSET', KEYS[2], 'seq', fresh.seq, 'status', fresh.status, 'firstTryAt', '', 'jti', '',
   'admExp', '', 'admJwt', '', 'holdsUsed', '0')
-touch(KEYS[2])
+fresh.updatedAt = touch(KEYS[2])
 bump(ARGV[3], 'joins', 1)
 return entry_reply('NEW', fresh)

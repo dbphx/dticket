@@ -42,7 +42,7 @@ func TestRedeem(t *testing.T) {
 		require.GreaterOrEqual(t, r.Exp, before+900_000-2_000)
 		require.LessOrEqual(t, r.Exp, time.Now().UnixMilli()+900_000+2_000)
 		require.Equal(t, float64(r.Exp), e.rdb.ZScore(ctx, e.k.Active, "j1").Val())
-		require.Equal(t, store.Entry{Seq: i64(1), Status: core.EntryAdmitted, FirstTryAt: i64(0), Jti: str("j1"), AdmExp: i64(r.Exp)}, *e.getEntry(t, "c1"))
+		require.Equal(t, store.Entry{Seq: i64(1), Status: core.EntryAdmitted, FirstTryAt: i64(0), Jti: str("j1"), AdmExp: i64(r.Exp)}, unstamped(*e.getEntry(t, "c1")))
 	})
 
 	e.run(t, "W5: redeem with stale ticket seq gives WR_TICKET_STALE with details.seq", func(t *testing.T) {
@@ -265,7 +265,7 @@ func TestRedeem(t *testing.T) {
 		_, err := s.RollbackAdmission(ctx, "c1", "j1")
 		require.NoError(t, err)
 		require.Zero(t, e.rdb.ZCard(ctx, e.k.Active).Val())
-		require.Equal(t, store.Entry{Seq: i64(1), Status: core.EntryWaiting, FirstTryAt: i64(1_000)}, *e.getEntry(t, "c1"))
+		require.Equal(t, store.Entry{Seq: i64(1), Status: core.EntryWaiting, FirstTryAt: i64(1_000)}, unstamped(*e.getEntry(t, "c1")))
 		r := e.redeem(t, "c1", 1, "j2")
 		require.Equal(t, store.RedeemReserved, r.Kind)
 		require.Equal(t, "j2", r.Jti)

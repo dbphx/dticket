@@ -138,6 +138,23 @@ func TestTickets(t *testing.T) {
 		require.Equal(t, 1, n)
 	})
 
+	// Gap 9: the controller's Redis→PG reconcile knows no client IP / device hash; its newer row keeps them
+	t.Run("a newer row without client_ip / device_hash keeps the stored ones", func(t *testing.T) {
+		e := top.reset(t)
+		t0 := time.Now().UTC()
+		ip, dev := "198.51.100.7", "dev-1"
+		a := ticket(func(r *TicketRow) { r.Status = "WAITING"; r.UpdatedAt = t0; r.ClientIP = &ip; r.DeviceHash = &dev })
+		require.NoError(t, e.repo.UpsertTicketsSync(ctx, e.sid, []TicketRow{a}))
+		rec := a
+		rec.Status, rec.ClientIP, rec.DeviceHash, rec.UpdatedAt = "ABANDONED", nil, nil, ms(t0, 1000)
+		require.NoError(t, e.repo.UpsertTicketsSync(ctx, e.sid, []TicketRow{rec}))
+		got, err := e.repo.Ticket(ctx, e.sid, a.CustomerID)
+		require.NoError(t, err)
+		require.Equal(t, core.EntryAbandoned, got.Status)
+		require.Equal(t, &ip, got.ClientIP)
+		require.Equal(t, &dev, got.DeviceHash)
+	})
+
 	t.Run("never turns a numbered row back into a PRE/null-seq row, even if newer", func(t *testing.T) {
 		e := top.reset(t)
 		t0 := time.Now().UTC()

@@ -1,8 +1,9 @@
--- Shared helpers, prepended to every script by store.ts (Redis Lua has no require).
+-- Shared helpers, prepended to every script by scripts.go (Redis Lua has no require).
 -- Time always comes from redis TIME, never from the calling task (spec 06 §5.3).
 local ENTRY_TTL = 86400   -- e:{cid}: 24 h, refreshed on every write
 local STATS_TTL = 3600    -- stats:{sec}: 1 h
-local ENTRY_FIELDS = { 'seq', 'status', 'firstTryAt', 'jti', 'admExp', 'admJwt', 'holdsUsed' }
+-- updatedAt last: Redis TIME ms of the entry's last write (touch); Go stamps the PG ticket row with it.
+local ENTRY_FIELDS = { 'seq', 'status', 'firstTryAt', 'jti', 'admExp', 'admJwt', 'holdsUsed', 'updatedAt' }
 
 local function now_ms()
   local t = redis.call('TIME')
@@ -38,9 +39,16 @@ end
 
 -- Every entry write ends with touch: refresh the TTL and stamp updatedAt (Redis TIME ms), which
 -- recovery compares with waiting_room_ticket.updated_at to keep whichever copy is newer (§9.1).
+-- It also records the cid in the change feed {prefix}touched (ZSET, score = updatedAt) that the
+-- controller's Redis→PG reconcile reads (chaos CH-14). The feed key is derived from the entry key
+-- ({prefix}e:{cid}), like bump's stats key: fine on a standalone/primary Redis. Returns the stamp.
 local function touch(key)
-  redis.call('HSET', key, 'updatedAt', int_str(now_ms()))
+  local at = int_str(now_ms())
+  redis.call('HSET', key, 'updatedAt', at)
   redis.call('EXPIRE', key, ENTRY_TTL)
+  local prefix, cid = string.match(key, '^(.*)e:([^:]+)$')
+  if prefix then redis.call('ZADD', prefix .. 'touched', at, cid) end
+  return at
 end
 
 local function is_leader(key, id)

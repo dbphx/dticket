@@ -93,7 +93,7 @@ func HashToCfg(h map[string]string) WrCfg {
 	}
 }
 
-// EntryToHash is entryToHash.
+// EntryToHash is entryToHash. UpdatedAt is left out: touch (common.lua) owns the stamp.
 func EntryToHash(e Entry) map[string]string {
 	return map[string]string{
 		"seq": optNum(e.Seq), "status": string(e.Status), "firstTryAt": optNum(e.FirstTryAt), "jti": optStr(e.Jti),
@@ -105,12 +105,12 @@ func hashToEntry(h map[string]string) Entry {
 	return Entry{
 		Seq: parseOptNum(h["seq"]), Status: core.EntryStatus(h["status"]), FirstTryAt: parseOptNum(h["firstTryAt"]),
 		Jti: parseOptStr(h["jti"]), AdmExp: parseOptNum(h["admExp"]), AdmJwt: parseOptStr(h["admJwt"]),
-		HoldsUsed: toInt(h["holdsUsed"]),
+		HoldsUsed: toInt(h["holdsUsed"]), UpdatedAt: toInt(h["updatedAt"]),
 	}
 }
 
 // entryFields is the order of entry_reply in Lua: [kind, ...fields].
-var entryFields = [...]string{"seq", "status", "firstTryAt", "jti", "admExp", "admJwt", "holdsUsed"}
+var entryFields = [...]string{"seq", "status", "firstTryAt", "jti", "admExp", "admJwt", "holdsUsed", "updatedAt"}
 
 func entryFromReply(r []string) Entry {
 	h := make(map[string]string, len(entryFields))

@@ -47,7 +47,7 @@ func TestOpeningJob(t *testing.T) {
 		require.NoError(t, err)
 		require.EqualValues(t, 2, assigned)
 		require.Equal(t, []string{"b"}, skipped)
-		require.Equal(t, store.Entry{Seq: i64(1), Status: core.EntryWaiting}, *e.getEntry(t, "a"))
+		require.Equal(t, store.Entry{Seq: i64(1), Status: core.EntryWaiting}, unstamped(*e.getEntry(t, "a")))
 
 		_, _, err = s.AssignOpen(ctx, "X", []store.AssignOpenRow{{Cid: "a", Seq: 9}})
 		require.True(t, isNotLeader(err), "%v", err)
@@ -168,7 +168,7 @@ func TestRecovery(t *testing.T) {
 		})
 		require.NoError(t, err)
 		require.EqualValues(t, 2, n)
-		require.Equal(t, store.Entry{Seq: i64(4), Status: core.EntryWaiting, FirstTryAt: i64(100)}, *e.getEntry(t, "w"))
+		require.Equal(t, store.Entry{Seq: i64(4), Status: core.EntryWaiting, FirstTryAt: i64(100)}, unstamped(*e.getEntry(t, "w")))
 		require.True(t, e.rdb.SIsMember(ctx, e.k.Pre, "p").Val())
 
 		n, err = s.RestoreAdmissions(ctx, "L", []store.RestoreAdmission{{Cid: "w", Jti: "jw", Seq: 4, AdmExp: now + 60_000, AdmJwt: "tok", HoldsUsed: 2}})
