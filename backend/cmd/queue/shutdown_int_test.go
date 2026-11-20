@@ -86,6 +86,7 @@ func TestShutdownFlushesWriter(t *testing.T) {
 	env["REDIS_URL"] = redisURL
 	env["IDENTITY_JWKS_URL"] = jwksURL
 	env["NODE_ENV"] = "test"
+	env["APP_ENV"] = "test"
 	cfg, err := config.Load(env)
 	require.NoError(t, err)
 
@@ -165,7 +166,7 @@ func TestShutdownFlushesWriter(t *testing.T) {
 // TestControllerShutdown: the controller role starts, ticks, and stops within ControllerStopTimeout.
 func TestControllerShutdown(t *testing.T) {
 	cfg, err := config.Load(map[string]string{
-		"WR_ROLE": "controller", "DATABASE_URL": testkit.StartPG(t), "REDIS_URL": testkit.StartRedis(t), "NODE_ENV": "test",
+		"WR_ROLE": "controller", "DATABASE_URL": testkit.StartPG(t), "REDIS_URL": testkit.StartRedis(t), "NODE_ENV": "test", "APP_ENV": "test",
 	})
 	require.NoError(t, err)
 	runCtx, cancel := context.WithCancel(context.Background())

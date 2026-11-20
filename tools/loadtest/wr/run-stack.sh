@@ -2,7 +2,7 @@
 # Starts the load-test ("bench") stack: postgres + redis + nginx (bench config) in docker, then the Go
 # services: queue-http :3000 and :3001 and one queue-controller (backend/bin/queue), and the api :4020
 # (backend/bin/api: identity, which issues the buyer tokens, catalog and orders).
-# NODE_ENV=development (production refuses the mock adapters), LOG_LEVEL=warn.
+# APP_ENV=development (the queue's mock adapters need it), LOG_LEVEL=warn.
 # PIDs go to tools/loadtest/wr/.stack/pids, logs to tools/loadtest/wr/results/logs/.
 # Stop everything with tools/loadtest/wr/stop-stack.sh.
 set -euo pipefail
@@ -31,7 +31,7 @@ echo "== docker (postgres, redis, nginx bench config)"
 "${COMPOSE[@]}" up -d --wait --force-recreate nginx postgres redis
 pnpm -s db:migrate
 
-export NODE_ENV=development LOG_LEVEL=warn
+export NODE_ENV=development APP_ENV=development LOG_LEVEL=warn
 # the Go api issues buyer tokens (IDENTITY_DEV=1 for POST /dev/token, from .env.local)
 echo "IDENTITY_URL=http://127.0.0.1:4020" >"$STACK/env"
 

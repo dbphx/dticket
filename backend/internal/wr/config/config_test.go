@@ -40,7 +40,7 @@ func base(t *testing.T) map[string]string {
 	keys, _ := json.Marshal(map[string]string{"t1": base64.StdEncoding.EncodeToString(b)})
 	return map[string]string{
 		"DATABASE_URL": "postgres://u:p@localhost:5432/d", "REDIS_URL": "redis://localhost:6379",
-		"WR_TICKET_KEYS": string(keys), "WR_TICKET_ACTIVE_KID": "t1",
+		"WR_TICKET_KEYS": string(keys), "WR_TICKET_ACTIVE_KID": "t1", "APP_ENV": "test",
 	}
 }
 
@@ -51,7 +51,7 @@ var prodAdapters = map[string]string{
 
 func ctl(t *testing.T) map[string]string {
 	b := base(t)
-	return map[string]string{"DATABASE_URL": b["DATABASE_URL"], "REDIS_URL": b["REDIS_URL"], "WR_ROLE": "controller"}
+	return map[string]string{"DATABASE_URL": b["DATABASE_URL"], "REDIS_URL": b["REDIS_URL"], "WR_ROLE": "controller", "APP_ENV": "test"}
 }
 
 func TestHTTPRoleParsesEnvAndBuildsKeys(t *testing.T) {
@@ -175,4 +175,42 @@ func TestPortFallbackAndBlankValues(t *testing.T) {
 	require.Equal(t, "0.0.0.0", c.Host)
 	_, err = Load(merge(ctl(t), map[string]string{"PORT": "70000"}))
 	require.ErrorContains(t, err, "PORT must be 1..65535")
+}
+
+// Round 3: one production switch for the queue, the api's (APP_ENV or NODE_ENV), and mock adapters only in an
+// explicit development / test environment.
+func TestProductionSwitchAndMockAdaptersFailClosed(t *testing.T) {
+	noEnv := func(m map[string]string) map[string]string { delete(m, "APP_ENV"); return m }
+
+	// APP_ENV=production alone is production: mock staff auth refused, admin off, INTERNAL_TOKEN required
+	_, err := Load(merge(ctl(t), map[string]string{"APP_ENV": "production"}))
+	require.ErrorContains(t, err, "refusing to start in production with mock/unset adapters")
+	c, err := Load(merge(ctl(t), prodAdapters, map[string]string{"APP_ENV": "production"}))
+	require.NoError(t, err)
+	require.False(t, c.AdminEnabled)
+	require.Equal(t, "production", c.NodeEnv, "the production switch the routes read")
+	_, err = Load(merge(base(t), admissionEnv(t), prodAdapters, map[string]string{"WR_ROLE": "http", "APP_ENV": "production"}))
+	require.ErrorContains(t, err, "INTERNAL_TOKEN (>= 16 chars) is required in production")
+
+	// mock adapters need APP_ENV=development|test; unset or anything else refuses to boot
+	for _, env := range []map[string]string{noEnv(ctl(t)), merge(ctl(t), map[string]string{"APP_ENV": "staging"}),
+		merge(ctl(t), map[string]string{"APP_ENV": "Development"})} {
+		_, err := Load(env)
+		require.ErrorContains(t, err, "STAFF_AUTH_MODE=mock", env["APP_ENV"])
+		require.ErrorContains(t, err, "APP_ENV=development or test")
+	}
+	for _, mode := range []string{"IDENTITY_MODE", "TURNSTILE_MODE", "METRICS_MODE", "STAFF_AUTH_MODE"} {
+		_, err := Load(merge(noEnv(ctl(t)), prodAdapters, map[string]string{mode: "mock"}))
+		require.ErrorContains(t, err, mode+"=mock")
+	}
+	// development and test boot with mocks; real adapters boot anywhere
+	for _, v := range []string{"development", "test"} {
+		_, err := Load(merge(ctl(t), map[string]string{"APP_ENV": v}))
+		require.NoError(t, err, v)
+	}
+	_, err = Load(merge(noEnv(ctl(t)), prodAdapters))
+	require.NoError(t, err)
+	// NODE_ENV=production wins over a dev APP_ENV, as in the api
+	_, err = Load(merge(ctl(t), map[string]string{"APP_ENV": "development", "NODE_ENV": "production"}))
+	require.ErrorContains(t, err, "refusing to start in production")
 }

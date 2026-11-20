@@ -16,7 +16,7 @@ Có hai cách dựng chạy binary trên máy (bảng dưới), cả hai dùng `
 | nginx | `infra/local/nginx.conf` | `tools/loadtest/wr/nginx.bench.conf` (keepalive upstream, 40k connection, stale khi origin 5xx) |
 | Dừng | Ctrl-C, `docker compose --profile dev down` (thiếu `--profile dev` thì nginx còn chạy) | `pnpm load:stop` |
 
-Cả hai chạy `NODE_ENV=development`: production từ chối adapter mock (identity, Turnstile, metrics, staff auth) theo thiết kế.
+Cả hai chạy `APP_ENV=development`. Queue và api dùng chung một công tắc production: `APP_ENV=production` hoặc `NODE_ENV=production`. Adapter mock của queue (identity, Turnstile, metrics, staff auth; mặc định khi không đặt `*_MODE`) chỉ được nhận khi `APP_ENV` là `development` hoặc `test`; mọi giá trị khác, kể cả không đặt, làm queue từ chối khởi động.
 
 Trước lần đầu: `pnpm install`, Go ≥ 1.26, rồi `pnpm keys:dev` (tạo khoá ký ticket/admission, khoá ký access token + `OTP_PEPPER` của identity trong api Go, `APP_ENV=development`, `IDENTITY_DEV=1` vào `.env.local`; cả hai lệnh dựng đều tự gọi).
 
@@ -157,7 +157,7 @@ curl -s -XPOST localhost:3000/internal/dev/health -H 'content-type: application/
 curl -s -XPOST localhost:3000/internal/dev/health -H 'content-type: application/json' -d '{"holdP95Ms":100,"pgCpu":20,"api5xxPct":0}'
 ```
 
-Route `/internal/dev/*` chỉ có khi `NODE_ENV != production`. Ghi đè tay: `PATCH {"autoBrake": false}`.
+Route `/internal/dev/*` chỉ có khi không ở production (`APP_ENV` và `NODE_ENV` đều khác `production`). Ghi đè tay: `PATCH {"autoBrake": false}`.
 
 ### Controller đứng
 

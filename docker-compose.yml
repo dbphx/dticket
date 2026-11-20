@@ -62,6 +62,7 @@ services:
     deploy: { replicas: 2 }
     environment: &queue-env
       WR_ROLE: http
+      APP_ENV: development # mock adapters below are refused anywhere else
       DATABASE_URL: postgres://dticket:dticket@postgres:5432/dticket
       REDIS_URL: redis://redis:6379
       QUEUE_HTTP_PORT: "3000"
@@ -105,6 +106,7 @@ services:
     command: ["-envfile", "-root", "/keys"]
     ports: ["127.0.0.1:4020:4020"] # dev endpoints (/dev/token, /dev/otp/last) for the e2e helpers
     environment:
+      APP_ENV: development
       API_PORT: "4020"
       DATABASE_URL: postgres://dticket:dticket@postgres:5432/dticket
       REDIS_URL: redis://redis:6379

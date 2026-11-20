@@ -122,7 +122,12 @@ func Load(rawEnv map[string]string) (Config, error) {
 	if h, ok := env["HOST"]; ok {
 		c.Host = h
 	}
+	// NodeEnv is the production switch the routes read: "production" under APP_ENV=production too (one
+	// switch for api and queue, adapters.IsProduction)
 	c.NodeEnv = env["NODE_ENV"]
+	if adapters.IsProduction(env) {
+		c.NodeEnv = "production"
+	}
 	c.InternalToken = env["INTERNAL_TOKEN"]
 
 	c.TrustProxyHops = 1
@@ -159,7 +164,7 @@ func Load(rawEnv map[string]string) (Config, error) {
 		timeoutSet = true
 	}
 
-	prod := env["NODE_ENV"] == "production"
+	prod := adapters.IsProduction(env)
 	if v, ok := env["TRUST_PROXY_CIDRS"]; ok {
 		c.TrustProxyCIDRs = []string{}
 		for _, s := range strings.Split(v, ",") {

@@ -461,7 +461,7 @@ type app struct {
 // Closed at the end of the test (TS afterEach app.close()).
 func (e *env) makeApp(t *testing.T, over func(*Deps)) *app {
 	t.Helper()
-	ad, err := adapters.New(map[string]string{"IDENTITY_JWKS_URL": e.idp.srv.URL})
+	ad, err := adapters.New(map[string]string{"APP_ENV": "test", "IDENTITY_JWKS_URL": e.idp.srv.URL})
 	require.NoError(t, err)
 	logs := &logCapture{}
 	log := slog.New(logs)

@@ -304,12 +304,12 @@ func TestStaffAuth_RealIsAuthErrorNever500(t *testing.T) {
 
 func TestNew_PicksMockPerMode(t *testing.T) {
 	m := newMockIdentity(t, "k1", time.Hour)
-	a, err := New(map[string]string{"IDENTITY_MODE": "mock", "TURNSTILE_MODE": "mock", "METRICS_MODE": "mock", "STAFF_AUTH_MODE": "mock", "IDENTITY_JWKS_URL": m.jwksURL()})
+	a, err := New(map[string]string{"APP_ENV": "test", "IDENTITY_MODE": "mock", "TURNSTILE_MODE": "mock", "METRICS_MODE": "mock", "STAFF_AUTH_MODE": "mock", "IDENTITY_JWKS_URL": m.jwksURL()})
 	require.NoError(t, err)
 	require.IsType(t, MockTurnstileVerifier{}, a.Turnstile)
 	require.IsType(t, &DevMetrics{}, a.Metrics)
 	// METRICS_MODE=real has no external pipeline: cmd/queue reads the api's published health (apihealth)
-	ar, err := New(map[string]string{"IDENTITY_MODE": "mock", "TURNSTILE_MODE": "mock", "METRICS_MODE": "real", "STAFF_AUTH_MODE": "mock", "IDENTITY_JWKS_URL": m.jwksURL()})
+	ar, err := New(map[string]string{"APP_ENV": "test", "IDENTITY_MODE": "mock", "TURNSTILE_MODE": "mock", "METRICS_MODE": "real", "STAFF_AUTH_MODE": "mock", "IDENTITY_JWKS_URL": m.jwksURL()})
 	require.NoError(t, err)
 	require.Nil(t, ar.Metrics)
 	tok, _ := m.mint(t, nil)
@@ -323,7 +323,7 @@ func TestNew_PicksMockPerMode(t *testing.T) {
 // directory stays the claims-based mock.
 func TestNew_MockIdentityHonoursIssuerAudienceEnv(t *testing.T) {
 	m := newMockIdentity(t, "k1", time.Hour)
-	a, err := New(map[string]string{"IDENTITY_MODE": "mock", "IDENTITY_JWKS_URL": m.jwksURL(),
+	a, err := New(map[string]string{"APP_ENV": "test", "IDENTITY_MODE": "mock", "IDENTITY_JWKS_URL": m.jwksURL(),
 		"IDENTITY_ISSUER": "dticket-identity", "IDENTITY_AUDIENCE": "web"})
 	require.NoError(t, err)
 	require.IsType(t, MockCustomerDirectory{}, a.Customers)
@@ -336,14 +336,14 @@ func TestNew_MockIdentityHonoursIssuerAudienceEnv(t *testing.T) {
 }
 
 func TestNew_RealTurnstileRequiresSecretRealModesSelected(t *testing.T) {
-	_, err := New(map[string]string{"TURNSTILE_MODE": "real"})
+	_, err := New(map[string]string{"APP_ENV": "test", "TURNSTILE_MODE": "real"})
 	require.ErrorContains(t, err, "TURNSTILE_SECRET")
 	a, err := New(map[string]string{"IDENTITY_MODE": "real", "TURNSTILE_MODE": "real", "TURNSTILE_SECRET": "s", "METRICS_MODE": "real", "STAFF_AUTH_MODE": "real",
 		"IDENTITY_JWKS_URL": "http://x/jwks", "IDENTITY_ISSUER": "i", "IDENTITY_AUDIENCE": "a"})
 	require.NoError(t, err)
 	require.IsType(t, &RealTurnstileVerifier{}, a.Turnstile)
 	require.IsType(t, RealCustomerDirectory{}, a.Customers)
-	_, err = New(map[string]string{"IDENTITY_MODE": "real"})
+	_, err = New(map[string]string{"APP_ENV": "test", "IDENTITY_MODE": "real"})
 	require.ErrorContains(t, err, "IDENTITY_ISSUER")
 }
 
@@ -365,9 +365,18 @@ func TestNew_ProductionAllRealAccepted(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestNew_NonProductionKeepsMockDefaults(t *testing.T) {
+func TestNew_MockDefaultsOnlyInDevelopmentOrTest(t *testing.T) {
+	for _, v := range []string{"development", "test"} {
+		_, err := New(map[string]string{"APP_ENV": v})
+		require.NoError(t, err, v)
+	}
+	// NODE_ENV=development alone is not enough: APP_ENV must say so
 	_, err := New(map[string]string{"NODE_ENV": "development"})
-	require.NoError(t, err)
+	require.ErrorContains(t, err, "mock adapters need APP_ENV=development or test")
+	_, err = New(map[string]string{"APP_ENV": "staging"})
+	require.ErrorContains(t, err, "STAFF_AUTH_MODE=mock")
+	_, err = New(map[string]string{"APP_ENV": "production"})
+	require.ErrorContains(t, err, "refusing to start in production")
 }
 
 func TestJwksVerifier_OutageCallsOnErrorBadTokenDoesNot(t *testing.T) {
@@ -401,7 +410,7 @@ func TestJwksVerifier_NoSubIs401WithoutOnErrorAndThrowingOnErrorStill401(t *test
 }
 
 func TestNew_RejectsInvalidMode(t *testing.T) {
-	_, err := New(map[string]string{"IDENTITY_MODE": "bogus"})
+	_, err := New(map[string]string{"APP_ENV": "test", "IDENTITY_MODE": "bogus"})
 	require.Error(t, err)
 }
 
