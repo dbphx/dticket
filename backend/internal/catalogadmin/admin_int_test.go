@@ -255,6 +255,69 @@ func TestAdminStoresSanitisedDescription(t *testing.T) {
 	require.Equal(t, "<h2>t</h2>", r.body["descriptionHtml"])
 }
 
+// Round 5 / backoffice I3, m7, C2: reschedule outbox, last show cancels the event, before/after audit,
+// capacity refused while inventory buckets are on.
+func TestAdminCascadesAuditAndBuckets(t *testing.T) {
+	e := startEnv(t)
+	now := time.Now().Truncate(time.Second)
+	r := e.api("POST", "/v1/admin/events", map[string]any{"slug": "day-chuyen", "title": "Dây chuyền", "categoryId": e.categoryID,
+		"organizerName": "x", "saleOpensAt": iso(now.Add(time.Hour))})
+	require.Equal(t, 201, r.code, r.raw)
+	id := r.body["id"].(string)
+	mkShow := func(at time.Time) string {
+		r := e.api("POST", "/v1/admin/events/"+id+"/shows", map[string]any{"venueId": e.venueID, "startsAt": iso(at), "endsAt": iso(at.Add(2 * time.Hour))})
+		require.Equal(t, 201, r.code, r.raw)
+		return r.body["id"].(string)
+	}
+	s1 := mkShow(now.Add(48 * time.Hour))
+	s2 := mkShow(now.Add(72 * time.Hour))
+	r = e.api("POST", "/v1/admin/shows/"+s1+"/ticket-types", map[string]any{"code": "GA", "name": "GA", "price": 100_000,
+		"capacity": 50, "saleStartsAt": iso(now), "saleEndsAt": iso(now.Add(40 * time.Hour))})
+	require.Equal(t, 201, r.code, r.raw)
+	ttID := r.body["id"].(string)
+	require.Equal(t, 200, e.api("POST", "/v1/admin/events/"+id+"/publish", nil).code)
+
+	// reschedule: catalog.show.rescheduled with from/to; rescheduled_from = the start just replaced
+	r = e.api("PATCH", "/v1/admin/shows/"+s1, map[string]any{"startsAt": iso(now.Add(50 * time.Hour)), "endsAt": iso(now.Add(52 * time.Hour))})
+	require.Equal(t, 200, r.code, r.raw)
+	r = e.api("PATCH", "/v1/admin/shows/"+s1, map[string]any{"startsAt": iso(now.Add(54 * time.Hour)), "endsAt": iso(now.Add(56 * time.Hour))})
+	require.Equal(t, 200, r.code, r.raw)
+	from, _ := time.Parse(time.RFC3339, r.body["rescheduledFrom"].(string))
+	require.True(t, from.Equal(now.Add(50*time.Hour)), "the most recent previous start, got %s", from)
+	n := e.scalar(`SELECT count(*) FROM outbox WHERE type = 'catalog.show.rescheduled' AND payload->>'showId' = $1`, s1)
+	require.EqualValues(t, 2, n)
+	// a name-only change is not a reschedule
+	require.Equal(t, 200, e.api("PATCH", "/v1/admin/shows/"+s1, map[string]any{"name": "Đêm 1"}).code)
+	require.EqualValues(t, 2, e.scalar(`SELECT count(*) FROM outbox WHERE type = 'catalog.show.rescheduled' AND payload->>'showId' = $1`, s1))
+
+	// audit keeps before / after values
+	require.Equal(t, 200, e.api("PATCH", "/v1/admin/ticket-types/"+ttID, map[string]any{"price": 120_000}).code)
+	var details map[string]any
+	raw := e.scalar(`SELECT details::text FROM audit_log WHERE action = 'CATALOG_TICKET_TYPE_UPDATE' AND target = $1 ORDER BY created_at DESC LIMIT 1`, ttID).(string)
+	require.NoError(t, json.Unmarshal([]byte(raw), &details))
+	price := details["changes"].(map[string]any)["price"].(map[string]any)
+	require.EqualValues(t, 100_000, price["from"])
+	require.EqualValues(t, 120_000, price["to"])
+	require.Equal(t, 200, e.api("PATCH", "/v1/admin/events/"+id, map[string]any{"title": "Dây chuyền 2026"}).code)
+	raw = e.scalar(`SELECT details::text FROM audit_log WHERE action = 'CATALOG_EVENT_UPDATE' AND target = $1 ORDER BY created_at DESC LIMIT 1`, id).(string)
+	require.Contains(t, raw, `"from": "Dây chuyền"`)
+	require.Contains(t, raw, `"to": "Dây chuyền 2026"`)
+
+	// C2: with inventory buckets on, capacity changes are refused until the bucket-aware path exists
+	e.exec(`UPDATE ticket_type SET inventory_buckets = 4 WHERE id = $1`, ttID)
+	r = e.api("PATCH", "/v1/admin/ticket-types/"+ttID, map[string]any{"capacity": 40})
+	require.Equal(t, 409, r.code, r.raw)
+	require.Equal(t, "CAPACITY_CHANGE_NEEDS_BUCKETS", r.errCode())
+	require.Equal(t, 200, e.api("PATCH", "/v1/admin/ticket-types/"+ttID, map[string]any{"price": 130_000}).code, "other fields still editable")
+
+	// cancelling the last remaining show cancels the event (spec 01 §1.3)
+	require.Equal(t, 200, e.api("POST", "/v1/admin/shows/"+s2+"/cancel", nil).code)
+	require.Equal(t, "PUBLISHED", e.scalar(`SELECT status::text FROM event WHERE id = $1`, id))
+	require.Equal(t, 200, e.api("POST", "/v1/admin/shows/"+s1+"/cancel", nil).code)
+	require.Equal(t, "CANCELLED", e.scalar(`SELECT status::text FROM event WHERE id = $1`, id))
+	require.EqualValues(t, 1, e.scalar(`SELECT count(*) FROM outbox WHERE type = 'catalog.event.cancelled' AND payload->>'eventId' = $1`, id))
+}
+
 func merge(a, b map[string]any) map[string]any {
 	out := map[string]any{}
 	for k, v := range a {

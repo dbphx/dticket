@@ -327,6 +327,10 @@ func (m *Module) patchEvent(ctx context.Context, r *http.Request, staff string, 
 		if b.set["slug"] && status != "DRAFT" {
 			return fail(409, "SLUG_FROZEN", "The slug can only change while the event is a draft.", nil)
 		}
+		before, err := snapshot(ctx, t, "event", id)
+		if err != nil {
+			return err
+		}
 		sets, args := []string{}, []any{id}
 		add := func(key, col string, v any) {
 			if b.set[key] {
@@ -355,7 +359,7 @@ func (m *Module) patchEvent(ctx context.Context, r *http.Request, staff string, 
 			if err != nil {
 				return err
 			}
-			if err := audit(ctx, t, staff, "CATALOG_EVENT_UPDATE", id, map[string]any{"fields": keys(b.set)}); err != nil {
+			if err := auditChange(ctx, t, staff, "CATALOG_EVENT_UPDATE", "event", id, before); err != nil {
 				return err
 			}
 		}
@@ -573,11 +577,19 @@ func (m *Module) patchShow(ctx context.Context, r *http.Request, staff string, b
 		if status != "SCHEDULED" {
 			return fail(409, "SHOW_NOT_EDITABLE", "Only a scheduled show can change.", map[string]any{"status": status})
 		}
-		// a reschedule records the previous start once (spec 01 §1.3); the CHECK keeps ends > starts
+		before, err := snapshot(ctx, t, "show", id)
+		if err != nil {
+			return err
+		}
+		var oldStarts, oldEnds time.Time
+		if err := t.QueryRow(ctx, `SELECT starts_at, ends_at FROM show WHERE id = $1`, id).Scan(&oldStarts, &oldEnds); err != nil {
+			return err
+		}
+		// a reschedule records the start it replaces (spec 01 §1.3); the CHECK keeps ends > starts
 		if _, err := t.Exec(ctx, `UPDATE show SET
              name = CASE WHEN $2 THEN $3 ELSE name END,
              rescheduled_from = CASE WHEN $4::timestamptz IS NOT NULL AND $4::timestamptz <> starts_at
-                                     THEN coalesce(rescheduled_from, starts_at) ELSE rescheduled_from END,
+                                     THEN starts_at ELSE rescheduled_from END,
              starts_at = coalesce($4, starts_at), ends_at = coalesce($5, ends_at),
              max_tickets_per_customer = CASE WHEN $6 THEN $7 ELSE max_tickets_per_customer END,
              updated_at = now()
@@ -587,7 +599,18 @@ func (m *Module) patchShow(ctx context.Context, r *http.Request, staff string, b
 		if err := syncEventDates(ctx, t, eventID); err != nil {
 			return err
 		}
-		if err := audit(ctx, t, staff, "CATALOG_SHOW_UPDATE", id, map[string]any{"fields": keys(b.set)}); err != nil {
+		var newStarts, newEnds time.Time
+		if err := t.QueryRow(ctx, `SELECT starts_at, ends_at FROM show WHERE id = $1`, id).Scan(&newStarts, &newEnds); err != nil {
+			return err
+		}
+		if !newStarts.Equal(oldStarts) || !newEnds.Equal(oldEnds) {
+			// ticket holders are told (spec 01 §1.3: catalog.show.rescheduled)
+			if err := outbox(ctx, t, "show", "catalog.show.rescheduled", map[string]any{"showId": id, "eventId": eventID,
+				"fromStartsAt": oldStarts, "toStartsAt": newStarts, "fromEndsAt": oldEnds, "toEndsAt": newEnds}); err != nil {
+				return err
+			}
+		}
+		if err := auditChange(ctx, t, staff, "CATALOG_SHOW_UPDATE", "show", id, before); err != nil {
 			return err
 		}
 		out, err = m.show(ctx, t, id)
@@ -626,6 +649,24 @@ func (m *Module) cancelShow(ctx context.Context, r *http.Request, staff string, 
 		}
 		if err := outbox(ctx, t, "show", "catalog.show.cancelled", map[string]any{"showId": id, "eventId": eventID, "reason": reason}); err != nil {
 			return err
+		}
+		// spec 01 §1.3: cancelling the last remaining show cancels the event (a draft just has no show yet)
+		var left int
+		if err := t.QueryRow(ctx, `SELECT count(*) FROM show WHERE event_id = $1 AND status = 'SCHEDULED'`, eventID).Scan(&left); err != nil {
+			return err
+		}
+		if left == 0 && evStatus != "DRAFT" {
+			const why = "Tất cả suất diễn đã huỷ"
+			if _, err := t.Exec(ctx, `UPDATE event SET status = 'CANCELLED', cancelled_at = now(), cancel_reason = $2,
+               updated_at = now() WHERE id = $1`, eventID, why); err != nil {
+				return err
+			}
+			if err := outbox(ctx, t, "event", "catalog.event.cancelled", map[string]any{"eventId": eventID, "reason": why}); err != nil {
+				return err
+			}
+			if err := audit(ctx, t, staff, "CATALOG_EVENT_CANCEL", eventID, map[string]any{"from": evStatus, "to": "CANCELLED", "reason": why}); err != nil {
+				return err
+			}
 		}
 		if err := audit(ctx, t, staff, "CATALOG_SHOW_CANCEL", id, map[string]any{"reason": reason}); err != nil {
 			return err
@@ -753,6 +794,16 @@ func (m *Module) patchTT(ctx context.Context, r *http.Request, staff string, b *
 		}
 		// capacity: never below held + sold, decided on the locked row (spec 07 §1, layer 2; the CHECK is layer 1)
 		if f.capacity != nil {
+			// spec 07 §5 (C2): with buckets the counters live in ticket_type_bucket and a capacity change must
+			// redistribute across the locked buckets; until that path ships (GO-API-17) it is refused
+			var buckets int
+			if err := t.QueryRow(ctx, `SELECT inventory_buckets FROM ticket_type WHERE id = $1`, id).Scan(&buckets); err != nil {
+				return err
+			}
+			if buckets > 1 {
+				return fail(409, "CAPACITY_CHANGE_NEEDS_BUCKETS", "Capacity cannot change while inventory buckets are on.",
+					map[string]any{"inventoryBuckets": buckets})
+			}
 			var committed int64
 			if err := t.QueryRow(ctx, `SELECT held_count + sold_count FROM ticket_type WHERE id = $1`, id).Scan(&committed); err != nil {
 				return err
@@ -761,6 +812,10 @@ func (m *Module) patchTT(ctx context.Context, r *http.Request, staff string, b *
 				return fail(409, "CAPACITY_BELOW_COMMITTED", "Capacity cannot go below the tickets held and sold.",
 					map[string]any{"committed": committed})
 			}
+		}
+		before, err := snapshot(ctx, t, "ticket_type", id)
+		if err != nil {
+			return err
 		}
 		sets, args := []string{}, []any{id}
 		add := func(key, col string, v any) {
@@ -782,7 +837,7 @@ func (m *Module) patchTT(ctx context.Context, r *http.Request, staff string, b *
 			if _, err := t.Exec(ctx, `UPDATE ticket_type SET `+strings.Join(sets, ", ")+`, updated_at = now() WHERE id = $1`, args...); err != nil {
 				return err
 			}
-			if err := audit(ctx, t, staff, "CATALOG_TICKET_TYPE_UPDATE", id, map[string]any{"fields": keys(b.set)}); err != nil {
+			if err := auditChange(ctx, t, staff, "CATALOG_TICKET_TYPE_UPDATE", "ticket_type", id, before); err != nil {
 				return err
 			}
 		}
@@ -817,6 +872,42 @@ func (m *Module) deleteTT(ctx context.Context, r *http.Request, staff string, b 
 		return audit(ctx, t, staff, "CATALOG_TICKET_TYPE_DELETE", id, map[string]any{})
 	})
 	return http.StatusNoContent, nil, err
+}
+
+// snapshot reads one row as JSON (column → value) for the before/after audit diff.
+func snapshot(ctx context.Context, t pgx.Tx, table, id string) (map[string]any, error) {
+	var raw []byte
+	if err := t.QueryRow(ctx, `SELECT to_jsonb(x) FROM `+table+` x WHERE id = $1`, id).Scan(&raw); err != nil {
+		return nil, err
+	}
+	var m map[string]any
+	return m, json.Unmarshal(raw, &m)
+}
+
+// diff lists the columns whose value changed: {column: {from, to}} (updated_at left out).
+func diff(before, after map[string]any) map[string]any {
+	out := map[string]any{}
+	for k, a := range after {
+		if k == "updated_at" {
+			continue
+		}
+		b := before[k]
+		bj, _ := json.Marshal(b)
+		aj, _ := json.Marshal(a)
+		if string(bj) != string(aj) {
+			out[k] = map[string]any{"from": b, "to": a}
+		}
+	}
+	return out
+}
+
+// auditChange writes an audit row with the before/after values of the changed columns (spec 04 §5.3).
+func auditChange(ctx context.Context, t pgx.Tx, staff, action, table, id string, before map[string]any) error {
+	after, err := snapshot(ctx, t, table, id)
+	if err != nil {
+		return err
+	}
+	return audit(ctx, t, staff, action, id, map[string]any{"changes": diff(before, after)})
 }
 
 func keys(m map[string]bool) []string {
