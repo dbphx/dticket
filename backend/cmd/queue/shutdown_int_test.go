@@ -14,11 +14,13 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dticket/backend/internal/platform"
@@ -169,8 +171,14 @@ func TestControllerShutdown(t *testing.T) {
 	runCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- run(runCtx, cfg, runOptions{Log: slog.New(slog.DiscardHandler)}) }()
+	var opts atomic.Pointer[redis.Options]
+	onRedis := func(c *redis.Client) { opts.Store(c.Options()) }
+	go func() { done <- run(runCtx, cfg, runOptions{Log: slog.New(slog.DiscardHandler), OnRedis: onRedis}) }()
 	time.Sleep(1500 * time.Millisecond) // a tick or two
+	// I2: the controller's client (advance.lua) never re-sends a command whose reply timed out
+	require.NotNil(t, opts.Load())
+	require.Equal(t, 0, opts.Load().MaxRetries)
+	require.Equal(t, QueueRedisReadTimeout, opts.Load().ReadTimeout)
 	select {
 	case err := <-done:
 		t.Fatalf("controller returned early: %v", err)

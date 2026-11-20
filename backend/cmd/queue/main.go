@@ -142,6 +142,8 @@ type runOptions struct {
 	Listener net.Listener
 	// WriterInterval overrides the TicketWriter's background flush interval (tests); 0 = the default.
 	WriterInterval time.Duration
+	// OnRedis sees the Redis client connect built for the role (tests).
+	OnRedis func(*redis.Client)
 }
 
 // run starts cfg.Role and blocks until ctx is done (the signal), then shuts down within ShutdownTimeout.
@@ -159,10 +161,23 @@ func run(ctx context.Context, cfg config.Config, o runOptions) error {
 	return runController(ctx, cfg, o)
 }
 
-func connect(ctx context.Context, cfg config.Config) (*redis.Client, *pgxpool.Pool, error) {
-	rdb, err := platform.NewRedis(cfg.RedisURL)
+// QueueRedisReadTimeout bounds every Redis reply on both roles (explicit, not the 5 s go-redis default).
+const QueueRedisReadTimeout = 3 * time.Second
+
+// newQueueRedis: the one Redis client of both roles. No command retry (G6, I2): go-redis would re-send a
+// Lua call whose reply timed out, Redis may already have run it, and join/leave/redeem/settle/advance are
+// not idempotent. Dial retries stay at the default (a refused dial never reached Redis).
+func newQueueRedis(cfg config.Config) (*redis.Client, error) {
+	return platform.NewRedisNoRetry(cfg.RedisURL, platform.RedisTuning{ReadTimeout: QueueRedisReadTimeout})
+}
+
+func connect(ctx context.Context, cfg config.Config, o runOptions) (*redis.Client, *pgxpool.Pool, error) {
+	rdb, err := newQueueRedis(cfg)
 	if err != nil {
 		return nil, nil, err
+	}
+	if o.OnRedis != nil {
+		o.OnRedis(rdb)
 	}
 	var connectTimeout time.Duration
 	if cfg.PgConnectTimeoutMs != nil {
@@ -186,7 +201,7 @@ func runHTTP(ctx context.Context, cfg config.Config, o runOptions) error {
 	if cfg.Ring == nil || cfg.Signer == nil {
 		return errors.New("http role without signing keys")
 	}
-	rdb, pool, err := connect(ctx, cfg)
+	rdb, pool, err := connect(ctx, cfg, o)
 	if err != nil {
 		return err
 	}
@@ -269,7 +284,7 @@ func shutdownHTTP(ctx context.Context, hs httpShutdowner, closeFn func(context.C
 
 func runController(ctx context.Context, cfg config.Config, o runOptions) error {
 	log := o.Log
-	rdb, pool, err := connect(ctx, cfg)
+	rdb, pool, err := connect(ctx, cfg, o)
 	if err != nil {
 		return err
 	}

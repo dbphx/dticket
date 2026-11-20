@@ -255,7 +255,10 @@ func (s *QueueService) joinOnce(ctx context.Context, cfg *store.WrCfg, who Calle
 		return zero, wrError(core.ErrRevoked, nil)
 	case store.JoinCeilingReached, store.JoinNeedPGRestore: // NEED_PG_RESTORE: a concurrent writer removed e:{cid} again
 		return zero, recovering()
-	case store.JoinNew:
+	case store.JoinNew, store.JoinExisting:
+		// EXISTING too (G6): a join.lua run that committed but whose reply was lost (go-redis retry, or a
+		// 503 the client retried) answers EXISTING now, and its row never reached PG. The upsert is
+		// idempotent and the writer coalesces per cid, so a reload join costs at most one extra row.
 		if err := s.enqueue(cfg, who, *out.Entry); err != nil {
 			return zero, err
 		}
@@ -379,7 +382,15 @@ func (s *QueueService) redeemOnce(ctx context.Context, cfg *store.WrCfg, who Cal
 		case settledAdmission:
 			return r.res, nil
 		}
-		// stranded reservation undone (firstTryAt kept): redeem again, once
+		// stranded reservation undone (firstTryAt kept): redeem again, once. The firstTryAt it set may have
+		// been in a lost reply (I1), so persist the rolled-back entry first (§9.1).
+		if e, err := s.d.Store.GetEntry(ctx, who.Cid); err != nil {
+			return zero, err
+		} else if e != nil && e.FirstTryAt != nil {
+			if err := s.enqueue(cfg, who, *e); err != nil {
+				return zero, err
+			}
+		}
 		if healed {
 			return zero, inFlightBusy()
 		}
@@ -475,6 +486,10 @@ func (s *QueueService) settle(ctx context.Context, cfg *store.WrCfg, who Caller,
 			return settled{}, s.revoked(ctx, who, p.Jti)
 		}
 		if e != nil && e.Status == core.EntryAdmitted && e.AdmJwt != nil && e.AdmExp != nil && *e.AdmExp != 0 {
+			// a settle that committed behind a lost reply never enqueued (I1): persist it now
+			if err := s.enqueue(cfg, who, *e); err != nil {
+				return settled{}, err
+			}
 			return settled{kind: settledAdmission, res: RedeemResult{*e.AdmJwt, *e.AdmExp}}, nil
 		}
 		return settled{}, recovering()
@@ -705,14 +720,16 @@ func (s *QueueService) Me(ctx context.Context, cfg *store.WrCfg, who Caller, tic
 
 func (s *QueueService) Leave(ctx context.Context, cfg *store.WrCfg, who Caller) error {
 	left, err := s.d.Store.Leave(ctx, who.Cid)
-	if err != nil || !left {
+	if err != nil {
 		return err
 	}
 	e, err := s.d.Store.GetEntry(ctx, who.Cid)
 	if err != nil {
 		return err
 	}
-	if e != nil {
+	// no-op on an entry already ABANDONED (I1): an earlier leave.lua may have committed behind a lost reply
+	// and never reached PG; persist it again (idempotent) so a Redis loss does not restore the customer.
+	if e != nil && (left || e.Status == core.EntryAbandoned) {
 		return s.enqueue(cfg, who, *e)
 	}
 	return nil

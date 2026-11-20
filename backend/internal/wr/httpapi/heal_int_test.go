@@ -409,3 +409,23 @@ func TestHeal(t *testing.T) {
 }
 
 func i(v int) *int { return &v }
+
+// G6 / C1: a join.lua run committed in Redis but its reply was lost, so no PG row was written. The next
+// join answers EXISTING and must persist the entry.
+func TestJoinExistingOrphanReachesPG(t *testing.T) {
+	e := startEnv(t)
+	sid := e.seed(t, "PREQUEUE", withState(core.StatePrequeue))
+	a := e.makeApp(t, nil)
+	cid, auth := e.token(t)
+	e.putEntry(t, cid, store.Entry{Status: core.EntryPre})
+	require.NoError(t, e.rdb.SAdd(bg, e.k.Pre, cid).Err())
+	require.Nil(t, e.ticketRow(t, sid, cid))
+
+	r := a.join(auth, nil)
+	require.Equal(t, 200, r.code, string(r.body))
+	require.Equal(t, "PRE", r.json(t)["status"])
+	require.NoError(t, a.writer.Flush(bg))
+	row := e.ticketRow(t, sid, cid)
+	require.NotNil(t, row)
+	require.Equal(t, core.EntryPre, row.Status)
+}

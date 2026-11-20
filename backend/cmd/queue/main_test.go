@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/dticket/backend/internal/wr/config"
 )
 
 // Same precedence as the TS dev scripts (node --env-file-if-exists=.env.example … .env … .env.local):
@@ -82,4 +84,18 @@ func TestShutdownHTTP_CleanDrain(t *testing.T) {
 	require.True(t, called)
 	require.Equal(t, 10*time.Second, HTTPDrainTimeout)
 	require.Less(t, HTTPDrainTimeout, ShutdownTimeout)
+}
+
+// G6 / I2: both roles (http: join/leave/redeem Lua; controller: advance.lua) get a client that never
+// re-sends a command, so a Lua script whose reply timed out is not run twice; dial retries stay.
+func TestQueueRedisNoRetryForBothRoles(t *testing.T) {
+	for _, role := range []string{"http", "controller"} {
+		rdb, err := newQueueRedis(config.Config{Role: role, RedisURL: "redis://127.0.0.1:6379/0"})
+		require.NoError(t, err, role)
+		o := rdb.Options()
+		require.Equal(t, 0, o.MaxRetries, "%s: no command retry", role)
+		require.Equal(t, QueueRedisReadTimeout, o.ReadTimeout, role)
+		require.Equal(t, 5, o.DialerRetries, "%s: dial retries kept", role)
+		_ = rdb.Close()
+	}
 }
