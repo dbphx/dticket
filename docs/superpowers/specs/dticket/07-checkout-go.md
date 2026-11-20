@@ -1,0 +1,335 @@
+# 07 — Luồng bán vé trên backend Go: chống bán vượt, thanh toán, idempotency
+
+Ngày: 2026-11-20. Trạng thái: thiết kế, chờ triển khai (GO-API-17…).
+
+Spec này **không thay** `01-catalog-inventory.md` §3 (giữ chỗ) và `02-orders-payments.md` §1–§4 (đơn, thanh toán). Nó chốt cách hiện thực các spec đó trên backend Go (`backend/`), nơi `orders` hiện chỉ là stub (`internal/orders`, `POST /v1/me/orders` trả 201 ngay sau `AdmissionGuard`). Chỗ nào spec 01/02 giả định NestJS/BullMQ, spec này nêu cách làm tương đương và lý do. Mọi SQL giữ chỗ lấy nguyên từ 01 §3.4–§3.5.
+
+## 0. Quyết định
+
+| # | Quyết định | Lý do |
+|---|---|---|
+| D1 | **Postgres là trọng tài duy nhất về tồn kho.** Redis không giữ số vé. | Một nguồn sự thật, khôi phục được, có CHECK constraint làm lưới chặn cuối. Redis chỉ điều tiết lưu lượng (phòng chờ, van 2). |
+| D2 | Chống bán vượt bằng **3 lớp độc lập**: CHECK constraint, `UPDATE … WHERE còn chỗ`, unique index. Mỗi lớp một mình đã đủ ngăn bán vượt; phòng chờ chỉ giảm tranh chấp, **không** tham gia tính đúng. | Một lớp sai (bug ứng dụng) vẫn bị lớp dưới chặn bằng lỗi, không bằng vé thừa. |
+| D3 | `READ COMMITTED` + khoá dòng theo **thứ tự cố định toàn hệ thống** (02 §0.3, 01 §3.3). Không SERIALIZABLE. | Không retry 40001 hàng loạt khi flash sale; EvalPlanQual đủ đúng cho `UPDATE` có điều kiện. |
+| D4 | Hàng đợi việc nền là **bảng `job` trong Postgres** (`FOR UPDATE SKIP LOCKED`), không BullMQ. | Enqueue **cùng transaction** với nghiệp vụ: không còn khe "commit xong nhưng chưa enqueue" (01 §3.6 phải bù bằng sweeper). Không thêm hạ tầng. |
+| D5 | **ID tất định** từ khoá idempotency: `orderId = UUIDv5(ns_order, customerId ‖ Idempotency-Key)`, `attemptId = UUIDv5(ns_attempt, orderId ‖ key)`. | Request chạy lại sau crash tìm thấy đúng bản ghi đã commit, không cần bảng idempotency trả lời (§4.2). |
+| D6 | **IPN / query server-to-server là nguồn sự thật** về tiền. Mọi đường đổi trạng thái thanh toán đi qua **một hàm** `payments.Apply` (02 §4.1). | Exactly-once nằm ở một chỗ. |
+| D7 | Không bao giờ "trừ tiền mà không có vé": thanh toán muộn → `reacquire` hoặc **hoàn tiền tự động** (02 §4.4). | Anti-goal của sản phẩm. |
+| D8 | Một đơn = một suất = một hold; ≤ 1 hold `ACTIVE` / (khách, suất). | 02 §0.5, 01 §3.1. Đơn giản hoá khoá và idempotency tự nhiên. |
+
+## 1. Bất biến chống bán vượt
+
+Mọi bất biến dưới phải đúng **sau mọi commit**. Lớp nào giữ bất biến nào:
+
+| Bất biến | Lớp 1: schema (không thể vi phạm) | Lớp 2: câu lệnh có điều kiện | Lớp 3: đối soát |
+|---|---|---|---|
+| GA: `held + sold ≤ capacity` | `ticket_type_no_oversell`, `ticket_type_bucket_no_oversell` (CHECK) | `UPDATE … WHERE held_count+sold_count+$q <= capacity` (01 §3.4 bước 3) | 01 §8.3 I1 mỗi giờ |
+| Ghế: một ghế ≤ một chủ | `show_seat.status` + CHECK `held ⇔ hold_id`, `sold ⇔ order_id` (01 §2.3) | CTE `… status='available' ORDER BY id FOR UPDATE SKIP LOCKED` (01 §3.4 bước 4a), đủ số dòng mới nhận | I4, I5 |
+| Vé: ≤ 1 vé hiệu lực / ghế, / order_item | partial unique index của `tickets` (03) | — | I5 |
+| ≤ 1 hold ACTIVE / (khách, suất) | `hold_one_active_per_customer_show` (partial unique) | — | — |
+| Hạn mức vé / khách / suất | `customer_show_quota` CHECK `≥ 0` | `UPDATE … WHERE held+sold+$n <= $limit` (01 §3.4 bước 1) | I6 |
+| Đơn ↔ hold 1─1 | `hold.order_id UNIQUE`, `orders.hold_id UNIQUE` | — | — |
+| Đơn `PAID` ⇒ chỗ đã `sold` | — | `convertHoldToSold` / `reacquire` **cùng tx** với `transition → PAID` | I3 |
+| Một lần thanh toán thành công ⇒ một lần chuyển `PAID` | `payment_attempt UNIQUE (provider, provider_ref)` | `transition` có `WHERE status = ANY($from)` | đối soát cổng (02 §4.5) |
+
+Hệ quả: một bug ở lớp 2 (quên điều kiện) làm câu lệnh **lỗi 23514** thay vì bán vượt; ứng dụng map 23514 trên đường nóng thành `409 SOLD_OUT` và log ERROR + metric `inventory_check_violation_total` (đáng lẽ không bao giờ > 0).
+
+Các thứ **không** dùng để chống bán vượt: số đếm Redis, cache tồn kho cho trang sự kiện (chỉ hiển thị, 01 §2.5), phòng chờ (06), van 2 (`hold_budget`, `bucket2`). Van 2 giới hạn **tốc độ tạo hold** để dòng `ticket_type` nóng không quá tải (01 §3.8); nó không biết còn bao nhiêu vé.
+
+## 2. Thành phần Go
+
+```
+cmd/api
+ ├─ internal/api                BuyerAuth (+ block marker, round 4), router
+ ├─ internal/guard              AdmissionGuard, van 2 (đã có)
+ ├─ internal/idempotency   NEW  middleware Idempotency-Key + bảng idempotency_key (02 §1.11)
+ ├─ internal/inventory     NEW  CreateHold / ConvertHoldToSold / ReleaseHold / Reacquire / ReleaseSold (01 §3.2), nhận pgx.Tx
+ ├─ internal/orders        NEW  (thay stub) pricing, OrderStateMachine, handler POST/GET /v1/me/orders, OnHoldExpiring
+ ├─ internal/payments      NEW  Provider (VNPay, MoMo, Mock), Apply, IPN/return handler, query worker, refund worker
+ ├─ internal/jobs          NEW  bảng job, Enqueue(tx,…), worker pool, leader-free (SKIP LOCKED)
+ └─ internal/outbox        NEW  ghi outbox trong tx (bảng `outbox` đã có, 00001); relay cho consumer ngoài tiến trình
+cmd/queue (đã có)              controller đọc outbox `order.paid` để nhả slot checkout (06 §7.6, đã chạy)
+```
+
+Quy tắc phụ thuộc: `orders` mở transaction và gọi `inventory`, `promotions`, `jobs`, `outbox` với **cùng `pgx.Tx`**. `inventory` không tự `BEGIN` cho đường đơn hàng và không gọi ngược `orders`/`payments` (trừ hook hết hạn, §6). `payments.Apply` gọi `inventory` và `orders` trong tx của nó, đúng thứ tự khoá.
+
+Pool PG: đường nóng (`POST /v1/me/orders`, IPN) dùng pool riêng của api, `lock_timeout = 2s`, `statement_timeout = 5s` đặt bằng `SET LOCAL` đầu tx (01 §3.3). Worker dùng pool riêng (không tranh kết nối với request).
+
+## 3. Luồng chính
+
+### 3.1 Tạo đơn (giữ chỗ)
+
+```
+Buyer ──POST /v1/me/orders  Authorization, X-Admission-Token, Idempotency-Key, {showId, items|seats, promoCode?}
+  BuyerAuth            401 / 403 ACCOUNT_BLOCKED (marker, ≤ 1 s)
+  AdmissionGuard       403 ADMISSION_* / 429 HOLD_BUDGET_EXCEEDED / 503 INVENTORY_BUSY (van 2)
+  phone_verified       403 PHONE_NOT_VERIFIED (02 §3.1, D11)
+  idempotency.Begin    (§4.1) → replay | 409 IN_PROGRESS | 422 KEY_REUSED | tiếp tục
+  ── ngoài tx (chỉ đọc) ──
+  orderId = UUIDv5(customerId ‖ key)                                    (D5)
+  validate show/ticket types/cửa sổ bán/min-max (01 §3.4 "Trước SQL")
+  [promo] promotions.Validate (chỉ đọc)
+  draft = PriceOrder(...)                                               (hàm thuần, 02 §2)
+  ── BEGIN; SET LOCAL lock_timeout='2s', statement_timeout='5s' ──
+  inventory.CreateHold(tx, {orderId, showId, customerId, items, seats}) (01 §3.4: quota → hold → ticket_type/bucket ↑id → show_seat ↑id)
+  INSERT orders(PENDING_PAYMENT, hold_id, amounts) + order_item + status_history
+  [promo] promotions.Reserve(tx)                                        (khoá promotion cuối cùng)
+  jobs.Enqueue(tx, "hold.expire", dedupe="hold:"+holdId, run_at=expires_at+2s)   (D4)
+  outbox(tx, "order.created")
+  idempotency.Complete(tx, 201, body)                                   (cùng tx, §4.1)
+  COMMIT
+←─ 201 {order, pricing, expiresAt}
+```
+
+Lỗi trong tx → `ROLLBACK` toàn bộ: không còn hold, không còn đơn, không còn job; khoá idempotency được lưu kết quả 4xx (bước Complete chạy trong tx **mới**, §4.1) hoặc thả ra cho 5xx.
+
+Mã lỗi giữ nguyên 01 §5.4 / 02 §9.4: `SOLD_OUT`, `INSUFFICIENT_QUANTITY`, `SEAT_UNAVAILABLE {unavailableSeatIds}`, `QUANTITY_LIMIT_EXCEEDED`, `ACTIVE_ORDER_EXISTS {orderId}`, `SALES_CLOSED`, `PROMO_*`, `INVENTORY_BUSY` (503, `Retry-After: 1`).
+
+`ACTIVE_ORDER_EXISTS` là đường tự phục hồi của client: khách mở hai tab, hay mất phản hồi mà không giữ khoá idempotency, nhận lại `orderId` của đơn đang chờ và tiếp tục thanh toán đơn đó thay vì tạo đơn mới.
+
+Van 2 và giữ chỗ: mỗi lần gọi qua guard tốn 1 `holdsUsed` (≤ 6, 06 §7.9). Request **replay** idempotency (§4.1 bước 2) vẫn đi qua guard nhưng **không** tốn thêm budget: guard chạy sau `idempotency.Lookup` chỉ-đọc cho route này (thứ tự middleware: BuyerAuth → idempotency lookup → guard → handler). Lý do: retry do mạng không được làm khách hết lượt giữ chỗ.
+
+### 3.2 Chọn phương thức và tạo lượt thanh toán
+
+```
+POST /v1/me/orders/{id}/payments {method}   Idempotency-Key
+  idempotency.Begin
+  attemptId = UUIDv5(orderId ‖ key); provider_ref = base32(attemptId)[:20]   (ổn định qua retry)
+  BEGIN
+    SELECT orders FOR UPDATE
+    status ≠ PENDING_PAYMENT → 409 ORDER_NOT_PAYABLE
+    now() ≥ hold.expires_at − 30s → 409 HOLD_ABOUT_TO_EXPIRE
+    đã có attempt PENDING cùng method, chưa hết hạn ở cổng → trả lại payUrl của nó (không tạo mới)
+    PriceOrder(method) → UPDATE orders SET payment_fee, total, pricing_locked=true
+    INSERT payment_attempt(id=attemptId, CREATED, provider_ref, amount, expires_at=hold.expires_at)
+      ON CONFLICT (id) DO NOTHING                                   (retry sau crash: dòng đã có)
+    jobs.Enqueue(tx, "payment.query", dedupe=attemptId+":1", run_at=+2m)  (+5m, +15m, +60m nối tiếp)
+  COMMIT
+  payUrl = provider.CreatePayment(attempt)        NGOÀI tx; VNPay chỉ ký URL; MoMo gọi API, requestId = attemptId
+     lỗi → attempt FAILED(CREATE_ERROR), 502 PAYMENT_PROVIDER_UNAVAILABLE (khách chọn lại)
+  UPDATE payment_attempt SET status=PENDING, pay_url WHERE id=attemptId AND status='CREATED'
+  idempotency.Complete
+← 200 {attemptId, payUrl, amount, expiresAt}
+```
+
+Hạn trang cổng (`vnp_ExpireDate`, MoMo `expireTime`) = `hold.expires_at` để thanh toán muộn hiếm (02 §3.1). Gọi cổng ngoài transaction: không giữ khoá `orders` trong lúc chờ mạng.
+
+Với MoMo (API tạo giao dịch có `requestId`/`orderId` phía cổng), dùng `orderId_cổng = provider_ref` và `requestId = attemptId`: cổng tự từ chối tạo trùng khi ta retry sau crash, ta đọc lại giao dịch bằng query.
+
+### 3.3 Kết quả thanh toán
+
+IPN, return URL, query worker và đối soát đều gọi `payments.Apply(ctx, VerifiedResult)` (02 §4.1, nguyên văn logic). Trong Go:
+
+```go
+func (s *Service) Apply(ctx context.Context, r VerifiedResult) (Outcome, error) {
+    orderID, err := s.repo.OrderOfAttempt(ctx, r.Provider, r.ProviderRef) // không khoá
+    if errors.Is(err, pgx.ErrNoRows) { return NotFound, nil }
+    return txRetry(ctx, s.pool, func(tx pgx.Tx) (Outcome, error) {
+        o := lockOrder(tx, orderID)       // 1. orders FOR UPDATE
+        a := lockAttempt(tx, r)           // 2. payment_attempt FOR UPDATE
+        switch {
+        case a.Status == Succeeded:            return Duplicate, nil
+        case r.Outcome == Pending:             touchQueried(tx, a); return Duplicate, nil
+        case r.Outcome == Failed:              return s.failed(tx, o, a, r)
+        case r.Amount != a.Amount:             return s.amountMismatch(tx, o, a, r)
+        }
+        markSucceeded(tx, a, r)
+        switch o.Status {
+        case PendingPayment:
+            if !s.inv.ConvertHoldToSold(tx, o.HoldID) { return s.late(tx, o, a) } // 3. inventory
+            s.promo.Confirm(tx, o.ID)                                            // 4. promotion
+            s.orders.Transition(tx, o, Paid, "PAYMENT_SUCCEEDED")
+            outbox.Add(tx, "order.paid", {orderId, customerId, admissionJti})    // 06 §7.6 nhả slot checkout
+            return Applied, nil
+        case Expired:   return s.late(tx, o, a)             // reacquire hoặc hoàn tiền (02 §4.4)
+        case Cancelled: return s.autoRefund(tx, o, a, LatePayment)
+        default:        return s.autoRefund(tx, o, a, DuplicatePayment) // đơn đã PAID bằng attempt khác
+        }
+    })
+}
+```
+
+`txRetry` chỉ retry `40P01` (deadlock) và `55P03` (lock timeout) tối đa 2 lần; lỗi khác trả lên. IPN trả mã cổng theo bảng 02 §4.2 (VNPay `00/02/04/97/99`, MoMo `204/400/500`), xử lý trực tiếp trong request, mục tiêu < 2 s.
+
+Sau `PAID`: outbox `order.paid` → (a) controller phòng chờ nhả slot checkout (đã có, `order_consumer.go`, đọc `payload->>'customerId'`); (b) `tickets` (03) phát vé, dedupe theo `order_item_id` (unique), outbox `tickets.issued` → `orders` chuyển `PAID → FULFILLED` (`WHERE status='PAID'`).
+
+### 3.4 Huỷ, thất bại, hết hạn
+
+- Khách huỷ (`POST /v1/me/orders/{id}/cancel`, idempotent theo trạng thái): `BEGIN; orders FOR UPDATE; status=PENDING_PAYMENT → ReleaseHold(CUSTOMER_CANCEL); promo release; CANCELLED; COMMIT`. Attempt `PENDING` còn sống ở cổng vẫn được query tiếp; nếu sau đó báo thành công → `Apply` đi nhánh `Cancelled` → hoàn tiền tự động.
+- ≥ 5 attempt `FAILED` liên tiếp → `CANCELLED` trong `Apply` (02 §3.2).
+- Hết hạn: §6.
+
+## 4. Idempotency — bốn tầng
+
+| Tầng | Bảo vệ | Cơ chế | Khi tầng trên mất |
+|---|---|---|---|
+| T1 API | retry của client (mạng, double-click, tab) | header `Idempotency-Key` + bảng `idempotency_key` (02 §1.11) | T2 |
+| T2 Nghiệp vụ | hai request khác khoá cùng ý định | ID tất định (D5); `hold_one_active_per_customer_show`; `hold.order_id UNIQUE`; "trả lại attempt PENDING cùng method" | T3 |
+| T3 Cổng thanh toán | IPN trùng, IPN + query đua nhau, retry gọi cổng | `UNIQUE(provider, provider_ref)`; khoá `orders`→`attempt`; `SUCCEEDED` là trạng thái cuối; `requestId` cổng = `attemptId` | đối soát |
+| T4 Sự kiện / job | giao ít nhất một lần | `transition … WHERE status=ANY($from)` (0 dòng ⇒ no-op); consumer dedupe theo khoá tự nhiên; `job.dedupe_key UNIQUE` | đối soát |
+
+### 4.1 T1: middleware `Idempotency-Key`
+
+Áp cho: `POST /v1/me/orders`, `POST /v1/me/orders/{id}/payments`, `POST /v1/me/orders/{id}/cancel`, mọi POST admin có tác dụng tiền (refund). Thiếu header → `400 IDEMPOTENCY_KEY_REQUIRED`. Khoá: chuỗi ≤ 64 ký tự, `platform.PlainText` (không NUL, không ký tự điều khiển — bài học SEC-B1).
+
+```
+Begin(scope="customer:"+cid, key, route, hash=SHA-256(body chuẩn hoá JSON)):
+  1. INSERT idempotency_key(scope,key,route,hash,IN_PROGRESS,locked_until=now()+30s,expires_at=now()+24h)
+       ON CONFLICT (scope,key) DO NOTHING RETURNING
+     → chèn được: tiếp tục xử lý
+  2. conflict: SELECT …
+       route/hash khác             → 422 IDEMPOTENCY_KEY_REUSED
+       COMPLETED                   → replay nguyên status + body (+ header Idempotent-Replayed: true)
+       IN_PROGRESS, chưa hết khoá  → 409 IDEMPOTENCY_IN_PROGRESS, Retry-After: 1
+       IN_PROGRESS, hết khoá       → UPDATE … SET locked_until=now()+30s WHERE locked_until < now() RETURNING
+                                     (giành được: chạy lại; không: 409)
+Complete(status, body):
+  2xx: UPDATE … COMPLETED trong CÙNG tx nghiệp vụ (kết quả và bản ghi idempotency commit nguyên tử)
+  4xx: UPDATE … COMPLETED trong tx riêng sau ROLLBACK của tx nghiệp vụ
+  5xx / panic / timeout: DELETE dòng (client thử lại với cùng khoá, chạy lại từ đầu)
+```
+
+Vì sao 2xx phải cùng tx: nếu commit nghiệp vụ xong rồi mới ghi COMPLETED ở tx sau, crash giữa hai bước để lại `IN_PROGRESS` → hết 30 s client chạy lại → T2 cứu (§4.2), nhưng cùng tx thì không cần dựa vào T2.
+
+### 4.2 T2: chạy lại sau crash
+
+Crash ở mọi điểm của §3.1, client retry cùng `Idempotency-Key`:
+
+| Crash ở đâu | Trạng thái DB | Lần chạy lại |
+|---|---|---|
+| trước COMMIT | rollback sạch, khoá IN_PROGRESS | chờ hết khoá 30 s (hoặc 409) rồi chạy lại từ đầu |
+| sau COMMIT, trước khi gửi phản hồi | đơn + hold + `idempotency_key COMPLETED` | replay 201 từ bảng |
+| bảng idempotency mất / hết hạn 24 h | đơn đã có | `orderId` tất định: `CreateHold` đụng `hold.order_id UNIQUE` hoặc `INSERT orders` đụng PK → bắt `23505` trên đúng ràng buộc đó, đọc đơn `orderId` (của chính khách) và trả **200** `{order}` thay vì 201 |
+| khách dùng **khoá khác** cho cùng ý định | đơn A đang `PENDING_PAYMENT` | `hold_one_active_per_customer_show` → `409 ACTIVE_ORDER_EXISTS {orderId: A}` |
+
+Cùng lối cho `payments`: `attemptId` tất định, `INSERT … ON CONFLICT (id) DO NOTHING`, rồi đọc lại attempt; nếu đã `PENDING` có `pay_url` → trả lại; nếu kẹt `CREATED` (crash giữa COMMIT và gọi cổng) → gọi cổng lại với cùng `requestId` (VNPay: ký lại URL cùng `vnp_TxnRef` = `provider_ref`; MoMo: cổng trả "trùng requestId" → query để lấy `payUrl`).
+
+### 4.3 T3: kết quả thanh toán đúng một lần
+
+- Khoá `orders FOR UPDATE` tuần tự hoá IPN, query, đối soát, hết hạn, huỷ **của cùng đơn** (thứ tự khoá §5).
+- `payment_attempt.status = SUCCEEDED` không bao giờ bị ghi đè; mọi kết quả sau đó cho attempt đó là `Duplicate`.
+- `order.paid` chỉ được ghi trong nhánh `Transition(PendingPayment|Expired → Paid)`, câu `UPDATE … WHERE status = ANY($from)` chỉ thành công một lần.
+- Hai attempt cùng thành công (hai tab, hai phương thức): attempt thứ hai đi nhánh `DuplicatePayment` → hoàn tiền tự động.
+- Hoàn tiền tự động cũng idempotent: `refund UNIQUE (payment_attempt_id, kind)` cho các kind hệ thống; worker gọi cổng với `requestId = refund.id`, trước khi gọi lại sau lỗi thì **query trạng thái hoàn** ở cổng.
+
+### 4.4 T4: job và sự kiện
+
+```sql
+CREATE TABLE job (
+  id           bigserial PRIMARY KEY,
+  queue        text NOT NULL,                 -- 'hold.expire' | 'payment.query' | 'refund.execute' | 'outbox.relay' | …
+  dedupe_key   text UNIQUE,                   -- 'hold:<id>', '<attemptId>:<n>', 'refund:<id>'
+  payload      jsonb NOT NULL,
+  run_at       timestamptz NOT NULL,
+  attempts     int NOT NULL DEFAULT 0,
+  max_attempts int NOT NULL DEFAULT 10,
+  locked_until timestamptz,
+  last_error   text,
+  done_at      timestamptz
+);
+CREATE INDEX job_due ON job (queue, run_at) WHERE done_at IS NULL;
+```
+
+- Enqueue: `INSERT … ON CONFLICT (dedupe_key) DO NOTHING` **trong tx nghiệp vụ**.
+- Worker (mọi instance api, không cần leader): `SELECT … WHERE queue=$q AND done_at IS NULL AND run_at <= now() AND (locked_until IS NULL OR locked_until < now()) ORDER BY run_at LIMIT $n FOR UPDATE SKIP LOCKED` → `UPDATE locked_until = now()+$lease, attempts=attempts+1` → commit → xử lý ngoài tx → `done_at` hoặc `run_at = now()+backoff(attempts)`.
+- Mọi handler job idempotent theo trạng thái nghiệp vụ (hold không `ACTIVE` ⇒ xong; attempt không `CREATED/PENDING` ⇒ xong).
+- Dọn: `DELETE FROM job WHERE done_at < now() - interval '7 days'` mỗi giờ.
+
+Consumer outbox: `tickets` dedupe theo `order_item_id`; controller phòng chờ đã có cursor `waiting_room_outbox_cursor`. Consumer mới dùng cùng mẫu cursor (`created_at, id`) + cửa sổ chồng lấn, như `order_events.go`.
+
+## 5. Khoá và tranh chấp
+
+Thứ tự khoá toàn hệ thống (02 §0.3, 01 §3.3), **mọi** đường (tạo đơn, thanh toán, hết hạn, huỷ, hoàn, admin):
+
+```
+orders → payment_attempt → customer_show_quota → hold → ticket_type / ticket_type_bucket (↑ id, bucket_no) → show_seat (↑ id) → promotion → promo_code → promo_customer_usage → refund
+```
+
+Tạo đơn không có `orders` để khoá trước (dòng chưa tồn tại) nên bắt đầu từ `customer_show_quota`. Ghế dùng `SKIP LOCKED` (thất bại nhanh thay vì xếp hàng). GA nóng dùng bucket (01 §3.8): bắt buộc khi tải dự kiến ≥ 60 UPDATE/s trên một loại vé.
+
+Ngân sách tải: phòng chờ (06) đặt `rate` gọi số; van 2 (`holdRate`, mặc định 150 hold/s toàn cục) chặn trên số tx giữ chỗ. Quy tắc cấu hình cho một đợt mở bán: `holdRate ≤ Σ_ticket_type (60 × inventory_buckets)` trên các hạng nóng; dashboard so `inventory_lock_wait_ms` p95 < 20 ms.
+
+## 6. Hết hạn giữ chỗ
+
+Hai cơ chế, một processor (01 §3.6):
+
+- **Job** `hold.expire` (dedupe `hold:<id>`) enqueue cùng tx tạo đơn, `run_at = expires_at + 2s`. Vì enqueue nguyên tử (D4), mất job chỉ còn do bug.
+- **Sweeper** mỗi 30 s (bất kỳ instance nào; `pg_try_advisory_lock(hashtext('inventory.sweeper'))`): hold `ACTIVE` quá hạn > 5 s mà không có job chưa xong → chạy processor. Lưới an toàn, kỳ vọng 0 việc.
+
+```
+processor(holdId):
+  hold không ACTIVE → xong;  expires_at > now() (DB) → dời run_at
+  orders.OnHoldExpiring(holdId):
+    (1) ngoài tx: attempt PENDING tạo < 20 phút → provider.Query (timeout 3 s) → Apply(QUERY)
+        đơn thành PAID → SKIP_RELEASE
+    (2) BEGIN; orders FOR UPDATE
+        status ≠ PENDING_PAYMENT → COMMIT; SKIP_RELEASE
+        attempt CREATED/PENDING đã hết hạn ở cổng → EXPIRED (attempt còn hạn giữ PENDING cho query)
+        inventory.ReleaseHold(tx, holdId)   -- hold EXPIRED, trả counter/ghế/quota
+        promotions.Release(tx); Transition → EXPIRED; outbox order.expired
+        COMMIT; RELEASED
+```
+
+Nhả chỗ và đơn `EXPIRED` luôn cùng một transaction. Query cổng trước khi nhả (bước 1) biến phần lớn "IPN chậm" thành `PAID` đúng hạn thay vì thanh toán muộn.
+
+## 7. Thanh toán muộn, sai số tiền, đối soát
+
+Giữ nguyên 02 §4.2–§4.5, với các điểm hiện thực:
+
+- **Muộn** (`EXPIRED` mà tiền về): `inventory.Reacquire` trong `SAVEPOINT`, all-or-nothing, vẫn kiểm `capacity` (không bán vượt kể cả khi đã nhận tiền). Thiếu chỗ → `refund(kind=LATE_PAYMENT, APPROVED)` + job `refund.execute` + email xin lỗi. Suất đã bắt đầu/huỷ → luôn hoàn.
+- **Sai số tiền**: attempt `AMOUNT_MISMATCH`, đơn không đổi, `payment_incident` + refund chờ duyệt.
+- **Đối soát** (job cron 03:00 Asia/Ho_Chi_Minh, `pg_try_advisory_lock`): QUERY_SWEEP mọi attempt D-1/D-2 chưa cuối → `Apply(RECONCILIATION)`; file quyết toán (admin tải lên) đối chiếu hai chiều; kèm **I1–I6 của 01 §8.3** và bất biến tiền:
+  ```sql
+  -- M1: đơn PAID+ có đúng một attempt SUCCEEDED là paid_attempt
+  SELECT o.id FROM orders o WHERE o.status IN ('PAID','FULFILLED','PARTIALLY_REFUNDED','REFUNDED')
+    AND NOT EXISTS (SELECT 1 FROM payment_attempt a WHERE a.id = o.paid_attempt_id AND a.status = 'SUCCEEDED');
+  -- M2: attempt SUCCEEDED không phải paid_attempt ⇒ có refund hệ thống
+  SELECT a.id FROM payment_attempt a JOIN orders o ON o.id = a.order_id
+   WHERE a.status = 'SUCCEEDED' AND a.id IS DISTINCT FROM o.paid_attempt_id
+     AND NOT EXISTS (SELECT 1 FROM refund r WHERE r.payment_attempt_id = a.id);
+  -- M3: không có tiền về mà không có vé: đơn EXPIRED/CANCELLED có attempt SUCCEEDED ⇒ đã PAID lại hoặc có refund
+  ```
+  Mọi truy vấn 0 dòng; khác 0 → cảnh báo P1.
+
+## 8. Bảng sự cố (phải có test)
+
+| Sự cố | Kết quả mong đợi |
+|---|---|
+| 10 000 request đồng thời cho 100 vé GA (bucket 1 và 8) | đúng 100 hold; còn lại `SOLD_OUT`/`INVENTORY_BUSY`; I1 = 0 |
+| 2 khách chọn tập ghế chồng nhau | đúng một người được mỗi ghế; người kia `SEAT_UNAVAILABLE` ngay (SKIP LOCKED), không deadlock |
+| Cùng `Idempotency-Key` gửi 50 lần song song | 1 đơn; 1 lần 201, còn lại replay 201 hoặc 409 IN_PROGRESS |
+| Crash (kill api) sau COMMIT, trước phản hồi; retry cùng khoá | replay 201, cùng `orderId` |
+| Retry với khoá khác | `409 ACTIVE_ORDER_EXISTS {orderId}` |
+| IPN gửi 5 lần + query worker cùng lúc | đúng 1 `order.paid`, 1 lần `convertHoldToSold`, IPN trùng → `02` |
+| IPN không bao giờ đến | query +2m chuyển `PAID`; nếu cổng cũng không trả → hold hết hạn sau query cuối (bước 1 §6) |
+| Tiền về sau `EXPIRED`, còn chỗ | `PAID` qua `reacquire`; I1 vẫn 0 |
+| Tiền về sau `EXPIRED`, hết chỗ | đơn ở `EXPIRED`, refund `LATE_PAYMENT` tự động, M3 = 0 |
+| Hai tab trả hai attempt | 1 `PAID`, attempt kia hoàn tự động |
+| IPN sai chữ ký / sai số tiền | không đổi trạng thái; `97` / `04`; incident |
+| PG failover giữa tx giữ chỗ | rollback; client nhận 503 rồi retry cùng khoá → T1/T2 |
+| Redis mất (FLUSHALL) khi đang bán | tồn kho đúng (D1); phòng chờ hồi phục theo 06 §9.1; guard fallback in-process |
+| Khách bị chặn (block) giữa chừng | BuyerAuth chặn tạo đơn/thanh toán (≤ 1 s); IPN của attempt đã tạo **vẫn** được xử lý (tiền thật) → `PAID` hoặc hoàn theo chính sách vận hành |
+| Hold job mất (bug) | sweeper nhả trong ≤ 35 s sau hạn |
+
+Kiểm thử bắt buộc trong CI (`make test-int`): bảng trên + property test `PriceOrder` (02 §11.2) + test bất biến I1–I6, M1–M3 sau mỗi kịch bản đồng thời. Chaos e2e: thêm `CH-16` (kill api giữa tạo đơn), `CH-17` (IPN storm), `CH-18` (PG failover lúc mở bán) vào `e2e/chaos`.
+
+## 9. Kế hoạch triển khai
+
+| Bước | Nội dung | Phụ thuộc |
+|---|---|---|
+| GO-API-17 | Migration: `hold`, `hold_line`, `customer_show_quota`, `show_seat` (nếu chưa), `ticket_type_bucket`, `orders`, `order_item`, `order_status_history`, `payment_attempt`, `payment_callback_log`, `refund`, `idempotency_key`, `job` | — |
+| GO-API-18 | `internal/jobs` + `internal/outbox` (ghi trong tx, relay, cursor) | 17 |
+| GO-API-19 | `internal/inventory` (GA, ghế, bucket, release/convert/reacquire) + test đồng thời + I1–I6 | 17 |
+| GO-API-20 | `internal/idempotency` middleware + `internal/orders` (pricing, state machine, POST/GET/cancel, OnHoldExpiring, job hold.expire, sweeper); thay stub | 18, 19 |
+| GO-API-21 | `internal/payments`: Provider mock + VNPay + MoMo, `Apply`, IPN/return, query worker, refund worker | 20 |
+| GO-API-22 | Đối soát hằng ngày + M1–M3 + dashboard số liệu | 21 |
+| GO-API-23 | Web checkout thật (chọn phương thức, redirect cổng, trang kết quả poll), e2e + chaos CH-16..18, load test k6 (đặt bucket/holdRate theo §5) | 21 |
+
+Promotions (02 §5) cắm vào các điểm `promotions.*` ở trên sau GO-API-21; các điểm gọi được giữ là no-op cho tới khi có module.
+
+## 10. Cần xác minh (giữ từ 02)
+
+- Mã phản hồi IPN trùng của VNPay (`02` hay `00`), MoMo cho sai số tiền, ZaloPay retry semantics.
+- Cơ chế lấy file quyết toán từng cổng (API/SFTP/tải tay).
+- Allowlist IP webhook của cổng.
+- Chính sách vận hành: khách bị chặn nhưng đã thanh toán thành công — giao vé hay hoàn tiền (§8 dòng "bị chặn"). Mặc định thiết kế: **giao vé** (tiền đã nhận, chặn chỉ ngăn giao dịch mới), admin có thể huỷ + hoàn sau.
