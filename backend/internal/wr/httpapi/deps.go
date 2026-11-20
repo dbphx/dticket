@@ -85,6 +85,9 @@ type Deps struct {
 	Ring     core.TicketKeyring
 	Signer   Signer
 	Adapters adapters.Adapters
+	// Blocked: the session-independent block marker (blocklist.Checker.Blocked, round 4 I2); nil = the
+	// token's blocked claim only.
+	Blocked func(ctx context.Context, cid string) (bool, error)
 	// Writer is started by NewServer and stopped (final flush) by Server.Close.
 	Writer Writer
 	// Restorer should read PG through a DeadlineRepo (controller.NewEntryRestorer(st, NewDeadlineRepo(repo, 0), nil));

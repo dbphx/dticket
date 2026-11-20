@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/dticket/backend/internal/blocklist"
 	"log/slog"
 	"net"
 	"net/http"
@@ -138,7 +139,9 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	id := identity.New(identity.Options{Pool: pool, Redis: irdb, Log: log, Signer: signer, Pepper: cfg.OtpPepper,
 		Dev: cfg.IdentityDev, CookieInsecure: cfg.CookieInsecure, OtpMode: cfg.OtpMode, TrustProxy: tp})
 	// buyer access tokens are this process's own: verified against the in-process key, no JWKS fetch
-	auth := api.NewBuyerAuth(api.BuyerAuthOptions{Issuer: cfg.IdentityIssuer, Audience: cfg.IdentityAudience, Keys: id.Keys, Log: log})
+	auth := api.NewBuyerAuth(api.BuyerAuthOptions{Issuer: cfg.IdentityIssuer, Audience: cfg.IdentityAudience, Keys: id.Keys, Log: log,
+		// round 4 I2: an admin block holds at once (the identity client: short timeouts, no retry; PG fallback)
+		Blocked: blocklist.New(blocklist.Options{Redis: irdb, Pool: pool}).Blocked})
 
 	// B2 (chaos CH-09): the order route's health feeds the auto-brake (spec 06 §6.4) through Redis
 	health := apihealth.NewRecorder(nil)

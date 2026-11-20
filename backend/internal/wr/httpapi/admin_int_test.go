@@ -13,6 +13,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/dticket/backend/internal/blocklist"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -492,14 +493,56 @@ func TestAdmin(t *testing.T) {
 		require.NoError(t, e.pool.QueryRow(bg, `SELECT count(*)::int FROM session WHERE subject_id = $1 AND revoked_at IS NULL`, x.cid).Scan(&open))
 		require.Zero(t, open)
 		require.EqualValues(t, 1, e.rdb.Exists(bg, e.k.RvCid(x.cid)).Val())
+		require.EqualValues(t, 1, e.rdb.Exists(bg, blocklist.Key(x.cid)).Val(), "session-independent marker")
+		require.EqualValues(t, -1, e.rdb.TTL(bg, blocklist.Key(x.cid)).Val(), "no TTL")
 		require.Len(t, e.audits(t, "CUSTOMER_BLOCK"), 1)
-		// the still-valid access token (blocked=false) is refused at once
+		// the still-valid access token (blocked=false) is refused at once: the marker answers before the
+		// session revocation does
 		ticket := e.ticketFor(t, x.cid, i64(3), ticketOver{ep: &ep})
 		j := a.join(x.auth, map[string]any{"turnstileToken": "pass", "existingTicket": ticket})
 		require.Equal(t, 403, j.code)
-		require.Equal(t, "WR_REVOKED", j.errCode(t))
+		require.Equal(t, "ACCOUNT_BLOCKED", j.errCode(t))
+		// redeem has no identity check: the session revocation refuses it
+		rd := a.redeem(x.auth, map[string]any{"ticket": ticket})
+		require.Equal(t, 403, rd.code)
+		require.Equal(t, "WR_REVOKED", rd.errCode(t))
 		// idempotent
 		require.Equal(t, 200, a.api("POST", "/admin/v1/waiting-room/customers/"+x.cid+"/block", map[string]any{"reason": "again"}).code)
+	})
+
+	// round 4: I4 (deletion_pending can be blocked, deleted cannot) and the audited unblock
+	run("block works with no session and for deletion_pending; unblock restores the previous status", func(t *testing.T, a *app) {
+		u := "/admin/v1/waiting-room/customers/"
+		for _, st := range []string{"active", "deletion_pending"} {
+			cid := uuid.NewString()
+			_, err := e.pool.Exec(bg, `INSERT INTO customer (id, email, status) VALUES ($1, $2, $3)`, cid, cid+"@x.vn", st)
+			require.NoError(t, err)
+			r := a.api("POST", u+cid+"/block", map[string]any{"reason": "fraud"})
+			require.Equal(t, 200, r.code, string(r.body))
+			require.Nil(t, r.json(t)["sessionId"], "no session running")
+			var got string
+			require.NoError(t, e.pool.QueryRow(bg, `SELECT status FROM customer WHERE id = $1`, cid).Scan(&got))
+			require.Equal(t, "locked", got)
+			require.EqualValues(t, 1, e.rdb.Exists(bg, blocklist.Key(cid)).Val())
+			// a second block keeps the status to restore
+			require.Equal(t, 200, a.api("POST", u+cid+"/block", map[string]any{"reason": "again"}).code)
+
+			r = a.api("POST", u+cid+"/unblock", map[string]any{"reason": "appeal accepted"})
+			require.Equal(t, 200, r.code, string(r.body))
+			require.Equal(t, false, r.json(t)["locked"])
+			require.NoError(t, e.pool.QueryRow(bg, `SELECT status FROM customer WHERE id = $1`, cid).Scan(&got))
+			require.Equal(t, st, got)
+			require.Zero(t, e.rdb.Exists(bg, blocklist.Key(cid)).Val())
+			// unblock is idempotent
+			require.Equal(t, 200, a.api("POST", u+cid+"/unblock", map[string]any{"reason": "again"}).code)
+		}
+		require.Len(t, e.audits(t, "CUSTOMER_UNBLOCK"), 4)
+		gone := uuid.NewString()
+		_, err := e.pool.Exec(bg, `INSERT INTO customer (id, email, status) VALUES ($1, $2, 'deleted')`, gone, gone+"@x.vn")
+		require.NoError(t, err)
+		require.Equal(t, 404, a.api("POST", u+gone+"/block", map[string]any{"reason": "r"}).code)
+		require.Equal(t, 404, a.api("POST", u+gone+"/unblock", map[string]any{"reason": "r"}).code)
+		require.Equal(t, 401, a.do("POST", u+gone+"/unblock", map[string]any{"reason": "r"}, nil).code)
 	})
 
 	run("block customer validates: unknown 404, bad id / reason 400, no staff 401", func(t *testing.T, a *app) {
@@ -723,3 +766,18 @@ func TestAdmin(t *testing.T) {
 }
 
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }
+
+// round 4 / I2: the queue's identity check reads the session-independent block marker: a customer blocked
+// while no session ran (no rvc) is refused at join with a still-valid blocked=false token.
+func TestJoinRefusesBlockMarker(t *testing.T) {
+	e := startEnv(t)
+	e.seed(t, "")
+	a := e.makeApp(t, nil)
+	cid, auth := e.token(t)
+	require.NoError(t, blocklist.Mark(bg, e.rdb, cid))
+	r := a.join(auth, map[string]any{"turnstileToken": "pass"})
+	require.Equal(t, 403, r.code, string(r.body))
+	require.Equal(t, "ACCOUNT_BLOCKED", r.errCode(t))
+	_, other := e.token(t)
+	require.Equal(t, 200, a.join(other, map[string]any{"turnstileToken": "pass"}).code)
+}

@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"github.com/dticket/backend/internal/blocklist"
 	"io"
 	"log/slog"
 	"net"
@@ -137,6 +138,7 @@ func TestRunGuardRedisDown(t *testing.T) {
 		return buyer{auth: "Bearer " + devToken(cid), token: tok}
 	}
 	a, b := admit(1), admit(2)
+	blockedBuyer := admit(3)
 
 	order := func(by buyer) (int, string) {
 		req, _ := http.NewRequest(http.MethodPost, base+"/v1/me/orders", strings.NewReader("{}"))
@@ -171,6 +173,14 @@ func TestRunGuardRedisDown(t *testing.T) {
 		}
 		return false
 	}, 5*time.Second, 100*time.Millisecond)
+
+	// round 4 I2: an admin block holds at the api at once: the buyer's valid (blocked=false) token is refused
+	var blockedCid string
+	require.NoError(t, pool.QueryRow(ctx, `SELECT customer_id::text FROM waiting_room_admission WHERE token = $1`, blockedBuyer.token).Scan(&blockedCid))
+	require.NoError(t, blocklist.Mark(ctx, rdb, blockedCid))
+	code, body = order(blockedBuyer)
+	require.Equal(t, 403, code, body)
+	require.Contains(t, body, "ACCOUNT_BLOCKED")
 
 	stopRedis()
 	start := time.Now()

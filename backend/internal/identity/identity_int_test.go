@@ -288,6 +288,27 @@ func TestIdentity(t *testing.T) {
 		require.Equal(t, 200, v.code, v.raw)
 	})
 
+	// round 4 / I2: a locked customer gets no token from an OTP login (the code is right): 403 ACCOUNT_LOCKED
+	t.Run("TestOtpVerifyLockedCustomer", func(t *testing.T) {
+		e.reset(t)
+		dest := "locked-" + strconv.Itoa(int(time.Now().UnixNano()%1e6)) + "@x.vn"
+		v, _ := e.login(t, dest)
+		cid := v.body["customer"].(map[string]any)["id"].(string)
+		_, err := e.pool.Exec(bg, `UPDATE customer SET status = 'locked' WHERE id = $1`, cid)
+		require.NoError(t, err)
+		e.clk.Add(2 * time.Minute) // past the resend interval
+		r := e.request(dest, reqOpt{})
+		require.Equal(t, 200, r.code, r.raw)
+		id, code := e.lastCode(t, dest)
+		lv := e.verify(id, code)
+		require.Equal(t, 403, lv.code, lv.raw)
+		require.Equal(t, "ACCOUNT_LOCKED", lv.errCode())
+		require.Nil(t, lv.body["accessToken"])
+		for _, c := range lv.cookies {
+			require.NotEqual(t, "dt_rt", c.Name)
+		}
+	})
+
 	t.Run("TestOtpRequestNoEnumeration", func(t *testing.T) {
 		e.reset(t)
 		e.login(t, "known@example.com")

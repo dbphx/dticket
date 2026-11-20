@@ -272,18 +272,48 @@ func (r *Repo) Report(ctx context.Context, sessionID string, events []string) (*
 }
 
 // LockCustomer locks a customer account (customer.status = 'locked', which identity mints into the access
-// token as blocked=true) and revokes its live identity sessions (no refresh). false = no such customer
-// (or deleted). Idempotent.
-func (r *Repo) LockCustomer(ctx context.Context, c Querier, customerID string) (bool, error) {
-	tag, err := c.Exec(ctx, `UPDATE customer SET status = 'locked', updated_at = now()
-       WHERE id = $1 AND status IN ('active', 'locked')`, customerID)
-	if err != nil {
-		return false, err
+// token as blocked=true and refuses at OTP login) and revokes its live identity sessions (no refresh).
+// active and deletion_pending customers can be locked; a deleted one cannot (found = false). prev is the
+// status before (the one an unblock restores; 'locked' when already locked). Idempotent.
+func (r *Repo) LockCustomer(ctx context.Context, c Querier, customerID string) (prev string, found bool, err error) {
+	err = c.QueryRow(ctx, `SELECT status FROM customer WHERE id = $1 FOR UPDATE`, customerID).Scan(&prev)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", false, nil
 	}
-	if tag.RowsAffected() == 0 {
-		return false, nil
+	if err != nil || prev == "deleted" {
+		return "", false, err
+	}
+	if _, err = c.Exec(ctx, `UPDATE customer SET status = 'locked', updated_at = now() WHERE id = $1`, customerID); err != nil {
+		return "", false, err
 	}
 	_, err = c.Exec(ctx, `UPDATE session SET revoked_at = now(), revoke_reason = 'admin', updated_at = now()
        WHERE subject_type = 'customer' AND subject_id = $1 AND revoked_at IS NULL`, customerID)
-	return err == nil, err
+	return prev, err == nil, err
+}
+
+// UnlockCustomer reverses LockCustomer: a locked customer gets back the status it had before its first
+// block (the latest CUSTOMER_BLOCK audit with a non-locked previousStatus; 'active' when none). Revoked
+// sessions stay revoked (the customer logs in again). found = false: no such customer, or deleted.
+func (r *Repo) UnlockCustomer(ctx context.Context, c Querier, customerID string) (status string, found bool, err error) {
+	err = c.QueryRow(ctx, `SELECT status FROM customer WHERE id = $1 FOR UPDATE`, customerID).Scan(&status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil || status == "deleted" {
+		return "", false, err
+	}
+	if status != "locked" {
+		return status, true, nil
+	}
+	restore := "active"
+	err = c.QueryRow(ctx, `SELECT details->>'previousStatus' FROM audit_log
+       WHERE action = 'CUSTOMER_BLOCK' AND target = $1 AND details->>'previousStatus' IN ('active', 'deletion_pending')
+       ORDER BY created_at DESC LIMIT 1`, customerID).Scan(&restore)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return "", false, err
+	}
+	if _, err = c.Exec(ctx, `UPDATE customer SET status = $2, updated_at = now() WHERE id = $1`, customerID, restore); err != nil {
+		return "", false, err
+	}
+	return restore, true, nil
 }

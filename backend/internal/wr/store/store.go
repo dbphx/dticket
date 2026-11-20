@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/dticket/backend/internal/blocklist"
 	"math"
 	"strconv"
 	"strings"
@@ -512,6 +513,16 @@ func (s *Store) ReleaseReservation(ctx context.Context, cid, jti string, status 
 // Leave: true = PRE/WAITING → ABANDONED happened; false = nothing to leave.
 func (s *Store) Leave(ctx context.Context, cid string) (bool, error) {
 	return s.runBool(ctx, wrLeave, []string{s.K.Entry(cid), s.K.Pre}, cid, s.K.Prefix)
+}
+
+// MarkCustomerBlocked / UnmarkCustomerBlocked write the session-independent block marker
+// (blocklist.Key, no TTL) every api, identity and queue check reads.
+func (s *Store) MarkCustomerBlocked(ctx context.Context, cid string) error {
+	return blocklist.Mark(ctx, s.r, cid)
+}
+
+func (s *Store) UnmarkCustomerBlocked(ctx context.Context, cid string) error {
+	return blocklist.Unmark(ctx, s.r, cid)
 }
 
 // GetEntries reads many entries in one pipeline; nil for a missing one.

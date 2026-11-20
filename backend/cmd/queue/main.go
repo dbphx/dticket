@@ -16,6 +16,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/dticket/backend/internal/blocklist"
 	"log/slog"
 	"net"
 	"net/http"
@@ -225,6 +226,8 @@ func runHTTP(ctx context.Context, cfg config.Config, o runOptions) error {
 		InternalToken: cfg.InternalToken, NodeEnv: cfg.NodeEnv, InstanceID: instanceID(), Qid: cfg.Qid,
 		TrustProxyHops: &hops, TrustProxyCIDRs: cfg.TrustProxyCIDRs, TrustCloudfrontHeader: cfg.TrustCloudfrontHeader,
 		AdminEnabled: &admin, AdminRepo: repo, AdminStore: st, Log: log,
+		// round 4 I2: the admin block marker (Redis, PG customer.status when Redis cannot answer)
+		Blocked: blocklist.New(blocklist.Options{Redis: rdb, Pool: pool}).Blocked,
 	})
 	if err != nil {
 		return err

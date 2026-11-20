@@ -22,10 +22,15 @@ type BuyerAuthOptions struct {
 	// in process: the identity module's own keys.
 	Keys func(kid string) (ed25519.PublicKey, error)
 	Log  *slog.Logger
+	// Blocked reports a blocked customer (blocklist.Checker: Redis marker, PG fallback); nil = no check.
+	Blocked func(ctx context.Context, cid string) (bool, error)
 }
 
+// ErrBlocked: the token is valid but its customer is blocked (claim blocked=true or the block marker).
+var ErrBlocked = errors.New("account blocked")
+
 // BuyerAuth verifies `Authorization: Bearer <access token>` (EdDSA) and puts the buyer (sub) in the
-// request context. Any failure is 401 UNAUTHENTICATED.
+// request context. A token failure is 401 UNAUTHENTICATED; a blocked customer 403 ACCOUNT_BLOCKED.
 type BuyerAuth struct {
 	o BuyerAuthOptions
 }
@@ -35,6 +40,11 @@ func NewBuyerAuth(o BuyerAuthOptions) *BuyerAuth {
 		o.Log = slog.Default()
 	}
 	return &BuyerAuth{o: o}
+}
+
+// SetBlocked installs the block lookup (see BuyerAuthOptions.Blocked).
+func (a *BuyerAuth) SetBlocked(fn func(ctx context.Context, cid string) (bool, error)) {
+	a.o.Blocked = fn
 }
 
 // NewRemoteBuyerAuth verifies against a remote JWKS (e.g. a test key server); JWKS fetch
@@ -75,6 +85,9 @@ func (a *BuyerAuth) Verify(token string) (string, error) {
 	if sub == "" {
 		return "", errors.New("no sub")
 	}
+	if b, _ := claims["blocked"].(bool); b {
+		return sub, ErrBlocked
+	}
 	return sub, nil
 }
 
@@ -95,9 +108,27 @@ func (a *BuyerAuth) Middleware(next http.Handler) http.Handler {
 			token = strings.TrimSpace(rest)
 		}
 		sub, err := a.Verify(token)
+		if errors.Is(err, ErrBlocked) {
+			RenderError(w, http.StatusForbidden, "ACCOUNT_BLOCKED", "This account is blocked.", nil)
+			return
+		}
 		if err != nil {
 			RenderError(w, http.StatusUnauthorized, "UNAUTHENTICATED", "Authentication required.", nil)
 			return
+		}
+		// round 4 I2: a block holds at once, whatever the token says (it is minted for 15 min)
+		if a.o.Blocked != nil {
+			blocked, err := a.o.Blocked(r.Context(), sub)
+			if err != nil {
+				a.o.Log.Warn("block lookup failed", "err", err.Error())
+				w.Header().Set("Retry-After", "2")
+				RenderError(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "Temporarily unavailable, try again shortly.", nil)
+				return
+			}
+			if blocked {
+				RenderError(w, http.StatusForbidden, "ACCOUNT_BLOCKED", "This account is blocked.", nil)
+				return
+			}
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), customerKey{}, sub)))
 	})

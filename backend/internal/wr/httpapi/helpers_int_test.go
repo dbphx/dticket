@@ -14,6 +14,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"github.com/dticket/backend/internal/blocklist"
 	"io"
 	"log/slog"
 	"net/http"
@@ -478,6 +479,7 @@ func (e *env) makeApp(t *testing.T, over func(*Deps)) *app {
 		Restorer: controller.NewEntryRestorer(e.st, NewDeadlineRepo(e.repo, 0), nil), InternalToken: "itok", NodeEnv: "test",
 		InstanceID: "http-test", Qid: "main", WriterLagInterval: time.Hour, Log: log,
 		AdminRepo: e.repo, AdminStore: e.st,
+		Blocked: blocklist.New(blocklist.Options{Redis: e.rdb, Pool: e.pool}).Blocked,
 	}
 	if over != nil {
 		over(&d)

@@ -87,6 +87,13 @@ func Register(r chi.Router, svc *Service, h HTTP) {
 		}
 		return svc.BlockCustomer(ctx, chi.URLParam(r, "cid"), body, staff)
 	}))
+	r.Post(CustomersPath+"/{cid}/unblock", rt.write(http.StatusOK, func(ctx context.Context, r *http.Request, staff string, raw any) (any, error) {
+		body, err := schemaInput(raw)
+		if err != nil {
+			return nil, err
+		}
+		return svc.UnblockCustomer(ctx, chi.URLParam(r, "cid"), body, staff)
+	}))
 	r.Get(BasePath+"/{id}/flags", rt.read(func(ctx context.Context, r *http.Request, _ string) (any, error) {
 		q := r.URL.Query()
 		filter := pg.FlagFilter{Rule: queryStr(q["rule"]), Status: queryStr(q["status"])}

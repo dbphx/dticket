@@ -86,6 +86,11 @@ var (
 	errOtpExpired = &apiError{Status: http.StatusBadRequest, Code: "OTP_EXPIRED", Message: "The code has expired, request a new one."}
 )
 
+// accountLocked: the code was right but the customer is locked (admin block).
+func accountLocked() *apiError {
+	return &apiError{Status: http.StatusForbidden, Code: "ACCOUNT_LOCKED", Message: "This account is locked."}
+}
+
 func otpInvalid(left int) *apiError {
 	e := &apiError{Status: http.StatusBadRequest, Code: "OTP_INVALID", Message: "The code is not valid."}
 	if left >= 0 {
@@ -335,6 +340,10 @@ func (m *Module) VerifyOtp(ctx context.Context, challengeID, code, ip, userAgent
 	cust, isNew, err := upsertCustomer(ctx, tx, p.Channel, p.Destination, now)
 	if err != nil {
 		return LoginResult{}, err
+	}
+	// round 4 I2: a locked customer gets no session and no token (the transaction rolls back)
+	if cust.status == "locked" {
+		return LoginResult{}, accountLocked()
 	}
 	method := "otp_email"
 	if p.Channel == ChannelSMS {

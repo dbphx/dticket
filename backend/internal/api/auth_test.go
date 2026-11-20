@@ -1,10 +1,12 @@
 package api
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -118,4 +120,34 @@ func TestBuyerAuthKeysInProcess(t *testing.T) {
 	s, _ = tk.SignedString(priv)
 	_, err = a.Verify(s)
 	require.Error(t, err)
+}
+
+// round 4 / I2: a block holds at the api, with or without a waiting-room session: a token carrying
+// blocked=true, or a customer the block marker names, is refused 403 ACCOUNT_BLOCKED; a marker lookup
+// that cannot answer fails closed (503).
+func TestBuyerAuthBlocked(t *testing.T) {
+	url, mint := identityJWKS(t)
+	blocked := map[string]bool{"cid-blocked": true}
+	var lookupErr error
+	a := NewRemoteBuyerAuth(url, "mock-identity", "dticket", nil)
+	a.SetBlocked(func(_ context.Context, cid string) (bool, error) { return blocked[cid], lookupErr })
+	h := a.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }))
+	call := func(tok string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/v1/me/orders", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	require.Equal(t, 204, call(mint(nil)).Code)
+	rec := call(mint(jwt.MapClaims{"blocked": true}))
+	require.Equal(t, 403, rec.Code)
+	require.Contains(t, rec.Body.String(), "ACCOUNT_BLOCKED")
+	rec = call(mint(jwt.MapClaims{"sub": "cid-blocked"}))
+	require.Equal(t, 403, rec.Code)
+	require.Contains(t, rec.Body.String(), "ACCOUNT_BLOCKED")
+	lookupErr = errors.New("redis and pg down")
+	rec = call(mint(nil))
+	require.Equal(t, 503, rec.Code)
+	require.NotEmpty(t, rec.Header().Get("Retry-After"))
 }

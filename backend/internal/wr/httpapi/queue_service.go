@@ -159,6 +159,13 @@ func (s *QueueService) joinOnce(ctx context.Context, cfg *store.WrCfg, who Calle
 	if cfg.RequirePhoneVerified && !c.PhoneVerified {
 		return zero, wrError(core.ErrPhoneNotVerified, nil)
 	}
+	if !c.Blocked && s.d.Blocked != nil {
+		// round 4 I2: an admin block holds at once, whatever the (15 min) token still says
+		if c.Blocked, err = s.d.Blocked(ctx, who.Cid); err != nil {
+			s.log.Warn("block lookup failed", "err", err.Error())
+			return zero, recovering()
+		}
+	}
 	if c.Blocked {
 		return zero, wrError(core.ErrAccountBlocked, nil)
 	}

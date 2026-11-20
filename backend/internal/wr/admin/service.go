@@ -91,7 +91,8 @@ type Repo interface {
 	ApplyAdminTransition(ctx context.Context, c pg.Querier, t pg.AdminTransition) (*pg.SessionRow, error)
 	Audit(ctx context.Context, actor, action, target string, details any, c pg.Querier) error
 	Revoke(ctx context.Context, sessionID string, customerIDs []string, reason, by string, audit *pg.Audit) ([]pg.RevokedAdmission, error)
-	LockCustomer(ctx context.Context, c pg.Querier, customerID string) (bool, error)
+	LockCustomer(ctx context.Context, c pg.Querier, customerID string) (prev string, found bool, err error)
+	UnlockCustomer(ctx context.Context, c pg.Querier, customerID string) (status string, found bool, err error)
 	Flags(ctx context.Context, sessionID string, f pg.FlagFilter, priorityScore int) ([]pg.ScoredFlag, error)
 	OpenFlagCount(ctx context.Context, sessionID string) (int, error)
 	LockFlag(ctx context.Context, c pg.Querier, flagID, sessionID string) (*string, error)
@@ -109,6 +110,8 @@ type Store interface {
 	MaxWriterLagMs(ctx context.Context, nowMs, staleMs int64) (int64, error)
 	RevokeCustomer(ctx context.Context, cid string, jtis []store.RevokedJti) error
 	RedisTimeMs(ctx context.Context) (int64, error)
+	MarkCustomerBlocked(ctx context.Context, cid string) error
+	UnmarkCustomerBlocked(ctx context.Context, cid string) error
 }
 
 var (
@@ -557,20 +560,16 @@ func (s *Service) Revoke(ctx context.Context, id string, body map[string]any, st
 
 // ---------- block a customer (round 3) ----------
 
-// BlockResult is POST /admin/v1/waiting-room/customers/{cid}/block.
+// BlockResult is POST /admin/v1/waiting-room/customers/{cid}/block and …/unblock.
 type BlockResult struct {
 	CustomerID string  `json:"customerId"`
 	Locked     bool    `json:"locked"`
-	SessionID  *string `json:"sessionId"` // the live session the customer was revoked in; null = none running
+	Status     string  `json:"status"`
+	SessionID  *string `json:"sessionId"` // block: the live session the customer was revoked in; null = none running
 	Admissions int     `json:"admissions"`
 }
 
-// BlockCustomer locks the account at once instead of waiting for its access token to expire (≤ 15 min,
-// the token says blocked=false until then): customer.status = 'locked' and its identity sessions revoked
-// (one PG transaction, audited CUSTOMER_BLOCK), then, in the session Redis is running, the customer
-// revocation (waiting_room_revocation + rvc:{cid} / rv:{jti}, the same as Revoke) so the queue and the
-// guard refuse the next request. Identity itself has no lock action yet; this is the operator's.
-func (s *Service) BlockCustomer(ctx context.Context, cid string, body map[string]any, staffID string) (BlockResult, error) {
+func parseBlock(cid string, body map[string]any) (string, string, issues) {
 	var is issues
 	if !IsUUID(cid) {
 		is.add("customerId", "Invalid uuid")
@@ -578,26 +577,44 @@ func (s *Service) BlockCustomer(ctx context.Context, cid string, body map[string
 	rv, present := field(body, "reason")
 	reason, _ := reasonField(&is, "reason", rv, present)
 	strictKeys(&is, body, []string{"reason"})
+	return strings.ToLower(cid), reason, is
+}
+
+// BlockCustomer locks the account at once instead of waiting for its access token to expire (≤ 15 min,
+// the token says blocked=false until then):
+//  1. PG, one transaction (the source of truth): customer.status = 'locked' (active or deletion_pending;
+//     deleted → 404) and its identity sessions revoked, audited CUSTOMER_BLOCK {reason, previousStatus};
+//  2. the session-independent marker id:blocked:{cid} (no TTL), which the api (BuyerAuth), and the queue's
+//     join read on every request (blocklist.Checker; PG when Redis cannot answer); identity refuses a
+//     locked customer at OTP login;
+//  3. in the session Redis is running, the customer revocation (as Revoke), so admissions die too.
+//
+// Every step is idempotent: a failure after 1 answers an error and a retry completes the rest.
+// TODO(spec 04): gate on a dedicated permission; RBAC does not exist yet (any staff may call it).
+func (s *Service) BlockCustomer(ctx context.Context, cid string, body map[string]any, staffID string) (BlockResult, error) {
+	cid, reason, is := parseBlock(cid, body)
 	if len(is) > 0 {
 		return BlockResult{}, issuesErr(is)
 	}
-	cid = strings.ToLower(cid)
 	pctx, cancel := s.pgCtx(ctx)
 	err := s.repo.Tx(pctx, func(q pg.Querier) error {
-		ok, err := s.repo.LockCustomer(pctx, q, cid)
+		prev, ok, err := s.repo.LockCustomer(pctx, q, cid)
 		if err != nil {
 			return err
 		}
 		if !ok {
 			return notFound()
 		}
-		return s.repo.Audit(pctx, staffID, "CUSTOMER_BLOCK", cid, map[string]any{"reason": reason}, q)
+		return s.repo.Audit(pctx, staffID, "CUSTOMER_BLOCK", cid, map[string]any{"reason": reason, "previousStatus": prev}, q)
 	})
 	cancel()
 	if err != nil {
 		return BlockResult{}, err
 	}
-	out := BlockResult{CustomerID: cid, Locked: true}
+	if err := s.store.MarkCustomerBlocked(ctx, cid); err != nil {
+		return BlockResult{}, err
+	}
+	out := BlockResult{CustomerID: cid, Locked: true, Status: "locked"}
 	cfg, err := s.store.ReadCfg(ctx)
 	if err != nil {
 		return BlockResult{}, err
@@ -612,6 +629,38 @@ func (s *Service) BlockCustomer(ctx context.Context, cid string, body map[string
 	}
 	s.log.Warn("customer blocked", "customerId", cid, "staffId", staffID)
 	return out, nil
+}
+
+// UnblockCustomer reverses BlockCustomer (audited CUSTOMER_UNBLOCK): the status before the block comes
+// back and the marker is removed. Not undone: revoked identity sessions (the customer logs in again) and a
+// waiting-room revocation in a running session (final for that session, spec §9.1). Idempotent.
+func (s *Service) UnblockCustomer(ctx context.Context, cid string, body map[string]any, staffID string) (BlockResult, error) {
+	cid, reason, is := parseBlock(cid, body)
+	if len(is) > 0 {
+		return BlockResult{}, issuesErr(is)
+	}
+	var status string
+	pctx, cancel := s.pgCtx(ctx)
+	err := s.repo.Tx(pctx, func(q pg.Querier) error {
+		st, ok, err := s.repo.UnlockCustomer(pctx, q, cid)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return notFound()
+		}
+		status = st
+		return s.repo.Audit(pctx, staffID, "CUSTOMER_UNBLOCK", cid, map[string]any{"reason": reason, "status": st}, q)
+	})
+	cancel()
+	if err != nil {
+		return BlockResult{}, err
+	}
+	if err := s.store.UnmarkCustomerBlocked(ctx, cid); err != nil {
+		return BlockResult{}, err
+	}
+	s.log.Warn("customer unblocked", "customerId", cid, "staffId", staffID)
+	return BlockResult{CustomerID: cid, Locked: false, Status: status}, nil
 }
 
 // ---------- live (§10.1) ----------
