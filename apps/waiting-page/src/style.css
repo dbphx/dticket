@@ -16,6 +16,7 @@
   --stub: #fbf8f1;
   --stub-ink: #1d2420;
   --danger: #b3261e;
+  --danger-ink: #ffffff; /* text on --danger: 6.5:1 */
   --warn: #9a5a00;
   --focus: #0f6b55;
   --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
@@ -26,7 +27,7 @@
   :root {
     --bg: #0d1311; --bg-glow: #13201b; --card: #161e1b; --fg: #e5ece8; --muted: #98a7a0; --line: #26312d;
     --accent: #45c39d; --accent-ink: #06231a; --accent-soft: #173229; --board: #080c0b; --board-ink: #b9c6c0;
-    --led: #ffb627; --stub: #ece6d8; --stub-ink: #1d2420; --danger: #ff8a80; --warn: #f0a346; --focus: #6fdcb9;
+    --led: #ffb627; --stub: #ece6d8; --stub-ink: #1d2420; --danger: #ff8a80; --danger-ink: #2b0a07; --warn: #f0a346; --focus: #6fdcb9;
     color-scheme: dark;
   }
 }
@@ -108,7 +109,7 @@ body[data-view="PAUSED"] .led { color: var(--board-ink); text-shadow: none; }
 .events { list-style: none; padding: 0; margin: 0; border-top: 1px solid var(--line); }
 .events li { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: 10px 0; border-bottom: 1px solid var(--line); font-size: .95rem; }
 .badge { font-size: .75rem; font-weight: 700; padding: 2px 9px; border-radius: 99px; background: color-mix(in srgb, var(--warn) 15%, transparent); color: var(--warn); white-space: nowrap; }
-.badge.soldout { background: var(--danger); color: #fff; }
+.badge.soldout { background: var(--danger); color: var(--danger-ink); } /* 6.5:1 light, 8.0:1 dark */
 
 /* buttons */
 .actions { display: flex; flex-wrap: wrap; gap: 10px; }
@@ -119,7 +120,7 @@ button.primary { background: var(--accent); color: var(--accent-ink); flex: 1 1 
 button.primary:hover { background: color-mix(in srgb, var(--accent) 88%, #000); }
 button.secondary { background: transparent; color: var(--muted); border-color: var(--line); }
 button.secondary:hover { color: var(--fg); border-color: var(--muted); }
-button.danger { background: var(--danger); color: #fff; }
+button.danger { background: var(--danger); color: var(--danger-ink); }
 button:disabled { opacity: .6; cursor: progress; }
 :focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
 .confirm { padding: 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--bg); display: flex; flex-direction: column; gap: 12px; }
