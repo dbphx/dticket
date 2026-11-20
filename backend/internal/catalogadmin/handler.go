@@ -1,0 +1,830 @@
+// Package catalogadmin is the staff API for event management (spec 01 §1.3, §5.3): events, shows and GA
+// ticket types, with the event lifecycle DRAFT → PUBLISHED → ON_SALE → … → CANCELLED. Seat maps, venues,
+// media and RBAC permissions are later work (spec 01 §2, spec 04 §4.8).
+//
+// Every write: staff auth (adapters.StaffAuth: mock X-Dev-Staff only in dev, real = 401 until spec 04),
+// application/json only (415), input that Postgres can store (400), one transaction that locks the event
+// row first, an audit_log row with the staff id. Capacity changes keep held + sold ≤ capacity (the
+// ticket_type_no_oversell CHECK; spec 07 §1).
+package catalogadmin
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"mime"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/dticket/backend/internal/api"
+	"github.com/dticket/backend/internal/wr/adapters"
+)
+
+type Module struct {
+	repo  *Repo
+	staff adapters.StaffAuth
+	log   *slog.Logger
+}
+
+var _ api.Module = (*Module)(nil)
+
+func New(repo *Repo, staff adapters.StaffAuth, log *slog.Logger) *Module {
+	if log == nil {
+		log = slog.Default()
+	}
+	return &Module{repo: repo, staff: staff, log: log}
+}
+
+// apiErr is a rendered error.
+type apiErr struct {
+	status  int
+	code    string
+	msg     string
+	details any
+}
+
+func (e *apiErr) Error() string { return e.code }
+
+func fail(status int, code, msg string, details any) *apiErr {
+	return &apiErr{status: status, code: code, msg: msg, details: details}
+}
+
+var (
+	errEventNotFound = fail(404, "EVENT_NOT_FOUND", "Event not found.", nil)
+	errShowNotFound  = fail(404, "SHOW_NOT_FOUND", "Show not found.", nil)
+	errTTNotFound    = fail(404, "TICKET_TYPE_NOT_FOUND", "Ticket type not found.", nil)
+)
+
+func notEditable(status string) *apiErr {
+	return fail(409, "EVENT_NOT_EDITABLE", "This event can no longer be changed.", map[string]any{"status": status})
+}
+
+func badTransition(from, to string) *apiErr {
+	return fail(409, "INVALID_STATE_TRANSITION", "This status change is not allowed.", map[string]any{"from": from, "to": to})
+}
+
+type handler func(ctx context.Context, r *http.Request, staff string, body *in) (int, any, error)
+
+// route wraps a handler: staff auth, JSON body (writes), validation issues, error rendering.
+func (m *Module) route(write bool, h handler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		staff, err := m.staff.Verify(r.Context(), r.Header)
+		if err != nil {
+			api.RenderError(w, http.StatusUnauthorized, "UNAUTHENTICATED", "Staff authentication required.", nil)
+			return
+		}
+		body := newIn(map[string]any{})
+		if write {
+			if b, aerr := readBody(r); aerr != nil {
+				m.render(w, aerr)
+				return
+			} else if b != nil {
+				body = newIn(b)
+			}
+		}
+		status, v, err := h(r.Context(), r, staff, body)
+		if err == nil && len(body.issues) > 0 {
+			err = fail(400, "VALIDATION_FAILED", "Invalid request.", map[string]any{"issues": body.issues})
+		}
+		if err != nil {
+			m.render(w, err)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		if status == http.StatusNoContent {
+			w.WriteHeader(status)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(v)
+	}
+}
+
+// readBody: nil for an empty body; a JSON object otherwise; anything not application/json is 415.
+func readBody(r *http.Request) (map[string]any, *apiErr) {
+	ct := r.Header.Get("Content-Type")
+	if ct == "" && r.ContentLength == 0 {
+		return nil, nil
+	}
+	if mt, _, err := mime.ParseMediaType(ct); err != nil || mt != "application/json" {
+		return nil, fail(415, "UNSUPPORTED_MEDIA_TYPE", "Admin writes take application/json.", nil)
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 256<<10))
+	if err != nil {
+		return nil, fail(400, "VALIDATION_FAILED", "Unreadable body.", nil)
+	}
+	if strings.TrimSpace(string(raw)) == "" {
+		return nil, nil
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, fail(400, "VALIDATION_FAILED", "The body must be a JSON object.", nil)
+	}
+	return m, nil
+}
+
+func (m *Module) render(w http.ResponseWriter, err error) {
+	var ae *apiErr
+	if errors.As(err, &ae) {
+		api.RenderError(w, ae.status, ae.code, ae.msg, ae.details)
+		return
+	}
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) {
+		switch pe.Code {
+		case "23514", "22001", "22003", "22007", "22008":
+			api.RenderError(w, 400, "VALIDATION_FAILED", "Invalid request.", map[string]any{"constraint": pe.ConstraintName})
+			return
+		case "23503":
+			api.RenderError(w, 400, "VALIDATION_FAILED", "A referenced record does not exist.", map[string]any{"constraint": pe.ConstraintName})
+			return
+		case "55P03", "57014":
+			w.Header().Set("Retry-After", "1")
+			api.RenderError(w, 503, "BUSY", "Try again shortly.", nil)
+			return
+		}
+	}
+	m.log.Error("catalog admin failed", "err", err.Error())
+	api.RenderError(w, 500, "INTERNAL", "Internal error.", nil)
+}
+
+func (m *Module) Mount(r chi.Router) {
+	r.Get("/v1/admin/catalog/options", m.route(false, m.options))
+	r.Get("/v1/admin/events", m.route(false, m.list))
+	r.Post("/v1/admin/events", m.route(true, m.createEvent))
+	r.Get("/v1/admin/events/{id}", m.route(false, m.getEvent))
+	r.Patch("/v1/admin/events/{id}", m.route(true, m.patchEvent))
+	r.Post("/v1/admin/events/{id}/publish", m.route(true, m.publish))
+	r.Post("/v1/admin/events/{id}/start-sale", m.route(true, m.startSale))
+	r.Post("/v1/admin/events/{id}/cancel", m.route(true, m.cancelEvent))
+	r.Post("/v1/admin/events/{id}/shows", m.route(true, m.createShow))
+	r.Patch("/v1/admin/shows/{id}", m.route(true, m.patchShow))
+	r.Post("/v1/admin/shows/{id}/cancel", m.route(true, m.cancelShow))
+	r.Post("/v1/admin/shows/{id}/ticket-types", m.route(true, m.createTT))
+	r.Patch("/v1/admin/ticket-types/{id}", m.route(true, m.patchTT))
+	r.Delete("/v1/admin/ticket-types/{id}", m.route(true, m.deleteTT))
+}
+
+func pathID(r *http.Request, notFound *apiErr) (string, error) {
+	id := chi.URLParam(r, "id")
+	if !uuidRe.MatchString(id) {
+		return "", notFound
+	}
+	return strings.ToLower(id), nil
+}
+
+// ---------- reads ----------
+
+func (m *Module) options(ctx context.Context, _ *http.Request, _ string, _ *in) (int, any, error) {
+	cats, venues, err := m.repo.Options(ctx)
+	return 200, map[string]any{"categories": cats, "venues": venues}, err
+}
+
+var eventStatuses = []string{"DRAFT", "PUBLISHED", "ON_SALE", "SOLD_OUT", "ENDED", "CANCELLED"}
+
+func (m *Module) list(ctx context.Context, r *http.Request, _ string, _ *in) (int, any, error) {
+	var status *string
+	if s := r.URL.Query().Get("status"); s != "" {
+		ok := false
+		for _, v := range eventStatuses {
+			ok = ok || v == s
+		}
+		if !ok {
+			return 0, nil, fail(400, "VALIDATION_FAILED", "Unknown status filter.", map[string]any{"status": s})
+		}
+		status = &s
+	}
+	items, err := m.repo.List(ctx, status)
+	return 200, map[string]any{"items": items}, err
+}
+
+func (m *Module) getEvent(ctx context.Context, r *http.Request, _ string, _ *in) (int, any, error) {
+	id, err := pathID(r, errEventNotFound)
+	if err != nil {
+		return 0, nil, err
+	}
+	e, err := m.repo.Event(ctx, m.repo.pool, id)
+	if errors.Is(err, errNotFound) {
+		return 0, nil, errEventNotFound
+	}
+	return 200, e, err
+}
+
+// ---------- events ----------
+
+// eventFields reads the editable event fields (create: required ones required).
+type eventFields struct {
+	slug, title, titleEn, summary, desc, category, organizer *string
+	tags                                                     []string
+	tagsSet                                                  bool
+	ageMin, holdTTL, maxPerShow                              *int64
+	isListed                                                 *bool
+	saleOpensAt                                              *time.Time
+}
+
+var eventKeys = []string{"slug", "title", "titleEn", "summary", "descriptionHtml", "categoryId", "tags", "organizerName",
+	"ageMin", "isListed", "saleOpensAt", "holdTtlSeconds", "maxTicketsPerCustomerPerShow"}
+
+func readEvent(b *in, create bool) eventFields {
+	b.only(eventKeys...)
+	var f eventFields
+	f.slug, _ = b.match("slug", slugRe, create, 120)
+	f.title, _ = b.str("title", create, false, 3, 200)
+	f.titleEn, _ = b.str("titleEn", false, true, 3, 200)
+	f.summary, _ = b.str("summary", false, false, 0, 500)
+	f.desc, _ = b.str("descriptionHtml", false, false, 0, 50_000)
+	f.category, _ = b.id("categoryId", create)
+	f.organizer, _ = b.str("organizerName", create, false, 1, 200)
+	f.tags, f.tagsSet = b.tags("tags")
+	f.ageMin, _ = b.int("ageMin", false, true, 0, 21)
+	f.isListed, _ = b.boolean("isListed")
+	f.saleOpensAt, _ = b.time("saleOpensAt", false, true)
+	f.holdTTL, _ = b.int("holdTtlSeconds", false, false, 120, 1800)
+	f.maxPerShow, _ = b.int("maxTicketsPerCustomerPerShow", false, false, 1, 100)
+	return f
+}
+
+func isUniqueOn(err error, constraint string) bool {
+	var pe *pgconn.PgError
+	return errors.As(err, &pe) && pe.Code == "23505" && (constraint == "" || pe.ConstraintName == constraint)
+}
+
+func (m *Module) createEvent(ctx context.Context, _ *http.Request, staff string, b *in) (int, any, error) {
+	f := readEvent(b, true)
+	if len(b.issues) > 0 {
+		return 0, nil, nil
+	}
+	id := uuid.Must(uuid.NewV7()).String()
+	tags := f.tags
+	if tags == nil {
+		tags = []string{}
+	}
+	var out EventView
+	err := m.repo.tx(ctx, func(t pgx.Tx) error {
+		_, err := t.Exec(ctx, `INSERT INTO event (id, slug, title, title_en, summary, description_html, category_id, tags,
+         organizer_name, age_min, is_listed, sale_opens_at, hold_ttl_seconds, max_tickets_per_customer_per_show)
+       VALUES ($1,$2,$3,$4,coalesce($5,''),coalesce($6,''),$7,$8,$9,$10,coalesce($11,true),$12,coalesce($13,600),coalesce($14,10))`,
+			id, f.slug, f.title, f.titleEn, f.summary, f.desc, f.category, tags, f.organizer, f.ageMin, f.isListed,
+			f.saleOpensAt, f.holdTTL, f.maxPerShow)
+		if isUniqueOn(err, "") {
+			return fail(409, "SLUG_TAKEN", "This slug is already used.", map[string]any{"slug": *f.slug})
+		}
+		if err != nil {
+			return err
+		}
+		if err := audit(ctx, t, staff, "CATALOG_EVENT_CREATE", id, map[string]any{"slug": *f.slug}); err != nil {
+			return err
+		}
+		out, err = m.repo.Event(ctx, t, id)
+		return err
+	})
+	return 201, out, err
+}
+
+// patchEvent edits content. ENDED: content only; CANCELLED: nothing; the slug only while DRAFT (public URLs).
+func (m *Module) patchEvent(ctx context.Context, r *http.Request, staff string, b *in) (int, any, error) {
+	id, err := pathID(r, errEventNotFound)
+	if err != nil {
+		return 0, nil, err
+	}
+	f := readEvent(b, false)
+	if len(b.issues) > 0 {
+		return 0, nil, nil
+	}
+	var out EventView
+	err = m.repo.tx(ctx, func(t pgx.Tx) error {
+		status, err := lockEvent(ctx, t, id)
+		if errors.Is(err, errNotFound) {
+			return errEventNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if status == "CANCELLED" {
+			return notEditable(status)
+		}
+		if status == "ENDED" {
+			for k := range b.set {
+				if k != "title" && k != "titleEn" && k != "summary" && k != "descriptionHtml" && k != "tags" {
+					return notEditable(status)
+				}
+			}
+		}
+		if b.set["slug"] && status != "DRAFT" {
+			return fail(409, "SLUG_FROZEN", "The slug can only change while the event is a draft.", nil)
+		}
+		sets, args := []string{}, []any{id}
+		add := func(key, col string, v any) {
+			if b.set[key] {
+				args = append(args, v)
+				sets = append(sets, col+" = $"+itoa(len(args)))
+			}
+		}
+		add("slug", "slug", f.slug)
+		add("title", "title", f.title)
+		add("titleEn", "title_en", f.titleEn)
+		add("summary", "summary", f.summary)
+		add("descriptionHtml", "description_html", f.desc)
+		add("categoryId", "category_id", f.category)
+		add("tags", "tags", f.tags)
+		add("organizerName", "organizer_name", f.organizer)
+		add("ageMin", "age_min", f.ageMin)
+		add("isListed", "is_listed", f.isListed)
+		add("saleOpensAt", "sale_opens_at", f.saleOpensAt)
+		add("holdTtlSeconds", "hold_ttl_seconds", f.holdTTL)
+		add("maxTicketsPerCustomerPerShow", "max_tickets_per_customer_per_show", f.maxPerShow)
+		if len(sets) > 0 {
+			_, err = t.Exec(ctx, `UPDATE event SET `+strings.Join(sets, ", ")+`, updated_at = now() WHERE id = $1`, args...)
+			if isUniqueOn(err, "") {
+				return fail(409, "SLUG_TAKEN", "This slug is already used.", nil)
+			}
+			if err != nil {
+				return err
+			}
+			if err := audit(ctx, t, staff, "CATALOG_EVENT_UPDATE", id, map[string]any{"fields": keys(b.set)}); err != nil {
+				return err
+			}
+		}
+		out, err = m.repo.Event(ctx, t, id)
+		return err
+	})
+	return 200, out, err
+}
+
+// transition moves an event between lifecycle states (spec 01 §1.3) after check(t, status) passes.
+func (m *Module) transition(ctx context.Context, r *http.Request, staff, to, action string, from []string,
+	extra func(t pgx.Tx, id string) error) (int, any, error) {
+	id, err := pathID(r, errEventNotFound)
+	if err != nil {
+		return 0, nil, err
+	}
+	var out EventView
+	err = m.repo.tx(ctx, func(t pgx.Tx) error {
+		status, err := lockEvent(ctx, t, id)
+		if errors.Is(err, errNotFound) {
+			return errEventNotFound
+		}
+		if err != nil {
+			return err
+		}
+		allowed := false
+		for _, s := range from {
+			allowed = allowed || s == status
+		}
+		if !allowed {
+			return badTransition(status, to)
+		}
+		if err := extra(t, id); err != nil {
+			return err
+		}
+		if err := audit(ctx, t, staff, action, id, map[string]any{"from": status, "to": to}); err != nil {
+			return err
+		}
+		out, err = m.repo.Event(ctx, t, id)
+		return err
+	})
+	return 200, out, err
+}
+
+func (m *Module) publish(ctx context.Context, r *http.Request, staff string, b *in) (int, any, error) {
+	b.only()
+	return m.transition(ctx, r, staff, "PUBLISHED", "CATALOG_EVENT_PUBLISH", []string{"DRAFT"}, func(t pgx.Tx, id string) error {
+		var shows, tts int
+		var opens *time.Time
+		if err := t.QueryRow(ctx, `SELECT
+           (SELECT count(*) FROM show WHERE event_id = $1 AND status = 'SCHEDULED'),
+           (SELECT count(*) FROM ticket_type tt JOIN show s ON s.id = tt.show_id
+             WHERE s.event_id = $1 AND s.status = 'SCHEDULED' AND tt.status = 'ACTIVE'),
+           (SELECT sale_opens_at FROM event WHERE id = $1)`, id).Scan(&shows, &tts, &opens); err != nil {
+			return err
+		}
+		missing := []string{}
+		if shows == 0 {
+			missing = append(missing, "SCHEDULED_SHOW")
+		}
+		if tts == 0 {
+			missing = append(missing, "ACTIVE_TICKET_TYPE")
+		}
+		if opens == nil {
+			missing = append(missing, "SALE_OPENS_AT")
+		}
+		if len(missing) > 0 {
+			return fail(409, "PUBLISH_PRECONDITION", "The event is not ready to publish.", map[string]any{"missing": missing})
+		}
+		_, err := t.Exec(ctx, `UPDATE event SET status = 'PUBLISHED', published_at = now(), updated_at = now() WHERE id = $1`, id)
+		return err
+	})
+}
+
+// startSale opens the sale now ("mở bán ngay"; the scheduled opening at sale_opens_at is a later cron).
+func (m *Module) startSale(ctx context.Context, r *http.Request, staff string, b *in) (int, any, error) {
+	b.only()
+	return m.transition(ctx, r, staff, "ON_SALE", "CATALOG_EVENT_START_SALE", []string{"PUBLISHED"}, func(t pgx.Tx, id string) error {
+		_, err := t.Exec(ctx, `UPDATE event SET status = 'ON_SALE', sale_opens_at = least(coalesce(sale_opens_at, now()), now()),
+         updated_at = now() WHERE id = $1`, id)
+		return err
+	})
+}
+
+// cancelEvent is final; outbox catalog.event.cancelled is for orders (refunds) and tickets (void), spec 02/03.
+func (m *Module) cancelEvent(ctx context.Context, r *http.Request, staff string, b *in) (int, any, error) {
+	b.only("reason")
+	reason, _ := b.str("reason", true, false, 1, 500)
+	if len(b.issues) > 0 {
+		return 0, nil, nil
+	}
+	return m.transition(ctx, r, staff, "CANCELLED", "CATALOG_EVENT_CANCEL", []string{"DRAFT", "PUBLISHED", "ON_SALE", "SOLD_OUT"},
+		func(t pgx.Tx, id string) error {
+			if _, err := t.Exec(ctx, `UPDATE event SET status = 'CANCELLED', cancelled_at = now(), cancel_reason = $2,
+             updated_at = now() WHERE id = $1`, id, *reason); err != nil {
+				return err
+			}
+			return outbox(ctx, t, "event", "catalog.event.cancelled", map[string]any{"eventId": id, "reason": *reason})
+		})
+}
+
+// ---------- shows ----------
+
+func editableEvent(status string) error {
+	if status == "ENDED" || status == "CANCELLED" {
+		return notEditable(status)
+	}
+	return nil
+}
+
+func (m *Module) createShow(ctx context.Context, r *http.Request, staff string, b *in) (int, any, error) {
+	eventID, err := pathID(r, errEventNotFound)
+	if err != nil {
+		return 0, nil, err
+	}
+	b.only("venueId", "name", "startsAt", "endsAt", "maxTicketsPerCustomer")
+	venue, _ := b.id("venueId", true)
+	name, _ := b.str("name", false, true, 1, 200)
+	starts, _ := b.time("startsAt", true, false)
+	ends, _ := b.time("endsAt", true, false)
+	maxPer, _ := b.int("maxTicketsPerCustomer", false, true, 1, 100)
+	if starts != nil && ends != nil && !ends.After(*starts) {
+		b.bad("endsAt", "must be after startsAt")
+	}
+	if len(b.issues) > 0 {
+		return 0, nil, nil
+	}
+	var out ShowView
+	err = m.repo.tx(ctx, func(t pgx.Tx) error {
+		status, err := lockEvent(ctx, t, eventID)
+		if errors.Is(err, errNotFound) {
+			return errEventNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if err := editableEvent(status); err != nil {
+			return err
+		}
+		id := uuid.Must(uuid.NewV7()).String()
+		if _, err := t.Exec(ctx, `INSERT INTO show (id, event_id, venue_id, name, starts_at, ends_at, max_tickets_per_customer)
+           VALUES ($1,$2,$3,$4,$5,$6,$7)`, id, eventID, venue, name, starts, ends, maxPer); err != nil {
+			return err
+		}
+		if err := syncEventDates(ctx, t, eventID); err != nil {
+			return err
+		}
+		if err := audit(ctx, t, staff, "CATALOG_SHOW_CREATE", id, map[string]any{"eventId": eventID}); err != nil {
+			return err
+		}
+		out, err = m.show(ctx, t, id)
+		return err
+	})
+	return 201, out, err
+}
+
+func (m *Module) show(ctx context.Context, db pgxQ, id string) (ShowView, error) {
+	s, err := scanShow(db.QueryRow(ctx, `SELECT `+showCols+` FROM show s JOIN venue v ON v.id = s.venue_id WHERE s.id = $1`, id))
+	if err != nil {
+		return s, err
+	}
+	rows, err := db.Query(ctx, `SELECT `+ttCols+` FROM ticket_type WHERE show_id = $1 ORDER BY sort_order, seq_no`, id)
+	if err != nil {
+		return s, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		tt, err := scanTT(rows)
+		if err != nil {
+			return s, err
+		}
+		s.TicketTypes = append(s.TicketTypes, tt)
+	}
+	return s, rows.Err()
+}
+
+// lockShow locks the show's event (then the show) and returns both statuses.
+func lockShow(ctx context.Context, t pgx.Tx, showID string) (eventID, eventStatus, showStatus string, err error) {
+	err = t.QueryRow(ctx, `SELECT event_id::text FROM show WHERE id = $1`, showID).Scan(&eventID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", "", errShowNotFound
+	}
+	if err != nil {
+		return "", "", "", err
+	}
+	if eventStatus, err = lockEvent(ctx, t, eventID); err != nil {
+		return "", "", "", err
+	}
+	err = t.QueryRow(ctx, `SELECT status::text FROM show WHERE id = $1 FOR UPDATE`, showID).Scan(&showStatus)
+	return eventID, eventStatus, showStatus, err
+}
+
+func (m *Module) patchShow(ctx context.Context, r *http.Request, staff string, b *in) (int, any, error) {
+	id, err := pathID(r, errShowNotFound)
+	if err != nil {
+		return 0, nil, err
+	}
+	b.only("name", "startsAt", "endsAt", "maxTicketsPerCustomer")
+	name, _ := b.str("name", false, true, 1, 200)
+	starts, _ := b.time("startsAt", false, false)
+	ends, _ := b.time("endsAt", false, false)
+	maxPer, _ := b.int("maxTicketsPerCustomer", false, true, 1, 100)
+	if len(b.issues) > 0 {
+		return 0, nil, nil
+	}
+	var out ShowView
+	err = m.repo.tx(ctx, func(t pgx.Tx) error {
+		eventID, evStatus, status, err := lockShow(ctx, t, id)
+		if err != nil {
+			return err
+		}
+		if err := editableEvent(evStatus); err != nil {
+			return err
+		}
+		if status != "SCHEDULED" {
+			return fail(409, "SHOW_NOT_EDITABLE", "Only a scheduled show can change.", map[string]any{"status": status})
+		}
+		// a reschedule records the previous start once (spec 01 §1.3); the CHECK keeps ends > starts
+		if _, err := t.Exec(ctx, `UPDATE show SET
+             name = CASE WHEN $2 THEN $3 ELSE name END,
+             rescheduled_from = CASE WHEN $4::timestamptz IS NOT NULL AND $4::timestamptz <> starts_at
+                                     THEN coalesce(rescheduled_from, starts_at) ELSE rescheduled_from END,
+             starts_at = coalesce($4, starts_at), ends_at = coalesce($5, ends_at),
+             max_tickets_per_customer = CASE WHEN $6 THEN $7 ELSE max_tickets_per_customer END,
+             updated_at = now()
+           WHERE id = $1`, id, b.set["name"], name, starts, ends, b.set["maxTicketsPerCustomer"], maxPer); err != nil {
+			return err
+		}
+		if err := syncEventDates(ctx, t, eventID); err != nil {
+			return err
+		}
+		if err := audit(ctx, t, staff, "CATALOG_SHOW_UPDATE", id, map[string]any{"fields": keys(b.set)}); err != nil {
+			return err
+		}
+		out, err = m.show(ctx, t, id)
+		return err
+	})
+	return 200, out, err
+}
+
+func (m *Module) cancelShow(ctx context.Context, r *http.Request, staff string, b *in) (int, any, error) {
+	id, err := pathID(r, errShowNotFound)
+	if err != nil {
+		return 0, nil, err
+	}
+	b.only("reason")
+	reason, _ := b.str("reason", false, false, 1, 500)
+	if len(b.issues) > 0 {
+		return 0, nil, nil
+	}
+	var out ShowView
+	err = m.repo.tx(ctx, func(t pgx.Tx) error {
+		eventID, evStatus, status, err := lockShow(ctx, t, id)
+		if err != nil {
+			return err
+		}
+		if err := editableEvent(evStatus); err != nil {
+			return err
+		}
+		if status != "SCHEDULED" {
+			return fail(409, "SHOW_NOT_EDITABLE", "Only a scheduled show can be cancelled.", map[string]any{"status": status})
+		}
+		if _, err := t.Exec(ctx, `UPDATE show SET status = 'CANCELLED', updated_at = now() WHERE id = $1`, id); err != nil {
+			return err
+		}
+		if err := syncEventDates(ctx, t, eventID); err != nil {
+			return err
+		}
+		if err := outbox(ctx, t, "show", "catalog.show.cancelled", map[string]any{"showId": id, "eventId": eventID, "reason": reason}); err != nil {
+			return err
+		}
+		if err := audit(ctx, t, staff, "CATALOG_SHOW_CANCEL", id, map[string]any{"reason": reason}); err != nil {
+			return err
+		}
+		out, err = m.show(ctx, t, id)
+		return err
+	})
+	return 200, out, err
+}
+
+// ---------- ticket types (GA; seated ticket types come with seat maps, spec 01 §2) ----------
+
+type ttFields struct {
+	code, name, desc, status        *string
+	price, capacity, minPer, maxPer *int64
+	saleStartsAt, saleEndsAt        *time.Time
+}
+
+func readTT(b *in, create bool) ttFields {
+	b.only("code", "name", "description", "price", "capacity", "minPerOrder", "maxPerOrder", "saleStartsAt", "saleEndsAt", "status")
+	var f ttFields
+	if create {
+		f.code, _ = b.match("code", codeRe, true, 20)
+	} else if b.has("code") {
+		b.bad("code", "cannot change")
+	}
+	f.name, _ = b.str("name", create, false, 1, 100)
+	f.desc, _ = b.str("description", false, false, 0, 2000)
+	f.price, _ = b.int("price", create, false, 0, 1_000_000_000)
+	f.capacity, _ = b.int("capacity", create, false, 0, 1_000_000)
+	f.minPer, _ = b.int("minPerOrder", false, false, 1, 50)
+	f.maxPer, _ = b.int("maxPerOrder", false, false, 1, 50)
+	f.saleStartsAt, _ = b.time("saleStartsAt", create, false)
+	f.saleEndsAt, _ = b.time("saleEndsAt", create, false)
+	f.status, _ = b.oneOf("status", false, "ACTIVE", "PAUSED", "HIDDEN")
+	if f.saleStartsAt != nil && f.saleEndsAt != nil && !f.saleEndsAt.After(*f.saleStartsAt) {
+		b.bad("saleEndsAt", "must be after saleStartsAt")
+	}
+	if f.minPer != nil && f.maxPer != nil && *f.maxPer < *f.minPer {
+		b.bad("maxPerOrder", "must be >= minPerOrder")
+	}
+	return f
+}
+
+func (m *Module) createTT(ctx context.Context, r *http.Request, staff string, b *in) (int, any, error) {
+	showID, err := pathID(r, errShowNotFound)
+	if err != nil {
+		return 0, nil, err
+	}
+	f := readTT(b, true)
+	if len(b.issues) > 0 {
+		return 0, nil, nil
+	}
+	var out TicketTypeView
+	err = m.repo.tx(ctx, func(t pgx.Tx) error {
+		_, evStatus, status, err := lockShow(ctx, t, showID)
+		if err != nil {
+			return err
+		}
+		if err := editableEvent(evStatus); err != nil {
+			return err
+		}
+		if status != "SCHEDULED" {
+			return fail(409, "SHOW_NOT_EDITABLE", "Ticket types can only be added to a scheduled show.", map[string]any{"status": status})
+		}
+		var seq int16
+		if err := t.QueryRow(ctx, `UPDATE show SET ticket_type_seq = ticket_type_seq + 1 WHERE id = $1 RETURNING ticket_type_seq`,
+			showID).Scan(&seq); err != nil {
+			return err
+		}
+		id := uuid.Must(uuid.NewV7()).String()
+		_, err = t.Exec(ctx, `INSERT INTO ticket_type (id, show_id, seq_no, code, name, description, price, mode, capacity,
+             min_per_order, max_per_order, sale_starts_at, sale_ends_at, status, sort_order)
+           VALUES ($1,$2,$3,$4,$5,coalesce($6,''),$7,'GA',$8,coalesce($9,1),coalesce($10,10),$11,$12,coalesce($13,'ACTIVE'),$14)`,
+			id, showID, seq, f.code, f.name, f.desc, f.price, f.capacity, f.minPer, f.maxPer, f.saleStartsAt, f.saleEndsAt, f.status, int(seq))
+		if isUniqueOn(err, "ticket_type_show_id_code_key") {
+			return fail(409, "CODE_TAKEN", "This code is already used in the show.", map[string]any{"code": *f.code})
+		}
+		if err != nil {
+			return err
+		}
+		if err := audit(ctx, t, staff, "CATALOG_TICKET_TYPE_CREATE", id, map[string]any{"showId": showID, "code": *f.code}); err != nil {
+			return err
+		}
+		out, err = scanTT(t.QueryRow(ctx, `SELECT `+ttCols+` FROM ticket_type WHERE id = $1`, id))
+		return err
+	})
+	return 201, out, err
+}
+
+// lockTT locks event, show, then the ticket type (the inventory path locks ticket_type alone: no cycle).
+func lockTT(ctx context.Context, t pgx.Tx, id string) (evStatus string, err error) {
+	var showID string
+	err = t.QueryRow(ctx, `SELECT show_id::text FROM ticket_type WHERE id = $1`, id).Scan(&showID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", errTTNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	if _, evStatus, _, err = lockShow(ctx, t, showID); err != nil {
+		return "", err
+	}
+	_, err = t.Exec(ctx, `SELECT 1 FROM ticket_type WHERE id = $1 FOR UPDATE`, id)
+	return evStatus, err
+}
+
+func (m *Module) patchTT(ctx context.Context, r *http.Request, staff string, b *in) (int, any, error) {
+	id, err := pathID(r, errTTNotFound)
+	if err != nil {
+		return 0, nil, err
+	}
+	f := readTT(b, false)
+	if len(b.issues) > 0 {
+		return 0, nil, nil
+	}
+	var out TicketTypeView
+	err = m.repo.tx(ctx, func(t pgx.Tx) error {
+		evStatus, err := lockTT(ctx, t, id)
+		if err != nil {
+			return err
+		}
+		if err := editableEvent(evStatus); err != nil {
+			return err
+		}
+		// capacity: never below held + sold, decided on the locked row (spec 07 §1, layer 2; the CHECK is layer 1)
+		if f.capacity != nil {
+			var committed int64
+			if err := t.QueryRow(ctx, `SELECT held_count + sold_count FROM ticket_type WHERE id = $1`, id).Scan(&committed); err != nil {
+				return err
+			}
+			if *f.capacity < committed {
+				return fail(409, "CAPACITY_BELOW_COMMITTED", "Capacity cannot go below the tickets held and sold.",
+					map[string]any{"committed": committed})
+			}
+		}
+		sets, args := []string{}, []any{id}
+		add := func(key, col string, v any) {
+			if b.set[key] {
+				args = append(args, v)
+				sets = append(sets, col+" = $"+itoa(len(args)))
+			}
+		}
+		add("name", "name", f.name)
+		add("description", "description", f.desc)
+		add("price", "price", f.price)
+		add("capacity", "capacity", f.capacity)
+		add("minPerOrder", "min_per_order", f.minPer)
+		add("maxPerOrder", "max_per_order", f.maxPer)
+		add("saleStartsAt", "sale_starts_at", f.saleStartsAt)
+		add("saleEndsAt", "sale_ends_at", f.saleEndsAt)
+		add("status", "status", f.status)
+		if len(sets) > 0 {
+			if _, err := t.Exec(ctx, `UPDATE ticket_type SET `+strings.Join(sets, ", ")+`, updated_at = now() WHERE id = $1`, args...); err != nil {
+				return err
+			}
+			if err := audit(ctx, t, staff, "CATALOG_TICKET_TYPE_UPDATE", id, map[string]any{"fields": keys(b.set)}); err != nil {
+				return err
+			}
+		}
+		out, err = scanTT(t.QueryRow(ctx, `SELECT `+ttCols+` FROM ticket_type WHERE id = $1`, id))
+		return err
+	})
+	return 200, out, err
+}
+
+// deleteTT: only a ticket type nothing was ever held or sold from, before the sale opened.
+func (m *Module) deleteTT(ctx context.Context, r *http.Request, staff string, b *in) (int, any, error) {
+	id, err := pathID(r, errTTNotFound)
+	if err != nil {
+		return 0, nil, err
+	}
+	b.only()
+	err = m.repo.tx(ctx, func(t pgx.Tx) error {
+		evStatus, err := lockTT(ctx, t, id)
+		if err != nil {
+			return err
+		}
+		if evStatus != "DRAFT" && evStatus != "PUBLISHED" {
+			return fail(409, "TICKET_TYPE_IN_USE", "Pause the ticket type instead: the sale has opened.", map[string]any{"eventStatus": evStatus})
+		}
+		tag, err := t.Exec(ctx, `DELETE FROM ticket_type WHERE id = $1 AND held_count = 0 AND sold_count = 0`, id)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return fail(409, "TICKET_TYPE_IN_USE", "Tickets of this type are held or sold.", nil)
+		}
+		return audit(ctx, t, staff, "CATALOG_TICKET_TYPE_DELETE", id, map[string]any{})
+	})
+	return http.StatusNoContent, nil, err
+}
+
+func keys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
+}
+
+func itoa(n int) string {
+	if n < 10 {
+		return string(rune('0' + n))
+	}
+	return itoa(n/10) + string(rune('0'+n%10))
+}

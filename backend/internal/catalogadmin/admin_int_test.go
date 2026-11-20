@@ -1,0 +1,249 @@
+//go:build int
+
+package catalogadmin
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+
+	"github.com/dticket/backend/internal/platform"
+	"github.com/dticket/backend/internal/testkit"
+	"github.com/dticket/backend/internal/wr/adapters"
+)
+
+var bg = context.Background()
+
+const staff = "00000000-0000-4000-8000-0000000000a1"
+
+type resp struct {
+	code int
+	body map[string]any
+	raw  string
+}
+
+func (r resp) errCode() string {
+	e, _ := r.body["error"].(map[string]any)
+	c, _ := e["code"].(string)
+	return c
+}
+
+type env struct {
+	h          http.Handler
+	categoryID string
+	venueID    string
+	exec       func(sql string, args ...any)
+	scalar     func(sql string, args ...any) any
+}
+
+func startEnv(t *testing.T) *env {
+	pool, err := platform.NewPGPool(bg, testkit.StartPG(t), 4, 3*time.Second)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	r := chi.NewRouter()
+	New(NewRepo(pool), adapters.MockStaffAuth{}, slog.New(slog.DiscardHandler)).Mount(r)
+	e := &env{h: r, categoryID: uuid.NewString(), venueID: uuid.NewString()}
+	e.exec = func(sql string, args ...any) {
+		_, err := pool.Exec(bg, sql, args...)
+		require.NoError(t, err)
+	}
+	e.scalar = func(sql string, args ...any) any {
+		var v any
+		require.NoError(t, pool.QueryRow(bg, sql, args...).Scan(&v))
+		return v
+	}
+	e.exec(`INSERT INTO category (id, name) VALUES ($1, 'Âm nhạc')`, e.categoryID)
+	e.exec(`INSERT INTO venue (id, name, province_code) VALUES ($1, 'Nhà thi đấu', '79')`, e.venueID)
+	return e
+}
+
+// call sends JSON (body any) or a raw string with content type ct; staff "" = no X-Dev-Staff.
+func (e *env) call(method, path string, body any, staffID, ct string) resp {
+	var rd io.Reader
+	switch b := body.(type) {
+	case nil:
+	case string:
+		rd = strings.NewReader(b)
+	default:
+		j, _ := json.Marshal(b)
+		rd = strings.NewReader(string(j))
+		if ct == "" {
+			ct = "application/json"
+		}
+	}
+	req := httptest.NewRequest(method, path, rd)
+	if ct != "" {
+		req.Header.Set("Content-Type", ct)
+	}
+	if staffID != "" {
+		req.Header.Set("X-Dev-Staff", staffID)
+	}
+	rec := httptest.NewRecorder()
+	e.h.ServeHTTP(rec, req)
+	out := resp{code: rec.Code, raw: rec.Body.String()}
+	_ = json.Unmarshal(rec.Body.Bytes(), &out.body)
+	return out
+}
+
+func (e *env) api(method, path string, body any) resp { return e.call(method, path, body, staff, "") }
+
+func iso(t time.Time) string { return t.UTC().Format(time.RFC3339) }
+
+func TestAdminEventLifecycle(t *testing.T) {
+	e := startEnv(t)
+	now := time.Now()
+	ev := map[string]any{"slug": "dem-nhac-thu", "title": "Đêm nhạc mùa thu", "categoryId": e.categoryID,
+		"organizerName": "dticket", "summary": "Một đêm nhạc", "saleOpensAt": iso(now.Add(24 * time.Hour))}
+
+	// auth, media type, input hygiene
+	require.Equal(t, 401, e.call("GET", "/v1/admin/events", nil, "", "").code)
+	require.Equal(t, 401, e.call("POST", "/v1/admin/events", ev, "nope", "").code)
+	r := e.call("POST", "/v1/admin/events", `{"slug":"x"}`, staff, "text/plain")
+	require.Equal(t, 415, r.code, r.raw)
+	r = e.api("POST", "/v1/admin/events", merge(ev, map[string]any{"title": "a\u0000bcd"}))
+	require.Equal(t, 400, r.code, r.raw)
+	require.Equal(t, "VALIDATION_FAILED", r.errCode())
+	r = e.api("POST", "/v1/admin/events", merge(ev, map[string]any{"slug": "Bad Slug"}))
+	require.Equal(t, 400, r.code, r.raw)
+
+	// create: DRAFT
+	r = e.api("POST", "/v1/admin/events", ev)
+	require.Equal(t, 201, r.code, r.raw)
+	id := r.body["id"].(string)
+	require.Equal(t, "DRAFT", r.body["status"])
+	require.Equal(t, 409, e.api("POST", "/v1/admin/events", ev).code, "slug taken")
+
+	// publish needs a show and a ticket type
+	r = e.api("POST", "/v1/admin/events/"+id+"/publish", nil)
+	require.Equal(t, 409, r.code, r.raw)
+	require.Equal(t, "PUBLISH_PRECONDITION", r.errCode())
+
+	r = e.api("POST", "/v1/admin/events/"+id+"/shows", map[string]any{"venueId": e.venueID, "name": "Suất tối",
+		"startsAt": iso(now.Add(72 * time.Hour)), "endsAt": iso(now.Add(75 * time.Hour))})
+	require.Equal(t, 201, r.code, r.raw)
+	showID := r.body["id"].(string)
+	require.Equal(t, 400, e.api("POST", "/v1/admin/events/"+id+"/shows", map[string]any{"venueId": e.venueID,
+		"startsAt": iso(now.Add(75 * time.Hour)), "endsAt": iso(now.Add(72 * time.Hour))}).code, "ends before it starts")
+
+	tt := map[string]any{"code": "VIP", "name": "Vé VIP", "price": 1_500_000, "capacity": 100, "minPerOrder": 1,
+		"maxPerOrder": 4, "saleStartsAt": iso(now), "saleEndsAt": iso(now.Add(70 * time.Hour))}
+	r = e.api("POST", "/v1/admin/shows/"+showID+"/ticket-types", tt)
+	require.Equal(t, 201, r.code, r.raw)
+	ttID := r.body["id"].(string)
+	require.Equal(t, 409, e.api("POST", "/v1/admin/shows/"+showID+"/ticket-types", tt).code, "code taken in the show")
+
+	// detail: event, show, ticket type with stock
+	r = e.api("GET", "/v1/admin/events/"+id, nil)
+	require.Equal(t, 200, r.code, r.raw)
+	shows := r.body["shows"].([]any)
+	require.Len(t, shows, 1)
+	tts := shows[0].(map[string]any)["ticketTypes"].([]any)
+	require.Len(t, tts, 1)
+	require.EqualValues(t, 100, tts[0].(map[string]any)["available"])
+	require.NotNil(t, r.body["firstShowAt"], "event dates follow its shows")
+
+	// publish, then open the sale now
+	r = e.api("POST", "/v1/admin/events/"+id+"/publish", nil)
+	require.Equal(t, 200, r.code, r.raw)
+	require.Equal(t, "PUBLISHED", r.body["status"])
+	require.Equal(t, 409, e.api("POST", "/v1/admin/events/"+id+"/publish", nil).code)
+	r = e.api("POST", "/v1/admin/events/"+id+"/start-sale", nil)
+	require.Equal(t, 200, r.code, r.raw)
+	require.Equal(t, "ON_SALE", r.body["status"])
+
+	// capacity never below held + sold (the same rule as the oversell CHECK)
+	e.exec(`UPDATE ticket_type SET held_count = 30, sold_count = 20 WHERE id = $1`, ttID)
+	r = e.api("PATCH", "/v1/admin/ticket-types/"+ttID, map[string]any{"capacity": 40})
+	require.Equal(t, 409, r.code, r.raw)
+	require.Equal(t, "CAPACITY_BELOW_COMMITTED", r.errCode())
+	r = e.api("PATCH", "/v1/admin/ticket-types/"+ttID, map[string]any{"capacity": 60, "price": 1_200_000, "status": "PAUSED"})
+	require.Equal(t, 200, r.code, r.raw)
+	require.EqualValues(t, 60, r.body["capacity"])
+	require.EqualValues(t, 10, r.body["available"])
+	require.Equal(t, 409, e.api("DELETE", "/v1/admin/ticket-types/"+ttID, nil).code, "has held / sold")
+
+	// content edits; the slug is frozen once published
+	r = e.api("PATCH", "/v1/admin/events/"+id, map[string]any{"title": "Đêm nhạc mùa thu 2026"})
+	require.Equal(t, 200, r.code, r.raw)
+	require.Equal(t, "Đêm nhạc mùa thu 2026", r.body["title"])
+	r = e.api("PATCH", "/v1/admin/events/"+id, map[string]any{"slug": "khac"})
+	require.Equal(t, 409, r.code, r.raw)
+	require.Equal(t, 400, e.api("PATCH", "/v1/admin/events/"+id, map[string]any{"nope": 1}).code, "unknown field")
+
+	// list
+	r = e.api("GET", "/v1/admin/events", nil)
+	require.Equal(t, 200, r.code)
+	require.Len(t, r.body["items"].([]any), 1)
+
+	// cancel: final
+	require.Equal(t, 400, e.api("POST", "/v1/admin/events/"+id+"/cancel", map[string]any{}).code, "reason required")
+	r = e.api("POST", "/v1/admin/events/"+id+"/cancel", map[string]any{"reason": "nghệ sĩ ốm"})
+	require.Equal(t, 200, r.code, r.raw)
+	require.Equal(t, "CANCELLED", r.body["status"])
+	require.Equal(t, 409, e.api("PATCH", "/v1/admin/events/"+id, map[string]any{"title": "x y z"}).code)
+
+	// every write is audited with the staff id
+	n := e.scalar(`SELECT count(*) FROM audit_log WHERE actor = $1 AND action LIKE 'CATALOG_%'`, staff)
+	require.GreaterOrEqual(t, n.(int64), int64(8))
+	require.Equal(t, 404, e.api("GET", "/v1/admin/events/"+uuid.NewString(), nil).code)
+	require.Equal(t, 404, e.api("GET", "/v1/admin/events/not-a-uuid", nil).code)
+}
+
+func TestAdminDraftShowAndTicketTypeEdits(t *testing.T) {
+	e := startEnv(t)
+	now := time.Now()
+	r := e.api("POST", "/v1/admin/events", map[string]any{"slug": "kich-moi", "title": "Kịch mới", "categoryId": e.categoryID,
+		"organizerName": "Nhà hát"})
+	require.Equal(t, 201, r.code, r.raw)
+	id := r.body["id"].(string)
+	r = e.api("POST", "/v1/admin/events/"+id+"/shows", map[string]any{"venueId": e.venueID,
+		"startsAt": iso(now.Add(48 * time.Hour)), "endsAt": iso(now.Add(50 * time.Hour))})
+	require.Equal(t, 201, r.code, r.raw)
+	showID := r.body["id"].(string)
+
+	// reschedule records the previous start
+	r = e.api("PATCH", "/v1/admin/shows/"+showID, map[string]any{"startsAt": iso(now.Add(49 * time.Hour)), "endsAt": iso(now.Add(51 * time.Hour))})
+	require.Equal(t, 200, r.code, r.raw)
+	require.NotNil(t, r.body["rescheduledFrom"])
+
+	r = e.api("POST", "/v1/admin/shows/"+showID+"/ticket-types", map[string]any{"code": "STD", "name": "Thường", "price": 300_000,
+		"capacity": 10, "saleStartsAt": iso(now), "saleEndsAt": iso(now.Add(40 * time.Hour))})
+	require.Equal(t, 201, r.code, r.raw)
+	ttID := r.body["id"].(string)
+	require.Equal(t, 204, e.api("DELETE", "/v1/admin/ticket-types/"+ttID, nil).code, "nothing held or sold yet")
+
+	// slug can change while DRAFT
+	r = e.api("PATCH", "/v1/admin/events/"+id, map[string]any{"slug": "kich-moi-2026", "saleOpensAt": iso(now.Add(time.Hour))})
+	require.Equal(t, 200, r.code, r.raw)
+	require.Equal(t, "kich-moi-2026", r.body["slug"])
+
+	// a cancelled show leaves the event without a schedulable show: publish refused
+	require.Equal(t, 200, e.api("POST", "/v1/admin/shows/"+showID+"/cancel", nil).code)
+	require.Equal(t, 409, e.api("POST", "/v1/admin/events/"+id+"/publish", nil).code)
+
+	r = e.api("GET", "/v1/admin/catalog/options", nil)
+	require.Equal(t, 200, r.code, r.raw)
+	require.Len(t, r.body["categories"].([]any), 1)
+	require.Len(t, r.body["venues"].([]any), 1)
+}
+
+func merge(a, b map[string]any) map[string]any {
+	out := map[string]any{}
+	for k, v := range a {
+		out[k] = v
+	}
+	for k, v := range b {
+		out[k] = v
+	}
+	return out
+}

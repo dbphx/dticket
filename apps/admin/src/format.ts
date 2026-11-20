@@ -1,0 +1,101 @@
+// Display and input helpers. Times are entered and shown in Asia/Ho_Chi_Minh (UTC+7, no DST), whatever the
+// browser's zone; the api stores instants.
+import { ApiError } from './api.js';
+
+const OFFSET_MS = 7 * 3600_000;
+const p2 = (n: number) => String(n).padStart(2, '0');
+
+/** ISO instant → `YYYY-MM-DDTHH:mm` (a datetime-local value) in Vietnam time; '' for null. */
+export function toVnInput(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const t = Date.parse(iso);
+  if (Number.isNaN(t)) return '';
+  const d = new Date(t + OFFSET_MS);
+  return `${d.getUTCFullYear()}-${p2(d.getUTCMonth() + 1)}-${p2(d.getUTCDate())}T${p2(d.getUTCHours())}:${p2(d.getUTCMinutes())}`;
+}
+
+/** A datetime-local value read as Vietnam time → RFC 3339 with +07:00; null when empty or invalid. */
+export function fromVnInput(v: string): string | null {
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(v)) return null;
+  const iso = `${v}:00+07:00`;
+  return Number.isNaN(Date.parse(iso)) ? null : iso;
+}
+
+/** "19:30 · 01/12/2026" in Vietnam time. */
+export function formatVnTime(iso: string | null | undefined): string {
+  const v = toVnInput(iso);
+  if (!v) return '—';
+  const [date, time] = v.split('T');
+  const [y, m, d] = date!.split('-');
+  return `${time} · ${d}/${m}/${y}`;
+}
+
+const vnd = new Intl.NumberFormat('vi-VN', { style: 'currency', currency: 'VND', maximumFractionDigits: 0 });
+
+export function formatVnd(n: number): string {
+  return vnd.format(n);
+}
+
+/** "1.500.000 ₫" / "300000" → 1500000; null when there is no number. */
+export function parseVnd(s: string): number | null {
+  const digits = s.replace(/[^\d]/g, '');
+  return digits ? Number(digits) : null;
+}
+
+const STATUS: Record<string, string> = {
+  DRAFT: 'Bản nháp',
+  PUBLISHED: 'Đã xuất bản',
+  ON_SALE: 'Đang bán',
+  SOLD_OUT: 'Hết vé',
+  ENDED: 'Đã kết thúc',
+  CANCELLED: 'Đã huỷ',
+  SCHEDULED: 'Đã lên lịch',
+  ACTIVE: 'Đang bán',
+  PAUSED: 'Tạm dừng',
+  HIDDEN: 'Ẩn',
+};
+
+export function statusLabel(s: string): string {
+  return STATUS[s] ?? s;
+}
+
+const MISSING: Record<string, string> = {
+  SCHEDULED_SHOW: 'ít nhất một suất diễn',
+  ACTIVE_TICKET_TYPE: 'ít nhất một loại vé đang bán',
+  SALE_OPENS_AT: 'giờ mở bán',
+};
+
+const MESSAGES: Record<string, string> = {
+  UNAUTHENTICATED: 'Chưa đăng nhập với tư cách nhân viên.',
+  EVENT_NOT_FOUND: 'Không tìm thấy sự kiện.',
+  SHOW_NOT_FOUND: 'Không tìm thấy suất diễn.',
+  TICKET_TYPE_NOT_FOUND: 'Không tìm thấy loại vé.',
+  SLUG_TAKEN: 'Đường dẫn (slug) này đã được dùng.',
+  SLUG_FROZEN: 'Chỉ đổi được đường dẫn khi sự kiện còn là bản nháp.',
+  CODE_TAKEN: 'Mã loại vé đã có trong suất này.',
+  EVENT_NOT_EDITABLE: 'Sự kiện đã kết thúc hoặc đã huỷ, không sửa được.',
+  SHOW_NOT_EDITABLE: 'Suất diễn không còn ở trạng thái lên lịch.',
+  INVALID_STATE_TRANSITION: 'Không chuyển được sang trạng thái này.',
+  TICKET_TYPE_IN_USE: 'Loại vé đã có người giữ/mua hoặc đã mở bán: hãy tạm dừng thay vì xoá.',
+  UNSUPPORTED_MEDIA_TYPE: 'Yêu cầu không hợp lệ.',
+  BUSY: 'Hệ thống đang bận, thử lại sau giây lát.',
+};
+
+/** A Vietnamese explanation of an API (or network) error, with the details that matter. */
+export function errorMessage(e: unknown): string {
+  if (!(e instanceof ApiError)) return 'Mất kết nối tới máy chủ, thử lại.';
+  const d = e.details ?? {};
+  switch (e.code) {
+    case 'CAPACITY_BELOW_COMMITTED':
+      return `Sức chứa không được nhỏ hơn số vé đang giữ và đã bán (${String(d.committed)}).`;
+    case 'PUBLISH_PRECONDITION': {
+      const missing = Array.isArray(d.missing) ? (d.missing as string[]).map((m) => MISSING[m] ?? m) : [];
+      return `Chưa xuất bản được, còn thiếu: ${missing.join(', ')}.`;
+    }
+    case 'VALIDATION_FAILED': {
+      const issues = Array.isArray(d.issues) ? (d.issues as string[]) : [];
+      return issues.length ? `Dữ liệu chưa hợp lệ: ${issues.join('; ')}` : 'Dữ liệu chưa hợp lệ.';
+    }
+  }
+  return MESSAGES[e.code] ?? `Lỗi ${e.status}: ${e.code}`;
+}

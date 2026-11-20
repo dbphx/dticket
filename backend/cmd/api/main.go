@@ -9,6 +9,8 @@ import (
 	"flag"
 	"fmt"
 	"github.com/dticket/backend/internal/blocklist"
+	"github.com/dticket/backend/internal/catalogadmin"
+	"github.com/dticket/backend/internal/wr/adapters"
 	"log/slog"
 	"net"
 	"net/http"
@@ -151,7 +153,9 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	go apihealth.NewPublisher(apihealth.PublisherOptions{Redis: rdb, Recorder: health, PodID: apihealth.PodID(host, os.Getpid()), Log: log}).Run(pctx)
 
 	h := api.NewServer(api.Deps{Pool: pool, Redis: rdb, Log: log, Identity: id, Catalog: catalog.New(catalog.NewRepo(pool), log),
-		Orders: orders.New(auth, g).WithHealth(health)})
+		Orders: orders.New(auth, g).WithHealth(health),
+		// staff event management; mock staff auth (X-Dev-Staff) only in dev (LoadConfig), real = 401 until spec 04
+		Admin: catalogadmin.New(catalogadmin.NewRepo(pool), staffAuth(cfg.StaffAuthMode), log)})
 	if ln == nil {
 		if ln, err = net.Listen("tcp", ":"+strconv.Itoa(cfg.Port)); err != nil {
 			return err
@@ -213,4 +217,12 @@ func newGuardRedis(url string) (*redis.Client, error) {
 	}
 	guard.TuneRedisOptions(opt, guard.DefaultTuning().RedisTimeout)
 	return redis.NewClient(opt), nil
+}
+
+// staffAuth picks the admin staff authenticator (STAFF_AUTH_MODE, validated by api.LoadConfig).
+func staffAuth(mode string) adapters.StaffAuth {
+	if mode == "mock" {
+		return adapters.MockStaffAuth{}
+	}
+	return adapters.RealStaffAuth{}
 }

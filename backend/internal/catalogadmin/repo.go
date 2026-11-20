@@ -1,0 +1,307 @@
+package catalogadmin
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// Repo is the admin side of the catalog tables (spec 01 §1.2–§1.3, §5.3).
+type Repo struct{ pool *pgxpool.Pool }
+
+func NewRepo(pool *pgxpool.Pool) *Repo { return &Repo{pool: pool} }
+
+// pgxQ is a pool or a transaction.
+type pgxQ interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// TicketTypeView is one ticket type with its stock (GA counters; spec 01 §3.9).
+type TicketTypeView struct {
+	ID           string    `json:"id"`
+	ShowID       string    `json:"showId"`
+	SeqNo        int16     `json:"seqNo"`
+	Code         string    `json:"code"`
+	Name         string    `json:"name"`
+	Description  string    `json:"description"`
+	Price        int64     `json:"price"`
+	Mode         string    `json:"mode"`
+	Capacity     *int      `json:"capacity"`
+	Held         int       `json:"held"`
+	Sold         int       `json:"sold"`
+	Available    *int      `json:"available"`
+	MinPerOrder  int16     `json:"minPerOrder"`
+	MaxPerOrder  int16     `json:"maxPerOrder"`
+	SaleStartsAt time.Time `json:"saleStartsAt"`
+	SaleEndsAt   time.Time `json:"saleEndsAt"`
+	Status       string    `json:"status"`
+}
+
+type ShowView struct {
+	ID                    string           `json:"id"`
+	EventID               string           `json:"eventId"`
+	VenueID               string           `json:"venueId"`
+	VenueName             string           `json:"venueName"`
+	Name                  *string          `json:"name"`
+	StartsAt              time.Time        `json:"startsAt"`
+	EndsAt                time.Time        `json:"endsAt"`
+	Status                string           `json:"status"`
+	MaxTicketsPerCustomer *int             `json:"maxTicketsPerCustomer"`
+	RescheduledFrom       *time.Time       `json:"rescheduledFrom"`
+	TicketTypes           []TicketTypeView `json:"ticketTypes"`
+}
+
+type EventView struct {
+	ID                           string     `json:"id"`
+	Slug                         string     `json:"slug"`
+	Title                        string     `json:"title"`
+	TitleEn                      *string    `json:"titleEn"`
+	Summary                      string     `json:"summary"`
+	DescriptionHTML              string     `json:"descriptionHtml"`
+	CategoryID                   string     `json:"categoryId"`
+	Tags                         []string   `json:"tags"`
+	OrganizerName                string     `json:"organizerName"`
+	AgeMin                       *int16     `json:"ageMin"`
+	Status                       string     `json:"status"`
+	IsListed                     bool       `json:"isListed"`
+	SaleOpensAt                  *time.Time `json:"saleOpensAt"`
+	FirstShowAt                  *time.Time `json:"firstShowAt"`
+	LastShowEndsAt               *time.Time `json:"lastShowEndsAt"`
+	ProvinceCode                 *string    `json:"provinceCode"`
+	HoldTTLSeconds               int        `json:"holdTtlSeconds"`
+	MaxTicketsPerCustomerPerShow int        `json:"maxTicketsPerCustomerPerShow"`
+	PublishedAt                  *time.Time `json:"publishedAt"`
+	CancelledAt                  *time.Time `json:"cancelledAt"`
+	CancelReason                 *string    `json:"cancelReason"`
+	CreatedAt                    time.Time  `json:"createdAt"`
+	UpdatedAt                    time.Time  `json:"updatedAt"`
+	Shows                        []ShowView `json:"shows"`
+}
+
+type EventListItem struct {
+	ID          string     `json:"id"`
+	Slug        string     `json:"slug"`
+	Title       string     `json:"title"`
+	Status      string     `json:"status"`
+	SaleOpensAt *time.Time `json:"saleOpensAt"`
+	FirstShowAt *time.Time `json:"firstShowAt"`
+	ShowCount   int        `json:"showCount"`
+	Capacity    int64      `json:"capacity"`
+	Sold        int64      `json:"sold"`
+	UpdatedAt   time.Time  `json:"updatedAt"`
+}
+
+type Option struct {
+	ID           string  `json:"id"`
+	Name         string  `json:"name"`
+	ProvinceCode *string `json:"provinceCode,omitempty"`
+}
+
+var errNotFound = errors.New("not found")
+
+const eventCols = `id::text, slug, title, title_en, summary, description_html, category_id::text, tags, organizer_name, age_min,
+  status::text, is_listed, sale_opens_at, first_show_at, last_show_ends_at, province_code, hold_ttl_seconds,
+  max_tickets_per_customer_per_show, published_at, cancelled_at, cancel_reason, created_at, updated_at`
+
+func scanEvent(row pgx.Row) (EventView, error) {
+	var e EventView
+	err := row.Scan(&e.ID, &e.Slug, &e.Title, &e.TitleEn, &e.Summary, &e.DescriptionHTML, &e.CategoryID, &e.Tags,
+		&e.OrganizerName, &e.AgeMin, &e.Status, &e.IsListed, &e.SaleOpensAt, &e.FirstShowAt, &e.LastShowEndsAt,
+		&e.ProvinceCode, &e.HoldTTLSeconds, &e.MaxTicketsPerCustomerPerShow, &e.PublishedAt, &e.CancelledAt,
+		&e.CancelReason, &e.CreatedAt, &e.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return e, errNotFound
+	}
+	if e.Tags == nil {
+		e.Tags = []string{}
+	}
+	return e, err
+}
+
+const ttCols = `id::text, show_id::text, seq_no, code, name, description, price, mode::text, capacity, held_count, sold_count,
+  min_per_order, max_per_order, sale_starts_at, sale_ends_at, status`
+
+func scanTT(row pgx.Row) (TicketTypeView, error) {
+	var t TicketTypeView
+	err := row.Scan(&t.ID, &t.ShowID, &t.SeqNo, &t.Code, &t.Name, &t.Description, &t.Price, &t.Mode, &t.Capacity,
+		&t.Held, &t.Sold, &t.MinPerOrder, &t.MaxPerOrder, &t.SaleStartsAt, &t.SaleEndsAt, &t.Status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return t, errNotFound
+	}
+	if t.Capacity != nil {
+		a := *t.Capacity - t.Held - t.Sold
+		t.Available = &a
+	}
+	return t, err
+}
+
+const showCols = `s.id::text, s.event_id::text, s.venue_id::text, v.name, s.name, s.starts_at, s.ends_at, s.status::text,
+  s.max_tickets_per_customer, s.rescheduled_from`
+
+func scanShow(row pgx.Row) (ShowView, error) {
+	var s ShowView
+	err := row.Scan(&s.ID, &s.EventID, &s.VenueID, &s.VenueName, &s.Name, &s.StartsAt, &s.EndsAt, &s.Status,
+		&s.MaxTicketsPerCustomer, &s.RescheduledFrom)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return s, errNotFound
+	}
+	s.TicketTypes = []TicketTypeView{}
+	return s, err
+}
+
+// Event reads one event with its shows and ticket types.
+func (r *Repo) Event(ctx context.Context, db pgxQ, id string) (EventView, error) {
+	e, err := scanEvent(db.QueryRow(ctx, `SELECT `+eventCols+` FROM event WHERE id = $1`, id))
+	if err != nil {
+		return e, err
+	}
+	rows, err := db.Query(ctx, `SELECT `+showCols+` FROM show s JOIN venue v ON v.id = s.venue_id
+     WHERE s.event_id = $1 ORDER BY s.starts_at, s.id`, id)
+	if err != nil {
+		return e, err
+	}
+	e.Shows = []ShowView{}
+	idx := map[string]int{}
+	for rows.Next() {
+		s, err := scanShow(rows)
+		if err != nil {
+			rows.Close()
+			return e, err
+		}
+		idx[s.ID] = len(e.Shows)
+		e.Shows = append(e.Shows, s)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return e, err
+	}
+	trows, err := db.Query(ctx, `SELECT `+ttCols+` FROM ticket_type WHERE show_id IN (SELECT id FROM show WHERE event_id = $1)
+     ORDER BY show_id, sort_order, seq_no`, id)
+	if err != nil {
+		return e, err
+	}
+	defer trows.Close()
+	for trows.Next() {
+		t, err := scanTT(trows)
+		if err != nil {
+			return e, err
+		}
+		if i, ok := idx[t.ShowID]; ok {
+			e.Shows[i].TicketTypes = append(e.Shows[i].TicketTypes, t)
+		}
+	}
+	return e, trows.Err()
+}
+
+func (r *Repo) List(ctx context.Context, status *string) ([]EventListItem, error) {
+	rows, err := r.pool.Query(ctx, `SELECT e.id::text, e.slug, e.title, e.status::text, e.sale_opens_at, e.first_show_at,
+       (SELECT count(*) FROM show s WHERE s.event_id = e.id)::int,
+       coalesce((SELECT sum(tt.capacity) FROM ticket_type tt JOIN show s ON s.id = tt.show_id WHERE s.event_id = e.id), 0)::bigint,
+       coalesce((SELECT sum(tt.sold_count) FROM ticket_type tt JOIN show s ON s.id = tt.show_id WHERE s.event_id = e.id), 0)::bigint,
+       e.updated_at
+     FROM event e WHERE ($1::text IS NULL OR e.status::text = $1) ORDER BY e.updated_at DESC LIMIT 500`, status)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []EventListItem{}
+	for rows.Next() {
+		var x EventListItem
+		if err := rows.Scan(&x.ID, &x.Slug, &x.Title, &x.Status, &x.SaleOpensAt, &x.FirstShowAt, &x.ShowCount, &x.Capacity,
+			&x.Sold, &x.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, x)
+	}
+	return out, rows.Err()
+}
+
+func (r *Repo) Options(ctx context.Context) (cats, venues []Option, err error) {
+	cats, venues = []Option{}, []Option{}
+	rows, err := r.pool.Query(ctx, `SELECT id::text, name FROM category ORDER BY name`)
+	if err != nil {
+		return nil, nil, err
+	}
+	for rows.Next() {
+		var o Option
+		if err := rows.Scan(&o.ID, &o.Name); err != nil {
+			rows.Close()
+			return nil, nil, err
+		}
+		cats = append(cats, o)
+	}
+	rows.Close()
+	rows, err = r.pool.Query(ctx, `SELECT id::text, name, province_code FROM venue ORDER BY name`)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var o Option
+		if err := rows.Scan(&o.ID, &o.Name, &o.ProvinceCode); err != nil {
+			return nil, nil, err
+		}
+		venues = append(venues, o)
+	}
+	return cats, venues, rows.Err()
+}
+
+// tx runs fn in one transaction.
+func (r *Repo) tx(ctx context.Context, fn func(pgx.Tx) error) error {
+	t, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = t.Rollback(ctx) }()
+	if err := fn(t); err != nil {
+		return err
+	}
+	return t.Commit(ctx)
+}
+
+// lockEvent: SELECT … FOR UPDATE of the event (serialises admin writes of one event).
+func lockEvent(ctx context.Context, t pgx.Tx, id string) (status string, err error) {
+	err = t.QueryRow(ctx, `SELECT status::text FROM event WHERE id = $1 FOR UPDATE`, id).Scan(&status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", errNotFound
+	}
+	return status, err
+}
+
+// syncEventDates keeps first_show_at / last_show_ends_at / province_code in line with the scheduled shows.
+func syncEventDates(ctx context.Context, t pgx.Tx, eventID string) error {
+	_, err := t.Exec(ctx, `UPDATE event e SET
+       first_show_at = (SELECT min(starts_at) FROM show WHERE event_id = e.id AND status = 'SCHEDULED'),
+       last_show_ends_at = (SELECT max(ends_at) FROM show WHERE event_id = e.id AND status = 'SCHEDULED'),
+       province_code = (SELECT v.province_code FROM show s JOIN venue v ON v.id = s.venue_id
+                         WHERE s.event_id = e.id AND s.status = 'SCHEDULED' ORDER BY s.starts_at LIMIT 1),
+       updated_at = now()
+     WHERE e.id = $1`, eventID)
+	return err
+}
+
+func audit(ctx context.Context, t pgx.Tx, actor, action, target string, details any) error {
+	b, err := json.Marshal(details)
+	if err != nil {
+		return err
+	}
+	_, err = t.Exec(ctx, `INSERT INTO audit_log (id, actor, action, target, details) VALUES ($1,$2,$3,$4,$5)`,
+		uuid.NewString(), actor, action, target, string(b))
+	return err
+}
+
+func outbox(ctx context.Context, t pgx.Tx, aggregate, typ string, payload any) error {
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	_, err = t.Exec(ctx, `INSERT INTO outbox (id, aggregate, type, payload) VALUES ($1,$2,$3,$4)`,
+		uuid.NewString(), aggregate, typ, string(b))
+	return err
+}

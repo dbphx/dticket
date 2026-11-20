@@ -35,6 +35,10 @@ type Config struct {
 	TrustProxyHops  int
 	TrustProxyCIDRs []string
 
+	// StaffAuthMode: STAFF_AUTH_MODE for the admin catalog routes: "real" (default; spec 04 not built, so
+	// every staff request is 401) or "mock" (X-Dev-Staff: <uuid>, only when DevEnv).
+	StaffAuthMode string
+
 	LogLevel string // LOG_LEVEL
 	AppEnv   string // APP_ENV
 	// DevEnv: APP_ENV is development or test (and NODE_ENV is not production). Only then are the dev
@@ -117,6 +121,16 @@ func LoadConfig(env map[string]string) (Config, error) {
 	switch c.AppEnv {
 	case "development", "test":
 		c.DevEnv = get("NODE_ENV") != "production"
+	}
+	switch c.StaffAuthMode = get("STAFF_AUTH_MODE"); c.StaffAuthMode {
+	case "", "real":
+		c.StaffAuthMode = "real"
+	case "mock":
+		if !c.DevEnv {
+			return Config{}, fmt.Errorf("STAFF_AUTH_MODE=mock is only accepted with APP_ENV=development or test (APP_ENV=%q)", c.AppEnv)
+		}
+	default:
+		return Config{}, fmt.Errorf("STAFF_AUTH_MODE: unknown %q (mock | real)", c.StaffAuthMode)
 	}
 	c.IdentityDev = get("IDENTITY_DEV") == "1"
 	if c.IdentityDev && !c.DevEnv {

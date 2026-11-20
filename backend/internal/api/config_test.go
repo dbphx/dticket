@@ -123,3 +123,18 @@ func TestLoadConfigNoDevDefaultsWithoutDevEnv(t *testing.T) {
 		require.ErrorContains(t, err, "IDENTITY_PRIVATE_JWK", "NODE_ENV alone is not a dev env (APP_ENV=%q)", appEnv)
 	}
 }
+
+// Admin catalog (event management) authenticates staff: STAFF_AUTH_MODE=mock (X-Dev-Staff) only in a dev
+// environment; the default is real (spec 04 not built yet: every staff request is 401).
+func TestLoadConfigStaffAuthMode(t *testing.T) {
+	c, err := LoadConfig(testEnv)
+	require.NoError(t, err)
+	require.Equal(t, "real", c.StaffAuthMode)
+	c, err = LoadConfig(with(map[string]string{"STAFF_AUTH_MODE": "mock"}))
+	require.NoError(t, err)
+	require.Equal(t, "mock", c.StaffAuthMode)
+	_, err = LoadConfig(map[string]string{"APP_ENV": "production", "OTP_PEPPER": "p", "IDENTITY_PRIVATE_JWK": "{}", "OTP_MODE": "", "STAFF_AUTH_MODE": "mock"})
+	require.ErrorContains(t, err, "STAFF_AUTH_MODE=mock is only accepted with APP_ENV=development or test")
+	_, err = LoadConfig(with(map[string]string{"STAFF_AUTH_MODE": "nope"}))
+	require.ErrorContains(t, err, "STAFF_AUTH_MODE")
+}

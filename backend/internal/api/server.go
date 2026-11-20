@@ -29,6 +29,8 @@ type Deps struct {
 	Identity Module
 	Catalog  Module
 	Orders   Module
+	// Admin is the staff catalog API (internal/catalogadmin): events, shows, ticket types.
+	Admin Module
 }
 
 // NewServer returns the api router: /healthz, request logging, the JSON error renderer for 404/405,
@@ -50,7 +52,7 @@ func NewServer(d Deps) http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
-	for _, m := range []Module{d.Guard, d.Identity, d.Catalog, d.Orders} {
+	for _, m := range []Module{d.Guard, d.Identity, d.Catalog, d.Orders, d.Admin} {
 		if m != nil {
 			m.Mount(r)
 		}

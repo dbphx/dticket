@@ -1,0 +1,85 @@
+import { expect, test } from '@playwright/test';
+
+// Backoffice event management (apps/admin, api /v1/admin/*): a staff member creates an event, a show and a
+// GA ticket type, publishes it and opens the sale; the buyer site lists it with the price. Titles are user
+// input: the public page must show them as text.
+const p2 = (n: number) => String(n).padStart(2, '0');
+/** A datetime-local value in Vietnam time, `ms` from now. */
+function vn(ms: number): string {
+  const d = new Date(Date.now() + ms + 7 * 3600_000);
+  return `${d.getUTCFullYear()}-${p2(d.getUTCMonth() + 1)}-${p2(d.getUTCDate())}T${p2(d.getUTCHours())}:${p2(d.getUTCMinutes())}`;
+}
+
+test('backoffice: create, schedule, price, publish, open the sale; the public page shows it; cancel', async ({ page }) => {
+  const slug = `e2e-backoffice-${Date.now()}`;
+  const title = `E2E <b>Đêm nhạc</b> ${slug.slice(-6)}`;
+
+  await page.goto('/backoffice/');
+  await expect(page).toHaveURL(/#\/login$/);
+  await page.getByRole('button', { name: 'Dùng mã dev' }).click();
+  await page.getByRole('button', { name: 'Đăng nhập' }).click();
+  await expect(page.getByRole('heading', { name: 'Sự kiện của tôi' })).toBeVisible();
+
+  // 1. create the draft
+  await page.getByRole('link', { name: '+ Tạo sự kiện' }).click();
+  await page.getByLabel('Tên sự kiện').fill(title);
+  await page.getByLabel('Đường dẫn').fill(slug);
+  await page.getByLabel('Đơn vị tổ chức').fill('dticket e2e');
+  await page.getByLabel('Giờ mở bán (giờ Việt Nam)').fill(vn(3600_000));
+  await page.getByRole('button', { name: 'Tạo bản nháp' }).click();
+  await expect(page.locator('h1 [data-status]')).toHaveAttribute('data-status', 'DRAFT');
+
+  // publishing a draft without a show is refused, with the reason
+  await page.getByRole('button', { name: 'Xuất bản' }).click();
+  await expect(page.getByRole('alert')).toContainText('suất diễn');
+
+  // 2. a show and a GA ticket type
+  await page.getByRole('link', { name: '2. Thời gian & Loại vé' }).click();
+  await page.getByLabel('Bắt đầu (giờ VN)').fill(vn(7 * 86_400_000));
+  await page.getByLabel('Kết thúc (giờ VN)').fill(vn(7 * 86_400_000 + 3 * 3600_000));
+  await page.getByRole('button', { name: 'Thêm suất' }).click();
+  await expect(page.getByRole('status')).toContainText('Đã thêm suất diễn');
+  await page.getByLabel('Mã loại vé mới').fill('GA');
+  await page.getByLabel('Tên loại vé mới').fill('Vé đứng');
+  await page.getByLabel('Giá loại vé mới').fill('500000');
+  await page.getByLabel('Sức chứa loại vé mới').fill('200');
+  await page.getByRole('button', { name: 'Thêm loại vé' }).click();
+  const row = page.locator('tr[data-ticket-type="GA"]');
+  await expect(row).toBeVisible();
+  await expect(row).toContainText('500.000');
+
+  // capacity below what is held + sold is refused by the api (nothing held here: lower it, then restore)
+  await row.getByLabel('Sức chứa GA').fill('150');
+  await row.getByRole('button', { name: 'Lưu' }).click();
+  await expect(page.getByRole('status')).toContainText('Đã lưu loại vé GA');
+
+  // 3. publish, open the sale
+  await page.getByRole('button', { name: 'Xuất bản' }).click();
+  await expect(page.locator('h1 [data-status]')).toHaveAttribute('data-status', 'PUBLISHED');
+  await page.getByRole('button', { name: 'Mở bán ngay' }).click();
+  await expect(page.locator('h1 [data-status]')).toHaveAttribute('data-status', 'ON_SALE');
+
+  // the list shows it under "Đang bán"
+  await page.getByRole('link', { name: '← Sự kiện của tôi' }).click();
+  await page.getByRole('link', { name: 'Đang bán' }).click();
+  await expect(page.locator(`[data-event="${slug}"]`)).toBeVisible();
+
+  // buyer site: the title as text (no markup), the price
+  const pub = await page.context().newPage();
+  await pub.goto(`/events/${slug}`);
+  await expect(pub.getByText(title).first()).toBeVisible();
+  await expect(pub.locator('b', { hasText: 'Đêm nhạc' })).toHaveCount(0);
+  await expect(pub.locator('body')).toContainText('500.000');
+  await pub.close();
+
+  // cancel (keeps the shared dev catalog clean: cancelled events are not listed)
+  await page.locator(`[data-event="${slug}"]`).getByRole('link', { name: 'Quản lý' }).click();
+  await page.getByRole('button', { name: 'Huỷ sự kiện…' }).click();
+  await page.getByPlaceholder('Lý do huỷ').fill('e2e dọn dẹp');
+  await page.getByRole('button', { name: 'Xác nhận huỷ' }).click();
+  await expect(page.locator('h1 [data-status]')).toHaveAttribute('data-status', 'CANCELLED');
+});
+
+test('backoffice: without staff sign-in the admin api answers 401', async ({ request }) => {
+  expect((await request.get('/v1/admin/events')).status()).toBe(401);
+});
