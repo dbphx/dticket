@@ -2,6 +2,8 @@
 // docker compose, and pausing the controller process.
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { expect, type Page } from '@playwright/test';
 
@@ -19,6 +21,7 @@ async function admin<T>(method: string, path: string, body?: unknown): Promise<T
     method,
     headers: { 'x-dev-staff': STAFF_ID, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
     body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(30_000), // never hang a test on a dead upstream (chaos suite)
   });
   const text = await r.text();
   if (!r.ok) throw new Error(`admin ${method} ${path} → ${r.status} ${text}`);
@@ -91,10 +94,26 @@ export async function apiJoin(accessToken: string): Promise<{ seq: number | null
   return (await r.json()) as { seq: number | null; status: string };
 }
 
+/**
+ * `docker compose` arguments for the stack under test. `E2E_COMPOSE_PROJECT` (e.g. `dticket-full`, the
+ * `pnpm full:up` stack) adds `-p <project> --profile full`; unset, it is the `pnpm dev` compose project.
+ */
+export function composeArgs(...args: string[]): string[] {
+  const project = process.env.E2E_COMPOSE_PROJECT;
+  return ['compose', ...(project ? ['-p', project, '--profile', 'full'] : []), ...args];
+}
+
+/** The environment for docker commands: DOCKER_HOST as given, else OrbStack's socket when it exists. */
+export function dockerEnv(): NodeJS.ProcessEnv {
+  if (process.env.DOCKER_HOST) return process.env;
+  const orb = `${homedir()}/.orbstack/run/docker.sock`;
+  return existsSync(orb) ? { ...process.env, DOCKER_HOST: `unix://${orb}` } : process.env;
+}
+
 /** Ruling 11: `docker compose exec -T redis redis-cli FLUSHALL`, DOCKER_HOST passed through. */
 export function redisFlushAll(): void {
-  const out = execFileSync('docker', ['compose', 'exec', '-T', 'redis', 'redis-cli', 'FLUSHALL'], {
-    cwd: REPO_ROOT, env: process.env, encoding: 'utf8', timeout: 30_000,
+  const out = execFileSync('docker', composeArgs('exec', '-T', 'redis', 'redis-cli', 'FLUSHALL'), {
+    cwd: REPO_ROOT, env: dockerEnv(), encoding: 'utf8', timeout: 30_000,
   });
   if (!out.includes('OK')) throw new Error(`FLUSHALL: ${out}`);
 }

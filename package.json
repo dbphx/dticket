@@ -25,6 +25,7 @@
     "dev:order-paid": "tsx --env-file-if-exists=.env.example --env-file-if-exists=.env --env-file-if-exists=.env.local tools/dev/order-paid.ts",
     "dev:seed-session": "tsx --env-file-if-exists=.env.example --env-file-if-exists=.env --env-file-if-exists=.env.local tools/dev/seed-session.ts",
     "e2e": "pnpm pages:build && playwright test",
+    "e2e:chaos": "E2E_CHAOS=1 E2E_COMPOSE_PROJECT=dticket-full playwright test --project chaos",
     "load": "bash tools/loadtest/wr/run-scenario.sh",
     "load:stack": "bash tools/loadtest/wr/run-stack.sh",
     "load:stop": "bash tools/loadtest/wr/stop-stack.sh"

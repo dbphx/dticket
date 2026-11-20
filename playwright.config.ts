@@ -20,5 +20,10 @@ export default defineConfig({
   projects: [
     { name: 'waiting', testDir: 'apps/waiting-page/e2e', use: { ...devices['Desktop Chrome'], locale: 'vi-VN' } },
     { name: 'web', testDir: 'apps/web/e2e', use: { ...devices['Desktop Chrome'], locale: 'vi-VN' } },
+    // Chaos suite (e2e/chaos/README.md): kills, pauses and floods the `pnpm full:up` stack. Opt-in only
+    // (`pnpm e2e:chaos` sets E2E_CHAOS=1), never part of `pnpm e2e`.
+    ...(process.env.E2E_CHAOS === '1'
+      ? [{ name: 'chaos', testDir: 'e2e/chaos', timeout: 20 * 60_000, use: { ...devices['Desktop Chrome'], locale: 'vi-VN' } }]
+      : []),
   ],
 });
