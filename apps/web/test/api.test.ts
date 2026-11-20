@@ -161,4 +161,16 @@ describe('Api', () => {
     expect(f.calls[0]!.url).toBe('/v1/auth/logout');
     expect(s.getItem(ACCESS_KEY)).toBeNull();
   });
+
+  // the api takes the cookie-bearing auth POSTs as application/json only (login CSRF, 415 otherwise)
+  it('refresh and logout send a JSON body', async () => {
+    const f = fake(json(200, { accessToken: 't' }), json(204, undefined));
+    const api = new Api({ storage: memoryStorage(), fetch: f.fn });
+    await api.refresh();
+    await api.logout();
+    for (const c of f.calls) {
+      expect(hdr(c, 'content-type')).toBe('application/json');
+      expect(c.init.body).toBe('{}');
+    }
+  });
 });

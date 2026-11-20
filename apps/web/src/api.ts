@@ -1,6 +1,7 @@
 // Client for the dticket api on the same origin (nginx :8080 → api /v1/). The access token lives in this
 // tab's sessionStorage under the waiting page's key; the refresh token is the HttpOnly dt_rt cookie
-// (Path=/v1/auth), so a 401 is answered by one POST /v1/auth/refresh and one retry.
+// (Path=/v1/auth), so a 401 is answered by one POST /v1/auth/refresh and one retry. The auth POSTs always
+// carry a JSON body: the api refuses any other Content-Type there (415, login CSRF).
 import { sdel, sget, sset } from './storage.js';
 
 /** Same key as apps/waiting-page/src/session.ts ACCESS_KEY: the waiting page reads the token from here. */
@@ -69,7 +70,7 @@ export class Api {
   refresh(): Promise<boolean> {
     this.inflight ??= (async () => {
       try {
-        const r = await this.send('POST', '/v1/auth/refresh', {});
+        const r = await this.send('POST', '/v1/auth/refresh', { body: {} });
         const t = (r.data as LoginAnswer | null)?.accessToken;
         if (!t) return false;
         this.setToken(t);
@@ -101,7 +102,7 @@ export class Api {
 
   async logout(): Promise<void> {
     try {
-      await this.send('POST', '/v1/auth/logout', {});
+      await this.send('POST', '/v1/auth/logout', { body: {} });
     } catch {
       // the local token goes anyway
     }
