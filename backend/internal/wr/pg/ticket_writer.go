@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -158,6 +160,8 @@ func (w *TicketWriter) doFlush(ctx context.Context) error {
 		for _, b := range m {
 			items = append(items, b)
 		}
+		// I5: chunks in customer_id order (UpsertTicketsSync sorts within a chunk too)
+		slices.SortFunc(items, func(a, b buffered) int { return strings.Compare(a.row.CustomerID, b.row.CustomerID) })
 		for i := 0; i < len(items); i += ticketChunk {
 			if firstErr != nil {
 				w.restore(sessionID, items[i:])

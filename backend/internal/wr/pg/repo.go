@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"iter"
 	"net/netip"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -362,6 +364,8 @@ func (r *Repo) AssignOpenSeqs(ctx context.Context, sessionID string, rows []SeqA
 	if len(rows) == 0 {
 		return map[string]struct{}{}, nil
 	}
+	rows = slices.Clone(rows)
+	slices.SortFunc(rows, func(a, b SeqAssign) int { return strings.Compare(a.CID, b.CID) }) // I5: one lock order
 	cids := make([]string, len(rows))
 	seqs := make([]int64, len(rows))
 	for i, x := range rows {
@@ -409,6 +413,8 @@ func (r *Repo) RevertTickets(ctx context.Context, sessionID string, rows []Ticke
 	if len(rows) == 0 {
 		return nil
 	}
+	rows = slices.Clone(rows)
+	slices.SortFunc(rows, func(a, b TicketRevert) int { return strings.Compare(a.CID, b.CID) }) // I5
 	cids := make([]string, len(rows))
 	sts := make([]string, len(rows))
 	seqs := make([]*int64, len(rows))
@@ -596,10 +602,15 @@ func (r *Repo) TicketsForRestore(ctx context.Context, sessionID string) iter.Seq
 // never turned back into PRE (a late PRE snapshot from the writer must not undo the opening's seq). Other
 // seq -> null updates (e.g. ABANDONED after a crash between the opening's PG and Redis writes) apply.
 // A row without client_ip / device_hash (the controller's Redis→PG reconcile) keeps the stored ones.
+// An identical row (same stamp and content, as the reconcile re-sends what the writer wrote) is not
+// rewritten (I4). Rows are written in customer_id order, so concurrent upserts of overlapping rows (two
+// writers, writer and reconcile) lock in one order and never deadlock (I5).
 func (r *Repo) UpsertTicketsSync(ctx context.Context, sessionID string, rows []TicketRow) error {
 	if len(rows) == 0 {
 		return nil
 	}
+	rows = slices.Clone(rows)
+	slices.SortFunc(rows, func(a, b TicketRow) int { return strings.Compare(a.CustomerID, b.CustomerID) })
 	n := len(rows)
 	cids, status := make([]string, n), make([]string, n)
 	seqs, firsts := make([]*int64, n), make([]*int64, n)
@@ -621,7 +632,12 @@ func (r *Repo) UpsertTicketsSync(ctx context.Context, sessionID string, rows []T
          client_ip = COALESCE(EXCLUDED.client_ip, waiting_room_ticket.client_ip),
          device_hash = COALESCE(EXCLUDED.device_hash, waiting_room_ticket.device_hash)
        WHERE waiting_room_ticket.updated_at <= EXCLUDED.updated_at
-         AND NOT (EXCLUDED.status = 'PRE' AND waiting_room_ticket.seq IS NOT NULL)`,
+         AND NOT (EXCLUDED.status = 'PRE' AND waiting_room_ticket.seq IS NOT NULL)
+         AND (waiting_room_ticket.updated_at < EXCLUDED.updated_at
+           OR (waiting_room_ticket.seq, waiting_room_ticket.status, waiting_room_ticket.first_try_at_clock)
+              IS DISTINCT FROM (EXCLUDED.seq, EXCLUDED.status, EXCLUDED.first_try_at_clock)
+           OR (EXCLUDED.client_ip IS NOT NULL AND waiting_room_ticket.client_ip IS DISTINCT FROM EXCLUDED.client_ip)
+           OR (EXCLUDED.device_hash IS NOT NULL AND waiting_room_ticket.device_hash IS DISTINCT FROM EXCLUDED.device_hash))`,
 		sessionID, cids, seqs, status, firsts, joined, updated, ips, devs)
 	return err
 }

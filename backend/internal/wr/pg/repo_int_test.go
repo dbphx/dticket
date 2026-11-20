@@ -3,6 +3,7 @@
 package pg
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -153,6 +154,77 @@ func TestTickets(t *testing.T) {
 		require.Equal(t, core.EntryAbandoned, got.Status)
 		require.Equal(t, &ip, got.ClientIP)
 		require.Equal(t, &dev, got.DeviceHash)
+	})
+
+	// I4: the reconcile re-sends rows the writer already wrote (same stamp, same content): no new tuple
+	t.Run("an identical row is not rewritten; a missing ip / device is still filled in", func(t *testing.T) {
+		e := top.reset(t)
+		t0 := time.Now().UTC()
+		bare := ticket(func(r *TicketRow) { r.Status = "WAITING"; r.UpdatedAt = t0; r.ClientIP = nil; r.DeviceHash = nil })
+		require.NoError(t, e.repo.UpsertTicketsSync(ctx, e.sid, []TicketRow{bare}))
+		xmin := func() string {
+			var x string
+			require.NoError(t, e.pool.QueryRow(ctx, `SELECT xmin::text FROM waiting_room_ticket WHERE customer_id = $1`, bare.CustomerID).Scan(&x))
+			return x
+		}
+		x0 := xmin()
+		require.NoError(t, e.repo.UpsertTicketsSync(ctx, e.sid, []TicketRow{bare}))
+		require.Equal(t, x0, xmin(), "identical row: no update")
+		// the writer's row (same stamp) brings the ip the reconcile did not have
+		ip := "198.51.100.9"
+		withIP := bare
+		withIP.ClientIP = &ip
+		require.NoError(t, e.repo.UpsertTicketsSync(ctx, e.sid, []TicketRow{withIP}))
+		got, err := e.repo.Ticket(ctx, e.sid, bare.CustomerID)
+		require.NoError(t, err)
+		require.Equal(t, &ip, got.ClientIP)
+		x1 := xmin()
+		require.NotEqual(t, x0, x1)
+		// a newer stamp with the same content still moves updated_at
+		newer := withIP
+		newer.UpdatedAt = ms(t0, 1000)
+		require.NoError(t, e.repo.UpsertTicketsSync(ctx, e.sid, []TicketRow{newer}))
+		got, _ = e.repo.Ticket(ctx, e.sid, bare.CustomerID)
+		require.Equal(t, newer.UpdatedAt.UnixMilli(), got.UpdatedAt.UnixMilli())
+	})
+
+	// I5: the writer (map order) and the reconcile (feed order) upsert overlapping rows; without one lock
+	// order PG aborts one of them with 40P01
+	t.Run("concurrent upserts of the same rows in opposite orders never deadlock", func(t *testing.T) {
+		e := top.reset(t)
+		t0 := time.Now().UTC()
+		const n = 300
+		rows := make([]TicketRow, n)
+		for i := range rows {
+			rows[i] = ticket(func(r *TicketRow) { r.Status = "WAITING"; r.UpdatedAt = t0 })
+		}
+		rev := make([]TicketRow, n)
+		for i := range rows {
+			rev[n-1-i] = rows[i]
+		}
+		var wg sync.WaitGroup
+		errs := make(chan error, 80)
+		for g, order := range [][]TicketRow{rows, rev} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for round := range 40 {
+					batch := make([]TicketRow, n)
+					for i, r := range order {
+						r.UpdatedAt = ms(t0, int64(round*2+g+1))
+						batch[i] = r
+					}
+					if err := e.repo.UpsertTicketsSync(ctx, e.sid, batch); err != nil {
+						errs <- err
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			require.NoError(t, err)
+		}
 	})
 
 	t.Run("never turns a numbered row back into a PRE/null-seq row, even if newer", func(t *testing.T) {
