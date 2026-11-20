@@ -464,6 +464,56 @@ func TestAdmin(t *testing.T) {
 		}
 	})
 
+	// round 3: blocking a customer takes effect at once (the access token says blocked=false for up to
+	// 15 min): customer.status locked, identity sessions revoked (no refresh), and in the live session the
+	// customer revocation (rvc + waiting_room_revocation) so the queue and the guard refuse now
+	run("block customer: locked in PG, sessions revoked, revoked in the live session, queue refuses at once", func(t *testing.T, a *app) {
+		s := a.create(t, nil)
+		id := sid(s)
+		ep := int64(s["epoch"].(float64))
+		e.setState(t, id, "ACTIVE")
+		e.setCfg(t, func(c *store.WrCfg) { c.SessionID, c.State, c.Epoch = id, core.StateActive, ep }, 1_000_000)
+		x := liveAdmitted(t, id)
+		_, err := e.pool.Exec(bg, `INSERT INTO customer (id, email) VALUES ($1, $2)`, x.cid, x.cid+"@x.vn")
+		require.NoError(t, err)
+		_, err = e.pool.Exec(bg, `INSERT INTO session (subject_type, subject_id, family_id, refresh_token_hash, auth_method, expires_at, absolute_expires_at)
+			VALUES ('customer', $1, gen_random_uuid(), decode(md5(random()::text), 'hex'), 'otp_email', now() + interval '1 day', now() + interval '30 days')`, x.cid)
+		require.NoError(t, err)
+
+		r := a.api("POST", "/admin/v1/waiting-room/customers/"+x.cid+"/block", map[string]any{"reason": "chargeback fraud"})
+		require.Equal(t, 200, r.code, string(r.body))
+		require.Equal(t, true, r.json(t)["locked"])
+		require.Equal(t, id, r.json(t)["sessionId"])
+
+		var status string
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT status FROM customer WHERE id = $1`, x.cid).Scan(&status))
+		require.Equal(t, "locked", status)
+		var open int
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT count(*)::int FROM session WHERE subject_id = $1 AND revoked_at IS NULL`, x.cid).Scan(&open))
+		require.Zero(t, open)
+		require.EqualValues(t, 1, e.rdb.Exists(bg, e.k.RvCid(x.cid)).Val())
+		require.Len(t, e.audits(t, "CUSTOMER_BLOCK"), 1)
+		// the still-valid access token (blocked=false) is refused at once
+		ticket := e.ticketFor(t, x.cid, i64(3), ticketOver{ep: &ep})
+		j := a.join(x.auth, map[string]any{"turnstileToken": "pass", "existingTicket": ticket})
+		require.Equal(t, 403, j.code)
+		require.Equal(t, "WR_REVOKED", j.errCode(t))
+		// idempotent
+		require.Equal(t, 200, a.api("POST", "/admin/v1/waiting-room/customers/"+x.cid+"/block", map[string]any{"reason": "again"}).code)
+	})
+
+	run("block customer validates: unknown 404, bad id / reason 400, no staff 401", func(t *testing.T, a *app) {
+		u := "/admin/v1/waiting-room/customers/"
+		require.Equal(t, 404, a.api("POST", u+uuid.NewString()+"/block", map[string]any{"reason": "r"}).code)
+		require.Equal(t, 400, a.api("POST", u+"nope/block", map[string]any{"reason": "r"}).code)
+		cid := uuid.NewString()
+		_, err := e.pool.Exec(bg, `INSERT INTO customer (id, email) VALUES ($1, $2)`, cid, cid+"@x.vn")
+		require.NoError(t, err)
+		require.Equal(t, 400, a.api("POST", u+cid+"/block", map[string]any{}).code)
+		require.Equal(t, 400, a.api("POST", u+cid+"/block", map[string]any{"reason": "a\x00b"}).code)
+		require.Equal(t, 401, a.do("POST", u+cid+"/block", map[string]any{"reason": "r"}, nil).code)
+	})
+
 	run("revoke validates the body and the session", func(t *testing.T, a *app) {
 		id := sid(a.create(t, nil))
 		u := adminBase + "/" + id + "/revoke"

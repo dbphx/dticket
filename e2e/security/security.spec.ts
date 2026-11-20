@@ -1034,24 +1034,23 @@ test('SEC-19c request bodies on the queue: oversized, malformed, wrong types →
 });
 
 test('SEC-19d NUL byte in an OTP email destination → 4xx, never 500', async () => {
-  // BUG SEC-B1 (security-report.md): NormalizeDestination accepts U+0000 inside an email address (emailRe is
-  // [^\s@]+@[^\s@]+\.[^\s@]+), so the INSERT of destination_masked ("a***@b\x00.com") fails in Postgres with
-  // SQLSTATE 22021 and the api answers 500 INTERNAL. The rate-limit hit is recorded before the INSERT.
-  test.fail();
+  // Was bug SEC-B1 (fixed: identity.NormalizeDestination refuses control characters and invalid UTF-8 before
+  // any rate limit or write): U+0000 in the address failed the PG INSERT (22021) → 500, after a limit hit.
   await clearOtpIpLimit();
-  for (const d of ['a@b\u0000.com', 'a@b.com\u0000', 'a\u0000b@c.com']) {
+  for (const d of ['a@b\u0000.com', 'a@b.com\u0000', 'a\u0000b@c.com', 'a\u0001b@c.com']) {
     const r = await otpRequest(d, 'email');
     expect(r.status, `${JSON.stringify(d)}: ${r.text}`).toBe(400);
   }
 });
 
 test('SEC-19e NUL byte in an admin message → 400, never 500', async () => {
-  // BUG SEC-B2 (security-report.md): the admin schema accepts U+0000 in messageVi / messageEn (and other free
-  // text), and the INSERT into waiting_room_session fails in Postgres (SQLSTATE 22021) → 500 INTERNAL.
-  test.fail();
+  // Was bug SEC-B2 (fixed: internal/wr/admin refuses U+0000 / invalid UTF-8 in every free-text field and
+  // flag filter): the INSERT into waiting_room_session failed in Postgres (22021) → 500 INTERNAL.
   await endLiveSessions();
   const now = Date.now();
-  const r = await admin('POST', '', { opensAt: now + 600_000, prequeueAt: now + 300_000, messageVi: 'a\u0000b' });
-  expect(r.status, r.text).toBe(400);
+  for (const body of [{ messageVi: 'a\u0000b' }, { messageEn: '\u0000' }]) {
+    const r = await admin('POST', '', { opensAt: now + 600_000, prequeueAt: now + 300_000, ...body });
+    expect(r.status, r.text).toBe(400);
+  }
 });
 

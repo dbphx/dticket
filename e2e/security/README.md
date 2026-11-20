@@ -67,8 +67,8 @@ not behind the edge), `runImage()` (`docker run --network none` of a stack image
 | SEC-19a | SQL-ish / oversized / wrong-type OTP destinations, malformed JSON, odd slugs and query strings, SQL-ish admin ids | 4xx (or 200 for a harmless valid email), never 500; table counts unchanged | pass |
 | SEC-19b | `X-Device-Hash`: SQL-ish, invalid UTF-8 (FF FE C3 28), lone continuation bytes, 6 KB, blank, JSON; 10 KB | 200, stored literally (latin1-decoded, truncated to 128, blank → NULL), the writer batch with honest buyers lands; 10 KB → nginx 4xx | pass |
 | SEC-19c | join / redeem bodies: 2 MB, invalid JSON, two values, XML, array, 5 000-deep nesting, NUL in a string | 4xx, never 500 | pass |
-| SEC-19d | NUL byte inside an OTP email destination | 400 | **expected-fail (bug SEC-B1: 500)** |
-| SEC-19e | NUL byte in an admin session message | 400 | **expected-fail (bug SEC-B2: 500)** |
+| SEC-19d | NUL / control byte inside an OTP email destination | 400 | pass (was bug SEC-B1: 500) |
+| SEC-19e | NUL byte in an admin session message (vi, en) | 400 | pass (was bug SEC-B2: 500) |
 
 Bugs and evidence: `.superpowers/sdd/2026-11-18-go-api-web/security-report.md`.
 

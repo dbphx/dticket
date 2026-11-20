@@ -91,6 +91,7 @@ type Repo interface {
 	ApplyAdminTransition(ctx context.Context, c pg.Querier, t pg.AdminTransition) (*pg.SessionRow, error)
 	Audit(ctx context.Context, actor, action, target string, details any, c pg.Querier) error
 	Revoke(ctx context.Context, sessionID string, customerIDs []string, reason, by string, audit *pg.Audit) ([]pg.RevokedAdmission, error)
+	LockCustomer(ctx context.Context, c pg.Querier, customerID string) (bool, error)
 	Flags(ctx context.Context, sessionID string, f pg.FlagFilter, priorityScore int) ([]pg.ScoredFlag, error)
 	OpenFlagCount(ctx context.Context, sessionID string) (int, error)
 	LockFlag(ctx context.Context, c pg.Querier, flagID, sessionID string) (*string, error)
@@ -552,6 +553,65 @@ func (s *Service) Revoke(ctx context.Context, id string, body map[string]any, st
 	}
 	s.log.Warn("customers revoked", "sessionId", id, "n", len(cids), "staffId", staffID)
 	return RevokeResult{Revoked: len(cids), Admissions: len(rows)}, nil
+}
+
+// ---------- block a customer (round 3) ----------
+
+// BlockResult is POST /admin/v1/waiting-room/customers/{cid}/block.
+type BlockResult struct {
+	CustomerID string  `json:"customerId"`
+	Locked     bool    `json:"locked"`
+	SessionID  *string `json:"sessionId"` // the live session the customer was revoked in; null = none running
+	Admissions int     `json:"admissions"`
+}
+
+// BlockCustomer locks the account at once instead of waiting for its access token to expire (≤ 15 min,
+// the token says blocked=false until then): customer.status = 'locked' and its identity sessions revoked
+// (one PG transaction, audited CUSTOMER_BLOCK), then, in the session Redis is running, the customer
+// revocation (waiting_room_revocation + rvc:{cid} / rv:{jti}, the same as Revoke) so the queue and the
+// guard refuse the next request. Identity itself has no lock action yet; this is the operator's.
+func (s *Service) BlockCustomer(ctx context.Context, cid string, body map[string]any, staffID string) (BlockResult, error) {
+	var is issues
+	if !IsUUID(cid) {
+		is.add("customerId", "Invalid uuid")
+	}
+	rv, present := field(body, "reason")
+	reason, _ := reasonField(&is, "reason", rv, present)
+	strictKeys(&is, body, []string{"reason"})
+	if len(is) > 0 {
+		return BlockResult{}, issuesErr(is)
+	}
+	cid = strings.ToLower(cid)
+	pctx, cancel := s.pgCtx(ctx)
+	err := s.repo.Tx(pctx, func(q pg.Querier) error {
+		ok, err := s.repo.LockCustomer(pctx, q, cid)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return notFound()
+		}
+		return s.repo.Audit(pctx, staffID, "CUSTOMER_BLOCK", cid, map[string]any{"reason": reason}, q)
+	})
+	cancel()
+	if err != nil {
+		return BlockResult{}, err
+	}
+	out := BlockResult{CustomerID: cid, Locked: true}
+	cfg, err := s.store.ReadCfg(ctx)
+	if err != nil {
+		return BlockResult{}, err
+	}
+	if cfg != nil && cfg.SessionID != "" && cfg.State != core.StateOff {
+		r, err := s.Revoke(ctx, cfg.SessionID, map[string]any{"customerIds": []any{cid}, "reason": reason}, staffID)
+		if err != nil {
+			return BlockResult{}, err
+		}
+		sid := cfg.SessionID
+		out.SessionID, out.Admissions = &sid, r.Admissions
+	}
+	s.log.Warn("customer blocked", "customerId", cid, "staffId", staffID)
+	return out, nil
 }
 
 // ---------- live (§10.1) ----------

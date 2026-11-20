@@ -270,3 +270,20 @@ func (r *Repo) Report(ctx context.Context, sessionID string, events []string) (*
 	}
 	return &out, nil
 }
+
+// LockCustomer locks a customer account (customer.status = 'locked', which identity mints into the access
+// token as blocked=true) and revokes its live identity sessions (no refresh). false = no such customer
+// (or deleted). Idempotent.
+func (r *Repo) LockCustomer(ctx context.Context, c Querier, customerID string) (bool, error) {
+	tag, err := c.Exec(ctx, `UPDATE customer SET status = 'locked', updated_at = now()
+       WHERE id = $1 AND status IN ('active', 'locked')`, customerID)
+	if err != nil {
+		return false, err
+	}
+	if tag.RowsAffected() == 0 {
+		return false, nil
+	}
+	_, err = c.Exec(ctx, `UPDATE session SET revoked_at = now(), revoke_reason = 'admin', updated_at = now()
+       WHERE subject_type = 'customer' AND subject_id = $1 AND revoked_at IS NULL`, customerID)
+	return err == nil, err
+}
