@@ -3,6 +3,7 @@ package adapters
 import (
 	"errors"
 	"fmt"
+	"github.com/dticket/backend/internal/platform"
 	"strings"
 )
 
@@ -29,19 +30,12 @@ func modeOf(env map[string]string, k string) (string, error) {
 	return v, nil
 }
 
-func normEnv(v string) string { return strings.ToLower(strings.TrimSpace(v)) }
-
-// IsDevelopment: APP_ENV is explicitly development or test (trimmed, any case) and NODE_ENV is not
-// production.
-func IsDevelopment(env map[string]string) bool {
-	app := normEnv(env["APP_ENV"])
-	return (app == "development" || app == "test") && normEnv(env["NODE_ENV"]) != "production"
-}
+// IsDevelopment / IsProduction: the shared switch (platform.IsDevelopment), kept here for the queue's callers.
+func IsDevelopment(env map[string]string) bool { return platform.IsDevelopment(env) }
 
 // IsProduction is the production switch for every production-only check of the queue (mock adapters,
-// INTERNAL_TOKEN, admin routes default, /internal/dev/*, the dev events file): fail closed, anything that
-// is not explicitly development / test (unset, unknown, "prod", NODE_ENV=production) is production.
-func IsProduction(env map[string]string) bool { return !IsDevelopment(env) }
+// INTERNAL_TOKEN, admin routes default, /internal/dev/*, the dev events file): fail closed.
+func IsProduction(env map[string]string) bool { return platform.IsProduction(env) }
 
 // New picks the mock or real implementation of each adapter by *_MODE env. Defaults to mock. Mock modes
 // are accepted only with APP_ENV=development or test; in production (IsProduction) every mode must be set

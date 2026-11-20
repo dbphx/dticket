@@ -141,9 +141,14 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	id := identity.New(identity.Options{Pool: pool, Redis: irdb, Log: log, Signer: signer, Pepper: cfg.OtpPepper,
 		Dev: cfg.IdentityDev, CookieInsecure: cfg.CookieInsecure, OtpMode: cfg.OtpMode, TrustProxy: tp})
 	// buyer access tokens are this process's own: verified against the in-process key, no JWKS fetch
+	// an admin block holds at once (Redis marker, identity client: short timeouts, no retry) and survives a
+	// Redis data loss (the locked set from PG, refreshed every 2 s; round 5 I5)
+	blocked := blocklist.New(blocklist.Options{Redis: irdb, Pool: pool, Log: log})
+	bctx, stopBlocked := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopBlocked()
+	go blocked.Run(bctx)
 	auth := api.NewBuyerAuth(api.BuyerAuthOptions{Issuer: cfg.IdentityIssuer, Audience: cfg.IdentityAudience, Keys: id.Keys, Log: log,
-		// round 4 I2: an admin block holds at once (the identity client: short timeouts, no retry; PG fallback)
-		Blocked: blocklist.New(blocklist.Options{Redis: irdb, Pool: pool}).Blocked})
+		Blocked: blocked.Blocked})
 
 	// B2 (chaos CH-09): the order route's health feeds the auto-brake (spec 06 §6.4) through Redis
 	health := apihealth.NewRecorder(nil)

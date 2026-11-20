@@ -138,3 +138,14 @@ func TestLoadConfigStaffAuthMode(t *testing.T) {
 	_, err = LoadConfig(with(map[string]string{"STAFF_AUTH_MODE": "nope"}))
 	require.ErrorContains(t, err, "STAFF_AUTH_MODE")
 }
+
+// Round 5 / M2: the api reads the same normalised switch as the queue (platform.IsDevelopment).
+func TestLoadConfigSharedProductionSwitch(t *testing.T) {
+	c, err := LoadConfig(map[string]string{"APP_ENV": " Development ", "IDENTITY_DEV": "1"})
+	require.NoError(t, err)
+	require.True(t, c.DevEnv)
+	_, err = LoadConfig(map[string]string{"APP_ENV": "TEST", "STAFF_AUTH_MODE": "mock"})
+	require.NoError(t, err)
+	_, err = LoadConfig(map[string]string{"APP_ENV": "development", "NODE_ENV": "Production", "IDENTITY_DEV": "1"})
+	require.ErrorContains(t, err, "IDENTITY_DEV=1 is only accepted")
+}

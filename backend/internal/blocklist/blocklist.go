@@ -1,11 +1,18 @@
-// Package blocklist is the customer block marker shared by the api (BuyerAuth), identity and the queue
-// (round 4 I2). PG customer.status = 'locked' is the source of truth; the Redis key id:blocked:{cid} (no TTL)
-// is the fast path every request reads. The admin block / unblock endpoints write both.
+// Package blocklist is the customer block check shared by the api (BuyerAuth) and the queue (join, redeem,
+// /me). PG customer.status = 'locked' is the source of truth:
+//   - each process keeps the set of locked customers in memory, refreshed from PG every RefreshEvery
+//     (Run; the set is small), so a lost Redis key (FLUSHALL, failover, restart without AOF) never
+//     unblocks anyone (round 5 I5);
+//   - the Redis key id:blocked:{cid} (no TTL), written by the admin block, makes a block effective in every
+//     process within CacheTTL, before the next refresh;
+//   - with Redis down the check reads PG directly.
 package blocklist
 
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,6 +27,9 @@ const KeyPrefix = "id:blocked:"
 
 // CacheTTL bounds how long a decision is reused in process.
 const CacheTTL = time.Second
+
+// RefreshEvery: how often Run reloads the locked set from PG.
+const RefreshEvery = 2 * time.Second
 
 func Key(cid string) string { return KeyPrefix + cid }
 
@@ -40,6 +50,7 @@ type Options struct {
 	Now  func() time.Time
 	// MaxEntries bounds the cache (default 100 000); a full cache is reset.
 	MaxEntries int
+	Log        *slog.Logger
 }
 
 type entry struct {
@@ -49,9 +60,10 @@ type entry struct {
 
 // Checker answers "is this customer blocked?" with a ≤ 1 s in-process cache.
 type Checker struct {
-	o     Options
-	mu    sync.Mutex
-	cache map[string]entry
+	o      Options
+	mu     sync.Mutex
+	cache  map[string]entry
+	locked map[string]struct{} // from PG (Refresh); nil until the first refresh
 }
 
 func New(o Options) *Checker {
@@ -61,7 +73,55 @@ func New(o Options) *Checker {
 	if o.MaxEntries <= 0 {
 		o.MaxEntries = 100_000
 	}
+	if o.Log == nil {
+		o.Log = slog.New(slog.DiscardHandler)
+	}
 	return &Checker{o: o, cache: map[string]entry{}}
+}
+
+// Refresh reloads the locked set from PG. On error the previous set is kept.
+func (c *Checker) Refresh(ctx context.Context) error {
+	if c.o.Pool == nil {
+		return nil
+	}
+	rows, err := c.o.Pool.Query(ctx, `SELECT id::text FROM customer WHERE status = 'locked'`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	set := map[string]struct{}{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+		set[id] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.locked = set
+	c.mu.Unlock()
+	return nil
+}
+
+// Run refreshes the locked set now and every RefreshEvery until ctx ends.
+func (c *Checker) Run(ctx context.Context) {
+	t := time.NewTicker(RefreshEvery)
+	defer t.Stop()
+	for {
+		rctx, cancel := context.WithTimeout(ctx, RefreshEvery)
+		if err := c.Refresh(rctx); err != nil && ctx.Err() == nil {
+			c.o.Log.Warn("blocklist refresh failed; keeping the previous set", "err", err.Error())
+		}
+		cancel()
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
 }
 
 // Blocked: the Redis marker; when Redis fails, PG customer.status = 'locked'. An error only when both fail.
@@ -69,8 +129,13 @@ func (c *Checker) Blocked(ctx context.Context, cid string) (bool, error) {
 	if _, err := uuid.Parse(cid); err != nil {
 		return false, nil
 	}
+	cid = strings.ToLower(cid)
 	now := c.o.Now()
 	c.mu.Lock()
+	if _, locked := c.locked[cid]; locked {
+		c.mu.Unlock()
+		return true, nil
+	}
 	if e, ok := c.cache[cid]; ok && now.Sub(e.at) < CacheTTL {
 		c.mu.Unlock()
 		return e.blocked, nil

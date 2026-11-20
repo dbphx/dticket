@@ -218,6 +218,11 @@ func runHTTP(ctx context.Context, cfg config.Config, o runOptions) error {
 	}
 	hops := cfg.TrustProxyHops
 	admin := cfg.AdminEnabled
+	// the admin block: Redis marker + the locked set from PG refreshed every 2 s (round 5 I5)
+	blocked := blocklist.New(blocklist.Options{Redis: rdb, Pool: pool, Log: log})
+	bctx, stopBlocked := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopBlocked()
+	go blocked.Run(bctx)
 	srv, err := httpapi.NewServer(httpapi.Deps{
 		Redis: rdb, Store: st, Repo: repo, Ring: *cfg.Ring, Signer: httpapi.NewSigner(cfg.Signer), Adapters: cfg.Adapters,
 		Writer: pg.NewTicketWriter(repo, log, writerOpts...),
@@ -227,7 +232,7 @@ func runHTTP(ctx context.Context, cfg config.Config, o runOptions) error {
 		TrustProxyHops: &hops, TrustProxyCIDRs: cfg.TrustProxyCIDRs, TrustCloudfrontHeader: cfg.TrustCloudfrontHeader,
 		AdminEnabled: &admin, AdminRepo: repo, AdminStore: st, Log: log,
 		// round 4 I2: the admin block marker (Redis, PG customer.status when Redis cannot answer)
-		Blocked: blocklist.New(blocklist.Options{Redis: rdb, Pool: pool}).Blocked,
+		Blocked: blocked.Blocked,
 	})
 	if err != nil {
 		return err

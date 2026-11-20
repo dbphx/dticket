@@ -189,6 +189,10 @@ func loadCustomer(ctx context.Context, tx pgx.Tx, id string) (Customer, error) {
 	if err != nil {
 		return Customer{}, fmt.Errorf("select customer: %w", err)
 	}
+	// round 5 m1: a locked customer gets no new token, also when its session escaped the block's revoke
+	if c.status == "locked" {
+		return Customer{}, accountLocked()
+	}
 	return c, nil
 }
 

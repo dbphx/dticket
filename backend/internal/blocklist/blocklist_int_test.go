@@ -81,3 +81,53 @@ func TestChecker(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, b)
 }
+
+// Round 5 / I5: PG is the source of truth. A marker lost with Redis data (FLUSHALL, failover, restart
+// without AOF) must not unblock anyone: each process refreshes the locked set from PG (≤ 2 s) and a cid in
+// it is blocked whatever Redis says.
+func TestCheckerSurvivesRedisLoss(t *testing.T) {
+	var purl, rurl string
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); purl = testkit.StartPG(t) }()
+	go func() { defer wg.Done(); rurl = testkit.StartRedis(t) }()
+	wg.Wait()
+	pool, err := platform.NewPGPool(bg, purl, 2, 3*time.Second)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	opt, err := redis.ParseURL(rurl)
+	require.NoError(t, err)
+	rdb := redis.NewClient(opt)
+	t.Cleanup(func() { _ = rdb.Close() })
+	now := time.Unix(1_800_000_000, 0)
+	c := New(Options{Redis: rdb, Pool: pool, Now: func() time.Time { return now }})
+
+	cid := uuid.NewString()
+	_, err = pool.Exec(bg, `INSERT INTO customer (id, email, status) VALUES ($1, $2, 'locked')`, cid, cid+"@x.vn")
+	require.NoError(t, err)
+	require.NoError(t, Mark(bg, rdb, cid))
+	require.NoError(t, rdb.FlushAll(bg).Err()) // the marker is gone, without any Redis error
+
+	require.NoError(t, c.Refresh(bg))
+	b, err := c.Blocked(bg, cid)
+	require.NoError(t, err)
+	require.True(t, b, "PG says locked")
+
+	// unlocked in PG (unblock): free again after the next refresh and the cache window
+	_, err = pool.Exec(bg, `UPDATE customer SET status = 'active' WHERE id = $1`, cid)
+	require.NoError(t, err)
+	require.NoError(t, c.Refresh(bg))
+	now = now.Add(2 * time.Second)
+	b, _ = c.Blocked(bg, cid)
+	require.False(t, b)
+
+	// Run refreshes on its own, every RefreshEvery (≤ 2 s)
+	require.LessOrEqual(t, RefreshEvery, 2*time.Second)
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	real := New(Options{Redis: rdb, Pool: pool})
+	go real.Run(ctx)
+	_, err = pool.Exec(bg, `UPDATE customer SET status = 'locked' WHERE id = $1`, cid)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { b, _ := real.Blocked(bg, cid); return b }, 5*time.Second, 100*time.Millisecond)
+}

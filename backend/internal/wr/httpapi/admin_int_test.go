@@ -502,10 +502,10 @@ func TestAdmin(t *testing.T) {
 		j := a.join(x.auth, map[string]any{"turnstileToken": "pass", "existingTicket": ticket})
 		require.Equal(t, 403, j.code)
 		require.Equal(t, "ACCOUNT_BLOCKED", j.errCode(t))
-		// redeem has no identity check: the session revocation refuses it
+		// redeem reads the marker too (round 5); the session revocation (rvc, checked above) is the second layer
 		rd := a.redeem(x.auth, map[string]any{"ticket": ticket})
 		require.Equal(t, 403, rd.code)
-		require.Equal(t, "WR_REVOKED", rd.errCode(t))
+		require.Equal(t, "ACCOUNT_BLOCKED", rd.errCode(t))
 		// idempotent
 		require.Equal(t, 200, a.api("POST", "/admin/v1/waiting-room/customers/"+x.cid+"/block", map[string]any{"reason": "again"}).code)
 	})
@@ -809,4 +809,18 @@ func TestJoinRefusesBlockMarker(t *testing.T) {
 	require.Equal(t, "ACCOUNT_BLOCKED", r.errCode(t))
 	_, other := e.token(t)
 	require.Equal(t, 200, a.join(other, map[string]any{"turnstileToken": "pass"}).code)
+
+	// round 5 / m2: a customer already in the queue is refused at redeem and /me too (no session rvc needed)
+	qcid, qauth := e.token(t)
+	j := a.join(qauth, map[string]any{"turnstileToken": "pass"})
+	require.Equal(t, 200, j.code, string(j.body))
+	ticket := j.json(t)["ticket"]
+	require.NoError(t, blocklist.Mark(bg, e.rdb, qcid))
+	b := e.makeApp(t, nil) // a fresh process: no cached decision
+	rd := b.redeem(qauth, map[string]any{"ticket": ticket})
+	require.Equal(t, 403, rd.code, string(rd.body))
+	require.Equal(t, "ACCOUNT_BLOCKED", rd.errCode(t))
+	me := b.me(qauth)
+	require.Equal(t, 403, me.code, string(me.body))
+	require.Equal(t, "ACCOUNT_BLOCKED", me.errCode(t))
 }

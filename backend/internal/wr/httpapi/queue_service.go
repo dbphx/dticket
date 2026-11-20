@@ -159,15 +159,11 @@ func (s *QueueService) joinOnce(ctx context.Context, cfg *store.WrCfg, who Calle
 	if cfg.RequirePhoneVerified && !c.PhoneVerified {
 		return zero, wrError(core.ErrPhoneNotVerified, nil)
 	}
-	if !c.Blocked && s.d.Blocked != nil {
-		// round 4 I2: an admin block holds at once, whatever the (15 min) token still says
-		if c.Blocked, err = s.d.Blocked(ctx, who.Cid); err != nil {
-			s.log.Warn("block lookup failed", "err", err.Error())
-			return zero, recovering()
-		}
-	}
 	if c.Blocked {
 		return zero, wrError(core.ErrAccountBlocked, nil)
+	}
+	if err := s.checkBlocked(ctx, who.Cid); err != nil {
+		return zero, err
 	}
 
 	t := s.validTicket(body["existingTicket"], who.Cid, cfg)
@@ -310,7 +306,28 @@ func (s *QueueService) rateLimitJoin(ctx context.Context, cid string) error {
 
 // ---------- POST /wr/v1/redeem (§7.3) ----------
 
+// checkBlocked: the admin block (blocklist: marker + PG locked set) holds at once on join, redeem and /me,
+// whatever the (15 min) access token still says and whether or not a session revocation was written
+// (round 4 I2, round 5 m2). A lookup that cannot answer fails closed (503).
+func (s *QueueService) checkBlocked(ctx context.Context, cid string) error {
+	if s.d.Blocked == nil {
+		return nil
+	}
+	blocked, err := s.d.Blocked(ctx, cid)
+	if err != nil {
+		s.log.Warn("block lookup failed", "err", err.Error())
+		return recovering()
+	}
+	if blocked {
+		return wrError(core.ErrAccountBlocked, nil)
+	}
+	return nil
+}
+
 func (s *QueueService) Redeem(ctx context.Context, cfg *store.WrCfg, who Caller, body map[string]any) (RedeemResult, error) {
+	if err := s.checkBlocked(ctx, who.Cid); err != nil {
+		return RedeemResult{}, err
+	}
 	t := s.validTicket(body["ticket"], who.Cid, cfg)
 	if t == nil {
 		return RedeemResult{}, wrError(core.ErrTicketInvalid, nil)
@@ -677,6 +694,9 @@ func detailsOf(m map[string]any) any {
 // Me: tickets are the dt_wrt cookie and the X-Queue-Ticket header (nil = absent).
 func (s *QueueService) Me(ctx context.Context, cfg *store.WrCfg, who Caller, tickets []any) (EntryView, error) {
 	var zero EntryView
+	if err := s.checkBlocked(ctx, who.Cid); err != nil {
+		return zero, err
+	}
 	// revoked is final for the session (§4.3): no ticket, no admission
 	rv, err := s.d.Store.CidRevoked(ctx, who.Cid)
 	if err != nil {

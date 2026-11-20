@@ -543,6 +543,20 @@ func TestIdentity(t *testing.T) {
 		}
 	})
 
+	// round 5 / m1: a refresh racing with a block (its session not revoked yet) still gets no token
+	t.Run("TestRefreshRefusesLockedCustomer", func(t *testing.T) {
+		e.reset(t)
+		v, rt := e.login(t, "locked-refresh@example.com")
+		cid := v.body["customer"].(map[string]any)["id"].(string)
+		_, err := e.pool.Exec(bg, `UPDATE customer SET status = 'locked' WHERE id = $1`, cid)
+		require.NoError(t, err)
+		e.clk.Add(time.Minute)
+		r := e.do("POST", "/v1/auth/refresh", nil, reqOpt{cookie: rt})
+		require.Equal(t, 403, r.code, r.raw)
+		require.Equal(t, "ACCOUNT_LOCKED", r.errCode())
+		require.Nil(t, r.body["accessToken"])
+	})
+
 	t.Run("TestRefreshRotates", func(t *testing.T) {
 		e.reset(t)
 		v, rt1 := e.login(t, "rot@example.com")

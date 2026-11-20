@@ -5,6 +5,7 @@ package api
 import (
 	"errors"
 	"fmt"
+	"github.com/dticket/backend/internal/platform"
 	"strconv"
 	"strings"
 
@@ -118,10 +119,7 @@ func LoadConfig(env map[string]string) (Config, error) {
 		return Config{}, fmt.Errorf("OTP_MODE: unknown %q", c.OtpMode)
 	}
 	c.AppEnv = get("APP_ENV")
-	switch c.AppEnv {
-	case "development", "test":
-		c.DevEnv = get("NODE_ENV") != "production"
-	}
+	c.DevEnv = platform.IsDevelopment(env) // one switch for api and queue (round 5 M2)
 	switch c.StaffAuthMode = get("STAFF_AUTH_MODE"); c.StaffAuthMode {
 	case "", "real":
 		c.StaffAuthMode = "real"
