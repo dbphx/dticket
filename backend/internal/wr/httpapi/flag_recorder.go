@@ -134,13 +134,15 @@ func joinEvent(kind string, cfg *store.WrCfg, who Caller, at int64) controller.J
 // OnJoin after a successful join. Returns at once; the work runs detached.
 func (f *FlagRecorder) OnJoin(cfg *store.WrCfg, who Caller, at int64) {
 	ev := joinEvent("join", cfg, who, at)
-	f.detach(cfg.SessionID, &ev, func(ctx context.Context) (controller.RecentIndex, error) { return f.joinIndex(ctx, ev) })
+	f.detach(cfg.SessionID, &ev, func(ctx context.Context) (controller.RecentIndex, error) { return f.joinIndex(ctx, cfg.SessionID, ev) })
 }
 
 // OnRedeem after a successful redeem of seq. Returns at once; the work runs detached.
 func (f *FlagRecorder) OnRedeem(cfg *store.WrCfg, who Caller, seq int64, at int64) {
 	ev := joinEvent("redeem", cfg, who, at)
-	f.detach(cfg.SessionID, &ev, func(ctx context.Context) (controller.RecentIndex, error) { return f.redeemIndex(ctx, &ev, seq) })
+	f.detach(cfg.SessionID, &ev, func(ctx context.Context) (controller.RecentIndex, error) {
+		return f.redeemIndex(ctx, cfg.SessionID, &ev, seq)
+	})
 }
 
 // Settle waits for every detached evaluation started so far (tests, shutdown).
@@ -209,9 +211,15 @@ func (f *FlagRecorder) push(p pendingFlag) {
 	f.buf = append(f.buf, p)
 }
 
+// flKey is an activity-index key of one session: fl:{sessionId}:{kind}:{value}. Keyed by session so the
+// previous session's joins never count toward the next one's fan-out rules (they expire by TTL).
+func (f *FlagRecorder) flKey(sessionID, kind, value string) string {
+	return f.k.Prefix + "fl:" + sessionID + ":" + kind + ":" + value
+}
+
 // joinIndex: IP: ZSET of cids (10 min window). Device: SET. New accounts in the /24: ZSET (only burst
-// candidates). One MULTI.
-func (f *FlagRecorder) joinIndex(ctx context.Context, ev controller.JoinEvent) (controller.RecentIndex, error) {
+// candidates). One MULTI. All per session (flKey).
+func (f *FlagRecorder) joinIndex(ctx context.Context, sessionID string, ev controller.JoinEvent) (controller.RecentIndex, error) {
 	var r controller.RecentIndex
 	var ipCard, devCard, newCard *redis.IntCmd
 	subnet := controller.SubnetOf(ev.IP)
@@ -223,20 +231,20 @@ func (f *FlagRecorder) joinIndex(ctx context.Context, ev controller.JoinEvent) (
 	}
 	_, err := f.redis.TxPipelined(ctx, func(p redis.Pipeliner) error {
 		if hasIP {
-			key := f.k.Prefix + "fl:ip:" + *ev.IP
+			key := f.flKey(sessionID, "ip", *ev.IP)
 			p.ZAdd(ctx, key, redis.Z{Score: float64(ev.At), Member: ev.Cid})
 			p.ZRemRangeByScore(ctx, key, "-inf", strconv.FormatInt(ev.At-controller.IPWindowMs, 10))
 			ipCard = p.ZCard(ctx, key)
 			p.PExpire(ctx, key, controller.IPWindowMs*time.Millisecond)
 		}
 		if hasDev {
-			key := f.k.Prefix + "fl:dev:" + *ev.DeviceHash
+			key := f.flKey(sessionID, "dev", *ev.DeviceHash)
 			p.SAdd(ctx, key, ev.Cid)
 			devCard = p.SCard(ctx, key)
 			p.Expire(ctx, key, deviceTTL)
 		}
 		if burst {
-			key := f.k.Prefix + "fl:new:" + *subnet
+			key := f.flKey(sessionID, "new", *subnet)
 			p.ZAdd(ctx, key, redis.Z{Score: float64(ev.At), Member: ev.Cid})
 			newCard = p.ZCard(ctx, key)
 			p.Expire(ctx, key, newAccountTTL)
@@ -260,7 +268,7 @@ func (f *FlagRecorder) joinIndex(ctx context.Context, ev controller.JoinEvent) (
 
 // redeemIndex: latency = activeClock now − activeClock when the number was called (`passed`). activeClock
 // moves once per tick, so a redeem within the tick of the call reads 0 (coarse, flag-only).
-func (f *FlagRecorder) redeemIndex(ctx context.Context, ev *controller.JoinEvent, seq int64) (controller.RecentIndex, error) {
+func (f *FlagRecorder) redeemIndex(ctx context.Context, sessionID string, ev *controller.JoinEvent, seq int64) (controller.RecentIndex, error) {
 	var r controller.RecentIndex
 	hit, err := f.redis.ZRangeByScoreWithScores(ctx, f.k.Passed, &redis.ZRangeBy{Min: strconv.FormatInt(seq, 10), Max: "+inf", Offset: 0, Count: 1}).Result()
 	if err != nil {
@@ -289,10 +297,10 @@ func (f *FlagRecorder) redeemIndex(ctx context.Context, ev *controller.JoinEvent
 	}
 	var keys []string
 	if ev.IP != nil && *ev.IP != "" {
-		keys = append(keys, f.k.Prefix+"fl:fast:ip:"+*ev.IP)
+		keys = append(keys, f.flKey(sessionID, "fast:ip", *ev.IP))
 	}
 	if ev.DeviceHash != nil && *ev.DeviceHash != "" {
-		keys = append(keys, f.k.Prefix+"fl:fast:dev:"+*ev.DeviceHash)
+		keys = append(keys, f.flKey(sessionID, "fast:dev", *ev.DeviceHash))
 	}
 	if len(keys) == 0 {
 		return r, nil

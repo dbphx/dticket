@@ -10,8 +10,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
+	"github.com/dticket/backend/internal/wr/controller"
 	"github.com/dticket/backend/internal/wr/core"
 	"github.com/dticket/backend/internal/wr/store"
 )
@@ -58,6 +60,29 @@ func TestFlags(t *testing.T) {
 		var revs int
 		require.NoError(t, e.pool.QueryRow(bg, `SELECT count(*)::int FROM waiting_room_revocation`).Scan(&revs))
 		require.Zero(t, revs)
+	})
+
+	// round 3: the activity index (fl:*) is per session: the previous session's joins from an IP or device
+	// do not count toward the next session's fan-out rules
+	t.Run("the activity index is keyed by session", func(t *testing.T) {
+		e.seed(t, "")
+		a := e.makeApp(t, nil)
+		f := a.srv.Flags()
+		ip, dev := "198.51.100.20", "dev-carry"
+		ev := func(cid string) controller.JoinEvent {
+			return controller.JoinEvent{Kind: "join", Cid: cid, IP: &ip, DeviceHash: &dev, At: time.Now().UnixMilli()}
+		}
+		for range 5 {
+			_, err := f.joinIndex(bg, "session-a", ev(uuid.NewString()))
+			require.NoError(t, err)
+		}
+		r, err := f.joinIndex(bg, "session-b", ev(uuid.NewString()))
+		require.NoError(t, err)
+		require.EqualValues(t, 1, r.IPAccounts)
+		require.EqualValues(t, 1, r.DeviceAccounts)
+		r, err = f.joinIndex(bg, "session-a", ev(uuid.NewString()))
+		require.NoError(t, err)
+		require.EqualValues(t, 6, r.IPAccounts)
 	})
 
 	t.Run("flag evaluation never blocks join: a recorder failure still answers 200", func(t *testing.T) {
