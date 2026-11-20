@@ -2,6 +2,7 @@ package identity
 
 import (
 	"errors"
+	"github.com/dticket/backend/internal/platform"
 	"regexp"
 	"strings"
 )
@@ -22,6 +23,11 @@ var (
 // NormalizeDestination returns the canonical destination for a channel: a lower-cased email, or a +84
 // E.164 phone (national 0xxxxxxxxx and 84xxxxxxxxx forms are accepted; anything outside +84 is refused).
 func NormalizeDestination(channel, raw string) (string, error) {
+	// SEC-B1: a NUL (or any control character / invalid UTF-8) failed the PG insert with 22021 → 500, after
+	// the rate limit had already counted the request. Refused here, before any limit or write.
+	if !platform.PlainText(strings.TrimSpace(raw)) {
+		return "", errors.New("destination contains invalid characters")
+	}
 	switch channel {
 	case ChannelEmail:
 		e := strings.ToLower(strings.TrimSpace(raw))

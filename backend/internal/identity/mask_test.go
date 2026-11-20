@@ -24,6 +24,9 @@ func TestNormalizeDestination(t *testing.T) {
 		{"email", ""}, {"email", "nope"}, {"email", "a@b"}, {"email", "a b@c.de"},
 		{"sms", "+14155550100"}, {"sms", "+4479460000"}, {"sms", "+8491234"}, {"sms", "abc"}, {"sms", ""},
 		{"fax", "x"},
+		// SEC-B1: NUL, other control characters and invalid UTF-8 never reach PG (22021 → was 500)
+		{"email", "a@b\x00.com"}, {"email", "a@b.com\x00"}, {"email", "a\x00b@c.com"}, {"email", "a\x01b@c.com"},
+		{"email", "a\xffb@c.com"}, {"sms", "+8491234567\x008"}, {"sms", "\x00+84912345678"},
 	} {
 		_, err := NormalizeDestination(in[0], in[1])
 		require.Error(t, err, in)
