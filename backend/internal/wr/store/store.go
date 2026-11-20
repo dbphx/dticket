@@ -543,14 +543,51 @@ type Touched struct {
 	Cid string
 }
 
-// TouchedCursor is a position in the feed: (Ms, Cid) in the ZSET's own order (score, then member). The
-// zero value is the start.
+// TouchedCursor is a position in the feed: (Ms, Cid) in the ZSET's own order (score, then member); Cid ""
+// re-reads all of Ms. The zero value is the start. HeadMs / Card record the feed's head (highest score) and
+// size when a pass that caught up started (0 = not caught up): an unchanged head and size mean nothing
+// was written since.
 type TouchedCursor struct {
-	Ms  int64
-	Cid string
+	Ms     int64
+	Cid    string
+	HeadMs int64
+	Card   int64
 }
 
-func (c TouchedCursor) String() string { return strconv.FormatInt(c.Ms, 10) + ":" + c.Cid }
+func (c TouchedCursor) String() string {
+	return strconv.FormatInt(c.Ms, 10) + ":" + c.Cid + ":" + strconv.FormatInt(c.HeadMs, 10) + ":" +
+		strconv.FormatInt(c.Card, 10)
+}
+
+func parseTouchedCursor(v string) (TouchedCursor, bool) {
+	parts := strings.Split(v, ":")
+	if len(parts) < 4 {
+		return TouchedCursor{}, false
+	}
+	n := len(parts)
+	ms, e1 := strconv.ParseInt(parts[0], 10, 64)
+	head, e2 := strconv.ParseInt(parts[n-2], 10, 64)
+	card, e3 := strconv.ParseInt(parts[n-1], 10, 64)
+	if e1 != nil || e2 != nil || e3 != nil {
+		return TouchedCursor{}, false
+	}
+	return TouchedCursor{Ms: ms, Cid: strings.Join(parts[1:n-2], ":"), HeadMs: head, Card: card}, true
+}
+
+// FeedHead returns the feed's highest score and its size (0, 0 when empty).
+func (s *Store) FeedHead(ctx context.Context) (int64, int64, error) {
+	pipe := s.r.Pipeline()
+	top := pipe.ZRevRangeWithScores(ctx, s.K.Touched, 0, 0)
+	card := pipe.ZCard(ctx, s.K.Touched)
+	if _, err := pipe.Exec(ctx); err != nil {
+		return 0, 0, err
+	}
+	var head int64
+	if zs := top.Val(); len(zs) > 0 {
+		head = int64(zs[0].Score)
+	}
+	return head, card.Val(), nil
+}
 
 // TouchedPage returns up to limit members strictly after `after`, in (score, member) order: first the
 // rest of after.Ms (members sharing one ms: read whole, then filtered), then higher scores with LIMIT.
@@ -592,12 +629,11 @@ func (s *Store) ReconcileCursor(ctx context.Context) (TouchedCursor, bool, error
 	if err != nil {
 		return TouchedCursor{}, false, err
 	}
-	msStr, cid, ok := strings.Cut(v, ":")
-	ms, perr := strconv.ParseInt(msStr, 10, 64)
-	if !ok || perr != nil {
+	c, ok := parseTouchedCursor(v)
+	if !ok {
 		return TouchedCursor{}, false, nil // unreadable: start over (idempotent)
 	}
-	return TouchedCursor{Ms: ms, Cid: cid}, true, nil
+	return c, true, nil
 }
 
 // SetReconcileCursor persists the cursor if leaderID holds the lock and cfg still names sessionID.

@@ -40,6 +40,7 @@ type Store interface {
 	TouchedPage(ctx context.Context, after store.TouchedCursor, limit int64) ([]store.Touched, error)
 	ReconcileCursor(ctx context.Context) (store.TouchedCursor, bool, error)
 	SetReconcileCursor(ctx context.Context, leaderID, sessionID string, c store.TouchedCursor) error
+	FeedHead(ctx context.Context) (int64, int64, error)
 	GetEntries(ctx context.Context, cids []string) ([]*store.Entry, error)
 	TrimTouched(ctx context.Context, beforeMs int64) error
 }

@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"testing"
 	"time"
 
@@ -223,6 +224,102 @@ func TestReconcileTickets(t *testing.T) {
 		require.Greater(t, cur.Ms, int64(0))
 	})
 
+	// round 2 / I3: only per-row data errors (22, 23 but 23503) may skip rows, and never a whole page
+	for _, code := range []string{"25006", "42501", "42P01", "23503", "22P02"} {
+		e.run(t, "error "+code+" on every row keeps the cursor and the page", func(t *testing.T) {
+			hn, sid := setup(t)
+			joinN(t, 10)
+			hn.c.repo = &hookRepo{Repo: e.srp, upsert: func([]pg.TicketRow) error {
+				return &pgconn.PgError{Code: code, Message: "refused"}
+			}}
+			n, err := hn.c.ReconcileTickets(bg)
+			require.Error(t, err)
+			require.Zero(t, n)
+			_, ok, err := e.st.ReconcileCursor(bg)
+			require.NoError(t, err)
+			require.False(t, ok, "the cursor did not move")
+			hn.c.repo = e.srp
+			n, err = hn.c.ReconcileTickets(bg)
+			require.NoError(t, err)
+			require.Equal(t, 10, n, "the page is retried")
+			require.Equal(t, 10, pgCount(t, sid))
+		})
+	}
+
+	// round 2 / M3: the session can change between reading the entries and the upsert
+	e.run(t, "a session switch after GetEntries writes nothing", func(t *testing.T) {
+		hn, sid := setup(t)
+		joinN(t, 5)
+		hn.c.store = &hookStore{Store: e.sst, getEntries: func(ctx context.Context, cids []string) ([]*store.Entry, error) {
+			out, err := e.sst.GetEntries(ctx, cids)
+			require.NoError(t, e.rdb.HSet(bg, e.k.Cfg, "sessionId", uuid.NewString()).Err())
+			return out, err
+		}}
+		n, err := hn.c.ReconcileTickets(bg)
+		require.NoError(t, err)
+		require.Zero(t, n)
+		require.Zero(t, pgCount(t, sid))
+	})
+
+	// round 2: a late script in the cursor's ms may sort before the cursor's member; when the page budget
+	// runs out the next pass re-reads that whole ms
+	e.run(t, "members sharing one score across a page boundary are all written", func(t *testing.T) {
+		hn, sid := setup(t)
+		defer func(p, m int) { reconcilePage, reconcileMaxPages = p, m }(reconcilePage, reconcileMaxPages)
+		reconcilePage, reconcileMaxPages = 2, 1
+		ids := []string{uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()}
+		slices.Sort(ids)
+		at := time.Now().UnixMilli()
+		put := func(cid string) {
+			seq := int64(1)
+			e.putEntry(t, cid, store.Entry{Seq: &seq, Status: core.EntryWaiting})
+			require.NoError(t, e.rdb.HSet(bg, e.k.Entry(cid), "updatedAt", at).Err())
+			require.NoError(t, e.rdb.ZAdd(bg, e.k.Touched, zMember(at, cid)).Err())
+		}
+		for _, cid := range ids[1:] {
+			put(cid)
+		}
+		_, err := hn.c.ReconcileTickets(bg) // ids[1], ids[2]; budget used
+		require.NoError(t, err)
+		put(ids[0]) // same ms, sorts before the cursor's member
+		for range 4 {
+			_, err = hn.c.ReconcileTickets(bg)
+			require.NoError(t, err)
+		}
+		for _, cid := range ids {
+			require.NotNil(t, row(t, sid, cid), cid)
+		}
+	})
+
+	// round 2: once caught up, a pass with no new writes reads nothing
+	e.run(t, "an idle feed is not re-read", func(t *testing.T) {
+		hn, sid := setup(t)
+		joinN(t, 3)
+		_, err := hn.c.ReconcileTickets(bg)
+		require.NoError(t, err)
+		reads, upserts := 0, 0
+		hn.c.store = &hookStore{Store: e.sst, getEntries: func(ctx context.Context, cids []string) ([]*store.Entry, error) {
+			reads++
+			return e.sst.GetEntries(ctx, cids)
+		}}
+		hn.c.repo = &hookRepo{Repo: e.srp, upsert: func(rows []pg.TicketRow) error {
+			upserts++
+			return e.srp.UpsertTicketsSync(bg, sid, rows)
+		}}
+		for range 3 {
+			n, err := hn.c.ReconcileTickets(bg)
+			require.NoError(t, err)
+			require.Zero(t, n)
+		}
+		require.Zero(t, reads)
+		require.Zero(t, upserts)
+		cid, _ := join(t)
+		n, err := hn.c.ReconcileTickets(bg)
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, n, 1)
+		require.NotNil(t, row(t, sid, cid))
+	})
+
 	e.run(t, "the tick runs a pass every 5 ticks", func(t *testing.T) {
 		hn, sid := setup(t)
 		cid, _ := join(t)
@@ -241,4 +338,14 @@ type hookRepo struct {
 
 func (h *hookRepo) UpsertTicketsSync(_ context.Context, _ string, rows []pg.TicketRow) error {
 	return h.upsert(rows)
+}
+
+// hookStore replaces GetEntries; everything else goes to the embedded Store.
+type hookStore struct {
+	Store
+	getEntries func(ctx context.Context, cids []string) ([]*store.Entry, error)
+}
+
+func (h *hookStore) GetEntries(ctx context.Context, cids []string) ([]*store.Entry, error) {
+	return h.getEntries(ctx, cids)
 }
