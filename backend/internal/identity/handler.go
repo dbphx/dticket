@@ -81,10 +81,11 @@ func (m *Module) Keys(kid string) (ed25519.PublicKey, error) { return m.signer.P
 
 func (m *Module) Mount(r chi.Router) {
 	r.Get("/v1/auth/.well-known/jwks.json", m.jwks)
-	r.Post("/v1/auth/otp/request", m.otpRequest)
-	r.Post("/v1/auth/otp/verify", m.otpVerify)
-	r.Post("/v1/auth/refresh", m.refresh)
-	r.Post("/v1/auth/logout", m.logout)
+	// cookie-bearing POSTs: same-site JSON only (login CSRF, I3)
+	r.With(sameSiteJSON).Post("/v1/auth/otp/request", m.otpRequest)
+	r.With(sameSiteJSON).Post("/v1/auth/otp/verify", m.otpVerify)
+	r.With(sameSiteJSON).Post("/v1/auth/refresh", m.refresh)
+	r.With(sameSiteJSON).Post("/v1/auth/logout", m.logout)
 	if m.dev {
 		m.mountDev(r)
 	}

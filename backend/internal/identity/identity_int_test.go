@@ -127,8 +127,8 @@ func (e *env) do(method, path string, body any, o reqOpt) resp {
 		rd = strings.NewReader("")
 	}
 	req := httptest.NewRequest(method, path, rd)
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+	if body != nil || method == "POST" {
+		req.Header.Set("Content-Type", "application/json") // the auth POSTs take JSON only (I3)
 	}
 	req.Header.Set("User-Agent", "identity-test")
 	if o.ip != "" {
