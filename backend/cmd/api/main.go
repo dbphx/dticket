@@ -28,6 +28,7 @@ import (
 	"github.com/dticket/backend/internal/orders"
 	"github.com/dticket/backend/internal/platform"
 	"github.com/dticket/backend/internal/platform/proxyaddr"
+	"github.com/dticket/backend/internal/wr/apihealth"
 )
 
 // ShutdownTimeout bounds the http drain.
@@ -139,7 +140,15 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	// buyer access tokens are this process's own: verified against the in-process key, no JWKS fetch
 	auth := api.NewBuyerAuth(api.BuyerAuthOptions{Issuer: cfg.IdentityIssuer, Audience: cfg.IdentityAudience, Keys: id.Keys, Log: log})
 
-	h := api.NewServer(api.Deps{Pool: pool, Redis: rdb, Log: log, Identity: id, Catalog: catalog.New(catalog.NewRepo(pool), log), Orders: orders.New(auth, g)})
+	// B2 (chaos CH-09): the order route's health feeds the auto-brake (spec 06 §6.4) through Redis
+	health := apihealth.NewRecorder(nil)
+	host, _ := os.Hostname()
+	pctx, stopPublish := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopPublish()
+	go apihealth.NewPublisher(apihealth.PublisherOptions{Redis: rdb, Recorder: health, PodID: apihealth.PodID(host, os.Getpid()), Log: log}).Run(pctx)
+
+	h := api.NewServer(api.Deps{Pool: pool, Redis: rdb, Log: log, Identity: id, Catalog: catalog.New(catalog.NewRepo(pool), log),
+		Orders: orders.New(auth, g).WithHealth(health)})
 	if ln == nil {
 		if ln, err = net.Listen("tcp", ":"+strconv.Itoa(cfg.Port)); err != nil {
 			return err

@@ -32,6 +32,7 @@ import (
 
 	"github.com/dticket/backend/internal/platform"
 	"github.com/dticket/backend/internal/wr/adapters"
+	"github.com/dticket/backend/internal/wr/apihealth"
 	"github.com/dticket/backend/internal/wr/config"
 	"github.com/dticket/backend/internal/wr/controller"
 	"github.com/dticket/backend/internal/wr/httpapi"
@@ -291,10 +292,13 @@ func runController(ctx context.Context, cfg config.Config, o runOptions) error {
 	defer pool.Close()
 	defer rdb.Close()
 
-	// mock metrics: /internal/dev/health (in queue-http) writes wr:{qid}:health, read here
-	metrics := cfg.Adapters.Metrics
-	if _, dev := metrics.(*adapters.DevMetrics); dev {
-		metrics = adapters.NewRedisHealthMetrics(rdb, cfg.Qid)
+	// the brake's input (§6.4, B2): every api pod publishes its order-route health (apihealth); a silent
+	// api counts as down. Mock metrics: /internal/dev/health (in queue-http) writes wr:{qid}:health and,
+	// while fresh, overrides the api's report (tests and tools play the metrics pipeline)
+	apiHealth := apihealth.NewReader(apihealth.ReaderOptions{Redis: rdb, Qid: cfg.Qid})
+	var metrics adapters.MetricsProvider = apiHealth
+	if _, dev := cfg.Adapters.Metrics.(*adapters.DevMetrics); dev {
+		metrics = adapters.PreferFresh{Override: adapters.NewRedisHealthMetrics(rdb, cfg.Qid), Base: apiHealth}
 	}
 	var events adapters.EventAvailabilitySource
 	if cfg.NodeEnv != "production" {

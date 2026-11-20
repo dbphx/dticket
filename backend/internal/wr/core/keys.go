@@ -14,6 +14,8 @@ type Keys struct {
 	FailoverEvent string
 	// WriterLag is a HASH {<http instance id>: ticket writer lag ms}, TTL 30 s (§9.2).
 	WriterLag string
+	// ApiHealth is a HASH {<api pod id>: JSON {ts,total,err5xx,p95Ms}}, the brake's input (§6.4, apihealth).
+	ApiHealth string
 }
 
 func NewKeys(qid string) Keys {
@@ -24,6 +26,7 @@ func NewKeys(qid string) Keys {
 		PreSnap: p + "pre:snap", Active: p + "active", Bucket1: p + "bucket1", Bucket2: p + "bucket2",
 		Health: p + "health", Leader: p + "leader", OpenLock: p + "openLock", OpenSeal: p + "openSeal",
 		Gap: p + "gap", Status: p + "status", FailoverEvent: p + "failoverEvent", WriterLag: p + "writerLag",
+		ApiHealth: p + "apiHealth",
 	}
 }
 

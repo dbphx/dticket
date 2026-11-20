@@ -7,6 +7,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strconv"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 
+	"github.com/dticket/backend/internal/wr/apihealth"
 	"github.com/dticket/backend/internal/wr/core"
 	"github.com/dticket/backend/internal/wr/pg"
 	"github.com/dticket/backend/internal/wr/store"
@@ -337,6 +339,54 @@ func TestTick(t *testing.T) {
 		r6 := hn.tick(t)
 		require.EqualValues(t, 0, r6.Step)
 		require.Equal(t, 0.0, r6.BrakeFactor)
+	})
+
+	// B2 (chaos CH-09): the api reports its own health (apihealth); a dead api stops reporting
+	apiReport := func(t *testing.T, ts int64, total, err5xx int64) {
+		t.Helper()
+		v := fmt.Sprintf(`{"ts":%d,"total":%d,"err5xx":%d,"p95Ms":50}`, ts, total, err5xx)
+		require.NoError(t, e.rdb.HSet(bg, e.k.ApiHealth, "api-1", v).Err())
+	}
+	apiReader := func(d *Deps) { d.Metrics = apihealth.NewReader(apihealth.ReaderOptions{Redis: e.rdb, Now: d.Clock}) }
+	fiveTicks := func(t *testing.T, hn *harness) TickReport {
+		t.Helper()
+		for range 4 {
+			hn.tick(t)
+			hn.clock.add(1_000)
+		}
+		return hn.tick(t)
+	}
+	e.run(t, "brake: every api pod silent for 10 s (api down) → brakeFactor 0", func(t *testing.T) {
+		e.insertSession(t, sessOver{State: "ACTIVE"})
+		e.setIssued(t, 100_000)
+		hn := e.makeController(t, t0+10_000, apiReader)
+		apiReport(t, t0+10_000, 10, 0)
+		require.Equal(t, 1.0, fiveTicks(t, hn).BrakeFactor, "1st evaluation: the api reported just now")
+		hn.clock.add(1_000)
+		require.Equal(t, 1.0, fiveTicks(t, hn).BrakeFactor, "silent 5 s")
+		hn.clock.add(1_000)
+		require.Equal(t, 1.0, fiveTicks(t, hn).BrakeFactor, "silent 10 s")
+		hn.clock.add(1_000)
+		require.Equal(t, 0.0, fiveTicks(t, hn).BrakeFactor, "silent 15 s: the api is down")
+		require.Equal(t, 0.0, e.cfg(t).BrakeFactor)
+	})
+	e.run(t, "brake: the api reports 5xx > 2 % → brakeFactor 0; a healthy report keeps 1", func(t *testing.T) {
+		e.insertSession(t, sessOver{State: "ACTIVE"})
+		e.setIssued(t, 100_000)
+		hn := e.makeController(t, t0+10_000, apiReader)
+		apiReport(t, t0+10_000, 100, 1)
+		require.Equal(t, 1.0, fiveTicks(t, hn).BrakeFactor)
+		apiReport(t, hn.clock.t(), 100, 3)
+		hn.clock.add(1_000)
+		require.Equal(t, 0.0, fiveTicks(t, hn).BrakeFactor)
+	})
+	e.run(t, "brake: no api ever reported (a stack without an api) → hold at 1", func(t *testing.T) {
+		e.insertSession(t, sessOver{State: "ACTIVE"})
+		e.setIssued(t, 100_000)
+		hn := e.makeController(t, t0+10_000, apiReader)
+		require.Equal(t, 1.0, fiveTicks(t, hn).BrakeFactor)
+		hn.clock.add(60_000)
+		require.Equal(t, 1.0, fiveTicks(t, hn).BrakeFactor)
 	})
 
 	e.run(t, "autoBrake=false skips the brake and keeps the factor at 1", func(t *testing.T) {

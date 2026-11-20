@@ -255,9 +255,31 @@ func TestMetrics_DevMetricsHoldsValue(t *testing.T) {
 	require.Equal(t, &want, h)
 }
 
-func TestMetrics_RealNotImplemented(t *testing.T) {
-	_, err := RealMetrics{}.Read(ctx)
-	require.EqualError(t, err, "not implemented: CloudWatch metrics (spec 05 §7)")
+// PreferFresh (chaos CH-09b): the dev route's health wins while it is fresh, else the api's own report.
+func TestMetrics_PreferFresh(t *testing.T) {
+	now := time.UnixMilli(1_800_000_000_000)
+	over, base := &DevMetrics{}, &DevMetrics{}
+	m := &PreferFresh{Override: over, Base: base, MaxAge: 30 * time.Second, Now: func() time.Time { return now }}
+	h, err := m.Read(ctx)
+	require.NoError(t, err)
+	require.Nil(t, h)
+
+	api := core.Health{Api5xxPct: 100, Ts: now.UnixMilli()}
+	base.Set(api)
+	h, err = m.Read(ctx)
+	require.NoError(t, err)
+	require.Equal(t, &api, h, "no override: the api's report")
+
+	dev := core.Health{Api5xxPct: 0, Ts: now.Add(-29 * time.Second).UnixMilli()}
+	over.Set(dev)
+	h, err = m.Read(ctx)
+	require.NoError(t, err)
+	require.Equal(t, &dev, h, "a fresh override wins")
+
+	over.Set(core.Health{Api5xxPct: 0, Ts: now.Add(-31 * time.Second).UnixMilli()})
+	h, err = m.Read(ctx)
+	require.NoError(t, err)
+	require.Equal(t, &api, h, "a stale override is ignored")
 }
 
 const staffID = "0190a6c2-1b2c-7d3e-8f40-123456789abc"
@@ -286,6 +308,10 @@ func TestNew_PicksMockPerMode(t *testing.T) {
 	require.NoError(t, err)
 	require.IsType(t, MockTurnstileVerifier{}, a.Turnstile)
 	require.IsType(t, &DevMetrics{}, a.Metrics)
+	// METRICS_MODE=real has no external pipeline: cmd/queue reads the api's published health (apihealth)
+	ar, err := New(map[string]string{"IDENTITY_MODE": "mock", "TURNSTILE_MODE": "mock", "METRICS_MODE": "real", "STAFF_AUTH_MODE": "mock", "IDENTITY_JWKS_URL": m.jwksURL()})
+	require.NoError(t, err)
+	require.Nil(t, ar.Metrics)
 	tok, _ := m.mint(t, nil)
 	r, err := a.AccessToken.Verify(ctx, "Bearer "+tok)
 	require.NoError(t, err)

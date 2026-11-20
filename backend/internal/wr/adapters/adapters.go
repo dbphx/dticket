@@ -98,10 +98,9 @@ func New(env map[string]string) (Adapters, error) {
 		a.Turnstile = NewRealTurnstileVerifier(env["TURNSTILE_SECRET"], nil)
 	}
 
+	// real: no external pipeline yet; the controller reads the api's published health (apihealth, cmd/queue)
 	if modes["METRICS_MODE"] == "mock" {
 		a.Metrics = &DevMetrics{}
-	} else {
-		a.Metrics = RealMetrics{}
 	}
 	if modes["STAFF_AUTH_MODE"] == "mock" {
 		a.StaffAuth = MockStaffAuth{}

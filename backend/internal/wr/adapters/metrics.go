@@ -2,10 +2,10 @@ package adapters
 
 import (
 	"context"
-	"errors"
 	"math"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/dticket/backend/internal/wr/core"
 	"github.com/redis/go-redis/v9"
@@ -79,9 +79,33 @@ func (m *RedisHealthMetrics) Read(ctx context.Context) (*core.Health, error) {
 	return &core.Health{HoldP95Ms: v[0], PgCpu: v[1], Api5xxPct: v[2], Ts: int64(v[3])}, nil
 }
 
-type RealMetrics struct{}
+// PreferFresh reads Override first and uses it while its ts is at most MaxAge old (default 30 s, the §6.4
+// staleness); otherwise Base. cmd/queue uses it in METRICS_MODE=mock: the dev route's health
+// (RedisHealthMetrics, written by tests and tools) overrides the api's own report (apihealth.Reader).
+// In METRICS_MODE=real there is no external pipeline yet (CloudWatch / PG CPU, spec 05 §7): New leaves
+// Metrics nil and cmd/queue reads the api's report alone.
+type PreferFresh struct {
+	Override, Base MetricsProvider
+	MaxAge         time.Duration
+	Now            func() time.Time
+}
 
-func (RealMetrics) Read(context.Context) (*core.Health, error) {
-	// TODO(spec 05 §7): read health from CloudWatch.
-	return nil, errors.New("not implemented: CloudWatch metrics (spec 05 §7)")
+func (m PreferFresh) Read(ctx context.Context) (*core.Health, error) {
+	maxAge, now := m.MaxAge, m.Now
+	if maxAge <= 0 {
+		maxAge = 30 * time.Second
+	}
+	if now == nil {
+		now = time.Now
+	}
+	if m.Override != nil {
+		h, err := m.Override.Read(ctx)
+		if err == nil && h != nil && now().UnixMilli()-h.Ts <= maxAge.Milliseconds() {
+			return h, nil
+		}
+	}
+	if m.Base == nil {
+		return nil, nil
+	}
+	return m.Base.Read(ctx)
 }

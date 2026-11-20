@@ -159,6 +159,19 @@ func TestRunGuardRedisDown(t *testing.T) {
 	code, body := order(a)
 	require.Equal(t, 201, code, body)
 
+	// B2 (chaos CH-09): the api publishes its order-route health for the brake every second
+	require.Eventually(t, func() bool {
+		f, err := rdb.HGetAll(ctx, k.ApiHealth).Result()
+		if err != nil || len(f) != 1 {
+			return false
+		}
+		for _, v := range f {
+			var r struct{ Ts, Total, Err5xx int64 }
+			return json.Unmarshal([]byte(v), &r) == nil && r.Total == 1 && r.Err5xx == 0 && time.Now().UnixMilli()-r.Ts < 3_000
+		}
+		return false
+	}, 5*time.Second, 100*time.Millisecond)
+
 	stopRedis()
 	start := time.Now()
 	code, body = order(b)
