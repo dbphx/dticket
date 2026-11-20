@@ -14,6 +14,9 @@ test('backoffice: create, schedule, price, publish, open the sale; the public pa
   const slug = `e2e-backoffice-${Date.now()}`;
   const title = `E2E <b>Đêm nhạc</b> ${slug.slice(-6)}`;
 
+  // strict CSP on the backoffice listener: nothing may be refused
+  const refused: string[] = [];
+  page.on('console', (m) => { if (/Content Security Policy|Refused to/i.test(m.text())) refused.push(m.text()); });
   await page.goto('/backoffice/');
   await expect(page).toHaveURL(/#\/login$/);
   await page.getByRole('button', { name: 'Dùng mã dev' }).click();
@@ -66,7 +69,7 @@ test('backoffice: create, schedule, price, publish, open the sale; the public pa
 
   // buyer site: the title as text (no markup), the price
   const pub = await page.context().newPage();
-  await pub.goto(`/events/${slug}`);
+  await pub.goto(`http://localhost:8080/events/${slug}`); // the buyer edge
   await expect(pub.getByText(title).first()).toBeVisible();
   await expect(pub.locator('b', { hasText: 'Đêm nhạc' })).toHaveCount(0);
   await expect(pub.locator('body')).toContainText('500.000');
@@ -78,6 +81,7 @@ test('backoffice: create, schedule, price, publish, open the sale; the public pa
   await page.getByPlaceholder('Lý do huỷ').fill('e2e dọn dẹp');
   await page.getByRole('button', { name: 'Xác nhận huỷ' }).click();
   await expect(page.locator('h1 [data-status]')).toHaveAttribute('data-status', 'CANCELLED');
+  expect(refused, 'CSP violations').toEqual([]);
 });
 
 test('backoffice: without staff sign-in the admin api answers 401', async ({ request }) => {

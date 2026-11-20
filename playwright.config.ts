@@ -20,7 +20,8 @@ export default defineConfig({
   projects: [
     { name: 'waiting', testDir: 'apps/waiting-page/e2e', use: { ...devices['Desktop Chrome'], locale: 'vi-VN' } },
     { name: 'web', testDir: 'apps/web/e2e', use: { ...devices['Desktop Chrome'], locale: 'vi-VN' } },
-    { name: 'admin', testDir: 'apps/admin/e2e', use: { ...devices['Desktop Chrome'], locale: 'vi-VN' } },
+    // backoffice: its own listener (:8081, loopback), never the buyer edge
+    { name: 'admin', testDir: 'apps/admin/e2e', use: { ...devices['Desktop Chrome'], locale: 'vi-VN', baseURL: 'http://localhost:8081' } },
     // Chaos suite (e2e/chaos/README.md): kills, pauses and floods the `pnpm full:up` stack. Opt-in only
     // (`pnpm e2e:chaos` sets E2E_CHAOS=1), never part of `pnpm e2e`.
     ...(process.env.E2E_CHAOS === '1'

@@ -29,7 +29,8 @@ services:
   nginx:
     profiles: ["dev"]
     image: nginx:1.27-alpine
-    ports: ["8080:80"]
+    # loopback only: the dev stack runs mock staff auth and dev identity routes
+    ports: ["127.0.0.1:8080:80", "127.0.0.1:8081:8081"]
     extra_hosts: ["host.docker.internal:host-gateway"]
     volumes:
       - ./infra/local/nginx.conf:/etc/nginx/nginx.conf:ro
@@ -128,7 +129,8 @@ services:
     build: { context: ., dockerfile: apps/web/Dockerfile }
     image: dticket-web:local
     ports:
-      - "8080:80"
+      - "127.0.0.1:8080:80" # buyer edge; loopback only (mock staff auth, dev identity in this stack)
+      - "127.0.0.1:8081:8081" # backoffice (/backoffice/, /v1/admin/*), never on the buyer edge
       - "127.0.0.1:3000:3000" # queue-http (admin API) for dev tooling, like `pnpm dev`'s :3000
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/waiting"]

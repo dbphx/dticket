@@ -1085,6 +1085,12 @@ test('SEC-20 a blocked customer is stopped at once with no session running: orde
   // the still-valid access token (blocked=false, up to 15 min left) is refused at the api within the 1 s cache
   await expect.poll(async () => (await order(login.accessToken)).status, { timeout: 5_000, intervals: [250] }).toBe(403);
   expectErr(await order(login.accessToken), 403, 'ACCOUNT_BLOCKED', 'orders');
+  // round 5 I5: the Redis marker is lost (failover / FLUSHALL): PG stays the source of truth, still refused
+  await redisDelPattern('id:blocked:*');
+  for (let i = 0; i < 6; i++) {
+    expectErr(await order(login.accessToken), 403, 'ACCOUNT_BLOCKED', `orders after the marker loss #${i}`);
+    await sleep(500);
+  }
   // no refresh (identity sessions revoked), no new login (403 ACCOUNT_LOCKED, no token)
   expect((await refresh(login.rt)).status).toBe(401);
   await clearDestinationLimits(login.destination, ['d60s']);
@@ -1117,4 +1123,22 @@ test('SEC-20b admin writes take application/json only (415 for text/plain and fo
     const r = await req('POST', `${CUSTOMERS}/${login.cid}/block`, { raw: '{"reason":"csrf"}', headers: { ...staffJSON, 'content-type': ct } });
     expectErr(r, 415, 'UNSUPPORTED_MEDIA_TYPE', ct);
   }
+});
+
+test('SEC-21 the buyer edge (:8080) serves neither the backoffice nor /v1/admin/*; the backoffice listener (:8081) serves only those', async () => {
+  const BACKOFFICE = 'http://127.0.0.1:8081';
+  for (const path of ['/v1/admin/events', '/v1/admin/catalog/options', '/backoffice/', '/backoffice/index.html']) {
+    const r = await req('GET', `${EDGE_URL}${path}`, { headers: staffJSON });
+    expect(r.status, `${EDGE_URL}${path}`).toBe(404);
+  }
+  expect((await req('POST', `${EDGE_URL}/v1/admin/events`, { json: { slug: 'x' }, headers: staffJSON })).status).toBe(404);
+  // the backoffice listener: the SPA with a strict CSP, the admin api, nothing else
+  const spa = await fetch(`${BACKOFFICE}/backoffice/`);
+  expect(spa.status).toBe(200);
+  expect(spa.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");
+  expect(spa.headers.get('content-security-policy')).not.toContain('unsafe-inline');
+  expect((await req('GET', `${BACKOFFICE}/v1/admin/events`, { headers: staffJSON })).status).toBe(200);
+  expect((await req('GET', `${BACKOFFICE}/v1/admin/events`)).status).toBe(401);
+  expect((await req('GET', `${BACKOFFICE}/v1/events`)).status).toBe(404);
+  expect((await req('GET', `${BACKOFFICE}/wr/v1/status`)).status).toBe(404);
 });

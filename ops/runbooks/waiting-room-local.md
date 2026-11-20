@@ -37,7 +37,7 @@ curl -s localhost:3000/wr/v1/.well-known/jwks.json | jq '.keys[0].kid'
 curl -s -XPOST localhost:4020/dev/token -H 'content-type: application/json' -d '{}' | jq -r .customerId
 ```
 
-Cổng: queue-http `:3000` (bench: thêm `:3001`), api Go `:4020` (identity + catalog + orders), nginx `:8080`, PG `:5432`, Redis `:6379`. Log của bench stack nằm ở `tools/loadtest/wr/results/logs/`.
+Cổng: queue-http `:3000` (bench: thêm `:3001`), api Go `:4020` (identity + catalog + orders + admin catalog), nginx `127.0.0.1:8080` (edge người mua) và `127.0.0.1:8081` (backoffice), PG `:5432`, Redis `:6379`. Log của bench stack nằm ở `tools/loadtest/wr/results/logs/`.
 
 Docker: các script dùng OrbStack. Nếu docker context mặc định không phải OrbStack, đặt `DOCKER_HOST=unix://$HOME/.orbstack/run/docker.sock` trước `pnpm dev` (bench script tự đặt).
 
@@ -51,7 +51,7 @@ Docker: các script dùng OrbStack. Nếu docker context mặc định không ph
   - `keys` (one-shot): `backend/cmd/keys`, bản Go của `pnpm keys:dev` (cùng tên biến), ghi `/keys/.env.local` vào volume `keys`; lần sau giữ nguyên khoá (`-force` để xoay). Không cần Node.
   - `migrate` (one-shot): goose `Up` rồi `-seed` (`APP_ENV=development`).
   - `queue-http` ×2, `queue-controller` ×2, `api`: đọc khoá bằng `-envfile -root /keys`, phần còn lại từ `environment` trong compose (thắng file khoá). `TRUST_PROXY_HOPS=1` (sau nginx). Controller đọc `tools/dev/events.json` (mount, `WR_DEV_EVENTS_PATH`).
-  - `web`: nginx với hai bản build Vite (`apps/web`, `apps/waiting-page`) và `infra/compose/nginx.conf` (cùng route với `infra/local/nginx.conf`, upstream là tên service). `:8080` công khai; `127.0.0.1:3000` chuyển thẳng tới queue-http (admin API, `/internal/dev/*`) cho e2e và curl như `pnpm dev`. api công bố `127.0.0.1:4020` (`/dev/token`, `/dev/otp/last`).
+  - `web`: nginx với hai bản build Vite (`apps/web`, `apps/waiting-page`) và `infra/compose/nginx.conf` (cùng route với `infra/local/nginx.conf`, upstream là tên service). `127.0.0.1:8080` là edge người mua (không phục vụ `/backoffice/` hay `/v1/admin/*`: 404); `127.0.0.1:8081` là listener backoffice (SPA `/backoffice/` + `/v1/admin/*`, CSP chặt); `127.0.0.1:3000` chuyển thẳng tới queue-http (admin API, `/internal/dev/*`) cho e2e và curl như `pnpm dev`. api công bố `127.0.0.1:4020` (`/dev/token`, `/dev/otp/last`).
 - Image: `backend/Dockerfile` (`golang:1.26` → `gcr.io/distroless/static-debian12:nonroot`, `CGO_ENABLED=0`, `-trimpath -ldflags="-s -w"`, `ARG BIN=queue|api|migrate|keys`; Lua và migration nhúng sẵn): queue 16.3 MB, api 15.5 MB, migrate 11.8 MB, keys 4.3 MB. `apps/web/Dockerfile`: node 24 + pnpm (corepack) build bằng `pnpm pages:build`, rồi `nginx:1.27-alpine` (49.8 MB).
 - **Chỉ dùng local:** image web build với `VITE_DEV_TOKEN_FRAGMENT=1` (nhận `#token=` dev), api chạy `APP_ENV=development`, `IDENTITY_DEV=1`, `OTP_MODE=log` (mã OTP in ra log: `docker compose -p dticket-full --profile full logs api | grep "otp issued"`).
 - Healthcheck: distroless không có shell/curl, nên `queue -healthcheck` (GET `127.0.0.1:$QUEUE_HTTP_PORT/wr/v1/.well-known/jwks.json`) và `api -healthcheck` (GET `/healthz`) thoát 0/1. Controller không có cổng HTTP, không có healthcheck.
@@ -101,6 +101,8 @@ curl -s -XPOST localhost:8080/wr/v1/redeem -H "authorization: Bearer $T" -H 'con
 curl -s -XPOST localhost:8080/v1/me/orders -H "authorization: Bearer $T" -H "x-admission-token: <admission>" -i
 pnpm dev:order-paid <customerId>   # giả lập 02 báo đơn đã thanh toán → giải phóng suất active
 ```
+
+Backoffice quản lý sự kiện (`apps/admin`): `http://localhost:8081/backoffice/`, đăng nhập dev bằng mã nhân viên UUID (`X-Dev-Staff`, chỉ khi `STAFF_AUTH_MODE=mock` và `APP_ENV=development|test`). Chỉ bind `127.0.0.1`; production đặt ở origin riêng (spec 04 §4.1). API: `/v1/admin/events…` trên listener này.
 
 Web người mua (`apps/web`) và trang chờ cùng origin `:8080`:
 

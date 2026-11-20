@@ -68,6 +68,7 @@ not behind the edge), `runImage()` (`docker run --network none` of a stack image
 | SEC-19b | `X-Device-Hash`: SQL-ish, invalid UTF-8 (FF FE C3 28), lone continuation bytes, 6 KB, blank, JSON; 10 KB | 200, stored literally (latin1-decoded, truncated to 128, blank → NULL), the writer batch with honest buyers lands; 10 KB → nginx 4xx | pass |
 | SEC-19c | join / redeem bodies: 2 MB, invalid JSON, two values, XML, array, 5 000-deep nesting, NUL in a string | 4xx, never 500 | pass |
 | SEC-19d | NUL / control byte inside an OTP email destination | 400 | pass (was bug SEC-B1: 500) |
+| SEC-21 | Buyer edge `:8080` asked for `/v1/admin/*` and `/backoffice/`; backoffice listener `:8081` | 404 on the edge; the listener serves the SPA (strict CSP) and the admin API only | pass |
 | SEC-19e | NUL byte in an admin session message (vi, en) | 400 | pass (was bug SEC-B2: 500) |
 
 Bugs and evidence: `.superpowers/sdd/2026-11-18-go-api-web/security-report.md`.

@@ -131,6 +131,13 @@ function dateBlock(iso: string | null): HTMLElement {
   return h('div', { class: 'date-block' }, h('b', {}, d!), h('span', {}, `Th ${Number(m)}/${y}`));
 }
 
+/** Sold / capacity bar; width set through CSSOM (the backoffice CSP has no 'unsafe-inline' styles). */
+function meter(pct: number): HTMLElement {
+  const bar = h('i', {});
+  bar.style.width = `${pct}%`;
+  return h('div', { class: 'meter', role: 'img', 'aria-label': `${pct}%` }, bar);
+}
+
 async function renderEvents(): Promise<void> {
   const params = new URLSearchParams(location.hash.split('?')[1] ?? '');
   const status = params.get('status') ?? '';
@@ -149,7 +156,7 @@ async function renderEvents(): Promise<void> {
       h('div', { class: 'event-stats' },
         badge(e.status),
         h('div', { class: 'small muted' }, `Đã bán ${e.sold} / ${e.capacity}`),
-        h('div', { class: 'meter' }, h('i', { style: `width:${e.capacity ? Math.min(100, Math.round((e.sold / e.capacity) * 100)) : 0}%` }))),
+        meter(e.capacity ? Math.min(100, Math.round((e.sold / e.capacity) * 100)) : 0)),
       h('a', { class: 'button secondary', href: `#/events/${e.id}` }, 'Quản lý'),
     )) : [h('p', { class: 'empty' }, n ? 'Không có sự kiện khớp tìm kiếm.' : 'Chưa có sự kiện nào ở mục này.')]));
   };
