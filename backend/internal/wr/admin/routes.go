@@ -13,6 +13,9 @@ import (
 // BasePath is where the routes live (admin.routes.ts @Controller).
 const BasePath = "/admin/v1/waiting-room/sessions"
 
+// CustomersPath is the customer-level admin routes (block).
+const CustomersPath = "/admin/v1/waiting-room/customers"
+
 // HTTP is what the routes borrow from the http layer that mounts them (body parsing, rendering).
 type HTTP struct {
 	// ParseBody is the http role's content-type parser (Fastify's); it returns the parsed JSON value.
@@ -77,9 +80,20 @@ func Register(r chi.Router, svc *Service, h HTTP) {
 		}
 		return svc.Revoke(ctx, chi.URLParam(r, "id"), in, staff)
 	}))
+	r.Post(CustomersPath+"/{cid}/block", rt.write(http.StatusOK, func(ctx context.Context, r *http.Request, staff string, raw any) (any, error) {
+		body, err := schemaInput(raw)
+		if err != nil {
+			return nil, err
+		}
+		return svc.BlockCustomer(ctx, chi.URLParam(r, "cid"), body, staff)
+	}))
 	r.Get(BasePath+"/{id}/flags", rt.read(func(ctx context.Context, r *http.Request, _ string) (any, error) {
 		q := r.URL.Query()
-		flags, err := svc.Flags(ctx, chi.URLParam(r, "id"), pg.FlagFilter{Rule: queryStr(q["rule"]), Status: queryStr(q["status"])})
+		filter := pg.FlagFilter{Rule: queryStr(q["rule"]), Status: queryStr(q["status"])}
+		if err := checkFlagFilter(filter); err != nil {
+			return nil, err
+		}
+		flags, err := svc.Flags(ctx, chi.URLParam(r, "id"), filter)
 		if err != nil {
 			return nil, err
 		}

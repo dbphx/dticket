@@ -6,6 +6,8 @@ package admin
 
 import (
 	"fmt"
+	"github.com/dticket/backend/internal/platform"
+	"github.com/dticket/backend/internal/wr/pg"
 	"math"
 	"regexp"
 	"sort"
@@ -180,6 +182,24 @@ func boolField(is *issues, path string, v any, present bool) (bool, bool) {
 	return b, true
 }
 
+// textMsg: SEC-B2, a string Postgres cannot store (U+0000 or invalid UTF-8) is a 400, not a 500.
+const textMsg = "String must not contain U+0000 or invalid UTF-8"
+
+// checkFlagFilter refuses a flag filter value Postgres cannot compare (SEC-B2).
+func checkFlagFilter(f pg.FlagFilter) error {
+	var is issues
+	if f.Rule != nil && !platform.ValidText(*f.Rule) {
+		is.add("rule", textMsg)
+	}
+	if f.Status != nil && !platform.ValidText(*f.Status) {
+		is.add("status", textMsg)
+	}
+	if len(is) > 0 {
+		return badRequest(map[string]any{"issues": []string(is)})
+	}
+	return nil
+}
+
 // messageField is z.string().max(2000).nullable(): nil = null.
 func messageField(is *issues, path string, v any, present bool) (*string, bool) {
 	if present && v == nil {
@@ -192,6 +212,10 @@ func messageField(is *issues, path string, v any, present bool) (*string, bool) 
 	}
 	if jsLen(s) > 2000 {
 		is.add(path, "String must contain at most 2000 character(s)")
+		return nil, false
+	}
+	if !platform.ValidText(s) {
+		is.add(path, textMsg)
 		return nil, false
 	}
 	return &s, true
@@ -491,6 +515,10 @@ func reasonField(is *issues, path string, v any, present bool) (string, bool) {
 	}
 	if n > 500 {
 		is.add(path, "String must contain at most 500 character(s)")
+		ok = false
+	}
+	if !platform.ValidText(s) {
+		is.add(path, textMsg)
 		ok = false
 	}
 	return s, ok

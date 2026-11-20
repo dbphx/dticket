@@ -147,3 +147,28 @@ func TestSessionJSON(t *testing.T) {
 	var m map[string]any
 	require.NoError(t, json.Unmarshal(b, &m))
 }
+
+// SEC-B2: Postgres text / jsonb refuse U+0000 and invalid UTF-8: every admin free-text field answers 400
+// with an issue, never 500.
+func TestAdminTextRefusesNulAndInvalidUTF8(t *testing.T) {
+	for _, bad := range []string{"a\x00b", "\x00", "a\xffb"} {
+		_, is := parseCreate(map[string]any{"opensAt": float64(1_800_000_000_000), "messageVi": bad})
+		require.NotEmpty(t, is, "%q", bad)
+		require.Contains(t, is[0], "messageVi")
+		_, is = parseCreate(map[string]any{"opensAt": float64(1_800_000_000_000), "messageEn": bad})
+		require.NotEmpty(t, is, "%q", bad)
+		_, is = parsePatch(map[string]any{"messageVi": bad})
+		require.NotEmpty(t, is, "%q", bad)
+		_, is = parseRevoke(map[string]any{"customerIds": []any{"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"}, "reason": bad})
+		require.NotEmpty(t, is, "%q", bad)
+		_, is = parseActionOpts(map[string]any{"reason": bad})
+		require.NotEmpty(t, is, "%q", bad)
+		require.Error(t, checkFlagFilter(pg.FlagFilter{Rule: &bad}))
+		require.Error(t, checkFlagFilter(pg.FlagFilter{Status: &bad}))
+	}
+	// newlines and non-ASCII stay fine
+	_, is := parseCreate(map[string]any{"opensAt": float64(1_800_000_000_000), "messageVi": "Xin chào\nbạn"})
+	require.Empty(t, is)
+	ok := "IP_FANOUT"
+	require.NoError(t, checkFlagFilter(pg.FlagFilter{Rule: &ok}))
+}
