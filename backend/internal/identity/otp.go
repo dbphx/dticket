@@ -182,12 +182,12 @@ func (m *Module) RequestOtp(ctx context.Context, in OtpRequest, ip, userAgent st
 	}
 	p, _ := json.Marshal(pending{Channel: in.Channel, Destination: dest})
 	if err := m.rdb.Set(ctx, m.pendingKey(id), p, OtpTTL+time.Minute).Err(); err != nil {
-		return OtpChallenge{}, fmt.Errorf("otp pending: %w", err)
+		return OtpChallenge{}, fmt.Errorf("otp pending: %w", redisDown(err))
 	}
 	if m.dev {
 		last, _ := json.Marshal(map[string]string{"challengeId": id, "code": code, "expiresAt": isoMs(expires)})
 		if err := m.rdb.Set(ctx, m.devLastKey(dest), last, OtpTTL+time.Minute).Err(); err != nil {
-			return OtpChallenge{}, fmt.Errorf("dev otp: %w", err)
+			return OtpChallenge{}, fmt.Errorf("dev otp: %w", redisDown(err))
 		}
 	}
 	if m.otpMode == "log" { // dev only (config refuses OTP_MODE=log outside APP_ENV=development|test)
@@ -252,6 +252,29 @@ func (m *Module) VerifyOtp(ctx context.Context, challengeID, code, ip, userAgent
 		return LoginResult{}, otpInvalid(-1)
 	}
 	now := m.now()
+	// I4: every Redis read happens here, before the transaction: a slow Redis must never hold a PG
+	// connection and the challenge's row lock (the pool is shared with catalog and the guard's fallbacks).
+	var preDestHash []byte
+	err := m.pool.QueryRow(ctx, `SELECT destination_hash FROM otp_challenge WHERE id = $1 AND purpose = 'login'`, challengeID).
+		Scan(&preDestHash)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return LoginResult{}, otpInvalid(-1)
+	}
+	if err != nil {
+		return LoginResult{}, fmt.Errorf("select otp_challenge: %w", err)
+	}
+	dhx := hex.EncodeToString(preDestHash) // destination_hash never changes
+	if d, err := m.lim.lockedFor(ctx, now, dhx); err != nil {
+		return LoginResult{}, err
+	} else if d > 0 {
+		return LoginResult{}, otpLocked(d)
+	}
+	rawPending, err := m.rdb.Get(ctx, m.pendingKey(challengeID)).Bytes()
+	pendingGone := errors.Is(err, redis.Nil)
+	if err != nil && !pendingGone {
+		return LoginResult{}, fmt.Errorf("otp pending: %w", redisDown(err))
+	}
+
 	tx, err := m.pool.Begin(ctx)
 	if err != nil {
 		return LoginResult{}, err
@@ -273,12 +296,6 @@ func (m *Module) VerifyOtp(ctx context.Context, challengeID, code, ip, userAgent
 	}
 	if err != nil {
 		return LoginResult{}, fmt.Errorf("select otp_challenge: %w", err)
-	}
-	dhx := hex.EncodeToString(destHash)
-	if d, err := m.lim.lockedFor(ctx, now, dhx); err != nil {
-		return LoginResult{}, err
-	} else if d > 0 {
-		return LoginResult{}, otpLocked(d)
 	}
 	if consumed != nil || !now.Before(expires) {
 		return LoginResult{}, errOtpExpired
@@ -304,15 +321,11 @@ func (m *Module) VerifyOtp(ctx context.Context, challengeID, code, ip, userAgent
 		return LoginResult{}, otpLocked(lock)
 	}
 
-	raw, err := m.rdb.Get(ctx, m.pendingKey(challengeID)).Bytes()
-	if errors.Is(err, redis.Nil) {
+	if pendingGone {
 		return LoginResult{}, errOtpExpired
 	}
-	if err != nil {
-		return LoginResult{}, fmt.Errorf("otp pending: %w", err)
-	}
 	var p pending
-	if err := json.Unmarshal(raw, &p); err != nil || p.Channel != channel || !hmac.Equal(DestinationHash(m.pepper, p.Channel, p.Destination), destHash) {
+	if err := json.Unmarshal(rawPending, &p); err != nil || p.Channel != channel || !hmac.Equal(DestinationHash(m.pepper, p.Channel, p.Destination), destHash) {
 		return LoginResult{}, errOtpExpired
 	}
 	if _, err := tx.Exec(ctx, `UPDATE otp_challenge SET consumed_at = $2, updated_at = $2 WHERE id = $1`, challengeID, now); err != nil {

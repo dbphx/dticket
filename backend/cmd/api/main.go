@@ -128,7 +128,13 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	if err != nil {
 		return err
 	}
-	id := identity.New(identity.Options{Pool: pool, Redis: rdb, Log: log, Signer: signer, Pepper: cfg.OtpPepper,
+	// identity gets its own Redis client: short timeouts, no command retry (I4, M1)
+	irdb, err := newIdentityRedis(cfg.RedisURL)
+	if err != nil {
+		return fmt.Errorf("identity redis: %w", err)
+	}
+	defer irdb.Close()
+	id := identity.New(identity.Options{Pool: pool, Redis: irdb, Log: log, Signer: signer, Pepper: cfg.OtpPepper,
 		Dev: cfg.IdentityDev, CookieInsecure: cfg.CookieInsecure, OtpMode: cfg.OtpMode, TrustProxy: tp})
 	// buyer access tokens are this process's own: verified against the in-process key, no JWKS fetch
 	auth := api.NewBuyerAuth(api.BuyerAuthOptions{Issuer: cfg.IdentityIssuer, Audience: cfg.IdentityAudience, Keys: id.Keys, Log: log})
@@ -166,6 +172,22 @@ func newSigner(cfg api.Config, log *slog.Logger) (*identity.Signer, error) {
 	}
 	log.Warn("IDENTITY_PRIVATE_JWK unset: using an ephemeral signing key (dev only; run pnpm keys:dev)")
 	return identity.GenerateSigner(cfg.Kid, cfg.IdentityIssuer, cfg.IdentityAudience)
+}
+
+// Identity Redis tuning: every OTP / rate-limit call is a single small command or script.
+const (
+	identityRedisReadTimeout = 500 * time.Millisecond
+	identityRedisDialTimeout = 250 * time.Millisecond
+)
+
+// newIdentityRedis builds the identity module's Redis client. No command retry: its scripts are not
+// idempotent (failScript INCR, hitScript's limit check would see its own first run), and go-redis would
+// re-run one whose reply timed out (M1). Short timeouts and one dial attempt make an outage a fast 503
+// instead of ~20 s of retries (I4).
+func newIdentityRedis(url string) (*redis.Client, error) {
+	return platform.NewRedisNoRetry(url, platform.RedisTuning{
+		ReadTimeout: identityRedisReadTimeout, DialTimeout: identityRedisDialTimeout, DialerRetries: 1,
+	})
 }
 
 // newGuardRedis builds the admission guard's own Redis client with guard.TuneRedisOptions (no command

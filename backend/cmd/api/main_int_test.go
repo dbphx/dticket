@@ -164,4 +164,15 @@ func TestRunGuardRedisDown(t *testing.T) {
 	code, body = order(b)
 	require.Equal(t, 201, code, "Redis down must use the in-process fallback, not 503: %s", body)
 	require.Less(t, time.Since(start), 2*time.Second)
+
+	// I4: identity on Redis down answers 503 with Retry-After, fast (own client: no retry, one dial)
+	start = time.Now()
+	res, err = http.Post(base+"/v1/auth/otp/request", "application/json",
+		strings.NewReader(`{"channel":"email","destination":"down@redis.test","purpose":"login"}`))
+	require.NoError(t, err)
+	body2, _ := io.ReadAll(res.Body)
+	_ = res.Body.Close()
+	require.Equal(t, 503, res.StatusCode, string(body2))
+	require.NotEmpty(t, res.Header.Get("Retry-After"))
+	require.Less(t, time.Since(start), 2*time.Second)
 }

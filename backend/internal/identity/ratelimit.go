@@ -98,7 +98,7 @@ func (l *limiter) hit(ctx context.Context, now time.Time, destHash, ip string) (
 	}
 	ms, err := hitScript.Run(ctx, l.rdb, keys, args...).Int64()
 	if err != nil {
-		return 0, fmt.Errorf("otp rate limit: %w", err)
+		return 0, fmt.Errorf("otp rate limit: %w", redisDown(err))
 	}
 	return time.Duration(ms) * time.Millisecond, nil
 }
@@ -110,7 +110,7 @@ func (l *limiter) lockedFor(ctx context.Context, now time.Time, destHash string)
 		return 0, nil
 	}
 	if err != nil {
-		return 0, fmt.Errorf("otp lock: %w", err)
+		return 0, fmt.Errorf("otp lock: %w", redisDown(err))
 	}
 	until, err := strconv.ParseInt(v, 10, 64)
 	if err != nil {
@@ -128,7 +128,7 @@ func (l *limiter) failed(ctx context.Context, now time.Time, destHash string) (t
 	got, err := failScript.Run(ctx, l.rdb, []string{l.destKey("fails", destHash), l.destKey("lock", destHash)},
 		FailedChallengesBeforeLock, until, failCountTTL.Milliseconds(), DestinationLock.Milliseconds()).Int64()
 	if err != nil {
-		return 0, fmt.Errorf("otp fail count: %w", err)
+		return 0, fmt.Errorf("otp fail count: %w", redisDown(err))
 	}
 	if got == 0 {
 		return 0, nil
@@ -138,7 +138,7 @@ func (l *limiter) failed(ctx context.Context, now time.Time, destHash string) (t
 
 // succeeded ends a run of failed challenges.
 func (l *limiter) succeeded(ctx context.Context, destHash string) error {
-	return l.rdb.Del(ctx, l.destKey("fails", destHash)).Err()
+	return redisDown(l.rdb.Del(ctx, l.destKey("fails", destHash)).Err())
 }
 
 func member(now time.Time) string {

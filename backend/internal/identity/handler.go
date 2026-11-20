@@ -182,7 +182,8 @@ func (m *Module) clearRefreshCookie(w http.ResponseWriter) {
 		HttpOnly: true, Secure: !m.insecure, SameSite: http.SameSiteStrictMode})
 }
 
-// fail renders an apiError, or logs anything else and answers 500 INTERNAL.
+// fail renders an apiError; a Redis failure is 503 SERVICE_UNAVAILABLE (I4); anything else is logged and
+// answered 500 INTERNAL.
 func (m *Module) fail(w http.ResponseWriter, r *http.Request, err error) {
 	var ae *apiError
 	if errors.As(err, &ae) {
@@ -194,6 +195,11 @@ func (m *Module) fail(w http.ResponseWriter, r *http.Request, err error) {
 			details = ae.Details
 		}
 		api.RenderError(w, ae.Status, ae.Code, ae.Message, details)
+		return
+	}
+	if isRedisDown(err) {
+		m.log.Warn("identity: redis unavailable", "path", r.URL.Path, "err", err.Error())
+		m.fail(w, r, errUnavailable)
 		return
 	}
 	m.log.Error("identity request failed", "path", r.URL.Path, "err", err.Error())

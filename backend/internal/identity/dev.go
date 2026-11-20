@@ -91,7 +91,7 @@ func (m *Module) devOtpLast(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		m.fail(w, r, err)
+		m.fail(w, r, redisDown(err))
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
