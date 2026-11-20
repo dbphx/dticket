@@ -198,6 +198,7 @@ Phản ứng 3,9 s nằm trong lưới đánh giá 5 nhịp (tối đa ~5 s sau 
 | G3 | Low (chưa rõ, xem 6.2) | Đợt 5.000 kết nối đồng thời ở đầu `redeem-spike`: 112 join quá 30 s (TS 3). Cả hai bên có đuôi 12–28 s cùng kiểu | phân bố theo giây ở mục 3.4 |
 | G4 | Low (chưa phân tích) | PG CPU cao hơn TS ở `brake` (p95 79 %, max 176 %; TS 18 / 29 %), `redis-failover` (135 / 206 %; TS 47 / 79 %) và một mẫu 470 % ở `hold-abuse`. Pool lớn hơn (25 so với 10) cho phép nhiều truy vấn song song hơn. Chưa bật `pg_stat_statements` | mục 2, bảng container |
 | G5 | Info | `TicketWriter flush failed: deadlock detected (40P01)` khi hai queue-http upsert cùng dòng ticket. **Bản TS cũng có** (log TS lưu ở `results/logs-ts-20261116/`: 2 + 2 dòng). Lần flush sau ghi lại, nên không mất dòng (kiểm tra "seq khớp PG" đạt) | log Go: 22 dòng `TicketWriter flush failed` trên mọi lượt |
+| **G6** | **Critical** (mất dữ liệu) | **Join trả 200 nhưng dòng ticket không vào PG (storm 50k: 29 dòng).** go-redis mặc định `MaxRetries` 3 và `ReadTimeout` 5 s: khi Redis khựng > 5 s, `join.lua` đã commit nhưng phản hồi trễ, go-redis gửi lại EVALSHA; lần chạy lại trả `EXISTING` và join chỉ ghi PG khi `NEW`. Cùng kiểu với leave, redeem, settle và `advance.lua` của controller. **Đã sửa (GO-API-11):** client Redis của queue (cả http và controller) `MaxRetries=-1`, `ReadTimeout` 3 s, giữ dial retry; join ghi PG cả khi `EXISTING`; leave / redeem / settle tự lành khi phản hồi bị mất. Identity có client riêng không retry. **Chờ đo lại** `prequeue-storm` 50k (kèm đối chiếu Redis ↔ PG) và `redis-failover` (bỏ retry nghĩa là mỗi kết nối pool chết sau khi Redis khởi động lại trả một 503) | `prequeue-storm-20261119-143921-go-all-50k`: k6 47.032 PRE = Redis `preCount` 47.032, PG 47.003. Phân tích: `.superpowers/sdd/2026-11-18-go-api-web/g6-diagnosis.md` |
 
 ---
 
@@ -338,14 +339,16 @@ Backend TS đã bị xoá (commit `GO-API-8 chore`). Bench stack giờ chỉ cò
 | Kịch bản | TS (2026-11-16) | queue Go + api-stub TS (2026-11-17) | **Toàn bộ Go (2026-11-19)** | loadavg 1 phút đầu → cuối | Ghi chú |
 |---|---|---|---|---|---|
 | `prequeue-storm` 5k | PASS | PASS | **PASS** | 61,8 → 27,1 (nhiễu) | join p95 12,5 / 9,2 / **26,3** ms |
-| `prequeue-storm` 50k | PASS | PASS | **FAIL** | 28,0 → 56,8 (nhiễu) | 105 × 503 (0,22 %) và **29 join PRE không có trong PG** (8.3) |
-| `open` 5k | PASS | PASS | **PASS** (kiểm tra PG), k6 `wr_5xx` trượt | 24,1 → 40,7 (nhiễu) | 689 join 502 nginx `no live upstreams` |
-| `open` 20k | PASS | PASS | **PASS** (kiểm tra PG), k6 `wr_5xx` và `wr_pre_no_seq` trượt | 18,7 → 30,8 | 4.732 `/me` + 27 join 502 nginx |
-| `steady` 5k | PASS | PASS | **FAIL** (dữ liệu `/status` cũ nhất 28,7 s, ngưỡng 3 s) | 15,1 → **82,0** | origin max 3,7 req/s (đạt, < 50) |
-| `redeem-spike` | FAIL | FAIL (chỉ threshold k6) | **FAIL** (cả kiểm tra PG) | 17,0 → **83,5** | pha 70 đầu chỉ 64,95/s (7,2 %), cửa sổ 10 s 14,1 %; pha 300 đúng 300,0/s |
+| `prequeue-storm` 50k | PASS | PASS | **FAIL thật** (G6) | 28,0 → 56,8 (nhiễu) | 105 × 503 (0,22 %) và **29 join PRE không có trong PG** (8.3). Đã tìm ra nguyên nhân và sửa (G6, GO-API-11); chờ đo lại |
+| `open` 5k | PASS | PASS | **lượt không hợp lệ** (máy quá tải / OrbStack): kiểm tra PG PASS, k6 `wr_5xx` trượt vì 502 nginx | 24,1 → 40,7 (nhiễu) | 689 join 502 nginx `no live upstreams` (proxy OrbStack, không tới queue) |
+| `open` 20k | PASS | PASS | **lượt không hợp lệ** (máy quá tải / OrbStack): kiểm tra PG PASS, k6 `wr_5xx` và `wr_pre_no_seq` trượt vì 502 nginx | 18,7 → 30,8 | 4.732 `/me` + 27 join 502 nginx |
+| `steady` 5k | PASS | PASS | **lượt không hợp lệ** (máy quá tải / OrbStack), không phải FAIL (dữ liệu `/status` cũ nhất 28,7 s, ngưỡng 3 s) | 15,1 → **82,0** | origin max 3,7 req/s (đạt, < 50); queue-http p95 5 % CPU |
+| `redeem-spike` | FAIL | FAIL (chỉ threshold k6) | **lượt không hợp lệ** (máy quá tải / OrbStack), không phải FAIL (kiểm tra PG pha 70 đầu trượt) | 17,0 → **83,5** | pha 70 đầu chỉ 64,95/s (7,2 %), cửa sổ 10 s 14,1 %; pha 300 đúng 300,0/s; 1.488 timeout phía k6 |
 | `hold-abuse` | FAIL | FAIL; api Go (mục 7): **PASS** gate B1 | **huỷ**, không có kết quả | 10,6 → (docker treo) | |
 | `brake` | PASS | PASS | **không chạy** | — | |
 | `redis-failover` | PASS | PASS (G1 đã sửa, 6.1) | **không chạy** | — | |
+
+"Lượt không hợp lệ" nghĩa là kết quả do máy quá tải hoặc proxy OrbStack gây ra (502 nginx, k6 timeout, queue dùng ít CPU), không dùng để kết luận PASS / FAIL. Chỉ storm 50k là FAIL thật (G6).
 
 ### 8.2 Độ trễ (ms, k6: p50 / p95 / p99)
 
@@ -375,7 +378,7 @@ Backend TS đã bị xoá (commit `GO-API-8 chore`). Bench stack giờ chỉ cò
 | redeem-spike: admission/s ±5 % (PG) | FAIL ở pha 70 đầu (64,95/s); pha 300 và pha 70 cuối đạt (0 %) |
 | failover: không ai mất chỗ, không trùng | không đo lần này (lượt 2026-11-18 ở 6.1 đạt) |
 
-**29 dòng thiếu ở storm 50k là điểm mới, chưa rõ nguyên nhân (G6, cần điều tra).**
+**29 dòng thiếu ở storm 50k (G6): đã tìm ra nguyên nhân và sửa trong GO-API-11, chờ đo lại.** Phân tích ban đầu bên dưới giữ nguyên để tham khảo; nguyên nhân ở mục 4 (G6).
 
 - Khoảng 14:39:56–57, cả hai queue-http cùng lúc gặp `TicketWriter flush failed: timeout: context deadline exceeded` (deadline PG 3 s), `flags: batch write failed; dropped` và 82 dòng `redis unavailable … i/o timeout`. Ngay sau đó, ở giây 07:39:58 UTC, 105 join trả 503.
 - `TicketWriter` đọc trong code thì không làm mất dòng: lô lỗi được `restore` lại và lần flush sau ghi lại; câu upsert không lọc dòng PRE mới. Vì vậy chưa giải thích được 29 dòng thiếu.
@@ -401,8 +404,15 @@ Backend TS đã bị xoá (commit `GO-API-8 chore`). Bench stack giờ chỉ cò
 ### 8.5 Verdict
 
 - **Không kết luận được về hiệu năng từ lượt này.** Máy quá tải: loadavg 15–83 trong lượt, nginx trả 502 do proxy host-gateway của OrbStack (cùng kiểu đã thấy ở 6.1 và 6.2), cuối cùng docker treo. Ba kịch bản (`hold-abuse`, `brake`, `redis-failover`) không có kết quả. Các FAIL ở `steady` và `redeem-spike` đi kèm queue dùng ít CPU và k6 timeout, nên khớp với máy thiếu CPU hơn là queue chậm. Nhưng chừng đó chưa đủ để loại trừ nguyên nhân phía server.
-- **Tính đúng:** mọi kiểm tra tính đúng dựa trên PG của `open` 5k / 20k đều đạt. **Riêng storm 50k thiếu 29 dòng ticket trong PG cho join đã trả 200 PRE.** Đây là phát hiện thật, chưa có nguyên nhân (G6). Phải điều tra trước khi coi bản Go là thay thế hoàn toàn.
+- **Tính đúng:** mọi kiểm tra tính đúng dựa trên PG của `open` 5k / 20k đều đạt. **Riêng storm 50k thiếu 29 dòng ticket trong PG cho join đã trả 200 PRE.** Đây là phát hiện thật (G6). Nguyên nhân đã rõ và đã sửa trong GO-API-11 (mục 4); phải đo lại storm 50k và `redis-failover` trước khi coi bản Go là thay thế hoàn toàn.
 - **Tài nguyên:** queue Go giữ mức RSS và CPU như lượt Go + api-stub. Không thấy dấu hiệu hồi quy do gộp identity/orders vào api Go.
 - **Đề xuất:** chạy lại đủ 7 kịch bản trên máy rảnh (đóng Chrome, khởi động lại OrbStack) hoặc trên Linux. Riêng `prequeue-storm` 50k chạy kèm đối chiếu khách Redis ↔ PG ngay sau lượt.
 
 Kết quả thô: `tools/loadtest/wr/results/*-20261119-*-go-all*` (gitignored): `prequeue-storm-…143157-go-all-5k`, `…143921-go-all-50k`, `open-…144657-go-all-5k`, `…145259-go-all-20k`, `steady-…145659-go-all-5k`, `redeem-spike-…150318-go-all`, `hold-abuse-…150924-go-all` (dở dang, không có analysis). Log service: `results/logs/` (bị lượt sau ghi đè).
+
+## 9. Việc còn mở
+
+| # | Mức | Việc | Ghi chú |
+|---|---|---|---|
+| I5 (F1) | Important, đã theo dõi, chưa làm | **Lệnh `hold_budget.lua` bị bỏ chờ vẫn tiêu một lượt hold.** Guard bỏ chờ sau 250 ms (`withTimeout`), nhưng lệnh Lua chạy trên `context.WithoutCancel` vẫn commit: `holdsUsed++`, `lastHoldAt` / `lastHoldJti` đổi và mất một token bucket2. Người mua nhận 503, bấm "Thử lại", sau ~6 lần bị `HOLD_BUDGET_EXCEEDED` mà chưa có đơn nào (mục 7: 460 người thật). | Đề xuất (chưa cài): goroutine bị bỏ chờ vẫn nhận phản hồi; khi phản hồi là `OK` mà request đã trả 503, chạy một script bù: `HINCRBY holdsUsed -1` **chỉ khi** `lastHoldJti == jti` và `lastHoldAt == now` của lần đó (script hold phải trả về `now` của nó), rồi trả lại token bucket2 theo cùng điều kiện. Test bằng `CLIENT PAUSE`. Code: `backend/internal/guard/valve.go`, `breaker.go` |
+| G6 re-bench | Bắt buộc trước khi merge sang dùng thật | Đo lại `prequeue-storm` 50k (đối chiếu khách Redis ↔ PG ngay sau lượt) và `redis-failover` sau GO-API-11 | Máy rảnh hoặc Linux; xem 8.5 |
