@@ -3,6 +3,7 @@
 // goes along by itself when the queue set one). Replaces the waiting page's demo-checkout.
 import { putBackAdmission, readAdmission, readOrder, saveOrder, takeAdmission, type StoredOrder } from './admission.js';
 import { ApiError } from './api.js';
+import { holdRetryMs, spendsAdmission } from './checkout-codes.js';
 import { errorMessage } from './i18n.js';
 import { loginUrl, slugFrom, waitingUrl } from './nav.js';
 import { $, shell } from './shell.js';
@@ -21,8 +22,8 @@ toQueue.textContent = t.checkout.toQueue;
 retry.textContent = t.checkout.retry;
 $('to-events').textContent = t.checkout.backToEvents;
 
-const QUEUE_CODES = new Set(['ADMISSION_REQUIRED', 'ADMISSION_EXPIRED', 'ADMISSION_INVALID', 'HOLD_BUDGET_EXCEEDED']);
 let posting = false;
+let retryTimer: ReturnType<typeof setTimeout> | undefined;
 
 function showOrder(o: StoredOrder): void {
   document.body.dataset.result = '201';
@@ -47,7 +48,7 @@ function showError(e: unknown): void {
   result.textContent = '';
   errorBox.textContent = errorMessage(t, e);
   errorBox.hidden = false;
-  const queue = QUEUE_CODES.has(code);
+  const queue = spendsAdmission(e);
   toQueue.hidden = !queue || !slug;
   if (slug) toQueue.href = waitingUrl(slug);
   retry.hidden = queue;
@@ -73,6 +74,7 @@ async function create(): Promise<void> {
     return;
   }
   const adm = takeAdmission(storage, Date.now());
+  let holdWait: number | null = null;
   try {
     const r = await api.call<StoredOrder>('POST', '/v1/me/orders', {
       auth: true, body: {}, headers: adm ? { 'x-admission-token': adm.admission } : {},
@@ -81,17 +83,22 @@ async function create(): Promise<void> {
     showOrder(r.data);
   } catch (e) {
     const code = e instanceof ApiError ? e.code : '';
-    // The admission is spent only when the guard judged it (queue codes) or the order exists. Signed out,
-    // busy, network or 5xx: keep it so "Thử lại" (or the page after login) sends it again.
-    if (adm && !QUEUE_CODES.has(code)) putBackAdmission(storage, adm);
+    // The admission is spent only when the guard judged it (queue codes, a spent hold budget) or the order
+    // exists. Signed out, busy, network, 5xx or a hold spacing refusal: keep it so "Thử lại" (or the page
+    // after login) sends it again.
+    if (adm && !spendsAdmission(e)) putBackAdmission(storage, adm);
     if (code === 'UNAUTHENTICATED') {
       location.replace(loginUrl(location.pathname + location.search));
       return;
     }
     showError(e);
+    holdWait = holdRetryMs(e);
   } finally {
     posting = false;
-    retry.disabled = false;
+    clearTimeout(retryTimer);
+    if (holdWait === null) retry.disabled = false;
+    // spacing between holds: "Thử lại" comes back once the guard will take the next one
+    else retryTimer = setTimeout(() => { retry.disabled = false; }, holdWait);
   }
 }
 

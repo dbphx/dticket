@@ -80,6 +80,9 @@ function waitEn(s: number): string {
   return s >= 120 ? `${Math.ceil(s / 60)} min` : `${s} s`;
 }
 
+/** Seconds to wait after a hold spacing refusal: Retry-After, else ceil(retryAfterMs / 1000), at least 1. */
+const holdWait = (ms: number, r: number | null): number => (r && r > 0 ? r : Math.max(1, Math.ceil(ms / 1000)));
+
 const retryOf = (d: D, r: number | null): number => {
   const v = typeof d.retryAfter === 'number' ? d.retryAfter : r;
   return v && v > 0 ? v : 60;
@@ -162,7 +165,9 @@ export const VI: Strings = {
     ADMISSION_REQUIRED: queueVi,
     ADMISSION_EXPIRED: queueVi,
     ADMISSION_INVALID: queueVi,
-    HOLD_BUDGET_EXCEEDED: () => 'Bạn đã thử đặt quá nhiều lần với lượt vào này. Hãy vào lại hàng chờ.',
+    HOLD_BUDGET_EXCEEDED: (d, r) => typeof d.retryAfterMs === 'number'
+      ? `Bạn đặt quá nhanh. Thử lại sau ${waitVi(holdWait(d.retryAfterMs, r))}.`
+      : 'Bạn đã thử đặt quá nhiều lần với lượt vào này. Hãy vào lại hàng chờ.',
     INVENTORY_BUSY: (_d, r) => `Hệ thống đang bận. Thử lại sau ${waitVi(r && r > 0 ? r : 1)}.`,
     EVENT_NOT_FOUND: () => 'Không tìm thấy sự kiện.',
     REFRESH_INVALID: () => 'Phiên đăng nhập đã hết. Vui lòng đăng nhập lại.',
@@ -247,7 +252,9 @@ export const EN: Strings = {
     ADMISSION_REQUIRED: queueEn,
     ADMISSION_EXPIRED: queueEn,
     ADMISSION_INVALID: queueEn,
-    HOLD_BUDGET_EXCEEDED: () => 'Too many order attempts with this admission. Please queue again.',
+    HOLD_BUDGET_EXCEEDED: (d, r) => typeof d.retryAfterMs === 'number'
+      ? `Too many order attempts in a row. Try again in ${waitEn(holdWait(d.retryAfterMs, r))}.`
+      : 'Too many order attempts with this admission. Please queue again.',
     INVENTORY_BUSY: (_d, r) => `Checkout is busy. Try again in ${waitEn(r && r > 0 ? r : 1)}.`,
     EVENT_NOT_FOUND: () => 'Event not found.',
     REFRESH_INVALID: () => 'Your session has ended. Please sign in again.',
