@@ -237,6 +237,24 @@ func TestAdminDraftShowAndTicketTypeEdits(t *testing.T) {
 	require.Len(t, r.body["venues"].([]any), 1)
 }
 
+// Round 5 / I2: description_html is sanitised before it is stored (spec 01 §1.2).
+func TestAdminStoresSanitisedDescription(t *testing.T) {
+	e := startEnv(t)
+	r := e.api("POST", "/v1/admin/events", map[string]any{"slug": "mo-ta", "title": "Mô tả", "categoryId": e.categoryID,
+		"organizerName": "x", "descriptionHtml": `<p onclick="x()">Hi<script>alert(1)</script><img src=x onerror=alert(1)>` +
+			`<a href="javascript:alert(1)">a</a><a href="https://ok.vn">b</a></p>`})
+	require.Equal(t, 201, r.code, r.raw)
+	id := r.body["id"].(string)
+	stored := e.scalar(`SELECT description_html FROM event WHERE id = $1`, id).(string)
+	for _, bad := range []string{"<script", "onerror", "onclick", "javascript:", "<img"} {
+		require.NotContains(t, stored, bad)
+	}
+	require.Contains(t, stored, `href="https://ok.vn"`)
+	r = e.api("PATCH", "/v1/admin/events/"+id, map[string]any{"descriptionHtml": `<h2>t</h2><iframe src="https://x"></iframe>`})
+	require.Equal(t, 200, r.code, r.raw)
+	require.Equal(t, "<h2>t</h2>", r.body["descriptionHtml"])
+}
+
 func merge(a, b map[string]any) map[string]any {
 	out := map[string]any{}
 	for k, v := range a {

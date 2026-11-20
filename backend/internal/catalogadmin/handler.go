@@ -12,6 +12,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/dticket/backend/internal/htmlsafe"
 	"io"
 	"log/slog"
 	"mime"
@@ -242,6 +243,10 @@ func readEvent(b *in, create bool) eventFields {
 	f.titleEn, _ = b.str("titleEn", false, true, 3, 200)
 	f.summary, _ = b.str("summary", false, false, 0, 500)
 	f.desc, _ = b.str("descriptionHtml", false, false, 0, 50_000)
+	if f.desc != nil { // stored only after the allowlist (spec 01 §1.2)
+		clean := htmlsafe.Description(*f.desc)
+		f.desc = &clean
+	}
 	f.category, _ = b.id("categoryId", create)
 	f.organizer, _ = b.str("organizerName", create, false, 1, 200)
 	f.tags, f.tagsSet = b.tags("tags")

@@ -119,3 +119,20 @@ func TestEventNotFound(t *testing.T) {
 	require.Equal(t, 404, rec.Code)
 	require.Contains(t, rec.Body.String(), `"EVENT_NOT_FOUND"`)
 }
+
+// Round 5 / I2: the public API serves only allowlisted description HTML, also for a row written before
+// the backoffice sanitised on write (or by any other writer).
+func TestEventDetailServesSanitisedDescription(t *testing.T) {
+	h, pool := setup(t)
+	_, err := pool.Exec(context.Background(), `UPDATE event SET description_html = $1 WHERE slug = 'dem-nhac-mua-ha'`,
+		`<p>ok<script>alert(1)</script><img src=x onerror=alert(1)><a href="javascript:alert(1)">x</a></p>`)
+	require.NoError(t, err)
+	rec := get(h, "/v1/events/dem-nhac-mua-ha")
+	require.Equal(t, 200, rec.Code)
+	var d struct{ DescriptionHTML string }
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &d))
+	require.Contains(t, d.DescriptionHTML, "<p>ok")
+	for _, bad := range []string{"<script", "onerror", "javascript:", "<img"} {
+		require.NotContains(t, d.DescriptionHTML, bad)
+	}
+}

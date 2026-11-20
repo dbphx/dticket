@@ -4,6 +4,7 @@ package catalog
 import (
 	"context"
 	"errors"
+	"github.com/dticket/backend/internal/htmlsafe"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -93,6 +94,7 @@ func (r *Repo) Get(ctx context.Context, slug string) (*EventDetail, error) {
 	err := r.pool.QueryRow(ctx, `SELECT `+summaryCols+`, e.description_html, e.tags, e.age_min, e.id::text FROM event e
     WHERE e.slug = $1 AND e.status <> 'DRAFT'`, slug).Scan(&d.Slug, &d.Title, &d.Summary, &d.OrganizerName, &d.SaleOpensAt,
 		&d.FirstShowAt, &d.ProvinceCode, &d.Status, &d.MinPrice, &d.DescriptionHTML, &d.Tags, &d.AgeMin, &id)
+	d.DescriptionHTML = htmlsafe.Description(d.DescriptionHTML) // only allowlisted HTML leaves the API
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
