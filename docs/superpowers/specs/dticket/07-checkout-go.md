@@ -30,6 +30,8 @@ Mọi bất biến dưới phải đúng **sau mọi commit**. Lớp nào giữ 
 | Hạn mức vé / khách / suất | `customer_show_quota` CHECK `≥ 0` | `UPDATE … WHERE held+sold+$n <= $limit` (01 §3.4 bước 1) | I6 |
 | Đơn ↔ hold 1─1 | `hold.order_id UNIQUE`, `orders.hold_id UNIQUE` | — | — |
 | Đơn `PAID` ⇒ chỗ đã `sold` | — | `convertHoldToSold` / `reacquire` **cùng tx** với `transition → PAID` | I3 |
+| Không hold / không `PAID` cho suất đã huỷ, sự kiện đã huỷ, loại vé tạm dừng | — | `catalog.LockForSale` (event, show `FOR SHARE`) + kiểm trạng thái **trong** tx giữ chỗ và trong `Apply` (§5.1); admin huỷ/tạm dừng khoá cùng dòng `FOR UPDATE` | consumer `catalog.*.cancelled` quét cả đơn tạo sau mốc huỷ (§5.1) |
+| Sức chứa admin đổi không bao giờ < đã giữ + đã bán | CHECK `ticket_type_no_oversell`, `ticket_type_bucket_no_oversell` | khoá rồi kiểm (§5.2), kể cả từng bucket | I1 |
 | Một lần thanh toán thành công ⇒ một lần chuyển `PAID` | `payment_attempt UNIQUE (provider, provider_ref)` | `transition` có `WHERE status = ANY($from)` | đối soát cổng (02 §4.5) |
 
 Hệ quả: một bug ở lớp 2 (quên điều kiện) làm câu lệnh **lỗi 23514** thay vì bán vượt; ứng dụng map 23514 trên đường nóng thành `409 SOLD_OUT` và log ERROR + metric `inventory_check_violation_total` (đáng lẽ không bao giờ > 0).
@@ -67,11 +69,13 @@ Buyer ──POST /v1/me/orders  Authorization, X-Admission-Token, Idempotency-Ke
   idempotency.Begin    (§4.1) → replay | 409 IN_PROGRESS | 422 KEY_REUSED | tiếp tục
   ── ngoài tx (chỉ đọc) ──
   orderId = UUIDv5(customerId ‖ key)                                    (D5)
-  validate show/ticket types/cửa sổ bán/min-max (01 §3.4 "Trước SQL")
+  validate ticket types/cửa sổ bán/min-max (01 §3.4 "Trước SQL"; chỉ để lỗi sớm, KHÔNG phải điều kiện đúng)
   [promo] promotions.Validate (chỉ đọc)
   draft = PriceOrder(...)                                               (hàm thuần, 02 §2)
   ── BEGIN; SET LOCAL lock_timeout='2s', statement_timeout='5s' ──
-  inventory.CreateHold(tx, {orderId, showId, customerId, items, seats}) (01 §3.4: quota → hold → ticket_type/bucket ↑id → show_seat ↑id)
+  catalog.LockForSale(tx, showId)        event FOR SHARE → show FOR SHARE; event ∉ {ON_SALE, SOLD_OUT} hoặc show ≠ SCHEDULED → 409 SALES_CLOSED (§5.1)
+  inventory.CreateHold(tx, {orderId, showId, customerId, items, seats}) (01 §3.4: quota → hold → ticket_type/bucket ↑id → show_seat ↑id;
+                                          UPDATE ticket_type … AND status = 'ACTIVE' AND now() trong cửa sổ bán: kiểm loại vé dưới khoá dòng)
   INSERT orders(PENDING_PAYMENT, hold_id, amounts) + order_item + status_history
   [promo] promotions.Reserve(tx)                                        (khoá promotion cuối cùng)
   jobs.Enqueue(tx, "hold.expire", dedupe="hold:"+holdId, run_at=expires_at+2s)   (D4)
@@ -125,6 +129,7 @@ func (s *Service) Apply(ctx context.Context, r VerifiedResult) (Outcome, error) 
     orderID, err := s.repo.OrderOfAttempt(ctx, r.Provider, r.ProviderRef) // không khoá
     if errors.Is(err, pgx.ErrNoRows) { return NotFound, nil }
     return txRetry(ctx, s.pool, func(tx pgx.Tx) (Outcome, error) {
+        sale := catalog.LockForSale(tx, o.ShowID) // 0. event, show FOR SHARE (§5.1): đọc trạng thái dưới khoá
         o := lockOrder(tx, orderID)       // 1. orders FOR UPDATE
         a := lockAttempt(tx, r)           // 2. payment_attempt FOR UPDATE
         switch {
@@ -136,6 +141,10 @@ func (s *Service) Apply(ctx context.Context, r VerifiedResult) (Outcome, error) 
         markSucceeded(tx, a, r)
         switch o.Status {
         case PendingPayment:
+            if sale.Closed() {             // suất/sự kiện huỷ sau khi giữ chỗ: không bao giờ PAID
+                s.inv.ReleaseHold(tx, o.HoldID, "SHOW_CANCELLED"); s.orders.Transition(tx, o, Cancelled, "SALE_CANCELLED")
+                return s.autoRefund(tx, o, a, SaleCancelled)
+            }
             if !s.inv.ConvertHoldToSold(tx, o.HoldID) { return s.late(tx, o, a) } // 3. inventory
             s.promo.Confirm(tx, o.ID)                                            // 4. promotion
             s.orders.Transition(tx, o, Paid, "PAYMENT_SUCCEEDED")
@@ -148,6 +157,8 @@ func (s *Service) Apply(ctx context.Context, r VerifiedResult) (Outcome, error) 
     })
 }
 ```
+
+`Apply` đọc `o.ShowID` không khoá để biết khoá dòng nào, rồi khoá theo thứ tự event → show → orders → attempt (§5). Loại vé `PAUSED` sau khi giữ chỗ **không** chặn thanh toán: hold đã giữ chỗ hợp lệ lúc tạo; tạm dừng chỉ chặn hold mới.
 
 `txRetry` chỉ retry `40P01` (deadlock) và `55P03` (lock timeout) tối đa 2 lần; lỗi khác trả lên. IPN trả mã cổng theo bảng 02 §4.2 (VNPay `00/02/04/97/99`, MoMo `204/400/500`), xử lý trực tiếp trong request, mục tiêu < 2 s.
 
@@ -239,13 +250,44 @@ Consumer outbox: `tickets` dedupe theo `order_item_id`; controller phòng chờ 
 
 ## 5. Khoá và tranh chấp
 
-Thứ tự khoá toàn hệ thống (02 §0.3, 01 §3.3), **mọi** đường (tạo đơn, thanh toán, hết hạn, huỷ, hoàn, admin):
+Thứ tự khoá toàn hệ thống (02 §0.3, 01 §3.3, bổ sung `event`, `show` ở đầu), **mọi** đường (tạo đơn, thanh toán, hết hạn, huỷ, hoàn, admin):
 
 ```
-orders → payment_attempt → customer_show_quota → hold → ticket_type / ticket_type_bucket (↑ id, bucket_no) → show_seat (↑ id) → promotion → promo_code → promo_customer_usage → refund
+event → show → orders → payment_attempt → customer_show_quota → hold → ticket_type / ticket_type_bucket (↑ id, bucket_no) → show_seat (↑ id) → promotion → promo_code → promo_customer_usage → refund
 ```
 
-Tạo đơn không có `orders` để khoá trước (dòng chưa tồn tại) nên bắt đầu từ `customer_show_quota`. Ghế dùng `SKIP LOCKED` (thất bại nhanh thay vì xếp hàng). GA nóng dùng bucket (01 §3.8): bắt buộc khi tải dự kiến ≥ 60 UPDATE/s trên một loại vé.
+| Đường | event | show | còn lại |
+|---|---|---|---|
+| Tạo đơn (giữ chỗ) | `FOR SHARE` | `FOR SHARE` | quota → hold → ticket_type/bucket → show_seat → promotion |
+| `payments.Apply`, hết hạn, khách huỷ | `FOR SHARE` | `FOR SHARE` | orders → attempt → khối inventory → promotion |
+| Admin huỷ sự kiện / huỷ suất / dời lịch | `FOR UPDATE` | `FOR UPDATE` | — |
+| Admin tạm dừng / sửa loại vé, đổi sức chứa | `FOR UPDATE` | `FOR UPDATE` | ticket_type (`FOR UPDATE`) → ticket_type_bucket ↑ bucket_no (`FOR UPDATE`) |
+
+Tạo đơn không có `orders` để khoá trước (dòng chưa tồn tại) nên sau `show` đi thẳng tới `customer_show_quota`. Hiện thực hoá: `catalog.LockForSale` (đã có, `internal/catalog/salelock.go`, có test tuần tự hoá với admin huỷ); `internal/catalogadmin` khoá event → show → ticket_type `FOR UPDATE`.
+
+### 5.1 Huỷ / tạm dừng trong lúc đang bán (C1)
+
+- `FOR SHARE` giữa các hold không tranh chấp nhau; admin huỷ (`FOR UPDATE`) chờ mọi tx giữ chỗ/thanh toán đang chạy commit, rồi đổi trạng thái. Mọi tx **sau** đó thấy trạng thái mới dưới khoá của chính nó ⇒ không hold mới, và `Apply` không chuyển `PAID` cho đơn của suất/sự kiện đã huỷ (nhánh `sale.Closed()` → nhả hold, `CANCELLED`, hoàn tiền tự động `SALE_CANCELLED`).
+- Tạm dừng loại vé: `UPDATE ticket_type SET status='PAUSED'` khoá dòng loại vé; câu giữ chỗ GA (`… AND status='ACTIVE'`) và kiểm loại vé của ghế đánh giá lại trên phiên bản mới (EvalPlanQual) ⇒ không hold mới sau commit tạm dừng.
+- Consumer `catalog.show.cancelled` / `catalog.event.cancelled` (02 hoàn tiền, 03 VOID vé) chọn **mọi** đơn của suất ở `PENDING_PAYMENT`/`PAID`/`FULFILLED` tại lúc chạy (không chỉ đơn tạo trước mốc huỷ) và chạy lại được: không có cửa sổ "đơn tạo sau khi consumer đã chạy" vì không đơn nào tạo được sau commit huỷ.
+
+### 5.2 Đổi sức chứa khi bật bucket (C2)
+
+Khi `inventory_buckets > 1`, counter nằm ở `ticket_type_bucket` (01 §3.8), `ticket_type.held_count/sold_count` giữ 0 nên CHECK của `ticket_type` không bảo vệ gì. Đổi sức chứa (admin) là một tx:
+
+```
+BEGIN
+  event FOR UPDATE → show FOR UPDATE → ticket_type FOR UPDATE            (§5, admin)
+  SELECT … FROM ticket_type_bucket WHERE ticket_type_id=$tt ORDER BY bucket_no FOR UPDATE   -- MỌI bucket, ↑ bucket_no
+  committed_i = held_i + sold_i;  C = Σ committed_i
+  newCapacity < C → 409 CAPACITY_BELOW_COMMITTED {committed: C}
+  phân lại: capacity_i := committed_i + phần dư (newCapacity − C) chia đều (số dư lẻ cho bucket nhỏ nhất)
+            ⇒ capacity_i ≥ committed_i cho mọi i, Σ capacity_i = newCapacity
+  UPDATE từng bucket; UPDATE ticket_type SET capacity = newCapacity
+COMMIT
+```
+
+Không bucket nào xuống dưới `held_i + sold_i` (CHECK `ticket_type_bucket_no_oversell` là lưới cuối), tổng luôn bằng `capacity`. Giữ chỗ chỉ khoá một bucket (`SKIP LOCKED`) nên chờ tx đổi sức chứa ngắn rồi đọc bucket mới. Cho tới khi GO-API-17 tạo `ticket_type_bucket`, backoffice **từ chối** đổi sức chứa khi `inventory_buckets > 1` (`409 CAPACITY_CHANGE_NEEDS_BUCKETS`, đã hiện thực và có test); `inventory_buckets` chỉ đổi được khi `held + sold = 0` (01 §3.8). Ghế dùng `SKIP LOCKED` (thất bại nhanh thay vì xếp hàng). GA nóng dùng bucket (01 §3.8): bắt buộc khi tải dự kiến ≥ 60 UPDATE/s trên một loại vé.
 
 Ngân sách tải: phòng chờ (06) đặt `rate` gọi số; van 2 (`holdRate`, mặc định 150 hold/s toàn cục) chặn trên số tx giữ chỗ. Quy tắc cấu hình cho một đợt mở bán: `holdRate ≤ Σ_ticket_type (60 × inventory_buckets)` trên các hạng nóng; dashboard so `inventory_lock_wait_ms` p95 < 20 ms.
 
@@ -310,6 +352,10 @@ Giữ nguyên 02 §4.2–§4.5, với các điểm hiện thực:
 | Redis mất (FLUSHALL) khi đang bán | tồn kho đúng (D1); phòng chờ hồi phục theo 06 §9.1; guard fallback in-process |
 | Khách bị chặn (block) giữa chừng | BuyerAuth chặn tạo đơn/thanh toán (≤ 1 s); IPN của attempt đã tạo **vẫn** được xử lý (tiền thật) → `PAID` hoặc hoàn theo chính sách vận hành |
 | Hold job mất (bug) | sweeper nhả trong ≤ 35 s sau hạn |
+| Admin huỷ suất trong khi một tx giữ chỗ đang chạy (C1) | huỷ chờ tx giữ chỗ commit; hold commit trước → đơn của suất huỷ được consumer huỷ/hoàn; hold đến sau → `409 SALES_CLOSED` |
+| IPN thành công cho đơn `PENDING_PAYMENT` của suất đã huỷ (C1) | `Apply` thấy `sale.Closed()` dưới khoá: không `PAID`, nhả hold, đơn `CANCELLED`, hoàn tiền tự động; M3 = 0 |
+| Admin tạm dừng loại vé giữa hai lần giữ chỗ | hold sau commit tạm dừng nhận `SALES_CLOSED`; hold đã có vẫn thanh toán được |
+| Admin giảm sức chứa khi bật bucket (C2) | mọi bucket bị khoá, `capacity_i ≥ held_i + sold_i`, `Σ capacity_i = capacity`; giảm dưới tổng đã giữ + bán → `409 CAPACITY_BELOW_COMMITTED`; I1 = 0 |
 
 Kiểm thử bắt buộc trong CI (`make test-int`): bảng trên + property test `PriceOrder` (02 §11.2) + test bất biến I1–I6, M1–M3 sau mỗi kịch bản đồng thời. Chaos e2e: thêm `CH-16` (kill api giữa tạo đơn), `CH-17` (IPN storm), `CH-18` (PG failover lúc mở bán) vào `e2e/chaos`.
 
