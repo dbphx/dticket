@@ -230,6 +230,30 @@ func TestRedisStallIs503(t *testing.T) {
 	})
 }
 
+// TestRedisOOMIs503 (B1, chaos CH-13): Redis at maxmemory with noeviction refuses writes ("OOM command not
+// allowed", "EXECABORT" for a MULTI): join and redeem answer 503 WR_RECOVERING with Retry-After, not 500.
+func TestRedisOOMIs503(t *testing.T) {
+	e := startEnv(t)
+	e.seed(t, "")
+	a := e.makeApp(t, nil)
+	c := e.joinCalled(t, a)
+	_, auth := e.token(t)
+	admin := redis.NewClient(&redis.Options{Addr: e.rdb.Options().Addr})
+	defer admin.Close()
+	require.NoError(t, admin.ConfigSet(bg, "maxmemory-policy", "noeviction").Err())
+	require.NoError(t, admin.ConfigSet(bg, "maxmemory", "1").Err())
+	defer func() { require.NoError(t, admin.ConfigSet(bg, "maxmemory", "0").Err()) }()
+	for _, r := range []*resp{
+		a.join(auth, map[string]any{"turnstileToken": "pass"}),
+		a.redeem(c.auth, map[string]any{"ticket": c.ticket}),
+	} {
+		require.Equal(t, 503, r.code, string(r.body))
+		require.Equal(t, "WR_RECOVERING", r.errCode(t))
+		require.Equal(t, "5", r.header.Get("Retry-After"))
+	}
+	require.False(t, a.logs.has(slog.LevelError, "unhandled error"))
+}
+
 // Shutdown ordering: the TicketWriter's final flush (tickets = durable queue positions) runs before the
 // best-effort flag settle/flush, and a flag evaluation that never settles cannot hold Close past its ctx.
 func TestCloseFlushesWriterBeforeFlags(t *testing.T) {

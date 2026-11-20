@@ -94,6 +94,10 @@ func TestClassify(t *testing.T) {
 		{"context deadline", context.DeadlineExceeded, false, true},
 		{"pool timeout", redis.ErrPoolTimeout, false, true},
 		{"script error", errors.New("ERR Error running script"), false, false},
+		// B1 (CH-13): Redis alive but refusing writes is not "down" (no in-process fallback); callers fail
+		// closed (503) on anything that is not down
+		{"OOM", errors.New("OOM command not allowed when used memory > 'maxmemory'."), false, false},
+		{"EXECABORT", errors.New("EXECABORT Transaction discarded because of previous errors."), false, false},
 		{"cancelled", context.Canceled, false, false},
 		{"redis nil", redis.Nil, false, false},
 	}

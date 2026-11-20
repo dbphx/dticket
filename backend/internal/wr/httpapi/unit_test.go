@@ -187,6 +187,37 @@ func TestOutageClassification(t *testing.T) {
 	require.False(t, isPgOutage(errors.New("boom")))
 }
 
+// TestOutageOOM (B1, chaos CH-13): Redis at maxmemory (noeviction) answers OOM to scripts and EXECABORT to
+// MULTI pipelines; both are an outage (503 WR_RECOVERING + Retry-After), never 500. go-redis wraps the reply
+// as a redis.Error, and the store prefixes the script name ("wrRedeem: OOM …").
+func TestOutageOOM(t *testing.T) {
+	log := slog.New(slog.DiscardHandler)
+	for _, err := range []error{
+		redisReply("OOM command not allowed when used memory > 'maxmemory'. script: cd66, on @user_script:140."),
+		fmt.Errorf("wrRedeem: %w", redisReply("OOM command not allowed when used memory > 'maxmemory'.")),
+		redisReply("EXECABORT Transaction discarded because of previous errors."),
+		fmt.Errorf("rate limit: %w", redisReply("EXECABORT Transaction discarded because of previous errors.")),
+		redisReply("BUSY Redis is busy running a script."),
+		redisReply("MISCONF Redis is configured to save RDB snapshots, but it's currently unable to persist"),
+		errors.New("OOM command not allowed when used memory > 'maxmemory'."),
+	} {
+		require.True(t, isRedisOutage(err), err.Error())
+		r := render(err, log)
+		require.Equal(t, 503, r.status, err.Error())
+		require.Equal(t, "WR_RECOVERING", r.code)
+		require.Equal(t, 5, *r.retryAfterS)
+	}
+	// a script bug is still a bug (500), even when a reply word appears later in the text
+	require.False(t, isRedisOutage(redisReply("ERR Error running script: OOM later in the text")))
+	require.False(t, isRedisOutage(fmt.Errorf("wrJoin: %w", errors.New("OOM is not a reply here"))))
+}
+
+// redisReply is an error reply as go-redis returns it (implements redis.Error).
+type redisReply string
+
+func (e redisReply) Error() string { return string(e) }
+func (redisReply) RedisError()     {}
+
 // timeoutNetErr is a net.Error reporting Timeout() without wrapping os.ErrDeadlineExceeded.
 type timeoutNetErr struct{}
 

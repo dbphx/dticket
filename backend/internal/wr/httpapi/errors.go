@@ -104,7 +104,10 @@ func recovering() *ApiError { return wrError(core.ErrRecovering, nil) }
 // ---------- outage classification ----------
 
 var (
-	redisReplyOutage = regexp.MustCompile(`^(READONLY|LOADING|MASTERDOWN|CLUSTERDOWN|TRYAGAIN)\b`)
+	// B1 (chaos CH-13): OOM (maxmemory + noeviction), EXECABORT (a MULTI whose command got OOM), BUSY (a
+	// script past lua-time-limit) and MISCONF (writes refused after a failed save) also mean "Redis cannot
+	// serve right now".
+	redisReplyOutage = regexp.MustCompile(`^(READONLY|LOADING|MASTERDOWN|CLUSTERDOWN|TRYAGAIN|OOM|EXECABORT|BUSY|MISCONF)\b`)
 	pgMsgOutage      = regexp.MustCompile(`^(timeout exceeded when trying to connect|Connection terminated|Query read timeout|Client has encountered a connection error)`)
 )
 
@@ -135,6 +138,11 @@ func isRedisOutage(err error) bool {
 		return true
 	}
 	msg := err.Error()
+	// a Redis error reply wrapped by the store ("wrRedeem: OOM …"): match the reply itself
+	var reply redis.Error
+	if errors.As(err, &reply) && redisReplyOutage.MatchString(reply.Error()) {
+		return true
+	}
 	return redisReplyOutage.MatchString(msg) || strings.HasPrefix(msg, "Connection is closed") ||
 		strings.HasPrefix(msg, "Stream isn't writeable")
 }

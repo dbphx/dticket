@@ -374,6 +374,26 @@ func TestValveTimeoutNeverFallsBack(t *testing.T) {
 	require.False(t, v.localTouched())
 }
 
+// TestValveOOMFailsClosed (B1, chaos CH-13): Redis at maxmemory refuses hold_budget.lua with "OOM command
+// not allowed". The connection is alive, so this is not "down": valve 2 answers INVENTORY_BUSY (503 with
+// Retry-After), the breaker stays closed and the in-process valve is untouched.
+func TestValveOOMFailsClosed(t *testing.T) {
+	e := startEnv(t)
+	sid := e.seedLive(t, liveOpts{})
+	a := e.admit(t, admitOpts{sessionID: sid})
+	r := clientOf(t, e.redisURL)
+	v := e.valveOf(valveOpts{rdb: r})
+	admin := clientOf(t, e.redisURL)
+	require.NoError(t, admin.ConfigSet(bg, "maxmemory-policy", "noeviction").Err())
+	require.NoError(t, admin.ConfigSet(bg, "maxmemory", "1").Err())
+	defer func() { require.NoError(t, admin.ConfigSet(bg, "maxmemory", "0").Err()) }()
+	for i := 0; i < 20; i++ {
+		require.Equal(t, "INVENTORY_BUSY", codeOf(v.Check(bg, a.cid, a.jti, HoldCheckOpts{})))
+	}
+	require.False(t, v.breaker.IsOpen())
+	require.False(t, v.localTouched())
+}
+
 // TestValveConnectionDownFallsBack: Redis container stopped → in-process valve, ≤ holdRate/apiTaskCount
 // holds per second.
 func TestValveConnectionDownFallsBack(t *testing.T) {
