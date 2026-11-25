@@ -61,6 +61,10 @@ type Runner struct {
 
 	queues []queueCfg
 	every  []everyCfg
+	// everySlots bounds the periodic tasks running at once (set by Run): each holds its advisory-lock
+	// connection while fn takes another from the same pool, so unbounded they could take every connection
+	// and wait on each other forever.
+	everySlots chan struct{}
 }
 
 func NewRunner(pool *pgxpool.Pool, log *slog.Logger) *Runner {
@@ -88,6 +92,12 @@ func (r *Runner) Every(name string, period time.Duration, fn func(ctx context.Co
 
 // Run blocks until ctx is cancelled and all in-flight handlers have finished.
 func (r *Runner) Run(ctx context.Context) error {
+	// a periodic run needs two connections (its lock + one for fn): at most MaxConns/2 at once
+	slots := int(r.pool.Config().MaxConns) / 2
+	if slots < 1 {
+		slots = 1
+	}
+	r.everySlots = make(chan struct{}, slots)
 	var wg sync.WaitGroup
 	loop := func(period time.Duration, f func()) {
 		wg.Add(1)
@@ -244,8 +254,15 @@ func (r *Runner) safeCall(ctx context.Context, h Handler, p json.RawMessage) (er
 	return h(ctx, p)
 }
 
-// runEvery runs fn under a session advisory lock on a dedicated connection, released after the run.
+// runEvery runs fn under a session advisory lock on a dedicated connection, released after the run. It
+// first takes one of the runner's periodic slots (see everySlots).
 func (r *Runner) runEvery(ctx context.Context, e everyCfg) {
+	select {
+	case r.everySlots <- struct{}{}:
+		defer func() { <-r.everySlots }()
+	case <-ctx.Done():
+		return
+	}
 	conn, err := r.pool.Acquire(ctx)
 	if err != nil {
 		if ctx.Err() == nil {

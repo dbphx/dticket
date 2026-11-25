@@ -11,12 +11,13 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/dticket/backend/internal/jobs"
+	"github.com/dticket/backend/internal/orders"
 )
 
 // Job queues (07 §4.4).
 const (
 	QueueQuery  = "payment.query"
-	QueueRefund = "refund.execute"
+	QueueRefund = orders.QueueRefund // "refund.execute"; the orders cancel consumer enqueues it too
 )
 
 // queryOffsets: the n-th payment.query of an attempt runs at created_at + queryOffsets[n-1] (02 §4.2: +2m,
@@ -32,11 +33,13 @@ type refundJob struct {
 	RefundID string `json:"refundId"`
 }
 
-// Register adds the payment.query and refund.execute handlers to a job runner. Leases outlast a gateway call
-// (gatewayTimeout) plus the Apply transaction.
+// Register adds the payment.query and refund.execute handlers, the daily reconciliation and the hourly
+// inventory invariant check (reconcile.go) to a job runner. Leases outlast a gateway call (gatewayTimeout)
+// plus the Apply transaction.
 func (s *Service) Register(r *jobs.Runner) {
 	r.Handle(QueueQuery, s.HandleQuery, time.Minute, 8)
 	r.Handle(QueueRefund, s.HandleRefund, time.Minute, 4)
+	s.RegisterReconcile(r)
 }
 
 // HandleQuery is the payment.query job (02 §4.3): an attempt no longer CREATED / PENDING is done; else the
@@ -84,21 +87,28 @@ func (s *Service) HandleQuery(ctx context.Context, payload json.RawMessage) erro
 
 // query asks the attempt's gateway and applies the answer; it returns the gateway's result.
 func (s *Service) query(ctx context.Context, a Attempt) (VerifiedResult, error) {
+	_, res, err := s.queryAs(ctx, a, SourceQuery)
+	return res, err
+}
+
+// queryAs asks the attempt's gateway and applies the answer as source (QUERY or RECONCILIATION).
+func (s *Service) queryAs(ctx context.Context, a Attempt, source string) (ApplyOutcome, VerifiedResult, error) {
 	p, ok := s.providers[a.Provider]
 	if !ok {
-		return VerifiedResult{}, fmt.Errorf("payments: gateway %s of attempt %s is not enabled", a.Provider, a.ID)
+		return "", VerifiedResult{}, fmt.Errorf("payments: gateway %s of attempt %s is not enabled", a.Provider, a.ID)
 	}
 	qctx, cancel := context.WithTimeout(ctx, gatewayTimeout)
 	res, err := p.Query(qctx, a)
 	cancel()
 	if err != nil {
-		return VerifiedResult{}, fmt.Errorf("query %s: %w", a.ID, err)
+		return "", VerifiedResult{}, fmt.Errorf("query %s: %w", a.ID, err)
 	}
-	res.Provider, res.ProviderRef, res.Source = a.Provider, a.ProviderRef, SourceQuery
-	if _, err := s.Apply(ctx, res); err != nil {
-		return VerifiedResult{}, err
+	res.Provider, res.ProviderRef, res.Source = a.Provider, a.ProviderRef, source
+	out, err := s.Apply(ctx, res)
+	if err != nil {
+		return "", VerifiedResult{}, err
 	}
-	return res, nil
+	return out, res, nil
 }
 
 // QueryPending implements orders.PaymentQuerier (step (1) of hold expiry, 07 §6): every CREATED / PENDING

@@ -10,9 +10,12 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/dticket/backend/internal/catalog"
+	"github.com/dticket/backend/internal/inventory"
 	"github.com/dticket/backend/internal/jobs"
 	"github.com/dticket/backend/internal/orders"
 	"github.com/dticket/backend/internal/outbox"
+	"github.com/dticket/backend/internal/pgerr"
 )
 
 const (
@@ -172,19 +175,102 @@ func (s *Service) handleRefund(ctx context.Context, payload json.RawMessage) err
 }
 
 // refundSucceeded closes the refund and announces it (refund.completed). System refunds do not change the
-// order (its refunded_amount counts only CUSTOMER / EVENT_CANCELLED refunds, 02 §4.4).
+// order (its refunded_amount counts only refunds of the paid ticket, 02 §4.4, §6.2) — except SALE_CANCELLED
+// of the order's paid attempt (the orders cancel consumer's refund of a PAID order of a cancelled show):
+// in the same tx, under event → show (FOR SHARE) → orders FOR UPDATE, the sold tickets are given back
+// without restocking (inventory.ReleaseSold, restock=false: the show is cancelled), the items go REFUNDED,
+// refunded_amount grows and the order goes REFUNDED / PARTIALLY_REFUNDED (02 §3.2) with order.refunded.
+// The refund row is updated last (lock order … → inventory → refund); 0 rows (already SUCCEEDED) rolls
+// the whole tx back, so a second delivery never releases twice.
 func (s *Service) refundSucceeded(ctx context.Context, r refundRow, res RefundResult) error {
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	var showID string
+	if r.Kind == kindSaleCancelled {
+		if err := s.pool.QueryRow(ctx, `SELECT show_id::text FROM orders WHERE id = $1`, r.OrderID).Scan(&showID); err != nil {
+			return err
+		}
+	}
+	_, err := pgerr.TxRetry(ctx, s.pool, false, func(tx pgx.Tx) (struct{}, error) {
+		var to orders.Status
+		if showID != "" {
+			if _, err := catalog.LockForSale(ctx, tx, showID); err != nil && !errors.Is(err, catalog.ErrSalesClosed) {
+				return struct{}{}, err
+			}
+			o, err := orders.LockOrder(ctx, tx, r.OrderID)
+			if err != nil {
+				return struct{}{}, err
+			}
+			if to, err = s.refundOrder(ctx, tx, o, r); err != nil {
+				return struct{}{}, err
+			}
+		}
 		tag, err := tx.Exec(ctx, `UPDATE refund SET status = 'SUCCEEDED', completed_at = now(), failure_reason = NULL,
             provider_refund_txn_id = coalesce($2, provider_refund_txn_id), updated_at = now()
           WHERE id = $1 AND status <> 'SUCCEEDED'`, r.ID, nonEmpty(res.ProviderRefundTxnID))
-		if err != nil || tag.RowsAffected() == 0 {
-			return err
+		if err != nil {
+			return struct{}{}, err
 		}
-		s.log.Info("refund succeeded", "refundId", r.ID, "orderId", r.OrderID, "amount", r.Amount)
-		return outbox.Add(ctx, tx, "payment", "refund.completed", map[string]any{"refundId": r.ID, "orderId": r.OrderID,
+		if tag.RowsAffected() == 0 {
+			return struct{}{}, errRefundDone
+		}
+		s.log.Info("refund succeeded", "refundId", r.ID, "orderId", r.OrderID, "amount", r.Amount, "orderStatus", to)
+		return struct{}{}, outbox.Add(ctx, tx, "payment", "refund.completed", map[string]any{"refundId": r.ID, "orderId": r.OrderID,
 			"orderItemIds": []string{}, "kind": r.Kind, "amount": orders.Money(r.Amount), "completedAt": time.Now().UTC()})
 	})
+	if errors.Is(err, errRefundDone) {
+		return nil
+	}
+	return err
+}
+
+// errRefundDone: the refund was already SUCCEEDED (a second delivery); the tx is rolled back.
+var errRefundDone = errors.New("payments: refund already succeeded")
+
+// refundOrder applies a succeeded SALE_CANCELLED refund to its order when the refund is of the order's paid
+// attempt and the order is still PAID / FULFILLED / PARTIALLY_REFUNDED; "" when the order is not changed
+// (e.g. a PENDING_PAYMENT order paid after the cancel: Apply already made it CANCELLED).
+func (s *Service) refundOrder(ctx context.Context, tx pgx.Tx, o orders.Order, r refundRow) (orders.Status, error) {
+	if o.PaidAttemptID == nil || *o.PaidAttemptID != r.AttemptID {
+		return "", nil
+	}
+	switch o.Status {
+	case orders.StatusPaid, orders.StatusFulfilled, orders.StatusPartiallyRefunded:
+	default:
+		return "", nil
+	}
+	var done bool
+	if err := tx.QueryRow(ctx, `SELECT status = 'SUCCEEDED' FROM refund WHERE id = $1`, r.ID).Scan(&done); err != nil {
+		return "", err
+	}
+	if done { // only this path (under the order lock) completes such a refund
+		return "", errRefundDone
+	}
+	if err := inventory.ReleaseSold(ctx, tx, o.ID, false); err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE order_item SET status = 'REFUNDED',
+        refunded_amount = unit_price - discount_amount + service_fee_amount, updated_at = now()
+      WHERE order_id = $1 AND status <> 'REFUNDED'`, o.ID); err != nil {
+		return "", err
+	}
+	var refunded, total int64
+	if err := tx.QueryRow(ctx, `UPDATE orders SET refunded_amount = least(total_amount, refunded_amount + $2)
+      WHERE id = $1 RETURNING refunded_amount, total_amount`, o.ID, r.Amount).Scan(&refunded, &total); err != nil {
+		return "", err
+	}
+	to, typ := orders.StatusRefunded, "order.refunded"
+	if refunded < total {
+		to, typ = orders.StatusPartiallyRefunded, "order.partially_refunded"
+	}
+	ok, err := orders.TransitionBy(ctx, tx, o.ID, []orders.Status{o.Status}, to, kindSaleCancelled, orders.ActorSystem,
+		map[string]any{"refundId": r.ID})
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return "", fmt.Errorf("payments: order %s left %s under its lock", o.ID, o.Status)
+	}
+	return to, outbox.Add(ctx, tx, "order", typ, map[string]any{"orderId": o.ID, "customerId": o.CustomerID,
+		"showId": o.ShowID, "refundId": r.ID, "amount": orders.Money(r.Amount), "refundedAmount": orders.Money(refunded)})
 }
 
 // refundProcessing keeps the refund PROCESSING and checks it again later.

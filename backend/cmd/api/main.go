@@ -171,10 +171,11 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	providers := paymentProviders(cfg)
 	runner := jobs.NewRunner(wpool, log)
 	payWorker := payments.NewService(wpool, log, providers...)
-	payWorker.Register(runner) // payment.query, refund.execute
+	// payment.query, refund.execute, payments.reconcile (daily after 03:00 ICT), inventory.invariants (hourly)
+	payWorker.Register(runner)
 	orderWorker := orders.NewService(wpool, log)
 	orderWorker.Payments = payWorker // hold expiry step (1): query PENDING attempts first
-	orderWorker.Register(runner)
+	orderWorker.Register(runner)     // hold.expire, inventory.sweeper, orders.cancel (show / event cancel consumer)
 	idemStore := idempotency.NewStore(wpool)
 	runner.Every("idempotency.cleanup", time.Hour, func(ctx context.Context) error {
 		_, err := idemStore.DeleteExpired(ctx)

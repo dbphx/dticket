@@ -435,8 +435,11 @@ var moneyInvariants = []struct{ name, sql string }{
 	{"M2 extra SUCCEEDED attempt without a refund", `SELECT a.id::text FROM payment_attempt a JOIN orders o ON o.id = a.order_id
       WHERE a.status = 'SUCCEEDED' AND a.id IS DISTINCT FROM o.paid_attempt_id
         AND NOT EXISTS (SELECT 1 FROM refund r WHERE r.payment_attempt_id = a.id)`},
+	// M3: money without ticket — a SUCCEEDED attempt whose order is not paid (EXPIRED / CANCELLED, or still
+	// PENDING_PAYMENT: Apply never leaves it so) must have a live refund (not REJECTED); an order paid again
+	// late is PAID and no longer matches.
 	{"M3 money without ticket", `SELECT a.id::text FROM payment_attempt a JOIN orders o ON o.id = a.order_id
-      WHERE a.status = 'SUCCEEDED' AND o.status IN ('EXPIRED','CANCELLED')
+      WHERE a.status = 'SUCCEEDED' AND o.status IN ('PENDING_PAYMENT','EXPIRED','CANCELLED')
         AND NOT EXISTS (SELECT 1 FROM refund r WHERE r.payment_attempt_id = a.id AND r.status <> 'REJECTED')`},
 }
 

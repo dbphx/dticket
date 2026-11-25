@@ -40,11 +40,16 @@ type holdJob struct {
 	OrderID string `json:"orderId,omitempty"`
 }
 
-// Register adds the hold.expire handler and the inventory sweeper to a job runner (07 §6).
+// Register adds the hold.expire handler, the inventory sweeper (07 §6) and the sale-cancellation consumer
+// (07 §5.1, cancel_consumer.go) to a job runner.
 func (s *Service) Register(r *jobs.Runner) {
 	r.Handle(QueueHoldExpire, s.HandleHoldExpire, 30*time.Second, 8)
 	r.Every("inventory.sweeper", SweepPeriod, func(ctx context.Context) error {
 		_, err := s.Sweep(ctx)
+		return err
+	})
+	r.Every(CancelConsumerName, CancelConsumerPeriod, func(ctx context.Context) error {
+		_, err := s.ConsumeCancellations(ctx)
 		return err
 	})
 }

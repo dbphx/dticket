@@ -192,6 +192,39 @@ func TestEveryAdvisory(t *testing.T) {
 	require.Equal(t, int32(1), max.Load())
 }
 
+// Periodic tasks whose fn uses the runner's pool never starve it: with 4 connections and 6 tasks started at
+// once (each holding its lock connection), unbounded they would take all 4 and wait on each other forever.
+func TestEveryManyTasksSmallPool(t *testing.T) {
+	ctx, big := setup(t)
+	cfg := big.Config().Copy()
+	cfg.MaxConns = 4
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	r := newRunner(pool)
+	var runs [6]atomic.Int32
+	for i := range runs {
+		r.Every(fmt.Sprintf("task-%d", i), 50*time.Millisecond, func(ctx context.Context) error {
+			var one int
+			if err := pool.QueryRow(ctx, `SELECT 1 FROM pg_sleep(0.05)`).Scan(&one); err != nil {
+				return err
+			}
+			runs[i].Add(1)
+			return nil
+		})
+	}
+	stop := start(ctx, r)
+	defer stop()
+	require.Eventually(t, func() bool {
+		for i := range runs {
+			if runs[i].Load() < 2 {
+				return false
+			}
+		}
+		return true
+	}, 10*time.Second, 50*time.Millisecond)
+}
+
 func TestRunStopsAfterInflight(t *testing.T) {
 	ctx, pool := setup(t)
 	enqueue(t, ctx, pool, "q", "k", 1, time.Now())
