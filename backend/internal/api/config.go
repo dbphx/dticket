@@ -22,7 +22,7 @@ type Config struct {
 	ApiTaskCount int    // API_TASK_COUNT, api tasks sharing holdRate when Redis is down
 	// Pools (07 §2): requests and background workers (job queue, sweeper) never share connections.
 	PGMaxConns       int // PG_MAX_CONNS, request pool, default 10
-	WorkerPGMaxConns int // WORKER_PG_MAX_CONNS, worker pool, default 4 (>= 2: a periodic task holds one)
+	WorkerPGMaxConns int // WORKER_PG_MAX_CONNS, worker pool, default 4 (>= 2)
 
 	// Buyer access tokens are issued by the identity module in this process (iss/aud below) and verified
 	// against its own key; the queue verifies them through IDENTITY_JWKS_URL (this api's JWKS route).

@@ -167,7 +167,8 @@ func TestRunnerRetryAt(t *testing.T) {
 	require.False(t, done)
 }
 
-func TestEveryAdvisory(t *testing.T) {
+// Two runners, one task name: the lease row keeps runs from overlapping.
+func TestEveryNoOverlap(t *testing.T) {
 	ctx, pool := setup(t)
 	var cur, max, runs atomic.Int32
 	fn := func(context.Context) error {
@@ -192,15 +193,11 @@ func TestEveryAdvisory(t *testing.T) {
 	require.Equal(t, int32(1), max.Load())
 }
 
-// Periodic tasks whose fn uses the runner's pool never starve it: with 4 connections and 6 tasks started at
-// once (each holding its lock connection), unbounded they would take all 4 and wait on each other forever.
+// Periodic tasks pin no connection while they run (lease row, not a session lock): many tasks whose fn
+// uses the pool all run on a 2-connection pool.
 func TestEveryManyTasksSmallPool(t *testing.T) {
 	ctx, big := setup(t)
-	cfg := big.Config().Copy()
-	cfg.MaxConns = 4
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
-	require.NoError(t, err)
-	t.Cleanup(pool.Close)
+	pool := smallPool(t, ctx, big, 2)
 	r := newRunner(pool)
 	var runs [6]atomic.Int32
 	for i := range runs {
@@ -223,6 +220,93 @@ func TestEveryManyTasksSmallPool(t *testing.T) {
 		}
 		return true
 	}, 10*time.Second, 50*time.Millisecond)
+}
+
+// A long periodic task (a slow reconciliation) does not hold back a short one (the hold sweeper), even on
+// the smallest pool.
+func TestEveryLongTaskDoesNotDelayShort(t *testing.T) {
+	ctx, big := setup(t)
+	pool := smallPool(t, ctx, big, 2)
+	r := newRunner(pool)
+	longStarted := make(chan struct{})
+	var once sync.Once
+	r.Every("long", time.Hour, func(ctx context.Context) error {
+		once.Do(func() { close(longStarted) })
+		select { // a gateway outage: minutes, without a connection
+		case <-ctx.Done():
+		case <-time.After(5 * time.Second):
+		}
+		return nil
+	})
+	var short atomic.Int32
+	r.Every("short", 50*time.Millisecond, func(ctx context.Context) error {
+		_, err := pool.Exec(ctx, `SELECT 1`)
+		if err == nil {
+			short.Add(1)
+		}
+		return err
+	})
+	stop := start(ctx, r)
+	defer stop()
+	<-longStarted
+	from := short.Load()
+	require.Eventually(t, func() bool { return short.Load() >= from+10 }, 3*time.Second, 20*time.Millisecond)
+}
+
+// A holder that crashed mid-run (its lease row still taken) blocks the task until the lease runs out; then
+// another runner takes over.
+func TestEveryLeaseExpiryTakeover(t *testing.T) {
+	ctx, pool := setup(t)
+	_, err := pool.Exec(ctx, `INSERT INTO periodic_lease (name, holder, until) VALUES ('crashy', 'dead-instance', now() + interval '1500 milliseconds')`)
+	require.NoError(t, err)
+	r := newRunner(pool)
+	var firstRun atomic.Int64
+	began := time.Now()
+	r.Every("crashy", 50*time.Millisecond, func(context.Context) error {
+		firstRun.CompareAndSwap(0, int64(time.Since(began)))
+		return nil
+	})
+	stop := start(ctx, r)
+	defer stop()
+	require.Eventually(t, func() bool { return firstRun.Load() > 0 }, 5*time.Second, 20*time.Millisecond)
+	require.GreaterOrEqual(t, time.Duration(firstRun.Load()), time.Second, "ran while the crashed holder's lease was live")
+	// the run gives its lease back (until = now): the row is free and names this run's holder
+	require.Eventually(t, func() bool {
+		var free bool
+		var holder string
+		return pool.QueryRow(ctx, `SELECT until <= now(), holder FROM periodic_lease WHERE name = 'crashy'`).Scan(&free, &holder) == nil &&
+			free && holder != "dead-instance"
+	}, 2*time.Second, 20*time.Millisecond)
+}
+
+// A run outliving its lease (maxRun) has its ctx cancelled, so a takeover never overlaps it.
+func TestEveryMaxRunCancels(t *testing.T) {
+	ctx, pool := setup(t)
+	r := newRunner(pool)
+	cancelled := make(chan struct{})
+	var once sync.Once
+	r.EveryMax("bounded", time.Hour, 300*time.Millisecond, func(ctx context.Context) error {
+		<-ctx.Done()
+		once.Do(func() { close(cancelled) })
+		return ctx.Err()
+	})
+	stop := start(ctx, r)
+	defer stop()
+	select {
+	case <-cancelled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("fn was not cancelled at the end of its lease")
+	}
+}
+
+func smallPool(t *testing.T, ctx context.Context, big *pgxpool.Pool, n int32) *pgxpool.Pool {
+	t.Helper()
+	cfg := big.Config().Copy()
+	cfg.MaxConns = n
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	return pool
 }
 
 func TestRunStopsAfterInflight(t *testing.T) {

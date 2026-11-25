@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -79,8 +80,13 @@ func (s *Service) ConsumeCancellations(ctx context.Context) (int, error) {
 		for i := range evs {
 			ev := &evs[i]
 			if err := s.handleCancellation(ctx, *ev); err != nil {
+				// still blocks the cursor (never skipped): retried on the next run, loudly
+				n := s.cancelFailed("event:" + ev.ID)
+				s.log.Error("orders.cancel: event failed, consumer blocked", "alert", "P1", "eventId", ev.ID,
+					"type", ev.Type, "consecutiveFailures", n, "err", err.Error())
 				return total, fmt.Errorf("orders.cancel: event %s: %w", ev.ID, err)
 			}
+			s.cancelFails.Delete("event:" + ev.ID)
 			if !ev.Overlap {
 				newest, n = ev, n+1
 			}
@@ -171,13 +177,25 @@ func (s *Service) handleCancellation(ctx context.Context, ev cancelEvent) error 
 	if len(shows) == 0 {
 		return nil
 	}
-	return s.CancelOrdersOfShows(ctx, shows)
+	return s.cancelOrders(ctx, ev.ID, shows)
+}
+
+// cancelFailed counts one more consecutive failure of key and returns the count.
+func (s *Service) cancelFailed(key string) int64 {
+	v, _ := s.cancelFails.LoadOrStore(key, new(atomic.Int64))
+	return v.(*atomic.Int64).Add(1)
 }
 
 // CancelOrdersOfShows closes every live order of shows (see the file comment). Orders already handled
 // (CANCELLED, or paid with a SALE_CANCELLED refund) are not selected again. All orders are tried; the
 // first error is returned after.
 func (s *Service) CancelOrdersOfShows(ctx context.Context, shows []string) error {
+	return s.cancelOrders(ctx, "", shows)
+}
+
+// cancelOrders is CancelOrdersOfShows for outbox event eventID ("" = a direct call): a failing order is
+// logged at ERROR (alert=P1) with its consecutive-failure count.
+func (s *Service) cancelOrders(ctx context.Context, eventID string, shows []string) error {
 	var errs []error
 	after := uuid.Nil.String()
 	for ctx.Err() == nil {
@@ -201,7 +219,12 @@ func (s *Service) CancelOrdersOfShows(ctx context.Context, shows []string) error
 		}
 		for _, o := range list {
 			if err := s.cancelForSale(ctx, o.order, o.show); err != nil {
+				n := s.cancelFailed("order:" + o.order)
+				s.log.Error("orders.cancel: order not closed", "alert", "P1", "eventId", eventID, "orderId", o.order,
+					"consecutiveFailures", n, "err", err.Error())
 				errs = append(errs, fmt.Errorf("order %s: %w", o.order, err))
+			} else {
+				s.cancelFails.Delete("order:" + o.order)
 			}
 			after = o.order
 		}
@@ -262,12 +285,21 @@ func (s *Service) cancelPending(ctx context.Context, tx pgx.Tx, o Order) error {
 
 // refundPaid approves a SALE_CANCELLED refund of what is left of the order on its paid attempt (02 §6.2:
 // items → REFUND_PENDING, refund.approved with voidReason SHOW_CANCELLED) and schedules refund.execute.
+// What is left = total − refunded_amount − the live staff / customer refunds of the paid attempt not yet
+// finished (REQUESTED / APPROVED / PROCESSING): those will add to refunded_amount when they succeed, so
+// refunding them again here would return more than was paid (e.g. a PARTIALLY_REFUNDED order with a
+// customer refund in flight). System refunds never count: they do not move refunded_amount.
 func (s *Service) refundPaid(ctx context.Context, tx pgx.Tx, o Order) error {
 	if o.PaidAttemptID == nil {
 		s.log.Error("orders.cancel: paid order without a paid attempt", "orderId", o.ID, "status", o.Status)
 		return nil
 	}
-	amount := o.Total - o.Refunded
+	var pending int64
+	if err := tx.QueryRow(ctx, `SELECT coalesce(sum(amount), 0) FROM refund WHERE payment_attempt_id = $1
+      AND source <> 'SYSTEM' AND status IN ('REQUESTED','APPROVED','PROCESSING')`, *o.PaidAttemptID).Scan(&pending); err != nil {
+		return err
+	}
+	amount := o.Total - o.Refunded - pending
 	if amount <= 0 {
 		return nil
 	}

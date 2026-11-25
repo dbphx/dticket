@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -40,6 +41,8 @@ type Service struct {
 	Payments PaymentQuerier
 	// Fees prices new orders (zero: no fee until payment_method_config / event fee policy exist).
 	Fees FeeConfig
+	// cancelFails counts consecutive failures of the cancel consumer per event / order (key → *atomic.Int64).
+	cancelFails sync.Map
 }
 
 func NewService(pool *pgxpool.Pool, log *slog.Logger) *Service {

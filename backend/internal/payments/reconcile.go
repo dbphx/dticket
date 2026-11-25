@@ -2,18 +2,19 @@ package payments
 
 // Daily reconciliation (02 §4.5, 07 §7) and the hourly inventory invariant check (01 §8.3).
 //
-// payments.reconcile runs every hour (jobs.Runner.Every) and does its work once per day, on the first run
-// at or after 03:00 Asia/Ho_Chi_Minh. The once-per-day marker is a row of the job table with dedupe_key
+// payments.reconcile runs every hour (jobs.Runner.EveryMax, lease 1 h) and does its work once per day, on
+// the first run in [03:00, 09:00) Asia/Ho_Chi_Minh (outside that window it does nothing: a day whose window
+// was missed entirely is not reconciled late, during selling hours). The once-per-day marker is a row of the job table with dedupe_key
 // reconcile:<yyyy-mm-dd> (that day's date in Vietnam), inserted already done (done_at = now(), queue
 // payments.reconcile, which has no handler: it is never claimed; the runner's cleanup deletes it after 7
 // days). The marker is written after a complete run, so a run that fails is tried again the next hour;
-// Every's advisory lock keeps two instances from running it at once, and the second instance sees the
-// marker. Every step is idempotent anyway (Apply is exactly once, the checks only read).
+// the task's lease (periodic_lease) keeps two instances from running it at once, and the second instance
+// sees the marker. Every step is idempotent anyway (Apply is exactly once, the checks only read).
 //
 // A run: (1) QUERY_SWEEP — every attempt created on D-1 or D-2 that is still CREATED / PENDING is queried at
 // its gateway and the answer applied with source RECONCILIATION; (2) on one REPEATABLE READ snapshot, the
 // inventory invariants I1–I4, I6 (inventory.CheckInvariants), the money invariants M1–M3
-// (CheckMoneyInvariants) and R1 (refunds stuck > 24 h). A violation is logged at ERROR with alert=P1 and
+// (CheckMoneyInvariants), R1 (refunds stuck > 24 h) and R2 (attempts CREATED / PENDING > 72 h). A violation is logged at ERROR with alert=P1 and
 // counted in ReconcileViolations (metric reconcile_violation_total{check}). The settlement-file import
 // (02 §4.5 step 2) is out of scope.
 
@@ -35,10 +36,15 @@ const (
 	ReconcileJob = "payments.reconcile"
 	// InvariantsJob is the hourly inventory invariant check.
 	InvariantsJob = "inventory.invariants"
-	// reconcileHour: the daily run starts at or after this hour, Vietnam time.
-	reconcileHour = 3
+	// reconcileHour, reconcileUntilHour: the daily run starts in [03:00, 09:00), Vietnam time.
+	reconcileHour      = 3
+	reconcileUntilHour = 9
+	// reconcileMaxRun bounds one daily run (its lease; the run's ctx is cancelled after it).
+	reconcileMaxRun = time.Hour
 	// refundStuckAfter: R1 flags a refund APPROVED / PROCESSING / FAILED unchanged for longer.
 	refundStuckAfter = 24 * time.Hour
+	// attemptStuckAfter: R2 flags an attempt still CREATED / PENDING after this (the sweep covers 48 h).
+	attemptStuckAfter = 72 * time.Hour
 	// maxLoggedPerCheck bounds the ERROR lines per check and run (the count is always logged).
 	maxLoggedPerCheck = 20
 )
@@ -72,11 +78,19 @@ func (c *CounterVec) Get(label string) int64 {
 // reconciliation and the hourly inventory check). Should stay 0.
 var ReconcileViolations CounterVec
 
-// refundInvariants: R1, refunds the worker should have finished (02 §6.2–§6.3): APPROVED / PROCESSING /
-// FAILED with no change for 24 h (the job is out of attempts, lost, or the gateway never answers).
-var refundInvariants = []struct{ name, sql string }{
+// stuckInvariants ($1 = the entry's after, in seconds):
+//   - R1, refunds the worker should have finished (02 §6.2–§6.3): APPROVED / PROCESSING / FAILED with no
+//     change for 24 h (the job is out of attempts, lost, or the gateway never answers);
+//   - R2, attempts still CREATED / PENDING 72 h after creation: older than the D-1 / D-2 sweep, so nothing
+//     will ever ask the gateway about them again.
+var stuckInvariants = []struct {
+	name, sql string
+	after     time.Duration
+}{
 	{"R1 refund stuck > 24h", `SELECT id::text FROM refund
-      WHERE status IN ('APPROVED','PROCESSING','FAILED') AND updated_at < now() - make_interval(secs => $1)`},
+      WHERE status IN ('APPROVED','PROCESSING','FAILED') AND updated_at < now() - make_interval(secs => $1)`, refundStuckAfter},
+	{"R2 attempt not final > 72h", `SELECT id::text FROM payment_attempt
+      WHERE status IN ('CREATED','PENDING') AND created_at < now() - make_interval(secs => $1)`, attemptStuckAfter},
 }
 
 // ReconcileReport is what one reconciliation run did.
@@ -85,12 +99,12 @@ type ReconcileReport struct {
 	Swept        int                   // attempts queried
 	Changed      int                   // attempts whose result changed something (not Duplicate)
 	Errors       int                   // attempts whose query / apply failed (logged)
-	Violations   []inventory.Violation // I1–I4, I6, M1–M3, R1
+	Violations   []inventory.Violation // I1–I4, I6, M1–M3, R1, R2
 }
 
 // RegisterReconcile adds the daily reconciliation and the hourly inventory invariant check to a runner.
 func (s *Service) RegisterReconcile(r *jobs.Runner) {
-	r.Every(ReconcileJob, time.Hour, func(ctx context.Context) error {
+	r.EveryMax(ReconcileJob, time.Hour, reconcileMaxRun, func(ctx context.Context) error {
 		_, _, err := s.ReconcileTick(ctx, time.Now())
 		return err
 	})
@@ -100,11 +114,11 @@ func (s *Service) RegisterReconcile(r *jobs.Runner) {
 	})
 }
 
-// ReconcileTick runs the daily reconciliation if now is at or after 03:00 in Vietnam and today's marker is
+// ReconcileTick runs the daily reconciliation if now is in [03:00, 09:00) in Vietnam and today's marker is
 // absent; ran reports whether it did.
 func (s *Service) ReconcileTick(ctx context.Context, now time.Time) (bool, ReconcileReport, error) {
 	local := now.In(VN)
-	if local.Hour() < reconcileHour {
+	if local.Hour() < reconcileHour || local.Hour() >= reconcileUntilHour {
 		return false, ReconcileReport{}, nil
 	}
 	marker := "reconcile:" + local.Format(time.DateOnly)
@@ -192,7 +206,7 @@ func (s *Service) CheckInventory(ctx context.Context) ([]inventory.Violation, er
 	return s.checkAll(ctx, false)
 }
 
-// checkAll runs the inventory invariants (and with money, M1–M3 and R1) in one REPEATABLE READ read-only
+// checkAll runs the inventory invariants (and with money, M1–M3, R1 and R2) in one REPEATABLE READ read-only
 // tx, then logs and counts every violation.
 func (s *Service) checkAll(ctx context.Context, money bool) ([]inventory.Violation, error) {
 	var out []inventory.Violation
@@ -210,8 +224,8 @@ func (s *Service) checkAll(ctx context.Context, money bool) ([]inventory.Violati
 				return err
 			}
 			out = append(out, v...)
-			for _, inv := range refundInvariants {
-				rows, err := tx.Query(ctx, inv.sql, refundStuckAfter.Seconds())
+			for _, inv := range stuckInvariants {
+				rows, err := tx.Query(ctx, inv.sql, inv.after.Seconds())
 				if err != nil {
 					return fmt.Errorf("invariant %s: %w", inv.name, err)
 				}

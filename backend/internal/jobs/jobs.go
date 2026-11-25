@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -49,6 +50,7 @@ type queueCfg struct {
 type everyCfg struct {
 	name   string
 	period time.Duration
+	maxRun time.Duration
 	fn     func(ctx context.Context) error
 }
 
@@ -61,10 +63,6 @@ type Runner struct {
 
 	queues []queueCfg
 	every  []everyCfg
-	// everySlots bounds the periodic tasks running at once (set by Run): each holds its advisory-lock
-	// connection while fn takes another from the same pool, so unbounded they could take every connection
-	// and wait on each other forever.
-	everySlots chan struct{}
 }
 
 func NewRunner(pool *pgxpool.Pool, log *slog.Logger) *Runner {
@@ -81,23 +79,28 @@ func (r *Runner) Handle(queue string, h Handler, lease time.Duration, batch int)
 	r.queues = append(r.queues, queueCfg{queue, h, lease, batch})
 }
 
-// Every runs fn every period, guarded by a session advisory lock so runs do not overlap.
-// This prevents overlap only: with N instances fn may run up to N times per period, so fn must be idempotent.
+// minMaxRun is the smallest default lease of a periodic task (Every).
+const minMaxRun = 2 * time.Minute
+
+// Every runs fn every period, guarded by a lease row (periodic_lease) so runs do not overlap across
+// instances. This prevents overlap only: with N instances fn may run up to N times per period, so fn must
+// be idempotent. The lease lasts max(period, 2 min); fn's ctx is cancelled when it runs out (EveryMax sets
+// another bound). No connection is pinned while fn runs: fn gets the whole pool.
 func (r *Runner) Every(name string, period time.Duration, fn func(ctx context.Context) error) {
-	if period <= 0 {
-		panic(fmt.Sprintf("jobs: Every(%q): period must be > 0 (got %v)", name, period))
+	r.EveryMax(name, period, max(period, minMaxRun), fn)
+}
+
+// EveryMax is Every with the run's maximum duration (the lease): a run still going after maxRun has its
+// ctx cancelled, and after a crash another instance may take over once maxRun has passed.
+func (r *Runner) EveryMax(name string, period, maxRun time.Duration, fn func(ctx context.Context) error) {
+	if period <= 0 || maxRun <= 0 {
+		panic(fmt.Sprintf("jobs: Every(%q): period and maxRun must be > 0 (got %v, %v)", name, period, maxRun))
 	}
-	r.every = append(r.every, everyCfg{name, period, fn})
+	r.every = append(r.every, everyCfg{name, period, maxRun, fn})
 }
 
 // Run blocks until ctx is cancelled and all in-flight handlers have finished.
 func (r *Runner) Run(ctx context.Context) error {
-	// a periodic run needs two connections (its lock + one for fn): at most MaxConns/2 at once
-	slots := int(r.pool.Config().MaxConns) / 2
-	if slots < 1 {
-		slots = 1
-	}
-	r.everySlots = make(chan struct{}, slots)
 	var wg sync.WaitGroup
 	loop := func(period time.Duration, f func()) {
 		wg.Add(1)
@@ -254,44 +257,37 @@ func (r *Runner) safeCall(ctx context.Context, h Handler, p json.RawMessage) (er
 	return h(ctx, p)
 }
 
-// runEvery runs fn under a session advisory lock on a dedicated connection, released after the run. It
-// first takes one of the runner's periodic slots (see everySlots).
+// runEvery takes the task's lease row for maxRun (a random token per run; a row whose until has passed —
+// finished or crashed holder — is taken over), runs fn bounded by the lease, then gives the lease back.
+// Acquire and release are single statements: no connection is held while fn runs.
 func (r *Runner) runEvery(ctx context.Context, e everyCfg) {
-	select {
-	case r.everySlots <- struct{}{}:
-		defer func() { <-r.everySlots }()
-	case <-ctx.Done():
-		return
+	holder := uuid.NewString()
+	var got string
+	err := r.pool.QueryRow(ctx, `INSERT INTO periodic_lease (name, holder, until)
+      VALUES ($1, $2, now() + $3::interval)
+      ON CONFLICT (name) DO UPDATE SET holder = EXCLUDED.holder, until = EXCLUDED.until
+        WHERE periodic_lease.until < now()
+      RETURNING holder`, e.name, holder, fmt.Sprintf("%d microseconds", e.maxRun.Microseconds())).Scan(&got)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return // another run holds it
 	}
-	conn, err := r.pool.Acquire(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
-			r.log.Error("every acquire", "name", e.name, "err", err)
+			r.log.Error("every lease", "name", e.name, "err", err)
 		}
-		return
-	}
-	defer conn.Release()
-	var got bool
-	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock(hashtext($1))`, e.name).Scan(&got); err != nil {
-		if ctx.Err() == nil {
-			r.log.Error("every lock", "name", e.name, "err", err)
-		}
-		return
-	}
-	if !got {
 		return
 	}
 	defer func() {
 		uctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		var ok bool
-		if err := conn.QueryRow(uctx, `SELECT pg_advisory_unlock(hashtext($1))`, e.name).Scan(&ok); err != nil || !ok {
-			// A connection that may still hold the lock must not return to the pool.
-			r.log.Error("every unlock", "name", e.name, "ok", ok, "err", err)
-			_ = conn.Conn().Close(uctx)
+		if _, err := r.pool.Exec(uctx, `UPDATE periodic_lease SET until = now() WHERE name = $1 AND holder = $2`,
+			e.name, holder); err != nil {
+			r.log.Error("every release", "name", e.name, "err", err) // the lease runs out by itself
 		}
 	}()
-	if err := r.safeEvery(ctx, e.fn); err != nil && ctx.Err() == nil {
+	fctx, cancel := context.WithTimeout(ctx, e.maxRun)
+	defer cancel()
+	if err := r.safeEvery(fctx, e.fn); err != nil && ctx.Err() == nil {
 		r.log.Error("periodic task failed", "name", e.name, "err", err)
 	}
 }

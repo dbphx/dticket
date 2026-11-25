@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -124,6 +125,61 @@ func TestCancelConsumer(t *testing.T) {
 		// sold tickets stay sold until the refund succeeds (I3 still holds)
 		require.Equal(t, 3, e.count(t, `SELECT sold_count FROM ticket_type WHERE id = $1`, s.TTID))
 		checkInvariants(t, e.pool)
+	})
+
+	t.Run("TestCancelConsumerPartiallyRefunded", func(t *testing.T) {
+		// what is left to refund excludes staff / customer refunds still in flight (they will move
+		// refunded_amount when they succeed); system refunds never count
+		s := seedShow(t, e.pool, showOpts{Capacity: 10})
+		_, id, hold := e.newOrder(t, s, 2)
+		attempt := e.markPaid(t, id, hold)
+		var total int64
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT total_amount FROM orders WHERE id = $1`, id).Scan(&total))
+		require.NoError(t, pgx.BeginFunc(bg, e.pool, func(tx pgx.Tx) error {
+			if _, err := LockOrder(bg, tx, id); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(bg, `UPDATE orders SET refunded_amount = 200000 WHERE id = $1`, id); err != nil {
+				return err
+			}
+			_, err := Transition(bg, tx, id, []Status{StatusPaid}, StatusPartiallyRefunded, "ADMIN_REFUND")
+			return err
+		}))
+		_, err := e.pool.Exec(bg, `INSERT INTO refund (order_id, payment_attempt_id, kind, status, amount, source) VALUES
+            ($1, $2, 'CUSTOMER', 'APPROVED', 300000, 'ADMIN'),
+            ($1, $2, 'CUSTOMER', 'REJECTED', 111111, 'ADMIN'),
+            ($1, $2, 'LATE_PAYMENT', 'APPROVED', 50000, 'SYSTEM')`, id, attempt)
+		require.NoError(t, err)
+
+		require.NoError(t, e.svc.CancelOrdersOfShows(bg, []string{s.ShowID})) // show not cancelled: left alone
+		require.Equal(t, 0, e.count(t, `SELECT count(*) FROM refund WHERE order_id = $1 AND kind = 'SALE_CANCELLED'`, id))
+		_, err = e.pool.Exec(bg, `UPDATE show SET status = 'CANCELLED' WHERE id = $1`, s.ShowID)
+		require.NoError(t, err)
+		require.NoError(t, e.svc.CancelOrdersOfShows(bg, []string{s.ShowID}))
+		require.Equal(t, int(total-200000-300000), e.count(t, `SELECT amount FROM refund WHERE order_id = $1 AND kind = 'SALE_CANCELLED'`, id))
+		require.Equal(t, "PARTIALLY_REFUNDED", e.orderStatus(t, id))
+	})
+
+	t.Run("TestCancelConsumerFailureCounted", func(t *testing.T) {
+		// an order that cannot be closed (its row locked elsewhere) is reported with a consecutive-failure
+		// count and returned as an error (the consumer stays blocked); the count clears on success
+		s := seedShow(t, e.pool, showOpts{Capacity: 10})
+		_, id, _ := e.newOrder(t, s, 1)
+		_, err := e.pool.Exec(bg, `UPDATE show SET status = 'CANCELLED' WHERE id = $1`, s.ShowID)
+		require.NoError(t, err)
+		tx, err := e.pool.Begin(bg)
+		require.NoError(t, err)
+		_, err = tx.Exec(bg, `SELECT 1 FROM orders WHERE id = $1 FOR UPDATE`, id)
+		require.NoError(t, err)
+		require.Error(t, e.svc.CancelOrdersOfShows(bg, []string{s.ShowID}))
+		v, ok := e.svc.cancelFails.Load("order:" + id)
+		require.True(t, ok)
+		require.EqualValues(t, 1, v.(*atomic.Int64).Load())
+		require.NoError(t, tx.Rollback(bg))
+		require.NoError(t, e.svc.CancelOrdersOfShows(bg, []string{s.ShowID}))
+		_, ok = e.svc.cancelFails.Load("order:" + id)
+		require.False(t, ok)
+		require.Equal(t, "CANCELLED", e.orderStatus(t, id))
 	})
 
 	t.Run("TestCancelConsumerIdempotent", func(t *testing.T) {

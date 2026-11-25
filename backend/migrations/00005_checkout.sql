@@ -372,5 +372,13 @@ CREATE TABLE job (
 );
 CREATE INDEX job_due ON job (queue, run_at) WHERE done_at IS NULL;
 
+-- Periodic tasks (jobs.Runner.Every): one lease row per task; a run takes it while until < now() and
+-- gives it back (until = now()) when done. No session lock is held while the task runs.
+CREATE TABLE periodic_lease (
+  name   text PRIMARY KEY,
+  holder text,
+  until  timestamptz NOT NULL
+);
+
 -- +goose Down
 SELECT 1;

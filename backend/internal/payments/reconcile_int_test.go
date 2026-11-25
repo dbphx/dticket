@@ -48,13 +48,15 @@ func TestReconcile(t *testing.T) {
 		today := e.attempt(t, o2)
 		e.mock.SetResult(success(today, SourceQuery))
 
-		// before 03:00 nothing runs
-		ran, _, err := e.svc.ReconcileTick(bg, vnClock(2, 59))
-		require.NoError(t, err)
-		require.False(t, ran)
+		// only within [03:00, 09:00): before and after, nothing runs
+		for _, at := range []time.Time{vnClock(2, 59), vnClock(9, 0), vnClock(23, 30)} {
+			ran, _, err := e.svc.ReconcileTick(bg, at)
+			require.NoError(t, err)
+			require.False(t, ran, at)
+		}
 		require.NotEqual(t, "SUCCEEDED", e.attemptRow(t, stuck.id).status)
 
-		ran, rep, err := e.svc.ReconcileTick(bg, vnClock(3, 5))
+		ran, rep, err := e.svc.ReconcileTick(bg, vnClock(8, 59))
 		require.NoError(t, err)
 		require.True(t, ran)
 		require.Equal(t, vnClock(0, 0).AddDate(0, 0, -1).Format(time.DateOnly), rep.BusinessDate)
@@ -139,13 +141,21 @@ func TestReconcile(t *testing.T) {
             updated_at) VALUES ($1, $2, 'DUPLICATE_PAYMENT', 'PROCESSING', $3, 'SYSTEM', now() - interval '2 days',
             now() - interval '25 hours') RETURNING id::text`, o.id, e.attempt(t, e.newOrder(t, s, 1)).id, a.amount).Scan(&stuck))
 
+		// and an attempt nobody will ever query again (R2: CREATED / PENDING for more than 72 h)
+		old := e.attempt(t, e.newOrder(t, s, 1))
+		_, err = e.pool.Exec(bg, `UPDATE payment_attempt SET created_at = now() - interval '73 hours' WHERE id = $1`, old.id)
+		require.NoError(t, err)
+
 		m3, r1 := ReconcileViolations.Get("M3 money without ticket"), ReconcileViolations.Get("R1 refund stuck > 24h")
+		r2 := ReconcileViolations.Get("R2 attempt not final > 72h")
 		rep, err := e.svc.Reconcile(bg, time.Now())
 		require.NoError(t, err)
 		require.True(t, hasViolation(rep.Violations, "M3 money without ticket", a.id), "%v", rep.Violations)
 		require.True(t, hasViolation(rep.Violations, "R1 refund stuck > 24h", stuck), "%v", rep.Violations)
 		require.Equal(t, m3+1, ReconcileViolations.Get("M3 money without ticket"))
 		require.Equal(t, r1+1, ReconcileViolations.Get("R1 refund stuck > 24h"))
+		require.True(t, hasViolation(rep.Violations, "R2 attempt not final > 72h", old.id), "%v", rep.Violations)
+		require.Equal(t, r2+1, ReconcileViolations.Get("R2 attempt not final > 72h"))
 
 		// the hourly inventory check sees only the inventory side (healthy here)
 		v, err := e.svc.CheckInventory(bg)
