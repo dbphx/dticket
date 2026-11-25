@@ -1,0 +1,225 @@
+//go:build int
+
+package jobs
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/stretchr/testify/require"
+
+	"github.com/dticket/backend/internal/testkit"
+)
+
+func setup(t *testing.T) (context.Context, *pgxpool.Pool) {
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, testkit.StartPG(t))
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	return ctx, pool
+}
+
+func enqueue(t *testing.T, ctx context.Context, pool *pgxpool.Pool, queue, key string, payload any, at time.Time) {
+	t.Helper()
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	require.NoError(t, Enqueue(ctx, tx, queue, key, payload, at))
+	require.NoError(t, tx.Commit(ctx))
+}
+
+func newRunner(pool *pgxpool.Pool) *Runner {
+	r := NewRunner(pool, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	r.PollInterval = 50 * time.Millisecond
+	return r
+}
+
+func start(ctx context.Context, rs ...*Runner) (stop func()) {
+	cctx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	for _, r := range rs {
+		wg.Add(1)
+		go func() { defer wg.Done(); _ = r.Run(cctx) }()
+	}
+	return func() { cancel(); wg.Wait() }
+}
+
+func TestEnqueueDedupe(t *testing.T) {
+	ctx, pool := setup(t)
+	enqueue(t, ctx, pool, "q", "k1", map[string]int{"a": 1}, time.Now())
+	enqueue(t, ctx, pool, "q", "k1", map[string]int{"a": 2}, time.Now())
+	var n int
+	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM job`).Scan(&n))
+	require.Equal(t, 1, n)
+}
+
+func TestEnqueueRollback(t *testing.T) {
+	ctx, pool := setup(t)
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	require.NoError(t, Enqueue(ctx, tx, "q", "k1", 1, time.Now()))
+	require.NoError(t, tx.Rollback(ctx))
+	var n int
+	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM job`).Scan(&n))
+	require.Equal(t, 0, n)
+}
+
+func TestRunnerSkipLocked(t *testing.T) {
+	ctx, pool := setup(t)
+	for i := 0; i < 200; i++ {
+		enqueue(t, ctx, pool, "q", fmt.Sprintf("k%d", i), map[string]int{"i": i}, time.Now())
+	}
+	var seen sync.Map
+	var dup, total atomic.Int32
+	h := func(_ context.Context, p json.RawMessage) error {
+		var v struct{ I int }
+		_ = json.Unmarshal(p, &v)
+		if _, loaded := seen.LoadOrStore(v.I, true); loaded {
+			dup.Add(1)
+		}
+		total.Add(1)
+		return nil
+	}
+	r1, r2 := newRunner(pool), newRunner(pool)
+	r1.Handle("q", h, time.Minute, 10)
+	r2.Handle("q", h, time.Minute, 10)
+	stop := start(ctx, r1, r2)
+	require.Eventually(t, func() bool { return total.Load() >= 200 }, 20*time.Second, 50*time.Millisecond)
+	stop()
+	require.Equal(t, int32(0), dup.Load())
+	require.Equal(t, int32(200), total.Load())
+	var open int
+	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM job WHERE done_at IS NULL`).Scan(&open))
+	require.Equal(t, 0, open)
+}
+
+func TestRunnerBackoff(t *testing.T) {
+	ctx, pool := setup(t)
+	enqueue(t, ctx, pool, "q", "k", 1, time.Now())
+	r := newRunner(pool)
+	var calls atomic.Int32
+	r.Handle("q", func(context.Context, json.RawMessage) error { calls.Add(1); return errors.New("boom") }, time.Minute, 1)
+	stop := start(ctx, r)
+	require.Eventually(t, func() bool { return calls.Load() >= 1 }, 5*time.Second, 20*time.Millisecond)
+	time.Sleep(300 * time.Millisecond)
+	stop()
+	var attempts int
+	var future bool
+	var lastErr *string
+	var done bool
+	require.NoError(t, pool.QueryRow(ctx, `SELECT attempts, run_at > now(), last_error, done_at IS NOT NULL FROM job`).
+		Scan(&attempts, &future, &lastErr, &done))
+	require.Equal(t, 1, attempts)
+	require.True(t, future)
+	require.NotNil(t, lastErr)
+	require.Contains(t, *lastErr, "boom")
+	require.False(t, done)
+	require.Equal(t, int32(1), calls.Load(), "not rerun before backoff")
+}
+
+func TestRunnerMaxAttempts(t *testing.T) {
+	ctx, pool := setup(t)
+	enqueue(t, ctx, pool, "q", "k", 1, time.Now())
+	_, err := pool.Exec(ctx, `UPDATE job SET max_attempts=1`)
+	require.NoError(t, err)
+	r := newRunner(pool)
+	r.Handle("q", func(context.Context, json.RawMessage) error { return errors.New("fatal") }, time.Minute, 1)
+	stop := start(ctx, r)
+	require.Eventually(t, func() bool {
+		var d bool
+		_ = pool.QueryRow(ctx, `SELECT done_at IS NOT NULL FROM job`).Scan(&d)
+		return d
+	}, 5*time.Second, 50*time.Millisecond)
+	stop()
+	var le string
+	require.NoError(t, pool.QueryRow(ctx, `SELECT last_error FROM job`).Scan(&le))
+	require.Contains(t, le, "fatal")
+}
+
+func TestRunnerRetryAt(t *testing.T) {
+	ctx, pool := setup(t)
+	enqueue(t, ctx, pool, "q", "k", 1, time.Now())
+	at := time.Now().Add(time.Hour).Truncate(time.Second)
+	r := newRunner(pool)
+	var calls atomic.Int32
+	r.Handle("q", func(context.Context, json.RawMessage) error { calls.Add(1); return ErrRetryAt{At: at} }, time.Minute, 1)
+	stop := start(ctx, r)
+	require.Eventually(t, func() bool { return calls.Load() >= 1 }, 5*time.Second, 20*time.Millisecond)
+	time.Sleep(300 * time.Millisecond)
+	stop()
+	var attempts int
+	var runAt time.Time
+	var done bool
+	require.NoError(t, pool.QueryRow(ctx, `SELECT attempts, run_at, done_at IS NOT NULL FROM job`).Scan(&attempts, &runAt, &done))
+	require.Equal(t, 0, attempts, "retry-at does not count as a failure")
+	require.WithinDuration(t, at, runAt, time.Second)
+	require.False(t, done)
+}
+
+func TestEveryAdvisory(t *testing.T) {
+	ctx, pool := setup(t)
+	var cur, max, runs atomic.Int32
+	fn := func(context.Context) error {
+		n := cur.Add(1)
+		for {
+			m := max.Load()
+			if n <= m || max.CompareAndSwap(m, n) {
+				break
+			}
+		}
+		time.Sleep(150 * time.Millisecond)
+		cur.Add(-1)
+		runs.Add(1)
+		return nil
+	}
+	r1, r2 := newRunner(pool), newRunner(pool)
+	r1.Every("tick", 20*time.Millisecond, fn)
+	r2.Every("tick", 20*time.Millisecond, fn)
+	stop := start(ctx, r1, r2)
+	require.Eventually(t, func() bool { return runs.Load() >= 5 }, 10*time.Second, 50*time.Millisecond)
+	stop()
+	require.Equal(t, int32(1), max.Load())
+}
+
+func TestRunStopsAfterInflight(t *testing.T) {
+	ctx, pool := setup(t)
+	enqueue(t, ctx, pool, "q", "k", 1, time.Now())
+	r := newRunner(pool)
+	started := make(chan struct{})
+	var finished atomic.Bool
+	r.Handle("q", func(context.Context, json.RawMessage) error {
+		close(started)
+		time.Sleep(300 * time.Millisecond)
+		finished.Store(true)
+		return nil
+	}, time.Minute, 1)
+	stop := start(ctx, r)
+	<-started
+	stop()
+	require.True(t, finished.Load())
+	var done bool
+	require.NoError(t, pool.QueryRow(ctx, `SELECT done_at IS NOT NULL FROM job`).Scan(&done))
+	require.True(t, done)
+}
+
+func TestCleanup(t *testing.T) {
+	ctx, pool := setup(t)
+	enqueue(t, ctx, pool, "q", "old", 1, time.Now())
+	enqueue(t, ctx, pool, "q", "new", 1, time.Now())
+	_, err := pool.Exec(ctx, `UPDATE job SET done_at = now() - interval '8 days' WHERE dedupe_key='old'`)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `UPDATE job SET done_at = now() WHERE dedupe_key='new'`)
+	require.NoError(t, err)
+	require.NoError(t, newRunner(pool).cleanup(ctx))
+	var n int
+	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM job`).Scan(&n))
+	require.Equal(t, 1, n)
+}
