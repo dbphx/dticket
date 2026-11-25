@@ -15,7 +15,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// Handler processes one job payload. It must be idempotent: delivery is at least once.
+// Handler processes one job payload. It must be idempotent (delivery is at least once) and safe for
+// concurrent invocation: with batch > 1 a queue's handler runs concurrently with itself.
 type Handler func(ctx context.Context, payload json.RawMessage) error
 
 // ErrRetryAt asks the runner to re-run the job at At without counting a failure.
@@ -158,8 +159,8 @@ func (r *Runner) drain(ctx context.Context, q queueCfg) {
 
 func (r *Runner) claim(ctx context.Context, q queueCfg) ([]claimed, error) {
 	// Dead-letter jobs that used all attempts without finishing (the process died mid-handler).
-	if _, err := r.pool.Exec(ctx, `UPDATE job SET done_at=now(), locked_until=NULL, last_error='max attempts exceeded (crashed)'
-		WHERE queue=$1 AND done_at IS NULL AND attempts >= max_attempts AND (locked_until IS NULL OR locked_until < now())`, q.name); err != nil {
+	if _, err := r.pool.Exec(ctx, `UPDATE job SET done_at=now(), locked_until=NULL, last_error=coalesce(last_error || '; ', '') || 'max attempts exceeded (crashed)'
+		WHERE queue=$1 AND done_at IS NULL AND attempts >= max_attempts AND (locked_until IS NULL OR locked_until < now() - interval '5 seconds')`, q.name); err != nil {
 		return nil, err
 	}
 	rows, err := r.pool.Query(ctx, `

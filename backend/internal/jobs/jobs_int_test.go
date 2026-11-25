@@ -303,7 +303,7 @@ func TestFinishFencing(t *testing.T) {
 func TestCrashedJobDeadLettered(t *testing.T) {
 	ctx, pool := setup(t)
 	enqueue(t, ctx, pool, "q", "k", 1, time.Now())
-	_, err := pool.Exec(ctx, `UPDATE job SET attempts=max_attempts, locked_until=now()-interval '1 second'`)
+	_, err := pool.Exec(ctx, `UPDATE job SET attempts=max_attempts, locked_until=now()-interval '10 seconds', last_error='boom'`)
 	require.NoError(t, err)
 	r := newRunner(pool)
 	var calls atomic.Int32
@@ -316,7 +316,7 @@ func TestCrashedJobDeadLettered(t *testing.T) {
 	var done bool
 	require.NoError(t, pool.QueryRow(ctx, `SELECT last_error, done_at IS NOT NULL FROM job`).Scan(&le, &done))
 	require.True(t, done)
-	require.Contains(t, le, "max attempts exceeded")
+	require.Contains(t, le, "boom; max attempts exceeded (crashed)")
 }
 
 func TestHandlerPanicRecovered(t *testing.T) {
