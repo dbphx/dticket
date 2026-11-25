@@ -243,5 +243,29 @@ func TestProcessOrientedBounded(t *testing.T) {
 	require.Equal(t, [2]int{h, w}, [2]int{out.width, out.height})
 	got := after.TotalAlloc - before.TotalAlloc
 	t.Logf("processImage allocated %d MB", got>>20)
-	require.Less(t, got, uint64(9*w*h*4), "bounded: was ≈ 10 RGBA sizes before the halving / cascade")
+	require.Less(t, got, uint64(4*w*h*4), "bounded: was ≈ 10 RGBA sizes before the halving / cascade / scratch budget")
+}
+
+// A tall image under the pixel cap (1700×8000, 13.6 MP) must not reach the 1600 variant through a Catmull-Rom
+// scratch of 1600 × 8000 × 32 B = 410 MB: the scratch budget switches that step to bilinear.
+func TestProcessTallBounded(t *testing.T) {
+	if testing.Short() {
+		t.Skip("13.6 MP encode/decode")
+	}
+	const w, h = 1700, 8000
+	src := jpegOf(t, w, h)
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	out, code := processImage(src, "image/jpeg")
+	runtime.ReadMemStats(&after)
+	require.Empty(t, code)
+	require.Len(t, out.variants, 3)
+	vw, vh := dims(t, out.variants[1600])
+	require.Equal(t, [2]int{1600, 7529}, [2]int{vw, vh})
+	vw, vh = dims(t, out.variants[480])
+	require.Equal(t, [2]int{480, 2259}, [2]int{vw, vh})
+	got := after.TotalAlloc - before.TotalAlloc
+	t.Logf("processImage allocated %d MB in total", got>>20)
+	require.Less(t, got, uint64(256<<20), "no 410 MB scratch: total under 256 MB (was 707 MB)")
 }

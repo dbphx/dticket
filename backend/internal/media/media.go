@@ -75,14 +75,15 @@ func NewService(pool *pgxpool.Pool, store Store, publicBaseURL string, log *slog
 func (s *Service) BaseURL() string { return s.base }
 
 // Register adds the media.process handler and the hourly sweep of abandoned uploads. Batch 1, one image at a
-// time. Worst-case memory of one run (a 40 MP input, maxPixels; measured order of magnitude, Go GC permitting):
-//   - decode: a JPEG is YCbCr (120 MB at 4:4:4, 60 MB at 4:2:0); a PNG / WebP is (N)RGBA (160 MB);
-//   - an EXIF rotation adds one RGBA (160 MB) while the decoded image is still referenced: ≈ 280 MB;
-//   - a transparent PNG / WebP flattened for its JPEG original: one more RGBA (≈ 320 MB);
-//   - variants: the source is halved (≤ 40 MB) and the decoded image released; the Catmull-Rom scratch buffer is
-//     variant width × source height × 32 B: ≈ 64 MB for a landscape 8000×5000, ≈ 205 MB for a portrait 5000×8000.
+// time per instance. Worst-case memory of one run (inputs are ≤ 40 MP and ≤ 8000 px a side):
+//   - original stage: a JPEG decodes to YCbCr (≤ 120 MB at 4:4:4); an EXIF rotation adds one RGBA (≤ 160 MB)
+//     while the decoded image is still referenced: ≤ 280 MB. A PNG / WebP decodes to (N)RGBA (≤ 160 MB); a
+//     transparent one flattened for its JPEG original adds one RGBA: ≤ 320 MB.
+//   - variant stage: the source (≤ 160 MB until the first halving releases it) + the variant being made
+//     (≤ 1600×8000 RGBA, 51 MB) + the Catmull-Rom scratch, capped at scratchBudget (128 MiB; above it the step
+//     uses ApproxBiLinear, no scratch): ≤ 340 MB.
 //
-// So plan ≈ 350 MB per api task for media.process on top of the request path.
+// So ≈ 340 MB peak (plus the ≤ 10 MB upload and the encoded outputs); plan ~400 MB per api task for it.
 func (s *Service) Register(r *jobs.Runner) {
 	r.Handle(Queue, s.Process, 2*time.Minute, 1)
 	r.Every("media.abandoned", time.Hour, func(ctx context.Context) error {

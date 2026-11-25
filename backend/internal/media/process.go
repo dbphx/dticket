@@ -19,11 +19,13 @@ import (
 const (
 	MaxBytes  = 10 << 20
 	maxPixels = 40_000_000
-	minWidth  = 320
-	minHeight = 180
-	maxSide   = 8000
-	origQ     = 85
-	variantQ  = 82
+	// scratchBudget bounds the Catmull-Rom scratch buffer of one variant (see processImage).
+	scratchBudget = 128 << 20
+	minWidth      = 320
+	minHeight     = 180
+	maxSide       = 8000
+	origQ         = 85
+	variantQ      = 82
 )
 
 // Widths of the JPEG variants; a variant wider than the image is never made (no upscale).
@@ -94,10 +96,14 @@ func processImage(data []byte, declared string) (*processed, string) {
 		return nil, CodeInvalid
 	}
 	out.orig = buf.Bytes()
-	// Variants, largest first, each from the previous one (a smaller source). x/image's kernel scalers allocate a
-	// float buffer of dst width × src height × 32 bytes, so the source is first halved (ApproxBiLinear at exactly
-	// 1/2 averages 2×2 blocks: a box filter) while it stays at least twice the largest variant. Once halved, the
-	// decoded image is no longer referenced and can be collected.
+	// Variants, largest first, each from the previous one (a smaller source). Two memory rules:
+	//   - the source is halved (ApproxBiLinear at exactly 1/2 averages 2×2 blocks: a box filter) while it is at
+	//     least twice the variant's width, so the last resampling step is always < 2× (no aliasing to fear);
+	//     a halving that lands exactly on the variant's size is the variant;
+	//   - x/image's Catmull-Rom allocates a float scratch of variant width × source height × 32 B. When that is
+	//     over scratchBudget (only very tall images: e.g. 1700×8000 → 410 MB), the < 2× step uses ApproxBiLinear,
+	//     which needs no scratch, instead. Halving further would throw away the detail the variant needs.
+	// The decoded image is released once the first halving / variant replaces it.
 	from, fw := src, w
 	src = nil
 	for i := len(variantWidths) - 1; i >= 0; i-- {
@@ -105,11 +111,21 @@ func processImage(data []byte, declared string) (*processed, string) {
 		if vw > w {
 			continue
 		}
+		vh := max(1, (h*vw+w/2)/w)
 		for fw >= 2*vw {
 			from = scale(from, fw/2, max(1, from.Bounds().Dy()/2), draw.ApproxBiLinear)
 			fw = fw / 2
 		}
-		dst := scale(from, vw, max(1, (h*vw+w/2)/w), draw.CatmullRom)
+		var dst *image.RGBA
+		if m, ok := from.(*image.RGBA); ok && fw == vw && absDiff(m.Bounds().Dy(), vh) <= 1 {
+			dst = m // the halving produced the variant
+		} else {
+			var k draw.Scaler = draw.CatmullRom
+			if int64(vw)*int64(from.Bounds().Dy())*32 > scratchBudget {
+				k = draw.ApproxBiLinear
+			}
+			dst = scale(from, vw, vh, k)
+		}
 		var vb bytes.Buffer
 		if err := jpeg.Encode(&vb, dst, &jpeg.Options{Quality: variantQ}); err != nil {
 			return nil, CodeInvalid
@@ -118,6 +134,13 @@ func processImage(data []byte, declared string) (*processed, string) {
 		from, fw = dst, vw
 	}
 	return out, ""
+}
+
+func absDiff(a, b int) int {
+	if a > b {
+		return a - b
+	}
+	return b - a
 }
 
 // scale draws src at w×h onto white (variants are JPEG: transparency becomes white) with the given scaler.
