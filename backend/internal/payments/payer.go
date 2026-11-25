@@ -54,3 +54,13 @@ func redactParam(k, v string) string {
 	}
 	return v
 }
+
+// redactMap is a copy of a gateway parameter / response map safe to keep (VerifiedResult.Raw,
+// RefundResult.Raw): card numbers masked by redactParam.
+func redactMap(m map[string]string) map[string]string {
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = redactParam(k, v)
+	}
+	return out
+}

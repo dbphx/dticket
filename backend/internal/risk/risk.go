@@ -77,6 +77,8 @@ type Service struct {
 	sem        chan struct{}
 	wg         sync.WaitGroup
 	wr         *wrpg.Repo
+	// recordTx counts Record transactions (one per hit): tests check the fan-out write bound with it.
+	recordTx atomic.Int64
 }
 
 func NewService(o Options) *Service {
@@ -130,6 +132,7 @@ func (s *Service) Record(ctx context.Context, customerID, showID string, orderID
 			return n, err
 		}
 		var written bool
+		s.recordTx.Add(1)
 		err = pgx.BeginFunc(ctx, s.evalPool, func(tx pgx.Tx) error {
 			if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`,
 				"risk:"+customerID+"|"+showID+"|"+string(h.Rule)); err != nil {
@@ -162,8 +165,14 @@ type fanoutMember struct {
 	CustomerID, OrderID string
 }
 
-// recordFanout flags every member of a fan-out that fired (not only the customer who crossed the threshold):
-// the earlier accounts of a farm are as suspicious as the last one. Deduped per rule by Record.
+// FanoutWriteCap bounds the flags one evaluation writes for a fan-out that fired: the members still without
+// an OPEN flag of the rule are flagged newest first, at most this many; the next evaluation of the group
+// continues with the rest. Keeps one evaluation within its timeout on the small risk pool.
+const FanoutWriteCap = 50
+
+// recordFanout flags the members of a fan-out that fired (not only the customer who crossed the threshold:
+// the earlier accounts of a farm are as suspicious as the last one). members are the unflagged ones
+// (≤ FanoutWriteCap, see unflaggedMembers); Record still dedupes.
 func (s *Service) recordFanout(ctx context.Context, showID string, members []fanoutMember, h Hit) error {
 	for _, m := range members {
 		oid := m.OrderID
@@ -183,6 +192,20 @@ func collectMembers(rows pgx.Rows, err error) ([]fanoutMember, error) {
 		err := r.Scan(&m.CustomerID, &m.OrderID)
 		return m, err
 	})
+}
+
+// unflaggedMembers: the distinct customers of a checkout fan-out group (show, cond on ip / device_hash, window
+// (from, to]) that have no OPEN flag of rule for the show within ScoreWindow, newest order first, at most
+// FanoutWriteCap; each with their latest order in the window.
+func (s *Service) unflaggedMembers(ctx context.Context, rule Rule, showID, cond, key string, from, to time.Time) ([]fanoutMember, error) {
+	return collectMembers(s.evalPool.Query(ctx, `SELECT customer_id, order_id FROM (
+        SELECT DISTINCT ON (e.customer_id) e.customer_id::text, e.order_id::text, e.created_at FROM risk_checkout_event e
+         WHERE e.show_id = $1 AND e.`+cond+` AND e.created_at > $4 AND e.created_at <= $5
+           AND NOT EXISTS (SELECT 1 FROM risk_flag f WHERE f.customer_id = e.customer_id AND f.show_id = $1 AND f.rule = $2
+                             AND f.status = 'OPEN' AND f.created_at > now() - $6::interval)
+         ORDER BY e.customer_id, e.created_at DESC) m
+      ORDER BY created_at DESC LIMIT $7`,
+		showID, string(rule), key, from, to, fmt.Sprintf("%d seconds", int(ScoreWindow.Seconds())), FanoutWriteCap))
 }
 
 // CleanupCheckoutEvents deletes risk_checkout_event rows older than the longest rule window (24 h); the
@@ -249,25 +272,21 @@ func (s *Service) EvaluateCheckout(ctx context.Context, in CheckoutInput) ([]Hit
 		in.OrderID, in.CustomerID, in.ShowID, in.IP, in.DeviceHash, in.CreatedAt); err != nil {
 		return nil, err
 	}
-	// one row per distinct customer (their latest order in the window)
-	const members = `SELECT DISTINCT ON (customer_id) customer_id::text, order_id::text FROM risk_checkout_event
-      WHERE show_id = $1 AND %s = $2 AND created_at > $3 AND created_at <= $4 ORDER BY customer_id, created_at DESC`
+	// the threshold counts every distinct customer in the window
 	var recent CheckoutRecent
-	var ipMembers, devMembers []fanoutMember
-	var err error
 	if in.IP != nil {
-		if ipMembers, err = collectMembers(s.evalPool.Query(ctx, fmt.Sprintf(members, "ip"), in.ShowID, *in.IP,
-			in.CreatedAt.Add(-IPWindow), in.CreatedAt)); err != nil {
+		if err := s.evalPool.QueryRow(ctx, `SELECT count(DISTINCT customer_id)::int FROM risk_checkout_event
+          WHERE show_id = $1 AND ip = $2::inet AND created_at > $3 AND created_at <= $4`,
+			in.ShowID, *in.IP, in.CreatedAt.Add(-IPWindow), in.CreatedAt).Scan(&recent.IPCustomers); err != nil {
 			return nil, err
 		}
-		recent.IPCustomers = len(ipMembers)
 	}
 	if in.DeviceHash != nil {
-		if devMembers, err = collectMembers(s.evalPool.Query(ctx, fmt.Sprintf(members, "device_hash"), in.ShowID, *in.DeviceHash,
-			in.CreatedAt.Add(-DeviceWindow), in.CreatedAt)); err != nil {
+		if err := s.evalPool.QueryRow(ctx, `SELECT count(DISTINCT customer_id)::int FROM risk_checkout_event
+          WHERE show_id = $1 AND device_hash = $2 AND created_at > $3 AND created_at <= $4`,
+			in.ShowID, *in.DeviceHash, in.CreatedAt.Add(-DeviceWindow), in.CreatedAt).Scan(&recent.DeviceCustomers); err != nil {
 			return nil, err
 		}
-		recent.DeviceCustomers = len(devMembers)
 	}
 	ev := CheckoutEvent{CreatedAt: in.CreatedAt, AdmissionIssuedAt: in.AdmissionIssuedAt, Items: in.Items, IP: in.IP, DeviceHash: in.DeviceHash}
 	if len(in.Items) >= typeSweepMinTypes {
@@ -283,18 +302,25 @@ func (s *Service) EvaluateCheckout(ctx context.Context, in CheckoutInput) ([]Hit
 	hits := EvaluateCheckout(ev, recent)
 	var own []Hit
 	for _, h := range hits {
+		var members []fanoutMember
+		var err error
 		switch h.Rule {
 		case IPFanoutOrder:
-			err = s.recordFanout(ctx, in.ShowID, ipMembers, h)
+			members, err = s.unflaggedMembers(ctx, h.Rule, in.ShowID, "ip = $3::inet", *in.IP, in.CreatedAt.Add(-IPWindow), in.CreatedAt)
 		case DeviceFanoutOrder:
-			err = s.recordFanout(ctx, in.ShowID, devMembers, h)
+			members, err = s.unflaggedMembers(ctx, h.Rule, in.ShowID, "device_hash = $3", *in.DeviceHash, in.CreatedAt.Add(-DeviceWindow), in.CreatedAt)
 		default:
 			own = append(own, h)
+			continue
+		}
+		if err == nil {
+			err = s.recordFanout(ctx, in.ShowID, members, h)
 		}
 		if err != nil {
 			return hits, err
 		}
 	}
+	var err error
 	if len(own) > 0 {
 		oid := in.OrderID
 		_, err = s.Record(ctx, in.CustomerID, in.ShowID, &oid, own)
@@ -326,16 +352,28 @@ func (s *Service) EvaluatePaid(ctx context.Context, orderID string) ([]Hit, erro
 	if fp == nil || !PayerSpecific(*fp) {
 		return []Hit{}, nil
 	}
-	members, err := collectMembers(s.evalPool.Query(ctx, `SELECT DISTINCT ON (o.customer_id) o.customer_id::text, o.id::text
-      FROM payment_attempt a JOIN orders o ON o.id = a.order_id AND o.paid_attempt_id = a.id
-      WHERE a.payer_fingerprint = $1 AND a.status = 'SUCCEEDED' AND o.show_id = $2
-      ORDER BY o.customer_id, o.paid_at DESC NULLS LAST`, *fp, showID))
-	if err != nil {
+	var customers int
+	if err := s.evalPool.QueryRow(ctx, `SELECT count(DISTINCT o.customer_id)::int FROM payment_attempt a
+      JOIN orders o ON o.id = a.order_id AND o.paid_attempt_id = a.id
+      WHERE a.payer_fingerprint = $1 AND a.status = 'SUCCEEDED' AND o.show_id = $2`, *fp, showID).Scan(&customers); err != nil {
 		return nil, err
 	}
-	hits := EvaluatePayment(*fp, len(members))
+	hits := EvaluatePayment(*fp, customers)
 	for _, h := range hits {
-		if err := s.recordFanout(ctx, showID, members, h); err != nil {
+		// the payers not flagged yet, newest payment first, ≤ FanoutWriteCap
+		members, err := collectMembers(s.evalPool.Query(ctx, `SELECT customer_id, order_id FROM (
+            SELECT DISTINCT ON (o.customer_id) o.customer_id::text, o.id::text AS order_id, o.paid_at FROM payment_attempt a
+              JOIN orders o ON o.id = a.order_id AND o.paid_attempt_id = a.id
+             WHERE a.payer_fingerprint = $1 AND a.status = 'SUCCEEDED' AND o.show_id = $2
+               AND NOT EXISTS (SELECT 1 FROM risk_flag f WHERE f.customer_id = o.customer_id AND f.show_id = $2
+                                 AND f.rule = $3 AND f.status = 'OPEN' AND f.created_at > now() - $4::interval)
+             ORDER BY o.customer_id, o.paid_at DESC NULLS LAST) m
+          ORDER BY paid_at DESC NULLS LAST LIMIT $5`,
+			*fp, showID, string(h.Rule), fmt.Sprintf("%d seconds", int(ScoreWindow.Seconds())), FanoutWriteCap))
+		if err == nil {
+			err = s.recordFanout(ctx, showID, members, h)
+		}
+		if err != nil {
 			return hits, err
 		}
 	}

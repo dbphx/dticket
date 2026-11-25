@@ -264,6 +264,46 @@ func TestRiskStore(t *testing.T) {
 		}
 	})
 
+	t.Run("fan-out write bound: 60-member device group → 50 flags, then the other 10, then no write at all", func(t *testing.T) {
+		dev := "big-" + uuid.NewString()
+		now := time.Now()
+		var cids []string
+		for i := 0; i < 59; i++ { // the group already exists (no evaluation ran for these orders)
+			cid := f.customer(t)
+			cids = append(cids, cid)
+			_, err := f.pool.Exec(bg, `INSERT INTO risk_checkout_event (order_id, customer_id, show_id, device_hash, created_at)
+              VALUES ($1, $2, $3, $4, $5)`, f.order(t, cid, "PENDING_PAYMENT"), cid, f.show, dev, now.Add(-time.Duration(60-i)*time.Second))
+			require.NoError(t, err)
+		}
+		last := f.customer(t)
+		cids = append(cids, last)
+		in := CheckoutInput{OrderID: f.order(t, last, "PENDING_PAYMENT"), CustomerID: last, ShowID: f.show, CreatedAt: now, DeviceHash: sptr(dev)}
+		count := func() int {
+			var n int
+			require.NoError(t, f.pool.QueryRow(bg, `SELECT count(*) FROM risk_flag WHERE rule = 'DEVICE_FANOUT_ORDER' AND customer_id = ANY($1::uuid[])`,
+				cids).Scan(&n))
+			return n
+		}
+		before := f.svc.recordTx.Load()
+		_, err := f.svc.EvaluateCheckout(bg, in)
+		require.NoError(t, err)
+		require.Equal(t, FanoutWriteCap, count())
+		require.EqualValues(t, FanoutWriteCap, f.svc.recordTx.Load()-before)
+		require.Equal(t, []string{"DEVICE_FANOUT_ORDER"}, f.flags(t, last), "newest first: the customer who just ordered is in the first batch")
+
+		before = f.svc.recordTx.Load()
+		_, err = f.svc.EvaluateCheckout(bg, in) // the next evaluation of the group continues
+		require.NoError(t, err)
+		require.Equal(t, 60, count())
+		require.EqualValues(t, 10, f.svc.recordTx.Load()-before)
+
+		before = f.svc.recordTx.Load()
+		_, err = f.svc.EvaluateCheckout(bg, in)
+		require.NoError(t, err)
+		require.Equal(t, 60, count())
+		require.Zero(t, f.svc.recordTx.Load()-before, "everyone is flagged: no Record call")
+	})
+
 	t.Run("concurrent Record of one rule writes one flag", func(t *testing.T) {
 		cid := f.customer(t)
 		var wg sync.WaitGroup

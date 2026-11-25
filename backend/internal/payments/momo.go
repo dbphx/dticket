@@ -210,7 +210,7 @@ func (m *MoMo) Query(ctx context.Context, a Attempt) (VerifiedResult, error) {
 	for k, v := range raw {
 		resp[k] = toString(v)
 	}
-	r := VerifiedResult{Provider: MethodMoMo, ProviderRef: a.ProviderRef, Source: SourceQuery, Raw: resp,
+	r := VerifiedResult{Provider: MethodMoMo, ProviderRef: a.ProviderRef, Source: SourceQuery, Raw: redactMap(resp),
 		ResultCode: resp["resultCode"], Message: resp["message"]}
 	switch code := resp["resultCode"]; code {
 	case "42":
@@ -276,7 +276,7 @@ func (m *MoMo) Refund(ctx context.Context, rq RefundReq) (RefundResult, error) {
 	}
 	st, perm := momoRefundStatus(resp["resultCode"])
 	return RefundResult{Status: st, Permanent: perm, ProviderRefundTxnID: resp["transId"], ResultCode: resp["resultCode"],
-		Message: resp["message"], Raw: resp}, nil
+		Message: resp["message"], Raw: redactMap(resp)}, nil
 }
 
 // QueryRefund reads the original order's refundTrans (query API) for this refund's orderId.

@@ -272,7 +272,7 @@ func (v *VNPay) Query(ctx context.Context, a Attempt) (VerifiedResult, error) {
 	if err != nil {
 		return VerifiedResult{}, err
 	}
-	r := VerifiedResult{Provider: MethodVNPay, ProviderRef: a.ProviderRef, Source: SourceQuery, Raw: resp,
+	r := VerifiedResult{Provider: MethodVNPay, ProviderRef: a.ProviderRef, Source: SourceQuery, Raw: redactMap(resp),
 		ResultCode: resp["vnp_ResponseCode"], Message: resp["vnp_Message"]}
 	switch resp["vnp_ResponseCode"] {
 	case "00":
@@ -319,7 +319,7 @@ func (v *VNPay) Refund(ctx context.Context, rq RefundReq) (RefundResult, error) 
 	if err != nil {
 		return RefundResult{}, err
 	}
-	out := RefundResult{ResultCode: resp["vnp_ResponseCode"], Message: resp["vnp_Message"], Raw: resp,
+	out := RefundResult{ResultCode: resp["vnp_ResponseCode"], Message: resp["vnp_Message"], Raw: redactMap(resp),
 		ProviderRefundTxnID: resp["vnp_TransactionNo"]}
 	switch resp["vnp_ResponseCode"] {
 	case "00":
@@ -347,7 +347,7 @@ func (v *VNPay) QueryRefund(ctx context.Context, rq RefundReq) (RefundResult, er
 	if err != nil {
 		return RefundResult{}, err
 	}
-	out := RefundResult{ResultCode: resp["vnp_TransactionStatus"], Message: resp["vnp_Message"], Raw: resp, Status: RefundNotFound}
+	out := RefundResult{ResultCode: resp["vnp_TransactionStatus"], Message: resp["vnp_Message"], Raw: redactMap(resp), Status: RefundNotFound}
 	if resp["vnp_ResponseCode"] != "00" {
 		return RefundResult{}, fmt.Errorf("vnpay querydr: response code %s", resp["vnp_ResponseCode"])
 	}

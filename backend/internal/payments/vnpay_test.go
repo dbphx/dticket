@@ -171,7 +171,7 @@ func TestVNPayQueryAndRefund(t *testing.T) {
 			"vnp_Message": "OK", "vnp_TmnCode": "DTICKET1", "vnp_TxnRef": "ABCDEFGHIJKLMNOPQRST", "vnp_Amount": "150000000",
 			"vnp_BankCode": "NCB", "vnp_PayDate": "20261125103500", "vnp_TransactionNo": "14226112",
 			"vnp_TransactionType": "01", "vnp_TransactionStatus": "00", "vnp_OrderInfo": req["vnp_OrderInfo"],
-			"vnp_PromotionCode": "", "vnp_PromotionAmount": ""}
+			"vnp_PromotionCode": "", "vnp_PromotionAmount": "", "vnp_CardNumber": "9704198526191432"}
 		var fields []string
 		if lastCmd == "querydr" {
 			fields = vnpQueryResponseFields
@@ -195,6 +195,7 @@ func TestVNPayQueryAndRefund(t *testing.T) {
 	require.Equal(t, OutcomeSuccess, r.Outcome)
 	require.Equal(t, int64(1_500_000), r.Amount)
 	require.Equal(t, "14226112", r.ProviderTxnID)
+	require.Equal(t, "970419xxxxxx1432", r.Raw["vnp_CardNumber"], "a PAN never reaches Raw")
 
 	a.ProviderTxnID = "14226112"
 	rr, err := v.Refund(context.Background(), RefundReq{RefundID: "0190f2c4-0000-7000-8000-000000000001",
@@ -202,4 +203,5 @@ func TestVNPayQueryAndRefund(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "refund", lastCmd)
 	require.Equal(t, RefundSucceeded, rr.Status)
+	require.Equal(t, "970419xxxxxx1432", rr.Raw["vnp_CardNumber"])
 }
