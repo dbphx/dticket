@@ -121,7 +121,7 @@ func TestUpAdoptsPrismaMigratedDB(t *testing.T) {
 	url := freshDB(t, "prisma_full")
 	prismaMigrate(t, url, "00001_waiting_room.sql", "00002_admin.sql")
 	require.NoError(t, migrations.Up(context.Background(), url))
-	require.Equal(t, []int64{0, 1, 2, 3, 4}, gooseVersions(t, url))
+	require.Equal(t, []int64{0, 1, 2, 3, 4, 5}, gooseVersions(t, url))
 	require.NoError(t, migrations.Up(context.Background(), url), "second Up is a no-op")
 }
 
@@ -129,7 +129,7 @@ func TestUpAdoptsPartialPrismaDB(t *testing.T) {
 	url := freshDB(t, "prisma_partial")
 	prismaMigrate(t, url, "00001_waiting_room.sql")
 	require.NoError(t, migrations.Up(context.Background(), url))
-	require.Equal(t, []int64{0, 1, 2, 3, 4}, gooseVersions(t, url))
+	require.Equal(t, []int64{0, 1, 2, 3, 4, 5}, gooseVersions(t, url))
 	conn, err := pgx.Connect(context.Background(), url)
 	require.NoError(t, err)
 	defer conn.Close(context.Background())
@@ -179,4 +179,78 @@ func TestSeedIdempotent(t *testing.T) {
 	require.NoError(t, conn.QueryRow(ctx, `SELECT (SELECT count(*) FROM show), (SELECT count(*) FROM ticket_type)`).Scan(&shows, &types))
 	require.GreaterOrEqual(t, shows, 3)
 	require.Equal(t, 2*shows, types)
+}
+
+func constraintOf(t *testing.T, err error) string {
+	t.Helper()
+	var pe *pgconn.PgError
+	require.ErrorAs(t, err, &pe)
+	if pe.ConstraintName != "" {
+		return pe.ConstraintName
+	}
+	return pe.Code + ":" + pe.Message
+}
+
+func TestCheckoutSchema(t *testing.T) {
+	ctx := context.Background()
+	url := testkit.StartPG(t)
+	conn, err := pgx.Connect(ctx, url)
+	require.NoError(t, err)
+	defer conn.Close(ctx)
+	mustExec := func(sql string, args ...any) {
+		t.Helper()
+		_, err := conn.Exec(ctx, sql, args...)
+		require.NoError(t, err, sql)
+	}
+	var cat, ven, ev, show, tt, cust string
+	require.NoError(t, conn.QueryRow(ctx, `INSERT INTO category (name) VALUES ('c') RETURNING id`).Scan(&cat))
+	require.NoError(t, conn.QueryRow(ctx, `INSERT INTO venue (name, province_code) VALUES ('v','79') RETURNING id`).Scan(&ven))
+	require.NoError(t, conn.QueryRow(ctx, `INSERT INTO event (slug, title, category_id, organizer_name) VALUES ('ev-one','Event one',$1,'org') RETURNING id`, cat).Scan(&ev))
+	require.NoError(t, conn.QueryRow(ctx, `INSERT INTO show (event_id, venue_id, starts_at, ends_at) VALUES ($1,$2, now()+interval '1 day', now()+interval '2 day') RETURNING id`, ev, ven).Scan(&show))
+	require.NoError(t, conn.QueryRow(ctx, `INSERT INTO ticket_type (show_id, seq_no, code, name, price, mode, capacity, sale_starts_at, sale_ends_at)
+	  VALUES ($1,1,'GA','GA',100000,'GA',10, now(), now()+interval '1 day') RETURNING id`, show).Scan(&tt))
+	require.NoError(t, conn.QueryRow(ctx, `INSERT INTO customer (email) VALUES ('a@b.vn') RETURNING id`).Scan(&cust))
+
+	// (a) bucket oversell
+	mustExec(`INSERT INTO ticket_type_bucket (ticket_type_id, bucket_no, capacity) VALUES ($1,0,5)`, tt)
+	_, err = conn.Exec(ctx, `UPDATE ticket_type_bucket SET held_count=3, sold_count=3 WHERE ticket_type_id=$1`, tt)
+	require.Equal(t, "ticket_type_bucket_no_oversell", constraintOf(t, err))
+
+	// (b) one ACTIVE hold per (show, customer)
+	hold := func(status string) error {
+		ended := "NULL"
+		if status != "ACTIVE" {
+			ended = "now()"
+		}
+		_, err := conn.Exec(ctx, `INSERT INTO hold (id, order_id, show_id, customer_id, status, expires_at, total_qty, ended_at)
+		  VALUES (gen_random_uuid(), gen_random_uuid(), $1, $2, $3, now()+interval '10 min', 1, `+ended+`)`, show, cust, status)
+		return err
+	}
+	require.NoError(t, hold("ACTIVE"))
+	require.NoError(t, hold("RELEASED"))
+	require.Equal(t, "hold_one_active_per_customer_show", constraintOf(t, hold("ACTIVE")))
+
+	// (c) show_seat sold without order
+	var sec, seat string
+	require.NoError(t, conn.QueryRow(ctx, `INSERT INTO venue_section (venue_id, name) VALUES ($1,'A') RETURNING id`, ven).Scan(&sec))
+	require.NoError(t, conn.QueryRow(ctx, `INSERT INTO seat (venue_id, section_id, row_label, seat_number, row_order, pos_in_row) VALUES ($1,$2,'A','1',0,1) RETURNING id`, ven, sec).Scan(&seat))
+	_, err = conn.Exec(ctx, `INSERT INTO show_seat (show_id, seat_id, idx, section_id, row_label, seat_number, row_order, pos_in_row, rank, ticket_type_id, status)
+	  VALUES ($1,$2,0,$3,'A','1',0,1,1,$4,'sold')`, show, seat, sec, tt)
+	var pe *pgconn.PgError
+	require.ErrorAs(t, err, &pe)
+	require.Equal(t, "23514", pe.Code)
+	mustExec(`INSERT INTO show_seat (show_id, seat_id, idx, section_id, row_label, seat_number, row_order, pos_in_row, rank, ticket_type_id, status)
+	  VALUES ($1,$2,0,$3,'A','1',0,1,1,$4,'available')`, show, seat, sec, tt)
+
+	// (d) payment_attempt (provider, provider_ref) unique
+	var ord string
+	require.NoError(t, conn.QueryRow(ctx, `INSERT INTO orders (code, customer_id, event_id, show_id, subtotal_amount, service_fee_amount, payment_fee_amount, total_amount, pricing_snapshot)
+	  VALUES ('DT261125AAAAAA',$1,$2,$3,100000,0,0,100000,'{}') RETURNING id`, cust, ev, show).Scan(&ord))
+	attempt := func(seq int) error {
+		_, err := conn.Exec(ctx, `INSERT INTO payment_attempt (order_id, seq, provider, method, provider_ref, amount, pricing_snapshot, status)
+		  VALUES ($1,$2,'VNPAY','VNPAY_QR','REF1',100000,'{}','CREATED')`, ord, seq)
+		return err
+	}
+	require.NoError(t, attempt(1))
+	require.Equal(t, "pa_provider_ref_uq", constraintOf(t, attempt(2)))
 }
