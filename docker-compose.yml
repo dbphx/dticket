@@ -27,11 +27,12 @@ services:
       timeout: 3s
       retries: 30
   # ---- media (01 §1.6): object store over the S3 API + a fake CDN; production is S3 + CloudFront (OAC) ----
-  # The upstream minio/minio and minio/mc images are no longer published: pgsty/minio and pgsty/mc are the
-  # maintained builds of the same (AGPL) source, same CLI and environment. Keep the tag in step with
-  # backend/internal/testkit MinioImage.
+  # The upstream minio/minio and minio/mc images are no longer published. Override with MINIO_IMAGE / MC_IMAGE
+  # (.env); the defaults here are pgsty/minio and pgsty/mc, the maintained builds of the same (AGPL) source with
+  # the same CLI and environment. The MinIO default is also backend/internal/testkit defaultMinioImage (tests read
+  # MINIO_IMAGE too): change both together.
   minio:
-    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
+    image: ${MINIO_IMAGE:-pgsty/minio:RELEASE.2026-08-04T00-00-00Z}
     command: ["server", "/data", "--console-address", ":9001"]
     environment:
       MINIO_ROOT_USER: dticket
@@ -42,7 +43,7 @@ services:
     ports: ["127.0.0.1:9000:9000", "127.0.0.1:9001:9001"]
     volumes: ["minio:/data"]
   minio-init: # one-shot: bucket, anonymous read on media/ only, uploads/ expiry, seed covers (infra/minio/init.sh)
-    image: pgsty/mc:RELEASE.2026-10-26T00-00-00Z
+    image: ${MC_IMAGE:-pgsty/mc:RELEASE.2026-10-26T00-00-00Z}
     entrypoint: ["/bin/sh", "/init.sh"]
     environment:
       MINIO_ROOT_USER: dticket

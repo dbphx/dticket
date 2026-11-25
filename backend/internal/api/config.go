@@ -236,6 +236,14 @@ func loadMedia(c *Config, get func(...string) string) {
 	}
 	c.S3UseSSL = !c.DevEnv
 	disable := func(why string) { c.MediaEnabled, c.MediaDisabledReason = false, why }
+	// first: the CDN base alone builds the coverUrls of images already stored, whatever the S3 settings say
+	if base := strings.TrimRight(get("MEDIA_PUBLIC_BASE_URL"), "/"); base != "" {
+		if why := originErr("MEDIA_PUBLIC_BASE_URL", base, c.DevEnv); why != "" {
+			disable(why)
+			return
+		}
+		c.MediaPublicBaseURL = base
+	}
 	if v := get("S3_USE_SSL"); v != "" {
 		b, err := strconv.ParseBool(v)
 		if err != nil {
@@ -243,13 +251,6 @@ func loadMedia(c *Config, get func(...string) string) {
 			return
 		}
 		c.S3UseSSL = b
-	}
-	if base := strings.TrimRight(get("MEDIA_PUBLIC_BASE_URL"), "/"); base != "" {
-		if why := originErr("MEDIA_PUBLIC_BASE_URL", base, c.DevEnv); why != "" {
-			disable(why)
-			return
-		}
-		c.MediaPublicBaseURL = base
 	}
 	var missing []string
 	for _, kv := range [][2]string{{"S3_ENDPOINT", c.S3Endpoint}, {"S3_ACCESS_KEY", c.S3AccessKey}, {"S3_SECRET_KEY", c.S3SecretKey},

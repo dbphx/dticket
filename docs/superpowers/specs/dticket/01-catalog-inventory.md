@@ -837,7 +837,8 @@ Tiền (`price`, `minPrice`) là **string số nguyên** (`Money`, vd `"1500000"
 | `SLUG_TAKEN` | 409 | admin: slug là slug hiện tại hoặc slug cũ của sự kiện khác; `details.slug` |
 | `MEDIA_TYPE` | 415 | admin presign: mime ngoài jpeg/png/webp; cũng là `media_asset.error` khi magic bytes ≠ mime đã ký |
 | `MEDIA_TOO_LARGE` | 413 | admin presign: `bytes` > 10 MB; `details.maxBytes`; cũng là `media_asset.error` |
-| `MEDIA_INVALID` | — | `media_asset.error`: không giải mã được, < 320×180 hoặc > 8000 px một chiều |
+| `MEDIA_INVALID` | — | `media_asset.error`: không giải mã được, < 320×180, > 8000 px một chiều hoặc > 40 MP |
+| `MEDIA_ABANDONED` | — | `media_asset.error`: PENDING quá 24 h (job định kỳ `media.abandoned`, mỗi giờ) |
 | `MEDIA_NOT_FOUND` | 404 / 422 | admin: media không tồn tại (GET/complete 404; `coverMediaId` 422) |
 | `MEDIA_NOT_READY` | 422 | admin: `coverMediaId` chưa READY (PENDING/FAILED); `details.status` |
 | `MEDIA_NOT_UPLOADED` | 409 | admin complete khi chưa PUT tệp lên `uploads/{id}` |

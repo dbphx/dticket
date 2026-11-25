@@ -416,6 +416,30 @@ func TestMediaProcessConcurrent(t *testing.T) {
 	require.Len(t, r.body["variants"], 3) // orig, w480, w960
 }
 
+func TestMediaExpireAbandoned(t *testing.T) {
+	h := startMem(t)
+	old := h.api("POST", "/v1/admin/media/presign", map[string]any{"mime": "image/jpeg", "bytes": 1000}).body["id"].(string)
+	fresh := h.api("POST", "/v1/admin/media/presign", map[string]any{"mime": "image/jpeg", "bytes": 1000}).body["id"].(string)
+	ready := h.upload(t, "image/jpeg", jpegWithExif(t, 400, 300))
+	h.process(t, ready)
+	_, err := h.pool.Exec(bg, `UPDATE media_asset SET created_at = now() - interval '25 hours' WHERE id = ANY($1::uuid[])`,
+		[]string{old, ready})
+	require.NoError(t, err)
+	n, err := h.svc.ExpireAbandoned(bg)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, n)
+	r := h.status(t, old)
+	require.Equal(t, "FAILED", r.body["status"])
+	require.Equal(t, "MEDIA_ABANDONED", r.body["error"])
+	require.Equal(t, "PENDING", h.status(t, fresh).body["status"])
+	require.Equal(t, "READY", h.status(t, ready).body["status"])
+	n, err = h.svc.ExpireAbandoned(bg)
+	require.NoError(t, err)
+	require.EqualValues(t, 0, n, "idempotent")
+	h.process(t, old) // a late job leaves it FAILED
+	require.Equal(t, "FAILED", h.status(t, old).body["status"])
+}
+
 func TestMediaUnavailable(t *testing.T) {
 	r := chi.NewRouter()
 	catalogadmin.New(catalogadmin.NewRepo(startPG(t)), adapters.MockStaffAuth{}, slog.New(slog.DiscardHandler)).Mount(r)

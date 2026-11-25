@@ -243,4 +243,12 @@ func TestLoadConfigMedia(t *testing.T) {
 	bad("S3_ENDPOINT", "http://minio:9000", "host[:port]")
 	bad("MEDIA_PUBLIC_BASE_URL", "cdn.example", "origin")
 	bad("S3_BUCKET", "", "S3_BUCKET")
+
+	// an S3 mistake leaves the CDN base, so stored covers keep their URLs
+	e := with(dev)
+	e["S3_USE_SSL"] = "maybe"
+	c, err = LoadConfig(e)
+	require.NoError(t, err)
+	require.False(t, c.MediaEnabled)
+	require.Equal(t, "http://localhost:8090", c.MediaPublicBaseURL)
 }

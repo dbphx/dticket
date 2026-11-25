@@ -94,6 +94,7 @@ const MESSAGES: Record<string, string> = {
   MEDIA_NOT_READY: 'Ảnh chưa xử lý xong (hoặc đã bị từ chối).',
   MEDIA_NOT_UPLOADED: 'Ảnh chưa được tải lên kho, thử lại.',
   MEDIA_UNAVAILABLE: 'Máy chủ chưa cấu hình kho ảnh: chưa tải ảnh lên được.',
+  MEDIA_ABANDONED: 'Ảnh chưa được tải lên xong trong 24 giờ, hãy chọn lại.',
   MEDIA_TIMEOUT: 'Xử lý ảnh quá lâu, thử tải lại.',
   UPLOAD_FAILED: 'Kho ảnh từ chối tệp tải lên (link tải hết hạn hoặc tệp đã thay đổi), thử lại.',
   COVER_REQUIRED: 'Sự kiện đã xuất bản phải có ảnh bìa: chọn ảnh khác thay vì xoá.',

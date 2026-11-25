@@ -2,7 +2,6 @@ package catalogadmin
 
 import (
 	"context"
-	"sort"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -10,7 +9,7 @@ import (
 // Slugs (01 §1.5). A slug names one event across event.slug ∪ event_slug_history.old_slug: the current slug of
 // an event, or an old one that answers 301 to it. Each table has its own unique index; the rule across both is
 // kept by taking pg_advisory_xact_lock(hashtext('slug:'||s)) for every slug a transaction writes (the new slug,
-// and on a rename the old one moved to the history), in sorted order, before checking the other table, and
+// and on a rename the old one moved to the history), in ascending order of the lock key, before checking the other table, and
 // holding it to commit. Without the lock a writer's check and its UPDATE are two statements: between them
 // another event could take the slug and leave it to its history (two commits), and the UPDATE would then pass
 // the unique index. With it, writers of one slug serialise and the later one's check (READ COMMITTED: each
@@ -18,15 +17,18 @@ import (
 // only serialises two unrelated slugs. Lock order: the event row (lockEvent) first, then the slug locks.
 
 func lockSlugs(ctx context.Context, t pgx.Tx, slugs ...string) error {
-	sorted := append([]string(nil), slugs...)
-	sort.Strings(sorted)
-	prev := ""
-	for i, s := range sorted {
-		if i > 0 && s == prev {
-			continue
-		}
-		prev = s
-		if _, err := t.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('slug:' || $1))`, s); err != nil {
+	// the lock keys, distinct, in ascending order: two transactions sharing two keys take them in the same order
+	// whatever their slugs (sorting the strings would not do: hashtext order differs from string order)
+	rows, err := t.Query(ctx, `SELECT DISTINCT hashtext('slug:' || s) AS k FROM unnest($1::text[]) s ORDER BY k`, slugs)
+	if err != nil {
+		return err
+	}
+	keys, err := pgx.CollectRows(rows, pgx.RowTo[int32])
+	if err != nil {
+		return err
+	}
+	for _, k := range keys {
+		if _, err := t.Exec(ctx, `SELECT pg_advisory_xact_lock($1::int)`, k); err != nil {
 			return err
 		}
 	}

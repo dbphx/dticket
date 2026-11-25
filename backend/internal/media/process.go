@@ -14,9 +14,11 @@ import (
 	_ "golang.org/x/image/webp" // registers the webp decoder
 )
 
-// Image limits (01 §1.6): a cover is at least 320×180 and at most 8000 px a side.
+// Image limits (01 §1.6): a cover is at least 320×180, at most 8000 px a side and at most 40 MP in total (the
+// memory bound of a decode, see Service.Register).
 const (
 	MaxBytes  = 10 << 20
+	maxPixels = 40_000_000
 	minWidth  = 320
 	minHeight = 180
 	maxSide   = 8000
@@ -66,8 +68,8 @@ func processImage(data []byte, declared string) (*processed, string) {
 	if err != nil || "image/"+format != declared {
 		return nil, CodeInvalid
 	}
-	// size check before the full decode: an 8000×8000 image is the largest we ever allocate
-	if cfg.Width > maxSide || cfg.Height > maxSide || cfg.Width < 1 || cfg.Height < 1 {
+	// size check before the full decode: nothing above 40 MP is ever allocated
+	if cfg.Width > maxSide || cfg.Height > maxSide || cfg.Width < 1 || cfg.Height < 1 || cfg.Width*cfg.Height > maxPixels {
 		return nil, CodeInvalid
 	}
 	src, _, err := image.Decode(bytes.NewReader(data))
@@ -92,28 +94,55 @@ func processImage(data []byte, declared string) (*processed, string) {
 		return nil, CodeInvalid
 	}
 	out.orig = buf.Bytes()
-	for _, vw := range variantWidths {
+	// Variants, largest first, each from the previous one (a smaller source). x/image's kernel scalers allocate a
+	// float buffer of dst width × src height × 32 bytes, so the source is first halved (ApproxBiLinear at exactly
+	// 1/2 averages 2×2 blocks: a box filter) while it stays at least twice the largest variant. Once halved, the
+	// decoded image is no longer referenced and can be collected.
+	from, fw := src, w
+	src = nil
+	for i := len(variantWidths) - 1; i >= 0; i-- {
+		vw := variantWidths[i]
 		if vw > w {
 			continue
 		}
-		vh := max(1, (h*vw+w/2)/w)
-		dst := image.NewRGBA(image.Rect(0, 0, vw, vh))
-		draw.Draw(dst, dst.Bounds(), image.White, image.Point{}, draw.Src)
-		draw.CatmullRom.Scale(dst, dst.Bounds(), src, b, draw.Over, nil)
+		for fw >= 2*vw {
+			from = scale(from, fw/2, max(1, from.Bounds().Dy()/2), draw.ApproxBiLinear)
+			fw = fw / 2
+		}
+		dst := scale(from, vw, max(1, (h*vw+w/2)/w), draw.CatmullRom)
 		var vb bytes.Buffer
 		if err := jpeg.Encode(&vb, dst, &jpeg.Options{Quality: variantQ}); err != nil {
 			return nil, CodeInvalid
 		}
 		out.variants[vw] = vb.Bytes()
+		from, fw = dst, vw
 	}
 	return out, ""
 }
 
-// flatten puts an image with transparency on white (JPEG has no alpha; it would otherwise turn black).
+// scale draws src at w×h onto white (variants are JPEG: transparency becomes white) with the given scaler.
+func scale(src image.Image, w, h int, s draw.Scaler) *image.RGBA {
+	dst := image.NewRGBA(image.Rect(0, 0, w, h))
+	draw.Draw(dst, dst.Bounds(), image.White, image.Point{}, draw.Src)
+	s.Scale(dst, dst.Bounds(), src, src.Bounds(), draw.Over, nil)
+	return dst
+}
+
+// flatten puts an image with transparency on white (JPEG has no alpha; it would otherwise turn black). Images
+// that are already opaque (a JPEG's YCbCr / Gray / CMYK, an opaque RGBA such as orient's output) pass through:
+// no copy.
 func flatten(src image.Image) image.Image {
-	switch src.(type) {
+	switch m := src.(type) {
 	case *image.YCbCr, *image.Gray, *image.CMYK:
 		return src
+	case *image.RGBA:
+		if m.Opaque() {
+			return src
+		}
+	case *image.NRGBA:
+		if m.Opaque() {
+			return src
+		}
 	}
 	b := src.Bounds()
 	dst := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
@@ -182,7 +211,9 @@ func tiffOrientation(t []byte) int {
 	return 1
 }
 
-// orient applies an EXIF orientation (2–8) to the pixels.
+// orient applies an EXIF orientation (2–8) to the pixels: one new opaque *image.RGBA (the decoded image can be
+// collected afterwards), written through its Pix slice. A JPEG decodes to YCbCr or Gray, both read by index;
+// anything else (CMYK) goes through the generic color path.
 func orient(src image.Image, o int) image.Image {
 	if o <= 1 || o > 8 {
 		return src
@@ -194,26 +225,54 @@ func orient(src image.Image, o int) image.Image {
 		dw, dh = h, w
 	}
 	dst := image.NewRGBA(image.Rect(0, 0, dw, dh))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			var dx, dy int
-			switch o {
-			case 2:
-				dx, dy = w-1-x, y
-			case 3:
-				dx, dy = w-1-x, h-1-y
-			case 4:
-				dx, dy = x, h-1-y
-			case 5:
-				dx, dy = y, x
-			case 6:
-				dx, dy = h-1-y, x
-			case 7:
-				dx, dy = h-1-y, w-1-x
-			case 8:
-				dx, dy = y, w-1-x
+	pix, stride := dst.Pix, dst.Stride
+	// dest maps a source pixel (x, y) to its destination offset in pix
+	dest := func(x, y int) int {
+		var dx, dy int
+		switch o {
+		case 2:
+			dx, dy = w-1-x, y
+		case 3:
+			dx, dy = w-1-x, h-1-y
+		case 4:
+			dx, dy = x, h-1-y
+		case 5:
+			dx, dy = y, x
+		case 6:
+			dx, dy = h-1-y, x
+		case 7:
+			dx, dy = h-1-y, w-1-x
+		default: // 8
+			dx, dy = y, w-1-x
+		}
+		return dy*stride + dx*4
+	}
+	switch m := src.(type) {
+	case *image.YCbCr:
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				yi := m.YOffset(b.Min.X+x, b.Min.Y+y)
+				ci := m.COffset(b.Min.X+x, b.Min.Y+y)
+				r, g, bb := color.YCbCrToRGB(m.Y[yi], m.Cb[ci], m.Cr[ci])
+				d := dest(x, y)
+				pix[d], pix[d+1], pix[d+2], pix[d+3] = r, g, bb, 0xff
 			}
-			dst.Set(dx, dy, src.At(b.Min.X+x, b.Min.Y+y))
+		}
+	case *image.Gray:
+		for y := 0; y < h; y++ {
+			row := m.Pix[y*m.Stride : y*m.Stride+w]
+			for x, v := range row {
+				d := dest(x, y)
+				pix[d], pix[d+1], pix[d+2], pix[d+3] = v, v, v, 0xff
+			}
+		}
+	default:
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				r, g, bb, _ := src.At(b.Min.X+x, b.Min.Y+y).RGBA()
+				d := dest(x, y)
+				pix[d], pix[d+1], pix[d+2], pix[d+3] = uint8(r>>8), uint8(g>>8), uint8(bb>>8), 0xff
+			}
 		}
 	}
 	return dst

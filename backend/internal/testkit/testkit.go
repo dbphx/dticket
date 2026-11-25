@@ -3,6 +3,8 @@ package testkit
 
 import (
 	"context"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -79,10 +81,18 @@ func StartRedisStoppable(t testing.TB) (url string, stop func()) {
 	}
 }
 
-// MinioImage is the S3 server of the tests and of docker-compose.yml (keep both on the same tag). The upstream
-// minio/minio images are no longer published; pgsty/minio is the maintained build of the same (AGPL) source,
-// same CLI and environment.
-const MinioImage = "pgsty/minio:RELEASE.2026-08-04T00-00-00Z"
+// defaultMinioImage is the S3 server of the tests unless MINIO_IMAGE is set; the same default is written in
+// docker-compose.yml (${MINIO_IMAGE:-…}): change both together. The upstream minio/minio images are no longer
+// published; pgsty/minio is the maintained build of the same (AGPL) source, same CLI and environment.
+const defaultMinioImage = "pgsty/minio:RELEASE.2026-08-04T00-00-00Z"
+
+// MinioImage is MINIO_IMAGE, else defaultMinioImage.
+func MinioImage() string {
+	if v := strings.TrimSpace(os.Getenv("MINIO_IMAGE")); v != "" {
+		return v
+	}
+	return defaultMinioImage
+}
 
 // MinioBucket is the bucket StartMinio creates.
 const MinioBucket = "dticket-media-test"
@@ -92,7 +102,7 @@ func StartMinio(t testing.TB) (endpoint, accessKey, secretKey string) {
 	t.Helper()
 	ctx := context.Background()
 	accessKey, secretKey = "dticket-test", "dticket-test-secret"
-	c, err := tcminio.Run(ctx, MinioImage, tcminio.WithUsername(accessKey), tcminio.WithPassword(secretKey))
+	c, err := tcminio.Run(ctx, MinioImage(), tcminio.WithUsername(accessKey), tcminio.WithPassword(secretKey))
 	if err != nil {
 		t.Fatalf("start minio: %v", err)
 	}

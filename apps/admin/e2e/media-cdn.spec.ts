@@ -64,12 +64,17 @@ test('media: upload → processed → CDN MISS then HIT, immutable; nothing else
   expect(await rawGet(`${CDN}/`)).toBe(404);
   expect(await rawGet(`${CDN}/dticket-media-dev/`)).toBe(404);
   expect(await rawGet(`${CDN}/uploads/${p.id}`)).toBe(404);
+  expect(await rawGet(m.url!.replace('_w960.jpg', '_w960.png'))).toBe(404); // variants are JPEG only
+  expect(await rawGet(m.url!.replace('_w960.jpg', '.webp'))).toBe(404);
   expect((await request.post(m.url!)).status()).toBe(404);
 
   // an upload never completed stays in uploads/: the store refuses it to anonymous readers
   const q = await presign(request, JPEG.length);
   expect((await request.put(q.uploadUrl, { headers: q.headers, data: JPEG })).status()).toBe(200);
   expect(await rawGet(`${STORE}/dticket-media-dev/uploads/${q.id}`)).toBe(403);
+  // nor may anyone list the bucket (the anonymous policy is s3:GetObject on media/* only)
+  expect(await rawGet(`${STORE}/dticket-media-dev/`)).toBe(403);
+  expect(await rawGet(`${STORE}/dticket-media-dev/?list-type=2&prefix=media/`)).toBe(403);
 });
 
 test('media: the presigned PUT is bound to its Content-Type and length', async ({ request }) => {

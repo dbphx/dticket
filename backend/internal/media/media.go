@@ -74,8 +74,37 @@ func NewService(pool *pgxpool.Pool, store Store, publicBaseURL string, log *slog
 // BaseURL is MEDIA_PUBLIC_BASE_URL (no trailing slash).
 func (s *Service) BaseURL() string { return s.base }
 
-// Register adds the media.process handler. Batch 1: a decode may hold up to ~256 MB (8000×8000 RGBA).
-func (s *Service) Register(r *jobs.Runner) { r.Handle(Queue, s.Process, 2*time.Minute, 1) }
+// Register adds the media.process handler and the hourly sweep of abandoned uploads. Batch 1, one image at a
+// time. Worst-case memory of one run (a 40 MP input, maxPixels; measured order of magnitude, Go GC permitting):
+//   - decode: a JPEG is YCbCr (120 MB at 4:4:4, 60 MB at 4:2:0); a PNG / WebP is (N)RGBA (160 MB);
+//   - an EXIF rotation adds one RGBA (160 MB) while the decoded image is still referenced: ≈ 280 MB;
+//   - a transparent PNG / WebP flattened for its JPEG original: one more RGBA (≈ 320 MB);
+//   - variants: the source is halved (≤ 40 MB) and the decoded image released; the Catmull-Rom scratch buffer is
+//     variant width × source height × 32 B: ≈ 64 MB for a landscape 8000×5000, ≈ 205 MB for a portrait 5000×8000.
+//
+// So plan ≈ 350 MB per api task for media.process on top of the request path.
+func (s *Service) Register(r *jobs.Runner) {
+	r.Handle(Queue, s.Process, 2*time.Minute, 1)
+	r.Every("media.abandoned", time.Hour, func(ctx context.Context) error {
+		_, err := s.ExpireAbandoned(ctx)
+		return err
+	})
+}
+
+// AbandonedAfter: a PENDING asset older than this was never uploaded or completed (the presigned URL lasts 5
+// minutes; the bucket drops uploads/ after a day).
+const AbandonedAfter = 24 * time.Hour
+
+// CodeAbandoned is media_asset.error of an upload that never finished.
+const CodeAbandoned = "MEDIA_ABANDONED"
+
+// ExpireAbandoned marks PENDING assets older than AbandonedAfter FAILED (MEDIA_ABANDONED); idempotent.
+func (s *Service) ExpireAbandoned(ctx context.Context) (int64, error) {
+	tag, err := s.pool.Exec(ctx, `UPDATE media_asset SET status = 'FAILED', error = $1, updated_at = now()
+      WHERE status = 'PENDING' AND created_at < now() - $2::interval`, CodeAbandoned,
+		fmt.Sprintf("%d seconds", int(AbandonedAfter.Seconds())))
+	return tag.RowsAffected(), err
+}
 
 // PresignResult is the answer of POST /v1/admin/media/presign.
 type PresignResult struct {
