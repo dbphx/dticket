@@ -70,20 +70,35 @@ describe('movedEventPath (an old event link followed by a 301)', () => {
   });
 });
 
-import { paymentResultUrl, safePayUrl } from '../src/nav.js';
+import { parseHosts } from '../src/config.js';
+import { isSlug, paymentResultUrl, safePayUrl } from '../src/nav.js';
 
 describe('payment redirect targets', () => {
   const origin = 'http://localhost:8080';
-  it('the gateway: https anywhere, http only on this origin (the dev mock page)', () => {
-    expect(safePayUrl('https://sandbox.vnpayment.vn/paymentv2/vpcpay.html?a=1', origin)).toBe('https://sandbox.vnpayment.vn/paymentv2/vpcpay.html?a=1');
-    expect(safePayUrl('http://localhost:8080/v1/payments/mock/pay?ref=ABC', origin)).toBe('http://localhost:8080/v1/payments/mock/pay?ref=ABC');
-    expect(safePayUrl('/v1/payments/mock/pay?ref=ABC', origin)).toBe('http://localhost:8080/v1/payments/mock/pay?ref=ABC');
-    for (const bad of ['javascript:alert(1)', 'http://evil.example/pay', 'data:text/html,x', '', null, undefined]) {
-      expect(safePayUrl(bad, origin), String(bad)).toBeNull();
+  const hosts = ['sandbox.vnpayment.vn', 'payment.momo.vn'];
+  it('the gateway: this origin (mock page) or https on a configured host only', () => {
+    expect(safePayUrl('https://sandbox.vnpayment.vn/paymentv2/vpcpay.html?a=1', origin, hosts)).toBe('https://sandbox.vnpayment.vn/paymentv2/vpcpay.html?a=1');
+    expect(safePayUrl('https://payment.momo.vn/v2/gateway/pay?t=x', origin, hosts)).toBe('https://payment.momo.vn/v2/gateway/pay?t=x');
+    expect(safePayUrl('http://localhost:8080/v1/payments/mock/pay?ref=ABC', origin, hosts)).toBe('http://localhost:8080/v1/payments/mock/pay?ref=ABC');
+    expect(safePayUrl('/v1/payments/mock/pay?ref=ABC', origin, hosts)).toBe('http://localhost:8080/v1/payments/mock/pay?ref=ABC');
+    for (const bad of ['javascript:alert(1)', 'http://evil.example/pay', 'https://evil.example/pay', 'http://sandbox.vnpayment.vn/x',
+      'https://sandbox.vnpayment.vn.evil.example/x', 'https://u:p@payment.momo.vn/x', 'data:text/html,x', '', null, undefined]) {
+      expect(safePayUrl(bad, origin, hosts), String(bad)).toBeNull();
     }
+  });
+  it('default hosts: VNPay and MoMo test + production; VITE_PAYMENT_HOSTS overrides', () => {
+    expect(parseHosts(undefined)).toEqual(['sandbox.vnpayment.vn', 'pay.vnpay.vn', 'test-payment.momo.vn', 'payment.momo.vn']);
+    expect(parseHosts(' Pay.Example.vn , bad host!, x.vn:8443')).toEqual(['pay.example.vn', 'x.vn:8443']);
   });
   it('the result page of an order', () => {
     expect(paymentResultUrl('0b7c-1')).toBe('/payment-result?orderId=0b7c-1');
     expect(paymentResultUrl('a&b')).toBe('/payment-result?orderId=a%26b');
+  });
+});
+
+describe('isSlug', () => {
+  it('accepts slugs only', () => {
+    expect(isSlug('dem-nhac-mua-ha')).toBe(true);
+    for (const bad of ['', 'A', '../x', 'a/b', 'a--b', '-a', 'x?y', null, 3]) expect(isSlug(bad), String(bad)).toBe(false);
   });
 });

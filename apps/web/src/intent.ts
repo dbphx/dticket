@@ -8,6 +8,8 @@ import { ApiError } from './api.js';
 import { sdel, sget, sset } from './storage.js';
 
 export const INTENT_PREFIX = 'dt_intent:';
+/** A stored intent older than this is not retried: the buyer's next click is a new intent. */
+export const INTENT_MAX_AGE_MS = 15 * 60_000;
 const IGNORED = new Set(['turnstileToken']);
 
 function canonical(v: unknown, top = true): string {
@@ -34,17 +36,19 @@ export function bodyHash(body: unknown): string {
   return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16);
 }
 
-/** The key for this intent: the stored one when the body is the same, else a new one (stored). */
-export function intentKey(s: Storage, scope: string, body: unknown, newKey: () => string = randomKey): string {
+/** The key for this intent: the stored one when the body is the same (and it is < 15 min old), else a new one. */
+export function intentKey(s: Storage, scope: string, body: unknown, newKey: () => string = randomKey, nowMs: number = Date.now()): string {
   const hash = bodyHash(body);
   try {
-    const v = JSON.parse(sget(s, INTENT_PREFIX + scope) ?? 'null') as { key?: unknown; hash?: unknown } | null;
-    if (v && typeof v.key === 'string' && v.key && v.hash === hash) return v.key;
+    const v = JSON.parse(sget(s, INTENT_PREFIX + scope) ?? 'null') as { key?: unknown; hash?: unknown; at?: unknown } | null;
+    if (v && typeof v.key === 'string' && v.key && v.hash === hash && typeof v.at === 'number' && nowMs - v.at >= 0 && nowMs - v.at < INTENT_MAX_AGE_MS) {
+      return v.key;
+    }
   } catch {
     // unreadable: a new intent
   }
   const key = newKey();
-  sset(s, INTENT_PREFIX + scope, JSON.stringify({ key, hash }));
+  sset(s, INTENT_PREFIX + scope, JSON.stringify({ key, hash, at: nowMs }));
   return key;
 }
 

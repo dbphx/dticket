@@ -10,6 +10,7 @@ import { dirname, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { createGunzip } from 'node:zlib';
+import { loadInvariants } from '../../invariants/invariants.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const [scenario, prefix] = process.argv.slice(2);
@@ -168,31 +169,6 @@ function pgDuplicates() {
   };
 }
 
-// the inventory invariants of backend/internal/inventory/invariants.go (01 §8.3; keep in sync): offending rows
-const INVARIANTS = {
-  'I1 GA oversold': `SELECT id::text FROM ticket_type WHERE mode = 'GA' AND held_count + sold_count > capacity`,
-  'I1 bucket oversold': `SELECT ticket_type_id::text || '/' || bucket_no FROM ticket_type_bucket WHERE held_count + sold_count > capacity`,
-  'I1 buckets ≠ ticket_type': `SELECT tt.id::text FROM ticket_type tt LEFT JOIN (SELECT ticket_type_id, count(*) n, sum(capacity) c
-      FROM ticket_type_bucket GROUP BY 1) b ON b.ticket_type_id = tt.id WHERE tt.mode = 'GA' AND tt.inventory_buckets > 1
-      AND (coalesce(b.n, 0) <> tt.inventory_buckets OR coalesce(b.c, 0) <> tt.capacity OR tt.held_count <> 0 OR tt.sold_count <> 0)`,
-  'I2 held_count ≠ ACTIVE holds': `SELECT tt.id::text FROM ticket_type tt LEFT JOIN (SELECT hl.ticket_type_id, sum(hl.qty) q FROM hold_line hl
-      JOIN hold h ON h.id = hl.hold_id WHERE h.status = 'ACTIVE' GROUP BY 1) a ON a.ticket_type_id = tt.id
-      WHERE tt.mode = 'GA' AND tt.inventory_buckets = 1 AND tt.held_count <> coalesce(a.q, 0)`,
-  'I2 bucket held_count ≠ ACTIVE holds': `SELECT b.ticket_type_id::text || '/' || b.bucket_no FROM ticket_type_bucket b
-      JOIN ticket_type tt ON tt.id = b.ticket_type_id LEFT JOIN (SELECT hl.ticket_type_id, hl.bucket_no, sum(hl.qty) q FROM hold_line hl
-      JOIN hold h ON h.id = hl.hold_id WHERE h.status = 'ACTIVE' GROUP BY 1, 2) a ON a.ticket_type_id = b.ticket_type_id AND a.bucket_no = b.bucket_no
-      WHERE tt.inventory_buckets > 1 AND b.held_count <> coalesce(a.q, 0)`,
-  'I3 sold_count ≠ paid order items': `SELECT tt.id::text FROM ticket_type tt LEFT JOIN (SELECT ticket_type_id, sum(sold_count) s
-      FROM ticket_type_bucket GROUP BY 1) b ON b.ticket_type_id = tt.id AND tt.inventory_buckets > 1
-      LEFT JOIN (SELECT oi.ticket_type_id, count(*) n FROM order_item oi JOIN orders o ON o.id = oi.order_id
-      WHERE o.status IN ('PAID','FULFILLED','PARTIALLY_REFUNDED') AND oi.status <> 'REFUNDED' GROUP BY 1) a ON a.ticket_type_id = tt.id
-      WHERE tt.mode = 'GA' AND coalesce(b.s, tt.sold_count) <> coalesce(a.n, 0)`,
-  'I4 held seat without ACTIVE hold': `SELECT s.id::text FROM show_seat s LEFT JOIN hold h ON h.id = s.hold_id
-      WHERE s.status = 'held' AND (h.id IS NULL OR h.status <> 'ACTIVE')`,
-  'I6 quota ≠ ACTIVE holds': `SELECT q.show_id::text || '/' || q.customer_id FROM customer_show_quota q LEFT JOIN (SELECT show_id, customer_id,
-      sum(total_qty) q FROM hold WHERE status = 'ACTIVE' GROUP BY 1, 2) a USING (show_id, customer_id) WHERE q.held_qty <> coalesce(a.q, 0)`,
-};
-
 const analyses = {
   // wr-checkout (checkout.js): every ticket sold exactly once, nothing left held, invariants empty
   async checkout() {
@@ -205,7 +181,8 @@ const analyses = {
     const paidOrders = one(`SELECT count(*) FROM orders WHERE show_id = '${showId}' AND status = 'PAID'`);
     const perCustomer = one(`SELECT coalesce(max(n), 0) FROM (SELECT count(*) n FROM orders WHERE show_id = '${showId}'
       AND status IN ('PENDING_PAYMENT','PAID') GROUP BY customer_id) x`);
-    const violations = Object.fromEntries(Object.entries(INVARIANTS).map(([k, q]) => [k, psql(q).length]));
+    // backend/internal/inventory/invariants.sql, the file the api embeds (all ten checks)
+    const violations = Object.fromEntries(loadInvariants().map(({ name, sql }) => [name, psql(sql).length]));
     const holdP95 = metric('checkout_hold_ms')?.['p(95)'] ?? null;
     result.data = { showId, ticketTypeId: ttId, capacity, buckets: Number(buckets), sold, held, paidOrders, holdP95Ms: holdP95, violations };
     check('sold = capacity', sold === capacity, { sold, capacity });

@@ -26,6 +26,11 @@ describe('payment result: the state per order status', () => {
     expect(resultState(failed, 0)).toEqual({ kind: 'failed', final: false, refund: null });
     expect(resultState(order('PENDING_PAYMENT', { payments: [{ status: 'EXPIRED' }] }), 0).kind).toBe('failed');
   });
+  it('a FAILED last attempt stays "failed" (pay again) past the 2-minute mark, and polling stops there', () => {
+    const failed = order('PENDING_PAYMENT', { payments: [{ status: 'FAILED' }] });
+    expect(resultState(failed, POLL_MAX_MS)).toEqual({ kind: 'failed', final: true, refund: null });
+    expect(resultState(failed, POLL_MAX_MS + 60_000).kind).toBe('failed');
+  });
   it('still pending after 2 minutes → "waiting for the gateway", final (polling stops)', () => {
     expect(resultState(order('PENDING_PAYMENT'), POLL_MAX_MS)).toEqual({ kind: 'slow', final: true, refund: null });
   });
@@ -60,6 +65,27 @@ describe('payment result: polling', () => {
     await done;
     expect(seen.at(-1)).toBe('slow');
     expect(get.mock.calls.length).toBeLessThanOrEqual(POLL_MAX_MS / POLL_EVERY_MS + 2);
+  });
+
+  it('a failed attempt polled to the end: the last state is "failed", final', async () => {
+    const get = vi.fn(async () => order('PENDING_PAYMENT', { payments: [{ status: 'FAILED' }] }));
+    const seen: { kind: string; final: boolean }[] = [];
+    const done = pollOrder({ get, onState: (s) => seen.push(s) });
+    await vi.advanceTimersByTimeAsync(POLL_MAX_MS + 5 * POLL_EVERY_MS);
+    await done;
+    expect(seen.at(-1)).toEqual({ kind: 'failed', final: true, refund: null });
+    const calls = get.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(10 * POLL_EVERY_MS);
+    expect(get.mock.calls.length).toBe(calls); // stopped
+  });
+
+  it('2 minutes without one answer: onNoAnswer, then stop', async () => {
+    const get = vi.fn(async () => { throw new ApiError(0, 'NETWORK'); });
+    const none = vi.fn();
+    const done = pollOrder({ get, onState: () => {}, onNoAnswer: none });
+    await vi.advanceTimersByTimeAsync(POLL_MAX_MS + 5 * POLL_EVERY_MS);
+    await done;
+    expect(none).toHaveBeenCalledTimes(1);
   });
 
   it('honours 429 Retry-After, keeps going on network errors, stops on 404', async () => {

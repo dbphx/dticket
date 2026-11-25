@@ -41,9 +41,11 @@ export function resultState(o: ResultOrder, elapsedMs: number): ResultState {
     case 'PARTIALLY_REFUNDED':
       return { kind: 'refunded', final: true, refund: 'done' };
   }
-  if (elapsedMs >= POLL_MAX_MS) return { kind: 'slow', final: true, refund: null };
+  const timedOut = elapsedMs >= POLL_MAX_MS;
+  // a failed last attempt stays "failed" (pay again) after the 2-minute mark too: it is not a slow gateway
   const last = o.payments?.at(-1);
-  return { kind: last && FAILED_ATTEMPT.has(last.status) ? 'failed' : 'pending', final: false, refund: null };
+  if (last && FAILED_ATTEMPT.has(last.status)) return { kind: 'failed', final: timedOut, refund: null };
+  return timedOut ? { kind: 'slow', final: true, refund: null } : { kind: 'pending', final: false, refund: null };
 }
 
 export interface PollOptions {
@@ -51,6 +53,8 @@ export interface PollOptions {
   onState: (s: ResultState, o: ResultOrder) => void;
   /** Every failed GET; 404 / 401 / 403 also end the polling. */
   onError?: (e: unknown) => void;
+  /** 2 minutes passed and no GET ever answered (network down, 5xx, 429 throughout). */
+  onNoAnswer?: () => void;
   now?: () => number;
 }
 
@@ -80,6 +84,7 @@ export function pollOrder(o: PollOptions): Promise<void> {
         const left = Math.max(0, POLL_MAX_MS - (now() - t0));
         if (left === 0) {
           if (last) o.onState(resultState(last, POLL_MAX_MS), last);
+          else o.onNoAnswer?.();
           return resolve();
         }
         wait = left;

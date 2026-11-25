@@ -61,6 +61,7 @@ export interface Strings {
     tickets: string;
     seats: string;
     seatMapLabel: string;
+    seatLabel: (row: string, n: string) => string;
     less: (name: string) => string;
     more: (name: string) => string;
     left: (n: number) => string;
@@ -68,6 +69,7 @@ export interface Strings {
     notOnSale: string;
     seatsChosen: (n: number) => string;
     seatLimit: (n: number) => string;
+    orderLimit: (n: number) => string;
     legendFree: string;
     legendSel: string;
     legendOff: string;
@@ -118,6 +120,8 @@ export interface Strings {
     refundPending: string;
     toEvent: string;
     noOrder: string;
+    noAnswer: string;
+    led: Record<'paid' | 'pending' | 'failed' | 'slow' | 'expired' | 'cancelled' | 'refunded', string>;
   };
   loading: string;
   errors: Record<string, (d: D, retryAfterS: number | null) => string>;
@@ -202,6 +206,7 @@ export const VI: Strings = {
     tickets: 'Loại vé',
     seats: 'Chọn ghế',
     seatMapLabel: 'Sơ đồ ghế',
+    seatLabel: (r, n) => `Hàng ${r} ghế ${n}`,
     less: (n) => `Bớt 1 ${n}`,
     more: (n) => `Thêm 1 ${n}`,
     left: (n) => `Còn ${n} vé`,
@@ -209,6 +214,7 @@ export const VI: Strings = {
     notOnSale: 'Chưa mở bán',
     seatsChosen: (n) => n === 0 ? 'Chưa chọn ghế nào' : `Đã chọn ${n} ghế`,
     seatLimit: (n) => `Bạn chỉ có thể chọn tối đa ${n} ghế mỗi đơn`,
+    orderLimit: (n) => `Mỗi đơn tối đa ${n} vé (gồm cả vé đứng và ghế).`,
     legendFree: 'Còn trống',
     legendSel: 'Đang chọn',
     legendOff: 'Đã bán / đang giữ',
@@ -259,6 +265,8 @@ export const VI: Strings = {
     refundPending: 'Khoản thanh toán của bạn đang được hoàn tiền; bạn sẽ nhận email khi hoàn tất.',
     toEvent: 'Về trang sự kiện',
     noOrder: 'Thiếu mã đơn hàng.',
+    noAnswer: 'Chưa kiểm tra được kết quả do mất kết nối. Nếu bạn đã thanh toán, bạn sẽ nhận email khi có kết quả; không cần thanh toán lại. Hãy tải lại trang sau ít phút.',
+    led: { paid: 'ĐÃ THANH TOÁN', pending: 'CHỜ XÁC NHẬN', failed: 'THẤT BẠI', slow: 'CHỜ XÁC NHẬN', expired: 'HẾT HẠN', cancelled: 'ĐÃ HUỶ', refunded: 'ĐÃ HOÀN TIỀN' },
   },
   loading: 'Đang tải…',
   errors: {
@@ -341,6 +349,7 @@ export const EN: Strings = {
     tickets: 'Tickets',
     seats: 'Choose seats',
     seatMapLabel: 'Seat map',
+    seatLabel: (r, n) => `Row ${r} seat ${n}`,
     less: (n) => `One less ${n}`,
     more: (n) => `One more ${n}`,
     left: (n) => `${n} left`,
@@ -348,6 +357,7 @@ export const EN: Strings = {
     notOnSale: 'Not on sale',
     seatsChosen: (n) => n === 0 ? 'No seats chosen' : `${n} seat${n === 1 ? '' : 's'} chosen`,
     seatLimit: (n) => `You can choose at most ${n} seats per order`,
+    orderLimit: (n) => `At most ${n} tickets per order (standing and seats together).`,
     legendFree: 'Available',
     legendSel: 'Chosen',
     legendOff: 'Sold / held',
@@ -398,6 +408,8 @@ export const EN: Strings = {
     refundPending: 'Your payment is being refunded; you will get an email when it is done.',
     toEvent: 'Back to the event',
     noOrder: 'The order id is missing.',
+    noAnswer: 'We could not check the result: the connection is down. If you paid, you will get an email with the result; do not pay again. Reload this page in a few minutes.',
+    led: { paid: 'PAID', pending: 'CONFIRMING', failed: 'FAILED', slow: 'CONFIRMING', expired: 'EXPIRED', cancelled: 'CANCELLED', refunded: 'REFUNDED' },
   },
   loading: 'Loading…',
   errors: {

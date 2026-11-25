@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { ApiError } from '../src/api.js';
-import { INTENT_PREFIX, bodyHash, discardIntent, intentKey, keepsIntent } from '../src/intent.js';
+import { INTENT_MAX_AGE_MS, INTENT_PREFIX, bodyHash, discardIntent, intentKey, keepsIntent } from '../src/intent.js';
 import { memoryStorage } from '../src/storage.js';
 
 const keys = (...k: string[]) => { let i = 0; return () => k[i++] ?? `k${i}`; };
@@ -55,6 +55,15 @@ describe('Idempotency-Key per "Đặt vé" intent (sessionStorage, with the body
     const next = keys('key-1', 'key-2');
     intentKey(s, 'order:x', body, next);
     expect(intentKey(s, 'pay:o1', { method: 'MOCK' }, next)).toBe('key-2');
+  });
+
+  it('a stored intent older than 15 min is a new intent (new key)', () => {
+    const s = memoryStorage();
+    const next = keys('key-1', 'key-2', 'key-3');
+    const t0 = Date.parse('2026-11-25T10:00:00Z');
+    expect(intentKey(s, 'order:x', body, next, t0)).toBe('key-1');
+    expect(intentKey(s, 'order:x', body, next, t0 + INTENT_MAX_AGE_MS - 1)).toBe('key-1');
+    expect(intentKey(s, 'order:x', body, next, t0 + INTENT_MAX_AGE_MS + 1)).toBe('key-2');
   });
 
   it('unreadable storage: a fresh key every time, never a crash', () => {

@@ -3,6 +3,11 @@
 export const DEFAULT_NEXT = '/events';
 const SLUG_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 
+/** True for an event slug (lower-case words joined by '-'): safe to put in a path. */
+export function isSlug(s: unknown): s is string {
+  return typeof s === 'string' && s.length <= 120 && SLUG_RE.test(s);
+}
+
 /**
  * `next` as a same-origin path (path + query + hash). The input is resolved and normalised by URL first,
  * so dot segments, backslashes and encoded dots ("/.//evil.com", "/%2e//evil.com") are judged by what
@@ -49,8 +54,11 @@ export function slugFrom(pathname: string, prefix: string): string | null {
   return SLUG_RE.test(s) ? s : null;
 }
 
-/** The gateway's pay page to send the buyer to: https anywhere, or this origin (the dev mock page); else null. */
-export function safePayUrl(raw: string | null | undefined, origin: string): string | null {
+/**
+ * The gateway's pay page to send the buyer to: this origin (the dev mock page), or https on one of `hosts`
+ * (config.ts PAYMENT_HOSTS, VITE_PAYMENT_HOSTS); else null.
+ */
+export function safePayUrl(raw: string | null | undefined, origin: string, hosts: readonly string[]): string | null {
   if (!raw) return null;
   let u: URL;
   try {
@@ -58,7 +66,8 @@ export function safePayUrl(raw: string | null | undefined, origin: string): stri
   } catch {
     return null;
   }
-  if (u.protocol === 'https:' || (u.protocol === 'http:' && u.origin === origin)) return u.href;
+  if ((u.protocol === 'http:' || u.protocol === 'https:') && u.origin === origin) return u.href;
+  if (u.protocol === 'https:' && !u.username && !u.password && hosts.includes(u.host.toLowerCase())) return u.href;
   return null;
 }
 

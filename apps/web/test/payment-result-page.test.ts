@@ -35,6 +35,7 @@ describe('payment result page', () => {
     expect(document.body.dataset.state).toBe('PAID');
     expect(q('h1').textContent).toBe('Thanh toán thành công');
     expect(q('#order-id').textContent).toBe(ID);
+    expect(q('#order-status').textContent).toBe('ĐÃ THANH TOÁN'); // translated, never the raw status
     expect(sessionStorage.getItem('dt_order:dem-nhac')).toBeNull();
     expect(q('#pay-again').hidden).toBe(true);
   });
@@ -45,6 +46,7 @@ describe('payment result page', () => {
     expect(q('h1').textContent).toBe('Đơn đã hết hạn giữ chỗ');
     expect(q('#refund').hidden).toBe(false);
     expect(q('#refund').textContent).toBe('Khoản thanh toán của bạn đã được hoàn tiền.');
+    expect(q('#order-status').textContent).toBe('HẾT HẠN');
   });
   it('CANCELLED without a refund → no refund line', async () => {
     view = { ...base, status: 'CANCELLED' };
@@ -58,5 +60,29 @@ describe('payment result page', () => {
     expect(document.body.dataset.state).toBe('FAILED');
     expect(q('#pay-again').hidden).toBe(false);
     expect(q('#pay-again').getAttribute('href')).toBe('/checkout/dem-nhac');
+  });
+
+  it('an eventSlug that is not a slug never becomes a link', async () => {
+    view = { ...base, eventSlug: '../../evil?x=1', status: 'PENDING_PAYMENT', payments: [{ attemptId: 'a', method: 'MOCK', status: 'FAILED' }] };
+    await open();
+    expect(document.body.dataset.state).toBe('FAILED');
+    expect(q('#pay-again').hidden).toBe(true);
+    expect(q('#to-event').hidden).toBe(true);
+    expect(document.querySelector('a[href*="evil"]')).toBeNull();
+  });
+
+  it('2 minutes without one answer → the "waiting for the gateway" message, never "pay again"', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('Failed to fetch'); }));
+      await import('../src/payment-result.js');
+      await vi.advanceTimersByTimeAsync(125_000);
+      expect(document.body.dataset.state).toBe('NO_ANSWER');
+      expect(q('h1').textContent).toBe('Đang chờ cổng thanh toán xác nhận');
+      expect(q('#detail').textContent).toContain('không cần thanh toán lại');
+      expect(q('#pay-again').hidden).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

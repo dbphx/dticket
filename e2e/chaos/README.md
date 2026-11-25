@@ -48,7 +48,7 @@ pnpm e2e:chaos -g CH-07 # one case
 
 CH-01…CH-15: the waiting room (`chaos.spec.ts`, invariants 1–6 above). CH-16…CH-18: the checkout (`ch16-18.spec.ts`, its own
 ON_SALE event per case through the backoffice API, `e2e/checkout-fixtures.ts`; the waiting room OFF; the inventory
-invariants of `backend/internal/inventory/invariants.go` instead of 1–6).
+invariants of `backend/internal/inventory/invariants.sql` — the file the api embeds — instead of 1–6).
 
 | ID | Scenario | Injected fault | Case-specific assertions (plus invariants 1–6) | Expected |
 |---|---|---|---|---|

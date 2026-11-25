@@ -9,7 +9,7 @@ import { clearOrder, putBackAdmission, readOrder, saveOrder, takeAdmission } fro
 import { ApiError } from './api.js';
 import { checkoutMessage, holdRetryMs, spendsAdmission, unavailableSeatIds } from './checkout-codes.js';
 import { maxQty, MAX_PER_ORDER, orderBody, selectionTotal, type CatalogEvent, type CatalogShow, type CatalogTicketType } from './checkout-model.js';
-import { PAYMENT_METHODS, TURNSTILE_SITE_KEY } from './config.js';
+import { PAYMENT_HOSTS, PAYMENT_METHODS, TURNSTILE_SITE_KEY } from './config.js';
 import { deviceHash } from './device.js';
 import { countdown, formatDateTime, formatMoney, formatPrice } from './format.js';
 import { discardIntent, intentKey, keepsIntent } from './intent.js';
@@ -83,6 +83,9 @@ let tick: ReturnType<typeof setInterval> | undefined;
 let unblockAt = 0;
 let unblockTimer: ReturnType<typeof setTimeout> | undefined;
 let retryAction: (() => void) | null = null;
+/** The gateway answered a pay URL we do not allow: no redirect and no further attempt for this order. */
+let payRefused = false;
+let payUnblockTimer: ReturnType<typeof setTimeout> | undefined;
 
 // ------------------------------------------------------------------ view helpers
 
@@ -188,6 +191,17 @@ function gaTotal(): number {
   return n;
 }
 
+/** Tickets of the whole order (GA + seats): at most MAX_PER_ORDER together. */
+function orderCount(): number {
+  return gaTotal() + (picker?.selected().length ?? 0);
+}
+
+/** Most of this GA type the buyer may have, given the rest of the order. */
+function gaRoom(tt: CatalogTicketType): number {
+  const others = orderCount() - (qty.get(tt.id) ?? 0);
+  return Math.max(0, Math.min(maxQty(tt), MAX_PER_ORDER - others));
+}
+
 function renderGa(): void {
   const types = (show?.ticketTypes ?? []).filter((tt) => tt.mode === 'GA');
   $('ga-sec').hidden = types.length === 0;
@@ -203,12 +217,12 @@ function gaMeta(tt: CatalogTicketType): string {
 
 function gaRow(tt: CatalogTicketType): HTMLElement {
   const n = qty.get(tt.id) ?? 0;
-  const max = maxQty(tt);
+  const max = gaRoom(tt);
   const out = el('output', { id: `qty-${tt.id}`, 'aria-live': 'polite', text: String(n) });
   const less = el('button', { type: 'button', class: 'less', 'aria-label': tc.less(tt.name), text: '−' });
   const more = el('button', { type: 'button', class: 'more', 'aria-label': tc.more(tt.name), text: '+' });
   less.disabled = n <= 0;
-  more.disabled = n >= max || gaTotal() + (picker?.selected().length ?? 0) >= MAX_PER_ORDER;
+  more.disabled = n >= max;
   less.addEventListener('click', () => setQty(tt, n - 1, 'less'));
   more.addEventListener('click', () => setQty(tt, n + 1, 'more'));
   return el('li', { 'data-tt': tt.id, 'data-code': tt.code },
@@ -218,7 +232,9 @@ function gaRow(tt: CatalogTicketType): HTMLElement {
 }
 
 function setQty(tt: CatalogTicketType, n: number, dir: 'less' | 'more'): void {
-  const v = Math.max(0, Math.min(n, maxQty(tt)));
+  const room = gaRoom(tt);
+  if (n > room) say(tc.orderLimit(MAX_PER_ORDER));
+  const v = Math.max(0, Math.min(n, room));
   if (v === 0) qty.delete(tt.id);
   else qty.set(tt.id, v);
   clearError();
@@ -238,12 +254,14 @@ async function loadSeats(): Promise<void> {
     const r = await api.call<SeatMapData>('GET', `/v1/shows/${encodeURIComponent(s.id)}/seats`);
     if (show !== s) return;
     picker ??= new SeatPicker(document, {
-      max: MAX_PER_ORDER,
+      // GA tickets of the same order count against the same limit
+      max: () => MAX_PER_ORDER - gaTotal(),
       onChange: () => { clearError(); updateSum(); renderGa(); },
-      onLimit: () => { say(tc.seatLimit(MAX_PER_ORDER)); },
+      onLimit: () => { say(gaTotal() > 0 ? tc.orderLimit(MAX_PER_ORDER) : tc.seatLimit(MAX_PER_ORDER)); },
       selectable: (seat) => !!seat.ticketTypeId && onSale.has(seat.ticketTypeId),
+      label: (seat) => tc.seatLabel(seat.row, seat.number),
     });
-    $('seatmap').replaceChildren(picker.render(r.data));
+    picker.mount($('seatmap'), r.data);
     renderLegend();
     updateSum();
   } catch (e) {
@@ -361,11 +379,12 @@ function renderMethods(): void {
 
 function showOrder(v: OrderView, resumed: boolean): void {
   if (v.status !== 'PENDING_PAYMENT') {
-    // paid or finished elsewhere: the result page tells which
+    // paid or refunded elsewhere: the result page tells which (EXPIRED / CANCELLED never get here: resumeOrder)
     location.assign(paymentResultUrl(v.orderId));
     return;
   }
   order = v;
+  payRefused = false;
   clearError();
   setStep('ORDER');
   body.dataset.result = '201';
@@ -407,16 +426,22 @@ function holdExpired(): void {
   payBtn.disabled = true;
   cancelBtn.disabled = true;
   body.dataset.result = 'EXPIRED';
-  $('order-status').textContent = 'EXPIRED';
+  $('order-status').textContent = t.result.led.expired;
   say(tc.holdExpired);
   detail.textContent = tc.holdExpired;
   detail.hidden = false;
   pickAgainBtn.hidden = false;
 }
 
+/** Shows order `id` when it still awaits payment (or sends a paid one to its result); false: choose tickets. */
 async function resumeOrder(id: string): Promise<boolean> {
   try {
     const r = await api.call<OrderView>('GET', `/v1/me/orders/${encodeURIComponent(id)}`, { auth: true });
+    if (r.data.status === 'EXPIRED' || r.data.status === 'CANCELLED') {
+      // over: back to choosing tickets, not to a result page about an old order
+      if (slug) clearOrder(storage, slug);
+      return false;
+    }
     if (r.data.status === 'PENDING_PAYMENT' && slug) saveOrder(storage, slug, { orderId: r.data.orderId, status: r.data.status });
     showOrder(r.data, true);
     return true;
@@ -431,7 +456,7 @@ function chosenMethod(): string {
 }
 
 async function pay(): Promise<void> {
-  if (busy || !order) return;
+  if (busy || !order || payRefused) return;
   const o = order;
   busy = true;
   payBtn.disabled = true;
@@ -445,8 +470,15 @@ async function pay(): Promise<void> {
       auth: true, body: b, headers: { 'idempotency-key': key },
     });
     discardIntent(storage, scope);
-    const to = safePayUrl(r.data.payUrl, location.origin);
-    if (!to) throw new ApiError(502, 'PAYMENT_PROVIDER_UNAVAILABLE');
+    const to = safePayUrl(r.data.payUrl, location.origin, PAYMENT_HOSTS);
+    if (!to) {
+      // not a gateway we know: do not go there, and do not make another attempt (each one is a payment link)
+      payRefused = true;
+      say('');
+      showError(new ApiError(502, 'PAYMENT_URL_REJECTED'));
+      cancelBtn.disabled = false;
+      return;
+    }
     say(tc.paying);
     location.assign(to);
     return; // leaving: the buttons stay off
@@ -461,6 +493,10 @@ async function pay(): Promise<void> {
     showError(e);
     if (code === 'HOLD_ABOUT_TO_EXPIRE') {
       pickAgainBtn.hidden = false;
+    } else if (e instanceof ApiError && e.retryAfterS && (e.status === 429 || e.status === 503 || code === 'IDEMPOTENCY_IN_PROGRESS')) {
+      // RATE_LIMITED (payment create limit) and friends: "Thanh toán" comes back after Retry-After
+      clearTimeout(payUnblockTimer);
+      payUnblockTimer = setTimeout(() => { if (!busy && !payRefused && order) payBtn.disabled = false; }, e.retryAfterS * 1000);
     } else {
       payBtn.disabled = false;
     }
@@ -496,7 +532,7 @@ async function cancel(): Promise<void> {
     }
     say('');
     showError(e);
-    payBtn.disabled = false;
+    payBtn.disabled = payRefused;
     cancelBtn.disabled = false;
   } finally {
     busy = false;

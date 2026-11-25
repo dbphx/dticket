@@ -4,6 +4,7 @@
 // (:8081, X-Dev-Staff) for the event, show, ticket types, seat map, publish and sale start — the way staff do it.
 import { randomUUID } from 'node:crypto';
 import { EDGE_URL, token } from '../apps/waiting-page/e2e/helpers.js';
+import { invariantsUnionSql } from '../tools/invariants/invariants.mjs';
 import { psql } from './chaos/harness.js';
 
 export const ADMIN_URL = process.env.E2E_ADMIN_URL ?? 'http://localhost:8081';
@@ -165,55 +166,9 @@ export async function postIpn(fields: URLSearchParams): Promise<number> {
   }
 }
 
-// The inventory invariants of backend/internal/inventory/invariants.go (01 §8.3, I1–I4, I6; I5 skipped: no
-// tickets). Keep in sync with that file. Each query returns the offending rows; empty = healthy.
-const INVARIANTS: [string, string][] = [
-  ['I1 GA oversold', `SELECT id::text FROM ticket_type WHERE mode = 'GA' AND held_count + sold_count > capacity`],
-  ['I1 bucket oversold', `SELECT ticket_type_id::text || '/' || bucket_no FROM ticket_type_bucket WHERE held_count + sold_count > capacity`],
-  ['I1 buckets ≠ ticket_type', `SELECT tt.id::text FROM ticket_type tt
-      LEFT JOIN (SELECT ticket_type_id, count(*) n, sum(capacity) c FROM ticket_type_bucket GROUP BY 1) b ON b.ticket_type_id = tt.id
-     WHERE tt.mode = 'GA' AND tt.inventory_buckets > 1
-       AND (coalesce(b.n, 0) <> tt.inventory_buckets OR coalesce(b.c, 0) <> tt.capacity OR tt.held_count <> 0 OR tt.sold_count <> 0)`],
-  ['I2 held_count ≠ ACTIVE holds', `SELECT tt.id::text FROM ticket_type tt
-      LEFT JOIN (SELECT hl.ticket_type_id, sum(hl.qty) q FROM hold_line hl JOIN hold h ON h.id = hl.hold_id
-                  WHERE h.status = 'ACTIVE' GROUP BY 1) a ON a.ticket_type_id = tt.id
-     WHERE tt.mode = 'GA' AND tt.inventory_buckets = 1 AND tt.held_count <> coalesce(a.q, 0)`],
-  ['I2 bucket held_count ≠ ACTIVE holds', `SELECT b.ticket_type_id::text || '/' || b.bucket_no FROM ticket_type_bucket b
-      JOIN ticket_type tt ON tt.id = b.ticket_type_id
-      LEFT JOIN (SELECT hl.ticket_type_id, hl.bucket_no, sum(hl.qty) q FROM hold_line hl JOIN hold h ON h.id = hl.hold_id
-                  WHERE h.status = 'ACTIVE' GROUP BY 1, 2) a ON a.ticket_type_id = b.ticket_type_id AND a.bucket_no = b.bucket_no
-     WHERE tt.inventory_buckets > 1 AND b.held_count <> coalesce(a.q, 0)`],
-  ['I2 hold line on a missing bucket', `SELECT DISTINCT hl.ticket_type_id::text || '/' || hl.bucket_no FROM hold_line hl
-      JOIN hold h ON h.id = hl.hold_id JOIN ticket_type tt ON tt.id = hl.ticket_type_id
-      LEFT JOIN ticket_type_bucket b ON b.ticket_type_id = hl.ticket_type_id AND b.bucket_no = hl.bucket_no
-     WHERE h.status = 'ACTIVE' AND tt.mode = 'GA' AND tt.inventory_buckets > 1 AND b.ticket_type_id IS NULL`],
-  ['I3 sold_count ≠ paid order items', `SELECT tt.id::text FROM ticket_type tt
-      LEFT JOIN (SELECT ticket_type_id, sum(sold_count) s FROM ticket_type_bucket GROUP BY 1) b
-             ON b.ticket_type_id = tt.id AND tt.inventory_buckets > 1
-      LEFT JOIN (SELECT oi.ticket_type_id, count(*) n FROM order_item oi JOIN orders o ON o.id = oi.order_id
-                  WHERE o.status IN ('PAID','FULFILLED','PARTIALLY_REFUNDED') AND oi.status <> 'REFUNDED'
-                  GROUP BY 1) a ON a.ticket_type_id = tt.id
-     WHERE tt.mode = 'GA' AND coalesce(b.s, tt.sold_count) <> coalesce(a.n, 0)`],
-  ['I4 held seat without ACTIVE hold', `SELECT s.id::text FROM show_seat s LEFT JOIN hold h ON h.id = s.hold_id
-     WHERE s.status = 'held' AND (h.id IS NULL OR h.status <> 'ACTIVE')`],
-  ['I4 SEATED line ≠ held seats', `SELECT h.id::text FROM hold h JOIN hold_line hl ON hl.hold_id = h.id
-      JOIN ticket_type tt ON tt.id = hl.ticket_type_id
-     WHERE h.status = 'ACTIVE' AND tt.mode = 'SEATED'
-       AND hl.qty <> (SELECT count(*) FROM show_seat WHERE hold_id = h.id AND ticket_type_id = tt.id)`],
-  ['I6 quota ≠ ACTIVE holds', `SELECT q.show_id::text || '/' || q.customer_id FROM customer_show_quota q
-      LEFT JOIN (SELECT show_id, customer_id, sum(total_qty) q FROM hold WHERE status = 'ACTIVE' GROUP BY 1, 2) a
-             USING (show_id, customer_id)
-     WHERE q.held_qty <> coalesce(a.q, 0)`],
-];
-
-/** Every invariant violation as "name: row" (empty = healthy). */
+/** Every inventory invariant violation as "name: row" (empty = healthy): backend/internal/inventory/invariants.sql. */
 export async function invariantViolations(): Promise<string[]> {
-  const sql = INVARIANTS.map(([name, q]) => `SELECT ${pgText(name)} || ': ' || v FROM (${q}) AS t(v)`).join('\nUNION ALL\n');
-  return (await psql(sql)).map((r) => r.join('|'));
-}
-
-function pgText(s: string): string {
-  return `'${s.replace(/'/g, "''")}'`;
+  return (await psql(invariantsUnionSql())).map((r) => r.join('|'));
 }
 
 /** One column of one row (psql -At). */

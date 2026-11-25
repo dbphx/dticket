@@ -104,6 +104,48 @@ describe('seat map (SVG, built with createElementNS / setAttribute / textContent
     expect(fresh.querySelector('[data-seat="s1"]')!.getAttribute('aria-pressed')).toBe('true');
   });
 
+  it('a full reload clears the "just taken" marks (the server status decides)', () => {
+    const { p } = picker(3);
+    p.markUnavailable(['s2']);
+    const fresh = p.render(data()); // s2 is available again in this answer
+    const s2 = fresh.querySelector('[data-seat="s2"]')!;
+    expect(s2.classList.contains('taken')).toBe(false);
+    expect(s2.getAttribute('aria-disabled')).toBeNull();
+    p.toggle('s2');
+    expect(p.selected()).toEqual(['s2']);
+  });
+
+  it('mount keeps keyboard focus on the same seat across a redraw', () => {
+    const box = document.createElement('div');
+    document.body.replaceChildren(box);
+    const p = new SeatPicker(document, { max: 2, onChange: () => {}, onLimit: () => {} });
+    p.mount(box, data());
+    box.querySelector<SVGGElement>('[data-seat="s3"]')!.focus();
+    expect(document.activeElement?.getAttribute('data-seat')).toBe('s3');
+    p.mount(box, data());
+    expect(document.activeElement?.getAttribute('data-seat')).toBe('s3');
+    expect(box.querySelectorAll('svg')).toHaveLength(1);
+  });
+
+  it('the limit can depend on the rest of the order (GA tickets count too)', () => {
+    let room = 1;
+    const onLimit = vi.fn();
+    const p = new SeatPicker(document, { max: () => room, onChange: () => {}, onLimit });
+    p.render(data());
+    p.toggle('s1');
+    p.toggle('s2');
+    expect(p.selected()).toEqual(['s1']);
+    expect(onLimit).toHaveBeenCalledTimes(1);
+    room = 2;
+    p.toggle('s2');
+    expect(p.selected()).toEqual(['s1', 's2']);
+  });
+
+  it('uses the label option for the accessible name (i18n)', () => {
+    const p = new SeatPicker(document, { max: 2, onChange: () => {}, onLimit: () => {}, label: (s) => `Row ${s.row} seat ${s.number}` });
+    expect(p.render(data()).querySelector('[data-seat="s1"]')!.getAttribute('aria-label')).toBe('Row A seat 1');
+  });
+
   it('seats of a ticket type not on sale are not selectable', () => {
     const p = new SeatPicker(document, { max: 2, onChange: () => {}, onLimit: () => {}, selectable: (s) => s.ticketTypeId !== 'vip' });
     const svg = p.render(data());

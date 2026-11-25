@@ -19,14 +19,14 @@ export interface PublicSeat {
 export interface SeatMapData { viewBox: number[]; sections: SeatSection[]; seats: PublicSeat[] }
 
 export interface SeatPickerOptions {
-  /** Most seats in one order. */
-  max: number;
+  /** Most seats in one order now (a function when other tickets of the order count too). */
+  max: number | (() => number);
   onChange: (selected: string[]) => void;
   /** A seat was refused because `max` are already chosen. */
   onLimit: () => void;
   /** Extra rule (e.g. its ticket type is on sale); default: every available seat. */
   selectable?: (s: PublicSeat) => boolean;
-  /** Accessible name of a seat; default "Hàng {row} ghế {number}". */
+  /** Accessible name of a seat (pass the page's i18n); default "Hàng {row} ghế {number}". */
   label?: (s: PublicSeat) => string;
 }
 
@@ -101,8 +101,32 @@ export class SeatPicker {
     return this.selected().map((id) => this.seats.get(id)!).filter(Boolean);
   }
 
-  /** (Re)draws the map; a reload keeps the chosen seats that are still selectable. */
+  /**
+   * Draws the map into `box` (replacing what is there). Keyboard focus on a seat stays on that seat across the
+   * redraw (or goes to the map when that seat cannot be chosen any more).
+   */
+  mount(box: Element, d: SeatMapData): SVGSVGElement {
+    const active = this.doc.activeElement;
+    const focused = active && box.contains(active) ? active.closest?.('[data-seat]')?.getAttribute('data-seat') ?? null : null;
+    const svg = this.render(d);
+    box.replaceChildren(svg);
+    if (focused) {
+      const n = this.nodes.get(focused);
+      if (n && n.hasAttribute('tabindex')) n.focus();
+      else {
+        svg.setAttribute('tabindex', '-1');
+        svg.focus();
+      }
+    }
+    return svg;
+  }
+
+  /**
+   * (Re)draws the map; a reload keeps the chosen seats that are still selectable. It is the server's word now:
+   * the "just taken" marks of markUnavailable are cleared (the seats' status says whether they are free).
+   */
   render(d: SeatMapData): SVGSVGElement {
+    this.taken.clear();
     this.seats.clear();
     this.nodes.clear();
     for (const s of d.seats) this.seats.set(s.id, s);
@@ -171,7 +195,8 @@ export class SeatPicker {
       this.sel.delete(id);
     } else {
       if (!this.canPick(s)) return;
-      if (this.sel.size >= this.o.max) {
+      const max = typeof this.o.max === 'function' ? this.o.max() : this.o.max;
+      if (this.sel.size >= max) {
         this.o.onLimit();
         return;
       }

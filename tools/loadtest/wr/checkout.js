@@ -16,7 +16,7 @@
 //   - k6: checkout_hold_ms p(95) < HOLD_P95_MS (default 500): POST /v1/me/orders latency of the 201s (the hold);
 //     checkout_5xx rate < 0.1 %; checkout_unexpected = 0; checkout_tickets_paid == CAPACITY (threshold).
 //   - analyze.mjs (checkout): sold_count = CAPACITY, held_count = 0 on the ticket type and its buckets, and
-//     the inventory invariants of backend/internal/inventory/invariants.go return no row.
+//     the ten checks of backend/internal/inventory/invariants.sql (the file the api embeds) return no row.
 import http from 'k6/http';
 import { sleep } from 'k6';
 import exec from 'k6/execution';

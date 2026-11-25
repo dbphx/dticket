@@ -5,7 +5,7 @@
 import { ApiError } from './api.js';
 import { clearOrder } from './admission.js';
 import { checkoutMessage } from './checkout-codes.js';
-import { loginUrl } from './nav.js';
+import { isSlug, loginUrl } from './nav.js';
 import { pollOrder, type ResultOrder, type ResultState } from './result-state.js';
 import { $, shell } from './shell.js';
 
@@ -29,14 +29,14 @@ $('to-events').textContent = t.checkout.backToEvents;
 const orderId = new URLSearchParams(location.search).get('orderId');
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-const TEXT: Record<ResultState['kind'], { title: string; lead: (o: ResultOrder) => string; led: string }> = {
-  paid: { title: tr.paid, lead: () => tr.paidLead, led: 'PAID' },
-  pending: { title: tr.pending, lead: () => tr.pendingLead, led: 'PENDING' },
-  failed: { title: tr.failed, lead: () => tr.failedLead, led: 'FAILED' },
-  slow: { title: tr.slow, lead: (o) => tr.slowLead(o.orderId), led: 'PENDING' },
-  expired: { title: tr.expired, lead: () => tr.expiredLead, led: 'EXPIRED' },
-  cancelled: { title: tr.cancelled, lead: () => tr.cancelledLead, led: 'CANCELLED' },
-  refunded: { title: tr.refunded, lead: () => tr.refundDone, led: 'REFUNDED' },
+const TEXT: Record<ResultState['kind'], { title: string; lead: (o: ResultOrder) => string }> = {
+  paid: { title: tr.paid, lead: () => tr.paidLead },
+  pending: { title: tr.pending, lead: () => tr.pendingLead },
+  failed: { title: tr.failed, lead: () => tr.failedLead },
+  slow: { title: tr.slow, lead: (o) => tr.slowLead(o.orderId) },
+  expired: { title: tr.expired, lead: () => tr.expiredLead },
+  cancelled: { title: tr.cancelled, lead: () => tr.cancelledLead },
+  refunded: { title: tr.refunded, lead: () => tr.refundDone },
 };
 
 function render(s: ResultState, o: ResultOrder): void {
@@ -49,19 +49,20 @@ function render(s: ResultState, o: ResultOrder): void {
   $('order').hidden = false;
   $('order-id').textContent = o.orderId;
   const led = $('order-status');
-  led.textContent = x.led;
+  led.textContent = tr.led[s.kind];
   led.classList.toggle('ok', s.kind === 'paid');
   detail.textContent = x.lead(o);
   detail.hidden = false;
   refund.hidden = !s.refund || s.kind === 'refunded';
   refund.textContent = s.refund === 'done' ? tr.refundDone : s.refund === 'pending' ? tr.refundPending : '';
-  const back = o.eventSlug ? `/checkout/${o.eventSlug}` : '/events';
-  payAgain.hidden = s.kind !== 'failed';
-  payAgain.href = back;
-  toEvent.hidden = !o.eventSlug || s.kind === 'failed';
-  toEvent.href = o.eventSlug ? `/events/${o.eventSlug}` : '/events';
+  // the slug comes from the api: used in a path only when it is a slug
+  const slug = isSlug(o.eventSlug) ? o.eventSlug : null;
+  payAgain.hidden = s.kind !== 'failed' || !slug;
+  payAgain.href = slug ? `/checkout/${slug}` : '/events';
+  toEvent.hidden = !slug || s.kind === 'failed';
+  toEvent.href = slug ? `/events/${slug}` : '/events';
   // settled: the checkout of this event starts from a new choice next time
-  if (s.final && s.kind !== 'slow' && o.eventSlug) clearOrder(storage, o.eventSlug);
+  if (s.final && s.kind !== 'slow' && slug) clearOrder(storage, slug);
 }
 
 function fail(e: unknown): void {
@@ -99,6 +100,14 @@ async function main(): Promise<void> {
       }
       // transient (network, 5xx, 429): keep the last state on screen, say why we are still checking
       if (e instanceof ApiError && (e.status === 404 || e.status === 403)) fail(e);
+    },
+    onNoAnswer: () => {
+      // 2 minutes and not one answer: the gateway may well have taken the money; never suggest paying again
+      body.dataset.state = 'NO_ANSWER';
+      $('title').textContent = tr.slow;
+      result.textContent = tr.slow;
+      detail.textContent = tr.noAnswer;
+      detail.hidden = false;
     },
   });
 }

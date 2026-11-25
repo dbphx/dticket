@@ -65,6 +65,7 @@ export const CHECKOUT_VI: Record<string, Msg> = {
   PAYMENT_METHOD_UNAVAILABLE: () => 'Phương thức thanh toán này tạm thời không dùng được. Hãy chọn phương thức khác.',
   PAYMENT_PROVIDER_UNAVAILABLE: () => 'Cổng thanh toán đang gián đoạn. Vui lòng thử lại hoặc chọn phương thức khác.',
   PAYMENT_FAILED: () => 'Thanh toán không thành công. Bạn chưa bị trừ tiền.',
+  PAYMENT_URL_REJECTED: () => 'Cổng thanh toán trả về một địa chỉ không được phép, nên chúng tôi không chuyển bạn đi. Vui lòng liên hệ hỗ trợ kèm mã đơn.',
   TOO_MANY_ATTEMPTS: () => 'Bạn đã thử thanh toán quá nhiều lần cho đơn này.',
   ACCOUNT_BLOCKED: () => 'Tài khoản của bạn tạm thời không thể đặt vé. Vui lòng liên hệ hỗ trợ.',
 };
@@ -102,6 +103,7 @@ export const CHECKOUT_EN: Record<string, Msg> = {
   PAYMENT_METHOD_UNAVAILABLE: () => 'This payment method is unavailable right now. Choose another one.',
   PAYMENT_PROVIDER_UNAVAILABLE: () => 'The payment gateway is not responding. Try again or choose another method.',
   PAYMENT_FAILED: () => 'The payment did not go through. You were not charged.',
+  PAYMENT_URL_REJECTED: () => 'The payment gateway answered with an address we do not allow, so we did not send you there. Please contact support with your order id.',
   TOO_MANY_ATTEMPTS: () => 'Too many payment attempts for this order.',
   ACCOUNT_BLOCKED: () => 'Your account cannot order right now. Please contact support.',
 };

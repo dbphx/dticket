@@ -76,7 +76,7 @@ test('GA: choose 2 → Đặt vé → countdown → mock gateway → payment res
   await page.waitForURL((u) => u.pathname === '/payment-result' && u.searchParams.get('orderId') === orderId);
   await expect(page.locator('body')).toHaveAttribute('data-state', 'PAID', { timeout: 30_000 });
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Thanh toán thành công');
-  await expect(page.locator('#order-status')).toHaveText('PAID');
+  await expect(page.locator('#order-status')).toHaveText('ĐÃ THANH TOÁN');
   // settled: the checkout of this event starts from a new choice
   expect(await page.evaluate((s) => sessionStorage.getItem(`dt_order:${s}`), ev.slug)).toBeNull();
   expect(await available(page, ev.slug)).toBe(48);
