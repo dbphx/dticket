@@ -15,6 +15,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dticket/backend/internal/platform"
@@ -44,15 +45,16 @@ type env struct {
 	venueID    string
 	exec       func(sql string, args ...any)
 	scalar     func(sql string, args ...any) any
+	pool       *pgxpool.Pool
 }
 
 func startEnv(t *testing.T) *env {
-	pool, err := platform.NewPGPool(bg, testkit.StartPG(t), 4, 3*time.Second)
+	pool, err := platform.NewPGPool(bg, testkit.StartPG(t), 12, 3*time.Second)
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
 	r := chi.NewRouter()
 	New(NewRepo(pool), adapters.MockStaffAuth{}, slog.New(slog.DiscardHandler)).Mount(r)
-	e := &env{h: r, categoryID: uuid.NewString(), venueID: uuid.NewString()}
+	e := &env{pool: pool, h: r, categoryID: uuid.NewString(), venueID: uuid.NewString()}
 	e.exec = func(sql string, args ...any) {
 		_, err := pool.Exec(bg, sql, args...)
 		require.NoError(t, err)
@@ -256,7 +258,7 @@ func TestAdminStoresSanitisedDescription(t *testing.T) {
 }
 
 // Round 5 / backoffice I3, m7, C2: reschedule outbox, last show cancels the event, before/after audit,
-// capacity refused while inventory buckets are on.
+// before / after audit.
 func TestAdminCascadesAuditAndBuckets(t *testing.T) {
 	e := startEnv(t)
 	now := time.Now().Truncate(time.Second)
@@ -302,13 +304,6 @@ func TestAdminCascadesAuditAndBuckets(t *testing.T) {
 	raw = e.scalar(`SELECT details::text FROM audit_log WHERE action = 'CATALOG_EVENT_UPDATE' AND target = $1 ORDER BY created_at DESC LIMIT 1`, id).(string)
 	require.Contains(t, raw, `"from": "Dây chuyền"`)
 	require.Contains(t, raw, `"to": "Dây chuyền 2026"`)
-
-	// C2: with inventory buckets on, capacity changes are refused until the bucket-aware path exists
-	e.exec(`UPDATE ticket_type SET inventory_buckets = 4 WHERE id = $1`, ttID)
-	r = e.api("PATCH", "/v1/admin/ticket-types/"+ttID, map[string]any{"capacity": 40})
-	require.Equal(t, 409, r.code, r.raw)
-	require.Equal(t, "CAPACITY_CHANGE_NEEDS_BUCKETS", r.errCode())
-	require.Equal(t, 200, e.api("PATCH", "/v1/admin/ticket-types/"+ttID, map[string]any{"price": 130_000}).code, "other fields still editable")
 
 	// cancelling the last remaining show cancels the event (spec 01 §1.3)
 	require.Equal(t, 200, e.api("POST", "/v1/admin/shows/"+s2+"/cancel", nil).code)

@@ -693,11 +693,12 @@ func (m *Module) cancelShow(ctx context.Context, r *http.Request, staff string, 
 type ttFields struct {
 	code, name, desc, status, mode  *string
 	price, capacity, minPer, maxPer *int64
+	buckets                         *int64
 	saleStartsAt, saleEndsAt        *time.Time
 }
 
 func readTT(b *in, create bool) ttFields {
-	b.only("code", "name", "description", "price", "capacity", "minPerOrder", "maxPerOrder", "saleStartsAt", "saleEndsAt", "status", "mode")
+	b.only("code", "name", "description", "price", "capacity", "minPerOrder", "maxPerOrder", "saleStartsAt", "saleEndsAt", "status", "mode", "inventoryBuckets")
 	var f ttFields
 	seated := false
 	if create {
@@ -718,6 +719,11 @@ func readTT(b *in, create bool) ttFields {
 		b.bad("capacity", "a SEATED ticket type has no capacity: its seats are assigned on the seat map")
 	} else {
 		f.capacity, _ = b.int("capacity", create && !seated, false, 0, 1_000_000)
+	}
+	if create && b.has("inventoryBuckets") {
+		b.bad("inventoryBuckets", "set it with a PATCH once the ticket type exists")
+	} else {
+		f.buckets, _ = b.int("inventoryBuckets", false, false, 1, maxBuckets)
 	}
 	f.minPer, _ = b.int("minPerOrder", false, false, 1, 50)
 	f.maxPer, _ = b.int("maxPerOrder", false, false, 1, 50)
@@ -816,31 +822,10 @@ func (m *Module) patchTT(ctx context.Context, r *http.Request, staff string, b *
 		if err := editableEvent(evStatus); err != nil {
 			return err
 		}
-		// capacity: never below held + sold, decided on the locked row (spec 07 §1, layer 2; the CHECK is layer 1)
-		if f.capacity != nil {
-			// spec 07 §5 (C2): with buckets the counters live in ticket_type_bucket and a capacity change must
-			// redistribute across the locked buckets; until that path ships (GO-API-17) it is refused
-			var buckets int
-			var mode string
-			if err := t.QueryRow(ctx, `SELECT inventory_buckets, mode::text FROM ticket_type WHERE id = $1`, id).Scan(&buckets, &mode); err != nil {
-				return err
-			}
-			if mode == "SEATED" {
-				return fail(400, "VALIDATION_FAILED", "Invalid request.", map[string]any{"issues": []string{
-					"capacity: a SEATED ticket type has no capacity: its seats are assigned on the seat map"}})
-			}
-			if buckets > 1 {
-				return fail(409, "CAPACITY_CHANGE_NEEDS_BUCKETS", "Capacity cannot change while inventory buckets are on.",
-					map[string]any{"inventoryBuckets": buckets})
-			}
-			var committed int64
-			if err := t.QueryRow(ctx, `SELECT held_count + sold_count FROM ticket_type WHERE id = $1`, id).Scan(&committed); err != nil {
-				return err
-			}
-			if *f.capacity < committed {
-				return fail(409, "CAPACITY_BELOW_COMMITTED", "Capacity cannot go below the tickets held and sold.",
-					map[string]any{"committed": committed})
-			}
+		// capacity never below held + sold, decided on the locked rows; with buckets they are redistributed
+		// (spec 07 §5.2, capacity.go)
+		if err := applyCapacity(ctx, t, id, f.capacity, f.buckets); err != nil {
+			return err
 		}
 		before, err := snapshot(ctx, t, "ticket_type", id)
 		if err != nil {
@@ -857,6 +842,7 @@ func (m *Module) patchTT(ctx context.Context, r *http.Request, staff string, b *
 		add("description", "description", f.desc)
 		add("price", "price", f.price)
 		add("capacity", "capacity", f.capacity)
+		add("inventoryBuckets", "inventory_buckets", f.buckets)
 		add("minPerOrder", "min_per_order", f.minPer)
 		add("maxPerOrder", "max_per_order", f.maxPer)
 		add("saleStartsAt", "sale_starts_at", f.saleStartsAt)
