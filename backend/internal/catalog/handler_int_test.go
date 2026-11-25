@@ -90,9 +90,10 @@ func TestEventDetail(t *testing.T) {
 		Shows []struct {
 			ID, Name, StartsAt, VenueName string
 			TicketTypes                   []struct {
-				Code, Name string
-				Price      int64
-				Available  *int
+				ID, Mode, Code, Name string
+				OnSale               bool
+				Price                int64
+				Available            *int
 			}
 		}
 	}
@@ -107,6 +108,9 @@ func TestEventDetail(t *testing.T) {
 	require.Len(t, tt, 2)
 	require.Equal(t, "GA", tt[0].Code)
 	require.Equal(t, "VIP", tt[1].Code)
+	require.Equal(t, "01900000-0000-7000-8000-000000000121", tt[0].ID) // what POST /v1/me/orders takes
+	require.Equal(t, "GA", tt[0].Mode)
+	require.True(t, tt[0].OnSale)
 	require.EqualValues(t, 500000, tt[0].Price)
 	require.Equal(t, 850, *tt[0].Available)
 	require.Equal(t, 200, *tt[1].Available)

@@ -172,12 +172,32 @@ export function redeem(c, ticket) {
   return res;
 }
 
-export function createOrder(c, admission, kind) {
-  const res = http.post(`${BASE}/v1/me/orders`, JSON.stringify({ eventId: 'loadtest' }),
-    { headers: auth(c, { ...JSON_HEADERS, 'x-admission-token': admission }), tags: { name: 'order', kind }, timeout: '30s' });
+// What the scenarios buy: one ticket of SHOW_ID / TICKET_TYPE_ID, by default the dev seed's
+// "Đêm nhạc Mùa Hạ" show and its GA type "Vé thường" (backend/migrations/seed/dev.sql, `pnpm db:seed`).
+export const SHOW_ID = env('SHOW_ID', '01900000-0000-7000-8000-000000000021');
+export const TICKET_TYPE_ID = env('TICKET_TYPE_ID', '01900000-0000-7000-8000-000000000111');
+
+/** A fresh Idempotency-Key (one per intended order; ≤ 64 chars). */
+export const idemKey = () => `lt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+
+/**
+ * POST /v1/me/orders (one ticket, fresh Idempotency-Key). A 201 is cancelled at once unless opts.keep:
+ * a customer holds at most one order per show (a second one is 409 ACTIVE_ORDER_EXISTS) and the seeded
+ * capacity is small; these scenarios measure the guard, which counted the hold already.
+ */
+export function createOrder(c, admission, kind, opts = {}) {
+  const res = http.post(`${BASE}/v1/me/orders`, JSON.stringify({ showId: SHOW_ID, items: [{ ticketTypeId: TICKET_TYPE_ID, qty: 1 }] }),
+    { headers: auth(c, { ...JSON_HEADERS, 'x-admission-token': admission, 'idempotency-key': idemKey() }), tags: { name: 'order', kind }, timeout: '30s' });
   // 503 INVENTORY_BUSY is valve 2 working as designed (§7.9 step 6), not a server error
   if (res.status === 503 && errCode(res) === 'INVENTORY_BUSY') inventoryBusy.add(1, { kind });
   else note(res);
+  if (res.status === 201 && !opts.keep) {
+    const id = parse(res)?.orderId;
+    const cr = http.post(`${BASE}/v1/me/orders/${id}/cancel`, null,
+      { headers: auth(c, { 'idempotency-key': idemKey() }), tags: { name: 'cancel', kind }, timeout: '30s' });
+    note(cr);
+    if (cr.status !== 200) unexpected.add(1, { where: 'order_cancel', status: String(cr.status) });
+  }
   return res;
 }
 

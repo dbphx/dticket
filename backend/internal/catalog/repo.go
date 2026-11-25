@@ -39,6 +39,9 @@ type EventSummary struct {
 }
 
 type TicketTypeView struct {
+	ID        string `json:"id"`
+	Mode      string `json:"mode"`   // GA | SEATED
+	OnSale    bool   `json:"onSale"` // now within its sale window
 	Code      string `json:"code"`
 	Name      string `json:"name"`
 	Price     int64  `json:"price"`
@@ -128,7 +131,8 @@ func (r *Repo) Get(ctx context.Context, slug string) (*EventDetail, error) {
 	if err := srows.Err(); err != nil {
 		return nil, err
 	}
-	trows, err := r.pool.Query(ctx, `SELECT tt.show_id::text, tt.code, tt.name, tt.price,
+	trows, err := r.pool.Query(ctx, `SELECT tt.show_id::text, tt.id::text, tt.mode::text,
+      now() >= tt.sale_starts_at AND now() < tt.sale_ends_at, tt.code, tt.name, tt.price,
       CASE WHEN tt.mode = 'GA' THEN greatest(tt.capacity - tt.held_count - tt.sold_count
         - coalesce((SELECT sum(b.held_count + b.sold_count) FROM ticket_type_bucket b WHERE b.ticket_type_id = tt.id), 0), 0)::int END
     FROM ticket_type tt JOIN show s ON s.id = tt.show_id
@@ -141,7 +145,7 @@ func (r *Repo) Get(ctx context.Context, slug string) (*EventDetail, error) {
 		var showID string
 		var t TicketTypeView
 		var avail *int32
-		if err := trows.Scan(&showID, &t.Code, &t.Name, &t.Price, &avail); err != nil {
+		if err := trows.Scan(&showID, &t.ID, &t.Mode, &t.OnSale, &t.Code, &t.Name, &t.Price, &avail); err != nil {
 			return nil, err
 		}
 		if avail != nil {

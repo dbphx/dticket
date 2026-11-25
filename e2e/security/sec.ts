@@ -307,11 +307,40 @@ export function me(token: string, headers: Record<string, string> = {}): Promise
   return req('GET', `${EDGE_URL}/wr/v1/me`, { bearer: token, headers });
 }
 
-/** POST /v1/me/orders through the edge (the AdmissionGuard). */
-export function order(token: string, admission?: string | null, headers: Record<string, string> = {}): Promise<Res> {
-  return req('POST', `${EDGE_URL}/v1/me/orders`, {
-    bearer: token, json: {}, headers: { ...(admission ? { 'x-admission-token': admission } : {}), ...headers },
+/** The first on-sale GA ticket type of a scheduled show (the dev seed: Đêm nhạc Mùa Hạ, "Vé thường"), cached. */
+let saleTarget: Promise<{ showId: string; ticketTypeId: string }> | undefined;
+export function orderTarget(): Promise<{ showId: string; ticketTypeId: string }> {
+  saleTarget ??= psql(`SELECT tt.show_id, tt.id FROM ticket_type tt JOIN show s ON s.id = tt.show_id JOIN event e ON e.id = s.event_id
+      WHERE e.status IN ('ON_SALE','SOLD_OUT') AND s.status = 'SCHEDULED' AND tt.mode = 'GA' AND tt.status = 'ACTIVE'
+        AND now() >= tt.sale_starts_at AND now() < tt.sale_ends_at AND tt.capacity > 0
+      ORDER BY e.slug, s.starts_at, tt.seq_no LIMIT 1`).then((rows) => {
+    const [row] = rows;
+    if (!row) throw new Error('no on-sale GA ticket type: is the dev seed loaded (cmd/migrate -seed)?');
+    return { showId: row[0]!, ticketTypeId: row[1]! };
   });
+  return saleTarget;
+}
+
+/**
+ * POST /v1/me/orders through the edge (the AdmissionGuard): one ticket of orderTarget(), a fresh
+ * Idempotency-Key per call (one intended order). A created order (201) is cancelled right away unless
+ * `keep`: a customer holds at most one order per show (ACTIVE_ORDER_EXISTS), and these suites test the
+ * guard, which has already counted the hold by then.
+ */
+export async function order(token: string, admission?: string | null, headers: Record<string, string> = {},
+  o: { keep?: boolean } = {}): Promise<Res> {
+  const { showId, ticketTypeId } = await orderTarget();
+  const r = await req('POST', `${EDGE_URL}/v1/me/orders`, {
+    bearer: token, json: { showId, items: [{ ticketTypeId, qty: 1 }] },
+    headers: { 'idempotency-key': randomUUID(), ...(admission ? { 'x-admission-token': admission } : {}), ...headers },
+  });
+  if (r.status === 201 && !o.keep) {
+    const c = await req('POST', `${EDGE_URL}/v1/me/orders/${r.body.orderId}/cancel`, {
+      bearer: token, headers: { 'idempotency-key': randomUUID() },
+    });
+    if (c.status !== 200) throw new Error(`cancel ${r.body.orderId} → ${c.status} ${c.text}`);
+  }
+  return r;
 }
 
 /** A buyer joined through the edge (mock Turnstile 'pass'). */

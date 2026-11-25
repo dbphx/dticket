@@ -29,7 +29,7 @@ pnpm -s build >/dev/null              # turbo build (waiting-page dist served by
 
 echo "== docker (postgres, redis, nginx bench config)"
 "${COMPOSE[@]}" up -d --wait --force-recreate nginx postgres redis
-pnpm -s db:migrate
+pnpm -s db:seed   # migrations + the dev seed (the show / ticket type the order scenarios buy)
 
 export NODE_ENV=development APP_ENV=development LOG_LEVEL=warn
 # the Go api issues buyer tokens (IDENTITY_DEV=1 for POST /dev/token, from .env.local)

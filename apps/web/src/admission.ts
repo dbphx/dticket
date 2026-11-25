@@ -5,7 +5,11 @@ import { sdel, sget, sset } from './storage.js';
 export const ADMISSION_KEY = 'dt_wr_admission';
 const ORDER_PREFIX = 'dt_order:';
 
-export interface StoredAdmission { admission: string; expiresAt: string }
+/**
+ * idemKey is the Idempotency-Key of the order this admission buys (added by the checkout on first use and
+ * kept through putBack, so a retry of the same attempt replays instead of ordering twice).
+ */
+export interface StoredAdmission { admission: string; expiresAt: string; idemKey?: string }
 export interface StoredOrder { orderId: string; status: string }
 
 /** The live admission, if any; an expired, undated or unreadable one is cleared. */
@@ -16,7 +20,9 @@ export function readAdmission(s: Storage, nowMs: number): StoredAdmission | null
     const v = JSON.parse(raw) as Partial<StoredAdmission> | null;
     const exp = typeof v?.expiresAt === 'string' ? Date.parse(v.expiresAt) : Number.NaN;
     if (v && typeof v.admission === 'string' && v.admission && Number.isFinite(exp) && exp > nowMs) {
-      return { admission: v.admission, expiresAt: v.expiresAt! };
+      const a: StoredAdmission = { admission: v.admission, expiresAt: v.expiresAt! };
+      if (typeof v.idemKey === 'string' && v.idemKey) a.idemKey = v.idemKey;
+      return a;
     }
   } catch {
     // unreadable: drop it
@@ -25,11 +31,20 @@ export function readAdmission(s: Storage, nowMs: number): StoredAdmission | null
   return null;
 }
 
-/** Read and clear: an admission is used for one order attempt. */
-export function takeAdmission(s: Storage, nowMs: number): StoredAdmission | null {
+/**
+ * Read and clear: an admission is used for one order attempt. It comes back with an idemKey (newKey() on
+ * first use), which putBackAdmission keeps for the retry.
+ */
+export function takeAdmission(s: Storage, nowMs: number, newKey: () => string = randomKey): StoredAdmission | null {
   const a = readAdmission(s, nowMs);
   sdel(s, ADMISSION_KEY);
+  if (a && !a.idemKey) a.idemKey = newKey();
   return a;
+}
+
+/** A fresh Idempotency-Key. */
+export function randomKey(): string {
+  return crypto.randomUUID();
 }
 
 /** The attempt never reached the guard (signed out): keep the admission for after login. */

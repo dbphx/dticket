@@ -33,6 +33,19 @@ describe('admission handed over by the waiting page (sessionStorage dt_wr_admiss
     putBackAdmission(s, a!);
     expect(readAdmission(s, NOW)?.admission).toBe('adm.jwt');
   });
+
+  it('take gives the admission an Idempotency-Key once; putBack keeps it for the retry', () => {
+    const s = memoryStorage();
+    s.setItem(ADMISSION_KEY, live);
+    let n = 0;
+    const a = takeAdmission(s, NOW, () => `key-${++n}`);
+    expect(a?.idemKey).toBe('key-1');
+    putBackAdmission(s, a!);
+    expect(readAdmission(s, NOW)?.idemKey).toBe('key-1');
+    expect(takeAdmission(s, NOW, () => `key-${++n}`)?.idemKey).toBe('key-1'); // same attempt, same key
+    s.setItem(ADMISSION_KEY, live); // a new admission from the queue: a new order
+    expect(takeAdmission(s, NOW, () => `key-${++n}`)?.idemKey).toBe('key-2');
+  });
 });
 
 describe('order memo per event (a reload shows the order instead of posting again)', () => {

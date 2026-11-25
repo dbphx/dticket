@@ -1,11 +1,14 @@
 // /checkout/{slug}: the waiting page's `return` target. Creates the order with POST /v1/me/orders, sending
 // the admission the waiting page left in sessionStorage as X-Admission-Token (the dt_wr cookie, Path=/v1,
-// goes along by itself when the queue set one). Replaces the waiting page's demo-checkout.
-import { putBackAdmission, readAdmission, readOrder, saveOrder, takeAdmission, type StoredOrder } from './admission.js';
+// goes along by itself when the queue set one). Replaces the waiting page's demo-checkout. Stopgap until the
+// real checkout (Task 12): it buys one ticket of the event's first on-sale GA type, with an Idempotency-Key
+// kept with the admission.
+import { putBackAdmission, randomKey, readAdmission, readOrder, saveOrder, takeAdmission, type StoredOrder } from './admission.js';
 import { ApiError } from './api.js';
 import { holdRetryMs, spendsAdmission } from './checkout-codes.js';
 import { errorMessage } from './i18n.js';
 import { loginUrl, slugFrom, waitingUrl } from './nav.js';
+import { pickOrderBody, type CatalogShow, type OrderBody } from './order-request.js';
 import { $, shell } from './shell.js';
 
 const { t, api, storage } = shell('checkout', 'Tạo đơn hàng');
@@ -73,11 +76,29 @@ async function create(): Promise<void> {
     retry.disabled = false;
     return;
   }
+  // stopgap until the real checkout (Task 12): one ticket of the first on-sale GA type
+  let body: OrderBody | null;
+  try {
+    body = pickOrderBody((await api.call<{ shows: CatalogShow[] }>('GET', `/v1/events/${slug}`)).data.shows);
+  } catch (e) {
+    showError(e);
+    posting = false;
+    retry.disabled = false;
+    return;
+  }
+  if (!body) {
+    showError(new ApiError(409, 'SOLD_OUT'));
+    posting = false;
+    retry.disabled = false;
+    return;
+  }
   const adm = takeAdmission(storage, Date.now());
   let holdWait: number | null = null;
   try {
+    // the admission's key: a retry of this attempt replays; no admission (queue off) → a key per attempt
     const r = await api.call<StoredOrder>('POST', '/v1/me/orders', {
-      auth: true, body: {}, headers: adm ? { 'x-admission-token': adm.admission } : {},
+      auth: true, body,
+      headers: { 'idempotency-key': adm?.idemKey ?? randomKey(), ...(adm ? { 'x-admission-token': adm.admission } : {}) },
     });
     saveOrder(storage, slug, r.data);
     showOrder(r.data);
