@@ -482,7 +482,7 @@ func TestConcurrentOverlappingSeats(t *testing.T) {
 		start := make(chan struct{})
 		var wg sync.WaitGroup
 		var mu sync.Mutex
-		ok, lost := 0, 0
+		ok, lost, busy := 0, 0, 0
 		var unexpected []error
 		for i := 0; i < buyers; i++ {
 			perm := rand.Perm(seats)[:pick]
@@ -505,17 +505,27 @@ func TestConcurrentOverlappingSeats(t *testing.T) {
 					lost++
 					return
 				}
+				// lock contention (SKIP LOCKED found the seat locked, or lock / statement timeout): a legal
+				// answer under this load (INVENTORY_BUSY), counted and logged, not a failure
+				if errors.Is(err, ErrBusy) || pgerr.Code(err) == "55P03" || pgerr.Code(err) == "57014" {
+					busy++
+					return
+				}
 				unexpected = append(unexpected, err)
 			}()
 		}
 		close(start)
 		wg.Wait()
 		for _, err := range unexpected {
+			t.Logf("round %d: unexpected error (code %q): %v", round, pgerr.Code(err), err)
 			require.NotEqual(t, "40P01", pgerr.Code(err), "deadlock")
 		}
 		require.Empty(t, unexpected)
-		require.Equal(t, buyers, ok+lost)
-		require.GreaterOrEqual(t, ok, 1)
+		require.Equal(t, buyers, ok+lost+busy)
+		if ok == 0 || busy > 0 {
+			// a round may end with no winner: every overlapping buyer can lose to another's in-flight lock
+			t.Logf("round %d: %d won, %d SEAT_UNAVAILABLE, %d busy", round, ok, lost, busy)
+		}
 		var heldSeats, holds, badHolds int
 		require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM show_seat WHERE show_id = $1 AND status = 'held'`, s.ShowID).Scan(&heldSeats))
 		require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM hold WHERE show_id = $1 AND status = 'ACTIVE'`, s.ShowID).Scan(&holds))
@@ -526,6 +536,7 @@ func TestConcurrentOverlappingSeats(t *testing.T) {
 		require.Zero(t, badHolds)
 		totalOK += ok
 	}
+	require.GreaterOrEqual(t, totalOK, 1, "no hold won in %d rounds", rounds)
 	requireNoViolations(t, pool)
 	t.Logf("%d rounds: %d holds won", rounds, totalOK)
 }

@@ -360,9 +360,11 @@ func TestBatchConcurrentLease(t *testing.T) {
 		total.Add(1)
 		return nil
 	}
+	// the lease (5 s) is far above the handler's 300 ms: a slow CI scheduler must not let a lease lapse mid-run
+	// (that is TestLeaseExpiryReclaim's subject, not this test's: here every job runs exactly once)
 	r1, r2 := newRunner(pool), newRunner(pool)
-	r1.Handle("q", h, 500*time.Millisecond, 4)
-	r2.Handle("q", h, 500*time.Millisecond, 4)
+	r1.Handle("q", h, 5*time.Second, 4)
+	r2.Handle("q", h, 5*time.Second, 4)
 	stop := start(ctx, r1, r2)
 	require.Eventually(t, func() bool { return total.Load() >= 8 }, 20*time.Second, 50*time.Millisecond)
 	time.Sleep(800 * time.Millisecond)
@@ -377,7 +379,7 @@ func TestBatchConcurrentLease(t *testing.T) {
 func TestLeaseExpiryReclaim(t *testing.T) {
 	ctx, pool := setup(t)
 	enqueue(t, ctx, pool, "q", "k", 1, time.Now())
-	q := queueCfg{name: "q", lease: 300 * time.Millisecond, batch: 1}
+	q := queueCfg{name: "q", lease: time.Minute, batch: 1}
 	crashed := newRunner(pool)
 	cl, err := crashed.claim(ctx, q) // claimed and never finished: simulated crash
 	require.NoError(t, err)
@@ -387,21 +389,25 @@ func TestLeaseExpiryReclaim(t *testing.T) {
 	var calls atomic.Int32
 	r.Handle("q", func(context.Context, json.RawMessage) error { calls.Add(1); return nil }, time.Minute, 1)
 	stop := start(ctx, r)
-	time.Sleep(150 * time.Millisecond)
+	defer stop()
+	time.Sleep(300 * time.Millisecond) // several polls while the lease (1 min) is live
 	require.Equal(t, int32(0), calls.Load(), "still leased")
+	// the lease runs out (driven by SQL, not by the wall clock): the job is reclaimed and runs once
+	_, err = pool.Exec(ctx, `UPDATE job SET locked_until = now() - interval '1 second' WHERE dedupe_key = 'k'`)
+	require.NoError(t, err)
 	require.Eventually(t, func() bool { return calls.Load() == 1 }, 5*time.Second, 50*time.Millisecond)
-	stop()
 }
 
 func TestFinishFencing(t *testing.T) {
 	ctx, pool := setup(t)
 	enqueue(t, ctx, pool, "q", "k", 1, time.Now())
-	q := queueCfg{name: "q", lease: 100 * time.Millisecond, batch: 1, h: func(context.Context, json.RawMessage) error { return nil }}
+	q := queueCfg{name: "q", lease: time.Minute, batch: 1, h: func(context.Context, json.RawMessage) error { return nil }}
 	r1, r2 := newRunner(pool), newRunner(pool)
 	c1, err := r1.claim(ctx, q)
 	require.NoError(t, err)
 	require.Len(t, c1, 1)
-	time.Sleep(200 * time.Millisecond)
+	_, err = pool.Exec(ctx, `UPDATE job SET locked_until = now() - interval '1 second'`) // r1's lease ran out
+	require.NoError(t, err)
 	c2, err := r2.claim(ctx, q)
 	require.NoError(t, err)
 	require.Len(t, c2, 1)

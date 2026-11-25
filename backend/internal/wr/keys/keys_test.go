@@ -240,8 +240,17 @@ func TestAdmissionJWTVerifiesWithJose(t *testing.T) {
 	require.EqualValues(t, 5, payload["seq"])
 	require.EqualValues(t, 7, payload["ep"])
 
-	// a tampered token must be rejected by jose
-	_, err = run(tok[:len(tok)-2] + "AA")
+	// a tampered token must be rejected by jose. Flip a character in the middle of the signature: the last
+	// characters carry base64url padding bits a decoder ignores (and "AA" may be what was there already).
+	sigAt := strings.LastIndex(tok, ".") + 1
+	mid := sigAt + (len(tok)-sigAt)/2
+	flip := byte('A')
+	if tok[mid] == 'A' {
+		flip = 'B'
+	}
+	tampered := tok[:mid] + string(flip) + tok[mid+1:]
+	require.NotEqual(t, tok, tampered)
+	_, err = run(tampered)
 	require.Error(t, err)
 }
 

@@ -255,13 +255,38 @@ func TestRedisOOMIs503(t *testing.T) {
 }
 
 // Shutdown ordering: the TicketWriter's final flush (tickets = durable queue positions) runs before the
-// best-effort flag settle/flush, and a flag evaluation that never settles cannot hold Close past its ctx.
+// best-effort flag settle/flush, so a flag evaluation that never settles cannot keep it from running. Close's
+// ctx (5 s) is the budget of the whole shutdown: the final flush (a PG upsert, slow on a loaded CI host) must
+// not race a 1 s deadline here; that the stuck evaluation does not hold Close past its ctx is
+// TestCloseNotHeldByStuckFlags.
 func TestCloseFlushesWriterBeforeFlags(t *testing.T) {
 	e := startEnv(t)
 	sid := e.seed(t, "")
 	a := e.makeApp(t, nil)
 	c := e.joinCalled(t, a) // buffered: writer interval 1 h
 	require.Nil(t, e.ticketRow(t, sid, c.cid))
+
+	a.srv.Flags().inflight.Add(1) // an evaluation stuck until released
+	defer a.srv.Flags().inflight.Done()
+	ctx, cancel := context.WithTimeout(bg, 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- a.srv.Close(ctx) }()
+	select {
+	case err := <-done:
+		require.NoError(t, err, "the writer's final flush")
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close did not return within its ctx")
+	}
+	require.NotNil(t, e.ticketRow(t, sid, c.cid), "the writer's final flush ran")
+}
+
+// A flag evaluation that never settles cannot hold Close past its ctx (nothing buffered in the writer: the
+// final flush has nothing to do, the whole budget goes to the flags).
+func TestCloseNotHeldByStuckFlags(t *testing.T) {
+	e := startEnv(t)
+	e.seed(t, "")
+	a := e.makeApp(t, nil)
 
 	a.srv.Flags().inflight.Add(1) // an evaluation stuck until released
 	defer a.srv.Flags().inflight.Done()
@@ -276,7 +301,6 @@ func TestCloseFlushesWriterBeforeFlags(t *testing.T) {
 		t.Fatal("Close did not return within its ctx: a stuck flag evaluation holds shutdown")
 	}
 	require.Less(t, time.Since(start), 2*time.Second)
-	require.NotNil(t, e.ticketRow(t, sid, c.cid), "the writer's final flush ran")
 }
 
 // A client that drops /wr/v1/status mid-request must not make the server cache "PG unknown" for 1 s: the
