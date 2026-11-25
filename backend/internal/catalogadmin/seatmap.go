@@ -15,9 +15,12 @@ import (
 
 // Seat map JSON, format "seatmap/v1" (docs/superpowers/specs/dticket/seatmap-v1.schema.json). Staff upload one
 // per venue; there is no visual editor. A row is either shorthand ({label, count, start?, x?, y?, dx?}: seats
-// start..start+count-1, seat i at x + i*dx, y) or explicit ({label, seats: [{number, x?, y?, obstructed?}]}).
-// ParseSeatMap normalises every row to explicit seats, which is also the export format, so an exported map
-// uploads back unchanged.
+// start..start+count-1, aisleAfter?}: seat i at x + pos*dx, y) or explicit ({label, seats: [{number, pos?, x?, y?,
+// obstructed?}]}). pos is the physical position in the row (pos_in_row): seats next to each other differ by 1,
+// across an aisle by ≥ 2, so best available never sells a "contiguous" block across an aisle (01 §3.7). It
+// defaults to the seat's index; a shorthand row's aisleAfter lists the seat numbers after which pos jumps by 2.
+// ParseSeatMap normalises every row to explicit seats with Pos set only where it differs from the index, which
+// is also the export format, so an exported map uploads back unchanged.
 
 const (
 	SeatMapFormat   = "seatmap/v1"
@@ -26,6 +29,7 @@ const (
 	maxSeats        = 50_000
 	maxIssues       = 100
 	maxPriority     = 1000 // rank = priority * 1e6 + … must fit int4 (01 §2.3)
+	maxPos          = 10_000
 )
 
 var (
@@ -57,9 +61,18 @@ type SeatMapRow struct {
 
 type SeatMapSeat struct {
 	Number     string   `json:"number"`
+	Pos        *int     `json:"pos,omitempty"` // nil = the seat's index in the row
 	X          *float64 `json:"x,omitempty"`
 	Y          *float64 `json:"y,omitempty"`
 	Obstructed bool     `json:"obstructed,omitempty"`
+}
+
+// PosOf is the pos_in_row of seat i.
+func (r SeatMapRow) PosOf(i int) int {
+	if p := r.Seats[i].Pos; p != nil {
+		return *p
+	}
+	return i
 }
 
 // SeatCount is the number of seats in the map.
@@ -124,11 +137,22 @@ func join(path, key string) string {
 // text: a plain string (no control characters) of 1..max runes.
 func (p *smParser) text(path string, v any, max int) (string, bool) {
 	s, ok := v.(string)
-	if !ok || !platform.PlainText(s) || utf8.RuneCountInString(s) < 1 || utf8.RuneCountInString(s) > max {
+	if !ok || !platform.PlainText(s) || hasBidiControl(s) || utf8.RuneCountInString(s) < 1 || utf8.RuneCountInString(s) > max {
 		p.bad(path, "1..%d plain characters", max)
 		return "", false
 	}
 	return s, true
+}
+
+// hasBidiControl: bidi embedding/override (U+202A–U+202E) and isolate (U+2066–U+2069) characters can make a
+// label display as something else ("Trojan Source"); refused in every name, label and number.
+func hasBidiControl(s string) bool {
+	for _, r := range s {
+		if (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *smParser) integer(path string, v any, min, max int64) (int, bool) {
@@ -302,7 +326,7 @@ func (p *smParser) row(path string, v any) (SeatMapRow, bool) {
 		return r, false
 	}
 	if hasCount {
-		p.object(path, v, "label", "count", "start", "x", "y", "dx")
+		p.object(path, v, "label", "count", "start", "x", "y", "dx", "aisleAfter")
 	} else {
 		p.object(path, v, "label", "seats")
 	}
@@ -349,13 +373,43 @@ func (p *smParser) row(path string, v any) (SeatMapRow, bool) {
 		if p.seats > maxSeats {
 			return r, false
 		}
+		aisles := map[string]bool{}
+		if av, ok := m["aisleAfter"]; ok {
+			arr, isArr := av.([]any)
+			if !isArr {
+				p.bad(path+".aisleAfter", "must be an array of seat numbers")
+				return r, false
+			}
+			for k, a := range arr {
+				n, isStr := a.(string)
+				i, err := strconv.Atoi(n)
+				if !isStr || err != nil || strconv.Itoa(i) != n || i < start || i >= start+count-1 || aisles[n] {
+					p.bad(fmt.Sprintf("%s.aisleAfter[%d]", path, k), "must be a seat number of the row, not the last, once")
+					return r, false
+				}
+				aisles[n] = true
+			}
+		}
+		if count+len(aisles)-1 > maxPos {
+			p.bad(path, "pos beyond %d", maxPos)
+			return r, false
+		}
 		r.Seats = make([]SeatMapSeat, count)
+		pos := 0
 		for i := range r.Seats {
 			r.Seats[i].Number = strconv.Itoa(start + i)
+			if pos != i {
+				pi := pos
+				r.Seats[i].Pos = &pi
+			}
 			if placed {
-				sx, sy := x+float64(i)*dx, y
+				sx, sy := x+float64(pos)*dx, y
 				r.Seats[i].X, r.Seats[i].Y = &sx, &sy
 				p.inside(fmt.Sprintf("%s.seats[%d]", path, i), sx, sy)
+			}
+			pos++
+			if aisles[r.Seats[i].Number] {
+				pos++
 			}
 		}
 		return r, true
@@ -370,13 +424,28 @@ func (p *smParser) row(path string, v any) (SeatMapRow, bool) {
 		return r, false
 	}
 	nums := map[string]bool{}
+	prev := -1
 	for i, sv := range arr {
 		sp := fmt.Sprintf("%s.seats[%d]", path, i)
-		sm, ok := p.object(sp, sv, "number", "x", "y", "obstructed")
+		sm, ok := p.object(sp, sv, "number", "pos", "x", "y", "obstructed")
 		if !ok {
 			continue
 		}
 		var s SeatMapSeat
+		pos := i
+		if pv, has := sm["pos"]; has {
+			if n, ok := p.integer(sp+".pos", pv, 0, maxPos); ok {
+				pos = n
+			}
+		}
+		if pos <= prev {
+			p.bad(sp+".pos", "must be greater than the previous seat's (%d)", prev)
+		}
+		prev = pos
+		if pos != i {
+			pi := pos
+			s.Pos = &pi
+		}
 		s.Number, ok = p.text(sp+".number", sm["number"], 10)
 		if ok && nums[s.Number] {
 			p.bad(sp+".number", "duplicate %q", s.Number)

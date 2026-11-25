@@ -25,24 +25,20 @@ type ttInfo struct {
 // CreateHold holds tickets for one order (01 §3.4): GA items (steps 1–3), explicit seats (step 4a), SEATED items
 // without seats as best available (step 4b, §3.7), outbox (step 5).
 //
-// It runs inside SAVEPOINT inv_create_hold: on any error every change it made (quota, hold, GA counters, seats)
-// is rolled back to that savepoint, so a refusal never leaves part of a hold behind even if the caller kept
-// using the tx. Orders still rolls its whole tx back on error (that is the contract); a PostgreSQL error such
-// as 40P01 / 55P03 is returned as is (wrapped for ErrBusy) so pgerr.TxRetry can retry.
+// On error the caller rolls its tx back (orders does; that is the contract). A request with seats (explicit or
+// best available) also runs its writes inside SAVEPOINT inv_create_hold and rolls back to it on any error, so a
+// lost seat race never leaves part of a hold (quota, GA counters, other seats) behind even in a tx that is kept;
+// the GA-only path skips the savepoint (no extra round trips on the flash-sale hot path). A PostgreSQL error
+// such as 40P01 / 55P03 is returned as is (wrapped for ErrBusy) so pgerr.TxRetry can retry.
 func CreateHold(ctx context.Context, tx pgx.Tx, r HoldRequest) (Hold, error) {
-	var h Hold
-	_, err := savepoint(ctx, tx, "inv_create_hold", func() (bool, error) {
-		var err error
-		h, err = createHold(ctx, tx, r)
-		return err == nil, err
-	})
+	h, err := createHold(ctx, tx, r)
 	if err != nil {
 		return Hold{}, mapErr(err, true)
 	}
 	return h, nil
 }
 
-func createHold(ctx context.Context, tx pgx.Tx, r HoldRequest) (Hold, error) {
+func createHold(ctx context.Context, tx pgx.Tx, r HoldRequest) (_ Hold, err error) {
 	if r.TTL <= 0 || r.Limit <= 0 {
 		return Hold{}, fmt.Errorf("inventory: CreateHold needs TTL > 0 and Limit > 0 (got %v, %d)", r.TTL, r.Limit)
 	}
@@ -94,6 +90,24 @@ func createHold(ctx context.Context, tx pgx.Tx, r HoldRequest) (Hold, error) {
 		}
 		lineQty[id] = q
 		total += q
+	}
+
+	if len(seatIDs) > 0 || hasSeated(tts, qty) {
+		// Every statement so far only read; from here on writes, undone together on error.
+		if _, err := tx.Exec(ctx, `SAVEPOINT inv_create_hold`); err != nil {
+			return Hold{}, err
+		}
+		defer func() {
+			if err != nil {
+				if _, rb := tx.Exec(ctx, `ROLLBACK TO SAVEPOINT inv_create_hold`); rb != nil {
+					err = errors.Join(err, rb)
+				}
+				return
+			}
+			if _, rel := tx.Exec(ctx, `RELEASE SAVEPOINT inv_create_hold`); rel != nil {
+				err = rel
+			}
+		}()
 	}
 
 	if total > r.Limit { // a brand-new quota row would skip the ON CONFLICT guard
@@ -223,6 +237,16 @@ func createHold(ctx context.Context, tx pgx.Tx, r HoldRequest) (Hold, error) {
 		return Hold{}, err
 	}
 	return h, nil
+}
+
+// hasSeated: some item asks for best-available seats.
+func hasSeated(tts map[string]ttInfo, qty map[string]int) bool {
+	for id, q := range qty {
+		if q > 0 && tts[id].Mode == "SEATED" {
+			return true
+		}
+	}
+	return false
 }
 
 // unionSorted returns the keys of a and b, sorted ascending (lock order).

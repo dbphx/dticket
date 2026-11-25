@@ -821,6 +821,15 @@ Tiền (`price`, `minPrice`) là **string số nguyên** (`Money`, vd `"1500000"
 | `SEATS_IN_USE` | 409 | materialize lại / đổi venue khi đã có held/sold |
 | `INVALID_STATE_TRANSITION` | 409 | chuyển trạng thái event/show không hợp lệ |
 | `IMPORT_VALIDATION_FAILED` | 422 | `details.errors[] {line, code, message}` |
+| `VENUE_NOT_FOUND` | 404 | admin: địa điểm không tồn tại |
+| `PAYLOAD_TOO_LARGE` | 413 | admin: tệp sơ đồ ghế > 2 MB; `details.maxBytes` |
+| `SEATMAP_INVALID` | 422 | admin: tệp `seatmap/v1` sai; `details.issues[]` (`"path: message"`) |
+| `SEATMAP_IN_USE` | 409 | admin: thay sơ đồ khi một suất tại địa điểm có ghế held/sold; `details.seats` |
+| `SEATMAP_MISSING` | 422 / 404 | admin: materialize khi địa điểm chưa có ghế (422); GET sơ đồ khi chưa có (404) |
+| `TICKET_TYPE_NOT_SEATED` | 422 | admin: gán ghế cho loại vé không phải SEATED; `details.mode` |
+| `TICKET_TYPE_NOT_ACTIVE` | 409 | admin: gán ghế cho loại vé không ACTIVE/PAUSED; `details.status` |
+| `TICKET_TYPE_IN_USE` | 409 | admin: xoá loại vé đã có giữ/bán, đã mở bán, hoặc còn ghế/đơn tham chiếu |
+| `EVENT_NOT_DRAFT` | 409 | admin: materialize ghế khi sự kiện không còn DRAFT; `details.status` |
 
 ---
 

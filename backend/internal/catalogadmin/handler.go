@@ -892,6 +892,9 @@ func (m *Module) deleteTT(ctx context.Context, r *http.Request, staff string, b 
 			return fail(409, "TICKET_TYPE_IN_USE", "Pause the ticket type instead: the sale has opened.", map[string]any{"eventStatus": evStatus})
 		}
 		tag, err := t.Exec(ctx, `DELETE FROM ticket_type WHERE id = $1 AND held_count = 0 AND sold_count = 0`, id)
+		if isFK(err) { // seats of the show are assigned to it (show_seat), or orders refer to it
+			return fail(409, "TICKET_TYPE_IN_USE", "Seats or orders refer to this ticket type.", nil)
+		}
 		if err != nil {
 			return err
 		}

@@ -186,10 +186,11 @@ type SeatMapView struct {
 	Seats    []PublicSeat  `json:"seats"`
 }
 
-// ShowSeats returns the show's materialized seats (the show's snapshot, 01 §2.3) with the sections they are in.
+// ShowSeats returns the show's materialized seats with the sections they are in, all from the show's own
+// snapshot (show_seat, show_section, show.seatmap_view_box; 01 §2.3): a later seat map import does not change it.
 func (r *Repo) ShowSeats(ctx context.Context, showID string) (*SeatMapView, error) {
 	v := SeatMapView{Sections: []SeatSection{}, Seats: []PublicSeat{}}
-	err := r.pool.QueryRow(ctx, `SELECT v.seatmap_view_box FROM show s JOIN event e ON e.id = s.event_id JOIN venue v ON v.id = s.venue_id
+	err := r.pool.QueryRow(ctx, `SELECT s.seatmap_view_box FROM show s JOIN event e ON e.id = s.event_id
     WHERE s.id = $1 AND e.status <> 'DRAFT'`, showID).Scan(&v.ViewBox)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrShowNotFound
@@ -197,8 +198,8 @@ func (r *Repo) ShowSeats(ctx context.Context, showID string) (*SeatMapView, erro
 	if err != nil {
 		return nil, err
 	}
-	rows, err := r.pool.Query(ctx, `SELECT vs.id::text, vs.code, vs.name, vs.geometry, vs.color FROM venue_section vs
-    WHERE vs.id IN (SELECT DISTINCT section_id FROM show_seat WHERE show_id = $1) ORDER BY vs.sort_order, vs.code`, showID)
+	rows, err := r.pool.Query(ctx, `SELECT section_id::text, code, name, geometry, color FROM show_section
+    WHERE show_id = $1 ORDER BY sort_order, code`, showID)
 	if err != nil {
 		return nil, err
 	}

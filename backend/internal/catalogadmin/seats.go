@@ -99,12 +99,12 @@ func replaceSeatMap(ctx context.Context, t pgx.Tx, venueID string, sm SeatMap) (
 			return 0, err
 		}
 		for ri, row := range sec.Rows {
-			for pi, s := range row.Seats {
+			for i, s := range row.Seats {
 				attrs := []byte(`{}`)
 				if s.Obstructed {
 					attrs = []byte(`{"obstructed":true}`)
 				}
-				rows = append(rows, []any{venueID, secID, row.Label, s.Number, ri, pi, string(attrs), s.X, s.Y})
+				rows = append(rows, []any{venueID, secID, row.Label, s.Number, ri, row.PosOf(i), string(attrs), s.X, s.Y})
 			}
 		}
 	}
@@ -139,7 +139,7 @@ func exportSeatMap(ctx context.Context, db pgxQ, venueID string) (SeatMap, error
 		return sm, err
 	}
 	rows, err := db.Query(ctx, `SELECT vs.id::text, vs.code, vs.name, vs.priority, vs.sort_order, vs.geometry, vs.color,
-       s.row_label, s.seat_number, s.x::float8, s.y::float8, coalesce((s.attributes->>'obstructed')::bool, false)
+       s.row_label, s.seat_number, s.pos_in_row, s.x::float8, s.y::float8, coalesce((s.attributes->>'obstructed')::bool, false)
      FROM seat s JOIN venue_section vs ON vs.id = s.section_id
      WHERE s.venue_id = $1 AND NOT s.is_deleted
      ORDER BY vs.sort_order, vs.code, s.row_order, s.pos_in_row`, venueID)
@@ -153,7 +153,8 @@ func exportSeatMap(ctx context.Context, db pgxQ, venueID string) (SeatMap, error
 		var priority, sortOrder int
 		var geometry, color *string
 		var seat SeatMapSeat
-		if err := rows.Scan(&secID, &code, &name, &priority, &sortOrder, &geometry, &color, &label, &seat.Number,
+		var pos int
+		if err := rows.Scan(&secID, &code, &name, &priority, &sortOrder, &geometry, &color, &label, &seat.Number, &pos,
 			&seat.X, &seat.Y, &seat.Obstructed); err != nil {
 			return sm, err
 		}
@@ -168,6 +169,9 @@ func exportSeatMap(ctx context.Context, db pgxQ, venueID string) (SeatMap, error
 			lastRow = label
 		}
 		row := &sec.Rows[len(sec.Rows)-1]
+		if pos != len(row.Seats) { // pos only where it is not the index (aisles)
+			seat.Pos = &pos
+		}
 		row.Seats = append(row.Seats, seat)
 	}
 	if err := rows.Err(); err != nil {
@@ -180,7 +184,9 @@ func exportSeatMap(ctx context.Context, db pgxQ, venueID string) (SeatMap, error
 }
 
 // materialize copies the venue's seats into the show (01 §2.3): every seat blocked/UNASSIGNED until a ticket
-// type is assigned. Allowed again while nothing is held or sold.
+// type is assigned. The drawing is snapshotted too (show.seatmap_view_box, show_section), so a later import
+// never redraws a materialized show. Only while the event is a DRAFT (409 EVENT_NOT_DRAFT) and nothing is
+// held or sold.
 func (m *Module) materialize(ctx context.Context, r *http.Request, staff string, b *in) (int, any, error) {
 	showID, err := pathID(r, errShowNotFound)
 	if err != nil {
@@ -196,8 +202,8 @@ func (m *Module) materialize(ctx context.Context, r *http.Request, staff string,
 		if err != nil {
 			return err
 		}
-		if err := editableEvent(evStatus); err != nil {
-			return err
+		if evStatus != "DRAFT" {
+			return fail(409, "EVENT_NOT_DRAFT", "Seats can only be (re)created while the event is a draft.", map[string]any{"status": evStatus})
 		}
 		if status != "SCHEDULED" {
 			return fail(409, "SHOW_NOT_EDITABLE", "Only a scheduled show gets seats.", map[string]any{"status": status})
@@ -239,8 +245,17 @@ func (m *Module) materialize(ctx context.Context, r *http.Request, staff string,
 		if err != nil {
 			return err
 		}
-		if _, err := t.Exec(ctx, `UPDATE show SET has_seating = true, seats_materialized_at = now(), updated_at = now() WHERE id = $1`,
-			showID); err != nil {
+		if _, err := t.Exec(ctx, `DELETE FROM show_section WHERE show_id = $1`, showID); err != nil {
+			return err
+		}
+		if _, err := t.Exec(ctx, `INSERT INTO show_section (show_id, section_id, code, name, geometry, color, sort_order)
+           SELECT $1, vs.id, vs.code, vs.name, vs.geometry, vs.color, vs.sort_order FROM venue_section vs
+            WHERE vs.id IN (SELECT DISTINCT section_id FROM show_seat WHERE show_id = $1)`, showID); err != nil {
+			return err
+		}
+		if _, err := t.Exec(ctx, `UPDATE show SET has_seating = true, seats_materialized_at = now(), updated_at = now(),
+             seatmap_view_box = (SELECT seatmap_view_box FROM venue WHERE id = $2)
+           WHERE id = $1`, showID, venueID); err != nil {
 			return err
 		}
 		out = map[string]any{"seats": tag.RowsAffected(), "seatmapVersion": version}
@@ -304,12 +319,15 @@ func (m *Module) assignSeats(ctx context.Context, r *http.Request, staff string,
 	}
 	var out map[string]any
 	err = m.repo.tx(ctx, func(t pgx.Tx) error {
-		_, evStatus, _, err := lockShow(ctx, t, showID)
+		_, evStatus, status, err := lockShow(ctx, t, showID)
 		if err != nil {
 			return err
 		}
 		if err := editableEvent(evStatus); err != nil {
 			return err
+		}
+		if status != "SCHEDULED" {
+			return fail(409, "SHOW_NOT_EDITABLE", "Seats of a cancelled or ended show cannot change.", map[string]any{"status": status})
 		}
 		var matched int
 		var updated int64
@@ -327,8 +345,8 @@ func (m *Module) assignSeats(ctx context.Context, r *http.Request, staff string,
 			}
 			updated = tag.RowsAffected()
 		} else {
-			var ttShow, mode string
-			err := t.QueryRow(ctx, `SELECT show_id::text, mode::text FROM ticket_type WHERE id = $1`, *ttID).Scan(&ttShow, &mode)
+			var ttShow, mode, ttStatus string
+			err := t.QueryRow(ctx, `SELECT show_id::text, mode::text, status FROM ticket_type WHERE id = $1`, *ttID).Scan(&ttShow, &mode, &ttStatus)
 			if errors.Is(err, pgx.ErrNoRows) || err == nil && ttShow != showID {
 				return errTTNotFound
 			}
@@ -337,6 +355,9 @@ func (m *Module) assignSeats(ctx context.Context, r *http.Request, staff string,
 			}
 			if mode != "SEATED" {
 				return fail(422, "TICKET_TYPE_NOT_SEATED", "Seats take a SEATED ticket type.", map[string]any{"mode": mode})
+			}
+			if ttStatus != "ACTIVE" && ttStatus != "PAUSED" {
+				return fail(409, "TICKET_TYPE_NOT_ACTIVE", "Seats take an active or paused ticket type.", map[string]any{"status": ttStatus})
 			}
 			const sel = `FROM show_seat ss LEFT JOIN venue_section vs ON vs.id = ss.section_id
               WHERE ss.show_id = $1 AND (vs.code = ANY($2::text[]) OR ss.id = ANY($3::uuid[]))`

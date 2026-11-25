@@ -81,3 +81,18 @@ describe('seat map preview', () => {
     expect(circles[1]!.querySelector('title')!.textContent).toBe('A · A-2');
   });
 });
+
+describe('non-JSON error bodies', () => {
+  it('turns an nginx HTML 413 into a Vietnamese message', async () => {
+    const { errorMessage } = await import('../src/format.js');
+    const f = vi.fn()
+      .mockResolvedValueOnce(new Response('<html><body><h1>413 Request Entity Too Large</h1></body></html>', { status: 413, headers: { 'content-type': 'text/html' } }))
+      .mockResolvedValueOnce(new Response('<html>502 Bad Gateway</html>', { status: 502, headers: { 'content-type': 'text/html' } }));
+    const api = new AdminApi({ storage: memStorage(), fetch: f as unknown as typeof fetch });
+    const up = seatMapUploader(api, 'v1', vi.fn());
+    await up.load(file);
+    expect(up.el.textContent).toContain('quá lớn');
+    const e = await api.call('GET', '/v1/admin/events').catch((x: unknown) => x);
+    expect(errorMessage(e)).toBe('Máy chủ đang gặp sự cố (lỗi 502), thử lại sau.');
+  });
+});

@@ -606,3 +606,110 @@ func TestConcurrentBestAvailable(t *testing.T) {
 	requireNoViolations(t, pool)
 	t.Logf("%d of 60 got a pair", len(won))
 }
+
+// seedRow materialises one section "A" with one row "A" whose seats (numbers 1..n) sit at the given
+// pos_in_row values: a jump ≥ 2 is an aisle.
+func seedRow(t *testing.T, pool *pgxpool.Pool, s seeded, positions ...int) seatGrid {
+	t.Helper()
+	ctx := context.Background()
+	grid := seatGrid{}
+	var venue, sec string
+	require.NoError(t, pool.QueryRow(ctx, `SELECT venue_id::text FROM show WHERE id = $1`, s.ShowID).Scan(&venue))
+	require.NoError(t, pool.QueryRow(ctx, `INSERT INTO venue_section (venue_id, code, name, priority) VALUES ($1, 'A', 'A', 0)
+      RETURNING id::text`, venue).Scan(&sec))
+	center := float64(positions[0]+positions[len(positions)-1]) / 2
+	for i, p := range positions {
+		var seat, ss string
+		require.NoError(t, pool.QueryRow(ctx, `INSERT INTO seat (venue_id, section_id, row_label, seat_number, row_order, pos_in_row)
+          VALUES ($1, $2, 'A', $3, 0, $4) RETURNING id::text`, venue, sec, fmt.Sprint(i+1), p).Scan(&seat))
+		d := float64(p) - center
+		if d < 0 {
+			d = -d
+		}
+		require.NoError(t, pool.QueryRow(ctx, `INSERT INTO show_seat (show_id, seat_id, idx, section_id, row_label, seat_number,
+            row_order, pos_in_row, rank, ticket_type_id, status)
+          VALUES ($1, $2, $3, $4, 'A', $5, 0, $6, $7, $8, 'available') RETURNING id::text`,
+			s.ShowID, seat, i, sec, fmt.Sprint(i+1), p, int(d+0.5)*2, s.SeatedID).Scan(&ss))
+		grid[fmt.Sprintf("A/A-%d", i+1)] = ss
+	}
+	return grid
+}
+
+// T12 (01 §3.7): a run never crosses an aisle. Row A: seats 1-4 at pos 0-3, aisle, seats 5-8 at pos 5-8.
+func TestBestAvailableAisle(t *testing.T) {
+	ctx, pool := setup(t)
+	s := seedShow(t, pool, showOpts{Seated: true})
+	g := seedRow(t, pool, s, 0, 1, 2, 3, 5, 6, 7, 8)
+	ba := func(qty int) (Hold, error) {
+		return hold(ctx, pool, HoldRequest{OrderID: newID(), ShowID: s.ShowID, CustomerID: newID(),
+			Items: []Item{{TicketTypeID: s.SeatedID, Qty: qty}}, TTL: 10 * time.Minute, Limit: 10})
+	}
+	_, err := pool.Exec(ctx, `UPDATE show_seat SET status = 'blocked', block_reason = 'KILL' WHERE id = ANY($1::uuid[])`, g.ids("A/A-1", "A/A-8"))
+	require.NoError(t, err)
+	// free: 2,3,4 | aisle | 5,6,7 — six seats in a row, but no four together
+	_, err = ba(4)
+	ie := requireCode(t, err, "SEATS_NOT_AVAILABLE_TOGETHER")
+	require.Equal(t, 3, ie.Details["maxTogether"])
+
+	_, err = pool.Exec(ctx, `UPDATE show_seat SET status = 'available', block_reason = NULL WHERE id = $1`, g["A/A-8"])
+	require.NoError(t, err)
+	h, err := ba(4)
+	require.NoError(t, err)
+	require.Equal(t, []string{"A/A-5", "A/A-6", "A/A-7", "A/A-8"}, heldKeys(g, h), "the same-side run")
+	requireNoViolations(t, pool)
+}
+
+// M8: when the only seats left are locked by another transaction (a buyer mid-hold, who may still roll
+// back), best available answers SEATS_NOT_AVAILABLE_TOGETHER, not SOLD_OUT.
+func TestBestAvailableLockedIsNotSoldOut(t *testing.T) {
+	ctx, pool := setup(t)
+	s := seedShow(t, pool, showOpts{Seated: true})
+	g := seedRow(t, pool, s, 0, 1)
+	locker, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = locker.Rollback(ctx) }()
+	_, err = locker.Exec(ctx, `SELECT 1 FROM show_seat WHERE id = ANY($1::uuid[]) FOR UPDATE`, g.ids("A/A-1", "A/A-2"))
+	require.NoError(t, err)
+	_, err = hold(ctx, pool, HoldRequest{OrderID: newID(), ShowID: s.ShowID, CustomerID: newID(),
+		Items: []Item{{TicketTypeID: s.SeatedID, Qty: 1}}, TTL: 10 * time.Minute, Limit: 10})
+	ie := requireCode(t, err, "SEATS_NOT_AVAILABLE_TOGETHER")
+	require.Equal(t, 0, ie.Details["maxTogether"])
+	require.NoError(t, locker.Rollback(ctx))
+	_, err = hold(ctx, pool, HoldRequest{OrderID: newID(), ShowID: s.ShowID, CustomerID: newID(),
+		Items: []Item{{TicketTypeID: s.SeatedID, Qty: 1}}, TTL: 10 * time.Minute, Limit: 10})
+	require.NoError(t, err, "unlocked again")
+}
+
+// M1: a GA-only hold opens no savepoint (one fewer round trip each way on the hot path); a seat request does.
+func TestCreateHoldSavepointOnlyForSeats(t *testing.T) {
+	ctx, pool := setup(t)
+	s := seedShow(t, pool, showOpts{Capacity: 10, Seated: true})
+	g := seedRow(t, pool, s, 0, 1)
+	// a failing GA-only hold leaves its quota row in the tx (the caller rolls back): no savepoint undid it
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback(ctx) }()
+	cust := newID()
+	r := holdReq(s, cust, 10, 20)
+	_, err = pool.Exec(ctx, `UPDATE ticket_type SET capacity = 5 WHERE id = $1`, s.TTID)
+	require.NoError(t, err)
+	_, err = CreateHold(ctx, tx, r)
+	requireCode(t, err, "INSUFFICIENT_QUANTITY")
+	var held int
+	require.NoError(t, tx.QueryRow(ctx, `SELECT held_qty FROM customer_show_quota WHERE customer_id = $1`, cust).Scan(&held))
+	require.Equal(t, 10, held, "GA-only: no savepoint, the caller's rollback undoes it")
+	require.NoError(t, tx.Rollback(ctx))
+
+	// with a seat, the same failure leaves nothing behind in the tx
+	tx, err = pool.Begin(ctx)
+	require.NoError(t, err)
+	cust = newID()
+	r = holdReq(s, cust, 9, 20)
+	r.SeatIDs = []string{g["A/A-1"]}
+	_, err = CreateHold(ctx, tx, r)
+	requireCode(t, err, "INSUFFICIENT_QUANTITY")
+	var n int
+	require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM customer_show_quota WHERE customer_id = $1`, cust).Scan(&n))
+	require.Zero(t, n, "rolled back to the savepoint")
+	require.NoError(t, tx.Rollback(ctx))
+}

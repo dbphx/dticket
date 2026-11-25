@@ -11,8 +11,20 @@ ALTER TABLE venue_section
   ADD CONSTRAINT venue_section_venue_code_key UNIQUE (venue_id, code);
 
 ALTER TABLE seat ADD COLUMN x numeric, ADD COLUMN y numeric;
--- show_seat is the show's snapshot of the venue seats (01 §2.3): it keeps the coordinates too.
+-- show_seat is the show's snapshot of the venue seats (01 §2.3): it keeps the coordinates too, and the drawing
+-- (view box, section outlines) is snapshotted with it, so a later import does not redraw a materialized show.
 ALTER TABLE show_seat ADD COLUMN x numeric, ADD COLUMN y numeric;
+ALTER TABLE show ADD COLUMN seatmap_view_box int[] CHECK (seatmap_view_box IS NULL OR cardinality(seatmap_view_box) = 4);
+CREATE TABLE show_section (
+  show_id    uuid NOT NULL REFERENCES show(id),
+  section_id uuid NOT NULL,
+  code       text,
+  name       text NOT NULL,
+  geometry   text,
+  color      text,
+  sort_order int  NOT NULL DEFAULT 0,
+  PRIMARY KEY (show_id, section_id)
+);
 
 -- A replaced seat map soft-deletes the seats that shows still reference; a new map may reuse their labels.
 ALTER TABLE seat

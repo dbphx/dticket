@@ -7,14 +7,15 @@
       "geometry": "M0 0H400V300H0Z", "color": "#3b82f6",
       "rows": [
         { "label": "A", "count": 20, "start": 1, "x": 100, "y": 50, "dx": 18 },
-        { "label": "B", "seats": [ { "number": "1", "x": 100, "y": 80 }, { "number": "2", "x": 118, "y": 80, "obstructed": true } ] }
+        { "label": "B", "seats": [ { "number": "1", "x": 100, "y": 80 }, { "number": "2", "x": 118, "y": 80, "obstructed": true },
+                  { "number": "3", "pos": 3, "x": 154, "y": 80 } ] }
       ]
     },
     {
       "code": "B", "name": "Khu B", "priority": 1, "sortOrder": 1,
       "geometry": "M500 0H900V300H500Z", "color": "#22c55e",
       "rows": [
-        { "label": "A", "count": 10 },
+        { "label": "A", "count": 10, "aisleAfter": ["5"] },
         { "label": "B", "count": 10, "start": 11 }
       ]
     }

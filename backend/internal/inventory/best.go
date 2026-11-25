@@ -127,7 +127,9 @@ func bestAvailable(ctx context.Context, tx pgx.Tx, showID, holdID, ttID string, 
 	if err := tx.QueryRow(ctx, maxTogetherSQL, showID, ttID, lost).Scan(&maxTogether, &remaining); err != nil {
 		return nil, err
 	}
-	if remaining == 0 {
+	// SOLD_OUT only when nothing is left at all: seats our attempts found locked by another tx may still come
+	// back (that buyer can roll back), so with any of those the answer stays "not together".
+	if remaining == 0 && len(bad) == 0 {
 		return nil, soldOut()
 	}
 	return nil, newErr(409, "SEATS_NOT_AVAILABLE_TOGETHER", map[string]any{"maxTogether": maxTogether})

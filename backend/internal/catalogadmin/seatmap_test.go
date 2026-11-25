@@ -18,7 +18,7 @@ func TestParseSeatMapShorthandAndExplicit(t *testing.T) {
 	require.Equal(t, "seatmap/v1", m.Format)
 	require.Equal(t, []int{0, 0, 2000, 1500}, m.ViewBox)
 	require.Len(t, m.Sections, 2)
-	require.Equal(t, 42, m.SeatCount())
+	require.Equal(t, 43, m.SeatCount())
 
 	a := m.Sections[0]
 	require.Equal(t, "A", a.Code)
@@ -40,10 +40,16 @@ func TestParseSeatMapShorthandAndExplicit(t *testing.T) {
 	require.Equal(t, []string{"1", "2"}, []string{rowB.Seats[0].Number, rowB.Seats[1].Number})
 	require.Equal(t, 118.0, *rowB.Seats[1].X)
 	require.True(t, rowB.Seats[1].Obstructed)
+	require.Equal(t, []int{0, 1, 3}, []int{rowB.PosOf(0), rowB.PosOf(1), rowB.PosOf(2)}, "explicit pos: an aisle before seat 3")
+	require.Nil(t, rowB.Seats[1].Pos, "pos only where it differs from the index")
 
 	b2 := m.Sections[1]
 	require.Equal(t, 1, b2.SortOrder)
 	require.Nil(t, b2.Rows[0].Seats[0].X, "no coordinates in the shorthand")
+	aisle := b2.Rows[0]
+	require.Equal(t, 4, aisle.PosOf(4), "seat 5")
+	require.Equal(t, 6, aisle.PosOf(5), "seat 6: pos jumps by 2 after aisleAfter 5")
+	require.Equal(t, 10, aisle.PosOf(9), "seat 10")
 	require.Equal(t, "11", b2.Rows[1].Seats[0].Number, "start")
 	require.Equal(t, "20", b2.Rows[1].Seats[9].Number)
 
@@ -117,6 +123,19 @@ func TestParseSeatMapRejects(t *testing.T) {
 		{"row with count and seats", mapWith(func(_, sec map[string]any) {
 			sec["rows"] = []any{map[string]any{"label": "A", "count": 2, "seats": []any{map[string]any{"number": "1"}}}}
 		}), "sections[0].rows[0]: either count or seats"},
+		{"pos not increasing", mapWith(func(_, sec map[string]any) {
+			sec["rows"] = []any{map[string]any{"label": "A", "seats": []any{map[string]any{"number": "1", "pos": 3}, map[string]any{"number": "2", "pos": 3}}}}
+		}), "sections[0].rows[0].seats[1].pos: must be greater"},
+		{"pos out of range", mapWith(func(_, sec map[string]any) {
+			sec["rows"] = []any{map[string]any{"label": "A", "seats": []any{map[string]any{"number": "1", "pos": 10001}}}}
+		}), "sections[0].rows[0].seats[0].pos: must be an integer in 0..10000"},
+		{"aisle after an unknown seat", mapWith(func(_, sec map[string]any) {
+			sec["rows"] = []any{map[string]any{"label": "A", "count": 4, "aisleAfter": []any{"9"}}}
+		}), "sections[0].rows[0].aisleAfter[0]: must be a seat number of the row"},
+		{"bidi override in a name", mapWith(func(_, sec map[string]any) { sec["name"] = "Khu ‮A" }), "sections[0].name: 1..80 plain characters"},
+		{"bidi isolate in a seat number", mapWith(func(_, sec map[string]any) {
+			sec["rows"] = []any{map[string]any{"label": "A", "seats": []any{map[string]any{"number": "1⁦"}}}}
+		}), "sections[0].rows[0].seats[0].number: 1..10 plain characters"},
 		{"no sections", mapWith(func(m, _ map[string]any) { m["sections"] = []any{} }), "sections: 1..50 sections"},
 	}
 	for _, c := range cases {

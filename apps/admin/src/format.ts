@@ -109,5 +109,12 @@ export function errorMessage(e: unknown): string {
       return issues.length ? `Dữ liệu chưa hợp lệ: ${issues.join('; ')}` : 'Dữ liệu chưa hợp lệ.';
     }
   }
-  return MESSAGES[e.code] ?? `Lỗi ${e.status}: ${e.code}`;
+  if (MESSAGES[e.code]) return MESSAGES[e.code]!;
+  // no JSON error body: an nginx page (413 above its body limit, 502/504 while the api restarts)
+  if (e.code === `HTTP_${e.status}`) {
+    if (e.status === 413) return 'Tệp gửi lên quá lớn, máy chủ từ chối (tối đa 2 MB cho sơ đồ ghế).';
+    if (e.status >= 500) return `Máy chủ đang gặp sự cố (lỗi ${e.status}), thử lại sau.`;
+    return `Máy chủ từ chối yêu cầu (lỗi ${e.status}).`;
+  }
+  return `Lỗi ${e.status}: ${e.code}`;
 }

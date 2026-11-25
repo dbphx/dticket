@@ -342,12 +342,12 @@ function showCard(ev: EventView, s: Show, reload: () => void, final: boolean): H
     h('table', { class: 'grid' },
       h('thead', {}, h('tr', {}, ...['Mã', 'Tên', 'Giá', 'Sức chứa', 'Giữ', 'Đã bán', 'Còn', 'Trạng thái', ''].map((x) => h('th', {}, x)))),
       h('tbody', {}, ...rows, editable ? addTicketRow(s, reload) : null)),
-    editable ? seatsPanel(s) : null,
+    editable ? seatsPanel(s, ev.status === 'DRAFT') : null,
   );
 }
 
 /** Seats of a show: copy the venue's seat map into the show, then price seats by section (spec 01 §2.3–§2.4). */
-function seatsPanel(s: Show): HTMLElement {
+function seatsPanel(s: Show, draft: boolean): HTMLElement {
   const seated = s.ticketTypes.filter((t) => t.mode === 'SEATED');
   const materialize = h('button', { type: 'button', class: 'secondary', onclick: async () => {
     if (!confirm('Tạo (lại) ghế cho suất từ sơ đồ hiện tại của địa điểm? Ghế đã gán loại vé sẽ phải gán lại.')) return;
@@ -369,7 +369,7 @@ function seatsPanel(s: Show): HTMLElement {
   });
   return h('div', { class: 'seats-panel' },
     h('h4', {}, 'Ghế ngồi'),
-    h('div', { class: 'row' }, materialize,
+    h('div', { class: 'row' }, draft ? materialize : h('span', { class: 'muted small' }, 'Chỉ tạo lại ghế được khi sự kiện còn là bản nháp.'),
       h('a', { class: 'small', href: `#/venues/${s.venueId}` }, `Sơ đồ ghế của ${s.venueName}`)),
     seated.length ? assign : h('p', { class: 'muted small' }, 'Thêm loại vé "Chọn ghế" để gán cho các khu.'));
 }
