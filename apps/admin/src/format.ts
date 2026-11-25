@@ -63,6 +63,8 @@ const MISSING: Record<string, string> = {
   SCHEDULED_SHOW: 'ít nhất một suất diễn',
   ACTIVE_TICKET_TYPE: 'ít nhất một loại vé đang bán',
   SALE_OPENS_AT: 'giờ mở bán',
+  SEATS_NOT_MATERIALIZED: 'tạo ghế cho suất có loại vé chọn ghế',
+  SEATS_UNASSIGNED: 'gán loại vé (hoặc chặn) cho mọi ghế',
 };
 
 const MESSAGES: Record<string, string> = {
@@ -79,6 +81,12 @@ const MESSAGES: Record<string, string> = {
   TICKET_TYPE_IN_USE: 'Loại vé đã có người giữ/mua hoặc đã mở bán: hãy tạm dừng thay vì xoá.',
   UNSUPPORTED_MEDIA_TYPE: 'Yêu cầu không hợp lệ.',
   BUSY: 'Hệ thống đang bận, thử lại sau giây lát.',
+  VENUE_NOT_FOUND: 'Không tìm thấy địa điểm.',
+  PAYLOAD_TOO_LARGE: 'Tệp sơ đồ ghế lớn hơn 2 MB.',
+  SEATMAP_IN_USE: 'Đã có ghế đang giữ hoặc đã bán ở một suất tại địa điểm này: không thay sơ đồ được.',
+  SEATMAP_MISSING: 'Địa điểm chưa có sơ đồ ghế: tải sơ đồ (JSON) lên trước.',
+  SEATS_IN_USE: 'Suất đã có ghế đang giữ hoặc đã bán: không tạo lại ghế được.',
+  TICKET_TYPE_NOT_SEATED: 'Chỉ gán được loại vé chọn ghế (SEATED).',
 };
 
 /** A Vietnamese explanation of an API (or network) error, with the details that matter. */
@@ -91,6 +99,10 @@ export function errorMessage(e: unknown): string {
     case 'PUBLISH_PRECONDITION': {
       const missing = Array.isArray(d.missing) ? (d.missing as string[]).map((m) => MISSING[m] ?? m) : [];
       return `Chưa xuất bản được, còn thiếu: ${missing.join(', ')}.`;
+    }
+    case 'SEATMAP_INVALID': {
+      const issues = Array.isArray(d.issues) ? (d.issues as string[]) : [];
+      return `Tệp sơ đồ ghế chưa hợp lệ (${issues.length} lỗi): ${issues.slice(0, 5).join('; ')}${issues.length > 5 ? '; …' : ''}`;
     }
     case 'VALIDATION_FAILED': {
       const issues = Array.isArray(d.issues) ? (d.issues as string[]) : [];

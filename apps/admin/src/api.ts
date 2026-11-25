@@ -47,11 +47,20 @@ export class AdminApi {
   }
 
   async call<T = unknown>(method: string, path: string, body?: unknown): Promise<T> {
+    return this.request<T>(method, path, body === undefined ? undefined : JSON.stringify(body));
+  }
+
+  /** Sends text that already is JSON (an uploaded .json file) as the body, unchanged. */
+  async sendJsonText<T = unknown>(method: string, path: string, text: string): Promise<T> {
+    return this.request<T>(method, path, text);
+  }
+
+  private async request<T>(method: string, path: string, body: string | undefined): Promise<T> {
     const headers: Record<string, string> = { accept: 'application/json' };
     const staff = this.staff();
     if (staff) headers['x-dev-staff'] = staff;
     if (body !== undefined) headers['content-type'] = 'application/json';
-    const res = await this.f(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+    const res = await this.f(path, { method, headers, body });
     if (res.status === 204) return null as T;
     let json: any = null;
     try {
