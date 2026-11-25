@@ -27,7 +27,9 @@ import (
 	"github.com/dticket/backend/internal/api"
 	"github.com/dticket/backend/internal/catalog"
 	"github.com/dticket/backend/internal/guard"
+	"github.com/dticket/backend/internal/idempotency"
 	"github.com/dticket/backend/internal/identity"
+	"github.com/dticket/backend/internal/jobs"
 	"github.com/dticket/backend/internal/orders"
 	"github.com/dticket/backend/internal/platform"
 	"github.com/dticket/backend/internal/platform/proxyaddr"
@@ -106,11 +108,17 @@ func loadEnvFiles(root string) error {
 
 // run connects PG and Redis, serves until ctx is done, then drains. ln overrides the listen address (tests).
 func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener) error {
-	pool, err := platform.NewPGPool(ctx, cfg.DatabaseURL, 10, 0)
+	pool, err := platform.NewPGPool(ctx, cfg.DatabaseURL, int32(cfg.PGMaxConns), 0)
 	if err != nil {
 		return fmt.Errorf("postgres: %w", err)
 	}
 	defer pool.Close()
+	// background workers get their own pool: they never take a request's connection (07 §2)
+	wpool, err := platform.NewPGPool(ctx, cfg.DatabaseURL, int32(cfg.WorkerPGMaxConns), 0)
+	if err != nil {
+		return fmt.Errorf("postgres (workers): %w", err)
+	}
+	defer wpool.Close()
 	rdb, err := platform.NewRedis(cfg.RedisURL)
 	if err != nil {
 		return fmt.Errorf("redis: %w", err)
@@ -157,8 +165,21 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	defer stopPublish()
 	go apihealth.NewPublisher(apihealth.PublisherOptions{Redis: rdb, Recorder: health, PodID: apihealth.PodID(host, os.Getpid()), Log: log}).Run(pctx)
 
+	// job queue + periodic tasks (07 §4.4, §6): hold.expire, the inventory sweeper, idempotency key expiry
+	runner := jobs.NewRunner(wpool, log)
+	orders.NewService(wpool, log).Register(runner)
+	idemStore := idempotency.NewStore(wpool)
+	runner.Every("idempotency.cleanup", time.Hour, func(ctx context.Context) error {
+		_, err := idemStore.DeleteExpired(ctx)
+		return err
+	})
+	wctx, stopWorkers := context.WithCancel(context.WithoutCancel(ctx))
+	workersDone := make(chan struct{})
+	go func() { _ = runner.Run(wctx); close(workersDone) }()
+	defer func() { stopWorkers(); <-workersDone }()
+
 	h := api.NewServer(api.Deps{Pool: pool, Redis: rdb, Log: log, Identity: id, Catalog: catalog.New(catalog.NewRepo(pool), log),
-		Orders: orders.New(auth, g).WithHealth(health),
+		Orders: orders.New(orders.NewService(pool, log), auth, g).WithHealth(health),
 		// staff event management; mock staff auth (X-Dev-Staff) only in dev (LoadConfig), real = 401 until spec 04
 		Admin: catalogadmin.New(catalogadmin.NewRepo(pool), staffAuth(cfg.StaffAuthMode), log)})
 	if ln == nil {

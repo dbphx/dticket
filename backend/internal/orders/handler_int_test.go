@@ -86,6 +86,9 @@ type env struct {
 	identity *keyServer // tools/mock-identity
 	queue    *keyServer // the queue's admission JWKS
 	h        http.Handler
+	svc      *Service
+	show     seededShow // the default show: GA capacity 100 000
+	blocked  sync.Map   // customer id → true: BuyerAuth answers ACCOUNT_BLOCKED
 }
 
 func startEnv(t *testing.T) *env {
@@ -107,11 +110,13 @@ func startEnv(t *testing.T) *env {
 	pool, err := platform.NewPGPool(bg, purl, 20, 3*time.Second)
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
-	return &env{
+	e := &env{
 		rdb: rdb, pool: pool,
 		identity: startKeyServer(t, "/.well-known/jwks.json", "mid-1"),
 		queue:    startKeyServer(t, "/wr/v1/.well-known/jwks.json", "wra-1"),
 	}
+	e.show = seedShow(t, pool, showOpts{Capacity: 100_000})
+	return e
 }
 
 // reset is the TS beforeEach: empty Redis and the waiting-room tables, a fresh guard and app.
@@ -124,8 +129,14 @@ func (e *env) reset(t *testing.T) {
 	tun.RedisTimeout = redisTimeout
 	g := guard.New(guard.Deps{Redis: e.rdb, Pool: e.pool, JwksURL: e.queue.url, ApiTaskCount: 1, Tuning: &tun,
 		Log: slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))})
-	auth := api.NewRemoteBuyerAuth(e.identity.url, "mock-identity", "dticket", slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn})))
-	e.h = api.NewServer(api.Deps{Orders: New(auth, g)})
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	auth := api.NewRemoteBuyerAuth(e.identity.url, "mock-identity", "dticket", log)
+	auth.SetBlocked(func(_ context.Context, cid string) (bool, error) {
+		_, ok := e.blocked.Load(cid)
+		return ok, nil
+	})
+	e.svc = NewService(e.pool, log)
+	e.h = api.NewServer(api.Deps{Orders: New(e.svc, auth, g)})
 }
 
 type cfgOpts struct {
@@ -148,10 +159,19 @@ func (e *env) seedCfg(t *testing.T, o cfgOpts) {
 
 type buyerT struct{ cid, auth string }
 
-// buyer mints a buyer token like mock-identity's POST /dev/token.
+// buyer inserts a phone-verified customer and mints its buyer token like mock-identity's POST /dev/token.
 func (e *env) buyer(t *testing.T) buyerT {
 	t.Helper()
 	cid := uuid.NewString()
+	_, err := e.pool.Exec(bg, `INSERT INTO customer (id, email, phone, phone_verified_at, full_name)
+      VALUES ($1::uuid, $1::text || '@test.local', '+84' || $1::text, now(), 'Khách thử')`, cid)
+	require.NoError(t, err)
+	return e.token(t, cid)
+}
+
+// token mints a buyer token for cid (no customer row is created).
+func (e *env) token(t *testing.T, cid string) buyerT {
+	t.Helper()
 	now := time.Now().Unix()
 	tok := e.identity.sign(t, jwt.MapClaims{
 		"phone_verified": true, "blocked": false, "account_created_at": "2024-01-01T00:00:00.000Z",
@@ -179,13 +199,15 @@ func (e *env) admitted(t *testing.T) admittedT {
 }
 
 func (e *env) do(method, url string, headers map[string]string) *httptest.ResponseRecorder {
-	var body *strings.Reader
+	body := ""
 	if method == http.MethodPost {
-		body = strings.NewReader("{}")
-	} else {
-		body = strings.NewReader("")
+		body = "{}"
 	}
-	req := httptest.NewRequest(method, url, body)
+	return e.doBody(method, url, body, headers)
+}
+
+func (e *env) doBody(method, url, body string, headers map[string]string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, url, strings.NewReader(body))
 	if method == http.MethodPost {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -197,8 +219,17 @@ func (e *env) do(method, url string, headers map[string]string) *httptest.Respon
 	return rec
 }
 
+// order posts one GA ticket of the default show with a fresh Idempotency-Key (unless headers has one).
 func (e *env) order(headers map[string]string) *httptest.ResponseRecorder {
-	return e.do(http.MethodPost, "/v1/me/orders", headers)
+	h := map[string]string{"Idempotency-Key": uuid.NewString()}
+	for k, v := range headers {
+		h[k] = v
+	}
+	return e.doBody(http.MethodPost, "/v1/me/orders", gaBody(e.show, 1), h)
+}
+
+func gaBody(s seededShow, qty int) string {
+	return fmt.Sprintf(`{"showId":%q,"items":[{"ticketTypeId":%q,"qty":%d}]}`, s.ShowID, s.TTID, qty)
 }
 
 type errBody struct {
@@ -224,13 +255,17 @@ func TestOrders(t *testing.T) {
 
 	run("GET /v1/me/orders/{id} is not gated", func(t *testing.T) {
 		e.seedCfg(t, cfgOpts{})
-		b := e.buyer(t)
-		id := uuid.NewString()
-		r := e.do(http.MethodGet, "/v1/me/orders/"+id, map[string]string{"Authorization": b.auth})
+		a := e.admitted(t)
+		c := e.order(map[string]string{"Authorization": a.auth, "X-Admission-Token": a.token})
+		require.Equal(t, 201, c.Code, c.Body.String())
+		var created struct{ OrderID string }
+		require.NoError(t, json.Unmarshal(c.Body.Bytes(), &created))
+		// no admission token: viewing is never gated
+		r := e.do(http.MethodGet, "/v1/me/orders/"+created.OrderID, map[string]string{"Authorization": a.auth})
 		require.Equal(t, 200, r.Code, r.Body.String())
-		require.JSONEq(t, fmt.Sprintf(`{"orderId":%q,"status":"PENDING_PAYMENT"}`, id), r.Body.String())
+		require.JSONEq(t, c.Body.String(), r.Body.String())
 		// still needs a buyer
-		require.Equal(t, 401, e.do(http.MethodGet, "/v1/me/orders/"+id, nil).Code)
+		require.Equal(t, 401, e.do(http.MethodGet, "/v1/me/orders/"+created.OrderID, nil).Code)
 	})
 
 	run("POST without a valid bearer → 401 UNAUTHENTICATED", func(t *testing.T) {
@@ -253,17 +288,20 @@ func TestOrders(t *testing.T) {
 		require.Equal(t, map[string]any{"queueUrl": "/waiting?return=%2Fv1%2Fme%2Forders"}, body.Error.Details)
 	})
 
-	run("POST with an admission (header or dt_wr cookie) → 201 {orderId: uuidv7, status: PENDING_PAYMENT}", func(t *testing.T) {
+	run("POST with an admission (header or dt_wr cookie) → 201 {orderId: uuidv5(customer|key), status: PENDING_PAYMENT}", func(t *testing.T) {
 		e.seedCfg(t, cfgOpts{})
 		a := e.admitted(t)
-		r := e.order(map[string]string{"Authorization": a.auth, "X-Admission-Token": a.token})
+		r := e.order(map[string]string{"Authorization": a.auth, "X-Admission-Token": a.token, "Idempotency-Key": "k-1"})
 		require.Equal(t, 201, r.Code, r.Body.String())
 		var body struct{ OrderID, Status string }
 		require.NoError(t, json.Unmarshal(r.Body.Bytes(), &body))
 		require.Equal(t, "PENDING_PAYMENT", body.Status)
-		id, err := uuid.Parse(body.OrderID)
-		require.NoError(t, err)
-		require.Equal(t, uuid.Version(7), id.Version())
+		require.Equal(t, OrderID(a.cid, "k-1"), body.OrderID)
+		// the admission's jti is kept on the order (order.paid carries it, 07 §3.3)
+		var jti *string
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT admission_jti FROM orders WHERE id = $1`, body.OrderID).Scan(&jti))
+		require.NotNil(t, jti)
+		require.Equal(t, a.jti, *jti)
 		c := e.admitted(t)
 		require.Equal(t, 201, e.order(map[string]string{"Authorization": c.auth, "Cookie": "foo=1; dt_wr=" + c.token}).Code)
 	})
@@ -293,7 +331,37 @@ func TestOrders(t *testing.T) {
 	run("state OFF → 201 without admission", func(t *testing.T) {
 		e.seedCfg(t, cfgOpts{state: "OFF"})
 		b := e.buyer(t)
-		require.Equal(t, 201, e.order(map[string]string{"Authorization": b.auth}).Code)
+		r := e.order(map[string]string{"Authorization": b.auth})
+		require.Equal(t, 201, r.Code, r.Body.String())
+		var id string
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT id::text FROM orders WHERE customer_id = $1 AND admission_jti IS NULL`, b.cid).Scan(&id))
+	})
+
+	run("a replay of a completed key is answered before the guard and costs no hold budget (07 §3.1)", func(t *testing.T) {
+		e.seedCfg(t, cfgOpts{})
+		a := e.admitted(t)
+		h := map[string]string{"Authorization": a.auth, "X-Admission-Token": a.token, "Idempotency-Key": "same"}
+		first := e.order(h)
+		require.Equal(t, 201, first.Code, first.Body.String())
+		again := e.order(h) // within 3 s: a new key would be 429 HOLD_BUDGET_EXCEEDED
+		require.Equal(t, 201, again.Code, again.Body.String())
+		require.Equal(t, "true", again.Header().Get("Idempotent-Replayed"))
+		require.JSONEq(t, first.Body.String(), again.Body.String())
+		used, err := e.rdb.HGet(bg, k.Entry(a.cid), "holdsUsed").Result()
+		require.NoError(t, err)
+		require.Equal(t, "1", used)
+	})
+
+	run("cancel is not gated", func(t *testing.T) {
+		e.seedCfg(t, cfgOpts{})
+		a := e.admitted(t)
+		c := e.order(map[string]string{"Authorization": a.auth, "X-Admission-Token": a.token})
+		require.Equal(t, 201, c.Code, c.Body.String())
+		var created struct{ OrderID string }
+		require.NoError(t, json.Unmarshal(c.Body.Bytes(), &created))
+		r := e.do(http.MethodPost, "/v1/me/orders/"+created.OrderID+"/cancel",
+			map[string]string{"Authorization": a.auth, "Idempotency-Key": uuid.NewString()})
+		require.Equal(t, 200, r.Code, r.Body.String())
 	})
 
 	run("W14: 1000 admissions concurrently → successes bounded by holdRate; excess 503 INVENTORY_BUSY, Retry-After: 1", func(t *testing.T) {

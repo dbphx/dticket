@@ -125,14 +125,29 @@ func TestRunGuardRedisDown(t *testing.T) {
 	_ = jw.Body.Close()
 	require.Equal(t, 200, jw.StatusCode)
 
+	// a show on sale (orders hold real tickets now)
+	var showID, ttID string
+	require.NoError(t, pool.QueryRow(ctx, `WITH c AS (INSERT INTO category (name) VALUES ('Nhạc') RETURNING id),
+        v AS (INSERT INTO venue (name, province_code) VALUES ('Nhà hát', '79') RETURNING id),
+        e AS (INSERT INTO event (slug, title, category_id, organizer_name, status)
+              SELECT 'dem-nhac', 'Đêm nhạc', c.id, 'BTC', 'ON_SALE' FROM c RETURNING id),
+        s AS (INSERT INTO show (event_id, venue_id, starts_at, ends_at)
+              SELECT e.id, v.id, now() + interval '30 days', now() + interval '30 days 3 hours' FROM e, v RETURNING id)
+      INSERT INTO ticket_type (show_id, seq_no, code, name, price, mode, capacity, sale_starts_at, sale_ends_at)
+      SELECT s.id, 1, 'GA', 'Vé thường', 500000, 'GA', 100, now() - interval '1 hour', now() + interval '1 day' FROM s
+      RETURNING show_id::text, id::text`).Scan(&showID, &ttID))
+	orderBody := `{"showId":"` + showID + `","items":[{"ticketTypeId":"` + ttID + `","qty":1}]}`
+
 	type buyer struct{ auth, token string }
 	admit := func(seq int) buyer {
 		cid, jti := uuid.NewString(), uuid.NewString()
+		_, err := pool.Exec(ctx, `INSERT INTO customer (id, phone, phone_verified_at) VALUES ($1::uuid, '+84' || $1::text, now())`, cid)
+		require.NoError(t, err)
 		now := time.Now().Unix()
 		require.NoError(t, rdb.HSet(ctx, k.Entry(cid), "status", "ADMITTED", "jti", jti, "holdsUsed", "0", "seq", "1").Err())
 		tok := queue.sign(t, jwt.MapClaims{"qid": "main", "ep": 7, "seq": 1, "iss": "dticket-wr", "aud": "dticket-api",
 			"sub": cid, "jti": jti, "iat": now, "nbf": now, "exp": now + 900})
-		_, err := pool.Exec(ctx, `INSERT INTO waiting_room_admission (jti, session_id, customer_id, seq, kid, token, redeemed_at, expires_at)
+		_, err = pool.Exec(ctx, `INSERT INTO waiting_room_admission (jti, session_id, customer_id, seq, kid, token, redeemed_at, expires_at)
 			VALUES ($1, $2, $3, $4, 'wra-1', $5, now(), to_timestamp($6))`, jti, sid, cid, seq, tok, now+900)
 		require.NoError(t, err)
 		return buyer{auth: "Bearer " + devToken(cid), token: tok}
@@ -141,8 +156,9 @@ func TestRunGuardRedisDown(t *testing.T) {
 	blockedBuyer := admit(3)
 
 	order := func(by buyer) (int, string) {
-		req, _ := http.NewRequest(http.MethodPost, base+"/v1/me/orders", strings.NewReader("{}"))
+		req, _ := http.NewRequest(http.MethodPost, base+"/v1/me/orders", strings.NewReader(orderBody))
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", uuid.NewString())
 		req.Header.Set("Authorization", by.auth)
 		req.Header.Set("X-Admission-Token", by.token)
 		res, err := http.DefaultClient.Do(req)
@@ -160,6 +176,18 @@ func TestRunGuardRedisDown(t *testing.T) {
 
 	code, body := order(a)
 	require.Equal(t, 201, code, body)
+	var created struct{ OrderID string }
+	require.NoError(t, json.Unmarshal([]byte(body), &created))
+
+	// the job runner runs in this process (worker pool): a due hold.expire job expires the order
+	_, err = pool.Exec(ctx, `UPDATE hold SET expires_at = now() - interval '3 seconds' WHERE order_id = $1`, created.OrderID)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `UPDATE job SET run_at = now() WHERE payload->>'orderId' = $1`, created.OrderID)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		var st string
+		return pool.QueryRow(ctx, `SELECT status::text FROM orders WHERE id = $1`, created.OrderID).Scan(&st) == nil && st == "EXPIRED"
+	}, 10*time.Second, 100*time.Millisecond)
 
 	// B2 (chaos CH-09): the api publishes its order-route health for the brake every second
 	require.Eventually(t, func() bool {

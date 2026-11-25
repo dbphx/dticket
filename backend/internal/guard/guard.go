@@ -126,10 +126,21 @@ func New(d Deps) *Guard {
 // Check returns nil when the request may create a hold, else a *core.WrError. customerID is the
 // authenticated buyer (identity token sub).
 func (g *Guard) Check(ctx context.Context, r *http.Request, customerID string) error {
-	err := g.check(ctx, r, customerID)
+	_, err := g.CheckAdmission(ctx, r, customerID)
+	return err
+}
+
+// CheckAdmission is Check that also returns the verified admission's jti ("" when the waiting room is OFF
+// and no token was checked).
+func (g *Guard) CheckAdmission(ctx context.Context, r *http.Request, customerID string) (string, error) {
+	jti, err := g.check(ctx, r, customerID)
 	if err == nil {
-		return nil
+		return jti, nil
 	}
+	return "", g.classify(err)
+}
+
+func (g *Guard) classify(err error) error {
 	var we *core.WrError
 	if errors.As(err, &we) {
 		return we
@@ -144,33 +155,33 @@ func (g *Guard) Check(ctx context.Context, r *http.Request, customerID string) e
 	return busy()
 }
 
-func (g *Guard) check(ctx context.Context, r *http.Request, customerID string) error {
+func (g *Guard) check(ctx context.Context, r *http.Request, customerID string) (string, error) {
 	// 1. state
 	snap, err := g.State.Snapshot(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if snap.State == core.StateOff {
-		return nil
+		return "", nil
 	}
 	// 2. token
 	token := ExtractToken(r)
 	if token == "" {
-		return core.NewWrError(core.ErrAdmissionRequired, map[string]any{
+		return "", core.NewWrError(core.ErrAdmissionRequired, map[string]any{
 			"queueUrl": "/waiting?return=" + encodeURIComponent(r.URL.RequestURI())})
 	}
 	// 3. verify
 	a, err := g.Verifier.Verify(ctx, token)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if snap.Epoch == nil {
 		// neither Redis nor PG can name the session: cannot check ep → fail closed, transiently
 		g.log.Error("admission guard: no epoch known, refusing holds")
-		return busy()
+		return "", busy()
 	}
 	if a.Ep != *snap.Epoch || !strings.EqualFold(a.Sub, customerID) {
-		return core.NewWrError(core.ErrAdmissionInvalid, nil)
+		return "", core.NewWrError(core.ErrAdmissionInvalid, nil)
 	}
 	// 4. revocation: rv:/rvc: are only trusted when the state was read from a Redis that has not lost its
 	// data and is not RECOVERING (recovery restores revocations last, §9.1); otherwise PG is checked too
@@ -178,17 +189,29 @@ func (g *Guard) check(ctx context.Context, r *http.Request, customerID string) e
 	pgAuthoritative := snap.Source != SourceRedis || recovering
 	revoked, err := g.Revocations.IsRevoked(ctx, a.Jti, a.Sub, snap.SessionID, pgAuthoritative)
 	if errors.Is(err, ErrRevocationUnknown) {
-		return busy()
+		return "", busy()
 	}
 	if err != nil {
-		return err
+		return "", err
 	}
 	if revoked {
-		return core.NewWrError(core.ErrAdmissionInvalid, nil)
+		return "", core.NewWrError(core.ErrAdmissionInvalid, nil)
 	}
 	// 5–6. valve 2
-	return g.Valve.Check(ctx, a.Sub, a.Jti, HoldCheckOpts{
-		Limits: &HoldLimits{HoldBudget: snap.HoldBudget, HoldRate: snap.HoldRate}, Recovering: recovering})
+	if err := g.Valve.Check(ctx, a.Sub, a.Jti, HoldCheckOpts{
+		Limits: &HoldLimits{HoldBudget: snap.HoldBudget, HoldRate: snap.HoldRate}, Recovering: recovering}); err != nil {
+		return "", err
+	}
+	return a.Jti, nil
+}
+
+type admissionKey struct{}
+
+// AdmissionJti is the jti of the admission token Middleware verified for this request ("" when the waiting
+// room was OFF, or outside the guard). Orders store it: order.paid carries it to free the checkout slot.
+func AdmissionJti(ctx context.Context) string {
+	s, _ := ctx.Value(admissionKey{}).(string)
+	return s
 }
 
 // Middleware guards a handler (POST /v1/me/orders). customerID returns the authenticated buyer (run the
@@ -196,8 +219,11 @@ func (g *Guard) check(ctx context.Context, r *http.Request, customerID string) e
 func Middleware(g *Guard, customerID func(*http.Request) string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			err := g.Check(r.Context(), r, customerID(r))
+			jti, err := g.CheckAdmission(r.Context(), r, customerID(r))
 			if err == nil {
+				if jti != "" {
+					r = r.WithContext(context.WithValue(r.Context(), admissionKey{}, jti))
+				}
 				next.ServeHTTP(w, r)
 				return
 			}

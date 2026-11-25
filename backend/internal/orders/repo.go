@@ -1,0 +1,167 @@
+package orders
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// ErrNotFound: no such order (for this customer).
+var ErrNotFound = errors.New("order not found")
+
+// Order is the orders row as the state machine and payments need it.
+type Order struct {
+	ID, Code, CustomerID, EventID, ShowID string
+	Status                                Status
+	HoldID                                *string
+	Subtotal, Discount, ServiceFee        int64
+	PaymentFee, Total, Refunded           int64
+	PricingLocked                         bool
+	PaidAttemptID, AdmissionJti           *string
+	ExpiresAt                             *time.Time
+	Version                               int
+}
+
+const orderCols = `id::text, code, customer_id::text, event_id::text, show_id::text, status::text, hold_id::text,
+  subtotal_amount, discount_amount, service_fee_amount, payment_fee_amount, total_amount, refunded_amount,
+  pricing_locked, paid_attempt_id::text, admission_jti, expires_at, version`
+
+func scanOrder(row pgx.Row) (Order, error) {
+	var o Order
+	var st string
+	err := row.Scan(&o.ID, &o.Code, &o.CustomerID, &o.EventID, &o.ShowID, &st, &o.HoldID,
+		&o.Subtotal, &o.Discount, &o.ServiceFee, &o.PaymentFee, &o.Total, &o.Refunded,
+		&o.PricingLocked, &o.PaidAttemptID, &o.AdmissionJti, &o.ExpiresAt, &o.Version)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Order{}, ErrNotFound
+	}
+	o.Status = Status(st)
+	return o, err
+}
+
+// LockOrder reads the order FOR UPDATE (lock order: event → show → orders → payment_attempt → …; take
+// catalog.LockForSale first). ErrNotFound when it does not exist.
+func LockOrder(ctx context.Context, tx pgx.Tx, orderID string) (Order, error) {
+	return scanOrder(tx.QueryRow(ctx, `SELECT `+orderCols+` FROM orders WHERE id = $1 FOR UPDATE`, orderID))
+}
+
+// ShowOfOrder reads (without a lock) the show of the order, scoped to customerID when it is not "": the
+// first read of a path that then takes catalog.LockForSale(show) and LockOrder.
+func ShowOfOrder(ctx context.Context, q querier, orderID, customerID string) (string, error) {
+	var show string
+	err := q.QueryRow(ctx, `SELECT show_id::text FROM orders WHERE id = $1 AND ($2 = '' OR customer_id::text = $2)`,
+		orderID, customerID).Scan(&show)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return show, err
+}
+
+// OrderOfHold returns (orderID, showID) of the order owning holdID (no lock).
+func OrderOfHold(ctx context.Context, q querier, holdID string) (string, string, error) {
+	var id, show string
+	err := q.QueryRow(ctx, `SELECT id::text, show_id::text FROM orders WHERE hold_id = $1`, holdID).Scan(&id, &show)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", ErrNotFound
+	}
+	return id, show, err
+}
+
+type querier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+// OrderView is the buyer's view of an order (02 §9.1, the subset 07 needs). orderId / status are the keys
+// the web and e2e already read.
+type OrderView struct {
+	OrderID   string        `json:"orderId"`
+	Status    Status        `json:"status"`
+	ShowID    string        `json:"showId"`
+	EventSlug string        `json:"eventSlug"`
+	Items     []ItemView    `json:"items"`
+	Pricing   PricingView   `json:"pricing"`
+	ExpiresAt *time.Time    `json:"expiresAt"`
+	Payments  []PaymentView `json:"payments"`
+}
+
+type ItemView struct {
+	TicketTypeID string  `json:"ticketTypeId"`
+	Name         string  `json:"name"`
+	SeatLabel    *string `json:"seatLabel,omitempty"`
+	UnitPrice    Money   `json:"unitPrice"`
+}
+
+type PricingView struct {
+	Subtotal   Money `json:"subtotal"`
+	PaymentFee Money `json:"paymentFee"`
+	Discount   Money `json:"discount"`
+	Total      Money `json:"total"`
+}
+
+type PaymentView struct {
+	AttemptID string  `json:"attemptId"`
+	Method    string  `json:"method"`
+	Status    string  `json:"status"`
+	PayURL    *string `json:"payUrl,omitempty"`
+}
+
+// LoadView reads the view of orderID owned by customerID ("" = any owner). ErrNotFound when absent.
+func LoadView(ctx context.Context, q querier, orderID, customerID string) (OrderView, error) {
+	var v OrderView
+	var st string
+	var sub, pay, disc, total int64
+	err := q.QueryRow(ctx, `SELECT o.id::text, o.status::text, o.show_id::text, e.slug, o.subtotal_amount,
+        o.payment_fee_amount, o.discount_amount, o.total_amount, o.expires_at
+      FROM orders o JOIN event e ON e.id = o.event_id
+     WHERE o.id = $1 AND ($2 = '' OR o.customer_id::text = $2)`, orderID, customerID).
+		Scan(&v.OrderID, &st, &v.ShowID, &v.EventSlug, &sub, &pay, &disc, &total, &v.ExpiresAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return OrderView{}, ErrNotFound
+	}
+	if err != nil {
+		return OrderView{}, err
+	}
+	v.Status = Status(st)
+	v.Pricing = PricingView{Subtotal: Money(sub), PaymentFee: Money(pay), Discount: Money(disc), Total: Money(total)}
+	if v.ExpiresAt != nil {
+		t := v.ExpiresAt.UTC()
+		v.ExpiresAt = &t
+	}
+	rows, err := q.Query(ctx, `SELECT i.ticket_type_id::text, tt.name, i.seat_label, i.unit_price
+      FROM order_item i JOIN ticket_type tt ON tt.id = i.ticket_type_id WHERE i.order_id = $1 ORDER BY i.id`, orderID)
+	if err != nil {
+		return OrderView{}, err
+	}
+	v.Items, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (ItemView, error) {
+		var it ItemView
+		var p int64
+		err := r.Scan(&it.TicketTypeID, &it.Name, &it.SeatLabel, &p)
+		it.UnitPrice = Money(p)
+		return it, err
+	})
+	if err != nil {
+		return OrderView{}, err
+	}
+	rows, err = q.Query(ctx, `SELECT id::text, method, status::text, pay_url FROM payment_attempt
+      WHERE order_id = $1 ORDER BY seq`, orderID)
+	if err != nil {
+		return OrderView{}, err
+	}
+	v.Payments, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (PaymentView, error) {
+		var p PaymentView
+		return p, r.Scan(&p.AttemptID, &p.Method, &p.Status, &p.PayURL)
+	})
+	if err != nil {
+		return OrderView{}, err
+	}
+	if v.Items == nil {
+		v.Items = []ItemView{}
+	}
+	if v.Payments == nil {
+		v.Payments = []PaymentView{}
+	}
+	return v, nil
+}

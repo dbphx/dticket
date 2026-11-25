@@ -19,6 +19,9 @@ type Config struct {
 	RedisURL     string // REDIS_URL
 	WrJwksURL    string // WR_JWKS_URL (admission tokens), default http://localhost:$QUEUE_HTTP_PORT/wr/v1/.well-known/jwks.json
 	ApiTaskCount int    // API_TASK_COUNT, api tasks sharing holdRate when Redis is down
+	// Pools (07 §2): requests and background workers (job queue, sweeper) never share connections.
+	PGMaxConns       int // PG_MAX_CONNS, request pool, default 10
+	WorkerPGMaxConns int // WORKER_PG_MAX_CONNS, worker pool, default 4 (>= 2: a periodic task holds one)
 
 	// Buyer access tokens are issued by the identity module in this process (iss/aud below) and verified
 	// against its own key; the queue verifies them through IDENTITY_JWKS_URL (this api's JWKS route).
@@ -83,6 +86,18 @@ func LoadConfig(env map[string]string) (Config, error) {
 	}
 	if c.ApiTaskCount < 1 {
 		return Config{}, errors.New("API_TASK_COUNT must be >= 1")
+	}
+	if c.PGMaxConns, err = atoi(10, "PG_MAX_CONNS", "PG_MAX_CONNS"); err != nil {
+		return Config{}, err
+	}
+	if c.PGMaxConns < 1 {
+		return Config{}, errors.New("PG_MAX_CONNS must be >= 1")
+	}
+	if c.WorkerPGMaxConns, err = atoi(4, "WORKER_PG_MAX_CONNS", "WORKER_PG_MAX_CONNS"); err != nil {
+		return Config{}, err
+	}
+	if c.WorkerPGMaxConns < 2 {
+		return Config{}, errors.New("WORKER_PG_MAX_CONNS must be >= 2")
 	}
 	c.DatabaseURL = get("DATABASE_URL")
 	if c.DatabaseURL == "" {

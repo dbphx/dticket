@@ -152,6 +152,7 @@ CREATE TABLE orders (
   cancelled_at       timestamptz,
   channel            order_channel NOT NULL DEFAULT 'web',
   attribution        jsonb,
+  admission_jti      text,  -- waiting-room admission used to create the order; order.paid carries it (07 §3.3)
   version            int NOT NULL DEFAULT 0,
   created_at         timestamptz NOT NULL DEFAULT now(),
   updated_at         timestamptz NOT NULL DEFAULT now(),

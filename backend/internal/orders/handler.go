@@ -1,25 +1,59 @@
-// Package orders is the orders API stand-in (spec 02) so the waiting room can be
-// exercised end to end. POST /v1/me/orders is the only route behind the AdmissionGuard (spec 06 §7.9
-// scope); viewing (and paying / cancelling) an order is never gated.
+// Package orders is the buyer's order flow (spec 02 §3, 07 §3.1, §3.4, §6): create an order with its hold
+// (POST /v1/me/orders, the only route behind the AdmissionGuard, spec 06 §7.9), view it, cancel it, and
+// expire it when its hold runs out (job hold.expire + sweeper). Every state change goes through Transition.
 package orders
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/dticket/backend/internal/api"
 	"github.com/dticket/backend/internal/guard"
+	"github.com/dticket/backend/internal/idempotency"
 	"github.com/dticket/backend/internal/wr/apihealth"
 )
 
-// StatusPendingPayment is the status of every order the stub creates.
-const StatusPendingPayment = "PENDING_PAYMENT"
+// PaymentQuerier asks the gateway for the result of an order's PENDING attempts and applies it (step (1) of
+// OnHoldExpiring, 07 §6). Injected by payments; nil skips the step.
+type PaymentQuerier interface {
+	QueryPending(ctx context.Context, orderID string) error
+}
+
+// Service owns the order transactions. It is used by the HTTP module (request pool) and by the job runner
+// (worker pool): build one per pool.
+type Service struct {
+	pool *pgxpool.Pool
+	idem *idempotency.Store
+	log  *slog.Logger
+	// Payments is step (1) of OnHoldExpiring (nil = skipped). Set before serving.
+	Payments PaymentQuerier
+	// Fees prices new orders (zero: no fee until payment_method_config / event fee policy exist).
+	Fees FeeConfig
+}
+
+func NewService(pool *pgxpool.Pool, log *slog.Logger) *Service {
+	if log == nil {
+		log = slog.Default()
+	}
+	st := idempotency.NewStore(pool)
+	st.Log = log
+	return &Service{pool: pool, idem: st, log: log}
+}
 
 // Module mounts the order routes (api.Module).
 type Module struct {
+	svc    *Service
 	auth   *api.BuyerAuth
 	guard  *guard.Guard
 	health *apihealth.Recorder
@@ -27,11 +61,11 @@ type Module struct {
 
 var _ api.Module = (*Module)(nil)
 
-func New(auth *api.BuyerAuth, g *guard.Guard) *Module {
-	return &Module{auth: auth, guard: g}
+func New(svc *Service, auth *api.BuyerAuth, g *guard.Guard) *Module {
+	return &Module{svc: svc, auth: auth, guard: g}
 }
 
-// WithHealth records the order route's outcomes and latency for the brake (spec 06 §6.4, apihealth).
+// WithHealth records the create route's outcomes and latency for the brake (spec 06 §6.4, apihealth).
 // It wraps the handler behind the guard: the guard's own refusals (valve 2, the waiting room's back
 // pressure) are not checkout failures.
 func (m *Module) WithHealth(rec *apihealth.Recorder) *Module {
@@ -39,37 +73,137 @@ func (m *Module) WithHealth(rec *apihealth.Recorder) *Module {
 	return m
 }
 
-type order struct {
-	OrderID string `json:"orderId"`
-	Status  string `json:"status"`
-}
-
+// Mount: 07 §3.1 order. Create: BuyerAuth → idempotency lookup (a replay is answered before the guard and
+// costs no hold budget) → guard → phone_verified → idempotency Begin → handler. Cancel: BuyerAuth → lookup →
+// Begin → handler. GET: BuyerAuth only.
 func (m *Module) Mount(r chi.Router) {
 	customerID := func(r *http.Request) string { return api.CustomerID(r.Context()) }
-	// §7.9: the only gated route
-	create := http.Handler(http.HandlerFunc(m.create))
+	scope := func(r *http.Request) string {
+		if cid := api.CustomerID(r.Context()); cid != "" {
+			return "customer:" + cid
+		}
+		return ""
+	}
+	lookup := idempotency.LookupMiddleware(m.svc.idem, scope)
+	begin := idempotency.BeginMiddleware(m.svc.idem)
+
+	create := m.phoneVerified(begin(http.HandlerFunc(m.create)))
 	if m.health != nil {
 		create = m.health.Middleware(create)
 	}
-	r.With(m.auth.Middleware, guard.Middleware(m.guard, customerID)).Method(http.MethodPost, "/v1/me/orders", create)
+	gated := []func(http.Handler) http.Handler{m.auth.Middleware, lookup}
+	if m.guard != nil {
+		gated = append(gated, guard.Middleware(m.guard, customerID))
+	}
+	r.With(gated...).Method(http.MethodPost, "/v1/me/orders", create)
 	r.With(m.auth.Middleware).Get("/v1/me/orders/{id}", m.get)
+	r.With(m.auth.Middleware, lookup, begin).Post("/v1/me/orders/{id}/cancel", m.cancel)
 }
 
-func (m *Module) create(w http.ResponseWriter, _ *http.Request) {
-	id, err := uuid.NewV7()
-	if err != nil {
-		api.RenderError(w, http.StatusInternalServerError, "INTERNAL", "Internal error.", nil)
-		return
-	}
-	writeJSON(w, http.StatusCreated, order{OrderID: id.String(), Status: StatusPendingPayment})
+type buyerKey struct{}
+
+// buyer is the customer snapshot taken at order time (02 §1.2 buyer_*).
+type buyer struct {
+	Name, Email, Phone *string
+}
+
+// phoneVerified answers 403 PHONE_NOT_VERIFIED unless customer.phone_verified_at is set (02 §3.1 D11: no
+// guest checkout); it keeps the buyer snapshot for the handler.
+func (m *Module) phoneVerified(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cid := api.CustomerID(r.Context())
+		var b buyer
+		verified := false
+		if _, perr := uuid.Parse(cid); perr == nil {
+			err := m.svc.pool.QueryRow(r.Context(), `SELECT phone_verified_at IS NOT NULL, full_name, email::text, phone
+              FROM customer WHERE id = $1 AND status = 'active'`, cid).Scan(&verified, &b.Name, &b.Email, &b.Phone)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				m.svc.log.Warn("orders: customer lookup failed", "err", err.Error())
+				w.Header().Set("Retry-After", "1")
+				api.RenderError(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "Temporarily unavailable, try again shortly.", nil)
+				return
+			}
+		}
+		if !verified {
+			api.RenderError(w, http.StatusForbidden, "PHONE_NOT_VERIFIED", "A verified phone number is required to order.", nil)
+			return
+		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), buyerKey{}, b)))
+	})
 }
 
 func (m *Module) get(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, order{OrderID: chi.URLParam(r, "id"), Status: StatusPendingPayment})
+	id := chi.URLParam(r, "id")
+	if _, err := uuid.Parse(id); err != nil {
+		notFound(w)
+		return
+	}
+	v, err := LoadView(r.Context(), m.svc.pool, id, api.CustomerID(r.Context()))
+	if errors.Is(err, ErrNotFound) {
+		notFound(w)
+		return
+	}
+	if err != nil {
+		m.svc.renderErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+func notFound(w http.ResponseWriter) {
+	api.RenderError(w, http.StatusNotFound, "ORDER_NOT_FOUND", "Order not found.", nil)
+}
+
+// apiError is a client answer decided inside a transaction (the tx rolls back, then it is rendered; the
+// idempotency middleware records the 4xx).
+type apiError struct {
+	Status  int
+	Code    string
+	Message string
+	Details map[string]any
+}
+
+func (e *apiError) Error() string { return e.Code }
+
+func validation(message string, details map[string]any) *apiError {
+	return &apiError{Status: http.StatusBadRequest, Code: "VALIDATION_FAILED", Message: message, Details: details}
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+// writeCompleted sends a 2xx whose idempotency record was completed in the business tx.
+func writeCompleted(w http.ResponseWriter, status int, body []byte) {
+	w.Header().Set(idempotency.CompletedHeader, "1")
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
+// decodeStrict reads one JSON object into v: unknown fields, trailing data or a bad type → VALIDATION_FAILED.
+func decodeStrict(r *http.Request, v any) error {
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		return validation("Could not read the request body.", nil)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return validation("Invalid request body.", map[string]any{"reason": err.Error()})
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return validation("Invalid request body.", map[string]any{"reason": "trailing data"})
+	}
+	return nil
+}
+
+// sendTimeout bounds the work after the client is gone: a tx that already started is not cut by a client
+// disconnect (its commit and the idempotency record go together).
+const sendTimeout = 10 * time.Second
+
+func detach(r *http.Request) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(r.Context()), sendTimeout)
 }

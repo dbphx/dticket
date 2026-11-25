@@ -28,6 +28,8 @@ func TestLoadConfigDefaults(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 4020, c.Port)
 	require.Equal(t, 1, c.ApiTaskCount)
+	require.Equal(t, 10, c.PGMaxConns)
+	require.Equal(t, 4, c.WorkerPGMaxConns)
 	require.Equal(t, "dticket-identity", c.IdentityIssuer)
 	require.Equal(t, "web", c.IdentityAudience)
 	require.Equal(t, "log", c.OtpMode)
@@ -36,6 +38,11 @@ func TestLoadConfigDefaults(t *testing.T) {
 	require.Equal(t, devPepper, c.OtpPepper)
 	require.Equal(t, "dticket-identity-1", c.Kid)
 	require.Equal(t, "http://localhost:3000/wr/v1/.well-known/jwks.json", c.WrJwksURL)
+
+	c, err = LoadConfig(with(map[string]string{"PG_MAX_CONNS": "40", "WORKER_PG_MAX_CONNS": "6"}))
+	require.NoError(t, err)
+	require.Equal(t, 40, c.PGMaxConns)
+	require.Equal(t, 6, c.WorkerPGMaxConns)
 
 	c, err = LoadConfig(with(map[string]string{"API_PORT": "5000", "API_STUB_PORT": "4020"}))
 	require.NoError(t, err)
@@ -54,6 +61,8 @@ func TestLoadConfigRejects(t *testing.T) {
 		"otp real":       with(map[string]string{"OTP_MODE": "real"}),
 		"port":           with(map[string]string{"API_PORT": "abc"}),
 		"task count":     with(map[string]string{"API_TASK_COUNT": "0"}),
+		"pg conns":       with(map[string]string{"PG_MAX_CONNS": "0"}),
+		"worker conns":   with(map[string]string{"WORKER_PG_MAX_CONNS": "1"}),
 		"dev in prod":    {"IDENTITY_DEV": "1", "APP_ENV": "production", "OTP_PEPPER": "p", "IDENTITY_PRIVATE_JWK": "{}"},
 		"dev node prod":  {"IDENTITY_DEV": "1", "APP_ENV": "development", "NODE_ENV": "production", "OTP_PEPPER": "p", "IDENTITY_PRIVATE_JWK": "{}"},
 		"insecure prod":  {"COOKIE_INSECURE": "1", "APP_ENV": "production", "OTP_PEPPER": "p", "IDENTITY_PRIVATE_JWK": "{}"},

@@ -24,7 +24,8 @@ type SaleState struct {
 // (internal/catalogadmin: event → show → ticket_type), so it waits for holds in flight and every hold after
 // it sees the cancellation. Holds share the lock with each other: no contention between buyers.
 //
-// TODO(GO-API-20): the inventory hold path and payments.Apply call this; orders is still a stub.
+// Callers: orders create (before inventory.CreateHold), cancel and hold expiry (before orders FOR UPDATE),
+// and payments.Apply.
 func LockForSale(ctx context.Context, tx pgx.Tx, showID string) (SaleState, error) {
 	var st SaleState
 	err := tx.QueryRow(ctx, `SELECT event_id::text FROM show WHERE id = $1`, showID).Scan(&st.EventID)
