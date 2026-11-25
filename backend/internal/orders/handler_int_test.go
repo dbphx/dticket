@@ -172,9 +172,15 @@ func (e *env) buyer(t *testing.T) buyerT {
 // token mints a buyer token for cid (no customer row is created).
 func (e *env) token(t *testing.T, cid string) buyerT {
 	t.Helper()
+	return e.tokenPV(t, cid, true)
+}
+
+// tokenPV mints a buyer token with the given phone_verified claim.
+func (e *env) tokenPV(t *testing.T, cid string, phoneVerified bool) buyerT {
+	t.Helper()
 	now := time.Now().Unix()
 	tok := e.identity.sign(t, jwt.MapClaims{
-		"phone_verified": true, "blocked": false, "account_created_at": "2024-01-01T00:00:00.000Z",
+		"phone_verified": phoneVerified, "blocked": false, "account_created_at": "2024-01-01T00:00:00.000Z",
 		"iss": "mock-identity", "aud": "dticket", "sub": cid, "iat": now, "exp": now + 900,
 	})
 	return buyerT{cid: cid, auth: "Bearer " + tok}
@@ -350,6 +356,18 @@ func TestOrders(t *testing.T) {
 		used, err := e.rdb.HGet(bg, k.Entry(a.cid), "holdsUsed").Result()
 		require.NoError(t, err)
 		require.Equal(t, "1", used)
+	})
+
+	run("token without phone_verified → 403 PHONE_NOT_VERIFIED before the guard: no hold budget spent", func(t *testing.T) {
+		e.seedCfg(t, cfgOpts{})
+		a := e.admitted(t) // verified in the customer row, but the token says otherwise
+		b := e.tokenPV(t, a.cid, false)
+		r := e.order(map[string]string{"Authorization": b.auth, "X-Admission-Token": a.token})
+		require.Equal(t, 403, r.Code, r.Body.String())
+		require.Equal(t, "PHONE_NOT_VERIFIED", errOf(t, r).Error.Code)
+		used, err := e.rdb.HGet(bg, k.Entry(a.cid), "holdsUsed").Result()
+		require.NoError(t, err)
+		require.Equal(t, "0", used)
 	})
 
 	run("cancel is not gated", func(t *testing.T) {

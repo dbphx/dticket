@@ -51,8 +51,10 @@ func TestBuyerAuth(t *testing.T) {
 	url, mint := identityJWKS(t)
 	a := NewRemoteBuyerAuth(url, "mock-identity", "dticket", nil)
 	var seen string
+	var pv bool
 	h := a.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seen = CustomerID(r.Context())
+		pv = PhoneVerifiedClaim(r.Context())
 		w.WriteHeader(204)
 	}))
 	call := func(auth string) *httptest.ResponseRecorder {
@@ -68,6 +70,11 @@ func TestBuyerAuth(t *testing.T) {
 	rec := call("Bearer " + mint(nil))
 	require.Equal(t, 204, rec.Code)
 	require.Equal(t, "cid-1", seen)
+	// phone_verified claim: true / false / absent (false)
+	for claim, want := range map[any]bool{true: true, false: false, nil: false} {
+		require.Equal(t, 204, call("Bearer "+mint(jwt.MapClaims{"phone_verified": claim})).Code)
+		require.Equal(t, want, pv, claim)
+	}
 
 	now := time.Now().Unix()
 	for name, auth := range map[string]string{

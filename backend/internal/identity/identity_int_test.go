@@ -201,6 +201,42 @@ func (e *env) login(t *testing.T, dest string) (resp, string) {
 func TestIdentity(t *testing.T) {
 	e := startEnv(t)
 
+	t.Run("TestDevTokenUpsertsCustomer", func(t *testing.T) {
+		e.reset(t)
+		verified, unverified := uuid.NewString(), uuid.NewString()
+		for _, c := range []struct {
+			id string
+			pv bool
+		}{{verified, true}, {unverified, false}} {
+			r := e.do("POST", "/dev/token", map[string]any{"customerId": c.id, "phoneVerified": c.pv}, reqOpt{})
+			require.Equal(t, 200, r.code, r.raw)
+		}
+		var phone string
+		var pv bool
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT phone, phone_verified_at IS NOT NULL FROM customer WHERE id = $1`, verified).Scan(&phone, &pv))
+		require.Equal(t, DevPhone(verified), phone)
+		require.Regexp(t, `^\+849[0-9]{8}$`, phone)
+		require.True(t, pv)
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT phone_verified_at IS NOT NULL FROM customer WHERE id = $1`, unverified).Scan(&pv))
+		require.False(t, pv)
+		// an existing customer is never changed
+		_, err := e.pool.Exec(bg, `UPDATE customer SET full_name = 'Real' WHERE id = $1`, unverified)
+		require.NoError(t, err)
+		r := e.do("POST", "/dev/token", map[string]any{"customerId": unverified, "phoneVerified": true}, reqOpt{})
+		require.Equal(t, 200, r.code, r.raw)
+		var name string
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT full_name, phone_verified_at IS NOT NULL FROM customer WHERE id = $1`, unverified).Scan(&name, &pv))
+		require.Equal(t, "Real", name)
+		require.False(t, pv)
+		// a fresh id gets a row too; a non-uuid id gets none (and still a token)
+		r = e.do("POST", "/dev/token", map[string]any{}, reqOpt{})
+		require.Equal(t, 200, r.code, r.raw)
+		var n int
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT count(*) FROM customer WHERE id = $1`, r.body["customerId"]).Scan(&n))
+		require.Equal(t, 1, n)
+		require.Equal(t, 200, e.do("POST", "/dev/token", map[string]any{"customerId": "cust-1"}, reqOpt{}).code)
+	})
+
 	t.Run("TestOtpHappyPath", func(t *testing.T) {
 		e.reset(t)
 		r := e.request("  Alice@Example.com", reqOpt{})

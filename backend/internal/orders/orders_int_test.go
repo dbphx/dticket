@@ -270,6 +270,25 @@ func TestCheckout(t *testing.T) {
 		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM orders WHERE customer_id = $1`, b.cid))
 	})
 
+	t.Run("TestCreateOrderOrphanHold", func(t *testing.T) {
+		// a hold carrying our deterministic order id without its order row (never written by orders):
+		// 409 ACTIVE_ORDER_EXISTS {orderId}, not 500
+		b := e.buyer(t)
+		id := OrderID(b.cid, "orphan")
+		_, err := e.pool.Exec(bg, `INSERT INTO hold (order_id, show_id, customer_id, expires_at, total_qty)
+            VALUES ($1, $2, $3, now() + interval '10 minutes', 1)`, id, e.show.ShowID, b.cid)
+		require.NoError(t, err)
+		defer func() {
+			_, err := e.pool.Exec(bg, `DELETE FROM hold WHERE order_id = $1`, id)
+			require.NoError(t, err)
+		}()
+		r := e.create(b, "orphan", gaBody(e.show, 1))
+		require.Equal(t, 409, r.Code, r.Body.String())
+		eb := errOf(t, r)
+		require.Equal(t, "ACTIVE_ORDER_EXISTS", eb.Error.Code)
+		require.Equal(t, id, eb.Error.Details["orderId"])
+	})
+
 	t.Run("TestCreateOrderSalesClosed", func(t *testing.T) {
 		s := seedShow(t, e.pool, showOpts{})
 		_, err := e.pool.Exec(bg, `UPDATE show SET status = 'CANCELLED' WHERE id = $1`, s.ShowID)
@@ -402,7 +421,9 @@ func TestCheckout(t *testing.T) {
 			require.NoError(t, err)
 			c := e.cancel(o, oid, "c")
 			require.Equal(t, 409, c.Code, c.Body.String())
-			require.Equal(t, "ORDER_NOT_CANCELLABLE", errOf(t, c).Error.Code)
+			eb := errOf(t, c)
+			require.Equal(t, "ORDER_NOT_PENDING", eb.Error.Code)
+			require.Equal(t, st, eb.Error.Details["status"])
 			require.Equal(t, 1, e.count(t, `SELECT count(*) FROM hold WHERE order_id = $1 AND status = 'ACTIVE'`, oid))
 			// undo the shortcut (a PAID order without sold tickets breaks invariant I3)
 			_, err = e.pool.Exec(bg, `UPDATE orders SET status = 'PENDING_PAYMENT' WHERE id = $1`, oid)

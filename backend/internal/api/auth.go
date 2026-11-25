@@ -56,8 +56,14 @@ func NewRemoteBuyerAuth(jwksURL, issuer, audience string, log *slog.Logger) *Buy
 
 // Verify returns the token's sub, or an error when the token is not a valid buyer token.
 func (a *BuyerAuth) Verify(token string) (string, error) {
+	sub, _, err := a.verify(token)
+	return sub, err
+}
+
+// verify is Verify plus the token's claims.
+func (a *BuyerAuth) verify(token string) (string, jwt.MapClaims, error) {
 	if token == "" {
-		return "", errors.New("missing bearer")
+		return "", nil, errors.New("missing bearer")
 	}
 	claims := jwt.MapClaims{}
 	var infra error
@@ -79,19 +85,28 @@ func (a *BuyerAuth) Verify(token string) (string, error) {
 		a.o.Log.Warn("buyer jwks fetch failed", "err", infra.Error())
 	}
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	sub, _ := claims["sub"].(string)
 	if sub == "" {
-		return "", errors.New("no sub")
+		return "", nil, errors.New("no sub")
 	}
 	if b, _ := claims["blocked"].(bool); b {
-		return sub, ErrBlocked
+		return sub, claims, ErrBlocked
 	}
-	return sub, nil
+	return sub, claims, nil
 }
 
 type customerKey struct{}
+
+type phoneVerifiedKey struct{}
+
+// PhoneVerifiedClaim is the access token's phone_verified claim (false when absent), set by
+// BuyerAuth.Middleware. A cheap hint only: the customer row is the source of truth.
+func PhoneVerifiedClaim(ctx context.Context) bool {
+	v, _ := ctx.Value(phoneVerifiedKey{}).(bool)
+	return v
+}
 
 // CustomerID is the authenticated buyer set by BuyerAuth.Middleware ("" = none).
 func CustomerID(ctx context.Context) string {
@@ -107,7 +122,7 @@ func (a *BuyerAuth) Middleware(next http.Handler) http.Handler {
 		if rest, ok := strings.CutPrefix(h, "Bearer "); ok {
 			token = strings.TrimSpace(rest)
 		}
-		sub, err := a.Verify(token)
+		sub, claims, err := a.verify(token)
 		if errors.Is(err, ErrBlocked) {
 			RenderError(w, http.StatusForbidden, "ACCOUNT_BLOCKED", "This account is blocked.", nil)
 			return
@@ -130,6 +145,8 @@ func (a *BuyerAuth) Middleware(next http.Handler) http.Handler {
 				return
 			}
 		}
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), customerKey{}, sub)))
+		pv, _ := claims["phone_verified"].(bool)
+		ctx := context.WithValue(context.WithValue(r.Context(), customerKey{}, sub), phoneVerifiedKey{}, pv)
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }

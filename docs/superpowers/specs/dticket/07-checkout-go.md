@@ -91,6 +91,8 @@ Mã lỗi giữ nguyên 01 §5.4 / 02 §9.4: `SOLD_OUT`, `INSUFFICIENT_QUANTITY`
 
 `ACTIVE_ORDER_EXISTS` là đường tự phục hồi của client: khách mở hai tab, hay mất phản hồi mà không giữ khoá idempotency, nhận lại `orderId` của đơn đang chờ và tiếp tục thanh toán đơn đó thay vì tạo đơn mới.
 
+Kiểm SĐT hai bước (GO-API-26): ngay sau BuyerAuth, claim `phone_verified` của access token (không đọc DB) phải `true`, nếu không `403 PHONE_NOT_VERIFIED` **trước** guard (khách chưa xác minh không tốn hold budget); sau guard, `customer.phone_verified_at IS NOT NULL` mới là kiểm có thẩm quyền. Thứ tự hiện thực: BuyerAuth → claim `phone_verified` → idempotency lookup → guard → `phone_verified_at` (DB) → idempotency Begin → handler.
+
 Van 2 và giữ chỗ: mỗi lần gọi qua guard tốn 1 `holdsUsed` (≤ 6, 06 §7.9). Request **replay** idempotency (§4.1 bước 2) vẫn đi qua guard nhưng **không** tốn thêm budget: guard chạy sau `idempotency.Lookup` chỉ-đọc cho route này (thứ tự middleware: BuyerAuth → idempotency lookup → guard → handler). Lý do: retry do mạng không được làm khách hết lượt giữ chỗ.
 
 ### 3.2 Chọn phương thức và tạo lượt thanh toán

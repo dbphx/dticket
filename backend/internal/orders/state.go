@@ -39,14 +39,16 @@ const (
 )
 
 // Transition is the order state machine's only write (02 §3.2): UPDATE orders … WHERE status = ANY(from)
-// plus an order_status_history row, in the caller's tx (which should hold orders FOR UPDATE, LockOrder).
+// plus an order_status_history row, in the caller's tx, which MUST hold orders FOR UPDATE (LockOrder).
 // false = the order was not in any of from (nothing written): concurrent deliveries are no-ops (07 §4.4).
 // The actor is SYSTEM; TransitionBy names another.
 func Transition(ctx context.Context, tx pgx.Tx, orderID string, from []Status, to Status, reason string) (bool, error) {
 	return TransitionBy(ctx, tx, orderID, from, to, reason, ActorSystem, nil)
 }
 
-// TransitionBy is Transition with an actor and optional history metadata (e.g. {attemptId}).
+// TransitionBy is Transition with an actor and optional history metadata (e.g. {attemptId}). The caller
+// MUST hold the order row FOR UPDATE (LockOrder, after catalog.LockForSale): the history row's from_status
+// is read in the same statement and is only exact under that lock.
 func TransitionBy(ctx context.Context, tx pgx.Tx, orderID string, from []Status, to Status, reason string,
 	actor Actor, metadata map[string]any) (bool, error) {
 	fs := make([]string, len(from))

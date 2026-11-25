@@ -197,6 +197,12 @@ func ownOrderExists(err error, orderID string) bool {
 func (s *Service) recoverOrder(ctx context.Context, in CreateInput, orderID string) (int, []byte, error) {
 	body, err := pgerr.TxRetry(ctx, s.pool, false, func(tx pgx.Tx) ([]byte, error) {
 		v, err := LoadView(ctx, tx, orderID, in.CustomerID)
+		if errors.Is(err, ErrNotFound) {
+			// a hold carries our order id but no order row exists: should never happen (they commit together)
+			s.log.Error("orders: hold without its order", "orderId", orderID, "customerId", in.CustomerID)
+			return nil, &apiError{Status: http.StatusConflict, Code: "ACTIVE_ORDER_EXISTS", Message: inventoryMessage("ACTIVE_ORDER_EXISTS"),
+				Details: map[string]any{"orderId": orderID}}
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -326,7 +332,7 @@ func (m *Module) cancel(w http.ResponseWriter, r *http.Request) {
 }
 
 // Cancel moves the customer's PENDING_PAYMENT order to CANCELLED and releases its hold; an order already
-// CANCELLED answers its view again; PAID / EXPIRED / … → 409 ORDER_NOT_CANCELLABLE.
+// CANCELLED answers its view again; PAID / EXPIRED / … → 409 ORDER_NOT_PENDING (02 §9.1).
 func (s *Service) Cancel(ctx context.Context, orderID, customerID string, e idempotency.Entry) ([]byte, error) {
 	return pgerr.TxRetry(ctx, s.pool, true, func(tx pgx.Tx) ([]byte, error) {
 		show, err := ShowOfOrder(ctx, tx, orderID, customerID)
@@ -362,8 +368,8 @@ func (s *Service) Cancel(ctx context.Context, orderID, customerID string, e idem
 				return nil, err
 			}
 		default:
-			return nil, &apiError{Status: http.StatusConflict, Code: "ORDER_NOT_CANCELLABLE",
-				Message: "This order can no longer be cancelled.", Details: map[string]any{"status": o.Status}}
+			return nil, &apiError{Status: http.StatusConflict, Code: "ORDER_NOT_PENDING",
+				Message: "This order is no longer waiting for payment.", Details: map[string]any{"status": o.Status}}
 		}
 		v, err := LoadView(ctx, tx, orderID, customerID)
 		if err != nil {

@@ -87,8 +87,8 @@ func (s *Service) processHold(ctx context.Context, holdID string) error {
 
 // OnHoldExpiring is the orders side of hold expiry (02 §3.3, 07 §6): (1) outside any tx, a PENDING attempt
 // younger than 20 min is queried at the gateway (Payments; may pay the order); (2) in one tx under
-// event → show → orders locks: an order no longer PENDING_PAYMENT (or a hold not yet expired) is left
-// alone (SKIP_RELEASE); else the attempts expired at the gateway go EXPIRED, the hold is released
+// event → show → orders locks: an order no longer PENDING_PAYMENT is left alone (SKIP_RELEASE), a hold
+// not yet expired (DB clock) returns jobs.ErrRetryAt{expires_at + 2 s}; else the attempts expired at the gateway go EXPIRED, the hold is released
 // (EXPIRED), the order goes EXPIRED and order.expired is written (RELEASED).
 func (s *Service) OnHoldExpiring(ctx context.Context, holdID string) (string, error) {
 	orderID, showID, err := OrderOfHold(ctx, s.pool, holdID)
@@ -131,11 +131,12 @@ func (s *Service) OnHoldExpiring(ctx context.Context, holdID string) (string, er
 			return ResultSkipRelease, nil
 		}
 		var due bool
-		if err := tx.QueryRow(ctx, `SELECT expires_at <= now() FROM hold WHERE id = $1`, holdID).Scan(&due); err != nil {
+		var exp time.Time
+		if err := tx.QueryRow(ctx, `SELECT expires_at <= now(), expires_at FROM hold WHERE id = $1`, holdID).Scan(&due, &exp); err != nil {
 			return "", err
 		}
 		if !due {
-			return ResultSkipRelease, nil
+			return "", jobs.ErrRetryAt{At: exp.Add(holdExpireDelay)}
 		}
 		if _, err := tx.Exec(ctx, `UPDATE payment_attempt SET status = 'EXPIRED', updated_at = now()
           WHERE order_id = $1 AND status IN ('CREATED','PENDING') AND expires_at < now()`, orderID); err != nil {

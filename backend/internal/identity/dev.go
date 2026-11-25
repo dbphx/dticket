@@ -1,8 +1,11 @@
 package identity
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -25,7 +28,8 @@ func (m *Module) mountDev(r chi.Router) {
 }
 
 // devToken is POST /dev/token (dev only): body {customerId?, phoneVerified?, blocked?,
-// accountCreatedAt?} → {accessToken, customerId}. No customer or session row is written (sid is random).
+// accountCreatedAt?} → {accessToken, customerId}. A uuid customerId gets a customer row when it has none
+// (devUpsertCustomer), so dev / test buyers can order; no session row is written (sid is random).
 func (m *Module) devToken(w http.ResponseWriter, r *http.Request) {
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 	if err != nil {
@@ -65,12 +69,40 @@ func (m *Module) devToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.Sid = sid.String()
+	if err := m.devUpsertCustomer(r, customerID, c.PhoneVerified); err != nil {
+		m.fail(w, r, err)
+		return
+	}
 	tok, err := m.signer.Mint(c, m.now(), AccessTokenTTL)
 	if err != nil {
 		m.fail(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"accessToken": tok, "customerId": customerID})
+}
+
+// DevPhone is the synthetic phone of a dev customer: +849 and 8 digits derived from the id (unique enough
+// for dev / test data; NormalizeDestination's +84 form).
+func DevPhone(customerID string) string {
+	sum := sha256.Sum256([]byte(customerID))
+	return fmt.Sprintf("+849%08d", binary.BigEndian.Uint64(sum[:8])%100_000_000)
+}
+
+// devUpsertCustomer inserts the customer row of a dev token when it does not exist yet (ON CONFLICT (id)
+// DO NOTHING: an existing customer is never changed): phone DevPhone(id), verified now() only when the
+// token says phoneVerified. Orders read phone_verified_at from this row. A non-uuid id (or no database,
+// unit tests) writes nothing.
+func (m *Module) devUpsertCustomer(r *http.Request, customerID string, phoneVerified bool) error {
+	if m.pool == nil {
+		return nil
+	}
+	if _, err := uuid.Parse(customerID); err != nil {
+		return nil
+	}
+	_, err := m.pool.Exec(r.Context(), `INSERT INTO customer (id, phone, phone_verified_at, full_name)
+      VALUES ($1, $2, CASE WHEN $3::bool THEN now() END, 'Dev buyer')
+      ON CONFLICT (id) DO NOTHING`, customerID, DevPhone(customerID), phoneVerified)
+	return err
 }
 
 // devOtpLast answers the last code issued to ?destination= (tests): {challengeId, code, expiresAt}.

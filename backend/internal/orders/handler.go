@@ -61,7 +61,12 @@ type Module struct {
 
 var _ api.Module = (*Module)(nil)
 
+// New panics on a nil collaborator: in particular the create route must never be mounted without its
+// guard (fail closed; tests use a guard in state OFF).
 func New(svc *Service, auth *api.BuyerAuth, g *guard.Guard) *Module {
+	if svc == nil || auth == nil || g == nil {
+		panic("orders.New: service, buyer auth and guard are required")
+	}
 	return &Module{svc: svc, auth: auth, guard: g}
 }
 
@@ -73,8 +78,10 @@ func (m *Module) WithHealth(rec *apihealth.Recorder) *Module {
 	return m
 }
 
-// Mount: 07 §3.1 order. Create: BuyerAuth → idempotency lookup (a replay is answered before the guard and
-// costs no hold budget) → guard → phone_verified → idempotency Begin → handler. Cancel: BuyerAuth → lookup →
+// Mount: 07 §3.1 order. Create: BuyerAuth → phone_verified claim (no DB read: an unverified buyer is
+// refused before the guard and spends no hold budget) → idempotency lookup (a replay is answered before
+// the guard and costs no hold budget) → guard → phone_verified in the customer row (authoritative) →
+// idempotency Begin → handler. Cancel: BuyerAuth → lookup →
 // Begin → handler. GET: BuyerAuth only.
 func (m *Module) Mount(r chi.Router) {
 	customerID := func(r *http.Request) string { return api.CustomerID(r.Context()) }
@@ -91,11 +98,8 @@ func (m *Module) Mount(r chi.Router) {
 	if m.health != nil {
 		create = m.health.Middleware(create)
 	}
-	gated := []func(http.Handler) http.Handler{m.auth.Middleware, lookup}
-	if m.guard != nil {
-		gated = append(gated, guard.Middleware(m.guard, customerID))
-	}
-	r.With(gated...).Method(http.MethodPost, "/v1/me/orders", create)
+	r.With(m.auth.Middleware, phoneClaim, lookup, guard.Middleware(m.guard, customerID)).
+		Method(http.MethodPost, "/v1/me/orders", create)
 	r.With(m.auth.Middleware).Get("/v1/me/orders/{id}", m.get)
 	r.With(m.auth.Middleware, lookup, begin).Post("/v1/me/orders/{id}/cancel", m.cancel)
 }
@@ -105,6 +109,21 @@ type buyerKey struct{}
 // buyer is the customer snapshot taken at order time (02 §1.2 buyer_*).
 type buyer struct {
 	Name, Email, Phone *string
+}
+
+func phoneNotVerified(w http.ResponseWriter) {
+	api.RenderError(w, http.StatusForbidden, "PHONE_NOT_VERIFIED", "A verified phone number is required to order.", nil)
+}
+
+// phoneClaim is the cheap pre-guard check: the access token's phone_verified claim must be true.
+func phoneClaim(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !api.PhoneVerifiedClaim(r.Context()) {
+			phoneNotVerified(w)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // phoneVerified answers 403 PHONE_NOT_VERIFIED unless customer.phone_verified_at is set (02 §3.1 D11: no
@@ -125,7 +144,7 @@ func (m *Module) phoneVerified(next http.Handler) http.Handler {
 			}
 		}
 		if !verified {
-			api.RenderError(w, http.StatusForbidden, "PHONE_NOT_VERIFIED", "A verified phone number is required to order.", nil)
+			phoneNotVerified(w)
 			return
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), buyerKey{}, b)))

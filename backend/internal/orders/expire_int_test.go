@@ -105,6 +105,12 @@ func TestExpire(t *testing.T) {
 		require.WithinDuration(t, exp.Add(2*time.Second), retry.At, time.Millisecond)
 		require.Equal(t, "PENDING_PAYMENT", e.orderStatus(t, id))
 
+		// OnHoldExpiring itself re-checks under the order lock: not due → retry at expires_at + 2 s
+		_, err = e.svc.OnHoldExpiring(ctx, hold)
+		require.True(t, errors.As(err, &retry), "%v", err)
+		require.WithinDuration(t, exp.Add(2*time.Second), retry.At, time.Millisecond)
+		require.Equal(t, "PENDING_PAYMENT", e.orderStatus(t, id))
+
 		e.expireNow(t, hold, time.Second)
 		require.NoError(t, e.svc.HandleHoldExpire(ctx, p))
 		require.Equal(t, "EXPIRED", e.orderStatus(t, id))
