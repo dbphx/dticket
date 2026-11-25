@@ -81,6 +81,7 @@ const MESSAGES: Record<string, string> = {
   TICKET_TYPE_IN_USE: 'Loại vé đã có người giữ/mua hoặc đã mở bán: hãy tạm dừng thay vì xoá.',
   UNSUPPORTED_MEDIA_TYPE: 'Yêu cầu không hợp lệ.',
   BUSY: 'Hệ thống đang bận, thử lại sau giây lát.',
+  ADMIN_BUSY_RETRY: 'Sự kiện đang có nhiều khách mua nên chưa khoá được để sửa. Vui lòng thử lại sau vài giây.',
   VENUE_NOT_FOUND: 'Không tìm thấy địa điểm.',
   PAYLOAD_TOO_LARGE: 'Tệp sơ đồ ghế lớn hơn 2 MB.',
   SEATMAP_IN_USE: 'Đã có ghế đang giữ hoặc đã bán ở một suất tại địa điểm này: không thay sơ đồ được.',

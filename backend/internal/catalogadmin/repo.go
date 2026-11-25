@@ -292,8 +292,17 @@ func (r *Repo) tx(ctx context.Context, fn func(pgx.Tx) error) error {
 	return t.Commit(ctx)
 }
 
-// lockEvent: SELECT … FOR UPDATE of the event (serialises admin writes of one event).
+// adminLockTimeout bounds every lock wait of an admin write that locks an event (then show, ticket type …):
+// buyers hold event / show FOR SHARE (catalog.LockForSale), and a queued FOR UPDATE blocks every new buyer
+// behind it. On 55P03 the handler answers 503 ADMIN_BUSY_RETRY with Retry-After: 2.
+const adminLockTimeout = "5s"
+
+// lockEvent: SELECT … FOR UPDATE of the event (serialises admin writes of one event). It first sets the tx's
+// lock_timeout (adminLockTimeout) for this and every later lock of the tx (show, ticket type, buckets, seats).
 func lockEvent(ctx context.Context, t pgx.Tx, id string) (status string, err error) {
+	if _, err = t.Exec(ctx, `SET LOCAL lock_timeout = '`+adminLockTimeout+`'`); err != nil {
+		return "", err
+	}
 	err = t.QueryRow(ctx, `SELECT status::text FROM event WHERE id = $1 FOR UPDATE`, id).Scan(&status)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", errNotFound

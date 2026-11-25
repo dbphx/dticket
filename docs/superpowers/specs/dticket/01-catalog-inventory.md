@@ -819,6 +819,7 @@ Tiền (`price`, `minPrice`) là **string số nguyên** (`Money`, vd `"1500000"
 | `INVALID_SEAT_SELECTION` | 422 | ghế không thuộc show / trùng / quá số lượng |
 | `ADMISSION_REQUIRED` / `ADMISSION_INVALID` / `ADMISSION_EXPIRED` | 403 | `06` §7.9 |
 | `INVENTORY_BUSY` | 503 | lock/statement timeout; `Retry-After: 1` |
+| `ADMIN_BUSY_RETRY` | 503 | admin: thao tác khoá `event → show FOR UPDATE` (huỷ, tạm dừng, đổi sức chứa, …) chờ quá `lock_timeout = 5s` sau khách đang giữ `FOR SHARE`; `Retry-After: 2` |
 | `CAPACITY_BELOW_COMMITTED` | 409 | admin giảm capacity < `held+sold`; `details.committed` |
 | `BUCKETS_CHANGE_NEEDS_EMPTY` | 409 | admin đổi `inventoryBuckets` khi còn vé `held+sold > 0` (tính cả các bucket); `details.committed` |
 | `SEATS_IN_USE` | 409 | materialize lại / đổi venue khi đã có held/sold |

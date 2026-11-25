@@ -165,9 +165,9 @@ func (m *Module) render(w http.ResponseWriter, err error) {
 		case "23503":
 			api.RenderError(w, 400, "VALIDATION_FAILED", "A referenced record does not exist.", map[string]any{"constraint": pe.ConstraintName})
 			return
-		case "55P03", "57014":
-			w.Header().Set("Retry-After", "1")
-			api.RenderError(w, 503, "BUSY", "Try again shortly.", nil)
+		case "55P03", "57014": // lock_timeout (lockEvent) / statement timeout: buyers hold the event or show
+			w.Header().Set("Retry-After", "2")
+			api.RenderError(w, 503, "ADMIN_BUSY_RETRY", "The event is busy with buyers, try again in a few seconds.", nil)
 			return
 		}
 	}

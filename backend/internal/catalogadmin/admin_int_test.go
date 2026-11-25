@@ -31,6 +31,7 @@ type resp struct {
 	code int
 	body map[string]any
 	raw  string
+	hdr  http.Header
 }
 
 func (r resp) errCode() string {
@@ -92,7 +93,7 @@ func (e *env) call(method, path string, body any, staffID, ct string) resp {
 	}
 	rec := httptest.NewRecorder()
 	e.h.ServeHTTP(rec, req)
-	out := resp{code: rec.Code, raw: rec.Body.String()}
+	out := resp{code: rec.Code, raw: rec.Body.String(), hdr: rec.Header()}
 	_ = json.Unmarshal(rec.Body.Bytes(), &out.body)
 	return out
 }

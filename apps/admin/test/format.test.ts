@@ -38,4 +38,9 @@ describe('labels and errors', () => {
     expect(errorMessage(new ApiError(500, 'SOMETHING_NEW'))).toContain('SOMETHING_NEW');
     expect(errorMessage(new Error('Failed to fetch'))).toMatch(/kết nối/);
   });
+  it('explains ADMIN_BUSY_RETRY (event locked by buyers: retry in a few seconds)', () => {
+    const m = errorMessage(new ApiError(503, 'ADMIN_BUSY_RETRY'));
+    expect(m).not.toContain('ADMIN_BUSY_RETRY');
+    expect(m).toMatch(/vài giây/);
+  });
 });

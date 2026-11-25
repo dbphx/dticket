@@ -205,3 +205,52 @@ func TestBucketedCountersInViews(t *testing.T) {
 	e.exec(`UPDATE ticket_type_bucket SET held_count = 0, sold_count = 0 WHERE ticket_type_id = $1`, tt)
 	require.Equal(t, 204, e.api("DELETE", "/v1/admin/ticket-types/"+tt, nil).code)
 }
+
+// M-6: an admin write waiting on the event / show lock behind buyers (FOR SHARE, catalog.LockForSale) gives up
+// after lock_timeout 5 s → 503 ADMIN_BUSY_RETRY, Retry-After: 2; it does not queue (and block new buyers) for
+// ever. Cancel, pause and capacity all take the event → show FOR UPDATE path.
+func TestAdminLockTimeoutBusy(t *testing.T) {
+	e := startEnv(t)
+	showID, tt := e.seedGA(t, 40, 1)
+	share, err := e.pool.Begin(bg)
+	require.NoError(t, err)
+	defer func() { _ = share.Rollback(bg) }()
+	_, err = catalog.LockForSale(bg, share, showID) // a buyer's hot tx holds event, show FOR SHARE
+	require.NoError(t, err)
+
+	calls := []struct {
+		method, path string
+		body         any
+	}{
+		{"POST", "/v1/admin/shows/" + showID + "/cancel", map[string]any{"reason": "mưa bão"}},
+		{"PATCH", "/v1/admin/ticket-types/" + tt, map[string]any{"status": "PAUSED"}},
+		{"PATCH", "/v1/admin/ticket-types/" + tt, map[string]any{"capacity": 50}},
+	}
+	out := make([]resp, len(calls))
+	took := make([]time.Duration, len(calls))
+	var wg sync.WaitGroup
+	for i, c := range calls {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			t0 := time.Now()
+			out[i] = e.api(c.method, c.path, c.body)
+			took[i] = time.Since(t0)
+		}()
+	}
+	wg.Wait()
+	for i, r := range out {
+		require.Equal(t, 503, r.code, "%s %s: %s", calls[i].method, calls[i].path, r.raw)
+		require.Equal(t, "ADMIN_BUSY_RETRY", r.errCode())
+		require.Equal(t, "2", r.hdr.Get("Retry-After"))
+		require.GreaterOrEqual(t, took[i], 4500*time.Millisecond, "waited for the lock_timeout")
+		require.Less(t, took[i], 8*time.Second)
+	}
+	require.Equal(t, "SCHEDULED", e.scalar(`SELECT status::text FROM show WHERE id = $1`, showID))
+
+	// the buyer's tx ends: the same writes go through
+	require.NoError(t, share.Rollback(bg))
+	require.Equal(t, 200, e.api("PATCH", "/v1/admin/ticket-types/"+tt, map[string]any{"capacity": 50}).code)
+	require.Equal(t, 200, e.api("PATCH", "/v1/admin/ticket-types/"+tt, map[string]any{"status": "PAUSED"}).code)
+	require.Equal(t, 200, e.api("POST", "/v1/admin/shows/"+showID+"/cancel", map[string]any{"reason": "mưa bão"}).code)
+}
