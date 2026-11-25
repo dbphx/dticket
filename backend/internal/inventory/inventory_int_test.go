@@ -119,17 +119,6 @@ func TestCreateHoldPausedOrOutsideWindow(t *testing.T) {
 		ie := requireCode(t, err, "TICKET_TYPE_NOT_FOUND")
 		require.Equal(t, 404, ie.Status)
 	})
-	t.Run("seats are Task 4", func(t *testing.T) {
-		s := seedShow(t, pool, showOpts{Seated: true})
-		r := holdReq(s, newID(), 1, 10)
-		r.Items[0].TicketTypeID = s.SeatedID
-		_, err := hold(ctx, pool, r)
-		requireCode(t, err, "INVALID_SEAT_SELECTION")
-		r = holdReq(s, newID(), 1, 10)
-		r.SeatIDs = []string{newID()}
-		_, err = hold(ctx, pool, r)
-		requireCode(t, err, "INVALID_SEAT_SELECTION")
-	})
 	t.Run("max per order", func(t *testing.T) {
 		s := seedShow(t, pool, showOpts{MaxPerOrder: 2})
 		_, err := hold(ctx, pool, holdReq(s, newID(), 3, 10))
@@ -441,12 +430,19 @@ func TestCheckViolationMapsSoldOut(t *testing.T) {
 		require.True(t, pgerr.Is(err, "23514", q.constraint), "raw update: %v", err)
 
 		before := CheckViolations.Load()
-		mapped := mapErr(err)
+		mapped := mapErr(err, true)
 		ie := requireCode(t, mapped, "SOLD_OUT")
 		require.Equal(t, 409, ie.Status)
 		require.Equal(t, before+1, CheckViolations.Load())
+
+		// release / convert / releaseSold: a CHECK there is a bookkeeping bug, not an oversell → raw error
+		raw := mapErr(err, false)
+		_, isInv := AsError(raw)
+		require.False(t, isInv)
+		require.True(t, pgerr.Is(raw, "23514", q.constraint))
+		require.Equal(t, before+1, CheckViolations.Load(), "not counted")
 	}
-	busy := mapErr(&pgconn.PgError{Code: "55P03"})
+	busy := mapErr(&pgconn.PgError{Code: "55P03"}, false)
 	require.True(t, errors.Is(busy, ErrBusy))
 	require.Equal(t, "55P03", pgerr.Code(busy), "TxRetry still sees the SQLSTATE and retries")
 }

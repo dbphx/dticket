@@ -1,6 +1,7 @@
-// Package catalogadmin is the staff API for event management (spec 01 §1.3, §5.3): events, shows and GA
-// ticket types, with the event lifecycle DRAFT → PUBLISHED → ON_SALE → … → CANCELLED. Seat maps, venues,
-// media and RBAC permissions are later work (spec 01 §2, spec 04 §4.8).
+// Package catalogadmin is the staff API for event management (spec 01 §1.3, §5.3): events, shows and ticket
+// types (GA and SEATED), with the event lifecycle DRAFT → PUBLISHED → ON_SALE → … → CANCELLED, and seat maps
+// (JSON import per venue, materialize, assign: seats.go). Venues, media and RBAC permissions are later work
+// (spec 04 §4.8).
 //
 // Every write: staff auth (adapters.StaffAuth: mock X-Dev-Staff only in dev, real = 401 until spec 04),
 // application/json only (415), input that Postgres can store (400), one transaction that locks the event
@@ -173,6 +174,11 @@ func (m *Module) Mount(r chi.Router) {
 	r.Post("/v1/admin/shows/{id}/ticket-types", m.route(true, m.createTT))
 	r.Patch("/v1/admin/ticket-types/{id}", m.route(true, m.patchTT))
 	r.Delete("/v1/admin/ticket-types/{id}", m.route(true, m.deleteTT))
+	// seat maps (seats.go); the PUT reads its own body (a file up to 2 MB, not a 256 KB JSON object)
+	r.Get("/v1/admin/venues/{id}/seatmap", m.route(false, m.getSeatMap))
+	r.Put("/v1/admin/venues/{id}/seatmap", m.route(false, m.putSeatMap))
+	r.Post("/v1/admin/shows/{id}/seats/materialize", m.route(true, m.materialize))
+	r.Post("/v1/admin/shows/{id}/seats/assign", m.route(true, m.assignSeats))
 }
 
 func pathID(r *http.Request, notFound *apiErr) (string, error) {
@@ -426,10 +432,15 @@ func (m *Module) publish(ctx context.Context, r *http.Request, staff string, b *
 		if opens == nil {
 			missing = append(missing, "SALE_OPENS_AT")
 		}
+		gaps, err := seatPublishGaps(ctx, t, id)
+		if err != nil {
+			return err
+		}
+		missing = append(missing, gaps...)
 		if len(missing) > 0 {
 			return fail(409, "PUBLISH_PRECONDITION", "The event is not ready to publish.", map[string]any{"missing": missing})
 		}
-		_, err := t.Exec(ctx, `UPDATE event SET status = 'PUBLISHED', published_at = now(), updated_at = now() WHERE id = $1`, id)
+		_, err = t.Exec(ctx, `UPDATE event SET status = 'PUBLISHED', published_at = now(), updated_at = now() WHERE id = $1`, id)
 		return err
 	})
 }
@@ -677,26 +688,37 @@ func (m *Module) cancelShow(ctx context.Context, r *http.Request, staff string, 
 	return 200, out, err
 }
 
-// ---------- ticket types (GA; seated ticket types come with seat maps, spec 01 §2) ----------
+// ---------- ticket types (GA with a capacity; SEATED sell the seats assigned to them, seats.go) ----------
 
 type ttFields struct {
-	code, name, desc, status        *string
+	code, name, desc, status, mode  *string
 	price, capacity, minPer, maxPer *int64
 	saleStartsAt, saleEndsAt        *time.Time
 }
 
 func readTT(b *in, create bool) ttFields {
-	b.only("code", "name", "description", "price", "capacity", "minPerOrder", "maxPerOrder", "saleStartsAt", "saleEndsAt", "status")
+	b.only("code", "name", "description", "price", "capacity", "minPerOrder", "maxPerOrder", "saleStartsAt", "saleEndsAt", "status", "mode")
 	var f ttFields
+	seated := false
 	if create {
 		f.code, _ = b.match("code", codeRe, true, 20)
-	} else if b.has("code") {
-		b.bad("code", "cannot change")
+		f.mode, _ = b.oneOf("mode", false, "GA", "SEATED")
+		seated = f.mode != nil && *f.mode == "SEATED"
+	} else {
+		for _, k := range []string{"code", "mode"} {
+			if b.has(k) {
+				b.bad(k, "cannot change")
+			}
+		}
 	}
 	f.name, _ = b.str("name", create, false, 1, 100)
 	f.desc, _ = b.str("description", false, false, 0, 2000)
 	f.price, _ = b.int("price", create, false, 0, 1_000_000_000)
-	f.capacity, _ = b.int("capacity", create, false, 0, 1_000_000)
+	if seated && b.has("capacity") {
+		b.bad("capacity", "a SEATED ticket type has no capacity: its seats are assigned on the seat map")
+	} else {
+		f.capacity, _ = b.int("capacity", create && !seated, false, 0, 1_000_000)
+	}
 	f.minPer, _ = b.int("minPerOrder", false, false, 1, 50)
 	f.maxPer, _ = b.int("maxPerOrder", false, false, 1, 50)
 	f.saleStartsAt, _ = b.time("saleStartsAt", create, false)
@@ -740,8 +762,10 @@ func (m *Module) createTT(ctx context.Context, r *http.Request, staff string, b 
 		id := uuid.Must(uuid.NewV7()).String()
 		_, err = t.Exec(ctx, `INSERT INTO ticket_type (id, show_id, seq_no, code, name, description, price, mode, capacity,
              min_per_order, max_per_order, sale_starts_at, sale_ends_at, status, sort_order)
-           VALUES ($1,$2,$3,$4,$5,coalesce($6,''),$7,'GA',$8,coalesce($9,1),coalesce($10,10),$11,$12,coalesce($13,'ACTIVE'),$14)`,
-			id, showID, seq, f.code, f.name, f.desc, f.price, f.capacity, f.minPer, f.maxPer, f.saleStartsAt, f.saleEndsAt, f.status, int(seq))
+           VALUES ($1,$2,$3,$4,$5,coalesce($6,''),$7,coalesce($15,'GA')::inventory_mode,$8,coalesce($9,1),coalesce($10,10),$11,$12,
+                   coalesce($13,'ACTIVE'),$14)`,
+			id, showID, seq, f.code, f.name, f.desc, f.price, f.capacity, f.minPer, f.maxPer, f.saleStartsAt, f.saleEndsAt, f.status,
+			int(seq), f.mode)
 		if isUniqueOn(err, "ticket_type_show_id_code_key") {
 			return fail(409, "CODE_TAKEN", "This code is already used in the show.", map[string]any{"code": *f.code})
 		}
@@ -797,8 +821,13 @@ func (m *Module) patchTT(ctx context.Context, r *http.Request, staff string, b *
 			// spec 07 §5 (C2): with buckets the counters live in ticket_type_bucket and a capacity change must
 			// redistribute across the locked buckets; until that path ships (GO-API-17) it is refused
 			var buckets int
-			if err := t.QueryRow(ctx, `SELECT inventory_buckets FROM ticket_type WHERE id = $1`, id).Scan(&buckets); err != nil {
+			var mode string
+			if err := t.QueryRow(ctx, `SELECT inventory_buckets, mode::text FROM ticket_type WHERE id = $1`, id).Scan(&buckets, &mode); err != nil {
 				return err
+			}
+			if mode == "SEATED" {
+				return fail(400, "VALIDATION_FAILED", "Invalid request.", map[string]any{"issues": []string{
+					"capacity: a SEATED ticket type has no capacity: its seats are assigned on the seat map"}})
 			}
 			if buckets > 1 {
 				return fail(409, "CAPACITY_CHANGE_NEEDS_BUCKETS", "Capacity cannot change while inventory buckets are on.",

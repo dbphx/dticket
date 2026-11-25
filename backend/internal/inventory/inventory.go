@@ -7,7 +7,11 @@
 //
 // Correctness comes from conditional UPDATEs under READ COMMITTED (EvalPlanQual re-checks the WHERE on the
 // latest row version), with the CHECK constraints ticket_type_no_oversell / ticket_type_bucket_no_oversell
-// as the last net.
+// as the last net. A seat has one show_seat row per show, so it has at most one owner (CHECK status = 'held'
+// ⇔ hold_id, status = 'sold' ⇔ order_id). The buying path takes seats with FOR UPDATE SKIP LOCKED and never
+// waits on show_seat: overlapping seat sets cannot deadlock, a locked seat counts as taken (SEAT_UNAVAILABLE).
+// Release / convert / reacquire lock their seats ↑ id and wait (they own those seats, or run on the rare
+// late-payment path).
 package inventory
 
 import (
@@ -17,7 +21,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// Item is one GA (or, from Task 4, best-available SEATED) line of a hold request.
+// Item is one line of a hold request: Qty GA tickets, or Qty best-available seats of a SEATED type (01 §3.7).
 type Item struct {
 	TicketTypeID string
 	Qty          int
@@ -28,7 +32,7 @@ type Item struct {
 type HoldRequest struct {
 	OrderID, ShowID, CustomerID string
 	Items                       []Item
-	SeatIDs                     []string
+	SeatIDs                     []string // show_seat ids chosen on the map (deduped; all of ShowID)
 	TTL                         time.Duration
 	Limit                       int
 }

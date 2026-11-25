@@ -18,7 +18,7 @@ import (
 // 'SHOW_CANCELLED', 'ADMIN') → RELEASED with that end_reason.
 func ReleaseHold(ctx context.Context, tx pgx.Tx, holdID, reason string) (bool, error) {
 	ok, err := releaseHold(ctx, tx, holdID, reason)
-	return ok, mapErr(err)
+	return ok, mapErr(err, false)
 }
 
 func releaseHold(ctx context.Context, tx pgx.Tx, holdID, reason string) (bool, error) {
@@ -68,10 +68,14 @@ func releaseHold(ctx context.Context, tx pgx.Tx, holdID, reason string) (bool, e
 		}
 	}
 	if seated > 0 {
-		if _, err := tx.Exec(ctx, `WITH s AS (SELECT id FROM show_seat WHERE hold_id = $1 ORDER BY id FOR UPDATE)
+		tag, err := tx.Exec(ctx, `WITH s AS (SELECT id FROM show_seat WHERE hold_id = $1 ORDER BY id FOR UPDATE)
           UPDATE show_seat t SET status = 'available', hold_id = NULL, version = t.version + 1, updated_at = now()
-            FROM s WHERE t.id = s.id AND t.status = 'held'`, holdID); err != nil {
+            FROM s WHERE t.id = s.id AND t.status = 'held'`, holdID)
+		if err != nil {
 			return false, err
+		}
+		if int(tag.RowsAffected()) != seated {
+			return false, fmt.Errorf("inventory: hold %s releases %d seats, holds %d", holdID, tag.RowsAffected(), seated)
 		}
 	}
 	if _, err := tx.Exec(ctx, `UPDATE customer_show_quota SET held_qty = held_qty - $3, updated_at = now()
@@ -91,7 +95,7 @@ func releaseHold(ctx context.Context, tx pgx.Tx, holdID, reason string) (bool, e
 // ACTIVE hold still owns its tickets.
 func ConvertHoldToSold(ctx context.Context, tx pgx.Tx, holdID, orderID string) (bool, error) {
 	ok, err := convertHoldToSold(ctx, tx, holdID, orderID)
-	return ok, mapErr(err)
+	return ok, mapErr(err, false)
 }
 
 func convertHoldToSold(ctx context.Context, tx pgx.Tx, holdID, orderID string) (bool, error) {
@@ -184,7 +188,7 @@ func adjustLine(ctx context.Context, tx pgx.Tx, l line, held, sold int) error {
 // is. Seats wait for locks (rare path).
 func Reacquire(ctx context.Context, tx pgx.Tx, showID, orderID, customerID string, items []ReacquireItem) (bool, error) {
 	ok, err := reacquire(ctx, tx, showID, orderID, customerID, items)
-	return ok, mapErr(err)
+	return ok, mapErr(err, true)
 }
 
 func reacquire(ctx context.Context, tx pgx.Tx, showID, orderID, customerID string, items []ReacquireItem) (bool, error) {
@@ -279,13 +283,16 @@ func reacquire(ctx context.Context, tx pgx.Tx, showID, orderID, customerID strin
 	return true, nil
 }
 
-// ReleaseSold gives back every order_item of a refunded / voided order (01 §3.5): restock=true → GA
-// sold_count -= qty, seats sold → available; restock=false → GA capacity and sold_count -= qty, seats sold →
-// blocked/ADMIN. Quota sold_qty -= qty either way. Not idempotent on GA counters: the caller gates it with its
-// own order transition (and marks the order_items REFUNDED in the same tx, which invariant I3 relies on). A
-// second call fails on the quota CHECK (sold_qty >= 0) rather than double-counting.
+// ReleaseSold gives back every live (not REFUNDED) order_item of a refunded / voided order (01 §3.5):
+// restock=true → GA sold_count -= qty, seats sold → available; restock=false → GA capacity and sold_count -= qty,
+// seats sold → blocked/ADMIN. Quota sold_qty -= qty either way.
+//
+// Precondition: the whole order, once. It is not idempotent on its own: callers MUST gate it with the order's
+// status transition taken under orders FOR UPDATE, and mark the order_items REFUNDED in the same tx (invariant
+// I3 relies on it; a later call then finds no live item and changes nothing). Partial refunds are not
+// supported here.
 func ReleaseSold(ctx context.Context, tx pgx.Tx, orderID string, restock bool) error {
-	return mapErr(releaseSold(ctx, tx, orderID, restock))
+	return mapErr(releaseSold(ctx, tx, orderID, restock), false)
 }
 
 func releaseSold(ctx context.Context, tx pgx.Tx, orderID string, restock bool) error {
@@ -295,7 +302,8 @@ func releaseSold(ctx context.Context, tx pgx.Tx, orderID string, restock bool) e
 		return fmt.Errorf("inventory: ReleaseSold order %s: %w", orderID, err)
 	}
 	rows, err := tx.Query(ctx, `SELECT oi.ticket_type_id::text, oi.show_seat_id::text, tt.mode::text, tt.inventory_buckets
-      FROM order_item oi JOIN ticket_type tt ON tt.id = oi.ticket_type_id WHERE oi.order_id = $1`, orderID)
+      FROM order_item oi JOIN ticket_type tt ON tt.id = oi.ticket_type_id
+     WHERE oi.order_id = $1 AND oi.status <> 'REFUNDED'`, orderID)
 	if err != nil {
 		return err
 	}
@@ -311,6 +319,9 @@ func releaseSold(ctx context.Context, tx pgx.Tx, orderID string, restock bool) e
 	})
 	if err != nil {
 		return err
+	}
+	if len(list) == 0 {
+		return nil
 	}
 	ga, buckets := map[string]int{}, map[string]int{}
 	var seatIDs []string
@@ -361,12 +372,17 @@ func releaseSold(ctx context.Context, tx pgx.Tx, orderID string, restock bool) e
 			admin := "ADMIN"
 			status, block = "blocked", &admin
 		}
-		if _, err := tx.Exec(ctx, `WITH s AS (SELECT id FROM show_seat WHERE order_id = $1 AND id = ANY($2::uuid[]) AND status = 'sold'
+		sort.Strings(seatIDs)
+		tag, err := tx.Exec(ctx, `WITH s AS (SELECT id FROM show_seat WHERE order_id = $1 AND id = ANY($2::uuid[]) AND status = 'sold'
             ORDER BY id FOR UPDATE)
           UPDATE show_seat t SET status = $3::show_seat_status, block_reason = $4, order_id = NULL,
                  version = t.version + 1, updated_at = now()
-            FROM s WHERE t.id = s.id`, orderID, seatIDs, status, block); err != nil {
+            FROM s WHERE t.id = s.id AND t.status = 'sold'`, orderID, seatIDs, status, block)
+		if err != nil {
 			return err
+		}
+		if int(tag.RowsAffected()) != len(seatIDs) { // the quota decrement below counts these seats
+			return fmt.Errorf("inventory: releaseSold order %s: %d of %d seats are sold to it", orderID, tag.RowsAffected(), len(seatIDs))
 		}
 	}
 	if _, err := tx.Exec(ctx, `UPDATE customer_show_quota SET sold_qty = sold_qty - $3, updated_at = now()

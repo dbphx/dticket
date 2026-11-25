@@ -22,48 +22,86 @@ type ttInfo struct {
 	Started, NotEnded        bool
 }
 
-// CreateHold holds GA tickets for one order (01 §3.4 steps 1–3, 5). Seats (steps 4a/4b) are Task 4: a request
-// with SeatIDs or a SEATED item is refused with INVALID_SEAT_SELECTION for now.
+// CreateHold holds tickets for one order (01 §3.4): GA items (steps 1–3), explicit seats (step 4a), SEATED items
+// without seats as best available (step 4b, §3.7), outbox (step 5).
+//
+// It runs inside SAVEPOINT inv_create_hold: on any error every change it made (quota, hold, GA counters, seats)
+// is rolled back to that savepoint, so a refusal never leaves part of a hold behind even if the caller kept
+// using the tx. Orders still rolls its whole tx back on error (that is the contract); a PostgreSQL error such
+// as 40P01 / 55P03 is returned as is (wrapped for ErrBusy) so pgerr.TxRetry can retry.
 func CreateHold(ctx context.Context, tx pgx.Tx, r HoldRequest) (Hold, error) {
-	h, err := createHold(ctx, tx, r)
-	return h, mapErr(err)
+	var h Hold
+	_, err := savepoint(ctx, tx, "inv_create_hold", func() (bool, error) {
+		var err error
+		h, err = createHold(ctx, tx, r)
+		return err == nil, err
+	})
+	if err != nil {
+		return Hold{}, mapErr(err, true)
+	}
+	return h, nil
 }
 
 func createHold(ctx context.Context, tx pgx.Tx, r HoldRequest) (Hold, error) {
-	if len(r.SeatIDs) > 0 {
-		return Hold{}, invalidSeatSelection("SEATS_NOT_SUPPORTED")
-	}
 	if r.TTL <= 0 || r.Limit <= 0 {
 		return Hold{}, fmt.Errorf("inventory: CreateHold needs TTL > 0 and Limit > 0 (got %v, %d)", r.TTL, r.Limit)
 	}
-	qty, ids, err := mergeItems(r.Items)
+	if len(r.Items) == 0 && len(r.SeatIDs) == 0 {
+		return Hold{}, quantityLimit("ORDER_MIN", 1, nil)
+	}
+	qty, _, err := mergeItems(r.Items) // GA qty, or best-available qty for a SEATED type
 	if err != nil {
 		return Hold{}, err
 	}
+	seatIDs, err := dedupeSeats(r.SeatIDs)
+	if err != nil {
+		return Hold{}, err
+	}
+	seatTT := map[string]string{} // show_seat id → ticket type at our read
+	seatQty := map[string]int{}   // ticket type → explicit seats
+	if len(seatIDs) > 0 {
+		pre, err := readSeats(ctx, tx, r.ShowID, seatIDs)
+		if err != nil {
+			return Hold{}, err
+		}
+		for _, id := range seatIDs {
+			tt := *pre[id].TicketTypeID
+			seatTT[id] = tt
+			seatQty[tt]++
+		}
+	}
+	ids := unionSorted(qty, seatQty)
 	tts, err := readTicketTypes(ctx, tx, r.ShowID, ids)
 	if err != nil {
 		return Hold{}, err
 	}
 	total := 0
+	lineQty := make(map[string]int, len(ids))
 	for _, id := range ids {
-		tt, q := tts[id], qty[id]
-		if tt.Mode != "GA" {
-			return Hold{}, invalidSeatSelection("SEATED_NOT_SUPPORTED")
+		tt := tts[id]
+		if (tt.Mode != "GA" && tt.Mode != "SEATED") || (tt.Mode == "GA" && seatQty[id] > 0) {
+			return Hold{}, invalidSeatSelection("SEAT_TICKET_TYPE")
 		}
 		if err := saleOpen(tt); err != nil {
 			return Hold{}, err
 		}
+		q := qty[id] + seatQty[id]
 		if q < tt.Min {
 			return Hold{}, quantityLimit("ORDER_MIN", tt.Min, nil)
 		}
 		if q > tt.Max {
 			return Hold{}, quantityLimit("ORDER_MAX", tt.Max, nil)
 		}
+		lineQty[id] = q
 		total += q
 	}
 
 	if total > r.Limit { // a brand-new quota row would skip the ON CONFLICT guard
-		return Hold{}, quantityLimit("CUSTOMER_SHOW", r.Limit, nil)
+		used, err := quotaUsed(ctx, tx, r.ShowID, r.CustomerID)
+		if err != nil {
+			return Hold{}, err
+		}
+		return Hold{}, quantityLimit("CUSTOMER_SHOW", r.Limit, &used)
 	}
 
 	// Cheap pre-check (no lock): the usual "second tab" case answers ACTIVE_ORDER_EXISTS before touching quota.
@@ -80,9 +118,8 @@ func createHold(ctx context.Context, tx pgx.Tx, r HoldRequest) (Hold, error) {
        WHERE q.held_qty + q.sold_qty + EXCLUDED.held_qty <= $4
       RETURNING held_qty, sold_qty`, r.ShowID, r.CustomerID, total, r.Limit).Scan(&qHeld, &qSold)
 	if errors.Is(err, pgx.ErrNoRows) {
-		var used int
-		if err := tx.QueryRow(ctx, `SELECT held_qty + sold_qty FROM customer_show_quota WHERE show_id = $1 AND customer_id = $2`,
-			r.ShowID, r.CustomerID).Scan(&used); err != nil {
+		used, err := quotaUsed(ctx, tx, r.ShowID, r.CustomerID)
+		if err != nil {
 			return Hold{}, err
 		}
 		return Hold{}, quantityLimit("CUSTOMER_SHOW", r.Limit, &used)
@@ -111,14 +148,14 @@ func createHold(ctx context.Context, tx pgx.Tx, r HoldRequest) (Hold, error) {
 	}
 	qtys := make([]int32, len(ids))
 	for i, id := range ids {
-		qtys[i] = int32(qty[id])
+		qtys[i] = int32(lineQty[id])
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO hold_line (hold_id, ticket_type_id, qty)
       SELECT $1, t.id, t.qty FROM unnest($2::uuid[], $3::int[]) AS t(id, qty)`, h.ID, ids, qtys); err != nil {
 		return Hold{}, err
 	}
 
-	// Step 3 — GA counters (lock 3), ↑ ticket_type_id. ids is sorted.
+	// Step 3 — GA counters (lock 3), ↑ ticket_type_id. ids is sorted. SEATED types have no counter.
 	type evLine struct {
 		TicketTypeID string `json:"ticketTypeId"`
 		Qty          int    `json:"qty"`
@@ -126,40 +163,98 @@ func createHold(ctx context.Context, tx pgx.Tx, r HoldRequest) (Hold, error) {
 	}
 	lines := make([]evLine, 0, len(ids))
 	for _, id := range ids {
-		tt, q := tts[id], qty[id]
+		tt, q := tts[id], lineQty[id]
 		bucket := 0
-		if tt.Buckets > 1 {
-			if bucket, err = holdBucket(ctx, tx, tt, q, r.CustomerID); err != nil {
+		if tt.Mode == "GA" {
+			if tt.Buckets > 1 {
+				if bucket, err = holdBucket(ctx, tx, tt, q, r.CustomerID); err != nil {
+					return Hold{}, err
+				}
+				if _, err := tx.Exec(ctx, `UPDATE hold_line SET bucket_no = $3 WHERE hold_id = $1 AND ticket_type_id = $2`,
+					h.ID, id, bucket); err != nil {
+					return Hold{}, err
+				}
+			} else if err := holdGA(ctx, tx, r.ShowID, tt, q); err != nil {
 				return Hold{}, err
 			}
-			if _, err := tx.Exec(ctx, `UPDATE hold_line SET bucket_no = $3 WHERE hold_id = $1 AND ticket_type_id = $2`,
-				h.ID, id, bucket); err != nil {
-				return Hold{}, err
+			for i := 0; i < q; i++ {
+				h.Items = append(h.Items, HeldItem{TicketTypeID: id, UnitPrice: tt.Price})
 			}
-		} else if err := holdGA(ctx, tx, r.ShowID, tt, q); err != nil {
-			return Hold{}, err
 		}
 		lines = append(lines, evLine{id, q, bucket})
-		for i := 0; i < q; i++ {
-			h.Items = append(h.Items, HeldItem{TicketTypeID: id, UnitPrice: tt.Price})
+	}
+
+	// Step 4a — the chosen seats (lock 4, SKIP LOCKED). A miss is rolled back by CreateHold's savepoint.
+	var seats []heldSeat
+	if len(seatIDs) > 0 {
+		got, missing, err := takeSeats(ctx, tx, r.ShowID, h.ID, seatIDs, func(id string) string { return seatTT[id] })
+		if err != nil {
+			return Hold{}, err
 		}
+		if len(missing) > 0 {
+			return Hold{}, seatUnavailable(missing)
+		}
+		seats = append(seats, got...)
+	}
+	// Step 4b — best available for SEATED items, ↑ ticket_type_id.
+	for _, id := range ids {
+		if tts[id].Mode == "SEATED" && qty[id] > 0 {
+			got, err := bestAvailable(ctx, tx, r.ShowID, h.ID, id, qty[id])
+			if err != nil {
+				return Hold{}, err
+			}
+			seats = append(seats, got...)
+		}
+	}
+	sortSeats(seats)
+	seatIDsHeld := make([]string, len(seats))
+	for i, s := range seats {
+		id, label := s.ID, s.label()
+		seatIDsHeld[i] = id
+		h.Items = append(h.Items, HeldItem{TicketTypeID: s.TicketTypeID, ShowSeatID: &id, SeatLabel: &label,
+			UnitPrice: tts[s.TicketTypeID].Price})
 	}
 
 	// Step 5 — outbox, same tx.
 	if err := outbox.Add(ctx, tx, "hold", "inventory.hold.created", map[string]any{
 		"holdId": h.ID, "orderId": r.OrderID, "showId": r.ShowID, "customerId": r.CustomerID,
-		"expiresAt": h.ExpiresAt, "totalQty": total, "lines": lines,
+		"expiresAt": h.ExpiresAt, "totalQty": total, "lines": lines, "seatIds": seatIDsHeld,
 	}); err != nil {
 		return Hold{}, err
 	}
 	return h, nil
 }
 
+// unionSorted returns the keys of a and b, sorted ascending (lock order).
+func unionSorted(a, b map[string]int) []string {
+	set := map[string]bool{}
+	for k := range a {
+		set[k] = true
+	}
+	for k := range b {
+		set[k] = true
+	}
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// quotaUsed reads held + sold of the customer's quota row without locking (0 when there is none).
+func quotaUsed(ctx context.Context, tx pgx.Tx, showID, customerID string) (int, error) {
+	var used int
+	err := tx.QueryRow(ctx, `SELECT held_qty + sold_qty FROM customer_show_quota WHERE show_id = $1 AND customer_id = $2`,
+		showID, customerID).Scan(&used)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, nil
+	}
+	return used, err
+}
+
 // mergeItems sums quantities per ticket type and returns the ids sorted ascending (lock order).
 func mergeItems(items []Item) (map[string]int, []string, error) {
-	if len(items) == 0 {
-		return nil, nil, quantityLimit("ORDER_MIN", 1, nil)
-	}
 	qty := map[string]int{}
 	for _, it := range items {
 		u, err := uuid.Parse(it.TicketTypeID)
@@ -247,17 +342,25 @@ func holdGA(ctx context.Context, tx pgx.Tx, showID string, tt ttInfo, qty int) e
 }
 
 // classifyShortage explains a 0-row counter update without locking: SALES_CLOSED (paused / window moved
-// under us), SOLD_OUT, or INSUFFICIENT_QUANTITY with details.remaining when remaining ≤ max_per_order.
+// under us), SOLD_OUT, or INSUFFICIENT_QUANTITY with details.remaining when remaining ≤ max_per_order. With
+// buckets a hold takes one bucket, so when the total would fit but no single bucket does (fragmented),
+// remaining is the most one order can get now: the largest bucket room.
 func classifyShortage(ctx context.Context, tx pgx.Tx, ttID string, qty int) error {
 	var t ttInfo
-	var remaining int
+	var remaining, perOrder int
 	err := tx.QueryRow(ctx, `SELECT tt.status, tt.sale_starts_at, now() >= tt.sale_starts_at, now() < tt.sale_ends_at,
-        tt.max_per_order,
-        CASE WHEN tt.inventory_buckets > 1
-             THEN (SELECT coalesce(sum(capacity - held_count - sold_count), 0) FROM ticket_type_bucket WHERE ticket_type_id = tt.id)
-             ELSE tt.capacity - tt.held_count - tt.sold_count END
-      FROM ticket_type tt WHERE tt.id = $1`, ttID).
-		Scan(&t.Status, &t.SaleStartsAt, &t.Started, &t.NotEnded, &t.Max, &remaining)
+        tt.max_per_order, b.total, b.best
+      FROM ticket_type tt
+      CROSS JOIN LATERAL (
+        SELECT coalesce(sum(capacity - held_count - sold_count), 0)::int AS total,
+               coalesce(max(capacity - held_count - sold_count), 0)::int AS best
+          FROM ticket_type_bucket WHERE ticket_type_id = tt.id AND tt.inventory_buckets > 1
+        HAVING tt.inventory_buckets > 1
+        UNION ALL
+        SELECT tt.capacity - tt.held_count - tt.sold_count, tt.capacity - tt.held_count - tt.sold_count
+         WHERE tt.inventory_buckets = 1) b
+     WHERE tt.id = $1`, ttID).
+		Scan(&t.Status, &t.SaleStartsAt, &t.Started, &t.NotEnded, &t.Max, &remaining, &perOrder)
 	if err != nil {
 		return err
 	}
@@ -268,6 +371,9 @@ func classifyShortage(ctx context.Context, tx pgx.Tx, ttID string, qty int) erro
 		return soldOut()
 	}
 	d := map[string]any{}
+	if remaining >= qty { // fragmented buckets
+		remaining = perOrder
+	}
 	if remaining < qty && remaining <= t.Max {
 		d["remaining"] = remaining
 	}

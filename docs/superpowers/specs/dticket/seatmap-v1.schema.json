@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://dticket.vn/schemas/seatmap-v1.schema.json",
+  "title": "dticket seat map, format seatmap/v1",
+  "description": "One venue's seat map, uploaded by staff as a JSON file (PUT /v1/admin/venues/{id}/seatmap, at most 2 MB) and exported in the same format with every row written as explicit seats (GET). The server (backend/internal/catalogadmin/seatmap.go, ParseSeatMap) is the authority and also enforces what JSON Schema cannot: section codes unique, row labels unique in a section, seat numbers unique in a row, 1..50000 seats in total, coordinates finite and inside viewBox when both are given. pos_in_row = index of the seat in its row (seats of a row are contiguous), row_order = index of the row in its section. Example: backend/migrations/seed/seatmap-example.json.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "sections"],
+  "properties": {
+    "format": { "const": "seatmap/v1" },
+    "viewBox": {
+      "description": "[minX, minY, width, height] of the drawing; optional.",
+      "type": "array",
+      "prefixItems": [
+        { "type": "integer", "minimum": -1000000, "maximum": 1000000 },
+        { "type": "integer", "minimum": -1000000, "maximum": 1000000 },
+        { "type": "integer", "minimum": 1, "maximum": 1000000 },
+        { "type": "integer", "minimum": 1, "maximum": 1000000 }
+      ],
+      "items": false,
+      "minItems": 4
+    },
+    "sections": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 50,
+      "items": { "$ref": "#/$defs/section" }
+    }
+  },
+  "$defs": {
+    "plain": {
+      "description": "Plain text: no control characters (C0, DEL, C1).",
+      "type": "string",
+      "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$"
+    },
+    "section": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "name", "rows"],
+      "properties": {
+        "code": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,20}$", "description": "Unique in the map; a re-import reuses the section with the same code." },
+        "name": { "allOf": [{ "$ref": "#/$defs/plain" }, { "minLength": 1, "maxLength": 80 }] },
+        "priority": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 100, "description": "Smaller = better, for best available." },
+        "sortOrder": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "Default: the section's index." },
+        "geometry": { "type": "string", "maxLength": 20000, "pattern": "^[MmLlHhVvCcSsQqTtAaZz0-9 ,.\\-eE]+$", "description": "SVG path data only (no markup)." },
+        "color": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+        "rows": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/row" } }
+      }
+    },
+    "label": { "allOf": [{ "$ref": "#/$defs/plain" }, { "minLength": 1, "maxLength": 10 }] },
+    "row": {
+      "oneOf": [
+        {
+          "title": "shorthand: seats start..start+count-1, seat i at (x + i*dx, y)",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["label", "count"],
+          "properties": {
+            "label": { "$ref": "#/$defs/label" },
+            "count": { "type": "integer", "minimum": 1, "maximum": 50000 },
+            "start": { "type": "integer", "minimum": 0, "maximum": 1000000, "default": 1 },
+            "x": { "type": "number" },
+            "y": { "type": "number" },
+            "dx": { "type": "number", "description": "Required with x, y when count > 1." }
+          },
+          "dependentRequired": { "x": ["y"], "y": ["x"], "dx": ["x", "y"] }
+        },
+        {
+          "title": "explicit seats",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["label", "seats"],
+          "properties": {
+            "label": { "$ref": "#/$defs/label" },
+            "seats": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["number"],
+                "properties": {
+                  "number": { "$ref": "#/$defs/label" },
+                  "x": { "type": "number" },
+                  "y": { "type": "number" },
+                  "obstructed": { "type": "boolean", "description": "Stored in seat.attributes; best available ranks it lower." }
+                },
+                "dependentRequired": { "x": ["y"], "y": ["x"] }
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

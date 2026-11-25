@@ -153,3 +153,74 @@ func (r *Repo) Get(ctx context.Context, slug string) (*EventDetail, error) {
 	}
 	return &d, trows.Err()
 }
+
+// ErrShowNotFound: no such show, or its event is still a draft.
+var ErrShowNotFound = errors.New("show not found")
+
+// SeatSection is one section drawn on the public seat map.
+type SeatSection struct {
+	ID       string  `json:"id"`
+	Code     *string `json:"code"`
+	Name     string  `json:"name"`
+	Geometry *string `json:"geometry"`
+	Color    *string `json:"color"`
+}
+
+// PublicSeat is one seat of a show. Status is available | unavailable: held, sold and blocked all read as
+// unavailable (01 §2.5: the public never learns which).
+type PublicSeat struct {
+	ID           string   `json:"id"`
+	SectionID    string   `json:"sectionId"`
+	Row          string   `json:"row"`
+	Number       string   `json:"number"`
+	X            *float64 `json:"x"`
+	Y            *float64 `json:"y"`
+	TicketTypeID *string  `json:"ticketTypeId"`
+	Status       string   `json:"status"`
+}
+
+// SeatMapView is GET /v1/shows/{id}/seats.
+type SeatMapView struct {
+	ViewBox  []int         `json:"viewBox"`
+	Sections []SeatSection `json:"sections"`
+	Seats    []PublicSeat  `json:"seats"`
+}
+
+// ShowSeats returns the show's materialized seats (the show's snapshot, 01 §2.3) with the sections they are in.
+func (r *Repo) ShowSeats(ctx context.Context, showID string) (*SeatMapView, error) {
+	v := SeatMapView{Sections: []SeatSection{}, Seats: []PublicSeat{}}
+	err := r.pool.QueryRow(ctx, `SELECT v.seatmap_view_box FROM show s JOIN event e ON e.id = s.event_id JOIN venue v ON v.id = s.venue_id
+    WHERE s.id = $1 AND e.status <> 'DRAFT'`, showID).Scan(&v.ViewBox)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrShowNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	rows, err := r.pool.Query(ctx, `SELECT vs.id::text, vs.code, vs.name, vs.geometry, vs.color FROM venue_section vs
+    WHERE vs.id IN (SELECT DISTINCT section_id FROM show_seat WHERE show_id = $1) ORDER BY vs.sort_order, vs.code`, showID)
+	if err != nil {
+		return nil, err
+	}
+	v.Sections, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (SeatSection, error) {
+		var s SeatSection
+		return s, row.Scan(&s.ID, &s.Code, &s.Name, &s.Geometry, &s.Color)
+	})
+	if err != nil {
+		return nil, err
+	}
+	rows, err = r.pool.Query(ctx, `SELECT id::text, section_id::text, row_label, seat_number, x::float8, y::float8,
+      ticket_type_id::text, CASE WHEN status = 'available' THEN 'available' ELSE 'unavailable' END
+    FROM show_seat WHERE show_id = $1 ORDER BY idx`, showID)
+	if err != nil {
+		return nil, err
+	}
+	v.Seats, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (PublicSeat, error) {
+		var s PublicSeat
+		return s, row.Scan(&s.ID, &s.SectionID, &s.Row, &s.Number, &s.X, &s.Y, &s.TicketTypeID, &s.Status)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &v, nil
+}

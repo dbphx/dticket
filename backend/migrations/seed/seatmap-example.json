@@ -1,0 +1,22 @@
+{
+  "format": "seatmap/v1",
+  "viewBox": [0, 0, 2000, 1500],
+  "sections": [
+    {
+      "code": "A", "name": "Khu A", "priority": 0, "sortOrder": 0,
+      "geometry": "M0 0H400V300H0Z", "color": "#3b82f6",
+      "rows": [
+        { "label": "A", "count": 20, "start": 1, "x": 100, "y": 50, "dx": 18 },
+        { "label": "B", "seats": [ { "number": "1", "x": 100, "y": 80 }, { "number": "2", "x": 118, "y": 80, "obstructed": true } ] }
+      ]
+    },
+    {
+      "code": "B", "name": "Khu B", "priority": 1, "sortOrder": 1,
+      "geometry": "M500 0H900V300H500Z", "color": "#22c55e",
+      "rows": [
+        { "label": "A", "count": 10 },
+        { "label": "B", "count": 10, "start": 11 }
+      ]
+    }
+  ]
+}

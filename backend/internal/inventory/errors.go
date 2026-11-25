@@ -47,6 +47,11 @@ func invalidSeatSelection(reason string) *Error {
 	return newErr(422, "INVALID_SEAT_SELECTION", map[string]any{"reason": reason})
 }
 
+// seatUnavailable: 409 SEAT_UNAVAILABLE {unavailableSeatIds} (01 §3.4 step 4a).
+func seatUnavailable(ids []string) *Error {
+	return newErr(409, "SEAT_UNAVAILABLE", map[string]any{"unavailableSeatIds": ids})
+}
+
 func quantityLimit(scope string, limit int, used *int) *Error {
 	d := map[string]any{"scope": scope, "limit": limit}
 	if used != nil {
@@ -71,16 +76,18 @@ func (b *busyError) Is(target error) bool { return target == ErrBusy }
 // when it lands. It should never be > 0: it means a conditional UPDATE lost its guard.
 var CheckViolations atomic.Int64
 
-// mapErr turns PostgreSQL errors of the inventory statements into the API's terms: a CHECK violation on
-// ticket_type / ticket_type_bucket (layer 1 caught a layer-2 bug) → SOLD_OUT, logged at ERROR and counted;
-// lock/statement timeout → ErrBusy. Anything else is returned unchanged.
-func mapErr(err error) error {
+// mapErr turns PostgreSQL errors of the inventory statements into the API's terms: lock/statement timeout →
+// ErrBusy; on the selling paths (hot: CreateHold, Reacquire) a CHECK violation on ticket_type /
+// ticket_type_bucket (layer 1 caught a layer-2 bug) → SOLD_OUT, logged at ERROR and counted. On release /
+// convert / releaseSold the same CHECK means a bookkeeping bug, not an oversell: the raw error is returned.
+// Anything else is returned unchanged.
+func mapErr(err error, hot bool) error {
 	if err == nil {
 		return nil
 	}
 	switch pgerr.Code(err) {
 	case "23514":
-		if c := pgerr.Constraint(err); c == "ticket_type_no_oversell" || c == "ticket_type_bucket_no_oversell" {
+		if c := pgerr.Constraint(err); hot && (c == "ticket_type_no_oversell" || c == "ticket_type_bucket_no_oversell") {
 			CheckViolations.Add(1)
 			slog.Error("inventory check violation: a conditional update lost its guard", "constraint", c, "err", err)
 			return soldOut()
