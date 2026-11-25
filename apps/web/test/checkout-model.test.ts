@@ -30,7 +30,7 @@ describe('checkout codes', () => {
     const codes = ['SOLD_OUT', 'INSUFFICIENT_QUANTITY', 'SEAT_UNAVAILABLE', 'SEATS_NOT_AVAILABLE_TOGETHER', 'QUANTITY_LIMIT_EXCEEDED',
       'ACTIVE_ORDER_EXISTS', 'SALES_CLOSED', 'PHONE_NOT_VERIFIED', 'BOT_CHECK_FAILED', 'BOT_CHECK_UNAVAILABLE', 'BOT_CHECK_PENDING',
       'INVALID_SEAT_SELECTION', 'TICKET_TYPE_NOT_FOUND', 'IDEMPOTENCY_KEY_REQUIRED', 'IDEMPOTENCY_KEY_REUSED', 'IDEMPOTENCY_IN_PROGRESS',
-      'ORDER_NOT_FOUND', 'ORDER_NOT_PENDING', 'ORDER_NOT_PAYABLE', 'PAYMENT_METHOD_UNAVAILABLE', 'HOLD_ABOUT_TO_EXPIRE',
+      'ORDER_NOT_FOUND', 'ORDER_NOT_PENDING', 'PAYMENT_ATTEMPT_FAILED', 'PAYMENT_METHOD_UNAVAILABLE', 'HOLD_ABOUT_TO_EXPIRE',
       'PAYMENT_PROVIDER_UNAVAILABLE', 'TOO_MANY_ATTEMPTS', 'HOLD_EXPIRED', 'SHOW_CANCELLED', 'ACCOUNT_BLOCKED', 'VALIDATION_FAILED',
       'PAYMENT_FAILED', 'SHOW_NOT_FOUND'];
     for (const c of codes) {
@@ -42,7 +42,11 @@ describe('checkout codes', () => {
   });
   it('details make the message precise', () => {
     expect(checkoutMessage(VI, new ApiError(422, 'QUANTITY_LIMIT_EXCEEDED', { scope: 'ORDER_MAX', limit: 4 }))).toBe('Mỗi đơn tối đa 4 vé.');
-    expect(checkoutMessage(VI, new ApiError(409, 'INSUFFICIENT_QUANTITY', { available: 3 }))).toBe('Chỉ còn 3 vé cho loại này.');
+    // 01 §5.4: details.remaining (only when ≤ max_per_order)
+    expect(checkoutMessage(VI, new ApiError(409, 'INSUFFICIENT_QUANTITY', { remaining: 3 }))).toBe('Chỉ còn 3 vé cho loại này.');
+    expect(checkoutMessage(EN, new ApiError(409, 'INSUFFICIENT_QUANTITY', { remaining: 3 }))).toBe('Only 3 tickets left of this type.');
+    expect(checkoutMessage(VI, new ApiError(409, 'INSUFFICIENT_QUANTITY', {}))).toBe('Không còn đủ vé cho số lượng bạn chọn.');
+    expect(checkoutMessage(VI, new ApiError(409, 'INSUFFICIENT_QUANTITY', { available: 3 }))).toBe('Không còn đủ vé cho số lượng bạn chọn.');
     expect(checkoutMessage(VI, new ApiError(409, 'SEAT_UNAVAILABLE', { unavailableSeatIds: ['a'] }))).toBe('Một số ghế vừa có người chọn. Vui lòng chọn ghế khác.');
   });
   it('falls back to the shared messages (queue codes, network, unknown)', () => {

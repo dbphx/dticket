@@ -486,7 +486,7 @@ async function pay(): Promise<void> {
     if (!keepsIntent(e)) discardIntent(storage, scope);
     const code = e instanceof ApiError ? e.code : '';
     if (code === 'UNAUTHENTICATED') return toLogin();
-    if (code === 'ORDER_NOT_PENDING' || code === 'ORDER_NOT_PAYABLE') {
+    if (code === 'ORDER_NOT_PENDING') {
       location.assign(paymentResultUrl(o.orderId));
       return;
     }

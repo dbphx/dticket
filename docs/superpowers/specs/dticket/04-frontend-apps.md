@@ -310,7 +310,9 @@ Danh sách `code` là một phần của contracts (§6). Bản dịch nằm tro
 | `HOLD_EXPIRED` (01/02) | Hết thời gian giữ chỗ. | Modal → chọn lại |
 | `PROMO_INVALID` / `PROMO_EXPIRED` / `PROMO_NOT_APPLICABLE` / `PROMO_USAGE_EXCEEDED` (02) | Mã không hợp lệ / hết hạn / không áp dụng cho vé này / đã hết lượt. | Lỗi inline dưới ô mã |
 | `PAYMENT_FAILED` / `PAYMENT_CANCELLED` (02) | Thanh toán không thành công. Bạn chưa bị trừ tiền / Bạn đã huỷ thanh toán. | Nút thử lại |
-| `ORDER_NOT_PAYABLE` (02) | Đơn hàng không còn chờ thanh toán. | Chuyển trang kết quả |
+| `ORDER_NOT_PENDING` (02) | Đơn hàng không còn chờ thanh toán. | Chuyển trang kết quả |
+| `PAYMENT_PROVIDER_UNAVAILABLE` (02) | Cổng thanh toán đang gián đoạn. | Bỏ Idempotency-Key của lượt đó: lần bấm sau là lượt mới |
+| `PAYMENT_ATTEMPT_FAILED` (02) | Lượt thanh toán trước không tạo được. | Chọn phương thức, bấm thanh toán lại (key mới) |
 | `OTP_INVALID` (identity) | Mã không đúng. Còn {attemptsLeft} lần thử. | |
 | `OTP_EXPIRED` / `OTP_ATTEMPTS_EXCEEDED` (identity) | Mã đã hết hạn / Bạn nhập sai quá nhiều lần. | Nút gửi lại |
 | `OTP_RATE_LIMITED` (identity) | Bạn yêu cầu mã quá nhiều. Thử lại sau {retryAfter}. | Đếm ngược |

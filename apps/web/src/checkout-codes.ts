@@ -34,7 +34,7 @@ const secs = (r: number | null, d = 1) => (r && r > 0 ? r : d);
 
 export const CHECKOUT_VI: Record<string, Msg> = {
   SOLD_OUT: () => 'Loại vé này đã bán hết.',
-  INSUFFICIENT_QUANTITY: (d) => num(d.available) !== null ? `Chỉ còn ${num(d.available)} vé cho loại này.` : 'Không còn đủ vé cho số lượng bạn chọn.',
+  INSUFFICIENT_QUANTITY: (d) => num(d.remaining) !== null ? `Chỉ còn ${num(d.remaining)} vé cho loại này.` : 'Không còn đủ vé cho số lượng bạn chọn.',
   SEAT_UNAVAILABLE: () => 'Một số ghế vừa có người chọn. Vui lòng chọn ghế khác.',
   SEATS_NOT_AVAILABLE_TOGETHER: () => 'Không còn đủ ghế liền nhau. Hãy chọn ít ghế hơn hoặc chọn từng ghế trên sơ đồ.',
   QUANTITY_LIMIT_EXCEEDED: (d) => {
@@ -59,11 +59,11 @@ export const CHECKOUT_VI: Record<string, Msg> = {
   IDEMPOTENCY_IN_PROGRESS: (_d, r) => `Yêu cầu trước đó đang được xử lý. Thử lại sau ${secs(r)} giây.`,
   ORDER_NOT_FOUND: () => 'Không tìm thấy đơn hàng.',
   ORDER_NOT_PENDING: () => 'Đơn hàng không còn chờ thanh toán.',
-  ORDER_NOT_PAYABLE: () => 'Đơn hàng không còn chờ thanh toán.',
   HOLD_EXPIRED: () => 'Đơn đã hết thời gian giữ chỗ.',
   HOLD_ABOUT_TO_EXPIRE: () => 'Thời gian giữ chỗ sắp hết, không đủ để thanh toán. Vui lòng đặt lại.',
   PAYMENT_METHOD_UNAVAILABLE: () => 'Phương thức thanh toán này tạm thời không dùng được. Hãy chọn phương thức khác.',
   PAYMENT_PROVIDER_UNAVAILABLE: () => 'Cổng thanh toán đang gián đoạn. Vui lòng thử lại hoặc chọn phương thức khác.',
+  PAYMENT_ATTEMPT_FAILED: () => 'Lượt thanh toán trước không tạo được. Vui lòng chọn phương thức và bấm thanh toán lại.',
   PAYMENT_FAILED: () => 'Thanh toán không thành công. Bạn chưa bị trừ tiền.',
   PAYMENT_URL_REJECTED: () => 'Cổng thanh toán trả về một địa chỉ không được phép, nên chúng tôi không chuyển bạn đi. Vui lòng liên hệ hỗ trợ kèm mã đơn.',
   TOO_MANY_ATTEMPTS: () => 'Bạn đã thử thanh toán quá nhiều lần cho đơn này.',
@@ -72,7 +72,7 @@ export const CHECKOUT_VI: Record<string, Msg> = {
 
 export const CHECKOUT_EN: Record<string, Msg> = {
   SOLD_OUT: () => 'This ticket type is sold out.',
-  INSUFFICIENT_QUANTITY: (d) => num(d.available) !== null ? `Only ${num(d.available)} tickets left of this type.` : 'Not enough tickets left for that quantity.',
+  INSUFFICIENT_QUANTITY: (d) => num(d.remaining) !== null ? `Only ${num(d.remaining)} tickets left of this type.` : 'Not enough tickets left for that quantity.',
   SEAT_UNAVAILABLE: () => 'Some seats were just taken. Please pick other seats.',
   SEATS_NOT_AVAILABLE_TOGETHER: () => 'Not enough seats together. Pick fewer seats or choose them on the map.',
   QUANTITY_LIMIT_EXCEEDED: (d) => {
@@ -97,11 +97,11 @@ export const CHECKOUT_EN: Record<string, Msg> = {
   IDEMPOTENCY_IN_PROGRESS: (_d, r) => `Your previous request is still being processed. Try again in ${secs(r)} s.`,
   ORDER_NOT_FOUND: () => 'Order not found.',
   ORDER_NOT_PENDING: () => 'This order is no longer awaiting payment.',
-  ORDER_NOT_PAYABLE: () => 'This order is no longer awaiting payment.',
   HOLD_EXPIRED: () => 'Your hold has expired.',
   HOLD_ABOUT_TO_EXPIRE: () => 'Your hold is about to expire: not enough time left to pay. Please order again.',
   PAYMENT_METHOD_UNAVAILABLE: () => 'This payment method is unavailable right now. Choose another one.',
   PAYMENT_PROVIDER_UNAVAILABLE: () => 'The payment gateway is not responding. Try again or choose another method.',
+  PAYMENT_ATTEMPT_FAILED: () => 'The previous payment attempt could not be created. Choose a method and pay again.',
   PAYMENT_FAILED: () => 'The payment did not go through. You were not charged.',
   PAYMENT_URL_REJECTED: () => 'The payment gateway answered with an address we do not allow, so we did not send you there. Please contact support with your order id.',
   TOO_MANY_ATTEMPTS: () => 'Too many payment attempts for this order.',

@@ -21,8 +21,11 @@ type Config struct {
 	WrJwksURL    string // WR_JWKS_URL (admission tokens), default http://localhost:$QUEUE_HTTP_PORT/wr/v1/.well-known/jwks.json
 	ApiTaskCount int    // API_TASK_COUNT, api tasks sharing holdRate when Redis is down
 	// Pools (07 §2): requests and background workers (job queue, sweeper) never share connections.
-	PGMaxConns       int // PG_MAX_CONNS, request pool, default 10
-	WorkerPGMaxConns int // WORKER_PG_MAX_CONNS, worker pool, default 4 (>= 2)
+	PGMaxConns int // PG_MAX_CONNS, request pool, default 10
+	// WORKER_PG_MAX_CONNS, worker pool, default 8 (>= 2). Sizing rule: ≥ the batch of the busiest queue
+	// (hold.expire and payment.query run 8 handlers each, every handler holds ≤ 1 connection at a time); below
+	// it an expiry wave at a sale's end waits on the pool instead of on PG.
+	WorkerPGMaxConns int
 
 	// Buyer access tokens are issued by the identity module in this process (iss/aud below) and verified
 	// against its own key; the queue verifies them through IDENTITY_JWKS_URL (this api's JWKS route).
@@ -138,7 +141,7 @@ func LoadConfig(env map[string]string) (Config, error) {
 	if c.PGMaxConns < 1 {
 		return Config{}, errors.New("PG_MAX_CONNS must be >= 1")
 	}
-	if c.WorkerPGMaxConns, err = atoi(4, "WORKER_PG_MAX_CONNS", "WORKER_PG_MAX_CONNS"); err != nil {
+	if c.WorkerPGMaxConns, err = atoi(8, "WORKER_PG_MAX_CONNS", "WORKER_PG_MAX_CONNS"); err != nil {
 		return Config{}, err
 	}
 	if c.WorkerPGMaxConns < 2 {

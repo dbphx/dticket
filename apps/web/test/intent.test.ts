@@ -20,6 +20,19 @@ describe('Idempotency-Key per "Đặt vé" intent (sessionStorage, with the body
     }
   });
 
+  it('a gateway create error (502 PAYMENT_PROVIDER_UNAVAILABLE) settles the intent: the key\'s attempt is FAILED', () => {
+    // the server keeps answering for the same key with that FAILED attempt: the next click must be a new intent
+    const s = memoryStorage();
+    const next = keys('key-1', 'key-2');
+    expect(intentKey(s, 'pay:o1', { method: 'MOMO' }, next)).toBe('key-1');
+    const e = new ApiError(502, 'PAYMENT_PROVIDER_UNAVAILABLE');
+    expect(keepsIntent(e)).toBe(false);
+    discardIntent(s, 'pay:o1');
+    expect(intentKey(s, 'pay:o1', { method: 'MOMO' }, next)).toBe('key-2');
+    // a bare nginx 502 (no JSON) still keeps it: the request may not have reached the api
+    expect(keepsIntent(new ApiError(502, 'HTTP_502'))).toBe(true);
+  });
+
   it('the turnstile token is not part of the intent (single-use, fresh on every attempt)', () => {
     const s = memoryStorage();
     const next = keys('key-1', 'key-2');
@@ -33,7 +46,8 @@ describe('Idempotency-Key per "Đặt vé" intent (sessionStorage, with the body
     const next = keys('key-1', 'key-2');
     intentKey(s, 'order:x', body, next);
     for (const e of [new ApiError(409, 'SOLD_OUT'), new ApiError(409, 'SEAT_UNAVAILABLE'), new ApiError(403, 'BOT_CHECK_FAILED'),
-      new ApiError(429, 'HOLD_BUDGET_EXCEEDED'), new ApiError(422, 'IDEMPOTENCY_KEY_REUSED')]) {
+      new ApiError(429, 'HOLD_BUDGET_EXCEEDED'), new ApiError(422, 'IDEMPOTENCY_KEY_REUSED'),
+      new ApiError(409, 'PAYMENT_ATTEMPT_FAILED')]) {
       expect(keepsIntent(e), e.code).toBe(false);
     }
     discardIntent(s, 'order:x');

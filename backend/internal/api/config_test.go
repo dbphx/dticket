@@ -29,7 +29,7 @@ func TestLoadConfigDefaults(t *testing.T) {
 	require.Equal(t, 4020, c.Port)
 	require.Equal(t, 1, c.ApiTaskCount)
 	require.Equal(t, 10, c.PGMaxConns)
-	require.Equal(t, 4, c.WorkerPGMaxConns)
+	require.Equal(t, 8, c.WorkerPGMaxConns) // ≥ the busiest queue's batch (hold.expire, payment.query: 8)
 	require.Equal(t, "dticket-identity", c.IdentityIssuer)
 	require.Equal(t, "web", c.IdentityAudience)
 	require.Equal(t, "log", c.OtpMode)

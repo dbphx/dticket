@@ -62,7 +62,7 @@ cmd/queue (đã có)              controller đọc outbox `order.paid` để nh
 
 Quy tắc phụ thuộc: `orders` mở transaction và gọi `inventory`, `promotions`, `jobs`, `outbox` với **cùng `pgx.Tx`**. `inventory` không tự `BEGIN` cho đường đơn hàng và không gọi ngược `orders`/`payments` (trừ hook hết hạn, §6). `payments.Apply` gọi `inventory` và `orders` trong tx của nó, đúng thứ tự khoá.
 
-Pool PG: đường nóng (`POST /v1/me/orders`, IPN) dùng pool riêng của api, `lock_timeout = 2s`, `statement_timeout = 5s` đặt bằng `SET LOCAL` đầu tx (01 §3.3). Worker dùng pool riêng (không tranh kết nối với request).
+Pool PG: đường nóng (`POST /v1/me/orders`, IPN) dùng pool riêng của api, `lock_timeout = 2s`, `statement_timeout = 5s` đặt bằng `SET LOCAL` đầu tx (01 §3.3). Worker dùng pool riêng (không tranh kết nối với request). Kích thước mặc định mỗi task api: `PG_MAX_CONNS` = 10 (request), `WORKER_PG_MAX_CONNS` = 8 (≥ batch của hàng đợi bận nhất: `hold.expire`, `payment.query` chạy tối đa 8 handler, mỗi handler giữ ≤ 1 kết nối), `RISK_PG_MAX_CONNS` = 2 → 20 kết nối/task; `max_connections` (hoặc pool PgBouncer của user app) ≥ số task api × 20 + kết nối của queue-http/controller + dự phòng (`.env.example`).
 
 ## 3. Luồng chính
 
@@ -113,7 +113,8 @@ POST /v1/me/orders/{id}/payments {method}   Idempotency-Key
   attemptId = UUIDv5(orderId ‖ key); provider_ref = base32(attemptId)[:20]   (ổn định qua retry)
   BEGIN
     SELECT orders FOR UPDATE
-    status ≠ PENDING_PAYMENT → 409 ORDER_NOT_PAYABLE
+    status ≠ PENDING_PAYMENT → 409 ORDER_NOT_PENDING
+    attempt của chính key này đã FAILED (vd. CREATE_ERROR) → 409 PAYMENT_ATTEMPT_FAILED (khách chọn lại = key mới)
     now() ≥ hold.expires_at − 30s → 409 HOLD_ABOUT_TO_EXPIRE
     đã có attempt PENDING cùng method, chưa hết hạn ở cổng → trả lại payUrl của nó (không tạo mới)
     PriceOrder(method) → UPDATE orders SET payment_fee, total, pricing_locked=true
@@ -308,7 +309,7 @@ Ngân sách tải: phòng chờ (06) đặt `rate` gọi số; van 2 (`holdRate`
 Hai cơ chế, một processor (01 §3.6):
 
 - **Job** `hold.expire` (dedupe `hold:<id>`) enqueue cùng tx tạo đơn, `run_at = expires_at + 2s`. Vì enqueue nguyên tử (D4), mất job chỉ còn do bug.
-- **Sweeper** mỗi 30 s (bất kỳ instance nào; `pg_try_advisory_lock(hashtext('inventory.sweeper'))`): hold `ACTIVE` quá hạn > 5 s mà không có job chưa xong → chạy processor. Lưới an toàn, kỳ vọng 0 việc.
+- **Sweeper** mỗi 30 s (bất kỳ instance nào; lease của tác vụ định kỳ trong bảng `periodic_lease` (`jobs.Runner.Every`), một instance chạy mỗi lượt): hold `ACTIVE` quá hạn > 5 s mà không có job chưa xong → chạy processor. Lưới an toàn, kỳ vọng 0 việc.
 
 ```
 processor(holdId):
@@ -318,7 +319,8 @@ processor(holdId):
         đơn thành PAID → SKIP_RELEASE
     (2) BEGIN; orders FOR UPDATE
         status ≠ PENDING_PAYMENT → COMMIT; SKIP_RELEASE
-        attempt CREATED/PENDING đã hết hạn ở cổng → EXPIRED (attempt còn hạn giữ PENDING cho query)
+        attempt CREATED/PENDING đã hết hạn ở cổng → EXPIRED (attempt còn hạn giữ PENDING cho query;
+        attempt EXPIRED chưa có kết quả cổng vẫn được chuỗi payment.query, return URL và đối soát hỏi tiếp)
         inventory.ReleaseHold(tx, holdId)   -- hold EXPIRED, trả counter/ghế/quota
         promotions.Release(tx); Transition → EXPIRED; outbox order.expired
         COMMIT; RELEASED
@@ -332,7 +334,7 @@ Giữ nguyên 02 §4.2–§4.5, với các điểm hiện thực:
 
 - **Muộn** (`EXPIRED` mà tiền về): `inventory.Reacquire` trong `SAVEPOINT`, all-or-nothing, vẫn kiểm `capacity` (không bán vượt kể cả khi đã nhận tiền). Thiếu chỗ → `refund(kind=LATE_PAYMENT, APPROVED)` + job `refund.execute` + email xin lỗi. Suất đã bắt đầu/huỷ → luôn hoàn.
 - **Sai số tiền**: attempt `AMOUNT_MISMATCH`, đơn không đổi, `payment_incident` + refund chờ duyệt.
-- **Đối soát** (job cron 03:00 Asia/Ho_Chi_Minh, `pg_try_advisory_lock`): QUERY_SWEEP mọi attempt D-1/D-2 chưa cuối → `Apply(RECONCILIATION)`; file quyết toán (admin tải lên) đối chiếu hai chiều; kèm **I1–I6 của 01 §8.3** và bất biến tiền:
+- **Đối soát** (tác vụ định kỳ `payments.reconcile`, lượt đầu trong [03:00, 09:00) Asia/Ho_Chi_Minh, lease `periodic_lease`): QUERY_SWEEP mọi attempt D-1/D-2 chưa có kết quả cổng — `CREATED`/`PENDING`, hoặc `EXPIRED` mà `result_source IS NULL` (tiền về sau khi hết giữ chỗ, mất IPN) → `Apply(RECONCILIATION)` (thành công trên attempt `EXPIRED` đi nhánh muộn); R2: attempt > 72 h vẫn `CREATED`/`PENDING`, hoặc `EXPIRED` chưa từng có câu trả lời của cổng sau hạn của nó → cảnh báo P1; file quyết toán (admin tải lên) đối chiếu hai chiều; kèm **I1–I6 của 01 §8.3** và bất biến tiền:
   ```sql
   -- M1: đơn PAID+ có đúng một attempt SUCCEEDED là paid_attempt
   SELECT o.id FROM orders o WHERE o.status IN ('PAID','FULFILLED','PARTIALLY_REFUNDED','REFUNDED')

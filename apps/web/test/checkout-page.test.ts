@@ -146,7 +146,7 @@ describe('checkout page', () => {
     sessionStorage.setItem('dt_wr_admission', JSON.stringify({ admission: 'adm.jwt', expiresAt: new Date(Date.now() + 300_000).toISOString() }));
     await open();
     q<HTMLButtonElement>('li[data-tt="ga"] .more').click();
-    orderAnswers = [{ status: 409, body: { error: { code: 'INSUFFICIENT_QUANTITY', details: { available: 0 } } } }, { status: 201, body: orderView('o-2') }];
+    orderAnswers = [{ status: 409, body: { error: { code: 'INSUFFICIENT_QUANTITY', details: { remaining: 0 } } } }, { status: 201, body: orderView('o-2') }];
     submit();
     await settle();
     expect(posts()[0]!.headers['x-admission-token']).toBe('adm.jwt');
@@ -228,6 +228,27 @@ describe('checkout page', () => {
     q<HTMLButtonElement>('#pay').click();
     await settle();
     expect(sent.filter((x) => x.path.endsWith('/payments'))).toHaveLength(1);
+  });
+
+  it('pay: a gateway create error (502 PAYMENT_PROVIDER_UNAVAILABLE) → the next click is a new intent (new key)', async () => {
+    await open();
+    q<HTMLButtonElement>('li[data-tt="ga"] .more').click();
+    orderAnswers = [{ status: 201, body: orderView('o-8') }];
+    submit();
+    await settle();
+    payAnswers = [
+      { status: 502, body: { error: { code: 'PAYMENT_PROVIDER_UNAVAILABLE' } } },
+      { status: 200, body: { attemptId: 'a2', payUrl: '/v1/payments/mock/pay?ref=X', amount: '500000', expiresAt: '2026-12-01T00:00:00Z' } },
+    ];
+    q<HTMLButtonElement>('#pay').click();
+    await settle();
+    expect(q('#error').textContent).toContain('Cổng thanh toán');
+    expect(q<HTMLButtonElement>('#pay').disabled).toBe(false);
+    q<HTMLButtonElement>('#pay').click();
+    await settle();
+    const keys = sent.filter((x) => x.path.endsWith('/payments')).map((x) => x.headers['idempotency-key']);
+    expect(keys).toHaveLength(2);
+    expect(keys[0]).not.toBe(keys[1]);
   });
 
   it('pay: 429 keeps "Thanh toán" off for Retry-After', async () => {

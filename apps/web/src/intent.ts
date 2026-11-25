@@ -1,6 +1,7 @@
 // Idempotency-Key per buyer intent (ruling: one "Đặt vé" / "Thanh toán" click = one intent). The key is kept in
 // this tab's sessionStorage with a hash of the request body, and reused only when the same intent is sent again
-// after an answer that did not settle it (network error, 5xx, 409 IDEMPOTENCY_IN_PROGRESS). Any definitive
+// after an answer that did not settle it (network error, 5xx other than PAYMENT_PROVIDER_UNAVAILABLE, 409
+// IDEMPOTENCY_IN_PROGRESS). Any definitive
 // answer (2xx, other 4xx) discards it, so a stored refusal (SOLD_OUT …) is never replayed for a new attempt.
 // The single-use turnstileToken is not part of the intent (the api's hash ignores it too).
 import { randomKey } from './admission.js';
@@ -57,8 +58,16 @@ export function discardIntent(s: Storage, scope: string): void {
   sdel(s, INTENT_PREFIX + scope);
 }
 
+/**
+ * 5xx answers that still settle the intent: the api decided, and the same key can only get the same refusal.
+ * PAYMENT_PROVIDER_UNAVAILABLE (502): the gateway refused to create the payment; the key's attempt is FAILED
+ * (CREATE_ERROR), so the buyer's next click must be a new attempt (new key).
+ */
+const SETTLING_5XX = new Set(['PAYMENT_PROVIDER_UNAVAILABLE']);
+
 /** True when the answer leaves the intent open: retrying it must use the same key. */
 export function keepsIntent(e: unknown): boolean {
   if (!(e instanceof ApiError)) return false;
+  if (SETTLING_5XX.has(e.code)) return false;
   return e.status === 0 || e.status >= 500 || (e.status === 409 && e.code === 'IDEMPOTENCY_IN_PROGRESS');
 }
