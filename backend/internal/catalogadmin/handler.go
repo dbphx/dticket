@@ -6,7 +6,8 @@
 // Every write: staff auth (adapters.StaffAuth: mock X-Dev-Staff only in dev, real = 401 until spec 04),
 // application/json only (415), input that Postgres can store (400), one transaction that locks the event
 // row first, an audit_log row with the staff id. Capacity changes keep held + sold ≤ capacity (the
-// ticket_type_no_oversell CHECK; spec 07 §1).
+// ticket_type_no_oversell CHECK; spec 07 §1). Cover images: media.go (01 §1.6); slugs and their history:
+// slug.go (01 §1.5).
 package catalogadmin
 
 import (
@@ -27,6 +28,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/dticket/backend/internal/api"
+	"github.com/dticket/backend/internal/media"
 	"github.com/dticket/backend/internal/wr/adapters"
 )
 
@@ -34,6 +36,7 @@ type Module struct {
 	repo  *Repo
 	staff adapters.StaffAuth
 	log   *slog.Logger
+	media *media.Service // nil: the /v1/admin/media routes answer 503 MEDIA_UNAVAILABLE
 }
 
 var _ api.Module = (*Module)(nil)
@@ -43,6 +46,12 @@ func New(repo *Repo, staff adapters.StaffAuth, log *slog.Logger) *Module {
 		log = slog.Default()
 	}
 	return &Module{repo: repo, staff: staff, log: log}
+}
+
+// WithMedia enables the cover upload routes (S3 configured).
+func (m *Module) WithMedia(s *media.Service) *Module {
+	m.media = s
+	return m
 }
 
 // apiErr is a rendered error.
@@ -140,6 +149,11 @@ func (m *Module) render(w http.ResponseWriter, err error) {
 		api.RenderError(w, ae.status, ae.code, ae.msg, ae.details)
 		return
 	}
+	var me *media.Error
+	if errors.As(err, &me) {
+		api.RenderError(w, me.Status, me.Code, me.Msg, me.Details)
+		return
+	}
 	var pe *pgconn.PgError
 	if errors.As(err, &pe) {
 		switch pe.Code {
@@ -179,6 +193,10 @@ func (m *Module) Mount(r chi.Router) {
 	r.Put("/v1/admin/venues/{id}/seatmap", m.route(false, m.putSeatMap))
 	r.Post("/v1/admin/shows/{id}/seats/materialize", m.route(true, m.materialize))
 	r.Post("/v1/admin/shows/{id}/seats/assign", m.route(true, m.assignSeats))
+	// cover images (media.go): presigned PUT to the object store, then processing by the media.process job
+	r.Post("/v1/admin/media/presign", m.route(true, m.presignMedia))
+	r.Post("/v1/admin/media/{id}/complete", m.route(true, m.completeMedia))
+	r.Get("/v1/admin/media/{id}", m.route(false, m.getMedia))
 }
 
 func pathID(r *http.Request, notFound *apiErr) (string, error) {
@@ -231,6 +249,7 @@ func (m *Module) getEvent(ctx context.Context, r *http.Request, _ string, _ *in)
 // eventFields reads the editable event fields (create: required ones required).
 type eventFields struct {
 	slug, title, titleEn, summary, desc, category, organizer *string
+	cover                                                    *string
 	tags                                                     []string
 	tagsSet                                                  bool
 	ageMin, holdTTL, maxPerShow                              *int64
@@ -239,7 +258,7 @@ type eventFields struct {
 }
 
 var eventKeys = []string{"slug", "title", "titleEn", "summary", "descriptionHtml", "categoryId", "tags", "organizerName",
-	"ageMin", "isListed", "saleOpensAt", "holdTtlSeconds", "maxTicketsPerCustomerPerShow"}
+	"ageMin", "isListed", "saleOpensAt", "holdTtlSeconds", "maxTicketsPerCustomerPerShow", "coverMediaId"}
 
 func readEvent(b *in, create bool) eventFields {
 	b.only(eventKeys...)
@@ -261,6 +280,7 @@ func readEvent(b *in, create bool) eventFields {
 	f.saleOpensAt, _ = b.time("saleOpensAt", false, true)
 	f.holdTTL, _ = b.int("holdTtlSeconds", false, false, 120, 1800)
 	f.maxPerShow, _ = b.int("maxTicketsPerCustomerPerShow", false, false, 1, 100)
+	f.cover, _ = b.nullableID("coverMediaId")
 	return f
 }
 
@@ -281,11 +301,19 @@ func (m *Module) createEvent(ctx context.Context, _ *http.Request, staff string,
 	}
 	var out EventView
 	err := m.repo.tx(ctx, func(t pgx.Tx) error {
+		if err := claimSlug(ctx, t, id, *f.slug); err != nil {
+			return err
+		}
+		if f.cover != nil {
+			if err := checkCover(ctx, t, *f.cover); err != nil {
+				return err
+			}
+		}
 		_, err := t.Exec(ctx, `INSERT INTO event (id, slug, title, title_en, summary, description_html, category_id, tags,
-         organizer_name, age_min, is_listed, sale_opens_at, hold_ttl_seconds, max_tickets_per_customer_per_show)
-       VALUES ($1,$2,$3,$4,coalesce($5,''),coalesce($6,''),$7,$8,$9,$10,coalesce($11,true),$12,coalesce($13,600),coalesce($14,10))`,
+         organizer_name, age_min, is_listed, sale_opens_at, hold_ttl_seconds, max_tickets_per_customer_per_show, cover_media_id)
+       VALUES ($1,$2,$3,$4,coalesce($5,''),coalesce($6,''),$7,$8,$9,$10,coalesce($11,true),$12,coalesce($13,600),coalesce($14,10),$15)`,
 			id, f.slug, f.title, f.titleEn, f.summary, f.desc, f.category, tags, f.organizer, f.ageMin, f.isListed,
-			f.saleOpensAt, f.holdTTL, f.maxPerShow)
+			f.saleOpensAt, f.holdTTL, f.maxPerShow, f.cover)
 		if isUniqueOn(err, "") {
 			return fail(409, "SLUG_TAKEN", "This slug is already used.", map[string]any{"slug": *f.slug})
 		}
@@ -301,7 +329,9 @@ func (m *Module) createEvent(ctx context.Context, _ *http.Request, staff string,
 	return 201, out, err
 }
 
-// patchEvent edits content. ENDED: content only; CANCELLED: nothing; the slug only while DRAFT (public URLs).
+// patchEvent edits content. ENDED: content (and the cover) only; CANCELLED: nothing. The slug (the public URL)
+// changes in DRAFT freely and once published with its old value kept in event_slug_history, so the old URL
+// answers 301 (01 §1.5, slug.go). A published event keeps a cover (publish requires one, 01 §1.3).
 func (m *Module) patchEvent(ctx context.Context, r *http.Request, staff string, b *in) (int, any, error) {
 	id, err := pathID(r, errEventNotFound)
 	if err != nil {
@@ -325,17 +355,32 @@ func (m *Module) patchEvent(ctx context.Context, r *http.Request, staff string, 
 		}
 		if status == "ENDED" {
 			for k := range b.set {
-				if k != "title" && k != "titleEn" && k != "summary" && k != "descriptionHtml" && k != "tags" {
+				if k != "title" && k != "titleEn" && k != "summary" && k != "descriptionHtml" && k != "tags" && k != "coverMediaId" {
 					return notEditable(status)
 				}
 			}
 		}
-		if b.set["slug"] && status != "DRAFT" {
-			return fail(409, "SLUG_FROZEN", "The slug can only change while the event is a draft.", nil)
-		}
 		before, err := snapshot(ctx, t, "event", id)
 		if err != nil {
 			return err
+		}
+		if b.set["slug"] {
+			current, _ := before["slug"].(string)
+			if *f.slug == current {
+				delete(b.set, "slug")
+			} else if err := renameSlug(ctx, t, id, status, current, *f.slug); err != nil {
+				return err
+			}
+		}
+		if b.set["coverMediaId"] {
+			if f.cover == nil && status != "DRAFT" {
+				return fail(422, "COVER_REQUIRED", "A published event keeps a cover image.", map[string]any{"status": status})
+			}
+			if f.cover != nil {
+				if err := checkCover(ctx, t, *f.cover); err != nil {
+					return err
+				}
+			}
 		}
 		sets, args := []string{}, []any{id}
 		add := func(key, col string, v any) {
@@ -357,6 +402,7 @@ func (m *Module) patchEvent(ctx context.Context, r *http.Request, staff string, 
 		add("saleOpensAt", "sale_opens_at", f.saleOpensAt)
 		add("holdTtlSeconds", "hold_ttl_seconds", f.holdTTL)
 		add("maxTicketsPerCustomerPerShow", "max_tickets_per_customer_per_show", f.maxPerShow)
+		add("coverMediaId", "cover_media_id", f.cover)
 		if len(sets) > 0 {
 			_, err = t.Exec(ctx, `UPDATE event SET `+strings.Join(sets, ", ")+`, updated_at = now() WHERE id = $1`, args...)
 			if isUniqueOn(err, "") {
@@ -415,11 +461,14 @@ func (m *Module) publish(ctx context.Context, r *http.Request, staff string, b *
 	return m.transition(ctx, r, staff, "PUBLISHED", "CATALOG_EVENT_PUBLISH", []string{"DRAFT"}, func(t pgx.Tx, id string) error {
 		var shows, tts int
 		var opens *time.Time
+		var cover bool
 		if err := t.QueryRow(ctx, `SELECT
            (SELECT count(*) FROM show WHERE event_id = $1 AND status = 'SCHEDULED'),
            (SELECT count(*) FROM ticket_type tt JOIN show s ON s.id = tt.show_id
              WHERE s.event_id = $1 AND s.status = 'SCHEDULED' AND tt.status = 'ACTIVE'),
-           (SELECT sale_opens_at FROM event WHERE id = $1)`, id).Scan(&shows, &tts, &opens); err != nil {
+           (SELECT sale_opens_at FROM event WHERE id = $1),
+           EXISTS (SELECT 1 FROM event e JOIN media_asset m ON m.id = e.cover_media_id
+             WHERE e.id = $1 AND m.status = 'READY')`, id).Scan(&shows, &tts, &opens, &cover); err != nil {
 			return err
 		}
 		missing := []string{}
@@ -431,6 +480,9 @@ func (m *Module) publish(ctx context.Context, r *http.Request, staff string, b *
 		}
 		if opens == nil {
 			missing = append(missing, "SALE_OPENS_AT")
+		}
+		if !cover {
+			missing = append(missing, "COVER")
 		}
 		gaps, err := seatPublishGaps(ctx, t, id)
 		if err != nil {

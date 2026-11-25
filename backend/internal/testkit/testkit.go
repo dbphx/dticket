@@ -1,4 +1,4 @@
-// Package testkit starts throwaway Postgres and Redis containers for integration tests.
+// Package testkit starts throwaway Postgres, Redis and MinIO containers for integration tests.
 package testkit
 
 import (
@@ -6,7 +6,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/testcontainers/testcontainers-go"
+	tcminio "github.com/testcontainers/testcontainers-go/modules/minio"
 	tcpg "github.com/testcontainers/testcontainers-go/modules/postgres"
 	tcredis "github.com/testcontainers/testcontainers-go/modules/redis"
 	"github.com/testcontainers/testcontainers-go/wait"
@@ -74,4 +77,35 @@ func StartRedisStoppable(t testing.TB) (url string, stop func()) {
 			t.Fatalf("stop redis: %v", err)
 		}
 	}
+}
+
+// MinioImage is the S3 server of the tests and of docker-compose.yml (keep both on the same tag). The upstream
+// minio/minio images are no longer published; pgsty/minio is the maintained build of the same (AGPL) source,
+// same CLI and environment.
+const MinioImage = "pgsty/minio:RELEASE.2026-08-04T00-00-00Z"
+
+// MinioBucket is the bucket StartMinio creates.
+const MinioBucket = "dticket-media-test"
+
+// StartMinio starts MinIO, creates MinioBucket and returns its endpoint (host:port, plain http) and root keys.
+func StartMinio(t testing.TB) (endpoint, accessKey, secretKey string) {
+	t.Helper()
+	ctx := context.Background()
+	accessKey, secretKey = "dticket-test", "dticket-test-secret"
+	c, err := tcminio.Run(ctx, MinioImage, tcminio.WithUsername(accessKey), tcminio.WithPassword(secretKey))
+	if err != nil {
+		t.Fatalf("start minio: %v", err)
+	}
+	t.Cleanup(func() { _ = testcontainers.TerminateContainer(c) })
+	if endpoint, err = c.ConnectionString(ctx); err != nil {
+		t.Fatalf("minio endpoint: %v", err)
+	}
+	cl, err := minio.New(endpoint, &minio.Options{Creds: credentials.NewStaticV4(accessKey, secretKey, ""), Region: "us-east-1"})
+	if err != nil {
+		t.Fatalf("minio client: %v", err)
+	}
+	if err := cl.MakeBucket(ctx, MinioBucket, minio.MakeBucketOptions{}); err != nil {
+		t.Fatalf("minio bucket: %v", err)
+	}
+	return endpoint, accessKey, secretKey
 }

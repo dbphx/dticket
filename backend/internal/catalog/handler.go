@@ -92,6 +92,16 @@ func (m *Module) get(w http.ResponseWriter, r *http.Request) {
 		notFound(w)
 		return
 	}
+	var moved *MovedError
+	if errors.As(err, &moved) {
+		// 01 §1.5: an old slug (renamed after publishing) answers 301 to the current one; the edge may cache it
+		w.Header().Set("Location", "/v1/events/"+moved.Slug)
+		w.Header().Set("Cache-Control", "public, max-age=60")
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusMovedPermanently)
+		_ = json.NewEncoder(w).Encode(map[string]string{"code": "EVENT_MOVED", "slug": moved.Slug})
+		return
+	}
 	if err != nil {
 		m.internal(w, err)
 		return

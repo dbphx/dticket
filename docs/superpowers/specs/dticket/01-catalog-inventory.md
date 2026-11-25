@@ -118,9 +118,10 @@ CREATE INDEX event_listing_idx ON event (status, first_show_at) WHERE is_listed;
 CREATE INDEX event_category_idx ON event (category_id, first_show_at) WHERE is_listed;
 
 CREATE TABLE event_slug_history (            -- slug cũ → 301 sang slug mới
-  event_id uuid NOT NULL REFERENCES event(id),
-  old_slug text NOT NULL UNIQUE
-);
+  old_slug   text PRIMARY KEY,
+  event_id   uuid NOT NULL REFERENCES event(id),
+  changed_at timestamptz NOT NULL DEFAULT now()
+);  -- slug duy nhất trên event.slug ∪ old_slug: advisory xact lock theo slug khi ghi (migration 00007)
 
 CREATE TYPE show_status AS ENUM ('SCHEDULED','CANCELLED','ENDED');
 
@@ -259,6 +260,7 @@ ALTER TEXT SEARCH CONFIGURATION vn ALTER MAPPING FOR hword, hword_part, word WIT
 - Bucket `dticket-media-{env}` (private, Block Public Access), phục vụ qua CloudFront OAC tại `media.dticket.vn`.
 - Upload: admin gọi `POST /v1/admin/media/presign {mime, bytes}` → nhận presigned `PUT` (hạn 5 phút, giới hạn `Content-Type` + `Content-Length`; ảnh ≤ 10 MB: jpeg/png/webp; SVG ≤ 2 MB) → client PUT trực tiếp → `POST /v1/admin/media/{id}/complete` → enqueue job `media.process` (worker, `sharp`): kiểm magic bytes, xoá EXIF, sinh `w480/w960/w1600` WebP + AVIF, cập nhật `variants`, `status=READY`. SVG: sanitize (loại `<script>`, `on*`, `href` ngoài) trước khi `READY`.
 - Key bất biến (nội dung mới = key mới) → `Cache-Control: public, max-age=31536000, immutable`.
+- **Bản Go (GO-API-29, thay `sharp`):** xử lý thuần Go, không cgo: decode jpeg/png/webp, áp EXIF Orientation rồi **encode lại** (bỏ EXIF/ICC, vô hiệu polyglot): gốc JPEG q85 (PNG giữ PNG) tại `media/{yyyy}/{mm}/{id}.{ext}`, biến thể JPEG q82 `…/{id}_w{480|960|1600}.jpg` (CatmullRom, không phóng to). Lỗi → `status=FAILED`, `error ∈ MEDIA_INVALID | MEDIA_TOO_LARGE | MEDIA_TYPE`. `coverUrl = MEDIA_PUBLIC_BASE_URL/{w960 ?? orig}`, `coverSrcset` trên các biến thể có. Dev: MinIO + nginx giả CDN (`infra/cdn/nginx.conf`, :8090); `media_asset` thêm `error`, `created_by` (staff), `created_at`, `updated_at`.
 
 ---
 
@@ -831,6 +833,16 @@ Tiền (`price`, `minPrice`) là **string số nguyên** (`Money`, vd `"1500000"
 | `TICKET_TYPE_NOT_ACTIVE` | 409 | admin: gán ghế cho loại vé không ACTIVE/PAUSED; `details.status` |
 | `TICKET_TYPE_IN_USE` | 409 | admin: xoá loại vé đã có giữ/bán, đã mở bán, hoặc còn ghế/đơn tham chiếu |
 | `EVENT_NOT_DRAFT` | 409 | admin: materialize ghế khi sự kiện không còn DRAFT; `details.status` |
+| `EVENT_MOVED` | 301 | public `GET /v1/events/{slug}` với slug cũ (`event_slug_history`): `Location: /v1/events/{slug mới}`, body `{code, slug}`, `Cache-Control: public, max-age=60` |
+| `SLUG_TAKEN` | 409 | admin: slug là slug hiện tại hoặc slug cũ của sự kiện khác; `details.slug` |
+| `MEDIA_TYPE` | 415 | admin presign: mime ngoài jpeg/png/webp; cũng là `media_asset.error` khi magic bytes ≠ mime đã ký |
+| `MEDIA_TOO_LARGE` | 413 | admin presign: `bytes` > 10 MB; `details.maxBytes`; cũng là `media_asset.error` |
+| `MEDIA_INVALID` | — | `media_asset.error`: không giải mã được, < 320×180 hoặc > 8000 px một chiều |
+| `MEDIA_NOT_FOUND` | 404 / 422 | admin: media không tồn tại (GET/complete 404; `coverMediaId` 422) |
+| `MEDIA_NOT_READY` | 422 | admin: `coverMediaId` chưa READY (PENDING/FAILED); `details.status` |
+| `MEDIA_NOT_UPLOADED` | 409 | admin complete khi chưa PUT tệp lên `uploads/{id}` |
+| `MEDIA_UNAVAILABLE` | 503 | admin media khi api không có cấu hình S3 |
+| `COVER_REQUIRED` | 422 | admin: bỏ ảnh bìa (`coverMediaId: null`) của sự kiện đã publish |
 
 ---
 

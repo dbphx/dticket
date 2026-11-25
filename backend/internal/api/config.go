@@ -60,6 +60,20 @@ type Config struct {
 	MoMoSecretKey        string // MOMO_SECRET_KEY
 	MoMoEndpoint         string // MOMO_ENDPOINT (https://test-payment.momo.vn; /v2/gateway/api/… appended)
 
+	// Media (internal/media, 01 §1.6): the object store over the S3 API (MinIO in dev, AWS S3 in production) and
+	// the CDN origin of the stored keys. Incomplete or invalid S3 settings never stop the api: MediaEnabled is
+	// false, MediaDisabledReason says why (logged at startup) and the upload routes answer 503 MEDIA_UNAVAILABLE.
+	S3Endpoint          string // S3_ENDPOINT: api → store, host[:port] (dev minio:9000 in compose, localhost:9000 on the host)
+	S3PublicEndpoint    string // S3_PUBLIC_ENDPOINT: browser → store origin for presigned PUTs (dev http://localhost:9000)
+	S3Region            string // S3_REGION, default us-east-1
+	S3AccessKey         string // S3_ACCESS_KEY
+	S3SecretKey         string // S3_SECRET_KEY
+	S3UseSSL            bool   // S3_USE_SSL (true | false), default false in dev, true elsewhere
+	S3Bucket            string // S3_BUCKET (dev dticket-media-dev)
+	MediaPublicBaseURL  string // MEDIA_PUBLIC_BASE_URL: CDN origin of media keys (dev http://localhost:8090, the nginx CDN)
+	MediaEnabled        bool
+	MediaDisabledReason string
+
 	LogLevel string // LOG_LEVEL
 	AppEnv   string // APP_ENV
 	// DevEnv: APP_ENV is development or test (and NODE_ENV is not production). Only then are the dev
@@ -208,7 +222,69 @@ func LoadConfig(env map[string]string) (Config, error) {
 		c.Kid = "dticket-identity-1"
 	}
 	c.LogLevel = get("LOG_LEVEL")
+	loadMedia(&c, get)
 	return c, nil
+}
+
+// loadMedia reads the S3 / CDN settings; it never fails (see Config.MediaEnabled).
+func loadMedia(c *Config, get func(...string) string) {
+	c.S3Endpoint, c.S3PublicEndpoint = get("S3_ENDPOINT"), strings.TrimRight(get("S3_PUBLIC_ENDPOINT"), "/")
+	c.S3AccessKey, c.S3SecretKey, c.S3Bucket = get("S3_ACCESS_KEY"), get("S3_SECRET_KEY"), get("S3_BUCKET")
+	c.S3Region = get("S3_REGION")
+	if c.S3Region == "" {
+		c.S3Region = "us-east-1"
+	}
+	c.S3UseSSL = !c.DevEnv
+	disable := func(why string) { c.MediaEnabled, c.MediaDisabledReason = false, why }
+	if v := get("S3_USE_SSL"); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			disable(fmt.Sprintf("S3_USE_SSL: %q is not a boolean", v))
+			return
+		}
+		c.S3UseSSL = b
+	}
+	if base := strings.TrimRight(get("MEDIA_PUBLIC_BASE_URL"), "/"); base != "" {
+		if why := originErr("MEDIA_PUBLIC_BASE_URL", base, c.DevEnv); why != "" {
+			disable(why)
+			return
+		}
+		c.MediaPublicBaseURL = base
+	}
+	var missing []string
+	for _, kv := range [][2]string{{"S3_ENDPOINT", c.S3Endpoint}, {"S3_ACCESS_KEY", c.S3AccessKey}, {"S3_SECRET_KEY", c.S3SecretKey},
+		{"S3_BUCKET", c.S3Bucket}, {"MEDIA_PUBLIC_BASE_URL", c.MediaPublicBaseURL}} {
+		if kv[1] == "" {
+			missing = append(missing, kv[0])
+		}
+	}
+	if len(missing) > 0 {
+		disable("not configured: " + strings.Join(missing, ", ") + " unset")
+		return
+	}
+	if strings.Contains(c.S3Endpoint, "/") {
+		disable(fmt.Sprintf("S3_ENDPOINT: %q must be host[:port] (no scheme; S3_USE_SSL picks https)", c.S3Endpoint))
+		return
+	}
+	if c.S3PublicEndpoint != "" {
+		if why := originErr("S3_PUBLIC_ENDPOINT", c.S3PublicEndpoint, c.DevEnv); why != "" {
+			disable(why)
+			return
+		}
+	}
+	c.MediaEnabled = true
+}
+
+// originErr: "" when v is an http(s) origin (https outside a dev environment).
+func originErr(name, v string, dev bool) string {
+	u, err := url.Parse(v)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" {
+		return fmt.Sprintf("%s: %q is not an http(s) origin", name, v)
+	}
+	if u.Scheme != "https" && !dev {
+		return name + " must be https outside development / test"
+	}
+	return ""
 }
 
 const devMockSecret = "dev-mock-payment-secret"

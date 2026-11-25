@@ -9,12 +9,23 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/dticket/backend/internal/media"
 )
 
 // Repo is the admin side of the catalog tables (spec 01 §1.2–§1.3, §5.3).
-type Repo struct{ pool *pgxpool.Pool }
+type Repo struct {
+	pool      *pgxpool.Pool
+	mediaBase string // MEDIA_PUBLIC_BASE_URL: cover URLs ("" = none)
+}
 
 func NewRepo(pool *pgxpool.Pool) *Repo { return &Repo{pool: pool} }
+
+// WithMediaBase sets the public base URL of media keys (the CDN), for coverUrl.
+func (r *Repo) WithMediaBase(base string) *Repo {
+	r.mediaBase = base
+	return r
+}
 
 // pgxQ is a pool or a transaction.
 type pgxQ interface {
@@ -79,6 +90,10 @@ type EventView struct {
 	PublishedAt                  *time.Time `json:"publishedAt"`
 	CancelledAt                  *time.Time `json:"cancelledAt"`
 	CancelReason                 *string    `json:"cancelReason"`
+	CoverMediaID                 *string    `json:"coverMediaId"`
+	CoverURL                     *string    `json:"coverUrl"`
+	CoverSrcset                  *string    `json:"coverSrcset"`
+	coverVariants                []byte
 	CreatedAt                    time.Time  `json:"createdAt"`
 	UpdatedAt                    time.Time  `json:"updatedAt"`
 	Shows                        []ShowView `json:"shows"`
@@ -92,6 +107,7 @@ type EventListItem struct {
 	SaleOpensAt *time.Time `json:"saleOpensAt"`
 	FirstShowAt *time.Time `json:"firstShowAt"`
 	ShowCount   int        `json:"showCount"`
+	CoverURL    *string    `json:"coverUrl"` // the smallest variant (list thumbnail)
 	Capacity    int64      `json:"capacity"`
 	Sold        int64      `json:"sold"`
 	UpdatedAt   time.Time  `json:"updatedAt"`
@@ -107,14 +123,15 @@ var errNotFound = errors.New("not found")
 
 const eventCols = `id::text, slug, title, title_en, summary, description_html, category_id::text, tags, organizer_name, age_min,
   status::text, is_listed, sale_opens_at, first_show_at, last_show_ends_at, province_code, hold_ttl_seconds,
-  max_tickets_per_customer_per_show, published_at, cancelled_at, cancel_reason, created_at, updated_at`
+  max_tickets_per_customer_per_show, published_at, cancelled_at, cancel_reason, created_at, updated_at, cover_media_id::text,
+  (SELECT m.variants FROM media_asset m WHERE m.id = event.cover_media_id AND m.status = 'READY')`
 
 func scanEvent(row pgx.Row) (EventView, error) {
 	var e EventView
 	err := row.Scan(&e.ID, &e.Slug, &e.Title, &e.TitleEn, &e.Summary, &e.DescriptionHTML, &e.CategoryID, &e.Tags,
 		&e.OrganizerName, &e.AgeMin, &e.Status, &e.IsListed, &e.SaleOpensAt, &e.FirstShowAt, &e.LastShowEndsAt,
 		&e.ProvinceCode, &e.HoldTTLSeconds, &e.MaxTicketsPerCustomerPerShow, &e.PublishedAt, &e.CancelledAt,
-		&e.CancelReason, &e.CreatedAt, &e.UpdatedAt)
+		&e.CancelReason, &e.CreatedAt, &e.UpdatedAt, &e.CoverMediaID, &e.coverVariants)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return e, errNotFound
 	}
@@ -168,6 +185,7 @@ func (r *Repo) Event(ctx context.Context, db pgxQ, id string) (EventView, error)
 	if err != nil {
 		return e, err
 	}
+	e.CoverURL, e.CoverSrcset = media.URLs(r.mediaBase, media.ParseVariants(e.coverVariants))
 	rows, err := db.Query(ctx, `SELECT `+showCols+` FROM show s JOIN venue v ON v.id = s.venue_id
      WHERE s.event_id = $1 ORDER BY s.starts_at, s.id`, id)
 	if err != nil {
@@ -211,7 +229,7 @@ func (r *Repo) List(ctx context.Context, status *string) ([]EventListItem, error
        (SELECT count(*) FROM show s WHERE s.event_id = e.id)::int,
        coalesce((SELECT sum(tt.capacity) FROM ticket_type tt JOIN show s ON s.id = tt.show_id WHERE s.event_id = e.id), 0)::bigint,
        coalesce((SELECT sum(tt.sold_count + coalesce((SELECT sum(b.sold_count) FROM ticket_type_bucket b WHERE b.ticket_type_id = tt.id), 0)) FROM ticket_type tt JOIN show s ON s.id = tt.show_id WHERE s.event_id = e.id), 0)::bigint,
-       e.updated_at
+       e.updated_at, (SELECT m.variants FROM media_asset m WHERE m.id = e.cover_media_id AND m.status = 'READY')
      FROM event e WHERE ($1::text IS NULL OR e.status::text = $1) ORDER BY e.updated_at DESC LIMIT 500`, status)
 	if err != nil {
 		return nil, err
@@ -220,10 +238,12 @@ func (r *Repo) List(ctx context.Context, status *string) ([]EventListItem, error
 	out := []EventListItem{}
 	for rows.Next() {
 		var x EventListItem
+		var variants []byte
 		if err := rows.Scan(&x.ID, &x.Slug, &x.Title, &x.Status, &x.SaleOpensAt, &x.FirstShowAt, &x.ShowCount, &x.Capacity,
-			&x.Sold, &x.UpdatedAt); err != nil {
+			&x.Sold, &x.UpdatedAt, &variants); err != nil {
 			return nil, err
 		}
+		x.CoverURL = media.ThumbURL(r.mediaBase, media.ParseVariants(variants))
 		out = append(out, x)
 	}
 	return out, rows.Err()

@@ -30,6 +30,7 @@ import (
 	"github.com/dticket/backend/internal/idempotency"
 	"github.com/dticket/backend/internal/identity"
 	"github.com/dticket/backend/internal/jobs"
+	"github.com/dticket/backend/internal/media"
 	"github.com/dticket/backend/internal/orders"
 	"github.com/dticket/backend/internal/payments"
 	"github.com/dticket/backend/internal/platform"
@@ -176,6 +177,22 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	orderWorker := orders.NewService(wpool, log)
 	orderWorker.Payments = payWorker // hold expiry step (1): query PENDING attempts first
 	orderWorker.Register(runner)     // hold.expire, inventory.sweeper, orders.cancel (show / event cancel consumer)
+	// cover images (01 §1.6): media.process re-encodes uploads; without S3 settings the upload routes answer 503
+	var store media.Store
+	if cfg.MediaEnabled {
+		s3, err := media.NewS3Store(media.StoreConfig{Endpoint: cfg.S3Endpoint, PublicEndpoint: cfg.S3PublicEndpoint,
+			Region: cfg.S3Region, AccessKey: cfg.S3AccessKey, SecretKey: cfg.S3SecretKey, UseSSL: cfg.S3UseSSL, Bucket: cfg.S3Bucket})
+		if err != nil {
+			log.Error("media disabled", "reason", err.Error())
+		} else {
+			store = s3
+		}
+	} else {
+		log.Warn("media disabled: cover uploads answer 503 MEDIA_UNAVAILABLE", "reason", cfg.MediaDisabledReason)
+	}
+	if store != nil {
+		media.NewService(wpool, store, cfg.MediaPublicBaseURL, log).Register(runner)
+	}
 	idemStore := idempotency.NewStore(wpool)
 	runner.Every("idempotency.cleanup", time.Hour, func(ctx context.Context) error {
 		_, err := idemStore.DeleteExpired(ctx)
@@ -189,11 +206,16 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	paySvc := payments.NewService(pool, log, providers...)
 	orderSvc := orders.NewService(pool, log)
 	orderSvc.Payments = paySvc
-	h := api.NewServer(api.Deps{Pool: pool, Redis: rdb, Log: log, Identity: id, Catalog: catalog.New(catalog.NewRepo(pool), log),
+	admin := catalogadmin.New(catalogadmin.NewRepo(pool).WithMediaBase(cfg.MediaPublicBaseURL), staffAuth(cfg.StaffAuthMode), log)
+	if store != nil {
+		admin.WithMedia(media.NewService(pool, store, cfg.MediaPublicBaseURL, log))
+	}
+	h := api.NewServer(api.Deps{Pool: pool, Redis: rdb, Log: log, Identity: id,
+		Catalog:  catalog.New(catalog.NewRepo(pool).WithMediaBase(cfg.MediaPublicBaseURL), log),
 		Orders:   orders.New(orderSvc, auth, g).WithHealth(health),
 		Payments: payments.New(paySvc, auth).WithClientIP(tp.RequestIP),
 		// staff event management; mock staff auth (X-Dev-Staff) only in dev (LoadConfig), real = 401 until spec 04
-		Admin: catalogadmin.New(catalogadmin.NewRepo(pool), staffAuth(cfg.StaffAuthMode), log)})
+		Admin: admin})
 	if ln == nil {
 		if ln, err = net.Listen("tcp", ":"+strconv.Itoa(cfg.Port)); err != nil {
 			return err

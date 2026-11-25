@@ -7,6 +7,17 @@ INSERT INTO venue (id, name, province_code) VALUES
   ('01900000-0000-7000-8000-000000000002', 'Nhà thi đấu Phú Thọ', '79')
 ON CONFLICT DO NOTHING;
 
+-- Covers (01 §1.3: a published event has one): placeholders in infra/minio/seed, uploaded to the dev bucket by
+-- the minio-init service (infra/minio/init.sh) under the same keys, as media.process would have stored them.
+INSERT INTO media_asset (id, s3_key, mime, bytes, width, height, variants, status, created_by)
+SELECT m.id::uuid, 'media/2026/01/' || m.id || '.jpg', 'image/jpeg', 16000, 960, 540,
+       jsonb_build_object('orig', 'media/2026/01/' || m.id || '.jpg', 'w480', 'media/2026/01/' || m.id || '_w480.jpg',
+                          'w960', 'media/2026/01/' || m.id || '_w960.jpg'),
+       'READY', '00000000-0000-4000-8000-0000000000a1'
+FROM (VALUES ('01900000-0000-7000-8000-000000000031'), ('01900000-0000-7000-8000-000000000032'),
+             ('01900000-0000-7000-8000-000000000033')) AS m(id)
+ON CONFLICT DO NOTHING;
+
 INSERT INTO event (id, slug, title, summary, category_id, organizer_name, status, sale_opens_at, first_show_at, last_show_ends_at, province_code, published_at) VALUES
   ('01900000-0000-7000-8000-000000000011', 'dem-nhac-mua-ha', 'Đêm nhạc Mùa Hạ', 'Đêm nhạc ngoài trời.',
    '01900000-0000-7000-8000-000000000001', 'Dticket Live', 'ON_SALE',
@@ -18,6 +29,12 @@ INSERT INTO event (id, slug, title, summary, category_id, organizer_name, status
    '01900000-0000-7000-8000-000000000001', 'Dticket Live', 'PUBLISHED',
    now() + interval '7 days', now() + interval '90 days', now() + interval '90 days' + interval '4 hours', '79', now() - interval '1 day')
 ON CONFLICT DO NOTHING;
+
+UPDATE event e SET cover_media_id = c.media_id::uuid
+FROM (VALUES ('01900000-0000-7000-8000-000000000011', '01900000-0000-7000-8000-000000000031'),
+             ('01900000-0000-7000-8000-000000000012', '01900000-0000-7000-8000-000000000032'),
+             ('01900000-0000-7000-8000-000000000013', '01900000-0000-7000-8000-000000000033')) AS c(event_id, media_id)
+WHERE e.id = c.event_id::uuid AND e.cover_media_id IS NULL;
 
 INSERT INTO show (id, event_id, venue_id, name, starts_at, ends_at, ticket_type_seq) VALUES
   ('01900000-0000-7000-8000-000000000021', '01900000-0000-7000-8000-000000000011', '01900000-0000-7000-8000-000000000002', NULL,

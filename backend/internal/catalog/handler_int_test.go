@@ -175,3 +175,35 @@ func TestEventDetailBucketedAvailability(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 0, avail())
 }
+
+// Seeded events carry their placeholder covers (coverUrl on the CDN base); an old slug answers 301, but not
+// for a draft (no public page) — 01 §1.5, §1.6.
+func TestCoverAndMovedSlug(t *testing.T) {
+	ctx := context.Background()
+	url := testkit.StartPG(t)
+	require.NoError(t, migrations.Seed(ctx, url))
+	require.NoError(t, migrations.Seed(ctx, url), "the seed stays idempotent")
+	pool, err := pgxpool.New(ctx, url)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	h := api.NewServer(api.Deps{Pool: pool, Catalog: New(NewRepo(pool).WithMediaBase("http://localhost:8090/"), nil)})
+
+	rec := get(h, "/v1/events/dem-nhac-mua-ha")
+	require.Equal(t, 200, rec.Code)
+	var d map[string]any
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &d))
+	k := "http://localhost:8090/media/2026/01/01900000-0000-7000-8000-000000000031"
+	require.Equal(t, k+"_w960.jpg", d["coverUrl"])
+	require.Equal(t, k+"_w480.jpg 480w, "+k+"_w960.jpg 960w", d["coverSrcset"])
+
+	_, err = pool.Exec(ctx, `INSERT INTO event_slug_history (old_slug, event_id) VALUES ('dem-nhac-cu', '01900000-0000-7000-8000-000000000011')`)
+	require.NoError(t, err)
+	rec = get(h, "/v1/events/dem-nhac-cu")
+	require.Equal(t, http.StatusMovedPermanently, rec.Code)
+	require.Equal(t, "/v1/events/dem-nhac-mua-ha", rec.Header().Get("Location"))
+	require.JSONEq(t, `{"code":"EVENT_MOVED","slug":"dem-nhac-mua-ha"}`, rec.Body.String())
+
+	_, err = pool.Exec(ctx, `UPDATE event SET status = 'DRAFT' WHERE id = '01900000-0000-7000-8000-000000000011'`)
+	require.NoError(t, err)
+	require.Equal(t, 404, get(h, "/v1/events/dem-nhac-cu").Code)
+}

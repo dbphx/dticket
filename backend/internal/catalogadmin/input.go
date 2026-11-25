@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -193,4 +194,18 @@ func (f *in) oneOf(key string, required bool, values ...string) (*string, bool) 
 	}
 	f.bad(key, fmt.Sprintf("must be one of %v", values))
 	return nil, true
+}
+
+// nullableID: a UUID or JSON null (nil, true); absent (nil, false).
+func (f *in) nullableID(key string) (*string, bool) {
+	if v, ok := f.m[key]; ok && v == nil {
+		f.set[key] = true
+		return nil, true
+	}
+	s, ok := f.match(key, uuidRe, false, 36)
+	if s != nil {
+		l := strings.ToLower(*s)
+		s = &l
+	}
+	return s, ok
 }

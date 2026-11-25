@@ -212,3 +212,35 @@ func merge(ms ...map[string]string) map[string]string {
 	}
 	return out
 }
+
+func TestLoadConfigMedia(t *testing.T) {
+	dev := map[string]string{"S3_ENDPOINT": "localhost:9000", "S3_PUBLIC_ENDPOINT": "http://localhost:9000/", "S3_ACCESS_KEY": "k",
+		"S3_SECRET_KEY": "s", "S3_BUCKET": "dticket-media-dev", "MEDIA_PUBLIC_BASE_URL": "http://localhost:8090/"}
+	c, err := LoadConfig(with(dev))
+	require.NoError(t, err)
+	require.True(t, c.MediaEnabled, c.MediaDisabledReason)
+	require.False(t, c.S3UseSSL, "plain http by default in dev")
+	require.Equal(t, "us-east-1", c.S3Region)
+	require.Equal(t, "http://localhost:8090", c.MediaPublicBaseURL)
+	require.Equal(t, "http://localhost:9000", c.S3PublicEndpoint)
+
+	// nothing set: the api still starts, media off with the reason
+	c, err = LoadConfig(testEnv)
+	require.NoError(t, err)
+	require.False(t, c.MediaEnabled)
+	require.Contains(t, c.MediaDisabledReason, "S3_ENDPOINT")
+
+	bad := func(k, v, want string) {
+		t.Helper()
+		e := with(dev)
+		e[k] = v
+		c, err := LoadConfig(e)
+		require.NoError(t, err, "media settings never stop the api")
+		require.False(t, c.MediaEnabled)
+		require.Contains(t, c.MediaDisabledReason, want)
+	}
+	bad("S3_USE_SSL", "maybe", "S3_USE_SSL")
+	bad("S3_ENDPOINT", "http://minio:9000", "host[:port]")
+	bad("MEDIA_PUBLIC_BASE_URL", "cdn.example", "origin")
+	bad("S3_BUCKET", "", "S3_BUCKET")
+}

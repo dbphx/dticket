@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"github.com/dticket/backend/internal/htmlsafe"
+	"github.com/dticket/backend/internal/media"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -12,7 +13,16 @@ import (
 )
 
 // Repo reads the catalog tables.
-type Repo struct{ pool *pgxpool.Pool }
+type Repo struct {
+	pool      *pgxpool.Pool
+	mediaBase string // MEDIA_PUBLIC_BASE_URL (the CDN); "" = no cover URLs
+}
+
+// WithMediaBase sets the public base URL of media keys, for coverUrl / coverSrcset.
+func (r *Repo) WithMediaBase(base string) *Repo {
+	r.mediaBase = base
+	return r
+}
 
 func utc(t *time.Time) {
 	if t != nil {
@@ -25,6 +35,11 @@ func NewRepo(pool *pgxpool.Pool) *Repo { return &Repo{pool: pool} }
 // ErrNotFound: no such (visible) event.
 var ErrNotFound = errors.New("event not found")
 
+// MovedError: the slug is an old slug of a visible event, now at Slug (01 §1.5: 301).
+type MovedError struct{ Slug string }
+
+func (e *MovedError) Error() string { return "event moved to " + e.Slug }
+
 // EventSummary is one listing row.
 type EventSummary struct {
 	Slug          string     `json:"slug"`
@@ -36,6 +51,8 @@ type EventSummary struct {
 	ProvinceCode  *string    `json:"provinceCode"`
 	Status        string     `json:"status"`
 	MinPrice      *int64     `json:"minPrice"`
+	CoverURL      *string    `json:"coverUrl"`    // MEDIA_PUBLIC_BASE_URL/{w960 variant, else the original}; null without a cover
+	CoverSrcset   *string    `json:"coverSrcset"` // "{url} 480w, {url} 960w, {url} 1600w" over the variants that exist
 }
 
 type TicketTypeView struct {
@@ -67,7 +84,8 @@ type EventDetail struct {
 
 const summaryCols = `e.slug, e.title, e.summary, e.organizer_name, e.sale_opens_at, e.first_show_at, e.province_code, e.status::text,
   (SELECT min(tt.price) FROM show s JOIN ticket_type tt ON tt.show_id = s.id
-    WHERE s.event_id = e.id AND s.status = 'SCHEDULED' AND tt.status = 'ACTIVE')`
+    WHERE s.event_id = e.id AND s.status = 'SCHEDULED' AND tt.status = 'ACTIVE'),
+  (SELECT m.variants FROM media_asset m WHERE m.id = e.cover_media_id AND m.status = 'READY')`
 
 // List returns listed events with one of statuses (event_status names), ordered by first_show_at.
 func (r *Repo) List(ctx context.Context, statuses []string) ([]EventSummary, error) {
@@ -80,9 +98,12 @@ func (r *Repo) List(ctx context.Context, statuses []string) ([]EventSummary, err
 	out := []EventSummary{}
 	for rows.Next() {
 		var e EventSummary
-		if err := rows.Scan(&e.Slug, &e.Title, &e.Summary, &e.OrganizerName, &e.SaleOpensAt, &e.FirstShowAt, &e.ProvinceCode, &e.Status, &e.MinPrice); err != nil {
+		var variants []byte
+		if err := rows.Scan(&e.Slug, &e.Title, &e.Summary, &e.OrganizerName, &e.SaleOpensAt, &e.FirstShowAt, &e.ProvinceCode, &e.Status, &e.MinPrice,
+			&variants); err != nil {
 			return nil, err
 		}
+		e.CoverURL, e.CoverSrcset = media.URLs(r.mediaBase, media.ParseVariants(variants))
 		utc(e.SaleOpensAt)
 		utc(e.FirstShowAt)
 		out = append(out, e)
@@ -90,20 +111,32 @@ func (r *Repo) List(ctx context.Context, statuses []string) ([]EventSummary, err
 	return out, rows.Err()
 }
 
-// Get returns a non-draft event by slug with its SCHEDULED shows and ACTIVE ticket types.
+// Get returns a non-draft event by slug with its SCHEDULED shows and ACTIVE ticket types. An old slug of a
+// non-draft event (event_slug_history) is a *MovedError with the current slug.
 func (r *Repo) Get(ctx context.Context, slug string) (*EventDetail, error) {
 	var d EventDetail
 	var id string
+	var variants []byte
 	err := r.pool.QueryRow(ctx, `SELECT `+summaryCols+`, e.description_html, e.tags, e.age_min, e.id::text FROM event e
     WHERE e.slug = $1 AND e.status <> 'DRAFT'`, slug).Scan(&d.Slug, &d.Title, &d.Summary, &d.OrganizerName, &d.SaleOpensAt,
-		&d.FirstShowAt, &d.ProvinceCode, &d.Status, &d.MinPrice, &d.DescriptionHTML, &d.Tags, &d.AgeMin, &id)
+		&d.FirstShowAt, &d.ProvinceCode, &d.Status, &d.MinPrice, &variants, &d.DescriptionHTML, &d.Tags, &d.AgeMin, &id)
 	d.DescriptionHTML = htmlsafe.Description(d.DescriptionHTML) // only allowlisted HTML leaves the API
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrNotFound
+		var current string
+		err := r.pool.QueryRow(ctx, `SELECT e.slug FROM event_slug_history h JOIN event e ON e.id = h.event_id
+      WHERE h.old_slug = $1 AND e.status <> 'DRAFT'`, slug).Scan(&current)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
+		return nil, &MovedError{Slug: current}
 	}
 	if err != nil {
 		return nil, err
 	}
+	d.CoverURL, d.CoverSrcset = media.URLs(r.mediaBase, media.ParseVariants(variants))
 	utc(d.SaleOpensAt)
 	utc(d.FirstShowAt)
 	if d.Tags == nil {

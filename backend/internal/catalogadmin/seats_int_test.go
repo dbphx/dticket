@@ -21,15 +21,19 @@ import (
 	"github.com/dticket/backend/internal/wr/adapters"
 )
 
-// startSeatEnv is startEnv with the public catalog routes mounted too (GET /v1/shows/{id}/seats).
+// testCDN is MEDIA_PUBLIC_BASE_URL in the tests.
+const testCDN = "http://cdn.test"
+
+// startSeatEnv is startEnv with the public catalog routes mounted too (GET /v1/shows/{id}/seats,
+// GET /v1/events/{slug}) and cover URLs on testCDN.
 func startSeatEnv(t *testing.T) *env {
 	pool, err := platform.NewPGPool(bg, testkit.StartPG(t), 4, 3*time.Second)
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
 	r := chi.NewRouter()
-	New(NewRepo(pool), adapters.MockStaffAuth{}, slog.New(slog.DiscardHandler)).Mount(r)
-	catalog.New(catalog.NewRepo(pool), slog.New(slog.DiscardHandler)).Mount(r)
-	e := &env{h: r, categoryID: uuid.NewString(), venueID: uuid.NewString()}
+	New(NewRepo(pool).WithMediaBase(testCDN), adapters.MockStaffAuth{}, slog.New(slog.DiscardHandler)).Mount(r)
+	catalog.New(catalog.NewRepo(pool).WithMediaBase(testCDN), slog.New(slog.DiscardHandler)).Mount(r)
+	e := &env{h: r, pool: pool, categoryID: uuid.NewString(), venueID: uuid.NewString()}
 	e.exec = func(sql string, args ...any) {
 		_, err := pool.Exec(bg, sql, args...)
 		require.NoError(t, err)
@@ -67,7 +71,7 @@ func mustJSON(v any) string {
 func seatedShow(t *testing.T, e *env, slug string) (eventID, showID, ttID string) {
 	now := time.Now()
 	r := e.api("POST", "/v1/admin/events", map[string]any{"slug": slug, "title": "Hoà nhạc " + slug, "categoryId": e.categoryID,
-		"organizerName": "x", "saleOpensAt": iso(now.Add(time.Hour))})
+		"organizerName": "x", "saleOpensAt": iso(now.Add(time.Hour)), "coverMediaId": e.readyMedia()})
 	require.Equal(t, 201, r.code, r.raw)
 	eventID = r.body["id"].(string)
 	r = e.api("POST", "/v1/admin/events/"+eventID+"/shows", map[string]any{"venueId": e.venueID,

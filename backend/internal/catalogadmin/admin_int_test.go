@@ -154,6 +154,12 @@ func TestAdminEventLifecycle(t *testing.T) {
 	require.EqualValues(t, 100, tts[0].(map[string]any)["available"])
 	require.NotNil(t, r.body["firstShowAt"], "event dates follow its shows")
 
+	// publish needs a cover (01 §1.3)
+	r = e.api("POST", "/v1/admin/events/"+id+"/publish", nil)
+	require.Equal(t, 409, r.code, r.raw)
+	require.Equal(t, []any{"COVER"}, r.body["error"].(map[string]any)["details"].(map[string]any)["missing"])
+	require.Equal(t, 200, e.api("PATCH", "/v1/admin/events/"+id, map[string]any{"coverMediaId": e.readyMedia()}).code)
+
 	// publish, then open the sale now
 	r = e.api("POST", "/v1/admin/events/"+id+"/publish", nil)
 	require.Equal(t, 200, r.code, r.raw)
@@ -174,12 +180,13 @@ func TestAdminEventLifecycle(t *testing.T) {
 	require.EqualValues(t, 10, r.body["available"])
 	require.Equal(t, 409, e.api("DELETE", "/v1/admin/ticket-types/"+ttID, nil).code, "has held / sold")
 
-	// content edits; the slug is frozen once published
+	// content edits; once published the slug changes with a redirect from the old one (TestSlugRenameRedirect)
 	r = e.api("PATCH", "/v1/admin/events/"+id, map[string]any{"title": "Đêm nhạc mùa thu 2026"})
 	require.Equal(t, 200, r.code, r.raw)
 	require.Equal(t, "Đêm nhạc mùa thu 2026", r.body["title"])
 	r = e.api("PATCH", "/v1/admin/events/"+id, map[string]any{"slug": "khac"})
-	require.Equal(t, 409, r.code, r.raw)
+	require.Equal(t, 200, r.code, r.raw)
+	require.EqualValues(t, 1, e.scalar(`SELECT count(*) FROM event_slug_history WHERE old_slug = 'dem-nhac-thu' AND event_id = $1`, id))
 	require.Equal(t, 400, e.api("PATCH", "/v1/admin/events/"+id, map[string]any{"nope": 1}).code, "unknown field")
 
 	// list
@@ -262,7 +269,7 @@ func TestAdminCascadesAuditAndBuckets(t *testing.T) {
 	e := startEnv(t)
 	now := time.Now().Truncate(time.Second)
 	r := e.api("POST", "/v1/admin/events", map[string]any{"slug": "day-chuyen", "title": "Dây chuyền", "categoryId": e.categoryID,
-		"organizerName": "x", "saleOpensAt": iso(now.Add(time.Hour))})
+		"organizerName": "x", "saleOpensAt": iso(now.Add(time.Hour)), "coverMediaId": e.readyMedia()})
 	require.Equal(t, 201, r.code, r.raw)
 	id := r.body["id"].(string)
 	mkShow := func(at time.Time) string {
@@ -310,6 +317,16 @@ func TestAdminCascadesAuditAndBuckets(t *testing.T) {
 	require.Equal(t, 200, e.api("POST", "/v1/admin/shows/"+s1+"/cancel", nil).code)
 	require.Equal(t, "CANCELLED", e.scalar(`SELECT status::text FROM event WHERE id = $1`, id))
 	require.EqualValues(t, 1, e.scalar(`SELECT count(*) FROM outbox WHERE type = 'catalog.event.cancelled' AND payload->>'eventId' = $1`, id))
+}
+
+// readyMedia inserts what media.process leaves for a processed 1200×675 JPEG and returns its id.
+func (e *env) readyMedia() string {
+	id := uuid.NewString()
+	k := "media/2026/01/" + id
+	e.exec(`INSERT INTO media_asset (id, s3_key, mime, bytes, width, height, variants, status, created_by)
+      VALUES ($1, $2, 'image/jpeg', 1000, 1200, 675, $3, 'READY', $4)`, id, k+".jpg",
+		mustJSON(map[string]string{"orig": k + ".jpg", "w480": k + "_w480.jpg", "w960": k + "_w960.jpg"}), staff)
+	return id
 }
 
 func merge(a, b map[string]any) map[string]any {
