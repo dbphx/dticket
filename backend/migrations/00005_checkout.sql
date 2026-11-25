@@ -45,6 +45,7 @@ CREATE TABLE hold (
   ended_at    timestamptz,
   end_reason  text,
   created_at  timestamptz NOT NULL DEFAULT now(),
+  updated_at  timestamptz NOT NULL DEFAULT now(),
   CHECK ((status = 'ACTIVE') = (ended_at IS NULL))
 );
 CREATE UNIQUE INDEX hold_one_active_per_customer_show ON hold (show_id, customer_id) WHERE status = 'ACTIVE';
@@ -302,7 +303,7 @@ CREATE TABLE refund (
 CREATE INDEX refund_order ON refund (order_id);
 CREATE INDEX refund_status_idx ON refund (status, created_at) WHERE status IN ('APPROVED','PROCESSING','FAILED','MANUAL_REQUIRED');
 CREATE UNIQUE INDEX refund_auto_uq ON refund (payment_attempt_id, kind)
-  WHERE kind IN ('LATE_PAYMENT','DUPLICATE_PAYMENT','SALE_CANCELLED');
+  WHERE kind IN ('LATE_PAYMENT','DUPLICATE_PAYMENT','SALE_CANCELLED','AMOUNT_MISMATCH') AND status <> 'REJECTED';
 
 CREATE TABLE refund_item (
   refund_id     uuid NOT NULL REFERENCES refund(id),

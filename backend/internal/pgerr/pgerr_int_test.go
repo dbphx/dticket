@@ -4,6 +4,7 @@ package pgerr_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -87,8 +88,39 @@ func TestTxRetry(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "0", lock)
 	})
-	t.Run("nil and wrapped errors", func(t *testing.T) {
+	t.Run("nil, wrapped and non-pg errors", func(t *testing.T) {
 		require.Equal(t, "", pgerr.Code(nil))
 		require.Equal(t, "", pgerr.Constraint(context.Canceled))
+		require.False(t, pgerr.Is(context.Canceled, "23505", ""))
+		w := fmt.Errorf("x: %w", &pgconn.PgError{Code: "23505", ConstraintName: "c1"})
+		require.Equal(t, "23505", pgerr.Code(w))
+		require.Equal(t, "c1", pgerr.Constraint(w))
+		require.True(t, pgerr.Is(w, "23505", "c1"))
+		require.False(t, pgerr.Is(w, "23503", ""))
+	})
+	t.Run("panic propagates and releases the connection", func(t *testing.T) {
+		func() {
+			defer func() { require.Equal(t, "boom", recover()) }()
+			_, _ = pgerr.TxRetry(ctx, pool, false, func(tx pgx.Tx) (int, error) { panic("boom") })
+		}()
+		require.EqualValues(t, 0, pool.Stat().AcquiredConns())
+	})
+	t.Run("retry runs in a fresh tx", func(t *testing.T) {
+		_, err := pool.Exec(ctx, `CREATE TABLE retry_probe (n int)`)
+		require.NoError(t, err)
+		calls, seen := 0, -1
+		_, err = pgerr.TxRetry(ctx, pool, false, func(tx pgx.Tx) (int, error) {
+			calls++
+			if calls == 1 {
+				if _, err := tx.Exec(ctx, `INSERT INTO retry_probe VALUES (1)`); err != nil {
+					return 0, err
+				}
+				return 0, &pgconn.PgError{Code: "40P01"}
+			}
+			return 0, tx.QueryRow(ctx, `SELECT count(*) FROM retry_probe`).Scan(&seen)
+		})
+		require.NoError(t, err)
+		require.Equal(t, 2, calls)
+		require.Equal(t, 0, seen)
 	})
 }

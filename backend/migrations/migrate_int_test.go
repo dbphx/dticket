@@ -229,6 +229,7 @@ func TestCheckoutSchema(t *testing.T) {
 	require.NoError(t, hold("ACTIVE"))
 	require.NoError(t, hold("RELEASED"))
 	require.Equal(t, "hold_one_active_per_customer_show", constraintOf(t, hold("ACTIVE")))
+	mustExec(`UPDATE hold SET status='EXPIRED', ended_at=now(), updated_at=now() WHERE show_id=$1 AND status='ACTIVE'`, show)
 
 	// (c) show_seat sold without order
 	var sec, seat string

@@ -61,19 +61,18 @@ func runTx[T any](ctx context.Context, pool *pgxpool.Pool, hot bool, fn func(pgx
 	if err != nil {
 		return zero, err
 	}
+	// Also runs on panic; a no-op after Commit.
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
 	if hot {
 		if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '2s'`); err != nil {
-			_ = tx.Rollback(ctx)
 			return zero, err
 		}
 		if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout = '5s'`); err != nil {
-			_ = tx.Rollback(ctx)
 			return zero, err
 		}
 	}
 	v, err := fn(tx)
 	if err != nil {
-		_ = tx.Rollback(ctx)
 		return zero, err
 	}
 	if err := tx.Commit(ctx); err != nil {
