@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dticket/backend/internal/api"
 	"github.com/dticket/backend/internal/platform"
@@ -19,9 +20,11 @@ const (
 	// CompletedHeader is set by a handler that called CompleteTx in its business tx before answering 2xx.
 	// BeginMiddleware strips it from the response.
 	CompletedHeader = "X-Idempotency-Completed"
+	// skipHeader is set by Skip; BeginMiddleware strips it.
+	skipHeader = "X-Idempotency-Skip"
 	// ReplayedHeader marks a response replayed from the store.
 	ReplayedHeader = "Idempotent-Replayed"
-	MaxKeyLen      = 64
+	MaxKeyLen      = 64 // characters (runes)
 	// MaxBodyBytes bounds the body read for hashing (keyed routes take small JSON bodies).
 	MaxBodyBytes = 1 << 20
 )
@@ -36,6 +39,11 @@ func FromContext(ctx context.Context) (Entry, bool) {
 	e, ok := ctx.Value(ctxKey{}).(Entry)
 	return e, ok
 }
+
+// Skip tells BeginMiddleware to neither Complete nor Release the key for this response: for a handler whose
+// CompleteTx returned ErrNotOwned (another run owns or completed the key), which then answers
+// 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: 1.
+func Skip(w http.ResponseWriter) { w.Header().Set(skipHeader, "1") }
 
 func (s *Store) log() *slog.Logger {
 	if s != nil && s.Log != nil {
@@ -59,7 +67,7 @@ func LookupMiddleware(s *Store, scope func(*http.Request) string) func(http.Hand
 				api.RenderError(w, http.StatusBadRequest, "IDEMPOTENCY_KEY_REQUIRED", "The Idempotency-Key header is required.", nil)
 				return
 			}
-			if len(key) > MaxKeyLen || !platform.PlainText(key) {
+			if !platform.PlainText(key) || utf8.RuneCountInString(key) > MaxKeyLen {
 				api.RenderError(w, http.StatusBadRequest, "VALIDATION_FAILED", "Invalid Idempotency-Key header.",
 					map[string]any{"field": HeaderKey, "maxLength": MaxKeyLen})
 				return
@@ -71,15 +79,16 @@ func LookupMiddleware(s *Store, scope func(*http.Request) string) func(http.Hand
 			}
 			var body []byte
 			if r.Body != nil {
-				b, err := io.ReadAll(io.LimitReader(r.Body, MaxBodyBytes+1))
+				b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxBodyBytes))
 				_ = r.Body.Close()
-				if err != nil {
-					api.RenderError(w, http.StatusBadRequest, "VALIDATION_FAILED", "Could not read the request body.", nil)
+				// also a tighter limit an outer middleware put on r.Body
+				if mbe := (*http.MaxBytesError)(nil); errors.As(err, &mbe) {
+					api.RenderError(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "The request body is too large.",
+						map[string]any{"maxBytes": mbe.Limit})
 					return
 				}
-				if len(b) > MaxBodyBytes {
-					api.RenderError(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "The request body is too large.",
-						map[string]any{"maxBytes": MaxBodyBytes})
+				if err != nil {
+					api.RenderError(w, http.StatusBadRequest, "VALIDATION_FAILED", "Could not read the request body.", nil)
 					return
 				}
 				body = b
@@ -110,7 +119,12 @@ func LookupMiddleware(s *Store, scope func(*http.Request) string) func(http.Hand
 //     a retry runs again and relies on tier T2 (deterministic ids, 07 §4.2).
 //   - other non-5xx (4xx): Complete in its own tx, before the response is sent (a body that is not JSON
 //     cannot be stored and is released instead).
-//   - 5xx or panic: Release; a panic is re-raised for the server's recoverer.
+//   - Skip(w) was called: neither (the handler lost the key to another run; see ErrNotOwned).
+//   - 5xx or panic: Release. A panic is not recovered here: the release runs in a defer and the original
+//     panic (and stack) propagates to the server's recoverer.
+//
+// Keyed handlers must finish well within the 30 s lease (bound outbound calls, e.g. payment gateways ≤ 10 s):
+// past it another request may take the key over, and this run's CompleteTx then fails with ErrNotOwned.
 //
 // The response is buffered until then, so a client never sees a 4xx before it is recorded.
 func BeginMiddleware(s *Store) func(http.Handler) http.Handler {
@@ -122,7 +136,7 @@ func BeginMiddleware(s *Store) func(http.Handler) http.Handler {
 				api.RenderError(w, http.StatusInternalServerError, "INTERNAL", "Internal error.", nil)
 				return
 			}
-			replay, err := s.Begin(r.Context(), e)
+			replay, err := s.Begin(r.Context(), &e)
 			switch {
 			case errors.Is(err, ErrInProgress):
 				w.Header().Set("Retry-After", "1")
@@ -143,15 +157,19 @@ func BeginMiddleware(s *Store) func(http.Handler) http.Handler {
 			}
 
 			bw := newBufferedWriter(w)
+			finished := false
 			defer func() {
-				if rec := recover(); rec != nil {
+				if !finished { // panic (or Goexit): the recoverer writes on w, without our markers
+					w.Header().Del(CompletedHeader)
+					w.Header().Del(skipHeader)
 					s.release(r, e)
-					panic(rec)
 				}
 			}()
-			next.ServeHTTP(bw, r)
+			next.ServeHTTP(bw, r.WithContext(context.WithValue(r.Context(), ctxKey{}, e))) // e carries the lease
+			finished = true
 
 			switch st := bw.status(); {
+			case bw.skipped():
 			case st >= 500:
 				s.release(r, e)
 			case st >= 200 && st < 300:
@@ -228,8 +246,11 @@ func (b *bufferedWriter) status() int {
 
 func (b *bufferedWriter) completed() bool { return b.w.Header().Get(CompletedHeader) == "1" }
 
+func (b *bufferedWriter) skipped() bool { return b.w.Header().Get(skipHeader) == "1" }
+
 func (b *bufferedWriter) flush() {
 	b.w.Header().Del(CompletedHeader)
+	b.w.Header().Del(skipHeader)
 	b.w.WriteHeader(b.status())
 	_, _ = b.w.Write(b.buf.Bytes())
 }

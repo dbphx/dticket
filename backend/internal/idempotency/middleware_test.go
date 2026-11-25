@@ -69,7 +69,7 @@ func TestMissingKey400(t *testing.T) {
 }
 
 func TestKeyControlChars400(t *testing.T) {
-	for _, k := range []string{"abc\x00def", "abc\ndef", "tab\there", "del\x7f", "c1\u0085", strings.Repeat("k", 65), "\xff\xfe"} {
+	for _, k := range []string{"abc\x00def", "abc\ndef", "tab\there", "del\x7f", "c1\u0085", strings.Repeat("k", 65), strings.Repeat("é", 65), "\xff\xfe"} {
 		rec, called := serveLookup(t, k, true)
 		require.False(t, called, "%q", k)
 		require.Equal(t, http.StatusBadRequest, rec.Code, "%q", k)
@@ -98,6 +98,18 @@ func TestBodyTooLarge413(t *testing.T) {
 	require.Equal(t, "PAYLOAD_TOO_LARGE", errCode(t, rec))
 }
 
+func TestOuterBodyLimit413(t *testing.T) {
+	h := LookupMiddleware(nil, scopeFn)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("next must not run") }))
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/me/orders", strings.NewReader(strings.Repeat("a", 100)))
+	req.Body = http.MaxBytesReader(rec, req.Body, 10) // a tighter limit set by an outer middleware
+	req.Header.Set("Idempotency-Key", "k")
+	h.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+	require.Equal(t, "PAYLOAD_TOO_LARGE", errCode(t, rec))
+	require.Contains(t, rec.Body.String(), `"maxBytes":10`)
+}
+
 func TestBeginWithoutEntry500(t *testing.T) {
 	h := BeginMiddleware(nil)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("next must not run") }))
 	rec := httptest.NewRecorder()
@@ -110,6 +122,7 @@ func TestBufferedWriter(t *testing.T) {
 	bw := newBufferedWriter(rec)
 	bw.Header().Set(CompletedHeader, "1")
 	bw.Header().Set("X-Other", "v")
+	bw.Header().Set(skipHeader, "1")
 	bw.WriteHeader(http.StatusCreated)
 	bw.WriteHeader(http.StatusTeapot) // ignored, like net/http
 	_, _ = io.WriteString(bw, `{"ok":true}`)
@@ -121,6 +134,7 @@ func TestBufferedWriter(t *testing.T) {
 	require.Equal(t, http.StatusCreated, rec.Code)
 	require.Equal(t, `{"ok":true}`, rec.Body.String())
 	require.Empty(t, rec.Header().Get(CompletedHeader), "completion marker is stripped")
+	require.Empty(t, rec.Header().Get(skipHeader), "skip marker is stripped")
 	require.Equal(t, "v", rec.Header().Get("X-Other"))
 
 	// a write without WriteHeader is a 200

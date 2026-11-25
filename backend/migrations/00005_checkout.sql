@@ -321,6 +321,7 @@ CREATE TABLE idempotency_key (
   response_status int,
   response_body   jsonb,
   locked_until    timestamptz NOT NULL DEFAULT now() + interval '30 seconds',
+  lease           uuid NOT NULL DEFAULT gen_random_uuid(),  -- fencing token of the current owner (07 §4.1)
   expires_at      timestamptz NOT NULL DEFAULT now() + interval '24 hours',
   created_at      timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (scope, key)

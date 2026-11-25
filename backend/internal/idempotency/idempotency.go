@@ -8,8 +8,10 @@
 //	Complete   4xx: COMPLETED in its own tx, after the business tx rolled back
 //	Release    5xx / panic: DELETE, so the client's retry runs again from scratch
 //
-// Complete, CompleteTx and Release only touch a row that is still IN_PROGRESS: a COMPLETED result is never
-// overwritten or deleted (ErrNotOwned), so a run that lost its lease cannot commit a second result.
+// Fencing: Begin hands the owner a lease token (column lease, renewed on every takeover) in the Entry.
+// Complete, CompleteTx and Release only touch the row that is still IN_PROGRESS under that token, route and
+// request hash: a COMPLETED result is never overwritten or deleted, and a run that lost its lease (taken
+// over, or the row expired and was re-inserted) can neither complete nor release the new owner's row.
 package idempotency
 
 import (
@@ -33,13 +35,21 @@ var (
 	ErrInProgress = errors.New("idempotency key in progress")
 	// ErrKeyReused: the key was used for another route or request body (422 IDEMPOTENCY_KEY_REUSED).
 	ErrKeyReused = errors.New("idempotency key reused")
-	// ErrNotOwned: Complete/CompleteTx found no IN_PROGRESS row (already completed, released or taken over).
-	// In CompleteTx the business tx must roll back.
+	// ErrNotOwned: Complete/CompleteTx found no IN_PROGRESS row under the Entry's lease (already completed,
+	// released, or taken over after the 30 s lease expired). From CompleteTx: roll the business tx back, call
+	// Skip(w) and answer 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: 1 (the client's retry gets the owner's
+	// result).
 	ErrNotOwned = errors.New("idempotency key not in progress")
 )
 
 // Entry identifies one keyed request. Hash is the hex SHA-256 of the canonical body (HashBody).
-type Entry struct{ Scope, Key, Route, Hash string }
+// Begin sets the unexported lease token when it grants ownership; Complete / CompleteTx / Release need it,
+// so a handler must use the Entry from FromContext (BeginMiddleware puts the leased Entry there).
+type Entry struct {
+	Scope, Key, Route, Hash string
+
+	lease string
+}
 
 // Replay is the stored response of a COMPLETED key.
 type Replay struct {
@@ -117,25 +127,30 @@ func (s *Store) Lookup(ctx context.Context, e Entry) (status int, body []byte, d
 	return status, body, true, nil
 }
 
-// Begin implements 07 §4.1 steps 1–2: (nil, nil) means the caller owns the key and runs the request;
-// a *Replay is a COMPLETED result to send back; ErrInProgress / ErrKeyReused are client answers.
-func (s *Store) Begin(ctx context.Context, e Entry) (*Replay, error) {
+// Begin implements 07 §4.1 steps 1–2: (nil, nil) means the caller owns the key (e now carries the lease
+// token) and runs the request; a *Replay is a COMPLETED result to send back; ErrInProgress / ErrKeyReused
+// are client answers.
+func (s *Store) Begin(ctx context.Context, e *Entry) (*Replay, error) {
+	e.lease = ""
 	h, err := e.hash()
 	if err != nil {
 		return nil, err
 	}
 	// a row can vanish between INSERT and SELECT (released, expired and swept): try again, a few times
 	for range 3 {
-		tag, err := s.pool.Exec(ctx, `
-			INSERT INTO idempotency_key (scope, key, route, request_hash, status, locked_until, expires_at)
-			VALUES ($1, $2, $3, $4, 'IN_PROGRESS', now() + interval '30 seconds', now() + interval '24 hours')
-			ON CONFLICT (scope, key) DO NOTHING`,
-			e.Scope, e.Key, e.Route, h)
-		if err != nil {
-			return nil, fmt.Errorf("idempotency begin: %w", err)
-		}
-		if tag.RowsAffected() == 1 {
+		var lease string
+		err := s.pool.QueryRow(ctx, `
+			INSERT INTO idempotency_key (scope, key, route, request_hash, status, locked_until, expires_at, lease)
+			VALUES ($1, $2, $3, $4, 'IN_PROGRESS', now() + interval '30 seconds', now() + interval '24 hours', gen_random_uuid())
+			ON CONFLICT (scope, key) DO NOTHING
+			RETURNING lease::text`,
+			e.Scope, e.Key, e.Route, h).Scan(&lease)
+		if err == nil {
+			e.lease = lease
 			return nil, nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf("idempotency begin: %w", err)
 		}
 
 		var (
@@ -176,29 +191,49 @@ func (s *Store) Begin(ctx context.Context, e Entry) (*Replay, error) {
 			return nil, ErrInProgress
 		}
 		// lease expired: the request that held it is presumed dead; take over at most once
-		tag, err = s.pool.Exec(ctx, `
-			UPDATE idempotency_key SET locked_until = now() + interval '30 seconds'
-			WHERE scope = $1 AND key = $2 AND status = 'IN_PROGRESS' AND locked_until <= now()`,
-			e.Scope, e.Key)
-		if err != nil {
-			return nil, fmt.Errorf("idempotency takeover: %w", err)
-		}
-		if tag.RowsAffected() == 1 {
+		// a new token fences the previous owner out of Complete / Release
+		err = s.pool.QueryRow(ctx, `
+			UPDATE idempotency_key SET locked_until = now() + interval '30 seconds', lease = gen_random_uuid()
+			WHERE scope = $1 AND key = $2 AND status = 'IN_PROGRESS' AND locked_until <= now()
+			RETURNING lease::text`,
+			e.Scope, e.Key).Scan(&lease)
+		if err == nil {
+			e.lease = lease
 			return nil, nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf("idempotency takeover: %w", err)
 		}
 		return nil, ErrInProgress
 	}
 	return nil, ErrInProgress
 }
 
+// owned is the WHERE clause of every owner write: still in progress, under this lease, for this request.
+const owned = `scope = $1 AND key = $2 AND status = 'IN_PROGRESS' AND lease = $3::uuid AND route = $4 AND request_hash = $5`
+
+func (e Entry) ownerArgs() ([]any, error) {
+	if e.lease == "" {
+		return nil, ErrNotOwned // not an Entry granted by Begin
+	}
+	h, err := e.hash()
+	if err != nil {
+		return nil, err
+	}
+	return []any{e.Scope, e.Key, e.lease, e.Route, h}, nil
+}
+
 func complete(ctx context.Context, x execer, e Entry, status int, body []byte) error {
 	if !json.Valid(body) {
 		return fmt.Errorf("idempotency complete: response body is not JSON")
 	}
+	args, err := e.ownerArgs()
+	if err != nil {
+		return err
+	}
 	tag, err := x.Exec(ctx, `
-		UPDATE idempotency_key SET status = 'COMPLETED', response_status = $3, response_body = $4::jsonb
-		WHERE scope = $1 AND key = $2 AND status = 'IN_PROGRESS'`,
-		e.Scope, e.Key, status, string(body))
+		UPDATE idempotency_key SET status = 'COMPLETED', response_status = $6, response_body = $7::jsonb
+		WHERE `+owned, append(args, status, string(body))...)
 	if err != nil {
 		return fmt.Errorf("idempotency complete: %w", err)
 	}
@@ -208,8 +243,10 @@ func complete(ctx context.Context, x execer, e Entry, status int, body []byte) e
 	return nil
 }
 
-// CompleteTx records a 2xx result inside the handler's business tx (07 §4.1). ErrNotOwned means another
-// run already completed the key: roll the business tx back.
+// CompleteTx records a 2xx result inside the handler's business tx (07 §4.1). Call it as the last statement
+// of the business tx, then commit and set CompletedHeader on the response. ErrNotOwned means this run lost
+// the key (completed or taken over by another run): roll the business tx back, call Skip(w) and answer
+// 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: 1.
 func (s *Store) CompleteTx(ctx context.Context, tx pgx.Tx, e Entry, status int, body []byte) error {
 	return complete(ctx, tx, e, status, body)
 }
@@ -219,11 +256,15 @@ func (s *Store) Complete(ctx context.Context, e Entry, status int, body []byte) 
 	return complete(ctx, s.pool, e, status, body)
 }
 
-// Release deletes an IN_PROGRESS key (5xx, panic, timeout) so the client's retry runs again.
-// A COMPLETED key is left alone.
+// Release deletes the caller's IN_PROGRESS key (5xx, panic, timeout) so the client's retry runs again.
+// A COMPLETED key, or one now held under another lease, is left alone (no error: there is nothing of ours
+// to release).
 func (s *Store) Release(ctx context.Context, e Entry) error {
-	if _, err := s.pool.Exec(ctx, `DELETE FROM idempotency_key WHERE scope = $1 AND key = $2 AND status = 'IN_PROGRESS'`,
-		e.Scope, e.Key); err != nil {
+	args, err := e.ownerArgs()
+	if err != nil {
+		return err
+	}
+	if _, err := s.pool.Exec(ctx, `DELETE FROM idempotency_key WHERE `+owned, args...); err != nil {
 		return fmt.Errorf("idempotency release: %w", err)
 	}
 	return nil

@@ -3,11 +3,15 @@
 package idempotency
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -101,7 +105,7 @@ func TestBeginReplay(t *testing.T) {
 	ctx, pool, s := setup(t)
 	e := entry("k1")
 
-	r, err := s.Begin(ctx, e)
+	r, err := s.Begin(ctx, &e)
 	require.NoError(t, err)
 	require.Nil(t, r, "first Begin proceeds")
 	_, _, done, err := s.Lookup(ctx, e)
@@ -114,7 +118,7 @@ func TestBeginReplay(t *testing.T) {
 	require.NoError(t, s.CompleteTx(ctx, tx, e, 201, []byte(`{"id":"o1"}`)))
 	require.NoError(t, tx.Commit(ctx))
 
-	r, err = s.Begin(ctx, e)
+	r, err = s.Begin(ctx, &e)
 	require.NoError(t, err)
 	require.Equal(t, 201, r.Status)
 	require.JSONEq(t, `{"id":"o1"}`, string(r.Body))
@@ -143,20 +147,20 @@ func TestBeginReplay(t *testing.T) {
 func TestKeyReused(t *testing.T) {
 	ctx, pool, s := setup(t)
 	e := entry("k1")
-	_, err := s.Begin(ctx, e)
+	_, err := s.Begin(ctx, &e)
 	require.NoError(t, err)
 
 	other := e
 	other.Hash = HashBody([]byte(`{"a":2}`))
-	_, err = s.Begin(ctx, other)
+	_, err = s.Begin(ctx, &other)
 	require.ErrorIs(t, err, ErrKeyReused, "in progress, other body")
 	otherRoute := e
 	otherRoute.Route = "POST /v1/me/orders/o1/cancel"
-	_, err = s.Begin(ctx, otherRoute)
+	_, err = s.Begin(ctx, &otherRoute)
 	require.ErrorIs(t, err, ErrKeyReused, "other route")
 
 	require.NoError(t, s.Complete(ctx, e, 201, []byte(`{}`)))
-	_, err = s.Begin(ctx, other)
+	_, err = s.Begin(ctx, &other)
 	require.ErrorIs(t, err, ErrKeyReused, "completed, other body")
 	_, _, done, err := s.Lookup(ctx, other)
 	require.NoError(t, err)
@@ -175,9 +179,9 @@ func TestKeyReused(t *testing.T) {
 func TestInProgress(t *testing.T) {
 	ctx, pool, s := setup(t)
 	e := entry("k1")
-	_, err := s.Begin(ctx, e)
+	_, err := s.Begin(ctx, &e)
 	require.NoError(t, err)
-	_, err = s.Begin(ctx, e)
+	_, err = s.Begin(ctx, &e)
 	require.ErrorIs(t, err, ErrInProgress)
 
 	// middleware answer
@@ -190,10 +194,10 @@ func TestInProgress(t *testing.T) {
 	// lease expiry: the next Begin takes the key over, once
 	_, err = pool.Exec(ctx, `UPDATE idempotency_key SET locked_until = now() - interval '1 second' WHERE key='k1'`)
 	require.NoError(t, err)
-	r, err := s.Begin(ctx, e)
+	r, err := s.Begin(ctx, &e)
 	require.NoError(t, err)
 	require.Nil(t, r, "takeover proceeds")
-	_, err = s.Begin(ctx, e)
+	_, err = s.Begin(ctx, &e)
 	require.ErrorIs(t, err, ErrInProgress, "the new lease holds")
 	var fresh bool
 	require.NoError(t, pool.QueryRow(ctx, `SELECT locked_until > now() + interval '20 seconds' FROM idempotency_key WHERE key='k1'`).Scan(&fresh))
@@ -204,7 +208,7 @@ func TestInProgress(t *testing.T) {
 	require.NoError(t, err)
 	other := e
 	other.Hash = HashBody([]byte(`{"new":true}`))
-	r, err = s.Begin(ctx, other)
+	r, err = s.Begin(ctx, &other)
 	require.NoError(t, err)
 	require.Nil(t, r)
 }
@@ -287,7 +291,7 @@ func TestComplete4xxOwnTx(t *testing.T) {
 func TestCompleteNotOwned(t *testing.T) {
 	ctx, pool, s := setup(t)
 	e := entry("k1")
-	_, err := s.Begin(ctx, e)
+	_, err := s.Begin(ctx, &e)
 	require.NoError(t, err)
 	require.NoError(t, s.Complete(ctx, e, 201, []byte(`{"first":true}`)))
 
@@ -299,7 +303,7 @@ func TestCompleteNotOwned(t *testing.T) {
 	require.NoError(t, tx.Rollback(ctx))
 	require.ErrorIs(t, s.Complete(ctx, e, 409, []byte(`{}`)), ErrNotOwned)
 	require.NoError(t, s.Release(ctx, e), "Release never deletes a COMPLETED key")
-	r, err := s.Begin(ctx, e)
+	r, err := s.Begin(ctx, &e)
 	require.NoError(t, err)
 	require.JSONEq(t, `{"first":true}`, string(r.Body))
 }
@@ -316,13 +320,16 @@ func TestHandlerSeesBody(t *testing.T) {
 	}))
 	do(h, "k1", `{"b":1, "a":2}`)
 	require.Equal(t, `{"b":1, "a":2}`, got, "the handler reads the body as sent")
+	require.NotEmpty(t, ent.lease, "the handler's Entry carries Begin's lease")
+	ent.lease = ""
 	require.Equal(t, Entry{Scope: "customer:c1", Key: "k1", Route: "POST /v1/me/orders", Hash: HashBody([]byte(`{"a":2,"b":1}`))}, ent)
 }
 
 func TestDeleteExpired(t *testing.T) {
 	ctx, pool, s := setup(t)
 	for _, k := range []string{"k1", "k2", "k3"} {
-		_, err := s.Begin(ctx, entry(k))
+		e := entry(k)
+		_, err := s.Begin(ctx, &e)
 		require.NoError(t, err)
 	}
 	_, err := pool.Exec(ctx, `UPDATE idempotency_key SET expires_at = now() - interval '1 minute' WHERE key IN ('k1','k2')`)
@@ -373,4 +380,175 @@ func TestParallelSameKey(t *testing.T) {
 	st, rs, _ := row(t, ctx, pool, "same")
 	require.Equal(t, "COMPLETED", st)
 	require.Equal(t, 201, *rs)
+}
+
+func expireLease(t *testing.T, ctx context.Context, pool *pgxpool.Pool, key string) {
+	t.Helper()
+	_, err := pool.Exec(ctx, `UPDATE idempotency_key SET locked_until = now() - interval '1 second' WHERE key = $1`, key)
+	require.NoError(t, err)
+}
+
+func leaseOf(t *testing.T, ctx context.Context, pool *pgxpool.Pool, key string) string {
+	t.Helper()
+	var l string
+	require.NoError(t, pool.QueryRow(ctx, `SELECT lease::text FROM idempotency_key WHERE key = $1`, key).Scan(&l))
+	return l
+}
+
+func TestStaleOwnerFenced(t *testing.T) {
+	ctx, pool, s := setup(t)
+
+	// takeover after lease expiry: the stale run can neither complete nor release the new owner's row
+	stale := entry("k1")
+	_, err := s.Begin(ctx, &stale)
+	require.NoError(t, err)
+	expireLease(t, ctx, pool, "k1")
+	owner := entry("k1")
+	r, err := s.Begin(ctx, &owner)
+	require.NoError(t, err)
+	require.Nil(t, r)
+	require.NotEqual(t, stale.lease, owner.lease)
+	require.Equal(t, owner.lease, leaseOf(t, ctx, pool, "k1"))
+
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback(ctx) }()
+	require.ErrorIs(t, s.CompleteTx(ctx, tx, stale, 201, []byte(`{"stale":true}`)), ErrNotOwned)
+	require.NoError(t, tx.Rollback(ctx))
+	require.ErrorIs(t, s.Complete(ctx, stale, 409, []byte(`{"stale":true}`)), ErrNotOwned)
+	require.NoError(t, s.Release(ctx, stale))
+	st, rs, found := row(t, ctx, pool, "k1")
+	require.True(t, found, "stale Release left the new owner's row")
+	require.Equal(t, "IN_PROGRESS", st)
+	require.Nil(t, rs)
+	require.Equal(t, owner.lease, leaseOf(t, ctx, pool, "k1"))
+	require.NoError(t, s.Complete(ctx, owner, 201, []byte(`{"owner":true}`)))
+	r, err = s.Begin(ctx, &owner)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"owner":true}`, string(r.Body))
+
+	// expired and re-inserted with another body: the old run's writes miss the new row
+	old := entry("k2")
+	_, err = s.Begin(ctx, &old)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `UPDATE idempotency_key SET expires_at = now() - interval '1 second' WHERE key = 'k2'`)
+	require.NoError(t, err)
+	fresh := entry("k2")
+	fresh.Hash = HashBody([]byte(`{"other":1}`))
+	_, err = s.Begin(ctx, &fresh)
+	require.NoError(t, err)
+	require.ErrorIs(t, s.Complete(ctx, old, 201, []byte(`{}`)), ErrNotOwned)
+	require.NoError(t, s.Release(ctx, old))
+	st, _, found = row(t, ctx, pool, "k2")
+	require.True(t, found)
+	require.Equal(t, "IN_PROGRESS", st)
+	require.Equal(t, fresh.lease, leaseOf(t, ctx, pool, "k2"))
+
+	// an Entry that Begin never granted owns nothing
+	require.ErrorIs(t, s.Complete(ctx, entry("k2"), 201, []byte(`{}`)), ErrNotOwned)
+	require.ErrorIs(t, s.Release(ctx, entry("k2")), ErrNotOwned)
+}
+
+func TestConcurrentTakeover(t *testing.T) {
+	ctx, pool, s := setup(t)
+	for i := range 20 {
+		key := "k" + string(rune('a'+i))
+		e := entry(key)
+		_, err := s.Begin(ctx, &e)
+		require.NoError(t, err)
+		expireLease(t, ctx, pool, key)
+
+		var wg sync.WaitGroup
+		var won, busy atomic.Int32
+		leases := make([]string, 2)
+		start := make(chan struct{})
+		for g := range 2 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				c := entry(key)
+				_, err := s.Begin(ctx, &c)
+				switch {
+				case err == nil:
+					won.Add(1)
+					leases[g] = c.lease
+				case errors.Is(err, ErrInProgress):
+					busy.Add(1)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		require.EqualValues(t, 1, won.Load(), "exactly one takeover wins (%s)", key)
+		require.EqualValues(t, 1, busy.Load())
+		require.Contains(t, leases, leaseOf(t, ctx, pool, key))
+	}
+}
+
+func TestSkipAfterNotOwned(t *testing.T) {
+	ctx, pool, s := setup(t)
+	var logs bytes.Buffer
+	s.Log = slog.New(slog.NewTextHandler(&logs, nil))
+	h := stack(s, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		e, _ := FromContext(r.Context())
+		// another run takes the key over while this one works
+		_, err := pool.Exec(r.Context(), `UPDATE idempotency_key SET lease = gen_random_uuid() WHERE key = $1`, e.Key)
+		require.NoError(t, err)
+		tx, err := pool.Begin(r.Context())
+		require.NoError(t, err)
+		defer func() { _ = tx.Rollback(context.Background()) }()
+		err = s.CompleteTx(r.Context(), tx, e, 201, []byte(`{"order":{}}`))
+		require.ErrorIs(t, err, ErrNotOwned)
+		require.NoError(t, tx.Rollback(r.Context()))
+		Skip(w)
+		w.Header().Set("Retry-After", "1")
+		api.RenderError(w, http.StatusConflict, "IDEMPOTENCY_IN_PROGRESS", "In progress.", nil)
+	}))
+	rec := do(h, "k1", `{"a":1}`)
+	require.Equal(t, 409, rec.Code)
+	require.Equal(t, "IDEMPOTENCY_IN_PROGRESS", errCode(t, rec))
+	require.Equal(t, "1", rec.Header().Get("Retry-After"))
+	require.Empty(t, rec.Header().Get(skipHeader), "skip marker is stripped")
+	st, rs, found := row(t, ctx, pool, "k1")
+	require.True(t, found, "not released")
+	require.Equal(t, "IN_PROGRESS", st, "not recorded")
+	require.Nil(t, rs)
+	require.Empty(t, logs.String(), "a skipped response is neither completed nor released (no warnings)")
+}
+
+func TestPanicPropagatesOriginalStack(t *testing.T) {
+	ctx, pool, s := setup(t)
+	var stack0 string
+	var hdr http.Header
+	inner := stack(s, nil, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(CompletedHeader, "1")
+		w.Header().Set(skipHeader, "1")
+		panic("boom") // marker: panicking handler frame
+	}))
+	rec := httptest.NewRecorder()
+	func() {
+		defer func() {
+			v := recover()
+			require.Equal(t, "boom", v)
+			stack0 = string(debug.Stack())
+			hdr = rec.Header().Clone()
+		}()
+		req := httptest.NewRequest(http.MethodPost, "/v1/me/orders", strings.NewReader(`{"a":1}`))
+		req.Header.Set(HeaderKey, "k1")
+		inner.ServeHTTP(rec, req)
+	}()
+	require.Contains(t, stack0, "TestPanicPropagatesOriginalStack.func", "the handler frame is still on the stack (no re-panic)")
+	require.Empty(t, hdr.Get(CompletedHeader))
+	require.Empty(t, hdr.Get(skipHeader))
+	_, _, found := row(t, ctx, pool, "k1")
+	require.False(t, found, "released")
+}
+
+func TestKeyLengthInCharacters(t *testing.T) {
+	_, pool, s := setup(t)
+	var runs atomic.Int32
+	h := stack(s, nil, okHandler(pool, s, &runs, 0))
+	require.Equal(t, 201, do(h, strings.Repeat("é", 64), `{}`).Code, "64 two-byte characters are a valid key")
+	require.Equal(t, 400, do(h, strings.Repeat("é", 65), `{}`).Code)
 }
