@@ -48,3 +48,21 @@ export function slugFrom(pathname: string, prefix: string): string | null {
   const s = pathname.slice(prefix.length).replace(/\/$/, '');
   return SLUG_RE.test(s) ? s : null;
 }
+
+/** The gateway's pay page to send the buyer to: https anywhere, or this origin (the dev mock page); else null. */
+export function safePayUrl(raw: string | null | undefined, origin: string): string | null {
+  if (!raw) return null;
+  let u: URL;
+  try {
+    u = new URL(raw, origin + '/');
+  } catch {
+    return null;
+  }
+  if (u.protocol === 'https:' || (u.protocol === 'http:' && u.origin === origin)) return u.href;
+  return null;
+}
+
+/** Where the gateway's return URL lands (the api redirects to it, 02 §5) and where the checkout sends finished orders. */
+export function paymentResultUrl(orderId: string): string {
+  return `/payment-result?orderId=${encodeURIComponent(orderId)}`;
+}

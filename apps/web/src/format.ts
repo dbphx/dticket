@@ -56,3 +56,17 @@ export function codeDigits(raw: string): string {
 export function mmss(seconds: number): string {
   return String(Math.max(0, Math.ceil(seconds)));
 }
+
+/** Time left until a hold expires: "mm:ss" (rounded up, never negative), "h:mm:ss" from an hour. */
+export function countdown(ms: number): string {
+  const s = Number.isFinite(ms) && ms > 0 ? Math.ceil(ms / 1000) : 0;
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return h > 0 ? `${h}:${p2(m)}:${p2(s % 60)}` : `${p2(m)}:${p2(s % 60)}`;
+}
+
+/** Money as the api sends it in an OrderView (a JSON string of digits, 01 §3.2) or a catalog number. */
+export function formatMoney(amount: string | number): string {
+  const n = typeof amount === 'number' ? amount : /^-?\d+$/.test(amount) ? Number(amount) : Number.NaN;
+  return Number.isFinite(n) ? vnd.format(n) : '—';
+}

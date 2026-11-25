@@ -52,19 +52,72 @@ export interface Strings {
     notFoundLead: string;
     seeOthers: string;
     queueNote: string;
+    left: (n: number) => string;
   };
   checkout: {
     title: string;
+    loadingEvent: string;
+    show: string;
+    tickets: string;
+    seats: string;
+    seatMapLabel: string;
+    less: (name: string) => string;
+    more: (name: string) => string;
+    left: (n: number) => string;
+    soldOut: string;
+    notOnSale: string;
+    seatsChosen: (n: number) => string;
+    seatLimit: (n: number) => string;
+    legendFree: string;
+    legendSel: string;
+    legendOff: string;
+    total: string;
+    place: string;
+    placing: string;
+    pickFirst: string;
+    noShows: string;
     creating: string;
     created: string;
+    resumed: string;
     orderLabel: string;
     statusLabel: string;
     pending: string;
-    createdLead: string;
+    holdLeft: string;
+    holdExpired: string;
+    methods: string;
+    methodLabel: Record<string, string>;
+    pay: (total: string) => string;
+    paying: string;
+    cancel: string;
+    cancelling: string;
+    cancelled: string;
+    pickAgain: string;
     failed: string;
     toQueue: string;
     retry: string;
     backToEvents: string;
+  };
+  result: {
+    title: string;
+    checking: string;
+    paid: string;
+    paidLead: string;
+    pending: string;
+    pendingLead: string;
+    slow: string;
+    slowLead: (orderId: string) => string;
+    failed: string;
+    failedLead: string;
+    payAgain: string;
+    expired: string;
+    expiredLead: string;
+    cancelled: string;
+    cancelledLead: string;
+    refunded: string;
+    refundDone: string;
+    refundPending: string;
+    toEvent: string;
+    noOrder: string;
   };
   loading: string;
   errors: Record<string, (d: D, retryAfterS: number | null) => string>;
@@ -140,19 +193,72 @@ export const VI: Strings = {
     notFoundLead: 'Sự kiện đã bị gỡ hoặc chưa được công bố.',
     seeOthers: 'Xem các sự kiện khác',
     queueNote: 'Khi đông người, bạn sẽ vào phòng chờ trước khi mua.',
+    left: (n) => `Còn ${n} vé`,
   },
   checkout: {
-    title: 'Tạo đơn hàng',
+    title: 'Chọn vé',
+    loadingEvent: 'Đang tải sự kiện…',
+    show: 'Suất diễn',
+    tickets: 'Loại vé',
+    seats: 'Chọn ghế',
+    seatMapLabel: 'Sơ đồ ghế',
+    less: (n) => `Bớt 1 ${n}`,
+    more: (n) => `Thêm 1 ${n}`,
+    left: (n) => `Còn ${n} vé`,
+    soldOut: 'Hết vé',
+    notOnSale: 'Chưa mở bán',
+    seatsChosen: (n) => n === 0 ? 'Chưa chọn ghế nào' : `Đã chọn ${n} ghế`,
+    seatLimit: (n) => `Bạn chỉ có thể chọn tối đa ${n} ghế mỗi đơn`,
+    legendFree: 'Còn trống',
+    legendSel: 'Đang chọn',
+    legendOff: 'Đã bán / đang giữ',
+    total: 'Tổng cộng',
+    place: 'Đặt vé',
+    placing: 'Đang giữ vé…',
+    pickFirst: 'Hãy chọn ít nhất một vé.',
+    noShows: 'Hiện không có suất nào đang mở bán.',
     creating: 'Đang tạo đơn…',
-    created: 'Đã tạo đơn',
+    created: 'Đã giữ vé',
+    resumed: 'Bạn đang có một đơn chờ thanh toán cho suất này.',
     orderLabel: 'Mã đơn',
     statusLabel: 'Trạng thái',
     pending: 'CHỜ THANH TOÁN',
-    createdLead: 'Đơn hàng đang chờ thanh toán. Bước thanh toán sẽ có trong bản sau.',
-    failed: 'Không tạo được đơn',
+    holdLeft: 'Giữ vé còn',
+    holdExpired: 'Đã hết thời gian giữ vé. Vui lòng chọn lại.',
+    methods: 'Phương thức thanh toán',
+    methodLabel: { VNPAY: 'VNPay (ATM, thẻ quốc tế, VNPay-QR)', MOMO: 'Ví MoMo', MOCK: 'Thanh toán thử (dev)' },
+    pay: (p) => `Thanh toán ${p}`,
+    paying: 'Đang chuyển tới cổng thanh toán…',
+    cancel: 'Huỷ đơn',
+    cancelling: 'Đang huỷ đơn…',
+    cancelled: 'Đã huỷ đơn. Vé đã được trả lại.',
+    pickAgain: 'Chọn lại vé',
+    failed: 'Không đặt được vé',
     toQueue: 'Vào hàng chờ',
     retry: 'Thử lại',
     backToEvents: 'Về danh sách sự kiện',
+  },
+  result: {
+    title: 'Kết quả thanh toán',
+    checking: 'Đang kiểm tra kết quả thanh toán…',
+    paid: 'Thanh toán thành công',
+    paidLead: 'Cảm ơn bạn! Đơn hàng đã được thanh toán. Thông tin vé sẽ được gửi qua email.',
+    pending: 'Đang chờ xác nhận thanh toán…',
+    pendingLead: 'Vui lòng không đóng trang trong giây lát.',
+    slow: 'Đang chờ cổng thanh toán xác nhận',
+    slowLead: (id) => `Chúng tôi đang chờ xác nhận từ cổng thanh toán. Bạn sẽ nhận email khi có kết quả; không cần thanh toán lại. Mã đơn: ${id}.`,
+    failed: 'Thanh toán không thành công',
+    failedLead: 'Bạn chưa bị trừ tiền. Bạn có thể thử thanh toán lại khi đơn còn thời gian giữ vé.',
+    payAgain: 'Thử thanh toán lại',
+    expired: 'Đơn đã hết hạn giữ chỗ',
+    expiredLead: 'Nếu bạn đã bị trừ tiền, hệ thống sẽ tự xử lý (giữ lại chỗ hoặc hoàn tiền) và thông báo qua email.',
+    cancelled: 'Đơn hàng đã bị huỷ',
+    cancelledLead: 'Vé của đơn này đã được trả lại.',
+    refunded: 'Đã hoàn tiền',
+    refundDone: 'Khoản thanh toán của bạn đã được hoàn tiền.',
+    refundPending: 'Khoản thanh toán của bạn đang được hoàn tiền; bạn sẽ nhận email khi hoàn tất.',
+    toEvent: 'Về trang sự kiện',
+    noOrder: 'Thiếu mã đơn hàng.',
   },
   loading: 'Đang tải…',
   errors: {
@@ -226,19 +332,72 @@ export const EN: Strings = {
     notFoundLead: 'This event was removed or is not published yet.',
     seeOthers: 'See other events',
     queueNote: 'When it is busy you go through the waiting room first.',
+    left: (n) => `${n} left`,
   },
   checkout: {
-    title: 'Create order',
+    title: 'Choose tickets',
+    loadingEvent: 'Loading the event…',
+    show: 'Show',
+    tickets: 'Tickets',
+    seats: 'Choose seats',
+    seatMapLabel: 'Seat map',
+    less: (n) => `One less ${n}`,
+    more: (n) => `One more ${n}`,
+    left: (n) => `${n} left`,
+    soldOut: 'Sold out',
+    notOnSale: 'Not on sale',
+    seatsChosen: (n) => n === 0 ? 'No seats chosen' : `${n} seat${n === 1 ? '' : 's'} chosen`,
+    seatLimit: (n) => `You can choose at most ${n} seats per order`,
+    legendFree: 'Available',
+    legendSel: 'Chosen',
+    legendOff: 'Sold / held',
+    total: 'Total',
+    place: 'Book',
+    placing: 'Holding your tickets…',
+    pickFirst: 'Choose at least one ticket.',
+    noShows: 'No show is on sale right now.',
     creating: 'Creating your order…',
-    created: 'Order created',
+    created: 'Tickets held',
+    resumed: 'You already have an order awaiting payment for this show.',
     orderLabel: 'Order',
     statusLabel: 'Status',
     pending: 'AWAITING PAYMENT',
-    createdLead: 'Your order is awaiting payment. Payment comes in a later version.',
-    failed: 'Could not create the order',
+    holdLeft: 'Held for',
+    holdExpired: 'Your hold has expired. Please choose again.',
+    methods: 'Payment method',
+    methodLabel: { VNPAY: 'VNPay (ATM, cards, VNPay-QR)', MOMO: 'MoMo wallet', MOCK: 'Test payment (dev)' },
+    pay: (p) => `Pay ${p}`,
+    paying: 'Redirecting to the payment gateway…',
+    cancel: 'Cancel order',
+    cancelling: 'Cancelling…',
+    cancelled: 'Order cancelled. The tickets were released.',
+    pickAgain: 'Choose again',
+    failed: 'Could not book',
     toQueue: 'Go to the waiting room',
     retry: 'Try again',
     backToEvents: 'Back to events',
+  },
+  result: {
+    title: 'Payment result',
+    checking: 'Checking your payment…',
+    paid: 'Payment successful',
+    paidLead: 'Thank you! Your order is paid. Your tickets will be sent by email.',
+    pending: 'Waiting for the payment confirmation…',
+    pendingLead: 'Please keep this page open for a moment.',
+    slow: 'Waiting for the payment gateway',
+    slowLead: (id) => `We are waiting for the gateway to confirm. You will get an email with the result; do not pay again. Order: ${id}.`,
+    failed: 'Payment failed',
+    failedLead: 'You were not charged. You can pay again while your tickets are held.',
+    payAgain: 'Pay again',
+    expired: 'Your hold has expired',
+    expiredLead: 'If you were charged, we will sort it out automatically (re-hold or refund) and email you.',
+    cancelled: 'Order cancelled',
+    cancelledLead: 'The tickets of this order were released.',
+    refunded: 'Refunded',
+    refundDone: 'Your payment has been refunded.',
+    refundPending: 'Your payment is being refunded; you will get an email when it is done.',
+    toEvent: 'Back to the event',
+    noOrder: 'The order id is missing.',
   },
   loading: 'Loading…',
   errors: {

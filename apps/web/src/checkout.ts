@@ -1,147 +1,587 @@
-// /checkout/{slug}: the waiting page's `return` target. Creates the order with POST /v1/me/orders, sending
-// the admission the waiting page left in sessionStorage as X-Admission-Token (the dt_wr cookie, Path=/v1,
-// goes along by itself when the queue set one). Replaces the waiting page's demo-checkout. Stopgap until the
-// real checkout (Task 12): it buys one ticket of the event's first on-sale GA type, with an Idempotency-Key
-// kept with the admission.
-import { putBackAdmission, randomKey, readAdmission, readOrder, saveOrder, takeAdmission, type StoredOrder } from './admission.js';
+// /checkout/{slug}: the waiting page's `return` target and the buyer's checkout (07 §3, spec 04 "Thanh toán").
+// 1. choose: quantities per GA ticket type, or seats on the seat map (GET /v1/shows/{id}/seats);
+// 2. "Đặt vé" → POST /v1/me/orders with an Idempotency-Key per intent (intent.ts), the waiting-room admission
+//    as X-Admission-Token (the dt_wr cookie, Path=/v1, goes along by itself), X-Device-Hash and, when the
+//    build has a Turnstile site key, a fresh turnstileToken;
+// 3. the order: countdown to expiresAt, payment method → POST …/payments → location.assign(payUrl); "Huỷ đơn".
+// The gateway (or the mock pay page) returns to /payment-result?orderId= (payment-result.ts).
+import { clearOrder, putBackAdmission, readOrder, saveOrder, takeAdmission } from './admission.js';
 import { ApiError } from './api.js';
-import { holdRetryMs, spendsAdmission } from './checkout-codes.js';
-import { errorMessage } from './i18n.js';
-import { loginUrl, slugFrom, waitingUrl } from './nav.js';
-import { pickOrderBody, type CatalogShow, type OrderBody } from './order-request.js';
-import { $, shell } from './shell.js';
+import { checkoutMessage, holdRetryMs, spendsAdmission, unavailableSeatIds } from './checkout-codes.js';
+import { maxQty, MAX_PER_ORDER, orderBody, selectionTotal, type CatalogEvent, type CatalogShow, type CatalogTicketType } from './checkout-model.js';
+import { PAYMENT_METHODS, TURNSTILE_SITE_KEY } from './config.js';
+import { deviceHash } from './device.js';
+import { countdown, formatDateTime, formatMoney, formatPrice } from './format.js';
+import { discardIntent, intentKey, keepsIntent } from './intent.js';
+import { loginUrl, movedEventPath, paymentResultUrl, safePayUrl, slugFrom, waitingUrl } from './nav.js';
+import { SeatPicker, type SeatMapData } from './seatmap.js';
+import { $, el, shell } from './shell.js';
+import { localStore } from './storage.js';
+import { TurnstileWidget } from './turnstile.js';
 
-const { t, api, storage } = shell('checkout', 'Tạo đơn hàng');
-document.title = `${t.checkout.title} — dticket`;
-const slug = slugFrom(location.pathname, '/checkout/');
-const result = $('result');
-const errorBox = $('error');
-const toQueue = $('to-queue') as HTMLAnchorElement;
-const retry = $('retry') as HTMLButtonElement;
-$('title').textContent = t.checkout.title;
-$('order-lbl').textContent = t.checkout.orderLabel;
-$('status-lbl').textContent = t.checkout.statusLabel;
-toQueue.textContent = t.checkout.toQueue;
-retry.textContent = t.checkout.retry;
-$('to-events').textContent = t.checkout.backToEvents;
-
-let posting = false;
-let retryTimer: ReturnType<typeof setTimeout> | undefined;
-
-function showOrder(o: StoredOrder): void {
-  document.body.dataset.result = '201';
-  $('title').textContent = t.checkout.created;
-  result.textContent = t.checkout.created;
-  result.className = 'sr-only';
-  $('order-id').textContent = o.orderId;
-  $('order-status').textContent = o.status === 'PENDING_PAYMENT' ? t.checkout.pending : o.status;
-  $('order').hidden = false;
-  const d = $('detail');
-  d.textContent = t.checkout.createdLead;
-  d.hidden = false;
-  errorBox.hidden = true;
-  toQueue.hidden = true;
-  retry.hidden = true;
+interface OrderView {
+  orderId: string;
+  status: string;
+  showId: string;
+  eventSlug: string;
+  items: { ticketTypeId: string; name: string; seatLabel?: string | null; unitPrice: string }[];
+  pricing: { total: string };
+  expiresAt: string | null;
+  payments: { attemptId: string; method: string; status: string }[];
 }
 
-function showError(e: unknown): void {
-  const code = e instanceof ApiError ? e.code : 'UNKNOWN';
-  document.body.dataset.result = code;
-  $('title').textContent = t.checkout.failed;
-  result.textContent = '';
-  errorBox.textContent = errorMessage(t, e);
+type Step = 'LOADING' | 'PICK' | 'ORDER' | 'ERROR';
+
+const { t, api, storage } = shell('checkout', 'Chọn vé');
+const tc = t.checkout;
+const local = localStore();
+let slug = slugFrom(location.pathname, '/checkout/');
+
+const body = document.body;
+const result = $('result');
+const errorBox = $('error');
+const detail = $('detail');
+const pickForm = $('pick') as HTMLFormElement;
+const orderSec = $('order');
+const placeBtn = $('place') as HTMLButtonElement;
+const payBtn = $('pay') as HTMLButtonElement;
+const cancelBtn = $('cancel') as HTMLButtonElement;
+const retryBtn = $('retry') as HTMLButtonElement;
+const pickAgainBtn = $('pick-again') as HTMLButtonElement;
+const toQueue = $('to-queue') as HTMLAnchorElement;
+const showSelect = $('show') as HTMLSelectElement;
+
+document.title = `${tc.title} — dticket`;
+$('title').textContent = tc.title;
+result.textContent = tc.loadingEvent;
+$('show-lbl').textContent = tc.show;
+$('ga-h').textContent = tc.tickets;
+$('seats-h').textContent = tc.seats;
+$('sum-lbl').textContent = tc.total;
+$('total-lbl').textContent = tc.total;
+placeBtn.textContent = tc.place;
+$('order-lbl').textContent = tc.orderLabel;
+$('status-lbl').textContent = tc.statusLabel;
+$('hold-lbl').textContent = tc.holdLeft;
+$('methods-lbl').textContent = tc.methods;
+cancelBtn.textContent = tc.cancel;
+toQueue.textContent = tc.toQueue;
+retryBtn.textContent = tc.retry;
+pickAgainBtn.textContent = tc.pickAgain;
+$('to-events').textContent = tc.backToEvents;
+$('seatmap').setAttribute('aria-label', tc.seatMapLabel);
+
+const turnstile = new TurnstileWidget(TURNSTILE_SITE_KEY, $('turnstile'), undefined, t.lang);
+
+let event: CatalogEvent | null = null;
+let show: CatalogShow | null = null;
+const qty = new Map<string, number>();
+let picker: SeatPicker | null = null;
+let order: OrderView | null = null;
+let busy = false;
+let tick: ReturnType<typeof setInterval> | undefined;
+let unblockAt = 0;
+let unblockTimer: ReturnType<typeof setTimeout> | undefined;
+let retryAction: (() => void) | null = null;
+
+// ------------------------------------------------------------------ view helpers
+
+function setStep(step: Step): void {
+  body.dataset.step = step;
+  pickForm.hidden = step !== 'PICK';
+  orderSec.hidden = step !== 'ORDER';
+  pickAgainBtn.hidden = true;
+  if (step !== 'ORDER') stopCountdown();
+}
+
+function clearError(): void {
+  errorBox.hidden = true;
+  errorBox.textContent = '';
+  toQueue.hidden = true;
+  retryBtn.hidden = true;
+}
+
+function showError(e: unknown, opts: { retry?: () => void } = {}): void {
+  const code = e instanceof ApiError ? e.code : e instanceof Error ? e.message : 'UNKNOWN';
+  body.dataset.result = code;
+  errorBox.textContent = checkoutMessage(t, e);
   errorBox.hidden = false;
   const queue = spendsAdmission(e);
   toQueue.hidden = !queue || !slug;
   if (slug) toQueue.href = waitingUrl(slug);
-  retry.hidden = queue;
+  retryAction = opts.retry ?? null;
+  retryBtn.hidden = !retryAction;
 }
 
-async function create(): Promise<void> {
-  if (posting || !slug) return;
-  posting = true;
-  retry.disabled = true;
-  errorBox.hidden = true;
-  result.textContent = t.checkout.creating;
-  document.body.dataset.result = 'PENDING';
+function say(text: string): void {
+  result.textContent = text;
+}
+
+/** Keeps "Đặt vé" off for `ms` (Retry-After, the guard's spacing between holds). */
+function blockPlace(ms: number): void {
+  unblockAt = Math.max(unblockAt, Date.now() + ms);
+  clearTimeout(unblockTimer);
+  placeBtn.disabled = true;
+  unblockTimer = setTimeout(() => { if (!busy) placeBtn.disabled = false; }, unblockAt - Date.now());
+}
+
+function toLogin(): void {
+  location.replace(loginUrl(location.pathname + location.search));
+}
+
+// ------------------------------------------------------------------ step 1: choose
+
+function onSaleShows(e: CatalogEvent): CatalogShow[] {
+  return e.shows.filter((s) => s.ticketTypes.some((tt) => tt.onSale));
+}
+
+function showLabel(s: CatalogShow): string {
+  return [formatDateTime(s.startsAt, t.lang), s.name, s.venueName].filter(Boolean).join(' · ');
+}
+
+function renderShows(keep = true): void {
+  const shows = event ? onSaleShows(event) : [];
+  if (shows.length === 0) {
+    $('show-field').hidden = true;
+    $('show-one').hidden = false;
+    $('show-one').textContent = tc.noShows;
+    $('ga-sec').hidden = true;
+    $('seats-sec').hidden = true;
+    placeBtn.disabled = true;
+    show = null;
+    return;
+  }
+  const current = keep && show ? shows.find((s) => s.id === show!.id) : undefined;
+  showSelect.replaceChildren(...shows.map((s) => el('option', { value: s.id, text: showLabel(s) })));
+  $('show-field').hidden = shows.length < 2;
+  $('show-one').hidden = shows.length >= 2;
+  $('show-one').textContent = showLabel(shows[0]!);
+  selectShow(current ?? shows[0]!, !!current);
+}
+
+function selectShow(s: CatalogShow, keep = false): void {
+  const prevSeats = keep && show?.id === s.id ? picker : null;
+  show = s;
+  showSelect.value = s.id;
+  if (!keep) qty.clear();
+  for (const [id, n] of qty) {
+    const tt = s.ticketTypes.find((x) => x.id === id);
+    const m = tt && tt.mode === 'GA' ? maxQty(tt) : 0;
+    if (n > m) qty.set(id, m);
+  }
+  renderGa();
+  const seated = s.ticketTypes.some((tt) => tt.mode === 'SEATED');
+  $('seats-sec').hidden = !seated;
+  if (!seated) {
+    picker = null;
+    $('seatmap').replaceChildren();
+  } else {
+    if (!prevSeats) picker = null;
+    void loadSeats();
+  }
+  updateSum();
+}
+
+function gaTotal(): number {
+  let n = 0;
+  for (const v of qty.values()) n += v;
+  return n;
+}
+
+function renderGa(): void {
+  const types = (show?.ticketTypes ?? []).filter((tt) => tt.mode === 'GA');
+  $('ga-sec').hidden = types.length === 0;
+  $('ga').replaceChildren(...types.map(gaRow));
+}
+
+function gaMeta(tt: CatalogTicketType): string {
+  const price = formatPrice(tt.price, t.lang);
+  if (!tt.onSale) return `${price} · ${tc.notOnSale}`;
+  if (tt.available === 0) return `${price} · ${tc.soldOut}`;
+  return tt.available === null ? price : `${price} · ${tc.left(tt.available)}`;
+}
+
+function gaRow(tt: CatalogTicketType): HTMLElement {
+  const n = qty.get(tt.id) ?? 0;
+  const max = maxQty(tt);
+  const out = el('output', { id: `qty-${tt.id}`, 'aria-live': 'polite', text: String(n) });
+  const less = el('button', { type: 'button', class: 'less', 'aria-label': tc.less(tt.name), text: '−' });
+  const more = el('button', { type: 'button', class: 'more', 'aria-label': tc.more(tt.name), text: '+' });
+  less.disabled = n <= 0;
+  more.disabled = n >= max || gaTotal() + (picker?.selected().length ?? 0) >= MAX_PER_ORDER;
+  less.addEventListener('click', () => setQty(tt, n - 1, 'less'));
+  more.addEventListener('click', () => setQty(tt, n + 1, 'more'));
+  return el('li', { 'data-tt': tt.id, 'data-code': tt.code },
+    el('span', { class: 'tt-name', text: tt.name }),
+    el('span', { class: 'tt-meta', text: gaMeta(tt) }),
+    el('span', { class: 'stepper' }, less, out, more));
+}
+
+function setQty(tt: CatalogTicketType, n: number, dir: 'less' | 'more'): void {
+  const v = Math.max(0, Math.min(n, maxQty(tt)));
+  if (v === 0) qty.delete(tt.id);
+  else qty.set(tt.id, v);
+  clearError();
+  renderGa();
+  // keep the focus on the stepper the buyer is using (the other button when this one is now off)
+  const row = [...document.querySelectorAll<HTMLElement>('li[data-tt]')].find((li) => li.dataset.tt === tt.id);
+  const same = row?.querySelector<HTMLButtonElement>(`.${dir}`);
+  (same && !same.disabled ? same : row?.querySelector<HTMLButtonElement>(dir === 'more' ? '.less' : '.more'))?.focus();
+  updateSum();
+}
+
+async function loadSeats(): Promise<void> {
+  const s = show;
+  if (!s) return;
+  const onSale = new Set(s.ticketTypes.filter((tt) => tt.onSale && tt.mode === 'SEATED').map((tt) => tt.id));
+  try {
+    const r = await api.call<SeatMapData>('GET', `/v1/shows/${encodeURIComponent(s.id)}/seats`);
+    if (show !== s) return;
+    picker ??= new SeatPicker(document, {
+      max: MAX_PER_ORDER,
+      onChange: () => { clearError(); updateSum(); renderGa(); },
+      onLimit: () => { say(tc.seatLimit(MAX_PER_ORDER)); },
+      selectable: (seat) => !!seat.ticketTypeId && onSale.has(seat.ticketTypeId),
+    });
+    $('seatmap').replaceChildren(picker.render(r.data));
+    renderLegend();
+    updateSum();
+  } catch (e) {
+    if (show !== s) return;
+    showError(e, { retry: () => { clearError(); void loadSeats(); } });
+  }
+}
+
+function renderLegend(): void {
+  const dot = (cls: string, text: string) => el('li', {}, el('span', { class: `dot ${cls}`, 'aria-hidden': 'true' }), text);
+  const prices = (show?.ticketTypes ?? []).filter((tt) => tt.mode === 'SEATED')
+    .map((tt) => el('li', { text: `${tt.name}: ${formatPrice(tt.price, t.lang)}` }));
+  $('legend').replaceChildren(dot('free', tc.legendFree), dot('sel', tc.legendSel), dot('off', tc.legendOff), ...prices);
+}
+
+function updateSum(): void {
+  if (!show) return;
+  const seats = picker?.selectedSeats() ?? [];
+  $('sum').textContent = formatPrice(selectionTotal(show, qty, seats), t.lang);
+  $('seat-count').textContent = tc.seatsChosen(seats.length);
+}
+
+async function place(): Promise<void> {
+  if (busy || !slug || !show) return;
+  if (Date.now() < unblockAt) return;
+  clearError();
+  const b = orderBody(show.id, qty, picker?.selected() ?? []);
+  if (!b) {
+    say(tc.pickFirst);
+    errorBox.textContent = tc.pickFirst;
+    errorBox.hidden = false;
+    return;
+  }
+  busy = true;
+  placeBtn.disabled = true;
+  body.dataset.result = 'PENDING';
+  say(tc.placing);
+  let token: string | undefined;
+  try {
+    token = await turnstile.token();
+  } catch (e) {
+    busy = false;
+    placeBtn.disabled = false;
+    say('');
+    showError(e);
+    return;
+  }
+  const scope = `order:${slug}`;
+  const key = intentKey(storage, scope, b);
+  const adm = takeAdmission(storage, Date.now());
+  try {
+    const r = await api.call<OrderView>('POST', '/v1/me/orders', {
+      auth: true,
+      body: token ? { ...b, turnstileToken: token } : b,
+      headers: {
+        'idempotency-key': key,
+        'x-device-hash': deviceHash(local),
+        ...(adm ? { 'x-admission-token': adm.admission } : {}),
+      },
+    });
+    discardIntent(storage, scope);
+    saveOrder(storage, slug, { orderId: r.data.orderId, status: r.data.status });
+    qty.clear();
+    picker?.clear();
+    showOrder(r.data, false);
+  } catch (e) {
+    if (!keepsIntent(e)) discardIntent(storage, scope);
+    // The admission is spent only when the guard judged it (queue codes, a spent hold budget) or the order
+    // exists. Signed out, busy, network, 5xx, a refusal of the order itself: keep it for the next attempt.
+    if (adm && !spendsAdmission(e)) putBackAdmission(storage, adm);
+    await orderFailed(e);
+  } finally {
+    busy = false;
+    if (Date.now() >= unblockAt) placeBtn.disabled = false;
+  }
+}
+
+async function orderFailed(e: unknown): Promise<void> {
+  const code = e instanceof ApiError ? e.code : '';
+  say('');
+  if (code === 'UNAUTHENTICATED') return toLogin();
+  if (code === 'ACTIVE_ORDER_EXISTS') {
+    const id = e instanceof ApiError && typeof e.details.orderId === 'string' ? e.details.orderId : null;
+    if (id && (await resumeOrder(id))) return;
+  }
+  // before the message: un-choosing those seats fires onChange, which clears errors
+  if (code === 'SEAT_UNAVAILABLE') picker?.markUnavailable(unavailableSeatIds(e));
+  showError(e);
+  if (code === 'SEAT_UNAVAILABLE') void loadSeats();
+  if (code === 'BOT_CHECK_FAILED') turnstile.reset();
+  if (['SOLD_OUT', 'INSUFFICIENT_QUANTITY', 'SALES_CLOSED', 'TICKET_TYPE_NOT_FOUND'].includes(code)) void reloadEvent();
+  const spacing = holdRetryMs(e);
+  if (spacing !== null) blockPlace(e instanceof ApiError && e.retryAfterS ? e.retryAfterS * 1000 : spacing);
+  else if (e instanceof ApiError && e.retryAfterS && (e.status === 503 || e.status === 429 || code === 'IDEMPOTENCY_IN_PROGRESS')) {
+    blockPlace(e.retryAfterS * 1000);
+  }
+}
+
+// ------------------------------------------------------------------ step 2: the order
+
+function stopCountdown(): void {
+  clearInterval(tick);
+  tick = undefined;
+}
+
+function renderMethods(): void {
+  const box = $('methods');
+  const legend = $('methods-lbl');
+  box.replaceChildren(legend, ...PAYMENT_METHODS.map((m, i) => {
+    const input = el('input', { type: 'radio', name: 'method', value: m, id: `m-${m}` });
+    if (i === 0) input.checked = true;
+    return el('label', { for: `m-${m}` }, input, tc.methodLabel[m] ?? m);
+  }));
+}
+
+function showOrder(v: OrderView, resumed: boolean): void {
+  if (v.status !== 'PENDING_PAYMENT') {
+    // paid or finished elsewhere: the result page tells which
+    location.assign(paymentResultUrl(v.orderId));
+    return;
+  }
+  order = v;
+  clearError();
+  setStep('ORDER');
+  body.dataset.result = '201';
+  $('title').textContent = tc.created;
+  say(resumed ? tc.resumed : tc.created);
+  detail.hidden = true;
+  $('order-id').textContent = v.orderId;
+  $('order-status').textContent = tc.pending;
+  $('items').replaceChildren(...v.items.map((it) => el('li', {},
+    el('span', { text: it.seatLabel ? `${it.name} · ${it.seatLabel}` : it.name }),
+    el('span', { class: 'price', text: formatMoney(it.unitPrice) }))));
+  $('total').textContent = formatMoney(v.pricing.total);
+  payBtn.textContent = tc.pay(formatMoney(v.pricing.total));
+  payBtn.disabled = false;
+  cancelBtn.disabled = false;
+  renderMethods();
+  startCountdown(v);
+}
+
+function startCountdown(v: OrderView): void {
+  stopCountdown();
+  const end = v.expiresAt ? Date.parse(v.expiresAt) : Number.NaN;
+  const cd = $('countdown');
+  const hold = $('hold');
+  const paint = () => {
+    const left = end - Date.now();
+    cd.textContent = countdown(left);
+    hold.classList.toggle('low', left < 120_000);
+    if (Number.isFinite(end) && left <= 0) holdExpired();
+  };
+  hold.hidden = !Number.isFinite(end);
+  paint();
+  if (Number.isFinite(end)) tick = setInterval(paint, 1_000);
+}
+
+function holdExpired(): void {
+  stopCountdown();
+  if (slug) clearOrder(storage, slug);
+  payBtn.disabled = true;
+  cancelBtn.disabled = true;
+  body.dataset.result = 'EXPIRED';
+  $('order-status').textContent = 'EXPIRED';
+  say(tc.holdExpired);
+  detail.textContent = tc.holdExpired;
+  detail.hidden = false;
+  pickAgainBtn.hidden = false;
+}
+
+async function resumeOrder(id: string): Promise<boolean> {
+  try {
+    const r = await api.call<OrderView>('GET', `/v1/me/orders/${encodeURIComponent(id)}`, { auth: true });
+    if (r.data.status === 'PENDING_PAYMENT' && slug) saveOrder(storage, slug, { orderId: r.data.orderId, status: r.data.status });
+    showOrder(r.data, true);
+    return true;
+  } catch (e) {
+    if (e instanceof ApiError && e.code === 'UNAUTHENTICATED') toLogin();
+    return false;
+  }
+}
+
+function chosenMethod(): string {
+  return document.querySelector<HTMLInputElement>('input[name="method"]:checked')?.value ?? PAYMENT_METHODS[0]!;
+}
+
+async function pay(): Promise<void> {
+  if (busy || !order) return;
+  const o = order;
+  busy = true;
+  payBtn.disabled = true;
+  cancelBtn.disabled = true;
+  clearError();
+  const b = { method: chosenMethod() };
+  const scope = `pay:${o.orderId}`;
+  const key = intentKey(storage, scope, b);
+  try {
+    const r = await api.call<{ attemptId: string; payUrl: string }>('POST', `/v1/me/orders/${encodeURIComponent(o.orderId)}/payments`, {
+      auth: true, body: b, headers: { 'idempotency-key': key },
+    });
+    discardIntent(storage, scope);
+    const to = safePayUrl(r.data.payUrl, location.origin);
+    if (!to) throw new ApiError(502, 'PAYMENT_PROVIDER_UNAVAILABLE');
+    say(tc.paying);
+    location.assign(to);
+    return; // leaving: the buttons stay off
+  } catch (e) {
+    if (!keepsIntent(e)) discardIntent(storage, scope);
+    const code = e instanceof ApiError ? e.code : '';
+    if (code === 'UNAUTHENTICATED') return toLogin();
+    if (code === 'ORDER_NOT_PENDING' || code === 'ORDER_NOT_PAYABLE') {
+      location.assign(paymentResultUrl(o.orderId));
+      return;
+    }
+    showError(e);
+    if (code === 'HOLD_ABOUT_TO_EXPIRE') {
+      pickAgainBtn.hidden = false;
+    } else {
+      payBtn.disabled = false;
+    }
+    cancelBtn.disabled = false;
+  } finally {
+    busy = false;
+  }
+}
+
+async function cancel(): Promise<void> {
+  if (busy || !order) return;
+  const o = order;
+  busy = true;
+  payBtn.disabled = true;
+  cancelBtn.disabled = true;
+  clearError();
+  say(tc.cancelling);
+  const scope = `cancel:${o.orderId}`;
+  const key = intentKey(storage, scope, {});
+  try {
+    await api.call('POST', `/v1/me/orders/${encodeURIComponent(o.orderId)}/cancel`, { auth: true, headers: { 'idempotency-key': key } });
+    discardIntent(storage, scope);
+    await backToPick(tc.cancelled);
+    body.dataset.result = 'CANCELLED';
+  } catch (e) {
+    if (!keepsIntent(e)) discardIntent(storage, scope);
+    const code = e instanceof ApiError ? e.code : '';
+    if (code === 'UNAUTHENTICATED') return toLogin();
+    if (code === 'ORDER_NOT_PENDING') {
+      // paid, expired or cancelled meanwhile: the result page says which
+      location.assign(paymentResultUrl(o.orderId));
+      return;
+    }
+    say('');
+    showError(e);
+    payBtn.disabled = false;
+    cancelBtn.disabled = false;
+  } finally {
+    busy = false;
+  }
+}
+
+async function backToPick(message = ''): Promise<void> {
+  if (slug) clearOrder(storage, slug);
+  order = null;
+  stopCountdown();
+  detail.hidden = true;
+  $('title').textContent = tc.title;
+  await reloadEvent();
+  setStep('PICK');
+  say(message);
+}
+
+// ------------------------------------------------------------------ load
+
+async function loadEvent(): Promise<CatalogEvent> {
+  const r = await api.call<CatalogEvent>('GET', `/v1/events/${slug}`);
+  // an old link: the api answered 301 to the current slug and fetch followed it
+  if (slug && movedEventPath(slug, r.data.slug)) {
+    slug = r.data.slug;
+    history.replaceState(history.state, '', `/checkout/${r.data.slug}${location.search}`);
+  }
+  return r.data;
+}
+
+async function reloadEvent(): Promise<void> {
+  try {
+    event = await loadEvent();
+    renderShows(true);
+  } catch {
+    // the counts stay as they were; the next attempt answers for itself
+  }
+}
+
+async function init(): Promise<void> {
+  clearError();
+  setStep('LOADING');
+  if (!slug) {
+    setStep('ERROR');
+    showError(new ApiError(404, 'EVENT_NOT_FOUND'));
+    return;
+  }
   // signed out in this tab and no refresh cookie: log in first, the admission stays where it is
   try {
-    if (!api.token() && !(await api.refresh())) {
-      location.replace(loginUrl(location.pathname + location.search));
-      return;
-    }
+    if (!api.token() && !(await api.refresh())) return toLogin();
   } catch (e) {
-    showError(e); // the refresh itself failed (network / 5xx): not signed out, offer a retry
-    posting = false;
-    retry.disabled = false;
+    setStep('ERROR');
+    showError(e, { retry: () => void init() }); // the refresh itself failed (network / 5xx): offer a retry
     return;
   }
-  // stopgap until the real checkout (Task 12): one ticket of the first on-sale GA type
-  let body: OrderBody | null;
   try {
-    body = pickOrderBody((await api.call<{ shows: CatalogShow[] }>('GET', `/v1/events/${slug}`)).data.shows);
+    event = await loadEvent();
   } catch (e) {
-    showError(e);
-    posting = false;
-    retry.disabled = false;
+    setStep('ERROR');
+    say('');
+    showError(e, e instanceof ApiError && e.status === 404 ? {} : { retry: () => void init() });
     return;
   }
-  if (!body) {
-    showError(new ApiError(409, 'SOLD_OUT'));
-    posting = false;
-    retry.disabled = false;
-    return;
-  }
-  const adm = takeAdmission(storage, Date.now());
-  let holdWait: number | null = null;
-  try {
-    // the admission's key: a retry of this attempt replays; no admission (queue off) → a key per attempt
-    const r = await api.call<StoredOrder>('POST', '/v1/me/orders', {
-      auth: true, body,
-      headers: { 'idempotency-key': adm?.idemKey ?? randomKey(), ...(adm ? { 'x-admission-token': adm.admission } : {}) },
-    });
-    saveOrder(storage, slug, r.data);
-    showOrder(r.data);
-  } catch (e) {
-    const code = e instanceof ApiError ? e.code : '';
-    // The admission is spent only when the guard judged it (queue codes, a spent hold budget) or the order
-    // exists. Signed out, busy, network, 5xx or a hold spacing refusal: keep it so "Thử lại" (or the page
-    // after login) sends it again.
-    if (adm && !spendsAdmission(e)) putBackAdmission(storage, adm);
-    if (code === 'UNAUTHENTICATED') {
-      location.replace(loginUrl(location.pathname + location.search));
-      return;
-    }
-    showError(e);
-    holdWait = holdRetryMs(e);
-  } finally {
-    posting = false;
-    clearTimeout(retryTimer);
-    if (holdWait === null) retry.disabled = false;
-    // spacing between holds: "Thử lại" comes back once the guard will take the next one
-    else retryTimer = setTimeout(() => { retry.disabled = false; }, holdWait);
-  }
+  $('event-title').textContent = event.title;
+  document.title = `${event.title} — dticket`;
+  // a reload (or a return from the gateway's back button) shows the order awaiting payment again
+  const memo = readOrder(storage, slug);
+  if (memo && (await resumeOrder(memo.orderId))) return;
+  if (memo) clearOrder(storage, slug);
+  setStep('PICK');
+  say('');
+  renderShows(false);
+  turnstile.ready().catch(() => { /* reported on "Đặt vé" */ });
 }
 
-retry.addEventListener('click', () => void create());
+pickForm.addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  void place();
+});
+showSelect.addEventListener('change', () => {
+  const s = event?.shows.find((x) => x.id === showSelect.value);
+  if (s) selectShow(s);
+});
+payBtn.addEventListener('click', () => void pay());
+cancelBtn.addEventListener('click', () => void cancel());
+retryBtn.addEventListener('click', () => { const f = retryAction; clearError(); f?.(); });
+pickAgainBtn.addEventListener('click', () => void backToPick());
 
-async function eventTitle(): Promise<void> {
-  if (!slug) return;
-  try {
-    const r = await api.call<{ title: string }>('GET', `/v1/events/${slug}`);
-    $('event-title').textContent = r.data.title;
-  } catch {
-    // the order does not depend on it
-  }
-}
-
-if (!slug) {
-  showError(new ApiError(404, 'EVENT_NOT_FOUND'));
-  retry.hidden = true;
-} else {
-  void eventTitle();
-  // A reload after success shows that order again; a fresh admission (another pass through the queue) buys again.
-  const done = readOrder(storage, slug);
-  if (done && !readAdmission(storage, Date.now())) showOrder(done);
-  else void create();
-}
+void init();

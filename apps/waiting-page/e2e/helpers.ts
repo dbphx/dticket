@@ -202,3 +202,21 @@ export async function lastOtp(destination: string): Promise<{ challengeId: strin
 export function jwtPayload(jwt: string): Record<string, unknown> {
   return JSON.parse(Buffer.from(jwt.split('.')[1]!, 'base64url').toString('utf8')) as Record<string, unknown>;
 }
+
+/**
+ * On the web checkout (/checkout/{slug}, GO-API-31): waits for the choice step, takes one ticket of the GA type
+ * `code` and presses "Đặt vé". The order POST is made by this click (the page no longer orders by itself).
+ */
+export async function bookOne(page: Page, code = 'GA', timeoutMs = 30_000): Promise<void> {
+  await expect(page.locator('body')).toHaveAttribute('data-step', 'PICK', { timeout: timeoutMs });
+  await page.locator(`li[data-code="${code}"] .more`).click();
+  await page.locator('#place').click();
+}
+
+/** Signs this tab in as `customerId` without the OTP form: a /dev/token access token in sessionStorage. */
+export async function signIn(page: Page, customerId: string): Promise<string> {
+  const t = await token(customerId);
+  await page.goto('/events');
+  await page.evaluate((v) => sessionStorage.setItem('dt_access', v), t);
+  return t;
+}

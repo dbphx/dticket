@@ -1,7 +1,12 @@
-// Which order refusals spend the admission (checkout.ts). The guard judged it on the queue codes; a
-// HOLD_BUDGET_EXCEEDED with details.retryAfterMs is only the spacing between holds (budget left), so the
-// admission is kept and the buyer may retry after the delay. retryAfterMs null = the budget is spent.
+// Order / payment refusals on the checkout (02 §9.4, 07 §3.1, §8.1): which ones spend the waiting-room
+// admission, and the buyer's message for each code (spec 04 §3.3). The guard judged the admission on the queue
+// codes; a HOLD_BUDGET_EXCEEDED with details.retryAfterMs is only the spacing between holds (budget left), so
+// the admission is kept and the buyer may retry after the delay. retryAfterMs null = the budget is spent.
 import { ApiError } from './api.js';
+import { errorMessage, type Strings } from './i18n.js';
+
+type D = Record<string, unknown>;
+type Msg = (d: D, retryAfterS: number | null) => string;
 
 const QUEUE_CODES = new Set(['ADMISSION_REQUIRED', 'ADMISSION_EXPIRED', 'ADMISSION_INVALID', 'HOLD_BUDGET_EXCEEDED']);
 
@@ -15,4 +20,100 @@ export function holdRetryMs(e: unknown): number | null {
 /** True when the refusal used the admission up: the buyer goes back through the queue. */
 export function spendsAdmission(e: unknown): boolean {
   return e instanceof ApiError && QUEUE_CODES.has(e.code) && holdRetryMs(e) === null;
+}
+
+/** SEAT_UNAVAILABLE details.unavailableSeatIds (strings only). */
+export function unavailableSeatIds(e: unknown): string[] {
+  if (!(e instanceof ApiError) || e.code !== 'SEAT_UNAVAILABLE') return [];
+  const v = e.details.unavailableSeatIds;
+  return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
+}
+
+const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+const secs = (r: number | null, d = 1) => (r && r > 0 ? r : d);
+
+export const CHECKOUT_VI: Record<string, Msg> = {
+  SOLD_OUT: () => 'Loại vé này đã bán hết.',
+  INSUFFICIENT_QUANTITY: (d) => num(d.available) !== null ? `Chỉ còn ${num(d.available)} vé cho loại này.` : 'Không còn đủ vé cho số lượng bạn chọn.',
+  SEAT_UNAVAILABLE: () => 'Một số ghế vừa có người chọn. Vui lòng chọn ghế khác.',
+  SEATS_NOT_AVAILABLE_TOGETHER: () => 'Không còn đủ ghế liền nhau. Hãy chọn ít ghế hơn hoặc chọn từng ghế trên sơ đồ.',
+  QUANTITY_LIMIT_EXCEEDED: (d) => {
+    const n = num(d.limit);
+    if (d.scope === 'ORDER_MIN' && n !== null) return `Loại vé này cần mua ít nhất ${n} vé mỗi đơn.`;
+    if (d.scope === 'CUSTOMER_SHOW' && n !== null) return `Mỗi tài khoản chỉ được mua tối đa ${n} vé cho suất này.`;
+    return n !== null ? `Mỗi đơn tối đa ${n} vé.` : 'Bạn đã chọn quá số vé cho phép.';
+  },
+  ACTIVE_ORDER_EXISTS: () => 'Bạn đang có một đơn chờ thanh toán cho suất này. Hãy thanh toán hoặc huỷ đơn đó.',
+  SALES_CLOSED: (d) => d.reason === 'NOT_STARTED' ? 'Loại vé này chưa mở bán.' : 'Loại vé này đã ngừng bán.',
+  PHONE_NOT_VERIFIED: () => 'Bạn cần xác minh số điện thoại trước khi đặt vé.',
+  BOT_CHECK_FAILED: () => 'Không xác minh được bạn không phải robot. Vui lòng thử lại.',
+  BOT_CHECK_UNAVAILABLE: () => 'Không tải được bước xác minh. Kiểm tra mạng (hoặc trình chặn quảng cáo) rồi thử lại.',
+  BOT_CHECK_PENDING: () => 'Đang chờ bước xác minh hoàn tất. Vui lòng thử lại sau giây lát.',
+  INVALID_SEAT_SELECTION: () => 'Ghế đã chọn không hợp lệ cho suất này. Vui lòng chọn lại.',
+  TICKET_TYPE_NOT_FOUND: () => 'Loại vé không còn tồn tại. Vui lòng tải lại trang.',
+  SHOW_NOT_FOUND: () => 'Không tìm thấy suất diễn.',
+  SHOW_CANCELLED: () => 'Suất diễn đã bị huỷ.',
+  VALIDATION_FAILED: () => 'Lựa chọn không hợp lệ. Vui lòng kiểm tra lại.',
+  IDEMPOTENCY_KEY_REQUIRED: () => 'Yêu cầu không hợp lệ. Vui lòng tải lại trang.',
+  IDEMPOTENCY_KEY_REUSED: () => 'Yêu cầu bị trùng. Vui lòng thử lại.',
+  IDEMPOTENCY_IN_PROGRESS: (_d, r) => `Yêu cầu trước đó đang được xử lý. Thử lại sau ${secs(r)} giây.`,
+  ORDER_NOT_FOUND: () => 'Không tìm thấy đơn hàng.',
+  ORDER_NOT_PENDING: () => 'Đơn hàng không còn chờ thanh toán.',
+  ORDER_NOT_PAYABLE: () => 'Đơn hàng không còn chờ thanh toán.',
+  HOLD_EXPIRED: () => 'Đơn đã hết thời gian giữ chỗ.',
+  HOLD_ABOUT_TO_EXPIRE: () => 'Thời gian giữ chỗ sắp hết, không đủ để thanh toán. Vui lòng đặt lại.',
+  PAYMENT_METHOD_UNAVAILABLE: () => 'Phương thức thanh toán này tạm thời không dùng được. Hãy chọn phương thức khác.',
+  PAYMENT_PROVIDER_UNAVAILABLE: () => 'Cổng thanh toán đang gián đoạn. Vui lòng thử lại hoặc chọn phương thức khác.',
+  PAYMENT_FAILED: () => 'Thanh toán không thành công. Bạn chưa bị trừ tiền.',
+  TOO_MANY_ATTEMPTS: () => 'Bạn đã thử thanh toán quá nhiều lần cho đơn này.',
+  ACCOUNT_BLOCKED: () => 'Tài khoản của bạn tạm thời không thể đặt vé. Vui lòng liên hệ hỗ trợ.',
+};
+
+export const CHECKOUT_EN: Record<string, Msg> = {
+  SOLD_OUT: () => 'This ticket type is sold out.',
+  INSUFFICIENT_QUANTITY: (d) => num(d.available) !== null ? `Only ${num(d.available)} tickets left of this type.` : 'Not enough tickets left for that quantity.',
+  SEAT_UNAVAILABLE: () => 'Some seats were just taken. Please pick other seats.',
+  SEATS_NOT_AVAILABLE_TOGETHER: () => 'Not enough seats together. Pick fewer seats or choose them on the map.',
+  QUANTITY_LIMIT_EXCEEDED: (d) => {
+    const n = num(d.limit);
+    if (d.scope === 'ORDER_MIN' && n !== null) return `This ticket type needs at least ${n} per order.`;
+    if (d.scope === 'CUSTOMER_SHOW' && n !== null) return `At most ${n} tickets per account for this show.`;
+    return n !== null ? `At most ${n} tickets per order.` : 'Too many tickets selected.';
+  },
+  ACTIVE_ORDER_EXISTS: () => 'You already have an order awaiting payment for this show. Pay or cancel it first.',
+  SALES_CLOSED: (d) => d.reason === 'NOT_STARTED' ? 'This ticket type is not on sale yet.' : 'This ticket type is no longer on sale.',
+  PHONE_NOT_VERIFIED: () => 'Please verify your phone number before ordering.',
+  BOT_CHECK_FAILED: () => 'We could not verify you are human. Please try again.',
+  BOT_CHECK_UNAVAILABLE: () => 'The verification step could not load. Check your network (or ad blocker) and try again.',
+  BOT_CHECK_PENDING: () => 'Waiting for the verification step. Try again in a moment.',
+  INVALID_SEAT_SELECTION: () => 'Those seats are not valid for this show. Please choose again.',
+  TICKET_TYPE_NOT_FOUND: () => 'This ticket type no longer exists. Please reload the page.',
+  SHOW_NOT_FOUND: () => 'Show not found.',
+  SHOW_CANCELLED: () => 'This show was cancelled.',
+  VALIDATION_FAILED: () => 'Invalid selection. Please check it again.',
+  IDEMPOTENCY_KEY_REQUIRED: () => 'Invalid request. Please reload the page.',
+  IDEMPOTENCY_KEY_REUSED: () => 'Duplicate request. Please try again.',
+  IDEMPOTENCY_IN_PROGRESS: (_d, r) => `Your previous request is still being processed. Try again in ${secs(r)} s.`,
+  ORDER_NOT_FOUND: () => 'Order not found.',
+  ORDER_NOT_PENDING: () => 'This order is no longer awaiting payment.',
+  ORDER_NOT_PAYABLE: () => 'This order is no longer awaiting payment.',
+  HOLD_EXPIRED: () => 'Your hold has expired.',
+  HOLD_ABOUT_TO_EXPIRE: () => 'Your hold is about to expire: not enough time left to pay. Please order again.',
+  PAYMENT_METHOD_UNAVAILABLE: () => 'This payment method is unavailable right now. Choose another one.',
+  PAYMENT_PROVIDER_UNAVAILABLE: () => 'The payment gateway is not responding. Try again or choose another method.',
+  PAYMENT_FAILED: () => 'The payment did not go through. You were not charged.',
+  TOO_MANY_ATTEMPTS: () => 'Too many payment attempts for this order.',
+  ACCOUNT_BLOCKED: () => 'Your account cannot order right now. Please contact support.',
+};
+
+/** The buyer's message for a checkout failure: these codes first, then the shared ones (queue, network, …). */
+export function checkoutMessage(t: Strings, e: unknown): string {
+  if (e instanceof ApiError) {
+    const f = (t.lang === 'en' ? CHECKOUT_EN : CHECKOUT_VI)[e.code];
+    if (f) return f(e.details, e.retryAfterS);
+  }
+  if (e instanceof Error && !(e instanceof ApiError) && (e.message === 'BOT_CHECK_PENDING' || e.message === 'BOT_CHECK_UNAVAILABLE')) {
+    return checkoutMessage(t, new ApiError(0, e.message));
+  }
+  return errorMessage(t, e);
 }

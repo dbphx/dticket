@@ -4,7 +4,7 @@
 // seq it joined with, probes must get through, and the invariants (PG ↔ Redis ↔ clients, no duplicates,
 // no HTTP 500) must hold. Every case's teardown restores the stack, also after a failure.
 import { expect, test } from '@playwright/test';
-import { loginVia, patchSession } from '../../apps/waiting-page/e2e/helpers.js';
+import { bookOne, loginVia, patchSession } from '../../apps/waiting-page/e2e/helpers.js';
 import {
   CHECKOUT_PATH, Chaos, EDGE_URL, HttpLog, MIN, QUEUE_URL, IDENTITY_URL, call, compose, containers, docker, killContainer, leaderContainer, psql,
   redisCli, restoreStack, sleep, startContainer, stopCases, waitHealthy, watchContext,
@@ -291,9 +291,12 @@ test('CH-12 two tabs for one user: exactly one goes to checkout, the other offer
   await expect(tabB.locator('#join')).toBeHidden();
   await c.finish({
     checkout: async () => {
-      await expect.poll(() => c.buyer.orders.filter((o) => o.status === 201).length, { timeout: 8 * MIN, intervals: [1_000] }).toBe(1);
       const tabs = [page, tabB];
-      const onCheckout = tabs.filter((p) => new URL(p.url()).pathname === CHECKOUT_PATH);
+      const onCheckoutNow = () => tabs.filter((p) => new URL(p.url()).pathname === CHECKOUT_PATH);
+      await expect.poll(() => onCheckoutNow().length, { timeout: 8 * MIN, intervals: [1_000] }).toBe(1);
+      await bookOne(onCheckoutNow()[0]!, 'GA', 60_000); // the checkout orders on "Đặt vé" (GO-API-31)
+      await expect.poll(() => c.buyer.orders.filter((o) => o.status === 201).length, { timeout: 60_000, intervals: [1_000] }).toBe(1);
+      const onCheckout = onCheckoutNow();
       expect(onCheckout, 'exactly one tab on checkout').toHaveLength(1);
       const other = tabs.find((p) => p !== onCheckout[0])!;
       await expect(onCheckout[0]!.locator('body')).toHaveAttribute('data-result', '201');

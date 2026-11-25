@@ -22,13 +22,14 @@ K6_IMAGE="${K6_IMAGE:-grafana/k6:0.54.0}"
 name="${1:-}"; shift || true
 name="${name#wr-}"
 script="$WR/$name.js"
-[[ -f "$script" ]] || { echo "usage: pnpm load wr-<prequeue-storm|open|steady|redeem-spike|hold-abuse|brake|redis-failover>" >&2; exit 2; }
+[[ -f "$script" ]] || { echo "usage: pnpm load wr-<prequeue-storm|open|steady|redeem-spike|hold-abuse|brake|redis-failover|checkout>" >&2; exit 2; }
 [[ -s "$WR/.stack/pids" ]] || { echo "bench stack not running: tools/loadtest/wr/run-stack.sh" >&2; exit 2; }
 
 case "$name" in
   prequeue-storm) def_tokens=$(( ${K6_VUS:-5000} + 100 )) ;;
   open) def_tokens=$(( ${K6_VUS:-5000} + ${K6_VUS:-5000} / 10 + 100 )) ;;
   steady) def_tokens=$(( ${K6_VUS:-10000} + 10 )) ;;
+  checkout) def_tokens=1500 ;; # one customer per iteration: CAPACITY / QTY + the sold-out tail
   *) def_tokens=40000 ;;
 esac
 TOKENS="${TOKENS:-$def_tokens}"
@@ -56,7 +57,7 @@ sampler=$!
 
 # --- k6 ---
 k6env=()
-for v in $(env | grep -E '^(WR_|RATE|HOLD_RATE|RAMP_S|DURATION_S|POLL_S|PER_VU|LATE|OPEN_AT_S|BOT_|FAILOVER_AT_S|INJECT_|PHASE_S|WARM_S|SETTLE_S|CHECK_N|MAX_ACTIVE|TOKEN_OFFSET)' | cut -d= -f1); do
+for v in $(env | grep -E '^(WR_|RATE|HOLD_RATE|CAPACITY|BUCKETS|QTY|PAY=|API=|CUSTOMERS|HOLD_P95_MS|MAX_DURATION|RAMP_S|DURATION_S|POLL_S|PER_VU|LATE|OPEN_AT_S|BOT_|FAILOVER_AT_S|INJECT_|PHASE_S|WARM_S|SETTLE_S|CHECK_N|MAX_ACTIVE|TOKEN_OFFSET)' | cut -d= -f1); do
   k6env+=(-e "$v=${!v}")
 done
 [[ -n "${K6_VUS:-}" ]] && k6env+=(-e "VUS=$K6_VUS")

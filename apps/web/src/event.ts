@@ -6,7 +6,7 @@ import { movedEventPath, slugFrom, waitingUrl } from './nav.js';
 import { sanitizeHtml } from './sanitize.js';
 import { $, el, shell } from './shell.js';
 
-interface TicketType { code: string; name: string; price: number; available: number | null }
+interface TicketType { id: string; code: string; mode: string; onSale: boolean; name: string; price: number; available: number | null }
 interface Show { id: string; name: string | null; startsAt: string; venueName: string; ticketTypes: TicketType[] }
 interface EventDetail {
   slug: string; title: string; summary: string; organizerName: string; saleOpensAt: string | null;
@@ -38,9 +38,11 @@ function show(s: Show): HTMLElement {
     el('span', { class: 'muted', text: [s.name, s.venueName].filter(Boolean).join(' · ') }));
   const rows = s.ticketTypes.map((tt) => {
     const out = tt.available === 0;
-    return el('li', { 'data-code': tt.code },
+    // GA: how many are left (the counters the checkout gives back on cancel / expiry); seated: just "Còn vé"
+    const badge = out ? t.event.soldOut : tt.available !== null ? t.event.left(tt.available) : t.event.available;
+    return el('li', { 'data-code': tt.code, 'data-mode': tt.mode, ...(tt.available !== null ? { 'data-available': String(tt.available) } : {}) },
       el('span', { text: tt.name }),
-      el('span', { class: out ? 'badge soldout' : 'badge', text: out ? t.event.soldOut : t.event.available }),
+      el('span', { class: out ? 'badge soldout' : 'badge', text: badge }),
       el('span', { class: 'price', text: formatPrice(tt.price, t.lang) }));
   });
   return el('div', { class: 'show', 'data-show': s.id }, head, el('ul', { class: 'tt', 'aria-label': t.event.tickets }, ...rows));

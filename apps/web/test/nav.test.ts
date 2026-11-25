@@ -69,3 +69,21 @@ describe('movedEventPath (an old event link followed by a 301)', () => {
     for (const bad of ['', '../x', '//evil.example', 'Dem', 'a/b']) expect(movedEventPath('dem', bad), bad).toBeNull();
   });
 });
+
+import { paymentResultUrl, safePayUrl } from '../src/nav.js';
+
+describe('payment redirect targets', () => {
+  const origin = 'http://localhost:8080';
+  it('the gateway: https anywhere, http only on this origin (the dev mock page)', () => {
+    expect(safePayUrl('https://sandbox.vnpayment.vn/paymentv2/vpcpay.html?a=1', origin)).toBe('https://sandbox.vnpayment.vn/paymentv2/vpcpay.html?a=1');
+    expect(safePayUrl('http://localhost:8080/v1/payments/mock/pay?ref=ABC', origin)).toBe('http://localhost:8080/v1/payments/mock/pay?ref=ABC');
+    expect(safePayUrl('/v1/payments/mock/pay?ref=ABC', origin)).toBe('http://localhost:8080/v1/payments/mock/pay?ref=ABC');
+    for (const bad of ['javascript:alert(1)', 'http://evil.example/pay', 'data:text/html,x', '', null, undefined]) {
+      expect(safePayUrl(bad, origin), String(bad)).toBeNull();
+    }
+  });
+  it('the result page of an order', () => {
+    expect(paymentResultUrl('0b7c-1')).toBe('/payment-result?orderId=0b7c-1');
+    expect(paymentResultUrl('a&b')).toBe('/payment-result?orderId=a%26b');
+  });
+});

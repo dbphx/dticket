@@ -25,6 +25,7 @@ the same as staging because the criteria are about them, not about N.
 | `wr-hold-abuse` | 5 % bots | same, rate 100, holdRate 150, 3 000 VU | `RATE`, `HOLD_RATE`, `BOT_EVERY`, `BOT_S` |
 | `wr-brake` | hold p95 600 ms | same (injected via `/internal/dev/health`) | `INJECT_AT_S`, `INJECT_S` |
 | `wr-redis-failover` | ElastiCache failover | `pnpm dev:failover --flush` at 90 s, 2 000 VU | `FAILOVER_AT_S`, `CHECK_N` |
+| `wr-checkout` (07, GO-API-31) | — | 100 VU buy a 1 000-ticket GA type (8 buckets) through the guard, pay with MOCK; hold p95 < 500 ms, sold = 1 000, invariants empty | `CAPACITY`, `BUCKETS`, `QTY`, `RATE`, `HOLD_RATE`, `PAY`, `API`, `HOLD_P95_MS` (the api needs `PAYMENT_METHODS=MOCK` and `STAFF_AUTH_MODE=mock`) |
 
 Each script's header describes its VU profile and pass criteria; each has k6 `thresholds` for the criteria
 k6 can see. `analyze.mjs` then checks what needs PostgreSQL or per-second series (admissions per second,

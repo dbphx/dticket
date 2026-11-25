@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f1513">
+  <meta name="robots" content="noindex">
+  <title>Kết quả thanh toán — dticket</title>
+  <link rel="stylesheet" href="/src/style.css">
+</head>
+<body data-state="CHECKING">
+<div class="wrap">
+  <header class="top"><a class="logo" href="/events">d<b>ticket</b></a><nav class="nav" id="nav" aria-label="dticket"></nav></header>
+  <main class="card" aria-labelledby="title">
+    <h1 id="title">Kết quả thanh toán</h1>
+    <p id="result" role="status" aria-live="polite">Đang kiểm tra kết quả thanh toán…</p>
+    <div class="ticket" id="order" hidden>
+      <div class="stub"><span class="lbl" id="order-lbl">Mã đơn</span><span class="mono-id" id="order-id"></span></div>
+      <div class="board"><span class="lbl" id="status-lbl">Trạng thái</span><span class="num led" id="order-status"></span></div>
+    </div>
+    <p class="lead" id="detail" hidden></p>
+    <p class="lead" id="refund" hidden></p>
+    <p class="error" id="error" role="alert" hidden></p>
+    <div class="actions">
+      <a class="btn primary" id="pay-again" href="#" hidden>Thử thanh toán lại</a>
+      <a class="btn secondary" id="to-event" href="/events" hidden>Về trang sự kiện</a>
+      <a class="btn secondary" id="to-events" href="/events">Về danh sách sự kiện</a>
+    </div>
+  </main>
+</div>
+<script type="module" src="/src/payment-result.ts"></script>
+</body>
+</html>

@@ -47,3 +47,14 @@ export function tabStorage(): Storage {
     return memoryStorage();
   }
 }
+
+/** This browser's localStorage, or an in-memory stand-in when it is not available. */
+export function localStore(): Storage {
+  try {
+    const s = window.localStorage;
+    s.getItem('');
+    return s;
+  } catch {
+    return memoryStorage();
+  }
+}

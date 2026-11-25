@@ -25,7 +25,7 @@ export function el<K extends keyof HTMLElementTagNameMap>(tag: K, props: Partial
   return e;
 }
 
-export function shell(page: 'login' | 'events' | 'event' | 'checkout', title: string): Shell {
+export function shell(page: 'login' | 'events' | 'event' | 'checkout' | 'payment-result', title: string): Shell {
   const t = pickStrings(navigator.language);
   const storage = tabStorage();
   const api = new Api({ storage });

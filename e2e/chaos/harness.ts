@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { expect, test, type BrowserContext, type Page } from '@playwright/test';
 import {
-  EDGE_URL, IDENTITY_URL, QUEUE_URL, REPO_ROOT, action, composeArgs, createSession, dockerEnv, endLiveSessions, jwtPayload, liveStats,
+  EDGE_URL, IDENTITY_URL, QUEUE_URL, REPO_ROOT, action, bookOne, composeArgs, createSession, dockerEnv, endLiveSessions, jwtPayload, liveStats,
   loginVia, patchSession, token, waitForEdgeState, waitForState, type LiveStats,
 } from '../../apps/waiting-page/e2e/helpers.js';
 
@@ -441,10 +441,11 @@ export class Buyer {
     return page.locator('body').getAttribute('data-view').catch(() => null);
   }
 
-  /** Invariant 5: auto-redirected to /checkout/ and the order POST answered 201. */
+  /** Invariant 5: auto-redirected to /checkout/, one GA ticket booked ("Đặt vé"), the order POST answered 201. */
   async expectCheckout(timeoutMs = 8 * MIN, page: Page = this.page): Promise<string> {
     // pathname, not a glob: the waiting page's own URL carries ?return=/checkout/…
     await page.waitForURL((u) => u.pathname === CHECKOUT_PATH, { timeout: timeoutMs });
+    await bookOne(page, 'GA', 60_000);
     await expect(page.locator('body')).toHaveAttribute('data-result', '201', { timeout: 60_000 });
     await expect(page.locator('#order-id')).toHaveText(/^[0-9a-f-]{36}$/);
     const ok = this.orders.filter((o) => o.status === 201);

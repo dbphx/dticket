@@ -1,0 +1,62 @@
+import { describe, expect, it } from 'vitest';
+import { ApiError } from '../src/api.js';
+import { CHECKOUT_VI, checkoutMessage, holdRetryMs, spendsAdmission, unavailableSeatIds } from '../src/checkout-codes.js';
+import { orderBody, selectionTotal, type CatalogShow } from '../src/checkout-model.js';
+import { EN, VI } from '../src/i18n.js';
+
+const show: CatalogShow = {
+  id: 'show-1', name: null, startsAt: '2026-12-01T12:00:00Z', venueName: 'V',
+  ticketTypes: [
+    { id: 'ga', code: 'GA', name: 'Vé thường', mode: 'GA', onSale: true, price: 500000, available: 10 },
+    { id: 'vip', code: 'VIP', name: 'VIP', mode: 'SEATED', onSale: true, price: 1500000, available: null },
+  ],
+};
+
+describe('checkout: the order body and total', () => {
+  it('GA quantities → items (zero quantities dropped), seats → seats', () => {
+    expect(orderBody('show-1', new Map([['ga', 2], ['x', 0]]), [])).toEqual({ showId: 'show-1', items: [{ ticketTypeId: 'ga', qty: 2 }] });
+    expect(orderBody('show-1', new Map(), ['s2', 's1'])).toEqual({ showId: 'show-1', seats: ['s2', 's1'] });
+    expect(orderBody('show-1', new Map([['ga', 1]]), ['s1'])).toEqual({ showId: 'show-1', items: [{ ticketTypeId: 'ga', qty: 1 }], seats: ['s1'] });
+    expect(orderBody('show-1', new Map(), [])).toBeNull();
+  });
+  it('total = Σ qty × price + seat prices by their ticket type', () => {
+    expect(selectionTotal(show, new Map([['ga', 2]]), [{ ticketTypeId: 'vip' }, { ticketTypeId: 'vip' }])).toBe(4_000_000);
+    expect(selectionTotal(show, new Map(), [{ ticketTypeId: null }])).toBe(0);
+  });
+});
+
+describe('checkout codes', () => {
+  it('every buyer-facing order / payment code has a Vietnamese message', () => {
+    const codes = ['SOLD_OUT', 'INSUFFICIENT_QUANTITY', 'SEAT_UNAVAILABLE', 'SEATS_NOT_AVAILABLE_TOGETHER', 'QUANTITY_LIMIT_EXCEEDED',
+      'ACTIVE_ORDER_EXISTS', 'SALES_CLOSED', 'PHONE_NOT_VERIFIED', 'BOT_CHECK_FAILED', 'BOT_CHECK_UNAVAILABLE', 'BOT_CHECK_PENDING',
+      'INVALID_SEAT_SELECTION', 'TICKET_TYPE_NOT_FOUND', 'IDEMPOTENCY_KEY_REQUIRED', 'IDEMPOTENCY_KEY_REUSED', 'IDEMPOTENCY_IN_PROGRESS',
+      'ORDER_NOT_FOUND', 'ORDER_NOT_PENDING', 'ORDER_NOT_PAYABLE', 'PAYMENT_METHOD_UNAVAILABLE', 'HOLD_ABOUT_TO_EXPIRE',
+      'PAYMENT_PROVIDER_UNAVAILABLE', 'TOO_MANY_ATTEMPTS', 'HOLD_EXPIRED', 'SHOW_CANCELLED', 'ACCOUNT_BLOCKED', 'VALIDATION_FAILED',
+      'PAYMENT_FAILED', 'SHOW_NOT_FOUND'];
+    for (const c of codes) {
+      expect(CHECKOUT_VI[c], c).toBeTypeOf('function');
+      const m = checkoutMessage(VI, new ApiError(409, c, {}));
+      expect(m, c).not.toMatch(/Mã tham chiếu/);
+      expect(checkoutMessage(EN, new ApiError(409, c, {})), c).not.toMatch(/Reference:/);
+    }
+  });
+  it('details make the message precise', () => {
+    expect(checkoutMessage(VI, new ApiError(422, 'QUANTITY_LIMIT_EXCEEDED', { scope: 'ORDER_MAX', limit: 4 }))).toBe('Mỗi đơn tối đa 4 vé.');
+    expect(checkoutMessage(VI, new ApiError(409, 'INSUFFICIENT_QUANTITY', { available: 3 }))).toBe('Chỉ còn 3 vé cho loại này.');
+    expect(checkoutMessage(VI, new ApiError(409, 'SEAT_UNAVAILABLE', { unavailableSeatIds: ['a'] }))).toBe('Một số ghế vừa có người chọn. Vui lòng chọn ghế khác.');
+  });
+  it('falls back to the shared messages (queue codes, network, unknown)', () => {
+    expect(checkoutMessage(VI, new ApiError(0, 'NETWORK'))).toBe(VI.network);
+    expect(checkoutMessage(VI, new ApiError(403, 'ADMISSION_EXPIRED'))).toBe('Sự kiện đang đông, bạn cần vào hàng chờ.');
+    expect(checkoutMessage(VI, new ApiError(500, 'WHAT'))).toBe('Đã có lỗi xảy ra. Mã tham chiếu: WHAT.');
+  });
+  it('unavailableSeatIds reads details.unavailableSeatIds (strings only)', () => {
+    expect(unavailableSeatIds(new ApiError(409, 'SEAT_UNAVAILABLE', { unavailableSeatIds: ['a', 2, 'b'] }))).toEqual(['a', 'b']);
+    expect(unavailableSeatIds(new ApiError(409, 'SOLD_OUT'))).toEqual([]);
+  });
+  it('the admission rules are unchanged', () => {
+    expect(spendsAdmission(new ApiError(403, 'ADMISSION_EXPIRED'))).toBe(true);
+    expect(spendsAdmission(new ApiError(409, 'ACTIVE_ORDER_EXISTS', { orderId: 'o' }))).toBe(false);
+    expect(holdRetryMs(new ApiError(429, 'HOLD_BUDGET_EXCEEDED', { retryAfterMs: 10 }))).toBe(10);
+  });
+});

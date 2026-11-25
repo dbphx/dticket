@@ -56,6 +56,11 @@ export function saveOrder(s: Storage, slug: string, o: StoredOrder): void {
   sset(s, ORDER_PREFIX + slug, JSON.stringify(o));
 }
 
+/** The order of this event is settled (paid, cancelled, expired): the next visit chooses again. */
+export function clearOrder(s: Storage, slug: string): void {
+  sdel(s, ORDER_PREFIX + slug);
+}
+
 export function readOrder(s: Storage, slug: string): StoredOrder | null {
   try {
     const v = JSON.parse(sget(s, ORDER_PREFIX + slug) ?? 'null') as Partial<StoredOrder> | null;

@@ -7,7 +7,7 @@
 import { randomUUID } from 'node:crypto';
 import { expect, test, type Page } from '@playwright/test';
 import {
-  action, apiJoin, canPauseController, createSession, endLiveSessions, jwtPayload, loginVia, patchSession, redisFlushAll, token,
+  action, apiJoin, bookOne, canPauseController, createSession, endLiveSessions, jwtPayload, loginVia, patchSession, redisFlushAll, token,
   waitForEdgeState, waitForState, withControllerStopped,
 } from './helpers.js';
 
@@ -37,9 +37,11 @@ function watchOrders(page: Page): string[] {
   return tokens;
 }
 
-/** Ends on the web checkout with exactly one order; returns the admission it was created with. */
+/** Ends on the web checkout, books one GA ticket ("Đặt vé"), exactly one order; returns its admission. */
 async function expectOrderCreated(page: Page, orders: string[]): Promise<string> {
   await page.waitForURL(`**${CHECKOUT_PATH}`, { timeout: 60_000 });
+  expect(orders).toHaveLength(0); // the checkout orders only when the buyer presses "Đặt vé"
+  await bookOne(page);
   await expect(page.locator('#order-id')).toHaveText(/^[0-9a-f-]{36}$/, { timeout: 15_000 });
   await expect(page.locator('body')).toHaveAttribute('data-result', '201');
   expect(orders).toHaveLength(1);
@@ -213,11 +215,13 @@ test('W16c: one account, two tabs, called → only the leader redeems → exactl
   // join in one tab; at rate 200 the number is called at the next tick
   if ((await a.locator('body').getAttribute('data-view')) === 'JOIN') await a.locator('#join').click();
 
-  // exactly one tab goes to checkout and creates the order; the other says so and stays
-  await expect.poll(() => orders.length, { timeout: 30_000 }).toBe(1);
+  // exactly one tab goes to checkout and creates the order ("Đặt vé"); the other says so and stays
+  await expect.poll(() => [a, b].filter((p) => p.url().includes(CHECKOUT_PATH)).length, { timeout: 30_000 }).toBe(1);
   const onCheckout = [a, b].filter((p) => p.url().includes(CHECKOUT_PATH));
   expect(onCheckout).toHaveLength(1);
   const leader = onCheckout[0]!;
+  await bookOne(leader);
+  await expect.poll(() => orders.length, { timeout: 30_000 }).toBe(1);
   const follower = leader === a ? b : a;
   await expect(leader.locator('body')).toHaveAttribute('data-result', '201');
   await expect(follower.locator('#detail')).toHaveText('Đã mở trang thanh toán ở tab khác');

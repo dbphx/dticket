@@ -1,0 +1,180 @@
+// @vitest-environment-options {"url": "http://localhost:8080/checkout/dem-nhac"}
+// The checkout page itself (src/checkout.ts) in jsdom with a fake api: the Idempotency-Key across a retry,
+// SEAT_UNAVAILABLE on the map, ACTIVE_ORDER_EXISTS resuming that order.
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const html = readFileSync(resolve(__dirname, '../checkout.html'), 'utf8');
+const bodyHtml = html.slice(html.indexOf('<body'), html.indexOf('</body>')).replace(/<script[\s\S]*?<\/script>/g, '');
+
+const SHOW = '11111111-1111-4111-8111-111111111111';
+const event = {
+  slug: 'dem-nhac', title: 'Đêm nhạc', status: 'ON_SALE',
+  shows: [{ id: SHOW, name: null, startsAt: '2026-12-20T12:30:00Z', venueName: 'Nhà hát', ticketTypes: [
+    { id: 'ga', code: 'GA', name: 'Vé thường', mode: 'GA', onSale: true, price: 500000, available: 5 },
+    { id: 'vip', code: 'VIP', name: 'VIP', mode: 'SEATED', onSale: true, price: 1500000, available: null },
+  ] }],
+};
+const seats = {
+  viewBox: [0, 0, 200, 100], sections: [{ id: 'sa', code: 'A', name: 'Khu A', geometry: null, color: null }],
+  seats: [
+    { id: 'seat-1', sectionId: 'sa', row: 'A', number: '1', x: 20, y: 20, ticketTypeId: 'vip', status: 'available' },
+    { id: 'seat-2', sectionId: 'sa', row: 'A', number: '2', x: 40, y: 20, ticketTypeId: 'vip', status: 'available' },
+  ],
+};
+const orderView = (id: string) => ({
+  orderId: id, status: 'PENDING_PAYMENT', showId: SHOW, eventSlug: 'dem-nhac',
+  items: [{ ticketTypeId: 'ga', name: 'Vé thường', unitPrice: '500000' }], pricing: { total: '500000' },
+  expiresAt: new Date(Date.now() + 600_000).toISOString(), payments: [], refunds: [],
+});
+
+type Answer = { status: number; body?: unknown; headers?: Record<string, string> } | 'network';
+interface Sent { method: string; path: string; headers: Record<string, string>; body: unknown }
+
+let orderAnswers: Answer[] = [];
+let sent: Sent[] = [];
+
+function json(a: Exclude<Answer, 'network'>): Response {
+  return new Response(a.body === undefined ? '' : JSON.stringify(a.body), { status: a.status, headers: a.headers });
+}
+
+beforeEach(() => {
+  vi.resetModules();
+  Object.defineProperty(navigator, 'language', { value: 'vi-VN', configurable: true });
+  sent = [];
+  orderAnswers = [];
+  sessionStorage.clear();
+  localStorage.clear();
+  sessionStorage.setItem('dt_access', 'tok');
+  document.body.outerHTML = bodyHtml;
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
+    const path = new URL(url, 'http://localhost:8080').pathname;
+    const s: Sent = { method: init.method ?? 'GET', path, headers: init.headers as Record<string, string>, body: init.body ? JSON.parse(init.body as string) : undefined };
+    sent.push(s);
+    if (path === '/v1/events/dem-nhac') return json({ status: 200, body: event });
+    if (path === `/v1/shows/${SHOW}/seats`) return json({ status: 200, body: structuredClone(seats) });
+    if (path === '/v1/me/orders' && s.method === 'POST') {
+      const a = orderAnswers.shift() ?? { status: 500, body: { error: { code: 'INTERNAL' } } };
+      if (a === 'network') throw new TypeError('Failed to fetch');
+      return json(a);
+    }
+    if (path.startsWith('/v1/me/orders/') && s.method === 'GET') return json({ status: 200, body: orderView(path.split('/').pop()!) });
+    return json({ status: 404, body: { error: { code: 'NOT_FOUND' } } });
+  }));
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+const flush = () => new Promise((r) => setTimeout(r, 0));
+async function settle(): Promise<void> { for (let i = 0; i < 10; i++) await flush(); }
+const q = <T extends Element = HTMLElement>(sel: string) => document.querySelector(sel) as T;
+const posts = () => sent.filter((s) => s.method === 'POST' && s.path === '/v1/me/orders');
+
+async function open(): Promise<void> {
+  await import('../src/checkout.js');
+  await settle();
+  expect(document.body.dataset.step).toBe('PICK');
+}
+
+function submit(): void {
+  q<HTMLFormElement>('#pick').dispatchEvent(new Event('submit', { cancelable: true }));
+}
+
+describe('checkout page', () => {
+  it('shows the ticket types; "Đặt vé" posts the choice with one key per intent, reused only across a retry', async () => {
+    await open();
+    expect(q('li[data-tt="ga"] .tt-meta').textContent).toContain('Còn 5 vé');
+    q<HTMLButtonElement>('li[data-tt="ga"] .more').click();
+    q<HTMLButtonElement>('li[data-tt="ga"] .more').click();
+    expect(q('#qty-ga').textContent).toBe('2');
+
+    orderAnswers = ['network', { status: 503, body: { error: { code: 'INVENTORY_BUSY' } } }, { status: 409, body: { error: { code: 'SOLD_OUT' } } },
+      { status: 201, body: orderView('o-1') }];
+    submit();
+    await settle();
+    expect(q('#error').textContent).toBe('Mất kết nối. Kiểm tra mạng rồi thử lại.');
+    submit();
+    await settle();
+    submit();
+    await settle();
+    expect(q('#error').textContent).toBe('Loại vé này đã bán hết.');
+    q<HTMLButtonElement>('li[data-tt="ga"] .more').click(); // the event reloaded after SOLD_OUT; choose 1 more
+    submit();
+    await settle();
+
+    const p = posts();
+    expect(p).toHaveLength(4);
+    const keys = p.map((x) => x.headers['idempotency-key']);
+    expect(keys[1]).toBe(keys[0]); // network error → same intent, same key
+    expect(keys[2]).toBe(keys[0]); // 503 → same key
+    expect(keys[3]).not.toBe(keys[0]); // after SOLD_OUT (definitive) a new key
+    expect(p[0]!.body).toEqual({ showId: SHOW, items: [{ ticketTypeId: 'ga', qty: 2 }] }); // no Turnstile key in this build: no token
+    expect(p[0]!.headers['x-device-hash']).toMatch(/^[0-9a-f]{32}$/);
+    expect(p[3]!.headers['x-device-hash']).toBe(p[0]!.headers['x-device-hash']);
+
+    expect(document.body.dataset.step).toBe('ORDER');
+    expect(document.body.dataset.result).toBe('201');
+    expect(q('#order-id').textContent).toBe('o-1');
+    expect(q('#countdown').textContent).toMatch(/^(10:00|09:5\d)$/);
+    expect(q('#pay').textContent).toContain('500.000');
+    expect(q<HTMLInputElement>('input[name="method"]:checked').value).toBe('VNPAY');
+    expect(sessionStorage.getItem('dt_order:dem-nhac')).toContain('o-1');
+    expect(Object.keys(sessionStorage).filter((k) => k.startsWith('dt_intent:'))).toEqual([]);
+  });
+
+  it('sends the waiting-room admission once and keeps it after a refusal of the order itself', async () => {
+    sessionStorage.setItem('dt_wr_admission', JSON.stringify({ admission: 'adm.jwt', expiresAt: new Date(Date.now() + 300_000).toISOString() }));
+    await open();
+    q<HTMLButtonElement>('li[data-tt="ga"] .more').click();
+    orderAnswers = [{ status: 409, body: { error: { code: 'INSUFFICIENT_QUANTITY', details: { available: 0 } } } }, { status: 201, body: orderView('o-2') }];
+    submit();
+    await settle();
+    expect(posts()[0]!.headers['x-admission-token']).toBe('adm.jwt');
+    expect(sessionStorage.getItem('dt_wr_admission')).toContain('adm.jwt'); // kept
+    submit();
+    await settle();
+    expect(posts()[1]!.headers['x-admission-token']).toBe('adm.jwt');
+    expect(sessionStorage.getItem('dt_wr_admission')).toBeNull(); // used by the order
+  });
+
+  it('SEAT_UNAVAILABLE marks those seats on the map and reloads it; the others stay chosen', async () => {
+    await open();
+    await settle();
+    const seat = (id: string) => q(`[data-seat="${id}"]`);
+    seat('seat-1').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    seat('seat-2').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    expect(q('#seat-count').textContent).toBe('Đã chọn 2 ghế');
+    orderAnswers = [{ status: 409, body: { error: { code: 'SEAT_UNAVAILABLE', details: { unavailableSeatIds: ['seat-2'] } } } }];
+    submit();
+    await settle();
+    expect(posts()[0]!.body).toEqual({ showId: SHOW, seats: ['seat-1', 'seat-2'] });
+    expect(q('#error').textContent).toBe('Một số ghế vừa có người chọn. Vui lòng chọn ghế khác.');
+    expect(sent.filter((s) => s.path === `/v1/shows/${SHOW}/seats`).length).toBeGreaterThanOrEqual(2); // reloaded
+    expect(seat('seat-2').getAttribute('aria-disabled')).toBe('true');
+    expect(seat('seat-2').getAttribute('aria-pressed')).toBe('false');
+    expect(seat('seat-1').getAttribute('aria-pressed')).toBe('true');
+    expect(q('#seat-count').textContent).toBe('Đã chọn 1 ghế');
+  });
+
+  it('ACTIVE_ORDER_EXISTS resumes that order', async () => {
+    await open();
+    q<HTMLButtonElement>('li[data-tt="ga"] .more').click();
+    orderAnswers = [{ status: 409, body: { error: { code: 'ACTIVE_ORDER_EXISTS', details: { orderId: 'o-old' } } } }];
+    submit();
+    await settle();
+    expect(document.body.dataset.step).toBe('ORDER');
+    expect(q('#order-id').textContent).toBe('o-old');
+    expect(q('#result').textContent).toBe('Bạn đang có một đơn chờ thanh toán cho suất này.');
+  });
+
+  it('nothing chosen: no request, a hint', async () => {
+    await open();
+    submit();
+    await settle();
+    expect(posts()).toHaveLength(0);
+    expect(q('#error').textContent).toBe('Hãy chọn ít nhất một vé.');
+  });
+});

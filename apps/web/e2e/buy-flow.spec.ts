@@ -1,9 +1,10 @@
 // Buyer web flow (Plan 2 Task 6) against the running local stack (`pnpm dev`, catalog seeded):
 // OTP login (code from /dev/otp/last) → events on sale (the 2 seeded) → event → "Mua vé" → waiting page
-// (session open, ACTIVE) → admitted → /checkout/{slug} → POST /v1/me/orders 201 with the admission token.
+// (session open, ACTIVE) → admitted → /checkout/{slug} → 1 GA ticket, "Đặt vé" → POST /v1/me/orders 201 with the
+// admission token. Payment and the result page: e2e/checkout.spec.ts.
 import { expect, test } from '@playwright/test';
 import {
-  action, createSession, endLiveSessions, jwtPayload, lastOtp, waitForEdgeState, waitForState,
+  action, bookOne, createSession, endLiveSessions, jwtPayload, lastOtp, waitForEdgeState, waitForState,
 } from '../../waiting-page/e2e/helpers.js';
 
 const MIN = 60_000;
@@ -14,7 +15,7 @@ test.afterAll(async () => {
   await endLiveSessions();
 });
 
-test('buy flow: OTP login → events → event → Mua vé → waiting room → checkout creates the order', async ({ page }) => {
+test('buy flow: OTP login → events → event → Mua vé → waiting room → checkout → Đặt vé creates the order', async ({ page }) => {
   // an open waiting room, so "Mua vé" really goes through the queue
   await endLiveSessions();
   const now = Date.now();
@@ -71,8 +72,11 @@ test('buy flow: OTP login → events → event → Mua vé → waiting room → 
   await expect(page.locator('body')).toHaveAttribute('data-view', /^(JOIN|WAITING|OPENING|CALLED|ADMITTED)$/);
   if ((await page.locator('body').getAttribute('data-view')) === 'JOIN') await page.locator('#join').click();
 
-  // 5. checkout creates the order with the admission token
+  // 5. checkout: one "Vé thường" → "Đặt vé" creates the order with the admission token
   await page.waitForURL('**/checkout/dem-nhac-mua-ha', { timeout: 60_000 });
+  await expect(page.locator('li[data-code="GA"] .tt-meta')).toContainText('500.000');
+  expect(orders).toHaveLength(0);
+  await bookOne(page);
   await expect(page.locator('body')).toHaveAttribute('data-result', '201');
   await expect(page.locator('#order-id')).toHaveText(/^[0-9a-f-]{36}$/);
   await expect(page.locator('#order-status')).toHaveText('CHỜ THANH TOÁN');

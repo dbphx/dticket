@@ -46,6 +46,10 @@ pnpm e2e:chaos -g CH-07 # one case
 
 ## Cases
 
+CH-01…CH-15: the waiting room (`chaos.spec.ts`, invariants 1–6 above). CH-16…CH-18: the checkout (`ch16-18.spec.ts`, its own
+ON_SALE event per case through the backoffice API, `e2e/checkout-fixtures.ts`; the waiting room OFF; the inventory
+invariants of `backend/internal/inventory/invariants.go` instead of 1–6).
+
 | ID | Scenario | Injected fault | Case-specific assertions (plus invariants 1–6) | Expected |
 |---|---|---|---|---|
 | CH-01 | Redis loses everything while users wait | `redis-cli FLUSHALL` | origin `/status` never says OFF; `gen` bumps; serving restored; `WR_RECOVERY` audit row | pass |
@@ -63,6 +67,9 @@ pnpm e2e:chaos -g CH-07 # one case
 | CH-12 | Two tabs, one account | second tab logs in with the same customer | one tab on checkout (201), the other shows "Mở ở tab này", one order | pass |
 | CH-13 | Redis out of memory | `CONFIG SET maxmemory <used − 256 KiB>` 15 s | only 503 (never 500) in the window; recovery after reset | pass (was bug B1: Redis OOM → 500 INTERNAL) |
 | CH-14 | Double failure | SIGKILL queue-http-1 mid join burst (200), wait 2 reconcile periods (10 s), then `FLUSHALL` | invariant 1 | pass (the leader reconciles Redis → PG every 5 s; a Redis loss within one period of the kill can still lose the newest rows) |
+| CH-16 | Checkout api dies mid-order (GO-API-31, `ch16-18.spec.ts`) | 12 `POST /v1/me/orders` in flight, `docker kill -s KILL` api | every buyer retries with the same Idempotency-Key until answered: 201 with the same orderId as a first 201 (or the one committed without an answer), a further replay is the same order; one order + one hold per buyer; inventory invariants (01 §8.3) empty | pass expected (not yet run) |
+| CH-17 | IPN storm | 200 concurrent signed mock IPNs (success) for one attempt | no 5xx; order PAID; one `order.paid` outbox row; one SUCCEEDED attempt; sold 1 / held 0; no refund; invariants empty | pass expected (not yet run) |
+| CH-18 | Postgres restart in a buying burst | 50 buyers on 30 GA tickets, `compose restart postgres` 0.4 s in | every buyer ends 201 or SOLD_OUT (retrying 5xx / no answer / IN_PROGRESS / 429 with its key); exactly 30 orders, one per buyer; held + sold = 30; invariants empty after recovery | pass expected (not yet run) |
 | CH-15 | Large opening | `assign_open` Lua past the 3 s client read timeout | — | **fixme** (needs a ~10^5 pre-queue) |
 
 Bugs B1–B3 and the CH-14 gap (evidence in `.superpowers/sdd/2026-11-18-go-api-web/chaos-report.md`) are

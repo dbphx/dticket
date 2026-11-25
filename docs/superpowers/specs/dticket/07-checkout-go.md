@@ -1,6 +1,13 @@
 # 07 — Luồng bán vé trên backend Go: chống bán vượt, thanh toán, idempotency
 
-Ngày: 2026-11-20. Trạng thái: thiết kế, chờ triển khai (GO-API-17…).
+Ngày: 2026-11-20. Trạng thái: **đã triển khai (GO-API-20…31)**, 2026-11-25 (mã task trong git là GO-API-20…31 vì 17–19 đã dùng cho backoffice; bảng §9 giữ đánh số thiết kế).
+
+Khác với thiết kế khi triển khai:
+- **Không phát vé, không mã giảm giá.** Đơn dừng ở `PAID` (không `FULFILLED`, spec 03 chưa làm; bất biến I5 bỏ qua); mọi điểm gọi promotion là no-op (§9 dòng cuối).
+- **Kiểm thử tranh chấp 2 000 request** đồng thời trên một loại vé (integration test Go, Postgres thật) thay cho bài tải k6 ở môi trường dùng chung; script k6 `tools/loadtest/checkout/checkout.js` (100 VU, 1 000 vé GA, 8 bucket) có sẵn, kết quả chỉ ghi vào `docs/benchmarks/` khi đã chạy.
+- **Sơ đồ ghế nhập bằng file JSON** (backoffice `PUT /v1/admin/venues/{id}/seatmap`, `geometry` = SVG path data) thay cho trình soạn sơ đồ; web vẽ SVG từ `GET /v1/shows/{id}/seats` (lưới theo khu/hàng khi thiếu toạ độ).
+- **CDN ảnh ở dev là nginx** (`infra/cdn`) đặt trước MinIO, thay CloudFront.
+- **Web checkout (GO-API-31):** chọn số lượng GA hoặc ghế trên sơ đồ → `POST /v1/me/orders` (Idempotency-Key theo ý định, sessionStorage, chỉ dùng lại khi thử lại sau lỗi mạng/5xx/`IDEMPOTENCY_IN_PROGRESS`), `X-Device-Hash` (id ngẫu nhiên trong localStorage), Turnstile managed (action `checkout`) khi bản build có `VITE_TURNSTILE_SITE_KEY`; phương thức thanh toán lấy từ `VITE_PAYMENT_METHODS` lúc build (chưa có `GET /me/orders/{id}/payment-methods` của 02 §9.1); trang `/payment-result?orderId=` poll 2 s, tối đa 2 phút. `OrderView` có thêm `refunds:[{kind,status}]`.
 
 Spec này **không thay** `01-catalog-inventory.md` §3 (giữ chỗ) và `02-orders-payments.md` §1–§4 (đơn, thanh toán). Nó chốt cách hiện thực các spec đó trên backend Go (`backend/`), nơi `orders` hiện chỉ là stub (`internal/orders`, `POST /v1/me/orders` trả 201 ngay sau `AdmissionGuard`). Chỗ nào spec 01/02 giả định NestJS/BullMQ, spec này nêu cách làm tương đương và lý do. Mọi SQL giữ chỗ lấy nguyên từ 01 §3.4–§3.5.
 
@@ -377,7 +384,7 @@ Kiểm thử bắt buộc trong CI (`make test-int`): bảng trên + property te
 | Điểm rủi ro | điểm (khách, suất) = tổng cờ `OPEN` trong 24 h; ≥ `RISK_BLOCK_SCORE` (80) → không giữ chỗ mới cho suất đó tới khi nhân viên bỏ qua cờ. Một lần đọc index `risk_flag (customer_id, show_id, status, created_at)` trước guard; đọc lỗi → cho qua (điểm là gợi ý, không phải khoá) | `403 BOT_CHECK_FAILED {reason: risk}` |
 | Luật gắn cờ | chạy **sau commit**, bất đồng bộ (context tách khỏi request, timeout 5 s) trên **pool riêng** `RISK_PG_MAX_CONNS` (mặc định 2) — không dùng pool worker nên không làm chậm `hold.expire` / `payment.query` lúc mở bán; số lượt chạy song song ≤ kích thước pool đó, vượt thì bỏ và đếm `risk.EvalDropped` (WARN). Không bao giờ chặn hay làm hỏng request của khách, không đụng tx nóng | ghi `risk_flag` |
 
-Chế độ `CHECKOUT_TURNSTILE`: `enforce` (mặc định ngoài dev), `log` (xác minh, trượt thì ghi cờ rồi cho qua — kill switch `checkout.turnstile.enforce` của 05 §2), `off` (chỉ `APP_ENV=development|test`, mặc định ở đó tới khi web checkout gửi token — Task 12; cùng công tắc production với phòng chờ). Bộ xác minh là `TURNSTILE_MODE`/`TURNSTILE_SECRET` dùng chung với queue (mock chỉ ở dev, nhận token `pass`).
+Chế độ `CHECKOUT_TURNSTILE`: `enforce` (mặc định ngoài dev), `log` (xác minh, trượt thì ghi cờ rồi cho qua — kill switch `checkout.turnstile.enforce` của 05 §2), `off` (chỉ `APP_ENV=development|test`, mặc định ở đó; cùng công tắc production với phòng chờ). Bộ xác minh là `TURNSTILE_MODE`/`TURNSTILE_SECRET` dùng chung với queue (mock chỉ ở dev, nhận token `pass`).
 
 Rate limit **fail-open**: Redis không trả lời (≤ 200 ms) → cho qua, log WARN, đếm `ratelimit.FailOpen`; van 2 và tx tồn kho vẫn giới hạn những gì một request làm được. Turnstile **fail-closed chỉ khi siteverify trả lời "không"**; siteverify không trả lời được thì `enforce` trả 503 tạm thời (client thử lại), không coi là bot.
 
@@ -399,7 +406,7 @@ Mỗi luật ghi tối đa một cờ `OPEN` cho mỗi (khách, suất) trong 24
 **Ghi chú triển khai:**
 
 - `IP_FANOUT_ORDER` (và IP gửi cho siteverify) dựa vào IP khách đúng: api phải đứng sau edge với `TRUST_PROXY_HOPS` / `TRUST_PROXY_CIDRS` khớp số proxy thật; sai cấu hình thì mọi khách mang IP của nginx/ALB và luật bắn nhầm hàng loạt (hoặc ngược lại, kẻ tấn công tự đặt `X-Forwarded-For`).
-- **Release note:** `CHECKOUT_TURNSTILE=enforce` cần web checkout gửi `turnstileToken` (Task 12). Cho tới khi Task 12 lên production, production phải chạy `CHECKOUT_TURNSTILE=log`, nếu không mọi đơn từ web hiện tại bị `403 BOT_CHECK_FAILED`.
+- **Release note:** từ GO-API-31 web checkout gửi `turnstileToken` (widget managed, action `checkout`, token mới cho mỗi lần đặt, reset widget khi `BOT_CHECK_FAILED`), nên production **có thể chạy `CHECKOUT_TURNSTILE=enforce`** — với điều kiện bản web được build với `VITE_TURNSTILE_SITE_KEY` (site key cùng cặp với `TURNSTILE_SECRET`). Bản web build không có site key thì không gửi token: khi đó production vẫn phải chạy `log`. Edge người mua hiện không đặt CSP; nếu sau này đặt, trang `/checkout/*` phải cho `script-src`/`frame-src https://challenges.cloudflare.com`.
 - Pool đánh giá: `RISK_PG_MAX_CONNS` (mặc định 2) cộng vào tổng kết nối PG của mỗi task api.
 
 **Cố ý không làm, và vì sao:**

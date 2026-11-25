@@ -22,6 +22,12 @@ export default defineConfig({
     { name: 'web', testDir: 'apps/web/e2e', use: { ...devices['Desktop Chrome'], locale: 'vi-VN' } },
     // backoffice: its own listener (:8081, loopback), never the buyer edge
     { name: 'admin', testDir: 'apps/admin/e2e', use: { ...devices['Desktop Chrome'], locale: 'vi-VN', baseURL: 'http://localhost:8081' } },
+    // Web checkout e2e (GO-API-31, e2e/checkout.spec.ts): GA + mock payment, seats, cancel, hold expiry. Needs
+    // `pnpm full:up` (MOCK gateway, backoffice :8081, psql through docker compose). Opt-in only
+    // (`pnpm e2e:checkout` sets E2E_CHECKOUT=1), never part of `pnpm e2e`.
+    ...(process.env.E2E_CHECKOUT === '1'
+      ? [{ name: 'checkout', testDir: 'e2e', testMatch: 'checkout.spec.ts', timeout: 5 * 60_000, use: { ...devices['Desktop Chrome'], locale: 'vi-VN' } }]
+      : []),
     // Chaos suite (e2e/chaos/README.md): kills, pauses and floods the `pnpm full:up` stack. Opt-in only
     // (`pnpm e2e:chaos` sets E2E_CHAOS=1), never part of `pnpm e2e`.
     ...(process.env.E2E_CHAOS === '1'
