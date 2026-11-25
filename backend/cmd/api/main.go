@@ -31,6 +31,7 @@ import (
 	"github.com/dticket/backend/internal/identity"
 	"github.com/dticket/backend/internal/jobs"
 	"github.com/dticket/backend/internal/orders"
+	"github.com/dticket/backend/internal/payments"
 	"github.com/dticket/backend/internal/platform"
 	"github.com/dticket/backend/internal/platform/proxyaddr"
 	"github.com/dticket/backend/internal/wr/apihealth"
@@ -166,8 +167,14 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	go apihealth.NewPublisher(apihealth.PublisherOptions{Redis: rdb, Recorder: health, PodID: apihealth.PodID(host, os.Getpid()), Log: log}).Run(pctx)
 
 	// job queue + periodic tasks (07 §4.4, §6): hold.expire, the inventory sweeper, idempotency key expiry
+	// payments (07 §3.2–§3.4): one set of gateways for both pools (the mock keeps its results in memory)
+	providers := paymentProviders(cfg)
 	runner := jobs.NewRunner(wpool, log)
-	orders.NewService(wpool, log).Register(runner)
+	payWorker := payments.NewService(wpool, log, providers...)
+	payWorker.Register(runner) // payment.query, refund.execute
+	orderWorker := orders.NewService(wpool, log)
+	orderWorker.Payments = payWorker // hold expiry step (1): query PENDING attempts first
+	orderWorker.Register(runner)
 	idemStore := idempotency.NewStore(wpool)
 	runner.Every("idempotency.cleanup", time.Hour, func(ctx context.Context) error {
 		_, err := idemStore.DeleteExpired(ctx)
@@ -178,8 +185,12 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	go func() { _ = runner.Run(wctx); close(workersDone) }()
 	defer func() { stopWorkers(); <-workersDone }()
 
+	paySvc := payments.NewService(pool, log, providers...)
+	orderSvc := orders.NewService(pool, log)
+	orderSvc.Payments = paySvc
 	h := api.NewServer(api.Deps{Pool: pool, Redis: rdb, Log: log, Identity: id, Catalog: catalog.New(catalog.NewRepo(pool), log),
-		Orders: orders.New(orders.NewService(pool, log), auth, g).WithHealth(health),
+		Orders:   orders.New(orderSvc, auth, g).WithHealth(health),
+		Payments: payments.New(paySvc, auth).WithClientIP(tp.RequestIP),
 		// staff event management; mock staff auth (X-Dev-Staff) only in dev (LoadConfig), real = 401 until spec 04
 		Admin: catalogadmin.New(catalogadmin.NewRepo(pool), staffAuth(cfg.StaffAuthMode), log)})
 	if ln == nil {
@@ -251,4 +262,23 @@ func staffAuth(mode string) adapters.StaffAuth {
 		return adapters.MockStaffAuth{}
 	}
 	return adapters.RealStaffAuth{}
+}
+
+// paymentProviders builds the gateways named in PAYMENT_METHODS (validated by api.LoadConfig: MOCK only in
+// development / test, each real gateway with all its credentials).
+func paymentProviders(cfg api.Config) []payments.Provider {
+	var out []payments.Provider
+	for _, m := range cfg.PaymentMethods {
+		switch payments.Method(m) {
+		case payments.MethodMock:
+			out = append(out, payments.NewMock(cfg.MockSecret, cfg.PaymentPublicBaseURL))
+		case payments.MethodVNPay:
+			out = append(out, payments.NewVNPay(payments.VNPayConfig{TmnCode: cfg.VNPayTmnCode, HashSecret: cfg.VNPayHashSecret,
+				PayURL: cfg.VNPayPayURL, APIURL: cfg.VNPayAPIURL, PublicBaseURL: cfg.PaymentPublicBaseURL}))
+		case payments.MethodMoMo:
+			out = append(out, payments.NewMoMo(payments.MoMoConfig{PartnerCode: cfg.MoMoPartnerCode, AccessKey: cfg.MoMoAccessKey,
+				SecretKey: cfg.MoMoSecretKey, Endpoint: cfg.MoMoEndpoint, PublicBaseURL: cfg.PaymentPublicBaseURL}))
+		}
+	}
+	return out
 }

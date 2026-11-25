@@ -15,6 +15,13 @@ type SaleState struct {
 	EventID, EventStatus, ShowStatus string
 }
 
+// Closed reports a sale cancelled after holds were taken (07 §3.3): the event or the show is CANCELLED. A
+// payment for such a hold never makes the order PAID (payments.Apply refunds it). Other states that stop
+// new holds (not yet on sale, ENDED, a paused ticket type) do not block paying an existing hold.
+func (s SaleState) Closed() bool {
+	return s.EventStatus == "CANCELLED" || s.ShowStatus == "CANCELLED"
+}
+
 // LockForSale is the first step of the hold transaction and of payments.Apply (spec 07 §5, C1): it takes
 // the event row, then the show row, FOR SHARE, in the global lock order
 //

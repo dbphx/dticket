@@ -115,7 +115,8 @@ CREATE INDEX show_seat_order_idx ON show_seat (order_id) WHERE order_id IS NOT N
 
 -- Orders and payments (02 §1.1-§1.9).
 CREATE TYPE order_status     AS ENUM ('PENDING_PAYMENT','PAID','FULFILLED','EXPIRED','CANCELLED','PARTIALLY_REFUNDED','REFUNDED');
-CREATE TYPE payment_provider AS ENUM ('VNPAY','MOMO','ZALOPAY','FREE','OFFLINE');
+-- MOCK is the dev/test gateway (internal/payments mock.go); the api refuses it outside development / test.
+CREATE TYPE payment_provider AS ENUM ('VNPAY','MOMO','ZALOPAY','FREE','OFFLINE','MOCK');
 CREATE TYPE order_channel    AS ENUM ('web','admin_comp','box_office');
 CREATE TYPE attempt_status   AS ENUM ('CREATED','PENDING','SUCCEEDED','FAILED','EXPIRED','AMOUNT_MISMATCH');
 -- SALE_CANCELLED is not in 02 §1.1: added per 07 §3 (sale closed after the hold, automatic refund).
@@ -196,6 +197,22 @@ CREATE TABLE order_status_history (
 );
 CREATE INDEX order_status_history_order ON order_status_history (order_id, created_at);
 
+-- 02 §1.5: one row per payment method the buyer can pick (method = the API's {method}). fee_bps / fee_fixed
+-- price the payment fee at attempt time (orders.PriceOrder); min/max_amount NULL = no gateway limit.
+CREATE TABLE payment_method_config (
+  method      text PRIMARY KEY,
+  provider    payment_provider NOT NULL,
+  enabled     boolean NOT NULL DEFAULT true,
+  fee_bps     int NOT NULL DEFAULT 0 CHECK (fee_bps BETWEEN 0 AND 10000),
+  fee_fixed   bigint NOT NULL DEFAULT 0 CHECK (fee_fixed >= 0),
+  min_amount  bigint CHECK (min_amount >= 0),
+  max_amount  bigint CHECK (max_amount >= 0),
+  label       text NOT NULL DEFAULT '',
+  sort_order  int NOT NULL DEFAULT 0,
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  updated_at  timestamptz NOT NULL DEFAULT now()
+);
+
 CREATE TABLE payment_attempt (
   id                   uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   order_id             uuid NOT NULL REFERENCES orders(id),
@@ -222,6 +239,8 @@ CREATE TABLE payment_attempt (
   last_queried_at      timestamptz,
   client_ip            text,
   user_agent           text,
+  -- bank code + masked card / wallet id when the gateway reports it (anti-bot signal, Task 11)
+  payer_fingerprint    text,
   created_at           timestamptz NOT NULL DEFAULT now(),
   updated_at           timestamptz NOT NULL DEFAULT now(),
   UNIQUE (order_id, seq)

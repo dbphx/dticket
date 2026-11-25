@@ -29,6 +29,8 @@ type Deps struct {
 	Identity Module
 	Catalog  Module
 	Orders   Module
+	// Payments: attempts, gateway IPN / return, the mock pay page (internal/payments).
+	Payments Module
 	// Admin is the staff catalog API (internal/catalogadmin): events, shows, ticket types.
 	Admin Module
 }
@@ -52,7 +54,7 @@ func NewServer(d Deps) http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
-	for _, m := range []Module{d.Guard, d.Identity, d.Catalog, d.Orders, d.Admin} {
+	for _, m := range []Module{d.Guard, d.Identity, d.Catalog, d.Orders, d.Payments, d.Admin} {
 		if m != nil {
 			m.Mount(r)
 		}

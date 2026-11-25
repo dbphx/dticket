@@ -158,3 +158,57 @@ func TestLoadConfigSharedProductionSwitch(t *testing.T) {
 	_, err = LoadConfig(map[string]string{"APP_ENV": "development", "NODE_ENV": "Production", "IDENTITY_DEV": "1"})
 	require.ErrorContains(t, err, "IDENTITY_DEV=1 is only accepted")
 }
+
+// Payments (internal/payments): PAYMENT_METHODS picks the gateways; MOCK only in a dev environment (its
+// default there); a real gateway needs all its credentials; the public base URL builds return / IPN URLs.
+func TestLoadConfigPayments(t *testing.T) {
+	c, err := LoadConfig(testEnv)
+	require.NoError(t, err)
+	require.Equal(t, []string{"MOCK"}, c.PaymentMethods)
+	require.Equal(t, "http://localhost:8080", c.PaymentPublicBaseURL)
+	require.NotEmpty(t, c.MockSecret)
+
+	vnp := map[string]string{"VNPAY_TMN_CODE": "T1", "VNPAY_HASH_SECRET": "s", "VNPAY_PAY_URL": "https://sandbox.vnpayment.vn/paymentv2/vpcpay.html",
+		"VNPAY_API_URL": "https://sandbox.vnpayment.vn/merchant_webapi/api/transaction"}
+	momo := map[string]string{"MOMO_PARTNER_CODE": "P", "MOMO_ACCESS_KEY": "a", "MOMO_SECRET_KEY": "s", "MOMO_ENDPOINT": "https://test-payment.momo.vn"}
+	e := with(map[string]string{"PAYMENT_METHODS": "vnpay, MOMO,MOCK", "PAYMENT_PUBLIC_BASE_URL": "https://tickets.example/"})
+	for k, v := range vnp {
+		e[k] = v
+	}
+	for k, v := range momo {
+		e[k] = v
+	}
+	c, err = LoadConfig(e)
+	require.NoError(t, err)
+	require.Equal(t, []string{"VNPAY", "MOMO", "MOCK"}, c.PaymentMethods)
+	require.Equal(t, "https://tickets.example", c.PaymentPublicBaseURL)
+	require.Equal(t, "T1", c.VNPayTmnCode)
+	require.Equal(t, "https://test-payment.momo.vn", c.MoMoEndpoint)
+
+	_, err = LoadConfig(with(map[string]string{"PAYMENT_METHODS": "VNPAY"}))
+	require.ErrorContains(t, err, "VNPAY_TMN_CODE")
+	_, err = LoadConfig(with(map[string]string{"PAYMENT_METHODS": "MOMO"}))
+	require.ErrorContains(t, err, "MOMO_PARTNER_CODE")
+	_, err = LoadConfig(with(map[string]string{"PAYMENT_METHODS": "ZALOPAY"}))
+	require.ErrorContains(t, err, "PAYMENT_METHODS")
+	_, err = LoadConfig(with(map[string]string{"PAYMENT_PUBLIC_BASE_URL": "ftp://x"}))
+	require.ErrorContains(t, err, "PAYMENT_PUBLIC_BASE_URL")
+
+	prod := map[string]string{"APP_ENV": "production", "OTP_PEPPER": "p", "IDENTITY_PRIVATE_JWK": "{}", "OTP_MODE": ""}
+	_, err = LoadConfig(merge(prod, map[string]string{"PAYMENT_METHODS": "MOCK", "PAYMENT_PUBLIC_BASE_URL": "https://t.example"}))
+	require.ErrorContains(t, err, "MOCK is only accepted with APP_ENV=development or test")
+	_, err = LoadConfig(merge(prod, map[string]string{"PAYMENT_METHODS": "VNPAY", "PAYMENT_PUBLIC_BASE_URL": "http://t.example"}, vnp))
+	require.ErrorContains(t, err, "PAYMENT_PUBLIC_BASE_URL must be https")
+	_, err = LoadConfig(merge(prod, map[string]string{"PAYMENT_METHODS": "VNPAY"}, vnp))
+	require.ErrorContains(t, err, "PAYMENT_PUBLIC_BASE_URL is required")
+}
+
+func merge(ms ...map[string]string) map[string]string {
+	out := map[string]string{}
+	for _, m := range ms {
+		for k, v := range m {
+			out[k] = v
+		}
+	}
+	return out
+}

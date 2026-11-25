@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/dticket/backend/internal/platform"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -42,6 +43,22 @@ type Config struct {
 	// StaffAuthMode: STAFF_AUTH_MODE for the admin catalog routes: "real" (default; spec 04 not built, so
 	// every staff request is 401) or "mock" (X-Dev-Staff: <uuid>, only when DevEnv).
 	StaffAuthMode string
+
+	// Payments (internal/payments, 02 §8). PaymentMethods: PAYMENT_METHODS comma list of MOCK | VNPAY | MOMO
+	// (default MOCK in a dev environment, none elsewhere; MOCK is refused outside development / test).
+	// PaymentPublicBaseURL: PAYMENT_PUBLIC_BASE_URL, our public origin for gateway return / IPN URLs and the
+	// mock pay URL (https outside dev; dev default http://localhost:8080, the buyer edge).
+	PaymentMethods       []string
+	PaymentPublicBaseURL string
+	MockSecret           string // MOCK_SECRET: HMAC key of the mock gateway's IPN form (dev default)
+	VNPayTmnCode         string // VNPAY_TMN_CODE
+	VNPayHashSecret      string // VNPAY_HASH_SECRET
+	VNPayPayURL          string // VNPAY_PAY_URL  (…/paymentv2/vpcpay.html)
+	VNPayAPIURL          string // VNPAY_API_URL  (…/merchant_webapi/api/transaction: querydr, refund)
+	MoMoPartnerCode      string // MOMO_PARTNER_CODE
+	MoMoAccessKey        string // MOMO_ACCESS_KEY
+	MoMoSecretKey        string // MOMO_SECRET_KEY
+	MoMoEndpoint         string // MOMO_ENDPOINT (https://test-payment.momo.vn; /v2/gateway/api/… appended)
 
 	LogLevel string // LOG_LEVEL
 	AppEnv   string // APP_ENV
@@ -145,6 +162,9 @@ func LoadConfig(env map[string]string) (Config, error) {
 	default:
 		return Config{}, fmt.Errorf("STAFF_AUTH_MODE: unknown %q (mock | real)", c.StaffAuthMode)
 	}
+	if err := loadPayments(&c, get); err != nil {
+		return Config{}, err
+	}
 	c.IdentityDev = get("IDENTITY_DEV") == "1"
 	if c.IdentityDev && !c.DevEnv {
 		return Config{}, fmt.Errorf("IDENTITY_DEV=1 is only accepted with APP_ENV=development or test (APP_ENV=%q)", c.AppEnv)
@@ -189,4 +209,68 @@ func LoadConfig(env map[string]string) (Config, error) {
 	}
 	c.LogLevel = get("LOG_LEVEL")
 	return c, nil
+}
+
+const devMockSecret = "dev-mock-payment-secret"
+
+// loadPayments reads the payment gateway settings (see Config). A gateway listed in PAYMENT_METHODS must
+// have all of its credentials; MOCK only runs in a dev environment.
+func loadPayments(c *Config, get func(...string) string) error {
+	list := get("PAYMENT_METHODS")
+	if list == "" && c.DevEnv {
+		list = "MOCK"
+	}
+	seen := map[string]bool{}
+	for _, m := range strings.Split(list, ",") {
+		m = strings.ToUpper(strings.TrimSpace(m))
+		if m == "" || seen[m] {
+			continue
+		}
+		seen[m] = true
+		need := map[string][]string{
+			"MOCK":  nil,
+			"VNPAY": {"VNPAY_TMN_CODE", "VNPAY_HASH_SECRET", "VNPAY_PAY_URL", "VNPAY_API_URL"},
+			"MOMO":  {"MOMO_PARTNER_CODE", "MOMO_ACCESS_KEY", "MOMO_SECRET_KEY", "MOMO_ENDPOINT"},
+		}
+		keys, ok := need[m]
+		if !ok {
+			return fmt.Errorf("PAYMENT_METHODS: unknown method %q (MOCK | VNPAY | MOMO)", m)
+		}
+		if m == "MOCK" && !c.DevEnv {
+			return fmt.Errorf("PAYMENT_METHODS=MOCK is only accepted with APP_ENV=development or test (APP_ENV=%q)", c.AppEnv)
+		}
+		for _, k := range keys {
+			if get(k) == "" {
+				return fmt.Errorf("PAYMENT_METHODS has %s: %s is required", m, k)
+			}
+		}
+		c.PaymentMethods = append(c.PaymentMethods, m)
+	}
+	c.VNPayTmnCode, c.VNPayHashSecret = get("VNPAY_TMN_CODE"), get("VNPAY_HASH_SECRET")
+	c.VNPayPayURL, c.VNPayAPIURL = get("VNPAY_PAY_URL"), get("VNPAY_API_URL")
+	c.MoMoPartnerCode, c.MoMoAccessKey = get("MOMO_PARTNER_CODE"), get("MOMO_ACCESS_KEY")
+	c.MoMoSecretKey, c.MoMoEndpoint = get("MOMO_SECRET_KEY"), get("MOMO_ENDPOINT")
+	c.MockSecret = get("MOCK_SECRET")
+	if c.MockSecret == "" && c.DevEnv {
+		c.MockSecret = devMockSecret
+	}
+	base := strings.TrimRight(get("PAYMENT_PUBLIC_BASE_URL"), "/")
+	if base == "" && c.DevEnv {
+		base = "http://localhost:8080"
+	}
+	if base == "" {
+		if len(c.PaymentMethods) > 0 {
+			return errors.New("PAYMENT_PUBLIC_BASE_URL is required when PAYMENT_METHODS is set")
+		}
+		return nil
+	}
+	u, err := url.Parse(base)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" {
+		return fmt.Errorf("PAYMENT_PUBLIC_BASE_URL: %q is not an http(s) origin", base)
+	}
+	if u.Scheme != "https" && !c.DevEnv {
+		return errors.New("PAYMENT_PUBLIC_BASE_URL must be https outside development / test")
+	}
+	c.PaymentPublicBaseURL = base
+	return nil
 }

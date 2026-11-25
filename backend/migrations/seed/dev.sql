@@ -47,3 +47,11 @@ CROSS JOIN LATERAL (SELECT
   ('01900000-0000-7000-8000-0000000001' || lpad((right(s.id, 2)::int - 20)::text, 1, '0') || t0.seq_no::text) AS id,
   t0.seq_no, t0.code, t0.name, t0.price, t0.capacity, t0.color) AS t
 ON CONFLICT DO NOTHING;
+
+-- Payment methods (02 §1.5): no fees yet. MOCK is the dev gateway (refused by the api outside development /
+-- test); VNPAY / MOMO only work once their PAYMENT_METHODS entry and credentials are configured.
+INSERT INTO payment_method_config (method, provider, enabled, fee_bps, fee_fixed, label, sort_order) VALUES
+  ('MOCK',  'MOCK',  true, 0, 0, 'Thanh toán thử (dev)', 0),
+  ('VNPAY', 'VNPAY', true, 0, 0, 'VNPay', 1),
+  ('MOMO',  'MOMO',  true, 0, 0, 'Ví MoMo', 2)
+ON CONFLICT DO NOTHING;
