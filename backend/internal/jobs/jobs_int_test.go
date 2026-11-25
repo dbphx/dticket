@@ -85,6 +85,7 @@ func TestRunnerSkipLocked(t *testing.T) {
 		if _, loaded := seen.LoadOrStore(v.I, true); loaded {
 			dup.Add(1)
 		}
+		time.Sleep(5 * time.Millisecond)
 		total.Add(1)
 		return nil
 	}
@@ -140,8 +141,10 @@ func TestRunnerMaxAttempts(t *testing.T) {
 	}, 5*time.Second, 50*time.Millisecond)
 	stop()
 	var le string
-	require.NoError(t, pool.QueryRow(ctx, `SELECT last_error FROM job`).Scan(&le))
+	var at int
+	require.NoError(t, pool.QueryRow(ctx, `SELECT last_error, attempts FROM job`).Scan(&le, &at))
 	require.Contains(t, le, "fatal")
+	require.Equal(t, 1, at)
 }
 
 func TestRunnerRetryAt(t *testing.T) {
@@ -222,4 +225,132 @@ func TestCleanup(t *testing.T) {
 	var n int
 	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM job`).Scan(&n))
 	require.Equal(t, 1, n)
+}
+
+func TestBatchConcurrentLease(t *testing.T) {
+	ctx, pool := setup(t)
+	for i := 0; i < 8; i++ {
+		enqueue(t, ctx, pool, "q", fmt.Sprintf("k%d", i), map[string]int{"i": i}, time.Now())
+	}
+	var counts sync.Map
+	var total atomic.Int32
+	h := func(_ context.Context, p json.RawMessage) error {
+		var v struct{ I int }
+		_ = json.Unmarshal(p, &v)
+		c, _ := counts.LoadOrStore(v.I, new(atomic.Int32))
+		c.(*atomic.Int32).Add(1)
+		time.Sleep(300 * time.Millisecond)
+		total.Add(1)
+		return nil
+	}
+	r1, r2 := newRunner(pool), newRunner(pool)
+	r1.Handle("q", h, 500*time.Millisecond, 4)
+	r2.Handle("q", h, 500*time.Millisecond, 4)
+	stop := start(ctx, r1, r2)
+	require.Eventually(t, func() bool { return total.Load() >= 8 }, 20*time.Second, 50*time.Millisecond)
+	time.Sleep(800 * time.Millisecond)
+	stop()
+	for i := 0; i < 8; i++ {
+		c, ok := counts.Load(i)
+		require.True(t, ok)
+		require.Equal(t, int32(1), c.(*atomic.Int32).Load(), "job %d", i)
+	}
+}
+
+func TestLeaseExpiryReclaim(t *testing.T) {
+	ctx, pool := setup(t)
+	enqueue(t, ctx, pool, "q", "k", 1, time.Now())
+	q := queueCfg{name: "q", lease: 300 * time.Millisecond, batch: 1}
+	crashed := newRunner(pool)
+	cl, err := crashed.claim(ctx, q) // claimed and never finished: simulated crash
+	require.NoError(t, err)
+	require.Len(t, cl, 1)
+
+	r := newRunner(pool)
+	var calls atomic.Int32
+	r.Handle("q", func(context.Context, json.RawMessage) error { calls.Add(1); return nil }, time.Minute, 1)
+	stop := start(ctx, r)
+	time.Sleep(150 * time.Millisecond)
+	require.Equal(t, int32(0), calls.Load(), "still leased")
+	require.Eventually(t, func() bool { return calls.Load() == 1 }, 5*time.Second, 50*time.Millisecond)
+	stop()
+}
+
+func TestFinishFencing(t *testing.T) {
+	ctx, pool := setup(t)
+	enqueue(t, ctx, pool, "q", "k", 1, time.Now())
+	q := queueCfg{name: "q", lease: 100 * time.Millisecond, batch: 1, h: func(context.Context, json.RawMessage) error { return nil }}
+	r1, r2 := newRunner(pool), newRunner(pool)
+	c1, err := r1.claim(ctx, q)
+	require.NoError(t, err)
+	require.Len(t, c1, 1)
+	time.Sleep(200 * time.Millisecond)
+	c2, err := r2.claim(ctx, q)
+	require.NoError(t, err)
+	require.Len(t, c2, 1)
+
+	r1.process(ctx, q, c1[0]) // stale owner finishes: ignored
+	var done bool
+	var attempts int
+	require.NoError(t, pool.QueryRow(ctx, `SELECT done_at IS NOT NULL, attempts FROM job`).Scan(&done, &attempts))
+	require.False(t, done)
+	require.Equal(t, 2, attempts)
+	r2.process(ctx, q, c2[0])
+	require.NoError(t, pool.QueryRow(ctx, `SELECT done_at IS NOT NULL FROM job`).Scan(&done))
+	require.True(t, done)
+}
+
+func TestCrashedJobDeadLettered(t *testing.T) {
+	ctx, pool := setup(t)
+	enqueue(t, ctx, pool, "q", "k", 1, time.Now())
+	_, err := pool.Exec(ctx, `UPDATE job SET attempts=max_attempts, locked_until=now()-interval '1 second'`)
+	require.NoError(t, err)
+	r := newRunner(pool)
+	var calls atomic.Int32
+	r.Handle("q", func(context.Context, json.RawMessage) error { calls.Add(1); return nil }, time.Minute, 1)
+	stop := start(ctx, r)
+	time.Sleep(500 * time.Millisecond)
+	stop()
+	require.Equal(t, int32(0), calls.Load())
+	var le string
+	var done bool
+	require.NoError(t, pool.QueryRow(ctx, `SELECT last_error, done_at IS NOT NULL FROM job`).Scan(&le, &done))
+	require.True(t, done)
+	require.Contains(t, le, "max attempts exceeded")
+}
+
+func TestHandlerPanicRecovered(t *testing.T) {
+	ctx, pool := setup(t)
+	enqueue(t, ctx, pool, "q", "k", 1, time.Now())
+	r := newRunner(pool)
+	var calls atomic.Int32
+	r.Handle("q", func(context.Context, json.RawMessage) error { calls.Add(1); panic("kaboom") }, time.Minute, 1)
+	stop := start(ctx, r)
+	require.Eventually(t, func() bool { return calls.Load() >= 1 }, 5*time.Second, 20*time.Millisecond)
+	time.Sleep(300 * time.Millisecond)
+	stop()
+	var le string
+	var attempts int
+	require.NoError(t, pool.QueryRow(ctx, `SELECT last_error, attempts FROM job`).Scan(&le, &attempts))
+	require.Contains(t, le, "kaboom")
+	require.Equal(t, 1, attempts)
+}
+
+func TestErrRetryAtPointer(t *testing.T) {
+	ctx, pool := setup(t)
+	enqueue(t, ctx, pool, "q", "k", 1, time.Now())
+	at := time.Now().Add(time.Hour).Truncate(time.Second)
+	r := newRunner(pool)
+	var calls atomic.Int32
+	r.Handle("q", func(context.Context, json.RawMessage) error {
+		calls.Add(1)
+		return fmt.Errorf("wrap: %w", &ErrRetryAt{At: at})
+	}, time.Minute, 1)
+	stop := start(ctx, r)
+	require.Eventually(t, func() bool { return calls.Load() >= 1 }, 5*time.Second, 20*time.Millisecond)
+	time.Sleep(300 * time.Millisecond)
+	stop()
+	var attempts int
+	require.NoError(t, pool.QueryRow(ctx, `SELECT attempts FROM job`).Scan(&attempts))
+	require.Equal(t, 0, attempts)
 }

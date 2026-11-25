@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -69,13 +70,18 @@ func NewRunner(pool *pgxpool.Pool, log *slog.Logger) *Runner {
 }
 
 func (r *Runner) Handle(queue string, h Handler, lease time.Duration, batch int) {
-	if batch < 1 {
-		batch = 1
+	if lease <= 0 || batch <= 0 {
+		panic(fmt.Sprintf("jobs: Handle(%q): lease and batch must be > 0 (got %v, %d)", queue, lease, batch))
 	}
 	r.queues = append(r.queues, queueCfg{queue, h, lease, batch})
 }
 
+// Every runs fn every period, guarded by a session advisory lock so runs do not overlap.
+// This prevents overlap only: with N instances fn may run up to N times per period, so fn must be idempotent.
 func (r *Runner) Every(name string, period time.Duration, fn func(ctx context.Context) error) {
+	if period <= 0 {
+		panic(fmt.Sprintf("jobs: Every(%q): period must be > 0 (got %v)", name, period))
+	}
 	r.every = append(r.every, everyCfg{name, period, fn})
 }
 
@@ -130,9 +136,20 @@ func (r *Runner) drain(ctx context.Context, q queueCfg) {
 			}
 			return
 		}
+		// Run the batch concurrently: the lease was stamped on the whole batch at claim time, so
+		// sequential execution could outlive the lease of later jobs. Each handler is bounded by it.
+		var bw sync.WaitGroup
 		for _, j := range jobs {
-			r.process(ctx, q, j)
+			if ctx.Err() != nil {
+				break // leave the rest to lease expiry; no attempts burned beyond the claim
+			}
+			bw.Add(1)
+			go func() {
+				defer bw.Done()
+				r.process(ctx, q, j)
+			}()
 		}
+		bw.Wait()
 		if len(jobs) < q.batch {
 			return
 		}
@@ -140,10 +157,15 @@ func (r *Runner) drain(ctx context.Context, q queueCfg) {
 }
 
 func (r *Runner) claim(ctx context.Context, q queueCfg) ([]claimed, error) {
+	// Dead-letter jobs that used all attempts without finishing (the process died mid-handler).
+	if _, err := r.pool.Exec(ctx, `UPDATE job SET done_at=now(), locked_until=NULL, last_error='max attempts exceeded (crashed)'
+		WHERE queue=$1 AND done_at IS NULL AND attempts >= max_attempts AND (locked_until IS NULL OR locked_until < now())`, q.name); err != nil {
+		return nil, err
+	}
 	rows, err := r.pool.Query(ctx, `
 WITH due AS (
   SELECT id FROM job
-   WHERE queue=$1 AND done_at IS NULL AND run_at <= now() AND (locked_until IS NULL OR locked_until < now())
+   WHERE queue=$1 AND done_at IS NULL AND attempts < max_attempts AND run_at <= now() AND (locked_until IS NULL OR locked_until < now())
    ORDER BY run_at LIMIT $2 FOR UPDATE SKIP LOCKED)
 UPDATE job j SET locked_until = now() + $3::interval, attempts = j.attempts + 1
   FROM due WHERE j.id = due.id
@@ -175,29 +197,40 @@ func backoff(attempts int) time.Duration {
 }
 
 func (r *Runner) process(ctx context.Context, q queueCfg, j claimed) {
-	err := r.safeCall(ctx, q.h, j.payload)
-	// Finish writes survive shutdown so an in-flight job is never left half-recorded.
+	hctx, cancel := context.WithTimeout(ctx, q.lease)
+	err := r.safeCall(hctx, q.h, j.payload)
+	cancel()
+	// Finish writes survive shutdown so an in-flight job is never left half-recorded. They are fenced on the
+	// claimed attempts value: a runner whose lease expired and was re-claimed must not overwrite the new owner.
 	wctx := context.WithoutCancel(ctx)
+	const fence = ` WHERE id=$1 AND attempts=$2 AND done_at IS NULL`
+	var tag pgconn.CommandTag
 	var uerr error
 	var retry ErrRetryAt
+	var retryP *ErrRetryAt
 	switch {
 	case err == nil:
-		_, uerr = r.pool.Exec(wctx, `UPDATE job SET done_at=now(), locked_until=NULL WHERE id=$1`, j.id)
+		tag, uerr = r.pool.Exec(wctx, `UPDATE job SET done_at=now(), locked_until=NULL`+fence, j.id, j.attempts)
 	case errors.As(err, &retry):
-		_, uerr = r.pool.Exec(wctx, `UPDATE job SET run_at=$2, attempts=attempts-1, locked_until=NULL WHERE id=$1`, j.id, retry.At)
+		tag, uerr = r.pool.Exec(wctx, `UPDATE job SET run_at=$3, attempts=attempts-1, locked_until=NULL`+fence, j.id, j.attempts, retry.At)
+	case errors.As(err, &retryP) && retryP != nil:
+		tag, uerr = r.pool.Exec(wctx, `UPDATE job SET run_at=$3, attempts=attempts-1, locked_until=NULL`+fence, j.id, j.attempts, retryP.At)
 	case ctx.Err() != nil:
 		// Interrupted by shutdown: leave it to the lease to expire, then it is retried.
 		r.log.Warn("job interrupted by shutdown", "queue", q.name, "id", j.id, "err", err)
+		return
 	case j.attempts >= j.maxAttempts:
 		r.log.Error("job failed permanently", "queue", q.name, "id", j.id, "attempts", j.attempts, "err", err)
-		_, uerr = r.pool.Exec(wctx, `UPDATE job SET done_at=now(), locked_until=NULL, last_error=$2 WHERE id=$1`, j.id, err.Error())
+		tag, uerr = r.pool.Exec(wctx, `UPDATE job SET done_at=now(), locked_until=NULL, last_error=$3`+fence, j.id, j.attempts, err.Error())
 	default:
 		r.log.Warn("job failed, will retry", "queue", q.name, "id", j.id, "attempts", j.attempts, "err", err)
-		_, uerr = r.pool.Exec(wctx, `UPDATE job SET run_at=now()+$3::interval, locked_until=NULL, last_error=$2 WHERE id=$1`,
-			j.id, err.Error(), fmt.Sprintf("%d microseconds", backoff(j.attempts).Microseconds()))
+		tag, uerr = r.pool.Exec(wctx, `UPDATE job SET run_at=now()+$4::interval, locked_until=NULL, last_error=$3`+fence,
+			j.id, j.attempts, err.Error(), fmt.Sprintf("%d microseconds", backoff(j.attempts).Microseconds()))
 	}
 	if uerr != nil {
 		r.log.Error("job finish update", "queue", q.name, "id", j.id, "err", uerr)
+	} else if tag.RowsAffected() == 0 {
+		r.log.Warn("lease lost", "queue", q.name, "id", j.id, "attempts", j.attempts)
 	}
 }
 
