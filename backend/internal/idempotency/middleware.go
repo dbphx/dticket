@@ -60,6 +60,13 @@ func (s *Store) log() *slog.Logger {
 //
 // Mount order: BuyerAuth → LookupMiddleware → guard → BeginMiddleware → handler.
 func LookupMiddleware(s *Store, scope func(*http.Request) string) func(http.Handler) http.Handler {
+	return LookupMiddlewareIgnoring(s, scope)
+}
+
+// LookupMiddlewareIgnoring is LookupMiddleware whose request hash leaves out the named top-level body
+// fields (HashBodyIgnoring): POST /v1/me/orders ignores turnstileToken, so a retry carrying a fresh token
+// replays the completed result instead of answering IDEMPOTENCY_KEY_REUSED.
+func LookupMiddlewareIgnoring(s *Store, scope func(*http.Request) string, ignore ...string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			key := r.Header.Get(HeaderKey)
@@ -96,7 +103,7 @@ func LookupMiddleware(s *Store, scope func(*http.Request) string) func(http.Hand
 			r.Body = io.NopCloser(bytes.NewReader(body))
 			r.ContentLength = int64(len(body))
 
-			e := Entry{Scope: sc, Key: key, Route: r.Method + " " + r.URL.Path, Hash: HashBody(body)}
+			e := Entry{Scope: sc, Key: key, Route: r.Method + " " + r.URL.Path, Hash: HashBodyIgnoring(body, ignore...)}
 			status, stored, done, err := s.Lookup(r.Context(), e)
 			if err != nil {
 				// Lookup only saves the guard a charge: Begin decides (and reports a DB outage)

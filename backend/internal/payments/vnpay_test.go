@@ -70,6 +70,16 @@ func TestVNPaySignRoundTrip(t *testing.T) {
 	require.Equal(t, "00", r.ResultCode)
 	require.Equal(t, "NCB/ATM", r.PayerFingerprint)
 
+	// a masked card number in the signed parameters makes the fingerprint payer-specific (risk PAYMENT_FANOUT)
+	cardData := "vnp_Amount=150000000&vnp_BankCode=NCB&vnp_CardNumber=970419xxxxxx0001&vnp_CardType=ATM" +
+		"&vnp_ResponseCode=00&vnp_TmnCode=DTICKET1&vnp_TransactionNo=14226112&vnp_TransactionStatus=00&vnp_TxnRef=ABCDEFGHIJKLMNOPQRST"
+	cq, err := url.ParseQuery(cardData)
+	require.NoError(t, err)
+	cq.Set("vnp_SecureHash", hmac512(cardData))
+	cr, err := v.VerifyCallback(cq)
+	require.NoError(t, err)
+	require.Equal(t, "NCB/ATM/970419xxxxxx0001", cr.PayerFingerprint)
+
 	// tamper one parameter → ErrBadSignature
 	bad := cloneValues(q)
 	bad.Set("vnp_Amount", "100")

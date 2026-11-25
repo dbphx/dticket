@@ -252,3 +252,61 @@ func TestLoadConfigMedia(t *testing.T) {
 	require.False(t, c.MediaEnabled)
 	require.Equal(t, "http://localhost:8090", c.MediaPublicBaseURL)
 }
+
+// Checkout anti-bot (07 §8.1): CHECKOUT_TURNSTILE off | log | enforce (off only in a dev env, which is its
+// default there; enforce elsewhere); the verifier is TURNSTILE_MODE (mock only in a dev env) with
+// TURNSTILE_SECRET; RISK_BLOCK_SCORE ≥ 1, default 80.
+func TestLoadConfigAntiBot(t *testing.T) {
+	c, err := LoadConfig(testEnv)
+	require.NoError(t, err)
+	require.Equal(t, "off", c.CheckoutTurnstile)
+	require.Equal(t, "mock", c.TurnstileMode)
+	require.Equal(t, 80, c.RiskBlockScore)
+
+	c, err = LoadConfig(with(map[string]string{"CHECKOUT_TURNSTILE": "enforce", "RISK_BLOCK_SCORE": "120"}))
+	require.NoError(t, err)
+	require.Equal(t, "enforce", c.CheckoutTurnstile)
+	require.Equal(t, 120, c.RiskBlockScore)
+	c, err = LoadConfig(with(map[string]string{"CHECKOUT_TURNSTILE": "log", "TURNSTILE_MODE": "real", "TURNSTILE_SECRET": "s"}))
+	require.NoError(t, err)
+	require.Equal(t, "real", c.TurnstileMode)
+	require.Equal(t, "s", c.TurnstileSecret)
+
+	for _, bad := range []map[string]string{
+		{"CHECKOUT_TURNSTILE": "on"},
+		{"TURNSTILE_MODE": "fake"},
+		{"RISK_BLOCK_SCORE": "0"},
+		{"RISK_BLOCK_SCORE": "x"},
+		{"CHECKOUT_TURNSTILE": "enforce", "TURNSTILE_MODE": "real"}, // no secret
+	} {
+		_, err := LoadConfig(with(bad))
+		require.Error(t, err, bad)
+	}
+
+	// outside a dev environment (the production switch): enforce + real by default, off / mock refused
+	prod := func(extra map[string]string) (Config, error) {
+		c := Config{DevEnv: false, AppEnv: "production"}
+		err := loadAntiBot(&c, func(keys ...string) string {
+			for _, k := range keys {
+				if v := extra[k]; v != "" {
+					return v
+				}
+			}
+			return ""
+		})
+		return c, err
+	}
+	_, err = prod(map[string]string{})
+	require.ErrorContains(t, err, "TURNSTILE_SECRET")
+	c, err = prod(map[string]string{"TURNSTILE_SECRET": "s"})
+	require.NoError(t, err)
+	require.Equal(t, "enforce", c.CheckoutTurnstile)
+	require.Equal(t, "real", c.TurnstileMode)
+	require.Equal(t, 80, c.RiskBlockScore)
+	_, err = prod(map[string]string{"CHECKOUT_TURNSTILE": "off"})
+	require.ErrorContains(t, err, "CHECKOUT_TURNSTILE=off")
+	_, err = prod(map[string]string{"TURNSTILE_MODE": "mock", "TURNSTILE_SECRET": "s"})
+	require.ErrorContains(t, err, "TURNSTILE_MODE=mock")
+	_, err = prod(map[string]string{"CHECKOUT_TURNSTILE": "log", "TURNSTILE_SECRET": "s"})
+	require.NoError(t, err)
+}

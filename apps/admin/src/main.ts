@@ -5,11 +5,13 @@
 //   #/events/{id}      edit content (link / slug with a 301 from the old one once published, cover image), shows,
 //                      ticket types (GA / SEATED), seats of a show; publish / open the sale / cancel
 //   #/venues           venues; #/venues/{id}: upload / download the seat map (JSON), preview
+//   #/risk             checkout anti-bot flags (07 §8.1): score per customer, dismiss / block the customer
 import './style.css';
 import { AdminApi, ApiError } from './api.js';
 import { downloadLink, fetchSeatMap, seatMapPreview, seatMapUploader } from './seatmap.js';
 import { field, h, slugify, val } from './dom.js';
 import { MAX_COVER_BYTES, uploadCover, validSlug } from './media.js';
+import { riskFlagsView } from './risk.js';
 import { errorMessage, formatVnTime, formatVnd, fromVnInput, parseVnd, statusLabel, toVnInput } from './format.js';
 
 interface Option { id: string; name: string; provinceCode?: string }
@@ -71,7 +73,8 @@ function shell(...content: (Node | null)[]): void {
         h('a', { href: '#/events/new', class: 'button create' }, '+ Tạo sự kiện'),
         h('nav', {},
           h('a', { href: '#/events', class: here === '#/events' || here.startsWith('#/events/') && here !== '#/events/new' ? 'active' : '' }, 'Sự kiện của tôi'),
-          h('a', { href: '#/venues', class: here.startsWith('#/venues') ? 'active' : '' }, 'Địa điểm & sơ đồ ghế')),
+          h('a', { href: '#/venues', class: here.startsWith('#/venues') ? 'active' : '' }, 'Địa điểm & sơ đồ ghế'),
+          h('a', { href: '#/risk', class: here.startsWith('#/risk') ? 'active' : '' }, 'Cờ chống bot')),
         h('div', { class: 'who' },
           h('span', { class: 'small muted' }, 'Nhân viên'),
           h('code', {}, api.staff() ?? ''),
@@ -532,6 +535,48 @@ async function renderVenue(id: string): Promise<void> {
   );
 }
 
+// ---------- checkout anti-bot flags ----------
+
+const RISK_TABS: [string, string][] = [['OPEN', 'Chờ xử lý'], ['DISMISSED', 'Đã bỏ qua'], ['ACTIONED', 'Đã chặn'], ['', 'Tất cả']];
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+async function renderRisk(): Promise<void> {
+  const params = new URLSearchParams(location.hash.split('?')[1] ?? '');
+  const status = params.get('status') ?? 'OPEN';
+  const showId = (params.get('showId') ?? '').toLowerCase();
+  const filter = { showId: UUID_RE.test(showId) ? showId : '', status };
+  const link = (st: string, show: string) => {
+    const q = new URLSearchParams();
+    q.set('status', st);
+    if (show) q.set('showId', show);
+    return `#/risk?${q.toString()}`;
+  };
+  const list = await attempt(() => riskFlagsView(api, filter, {
+    onChange: () => { flash('ok', 'Đã cập nhật cờ.'); void renderRisk(); },
+    confirm: (m) => window.confirm(m),
+    onError: (m) => flash('err', m),
+  }));
+  const showInput = h('input', { name: 'showId', value: filter.showId, placeholder: 'Mã suất (UUID), để trống = mọi suất',
+    'aria-label': 'Lọc theo suất', spellcheck: 'false' });
+  const form = h('form', { class: 'row' }, showInput, h('button', { type: 'submit', class: 'secondary' }, 'Lọc'));
+  form.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const v = showInput.value.trim().toLowerCase();
+    if (v && !UUID_RE.test(v)) {
+      flash('err', 'Mã suất phải là một UUID.');
+      return;
+    }
+    go(link(status, v));
+  });
+  shell(
+    h('div', { class: 'page-head' }, h('h1', {}, 'Cờ chống bot ở checkout'), form),
+    h('nav', { class: 'tabs', 'aria-label': 'Lọc theo trạng thái' },
+      ...RISK_TABS.map(([v, label]) => h('a', { href: link(v, filter.showId), class: v === status ? 'active' : '',
+        'aria-current': v === status ? 'page' : null }, label))),
+    list,
+  );
+}
+
 // ---------- router ----------
 
 async function route(): Promise<void> {
@@ -544,6 +589,7 @@ async function route(): Promise<void> {
   if (path === '/events') return renderEvents();
   if (path === '/events/new') return renderNewEvent();
   if (path === '/venues') return renderVenues();
+  if (path === '/risk') return renderRisk();
   const v = /^\/venues\/([0-9a-f-]{36})$/.exec(path);
   if (v) return renderVenue(v[1]!);
   const m = /^\/events\/([0-9a-f-]{36})$/.exec(path);

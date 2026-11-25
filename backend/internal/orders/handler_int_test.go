@@ -89,6 +89,8 @@ type env struct {
 	svc      *Service
 	show     seededShow // the default show: GA capacity 100 000
 	blocked  sync.Map   // customer id → true: BuyerAuth answers ACCOUNT_BLOCKED
+	auth     *api.BuyerAuth
+	guard    *guard.Guard
 }
 
 func startEnv(t *testing.T) *env {
@@ -136,6 +138,7 @@ func (e *env) reset(t *testing.T) {
 		return ok, nil
 	})
 	e.svc = NewService(e.pool, log)
+	e.auth, e.guard = auth, g
 	e.h = api.NewServer(api.Deps{Orders: New(e.svc, auth, g)})
 }
 

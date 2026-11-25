@@ -1,0 +1,447 @@
+package risk
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
+
+	"github.com/dticket/backend/internal/blocklist"
+	"github.com/dticket/backend/internal/pgerr"
+	wrpg "github.com/dticket/backend/internal/wr/pg"
+)
+
+// Async evaluation (07 §8.1): the rules run after the order (or payment) committed, in a goroutine on a
+// context detached from the request (context.WithoutCancel) and bounded by evalTimeout. At most maxInFlight
+// evaluations run at once; past that one is dropped (EvalDropped, WARN): a flag is a hint for staff, never
+// worth slowing or failing a buyer's request. A failed evaluation is logged and counted (EvalFailed). Not the
+// job queue: a job row would be written in the hot transaction (07 §3.1 keeps it minimal) and a lost hint
+// after a crash is acceptable.
+var (
+	EvalDropped atomic.Int64
+	EvalFailed  atomic.Int64
+)
+
+const (
+	defaultMaxInFlight = 64
+	evalTimeout        = 5 * time.Second
+)
+
+var (
+	ErrNotFound = errors.New("risk flag not found")
+	ErrNotOpen  = errors.New("risk flag is not open")
+	// ErrCustomerGone: the flag's customer was deleted; it cannot be blocked.
+	ErrCustomerGone = errors.New("customer not found")
+)
+
+// Flag statuses.
+const (
+	StatusOpen      = "OPEN"
+	StatusDismissed = "DISMISSED"
+	StatusActioned  = "ACTIONED"
+)
+
+type Options struct {
+	// Pool serves the hot-path score read and the backoffice (the api's request pool).
+	Pool *pgxpool.Pool
+	// EvalPool runs the background evaluations and flag writes (the worker pool in cmd/api, so a burst of
+	// evaluations never takes a request's connection, 07 §2; nil = Pool).
+	EvalPool *pgxpool.Pool
+	// Redis gets the blocklist marker of a customer blocked from a flag (nil: PG only; the api's blocklist
+	// Checker picks the lock up on its next refresh).
+	Redis redis.Cmdable
+	Log   *slog.Logger
+	// BlockScore: RISK_BLOCK_SCORE (≤ 0: DefaultBlockScore).
+	BlockScore  int
+	MaxInFlight int
+}
+
+// Service writes and reads risk flags.
+type Service struct {
+	pool       *pgxpool.Pool
+	evalPool   *pgxpool.Pool
+	rdb        redis.Cmdable
+	log        *slog.Logger
+	blockScore int
+	sem        chan struct{}
+	wg         sync.WaitGroup
+	wr         *wrpg.Repo
+}
+
+func NewService(o Options) *Service {
+	if o.Log == nil {
+		o.Log = slog.Default()
+	}
+	if o.BlockScore <= 0 {
+		o.BlockScore = DefaultBlockScore
+	}
+	if o.MaxInFlight <= 0 {
+		o.MaxInFlight = defaultMaxInFlight
+	}
+	if o.EvalPool == nil {
+		o.EvalPool = o.Pool
+	}
+	return &Service{pool: o.Pool, evalPool: o.EvalPool, rdb: o.Redis, log: o.Log, blockScore: o.BlockScore,
+		sem: make(chan struct{}, o.MaxInFlight), wr: wrpg.NewRepo(o.Pool)}
+}
+
+// BlockScore is the (customer, show) score at which new holds are refused.
+func (s *Service) BlockScore() int { return s.blockScore }
+
+// Score is the sum of the OPEN flags of (customer, show) in the last ScoreWindow: one index range scan of
+// risk_flag_score, the only read the checkout adds before the guard.
+func (s *Service) Score(ctx context.Context, customerID, showID string) (int, error) {
+	var n int
+	err := s.pool.QueryRow(ctx, `SELECT coalesce(sum(score), 0)::int FROM risk_flag
+      WHERE customer_id = $1 AND show_id = $2 AND status = 'OPEN' AND created_at > now() - $3::interval`,
+		customerID, showID, fmt.Sprintf("%d seconds", int(ScoreWindow.Seconds()))).Scan(&n)
+	return n, err
+}
+
+// Blocked: Score reached BlockScore.
+func (s *Service) Blocked(ctx context.Context, customerID, showID string) (bool, int, error) {
+	n, err := s.Score(ctx, customerID, showID)
+	if err != nil {
+		return false, 0, err
+	}
+	return Blocked(n, s.blockScore), n, nil
+}
+
+// Record writes the hits as OPEN flags of (customer, show). A rule already OPEN for the pair within
+// ScoreWindow is not written again (repeats do not stack the score: one rule counts once). It returns the
+// number of flags written.
+func (s *Service) Record(ctx context.Context, customerID, showID string, orderID *string, hits []Hit) (int, error) {
+	n := 0
+	for _, h := range hits {
+		details, err := json.Marshal(h.Details)
+		if err != nil {
+			return n, err
+		}
+		tag, err := s.evalPool.Exec(ctx, `INSERT INTO risk_flag (customer_id, show_id, order_id, rule, score, details)
+          SELECT $1, $2, $3, $4, $5, $6
+           WHERE NOT EXISTS (SELECT 1 FROM risk_flag WHERE customer_id = $1 AND show_id = $2 AND status = 'OPEN'
+                               AND created_at > now() - $7::interval AND rule = $4)`,
+			customerID, showID, orderID, string(h.Rule), h.Score, details, fmt.Sprintf("%d seconds", int(ScoreWindow.Seconds())))
+		if pgerr.Code(err) == "23503" { // an unknown show / customer (e.g. a bogus showId with a failed token)
+			continue
+		}
+		if err != nil {
+			return n, err
+		}
+		if tag.RowsAffected() == 1 {
+			n++
+			s.log.Info("risk flag", "rule", h.Rule, "score", h.Score, "customerId", customerID, "showId", showID)
+		}
+	}
+	return n, nil
+}
+
+// Go runs fn in the background (see EvalDropped). Never blocks the caller.
+func (s *Service) Go(ctx context.Context, what string, fn func(ctx context.Context) error) {
+	select {
+	case s.sem <- struct{}{}:
+	default:
+		EvalDropped.Add(1)
+		s.log.Warn("risk: evaluation dropped (too many in flight)", "what", what)
+		return
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer func() { <-s.sem }()
+		defer func() {
+			if r := recover(); r != nil {
+				EvalFailed.Add(1)
+				s.log.Error("risk: evaluation panicked", "what", what, "panic", fmt.Sprint(r))
+			}
+		}()
+		c, cancel := context.WithTimeout(context.WithoutCancel(ctx), evalTimeout)
+		defer cancel()
+		if err := fn(c); err != nil {
+			EvalFailed.Add(1)
+			s.log.Warn("risk: evaluation failed", "what", what, "err", err.Error())
+		}
+	}()
+}
+
+// Wait waits for the background evaluations started so far (tests, shutdown).
+func (s *Service) Wait() { s.wg.Wait() }
+
+// CheckoutInput is a created order for the checkout rules.
+type CheckoutInput struct {
+	OrderID, CustomerID, ShowID string
+	CreatedAt                   time.Time
+	AdmissionIssuedAt           *time.Time
+	Items                       []OrderLine
+	IP, DeviceHash              *string
+}
+
+// AfterCreate evaluates the checkout rules in the background.
+func (s *Service) AfterCreate(ctx context.Context, in CheckoutInput) {
+	s.Go(ctx, "checkout", func(c context.Context) error {
+		_, err := s.EvaluateCheckout(c, in)
+		return err
+	})
+}
+
+// EvaluateCheckout records the order's IP / device, counts the fan-out, runs the rules and writes the flags.
+func (s *Service) EvaluateCheckout(ctx context.Context, in CheckoutInput) ([]Hit, error) {
+	if _, err := s.evalPool.Exec(ctx, `INSERT INTO risk_checkout_event (order_id, customer_id, show_id, ip, device_hash, created_at)
+      VALUES ($1, $2, $3, $4::inet, $5, $6) ON CONFLICT (order_id) DO NOTHING`,
+		in.OrderID, in.CustomerID, in.ShowID, in.IP, in.DeviceHash, in.CreatedAt); err != nil {
+		return nil, err
+	}
+	var recent CheckoutRecent
+	if in.IP != nil {
+		if err := s.evalPool.QueryRow(ctx, `SELECT count(DISTINCT customer_id)::int FROM risk_checkout_event
+          WHERE show_id = $1 AND ip = $2::inet AND created_at > $3 AND created_at <= $4`,
+			in.ShowID, *in.IP, in.CreatedAt.Add(-IPWindow), in.CreatedAt).Scan(&recent.IPCustomers); err != nil {
+			return nil, err
+		}
+	}
+	if in.DeviceHash != nil {
+		if err := s.evalPool.QueryRow(ctx, `SELECT count(DISTINCT customer_id)::int FROM risk_checkout_event
+          WHERE show_id = $1 AND device_hash = $2 AND created_at > $3 AND created_at <= $4`,
+			in.ShowID, *in.DeviceHash, in.CreatedAt.Add(-DeviceWindow), in.CreatedAt).Scan(&recent.DeviceCustomers); err != nil {
+			return nil, err
+		}
+	}
+	ev := CheckoutEvent{CreatedAt: in.CreatedAt, AdmissionIssuedAt: in.AdmissionIssuedAt, Items: in.Items, IP: in.IP, DeviceHash: in.DeviceHash}
+	if len(in.Items) >= typeSweepMinTypes {
+		rows, err := s.evalPool.Query(ctx, `SELECT id::text FROM ticket_type WHERE show_id = $1 AND mode = 'GA' AND status = 'ACTIVE'
+          AND sale_starts_at <= $2 AND sale_ends_at > $2`, in.ShowID, in.CreatedAt)
+		if err != nil {
+			return nil, err
+		}
+		if ev.OnSaleTypes, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
+			return nil, err
+		}
+	}
+	hits := EvaluateCheckout(ev, recent)
+	if len(hits) == 0 {
+		return hits, nil
+	}
+	oid := in.OrderID
+	_, err := s.Record(ctx, in.CustomerID, in.ShowID, &oid, hits)
+	return hits, err
+}
+
+// AfterPaid evaluates PAYMENT_FANOUT for an order that just became PAID, in the background.
+func (s *Service) AfterPaid(ctx context.Context, orderID string) {
+	s.Go(ctx, "payment", func(c context.Context) error {
+		_, err := s.EvaluatePaid(c, orderID)
+		return err
+	})
+}
+
+// EvaluatePaid: the order's paying attempt fingerprint, and how many customers paid the show with it.
+func (s *Service) EvaluatePaid(ctx context.Context, orderID string) ([]Hit, error) {
+	var customerID, showID string
+	var fp *string
+	err := s.evalPool.QueryRow(ctx, `SELECT o.customer_id::text, o.show_id::text, a.payer_fingerprint
+      FROM orders o JOIN payment_attempt a ON a.id = o.paid_attempt_id WHERE o.id = $1`, orderID).Scan(&customerID, &showID, &fp)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return []Hit{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if fp == nil || !PayerSpecific(*fp) {
+		return []Hit{}, nil
+	}
+	var customers int
+	if err := s.evalPool.QueryRow(ctx, `SELECT count(DISTINCT o.customer_id)::int FROM payment_attempt a
+      JOIN orders o ON o.id = a.order_id AND o.paid_attempt_id = a.id
+      WHERE a.payer_fingerprint = $1 AND a.status = 'SUCCEEDED' AND o.show_id = $2`, *fp, showID).Scan(&customers); err != nil {
+		return nil, err
+	}
+	hits := EvaluatePayment(*fp, customers)
+	if len(hits) == 0 {
+		return hits, nil
+	}
+	_, err = s.Record(ctx, customerID, showID, &orderID, hits)
+	return hits, err
+}
+
+// TurnstileFailed records TURNSTILE_LOWSCORE for a checkout whose token was missing or invalid, in the
+// background.
+func (s *Service) TurnstileFailed(ctx context.Context, customerID, showID, reason, mode string) {
+	s.Go(ctx, "turnstile", func(c context.Context) error {
+		_, err := s.Record(c, customerID, showID, nil, []Hit{TurnstileFailed(reason, mode)})
+		return err
+	})
+}
+
+// ---------- backoffice ----------
+
+// FlagView is one flag in the backoffice list. CustomerScore: the (customer, show) score now (OPEN flags of
+// the last 24 h); Blocked: it refuses new holds.
+type FlagView struct {
+	ID            string         `json:"id"`
+	CustomerID    string         `json:"customerId"`
+	CustomerName  *string        `json:"customerName"`
+	CustomerEmail *string        `json:"customerEmail"`
+	CustomerState string         `json:"customerStatus"`
+	ShowID        string         `json:"showId"`
+	OrderID       *string        `json:"orderId"`
+	Rule          string         `json:"rule"`
+	Score         int            `json:"score"`
+	Details       map[string]any `json:"details"`
+	Status        string         `json:"status"`
+	CreatedAt     time.Time      `json:"createdAt"`
+	ResolvedAt    *time.Time     `json:"resolvedAt"`
+	ResolvedBy    *string        `json:"resolvedBy"`
+	CustomerScore int            `json:"customerScore"`
+	Blocked       bool           `json:"blocked"`
+}
+
+const flagCols = `f.id::text, f.customer_id::text, c.full_name, c.email::text, c.status::text, f.show_id::text, f.order_id::text,
+  f.rule, f.score, f.details, f.status, f.created_at, f.resolved_at, f.resolved_by::text,
+  (SELECT coalesce(sum(g.score), 0)::int FROM risk_flag g WHERE g.customer_id = f.customer_id AND g.show_id = f.show_id
+     AND g.status = 'OPEN' AND g.created_at > now() - interval '24 hours')`
+
+func (s *Service) scanFlag(row pgx.Row) (FlagView, error) {
+	var v FlagView
+	err := row.Scan(&v.ID, &v.CustomerID, &v.CustomerName, &v.CustomerEmail, &v.CustomerState, &v.ShowID, &v.OrderID,
+		&v.Rule, &v.Score, &v.Details, &v.Status, &v.CreatedAt, &v.ResolvedAt, &v.ResolvedBy, &v.CustomerScore)
+	v.Blocked = Blocked(v.CustomerScore, s.blockScore)
+	if v.Details == nil {
+		v.Details = map[string]any{}
+	}
+	return v, err
+}
+
+// MaxList bounds one backoffice listing.
+const MaxList = 500
+
+// List: flags newest first, optionally of one show and / or one status.
+func (s *Service) List(ctx context.Context, showID, status string) ([]FlagView, error) {
+	var conds []string
+	var args []any
+	if showID != "" {
+		args = append(args, showID)
+		conds = append(conds, fmt.Sprintf("f.show_id = $%d", len(args)))
+	}
+	if status != "" {
+		args = append(args, status)
+		conds = append(conds, fmt.Sprintf("f.status = $%d", len(args)))
+	}
+	where := ""
+	if len(conds) > 0 {
+		where = "WHERE " + strings.Join(conds, " AND ")
+	}
+	rows, err := s.pool.Query(ctx, `SELECT `+flagCols+` FROM risk_flag f JOIN customer c ON c.id = f.customer_id `+where+
+		fmt.Sprintf(` ORDER BY f.created_at DESC, f.id LIMIT %d`, MaxList), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []FlagView{}
+	for rows.Next() {
+		v, err := s.scanFlag(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+func (s *Service) get(ctx context.Context, q wrpg.Querier, id string) (FlagView, error) {
+	v, err := s.scanFlag(q.QueryRow(ctx, `SELECT `+flagCols+` FROM risk_flag f JOIN customer c ON c.id = f.customer_id WHERE f.id = $1`, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return v, ErrNotFound
+	}
+	return v, err
+}
+
+// lockOpen locks an OPEN flag; it returns its customer.
+func lockOpen(ctx context.Context, q wrpg.Querier, id string) (customerID, showID string, err error) {
+	var status string
+	err = q.QueryRow(ctx, `SELECT customer_id::text, show_id::text, status FROM risk_flag WHERE id = $1 FOR UPDATE`, id).
+		Scan(&customerID, &showID, &status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", ErrNotFound
+	}
+	if err != nil {
+		return "", "", err
+	}
+	if status != StatusOpen {
+		return "", "", ErrNotOpen
+	}
+	return customerID, showID, nil
+}
+
+// Dismiss: staff decided the flag is a human (audited RISK_FLAG_DISMISS); it no longer counts.
+func (s *Service) Dismiss(ctx context.Context, id, staffID, reason string) (FlagView, error) {
+	err := s.wr.Tx(ctx, func(q wrpg.Querier) error {
+		cid, show, err := lockOpen(ctx, q, id)
+		if err != nil {
+			return err
+		}
+		if _, err := q.Exec(ctx, `UPDATE risk_flag SET status = 'DISMISSED', resolved_at = now(), resolved_by = $2 WHERE id = $1`,
+			id, staffID); err != nil {
+			return err
+		}
+		return s.wr.Audit(ctx, staffID, "RISK_FLAG_DISMISS", id, map[string]any{"customerId": cid, "showId": show, "reason": reason}, q)
+	})
+	if err != nil {
+		return FlagView{}, err
+	}
+	return s.get(ctx, s.pool, id)
+}
+
+// Action blocks the flag's customer with the admin block flow (the same PG lock + identity session revocation
+// + CUSTOMER_BLOCK audit as POST /admin/v1/waiting-room/customers/{cid}/block, then the blocklist marker) and
+// marks the flag ACTIONED (audited RISK_FLAG_ACTION). The live waiting-room revocation step of that flow runs
+// in the queue process; here the marker already refuses the customer at the api (BuyerAuth) and at join.
+// Paid orders are left to staff (05 §6.5).
+func (s *Service) Action(ctx context.Context, id, staffID, reason string) (FlagView, error) {
+	var cid string
+	err := s.wr.Tx(ctx, func(q wrpg.Querier) error {
+		c, show, err := lockOpen(ctx, q, id)
+		if err != nil {
+			return err
+		}
+		cid = c
+		prev, found, err := s.wr.LockCustomer(ctx, q, cid)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return ErrCustomerGone
+		}
+		if reason == "" {
+			reason = "risk flag " + id
+		}
+		if err := s.wr.Audit(ctx, staffID, "CUSTOMER_BLOCK", cid, map[string]any{"reason": reason, "previousStatus": prev,
+			"riskFlagId": id}, q); err != nil {
+			return err
+		}
+		if _, err := q.Exec(ctx, `UPDATE risk_flag SET status = 'ACTIONED', resolved_at = now(), resolved_by = $2 WHERE id = $1`,
+			id, staffID); err != nil {
+			return err
+		}
+		return s.wr.Audit(ctx, staffID, "RISK_FLAG_ACTION", id, map[string]any{"customerId": cid, "showId": show, "reason": reason}, q)
+	})
+	if err != nil {
+		return FlagView{}, err
+	}
+	if s.rdb != nil {
+		if err := blocklist.Mark(ctx, s.rdb, cid); err != nil {
+			// PG is the source of truth: the blocklist refresh (≤ 2 s) applies the block without the marker
+			s.log.Warn("risk: blocklist marker not written", "customerId", cid, "err", err.Error())
+		}
+	}
+	s.log.Warn("customer blocked from a risk flag", "customerId", cid, "flagId", id, "staffId", staffID)
+	return s.get(ctx, s.pool, id)
+}

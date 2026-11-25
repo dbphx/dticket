@@ -74,6 +74,17 @@ type Config struct {
 	MediaEnabled        bool
 	MediaDisabledReason string
 
+	// Checkout anti-bot (07 §8.1, internal/orders antibot.go, internal/risk). CheckoutTurnstile:
+	// CHECKOUT_TURNSTILE off | log | enforce (off only in a dev environment, its default there; enforce is the
+	// default elsewhere). TurnstileMode: TURNSTILE_MODE mock | real, the queue's variable (mock only in a dev
+	// environment, its default there; mock accepts the token "pass"). TurnstileSecret: TURNSTILE_SECRET,
+	// required for real unless CheckoutTurnstile is off. RiskBlockScore: RISK_BLOCK_SCORE ≥ 1 (default 80),
+	// the (customer, show) score at which new holds are refused.
+	CheckoutTurnstile string
+	TurnstileMode     string
+	TurnstileSecret   string
+	RiskBlockScore    int
+
 	LogLevel string // LOG_LEVEL
 	AppEnv   string // APP_ENV
 	// DevEnv: APP_ENV is development or test (and NODE_ENV is not production). Only then are the dev
@@ -222,8 +233,56 @@ func LoadConfig(env map[string]string) (Config, error) {
 		c.Kid = "dticket-identity-1"
 	}
 	c.LogLevel = get("LOG_LEVEL")
+	if err := loadAntiBot(&c, get); err != nil {
+		return Config{}, err
+	}
 	loadMedia(&c, get)
 	return c, nil
+}
+
+// loadAntiBot reads the checkout anti-bot settings (see Config.CheckoutTurnstile). Uses c.DevEnv.
+func loadAntiBot(c *Config, get func(...string) string) error {
+	switch c.CheckoutTurnstile = strings.ToLower(get("CHECKOUT_TURNSTILE")); c.CheckoutTurnstile {
+	case "":
+		c.CheckoutTurnstile = "enforce"
+		if c.DevEnv {
+			c.CheckoutTurnstile = "off"
+		}
+	case "off":
+		if !c.DevEnv {
+			return fmt.Errorf("CHECKOUT_TURNSTILE=off is only accepted with APP_ENV=development or test (APP_ENV=%q); use log to stop enforcing", c.AppEnv)
+		}
+	case "log", "enforce":
+	default:
+		return fmt.Errorf("CHECKOUT_TURNSTILE: unknown %q (off | log | enforce)", c.CheckoutTurnstile)
+	}
+	switch c.TurnstileMode = strings.ToLower(get("TURNSTILE_MODE")); c.TurnstileMode {
+	case "":
+		c.TurnstileMode = "real"
+		if c.DevEnv {
+			c.TurnstileMode = "mock"
+		}
+	case "mock":
+		if !c.DevEnv {
+			return fmt.Errorf("TURNSTILE_MODE=mock is only accepted with APP_ENV=development or test (APP_ENV=%q)", c.AppEnv)
+		}
+	case "real":
+	default:
+		return fmt.Errorf("TURNSTILE_MODE: unknown %q (mock | real)", c.TurnstileMode)
+	}
+	c.TurnstileSecret = get("TURNSTILE_SECRET")
+	if c.TurnstileMode == "real" && c.CheckoutTurnstile != "off" && c.TurnstileSecret == "" {
+		return fmt.Errorf("TURNSTILE_SECRET is required when TURNSTILE_MODE=real and CHECKOUT_TURNSTILE=%s", c.CheckoutTurnstile)
+	}
+	c.RiskBlockScore = 80
+	if v := get("RISK_BLOCK_SCORE"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			return fmt.Errorf("RISK_BLOCK_SCORE: %q must be an integer >= 1", v)
+		}
+		c.RiskBlockScore = n
+	}
+	return nil
 }
 
 // loadMedia reads the S3 / CDN settings; it never fails (see Config.MediaEnabled).

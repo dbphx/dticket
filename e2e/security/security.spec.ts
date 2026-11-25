@@ -204,7 +204,9 @@ test('SEC-06 admin revokes a customer: admission refused at the guard within the
     tries.push({ dt: Date.now() - tr, status: r.status, code: errCode(r) });
     if (errCode(r) === 'ADMISSION_INVALID') break;
     if (Date.now() - tr > 5_000) break;
-    await sleep(100);
+    // 300 ms, not faster: POST /v1/me/orders is limited to 10/min per customer (07 §8.1, RATE_LIMITED before
+    // the guard); 1 + ~5 polls + 3 below stay under it and still see the 1 s revocation cache expire
+    await sleep(300);
   }
   console.log(`[SEC-06] revoke answered in ${tRevoked - tr} ms; guard attempts: ${JSON.stringify(tries)}`);
   const first = tries.find((t) => t.code === 'ADMISSION_INVALID');

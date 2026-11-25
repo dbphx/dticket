@@ -527,7 +527,7 @@ Phân quyền: RBAC ở `/v1/admin/*` bằng guard NestJS khai báo permission t
 ### 6.5 Chống bot / phe vé
 | Biện pháp | Áp dụng |
 |---|---|
-| Cloudflare Turnstile | join phòng chờ, gửi OTP, giữ chỗ (token server-verify, một lần dùng) |
+| Cloudflare Turnstile | join phòng chờ, gửi OTP, giữ chỗ (token server-verify, một lần dùng; checkout: 07 §8.1) |
 | Giới hạn mua | theo đơn (≤ 10), theo tài khoản/suất, theo SĐT/suất — cấu hình ở `01`/`02`; NFR: kiểm ở server trong cùng transaction tạo hold |
 | Xác minh SĐT | bắt buộc trước khi join phòng chờ với suất gắn cờ "high demand"; một SĐT ↔ một tài khoản; chặn đầu số ảo/OTP-farm theo danh sách |
 | Velocity rules (worker, gần realtime) | > N tài khoản cùng `device_id`/IP/24h; nhiều đơn cùng thông tin thanh toán do cổng trả (mã ngân hàng + 4 số cuối nếu có); email dùng một lần (danh sách domain) → gắn cờ, chặn mua hoặc yêu cầu xác minh thêm, **không** tự huỷ đơn đã trả tiền (admin review) |

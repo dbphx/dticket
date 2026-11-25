@@ -26,6 +26,7 @@ import (
 	"github.com/dticket/backend/internal/idempotency"
 	"github.com/dticket/backend/internal/inventory"
 	"github.com/dticket/backend/internal/pgerr"
+	"github.com/dticket/backend/internal/ratelimit"
 )
 
 // IPNSignatureInvalid counts callbacks refused for their signature: the metric ipn_signature_invalid_total
@@ -50,7 +51,7 @@ const (
 
 // Module mounts the payment routes (api.Module):
 //
-//	POST     /v1/me/orders/{id}/payments   BuyerAuth → idempotency lookup → Begin → create attempt (07 §3.2)
+//	POST     /v1/me/orders/{id}/payments   BuyerAuth → rate limit (10/min) → idempotency lookup → Begin → create attempt (07 §3.2)
 //	GET|POST /v1/payments/{provider}/ipn   no auth: the gateway's signature (02 §9.2)
 //	GET      /v1/payments/{provider}/return verify + Apply, then 302 to /payment-result?orderId=…
 //	GET      /v1/payments/mock/pay         the mock gateway's page (only when MOCK is enabled: dev / test)
@@ -58,6 +59,7 @@ type Module struct {
 	svc      *Service
 	auth     *api.BuyerAuth
 	clientIP func(*http.Request) string
+	limiter  *ratelimit.Limiter
 }
 
 var _ api.Module = (*Module)(nil)
@@ -74,6 +76,12 @@ func (m *Module) WithClientIP(f func(*http.Request) string) *Module {
 	if f != nil {
 		m.clientIP = f
 	}
+	return m
+}
+
+// WithRateLimit limits POST /v1/me/orders/{id}/payments to 10/min per customer (07 §8.1; 429 RATE_LIMITED).
+func (m *Module) WithRateLimit(l *ratelimit.Limiter) *Module {
+	m.limiter = l
 	return m
 }
 
@@ -94,7 +102,11 @@ func (m *Module) Mount(r chi.Router) {
 	}
 	lookup := idempotency.LookupMiddleware(m.svc.idem, scope)
 	begin := idempotency.BeginMiddleware(m.svc.idem)
-	r.With(m.auth.Middleware, lookup, begin).Post("/v1/me/orders/{id}/payments", m.create)
+	limit := func(next http.Handler) http.Handler { return next }
+	if m.limiter != nil {
+		limit = m.limiter.Middleware(ratelimit.PaymentCreate, func(r *http.Request) string { return api.CustomerID(r.Context()) })
+	}
+	r.With(m.auth.Middleware, limit, lookup, begin).Post("/v1/me/orders/{id}/payments", m.create)
 	r.Get("/v1/payments/{provider}/ipn", m.ipn)
 	r.Post("/v1/payments/{provider}/ipn", m.ipn)
 	r.Get("/v1/payments/{provider}/return", m.ret)

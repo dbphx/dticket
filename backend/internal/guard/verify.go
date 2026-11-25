@@ -35,6 +35,9 @@ type VerifiedAdmission struct {
 	Ep  int64
 	Seq *int64
 	Exp int64
+	// IssuedAt is the iat claim (fractional seconds kept); zero when absent. The checkout rules time the
+	// order against it (risk SUPERHUMAN_CHECKOUT).
+	IssuedAt time.Time
 }
 
 // ExtractToken: §7.9 step 2: X-Admission-Token first, then the dt_wr cookie ("" = none).
@@ -183,6 +186,9 @@ func admissionOf(c jwt.MapClaims) (VerifiedAdmission, error) {
 	if s, ok := c["seq"].(float64); ok {
 		n := int64(s)
 		a.Seq = &n
+	}
+	if iat, ok := c["iat"].(float64); ok && !math.IsInf(iat, 0) && !math.IsNaN(iat) && iat > 0 {
+		a.IssuedAt = time.UnixMilli(int64(math.Round(iat * 1000)))
 	}
 	return a, nil
 }

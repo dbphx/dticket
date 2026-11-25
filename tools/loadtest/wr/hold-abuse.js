@@ -10,6 +10,9 @@
 //   - real (19 of 20): one order; 50 % of them a second one 3–6 s later (≈ 1.5 holds per admission,
 //     05 §5.1). INVENTORY_BUSY (503) → retry after Retry-After (1 s), at most 5 times.
 //   - bot (every 20th customer): POST /v1/me/orders every BOT_INTERVAL_MS (100) for BOT_S (30) seconds.
+//     Since 07 §8.1 a bot also meets the per-customer limit (10 orders/min, then 429 RATE_LIMITED before the
+//     guard): its burst is spent in about a second, then one try per 6 s; with the 3 s hold spacing it still
+//     reaches about holdBudget (6) holds within BOT_S, so valve 2 sees a similar hold demand, from fewer requests.
 // Session: rate RATE (100), holdRate HOLD_RATE (150), holdBudget 6. Real demand ≈ 1.5 × 95 + 6 × 5
 // ≈ 172 holds/s > holdRate, so valve 2 has to clamp.
 import { sleep } from 'k6';

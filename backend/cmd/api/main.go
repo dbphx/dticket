@@ -35,6 +35,9 @@ import (
 	"github.com/dticket/backend/internal/payments"
 	"github.com/dticket/backend/internal/platform"
 	"github.com/dticket/backend/internal/platform/proxyaddr"
+	"github.com/dticket/backend/internal/platform/reqinfo"
+	"github.com/dticket/backend/internal/ratelimit"
+	"github.com/dticket/backend/internal/risk"
 	"github.com/dticket/backend/internal/wr/apihealth"
 )
 
@@ -172,6 +175,11 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	providers := paymentProviders(cfg)
 	runner := jobs.NewRunner(wpool, log)
 	payWorker := payments.NewService(wpool, log, providers...)
+	// checkout anti-bot (07 §8.1): flags and score (risk), one service per pool; evaluations run async after
+	// commit and are drained at shutdown
+	workerRisk := risk.NewService(risk.Options{Pool: wpool, Redis: irdb, Log: log, BlockScore: cfg.RiskBlockScore})
+	defer workerRisk.Wait()
+	payWorker.Risk = workerRisk // PAYMENT_FANOUT when the query worker makes an order PAID
 	// payment.query, refund.execute, payments.reconcile (daily after 03:00 ICT), inventory.invariants (hourly)
 	payWorker.Register(runner)
 	orderWorker := orders.NewService(wpool, log)
@@ -203,17 +211,35 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	go func() { _ = runner.Run(wctx); close(workersDone) }()
 	defer func() { stopWorkers(); <-workersDone }()
 
+	riskSvc := risk.NewService(risk.Options{Pool: pool, EvalPool: wpool, Redis: irdb, Log: log, BlockScore: cfg.RiskBlockScore})
+	defer riskSvc.Wait()
+	// per-customer rate limits on the identity Redis client (no command retry: the bucket script is not
+	// idempotent; short timeouts: the limiter fails open)
+	limiter := ratelimit.New(irdb, log)
+	clientIP := func(r *http.Request) *string { return reqinfo.ClientIP(r, tp, false) }
+	antiBot := orders.AntiBot{Turnstile: orders.TurnstileMode(cfg.CheckoutTurnstile), Risk: riskSvc, Limiter: limiter, ClientIP: clientIP}
+	if antiBot.Turnstile != orders.TurnstileOff {
+		if cfg.TurnstileMode == "mock" {
+			antiBot.Verifier = adapters.MockTurnstileVerifier{}
+		} else {
+			antiBot.Verifier = adapters.NewRealTurnstileVerifier(cfg.TurnstileSecret, nil)
+		}
+	}
+	log.Info("checkout anti-bot", "turnstile", cfg.CheckoutTurnstile, "verifier", cfg.TurnstileMode, "riskBlockScore", cfg.RiskBlockScore)
+
 	paySvc := payments.NewService(pool, log, providers...)
+	paySvc.Risk = riskSvc
 	orderSvc := orders.NewService(pool, log)
 	orderSvc.Payments = paySvc
-	admin := catalogadmin.New(catalogadmin.NewRepo(pool).WithMediaBase(cfg.MediaPublicBaseURL), staffAuth(cfg.StaffAuthMode), log)
+	admin := catalogadmin.New(catalogadmin.NewRepo(pool).WithMediaBase(cfg.MediaPublicBaseURL), staffAuth(cfg.StaffAuthMode), log).
+		WithRisk(riskSvc)
 	if store != nil {
 		admin.WithMedia(media.NewService(pool, store, cfg.MediaPublicBaseURL, log))
 	}
 	h := api.NewServer(api.Deps{Pool: pool, Redis: rdb, Log: log, Identity: id,
 		Catalog:  catalog.New(catalog.NewRepo(pool).WithMediaBase(cfg.MediaPublicBaseURL), log),
-		Orders:   orders.New(orderSvc, auth, g).WithHealth(health),
-		Payments: payments.New(paySvc, auth).WithClientIP(tp.RequestIP),
+		Orders:   orders.New(orderSvc, auth, g).WithHealth(health).WithAntiBot(antiBot),
+		Payments: payments.New(paySvc, auth).WithClientIP(tp.RequestIP).WithRateLimit(limiter),
 		// staff event management; mock staff auth (X-Dev-Staff) only in dev (LoadConfig), real = 401 until spec 04
 		Admin: admin})
 	if ln == nil {

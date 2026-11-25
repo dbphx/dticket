@@ -82,11 +82,18 @@ func (e Entry) hash() ([]byte, error) {
 // written) and re-encoded, which sorts object keys and drops insignificant whitespace; anything else
 // (empty, not JSON, trailing data) hashes the raw bytes.
 func HashBody(body []byte) string {
-	sum := sha256.Sum256(canonical(body))
+	return HashBodyIgnoring(body)
+}
+
+// HashBodyIgnoring is HashBody without the named top-level fields of a JSON object body: fields that change
+// on every retry of the same intent (a single-use Turnstile token) must not turn a retry into
+// IDEMPOTENCY_KEY_REUSED.
+func HashBodyIgnoring(body []byte, ignore ...string) string {
+	sum := sha256.Sum256(canonical(body, ignore...))
 	return hex.EncodeToString(sum[:])
 }
 
-func canonical(body []byte) []byte {
+func canonical(body []byte, ignore ...string) []byte {
 	if len(bytes.TrimSpace(body)) == 0 {
 		return body
 	}
@@ -98,6 +105,11 @@ func canonical(body []byte) []byte {
 	}
 	if _, err := dec.Token(); err != io.EOF {
 		return body
+	}
+	if obj, ok := v.(map[string]any); ok {
+		for _, k := range ignore {
+			delete(obj, k)
+		}
 	}
 	out, err := json.Marshal(v)
 	if err != nil {

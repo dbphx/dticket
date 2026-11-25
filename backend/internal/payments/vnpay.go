@@ -187,6 +187,10 @@ func (v *VNPay) VerifyCallback(q url.Values) (VerifiedResult, error) {
 		r.PayerFingerprint = bc
 		if ct := q.Get("vnp_CardType"); ct != "" {
 			r.PayerFingerprint += "/" + ct
+			// a masked card number, when VNPay sends one (signed with the rest): bank/type/card names one payer
+			if cn := q.Get("vnp_CardNumber"); cn != "" && len(cn) <= 32 {
+				r.PayerFingerprint += "/" + cn
+			}
 		}
 	}
 	return r, nil

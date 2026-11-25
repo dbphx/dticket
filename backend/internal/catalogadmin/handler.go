@@ -29,6 +29,7 @@ import (
 
 	"github.com/dticket/backend/internal/api"
 	"github.com/dticket/backend/internal/media"
+	"github.com/dticket/backend/internal/risk"
 	"github.com/dticket/backend/internal/wr/adapters"
 )
 
@@ -37,6 +38,7 @@ type Module struct {
 	staff adapters.StaffAuth
 	log   *slog.Logger
 	media *media.Service // nil: the /v1/admin/media routes answer 503 MEDIA_UNAVAILABLE
+	risk  *risk.Service  // nil: no /v1/admin/risk-flags routes (risk.go)
 }
 
 var _ api.Module = (*Module)(nil)
@@ -197,6 +199,8 @@ func (m *Module) Mount(r chi.Router) {
 	r.Post("/v1/admin/media/presign", m.route(true, m.presignMedia))
 	r.Post("/v1/admin/media/{id}/complete", m.route(true, m.completeMedia))
 	r.Get("/v1/admin/media/{id}", m.route(false, m.getMedia))
+	// checkout risk flags (risk.go, 07 §8.1)
+	m.mountRisk(r)
 }
 
 func pathID(r *http.Request, notFound *apiErr) (string, error) {

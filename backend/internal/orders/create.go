@@ -43,6 +43,8 @@ type createReq struct {
 		Qty          int    `json:"qty"`
 	} `json:"items"`
 	Seats []string `json:"seats"`
+	// TurnstileToken is checked before the guard (antibot.go); accepted here so the strict decode passes.
+	TurnstileToken string `json:"turnstileToken"`
 }
 
 func parseCreate(r *http.Request) (createReq, error) {
@@ -66,6 +68,9 @@ func parseCreate(r *http.Request) (createReq, error) {
 		if it.Qty < 1 || it.Qty > maxQty {
 			return in, validation("qty must be between 1 and 50.", map[string]any{"field": fmt.Sprintf("items[%d].qty", i), "min": 1, "max": maxQty})
 		}
+	}
+	if len(in.TurnstileToken) > MaxTurnstileToken {
+		return in, validation("turnstileToken is too long.", map[string]any{"field": "turnstileToken", "maxLength": MaxTurnstileToken})
 	}
 	if len(in.Seats) > maxSeats {
 		return in, validation("Too many seats.", map[string]any{"field": "seats", "max": maxSeats})
@@ -127,6 +132,14 @@ func (m *Module) create(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		m.svc.renderErr(w, err)
 		return
+	}
+	if status == http.StatusCreated {
+		var v struct {
+			OrderID string `json:"orderId"`
+		}
+		if json.Unmarshal(body, &v) == nil && v.OrderID != "" {
+			m.afterCreate(r, v.OrderID, in)
+		}
 	}
 	writeCompleted(w, status, body)
 }

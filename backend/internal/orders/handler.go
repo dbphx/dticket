@@ -22,6 +22,7 @@ import (
 	"github.com/dticket/backend/internal/api"
 	"github.com/dticket/backend/internal/guard"
 	"github.com/dticket/backend/internal/idempotency"
+	"github.com/dticket/backend/internal/ratelimit"
 	"github.com/dticket/backend/internal/wr/apihealth"
 )
 
@@ -60,6 +61,7 @@ type Module struct {
 	auth   *api.BuyerAuth
 	guard  *guard.Guard
 	health *apihealth.Recorder
+	ab     AntiBot
 }
 
 var _ api.Module = (*Module)(nil)
@@ -70,7 +72,7 @@ func New(svc *Service, auth *api.BuyerAuth, g *guard.Guard) *Module {
 	if svc == nil || auth == nil || g == nil {
 		panic("orders.New: service, buyer auth and guard are required")
 	}
-	return &Module{svc: svc, auth: auth, guard: g}
+	return &Module{svc: svc, auth: auth, guard: g, ab: AntiBot{Turnstile: TurnstileOff, ClientIP: socketIP}}
 }
 
 // WithHealth records the create route's outcomes and latency for the brake (spec 06 §6.4, apihealth).
@@ -81,11 +83,12 @@ func (m *Module) WithHealth(rec *apihealth.Recorder) *Module {
 	return m
 }
 
-// Mount: 07 §3.1 order. Create: BuyerAuth → phone_verified claim (no DB read: an unverified buyer is
-// refused before the guard and spends no hold budget) → idempotency lookup (a replay is answered before
-// the guard and costs no hold budget) → guard → phone_verified in the customer row (authoritative) →
-// idempotency Begin → handler. Cancel: BuyerAuth → lookup →
-// Begin → handler. GET: BuyerAuth only.
+// Mount: 07 §3.1 order. Create: BuyerAuth → rate limit (10/min per customer) → phone_verified claim (no DB
+// read: an unverified buyer is refused before the guard and spends no hold budget) → idempotency lookup (a
+// replay is answered before the guard and costs no hold budget, and needs no new Turnstile token: the
+// request hash ignores turnstileToken) → Turnstile (07 §8.1: a failed check spends no hold budget) → risk
+// score gate (one indexed read) → guard → phone_verified in the customer row (authoritative) → idempotency
+// Begin → handler. Cancel: BuyerAuth → lookup → Begin → handler. GET: BuyerAuth → rate limit (2/s).
 func (m *Module) Mount(r chi.Router) {
 	customerID := func(r *http.Request) string { return api.CustomerID(r.Context()) }
 	scope := func(r *http.Request) string {
@@ -95,15 +98,17 @@ func (m *Module) Mount(r chi.Router) {
 		return ""
 	}
 	lookup := idempotency.LookupMiddleware(m.svc.idem, scope)
+	createLookup := idempotency.LookupMiddlewareIgnoring(m.svc.idem, scope, "turnstileToken")
 	begin := idempotency.BeginMiddleware(m.svc.idem)
 
 	create := m.phoneVerified(begin(http.HandlerFunc(m.create)))
 	if m.health != nil {
 		create = m.health.Middleware(create)
 	}
-	r.With(m.auth.Middleware, phoneClaim, lookup, guard.Middleware(m.guard, customerID)).
+	r.With(m.auth.Middleware, m.rateLimit(ratelimit.OrderCreate), phoneClaim, createLookup, m.turnstile, m.riskGate,
+		guard.Middleware(m.guard, customerID)).
 		Method(http.MethodPost, "/v1/me/orders", create)
-	r.With(m.auth.Middleware).Get("/v1/me/orders/{id}", m.get)
+	r.With(m.auth.Middleware, m.rateLimit(ratelimit.OrderGet)).Get("/v1/me/orders/{id}", m.get)
 	r.With(m.auth.Middleware, lookup, begin).Post("/v1/me/orders/{id}/cancel", m.cancel)
 }
 

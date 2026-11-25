@@ -159,6 +159,7 @@ services:
       API_TASK_COUNT: "1"
       OTP_MODE: log
       TRUST_PROXY_HOPS: "1" # behind the web nginx
+      CHECKOUT_TURNSTILE: "off" # 07 §8.1: refused outside development / test; enforce once the web checkout sends a token
       # media (01 §1.6): the api talks to minio:9000; the browser PUTs to localhost:9000; covers on the fake CDN
       S3_ENDPOINT: minio:9000
       S3_PUBLIC_ENDPOINT: http://localhost:9000

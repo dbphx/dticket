@@ -152,3 +152,15 @@ func TestWriteReplay(t *testing.T) {
 	require.Equal(t, "application/json; charset=utf-8", rec.Header().Get("Content-Type"))
 	require.Equal(t, `{"id":"o1"}`, rec.Body.String())
 }
+
+func TestHashBodyIgnoring(t *testing.T) {
+	a := []byte(`{"showId":"s","items":[1],"turnstileToken":"t1"}`)
+	b := []byte(`{"items":[1],"showId":"s","turnstileToken":"t2"}`)
+	c := []byte(`{"showId":"s","items":[1]}`)
+	require.NotEqual(t, HashBody(a), HashBody(b))
+	require.Equal(t, HashBodyIgnoring(a, "turnstileToken"), HashBodyIgnoring(b, "turnstileToken"))
+	require.Equal(t, HashBodyIgnoring(a, "turnstileToken"), HashBody(c))
+	// only top-level fields; a real difference still differs
+	require.NotEqual(t, HashBodyIgnoring(a, "turnstileToken"), HashBodyIgnoring([]byte(`{"showId":"x","items":[1]}`), "turnstileToken"))
+	require.Equal(t, HashBody([]byte("not json")), HashBodyIgnoring([]byte("not json"), "turnstileToken"))
+}

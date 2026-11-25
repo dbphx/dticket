@@ -98,6 +98,9 @@ const MESSAGES: Record<string, string> = {
   MEDIA_TIMEOUT: 'Xử lý ảnh quá lâu, thử tải lại.',
   UPLOAD_FAILED: 'Kho ảnh từ chối tệp tải lên (link tải hết hạn hoặc tệp đã thay đổi), thử lại.',
   COVER_REQUIRED: 'Sự kiện đã xuất bản phải có ảnh bìa: chọn ảnh khác thay vì xoá.',
+  RISK_FLAG_NOT_FOUND: 'Không tìm thấy cờ.',
+  RISK_FLAG_NOT_OPEN: 'Cờ này đã được người khác xử lý.',
+  CUSTOMER_NOT_FOUND: 'Tài khoản khách không còn tồn tại.',
 };
 
 /** A Vietnamese explanation of an API (or network) error, with the details that matter. */

@@ -133,11 +133,17 @@ func (g *Guard) Check(ctx context.Context, r *http.Request, customerID string) e
 // CheckAdmission is Check that also returns the verified admission's jti ("" when the waiting room is OFF
 // and no token was checked).
 func (g *Guard) CheckAdmission(ctx context.Context, r *http.Request, customerID string) (string, error) {
-	jti, err := g.check(ctx, r, customerID)
+	a, err := g.checkVerified(ctx, r, customerID)
+	return a.Jti, err
+}
+
+// checkVerified is CheckAdmission returning the verified admission (zero when the waiting room is OFF).
+func (g *Guard) checkVerified(ctx context.Context, r *http.Request, customerID string) (VerifiedAdmission, error) {
+	a, err := g.check(ctx, r, customerID)
 	if err == nil {
-		return jti, nil
+		return a, nil
 	}
-	return "", g.classify(err)
+	return VerifiedAdmission{}, g.classify(err)
 }
 
 func (g *Guard) classify(err error) error {
@@ -155,33 +161,33 @@ func (g *Guard) classify(err error) error {
 	return busy()
 }
 
-func (g *Guard) check(ctx context.Context, r *http.Request, customerID string) (string, error) {
+func (g *Guard) check(ctx context.Context, r *http.Request, customerID string) (VerifiedAdmission, error) {
 	// 1. state
 	snap, err := g.State.Snapshot(ctx)
 	if err != nil {
-		return "", err
+		return VerifiedAdmission{}, err
 	}
 	if snap.State == core.StateOff {
-		return "", nil
+		return VerifiedAdmission{}, nil
 	}
 	// 2. token
 	token := ExtractToken(r)
 	if token == "" {
-		return "", core.NewWrError(core.ErrAdmissionRequired, map[string]any{
+		return VerifiedAdmission{}, core.NewWrError(core.ErrAdmissionRequired, map[string]any{
 			"queueUrl": "/waiting?return=" + encodeURIComponent(r.URL.RequestURI())})
 	}
 	// 3. verify
 	a, err := g.Verifier.Verify(ctx, token)
 	if err != nil {
-		return "", err
+		return VerifiedAdmission{}, err
 	}
 	if snap.Epoch == nil {
 		// neither Redis nor PG can name the session: cannot check ep → fail closed, transiently
 		g.log.Error("admission guard: no epoch known, refusing holds")
-		return "", busy()
+		return VerifiedAdmission{}, busy()
 	}
 	if a.Ep != *snap.Epoch || !strings.EqualFold(a.Sub, customerID) {
-		return "", core.NewWrError(core.ErrAdmissionInvalid, nil)
+		return VerifiedAdmission{}, core.NewWrError(core.ErrAdmissionInvalid, nil)
 	}
 	// 4. revocation: rv:/rvc: are only trusted when the state was read from a Redis that has not lost its
 	// data and is not RECOVERING (recovery restores revocations last, §9.1); otherwise PG is checked too
@@ -189,20 +195,20 @@ func (g *Guard) check(ctx context.Context, r *http.Request, customerID string) (
 	pgAuthoritative := snap.Source != SourceRedis || recovering
 	revoked, err := g.Revocations.IsRevoked(ctx, a.Jti, a.Sub, snap.SessionID, pgAuthoritative)
 	if errors.Is(err, ErrRevocationUnknown) {
-		return "", busy()
+		return VerifiedAdmission{}, busy()
 	}
 	if err != nil {
-		return "", err
+		return VerifiedAdmission{}, err
 	}
 	if revoked {
-		return "", core.NewWrError(core.ErrAdmissionInvalid, nil)
+		return VerifiedAdmission{}, core.NewWrError(core.ErrAdmissionInvalid, nil)
 	}
 	// 5–6. valve 2
 	if err := g.Valve.Check(ctx, a.Sub, a.Jti, HoldCheckOpts{
 		Limits: &HoldLimits{HoldBudget: snap.HoldBudget, HoldRate: snap.HoldRate}, Recovering: recovering}); err != nil {
-		return "", err
+		return VerifiedAdmission{}, err
 	}
-	return a.Jti, nil
+	return a, nil
 }
 
 type admissionKey struct{}
@@ -210,8 +216,16 @@ type admissionKey struct{}
 // AdmissionJti is the jti of the admission token Middleware verified for this request ("" when the waiting
 // room was OFF, or outside the guard). Orders store it: order.paid carries it to free the checkout slot.
 func AdmissionJti(ctx context.Context) string {
-	s, _ := ctx.Value(admissionKey{}).(string)
-	return s
+	a, _ := ctx.Value(admissionKey{}).(VerifiedAdmission)
+	return a.Jti
+}
+
+// AdmissionIssuedAt is the iat of the admission Middleware verified for this request (ok = false when the
+// waiting room was OFF, outside the guard, or the token had no iat). The checkout rules time the order
+// against it (risk SUPERHUMAN_CHECKOUT).
+func AdmissionIssuedAt(ctx context.Context) (time.Time, bool) {
+	a, _ := ctx.Value(admissionKey{}).(VerifiedAdmission)
+	return a.IssuedAt, !a.IssuedAt.IsZero()
 }
 
 // Middleware guards a handler (POST /v1/me/orders). customerID returns the authenticated buyer (run the
@@ -219,10 +233,10 @@ func AdmissionJti(ctx context.Context) string {
 func Middleware(g *Guard, customerID func(*http.Request) string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			jti, err := g.CheckAdmission(r.Context(), r, customerID(r))
+			a, err := g.checkVerified(r.Context(), r, customerID(r))
 			if err == nil {
-				if jti != "" {
-					r = r.WithContext(context.WithValue(r.Context(), admissionKey{}, jti))
+				if a.Jti != "" {
+					r = r.WithContext(context.WithValue(r.Context(), admissionKey{}, a))
 				}
 				next.ServeHTTP(w, r)
 				return

@@ -243,6 +243,29 @@ func TestTurnstile_RealFailsClosed(t *testing.T) {
 	require.Empty(t, f.calls)
 }
 
+// Check (checkout, 07 §8.1): a definitive "no" from siteverify is FAIL; when siteverify cannot answer
+// (network error, timeout, 5xx, unreadable body) the verdict is UNAVAILABLE, so the checkout can tell the
+// two apart (enforce: 403 BOT_CHECK_FAILED vs 503 BOT_CHECK_UNAVAILABLE). Verify still fails closed on both.
+func TestTurnstile_CheckVerdicts(t *testing.T) {
+	mk := func(fn func() (*http.Response, error)) *RealTurnstileVerifier {
+		return NewRealTurnstileVerifier("s", &fakeDoer{fn: fn})
+	}
+	require.Equal(t, TurnstilePass, mk(resp(200, `{"success":true,"action":"checkout"}`)).Check(ctx, "t", TurnstileCheckout, "i"))
+	require.Equal(t, TurnstileFail, mk(resp(200, `{"success":true,"action":"wr-join"}`)).Check(ctx, "t", TurnstileCheckout, "i"))
+	require.Equal(t, TurnstileFail, mk(resp(200, `{"success":false,"error-codes":["timeout-or-duplicate"]}`)).Check(ctx, "t", TurnstileCheckout, "i"))
+	require.Equal(t, TurnstileUnavailable, mk(resp(500, "x")).Check(ctx, "t", TurnstileCheckout, "i"))
+	require.Equal(t, TurnstileUnavailable, mk(resp(200, "not json")).Check(ctx, "t", TurnstileCheckout, "i"))
+	require.Equal(t, TurnstileUnavailable, mk(func() (*http.Response, error) { return nil, errors.New("net") }).Check(ctx, "t", TurnstileCheckout, "i"))
+	f := &fakeDoer{fn: resp(200, `{}`)}
+	require.Equal(t, TurnstileFail, NewRealTurnstileVerifier("s", f).Check(ctx, "", TurnstileCheckout, "i"))
+	require.Empty(t, f.calls)
+
+	m := MockTurnstileVerifier{}
+	require.Equal(t, TurnstilePass, m.Check(ctx, "pass", TurnstileCheckout, "i"))
+	require.Equal(t, TurnstileFail, m.Check(ctx, "nope", TurnstileCheckout, "i"))
+	require.Equal(t, TurnstileFail, m.Check(ctx, "", TurnstileCheckout, "i"))
+}
+
 func TestMetrics_DevMetricsHoldsValue(t *testing.T) {
 	m := &DevMetrics{}
 	h, err := m.Read(ctx)

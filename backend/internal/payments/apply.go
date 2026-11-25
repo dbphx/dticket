@@ -29,6 +29,14 @@ type Service struct {
 	idem      *idempotency.Store
 	log       *slog.Logger
 	providers map[Method]Provider
+	// Risk evaluates PAYMENT_FANOUT after an order became PAID (async, best effort; nil = skipped). Set before
+	// serving.
+	Risk PaidHook
+}
+
+// PaidHook is told about an order that just became PAID (risk.Service.AfterPaid). It must not block.
+type PaidHook interface {
+	AfterPaid(ctx context.Context, orderID string)
 }
 
 var _ orders.PaymentQuerier = (*Service)(nil)
@@ -132,18 +140,26 @@ func nonEmpty(s string) *string {
 // written only by the conditional transition to PAID. Paid money that cannot become a ticket always gets
 // an automatic refund in the same tx. The customer's block status is not checked: an attempt's money is real.
 func (s *Service) Apply(ctx context.Context, r VerifiedResult) (ApplyOutcome, error) {
+	out, orderID, err := s.apply(ctx, r)
+	if err == nil && (out == Applied || out == Late) && s.Risk != nil {
+		s.Risk.AfterPaid(ctx, orderID) // after commit, never on the money tx
+	}
+	return out, err
+}
+
+func (s *Service) apply(ctx context.Context, r VerifiedResult) (ApplyOutcome, string, error) {
 	var orderID, showID string
 	err := s.pool.QueryRow(ctx, `SELECT a.order_id::text, o.show_id::text FROM payment_attempt a
       JOIN orders o ON o.id = a.order_id WHERE a.provider = $1::payment_provider AND a.provider_ref = $2`,
 		string(r.Provider), r.ProviderRef).Scan(&orderID, &showID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		s.log.Warn("payments: result for an unknown attempt", "provider", r.Provider, "ref", r.ProviderRef, "source", r.Source)
-		return NotFound, nil
+		return NotFound, "", nil
 	}
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	return pgerr.TxRetry(ctx, s.pool, true, func(tx pgx.Tx) (ApplyOutcome, error) {
+	out, err := pgerr.TxRetry(ctx, s.pool, true, func(tx pgx.Tx) (ApplyOutcome, error) {
 		sale, err := catalog.LockForSale(ctx, tx, showID) // 0. event, show FOR SHARE
 		if err != nil && !errors.Is(err, catalog.ErrSalesClosed) {
 			return "", err
@@ -215,6 +231,7 @@ func (s *Service) Apply(ctx context.Context, r VerifiedResult) (ApplyOutcome, er
 			return Refunded, s.autoRefund(ctx, tx, o, a, kindDuplicatePayment, "order already paid by another attempt")
 		}
 	})
+	return out, orderID, err
 }
 
 // markPaid makes the order PAID by attempt a (PENDING_PAYMENT, or EXPIRED after Reacquire) and writes

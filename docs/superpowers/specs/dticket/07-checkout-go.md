@@ -62,8 +62,11 @@ Pool PG: đường nóng (`POST /v1/me/orders`, IPN) dùng pool riêng của api
 ### 3.1 Tạo đơn (giữ chỗ)
 
 ```
-Buyer ──POST /v1/me/orders  Authorization, X-Admission-Token, Idempotency-Key, {showId, items|seats, promoCode?}
+Buyer ──POST /v1/me/orders  Authorization, X-Admission-Token, Idempotency-Key, X-Device-Hash, {showId, items|seats, promoCode?, turnstileToken}
   BuyerAuth            401 / 403 ACCOUNT_BLOCKED (marker, ≤ 1 s)
+  rate limit           429 RATE_LIMITED + Retry-After (10/phút/khách, §8.1)
+  Turnstile            403 BOT_CHECK_FAILED / 503 BOT_CHECK_UNAVAILABLE (§8.1; sau idempotency lookup)
+  risk score           403 BOT_CHECK_FAILED {reason: risk} (§8.1; một lần đọc theo index)
   AdmissionGuard       403 ADMISSION_* / 429 HOLD_BUDGET_EXCEEDED / 503 INVENTORY_BUSY (van 2)
   phone_verified       403 PHONE_NOT_VERIFIED (02 §3.1, D11)
   idempotency.Begin    (§4.1) → replay | 409 IN_PROGRESS | 422 KEY_REUSED | tiếp tục
@@ -87,11 +90,11 @@ Buyer ──POST /v1/me/orders  Authorization, X-Admission-Token, Idempotency-Ke
 
 Lỗi trong tx → `ROLLBACK` toàn bộ: không còn hold, không còn đơn, không còn job; khoá idempotency được lưu kết quả 4xx (bước Complete chạy trong tx **mới**, §4.1) hoặc thả ra cho 5xx.
 
-Mã lỗi giữ nguyên 01 §5.4 / 02 §9.4: `SOLD_OUT`, `INSUFFICIENT_QUANTITY`, `SEAT_UNAVAILABLE {unavailableSeatIds}`, `QUANTITY_LIMIT_EXCEEDED`, `ACTIVE_ORDER_EXISTS {orderId}`, `SALES_CLOSED`, `PROMO_*`, `INVENTORY_BUSY` (503, `Retry-After: 1`).
+Mã lỗi giữ nguyên 01 §5.4 / 02 §9.4: `SOLD_OUT`, `INSUFFICIENT_QUANTITY`, `SEAT_UNAVAILABLE {unavailableSeatIds}`, `QUANTITY_LIMIT_EXCEEDED`, `ACTIVE_ORDER_EXISTS {orderId}`, `SALES_CLOSED`, `PROMO_*`, `INVENTORY_BUSY` (503, `Retry-After: 1`). Chống bot (§8.1): `BOT_CHECK_FAILED` (403, `details.reason` = `turnstile` | `risk`), `BOT_CHECK_UNAVAILABLE` (503, `Retry-After: 2`), `RATE_LIMITED` (429, `Retry-After`).
 
 `ACTIVE_ORDER_EXISTS` là đường tự phục hồi của client: khách mở hai tab, hay mất phản hồi mà không giữ khoá idempotency, nhận lại `orderId` của đơn đang chờ và tiếp tục thanh toán đơn đó thay vì tạo đơn mới.
 
-Kiểm SĐT hai bước (GO-API-26): ngay sau BuyerAuth, claim `phone_verified` của access token (không đọc DB) phải `true`, nếu không `403 PHONE_NOT_VERIFIED` **trước** guard (khách chưa xác minh không tốn hold budget); sau guard, `customer.phone_verified_at IS NOT NULL` mới là kiểm có thẩm quyền. Thứ tự hiện thực: BuyerAuth → claim `phone_verified` → idempotency lookup → guard → `phone_verified_at` (DB) → idempotency Begin → handler.
+Kiểm SĐT hai bước (GO-API-26): ngay sau BuyerAuth, claim `phone_verified` của access token (không đọc DB) phải `true`, nếu không `403 PHONE_NOT_VERIFIED` **trước** guard (khách chưa xác minh không tốn hold budget); sau guard, `customer.phone_verified_at IS NOT NULL` mới là kiểm có thẩm quyền. Thứ tự hiện thực: BuyerAuth → rate limit (§8.1) → claim `phone_verified` → idempotency lookup (hash bỏ qua `turnstileToken`) → Turnstile (§8.1) → điểm rủi ro (§8.1) → guard → `phone_verified_at` (DB) → idempotency Begin → handler.
 
 Van 2 và giữ chỗ: mỗi lần gọi qua guard tốn 1 `holdsUsed` (≤ 6, 06 §7.9). Request **replay** idempotency (§4.1 bước 2) vẫn đi qua guard nhưng **không** tốn thêm budget: guard chạy sau `idempotency.Lookup` chỉ-đọc cho route này (thứ tự middleware: BuyerAuth → idempotency lookup → guard → handler). Lý do: retry do mạng không được làm khách hết lượt giữ chỗ.
 
@@ -360,6 +363,48 @@ Giữ nguyên 02 §4.2–§4.5, với các điểm hiện thực:
 | Admin giảm sức chứa khi bật bucket (C2) | mọi bucket bị khoá, `capacity_i ≥ held_i + sold_i`, `Σ capacity_i = capacity`; giảm dưới tổng đã giữ + bán → `409 CAPACITY_BELOW_COMMITTED`; I1 = 0 |
 
 Kiểm thử bắt buộc trong CI (`make test-int`): bảng trên + property test `PriceOrder` (02 §11.2) + test bất biến I1–I6, M1–M3 sau mỗi kịch bản đồng thời. Chaos e2e: thêm `CH-16` (kill api giữa tạo đơn), `CH-17` (IPN storm), `CH-18` (PG failover lúc mở bán) vào `e2e/chaos`.
+
+### 8.1 Chống bot ở checkout (GO-API-30)
+
+**Mối đe doạ.** Script dán vào DevTools của một trình duyệt **thật, đã đăng nhập** (mẫu người dùng gửi, viết cho TicketBox): đọc thông tin sự kiện, gọi thẳng API đặt vé cho **mọi** loại vé đang bán với cùng một số lượng, dùng lại token captcha và cookie của trang, tự điền thông tin liên hệ, bỏ qua UI, chạy tuần tự và người chạy bấm lại bằng tay; sau đó hỏi trạng thái thanh toán mỗi 2 s không giới hạn. Phần lớn đã bị chặn trước checkout: đăng nhập + SĐT đã xác minh (một SĐT ↔ một tài khoản), phòng chờ với Turnstile khi join, admission JWT gắn `cid`, van 2 (`holdBudget`/`holdRate`), `customer_show_quota`, một hold hiệu lực mỗi suất, WAF Bot Control (05 §6.5, 06 §8). Chỗ hở là chính bước checkout: script vào phòng chờ hợp lệ vẫn giữ chỗ nhanh hơn người và không gì chấm điểm việc đó. Mục tiêu: **xoá lợi thế tốc độ và giới hạn lượng một người lấy được**, không nhằm làm script bất khả thi (trình duyệt là của kẻ tấn công).
+
+**Các lớp** (thứ tự §3.1):
+
+| Lớp | Cách làm | Trả lời |
+|---|---|---|
+| Rate limit theo khách | Redis token bucket (`internal/ratelimit`, đồng hồ `TIME` của Redis): `POST /v1/me/orders` 10/phút, `POST /v1/me/orders/{id}/payments` 10/phút, `GET /v1/me/orders/{id}` 2/s (poll 2 s vẫn ổn, poll không giới hạn thì không) | `429 RATE_LIMITED` + `Retry-After` (giây, ≥ 1) |
+| Turnstile khi tạo đơn | body `turnstileToken`, action `checkout`, một lần dùng, kèm IP; đặt **sau** idempotency lookup (replay không cần token mới; hash yêu cầu bỏ qua `turnstileToken` nên retry mang token mới vẫn là cùng yêu cầu) và **trước** guard (trượt thì không tốn hold budget). Siteverify ≤ 2 s | `403 BOT_CHECK_FAILED {reason: turnstile}`; siteverify lỗi mạng/timeout/5xx: `enforce` → `503 BOT_CHECK_UNAVAILABLE` + `Retry-After: 2`, `log` → cho qua |
+| Điểm rủi ro | điểm (khách, suất) = tổng cờ `OPEN` trong 24 h; ≥ `RISK_BLOCK_SCORE` (80) → không giữ chỗ mới cho suất đó tới khi nhân viên bỏ qua cờ. Một lần đọc index `risk_flag (customer_id, show_id, status, created_at)` trước guard; đọc lỗi → cho qua (điểm là gợi ý, không phải khoá) | `403 BOT_CHECK_FAILED {reason: risk}` |
+| Luật gắn cờ | chạy **sau commit**, bất đồng bộ (goroutine có giới hạn 64, context tách khỏi request, timeout 5 s, chạy trên pool worker); đầy thì bỏ và đếm `risk.EvalDropped`. Không bao giờ chặn hay làm hỏng request của khách, không đụng tx nóng | ghi `risk_flag` |
+
+Chế độ `CHECKOUT_TURNSTILE`: `enforce` (mặc định ngoài dev), `log` (xác minh, trượt thì ghi cờ rồi cho qua — kill switch `checkout.turnstile.enforce` của 05 §2), `off` (chỉ `APP_ENV=development|test`, mặc định ở đó tới khi web checkout gửi token — Task 12; cùng công tắc production với phòng chờ). Bộ xác minh là `TURNSTILE_MODE`/`TURNSTILE_SECRET` dùng chung với queue (mock chỉ ở dev, nhận token `pass`).
+
+Rate limit **fail-open**: Redis không trả lời (≤ 200 ms) → cho qua, log WARN, đếm `ratelimit.FailOpen`; van 2 và tx tồn kho vẫn giới hạn những gì một request làm được. Turnstile **fail-closed chỉ khi siteverify trả lời "không"**; siteverify không trả lời được thì `enforce` trả 503 tạm thời (client thử lại), không coi là bot.
+
+**Luật** (`internal/risk/rules.go`, hàm thuần; chỉ gắn cờ, **không bao giờ** tự huỷ đơn đã trả tiền — cùng triết lý 06 §8.2):
+
+| Luật | Điều kiện | Điểm |
+|---|---|---|
+| `SUPERHUMAN_CHECKOUT` | đơn tạo < 1 500 ms sau `iat` của admission JWT (người cần tải trang và chọn vé). `iat` của queue tính bằng giây nên khoảng đo được ≥ khoảng thật: luật chỉ bắn khi chắc chắn nhanh | 40 |
+| `TYPE_SWEEP` | đơn lấy **mọi** loại vé GA đang bán của suất (≥ 2 loại), cùng số lượng | 20 |
+| `IP_FANOUT_ORDER` | > 5 khách khác nhau tạo đơn cùng suất từ một IP trong 10 phút | 30 |
+| `DEVICE_FANOUT_ORDER` | > 2 khách khác nhau cùng `X-Device-Hash` đặt cùng suất trong 24 h | 50 |
+| `PAYMENT_FANOUT` | > 3 khách trả cùng suất bằng cùng dấu vân tay người trả do cổng trả về (mã ngân hàng / loại thẻ / **số thẻ che** — chỉ tính dấu vân tay chỉ ra một người trả: `NCB/ATM` hay `momo/qr` thì hàng nghìn người thật dùng chung, không bao giờ tính). Chạy sau khi `Apply` chuyển đơn sang `PAID` | 50 |
+| `TURNSTILE_LOWSCORE` | Turnstile ở checkout thiếu hoặc không hợp lệ (cả `log` lẫn `enforce`) | 20 |
+
+Mỗi luật ghi tối đa một cờ `OPEN` cho mỗi (khách, suất) trong 24 h (lặp lại không cộng dồn điểm). Script mẫu (nhanh + gom loại vé + token trượt) = 80 → bị chặn giữ chỗ; một người thật bấm nhanh (40) hoặc mua mọi loại vé (20) thì không. Bảng: `risk_flag(id, customer_id, show_id, order_id, rule, score, details jsonb, status OPEN|DISMISSED|ACTIONED, created_at, resolved_at, resolved_by)`, `risk_checkout_event` (IP / thiết bị mỗi đơn để đếm fan-out), migration `00008_risk.sql`.
+
+**Backoffice** (listener loopback, 812f46d): `GET /v1/admin/risk-flags?showId=&status=` (mới nhất trước, ≤ 500, kèm điểm hiện tại của (khách, suất) và cờ `blocked`), `POST /v1/admin/risk-flags/{id}/dismiss` (`OPEN → DISMISSED`, audit `RISK_FLAG_DISMISS`) và `POST …/{id}/action` (chặn khách bằng luồng block của admin: `customer.status = locked`, thu hồi session identity, audit `CUSTOMER_BLOCK`, marker `id:blocked:{cid}`; cờ `ACTIONED`, audit `RISK_FLAG_ACTION`). Bước thu hồi trong phiên phòng chờ đang chạy thuộc process queue; marker đã khiến api (BuyerAuth) và join từ chối khách ngay. Cờ đã xử lý → `409 RISK_FLAG_NOT_OPEN`. Đơn đã trả tiền để nhân viên xem xét (05 §6.5). UI: `apps/admin` `#/risk`.
+
+**Cố ý không làm, và vì sao:**
+
+- *Device attestation* (Play Integrity / App Attest / Private Access Token): không có cho web nói chung, và script chạy **trong** trình duyệt thật nên attestation vẫn đạt.
+- *Sinh trắc hành vi* (chuột, nhịp gõ): script trong console có thể giả lập, tốn công xây và gây báo nhầm cho người dùng trợ năng; Turnstile đã gánh phần tín hiệu tương tác.
+- *Làm rối mã phía client / ký request bằng JS*: kẻ tấn công có toàn quyền với trình duyệt của họ, đọc được mọi khoá trong trang; chỉ tốn chi phí bảo trì.
+- *Tự huỷ đơn đã trả tiền*: tiền thật, báo nhầm phải sửa được; con người quyết định (05 §6.5).
+- `X-Device-Hash` do client gửi nên giả được: chỉ dùng để **nối** các tài khoản gửi cùng giá trị, không bao giờ để gỡ nghi ngờ.
+
+Kiểm thử: `internal/risk` (luật ở đúng ngưỡng và không bắn dưới ngưỡng một đơn vị; cửa sổ; dedupe; dismiss / action), `internal/orders` `TestCheckoutTurnstileRequired`, `TestCheckoutTurnstileLogMode`, `TestSuperhumanCheckoutFlag`, `TestCheckoutDeviceFanout`, `TestRiskBlocksNewHolds`, `TestOrderPollRateLimited`, `internal/ratelimit` `TestRateLimitFailOpen`, `internal/payments` `TestPaymentFanoutFlag`, `TestPaymentCreateRateLimited`, `internal/catalogadmin` `TestAdminRiskFlags`.
 
 ## 9. Kế hoạch triển khai
 
