@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -352,6 +353,141 @@ func TestPaymentsHTTP(t *testing.T) {
 		require.Equal(t, "SUCCEEDED", e.str(t, `SELECT status::text FROM refund WHERE id = $1`, r2))
 	})
 
+	// I-1: the hold expires, the buyer had paid at the gateway, the IPN is lost. The attempt is EXPIRED; the
+	// payment.query chain, the return URL and the reconciliation still ask the gateway and take the late path.
+	t.Run("TestExpiredAttemptQueriedLate", func(t *testing.T) {
+		s := seedShow(t, e.pool, 2)
+		o := e.newOrder(t, s, 1)
+		a := e.attempt(t, o)
+		e.expireWithAttempt(t, o, a)
+		require.Equal(t, "EXPIRED", e.attemptRow(t, a.id).status)
+		p1 := e.str(t, `SELECT payload::text FROM job WHERE dedupe_key = $1`, a.id+":1")
+		// the gateway says pending: still asked, the next query is chained
+		require.NoError(t, e.svc.HandleQuery(bg, json.RawMessage(p1)))
+		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM job WHERE dedupe_key = $1`, a.id+":2"))
+		// the money arrived after expiry, no IPN: the next query reacquires the tickets, order PAID (late)
+		e.mock.SetResult(VerifiedResult{ProviderRef: a.ref, ProviderTxnID: "TX-LATE", Outcome: OutcomeSuccess, Amount: a.amount})
+		p2 := e.str(t, `SELECT payload::text FROM job WHERE dedupe_key = $1`, a.id+":2")
+		require.NoError(t, e.svc.HandleQuery(bg, json.RawMessage(p2)))
+		require.Equal(t, "PAID", e.orderStatus(t, o.id))
+		require.Equal(t, "SUCCEEDED", e.attemptRow(t, a.id).status)
+		require.Equal(t, "QUERY", e.str(t, `SELECT result_source FROM payment_attempt WHERE id = $1`, a.id))
+		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM outbox WHERE type = 'order.paid' AND payload->>'orderId' = $1
+            AND (payload->>'late')::boolean`, o.id))
+		require.Equal(t, 0, e.count(t, `SELECT count(*) FROM job WHERE dedupe_key = $1`, a.id+":3"))
+		e.healthy(t)
+
+		// no stock left when the late money arrives: LATE_PAYMENT refund, order stays EXPIRED
+		o2 := e.newOrder(t, s, 1)
+		a2 := e.attempt(t, o2)
+		e.expireWithAttempt(t, o2, a2)
+		e.attempt(t, e.newOrder(t, s, 1)) // the last ticket goes to someone else
+		e.mock.SetResult(VerifiedResult{ProviderRef: a2.ref, ProviderTxnID: "TX-LATE2", Outcome: OutcomeSuccess, Amount: a2.amount})
+		require.NoError(t, e.svc.HandleQuery(bg, json.RawMessage(e.str(t, `SELECT payload::text FROM job WHERE dedupe_key = $1`, a2.id+":1"))))
+		require.Equal(t, "EXPIRED", e.orderStatus(t, o2.id))
+		require.Equal(t, "SUCCEEDED", e.attemptRow(t, a2.id).status)
+		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM refund WHERE payment_attempt_id = $1 AND kind = 'LATE_PAYMENT'
+            AND status = 'APPROVED'`, a2.id))
+		e.healthy(t)
+
+		// a FAILED answer for an EXPIRED attempt is recorded once (stays EXPIRED) and ends the chain
+		s3 := seedShow(t, e.pool, 10)
+		o3 := e.newOrder(t, s3, 1)
+		a3 := e.attempt(t, o3)
+		e.expireWithAttempt(t, o3, a3)
+		e.mock.SetResult(VerifiedResult{ProviderRef: a3.ref, Outcome: OutcomeFailed, ResultCode: "24"})
+		require.NoError(t, e.svc.HandleQuery(bg, json.RawMessage(e.str(t, `SELECT payload::text FROM job WHERE dedupe_key = $1`, a3.id+":1"))))
+		require.Equal(t, "EXPIRED", e.attemptRow(t, a3.id).status)
+		require.Equal(t, "QUERY", e.str(t, `SELECT result_source FROM payment_attempt WHERE id = $1`, a3.id))
+		require.Equal(t, 0, e.count(t, `SELECT count(*) FROM job WHERE dedupe_key = $1`, a3.id+":2"))
+		// now final: a later query job does not ask the gateway again
+		q := e.count(t, `SELECT query_count FROM payment_attempt WHERE id = $1`, a3.id)
+		require.NoError(t, e.svc.HandleQuery(bg, json.RawMessage(`{"attemptId":"`+a3.id+`","n":2}`)))
+		require.Equal(t, q, e.count(t, `SELECT query_count FROM payment_attempt WHERE id = $1`, a3.id))
+
+		// the return URL of an EXPIRED attempt queries the gateway too (source RETURN_QUERY)
+		o4 := e.newOrder(t, s3, 1)
+		a4 := e.attempt(t, o4)
+		e.expireWithAttempt(t, o4, a4)
+		e.mock.SetResult(VerifiedResult{ProviderRef: a4.ref, ProviderTxnID: "TX-RET-LATE", Outcome: OutcomeSuccess, Amount: a4.amount})
+		r := e.do(http.MethodGet, "/v1/payments/mock/return?"+e.mock.SignForm(a4.ref, OutcomeSuccess, a4.amount, "TX-RET-LATE").Encode(), "", nil)
+		require.Equal(t, http.StatusFound, r.Code, r.Body.String())
+		require.Equal(t, "/payment-result?orderId="+o4.id, r.Header().Get("Location"))
+		require.Equal(t, "PAID", e.orderStatus(t, o4.id))
+		require.Equal(t, "RETURN_QUERY", e.str(t, `SELECT result_source FROM payment_attempt WHERE id = $1`, a4.id))
+		e.healthy(t)
+	})
+
+	// I-2: a gateway create error answers 502 once; the same key again (the client kept it) is a definitive
+	// 409 PAYMENT_ATTEMPT_FAILED, never 502 forever; a new key creates a new attempt.
+	t.Run("TestCreateErrorThenSameKey", func(t *testing.T) {
+		s := seedShow(t, e.pool, 10)
+		o := e.newOrder(t, s, 1)
+		gw := &createFailing{Mock: e.mock}
+		gw.down.Store(true)
+		svc := NewService(e.pool, e.log, gw)
+		in := AttemptInput{OrderID: o.id, CustomerID: o.b.cid, Method: "MOCK", Key: "k-create-error"}
+		_, err := svc.CreateAttempt(bg, in)
+		var ae *apiError
+		require.ErrorAs(t, err, &ae)
+		require.Equal(t, http.StatusBadGateway, ae.Status)
+		require.Equal(t, "PAYMENT_PROVIDER_UNAVAILABLE", ae.Code)
+		id := e.str(t, `SELECT id::text FROM payment_attempt WHERE order_id = $1`, o.id)
+		require.Equal(t, "FAILED", e.attemptRow(t, id).status)
+
+		gw.down.Store(false) // even with the gateway back, the key's own attempt is spent
+		for i := 0; i < 2; i++ {
+			_, err = svc.CreateAttempt(bg, in)
+			require.ErrorAs(t, err, &ae)
+			require.Equal(t, http.StatusConflict, ae.Status)
+			require.Equal(t, "PAYMENT_ATTEMPT_FAILED", ae.Code)
+		}
+		// over HTTP with the same key: 409, stored (a 4xx completes the key)
+		r := e.pay(o, "k-create-error", "MOCK")
+		require.Equal(t, http.StatusConflict, r.Code, r.Body.String())
+		require.Contains(t, r.Body.String(), "PAYMENT_ATTEMPT_FAILED")
+		// a new intent (new key) gets a new attempt
+		r = e.pay(o, "k-after-error", "MOCK")
+		require.Equal(t, http.StatusOK, r.Code, r.Body.String())
+		require.Equal(t, 2, e.count(t, `SELECT count(*) FROM payment_attempt WHERE order_id = $1`, o.id))
+	})
+
+	// M-7: reusing a PENDING attempt of the same method puts the order's pricing back to that attempt's
+	t.Run("TestReuseAttemptRestoresPricing", func(t *testing.T) {
+		_, err := e.pool.Exec(bg, `UPDATE payment_method_config SET fee_bps = 200 WHERE method = 'VNPAY'`)
+		require.NoError(t, err)
+		t.Cleanup(func() { _, _ = e.pool.Exec(bg, `UPDATE payment_method_config SET fee_bps = 0 WHERE method = 'VNPAY'`) })
+		s := seedShow(t, e.pool, 10)
+		o := e.newOrder(t, s, 1)
+		// the event passes the gateway fee to the buyer (fee snapshot of the order)
+		_, err = e.pool.Exec(bg, `UPDATE orders SET pricing_snapshot = jsonb_set(pricing_snapshot, '{fees,passToCustomer}', 'true')
+            WHERE id = $1`, o.id)
+		require.NoError(t, err)
+		total := func() (int64, int64) {
+			var tot, fee int64
+			require.NoError(t, e.pool.QueryRow(bg, `SELECT total_amount, payment_fee_amount FROM orders WHERE id = $1`, o.id).Scan(&tot, &fee))
+			return tot, fee
+		}
+		m := e.attempt(t, o)
+		mt, mf := total()
+		require.Equal(t, m.amount, mt)
+		r := e.pay(o, "reuse-vnp", "VNPAY")
+		require.Equal(t, 200, r.Code, r.Body.String())
+		vt, vf := total()
+		require.Greater(t, vt, mt, "VNPAY carries a fee")
+		require.Greater(t, vf, mf)
+		// back to MOCK with a new key: the MOCK attempt is reused and the order is priced as it again
+		r = e.pay(o, "reuse-mock", "MOCK")
+		require.Equal(t, 200, r.Code, r.Body.String())
+		var a attemptResp
+		require.NoError(t, json.Unmarshal(r.Body.Bytes(), &a))
+		require.Equal(t, m.id, a.AttemptID)
+		require.Equal(t, strconv.FormatInt(m.amount, 10), a.Amount)
+		gt, gf := total()
+		require.Equal(t, mt, gt)
+		require.Equal(t, mf, gf)
+	})
+
 	t.Run("TestWorkersRegistered", func(t *testing.T) {
 		r := jobs.NewRunner(e.pool, e.log)
 		e.svc.Register(r) // panics on a bad registration
@@ -433,4 +569,17 @@ type recordingRefund struct {
 func (r *recordingRefund) Refund(ctx context.Context, rq RefundReq) (RefundResult, error) {
 	r.last = rq
 	return r.Mock.Refund(ctx, rq)
+}
+
+// createFailing: CreatePayment fails while down (gateway unreachable at creation).
+type createFailing struct {
+	*Mock
+	down atomic.Bool
+}
+
+func (c *createFailing) CreatePayment(ctx context.Context, a Attempt) (string, error) {
+	if c.down.Load() {
+		return "", errors.New("dial tcp: connection refused")
+	}
+	return c.Mock.CreatePayment(ctx, a)
 }

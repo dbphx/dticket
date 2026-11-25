@@ -416,7 +416,7 @@ Ghi chú:
 - `admissionToken` của phòng chờ được kiểm bởi guard của module `waiting-room` trước khi vào handler.
 - Giới hạn vé/đơn và vé/tài khoản/suất (master §9.3) do `inventory`/`catalog` kiểm trong `createHold`.
 - Không cho tạo attempt khi còn < 30 giây giữ chỗ (`HOLD_ABOUT_TO_EXPIRE`). Hạn trang cổng (`vnp_ExpireDate`, MoMo/ZaloPay tương ứng) đặt = `hold.expires_at` để hạn chế thanh toán muộn.
-- `createPayment` gọi cổng **ngoài** transaction DB. Nếu gọi lỗi: attempt → `FAILED (result_code='CREATE_ERROR')`, trả `502 PAYMENT_PROVIDER_UNAVAILABLE`, khách chọn lại.
+- `createPayment` gọi cổng **ngoài** transaction DB. Nếu gọi lỗi: attempt → `FAILED (result_code='CREATE_ERROR')`, trả `502 PAYMENT_PROVIDER_UNAVAILABLE`, khách chọn lại (client bỏ Idempotency-Key của lượt đó). Gửi lại **cùng** key khi attempt của key đã `FAILED` → `409 PAYMENT_ATTEMPT_FAILED` (không bao giờ 502 lặp vô hạn).
 
 ### 3.2 Máy trạng thái đơn (chi tiết hoá master §4)
 
@@ -863,7 +863,7 @@ Tiền tố `/v1`. Mọi POST có tác dụng phụ ở `/me` và `/admin` yêu 
 | POST | `/me/orders/{id}/promo` | `{code}` | `OrderView` | `PROMO_*`, `ORDER_PRICING_LOCKED`, `ORDER_NOT_PENDING` |
 | DELETE | `/me/orders/{id}/promo` | | `OrderView` | `ORDER_PRICING_LOCKED` |
 | GET | `/me/orders/{id}/payment-methods` | | `[{method, provider, label, paymentFee, total}]` | `ORDER_NOT_PENDING` |
-| POST | `/me/orders/{id}/payments` | `{method}` | `{attemptId, payUrl, deeplink?, qrCodeUrl?, amount, expiresAt}` | `ORDER_NOT_PENDING`, `HOLD_ABOUT_TO_EXPIRE`, `PAYMENT_METHOD_UNAVAILABLE`, `PAYMENT_PROVIDER_UNAVAILABLE`, `TOO_MANY_ATTEMPTS` |
+| POST | `/me/orders/{id}/payments` | `{method}` | `{attemptId, payUrl, deeplink?, qrCodeUrl?, amount, expiresAt}` | `ORDER_NOT_PENDING`, `HOLD_ABOUT_TO_EXPIRE`, `PAYMENT_METHOD_UNAVAILABLE`, `PAYMENT_PROVIDER_UNAVAILABLE`, `PAYMENT_ATTEMPT_FAILED`, `TOO_MANY_ATTEMPTS` |
 | POST | `/me/orders/{id}/cancel` | | `OrderView` | `ORDER_NOT_PENDING` |
 | POST | `/me/payments/return/{provider}` | `{query: Record<string,string>}` | `{orderId, orderStatus, attemptStatus}` | `INVALID_SIGNATURE` |
 | PUT | `/me/orders/{id}/invoice-request` | `InvoiceRequest` | `OrderView` | `INVOICE_EDIT_WINDOW_CLOSED` |
@@ -908,7 +908,7 @@ Không xác thực JWT; xác thực bằng chữ ký. Body thô được giữ (
 
 ### 9.4 Mã lỗi (bổ sung vào `packages/contracts`)
 
-`ORDER_NOT_FOUND 404`, `ORDER_NOT_PENDING 409`, `HOLD_ABOUT_TO_EXPIRE 409`, `ORDER_PRICING_LOCKED 409`, `TOO_MANY_ATTEMPTS 429`, `PAYMENT_METHOD_UNAVAILABLE 422`, `PAYMENT_PROVIDER_UNAVAILABLE 502`, `INVALID_SIGNATURE 400`, `PROMO_NOT_FOUND 404`, `PROMO_NOT_ACTIVE 422`, `PROMO_NOT_APPLICABLE 422`, `PROMO_MIN_NOT_MET 422`, `PROMO_EXHAUSTED 409`, `PROMO_CUSTOMER_LIMIT 409`, `PROMO_RATE_LIMITED 429`, `ORDER_NOT_REFUNDABLE 409`, `REFUND_EXCEEDS_REFUNDABLE 422`, `REFUND_SELF_APPROVAL 403`, `REFUND_INVALID_STATE 409`, `INVOICE_EDIT_WINDOW_CLOSED 409`, `IDEMPOTENCY_KEY_REUSED 422`, `IDEMPOTENCY_IN_PROGRESS 409`, `AUTH_REQUIRED 401`, `REFUND_WINDOW_CLOSED 409`, `BOT_CHECK_FAILED 403` (`details.reason` `turnstile` | `risk`), `BOT_CHECK_UNAVAILABLE 503` (`Retry-After: 2`), `RATE_LIMITED 429` (`Retry-After`) — chống bot ở checkout, 07 §8.1. Mã dùng chung với `01` (định nghĩa một lần trong `packages/contracts`, 02 không định nghĩa lại): `SALES_CLOSED{reason}`, `QUANTITY_LIMIT_EXCEEDED{scope}`, `ACTIVE_ORDER_EXISTS`, `PHONE_NOT_VERIFIED`, cùng `SEAT_UNAVAILABLE`, `SOLD_OUT`, `INVENTORY_BUSY 503`. Mã của phòng chờ (`ADMISSION_*`, `HOLD_BUDGET_EXCEEDED`) do `06` định nghĩa.
+`ORDER_NOT_FOUND 404`, `ORDER_NOT_PENDING 409`, `HOLD_ABOUT_TO_EXPIRE 409`, `ORDER_PRICING_LOCKED 409`, `TOO_MANY_ATTEMPTS 429`, `PAYMENT_METHOD_UNAVAILABLE 422`, `PAYMENT_PROVIDER_UNAVAILABLE 502`, `PAYMENT_ATTEMPT_FAILED 409` (cùng Idempotency-Key với một attempt đã `FAILED`, vd. `CREATE_ERROR`: chọn lại phương thức = key mới), `INVALID_SIGNATURE 400`, `PROMO_NOT_FOUND 404`, `PROMO_NOT_ACTIVE 422`, `PROMO_NOT_APPLICABLE 422`, `PROMO_MIN_NOT_MET 422`, `PROMO_EXHAUSTED 409`, `PROMO_CUSTOMER_LIMIT 409`, `PROMO_RATE_LIMITED 429`, `ORDER_NOT_REFUNDABLE 409`, `REFUND_EXCEEDS_REFUNDABLE 422`, `REFUND_SELF_APPROVAL 403`, `REFUND_INVALID_STATE 409`, `INVOICE_EDIT_WINDOW_CLOSED 409`, `IDEMPOTENCY_KEY_REUSED 422`, `IDEMPOTENCY_IN_PROGRESS 409`, `AUTH_REQUIRED 401`, `REFUND_WINDOW_CLOSED 409`, `BOT_CHECK_FAILED 403` (`details.reason` `turnstile` | `risk`), `BOT_CHECK_UNAVAILABLE 503` (`Retry-After: 2`), `RATE_LIMITED 429` (`Retry-After`) — chống bot ở checkout, 07 §8.1. Mã dùng chung với `01` (định nghĩa một lần trong `packages/contracts`, 02 không định nghĩa lại): `SALES_CLOSED{reason}`, `QUANTITY_LIMIT_EXCEEDED{scope}`, `ACTIVE_ORDER_EXISTS`, `PHONE_NOT_VERIFIED`, cùng `SEAT_UNAVAILABLE`, `SOLD_OUT`, `INVENTORY_BUSY 503`. Mã của phòng chờ (`ADMISSION_*`, `HOLD_BUDGET_EXCEEDED`) do `06` định nghĩa.
 
 ### 9.5 Domain event (outbox)
 

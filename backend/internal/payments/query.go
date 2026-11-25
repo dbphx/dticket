@@ -42,8 +42,10 @@ func (s *Service) Register(r *jobs.Runner) {
 	s.RegisterReconcile(r)
 }
 
-// HandleQuery is the payment.query job (02 §4.3): an attempt no longer CREATED / PENDING is done; else the
-// gateway is queried and the result applied (source QUERY); a still pending attempt chains the next query.
+// HandleQuery is the payment.query job (02 §4.3): an attempt with a final result is done; else (CREATED /
+// PENDING, or EXPIRED by the hold expiry without a gateway result: awaitsResult) the gateway is queried and the
+// result applied (source QUERY; a success on an EXPIRED attempt takes Apply's late path); a still pending
+// attempt chains the next query (+5m, +15m, +60m).
 // Idempotent and safe concurrently (Apply serializes on the order).
 func (s *Service) HandleQuery(ctx context.Context, payload json.RawMessage) error {
 	var j queryJob
@@ -60,7 +62,7 @@ func (s *Service) HandleQuery(ctx context.Context, payload json.RawMessage) erro
 	if err != nil {
 		return err
 	}
-	if a.Status != attemptCreated && a.Status != attemptPending {
+	if !a.awaitsResult() {
 		return nil
 	}
 	res, err := s.query(ctx, a)

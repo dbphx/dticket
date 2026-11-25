@@ -93,13 +93,13 @@ const (
 const attemptCols = `a.id::text, a.order_id::text, o.code, a.seq, a.provider::text, a.method, a.provider_ref,
   coalesce(a.provider_request_id, ''), coalesce(a.provider_txn_id, ''), a.amount, a.payment_fee_amount, a.status::text,
   coalesce(a.provider_created_at, a.created_at), coalesce(a.expires_at, a.created_at), coalesce(a.client_ip, ''),
-  coalesce(a.pay_url, '')`
+  coalesce(a.pay_url, ''), coalesce(a.result_source, '')`
 
 func scanAttempt(row pgx.Row) (Attempt, error) {
 	var a Attempt
 	var prov string
 	err := row.Scan(&a.ID, &a.OrderID, &a.OrderCode, &a.Seq, &prov, &a.Method, &a.ProviderRef, &a.ProviderRequestID,
-		&a.ProviderTxnID, &a.Amount, &a.PaymentFee, &a.Status, &a.ProviderCreatedAt, &a.ExpiresAt, &a.ClientIP, &a.PayURL)
+		&a.ProviderTxnID, &a.Amount, &a.PaymentFee, &a.Status, &a.ProviderCreatedAt, &a.ExpiresAt, &a.ClientIP, &a.PayURL, &a.ResultSource)
 	a.Provider = Method(prov)
 	return a, err
 }
@@ -262,7 +262,17 @@ func (s *Service) markPaid(ctx context.Context, tx pgx.Tx, o orders.Order, a Att
 // failed records a FAILED result (02 §4.1): a final attempt is a duplicate; else the attempt goes FAILED and
 // the 5th consecutive failure cancels a PENDING_PAYMENT order (its hold released).
 func (s *Service) failed(ctx context.Context, tx pgx.Tx, o orders.Order, a Attempt, r VerifiedResult) (ApplyOutcome, error) {
-	if a.Status == attemptFailed || a.Status == attemptExpired || a.Status == attemptAmountMismatch {
+	if a.Status == attemptExpired {
+		// the gateway's final answer for an attempt whose hold expired first: the attempt stays EXPIRED, the
+		// answer is recorded once (result_source set) so the query chain, the reconciliation sweep and R2 stop
+		// asking about it
+		_, err := tx.Exec(ctx, `UPDATE payment_attempt SET failed_at = coalesce(failed_at, now()),
+            provider_txn_id = coalesce($2, provider_txn_id), result_code = $3, result_message = $4, result_source = $5,
+            updated_at = now() WHERE id = $1 AND result_source IS NULL`, a.ID, nonEmpty(r.ProviderTxnID),
+			nonEmpty(r.ResultCode), nonEmpty(r.Message), dbSource(r.Source))
+		return Duplicate, err
+	}
+	if a.Status == attemptFailed || a.Status == attemptAmountMismatch {
 		return Duplicate, nil
 	}
 	if _, err := tx.Exec(ctx, `UPDATE payment_attempt SET status = 'FAILED', failed_at = now(),

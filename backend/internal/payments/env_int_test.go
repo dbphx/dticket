@@ -298,6 +298,15 @@ func (e *env) expire(t *testing.T, o order) {
 	require.Equal(t, "EXPIRED", e.orderStatus(t, o.id))
 }
 
+// expireWithAttempt expires o with its attempt a past its gateway expiry: a goes EXPIRED with the order.
+func (e *env) expireWithAttempt(t *testing.T, o order, a attemptRow) {
+	t.Helper()
+	_, err := e.pool.Exec(bg, `UPDATE payment_attempt SET expires_at = now() - interval '10 seconds' WHERE id = $1`, a.id)
+	require.NoError(t, err)
+	e.expire(t, o)
+	require.Equal(t, "EXPIRED", e.attemptRow(t, a.id).status)
+}
+
 // healthy asserts the inventory invariants (I1–I4, I6) and the money invariants (M1–M3) on one snapshot.
 func (e *env) healthy(t *testing.T) {
 	t.Helper()

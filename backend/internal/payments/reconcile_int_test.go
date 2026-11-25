@@ -126,6 +126,24 @@ func TestReconcile(t *testing.T) {
 		e.healthy(t)
 	})
 
+	// I-1: QUERY_SWEEP asks about EXPIRED attempts without a gateway result too (lost IPN after the hold expiry)
+	t.Run("TestReconcileSweepsExpiredAttempt", func(t *testing.T) {
+		s := seedShow(t, e.pool, 10)
+		o := e.newOrder(t, s, 1)
+		a := e.attempt(t, o)
+		e.expireWithAttempt(t, o, a)
+		_, err := e.pool.Exec(bg, `UPDATE payment_attempt SET created_at = $2 WHERE id = $1`, a.id, vnClock(12, 0).AddDate(0, 0, -1))
+		require.NoError(t, err)
+		e.mock.SetResult(success(a, SourceQuery))
+		rep, err := e.svc.Reconcile(bg, time.Now())
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, rep.Changed, 1)
+		require.Equal(t, "SUCCEEDED", e.attemptRow(t, a.id).status)
+		require.Equal(t, "RECONCILIATION", e.str(t, `SELECT result_source FROM payment_attempt WHERE id = $1`, a.id))
+		require.Equal(t, "PAID", e.orderStatus(t, o.id))
+		e.healthy(t)
+	})
+
 	// last: it leaves violations behind on purpose
 	t.Run("TestReconcileReportsM3", func(t *testing.T) {
 		s := seedShow(t, e.pool, 10)
@@ -146,6 +164,21 @@ func TestReconcile(t *testing.T) {
 		_, err = e.pool.Exec(bg, `UPDATE payment_attempt SET created_at = now() - interval '73 hours' WHERE id = $1`, old.id)
 		require.NoError(t, err)
 
+		// R2 also covers an EXPIRED attempt > 72 h whose gateway result was never obtained (every query failed) …
+		lost := e.attempt(t, e.newOrder(t, s, 1))
+		_, err = e.pool.Exec(bg, `UPDATE payment_attempt SET status = 'EXPIRED', expires_at = now() - interval '72 hours',
+            created_at = now() - interval '73 hours' WHERE id = $1`, lost.id)
+		require.NoError(t, err)
+		// … but not one the gateway answered after its expiry (still unknown = never paid), nor one with a result
+		answered := e.attempt(t, e.newOrder(t, s, 1))
+		_, err = e.pool.Exec(bg, `UPDATE payment_attempt SET status = 'EXPIRED', expires_at = now() - interval '72 hours',
+            created_at = now() - interval '73 hours', last_queried_at = now() - interval '71 hours' WHERE id = $1`, answered.id)
+		require.NoError(t, err)
+		failed := e.attempt(t, e.newOrder(t, s, 1))
+		_, err = e.pool.Exec(bg, `UPDATE payment_attempt SET status = 'EXPIRED', expires_at = now() - interval '72 hours',
+            created_at = now() - interval '73 hours', result_source = 'QUERY', result_code = '24' WHERE id = $1`, failed.id)
+		require.NoError(t, err)
+
 		m3, r1 := ReconcileViolations.Get("M3 money without ticket"), ReconcileViolations.Get("R1 refund stuck > 24h")
 		r2 := ReconcileViolations.Get("R2 attempt not final > 72h")
 		rep, err := e.svc.Reconcile(bg, time.Now())
@@ -155,7 +188,10 @@ func TestReconcile(t *testing.T) {
 		require.Equal(t, m3+1, ReconcileViolations.Get("M3 money without ticket"))
 		require.Equal(t, r1+1, ReconcileViolations.Get("R1 refund stuck > 24h"))
 		require.True(t, hasViolation(rep.Violations, "R2 attempt not final > 72h", old.id), "%v", rep.Violations)
-		require.Equal(t, r2+1, ReconcileViolations.Get("R2 attempt not final > 72h"))
+		require.True(t, hasViolation(rep.Violations, "R2 attempt not final > 72h", lost.id), "%v", rep.Violations)
+		require.False(t, hasViolation(rep.Violations, "R2 attempt not final > 72h", answered.id), "%v", rep.Violations)
+		require.False(t, hasViolation(rep.Violations, "R2 attempt not final > 72h", failed.id), "%v", rep.Violations)
+		require.Equal(t, r2+2, ReconcileViolations.Get("R2 attempt not final > 72h"))
 
 		// the hourly inventory check sees only the inventory side (healthy here)
 		v, err := e.svc.CheckInventory(bg)

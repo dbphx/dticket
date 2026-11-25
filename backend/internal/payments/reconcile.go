@@ -11,10 +11,11 @@ package payments
 // the task's lease (periodic_lease) keeps two instances from running it at once, and the second instance
 // sees the marker. Every step is idempotent anyway (Apply is exactly once, the checks only read).
 //
-// A run: (1) QUERY_SWEEP — every attempt created on D-1 or D-2 that is still CREATED / PENDING is queried at
-// its gateway and the answer applied with source RECONCILIATION; (2) on one REPEATABLE READ snapshot, the
+// A run: (1) QUERY_SWEEP — every attempt created on D-1 or D-2 that is still CREATED / PENDING, or EXPIRED
+// without a gateway result (Attempt.awaitsResult), is queried at its gateway and the answer applied with
+// source RECONCILIATION (a success on an EXPIRED attempt takes Apply's late path); (2) on one REPEATABLE READ snapshot, the
 // inventory invariants I1–I4, I6 (inventory.CheckInvariants), the money invariants M1–M3
-// (CheckMoneyInvariants), R1 (refunds stuck > 24 h) and R2 (attempts CREATED / PENDING > 72 h). A violation is logged at ERROR with alert=P1 and
+// (CheckMoneyInvariants), R1 (refunds stuck > 24 h) and R2 (attempts > 72 h whose gateway result was never obtained). A violation is logged at ERROR with alert=P1 and
 // counted in ReconcileViolations (metric reconcile_violation_total{check}). The settlement-file import
 // (02 §4.5 step 2) is out of scope.
 
@@ -43,7 +44,7 @@ const (
 	reconcileMaxRun = time.Hour
 	// refundStuckAfter: R1 flags a refund APPROVED / PROCESSING / FAILED unchanged for longer.
 	refundStuckAfter = 24 * time.Hour
-	// attemptStuckAfter: R2 flags an attempt still CREATED / PENDING after this (the sweep covers 48 h).
+	// attemptStuckAfter: R2 flags an attempt still awaiting its result after this (the sweep covers 48 h).
 	attemptStuckAfter = 72 * time.Hour
 	// maxLoggedPerCheck bounds the ERROR lines per check and run (the count is always logged).
 	maxLoggedPerCheck = 20
@@ -81,8 +82,11 @@ var ReconcileViolations CounterVec
 // stuckInvariants ($1 = the entry's after, in seconds):
 //   - R1, refunds the worker should have finished (02 §6.2–§6.3): APPROVED / PROCESSING / FAILED with no
 //     change for 24 h (the job is out of attempts, lost, or the gateway never answers);
-//   - R2, attempts still CREATED / PENDING 72 h after creation: older than the D-1 / D-2 sweep, so nothing
-//     will ever ask the gateway about them again.
+//   - R2, attempts older than 72 h (past the D-1 / D-2 sweep: nothing will ask the gateway about them again)
+//     that are still CREATED / PENDING, or EXPIRED with no gateway result: no final result recorded and no
+//     answer at all obtained after the attempt's own expiry (every query failed). An EXPIRED attempt the
+//     gateway still called pending / unknown after its expiry was not paid (the gateway page closed at
+//     expires_at) and is not reported.
 var stuckInvariants = []struct {
 	name, sql string
 	after     time.Duration
@@ -90,8 +94,14 @@ var stuckInvariants = []struct {
 	{"R1 refund stuck > 24h", `SELECT id::text FROM refund
       WHERE status IN ('APPROVED','PROCESSING','FAILED') AND updated_at < now() - make_interval(secs => $1)`, refundStuckAfter},
 	{"R2 attempt not final > 72h", `SELECT id::text FROM payment_attempt
-      WHERE status IN ('CREATED','PENDING') AND created_at < now() - make_interval(secs => $1)`, attemptStuckAfter},
+      WHERE created_at < now() - make_interval(secs => $1) AND (status IN ('CREATED','PENDING')
+        OR (status = 'EXPIRED' AND result_source IS NULL AND (last_queried_at IS NULL OR last_queried_at <= expires_at)))`,
+		attemptStuckAfter},
 }
+
+// awaitingResultSQL is Attempt.awaitsResult in SQL (index pa_awaiting_result, 00009): what QUERY_SWEEP asks
+// the gateway about.
+const awaitingResultSQL = `(status IN ('CREATED','PENDING') OR (status = 'EXPIRED' AND result_source IS NULL))`
 
 // ReconcileReport is what one reconciliation run did.
 type ReconcileReport struct {
@@ -148,7 +158,7 @@ func (s *Service) Reconcile(ctx context.Context, today time.Time) (ReconcileRepo
 	rep := ReconcileReport{BusinessDate: midnight.AddDate(0, 0, -1).Format(time.DateOnly)}
 
 	rows, err := s.pool.Query(ctx, `SELECT id::text FROM payment_attempt
-      WHERE created_at >= $1 AND created_at < $2 AND status IN ('CREATED','PENDING') ORDER BY created_at, id`, from, to)
+      WHERE created_at >= $1 AND created_at < $2 AND `+awaitingResultSQL+` ORDER BY created_at, id`, from, to)
 	if err != nil {
 		return rep, err
 	}
@@ -180,13 +190,13 @@ func (s *Service) Reconcile(ctx context.Context, today time.Time) (ReconcileRepo
 	return rep, nil
 }
 
-// reconcileAttempt queries one attempt (still CREATED / PENDING) and applies the answer as RECONCILIATION.
+// reconcileAttempt queries one attempt (still awaiting a result) and applies the answer as RECONCILIATION.
 func (s *Service) reconcileAttempt(ctx context.Context, id string) (bool, error) {
 	a, err := loadAttempt(ctx, s.pool, id)
 	if err != nil {
 		return false, err
 	}
-	if a.Status != attemptCreated && a.Status != attemptPending {
+	if !a.awaitsResult() {
 		return false, nil
 	}
 	out, _, err := s.queryAs(ctx, a, SourceReconciliation)

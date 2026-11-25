@@ -143,6 +143,8 @@ func (s *Service) OnHoldExpiring(ctx context.Context, holdID string) (string, er
 		if !due {
 			return "", jobs.ErrRetryAt{At: exp.Add(holdExpireDelay)}
 		}
+		// EXPIRED is not final for the gateway: payment.query, the return URL and the reconciliation keep asking
+		// until a result is recorded (payments.Attempt.awaitsResult); a late success takes Apply's late path
 		if _, err := tx.Exec(ctx, `UPDATE payment_attempt SET status = 'EXPIRED', updated_at = now()
           WHERE order_id = $1 AND status IN ('CREATED','PENDING') AND expires_at < now()`, orderID); err != nil {
 			return "", err

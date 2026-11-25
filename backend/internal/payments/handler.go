@@ -420,7 +420,7 @@ func (s *Service) returnQuery(ctx context.Context, p Provider, ref string) (stri
 		s.log.Error("payments: return lookup failed", "err", err.Error())
 		return "", "ERROR"
 	}
-	if a.Status != attemptCreated && a.Status != attemptPending {
+	if !a.awaitsResult() { // an EXPIRED attempt is still asked: the buyer may have paid after the hold ran out
 		return a.OrderID, "DUPLICATE"
 	}
 	qctx, cancel := context.WithTimeout(ctx, returnQueryTimeout)

@@ -60,7 +60,8 @@ func methodUnavailable(reason string) *apiError {
 // (payment_method_config fees, orders.PriceOrder), lock its pricing and insert the attempt (deterministic id
 // from the Idempotency-Key, ON CONFLICT DO NOTHING) with its first payment.query job; then, outside any tx,
 // ask the gateway for the pay URL (≤ gatewayTimeout), and in a second tx mark the attempt PENDING and
-// complete the idempotency key. A gateway error marks the attempt FAILED (CREATE_ERROR) → 502.
+// complete the idempotency key. A gateway error marks the attempt FAILED (CREATE_ERROR) → 502
+// PAYMENT_PROVIDER_UNAVAILABLE (the key is released); the same key again → 409 PAYMENT_ATTEMPT_FAILED.
 func (s *Service) CreateAttempt(ctx context.Context, in AttemptInput) ([]byte, error) {
 	m := Method(in.Method)
 	p, ok := s.providers[m]
@@ -96,7 +97,7 @@ func (s *Service) CreateAttempt(ctx context.Context, in AttemptInput) ([]byte, e
 			return nil, providerUnavailable()
 		}
 		a.PayURL = payURL
-	case a.PayURL == "": // FAILED at creation (CREATE_ERROR): the client picks again with a new key
+	case a.PayURL == "": // not reached (a FAILED own attempt is 409 in prepareAttempt); kept as a guard
 		return nil, providerUnavailable()
 	}
 	return pgerr.TxRetry(ctx, s.pool, false, func(tx pgx.Tx) ([]byte, error) {
@@ -150,8 +151,14 @@ func (s *Service) prepareAttempt(ctx context.Context, tx pgx.Tx, in AttemptInput
 		return scanAttempt(tx.QueryRow(ctx, `SELECT `+attemptCols+` FROM payment_attempt a JOIN orders o ON o.id = a.order_id
           WHERE a.id = $1 FOR UPDATE OF a`, attemptID))
 	}
-	// a retry of this key (crash after commit, lost idempotency row): the attempt it created
+	// a retry of this key (crash after commit, lost idempotency row, or a 5xx that released the key): the
+	// attempt it created. A FAILED one (gateway create error, or a failed payment) is spent: a definitive 409,
+	// so a client keeping the key after a 502 cannot loop on it; a new intent (new key) creates a new attempt.
 	if a, err := lockOwn(); err == nil {
+		if a.Status == attemptFailed {
+			return Attempt{}, &apiError{Status: http.StatusConflict, Code: "PAYMENT_ATTEMPT_FAILED",
+				Message: "This payment attempt failed, please choose a payment method again."}
+		}
 		return a, nil
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return Attempt{}, err
@@ -161,6 +168,13 @@ func (s *Service) prepareAttempt(ctx context.Context, tx pgx.Tx, in AttemptInput
       WHERE a.order_id = $1 AND a.method = $2 AND a.status = 'PENDING' AND a.pay_url IS NOT NULL AND a.expires_at > now()
       ORDER BY a.seq DESC LIMIT 1 FOR UPDATE OF a`, in.OrderID, string(m)))
 	if err == nil {
+		// the order's pricing follows the attempt the buyer pays with: another method's attempt in between
+		// re-priced it (payment fee, total)
+		if _, err := tx.Exec(ctx, `UPDATE orders SET payment_fee_amount = $2, total_amount = $3, pricing_locked = true,
+            updated_at = now() WHERE id = $1 AND (payment_fee_amount, total_amount) IS DISTINCT FROM ($2, $3)`,
+			o.ID, a.PaymentFee, a.Amount); err != nil {
+			return Attempt{}, err
+		}
 		return a, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {

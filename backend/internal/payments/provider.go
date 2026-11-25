@@ -99,6 +99,16 @@ type Attempt struct {
 	ExpiresAt              time.Time
 	ClientIP               string
 	PayURL                 string
+	// ResultSource is payment_attempt.result_source: set once a final gateway result was recorded ("" = none).
+	ResultSource string
+}
+
+// awaitsResult: the gateway may still report a result we lack — CREATED / PENDING, or EXPIRED (the hold ran
+// out first) with no final gateway result recorded. The payment.query chain, the reconciliation sweep and the
+// return URL keep asking about such an attempt: a payment completed after the hold expired whose IPN was lost
+// still reaches Apply (late path, 02 §4.4).
+func (a Attempt) awaitsResult() bool {
+	return a.Status == attemptCreated || a.Status == attemptPending || (a.Status == attemptExpired && a.ResultSource == "")
 }
 
 // RefundReq is one refund call. RefundRef is refund.provider_refund_ref (generated once, sent as the
