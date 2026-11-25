@@ -2,7 +2,7 @@
 import { ApiError } from './api.js';
 import { formatDateTime, formatPrice } from './format.js';
 import { errorMessage } from './i18n.js';
-import { slugFrom, waitingUrl } from './nav.js';
+import { movedEventPath, slugFrom, waitingUrl } from './nav.js';
 import { sanitizeHtml } from './sanitize.js';
 import { $, el, shell } from './shell.js';
 
@@ -10,6 +10,7 @@ interface TicketType { code: string; name: string; price: number; available: num
 interface Show { id: string; name: string | null; startsAt: string; venueName: string; ticketTypes: TicketType[] }
 interface EventDetail {
   slug: string; title: string; summary: string; organizerName: string; saleOpensAt: string | null;
+  coverUrl: string | null; coverSrcset: string | null;
   firstShowAt: string | null; status: string; minPrice: number | null; descriptionHtml: string; tags: string[];
   ageMin: number | null; shows: Show[];
 }
@@ -47,6 +48,16 @@ function show(s: Show): HTMLElement {
 
 function render(e: EventDetail): void {
   document.title = `${e.title} — dticket`;
+  const cover = $('cover') as HTMLImageElement;
+  if (e.coverUrl) {
+    if (e.coverSrcset) {
+      cover.srcset = e.coverSrcset;
+      cover.sizes = '(min-width: 60rem) 960px, 100vw';
+    }
+    cover.src = e.coverUrl;
+    cover.alt = e.title;
+    cover.hidden = false;
+  }
   $('eyebrow').textContent = e.tags[0] ?? e.organizerName;
   $('title').textContent = e.title;
   const facts: string[] = [];
@@ -89,6 +100,9 @@ async function load(): Promise<void> {
   if (!slug) return notFound();
   try {
     const r = await api.call<EventDetail>('GET', `/v1/events/${slug}`);
+    // an old link: the api answered 301 to the current slug and fetch followed it; show the new URL
+    const moved = movedEventPath(slug, r.data.slug, location.search, location.hash);
+    if (moved) history.replaceState(history.state, '', moved);
     render(r.data);
   } catch (e) {
     if (e instanceof ApiError && e.status === 404) return notFound();

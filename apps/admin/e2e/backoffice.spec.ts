@@ -1,8 +1,12 @@
+import { fileURLToPath } from 'node:url';
 import { expect, test } from '@playwright/test';
 
 // Backoffice event management (apps/admin, api /v1/admin/*): a staff member creates an event, a show and a
-// GA ticket type, publishes it and opens the sale; the buyer site lists it with the price. Titles are user
-// input: the public page must show them as text.
+// GA ticket type, uploads a cover (presigned PUT to MinIO, processed, served by the CDN :8090), publishes it and
+// opens the sale; the buyer site lists it with the price. Then the link (slug) changes: the list shows the
+// thumbnail, and the old public URL lands on the new one (301). Titles are user input: the public page must show
+// them as text. Needs the media services (minio, minio-init, cdn) of docker-compose.yml.
+const COVER = fileURLToPath(new URL('../../../infra/minio/seed/media/2026/01/01900000-0000-7000-8000-000000000031.jpg', import.meta.url));
 const p2 = (n: number) => String(n).padStart(2, '0');
 /** A datetime-local value in Vietnam time, `ms` from now. */
 function vn(ms: number): string {
@@ -56,6 +60,17 @@ test('backoffice: create, schedule, price, publish, open the sale; the public pa
   await row.getByRole('button', { name: 'Lưu' }).click();
   await expect(page.getByRole('status')).toContainText('Đã lưu loại vé GA');
 
+  // publishing needs a cover (01 §1.3): pick a file → uploaded, processed, previewed, saved
+  await page.getByRole('button', { name: 'Xuất bản' }).click();
+  await expect(page.getByRole('alert')).toContainText('ảnh bìa');
+  await page.getByRole('link', { name: '1. Thông tin sự kiện' }).click();
+  await page.getByLabel('Chọn ảnh bìa').setInputFiles(COVER);
+  await expect(page.locator('#flash').getByRole('status')).toContainText('Đã cập nhật ảnh bìa', { timeout: 40_000 });
+  const preview = page.locator('img[data-cover]');
+  await expect(preview).toBeVisible();
+  await expect(preview).toHaveAttribute('src', /^http:\/\/localhost:8090\/media\/\d{4}\/\d{2}\/[0-9a-f-]{36}_w960\.jpg$/);
+  expect(await preview.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(960);
+
   // 3. publish, open the sale
   await page.getByRole('button', { name: 'Xuất bản' }).click();
   await expect(page.locator('h1 [data-status]')).toHaveAttribute('data-status', 'PUBLISHED');
@@ -75,8 +90,30 @@ test('backoffice: create, schedule, price, publish, open the sale; the public pa
   await expect(pub.locator('body')).toContainText('500.000');
   await pub.close();
 
-  // cancel (keeps the shared dev catalog clean: cancelled events are not listed)
+  // 4. change the link of the published event: the old one redirects (01 §1.5)
+  const moved = `${slug}-moi`;
   await page.locator(`[data-event="${slug}"]`).getByRole('link', { name: 'Quản lý' }).click();
+  await expect(page.locator('[data-slug-hint]')).toHaveText('Đổi link sẽ chuyển hướng link cũ sang link mới.');
+  await page.getByLabel('Đường dẫn').fill(moved);
+  page.once('dialog', (d) => void d.accept());
+  await page.getByRole('button', { name: 'Lưu thông tin' }).click();
+  await expect(page.getByRole('status')).toContainText('Đã lưu');
+  await expect(page.getByLabel('Đường dẫn')).toHaveValue(moved);
+  // the list shows the cover thumbnail (the CDN's w480)
+  await page.getByRole('link', { name: '← Sự kiện của tôi' }).click();
+  const thumb = page.locator(`[data-event="${moved}"] img[data-thumb]`);
+  await expect(thumb).toBeVisible();
+  await expect(thumb).toHaveAttribute('src', /_w480\.jpg$/);
+  // the buyer's old link lands on the new one, with the cover
+  const old = await page.context().newPage();
+  await old.goto(`http://localhost:8080/events/${slug}`);
+  await expect(old).toHaveURL(`http://localhost:8080/events/${moved}`);
+  await expect(old.getByText(title).first()).toBeVisible();
+  await expect(old.locator('img#cover')).toHaveAttribute('src', /_w960\.jpg$/);
+  await old.close();
+
+  // cancel (keeps the shared dev catalog clean: cancelled events are not listed)
+  await page.locator(`[data-event="${moved}"]`).getByRole('link', { name: 'Quản lý' }).click();
   await page.getByRole('button', { name: 'Huỷ sự kiện…' }).click();
   await page.getByPlaceholder('Lý do huỷ').fill('e2e dọn dẹp');
   await page.getByRole('button', { name: 'Xác nhận huỷ' }).click();

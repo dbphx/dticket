@@ -2,12 +2,14 @@
 //   #/login            staff sign-in (dev: a staff UUID sent as X-Dev-Staff)
 //   #/events           list, filter by status
 //   #/events/new       create (DRAFT)
-//   #/events/{id}      edit content, shows, ticket types (GA / SEATED), seats of a show; publish / open the sale / cancel
+//   #/events/{id}      edit content (link / slug with a 301 from the old one once published, cover image), shows,
+//                      ticket types (GA / SEATED), seats of a show; publish / open the sale / cancel
 //   #/venues           venues; #/venues/{id}: upload / download the seat map (JSON), preview
 import './style.css';
 import { AdminApi, ApiError } from './api.js';
 import { downloadLink, fetchSeatMap, seatMapPreview, seatMapUploader } from './seatmap.js';
 import { field, h, slugify, val } from './dom.js';
+import { MAX_COVER_BYTES, uploadCover, validSlug } from './media.js';
 import { errorMessage, formatVnTime, formatVnd, fromVnInput, parseVnd, statusLabel, toVnInput } from './format.js';
 
 interface Option { id: string; name: string; provinceCode?: string }
@@ -23,10 +25,11 @@ interface EventView {
   id: string; slug: string; title: string; summary: string; descriptionHtml: string; categoryId: string; organizerName: string;
   status: string; isListed: boolean; saleOpensAt: string | null; firstShowAt: string | null; holdTtlSeconds: number;
   maxTicketsPerCustomerPerShow: number; cancelReason: string | null; shows: Show[];
+  coverMediaId: string | null; coverUrl: string | null; coverSrcset: string | null;
 }
 interface ListItem {
   id: string; slug: string; title: string; status: string; firstShowAt: string | null; saleOpensAt: string | null;
-  showCount: number; capacity: number; sold: number;
+  showCount: number; capacity: number; sold: number; coverUrl: string | null;
 }
 
 const DEV_STAFF = '00000000-0000-4000-8000-0000000000a1';
@@ -134,6 +137,12 @@ function dateBlock(iso: string | null): HTMLElement {
   return h('div', { class: 'date-block' }, h('b', {}, d!), h('span', {}, `Th ${Number(m)}/${y}`));
 }
 
+/** The cover thumbnail of a list row (the CDN's w480), or the date block when there is none. */
+function thumb(url: string | null, firstShowAt: string | null): HTMLElement {
+  if (!url) return dateBlock(firstShowAt);
+  return h('img', { class: 'thumb', src: url, alt: '', loading: 'lazy', width: 96, height: 54, 'data-thumb': '' });
+}
+
 /** Sold / capacity bar; width set through CSSOM (the backoffice CSP has no 'unsafe-inline' styles). */
 function meter(pct: number): HTMLElement {
   const bar = h('i', {});
@@ -152,7 +161,7 @@ async function renderEvents(): Promise<void> {
     const n = needle.trim().toLowerCase();
     const shown = items.filter((e) => !n || e.title.toLowerCase().includes(n) || e.slug.includes(n));
     list.replaceChildren(...(shown.length ? shown.map((e) => h('article', { class: 'event-row', 'data-event': e.slug },
-      dateBlock(e.firstShowAt),
+      thumb(e.coverUrl, e.firstShowAt),
       h('div', { class: 'event-main' },
         h('a', { href: `#/events/${e.id}`, class: 'event-title' }, e.title),
         h('div', { class: 'muted small' }, `Suất đầu: ${formatVnTime(e.firstShowAt)} · Mở bán: ${formatVnTime(e.saleOpensAt)} · ${e.showCount} suất`)),
@@ -191,6 +200,7 @@ async function renderNewEvent(): Promise<void> {
   const opts = await loadOptions();
   const title = h('input', { name: 'title', required: true, minlength: 3, maxlength: 200 });
   const slug = h('input', { name: 'slug', required: true, pattern: '[a-z0-9]+(-[a-z0-9]+)*', maxlength: 120 });
+  slug.addEventListener('input', () => slug.setCustomValidity(validSlug(slug.value) ? '' : 'Chỉ chữ thường không dấu, số và dấu gạch giữa các từ.'));
   let slugTouched = false;
   slug.addEventListener('input', () => { slugTouched = true; });
   title.addEventListener('input', () => { if (!slugTouched) slug.value = slugify(title.value); });
@@ -249,9 +259,17 @@ async function renderEvent(id: string): Promise<void> {
   }
 
   // step 1: content; step 3: settings. Each form saves only its own fields.
+  // The link (slug) changes until the event ends or is cancelled; once published the old link keeps working
+  // (the api answers 301 to the new one, 01 §1.5).
+  const slugInput = h('input', { name: 'slug', value: ev.slug, required: true, maxlength: 120, disabled: final,
+    pattern: '[a-z0-9]+(-[a-z0-9]+)*', 'aria-describedby': 'slug-warn' });
+  slugInput.addEventListener('input', () => slugInput.setCustomValidity(validSlug(slugInput.value) ? '' : 'Chỉ chữ thường không dấu, số và dấu gạch giữa các từ.'));
+  const slugHint = final ? 'Không đổi được khi sự kiện đã kết thúc hoặc đã huỷ.'
+    : ev.status === 'DRAFT' ? '/events/<đường dẫn>' : 'Đổi link sẽ chuyển hướng link cũ sang link mới.';
   const info = h('form', { class: 'card', 'aria-label': 'Thông tin sự kiện' },
     field('Tên sự kiện', h('input', { name: 'title', value: ev.title, required: true, minlength: 3, maxlength: 200, disabled: ev.status === 'CANCELLED' })),
-    field('Đường dẫn', h('input', { name: 'slug', value: ev.slug, disabled: ev.status !== 'DRAFT' }), ev.status === 'DRAFT' ? '/events/<đường dẫn>' : 'Không đổi được sau khi xuất bản.'),
+    field('Đường dẫn', slugInput),
+    h('small', { id: 'slug-warn', class: ev.status !== 'DRAFT' && !final ? 'warn' : 'muted', 'data-slug-hint': '' }, slugHint),
     h('div', { class: 'cols' },
       field('Danh mục', optionSelect('categoryId', opts.categories, ev.categoryId)),
       field('Đơn vị tổ chức', h('input', { name: 'organizerName', value: ev.organizerName, maxlength: 200 }))),
@@ -263,7 +281,12 @@ async function renderEvent(id: string): Promise<void> {
     e.preventDefault();
     const body: Record<string, unknown> = { title: val(info, 'title'), summary: val(info, 'summary'), descriptionHtml: val(info, 'descriptionHtml') };
     if (ev.status !== 'ENDED') Object.assign(body, { categoryId: val(info, 'categoryId'), organizerName: val(info, 'organizerName') });
-    if (ev.status === 'DRAFT') body.slug = val(info, 'slug');
+    const newSlug = val(info, 'slug');
+    if (!final && newSlug !== ev.slug) {
+      if (!validSlug(newSlug)) { flash('err', 'Đường dẫn chỉ gồm chữ thường không dấu, số và dấu gạch giữa các từ.'); return; }
+      if (ev.status !== 'DRAFT' && !confirm(`Đổi link thành /events/${newSlug}? Link cũ /events/${ev.slug} sẽ tự chuyển sang link mới.`)) return;
+      body.slug = newSlug;
+    }
     if (await attempt(() => api.call('PATCH', `/v1/admin/events/${id}`, body), 'Đã lưu.')) reload();
   });
   const settings = h('form', { class: 'card', 'aria-label': 'Cài đặt sự kiện' },
@@ -290,7 +313,7 @@ async function renderEvent(id: string): Promise<void> {
   const steps: [string, string][] = [['info', '1. Thông tin sự kiện'], ['tickets', '2. Thời gian & Loại vé'], ['settings', '3. Cài đặt']];
   const body = tab === 'tickets'
     ? h('section', { 'aria-label': 'Suất diễn' }, ...(shows.length ? shows : [h('p', { class: 'empty' }, 'Chưa có suất diễn.')]), addShow)
-    : tab === 'settings' ? settings : info;
+    : tab === 'settings' ? settings : h('div', {}, coverCard(ev, reload), info);
 
   shell(
     h('p', {}, h('a', { href: '#/events' }, '← Sự kiện của tôi')),
@@ -301,6 +324,38 @@ async function renderEvent(id: string): Promise<void> {
         'aria-current': v === tab ? 'page' : null }, label))),
     body,
   );
+}
+
+/** Cover image: pick a file → upload to the store → processed → preview → saved on the event. */
+function coverCard(ev: EventView, reload: () => void): HTMLElement {
+  const preview = ev.coverUrl
+    ? h('img', { class: 'cover-preview', src: ev.coverUrl, srcset: ev.coverSrcset, sizes: '480px', alt: 'Ảnh bìa hiện tại', 'data-cover': '' })
+    : h('div', { class: 'cover-preview cover-empty' }, 'Chưa có ảnh bìa');
+  const state = h('p', { class: 'muted small', role: 'status', 'aria-live': 'polite' },
+    'JPEG, PNG hoặc WebP, tối đa 10 MB, tối thiểu 320×180 (khuyên dùng 1600×900).');
+  const input = h('input', { type: 'file', name: 'cover', accept: 'image/jpeg,image/png,image/webp', 'aria-label': 'Chọn ảnh bìa',
+    disabled: ev.status === 'CANCELLED' });
+  input.addEventListener('change', async () => {
+    const file = input.files?.[0];
+    if (!file) return;
+    if (file.size > MAX_COVER_BYTES) { flash('err', errorMessage(new ApiError(413, 'MEDIA_TOO_LARGE'))); return; }
+    input.disabled = true;
+    try {
+      const media = await uploadCover(file, { api, onStage: (s) => {
+        state.textContent = s === 'uploading' ? 'Đang tải ảnh lên…' : 'Đang xử lý ảnh…';
+      } });
+      if (media.url) preview.replaceWith(h('img', { class: 'cover-preview', src: media.url, alt: 'Ảnh bìa mới' }));
+      if (await attempt(() => api.call('PATCH', `/v1/admin/events/${ev.id}`, { coverMediaId: media.id }), 'Đã cập nhật ảnh bìa.')) reload();
+    } catch (e) {
+      flash('err', errorMessage(e));
+      state.textContent = '';
+    } finally {
+      input.disabled = false;
+    }
+  });
+  return h('section', { class: 'card cover-card', 'aria-label': 'Ảnh bìa' },
+    h('h3', {}, 'Ảnh bìa'),
+    h('div', { class: 'cover-row' }, preview, h('div', {}, field('Ảnh bìa (hiện ở trang sự kiện và danh sách)', input), state)));
 }
 
 function addShowForm(eventId: string, venues: Option[], reload: () => void): HTMLFormElement {

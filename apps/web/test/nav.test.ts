@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_NEXT, loginUrl, safeNext, slugFrom, waitingUrl } from '../src/nav.js';
+import { DEFAULT_NEXT, loginUrl, movedEventPath, safeNext, slugFrom, waitingUrl } from '../src/nav.js';
 
 const O = 'http://localhost:8080';
 
@@ -56,5 +56,16 @@ describe('URL builders', () => {
     expect(slugFrom('/events/Bad_Slug', '/events/')).toBeNull();
     expect(slugFrom('/events/a/b', '/events/')).toBeNull();
     expect(slugFrom('/other/abc', '/events/')).toBeNull();
+  });
+});
+
+describe('movedEventPath (an old event link followed by a 301)', () => {
+  it('gives the new page URL, keeping query and hash', () => {
+    expect(movedEventPath('dem-cu', 'dem-moi')).toBe('/events/dem-moi');
+    expect(movedEventPath('dem-cu', 'dem-moi', '?ref=fb', '#ve')).toBe('/events/dem-moi?ref=fb#ve');
+  });
+  it('null when unchanged or the answer is not a slug', () => {
+    expect(movedEventPath('dem', 'dem')).toBeNull();
+    for (const bad of ['', '../x', '//evil.example', 'Dem', 'a/b']) expect(movedEventPath('dem', bad), bad).toBeNull();
   });
 });

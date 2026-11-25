@@ -13,6 +13,8 @@ interface EventSummary {
   provinceCode: string | null;
   status: string;
   minPrice: number | null;
+  coverUrl: string | null;
+  coverSrcset: string | null;
 }
 
 const { t, api } = shell('events', 'Sự kiện');
@@ -32,7 +34,12 @@ function card(e: EventSummary): HTMLLIElement {
   const foot = el('div', { class: 'foot' },
     el('span', { class: 'price', text: e.minPrice !== null ? t.events.from(formatPrice(e.minPrice, t.lang)) : '' }),
     el('span', { class: 'badge', text: t.events.onSale }));
+  const cover = e.coverUrl
+    ? el('img', { class: 'card-cover', src: e.coverUrl, srcset: e.coverSrcset ?? undefined, sizes: '(min-width: 40rem) 480px, 100vw',
+      alt: '', loading: 'lazy', width: '480', height: '270' })
+    : null;
   const stub = el('div', { class: 'stub' },
+    ...(cover ? [cover] : []),
     el('h2', { text: e.title }),
     el('p', { class: 'meta', text: [e.firstShowAt ? formatDateTime(e.firstShowAt, t.lang) : '', e.organizerName].filter(Boolean).join(' · ') }),
     el('p', { class: 'meta', text: e.summary }),

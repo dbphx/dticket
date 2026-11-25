@@ -65,6 +65,7 @@ const MISSING: Record<string, string> = {
   SALE_OPENS_AT: 'giờ mở bán',
   SEATS_NOT_MATERIALIZED: 'tạo ghế cho suất có loại vé chọn ghế',
   SEATS_UNASSIGNED: 'gán loại vé (hoặc chặn) cho mọi ghế',
+  COVER: 'ảnh bìa',
 };
 
 const MESSAGES: Record<string, string> = {
@@ -72,8 +73,7 @@ const MESSAGES: Record<string, string> = {
   EVENT_NOT_FOUND: 'Không tìm thấy sự kiện.',
   SHOW_NOT_FOUND: 'Không tìm thấy suất diễn.',
   TICKET_TYPE_NOT_FOUND: 'Không tìm thấy loại vé.',
-  SLUG_TAKEN: 'Đường dẫn (slug) này đã được dùng.',
-  SLUG_FROZEN: 'Chỉ đổi được đường dẫn khi sự kiện còn là bản nháp.',
+  SLUG_TAKEN: 'Đường dẫn (slug) này đã được dùng, bởi sự kiện khác hoặc là link cũ của sự kiện khác.',
   CODE_TAKEN: 'Mã loại vé đã có trong suất này.',
   EVENT_NOT_EDITABLE: 'Sự kiện đã kết thúc hoặc đã huỷ, không sửa được.',
   SHOW_NOT_EDITABLE: 'Suất diễn không còn ở trạng thái lên lịch.',
@@ -87,6 +87,16 @@ const MESSAGES: Record<string, string> = {
   SEATMAP_MISSING: 'Địa điểm chưa có sơ đồ ghế: tải sơ đồ (JSON) lên trước.',
   SEATS_IN_USE: 'Suất đã có ghế đang giữ hoặc đã bán: không tạo lại ghế được.',
   TICKET_TYPE_NOT_SEATED: 'Chỉ gán được loại vé chọn ghế (SEATED).',
+  MEDIA_TYPE: 'Chỉ nhận ảnh JPEG, PNG hoặc WebP (nội dung tệp phải đúng định dạng).',
+  MEDIA_TOO_LARGE: 'Ảnh lớn hơn 10 MB.',
+  MEDIA_INVALID: 'Ảnh không đọc được, hoặc nhỏ hơn 320×180 / lớn hơn 8000 px mỗi chiều.',
+  MEDIA_NOT_FOUND: 'Không tìm thấy ảnh.',
+  MEDIA_NOT_READY: 'Ảnh chưa xử lý xong (hoặc đã bị từ chối).',
+  MEDIA_NOT_UPLOADED: 'Ảnh chưa được tải lên kho, thử lại.',
+  MEDIA_UNAVAILABLE: 'Máy chủ chưa cấu hình kho ảnh: chưa tải ảnh lên được.',
+  MEDIA_TIMEOUT: 'Xử lý ảnh quá lâu, thử tải lại.',
+  UPLOAD_FAILED: 'Kho ảnh từ chối tệp tải lên (link tải hết hạn hoặc tệp đã thay đổi), thử lại.',
+  COVER_REQUIRED: 'Sự kiện đã xuất bản phải có ảnh bìa: chọn ảnh khác thay vì xoá.',
 };
 
 /** A Vietnamese explanation of an API (or network) error, with the details that matter. */

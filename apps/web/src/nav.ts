@@ -32,6 +32,16 @@ export function waitingUrl(slug: string): string {
   return `/waiting?return=/checkout/${slug}`;
 }
 
+/**
+ * GET /v1/events/{requested} answers 301 for an old slug (the event was renamed) and fetch follows it: the body
+ * is the event under its current slug. Returns the page URL to put in the address bar (history.replaceState),
+ * or null when nothing changed or the answer is not a slug.
+ */
+export function movedEventPath(requested: string, current: string, search = '', hash = ''): string | null {
+  if (current === requested || !SLUG_RE.test(current)) return null;
+  return `/events/${current}${search}${hash}`;
+}
+
 /** The slug in `/events/{slug}` or `/checkout/{slug}` (one segment, optional trailing slash), else null. */
 export function slugFrom(pathname: string, prefix: string): string | null {
   if (!pathname.startsWith(prefix)) return null;

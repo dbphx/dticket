@@ -206,3 +206,7 @@ button:disabled { cursor: progress; }
   *, *::before, *::after { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
 }
 #order-status { font-size: clamp(1.05rem, 4.6vw, 1.45rem); line-height: 1.2; }
+
+/* cover images (01 §1.6): 16:9, from the CDN */
+.cover { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 12px; margin: 0 0 18px; background: rgba(127, 127, 127, .15); }
+.card-cover { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 10px; margin-bottom: 10px; }
