@@ -129,7 +129,8 @@ func (r *Repo) Get(ctx context.Context, slug string) (*EventDetail, error) {
 		return nil, err
 	}
 	trows, err := r.pool.Query(ctx, `SELECT tt.show_id::text, tt.code, tt.name, tt.price,
-      CASE WHEN tt.mode = 'GA' THEN greatest(tt.capacity - tt.held_count - tt.sold_count, 0) END
+      CASE WHEN tt.mode = 'GA' THEN greatest(tt.capacity - tt.held_count - tt.sold_count
+        - coalesce((SELECT sum(b.held_count + b.sold_count) FROM ticket_type_bucket b WHERE b.ticket_type_id = tt.id), 0), 0)::int END
     FROM ticket_type tt JOIN show s ON s.id = tt.show_id
     WHERE s.event_id = $1 AND s.status = 'SCHEDULED' AND tt.status = 'ACTIVE' ORDER BY tt.sort_order, tt.seq_no`, id)
 	if err != nil {

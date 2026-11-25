@@ -4,6 +4,7 @@ package catalogadmin
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -140,7 +141,12 @@ func TestCapacityWhileHolding(t *testing.T) {
 				if err == nil {
 					holds.Add(1)
 				} else {
-					soldOut.Add(1) // SOLD_OUT / busy: fine, capacity is moving
+					var ie *inventory.Error
+					if !errors.Is(err, inventory.ErrBusy) && !(errors.As(err, &ie) && (ie.Code == "SOLD_OUT" || ie.Code == "INSUFFICIENT_QUANTITY")) {
+						t.Errorf("hold: unexpected error %v", err)
+						return
+					}
+					soldOut.Add(1) // capacity is moving: sold out / busy is fine
 				}
 			}
 		}(w)
@@ -168,4 +174,34 @@ func TestCapacityWhileHolding(t *testing.T) {
 	require.Empty(t, v, fmt.Sprint(v))
 	require.EqualValues(t, e.scalar(`SELECT capacity FROM ticket_type WHERE id = $1`, tt), e.scalar(`SELECT sum(capacity) FROM ticket_type_bucket WHERE ticket_type_id = $1`, tt))
 	require.EqualValues(t, holds.Load(), e.scalar(`SELECT sum(held_count) FROM ticket_type_bucket WHERE ticket_type_id = $1`, tt))
+}
+
+func TestBucketedCountersInViews(t *testing.T) {
+	e := startEnv(t)
+	show, tt := e.seedGA(t, 40, 4)
+	e.exec(`UPDATE ticket_type_bucket SET held_count = 2, sold_count = 3 WHERE ticket_type_id = $1 AND bucket_no IN (0, 1)`, tt)
+	r := e.api("PATCH", "/v1/admin/ticket-types/"+tt, map[string]any{"price": 120_000})
+	require.Equal(t, 200, r.code, r.raw)
+	require.EqualValues(t, 4, r.body["held"])
+	require.EqualValues(t, 6, r.body["sold"])
+	require.EqualValues(t, 30, r.body["available"])
+	evID := e.scalar(`SELECT event_id::text FROM show WHERE id = $1`, show).(string)
+	r = e.api("GET", "/v1/admin/events", nil)
+	require.Equal(t, 200, r.code, r.raw)
+	var sold any
+	for _, it := range r.body["items"].([]any) {
+		if m := it.(map[string]any); m["id"] == evID {
+			sold = m["sold"]
+		}
+	}
+	require.EqualValues(t, 6, sold)
+	// delete refused: held / sold live in the buckets; event is ON_SALE so also refused by status, use DRAFT
+	e.exec(`UPDATE event SET status = 'DRAFT' WHERE id = $1`, evID)
+	r = e.api("DELETE", "/v1/admin/ticket-types/"+tt, nil)
+	require.Equal(t, 409, r.code, r.raw)
+	require.Equal(t, "TICKET_TYPE_IN_USE", r.errCode())
+	require.EqualValues(t, 4, e.scalar(`SELECT count(*) FROM ticket_type_bucket WHERE ticket_type_id = $1`, tt))
+	// an unused bucketed type deletes (buckets go with it)
+	e.exec(`UPDATE ticket_type_bucket SET held_count = 0, sold_count = 0 WHERE ticket_type_id = $1`, tt)
+	require.Equal(t, 204, e.api("DELETE", "/v1/admin/ticket-types/"+tt, nil).code)
 }

@@ -136,3 +136,38 @@ func TestEventDetailServesSanitisedDescription(t *testing.T) {
 		require.NotContains(t, d.DescriptionHTML, bad)
 	}
 }
+
+// A bucketed GA type keeps its counters in ticket_type_bucket (ticket_type.held/sold stay 0): availability must
+// still subtract them, and a sold-out bucketed type reads 0.
+func TestEventDetailBucketedAvailability(t *testing.T) {
+	h, pool := setup(t)
+	ctx := context.Background()
+	const ga = `SELECT id FROM ticket_type WHERE code = 'GA' AND show_id = '01900000-0000-7000-8000-000000000022'`
+	_, err := pool.Exec(ctx, `UPDATE ticket_type SET inventory_buckets = 4, capacity = 1000 WHERE id = (`+ga+`)`)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `INSERT INTO ticket_type_bucket (ticket_type_id, bucket_no, capacity, held_count, sold_count)
+      SELECT (`+ga+`), g, 250, 25, 12 FROM generate_series(0, 3) g`)
+	require.NoError(t, err)
+	avail := func() int {
+		var d struct {
+			Shows []struct {
+				TicketTypes []struct {
+					Code      string
+					Available *int
+				}
+			}
+		}
+		require.NoError(t, json.Unmarshal(get(h, "/v1/events/lien-hoan-am-nhac-thanh-pho").Body.Bytes(), &d))
+		for _, x := range d.Shows[0].TicketTypes {
+			if x.Code == "GA" {
+				return *x.Available
+			}
+		}
+		t.Fatal("GA missing")
+		return -1
+	}
+	require.Equal(t, 1000-4*37, avail())
+	_, err = pool.Exec(ctx, `UPDATE ticket_type_bucket SET held_count = 0, sold_count = capacity WHERE ticket_type_id = (`+ga+`)`)
+	require.NoError(t, err)
+	require.Equal(t, 0, avail())
+}

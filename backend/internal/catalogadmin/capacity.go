@@ -84,6 +84,9 @@ func applyCapacity(ctx context.Context, t pgx.Tx, id string, capacity, buckets *
 		return nil
 	}
 	// n > 1: redistribute the free space over the locked buckets
+	if len(committedBy) != n {
+		return errors.New("catalogadmin: ticket type has inventory_buckets > 1 but a different number of bucket rows")
+	}
 	free := newCap - committed
 	q, rem := free/int64(n), free%int64(n)
 	for i, c := range committedBy {
@@ -95,9 +98,6 @@ func applyCapacity(ctx context.Context, t pgx.Tx, id string, capacity, buckets *
 			id, i, c+share); err != nil {
 			return err
 		}
-	}
-	if len(committedBy) != n {
-		return errors.New("catalogadmin: ticket type has inventory_buckets > 1 but a different number of bucket rows")
 	}
 	return nil
 }

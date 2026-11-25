@@ -877,6 +877,20 @@ func (m *Module) deleteTT(ctx context.Context, r *http.Request, staff string, b 
 		if evStatus != "DRAFT" && evStatus != "PUBLISHED" {
 			return fail(409, "TICKET_TYPE_IN_USE", "Pause the ticket type instead: the sale has opened.", map[string]any{"eventStatus": evStatus})
 		}
+		// the counters of a bucketed type live in its buckets (lockTT holds the ticket_type row; bucket rows are
+		// locked ↑ bucket_no before the check, spec 07 §5)
+		var inUse bool
+		if err := t.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM ticket_type WHERE id = $1 AND held_count + sold_count > 0)
+            OR EXISTS (SELECT 1 FROM (SELECT held_count, sold_count FROM ticket_type_bucket WHERE ticket_type_id = $1
+                 ORDER BY bucket_no FOR UPDATE) b WHERE held_count + sold_count > 0)`, id).Scan(&inUse); err != nil {
+			return err
+		}
+		if inUse {
+			return fail(409, "TICKET_TYPE_IN_USE", "Tickets of this type are held or sold.", nil)
+		}
+		if _, err := t.Exec(ctx, `DELETE FROM ticket_type_bucket WHERE ticket_type_id = $1`, id); err != nil {
+			return err
+		}
 		tag, err := t.Exec(ctx, `DELETE FROM ticket_type WHERE id = $1 AND held_count = 0 AND sold_count = 0`, id)
 		if isFK(err) { // seats of the show are assigned to it (show_seat), or orders refer to it
 			return fail(409, "TICKET_TYPE_IN_USE", "Seats or orders refer to this ticket type.", nil)

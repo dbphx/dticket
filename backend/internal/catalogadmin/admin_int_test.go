@@ -257,8 +257,7 @@ func TestAdminStoresSanitisedDescription(t *testing.T) {
 	require.Equal(t, "<h2>t</h2>", r.body["descriptionHtml"])
 }
 
-// Round 5 / backoffice I3, m7, C2: reschedule outbox, last show cancels the event, before/after audit,
-// before / after audit.
+// Round 5 / backoffice I3, m7: reschedule outbox, last show cancels the event, before/after audit.
 func TestAdminCascadesAuditAndBuckets(t *testing.T) {
 	e := startEnv(t)
 	now := time.Now().Truncate(time.Second)

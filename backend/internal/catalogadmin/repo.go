@@ -124,7 +124,14 @@ func scanEvent(row pgx.Row) (EventView, error) {
 	return e, err
 }
 
-const ttCols = `id::text, show_id::text, seq_no, code, name, description, price, mode::text, capacity, held_count, sold_count,
+// A ticket type keeps its counters either in ticket_type (1 bucket) or in ticket_type_bucket (inventory_buckets > 1,
+// the ticket_type columns then stay 0), so the true count is the sum of both. Valid in a query "FROM ticket_type".
+const (
+	ttHeld = `(held_count + coalesce((SELECT sum(b.held_count) FROM ticket_type_bucket b WHERE b.ticket_type_id = ticket_type.id), 0))::int`
+	ttSold = `(sold_count + coalesce((SELECT sum(b.sold_count) FROM ticket_type_bucket b WHERE b.ticket_type_id = ticket_type.id), 0))::int`
+)
+
+const ttCols = `id::text, show_id::text, seq_no, code, name, description, price, mode::text, capacity, ` + ttHeld + `, ` + ttSold + `,
   min_per_order, max_per_order, sale_starts_at, sale_ends_at, status`
 
 func scanTT(row pgx.Row) (TicketTypeView, error) {
@@ -203,7 +210,7 @@ func (r *Repo) List(ctx context.Context, status *string) ([]EventListItem, error
 	rows, err := r.pool.Query(ctx, `SELECT e.id::text, e.slug, e.title, e.status::text, e.sale_opens_at, e.first_show_at,
        (SELECT count(*) FROM show s WHERE s.event_id = e.id)::int,
        coalesce((SELECT sum(tt.capacity) FROM ticket_type tt JOIN show s ON s.id = tt.show_id WHERE s.event_id = e.id), 0)::bigint,
-       coalesce((SELECT sum(tt.sold_count) FROM ticket_type tt JOIN show s ON s.id = tt.show_id WHERE s.event_id = e.id), 0)::bigint,
+       coalesce((SELECT sum(tt.sold_count + coalesce((SELECT sum(b.sold_count) FROM ticket_type_bucket b WHERE b.ticket_type_id = tt.id), 0)) FROM ticket_type tt JOIN show s ON s.id = tt.show_id WHERE s.event_id = e.id), 0)::bigint,
        e.updated_at
      FROM event e WHERE ($1::text IS NULL OR e.status::text = $1) ORDER BY e.updated_at DESC LIMIT 500`, status)
 	if err != nil {

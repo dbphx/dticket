@@ -818,6 +818,7 @@ Tiền (`price`, `minPrice`) là **string số nguyên** (`Money`, vd `"1500000"
 | `ADMISSION_REQUIRED` / `ADMISSION_INVALID` / `ADMISSION_EXPIRED` | 403 | `06` §7.9 |
 | `INVENTORY_BUSY` | 503 | lock/statement timeout; `Retry-After: 1` |
 | `CAPACITY_BELOW_COMMITTED` | 409 | admin giảm capacity < `held+sold`; `details.committed` |
+| `BUCKETS_CHANGE_NEEDS_EMPTY` | 409 | admin đổi `inventoryBuckets` khi còn vé `held+sold > 0` (tính cả các bucket); `details.committed` |
 | `SEATS_IN_USE` | 409 | materialize lại / đổi venue khi đã có held/sold |
 | `INVALID_STATE_TRANSITION` | 409 | chuyển trạng thái event/show không hợp lệ |
 | `IMPORT_VALIDATION_FAILED` | 422 | `details.errors[] {line, code, message}` |
