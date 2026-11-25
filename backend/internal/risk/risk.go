@@ -21,9 +21,10 @@ import (
 )
 
 // Async evaluation (07 §8.1): the rules run after the order (or payment) committed, in a goroutine on a
-// context detached from the request (context.WithoutCancel) and bounded by evalTimeout. At most maxInFlight
-// evaluations run at once; past that one is dropped (EvalDropped, WARN): a flag is a hint for staff, never
-// worth slowing or failing a buyer's request. A failed evaluation is logged and counted (EvalFailed). Not the
+// context detached from the request (context.WithoutCancel) and bounded by evalTimeout, on their own small
+// pool (EvalPool, RISK_PG_MAX_CONNS: never the workers' pool, so hold expiry and payment queries are not
+// slowed by an on-sale burst). At most MaxInFlight (= that pool's size) evaluations run at once; past that one
+// is dropped (EvalDropped, WARN): a flag is a hint for staff, never worth slowing or failing a buyer's request. A failed evaluation is logged and counted (EvalFailed). Not the
 // job queue: a job row would be written in the hot transaction (07 §3.1 keeps it minimal) and a lost hint
 // after a crash is acceptable.
 var (
@@ -32,7 +33,7 @@ var (
 )
 
 const (
-	defaultMaxInFlight = 64
+	defaultMaxInFlight = 2
 	evalTimeout        = 5 * time.Second
 )
 
@@ -53,15 +54,16 @@ const (
 type Options struct {
 	// Pool serves the hot-path score read and the backoffice (the api's request pool).
 	Pool *pgxpool.Pool
-	// EvalPool runs the background evaluations and flag writes (the worker pool in cmd/api, so a burst of
-	// evaluations never takes a request's connection, 07 §2; nil = Pool).
+	// EvalPool runs the background evaluations and flag writes (its own pool in cmd/api, RISK_PG_MAX_CONNS:
+	// a burst of evaluations never takes a request's or a worker's connection, 07 §2; nil = Pool).
 	EvalPool *pgxpool.Pool
 	// Redis gets the blocklist marker of a customer blocked from a flag (nil: PG only; the api's blocklist
 	// Checker picks the lock up on its next refresh).
 	Redis redis.Cmdable
 	Log   *slog.Logger
 	// BlockScore: RISK_BLOCK_SCORE (≤ 0: DefaultBlockScore).
-	BlockScore  int
+	BlockScore int
+	// MaxInFlight caps concurrent evaluations (set it to EvalPool's size; ≤ 0: 2).
 	MaxInFlight int
 }
 
@@ -117,8 +119,9 @@ func (s *Service) Blocked(ctx context.Context, customerID, showID string) (bool,
 }
 
 // Record writes the hits as OPEN flags of (customer, show). A rule already OPEN for the pair within
-// ScoreWindow is not written again (repeats do not stack the score: one rule counts once). It returns the
-// number of flags written.
+// ScoreWindow is not written again (repeats do not stack the score: one rule counts once). Each hit is
+// checked and written in one transaction under pg_advisory_xact_lock(hashtext(customer|show|rule)), so
+// concurrent evaluations of the same rule cannot both insert. It returns the number of flags written.
 func (s *Service) Record(ctx context.Context, customerID, showID string, orderID *string, hits []Hit) (int, error) {
 	n := 0
 	for _, h := range hits {
@@ -126,23 +129,68 @@ func (s *Service) Record(ctx context.Context, customerID, showID string, orderID
 		if err != nil {
 			return n, err
 		}
-		tag, err := s.evalPool.Exec(ctx, `INSERT INTO risk_flag (customer_id, show_id, order_id, rule, score, details)
-          SELECT $1, $2, $3, $4, $5, $6
-           WHERE NOT EXISTS (SELECT 1 FROM risk_flag WHERE customer_id = $1 AND show_id = $2 AND status = 'OPEN'
-                               AND created_at > now() - $7::interval AND rule = $4)`,
-			customerID, showID, orderID, string(h.Rule), h.Score, details, fmt.Sprintf("%d seconds", int(ScoreWindow.Seconds())))
+		var written bool
+		err = pgx.BeginFunc(ctx, s.evalPool, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`,
+				"risk:"+customerID+"|"+showID+"|"+string(h.Rule)); err != nil {
+				return err
+			}
+			tag, err := tx.Exec(ctx, `INSERT INTO risk_flag (customer_id, show_id, order_id, rule, score, details)
+              SELECT $1, $2, $3, $4, $5, $6
+               WHERE NOT EXISTS (SELECT 1 FROM risk_flag WHERE customer_id = $1 AND show_id = $2 AND status = 'OPEN'
+                                   AND created_at > now() - $7::interval AND rule = $4)`,
+				customerID, showID, orderID, string(h.Rule), h.Score, details, fmt.Sprintf("%d seconds", int(ScoreWindow.Seconds())))
+			written = err == nil && tag.RowsAffected() == 1
+			return err
+		})
 		if pgerr.Code(err) == "23503" { // an unknown show / customer (e.g. a bogus showId with a failed token)
 			continue
 		}
 		if err != nil {
 			return n, err
 		}
-		if tag.RowsAffected() == 1 {
+		if written {
 			n++
 			s.log.Info("risk flag", "rule", h.Rule, "score", h.Score, "customerId", customerID, "showId", showID)
 		}
 	}
 	return n, nil
+}
+
+// fanoutMember is one customer counted by a fan-out rule, with the order that put them there.
+type fanoutMember struct {
+	CustomerID, OrderID string
+}
+
+// recordFanout flags every member of a fan-out that fired (not only the customer who crossed the threshold):
+// the earlier accounts of a farm are as suspicious as the last one. Deduped per rule by Record.
+func (s *Service) recordFanout(ctx context.Context, showID string, members []fanoutMember, h Hit) error {
+	for _, m := range members {
+		oid := m.OrderID
+		if _, err := s.Record(ctx, m.CustomerID, showID, &oid, []Hit{h}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func collectMembers(rows pgx.Rows, err error) ([]fanoutMember, error) {
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (fanoutMember, error) {
+		var m fanoutMember
+		err := r.Scan(&m.CustomerID, &m.OrderID)
+		return m, err
+	})
+}
+
+// CleanupCheckoutEvents deletes risk_checkout_event rows older than the longest rule window (24 h); the
+// api runs it hourly (jobs Every "risk.cleanup").
+func (s *Service) CleanupCheckoutEvents(ctx context.Context) (int64, error) {
+	tag, err := s.evalPool.Exec(ctx, `DELETE FROM risk_checkout_event WHERE created_at < now() - $1::interval`,
+		fmt.Sprintf("%d seconds", int(DeviceWindow.Seconds())))
+	return tag.RowsAffected(), err
 }
 
 // Go runs fn in the background (see EvalDropped). Never blocks the caller.
@@ -194,26 +242,32 @@ func (s *Service) AfterCreate(ctx context.Context, in CheckoutInput) {
 }
 
 // EvaluateCheckout records the order's IP / device, counts the fan-out, runs the rules and writes the flags.
+// A fan-out that fires flags every customer in it (recordFanout); the other rules flag this customer.
 func (s *Service) EvaluateCheckout(ctx context.Context, in CheckoutInput) ([]Hit, error) {
 	if _, err := s.evalPool.Exec(ctx, `INSERT INTO risk_checkout_event (order_id, customer_id, show_id, ip, device_hash, created_at)
       VALUES ($1, $2, $3, $4::inet, $5, $6) ON CONFLICT (order_id) DO NOTHING`,
 		in.OrderID, in.CustomerID, in.ShowID, in.IP, in.DeviceHash, in.CreatedAt); err != nil {
 		return nil, err
 	}
+	// one row per distinct customer (their latest order in the window)
+	const members = `SELECT DISTINCT ON (customer_id) customer_id::text, order_id::text FROM risk_checkout_event
+      WHERE show_id = $1 AND %s = $2 AND created_at > $3 AND created_at <= $4 ORDER BY customer_id, created_at DESC`
 	var recent CheckoutRecent
+	var ipMembers, devMembers []fanoutMember
+	var err error
 	if in.IP != nil {
-		if err := s.evalPool.QueryRow(ctx, `SELECT count(DISTINCT customer_id)::int FROM risk_checkout_event
-          WHERE show_id = $1 AND ip = $2::inet AND created_at > $3 AND created_at <= $4`,
-			in.ShowID, *in.IP, in.CreatedAt.Add(-IPWindow), in.CreatedAt).Scan(&recent.IPCustomers); err != nil {
+		if ipMembers, err = collectMembers(s.evalPool.Query(ctx, fmt.Sprintf(members, "ip"), in.ShowID, *in.IP,
+			in.CreatedAt.Add(-IPWindow), in.CreatedAt)); err != nil {
 			return nil, err
 		}
+		recent.IPCustomers = len(ipMembers)
 	}
 	if in.DeviceHash != nil {
-		if err := s.evalPool.QueryRow(ctx, `SELECT count(DISTINCT customer_id)::int FROM risk_checkout_event
-          WHERE show_id = $1 AND device_hash = $2 AND created_at > $3 AND created_at <= $4`,
-			in.ShowID, *in.DeviceHash, in.CreatedAt.Add(-DeviceWindow), in.CreatedAt).Scan(&recent.DeviceCustomers); err != nil {
+		if devMembers, err = collectMembers(s.evalPool.Query(ctx, fmt.Sprintf(members, "device_hash"), in.ShowID, *in.DeviceHash,
+			in.CreatedAt.Add(-DeviceWindow), in.CreatedAt)); err != nil {
 			return nil, err
 		}
+		recent.DeviceCustomers = len(devMembers)
 	}
 	ev := CheckoutEvent{CreatedAt: in.CreatedAt, AdmissionIssuedAt: in.AdmissionIssuedAt, Items: in.Items, IP: in.IP, DeviceHash: in.DeviceHash}
 	if len(in.Items) >= typeSweepMinTypes {
@@ -227,11 +281,24 @@ func (s *Service) EvaluateCheckout(ctx context.Context, in CheckoutInput) ([]Hit
 		}
 	}
 	hits := EvaluateCheckout(ev, recent)
-	if len(hits) == 0 {
-		return hits, nil
+	var own []Hit
+	for _, h := range hits {
+		switch h.Rule {
+		case IPFanoutOrder:
+			err = s.recordFanout(ctx, in.ShowID, ipMembers, h)
+		case DeviceFanoutOrder:
+			err = s.recordFanout(ctx, in.ShowID, devMembers, h)
+		default:
+			own = append(own, h)
+		}
+		if err != nil {
+			return hits, err
+		}
 	}
-	oid := in.OrderID
-	_, err := s.Record(ctx, in.CustomerID, in.ShowID, &oid, hits)
+	if len(own) > 0 {
+		oid := in.OrderID
+		_, err = s.Record(ctx, in.CustomerID, in.ShowID, &oid, own)
+	}
 	return hits, err
 }
 
@@ -243,12 +310,13 @@ func (s *Service) AfterPaid(ctx context.Context, orderID string) {
 	})
 }
 
-// EvaluatePaid: the order's paying attempt fingerprint, and how many customers paid the show with it.
+// EvaluatePaid: the order's paying attempt fingerprint, and the customers who paid the show with it. When
+// PAYMENT_FANOUT fires every one of them is flagged (with their paid order).
 func (s *Service) EvaluatePaid(ctx context.Context, orderID string) ([]Hit, error) {
-	var customerID, showID string
+	var showID string
 	var fp *string
-	err := s.evalPool.QueryRow(ctx, `SELECT o.customer_id::text, o.show_id::text, a.payer_fingerprint
-      FROM orders o JOIN payment_attempt a ON a.id = o.paid_attempt_id WHERE o.id = $1`, orderID).Scan(&customerID, &showID, &fp)
+	err := s.evalPool.QueryRow(ctx, `SELECT o.show_id::text, a.payer_fingerprint
+      FROM orders o JOIN payment_attempt a ON a.id = o.paid_attempt_id WHERE o.id = $1`, orderID).Scan(&showID, &fp)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return []Hit{}, nil
 	}
@@ -258,18 +326,20 @@ func (s *Service) EvaluatePaid(ctx context.Context, orderID string) ([]Hit, erro
 	if fp == nil || !PayerSpecific(*fp) {
 		return []Hit{}, nil
 	}
-	var customers int
-	if err := s.evalPool.QueryRow(ctx, `SELECT count(DISTINCT o.customer_id)::int FROM payment_attempt a
-      JOIN orders o ON o.id = a.order_id AND o.paid_attempt_id = a.id
-      WHERE a.payer_fingerprint = $1 AND a.status = 'SUCCEEDED' AND o.show_id = $2`, *fp, showID).Scan(&customers); err != nil {
+	members, err := collectMembers(s.evalPool.Query(ctx, `SELECT DISTINCT ON (o.customer_id) o.customer_id::text, o.id::text
+      FROM payment_attempt a JOIN orders o ON o.id = a.order_id AND o.paid_attempt_id = a.id
+      WHERE a.payer_fingerprint = $1 AND a.status = 'SUCCEEDED' AND o.show_id = $2
+      ORDER BY o.customer_id, o.paid_at DESC NULLS LAST`, *fp, showID))
+	if err != nil {
 		return nil, err
 	}
-	hits := EvaluatePayment(*fp, customers)
-	if len(hits) == 0 {
-		return hits, nil
+	hits := EvaluatePayment(*fp, len(members))
+	for _, h := range hits {
+		if err := s.recordFanout(ctx, showID, members, h); err != nil {
+			return hits, err
+		}
 	}
-	_, err = s.Record(ctx, customerID, showID, &orderID, hits)
-	return hits, err
+	return hits, nil
 }
 
 // TurnstileFailed records TURNSTILE_LOWSCORE for a checkout whose token was missing or invalid, in the

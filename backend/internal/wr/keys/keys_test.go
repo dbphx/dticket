@@ -244,3 +244,26 @@ func TestAdmissionJWTVerifiesWithJose(t *testing.T) {
 	_, err = run(tok[:len(tok)-2] + "AA")
 	require.Error(t, err)
 }
+
+// iatMs (07 §8.1) is minted only when set; iat stays whole seconds.
+func TestAdmissionSignerIatMs(t *testing.T) {
+	k := newKey(t, "wra-1")
+	s, err := NewAdmissionSigner([]AdmissionKey{k}, "wra-1")
+	require.NoError(t, err)
+	claimsOf := func(c AdmissionClaims) map[string]any {
+		tok, err := s.Sign(context.Background(), c)
+		require.NoError(t, err)
+		parts := strings.Split(tok, ".")
+		raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+		require.NoError(t, err)
+		var m map[string]any
+		require.NoError(t, json.Unmarshal(raw, &m))
+		return m
+	}
+	c := testClaims()
+	require.NotContains(t, claimsOf(c), "iatMs")
+	c.IatMs = c.Iat*1000 + 321
+	m := claimsOf(c)
+	require.EqualValues(t, c.IatMs, m["iatMs"])
+	require.EqualValues(t, c.Iat, m["iat"])
+}

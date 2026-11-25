@@ -235,7 +235,7 @@ func (s *Service) logCallback(ctx context.Context, p Method, channel string, q u
 	}
 	payload := map[string]any{}
 	for k := range q {
-		payload[jsonbText(k)] = jsonbText(q.Get(k))
+		payload[jsonbText(k)] = jsonbText(redactParam(k, q.Get(k))) // never a full card number at rest
 	}
 	if raw != nil {
 		payload = map[string]any{"_raw": jsonbText(string(raw))}

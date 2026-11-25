@@ -546,6 +546,7 @@ func (s *QueueService) issueAdmission(ctx context.Context, cfg *store.WrCfg, who
 	iat := now.Unix()
 	token, err := s.d.Signer.Sign(ctx, keys.AdmissionClaims{
 		Sub: who.Cid, Qid: "main", Ep: cfg.Epoch, Jti: jti, Seq: seq, Iat: iat, Nbf: iat, Exp: expMs / 1000,
+		IatMs: now.UnixMilli(),
 	})
 	if err == nil {
 		err = s.d.Repo.InsertAdmission(ctx, pg.AdmissionRow{

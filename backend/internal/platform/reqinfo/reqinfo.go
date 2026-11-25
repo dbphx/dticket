@@ -65,7 +65,7 @@ func latin1(raw string) string {
 func jsTrim(s string) string {
 	return strings.TrimFunc(s, func(r rune) bool {
 		switch r {
-		case ' ', '\t', '\n', '\v', '\f', '\r', ' ':
+		case ' ', '\t', '\n', '\v', '\f', '\r', '\u00a0':
 			return true
 		}
 		return false

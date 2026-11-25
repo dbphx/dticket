@@ -35,8 +35,8 @@ type VerifiedAdmission struct {
 	Ep  int64
 	Seq *int64
 	Exp int64
-	// IssuedAt is the iat claim (fractional seconds kept); zero when absent. The checkout rules time the
-	// order against it (risk SUPERHUMAN_CHECKOUT).
+	// IssuedAt is the iatMs claim (Unix ms, minted by the queue), else iat (fractional seconds kept); zero
+	// when neither. The checkout rules time the order against it (risk SUPERHUMAN_CHECKOUT).
 	IssuedAt time.Time
 }
 
@@ -187,7 +187,9 @@ func admissionOf(c jwt.MapClaims) (VerifiedAdmission, error) {
 		n := int64(s)
 		a.Seq = &n
 	}
-	if iat, ok := c["iat"].(float64); ok && !math.IsInf(iat, 0) && !math.IsNaN(iat) && iat > 0 {
+	if ms, ok := c["iatMs"].(float64); ok && !math.IsInf(ms, 0) && !math.IsNaN(ms) && ms > 0 {
+		a.IssuedAt = time.UnixMilli(int64(ms))
+	} else if iat, ok := c["iat"].(float64); ok && !math.IsInf(iat, 0) && !math.IsNaN(iat) && iat > 0 {
 		a.IssuedAt = time.UnixMilli(int64(math.Round(iat * 1000)))
 	}
 	return a, nil

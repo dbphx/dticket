@@ -26,6 +26,9 @@ type AdmissionClaims struct {
 	Iat int64
 	Nbf int64
 	Exp int64
+	// IatMs is the issue time in Unix ms (claim "iatMs"; 0 = not sent). iat is whole seconds; the checkout's
+	// SUPERHUMAN_CHECKOUT rule (07 §8.1) needs the sub-second time. Verifiers that do not know it ignore it.
+	IatMs int64
 }
 
 // JWK is the subset of an OKP/Ed25519 JWK the signer uses.
@@ -95,11 +98,15 @@ func NewAdmissionSigner(keys []AdmissionKey, activeKid string) (*AdmissionSigner
 
 // Sign mints the admission JWT with the active key.
 func (s *AdmissionSigner) Sign(_ context.Context, c AdmissionClaims) (string, error) {
-	t := jwt.NewWithClaims(jwt.SigningMethodEdDSA, jwt.MapClaims{
+	claims := jwt.MapClaims{
 		"qid": c.Qid, "ep": c.Ep, "seq": c.Seq,
 		"iss": AdmissionIssuer, "aud": AdmissionAudience,
 		"sub": c.Sub, "jti": c.Jti, "iat": c.Iat, "nbf": c.Nbf, "exp": c.Exp,
-	})
+	}
+	if c.IatMs > 0 {
+		claims["iatMs"] = c.IatMs
+	}
+	t := jwt.NewWithClaims(jwt.SigningMethodEdDSA, claims)
 	t.Header["kid"] = s.ActiveKid
 	return t.SignedString(s.priv[s.ActiveKid])
 }

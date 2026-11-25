@@ -146,8 +146,8 @@ func (m *MoMo) VerifyCallback(q url.Values) (VerifiedResult, error) {
 	if r.ProviderTxnID == "0" {
 		r.ProviderTxnID = ""
 	}
-	if f["payType"] != "" {
-		r.PayerFingerprint = "momo/" + f["payType"]
+	if pt := payerPart(f["payType"]); pt != "" {
+		r.PayerFingerprint = "momo/" + pt
 	}
 	return r, nil
 }
@@ -234,8 +234,8 @@ func (m *MoMo) Query(ctx context.Context, a Attempt) (VerifiedResult, error) {
 	if r.ProviderTxnID == "0" {
 		r.ProviderTxnID = ""
 	}
-	if resp["payType"] != "" {
-		r.PayerFingerprint = "momo/" + resp["payType"]
+	if pt := payerPart(resp["payType"]); pt != "" {
+		r.PayerFingerprint = "momo/" + pt
 	}
 	return r, nil
 }

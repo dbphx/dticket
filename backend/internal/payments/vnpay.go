@@ -160,7 +160,7 @@ func vnpAmount(s string) (int64, error) {
 func flatten(q url.Values) map[string]string {
 	m := make(map[string]string, len(q))
 	for k := range q {
-		m[k] = q.Get(k)
+		m[k] = redactParam(k, q.Get(k))
 	}
 	return m
 }
@@ -183,17 +183,24 @@ func (v *VNPay) VerifyCallback(q url.Values) (VerifiedResult, error) {
 	if r.ProviderTxnID == "0" { // VNPay sends 0 when no transaction exists (cancelled before paying)
 		r.ProviderTxnID = ""
 	}
-	if bc := q.Get("vnp_BankCode"); bc != "" {
-		r.PayerFingerprint = bc
-		if ct := q.Get("vnp_CardType"); ct != "" {
-			r.PayerFingerprint += "/" + ct
-			// a masked card number, when VNPay sends one (signed with the rest): bank/type/card names one payer
-			if cn := q.Get("vnp_CardNumber"); cn != "" && len(cn) <= 32 {
-				r.PayerFingerprint += "/" + cn
-			}
+	r.PayerFingerprint = vnpFingerprint(q.Get("vnp_BankCode"), q.Get("vnp_CardType"), q.Get("vnp_CardNumber"))
+	return r, nil
+}
+
+// vnpFingerprint: bank / card type / masked card (MaskCard: never a full PAN), as far as VNPay sent them.
+func vnpFingerprint(bank, cardType, card string) string {
+	bc := payerPart(bank)
+	if bc == "" {
+		return ""
+	}
+	fp := bc
+	if ct := payerPart(cardType); ct != "" {
+		fp += "/" + ct
+		if cn := MaskCard(card); cn != "" {
+			fp += "/" + cn
 		}
 	}
-	return r, nil
+	return fp
 }
 
 type vnpIPNBody struct {
@@ -287,7 +294,7 @@ func (v *VNPay) Query(ctx context.Context, a Attempt) (VerifiedResult, error) {
 	}
 	r.Outcome = vnpOutcome("00", resp["vnp_TransactionStatus"])
 	r.ResultCode = resp["vnp_TransactionStatus"]
-	r.PayerFingerprint = resp["vnp_BankCode"]
+	r.PayerFingerprint = vnpFingerprint(resp["vnp_BankCode"], resp["vnp_CardType"], resp["vnp_CardNumber"])
 	return r, nil
 }
 

@@ -9,6 +9,7 @@ package risk
 import (
 	"context"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -173,22 +174,38 @@ func TestRiskStore(t *testing.T) {
 		require.Len(t, hits, 1)
 	})
 
-	t.Run("IP fan-out: the 6th distinct customer on one IP in 10 min is flagged, not the 5th", func(t *testing.T) {
+	t.Run("IP fan-out: at the 6th distinct customer on one IP in 10 min every one of them is flagged, not at the 5th", func(t *testing.T) {
 		ip := "203.0.113.7"
-		var last string
+		var cids []string
 		for i := 1; i <= 6; i++ {
 			cid := f.customer(t)
+			cids = append(cids, cid)
 			_, err := f.svc.EvaluateCheckout(bg, CheckoutInput{OrderID: f.order(t, cid, "PENDING_PAYMENT"), CustomerID: cid, ShowID: f.show,
 				CreatedAt: time.Now(), IP: sptr(ip), Items: []OrderLine{{f.tts[0], 1}}})
 			require.NoError(t, err)
 			if i == 5 {
-				require.Empty(t, f.flags(t, cid))
+				for _, c := range cids {
+					require.Empty(t, f.flags(t, c))
+				}
 			}
-			last = cid
 		}
-		require.Equal(t, []string{"IP_FANOUT_ORDER"}, f.flags(t, last))
+		for _, c := range cids {
+			require.Equal(t, []string{"IP_FANOUT_ORDER"}, f.flags(t, c), c)
+		}
+		// each flag carries that customer's own order
+		var mismatched int
+		require.NoError(t, f.pool.QueryRow(bg, `SELECT count(*) FROM risk_flag f JOIN orders o ON o.id = f.order_id
+          WHERE f.rule = 'IP_FANOUT_ORDER' AND o.customer_id <> f.customer_id`).Scan(&mismatched))
+		require.Zero(t, mismatched)
+		// a 7th: flagged too, the six are not flagged twice
+		c7 := f.customer(t)
+		_, err := f.svc.EvaluateCheckout(bg, CheckoutInput{OrderID: f.order(t, c7, "PENDING_PAYMENT"), CustomerID: c7, ShowID: f.show,
+			CreatedAt: time.Now(), IP: sptr(ip)})
+		require.NoError(t, err)
+		require.Equal(t, []string{"IP_FANOUT_ORDER"}, f.flags(t, c7))
+		require.Equal(t, []string{"IP_FANOUT_ORDER"}, f.flags(t, cids[0]))
 		// orders older than the window do not count
-		_, err := f.pool.Exec(bg, `UPDATE risk_checkout_event SET created_at = now() - interval '11 minutes' WHERE ip = $1::inet`, ip)
+		_, err = f.pool.Exec(bg, `UPDATE risk_checkout_event SET created_at = now() - interval '11 minutes' WHERE ip = $1::inet`, ip)
 		require.NoError(t, err)
 		cid := f.customer(t)
 		_, err = f.svc.EvaluateCheckout(bg, CheckoutInput{OrderID: f.order(t, cid, "PENDING_PAYMENT"), CustomerID: cid, ShowID: f.show,
@@ -197,7 +214,7 @@ func TestRiskStore(t *testing.T) {
 		require.Empty(t, f.flags(t, cid))
 	})
 
-	t.Run("device fan-out: the 3rd customer with one device hash is flagged", func(t *testing.T) {
+	t.Run("device fan-out: at the 3rd customer with one device hash all three are flagged", func(t *testing.T) {
 		dev := "dev-" + uuid.NewString()
 		var cids []string
 		for i := 0; i < 3; i++ {
@@ -206,14 +223,19 @@ func TestRiskStore(t *testing.T) {
 			_, err := f.svc.EvaluateCheckout(bg, CheckoutInput{OrderID: f.order(t, cid, "PENDING_PAYMENT"), CustomerID: cid, ShowID: f.show,
 				CreatedAt: time.Now(), DeviceHash: sptr(dev)})
 			require.NoError(t, err)
+			if i == 1 {
+				require.Empty(t, f.flags(t, cids[0]))
+				require.Empty(t, f.flags(t, cids[1]))
+			}
 		}
-		require.Empty(t, f.flags(t, cids[1]))
-		require.Equal(t, []string{"DEVICE_FANOUT_ORDER"}, f.flags(t, cids[2]))
+		for _, c := range cids {
+			require.Equal(t, []string{"DEVICE_FANOUT_ORDER"}, f.flags(t, c))
+		}
 	})
 
-	t.Run("PAYMENT_FANOUT: the 4th customer paying with one payer-specific fingerprint; bank-only never", func(t *testing.T) {
+	t.Run("PAYMENT_FANOUT: at the 4th customer paying with one payer-specific fingerprint all four are flagged; bank-only never", func(t *testing.T) {
 		fp := "NCB/ATM/970419xxxxxx" + fmt.Sprint(seq.Add(1)%10000)
-		var last, lastOrder string
+		var cids, oids []string
 		for i := 1; i <= 4; i++ {
 			cid := f.customer(t)
 			oid := f.order(t, cid, "PENDING_PAYMENT")
@@ -222,13 +244,16 @@ func TestRiskStore(t *testing.T) {
 			require.NoError(t, err)
 			if i < 4 {
 				require.Empty(t, hits)
+				require.Empty(t, f.flags(t, cid))
 			}
-			last, lastOrder = cid, oid
+			cids, oids = append(cids, cid), append(oids, oid)
 		}
-		require.Equal(t, []string{"PAYMENT_FANOUT"}, f.flags(t, last))
-		var oid string
-		require.NoError(t, f.pool.QueryRow(bg, `SELECT order_id::text FROM risk_flag WHERE customer_id = $1`, last).Scan(&oid))
-		require.Equal(t, lastOrder, oid)
+		for i, c := range cids {
+			require.Equal(t, []string{"PAYMENT_FANOUT"}, f.flags(t, c))
+			var oid string
+			require.NoError(t, f.pool.QueryRow(bg, `SELECT order_id::text FROM risk_flag WHERE customer_id = $1`, c).Scan(&oid))
+			require.Equal(t, oids[i], oid)
+		}
 		for i := 0; i < 5; i++ {
 			cid := f.customer(t)
 			o := f.order(t, cid, "PENDING_PAYMENT")
@@ -237,6 +262,41 @@ func TestRiskStore(t *testing.T) {
 			require.NoError(t, err)
 			require.Empty(t, hits)
 		}
+	})
+
+	t.Run("concurrent Record of one rule writes one flag", func(t *testing.T) {
+		cid := f.customer(t)
+		var wg sync.WaitGroup
+		var written atomic.Int64
+		for i := 0; i < 16; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				n, err := f.svc.Record(bg, cid, f.show, nil, []Hit{hit(SuperhumanCheckout, nil)})
+				require.NoError(t, err)
+				written.Add(int64(n))
+			}()
+		}
+		wg.Wait()
+		require.EqualValues(t, 1, written.Load())
+		require.Equal(t, []string{"SUPERHUMAN_CHECKOUT"}, f.flags(t, cid))
+	})
+
+	t.Run("cleanup drops checkout events older than 24 h", func(t *testing.T) {
+		cid := f.customer(t)
+		oldOrder, newOrder := f.order(t, cid, "PENDING_PAYMENT"), f.order(t, cid, "CANCELLED")
+		for _, o := range []string{oldOrder, newOrder} {
+			_, err := f.svc.EvaluateCheckout(bg, CheckoutInput{OrderID: o, CustomerID: cid, ShowID: f.show, CreatedAt: time.Now()})
+			require.NoError(t, err)
+		}
+		_, err := f.pool.Exec(bg, `UPDATE risk_checkout_event SET created_at = now() - interval '25 hours' WHERE order_id = $1`, oldOrder)
+		require.NoError(t, err)
+		n, err := f.svc.CleanupCheckoutEvents(bg)
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, n, int64(1))
+		var left int
+		require.NoError(t, f.pool.QueryRow(bg, `SELECT count(*) FROM risk_checkout_event WHERE order_id IN ($1, $2)`, oldOrder, newOrder).Scan(&left))
+		require.Equal(t, 1, left)
 	})
 
 	t.Run("async: AfterCreate never blocks and Wait sees the flag", func(t *testing.T) {

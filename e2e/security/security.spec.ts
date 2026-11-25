@@ -204,15 +204,17 @@ test('SEC-06 admin revokes a customer: admission refused at the guard within the
     tries.push({ dt: Date.now() - tr, status: r.status, code: errCode(r) });
     if (errCode(r) === 'ADMISSION_INVALID') break;
     if (Date.now() - tr > 5_000) break;
-    // 300 ms, not faster: POST /v1/me/orders is limited to 10/min per customer (07 §8.1, RATE_LIMITED before
-    // the guard); 1 + ~5 polls + 3 below stay under it and still see the 1 s revocation cache expire
-    await sleep(300);
+    // POST /v1/me/orders is limited to 10/min per customer (07 §8.1, RATE_LIMITED before the guard): reset A's
+    // bucket on each poll, this case tests the guard's revocation, not the limit
+    await redisDelPattern(`rl:order.create:${a.cid}`);
+    await sleep(100);
   }
   console.log(`[SEC-06] revoke answered in ${tRevoked - tr} ms; guard attempts: ${JSON.stringify(tries)}`);
   const first = tries.find((t) => t.code === 'ADMISSION_INVALID');
   expect(first, 'revoked admission still accepted 5 s later').toBeTruthy();
   expect(first!.dt).toBeLessThanOrEqual(tRevoked - tr + 2_000); // §7.9 step 4: 1 s cache (+1 s margin)
   expect(tries.filter((t) => t.status === 201 && t.dt > tRevoked - tr + 1_100)).toEqual([]);
+  await redisDelPattern(`rl:order.create:${a.cid}`);
   for (let i = 0; i < 3; i++) expectErr(await order(a.token, a.admission), 403, 'ADMISSION_INVALID', 'after revoke');
 
   expectErr(await redeem(a.token, a.ticket), 403, 'WR_REVOKED', 'redeem after revoke');

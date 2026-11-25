@@ -152,14 +152,24 @@ func TestCheckoutTurnstileLogMode(t *testing.T) {
 // admittedIat is admitted with the admission's iat set to iat (fractional seconds, as a JWT allows).
 func (e *env) admittedIat(t *testing.T, iat time.Time) admittedT {
 	t.Helper()
+	return e.admittedClaims(t, iat, nil)
+}
+
+// admittedClaims: iat (seconds, fractional allowed) and, when iatMs is set, the queue's iatMs claim.
+func (e *env) admittedClaims(t *testing.T, iat time.Time, iatMs *time.Time) admittedT {
+	t.Helper()
 	b := e.buyer(t)
 	jti := uuid.NewString()
 	require.NoError(t, e.rdb.HSet(bg, k.Entry(b.cid), "status", "ADMITTED", "jti", jti, "holdsUsed", "0", "seq", "1").Err())
 	sec := float64(iat.UnixMilli()) / 1000
-	tok := e.queue.sign(t, jwt.MapClaims{
+	claims := jwt.MapClaims{
 		"qid": "main", "ep": 7, "seq": 1, "iss": "dticket-wr", "aud": "dticket-api", "sub": b.cid, "jti": jti,
 		"iat": sec, "nbf": int64(sec), "exp": time.Now().Unix() + 900,
-	})
+	}
+	if iatMs != nil {
+		claims["iatMs"] = iatMs.UnixMilli()
+	}
+	tok := e.queue.sign(t, claims)
 	return admittedT{buyerT: b, jti: jti, token: tok}
 }
 
@@ -176,9 +186,21 @@ func TestSuperhumanCheckoutFlag(t *testing.T) {
 	slow := e.admittedIat(t, time.Now().Add(-5*time.Second))
 	r = e.order(map[string]string{"Authorization": slow.auth, "X-Admission-Token": slow.token})
 	require.Equal(t, 201, r.Code, r.Body.String())
+	// the queue's iatMs claim wins over iat (whole seconds): ms-fast with an old iat is flagged, ms-slow with
+	// a fresh iat is not
+	msFast := time.Now().Add(-200 * time.Millisecond)
+	fastMs := e.admittedClaims(t, time.Now().Add(-5*time.Second).Truncate(time.Second), &msFast)
+	r = e.order(map[string]string{"Authorization": fastMs.auth, "X-Admission-Token": fastMs.token})
+	require.Equal(t, 201, r.Code, r.Body.String())
+	msSlow := time.Now().Add(-3 * time.Second)
+	slowMs := e.admittedClaims(t, time.Now().Truncate(time.Second), &msSlow)
+	r = e.order(map[string]string{"Authorization": slowMs.auth, "X-Admission-Token": slowMs.token})
+	require.Equal(t, 201, r.Code, r.Body.String())
 	rs.Wait()
 	require.Equal(t, []string{"SUPERHUMAN_CHECKOUT"}, e.flagRules(t, fast.cid))
 	require.Empty(t, e.flagRules(t, slow.cid))
+	require.Equal(t, []string{"SUPERHUMAN_CHECKOUT"}, e.flagRules(t, fastMs.cid))
+	require.Empty(t, e.flagRules(t, slowMs.cid))
 	var orderID *string
 	require.NoError(t, e.pool.QueryRow(bg, `SELECT order_id::text FROM risk_flag WHERE customer_id = $1`, fast.cid).Scan(&orderID))
 	require.NotNil(t, orderID)
@@ -198,14 +220,17 @@ func TestCheckoutDeviceFanout(t *testing.T) {
 	e.withAntiBot(AntiBot{Risk: rs})
 	e.seedCfg(t, cfgOpts{state: "OFF"})
 	dev := "farm-" + uuid.NewString()
-	var last buyerT
+	var farm []buyerT
 	for i := 0; i < 3; i++ {
-		last = e.buyer(t)
-		r := e.order(map[string]string{"Authorization": last.auth, "X-Device-Hash": dev})
+		b := e.buyer(t)
+		farm = append(farm, b)
+		r := e.order(map[string]string{"Authorization": b.auth, "X-Device-Hash": dev})
 		require.Equal(t, 201, r.Code, r.Body.String())
+		rs.Wait()
 	}
-	rs.Wait()
-	require.Equal(t, []string{"DEVICE_FANOUT_ORDER"}, e.flagRules(t, last.cid))
+	for _, b := range farm {
+		require.Equal(t, []string{"DEVICE_FANOUT_ORDER"}, e.flagRules(t, b.cid), "every account of the farm is flagged")
+	}
 }
 
 func TestRiskBlocksNewHolds(t *testing.T) {

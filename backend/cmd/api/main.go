@@ -175,11 +175,18 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	providers := paymentProviders(cfg)
 	runner := jobs.NewRunner(wpool, log)
 	payWorker := payments.NewService(wpool, log, providers...)
-	// checkout anti-bot (07 §8.1): flags and score (risk), one service per pool; evaluations run async after
-	// commit and are drained at shutdown
-	workerRisk := risk.NewService(risk.Options{Pool: wpool, Redis: irdb, Log: log, BlockScore: cfg.RiskBlockScore})
-	defer workerRisk.Wait()
-	payWorker.Risk = workerRisk // PAYMENT_FANOUT when the query worker makes an order PAID
+	// checkout anti-bot (07 §8.1): flags and score (risk). The score read and the backoffice use the request
+	// pool; evaluations (async after commit, drained at shutdown) get their own small pool, capped in flight
+	// at its size, so they never compete with hold expiry / payment queries on the worker pool
+	rpool, err := platform.NewPGPool(ctx, cfg.DatabaseURL, int32(cfg.RiskPGMaxConns), 0)
+	if err != nil {
+		return fmt.Errorf("postgres (risk): %w", err)
+	}
+	defer rpool.Close()
+	riskSvc := risk.NewService(risk.Options{Pool: pool, EvalPool: rpool, Redis: irdb, Log: log, BlockScore: cfg.RiskBlockScore,
+		MaxInFlight: cfg.RiskPGMaxConns})
+	defer riskSvc.Wait()
+	payWorker.Risk = riskSvc // PAYMENT_FANOUT when the query worker makes an order PAID
 	// payment.query, refund.execute, payments.reconcile (daily after 03:00 ICT), inventory.invariants (hourly)
 	payWorker.Register(runner)
 	orderWorker := orders.NewService(wpool, log)
@@ -206,13 +213,16 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 		_, err := idemStore.DeleteExpired(ctx)
 		return err
 	})
+	// risk_checkout_event only feeds the fan-out windows (≤ 24 h)
+	runner.Every("risk.cleanup", time.Hour, func(ctx context.Context) error {
+		_, err := riskSvc.CleanupCheckoutEvents(ctx)
+		return err
+	})
 	wctx, stopWorkers := context.WithCancel(context.WithoutCancel(ctx))
 	workersDone := make(chan struct{})
 	go func() { _ = runner.Run(wctx); close(workersDone) }()
 	defer func() { stopWorkers(); <-workersDone }()
 
-	riskSvc := risk.NewService(risk.Options{Pool: pool, EvalPool: wpool, Redis: irdb, Log: log, BlockScore: cfg.RiskBlockScore})
-	defer riskSvc.Wait()
 	// per-customer rate limits on the identity Redis client (no command retry: the bucket script is not
 	// idempotent; short timeouts: the limiter fails open)
 	limiter := ratelimit.New(irdb, log)

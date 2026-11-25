@@ -27,6 +27,7 @@ func TestPaymentFanoutFlag(t *testing.T) {
 	s := seedShow(t, e.pool, 100)
 	fp := "NCB/ATM/970419xxxxxx0042"
 	var last order
+	var all []order
 	for i := 0; i < 4; i++ {
 		o := e.newOrder(t, s, 1)
 		a := e.attempt(t, o)
@@ -40,11 +41,14 @@ func TestPaymentFanoutFlag(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, Duplicate, out)
 		last = o
+		all = append(all, o)
+		rs.Wait()
 	}
-	rs.Wait()
-	require.Equal(t, 1, e.count(t, `SELECT count(*) FROM risk_flag WHERE rule = 'PAYMENT_FANOUT'`))
-	require.Equal(t, last.b.cid, e.str(t, `SELECT customer_id::text FROM risk_flag WHERE rule = 'PAYMENT_FANOUT'`))
-	require.Equal(t, last.id, e.str(t, `SELECT order_id::text FROM risk_flag WHERE rule = 'PAYMENT_FANOUT'`))
+	// every customer who paid with the fingerprint is flagged, each with their own paid order
+	require.Equal(t, 4, e.count(t, `SELECT count(*) FROM risk_flag WHERE rule = 'PAYMENT_FANOUT'`))
+	for _, o := range all {
+		require.Equal(t, o.id, e.str(t, `SELECT order_id::text FROM risk_flag WHERE rule = 'PAYMENT_FANOUT' AND customer_id = $1`, o.b.cid))
+	}
 	// the paid order is untouched
 	require.Equal(t, "PAID", e.orderStatus(t, last.id))
 }

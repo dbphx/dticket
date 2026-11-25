@@ -262,11 +262,13 @@ func TestLoadConfigAntiBot(t *testing.T) {
 	require.Equal(t, "off", c.CheckoutTurnstile)
 	require.Equal(t, "mock", c.TurnstileMode)
 	require.Equal(t, 80, c.RiskBlockScore)
+	require.Equal(t, 2, c.RiskPGMaxConns)
 
-	c, err = LoadConfig(with(map[string]string{"CHECKOUT_TURNSTILE": "enforce", "RISK_BLOCK_SCORE": "120"}))
+	c, err = LoadConfig(with(map[string]string{"CHECKOUT_TURNSTILE": "enforce", "RISK_BLOCK_SCORE": "120", "RISK_PG_MAX_CONNS": "3"}))
 	require.NoError(t, err)
 	require.Equal(t, "enforce", c.CheckoutTurnstile)
 	require.Equal(t, 120, c.RiskBlockScore)
+	require.Equal(t, 3, c.RiskPGMaxConns)
 	c, err = LoadConfig(with(map[string]string{"CHECKOUT_TURNSTILE": "log", "TURNSTILE_MODE": "real", "TURNSTILE_SECRET": "s"}))
 	require.NoError(t, err)
 	require.Equal(t, "real", c.TurnstileMode)
@@ -277,6 +279,7 @@ func TestLoadConfigAntiBot(t *testing.T) {
 		{"TURNSTILE_MODE": "fake"},
 		{"RISK_BLOCK_SCORE": "0"},
 		{"RISK_BLOCK_SCORE": "x"},
+		{"RISK_PG_MAX_CONNS": "0"},
 		{"CHECKOUT_TURNSTILE": "enforce", "TURNSTILE_MODE": "real"}, // no secret
 	} {
 		_, err := LoadConfig(with(bad))

@@ -84,6 +84,9 @@ type Config struct {
 	TurnstileMode     string
 	TurnstileSecret   string
 	RiskBlockScore    int
+	// RiskPGMaxConns: RISK_PG_MAX_CONNS ≥ 1 (default 2), the risk evaluations' own pool; it also caps the
+	// evaluations in flight (beyond it they are dropped and counted, never queued behind hold expiry).
+	RiskPGMaxConns int
 
 	LogLevel string // LOG_LEVEL
 	AppEnv   string // APP_ENV
@@ -281,6 +284,14 @@ func loadAntiBot(c *Config, get func(...string) string) error {
 			return fmt.Errorf("RISK_BLOCK_SCORE: %q must be an integer >= 1", v)
 		}
 		c.RiskBlockScore = n
+	}
+	c.RiskPGMaxConns = 2
+	if v := get("RISK_PG_MAX_CONNS"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			return fmt.Errorf("RISK_PG_MAX_CONNS: %q must be an integer >= 1", v)
+		}
+		c.RiskPGMaxConns = n
 	}
 	return nil
 }
