@@ -286,9 +286,12 @@ func (s *Service) cancelPending(ctx context.Context, tx pgx.Tx, o Order) error {
 // refundPaid approves a SALE_CANCELLED refund of what is left of the order on its paid attempt (02 §6.2:
 // items → REFUND_PENDING, refund.approved with voidReason SHOW_CANCELLED) and schedules refund.execute.
 // What is left = total − refunded_amount − the live staff / customer refunds of the paid attempt not yet
-// finished (REQUESTED / APPROVED / PROCESSING): those will add to refunded_amount when they succeed, so
-// refunding them again here would return more than was paid (e.g. a PARTIALLY_REFUNDED order with a
-// customer refund in flight). System refunds never count: they do not move refunded_amount.
+// finished (REQUESTED / APPROVED / PROCESSING / FAILED — FAILED is retried by the refund worker and can
+// still reach SUCCEEDED): those will add to refunded_amount when they succeed, so refunding them again here
+// would return more than was paid (e.g. a PARTIALLY_REFUNDED order with a customer refund in flight).
+// MANUAL_REQUIRED is not subtracted: it is terminal for the worker until staff act, and staff must
+// reconcile it by hand against this SALE_CANCELLED refund. System refunds never count: they do not move
+// refunded_amount.
 func (s *Service) refundPaid(ctx context.Context, tx pgx.Tx, o Order) error {
 	if o.PaidAttemptID == nil {
 		s.log.Error("orders.cancel: paid order without a paid attempt", "orderId", o.ID, "status", o.Status)
@@ -296,7 +299,7 @@ func (s *Service) refundPaid(ctx context.Context, tx pgx.Tx, o Order) error {
 	}
 	var pending int64
 	if err := tx.QueryRow(ctx, `SELECT coalesce(sum(amount), 0) FROM refund WHERE payment_attempt_id = $1
-      AND source <> 'SYSTEM' AND status IN ('REQUESTED','APPROVED','PROCESSING')`, *o.PaidAttemptID).Scan(&pending); err != nil {
+      AND source <> 'SYSTEM' AND status IN ('REQUESTED','APPROVED','PROCESSING','FAILED')`, *o.PaidAttemptID).Scan(&pending); err != nil {
 		return err
 	}
 	amount := o.Total - o.Refunded - pending

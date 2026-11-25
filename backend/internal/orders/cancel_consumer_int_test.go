@@ -147,7 +147,9 @@ func TestCancelConsumer(t *testing.T) {
 		}))
 		_, err := e.pool.Exec(bg, `INSERT INTO refund (order_id, payment_attempt_id, kind, status, amount, source) VALUES
             ($1, $2, 'CUSTOMER', 'APPROVED', 300000, 'ADMIN'),
+            ($1, $2, 'CUSTOMER', 'FAILED', 70000, 'CUSTOMER_REQUEST'),
             ($1, $2, 'CUSTOMER', 'REJECTED', 111111, 'ADMIN'),
+            ($1, $2, 'CUSTOMER', 'MANUAL_REQUIRED', 22222, 'ADMIN'),
             ($1, $2, 'LATE_PAYMENT', 'APPROVED', 50000, 'SYSTEM')`, id, attempt)
 		require.NoError(t, err)
 
@@ -156,7 +158,8 @@ func TestCancelConsumer(t *testing.T) {
 		_, err = e.pool.Exec(bg, `UPDATE show SET status = 'CANCELLED' WHERE id = $1`, s.ShowID)
 		require.NoError(t, err)
 		require.NoError(t, e.svc.CancelOrdersOfShows(bg, []string{s.ShowID}))
-		require.Equal(t, int(total-200000-300000), e.count(t, `SELECT amount FROM refund WHERE order_id = $1 AND kind = 'SALE_CANCELLED'`, id))
+		// APPROVED and FAILED (retried by the worker) are subtracted; REJECTED, MANUAL_REQUIRED and system ones are not
+		require.Equal(t, int(total-200000-300000-70000), e.count(t, `SELECT amount FROM refund WHERE order_id = $1 AND kind = 'SALE_CANCELLED'`, id))
 		require.Equal(t, "PARTIALLY_REFUNDED", e.orderStatus(t, id))
 	})
 
