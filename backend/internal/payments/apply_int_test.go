@@ -250,6 +250,10 @@ func TestApply(t *testing.T) {
 		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM refund WHERE payment_attempt_id = $1 AND kind = 'LATE_PAYMENT'
             AND status = 'APPROVED'`, a.id))
 		require.Equal(t, 0, e.count(t, `SELECT sold_count FROM ticket_type WHERE id = $1`, s.TTID))
+		// the buyer's view lists it (the web result page says "đã hoàn tiền")
+		g := e.do(http.MethodGet, "/v1/me/orders/"+o.id, "", map[string]string{"Authorization": o.b.auth})
+		require.Equal(t, 200, g.Code, g.Body.String())
+		require.Contains(t, g.Body.String(), `"refunds":[{"kind":"LATE_PAYMENT","status":"APPROVED"}]`)
 		e.healthy(t)
 
 		// cancel racing the IPN: either PAID (cancel → 409) or CANCELLED with a LATE_PAYMENT refund; never both,

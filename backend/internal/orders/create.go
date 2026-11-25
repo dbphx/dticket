@@ -291,7 +291,7 @@ func (s *Service) insertOrder(ctx context.Context, tx pgx.Tx, orderID string, in
 	prices := make([]int64, n)
 	fees := make([]int64, n)
 	v := OrderView{OrderID: orderID, Status: StatusPendingPayment, ShowID: in.Req.ShowID, EventSlug: si.Slug,
-		Items: make([]ItemView, n), Payments: []PaymentView{},
+		Items: make([]ItemView, n), Payments: []PaymentView{}, Refunds: []RefundView{},
 		Pricing: PricingView{Subtotal: Money(p.Subtotal), PaymentFee: Money(p.PaymentFee), Discount: Money(p.Discount), Total: Money(p.Total)}}
 	exp := h.ExpiresAt.UTC()
 	v.ExpiresAt = &exp

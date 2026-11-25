@@ -85,6 +85,14 @@ type OrderView struct {
 	Pricing   PricingView   `json:"pricing"`
 	ExpiresAt *time.Time    `json:"expiresAt"`
 	Payments  []PaymentView `json:"payments"`
+	Refunds   []RefundView  `json:"refunds"` // the web result page says "đã hoàn tiền" from these (07 §3.4)
+}
+
+// RefundView is one refund of the order: kind (CUSTOMER, LATE_PAYMENT, SALE_CANCELLED, …) and status
+// (REQUESTED … SUCCEEDED / FAILED / MANUAL_REQUIRED / REJECTED). Amounts and bank data stay internal.
+type RefundView struct {
+	Kind   string `json:"kind"`
+	Status string `json:"status"`
 }
 
 type ItemView struct {
@@ -156,6 +164,20 @@ func LoadView(ctx context.Context, q querier, orderID, customerID string) (Order
 	})
 	if err != nil {
 		return OrderView{}, err
+	}
+	rows, err = q.Query(ctx, `SELECT kind::text, status::text FROM refund WHERE order_id = $1 ORDER BY created_at, id`, orderID)
+	if err != nil {
+		return OrderView{}, err
+	}
+	v.Refunds, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (RefundView, error) {
+		var rf RefundView
+		return rf, r.Scan(&rf.Kind, &rf.Status)
+	})
+	if err != nil {
+		return OrderView{}, err
+	}
+	if v.Refunds == nil {
+		v.Refunds = []RefundView{}
 	}
 	if v.Items == nil {
 		v.Items = []ItemView{}

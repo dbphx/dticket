@@ -160,6 +160,7 @@ func TestCheckout(t *testing.T) {
 		require.NotNil(t, v.Payments)
 		require.Empty(t, v.Payments)
 		require.Contains(t, r.Body.String(), `"payments":[]`)
+		require.Contains(t, r.Body.String(), `"refunds":[]`)
 
 		// order, hold, job, outbox and idempotency row: all written by one transaction (same xmin)
 		var status, holdID, holdStatus, orderXmin, holdXmin string
