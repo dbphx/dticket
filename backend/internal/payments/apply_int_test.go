@@ -138,6 +138,14 @@ func TestApply(t *testing.T) {
 		require.Equal(t, http.StatusOK, r.Code)
 		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM payment_incident WHERE attempt_id = $1`, a.id))
 		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM refund WHERE payment_attempt_id = $1`, a.id))
+		// an AMOUNT_MISMATCH attempt never becomes SUCCEEDED, even with the right amount later
+		out, err := e.svc.Apply(bg, success(a, SourceQuery))
+		require.NoError(t, err)
+		require.Equal(t, Duplicate, out)
+		r = e.ipn(e.mock.SignForm(a.ref, OutcomeSuccess, a.amount, "TX-OK"))
+		require.JSONEq(t, `{"result":"DUPLICATE"}`, r.Body.String())
+		require.Equal(t, "AMOUNT_MISMATCH", e.attemptRow(t, a.id).status)
+		require.Equal(t, "PENDING_PAYMENT", e.orderStatus(t, o.id))
 		e.healthy(t)
 	})
 
@@ -305,6 +313,10 @@ func TestApply(t *testing.T) {
 	t.Run("TestFiveFailuresCancel", func(t *testing.T) {
 		s := seedShow(t, e.pool, 100)
 		o := e.newOrder(t, s, 1)
+		// a gateway create error is not a payment failure: it never counts toward the 5
+		_, err := e.pool.Exec(bg, `INSERT INTO payment_attempt (order_id, seq, provider, method, provider_ref, amount, pricing_snapshot,
+            status, result_code, failed_at) VALUES ($1, 1, 'MOCK', 'MOCK', 'CREATEERRORREF000001', 500000, '{}', 'FAILED', 'CREATE_ERROR', now())`, o.id)
+		require.NoError(t, err)
 		for i := 1; i <= 5; i++ {
 			a := e.attempt(t, o)
 			out, err := e.svc.Apply(bg, VerifiedResult{Provider: MethodMock, ProviderRef: a.ref, Outcome: OutcomeFailed,

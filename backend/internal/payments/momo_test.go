@@ -128,6 +128,7 @@ func TestMoMoQueryAndRefund(t *testing.T) {
 	a := momoAttempt()
 	a.ProviderTxnID = "4088878653"
 	refundRef := "0190f2c4000070008000000000000001"
+	forge := false
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req map[string]any
 		dec := json.NewDecoder(r.Body)
@@ -138,14 +139,23 @@ func TestMoMoQueryAndRefund(t *testing.T) {
 		case "/v2/gateway/api/query":
 			require.Equal(t, hmac256("accessKey="+momoAccessKey+"&orderId="+s("orderId")+"&partnerCode="+momoPartner+
 				"&requestId="+s("requestId")), s("signature"))
+			// response signature: accessKey + every scalar field but signature, a→z (refundTrans is not signed)
+			sig := hmac256("accessKey=" + momoAccessKey + "&amount=1500000&message=Thành công.&orderId=" + a.ProviderRef +
+				"&partnerCode=" + momoPartner + "&payType=qr&requestId=" + s("requestId") + "&resultCode=0&transId=4088878653")
+			if forge {
+				sig = hmac256("forged")
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"partnerCode": momoPartner, "orderId": a.ProviderRef,
 				"requestId": s("requestId"), "amount": 1500000, "transId": 4088878653, "resultCode": 0, "payType": "qr",
+				"message": "Thành công.", "signature": sig,
 				"refundTrans": []map[string]any{{"orderId": refundRef, "amount": 1500000, "resultCode": 0, "transId": 4088879999}}})
 		case "/v2/gateway/api/refund":
 			require.Equal(t, hmac256("accessKey="+momoAccessKey+"&amount=1500000&description="+s("description")+
 				"&orderId="+refundRef+"&partnerCode="+momoPartner+"&requestId="+s("requestId")+"&transId=4088878653"), s("signature"))
 			_ = json.NewEncoder(w).Encode(map[string]any{"orderId": refundRef, "requestId": s("requestId"), "amount": 1500000,
-				"transId": 4088879999, "resultCode": 0, "message": "Thành công."})
+				"transId": 4088879999, "resultCode": 0, "message": "Thành công.",
+				"signature": hmac256("accessKey=" + momoAccessKey + "&amount=1500000&message=Thành công.&orderId=" + refundRef +
+					"&requestId=" + s("requestId") + "&resultCode=0&transId=4088879999")})
 		default:
 			w.WriteHeader(404)
 		}
@@ -170,6 +180,13 @@ func TestMoMoQueryAndRefund(t *testing.T) {
 	qr, err = m.QueryRefund(context.Background(), req)
 	require.NoError(t, err)
 	require.Equal(t, RefundNotFound, qr.Status)
+
+	// a response whose signature does not verify is not trusted
+	forge = true
+	_, err = m.Query(context.Background(), a)
+	require.ErrorIs(t, err, ErrBadSignature)
+	_, err = m.QueryRefund(context.Background(), req)
+	require.ErrorIs(t, err, ErrBadSignature)
 }
 
 func TestMockSignRoundTrip(t *testing.T) {

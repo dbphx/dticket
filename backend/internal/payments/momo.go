@@ -164,6 +164,26 @@ func (m *MoMo) IPNResponse(_ ApplyOutcome, err error) (int, []byte) {
 	return http.StatusNoContent, nil
 }
 
+// verifyResponse checks the signature of a query / refund response: hex HMAC-SHA256 over accessKey plus every
+// scalar field except signature, keys a→z (arrays such as refundTrans are not signed). A missing or wrong
+// signature is ErrBadSignature: the answer is not trusted (gateway detail to confirm in the sandbox).
+func (m *MoMo) verifyResponse(raw map[string]any) error {
+	f := map[string]string{}
+	for k, v := range raw {
+		switch v.(type) {
+		case []any, map[string]any:
+			continue
+		}
+		if k != "signature" {
+			f[k] = toString(v)
+		}
+	}
+	if !verifyHex(toString(raw["signature"]), m.sign(f)) {
+		return fmt.Errorf("momo response: %w", ErrBadSignature)
+	}
+	return nil
+}
+
 // query calls /v2/gateway/api/query for the attempt's orderId.
 func (m *MoMo) query(ctx context.Context, a Attempt) (map[string]any, error) {
 	reqID := uuid.NewString()
@@ -172,6 +192,9 @@ func (m *MoMo) query(ctx context.Context, a Attempt) (map[string]any, error) {
 		"requestId": reqID, "orderId": a.ProviderRef, "lang": "vi", "signature": m.sign(f)})
 	if err != nil {
 		return nil, fmt.Errorf("momo query: %w", err)
+	}
+	if err := m.verifyResponse(resp); err != nil {
+		return nil, err
 	}
 	return resp, nil
 }
@@ -238,11 +261,18 @@ func (m *MoMo) Refund(ctx context.Context, rq RefundReq) (RefundResult, error) {
 	desc := "Hoan tien " + rq.Attempt.ProviderRef
 	f := map[string]string{"amount": strconv.FormatInt(rq.Amount, 10), "description": desc, "orderId": rq.RefundRef,
 		"partnerCode": m.c.PartnerCode, "requestId": rq.RefundID, "transId": rq.Attempt.ProviderTxnID}
-	resp, err := postJSON(ctx, m.http, m.url("/v2/gateway/api/refund"), map[string]any{"partnerCode": m.c.PartnerCode,
+	raw, err := postJSONRaw(ctx, m.http, m.url("/v2/gateway/api/refund"), map[string]any{"partnerCode": m.c.PartnerCode,
 		"orderId": rq.RefundRef, "requestId": rq.RefundID, "amount": rq.Amount, "transId": transID, "lang": "vi",
 		"description": desc, "signature": m.sign(f)})
 	if err != nil {
 		return RefundResult{}, fmt.Errorf("momo refund: %w", err)
+	}
+	if err := m.verifyResponse(raw); err != nil {
+		return RefundResult{}, err
+	}
+	resp := map[string]string{}
+	for k, v := range raw {
+		resp[k] = toString(v)
 	}
 	st, perm := momoRefundStatus(resp["resultCode"])
 	return RefundResult{Status: st, Permanent: perm, ProviderRefundTxnID: resp["transId"], ResultCode: resp["resultCode"],

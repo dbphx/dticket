@@ -39,6 +39,11 @@ const (
 	signatureBurstWindow = 5 * time.Minute
 	// maxCallbackBody bounds an IPN body (MoMo JSON, mock form).
 	maxCallbackBody = 64 << 10
+	// maxRejectedPayload: the logged payload of a callback that failed verification is cut to about this many
+	// bytes (the kept text is half of it: JSON escaping may double it).
+	maxRejectedPayload = 4096
+	// returnQueryTimeout bounds the gateway query of a return URL (02 §4.2).
+	returnQueryTimeout = 3 * time.Second
 	// requestTimeout bounds a payments request after the client is gone (gateway ≤ 10 s + transactions).
 	requestTimeout = 20 * time.Second
 )
@@ -175,32 +180,34 @@ func (s *Service) providerOf(r *http.Request) (Provider, bool) {
 
 // callbackParams reads a callback: the query string (GET: VNPay, returns), a form (the mock page) or a JSON
 // object (MoMo IPN), flattened to strings (JSON numbers keep their digits for the signature).
-func callbackParams(r *http.Request) (url.Values, error) {
+// The raw body (at most maxCallbackBody bytes) is returned too, for the log when it cannot be parsed.
+func callbackParams(r *http.Request) (url.Values, []byte, error) {
 	if r.Method == http.MethodGet {
-		return r.URL.Query(), nil
+		return r.URL.Query(), nil, nil
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxCallbackBody+1))
 	if err != nil {
-		return nil, err
+		return nil, raw, err
 	}
 	if len(raw) > maxCallbackBody {
-		return nil, errors.New("callback body too large")
+		return nil, raw[:maxCallbackBody], errors.New("callback body too large")
 	}
 	ct, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if ct == "application/x-www-form-urlencoded" {
-		return url.ParseQuery(string(raw))
+		q, err := url.ParseQuery(string(raw))
+		return q, raw, err
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var m map[string]any
 	if err := dec.Decode(&m); err != nil {
-		return nil, err
+		return nil, raw, err
 	}
 	q := url.Values{}
 	for k, v := range m {
 		q.Set(k, toString(v))
 	}
-	return q, nil
+	return q, raw, nil
 }
 
 // refParams names the parameter carrying our reference in each gateway's callbacks.
@@ -208,14 +215,18 @@ var refParams = map[Method]string{MethodVNPay: "vnp_TxnRef", MethodMoMo: "orderI
 
 // logCallback appends the raw callback to payment_callback_log BEFORE it is verified (02 §1.7), outside any
 // business tx; finishCallback then records the verdict on that row. "" when the insert failed (logged).
-func (s *Service) logCallback(ctx context.Context, p Method, channel string, q url.Values, ip string) string {
+// raw, when not nil, is an unparseable body: it is stored as text under "_raw".
+func (s *Service) logCallback(ctx context.Context, p Method, channel string, q url.Values, raw []byte, ip string) string {
 	var remote *string
 	if net.ParseIP(ip) != nil {
 		remote = &ip
 	}
 	payload := map[string]any{}
 	for k := range q {
-		payload[k] = q.Get(k)
+		payload[jsonbText(k)] = jsonbText(q.Get(k))
+	}
+	if raw != nil {
+		payload = map[string]any{"_raw": jsonbText(string(raw))}
 	}
 	var id string
 	if err := s.pool.QueryRow(ctx, `INSERT INTO payment_callback_log (provider, channel, provider_ref, payload, signature_valid,
@@ -231,10 +242,18 @@ func (s *Service) finishCallback(ctx context.Context, id string, sigValid bool, 
 	if id == "" {
 		return
 	}
-	if _, err := s.pool.Exec(ctx, `UPDATE payment_callback_log SET signature_valid = $2, outcome = $3, response_body = $4
-      WHERE id = $1`, id, sigValid, outcome, nonEmpty(string(response))); err != nil {
+	// a callback that failed verification is attacker-controlled: keep at most ~4 KB of it
+	if _, err := s.pool.Exec(ctx, `UPDATE payment_callback_log SET signature_valid = $2, outcome = $3, response_body = $4,
+        payload = CASE WHEN NOT $2 AND octet_length(payload::text) > $5
+                       THEN jsonb_build_object('_truncated', left(payload::text, $6)) ELSE payload END
+      WHERE id = $1`, id, sigValid, outcome, nonEmpty(string(response)), maxRejectedPayload, maxRejectedPayload/2); err != nil {
 		s.log.Error("payments: callback log update failed", "id", id, "err", err.Error())
 	}
+}
+
+// jsonbText makes untrusted text storable in jsonb, which takes neither invalid UTF-8 nor NUL.
+func jsonbText(s string) string {
+	return strings.ReplaceAll(strings.ToValidUTF8(s, "\uFFFD"), "\x00", "")
 }
 
 // logOutcome is payment_callback_log.outcome for an Apply result.
@@ -255,7 +274,9 @@ func logOutcome(out ApplyOutcome, err error) string {
 }
 
 // badSignature counts a rejected callback and opens a SIGNATURE_FAILURE_BURST incident when more than
-// signatureBurst arrive for the gateway within signatureBurstWindow (one incident per window).
+// signatureBurst arrive for the gateway within signatureBurstWindow (one incident per window). Call it after
+// finishCallback recorded this callback's verdict (the count includes it); the partial index
+// payment_callback_log_rejected keeps the count off a table scan.
 func (s *Service) badSignature(ctx context.Context, p Method) {
 	IPNSignatureInvalid.Add(1)
 	s.log.Warn("payments: callback with an invalid signature", "provider", p)
@@ -280,11 +301,13 @@ func (m *Module) ipn(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), requestTimeout)
 	defer cancel()
-	q, perr := callbackParams(r)
+	q, raw, perr := callbackParams(r)
 	if perr != nil {
 		q = url.Values{}
+	} else {
+		raw = nil
 	}
-	logID := m.svc.logCallback(ctx, p.Method(), "IPN", q, m.clientIP(r))
+	logID := m.svc.logCallback(ctx, p.Method(), "IPN", q, raw, m.clientIP(r))
 	var res VerifiedResult
 	err := perr
 	if err == nil {
@@ -294,11 +317,12 @@ func (m *Module) ipn(w http.ResponseWriter, r *http.Request) {
 	}
 	var out ApplyOutcome
 	sigValid := err == nil
-	if errors.Is(err, ErrBadSignature) {
-		m.svc.badSignature(ctx, p.Method())
-	} else if err != nil {
+	if err != nil && !errors.Is(err, ErrBadSignature) {
 		m.svc.log.Error("payments: IPN rejected", "provider", p.Method(), "err", err.Error())
-	} else {
+	} else if err == nil {
+		if mock, ok := p.(*Mock); ok { // the mock gateway now "knows" this payment: its query answers it
+			mock.SetResult(res)
+		}
 		res.Source = SourceIPN
 		out, err = m.svc.Apply(ctx, res)
 		if err != nil {
@@ -307,6 +331,9 @@ func (m *Module) ipn(w http.ResponseWriter, r *http.Request) {
 	}
 	status, body := p.IPNResponse(out, err)
 	m.svc.finishCallback(ctx, logID, sigValid, logOutcome(out, err), body)
+	if !sigValid && errors.Is(err, ErrBadSignature) && logID != "" {
+		m.svc.badSignature(ctx, p.Method())
+	}
 	// the mock page's own form: back to the result page, like a gateway's return URL
 	if p.Method() == MethodMock && q.Get("browser") == "1" && sigValid && err == nil && out != NotFound {
 		if orderID := m.svc.orderOfRef(ctx, MethodMock, res.ProviderRef); orderID != "" {
@@ -330,9 +357,11 @@ func (s *Service) orderOfRef(ctx context.Context, p Method, ref string) string {
 	return id
 }
 
-// ret is GET /v1/payments/{provider}/return: the buyer's browser coming back from the gateway. The signed
-// parameters are verified and applied like any result (Apply re-checks reference, amount and state under its
-// locks), then the browser is sent to the result page, which reads the order itself.
+// ret is GET /v1/payments/{provider}/return: the buyer's browser coming back from the gateway. Its data never
+// changes state (02 §4.2, 05 §6.6): once its signature verifies, the gateway is queried (≤ 3 s) and only a
+// SUCCESS answer is applied (source RETURN_QUERY); a failed or pending answer, or a query error, changes
+// nothing (the IPN / payment.query settle it; a failure here never counts toward the 5-failure cancel). The
+// browser then goes to the result page, which polls the order.
 func (m *Module) ret(w http.ResponseWriter, r *http.Request) {
 	p, ok := m.svc.providerOf(r)
 	if !ok {
@@ -342,28 +371,62 @@ func (m *Module) ret(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), requestTimeout)
 	defer cancel()
 	q := r.URL.Query()
-	logID := m.svc.logCallback(ctx, p.Method(), "RETURN", q, m.clientIP(r))
+	logID := m.svc.logCallback(ctx, p.Method(), "RETURN", q, nil, m.clientIP(r))
 	res, err := p.VerifyCallback(q)
 	if err != nil {
-		if errors.Is(err, ErrBadSignature) {
+		m.svc.finishCallback(ctx, logID, false, logOutcome("", err), nil)
+		if errors.Is(err, ErrBadSignature) && logID != "" {
 			m.svc.badSignature(ctx, p.Method())
 		}
-		m.svc.finishCallback(ctx, logID, false, logOutcome("", err), nil)
 		api.RenderError(w, http.StatusBadRequest, "INVALID_SIGNATURE", "The payment result could not be verified.", nil)
 		return
 	}
-	res.Source = SourceReturn
-	out, aerr := m.svc.Apply(ctx, res)
-	if aerr != nil { // display only: the IPN / query worker settles the payment
-		m.svc.log.Error("payments: return apply failed", "provider", p.Method(), "ref", res.ProviderRef, "err", aerr.Error())
-	}
-	m.svc.finishCallback(ctx, logID, true, logOutcome(out, aerr), nil)
-	orderID := m.svc.orderOfRef(ctx, p.Method(), res.ProviderRef)
+	orderID, outcome := m.svc.returnQuery(ctx, p, res.ProviderRef)
+	m.svc.finishCallback(ctx, logID, true, outcome, nil)
 	if orderID == "" {
 		api.RenderError(w, http.StatusNotFound, "ORDER_NOT_FOUND", "Order not found.", nil)
 		return
 	}
 	http.Redirect(w, r, "/payment-result?orderId="+url.QueryEscape(orderID), http.StatusFound)
+}
+
+// returnQuery queries the gateway for the attempt of ref and applies a SUCCESS answer. It returns the
+// attempt's order ("" when unknown) and the callback log outcome.
+func (s *Service) returnQuery(ctx context.Context, p Provider, ref string) (string, string) {
+	var id string
+	err := s.pool.QueryRow(ctx, `SELECT id::text FROM payment_attempt WHERE provider = $1::payment_provider AND provider_ref = $2`,
+		string(p.Method()), ref).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "NOT_FOUND"
+	}
+	if err != nil {
+		s.log.Error("payments: return lookup failed", "err", err.Error())
+		return "", "ERROR"
+	}
+	a, err := loadAttempt(ctx, s.pool, id)
+	if err != nil {
+		s.log.Error("payments: return lookup failed", "err", err.Error())
+		return "", "ERROR"
+	}
+	if a.Status != attemptCreated && a.Status != attemptPending {
+		return a.OrderID, "DUPLICATE"
+	}
+	qctx, cancel := context.WithTimeout(ctx, returnQueryTimeout)
+	qr, err := p.Query(qctx, a)
+	cancel()
+	if err != nil {
+		s.log.Warn("payments: return query failed", "provider", p.Method(), "attemptId", a.ID, "err", err.Error())
+		return a.OrderID, "ERROR"
+	}
+	if qr.Outcome != OutcomeSuccess {
+		return a.OrderID, "DUPLICATE" // nothing applied
+	}
+	qr.Provider, qr.ProviderRef, qr.Source = a.Provider, a.ProviderRef, SourceReturn
+	out, err := s.Apply(ctx, qr)
+	if err != nil {
+		s.log.Error("payments: return apply failed", "attemptId", a.ID, "err", err.Error())
+	}
+	return a.OrderID, logOutcome(out, err)
 }
 
 var mockPage = template.Must(template.New("pay").Parse(`<!doctype html>

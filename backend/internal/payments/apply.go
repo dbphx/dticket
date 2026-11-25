@@ -160,6 +160,13 @@ func (s *Service) Apply(ctx context.Context, r VerifiedResult) (ApplyOutcome, er
 		switch {
 		case a.Status == attemptSucceeded:
 			return Duplicate, nil
+		case a.Status == attemptAmountMismatch:
+			// final until staff resolve the incident: a later result (even with the right amount) never pays
+			if r.Outcome == OutcomeSuccess {
+				s.log.Warn("payments: result for an AMOUNT_MISMATCH attempt ignored", "attemptId", a.ID,
+					"amount", r.Amount, "source", r.Source)
+			}
+			return Duplicate, nil
 		case r.Outcome == OutcomePending:
 			_, err := tx.Exec(ctx, `UPDATE payment_attempt SET last_queried_at = now(), updated_at = now() WHERE id = $1`, a.ID)
 			return Duplicate, err
@@ -255,8 +262,10 @@ func (s *Service) failed(ctx context.Context, tx pgx.Tx, o orders.Order, a Attem
 		return Failed, nil
 	}
 	var n int
+	// a gateway create error (CREATE_ERROR) is not a payment failure: skipped, it neither counts nor breaks the run
 	if err := tx.QueryRow(ctx, `SELECT count(*) FROM (SELECT status FROM payment_attempt WHERE order_id = $1
-        ORDER BY seq DESC LIMIT $2) last WHERE status = 'FAILED'`, o.ID, maxConsecutiveFailures).Scan(&n); err != nil {
+        AND result_code IS DISTINCT FROM 'CREATE_ERROR' ORDER BY seq DESC LIMIT $2) last WHERE status = 'FAILED'`,
+		o.ID, maxConsecutiveFailures).Scan(&n); err != nil {
 		return "", err
 	}
 	if n < maxConsecutiveFailures {
@@ -277,11 +286,8 @@ func (s *Service) failed(ctx context.Context, tx pgx.Tx, o orders.Order, a Attem
 
 // amountMismatch (02 §4.2, 07 §7): the attempt goes AMOUNT_MISMATCH, the order is unchanged, an incident is
 // opened and a refund of what was received waits for staff approval (REQUESTED: never executed
-// automatically). A repeated mismatch for the same attempt writes nothing.
+// automatically). AMOUNT_MISMATCH is final for Apply: any later result for the attempt is a Duplicate.
 func (s *Service) amountMismatch(ctx context.Context, tx pgx.Tx, o orders.Order, a Attempt, r VerifiedResult) (ApplyOutcome, error) {
-	if a.Status == attemptAmountMismatch {
-		return AmountMismatch, nil
-	}
 	s.log.Error("payments: amount mismatch", "attemptId", a.ID, "expected", a.Amount, "received", r.Amount, "source", r.Source)
 	if _, err := tx.Exec(ctx, `UPDATE payment_attempt SET status = 'AMOUNT_MISMATCH', provider_txn_id = coalesce($2, provider_txn_id),
         result_code = $3, result_message = $4, result_source = $5, updated_at = now() WHERE id = $1`,
@@ -462,5 +468,5 @@ func trimRef(s string) string {
 	if len(s) > 64 {
 		s = s[:64]
 	}
-	return s
+	return jsonbText(s)
 }

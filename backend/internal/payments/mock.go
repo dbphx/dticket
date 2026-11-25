@@ -16,8 +16,9 @@ import (
 )
 
 // Mock is the dev / test gateway (02 §8.1 FakeProvider). Its pay page (GET /v1/payments/mock/pay) posts a
-// form to its IPN signed with HMAC-SHA256(MOCK_SECRET, "ref|outcome|amount|txn"). Query returns the last
-// verified outcome for the reference (kept in memory; SetResult sets it directly). Refunds succeed. The api
+// form to its IPN signed with HMAC-SHA256(MOCK_SECRET, "ref|outcome|amount|txn"). Query answers what SetResult
+// recorded for the reference (in memory; PENDING otherwise): a signed callback does not change it, like a real
+// gateway whose state is not ours to write. Refunds succeed. The api
 // refuses it outside APP_ENV=development|test (api.LoadConfig) and serves its page only when it is enabled.
 type Mock struct {
 	secret []byte
@@ -68,10 +69,8 @@ func (m *Mock) VerifyCallback(q url.Values) (VerifiedResult, error) {
 	if !verifyHex(q.Get("sig"), m.mac(q.Get("ref"), o, amount, q.Get("txn"))) {
 		return VerifiedResult{}, ErrBadSignature
 	}
-	r := VerifiedResult{Provider: MethodMock, ProviderRef: q.Get("ref"), ProviderTxnID: q.Get("txn"), Outcome: o,
-		Amount: amount, ResultCode: string(o), PayerFingerprint: "mock", Raw: flatten(q)}
-	m.SetResult(r)
-	return r, nil
+	return VerifiedResult{Provider: MethodMock, ProviderRef: q.Get("ref"), ProviderTxnID: q.Get("txn"), Outcome: o,
+		Amount: amount, ResultCode: string(o), PayerFingerprint: "mock", Raw: flatten(q)}, nil
 }
 
 func (m *Mock) IPNResponse(res ApplyOutcome, err error) (int, []byte) {

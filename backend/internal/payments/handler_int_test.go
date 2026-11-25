@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync/atomic"
@@ -142,15 +143,22 @@ func TestPaymentsHTTP(t *testing.T) {
 			"vnp_TmnCode": {"DTICKET1"}, "vnp_TransactionNo": {"777"}, "vnp_TransactionStatus": {"00"}, "vnp_TxnRef": {ar.ref}}
 		q.Set("vnp_SecureHash", hmac512(vnpHashData(q)))
 
-		// return URL: verified, Apply'd, redirected to the result page
+		// return URL: verified, but its data changes nothing; the gateway query (unreachable here) fails → the
+		// order stays PENDING_PAYMENT, the browser still goes to the result page
 		ret := e.do(http.MethodGet, "/v1/payments/vnpay/return?"+q.Encode(), "", nil)
 		require.Equal(t, http.StatusFound, ret.Code, ret.Body.String())
 		require.Equal(t, "/payment-result?orderId="+o.id, ret.Header().Get("Location"))
-		require.Equal(t, "PAID", e.orderStatus(t, o.id))
-		require.Equal(t, "RETURN_QUERY", e.str(t, `SELECT result_source FROM payment_attempt WHERE id = $1`, a.AttemptID))
-		require.Equal(t, "NCB/ATM", e.str(t, `SELECT payer_fingerprint FROM payment_attempt WHERE id = $1`, a.AttemptID))
-		// the IPN arrives after: already confirmed (02)
+		require.Equal(t, "PENDING_PAYMENT", e.orderStatus(t, o.id))
+		require.Equal(t, "PENDING", e.attemptRow(t, a.AttemptID).status)
+		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM payment_callback_log WHERE provider = 'VNPAY' AND provider_ref = $1
+            AND channel = 'RETURN' AND outcome = 'ERROR' AND signature_valid`, ar.ref))
+		// the IPN pays; repeated → already confirmed (02)
 		ipn := e.do(http.MethodGet, "/v1/payments/vnpay/ipn?"+q.Encode(), "", nil)
+		require.JSONEq(t, `{"RspCode":"00","Message":"Confirm Success"}`, ipn.Body.String())
+		require.Equal(t, "PAID", e.orderStatus(t, o.id))
+		require.Equal(t, "IPN", e.str(t, `SELECT result_source FROM payment_attempt WHERE id = $1`, a.AttemptID))
+		require.Equal(t, "NCB/ATM", e.str(t, `SELECT payer_fingerprint FROM payment_attempt WHERE id = $1`, a.AttemptID))
+		ipn = e.do(http.MethodGet, "/v1/payments/vnpay/ipn?"+q.Encode(), "", nil)
 		require.Equal(t, 200, ipn.Code)
 		require.JSONEq(t, `{"RspCode":"02","Message":"Order already confirmed"}`, ipn.Body.String())
 		// tampered → 97, logged
@@ -158,9 +166,7 @@ func TestPaymentsHTTP(t *testing.T) {
 		bad.Set("vnp_Amount", "100")
 		ipn = e.do(http.MethodGet, "/v1/payments/vnpay/ipn?"+bad.Encode(), "", nil)
 		require.JSONEq(t, `{"RspCode":"97","Message":"Invalid signature"}`, ipn.Body.String())
-		require.Equal(t, 3, e.count(t, `SELECT count(*) FROM payment_callback_log WHERE provider = 'VNPAY' AND provider_ref = $1`, ar.ref))
-		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM payment_callback_log WHERE provider = 'VNPAY' AND provider_ref = $1
-            AND channel = 'RETURN' AND outcome = 'APPLIED' AND signature_valid`, ar.ref))
+		require.Equal(t, 4, e.count(t, `SELECT count(*) FROM payment_callback_log WHERE provider = 'VNPAY' AND provider_ref = $1`, ar.ref))
 		// unknown reference
 		nf := url.Values{"vnp_Amount": {"100"}, "vnp_ResponseCode": {"00"}, "vnp_TmnCode": {"DTICKET1"},
 			"vnp_TransactionStatus": {"00"}, "vnp_TxnRef": {"UNKNOWNREF"}}
@@ -168,6 +174,66 @@ func TestPaymentsHTTP(t *testing.T) {
 		ipn = e.do(http.MethodGet, "/v1/payments/vnpay/ipn?"+nf.Encode(), "", nil)
 		require.JSONEq(t, `{"RspCode":"01","Message":"Order not found"}`, ipn.Body.String())
 		require.Equal(t, http.StatusNotFound, e.do(http.MethodGet, "/v1/payments/zalopay/ipn", "", nil).Code)
+	})
+
+	t.Run("TestReturnQueriesGateway", func(t *testing.T) {
+		s := seedShow(t, e.pool, 100)
+		o := e.newOrder(t, s, 1)
+		a := e.attempt(t, o)
+		ret := func(oc Outcome) *httptest.ResponseRecorder {
+			return e.do(http.MethodGet, "/v1/payments/mock/return?"+e.mock.SignForm(a.ref, oc, a.amount, "TX-RET").Encode(), "", nil)
+		}
+		// the return says success, the gateway query says PENDING → nothing changes
+		r := ret(OutcomeSuccess)
+		require.Equal(t, http.StatusFound, r.Code, r.Body.String())
+		require.Equal(t, "/payment-result?orderId="+o.id, r.Header().Get("Location"))
+		require.Equal(t, "PENDING_PAYMENT", e.orderStatus(t, o.id))
+		require.Equal(t, "PENDING", e.attemptRow(t, a.id).status)
+		// a FAILED return is not a failure either (never counts toward the 5-failure cancel)
+		require.Equal(t, http.StatusFound, ret(OutcomeFailed).Code)
+		require.Equal(t, "PENDING", e.attemptRow(t, a.id).status)
+		// a forged return → 400
+		bad := e.mock.SignForm(a.ref, OutcomeSuccess, a.amount, "TX-RET")
+		bad.Set("amount", "1")
+		require.Equal(t, http.StatusBadRequest, e.do(http.MethodGet, "/v1/payments/mock/return?"+bad.Encode(), "", nil).Code)
+		// the gateway query says success → PAID, source RETURN_QUERY
+		e.mock.SetResult(VerifiedResult{ProviderRef: a.ref, ProviderTxnID: "TX-RQ", Outcome: OutcomeSuccess})
+		require.Equal(t, http.StatusFound, ret(OutcomeSuccess).Code)
+		require.Equal(t, "PAID", e.orderStatus(t, o.id))
+		require.Equal(t, "RETURN_QUERY", e.str(t, `SELECT result_source FROM payment_attempt WHERE id = $1`, a.id))
+	})
+
+	t.Run("TestSignatureBurstAndRawLog", func(t *testing.T) {
+		require.Equal(t, 2, e.count(t, `SELECT count(*) FROM payment_method_config WHERE method IN ('VNPAY','MOMO') AND enabled`))
+		forged := func(extra string) *httptest.ResponseRecorder {
+			f := e.mock.SignForm("FORGEDREF", OutcomeSuccess, 1, "TX")
+			f.Set("sig", strings.Repeat("ab", 32))
+			if extra != "" {
+				f.Set("junk", extra)
+			}
+			return e.ipn(f)
+		}
+		burst := func() int {
+			return e.count(t, `SELECT count(*) FROM payment_incident WHERE type = 'SIGNATURE_FAILURE_BURST' AND details->>'provider' = 'MOCK'`)
+		}
+		n := e.count(t, `SELECT count(*) FROM payment_callback_log WHERE provider = 'MOCK' AND outcome = 'REJECTED_SIGNATURE'`)
+		for ; n < signatureBurst; n++ {
+			require.Equal(t, http.StatusBadRequest, forged("").Code)
+		}
+		require.Equal(t, 0, burst(), "exactly %d rejections: no burst yet", signatureBurst)
+		// the 11th, with a large payload: burst incident, payload stored truncated
+		require.Equal(t, http.StatusBadRequest, forged(strings.Repeat("x", 10_000)).Code)
+		require.Equal(t, 1, burst())
+		require.LessOrEqual(t, e.count(t, `SELECT max(length(payload::text)) FROM payment_callback_log WHERE provider = 'MOCK'
+            AND outcome = 'REJECTED_SIGNATURE'`), 4096+64)
+		require.Equal(t, http.StatusBadRequest, forged("").Code)
+		require.Equal(t, 1, burst(), "one incident per window")
+
+		// an unreadable body is logged raw
+		r := e.do(http.MethodPost, "/v1/payments/mock/ipn", "not json{", map[string]string{"Content-Type": "application/json"})
+		require.Equal(t, http.StatusBadRequest, r.Code)
+		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM payment_callback_log WHERE payload->>'_raw' = 'not json{'
+            AND outcome = 'REJECTED_SIGNATURE'`))
 	})
 
 	t.Run("TestQueryWorkerPaysWithoutIPN", func(t *testing.T) {
@@ -250,6 +316,42 @@ func TestPaymentsHTTP(t *testing.T) {
 		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM payment_incident WHERE type = 'REFUND_FAILED' AND order_id = $1`, o2.id))
 	})
 
+	t.Run("TestRefundStalledAndMismatchFull", func(t *testing.T) {
+		s := seedShow(t, e.pool, 100)
+		o := e.newOrder(t, s, 1)
+		a := e.attempt(t, o)
+		c := e.do(http.MethodPost, "/v1/me/orders/"+o.id+"/cancel", "", map[string]string{"Authorization": o.b.auth, "Idempotency-Key": "c"})
+		require.Equal(t, 200, c.Code)
+		_, err := e.svc.Apply(bg, success(a, SourceIPN))
+		require.NoError(t, err)
+		var rid string
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT id::text FROM refund WHERE payment_attempt_id = $1`, a.id).Scan(&rid))
+		down := NewService(e.pool, e.log, &downGateway{Mock: NewMock(mockSecret, "https://shop.example")})
+		payload := json.RawMessage(`{"refundId":"` + rid + `"}`)
+		require.Error(t, down.HandleRefund(bg, payload)) // the call fails
+		require.Error(t, down.HandleRefund(bg, payload)) // the query before re-calling fails
+		require.Equal(t, 0, e.count(t, `SELECT count(*) FROM payment_incident WHERE type = 'REFUND_STALLED' AND details->>'refundId' = $1`, rid))
+		// the job's last attempt: still failing → visible as an incident (once)
+		_, err = e.pool.Exec(bg, `UPDATE job SET attempts = max_attempts WHERE dedupe_key = $1`, "refund:"+rid)
+		require.NoError(t, err)
+		require.Error(t, down.HandleRefund(bg, payload))
+		require.Error(t, down.HandleRefund(bg, payload))
+		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM payment_incident WHERE type = 'REFUND_STALLED' AND details->>'refundId' = $1`, rid))
+
+		// an approved AMOUNT_MISMATCH refund returns everything received: a full refund of that amount
+		o2 := e.newOrder(t, s, 1)
+		a2 := e.attempt(t, o2)
+		r := e.ipn(e.mock.SignForm(a2.ref, OutcomeSuccess, a2.amount-1000, "TX-MM"))
+		require.Equal(t, 200, r.Code)
+		var r2 string
+		require.NoError(t, e.pool.QueryRow(bg, `UPDATE refund SET status = 'APPROVED' WHERE payment_attempt_id = $1 RETURNING id::text`, a2.id).Scan(&r2))
+		rec := &recordingRefund{Mock: NewMock(mockSecret, "https://shop.example")}
+		require.NoError(t, NewService(e.pool, e.log, rec).HandleRefund(bg, json.RawMessage(`{"refundId":"`+r2+`"}`)))
+		require.True(t, rec.last.Full)
+		require.Equal(t, a2.amount-1000, rec.last.Amount)
+		require.Equal(t, "SUCCEEDED", e.str(t, `SELECT status::text FROM refund WHERE id = $1`, r2))
+	})
+
 	t.Run("TestWorkersRegistered", func(t *testing.T) {
 		r := jobs.NewRunner(e.pool, e.log)
 		e.svc.Register(r) // panics on a bad registration
@@ -309,4 +411,26 @@ type refusingRefund struct{ *Mock }
 
 func (r *refusingRefund) Refund(context.Context, RefundReq) (RefundResult, error) {
 	return RefundResult{Status: RefundFailed, Permanent: true, ResultCode: "95", Message: "not refundable"}, nil
+}
+
+// downGateway: every refund call and query fails (gateway unreachable).
+type downGateway struct{ *Mock }
+
+func (d *downGateway) Refund(context.Context, RefundReq) (RefundResult, error) {
+	return RefundResult{}, errors.New("dial tcp: connection refused")
+}
+
+func (d *downGateway) QueryRefund(context.Context, RefundReq) (RefundResult, error) {
+	return RefundResult{}, errors.New("dial tcp: connection refused")
+}
+
+// recordingRefund keeps the last refund request.
+type recordingRefund struct {
+	*Mock
+	last RefundReq
+}
+
+func (r *recordingRefund) Refund(ctx context.Context, rq RefundReq) (RefundResult, error) {
+	r.last = rq
+	return r.Mock.Refund(ctx, rq)
 }

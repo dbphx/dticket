@@ -213,6 +213,13 @@ CREATE TABLE payment_method_config (
   updated_at  timestamptz NOT NULL DEFAULT now()
 );
 
+-- Production gateways (zero fees until configured); PAYMENT_METHODS still decides which are offered. MOCK is
+-- dev-only (seed/dev.sql).
+INSERT INTO payment_method_config (method, provider, enabled, fee_bps, fee_fixed, label, sort_order) VALUES
+  ('VNPAY', 'VNPAY', true, 0, 0, 'VNPay', 1),
+  ('MOMO',  'MOMO',  true, 0, 0, 'Ví MoMo', 2)
+ON CONFLICT DO NOTHING;
+
 CREATE TABLE payment_attempt (
   id                   uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   order_id             uuid NOT NULL REFERENCES orders(id),
@@ -265,12 +272,14 @@ CREATE TABLE payment_callback_log (
   remote_ip       inet
 );
 CREATE INDEX payment_callback_log_ref ON payment_callback_log (provider, provider_ref, received_at);
+-- signature-burst check (02 §4.2): rejected callbacks of a gateway in the last 5 minutes, without a scan
+CREATE INDEX payment_callback_log_rejected ON payment_callback_log (provider, received_at) WHERE outcome = 'REJECTED_SIGNATURE';
 
 CREATE TABLE payment_incident (
   id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   order_id    uuid,
   attempt_id  uuid,
-  type        text NOT NULL CHECK (type IN ('LATE_PAYMENT_NO_INVENTORY','DUPLICATE_PAYMENT','AMOUNT_MISMATCH','SIGNATURE_FAILURE_BURST','RECON_DIFF','REFUND_FAILED')),
+  type        text NOT NULL CHECK (type IN ('LATE_PAYMENT_NO_INVENTORY','DUPLICATE_PAYMENT','AMOUNT_MISMATCH','SIGNATURE_FAILURE_BURST','RECON_DIFF','REFUND_FAILED','REFUND_STALLED')),
   status      text NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN','RESOLVED')),
   details     jsonb NOT NULL DEFAULT '{}',
   resolved_by uuid,

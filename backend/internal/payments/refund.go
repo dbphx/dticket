@@ -33,7 +33,44 @@ type refundRow struct {
 // ref, generated once. Before calling the gateway again after an earlier call (an error, a crash, a lost
 // answer), the refund is queried at the gateway first, so money is never returned twice. Each call is
 // claimed in its own committed UPDATE (attempt_count fencing) before the gateway is called.
+//
+// When the job's last attempt (job.max_attempts) still fails, a REFUND_STALLED incident makes the stuck
+// refund visible (once per refund).
 func (s *Service) HandleRefund(ctx context.Context, payload json.RawMessage) error {
+	err := s.handleRefund(ctx, payload)
+	var retry jobs.ErrRetryAt
+	if err == nil || errors.As(err, &retry) {
+		return err
+	}
+	var j refundJob
+	if json.Unmarshal(payload, &j) == nil && j.RefundID != "" {
+		s.refundStalled(ctx, j.RefundID, err)
+	}
+	return err
+}
+
+// refundStalled opens a REFUND_STALLED incident when the refund's job has used its last attempt.
+func (s *Service) refundStalled(ctx context.Context, refundID string, cause error) {
+	if _, err := uuid.Parse(refundID); err != nil {
+		return
+	}
+	tag, err := s.pool.Exec(ctx, `INSERT INTO payment_incident (order_id, attempt_id, type, details)
+      SELECT r.order_id, r.payment_attempt_id, 'REFUND_STALLED',
+             jsonb_build_object('refundId', r.id::text, 'error', left($2, 500), 'attempts', j.attempts)
+        FROM refund r JOIN job j ON j.dedupe_key = 'refund:' || r.id::text
+       WHERE r.id = $1 AND j.attempts >= j.max_attempts AND r.status IN ('APPROVED','FAILED','PROCESSING')
+         AND NOT EXISTS (SELECT 1 FROM payment_incident i WHERE i.type = 'REFUND_STALLED' AND i.details->>'refundId' = r.id::text)`,
+		refundID, cause.Error())
+	if err != nil {
+		s.log.Error("refund.execute: stalled check failed", "refundId", refundID, "err", err.Error())
+		return
+	}
+	if tag.RowsAffected() > 0 {
+		s.log.Error("refund.execute: refund stalled, its job is out of attempts", "refundId", refundID, "err", cause.Error())
+	}
+}
+
+func (s *Service) handleRefund(ctx context.Context, payload json.RawMessage) error {
 	var j refundJob
 	if err := json.Unmarshal(payload, &j); err != nil {
 		return fmt.Errorf("refund.execute: bad payload: %w", err)
@@ -74,8 +111,10 @@ func (s *Service) HandleRefund(ctx context.Context, payload json.RawMessage) err
 	if r.Ref == "" {
 		r.Ref = refundRef(uuid.MustParse(r.ID))
 	}
-	req := RefundReq{RefundID: r.ID, RefundRef: r.Ref, Attempt: a, Amount: r.Amount, Full: r.Amount >= r.AttemptAmount,
-		Reason: r.Kind, CreatedBy: "system"}
+	// full = the whole transaction amount: the attempt's amount, or for AMOUNT_MISMATCH what was actually
+	// received (the refund's amount, set from the gateway's result)
+	full := r.Amount >= r.AttemptAmount || r.Kind == kindAmountMismatch
+	req := RefundReq{RefundID: r.ID, RefundRef: r.Ref, Attempt: a, Amount: r.Amount, Full: full, Reason: r.Kind, CreatedBy: "system"}
 
 	if r.Calls > 0 { // called before: ask the gateway what became of it first (02 §6.3)
 		qctx, cancel := context.WithTimeout(ctx, gatewayTimeout)
