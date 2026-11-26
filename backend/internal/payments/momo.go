@@ -125,6 +125,11 @@ func momoOutcome(code string) Outcome {
 	return OutcomeFailed
 }
 
+// momoNotPaidCodes are the pending resultCodes meaning the buyer paid nothing (R2 exemption after the
+// attempt's expiry, notPaidPendingKeys): 1000 (waiting for the user to confirm) and 42 (query: order not
+// found / invalid). 7000 / 7002 (processing) and 9000 (authorized) mean money is taken or in flight: reported.
+var momoNotPaidCodes = []string{"1000", "42"}
+
 // VerifyCallback verifies an IPN (JSON body flattened to values) or a redirect query string.
 func (m *MoMo) VerifyCallback(q url.Values) (VerifiedResult, error) {
 	f := make(map[string]string, len(momoIPNFields))

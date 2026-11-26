@@ -17,6 +17,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"sort"
 	"time"
 )
 
@@ -109,6 +110,24 @@ type Attempt struct {
 // still reaches Apply (late path, 02 §4.4).
 func (a Attempt) awaitsResult() bool {
 	return a.Status == attemptCreated || a.Status == attemptPending || (a.Status == attemptExpired && a.ResultSource == "")
+}
+
+// notPaidPending lists, per gateway, the pending result codes that mean the buyer paid nothing (not found,
+// waiting for the buyer); each set sits next to its gateway's outcome mapping. R2 exempts an EXPIRED attempt
+// whose gateway answered pending after its expiry only with one of these codes: any other pending code
+// (money debited or in flight, or unknown) keeps being reported after 72 h.
+var notPaidPending = map[Method][]string{MethodVNPay: vnpNotPaidCodes, MethodMoMo: momoNotPaidCodes, MethodMock: mockNotPaidCodes}
+
+// notPaidPendingKeys is notPaidPending as "PROVIDER:code" (payment_attempt.provider || ':' || pending_code).
+func notPaidPendingKeys() []string {
+	var out []string
+	for m, codes := range notPaidPending {
+		for _, c := range codes {
+			out = append(out, string(m)+":"+c)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // RefundReq is one refund call. RefundRef is refund.provider_refund_ref (generated once, sent as the

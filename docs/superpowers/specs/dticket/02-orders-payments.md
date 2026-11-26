@@ -157,6 +157,7 @@ Việc **cộng phí thanh toán vào khách hay không** là cờ theo sự ki�
 | `succeeded_at`, `failed_at` | `timestamptz` | |
 | `query_count` | `int` | `DEFAULT 0` |
 | `last_queried_at` | `timestamptz` | |
+| `pending_code` | `text` | mã của câu trả lời pending gần nhất (R2, 07 §7) |
 | `client_ip`, `user_agent` | `text` | VNPay yêu cầu `vnp_IpAddr`; chống gian lận |
 
 ```sql
@@ -482,7 +483,7 @@ apply(r):
     o = SELECT * FROM orders WHERE id=orderId FOR UPDATE
     a = SELECT * FROM payment_attempt WHERE id=... FOR UPDATE
     if a.status = 'SUCCEEDED'           → COMMIT; return DUPLICATE        (bất kể r.outcome)
-    if r.outcome = 'PENDING'            → cập nhật last_queried_at; COMMIT; return DUPLICATE
+    if r.outcome = 'PENDING'            → cập nhật last_queried_at, pending_code; COMMIT; return DUPLICATE
     if r.outcome = 'FAILED':
         if a.status in (FAILED, EXPIRED, AMOUNT_MISMATCH) → DUPLICATE
         a → FAILED; nếu đếm FAILED liên tiếp ≥ 5 và o PENDING_PAYMENT → CANCELLED (+release)

@@ -184,7 +184,9 @@ func (s *Service) apply(ctx context.Context, r VerifiedResult) (ApplyOutcome, st
 			}
 			return Duplicate, nil
 		case r.Outcome == OutcomePending:
-			_, err := tx.Exec(ctx, `UPDATE payment_attempt SET last_queried_at = now(), updated_at = now() WHERE id = $1`, a.ID)
+			// the gateway's pending code, for R2 (notPaidPending); result_source stays NULL: still awaiting a result
+			_, err := tx.Exec(ctx, `UPDATE payment_attempt SET pending_code = $2, last_queried_at = now(), updated_at = now()
+              WHERE id = $1`, a.ID, nonEmpty(r.ResultCode))
 			return Duplicate, err
 		case r.Outcome == OutcomeFailed:
 			return s.failed(ctx, tx, o, a, r)

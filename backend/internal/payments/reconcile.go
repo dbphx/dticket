@@ -15,7 +15,7 @@ package payments
 // without a gateway result (Attempt.awaitsResult), is queried at its gateway and the answer applied with
 // source RECONCILIATION (a success on an EXPIRED attempt takes Apply's late path); (2) on one REPEATABLE READ snapshot, the
 // inventory invariants I1–I4, I6 (inventory.CheckInvariants), the money invariants M1–M3
-// (CheckMoneyInvariants), R1 (refunds stuck > 24 h) and R2 (attempts > 72 h whose gateway result was never obtained). A violation is logged at ERROR with alert=P1 and
+// (CheckMoneyInvariants), R1 (refunds stuck > 24 h) and R2 (attempts > 72 h whose gateway result was never obtained, or whose gateway still reports money debited / in flight). A violation is logged at ERROR with alert=P1 and
 // counted in ReconcileViolations (metric reconcile_violation_total{check}). The settlement-file import
 // (02 §4.5 step 2) is out of scope.
 
@@ -79,24 +79,27 @@ func (c *CounterVec) Get(label string) int64 {
 // reconciliation and the hourly inventory check). Should stay 0.
 var ReconcileViolations CounterVec
 
-// stuckInvariants ($1 = the entry's after, in seconds):
+// stuckInvariants (args: $1 = the entry's after, in seconds; R2's $2 = notPaidPendingKeys):
 //   - R1, refunds the worker should have finished (02 §6.2–§6.3): APPROVED / PROCESSING / FAILED with no
 //     change for 24 h (the job is out of attempts, lost, or the gateway never answers);
 //   - R2, attempts older than 72 h (past the D-1 / D-2 sweep: nothing will ask the gateway about them again)
-//     that are still CREATED / PENDING, or EXPIRED with no gateway result: no final result recorded and no
-//     answer at all obtained after the attempt's own expiry (every query failed). An EXPIRED attempt the
-//     gateway still called pending / unknown after its expiry was not paid (the gateway page closed at
-//     expires_at) and is not reported.
+//     that are still CREATED / PENDING, or EXPIRED with no final gateway result recorded — unless the
+//     gateway's last answer, obtained after the attempt's own expiry, was a pending code meaning nothing was
+//     paid (notPaidPending: VNPay 91 / 01, MoMo 1000 / 42). An EXPIRED attempt with no answer after its
+//     expiry (every query failed), or whose gateway still reports money debited or in flight (VNPay 07,
+//     MoMo 7000 / 7002 / 9000, any unknown code), is reported.
 var stuckInvariants = []struct {
 	name, sql string
-	after     time.Duration
+	args      []any
 }{
 	{"R1 refund stuck > 24h", `SELECT id::text FROM refund
-      WHERE status IN ('APPROVED','PROCESSING','FAILED') AND updated_at < now() - make_interval(secs => $1)`, refundStuckAfter},
+      WHERE status IN ('APPROVED','PROCESSING','FAILED') AND updated_at < now() - make_interval(secs => $1)`,
+		[]any{refundStuckAfter.Seconds()}},
 	{"R2 attempt not final > 72h", `SELECT id::text FROM payment_attempt
       WHERE created_at < now() - make_interval(secs => $1) AND (status IN ('CREATED','PENDING')
-        OR (status = 'EXPIRED' AND result_source IS NULL AND (last_queried_at IS NULL OR last_queried_at <= expires_at)))`,
-		attemptStuckAfter},
+        OR (status = 'EXPIRED' AND result_source IS NULL
+          AND NOT coalesce(last_queried_at > expires_at AND provider::text || ':' || pending_code = ANY($2::text[]), false)))`,
+		[]any{attemptStuckAfter.Seconds(), notPaidPendingKeys()}},
 }
 
 // awaitingResultSQL is Attempt.awaitsResult in SQL (index pa_awaiting_result, 00009): what QUERY_SWEEP asks
@@ -235,7 +238,7 @@ func (s *Service) checkAll(ctx context.Context, money bool) ([]inventory.Violati
 			}
 			out = append(out, v...)
 			for _, inv := range stuckInvariants {
-				rows, err := tx.Query(ctx, inv.sql, inv.after.Seconds())
+				rows, err := tx.Query(ctx, inv.sql, inv.args...)
 				if err != nil {
 					return fmt.Errorf("invariant %s: %w", inv.name, err)
 				}

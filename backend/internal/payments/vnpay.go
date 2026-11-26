@@ -149,6 +149,13 @@ func vnpOutcome(rc, ts string) Outcome {
 	return OutcomeFailed
 }
 
+// vnpNotPaidCodes are the pending ResultCodes meaning the buyer paid nothing (R2 exemption after the
+// attempt's expiry, notPaidPendingKeys): querydr ResponseCode 91 (transaction not found) and querydr
+// TransactionStatus 01 (not completed). Every other pending code stays reported: 07 (money taken, flagged
+// suspicious), and an IPN / return pending result, whose ResultCode is vnp_ResponseCode (00 / 07 …) and does
+// not tell 01 from 07 (fail toward alerting).
+var vnpNotPaidCodes = []string{"91", "01"}
+
 func vnpAmount(s string) (int64, error) {
 	n, err := strconv.ParseInt(s, 10, 64)
 	if err != nil || n < 0 || n%100 != 0 {

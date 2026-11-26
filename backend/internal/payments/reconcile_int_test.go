@@ -144,6 +144,70 @@ func TestReconcile(t *testing.T) {
 		e.healthy(t)
 	})
 
+	// N-1: an EXPIRED attempt the gateway still answers "pending" after its expiry is exempt from R2 only when
+	// that pending code means nothing was paid (not found / waiting for the buyer); a code meaning money is
+	// debited or in flight (VNPay 07, MoMo 9000 / 7000, unknown) keeps being reported.
+	t.Run("TestReconcileR2PendingCodes", func(t *testing.T) {
+		const r2 = "R2 attempt not final > 72h"
+		s := seedShow(t, e.pool, 10)
+		type pend struct {
+			provider Method
+			code     string
+			reported bool
+		}
+		cases := []pend{
+			{MethodVNPay, "07", true}, {MethodVNPay, "91", false}, {MethodVNPay, "01", false},
+			{MethodMoMo, "9000", true}, {MethodMoMo, "7000", true}, {MethodMoMo, "1000", false}, {MethodMoMo, "42", false},
+			{MethodVNPay, "", true}, {MethodMoMo, "1234", true},
+		}
+		atts := make([]attemptRow, len(cases))
+		ords := make([]order, len(cases))
+		for i, c := range cases {
+			o := e.newOrder(t, s, 1)
+			a := e.attempt(t, o)
+			e.expireWithAttempt(t, o, a)
+			_, err := e.pool.Exec(bg, `UPDATE payment_attempt SET provider = $2::payment_provider, expires_at = now() - interval '72 hours',
+                created_at = now() - interval '73 hours' WHERE id = $1`, a.id, string(c.provider))
+			require.NoError(t, err)
+			// the gateway answers after the attempt's expiry: pending, with its code
+			out, err := e.svc.Apply(bg, VerifiedResult{Provider: c.provider, ProviderRef: a.ref, Outcome: OutcomePending,
+				ResultCode: c.code, Source: SourceQuery})
+			require.NoError(t, err)
+			require.Equal(t, Duplicate, out)
+			require.Equal(t, "EXPIRED", e.attemptRow(t, a.id).status)
+			require.Equal(t, 1, e.count(t, `SELECT count(*) FROM payment_attempt WHERE id = $1 AND result_source IS NULL
+                AND last_queried_at > expires_at AND pending_code IS NOT DISTINCT FROM nullif($2, '')`, a.id, c.code))
+			atts[i], ords[i] = a, o
+		}
+		rep, err := e.svc.Reconcile(bg, time.Now())
+		require.NoError(t, err)
+		for i, c := range cases {
+			require.Equal(t, c.reported, hasViolation(rep.Violations, r2, atts[i].id), "%s %q: %v", c.provider, c.code, rep.Violations)
+		}
+
+		// the debited VNPay 07 attempt is paid after all: the success still takes the late path, and R2 stops
+		a := atts[0]
+		out, err := e.svc.Apply(bg, VerifiedResult{Provider: MethodVNPay, ProviderRef: a.ref, ProviderTxnID: "VNP-" + a.ref,
+			Outcome: OutcomeSuccess, Amount: a.amount, ResultCode: "00", Source: SourceReconciliation})
+		require.NoError(t, err)
+		require.Equal(t, Late, out)
+		require.Equal(t, "SUCCEEDED", e.attemptRow(t, a.id).status)
+		require.Equal(t, "PAID", e.orderStatus(t, ords[0].id))
+		rep, err = e.svc.Reconcile(bg, time.Now())
+		require.NoError(t, err)
+		require.False(t, hasViolation(rep.Violations, r2, a.id), "%v", rep.Violations)
+		require.True(t, hasViolation(rep.Violations, r2, atts[3].id), "%v", rep.Violations)
+		e.healthy(t)
+
+		// settle the rest by hand so the R2 counts of the next subtest are its own
+		ids := make([]string, len(atts))
+		for i, a := range atts {
+			ids[i] = a.id
+		}
+		_, err = e.pool.Exec(bg, `UPDATE payment_attempt SET result_source = 'QUERY' WHERE id = ANY($1::uuid[]) AND result_source IS NULL`, ids)
+		require.NoError(t, err)
+	})
+
 	// last: it leaves violations behind on purpose
 	t.Run("TestReconcileReportsM3", func(t *testing.T) {
 		s := seedShow(t, e.pool, 10)
@@ -169,10 +233,11 @@ func TestReconcile(t *testing.T) {
 		_, err = e.pool.Exec(bg, `UPDATE payment_attempt SET status = 'EXPIRED', expires_at = now() - interval '72 hours',
             created_at = now() - interval '73 hours' WHERE id = $1`, lost.id)
 		require.NoError(t, err)
-		// … but not one the gateway answered after its expiry (still unknown = never paid), nor one with a result
+		// … but not one the gateway answered after its expiry with a never-paid pending code, nor one with a result
 		answered := e.attempt(t, e.newOrder(t, s, 1))
 		_, err = e.pool.Exec(bg, `UPDATE payment_attempt SET status = 'EXPIRED', expires_at = now() - interval '72 hours',
-            created_at = now() - interval '73 hours', last_queried_at = now() - interval '71 hours' WHERE id = $1`, answered.id)
+            created_at = now() - interval '73 hours', last_queried_at = now() - interval '71 hours', pending_code = 'PENDING'
+            WHERE id = $1`, answered.id)
 		require.NoError(t, err)
 		failed := e.attempt(t, e.newOrder(t, s, 1))
 		_, err = e.pool.Exec(bg, `UPDATE payment_attempt SET status = 'EXPIRED', expires_at = now() - interval '72 hours',

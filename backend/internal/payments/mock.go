@@ -84,12 +84,17 @@ func (m *Mock) IPNResponse(res ApplyOutcome, err error) (int, []byte) {
 	return http.StatusOK, b
 }
 
+// mockNotPaidCodes: the mock's pending ResultCode (its callback and an unknown reference's query) means
+// nothing was paid (R2 exemption, notPaidPendingKeys); a test can SetResult another pending code.
+var mockNotPaidCodes = []string{string(OutcomePending)}
+
 func (m *Mock) Query(_ context.Context, a Attempt) (VerifiedResult, error) {
 	m.mu.Lock()
 	r, ok := m.results[a.ProviderRef]
 	m.mu.Unlock()
 	if !ok {
-		return VerifiedResult{Provider: MethodMock, ProviderRef: a.ProviderRef, Outcome: OutcomePending, Source: SourceQuery}, nil
+		return VerifiedResult{Provider: MethodMock, ProviderRef: a.ProviderRef, Outcome: OutcomePending, ResultCode: string(OutcomePending),
+			Source: SourceQuery}, nil
 	}
 	if r.Amount == 0 {
 		r.Amount = a.Amount
