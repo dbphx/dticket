@@ -1,0 +1,232 @@
+# Các luồng chính
+
+Nguồn: spec `07-checkout-go.md`. Mọi tình huống sự cố trong bảng §8 của spec đều phải có test. Đường dẫn file ghi ở mỗi mục.
+
+## 0. Thứ tự khoá toàn hệ thống
+
+Mọi đường đi đều khoá theo đúng thứ tự này (07 §5):
+
+```
+event → show → orders → payment_attempt → customer_show_quota → hold
+      → ticket_type / ticket_type_bucket (↑ id, bucket_no) → show_seat (↑ id) → refund
+```
+
+| Đường | event, show | Phần còn lại |
+|---|---|---|
+| Tạo đơn | FOR SHARE (`catalog.LockForSale`) | quota → hold → ticket_type/bucket → show_seat |
+| Apply, huỷ, hết hạn, hoàn tiền xong, consumer huỷ suất | FOR SHARE | orders FOR UPDATE → attempt → khối inventory → refund |
+| Admin huỷ, dời lịch, tạm dừng, đổi sức chứa, gán ghế, tạo ghế | FOR UPDATE, `lock_timeout 5s` | ticket_type → bucket ↑ (FOR UPDATE) |
+
+Các quy tắc đi kèm:
+
+- **Isolation:** dùng READ COMMITTED, không dùng SERIALIZABLE. Tính đúng đắn dựa vào `UPDATE … WHERE còn chỗ` (EvalPlanQual) và CHECK constraint.
+- **Giữ ghế không thể deadlock:** chỉ khoá ghế bằng `SKIP LOCKED`.
+- **Timeout:** tx của đường nóng đặt `lock_timeout 2s` và `statement_timeout 5s`. Gặp `55P03` hoặc `57014` thì trả `503 INVENTORY_BUSY` kèm `Retry-After: 1`.
+
+## 1. Tạo đơn (giữ chỗ)
+
+`POST /v1/me/orders {showId, items?, seats?, turnstileToken?}`. Header `Idempotency-Key`, có thể kèm `X-Device-Hash`. Mã: `backend/internal/orders/handler.go:108`, `create.go`.
+
+Thứ tự middleware. Mọi bước trước guard đều rẻ và **không tốn lượt giữ chỗ**:
+
+1. `BuyerAuth`: trả 401, hoặc 403 `ACCOUNT_BLOCKED`.
+2. Rate limit `order.create` 10/phút: trả 429.
+3. Kiểm claim `phone_verified` trong JWT, không đọc DB: trả 403 `PHONE_NOT_VERIFIED`.
+4. idempotency **Lookup**: key đã COMPLETED thì trả lại kết quả cũ kèm `Idempotent-Replayed: true`.
+5. Turnstile action `checkout`:
+   - chế độ enforce: token sai thì 403 `BOT_CHECK_FAILED`; siteverify lỗi mạng thì 503 `BOT_CHECK_UNAVAILABLE`;
+   - chế độ log: cho qua và ghi cờ;
+   - chế độ off: chỉ dùng ở dev.
+6. Risk gate: điểm (khách, suất) ≥ `RISK_BLOCK_SCORE` (mặc định 80) thì 403 `BOT_CHECK_FAILED`.
+7. `guard` (van 2): trừ 1 trong tối đa 6 lượt của admission. Có thể trả 429 `HOLD_BUDGET_EXCEEDED` hoặc 503.
+8. Kiểm SĐT đã xác minh trong DB, đây là nguồn đúng.
+9. idempotency **Begin**: có thể trả 409 `IDEMPOTENCY_IN_PROGRESS` hoặc 422 `IDEMPOTENCY_KEY_REUSED`.
+10. Handler tính `orderId = UUIDv5(customerId|key)`, kiểm dữ liệu vào ngoài tx, rồi chạy một tx:
+
+```
+BEGIN (hot)
+  catalog.LockForSale(show)                 → 409 SALES_CLOSED
+  inventory.CreateHold(...)                 → quota → hold → GA/bucket UPDATE có điều kiện → ghế SKIP LOCKED
+  INSERT orders, order_item, order_status_history
+  jobs.Enqueue('hold.expire', dedupe 'hold:<id>', run_at = expires_at + 2s)
+  outbox 'order.created'
+  idempotency.CompleteTx(201, body)         (luôn là câu lệnh cuối)
+COMMIT → 201
+```
+
+Sau khi commit, `risk.AfterCreate` chạy bất đồng bộ.
+
+Các trường hợp đặc biệt:
+
+- **Gặp `23505` trên `hold.order_id` hoặc trên PK của orders:** đây là đơn của chính khách (do `orderId` tất định), trả 200 với đơn đó.
+- **Unique `hold_one_active_per_customer_show` bị trùng:** trả 409 `ACTIVE_ORDER_EXISTS {orderId}`.
+- **`ErrNotOwned` khi complete:** rollback, gọi `idempotency.Skip`, trả 409 IN_PROGRESS.
+
+## 2. Tạo lượt thanh toán
+
+`POST /v1/me/orders/{id}/payments {method}`, có Idempotency-Key. Mã: `payments/attempt.go`.
+
+- **Id:** `attemptId = UUIDv5(orderId|key)`, `provider_ref = base32(attemptId)[:20]`.
+- **Tx:** khoá orders, rồi kiểm:
+  - đơn phải ở `PENDING_PAYMENT`, nếu không thì `ORDER_NOT_PENDING`;
+  - `now() < hold.expires_at − 30s`, nếu không thì `HOLD_ABOUT_TO_EXPIRE`;
+  - đã có lượt PENDING cùng phương thức thì trả lại `payUrl` cũ (và đặt lại giá của đơn theo lượt đó);
+  - `PriceOrder(method)` theo `payment_method_config`;
+  - `INSERT payment_attempt … ON CONFLICT (id) DO NOTHING`;
+  - enqueue `payment.query` ở +2m.
+- **Gọi cổng `CreatePayment`:** nằm **ngoài tx**, timeout tối đa 10 s.
+  - Lỗi lần đầu: lượt thanh toán thành FAILED (CREATE_ERROR), trả 502 `PAYMENT_PROVIDER_UNAVAILABLE`, key được nhả.
+  - Gửi lại cùng key đó: 409 `PAYMENT_ATTEMPT_FAILED`. Web sẽ tạo key mới.
+
+## 3. `payments.Apply`
+
+Mã: `payments/apply.go`. IPN, return (đã hỏi lại cổng), worker query và đối soát đều đi qua hàm này.
+
+```
+LockForSale (FOR SHARE) → LockOrder → khoá attempt (FOR UPDATE)
+attempt đã SUCCEEDED hoặc AMOUNT_MISMATCH  → Duplicate
+kết quả PENDING  → cập nhật last_queried_at, pending_code (không đặt result_source)
+kết quả FAILED   → attempt FAILED (attempt EXPIRED: ghi result_source một lần, giữ EXPIRED)
+                   5 lần FAILED liên tiếp (không tính CREATE_ERROR) → nhả hold, đơn CANCELLED
+lệch số tiền     → attempt AMOUNT_MISMATCH, ghi payment_incident, refund AMOUNT_MISMATCH REQUESTED (cần duyệt)
+thành công:
+  đơn PENDING_PAYMENT:
+     suất/sự kiện đã huỷ  → nhả hold, CANCELLED, refund SALE_CANCELLED
+     ConvertHoldToSold ok → PAID, outbox order.paid {orderId, customerId, admissionJti}
+     hold không còn       → nhánh late
+  EXPIRED                 → nhánh late (Reacquire; hết chỗ hoặc suất đã bắt đầu → refund LATE_PAYMENT)
+  CANCELLED               → refund LATE_PAYMENT
+  PAID bằng lượt khác     → refund DUPLICATE_PAYMENT
+```
+
+Mỗi refund tự động đều có `ON CONFLICT` với `refund_auto_uq` và enqueue `refund.execute` (dedupe `refund:<id>`).
+
+## 4. Khách huỷ đơn
+
+`POST /v1/me/orders/{id}/cancel`, có Idempotency-Key. Mã: `orders/create.go` `Cancel`.
+
+- **Tx:** `LockForSale` (chấp nhận `ErrSalesClosed`) → orders FOR UPDATE.
+- **Đơn đang PENDING_PAYMENT:** `ReleaseHold(CUSTOMER_CANCEL)`, chuyển CANCELLED, ghi outbox `order.cancelled`.
+- **Đã CANCELLED:** trả 200, không làm gì thêm.
+- **Trạng thái khác:** 409 `ORDER_NOT_PENDING`.
+- **Lượt thanh toán đang PENDING ở cổng:** vẫn tiếp tục được hỏi. Nếu sau đó báo thành công thì `Apply` đi nhánh CANCELLED và hoàn tiền `LATE_PAYMENT`.
+
+## 5. Hết hạn giữ chỗ và sweeper
+
+Mã: `orders/expire.go`.
+
+- **Job `hold.expire`:** lease 30 s, batch 8. Gọi `OnHoldExpiring` gồm hai bước:
+  1. ngoài tx, hỏi cổng cho các lượt PENDING (qua `PaymentQuerier`); nếu đơn thành PAID thì bỏ qua bước nhả;
+  2. tx: orders FOR UPDATE → các lượt hết hạn ở cổng thành EXPIRED → `ReleaseHold` → đơn EXPIRED → outbox `order.expired`.
+- **Chưa tới hạn:** trả `ErrRetryAt{expires_at + 2s}`.
+- **Tác vụ `inventory.sweeper`:** chạy 30 s một lần. Nhả các hold ACTIVE đã quá hạn hơn 5 s mà không còn job chưa xong. Đây là lưới an toàn, bình thường không có việc gì.
+
+## 6. Thanh toán muộn
+
+Lượt thanh toán EXPIRED vẫn được hỏi lại cổng khi `result_source` còn trống (`awaitsResult`):
+
+- worker query, chuỗi +2m/+5m/+15m/+60m;
+- return URL;
+- QUERY_SWEEP của đối soát (D-1/D-2).
+
+Khi thành công thì vào nhánh late của `Apply`:
+
+- `Reacquire` (SAVEPOINT, all-or-nothing, vẫn kiểm sức chứa) thành công → PAID.
+- Không thì refund `LATE_PAYMENT` APPROVED và chạy `refund.execute`.
+
+## 7. Hoàn tiền
+
+Mã: `payments/refund.go`. Job `refund.execute` (lease 60 s, batch 4):
+
+- fence bằng `attempt_count`;
+- `requestId = refund.id`;
+- **trước khi gọi lại sau một lần lỗi, luôn `QueryRefund` trước**;
+- `ErrRetryAt` không tính là một lần thử.
+
+Khi hoàn tiền thành công:
+
+- dưới orders FOR UPDATE: `ReleaseSold` (suất đã huỷ thì không trả vé về kho), các item thành REFUNDED, đơn thành REFUNDED hoặc PARTIALLY_REFUNDED;
+- có nhiều lớp chặn để không chạy hai lần: trạng thái đơn, kiểm lại trạng thái refund trong tx, `UPDATE … WHERE status <> 'SUCCEEDED'`, bộ lọc item.
+
+Hết số lần thử thì mở `payment_incident` loại `REFUND_STALLED`. Kết thúc ở `MANUAL_REQUIRED` thì đơn giữ PAID; luồng staff xử lý tiếp chưa có.
+
+## 8. Admin huỷ suất hoặc sự kiện
+
+Consumer `orders.cancel` chạy 5 s một lần (`orders/cancel_consumer.go`):
+
+- **Đọc:** outbox `catalog.show.cancelled` và `catalog.event.cancelled` theo cursor `waiting_room_outbox_cursor` (consumer `orders.cancel`), có cửa sổ chồng lấn.
+- **Với mọi đơn của suất, tại thời điểm chạy:**
+  - PENDING_PAYMENT → nhả hold, CANCELLED.
+  - PAID hoặc PARTIALLY_REFUNDED → refund `SALE_CANCELLED` = total − refunded_amount − các refund không phải của hệ thống còn đang xử lý (REQUESTED, APPROVED, PROCESSING, FAILED) → `refund.execute`.
+- **Lỗi một đơn:** chặn cả cursor, không bỏ qua; ghi log ERROR `alert=P1` kèm số lần lỗi liên tiếp.
+- **Vì sao không sót đơn:** lệnh huỷ của admin giữ FOR UPDATE nên phải chờ mọi tx giữ chỗ đang chạy. Không đơn nào tạo được sau khi lệnh huỷ commit.
+
+## 9. Đối soát và bất biến
+
+- **`payments.reconcile`:** `EveryMax` 1 giờ, lease 1 giờ. Chỉ chạy trong khung 03:00–09:00 giờ VN. Chạy xong đầy đủ thì đánh dấu bằng job `reconcile:<yyyy-mm-dd>`.
+  - QUERY_SWEEP: các lượt CREATED, PENDING hoặc EXPIRED còn chờ kết quả, tạo trong D-1/D-2 → `Apply(RECONCILIATION)`.
+  - Sau đó chạy toàn bộ các kiểm tra dưới.
+- **`inventory.invariants`:** 1 giờ một lần.
+
+| Kiểm tra | Ở đâu | Bắt cái gì |
+|---|---|---|
+| I1 ×3, I2 ×3, I3, I4 ×2, I6 | `backend/internal/inventory/invariants.sql` (một file duy nhất cho Go, e2e và k6) | bán vượt GA hoặc bucket; tổng bucket lệch với ticket_type; held lệch với các hold ACTIVE; sold lệch với item đã trả; ghế held mà không có hold; quota lệch |
+| M1 | `payments/apply.go:461` | đơn đã trả mà không có lượt SUCCEEDED tương ứng |
+| M2 | `:464` | có lượt SUCCEEDED thừa mà không có refund |
+| M3 | `:470` | tiền về mà không có vé (gồm cả đơn PENDING_PAYMENT) |
+| R1 | `payments/reconcile.go:95` | refund kẹt quá 24 giờ |
+| R2 | `:98` | lượt thanh toán chưa có kết quả cuối sau 72 giờ |
+
+Riêng R2 với lượt EXPIRED: chỉ được miễn khi mã chờ (`pending_code`) cuối cùng sau thời điểm hết hạn là mã "chưa trả tiền" (VNPay 91/01, MoMo 1000/42). Các mã như 07, 7000, 7002, 9000, mã lạ, hay không có mã đều bị báo.
+
+Vi phạm được ghi log ERROR `alert=P1` và counter `ReconcileViolations`. I5 (vé) bị bỏ qua vì module tickets chưa có.
+
+## 10. Ghế
+
+**Import sơ đồ:** `PUT /v1/admin/venues/{id}/seatmap`, định dạng `seatmap/v1`, schema ở `docs/superpowers/specs/dticket/seatmap-v1.schema.json`.
+
+- Các khu có `code`, `geometry` (chỉ ký tự lệnh path SVG), `color` `#rrggbb`.
+- Mỗi hàng là `count` (cộng `aisleAfter`) hoặc `seats[]` liệt kê từng ghế, có thể kèm `pos` và toạ độ x/y.
+- Tối đa 50 000 ghế, file 2 MB. Cấm ký tự bidi.
+- Có ghế đang held hoặc sold thì `409 SEATMAP_IN_USE`.
+
+**Tạo ghế cho suất (materialize):** chỉ khi sự kiện DRAFT. Chép ghế sang `show_seat` ở trạng thái `blocked/UNASSIGNED`, đồng thời chụp `show_section` và `show.seatmap_view_box`. Sau đó `assign` hạng vé (ticket type phải là SEATED) thì ghế mới thành `available`.
+
+**Giữ ghế:**
+
+- Theo id ghế: CTE `… status='available' ORDER BY id FOR UPDATE SKIP LOCKED`. Thiếu dòng nào thì trả `SEAT_UNAVAILABLE {unavailableSeatIds}` và rollback cả GA.
+- Chọn ghế tốt nhất: tìm dãy liền nhau trong cùng một hàng theo `pos_in_row`; lối đi là chỗ `pos` nhảy cóc.
+
+## 11. Upload ảnh cover
+
+1. `POST /v1/admin/media/presign {mime, bytes}`: chỉ jpeg, png, webp, tối đa 10 MB. Server trả PUT presigned có hạn 5 phút, đã ký `Content-Type` và `Content-Length`.
+2. Trình duyệt PUT thẳng lên kho S3.
+3. `POST …/{id}/complete` → job `media.process` (dedupe `media:<id>`) → trả 202. UI hỏi lại `GET /v1/admin/media/{id}`.
+4. Job kiểm và encode lại ảnh rồi ghi `media/YYYY/MM/<uuid>{.jpg|.png|_w480|_w960|_w1600.jpg}` với `Cache-Control: immutable`, sau đó xoá upload thô.
+5. API công khai trả `coverUrl` (cỡ w960) và `coverSrcset` trỏ vào `MEDIA_PUBLIC_BASE_URL` (CDN).
+
+Đang đổi: tách bucket upload riêng và kiểm kích thước khi stat. Phần này thuộc đợt đổi sang SeaweedFS.
+
+## 12. Đổi slug và 301
+
+- `PATCH /v1/admin/events/{id} {slug}`: được phép ở DRAFT, PUBLISHED, ON_SALE, SOLD_OUT. CANCELLED hoặc ENDED thì trả `EVENT_NOT_EDITABLE`.
+- Từ khi đã publish, slug cũ được ghi vào `event_slug_history`. Đổi về slug cũ của chính sự kiện thì dòng lịch sử đó bị xoá.
+- Slug phải duy nhất trên cả `event.slug` lẫn lịch sử slug của các sự kiện khác. Có advisory xact lock cho mỗi slug, trùng thì `409 SLUG_TAKEN`.
+- `GET /v1/events/{slug-cũ}` trả `301` với `Location: /v1/events/{mới}`, `Cache-Control: public, max-age=60`. Web gọi `history.replaceState` sang URL mới.
+
+## 13. Chống bot ở checkout
+
+Spec 07 §8.1, mã ở `risk/rules.go`.
+
+| Luật | Điều kiện | Điểm |
+|---|---|---|
+| `SUPERHUMAN_CHECKOUT` | tạo đơn chưa tới 1 500 ms sau khi cấp admission (`iatMs`) | 40 |
+| `TYPE_SWEEP` | lấy mọi loại vé đang bán với cùng số lượng, từ 2 loại trở lên | 20 |
+| `IP_FANOUT_ORDER` | hơn 5 khách khác nhau đặt cùng suất từ một IP trong 10 phút | 30 |
+| `DEVICE_FANOUT_ORDER` | hơn 2 khách cùng một `X-Device-Hash` đặt cùng suất trong 24 giờ | 50 |
+| `PAYMENT_FANOUT` | hơn 3 khách cùng một dấu vết người trả (đã che) | 50 |
+| `TURNSTILE_LOWSCORE` | Turnstile thất bại hoặc điểm thấp | 20 |
+
+- Các luật fan-out gắn cờ mọi khách trong nhóm, tối đa 50 khách chưa bị gắn cờ cho mỗi lần đánh giá (`FanoutWriteCap`).
+- Điểm (khách, suất) cộng từ các cờ OPEN trong 24 giờ. Đạt từ 80 thì chặn giữ chỗ mới; đơn đã trả không bị đụng tới.
+- Staff ở backoffice có hai nút: "bỏ qua" và "chặn khách" (dùng luồng block có sẵn). Nút chặn không thu hồi admission đang dùng; block marker đã đủ để chặn.

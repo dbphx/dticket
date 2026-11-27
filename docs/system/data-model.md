@@ -1,0 +1,75 @@
+# Mô hình dữ liệu
+
+Migration nằm trong `backend/migrations/`. Đây là migration goose; phần `-- +goose Down` chỉ là `SELECT 1` (trừ 00010). Các migration `00005`–`00007` đã bị sửa trực tiếp nhiều lần trong lúc nhánh chưa release, nên mọi DB dev đã chạy chúng phải reset (xem [operations.md](operations.md#reset-db-dev)).
+
+## Danh sách migration
+
+| File | Nội dung |
+|---|---|
+| `00001_waiting_room.sql` | `waiting_room_session` (unique `wrs_one_live`), `_ticket`, `_admission`, `_revocation`, `_serving_log`, `_open_batch`, `_flag`, `outbox`, `waiting_room_outbox_cursor`, `audit_log` |
+| `00002_admin.sql` | index cho admin (`audit_log_target`, `outbox_type_created`, `wrf_one_per_rule`), `hard_pause_cleared_at` |
+| `00003_identity.sql` | `customer` (CHECK `customer_has_identifier`, có `phone_verified_at`), `session`, `otp_challenge` |
+| `00004_catalog.sql` | `category`, `venue`, `event` (enum `event_status`), `show` (`show_status`), `ticket_type` (`inventory_mode` GA/SEATED, **CHECK `ticket_type_no_oversell`**) |
+| `00005_checkout.sql` | toàn bộ phần checkout, xem dưới |
+| `00006_seatmap.sql` | `venue.seatmap_view_box/version`, `venue_section.code/geometry/color`, `seat.x/y`, `show.seatmap_view_box`, bảng chụp `show_section`; unique ghế chỉ tính ghế chưa xoá (`seat_live_number_uq`, `seat_live_pos_uq`) |
+| `00007_media_slug.sql` | `media_asset`, `event.cover_media_id`, `event_slug_history` (PK `old_slug`) |
+| `00008_risk.sql` | `risk_flag` (index `risk_flag_score`), `risk_checkout_event` (index theo IP, theo thiết bị), `pa_payer_fingerprint` |
+| `00009_payment_awaiting_result.sql` | index `pa_awaiting_result`, cho các lượt thanh toán còn chờ kết quả từ cổng (gồm cả EXPIRED) |
+| `00010_payment_pending_code.sql` | `payment_attempt.pending_code`: mã cổng trả về lần "đang xử lý" gần nhất, dùng cho R2 |
+
+Đổi kho S3 sang SeaweedFS có thể cần thêm migration. Lúc viết tài liệu này chưa có migration nào như vậy.
+
+## `00005_checkout.sql` theo nhóm
+
+**Tồn kho**
+- `hold`: unique partial `hold_one_active_per_customer_show (show_id, customer_id) WHERE status='ACTIVE'`; `order_id UNIQUE`; CHECK `(status='ACTIVE') = (ended_at IS NULL)`; index `hold_expiry_idx`.
+- `hold_line`: `qty > 0`, `bucket_no`.
+- `customer_show_quota`: CHECK `held_qty ≥ 0`, `sold_qty ≥ 0`.
+- `ticket_type_bucket`: PK `(ticket_type_id, bucket_no)`; **CHECK `ticket_type_bucket_no_oversell` (`held + sold ≤ capacity`)**.
+- `venue_section`, `seat`, `show_seat`: enum `show_seat_status` gồm available, held, sold, blocked. Các CHECK: held ⇔ có `hold_id`, sold ⇔ có `order_id`, blocked ⇔ có `block_reason`, ghế đang bán phải có `ticket_type_id`. Có index `show_seat_avail_idx`.
+
+**Đơn**
+- `orders`: enum `order_status`. CHECK tổng tiền (`total = subtotal − discount + service_fee + payment_fee`), `refunded_amount` không vượt `total`. `hold_id UNIQUE`. Có `paid_attempt_id` (FK) và `admission_jti`.
+- `order_item`: trạng thái ACTIVE, REFUND_PENDING, REFUNDED. Unique `order_item_seat_uq`.
+- `order_status_history`: chỉ thêm, không sửa.
+
+**Thanh toán**
+- `payment_method_config`: phí bps/cố định, giới hạn min/max. Migration chèn sẵn VNPAY và MOMO; MOCK chỉ có trong seed dev.
+- `payment_attempt`: enum `attempt_status`. **Unique `pa_provider_ref_uq (provider, provider_ref)`**, unique partial `pa_provider_txn_uq`. `result_source` thuộc IPN, QUERY, RECONCILIATION, RETURN_QUERY. Các cột khác: `payer_fingerprint` (đã che), `last_queried_at`, `pending_code`.
+- `payment_callback_log`: chỉ thêm; `outcome` có index phần cho REJECTED_SIGNATURE.
+- `payment_incident`: các loại như LATE_PAYMENT_NO_INVENTORY, DUPLICATE_PAYMENT, AMOUNT_MISMATCH, SIGNATURE_FAILURE_BURST, RECON_DIFF, REFUND_STALLED, …
+
+**Hoàn tiền**
+- `refund`, `refund_item`, `refund_batch`. Có enum `refund_kind`, `refund_status`, `refund_method`.
+- **`refund_auto_uq`:** unique `(payment_attempt_id, kind)` cho các kind LATE_PAYMENT, DUPLICATE_PAYMENT, SALE_CANCELLED, AMOUNT_MISMATCH, với điều kiện `status <> 'REJECTED'`.
+
+**Hạ tầng**
+- `idempotency_key`: gồm scope, key, route, hash, trạng thái, `lease`, `locked_until`, `expires_at`.
+- `job`: theo 07 §4.4, `dedupe_key UNIQUE`, index `job_due`.
+- `periodic_lease`: `name PK`, `holder`, `until`.
+
+## Enum trạng thái
+
+| Enum | Giá trị |
+|---|---|
+| `event_status` | DRAFT, PUBLISHED, ON_SALE, SOLD_OUT, ENDED, CANCELLED |
+| `show_status` | SCHEDULED, CANCELLED, ENDED |
+| `hold_status` | ACTIVE, CONVERTED, RELEASED, EXPIRED |
+| `show_seat_status` | available, held, sold, blocked |
+| `order_status` | PENDING_PAYMENT, PAID, FULFILLED (chưa dùng vì chưa có module tickets), EXPIRED, CANCELLED, PARTIALLY_REFUNDED, REFUNDED |
+| `attempt_status` | CREATED, PENDING, SUCCEEDED, FAILED, EXPIRED, AMOUNT_MISMATCH |
+| `payment_provider` | VNPAY, MOMO, ZALOPAY, FREE, OFFLINE, MOCK |
+| `refund_kind` | CUSTOMER, EVENT_CANCELLED, LATE_PAYMENT, DUPLICATE_PAYMENT, AMOUNT_MISMATCH, SALE_CANCELLED |
+| `refund_status` | REQUESTED, APPROVED, PROCESSING, SUCCEEDED, FAILED, MANUAL_REQUIRED, REJECTED |
+| `media_asset.status` | PENDING, READY, FAILED (lỗi: MEDIA_INVALID, MEDIA_TOO_LARGE, MEDIA_TYPE, MEDIA_ABANDONED) |
+| `risk_flag.status` | OPEN, DISMISSED, ACTIONED |
+
+## Ba lớp chống bán vượt
+
+Theo spec 07 §1:
+
+1. **Schema:** `ticket_type_no_oversell`, `ticket_type_bucket_no_oversell`, các CHECK của `show_seat`, `hold_one_active_per_customer_show`, CHECK trên quota.
+2. **Câu lệnh có điều kiện:** `UPDATE … WHERE held+sold+$q <= capacity`, CTE ghế `SKIP LOCKED`.
+3. **Đối soát:** `inventory/invariants.sql` chạy mỗi giờ, cộng thêm M1–M3, R1, R2.
+
+Nếu lớp 2 có bug thì câu lệnh gặp lỗi `23514`, được ánh xạ thành `409 SOLD_OUT` và tăng counter `inventory.CheckViolations`. Bình thường counter này luôn bằng 0.

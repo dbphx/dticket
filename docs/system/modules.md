@@ -1,0 +1,169 @@
+# Module backend (`backend/internal/*`)
+
+Mỗi mục ghi bốn thứ: package làm gì, API chính, ai gọi nó, bảng nó sở hữu và bất biến nó giữ. Chi tiết luồng ở [flows.md](flows.md).
+
+## Nền tảng
+
+### `platform`
+- **Trách nhiệm:** đọc env và `.env` (`envfile.go`), tạo pool PG (`NewPGPool`), Redis, logger, healthcheck, kiểm text (`ValidText`, `PlainText`: cấm NUL và ký tự điều khiển), cờ prod/dev (`IsDevelopment`).
+- **Quy tắc:** mọi giá trị không phải `development|test` đều coi là production.
+
+### `pgerr`
+- **API:** `Code(err)`, `Constraint(err)`, `Is(err, code, constraint)`, `TxRetry[T](ctx, pool, hot, fn)`.
+- **Hành vi của `TxRetry`:**
+  - Khi `hot=true`, đầu tx đặt `SET LOCAL lock_timeout='2s', statement_timeout='5s'`.
+  - Chỉ retry `40P01` và `55P03`, tối đa 2 lần, mỗi lần mở tx mới.
+  - Luôn có deferred rollback, nên panic không làm treo tx.
+
+### `jobs`
+- **Trách nhiệm:** hàng đợi job trên bảng `job` và runner cho tác vụ định kỳ (07 §4.4).
+- **API:** `Enqueue(ctx, tx, queue, dedupeKey, payload, runAt)` ghi trong tx nghiệp vụ, `ON CONFLICT (dedupe_key) DO NOTHING`. `NewRunner(pool, log)`, `Handle(queue, h, lease, batch)`, `Every(name, period, fn)`, `EveryMax(name, period, maxRun, fn)`, `Run(ctx)`, `ErrRetryAt{At}`.
+- **Bất biến:**
+  - Claim bằng một CTE `FOR UPDATE SKIP LOCKED`.
+  - Mỗi lần finish có fencing `AND attempts=$claimed AND done_at IS NULL`.
+  - Job trong một batch chạy song song, mỗi handler bị cắt khi hết lease (lease cũng là timeout cứng của handler).
+  - Job chạy quá `max_attempts` bị đưa vào dead-letter.
+  - Tác vụ định kỳ giữ dòng `periodic_lease`, không giữ kết nối trong lúc chạy.
+  - Handler phải idempotent và an toàn khi bị gọi đồng thời.
+- **Bảng:** `job`, `periodic_lease`.
+
+### `outbox`
+- **API:** `Add(ctx, tx, aggregate, type, payload)`, id là UUIDv7.
+- **Bảng:** `outbox`.
+- **Bên đọc:**
+  - controller phòng chờ đọc `order.paid`;
+  - consumer `orders.cancel` đọc `catalog.show.cancelled` và `catalog.event.cancelled`.
+
+### `api`
+- **Trách nhiệm:** `Config`/`LoadConfig` (`config.go`, xem [operations.md](operations.md)), router, `RenderError`, `BuyerAuth` (verify JWT identity, kiểm block marker, claim `phone_verified`).
+
+### `htmlsafe`
+- **Trách nhiệm:** allowlist HTML cho `description_html` của sự kiện, dùng cả khi ghi lẫn khi đọc công khai.
+
+## Danh tính, chặn khách, phòng chờ
+
+### `identity`
+- **Trách nhiệm:** đăng nhập OTP qua email hoặc SMS, refresh cookie `dt_rt` (HttpOnly, SameSite=Strict), JWKS, logout. Route `/dev/token|login|otp/last` chỉ có ở dev.
+- **Dev:** `/dev/token` upsert luôn dòng `customer`, với `DevPhone` tổng hợp và `phone_verified_at` khi được yêu cầu.
+- **Bảng:** `customer`, `session`, `otp_challenge`.
+
+### `blocklist`
+- **Trách nhiệm:** marker chặn khách trong Redis, nạp lại từ PG mỗi 2 s, nên mất Redis không làm mở khoá cho ai.
+- **Ai dùng:** BuyerAuth, queue (join, redeem), nút "chặn khách" của risk.
+
+### `guard`
+- **Trách nhiệm:** AdmissionGuard của `POST /v1/me/orders` (06 §7.9): state → token → verify → revocation → van 2 cho mỗi admission → van 2 toàn cục (Lua atomic).
+- **API:** `Middleware`, `AdmissionJti(ctx)`, `AdmissionIssuedAt(ctx)` (ưu tiên `iatMs`).
+- **Hành vi khi Redis lỗi:** lỗi kết nối thì dùng fallback trong tiến trình; OOM thì đóng (fail closed).
+
+### `wr/*` (phòng chờ, binary `cmd/queue`)
+| Package | Việc |
+|---|---|
+| `core` | logic thuần: phanh, trạng thái, lỗi (`WR_*`) |
+| `store` | khoá Redis và các script Lua |
+| `pg` | ghi bền `waiting_room_*` |
+| `httpapi` | route `/wr/v1/*` (join có Turnstile, redeem, status, me), admin, internal |
+| `controller` | leader, tick, opening, reconcile 5 s, order consumer, cờ bot, recovery |
+| `keys` | ký admission JWT và ticket |
+| `adapters` | Turnstile, access-token verifier, staff auth, metrics |
+| `apihealth` | api ghi sức khoẻ route đặt vé để controller phanh |
+| `admin` | API admin phiên |
+| `config` | env của queue |
+
+Spec: `06-waiting-room.md`.
+
+## Catalog và backoffice
+
+### `catalog`
+- **Route công khai:**
+  - `GET /v1/events`.
+  - `GET /v1/events/{slug}`: slug cũ trả `301` với `Location` và body `{code:"EVENT_MOVED", slug}`.
+  - `GET /v1/shows/{id}/seats`: đọc bản chụp `show_section` và `show.seatmap_view_box`.
+- **Số vé còn lại:** cộng số ở `ticket_type` với số ở các bucket.
+- **`LockForSale(ctx, tx, showID) (SaleState, error)`:** khoá event rồi show `FOR SHARE`. Là bước đầu của mọi tx giữ chỗ, thanh toán, huỷ, hết hạn. `SaleState.Closed()` cho biết suất hoặc sự kiện đã huỷ.
+
+### `catalogadmin` (chỉ trên listener :8081)
+- **Phạm vi:** CRUD sự kiện, suất, loại vé; vòng đời publish, start-sale, cancel; audit trước và sau.
+- **Sức chứa có bucket** (`capacity.go`, 07 §5.2): khoá mọi bucket, chia lại, không cho xuống dưới số đã giữ cộng đã bán (`CAPACITY_BELOW_COMMITTED`). Đổi số bucket chỉ khi chưa ai giữ hay mua (`BUCKETS_CHANGE_NEEDS_EMPTY`).
+- **Sơ đồ ghế** (`seatmap.go`, `seats.go`): `ParseSeatMap` định dạng `seatmap/v1`. Import `PUT /v1/admin/venues/{id}/seatmap` (có `?dryRun`), export `GET`, `POST /v1/admin/shows/{id}/seats/materialize` (chỉ khi sự kiện DRAFT), `.../assign`.
+- **Slug** (`slug.go`): đổi được trừ khi CANCELLED hoặc ENDED. Slug cũ vào `event_slug_history`. Có advisory xact lock theo hashtext, xếp theo giá trị hash. Trùng thì `SLUG_TAKEN`.
+- **Cover:** route media `presign`, `complete`, `get`. Publish bắt buộc có cover READY (`COVER_REQUIRED`).
+- **Cờ bot:** `GET /v1/admin/risk-flags`, `POST …/{id}/dismiss|action`.
+- **Khoá:** đường admin khoá event, show FOR UPDATE với `lock_timeout 5s`; quá hạn thì `503 ADMIN_BUSY_RETRY` kèm `Retry-After: 2`.
+
+### `media`
+- **Luồng:** presign → trình duyệt PUT → complete → job `media.process` → READY hoặc FAILED. Store dùng S3 API (`minio-go`).
+- **Job xử lý ảnh:**
+  - Kiểm magic bytes khớp mime đã ký.
+  - Giới hạn ≤ 40 MP sau `DecodeConfig`, mỗi cạnh từ 320×180 tới 8000.
+  - Encode lại để bỏ EXIF, tạo cỡ w480/w960/w1600, không phóng to.
+  - Ngân sách scratch là 128 MiB mỗi cỡ; vượt thì dùng ApproxBiLinear.
+  - Mỗi instance chạy 1 job một lúc (batch 1), đỉnh bộ nhớ khoảng 340 MB.
+- **Dọn rác:** tác vụ `media.abandoned` mỗi giờ: PENDING quá 24 h thì FAILED `MEDIA_ABANDONED`.
+- **Đang đổi:** working tree có bucket upload riêng (`S3_UPLOAD_BUCKET`) và kiểm kích thước khi stat. Phần này thuộc đợt đổi sang SeaweedFS, chưa commit.
+- **Bảng:** `media_asset`.
+
+## Bán vé
+
+### `inventory` (lõi chống bán vượt)
+- **API:**
+  - `CreateHold(ctx, tx, HoldRequest{OrderID, ShowID, CustomerID, Items, SeatIDs, TTL, Limit}) (Hold, error)`
+  - `ConvertHoldToSold(ctx, tx, holdID, orderID) (bool, error)`
+  - `ReleaseHold(ctx, tx, holdID, reason) (bool, error)`
+  - `Reacquire(ctx, tx, showID, orderID, customerID, items) (bool, error)`, có SAVEPOINT, all-or-nothing
+  - `ReleaseSold(ctx, tx, orderID, restock)`: cả đơn, **không idempotent**, người gọi phải chặn bằng transition của đơn
+  - `CheckInvariants(ctx, q)` chạy `invariants.sql`
+  - `InitBuckets`
+  - `CheckViolations` (counter)
+- **Không bao giờ** tự BEGIN, không khoá event, show hay orders.
+- **Thứ tự khoá bên trong:** quota → hold → ticket_type/bucket (↑ id, bucket_no) → show_seat (↑ id).
+- **Ghế:** CTE `FOR UPDATE SKIP LOCKED`. Chọn ghế tốt nhất (`best.go`): tìm dãy liền nhau theo `pos_in_row` có tính lối đi, tối đa 3 ứng viên, mỗi ứng viên trong một SAVEPOINT.
+- **Lỗi:** `*inventory.Error{Status, Code, Details}` (SOLD_OUT, INSUFFICIENT_QUANTITY{remaining}, SEAT_UNAVAILABLE{unavailableSeatIds}, SEATS_NOT_AVAILABLE_TOGETHER, QUANTITY_LIMIT_EXCEEDED{scope,limit,used}, ACTIVE_ORDER_EXISTS{orderId}, SALES_CLOSED, …), `ErrBusy` cho 55P03 và 57014.
+- **Bảng:** `hold`, `hold_line`, `customer_show_quota`, `ticket_type_bucket`, `show_seat`. Counter ở `ticket_type`.
+
+### `idempotency`
+- **API:** `NewStore(pool)`, `LookupMiddleware` (đặt trước guard, replay không tốn lượt), `BeginMiddleware`, `FromContext`, `(*Store).CompleteTx(ctx, tx, e, status, body)` gọi cuối tx nghiệp vụ khi 2xx và đặt header `X-Idempotency-Completed: 1`, `Complete` (4xx, tx riêng), `Release` (5xx hoặc panic), `Skip(w)`, `ErrNotOwned`, `DeleteExpired`, `HashBody[Ignoring]`.
+- **Bất biến:**
+  - Lease token cột `lease`, cộng route và hash body trong mọi câu WHERE ghi, nên request cũ không đè được request đã tiếp quản.
+  - Key dài tối đa 64 ký tự và phải là `PlainText`.
+  - Hash body ở dạng JSON chuẩn hoá, bỏ qua `turnstileToken`.
+- **Bảng:** `idempotency_key`.
+
+### `orders`
+- **Route:**
+  - `POST /v1/me/orders` (thứ tự middleware ở [flows.md](flows.md#1-tạo-đơn-giữ-chỗ)).
+  - `GET /v1/me/orders/{id}` (OrderView có payments và refunds).
+  - `POST /v1/me/orders/{id}/cancel`, khi đơn không ở trạng thái chờ thì `ORDER_NOT_PENDING`.
+- **Id tất định:** `OrderID(customerId, key)`, `AttemptID`, `ProviderRef` là UUIDv5.
+- **Hàm khác:** `PriceOrder` (hàm thuần, có property test), `Transition`/`TransitionBy` (`UPDATE … WHERE status = ANY($from)` cộng history; **người gọi phải giữ orders FOR UPDATE**), `LockOrder`, `ShowOfOrder`, `LoadView`, `OnHoldExpiring`.
+- **Job và tác vụ:** `hold.expire`, `inventory.sweeper`, consumer `orders.cancel`.
+- **Bảng:** `orders`, `order_item`, `order_status_history`.
+
+### `payments`
+- **Provider:** `Provider` (VNPay HMAC-SHA512, MoMo HMAC-SHA256, Mock HMAC chỉ ở dev).
+- **Route:** `POST /v1/me/orders/{id}/payments`, `GET|POST /v1/payments/{provider}/ipn`, `GET …/return`, `GET /v1/payments/mock/pay`.
+- **`Apply(ctx, VerifiedResult)`:** con đường duy nhất làm đổi trạng thái thanh toán.
+- **Worker:** `payment.query`, `refund.execute`. Tác vụ `payments.reconcile`, `inventory.invariants`.
+- **Hàm khác:** `MaskCard` (giữ tối đa 6 số đầu và 4 số cuối), `CheckMoneyInvariants`.
+- **Bất biến:**
+  - SUCCEEDED và AMOUNT_MISMATCH là trạng thái cuối.
+  - `order.paid` chỉ ghi qua transition có điều kiện.
+  - `refund_auto_uq` cộng `ON CONFLICT` đảm bảo hoàn tiền tự động chỉ một lần cho mỗi cặp (attempt, kind).
+  - So chữ ký constant-time, kiểm số tiền, ref và merchant.
+  - Mỗi callback được log vào `payment_callback_log` trước khi verify.
+  - Lượt thanh toán EXPIRED vẫn được hỏi lại cổng.
+- **Bảng:** `payment_attempt`, `payment_callback_log`, `payment_incident`, `payment_method_config`, `refund`, `refund_item`, `refund_batch`.
+
+### `risk`
+- **Trách nhiệm:** luật gắn cờ bot ở checkout (`rules.go`: các hàm thuần và bảng điểm), lưu cờ, tính điểm, chặn.
+- **API:** `EvaluateCheckout`, `EvaluatePaid`, `Record` (advisory xact lock, mỗi luật chỉ tính một lần), `Score`, `Blocked`, `Dismiss`, `Action` (chặn khách qua blocklist), `CleanupCheckoutEvents`.
+- **Pool:** đánh giá chạy bất đồng bộ trên pool riêng. Số việc đồng thời tối đa bằng `RISK_PG_MAX_CONNS`, vượt thì bỏ và đếm `EvalDropped`.
+- **Bảng:** `risk_flag`, `risk_checkout_event`.
+
+### `ratelimit`
+- **Trách nhiệm:** token bucket theo khách trên Redis, giờ lấy từ Redis `TIME`.
+- **Giới hạn:** `order.create` 10/phút, `payment.create` 10/phút, `order.get` 2/s; vượt thì `429 RATE_LIMITED` kèm `Retry-After`.
+- **Khi Redis lỗi:** cho request đi qua, log WARN và đếm counter.
+
+### `testkit`
+- **Trách nhiệm:** testcontainers cho Postgres 16, Redis 7 và kho S3. Working tree đã chuyển kho S3 sang SeaweedFS; ở HEAD vẫn là `StartMinio`.

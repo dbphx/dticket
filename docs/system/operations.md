@@ -1,0 +1,123 @@
+# Vận hành
+
+## Biến môi trường
+
+Nguồn: `backend/internal/api/config.go` cho api, `backend/internal/wr/config/config.go` cho queue, và `.env.example`.
+
+**Quy tắc chung:** `DevEnv` đúng khi `APP_ENV` là `development` hoặc `test` (và `NODE_ENV` khác `production`). Mọi tiện ích dev đều bị `LoadConfig` **từ chối** khi không ở DevEnv, nên tiến trình sẽ không khởi động.
+
+### api: cốt lõi
+| Biến | Mặc định | Ghi chú |
+|---|---|---|
+| `API_PORT` (tên cũ `API_STUB_PORT`) | 4020 | |
+| `DATABASE_URL`, `REDIS_URL` | – | bắt buộc |
+| `WR_JWKS_URL` | `http://localhost:$QUEUE_HTTP_PORT/wr/v1/.well-known/jwks.json` | dùng để verify admission JWT |
+| `API_TASK_COUNT` | 1 | số task api chia nhau `holdRate` khi Redis chết |
+| `PG_MAX_CONNS` | 10 | pool cho request |
+| `WORKER_PG_MAX_CONNS` | 8 (tối thiểu 2) | pool cho job runner; nên ≥ batch của queue bận nhất (8) |
+| `RISK_PG_MAX_CONNS` | 2 (tối thiểu 1) | pool risk, cũng là giới hạn số đánh giá chạy đồng thời |
+| `TRUST_PROXY_HOPS` / `TRUST_PROXY_CIDRS` | 0 | IP client; dev đặt 1 cho nginx. Ảnh hưởng tới luật `IP_FANOUT_ORDER` |
+| `LOG_LEVEL`, `APP_ENV` | | |
+
+Mỗi task api mở tối đa 10 + 8 + 2 = **20 kết nối PG**. Khi đặt `max_connections` hoặc PgBouncer, cộng thêm queue: `PG_POOL_MAX` mặc định 25 cho role http, 10 cho role controller, nhân với số replica. Công thức có trong `.env.example` (khoảng dòng 97–112).
+
+### api: identity và staff
+| Biến | Mặc định | Ở prod |
+|---|---|---|
+| `IDENTITY_ISSUER` / `IDENTITY_AUDIENCE` | `dticket-identity` / `web` | |
+| `IDENTITY_PRIVATE_JWK`, `IDENTITY_KID` | dev dùng khoá tạm | bắt buộc |
+| `OTP_MODE` | `log` | chưa có provider thật (log là chế độ duy nhất) |
+| `OTP_PEPPER` | dev có mặc định | bắt buộc |
+| `IDENTITY_DEV=1` | tắt | bật `/dev/token`, `/dev/login`, `/dev/otp/last`; **chỉ ở DevEnv** |
+| `COOKIE_INSECURE=1` | tắt | chỉ ở DevEnv |
+| `STAFF_AUTH_MODE` | `real` | `real` hiện trả 401 cho mọi request (RBAC spec 04 chưa có); `mock` (header `X-Dev-Staff`) chỉ ở DevEnv |
+
+### api: thanh toán
+| Biến | Ghi chú |
+|---|---|
+| `PAYMENT_METHODS` | danh sách `MOCK\|VNPAY\|MOMO`; dev mặc định MOCK, nơi khác mặc định rỗng; MOCK bị từ chối ngoài DevEnv |
+| `PAYMENT_PUBLIC_BASE_URL` | origin công khai cho return và IPN; bắt buộc https ngoài dev (dev là `http://localhost:8080`) |
+| `MOCK_SECRET` | khoá HMAC của form IPN mock |
+| `VNPAY_TMN_CODE`, `VNPAY_HASH_SECRET`, `VNPAY_PAY_URL`, `VNPAY_API_URL` | sandbox: `sandbox.vnpayment.vn` |
+| `MOMO_PARTNER_CODE`, `MOMO_ACCESS_KEY`, `MOMO_SECRET_KEY`, `MOMO_ENDPOINT` | sandbox: `test-payment.momo.vn` |
+
+Phí giao dịch nằm trong bảng `payment_method_config`, không lấy từ env.
+
+### api: chống bot
+| Biến | Mặc định | Ghi chú |
+|---|---|---|
+| `CHECKOUT_TURNSTILE` | `off` ở dev, `enforce` ở nơi khác | `off` bị từ chối ngoài DevEnv. **Chỉ bật `enforce` ở prod sau khi web checkout mới (Task 12) đã deploy**; trước đó phải dùng `log` |
+| `TURNSTILE_MODE` | `mock` ở dev | `mock` nhận token `"pass"`; `real` cần `TURNSTILE_SECRET` |
+| `RISK_BLOCK_SCORE` | 80 | |
+
+### api: media
+| Biến | Ghi chú |
+|---|---|
+| `S3_ENDPOINT`, `S3_PUBLIC_ENDPOINT`, `S3_REGION`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_USE_SSL`, `S3_BUCKET` | `S3_BUCKET` là bucket media |
+| `S3_UPLOAD_BUCKET` | bucket private nhận upload thô. Đã có trong config ở working tree, thuộc đợt đổi sang SeaweedFS, **chưa commit lúc viết** |
+| `MEDIA_PUBLIC_BASE_URL` | origin CDN; dev là `http://localhost:8090` |
+
+Thiếu hoặc sai cấu hình S3 không làm api dừng: media bị tắt, lý do được log khi khởi động, và route upload trả `503 MEDIA_UNAVAILABLE`.
+
+### web (đọc lúc build)
+- `VITE_TURNSTILE_SITE_KEY`: không đặt thì không hiện widget Turnstile.
+- `VITE_PAYMENT_METHODS`: ví dụ `VNPAY,MOMO`. `pnpm pages:build` dùng `MOCK`.
+- `VITE_PAYMENT_HOSTS`: danh sách host được phép redirect thanh toán. Mặc định là `sandbox.vnpayment.vn`, `pay.vnpay.vn`, `test-payment.momo.vn`, `payment.momo.vn`.
+
+### queue
+`QUEUE_HTTP_PORT` (3000), `WR_ROLE`, `INTERNAL_TOKEN`, `WR_TICKET_KEYS`, `WR_TICKET_ACTIVE_KID`, `WR_TICKET_COMPROMISED_KIDS`, `WR_ADMISSION_KEYS`, `WR_ADMISSION_ACTIVE_KID`, `IDENTITY_JWKS_URL/ISSUER/AUDIENCE`, `IDENTITY_MODE`, `TURNSTILE_MODE`, `METRICS_MODE`, `PG_POOL_MAX`, `PG_CONNECT_TIMEOUT_MS`, `TRUST_*`. Chi tiết trong `.env.example` và spec 06.
+
+## Job và tác vụ định kỳ
+
+Tất cả chạy trong tiến trình api, trên pool worker.
+
+| Tên | Loại | Lease / batch | Lịch | Đăng ký ở |
+|---|---|---|---|---|
+| `hold.expire` | job | 30 s / 8 | hết hạn + 2 s | `orders/expire.go:46` |
+| `payment.query` | job | 60 s / 8 | +2m, +5m, +15m, +60m | `payments/query.go:40` |
+| `refund.execute` | job | 60 s / 4 | khi có refund | `payments/query.go:41` |
+| `media.process` | job | 2 phút / 1 | sau complete | `media/media.go:90` |
+| `inventory.sweeper` | định kỳ | – | 30 s | `orders/expire.go:47` |
+| `orders.cancel` | định kỳ | – | 5 s | `orders/expire.go:51` |
+| `payments.reconcile` | định kỳ (`EveryMax` lease 1 giờ) | – | mỗi giờ, chỉ thực sự chạy 03:00–09:00 VN, một lần mỗi ngày | `payments/reconcile.go:120` |
+| `inventory.invariants` | định kỳ | – | 1 giờ | `payments/reconcile.go:124` |
+| `idempotency.cleanup` | định kỳ | – | 1 giờ | `cmd/api/main.go:213` |
+| `risk.cleanup` | định kỳ | – | 1 giờ | `cmd/api/main.go:218` |
+| `media.abandoned` | định kỳ | – | 1 giờ | `media/media.go:91` |
+
+Ghi chú:
+- **Tác vụ định kỳ:** lease bằng `max(period, 2 phút)` trừ khi dùng `EveryMax`. Hết lease thì context của tác vụ bị huỷ. Với N instance, một tác vụ có thể chạy tối đa N lần mỗi chu kỳ, nên hàm phải idempotent.
+- **Job hết lượt thử:** job chạy quá `max_attempts` bị đánh dấu xong kèm `last_error`. Job làm sập tiến trình nhiều lần thì bị đánh dấu "max attempts exceeded (crashed)".
+
+## Cảnh báo
+
+Repo **chưa có** endpoint `/metrics`. Các bộ đếm sau chỉ nằm trong bộ nhớ tiến trình:
+- `inventory.CheckViolations`
+- `ReconcileViolations`
+- `IPNSignatureInvalid`
+- `risk.EvalDropped`
+- `ratelimit.FailOpen`
+
+Vì vậy cảnh báo hiện phải dựa vào **log ERROR có `alert=P1`**: vi phạm bất biến, lỗi kéo dài của consumer huỷ suất, refund kẹt. Ngoài ra có `payment_incident` (ví dụ `SIGNATURE_FAILURE_BURST` khi có hơn 10 chữ ký sai trong 5 phút, `REFUND_STALLED`). Đặt rule cảnh báo dựa trên log là điều kiện go-live.
+
+## Điều kiện go-live
+
+Trước khi bật thanh toán thật:
+1. **Kiểm trên sandbox VNPay và MoMo:** cách mã hoá và ký; danh sách trường MoMo dùng để ký phản hồi; mã 91/01 (VNPay) và 42 (MoMo) có đúng nghĩa "chưa thu tiền" không; cổng có chống trùng `requestId` khi hoàn tiền không.
+2. **Allowlist IP** của cổng, hoặc `limit_req` của nginx, trên `/v1/payments/`. IPN và return hiện không giới hạn tần suất ở edge.
+3. **Rule cảnh báo** cho `alert=P1` (hoặc thêm endpoint `/metrics`).
+4. **`CHECKOUT_TURNSTILE=enforce`** chỉ sau khi web mới đã deploy. Phải build web với `VITE_TURNSTILE_SITE_KEY`, nếu không mọi đơn sẽ bị 403.
+5. **Cấu hình prod:** `PAYMENT_PUBLIC_BASE_URL` dùng https; khoá identity thật; `STAFF_AUTH_MODE` thật (RBAC chưa có); `S3_*` trỏ AWS S3 kèm CloudFront OAC, thay cho nginx CDN của dev.
+6. **Index:** nếu chạy trên một DB lớn đã có dữ liệu thì cân nhắc tạo index bằng `CREATE INDEX CONCURRENTLY` (`00009` hiện không dùng CONCURRENTLY).
+
+## Runbook
+
+- `ops/runbooks/waiting-room-local.md`: vận hành phòng chờ ở máy dev.
+- Chưa có runbook riêng cho checkout và thanh toán. Cần viết từ [flows.md](flows.md) và bảng sự cố ở spec 07 §8.
+
+## Reset DB dev
+
+Các migration đã bị sửa trực tiếp, nên volume cũ sẽ báo lỗi thiếu cột (`42703`).
+- **Full stack:** `pnpm full:down -v`, sau đó `pnpm full:up`. Bước `migrate -seed` chạy tự động.
+- **Dev stack:** `docker compose --profile dev down -v`, sau đó `pnpm dev` (lệnh này đã gồm `db:seed`).
+- **Seed** (`backend/migrations/seed/dev.sql`): sự kiện mẫu đã có ảnh cover, phương thức MOCK.
