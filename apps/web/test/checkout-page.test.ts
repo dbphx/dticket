@@ -30,7 +30,7 @@ const orderView = (id: string) => ({
 });
 
 type Answer = { status: number; body?: unknown; headers?: Record<string, string> } | 'network';
-interface Sent { method: string; path: string; headers: Record<string, string>; body: unknown }
+interface Sent { method: string; path: string; headers: Record<string, string>; body: unknown; cache?: RequestCache }
 
 let orderAnswers: Answer[] = [];
 let payAnswers: Answer[] = [];
@@ -56,7 +56,7 @@ beforeEach(() => {
   document.body.outerHTML = bodyHtml;
   vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
     const path = new URL(url, 'http://localhost:8080').pathname;
-    const s: Sent = { method: init.method ?? 'GET', path, headers: init.headers as Record<string, string>, body: init.body ? JSON.parse(init.body as string) : undefined };
+    const s: Sent = { method: init.method ?? 'GET', path, headers: init.headers as Record<string, string>, body: init.body ? JSON.parse(init.body as string) : undefined, cache: init.cache };
     sent.push(s);
     if (path === '/v1/events/dem-nhac') return json({ status: 200, body: event });
     if (path === `/v1/shows/${SHOW}/seats`) {
@@ -73,6 +73,9 @@ beforeEach(() => {
       const a = orderAnswers.shift() ?? { status: 500, body: { error: { code: 'INTERNAL' } } };
       if (a === 'network') throw new TypeError('Failed to fetch');
       return json(a);
+    }
+    if (path.startsWith('/v1/me/orders/') && path.endsWith('/cancel') && s.method === 'POST') {
+      return json({ status: 200, body: { ...orderView(path.split('/')[4]!), status: 'CANCELLED' } });
     }
     if (path.startsWith('/v1/me/orders/') && s.method === 'GET') return json({ status: 200, body: orderGet(path.split('/').pop()!) });
     return json({ status: 404, body: { error: { code: 'NOT_FOUND' } } });
@@ -151,6 +154,11 @@ describe('checkout page', () => {
     await settle();
     expect(posts()[0]!.headers['x-admission-token']).toBe('adm.jwt');
     expect(sessionStorage.getItem('dt_wr_admission')).toContain('adm.jwt'); // kept
+    // the counts are re-read past the browser cache (the detail is max-age 1 s; its copy is the refused one)
+    const details = sent.filter((x) => x.path === '/v1/events/dem-nhac');
+    expect(details.length).toBe(2);
+    expect(details[0]!.cache).toBeUndefined();
+    expect(details[1]!.cache).toBe('no-cache');
     submit();
     await settle();
     expect(posts()[1]!.headers['x-admission-token']).toBe('adm.jwt');
@@ -170,7 +178,11 @@ describe('checkout page', () => {
     await settle();
     expect(posts()[0]!.body).toEqual({ showId: SHOW, seats: ['seat-1', 'seat-2'] });
     expect(q('#error').textContent).toBe('Một số ghế vừa có người chọn. Vui lòng chọn ghế khác.');
-    expect(sent.filter((s) => s.path === `/v1/shows/${SHOW}/seats`).length).toBeGreaterThanOrEqual(2); // reloaded
+    const maps = sent.filter((s) => s.path === `/v1/shows/${SHOW}/seats`);
+    expect(maps.length).toBeGreaterThanOrEqual(2); // reloaded
+    expect(maps[0]!.cache).toBeUndefined(); // the first load may come from the browser cache
+    // the reload skips it: the cached map (max-age 2 s) still had seat-2 free, and redrawing from it erased the mark
+    expect(maps.at(-1)!.cache).toBe('no-cache');
     expect(seat('seat-2').getAttribute('aria-disabled')).toBe('true');
     expect(seat('seat-2').getAttribute('aria-pressed')).toBe('false');
     expect(seat('seat-1').getAttribute('aria-pressed')).toBe('true');
@@ -279,5 +291,28 @@ describe('checkout page', () => {
     orderGet = (id) => ({ ...orderView(id), status: 'EXPIRED' });
     await open(); // asserts data-step PICK
     expect(sessionStorage.getItem('dt_order:dem-nhac')).toBeNull();
+  });
+
+  it('cancel: back to choosing; the counts and the seat map are re-read past the browser cache', async () => {
+    await open();
+    q<HTMLButtonElement>('li[data-tt="ga"] .more').click();
+    orderAnswers = [{ status: 201, body: orderView('o-1') }];
+    submit();
+    await settle();
+    expect(document.body.dataset.step).toBe('ORDER');
+    const before = sent.length;
+    q<HTMLButtonElement>('#cancel').click();
+    await settle();
+    expect(document.body.dataset.step).toBe('PICK');
+    expect(document.body.dataset.result).toBe('CANCELLED');
+    const after = sent.slice(before);
+    expect(after.some((x) => x.method === 'POST' && x.path === '/v1/me/orders/o-1/cancel')).toBe(true);
+    // our cancel changed the counts: a cached copy (max-age 1 s) would show the tickets still taken
+    const detail = after.filter((x) => x.path === '/v1/events/dem-nhac');
+    expect(detail).toHaveLength(1);
+    expect(detail[0]!.cache).toBe('no-cache');
+    const maps = after.filter((x) => x.path === `/v1/shows/${SHOW}/seats`);
+    expect(maps.length).toBeGreaterThanOrEqual(1);
+    expect(maps.every((x) => x.cache === 'no-cache')).toBe(true);
   });
 });

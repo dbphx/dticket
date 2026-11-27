@@ -29,6 +29,12 @@ export interface CallOptions {
   auth?: boolean;
   body?: unknown;
   headers?: Record<string, string>;
+  /**
+   * Skip the browser's HTTP cache (fetch `cache: 'no-cache'`, revalidate with the server). For a re-read right
+   * after the server said our copy is out of date (SEAT_UNAVAILABLE, SOLD_OUT, …): the catalog answers carry
+   * max-age 1–2 s, so a plain re-read inside that window gets the very copy that was just refused.
+   */
+  fresh?: boolean;
 }
 
 export interface LoginAnswer {
@@ -118,6 +124,7 @@ export class Api {
       res = await this.f(this.base + path, {
         method, headers, credentials: 'same-origin',
         body: o.body === undefined ? undefined : JSON.stringify(o.body),
+        ...(o.fresh ? { cache: 'no-cache' as RequestCache } : {}),
       });
     } catch {
       throw new ApiError(0, 'NETWORK');

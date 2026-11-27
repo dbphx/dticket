@@ -79,7 +79,8 @@ test('GA: choose 2 → Đặt vé → countdown → mock gateway → payment res
   await expect(page.locator('#order-status')).toHaveText('ĐÃ THANH TOÁN');
   // settled: the checkout of this event starts from a new choice
   expect(await page.evaluate((s) => sessionStorage.getItem(`dt_order:${s}`), ev.slug)).toBeNull();
-  expect(await available(page, ev.slug)).toBe(48);
+  // the detail may sit ≤ 1 s in the browser cache (01 §2.5, Cache-Control max-age=1): poll a few seconds, no more
+  await expect.poll(() => available(page, ev.slug), { timeout: 5_000 }).toBe(48);
   expect(await invariantViolations()).toEqual([]);
 });
 
@@ -177,6 +178,6 @@ test('hold expiry: the countdown runs out (hold_ttl_seconds = 120) → EXPIRED',
   await page.goto(`/payment-result?orderId=${orderId}`);
   await expect(page.locator('body')).toHaveAttribute('data-state', 'EXPIRED');
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Đơn đã hết hạn giữ chỗ');
-  expect(await available(page, ev.slug)).toBe(10);
+  await expect.poll(() => available(page, ev.slug), { timeout: 5_000 }).toBe(10); // ≤ 1 s browser cache
   expect(await invariantViolations()).toEqual([]);
 });

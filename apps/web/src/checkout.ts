@@ -246,12 +246,17 @@ function setQty(tt: CatalogTicketType, n: number, dir: 'less' | 'more'): void {
   updateSum();
 }
 
-async function loadSeats(): Promise<void> {
+/** Set by a fresh reloadEvent: the seat map it (re)loads skips the browser cache too. */
+let seatsFresh = false;
+
+async function loadSeats(fresh = false): Promise<void> {
   const s = show;
   if (!s) return;
+  fresh ||= seatsFresh;
+  seatsFresh = false;
   const onSale = new Set(s.ticketTypes.filter((tt) => tt.onSale && tt.mode === 'SEATED').map((tt) => tt.id));
   try {
-    const r = await api.call<SeatMapData>('GET', `/v1/shows/${encodeURIComponent(s.id)}/seats`);
+    const r = await api.call<SeatMapData>('GET', `/v1/shows/${encodeURIComponent(s.id)}/seats`, { fresh });
     if (show !== s) return;
     picker ??= new SeatPicker(document, {
       // GA tickets of the same order count against the same limit
@@ -350,9 +355,9 @@ async function orderFailed(e: unknown): Promise<void> {
   // before the message: un-choosing those seats fires onChange, which clears errors
   if (code === 'SEAT_UNAVAILABLE') picker?.markUnavailable(unavailableSeatIds(e));
   showError(e);
-  if (code === 'SEAT_UNAVAILABLE') void loadSeats();
+  if (code === 'SEAT_UNAVAILABLE') void loadSeats(true); // past the browser cache: its copy had them free
   if (code === 'BOT_CHECK_FAILED') turnstile.reset();
-  if (['SOLD_OUT', 'INSUFFICIENT_QUANTITY', 'SALES_CLOSED', 'TICKET_TYPE_NOT_FOUND'].includes(code)) void reloadEvent();
+  if (['SOLD_OUT', 'INSUFFICIENT_QUANTITY', 'SALES_CLOSED', 'TICKET_TYPE_NOT_FOUND'].includes(code)) void reloadEvent(true);
   const spacing = holdRetryMs(e);
   if (spacing !== null) blockPlace(e instanceof ApiError && e.retryAfterS ? e.retryAfterS * 1000 : spacing);
   else if (e instanceof ApiError && e.retryAfterS && (e.status === 503 || e.status === 429 || code === 'IDEMPOTENCY_IN_PROGRESS')) {
@@ -545,15 +550,15 @@ async function backToPick(message = ''): Promise<void> {
   stopCountdown();
   detail.hidden = true;
   $('title').textContent = tc.title;
-  await reloadEvent();
+  await reloadEvent(true); // the order just ended (cancelled, expired …): the counts changed since our last read
   setStep('PICK');
   say(message);
 }
 
 // ------------------------------------------------------------------ load
 
-async function loadEvent(): Promise<CatalogEvent> {
-  const r = await api.call<CatalogEvent>('GET', `/v1/events/${slug}`);
+async function loadEvent(fresh = false): Promise<CatalogEvent> {
+  const r = await api.call<CatalogEvent>('GET', `/v1/events/${slug}`, { fresh });
   // an old link: the api answered 301 to the current slug and fetch followed it
   if (slug && movedEventPath(slug, r.data.slug)) {
     slug = r.data.slug;
@@ -562,10 +567,12 @@ async function loadEvent(): Promise<CatalogEvent> {
   return r.data;
 }
 
-async function reloadEvent(): Promise<void> {
+async function reloadEvent(fresh = false): Promise<void> {
   try {
-    event = await loadEvent();
+    event = await loadEvent(fresh);
+    seatsFresh = fresh;
     renderShows(true);
+    seatsFresh = false;
   } catch {
     // the counts stay as they were; the next attempt answers for itself
   }
