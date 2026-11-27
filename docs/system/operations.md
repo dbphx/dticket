@@ -54,7 +54,7 @@ Phí giao dịch nằm trong bảng `payment_method_config`, không lấy từ e
 | Biến | Ghi chú |
 |---|---|
 | `S3_ENDPOINT`, `S3_PUBLIC_ENDPOINT`, `S3_REGION`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_USE_SSL`, `S3_BUCKET` | `S3_BUCKET` là bucket media |
-| `S3_UPLOAD_BUCKET` | bucket private nhận upload thô. Đã có trong config ở working tree, thuộc đợt đổi sang SeaweedFS, **chưa commit lúc viết** |
+| `S3_UPLOAD_BUCKET` | bucket private nhận upload thô (key `uploads/{id}`). Bắt buộc và phải khác `S3_BUCKET`; thiếu hoặc trùng thì media bị tắt kèm lý do trong log. Dev: `dticket-uploads-dev` (SeaweedFS, f325cd3) |
 | `MEDIA_PUBLIC_BASE_URL` | origin CDN; dev là `http://localhost:8090` |
 
 Thiếu hoặc sai cấu hình S3 không làm api dừng: media bị tắt, lý do được log khi khởi động, và route upload trả `503 MEDIA_UNAVAILABLE`.
@@ -107,7 +107,7 @@ Trước khi bật thanh toán thật:
 2. **Allowlist IP** của cổng, hoặc `limit_req` của nginx, trên `/v1/payments/`. IPN và return hiện không giới hạn tần suất ở edge.
 3. **Rule cảnh báo** cho `alert=P1` (hoặc thêm endpoint `/metrics`).
 4. **`CHECKOUT_TURNSTILE=enforce`** chỉ sau khi web mới đã deploy. Phải build web với `VITE_TURNSTILE_SITE_KEY`, nếu không mọi đơn sẽ bị 403.
-5. **Cấu hình prod:** `PAYMENT_PUBLIC_BASE_URL` dùng https; khoá identity thật; `STAFF_AUTH_MODE` thật (RBAC chưa có); `S3_*` trỏ AWS S3 kèm CloudFront OAC, thay cho nginx CDN của dev.
+5. **Cấu hình prod:** `PAYMENT_PUBLIC_BASE_URL` dùng https; khoá identity thật; `STAFF_AUTH_MODE` thật (RBAC chưa có); `S3_*` trỏ AWS S3 kèm CloudFront OAC, thay cho nginx CDN của dev. Với hai bucket: bucket media chỉ cho CloudFront đọc (OAC), bucket upload private hoàn toàn; đặt `S3_UPLOAD_BUCKET`; **CORS trên bucket upload** cho origin backoffice (method `PUT`, header `*`, expose `ETag`), vì ở dev việc này do `s3-init` làm (PutBucketCors) còn prod phải tự đặt; cân nhắc lifecycle rule trên bucket upload làm lớp dự phòng cho upload thô không xoá được; chính sách đọc ẩn danh của dev (`infra/s3/s3.json`) không áp dụng ở prod.
 6. **Index:** nếu chạy trên một DB lớn đã có dữ liệu thì cân nhắc tạo index bằng `CREATE INDEX CONCURRENTLY` (`00009` hiện không dùng CONCURRENTLY).
 
 ## Runbook

@@ -5,7 +5,7 @@
 | Tầng | Lệnh | Gồm gì |
 |---|---|---|
 | Go unit | `cd backend && make test` | hàm thuần: pricing (property test), luật risk, ký và verify VNPay/MoMo, parse sơ đồ ghế, xử lý ảnh, backoff, hash idempotency |
-| Go integration | `cd backend && make test-int` (tag `int`) | Postgres 16 và Redis 7 thật qua testcontainers (`internal/testkit`); kho S3 dùng SeaweedFS, đang đổi. Mỗi test tạo container riêng. Lần chạy đầy đủ gần nhất: 33/33 package pass ở `8efdaf4` |
+| Go integration | `cd backend && make test-int` (tag `int`) | Postgres 16 và Redis 7 thật qua testcontainers (`internal/testkit`); kho S3 là SeaweedFS 3.97 thật (`StartS3`). Mỗi test tạo container riêng. Lần chạy đầy đủ gần nhất: 33/33 package pass sau GO-API-29 |
 | Invariants | `pnpm test:invariants` | kiểm `invariants.sql` có đủ 10 khối và không consumer nào giữ bản sao riêng |
 | Web, admin | `pnpm --filter web test` (117 test), `pnpm --filter admin test` (23 test) | vitest + jsdom, gồm test cả trang checkout và trang kết quả thanh toán |
 | e2e | `pnpm e2e` | Playwright. Project `waiting` (`apps/waiting-page/e2e`), `web` (`apps/web/e2e/buy-flow`), `admin` (`apps/admin/e2e`: backoffice, media-cdn) |
@@ -36,13 +36,26 @@
 | `wr/httpapi TestCloseFlushesWriterBeforeFlags` | deadline 1 s của `Close` cũng giới hạn lần flush cuối của writer (đây là giả thuyết, chưa tái hiện được) | ctx 5 s; tách thành test riêng `TestCloseNotHeldByStuckFlags` |
 | `wr/pg TestTicketWriter/keeps_rows_while_PG_is_down` | chập chờn từ trước nhánh này, khi máy chạy tải nặng | chưa sửa |
 
-## Chưa từng chạy với stack thật (27/11/2026)
+## Lần chạy đầu trên stack thật (27/11/2026, SeaweedFS)
 
-Những phần này chưa chạy vì không pull được image MinIO. Agent đổi kho S3 đang dựng stack với SeaweedFS để chạy chúng:
-- Test int dùng kho S3 thật: `TestMediaPresignCompleteProcess`, `TestMediaUploadRejects`.
-- `apps/admin/e2e/backoffice.spec.ts`, `media-cdn.spec.ts` (CDN trả MISS rồi HIT, path lạ trả 404, uploads trả 403).
-- `e2e/checkout.spec.ts` (4 test), W16/W16b/W16c, `apps/web/e2e/buy-flow`, bộ security, chaos CH-12 và CH-16..18. Các spec này đã sửa cho phù hợp luồng mới (phải bấm "Đặt vé", có Idempotency-Key).
-- k6 `wr-checkout`: chưa có số liệu trong `docs/benchmarks/`.
-- Widget Turnstile thật: chưa có site key cho môi trường test.
+Mọi bộ từng bị chặn vì thiếu image MinIO đã chạy trên stack SeaweedFS và pass:
 
-Đây là lần đầu các Task 7–12 chạy trên stack thật, nên có khả năng lộ thêm lỗi.
+| Bộ | Kết quả |
+|---|---|
+| Test int kho S3 thật (`TestMediaPresignCompleteProcess`, `TestMediaUploadRejects`) | pass; `make test-int` 33/33 |
+| `apps/admin/e2e` (backoffice, media-cdn) | 4/4 |
+| `pnpm e2e:checkout` | 4/4 |
+| `pnpm e2e:security` | 35/35 |
+| Chaos CH-12, CH-16, CH-17, CH-18 | 4/4 |
+| `pnpm e2e` (W16, W16b, W16c, buy-flow, admin) | 10/10 |
+| k6 `wr-checkout` | PASS: 1 000/1 000 vé bán, hold p95 44,7 ms, 0 lỗi 5xx, bất biến sạch. Chi tiết: [docs/benchmarks/2026-11-27-checkout-local.md](../benchmarks/2026-11-27-checkout-local.md) |
+
+Lần chạy này lộ 4 lỗi thật, đều đã sửa kèm test hồi quy:
+- **GO-API-24 (`7f05f1b`):** chờ khoá sự kiện của admin không bị chặn 5 s khi xếp sau một ghi admin khác (~9–10 s). `lockEvent` chạy `FOR UPDATE` dưới `statement_timeout` 5 s rồi trả lại giá trị cũ.
+- **GO-API-5 (`e2d47a4`):** chi tiết sự kiện bị trình duyệt cache 15 s dù mang `available` trực tiếp; nay `max-age=1`.
+- **GO-API-31 (`7026a3a`):** web checkout đọc lại sơ đồ ghế và số vé từ cache trình duyệt sau xung đột hoặc đơn kết thúc; nay đọc lại với `cache: 'no-cache'`.
+- **GO-API-26 (`69ba934`):** khách bị khoá trong PG nhận `PHONE_NOT_VERIFIED` thay vì `ACCOUNT_BLOCKED`.
+
+Tám kỳ vọng test lỗi thời cũng được sửa (không nới lỏng): ví dụ SEC-03 và SEC-19a tính tới giới hạn 10 đơn/phút và dòng customer do `/dev/token` tạo, CH-16 chờ hết giới hạn đơn như client thật, và 3 lỗi của backoffice.spec.
+
+Còn chưa có: widget Turnstile thật (chưa có site key cho môi trường test).

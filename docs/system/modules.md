@@ -92,15 +92,16 @@ Spec: `06-waiting-room.md`.
 - **Khoá:** đường admin khoá event, show FOR UPDATE với `lock_timeout 5s`; quá hạn thì `503 ADMIN_BUSY_RETRY` kèm `Retry-After: 2`.
 
 ### `media`
-- **Luồng:** presign → trình duyệt PUT → complete → job `media.process` → READY hoặc FAILED. Store dùng S3 API (`minio-go`).
+- **Luồng:** presign → trình duyệt PUT → complete → job `media.process` → READY hoặc FAILED. Store dùng S3 API (`minio-go`): SeaweedFS ở dev, AWS S3 ở prod. Hai bucket: bucket upload (private, nhận PUT presigned vào `uploads/{id}`) và bucket media (chỉ chứa ảnh đã xử lý, CDN đọc).
 - **Job xử lý ảnh:**
   - Kiểm magic bytes khớp mime đã ký.
   - Giới hạn ≤ 40 MP sau `DecodeConfig`, mỗi cạnh từ 320×180 tới 8000.
   - Encode lại để bỏ EXIF, tạo cỡ w480/w960/w1600, không phóng to.
   - Ngân sách scratch là 128 MiB mỗi cỡ; vượt thì dùng ApproxBiLinear.
   - Mỗi instance chạy 1 job một lúc (batch 1), đỉnh bộ nhớ khoảng 340 MB.
-- **Dọn rác:** tác vụ `media.abandoned` mỗi giờ: PENDING quá 24 h thì FAILED `MEDIA_ABANDONED`.
-- **Đang đổi:** working tree có bucket upload riêng (`S3_UPLOAD_BUCKET`) và kiểm kích thước khi stat. Phần này thuộc đợt đổi sang SeaweedFS, chưa commit.
+- **Dọn rác:** tác vụ `media.abandoned` mỗi giờ: PENDING quá 24 h thì FAILED `MEDIA_ABANDONED` và xoá upload thô. Cùng tác vụ đó thử xoá lại upload thô của các dòng READY/FAILED đã xong từ 10 phút đến 7 ngày mà object còn tồn tại (`SweepRaw`, best effort).
+- **Kiểm kích thước:** job so kích thước stat và độ dài body thật với `media_asset.bytes` đã ký; lệch thì FAILED `MEDIA_INVALID`. Kiểm này không phụ thuộc store (SeaweedFS và S3 cũng đã chặn ở chữ ký `Content-Length`).
+- **Đua với dọn rác:** trước khi ghi biến thể, job kiểm lại dòng còn PENDING. Nếu `UPDATE … WHERE status='PENDING'` cuối cùng không ảnh hưởng dòng nào và dòng không phải READY thì các biến thể vừa ghi bị xoá (`DeleteMedia`) và log WARN.
 - **Bảng:** `media_asset`.
 
 ## Bán vé
@@ -166,4 +167,4 @@ Spec: `06-waiting-room.md`.
 - **Khi Redis lỗi:** cho request đi qua, log WARN và đếm counter.
 
 ### `testkit`
-- **Trách nhiệm:** testcontainers cho Postgres 16, Redis 7 và kho S3. Working tree đã chuyển kho S3 sang SeaweedFS; ở HEAD vẫn là `StartMinio`.
+- **Trách nhiệm:** testcontainers cho Postgres 16, Redis 7 và kho S3. `StartS3` chạy SeaweedFS 3.97 (image khoá digest, ghi đè bằng `S3_IMAGE`) với hai bucket; `StartMinio` đã bỏ (f325cd3).

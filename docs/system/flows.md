@@ -200,12 +200,11 @@ Vi phạm được ghi log ERROR `alert=P1` và counter `ReconcileViolations`. I
 ## 11. Upload ảnh cover
 
 1. `POST /v1/admin/media/presign {mime, bytes}`: chỉ jpeg, png, webp, tối đa 10 MB. Server trả PUT presigned có hạn 5 phút, đã ký `Content-Type` và `Content-Length`.
-2. Trình duyệt PUT thẳng lên kho S3.
+2. Trình duyệt PUT thẳng lên bucket upload (private) của kho S3, key `uploads/{id}`.
 3. `POST …/{id}/complete` → job `media.process` (dedupe `media:<id>`) → trả 202. UI hỏi lại `GET /v1/admin/media/{id}`.
-4. Job kiểm và encode lại ảnh rồi ghi `media/YYYY/MM/<uuid>{.jpg|.png|_w480|_w960|_w1600.jpg}` với `Cache-Control: immutable`, sau đó xoá upload thô.
+4. Job kiểm và encode lại ảnh rồi ghi `media/YYYY/MM/<uuid>{.jpg|.png|_w480|_w960|_w1600.jpg}` với `Cache-Control: immutable`, vào bucket media, sau đó xoá upload thô. Job từ chối file khác kích thước đã ký (`MEDIA_INVALID`), và nếu dòng không còn PENDING giữa chừng (tác vụ dọn rác thắng) thì xoá các biến thể vừa ghi.
 5. API công khai trả `coverUrl` (cỡ w960) và `coverSrcset` trỏ vào `MEDIA_PUBLIC_BASE_URL` (CDN).
 
-Đang đổi: tách bucket upload riêng và kiểm kích thước khi stat. Phần này thuộc đợt đổi sang SeaweedFS.
 
 ## 12. Đổi slug và 301
 

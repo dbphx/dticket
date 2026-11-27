@@ -15,7 +15,7 @@ flowchart LR
   QC --> PG
   API -->|tx, khoá dòng| PG
   API -->|guard, rate limit, blocklist| R
-  API -->|presign, xử lý ảnh| S3[(Kho S3<br/>dev: MinIO→SeaweedFS)]
+  API -->|presign, xử lý ảnh| S3[(Kho S3<br/>dev: SeaweedFS, prod: S3)]
   B -->|GET /media/…| CDN[nginx CDN :8090] --> S3
   S -.->|PUT presigned| S3
   API <-->|tạo GD, query, hoàn ≤10 s / IPN| GW[VNPay · MoMo · Mock]
@@ -31,7 +31,7 @@ Có một bản vẽ trực quan hơn ở artifact "dticket Runtime Map": https:
 |---|---|---|---|---|
 | `postgres` | luôn chạy | `postgres:16-alpine` | 5432 | dữ liệu chính |
 | `redis` | luôn chạy | `redis:7-alpine`, `noeviction` | 6379 | hàng chờ, van 2, rate limit, blocklist |
-| `minio`, `minio-init` (đang đổi thành SeaweedFS) | luôn chạy | `${MINIO_IMAGE}`/`${MC_IMAGE}`, mặc định `pgsty/*` | 127.0.0.1:9000, :9001 | kho ảnh S3 dev, tạo bucket và chính sách |
+| `s3`, `s3-init` | luôn chạy | `${S3_IMAGE}`, mặc định `chrislusf/seaweedfs:3.97@sha256:bb05…` | 127.0.0.1:9000 (S3 API) | kho ảnh S3 dev (`weed server -s3`, không preallocate). `s3-init` tạo hai bucket (`dticket-uploads-dev` private + CORS, `dticket-media-dev` đọc ẩn danh) và 9 ảnh seed |
 | `cdn` | luôn chạy | `nginx:1.27-alpine` + `infra/cdn/nginx.conf` | 127.0.0.1:8090 | CDN giả: chỉ `GET/HEAD /media/YYYY/MM/<uuid>(.jpg\|.png\|_wN.jpg)`, cache 365 ngày |
 | `nginx` | `dev` | `nginx:1.27-alpine` + `infra/local/nginx.conf` | 127.0.0.1:8080, :8081 | edge cho `pnpm dev`; upstream là tiến trình chạy trên máy |
 | `keys` | `full` | `dticket-keys:local` | – | sinh `.env.local` (khoá JWT, ticket key) |
@@ -41,7 +41,7 @@ Có một bản vẽ trực quan hơn ở artifact "dticket Runtime Map": https:
 | `api` | `full` | `dticket-api:local` | 127.0.0.1:4020 (route dev) | HTTP và job runner |
 | `web` | `full` | `dticket-web:local` (nginx có sẵn 3 app Vite) | 127.0.0.1:8080, :8081, :3000 | edge |
 
-Nguồn: `docker-compose.yml` (bản ở HEAD). Agent đổi kho S3 đang sửa file này: `minio` sẽ được thay bằng service S3 chạy SeaweedFS.
+Nguồn: `docker-compose.yml`. CDN dev proxy tới `s3:8333/dticket-media-dev`.
 
 ## Listener của edge (`infra/compose/nginx.conf`, `infra/local/nginx.conf`)
 
@@ -83,7 +83,7 @@ Các việc của queue-controller (`backend/internal/wr/controller/`):
 |---|---|---|
 | Postgres | tồn kho (`ticket_type`, `ticket_type_bucket`, `show_seat`, `hold`, `customer_show_quota`), đơn, lượt thanh toán, hoàn tiền, idempotency, `job`, `outbox`, `periodic_lease`, catalog, identity, phòng chờ (bản bền), risk, media | – |
 | Redis | trạng thái hàng chờ, van 2 (`holdBudget`, `holdRate`), token bucket rate limit, cache marker chặn khách, rate limit OTP | **không giữ số vé** (spec 07 D1). Mất Redis không làm sai tồn kho. |
-| Kho S3 (MinIO, đang đổi sang SeaweedFS; prod là S3) | ảnh gốc đã encode lại và các cỡ w480/w960/w1600 | dữ liệu nghiệp vụ |
+| Kho S3 (dev: SeaweedFS; prod: S3), hai bucket: upload thô và media | ảnh gốc đã encode lại và các cỡ w480/w960/w1600 | dữ liệu nghiệp vụ |
 
 ## Dịch vụ ngoài
 

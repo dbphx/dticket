@@ -17,7 +17,7 @@ Migration nằm trong `backend/migrations/`. Đây là migration goose; phần `
 | `00009_payment_awaiting_result.sql` | index `pa_awaiting_result`, cho các lượt thanh toán còn chờ kết quả từ cổng (gồm cả EXPIRED) |
 | `00010_payment_pending_code.sql` | `payment_attempt.pending_code`: mã cổng trả về lần "đang xử lý" gần nhất, dùng cho R2 |
 
-Đổi kho S3 sang SeaweedFS có thể cần thêm migration. Lúc viết tài liệu này chưa có migration nào như vậy.
+Đổi kho S3 sang SeaweedFS không thêm migration. Lưu ý: ràng buộc CHECK `MEDIA_ABANDONED` được sửa trực tiếp trong `00007`, nên volume dev cũ cần `docker compose down -v`.
 
 ## `00005_checkout.sql` theo nhóm
 

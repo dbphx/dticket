@@ -15,6 +15,13 @@ Ticketing with a virtual waiting room. Backend in Go (`backend/`: `cmd/queue`, `
 - Go: `cd backend && make test` (unit), `make test-int` (testcontainers, OrbStack), `make lint` (`go vet`).
 - Frontends: `pnpm build`, `pnpm test` (vitest in `apps/web`, `apps/waiting-page`).
 - E2E: `pnpm e2e` (Playwright) against a running `pnpm dev`.
+- Against `pnpm full:up`: `pnpm e2e:checkout`, `pnpm e2e:security`, `pnpm e2e:chaos`; load: `pnpm load wr-checkout`.
+- Status (2026-11-27): the dev object store is SeaweedFS (two buckets, GO-API-29). The first live run of every
+  suite is green: admin 4/4, checkout 4/4, security 35/35, chaos CH-12/16/17/18, `pnpm e2e` 10/10, `make test-int`
+  33/33, k6 `wr-checkout` PASS (1 000/1 000 sold, hold p95 44.7 ms, 0 5xx; `docs/benchmarks/2026-11-27-checkout-local.md`).
+  It found 4 real bugs, fixed with regression tests: admin event lock wait (GO-API-24), event detail browser cache
+  (GO-API-5), web re-reads past the browser cache (GO-API-31), locked customer answered PHONE_NOT_VERIFIED
+  (GO-API-26). Details: `docs/system/testing.md`.
 
 ## Compose (whole stack in containers)
 

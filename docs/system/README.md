@@ -20,7 +20,7 @@ Phân vai dữ liệu:
 
 - **Postgres** là trọng tài duy nhất về tồn kho, đơn và tiền.
 - **Redis** chỉ điều tiết lưu lượng: hàng chờ, van 2, rate limit, cache chặn khách.
-- **Kho S3 + CDN** giữ ảnh. Dev đang chuyển từ MinIO sang SeaweedFS (đang làm dở).
+- **Kho S3 + CDN** giữ ảnh. Dev dùng SeaweedFS (hai bucket: upload private và media đọc công khai); prod là S3 + CloudFront.
 
 ## Mục lục
 
@@ -32,7 +32,7 @@ Phân vai dữ liệu:
 | [data-model.md](data-model.md) | migration 00001–00010, bảng, ràng buộc chống bán vượt, enum trạng thái |
 | [operations.md](operations.md) | biến môi trường, kích thước pool, job và tác vụ định kỳ, cảnh báo, điều kiện go-live, reset DB dev |
 | [decisions.md](decisions.md) | các quyết định đã chốt và chỗ lệch khỏi spec |
-| [testing.md](testing.md) | các tầng test, test chập chờn đã chẩn đoán, những gì chưa từng chạy thật |
+| [testing.md](testing.md) | các tầng test, test chập chờn đã chẩn đoán, kết quả lần chạy đầu trên stack thật |
 
 ## Chạy ở máy dev
 
@@ -80,7 +80,6 @@ Docker chạy bằng OrbStack. Makefile của backend tự đặt `DOCKER_HOST=u
 
 Đang làm hoặc còn treo:
 
-- **Đổi kho S3 dev từ MinIO sang SeaweedFS** (`chrislusf/seaweedfs:3.97`, khoá digest), do một agent khác làm. Thiết kế mới tách hai bucket: upload private và media đọc công khai. Lúc viết tài liệu này, phần thay đổi chưa được commit. Xem brief `.superpowers/sdd/.../s3swap-brief.md`.
-- **Chưa từng chạy với stack thật:** e2e checkout, backoffice, CDN, chaos CH-16..18, k6 checkout. Các test int dùng kho S3 thật sẽ chạy được sau khi đổi sang SeaweedFS. Xem [testing.md](testing.md).
+- **Đã xong (27/11/2026):** kho S3 dev đổi từ MinIO sang SeaweedFS 3.97 khoá digest, tách hai bucket (f325cd3); mọi bộ e2e, chaos và k6 từng bị chặn đã chạy thật và pass sau 4 lần sửa lỗi (GO-API-24, -5, -31, -26). Xem [testing.md](testing.md).
 - **Điều kiện trước khi bật thanh toán thật:** xem [operations.md](operations.md#điều-kiện-go-live).
 - **Nhánh chưa merge.** Chưa chốt merge vào `main`, tạo PR, hay giữ nguyên nhánh.

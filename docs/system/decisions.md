@@ -7,7 +7,7 @@ Các quyết định dưới đây được chốt trong lúc thực thi plan ch
 | Quyết định | Lý do | Cái giá nếu sai |
 |---|---|---|
 | Sơ đồ ghế nhập bằng file JSON (`seatmap/v1`), không làm trình soạn sơ đồ | người dùng yêu cầu | phải chỉnh định dạng file |
-| Ảnh lưu trên kho S3 (MinIO, sau đó SeaweedFS), có nginx giả lập CDN | người dùng yêu cầu; theo flow presign của 01 §1.6 | chỉ chỉnh cấu hình |
+| Ảnh lưu trên kho S3 (SeaweedFS ở dev; MinIO đã bỏ), có nginx giả lập CDN | người dùng yêu cầu; theo flow presign của 01 §1.6 | chỉ chỉnh cấu hình |
 | Thêm task chống bot ở checkout (GO-API-30); task web lùi thành GO-API-31 | người dùng gửi một script mua tự động | thêm một task |
 | Kho S3 ở dev đổi từ MinIO sang SeaweedFS 3.97, khoá digest, tách hai bucket | image MinIO chính chủ không còn trên Docker Hub và quay.io; người dùng muốn dùng một S3 mã nguồn mở thay thế | phải viết lại script khởi tạo kho |
 
