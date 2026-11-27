@@ -119,8 +119,8 @@ test('backoffice: create, schedule, price, publish, open the sale; the public pa
   await expect(thumb).toBeVisible();
   await expect(thumb).toHaveAttribute('src', /_w480\.jpg$/);
   // another buyer's old link lands on the new one, with the cover. A new browser context: this one fetched the
-  // detail under the old slug above, and the api lets browsers keep it for 15 s (Cache-Control max-age=15), so
-  // the same browser may still show the old copy for those seconds (by design, not a redirect failure)
+  // detail under the old slug above, and the api lets browsers keep it for 1 s (Cache-Control max-age=1), so
+  // the same browser may still show the old copy for that second (by design, not a redirect failure)
   const other = await page.context().browser()!.newContext({ locale: 'vi-VN' });
   const old = await other.newPage();
   await old.goto(`http://localhost:8080/events/${slug}`);
