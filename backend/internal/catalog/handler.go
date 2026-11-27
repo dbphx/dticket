@@ -78,7 +78,7 @@ func (m *Module) list(w http.ResponseWriter, r *http.Request) {
 		m.internal(w, err)
 		return
 	}
-	writeJSON(w, map[string]any{"items": items})
+	writeJSON(w, map[string]any{"items": items}, listCache)
 }
 
 func (m *Module) get(w http.ResponseWriter, r *http.Request) {
@@ -106,7 +106,7 @@ func (m *Module) get(w http.ResponseWriter, r *http.Request) {
 		m.internal(w, err)
 		return
 	}
-	writeJSON(w, d)
+	writeJSON(w, d, detailCache)
 }
 
 func notFound(w http.ResponseWriter) {
@@ -118,8 +118,16 @@ func (m *Module) internal(w http.ResponseWriter, err error) {
 	api.RenderError(w, http.StatusInternalServerError, "INTERNAL", "Internal error.", nil)
 }
 
-func writeJSON(w http.ResponseWriter, v any) {
+// listCache: the event list (status, minPrice) may lag 15 s. detailCache: the detail carries each ticket type's
+// live `available` count, which 01 §2.5 keeps at most ~1 s stale; with 15 s a buyer coming back from paying
+// (or re-reading after INSUFFICIENT_QUANTITY) was shown the counts from before the order out of the browser cache.
+const (
+	listCache   = "public, max-age=15"
+	detailCache = "public, max-age=1"
+)
+
+func writeJSON(w http.ResponseWriter, v any, cacheControl string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "public, max-age=15")
+	w.Header().Set("Cache-Control", cacheControl)
 	_ = json.NewEncoder(w).Encode(v)
 }

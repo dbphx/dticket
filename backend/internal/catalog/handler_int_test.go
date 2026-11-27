@@ -84,7 +84,8 @@ func TestEventDetail(t *testing.T) {
 
 	rec := get(h, "/v1/events/lien-hoan-am-nhac-thanh-pho")
 	require.Equal(t, 200, rec.Code)
-	require.Equal(t, "public, max-age=15", rec.Header().Get("Cache-Control"))
+	// live availability inside: at most 1 s in a browser cache (01 §2.5), not the list's 15 s
+	require.Equal(t, "public, max-age=1", rec.Header().Get("Cache-Control"))
 	var d struct {
 		Slug  string
 		Shows []struct {
