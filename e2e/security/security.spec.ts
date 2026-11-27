@@ -989,6 +989,7 @@ test('SEC-19a injection hygiene (OTP destination, event slug, admin ids): 4xx, n
   const s = await openSession();
   const mid = (await counts())!;
   expect(mid[0]).toBe(before[0]);
+  expect(mid[1]).toBe(String(Number(before[1]) + 1)); // the probe buyer's customer row, exactly one
   for (const body of [{ customerIds: ["' OR 1=1--"], reason: 'x' }, { customerIds: 'x', reason: 'x' }, { customerIds: [randomUUID()], reason: 'r'.repeat(10_000) }]) {
     const r = await admin('POST', `/${s.id}/revoke`, body);
     expect(r.status, JSON.stringify(body).slice(0, 60)).toBeLessThan(500);
