@@ -304,9 +304,13 @@ const adminLockTimeout = "5s"
 // event lock statement therefore also runs under statement_timeout = adminLockTimeout (57014 is the same 503),
 // and the tx's previous statement_timeout is put back right after it.
 func lockEvent(ctx context.Context, t pgx.Tx, id string) (status string, err error) {
+	// Separate statements: read the old value first, then set (a select list's evaluation order is not a contract).
 	var prev string
-	if err = t.QueryRow(ctx, `SELECT current_setting('statement_timeout'), set_config('lock_timeout', $1, true),
-       set_config('statement_timeout', $1, true)`, adminLockTimeout).Scan(&prev, new(string), new(string)); err != nil {
+	if err = t.QueryRow(ctx, `SELECT current_setting('statement_timeout')`).Scan(&prev); err != nil {
+		return "", err
+	}
+	if _, err = t.Exec(ctx, `SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $1, true)`,
+		adminLockTimeout); err != nil {
 		return "", err
 	}
 	err = t.QueryRow(ctx, `SELECT status::text FROM event WHERE id = $1 FOR UPDATE`, id).Scan(&status)
