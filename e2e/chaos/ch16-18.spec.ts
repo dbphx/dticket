@@ -73,10 +73,12 @@ test('CH-16 api killed between create and response: the retry with the same key 
   for (const [i, f] of finals.entries()) {
     expect(f.last.status, `buyer ${i}: ${JSON.stringify(f.last.body)}`).toBe(201);
     if (firstAnswers[i]!.status === 201) expect(f.last.body.orderId).toBe(firstAnswers[i]!.body.orderId);
-    // the same key again replays the same order
-    const again = await buyers[i]!.order(body, keys[i]!);
-    expect(again.status).toBe(201);
-    expect(again.body.orderId).toBe(f.last.body.orderId);
+    // the same key again replays the same order. The retries above (409 IDEMPOTENCY_IN_PROGRESS for up to the
+    // 30 s lease of the killed request's key) may have spent this customer's order bucket (07 §8.1, 10/min,
+    // checked before the idempotency lookup): a 429 is waited out like the client does, never a new order
+    const again = await orderUntilAnswered(buyers[i]!, body, keys[i]!, Date.now() + 90_000);
+    expect(again.last.status, `buyer ${i} replay: ${JSON.stringify(again.last.body)}`).toBe(201);
+    expect(again.last.body.orderId).toBe(f.last.body.orderId);
   }
   // one order (and one hold) per buyer, nothing else
   expect(Number(await sqlValue(`SELECT count(*) FROM orders WHERE show_id = '${ev.showId}'`))).toBe(buyers.length);
