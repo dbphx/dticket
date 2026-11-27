@@ -141,9 +141,10 @@ func (m *Module) phoneVerified(next http.Handler) http.Handler {
 		cid := api.CustomerID(r.Context())
 		var b buyer
 		verified := false
+		status := ""
 		if _, perr := uuid.Parse(cid); perr == nil {
-			err := m.svc.pool.QueryRow(r.Context(), `SELECT phone_verified_at IS NOT NULL, full_name, email::text, phone
-              FROM customer WHERE id = $1 AND status = 'active'`, cid).Scan(&verified, &b.Name, &b.Email, &b.Phone)
+			err := m.svc.pool.QueryRow(r.Context(), `SELECT status, phone_verified_at IS NOT NULL, full_name, email::text, phone
+              FROM customer WHERE id = $1`, cid).Scan(&status, &verified, &b.Name, &b.Email, &b.Phone)
 			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 				m.svc.log.Warn("orders: customer lookup failed", "err", err.Error())
 				w.Header().Set("Retry-After", "1")
@@ -151,7 +152,13 @@ func (m *Module) phoneVerified(next http.Handler) http.Handler {
 				return
 			}
 		}
-		if !verified {
+		// the row is the authority: a block shows here even while BuyerAuth's blocklist (1 s cache, Redis
+		// marker) has not caught up or lost the marker
+		if status == "locked" {
+			api.RenderError(w, http.StatusForbidden, "ACCOUNT_BLOCKED", "This account is blocked.", nil)
+			return
+		}
+		if status != "active" || !verified {
 			phoneNotVerified(w)
 			return
 		}

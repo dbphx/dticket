@@ -522,6 +522,17 @@ func TestCheckout(t *testing.T) {
 			require.Equal(t, "PHONE_NOT_VERIFIED", errOf(t, r).Error.Code)
 			require.Equal(t, 0, e.count(t, `SELECT count(*) FROM hold WHERE customer_id = $1`, by.cid))
 		}
+
+		// blocked in PG while the blocklist cache / Redis marker does not say so yet (the 1 s window, or the
+		// marker lost): the customer row is the authority, and the answer is ACCOUNT_BLOCKED, not "verify your
+		// phone" (SEC-20 got PHONE_NOT_VERIFIED, which sends the buyer to the phone step)
+		l := e.buyer(t)
+		_, err = e.pool.Exec(bg, `UPDATE customer SET status = 'locked' WHERE id = $1`, l.cid)
+		require.NoError(t, err)
+		r = e.create(l, "k", gaBody(e.show, 1))
+		require.Equal(t, 403, r.Code, r.Body.String())
+		require.Equal(t, "ACCOUNT_BLOCKED", errOf(t, r).Error.Code)
+		require.Equal(t, 0, e.count(t, `SELECT count(*) FROM hold WHERE customer_id = $1`, l.cid))
 	})
 }
 
