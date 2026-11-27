@@ -64,6 +64,8 @@ type Service struct {
 	base  string // MEDIA_PUBLIC_BASE_URL
 	log   *slog.Logger
 	now   func() time.Time
+
+	readStatus func(ctx context.Context, id string) (string, error) // test hook, nil in production
 }
 
 func NewService(pool *pgxpool.Pool, store Store, publicBaseURL string, log *slog.Logger) *Service {
@@ -352,8 +354,12 @@ func (s *Service) Process(ctx context.Context, payload json.RawMessage) error {
 	if tag.RowsAffected() == 0 {
 		// Lost the race: another run finished it (same keys, same bytes: keep them) or the sweep failed it
 		// meanwhile (the variants just written belong to nobody: delete them, best effort).
-		if st, serr := s.statusOf(ctx, p.ID); serr == nil && st == "READY" {
-			return nil
+		st, serr := s.statusOf(ctx, p.ID)
+		if serr != nil {
+			return serr // unknown state: never delete what might be a live asset's variants; the job retries
+		}
+		if st != "FAILED" {
+			return nil // READY: another run finished it with the same keys, keep them
 		}
 		s.log.Warn("media.process: asset no longer PENDING, removing the variants just written", "id", p.ID)
 		for _, k := range variants {
@@ -398,6 +404,9 @@ func (s *Service) fetchAndProcess(ctx context.Context, up, mime string, signed i
 }
 
 func (s *Service) statusOf(ctx context.Context, id string) (string, error) {
+	if s.readStatus != nil { // tests
+		return s.readStatus(ctx, id)
+	}
 	var status string
 	err := s.pool.QueryRow(ctx, `SELECT status FROM media_asset WHERE id = $1`, id).Scan(&status)
 	return status, err

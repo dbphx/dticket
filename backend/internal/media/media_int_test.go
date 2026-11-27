@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -548,6 +549,33 @@ func TestMediaProcessLostRaceDeletesVariants(t *testing.T) {
 	r := h.status(t, id)
 	require.Equal(t, "FAILED", r.body["status"])
 	require.Equal(t, "MEDIA_ABANDONED", r.body["error"])
+}
+
+// The final UPDATE lost, and reading the row's status fails: unknown state, so the variants (maybe a live
+// asset's) are not deleted and the job returns the error to be retried.
+func TestMediaProcessLostRaceStatusReadFails(t *testing.T) {
+	h, st := startHook(t)
+	id := h.upload(t, "image/jpeg", jpegWithExif(t, 1000, 600))
+	var fail atomic.Bool
+	media.SetStatusReader(h.svc, func(ctx context.Context, id string) (string, error) {
+		if fail.Load() {
+			return "", errors.New("transient read error")
+		}
+		var s string
+		err := h.pool.QueryRow(ctx, `SELECT status FROM media_asset WHERE id = $1`, id).Scan(&s)
+		return s, err
+	})
+	var once sync.Once
+	st.onPut = func() {
+		once.Do(func() {
+			_, err := h.pool.Exec(bg, `UPDATE media_asset SET status = 'READY' WHERE id = $1`, id) // makes the final UPDATE affect 0 rows
+			require.NoError(t, err)
+			fail.Store(true)
+		})
+	}
+	err := h.svc.Process(bg, json.RawMessage(`{"id":"`+id+`"}`))
+	require.ErrorContains(t, err, "transient read error")
+	require.Greater(t, h.count("media/"), 0, "variants are kept when the status is unknown")
 }
 
 // A raw upload whose delete failed earlier (row already READY / FAILED) is removed by the hourly task.
