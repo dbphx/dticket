@@ -42,6 +42,9 @@ test('backoffice: create, schedule, price, publish, open the sale; the public pa
 
   // 2. a show and a GA ticket type
   await page.getByRole('link', { name: '2. Thời gian & Loại vé' }).click();
+  // a standing (GA) venue: no seat map comes with it
+  await page.getByLabel('Địa điểm & sơ đồ ghế').selectOption({ label: 'Nhà thi đấu Phú Thọ · không sơ đồ (vé đứng)' });
+  await expect(page.locator('.venue-preview')).toContainText('chưa có sơ đồ ghế');
   await page.getByLabel('Bắt đầu (giờ VN)').fill(vn(7 * 86_400_000));
   await page.getByLabel('Kết thúc (giờ VN)').fill(vn(7 * 86_400_000 + 3 * 3600_000));
   await page.getByRole('button', { name: 'Thêm suất' }).click();

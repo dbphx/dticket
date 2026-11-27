@@ -86,6 +86,11 @@ Spec: `06-waiting-room.md`.
 - **Phạm vi:** CRUD sự kiện, suất, loại vé; vòng đời publish, start-sale, cancel; audit trước và sau.
 - **Sức chứa có bucket** (`capacity.go`, 07 §5.2): khoá mọi bucket, chia lại, không cho xuống dưới số đã giữ cộng đã bán (`CAPACITY_BELOW_COMMITTED`). Đổi số bucket chỉ khi chưa ai giữ hay mua (`BUCKETS_CHANGE_NEEDS_EMPTY`).
 - **Sơ đồ ghế** (`seatmap.go`, `seats.go`): `ParseSeatMap` định dạng `seatmap/v1`. Import `PUT /v1/admin/venues/{id}/seatmap` (có `?dryRun`), export `GET`, `POST /v1/admin/shows/{id}/seats/materialize` (chỉ khi sự kiện DRAFT), `.../assign`.
+- **Chọn sơ đồ cho sự kiện** (`venues.go`): sơ đồ ghế đi theo địa điểm, nên chọn địa điểm khi thêm suất diễn là chọn sơ đồ.
+  - `POST /v1/admin/venues {name, provinceCode}` tạo địa điểm mới, chưa có sơ đồ.
+  - `GET /v1/admin/catalog/options` trả kèm `seats` và `sections` (số ghế và số khu còn hiệu lực) cho từng địa điểm.
+  - `GET /v1/admin/events/{id}` trả cho mỗi suất `sections[]` (`code`, `name`, `color`, `seats`, `assigned`, `ticketTypes`), lấy từ `show_section`.
+  - Backoffice: dropdown địa điểm ghi rõ "sơ đồ N ghế, K khu" hoặc "không sơ đồ (vé đứng)", có xem trước sơ đồ, và tự tạo ghế khi thêm suất. Gán loại vé bằng cách tick các khu.
 - **Slug** (`slug.go`): đổi được trừ khi CANCELLED hoặc ENDED. Slug cũ vào `event_slug_history`. Có advisory xact lock theo hashtext, xếp theo giá trị hash. Trùng thì `SLUG_TAKEN`.
 - **Cover:** route media `presign`, `complete`, `get`. Publish bắt buộc có cover READY (`COVER_REQUIRED`).
 - **Cờ bot:** `GET /v1/admin/risk-flags`, `POST …/{id}/dismiss|action`.

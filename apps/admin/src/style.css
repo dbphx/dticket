@@ -153,3 +153,9 @@ input[type=search] { min-width: 260px; border-radius: 999px; padding-left: 14px;
   .cover-row { grid-template-columns: 1fr; }
   .cover-preview { width: 100%; }
 }
+
+/* choosing a seat map for a show (venue select + preview, sections table) */
+.venue-preview { margin: 8px 0 12px; }
+.venue-preview svg { max-width: 100%; height: auto; max-height: 320px; display: block; }
+.swatch { display: inline-block; width: 12px; height: 12px; border-radius: 3px; vertical-align: -1px; border: 1px solid rgba(0, 0, 0, .2); }
+table.sections td:first-child { width: 28px; }

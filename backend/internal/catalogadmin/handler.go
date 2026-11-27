@@ -191,6 +191,7 @@ func (m *Module) Mount(r chi.Router) {
 	r.Patch("/v1/admin/ticket-types/{id}", m.route(true, m.patchTT))
 	r.Delete("/v1/admin/ticket-types/{id}", m.route(true, m.deleteTT))
 	// seat maps (seats.go); the PUT reads its own body (a file up to 2 MB, not a 256 KB JSON object)
+	r.Post("/v1/admin/venues", m.route(true, m.createVenue))
 	r.Get("/v1/admin/venues/{id}/seatmap", m.route(false, m.getSeatMap))
 	r.Put("/v1/admin/venues/{id}/seatmap", m.route(false, m.putSeatMap))
 	r.Post("/v1/admin/shows/{id}/seats/materialize", m.route(true, m.materialize))
