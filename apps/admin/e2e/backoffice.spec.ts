@@ -69,7 +69,21 @@ test('backoffice: create, schedule, price, publish, open the sale; the public pa
   const preview = page.locator('img[data-cover]');
   await expect(preview).toBeVisible();
   await expect(preview).toHaveAttribute('src', /^http:\/\/localhost:8090\/media\/\d{4}\/\d{2}\/[0-9a-f-]{36}_w960\.jpg$/);
-  expect(await preview.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(960);
+  // the preview has srcset + sizes="480px": its naturalWidth is density-corrected (candidate width / 480 px slot),
+  // so it is not the file's width. Decode the files themselves: the w960 key is 960 px wide, and the candidate
+  // the browser loaded has the width its name says.
+  const widths = await preview.evaluate((img: HTMLImageElement) => {
+    const probe = (src: string) => new Promise<[string, number]>((resolve, reject) => {
+      const p = new Image();
+      p.onload = () => resolve([src, p.naturalWidth]);
+      p.onerror = () => reject(new Error(`${src} did not load`));
+      p.src = src;
+    });
+    return Promise.all([probe(img.getAttribute('src')!), probe(img.currentSrc)]);
+  });
+  expect(widths[0][1]).toBe(960);
+  expect(widths[1][0]).toMatch(/_w(480|960)\.jpg$/);
+  expect(widths[1][1]).toBe(Number(/_w(\d+)\.jpg$/.exec(widths[1][0])![1]));
 
   // 3. publish, open the sale
   await page.getByRole('button', { name: 'Xuất bản' }).click();
@@ -97,20 +111,23 @@ test('backoffice: create, schedule, price, publish, open the sale; the public pa
   await page.getByLabel('Đường dẫn').fill(moved);
   page.once('dialog', (d) => void d.accept());
   await page.getByRole('button', { name: 'Lưu thông tin' }).click();
-  await expect(page.getByRole('status')).toContainText('Đã lưu');
+  await expect(page.locator('#flash').getByRole('status')).toContainText('Đã lưu');
   await expect(page.getByLabel('Đường dẫn')).toHaveValue(moved);
   // the list shows the cover thumbnail (the CDN's w480)
   await page.getByRole('link', { name: '← Sự kiện của tôi' }).click();
   const thumb = page.locator(`[data-event="${moved}"] img[data-thumb]`);
   await expect(thumb).toBeVisible();
   await expect(thumb).toHaveAttribute('src', /_w480\.jpg$/);
-  // the buyer's old link lands on the new one, with the cover
-  const old = await page.context().newPage();
+  // another buyer's old link lands on the new one, with the cover. A new browser context: this one fetched the
+  // detail under the old slug above, and the api lets browsers keep it for 15 s (Cache-Control max-age=15), so
+  // the same browser may still show the old copy for those seconds (by design, not a redirect failure)
+  const other = await page.context().browser()!.newContext({ locale: 'vi-VN' });
+  const old = await other.newPage();
   await old.goto(`http://localhost:8080/events/${slug}`);
   await expect(old).toHaveURL(`http://localhost:8080/events/${moved}`);
   await expect(old.getByText(title).first()).toBeVisible();
   await expect(old.locator('img#cover')).toHaveAttribute('src', /_w960\.jpg$/);
-  await old.close();
+  await other.close();
 
   // cancel (keeps the shared dev catalog clean: cancelled events are not listed)
   await page.locator(`[data-event="${moved}"]`).getByRole('link', { name: 'Quản lý' }).click();
