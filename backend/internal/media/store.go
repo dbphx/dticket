@@ -35,6 +35,8 @@ type Store interface {
 	DeleteUpload(ctx context.Context, key string) error
 	// PutMedia stores a processed object in the media bucket.
 	PutMedia(ctx context.Context, key string, data []byte, contentType, cacheControl string) error
+	// DeleteMedia removes a processed object from the media bucket (missing is fine).
+	DeleteMedia(ctx context.Context, key string) error
 }
 
 // StoreConfig is the S3 configuration (api.Config S3_*).
@@ -137,6 +139,14 @@ func (s *S3Store) PutMedia(ctx context.Context, key string, data []byte, content
 
 func (s *S3Store) DeleteUpload(ctx context.Context, key string) error {
 	err := s.api.RemoveObject(ctx, s.uploadBucket, key, minio.RemoveObjectOptions{})
+	if err != nil && noObject(err) {
+		return nil
+	}
+	return err
+}
+
+func (s *S3Store) DeleteMedia(ctx context.Context, key string) error {
+	err := s.api.RemoveObject(ctx, s.bucket, key, minio.RemoveObjectOptions{})
 	if err != nil && noObject(err) {
 		return nil
 	}

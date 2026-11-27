@@ -89,7 +89,10 @@ func (s *Service) BaseURL() string { return s.base }
 func (s *Service) Register(r *jobs.Runner) {
 	r.Handle(Queue, s.Process, 2*time.Minute, 1)
 	r.Every("media.abandoned", time.Hour, func(ctx context.Context) error {
-		_, err := s.ExpireAbandoned(ctx)
+		if _, err := s.ExpireAbandoned(ctx); err != nil {
+			return err
+		}
+		_, err := s.SweepRaw(ctx) // raw uploads of settled rows whose delete failed earlier
 		return err
 	})
 }
@@ -103,7 +106,7 @@ const CodeAbandoned = "MEDIA_ABANDONED"
 
 // ExpireAbandoned marks PENDING assets older than AbandonedAfter FAILED (MEDIA_ABANDONED) and deletes their raw
 // uploads (best effort, logged: the store needs no lifecycle rule); idempotent. A raw upload whose delete failed
-// is not retried by a later sweep (the row is no longer PENDING); the log line names it.
+// is retried by SweepRaw (same hourly task) for RawSweepWindow; the log line names it.
 func (s *Service) ExpireAbandoned(ctx context.Context) (int64, error) {
 	rows, err := s.pool.Query(ctx, `UPDATE media_asset SET status = 'FAILED', error = $1, updated_at = now()
       WHERE status = 'PENDING' AND created_at < now() - $2::interval RETURNING id::text`, CodeAbandoned,
@@ -319,6 +322,12 @@ func (s *Service) Process(ctx context.Context, payload json.RawMessage) error {
 		s.log.Info("media refused", "id", p.ID, "code", code)
 		return s.store.DeleteUpload(ctx, up)
 	}
+	// The sweep of abandoned uploads may have failed the row while this run was decoding: write nothing then.
+	if done, serr := s.finished(ctx, p.ID); serr != nil {
+		return serr
+	} else if done {
+		return nil
+	}
 	variants := map[string]string{"orig": key}
 	ct := "image/jpeg"
 	if out.ext == "png" {
@@ -335,9 +344,24 @@ func (s *Service) Process(ctx context.Context, payload json.RawMessage) error {
 		variants[fmt.Sprintf("w%d", w)] = vk
 	}
 	vj, _ := json.Marshal(variants)
-	if _, err := s.pool.Exec(ctx, `UPDATE media_asset SET status = 'READY', variants = $2, width = $3, height = $4, error = NULL,
-        updated_at = now() WHERE id = $1 AND status = 'PENDING'`, p.ID, string(vj), out.width, out.height); err != nil {
+	tag, err := s.pool.Exec(ctx, `UPDATE media_asset SET status = 'READY', variants = $2, width = $3, height = $4, error = NULL,
+        updated_at = now() WHERE id = $1 AND status = 'PENDING'`, p.ID, string(vj), out.width, out.height)
+	if err != nil {
 		return err
+	}
+	if tag.RowsAffected() == 0 {
+		// Lost the race: another run finished it (same keys, same bytes: keep them) or the sweep failed it
+		// meanwhile (the variants just written belong to nobody: delete them, best effort).
+		if st, serr := s.statusOf(ctx, p.ID); serr == nil && st == "READY" {
+			return nil
+		}
+		s.log.Warn("media.process: asset no longer PENDING, removing the variants just written", "id", p.ID)
+		for _, k := range variants {
+			if derr := s.store.DeleteMedia(ctx, k); derr != nil {
+				s.log.Warn("media.process: variant not deleted", "id", p.ID, "key", k, "err", derr)
+			}
+		}
+		return nil
 	}
 	return s.store.DeleteUpload(ctx, up)
 }
@@ -366,12 +390,58 @@ func (s *Service) fetchAndProcess(ctx context.Context, up, mime string, signed i
 	if err != nil {
 		return nil, "", fmt.Errorf("get %s: %w", up, err)
 	}
+	if int64(len(data)) != signed { // the object changed between stat and get, or the store returned another body
+		return nil, CodeInvalid, nil
+	}
 	out, code := processImage(data, mime)
 	return out, code, nil
 }
 
-func (s *Service) finished(ctx context.Context, id string) (bool, error) {
+func (s *Service) statusOf(ctx context.Context, id string) (string, error) {
 	var status string
 	err := s.pool.QueryRow(ctx, `SELECT status FROM media_asset WHERE id = $1`, id).Scan(&status)
+	return status, err
+}
+
+func (s *Service) finished(ctx context.Context, id string) (bool, error) {
+	status, err := s.statusOf(ctx, id)
 	return status != "PENDING", err
 }
+
+// SweepRaw deletes the raw upload of READY / FAILED assets whose delete failed earlier (best effort; a missing
+// object is fine). Looks at rows settled between RawSweepMinAge and RawSweepWindow ago, so it neither races a
+// job that is about to delete its own upload nor re-checks old rows forever. Returns the number of raw objects
+// found and removed.
+func (s *Service) SweepRaw(ctx context.Context) (int, error) {
+	rows, err := s.pool.Query(ctx, `SELECT id::text FROM media_asset WHERE status IN ('READY', 'FAILED')
+      AND updated_at < now() - $1::interval AND updated_at > now() - $2::interval ORDER BY updated_at DESC LIMIT 500`,
+		fmt.Sprintf("%d seconds", int(RawSweepMinAge.Seconds())), fmt.Sprintf("%d seconds", int(RawSweepWindow.Seconds())))
+	if err != nil {
+		return 0, err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, id := range ids {
+		if _, err := s.store.StatUpload(ctx, UploadKey(id)); err != nil {
+			if !errors.Is(err, ErrNoObject) {
+				s.log.Warn("media.abandoned: stat raw upload", "id", id, "err", err)
+			}
+			continue
+		}
+		if err := s.store.DeleteUpload(ctx, UploadKey(id)); err != nil {
+			s.log.Warn("media.abandoned: raw upload not deleted", "id", id, "key", UploadKey(id), "err", err)
+			continue
+		}
+		n++
+	}
+	return n, nil
+}
+
+// RawSweepMinAge / RawSweepWindow bound the rows SweepRaw looks at (settled between the two ago).
+const (
+	RawSweepMinAge = 10 * time.Minute
+	RawSweepWindow = 7 * 24 * time.Hour
+)

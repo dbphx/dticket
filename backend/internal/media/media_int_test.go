@@ -161,6 +161,15 @@ func (s *memStore) PutMedia(_ context.Context, key string, data []byte, ct, cc s
 	}
 	return s.put(key, data, ct, cc)
 }
+func (s *memStore) DeleteMedia(_ context.Context, key string) error {
+	if upload(key) {
+		return errors.New("memStore: DeleteMedia in the upload bucket")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.objs, key)
+	return nil
+}
 func (s *memStore) put(key string, data []byte, ct, cc string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -444,6 +453,131 @@ func TestMediaProcessSizeMismatch(t *testing.T) {
 		require.False(t, ok, "the refused upload is deleted")
 	}
 	require.Equal(t, 0, h.count("media/"), "nothing stored")
+}
+
+// hookStore wraps a memStore with test hooks at the steps of the job.
+type hookStore struct {
+	*memStore
+	onGet func(ctx context.Context, data []byte) []byte // may replace the body GetUpload returns
+	onPut func()                                        // before each PutMedia
+}
+
+func (s *hookStore) GetUpload(ctx context.Context, key string, max int64) ([]byte, error) {
+	b, err := s.memStore.GetUpload(ctx, key, max)
+	if err == nil && s.onGet != nil {
+		b = s.onGet(ctx, b)
+	}
+	return b, err
+}
+
+func (s *hookStore) PutMedia(ctx context.Context, key string, data []byte, ct, cc string) error {
+	if s.onPut != nil {
+		s.onPut()
+	}
+	return s.memStore.PutMedia(ctx, key, data, ct, cc)
+}
+
+func startHook(t *testing.T) (*harness, *hookStore) {
+	st := &hookStore{memStore: &memStore{objs: map[string]object{}}}
+	h := &harness{pool: startPG(t)}
+	mount(t, h, st)
+	h.put = func(t *testing.T, url string, headers map[string]string, body []byte) int {
+		_ = st.put(strings.TrimPrefix(url, "mem://"), body, headers["Content-Type"], "")
+		return 200
+	}
+	h.get = func(key string) (object, bool) {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		o, ok := st.objs[key]
+		return o, ok
+	}
+	h.count = func(prefix string) int {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		n := 0
+		for k := range st.objs {
+			if strings.HasPrefix(k, prefix) {
+				n++
+			}
+		}
+		return n
+	}
+	return h, st
+}
+
+// The body the store hands out must be exactly the presigned size even when stat said so (object replaced
+// between stat and get, a store that streams another length).
+func TestMediaProcessBodyLengthMismatch(t *testing.T) {
+	h, st := startHook(t)
+	st.onGet = func(_ context.Context, b []byte) []byte { return append(append([]byte(nil), b...), 0, 0) } // trailing bytes still decode: only the length check refuses
+	id := h.upload(t, "image/jpeg", jpegWithExif(t, 400, 300))
+	h.process(t, id)
+	r := h.status(t, id)
+	require.Equal(t, "FAILED", r.body["status"], r.raw)
+	require.Equal(t, "MEDIA_INVALID", r.body["error"])
+	require.Equal(t, 0, h.count("media/"), "nothing stored")
+}
+
+// Process vs ExpireAbandoned: the sweep fails the row while the job is decoding. The job writes nothing.
+func TestMediaProcessRowFailedMeanwhile(t *testing.T) {
+	h, st := startHook(t)
+	id := h.upload(t, "image/jpeg", jpegWithExif(t, 400, 300))
+	st.onGet = func(_ context.Context, b []byte) []byte {
+		_, err := h.pool.Exec(bg, `UPDATE media_asset SET status = 'FAILED', error = 'MEDIA_ABANDONED' WHERE id = $1`, id)
+		require.NoError(t, err)
+		return b
+	}
+	h.process(t, id)
+	require.Equal(t, 0, h.count("media/"), "no variant written for a row that is no longer PENDING")
+	require.Equal(t, "MEDIA_ABANDONED", h.status(t, id).body["error"])
+}
+
+// The sweep wins between the first variant write and the final UPDATE: the variants written are removed.
+func TestMediaProcessLostRaceDeletesVariants(t *testing.T) {
+	h, st := startHook(t)
+	id := h.upload(t, "image/jpeg", jpegWithExif(t, 1000, 600))
+	var once sync.Once
+	st.onPut = func() {
+		once.Do(func() {
+			_, err := h.pool.Exec(bg, `UPDATE media_asset SET status = 'FAILED', error = 'MEDIA_ABANDONED' WHERE id = $1`, id)
+			require.NoError(t, err)
+		})
+	}
+	h.process(t, id)
+	require.Equal(t, 0, h.count("media/"), "variants of the lost race are deleted")
+	r := h.status(t, id)
+	require.Equal(t, "FAILED", r.body["status"])
+	require.Equal(t, "MEDIA_ABANDONED", r.body["error"])
+}
+
+// A raw upload whose delete failed earlier (row already READY / FAILED) is removed by the hourly task.
+func TestMediaSweepRaw(t *testing.T) {
+	h := startMem(t)
+	ready := h.upload(t, "image/jpeg", jpegWithExif(t, 400, 300))
+	h.process(t, ready)
+	failed := h.api("POST", "/v1/admin/media/presign", map[string]any{"mime": "image/jpeg", "bytes": 1}).body["id"].(string)
+	recent := h.upload(t, "image/jpeg", jpegWithExif(t, 400, 300))
+	h.process(t, recent)
+	_, err := h.pool.Exec(bg, `UPDATE media_asset SET status = 'FAILED', error = 'MEDIA_INVALID' WHERE id = $1`, failed)
+	require.NoError(t, err)
+	for _, id := range []string{ready, failed, recent} { // the delete had failed: the raw objects are still there
+		require.Equal(t, 200, h.put(t, "mem://"+media.UploadKey(id), map[string]string{"Content-Type": "image/jpeg"}, []byte("raw")))
+	}
+	_, err = h.pool.Exec(bg, `UPDATE media_asset SET updated_at = now() - interval '1 hour' WHERE id = ANY($1::uuid[])`,
+		[]string{ready, failed})
+	require.NoError(t, err)
+	n, err := h.svc.SweepRaw(bg)
+	require.NoError(t, err)
+	require.Equal(t, 2, n)
+	for _, id := range []string{ready, failed} {
+		_, ok := h.get(media.UploadKey(id))
+		require.False(t, ok, "raw upload of a settled row is deleted")
+	}
+	_, ok := h.get(media.UploadKey(recent))
+	require.True(t, ok, "a row settled a minute ago is left to its own job")
+	n, err = h.svc.SweepRaw(bg)
+	require.NoError(t, err)
+	require.Equal(t, 0, n, "idempotent")
 }
 
 func TestMediaProcessConcurrent(t *testing.T) {
