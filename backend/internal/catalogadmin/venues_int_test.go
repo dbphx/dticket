@@ -65,6 +65,8 @@ func TestVenueCreateAndSeatMapChoice(t *testing.T) {
 	a, b := secs[0].(map[string]any), secs[1].(map[string]any)
 	require.Equal(t, "A", a["code"])
 	require.Equal(t, "Khu A", a["name"])
+	require.Equal(t, "M0 0H500V300H0Z", a["geometry"])
+	require.Equal(t, []any{0.0, 0.0, 2000.0, 1500.0}, show()["seatmapViewBox"])
 	require.EqualValues(t, 10, a["seats"])
 	require.EqualValues(t, 10, a["assigned"])
 	require.Equal(t, []any{"VIP"}, a["ticketTypes"])

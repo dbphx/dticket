@@ -67,7 +67,8 @@ type ShowView struct {
 	RescheduledFrom       *time.Time       `json:"rescheduledFrom"`
 	TicketTypes           []TicketTypeView `json:"ticketTypes"`
 	// Sections: the show's seat map snapshot (empty until "Tạo ghế cho suất" / materialize)
-	Sections []ShowSectionView `json:"sections"`
+	Sections       []ShowSectionView `json:"sections"`
+	SeatmapViewBox []int32           `json:"seatmapViewBox"`
 }
 
 type EventView struct {
@@ -130,6 +131,7 @@ type ShowSectionView struct {
 	Code        string   `json:"code"`
 	Name        string   `json:"name"`
 	Color       *string  `json:"color"`
+	Geometry    *string  `json:"geometry"` // SVG path data (validated on import), in the show's seatmapViewBox
 	Seats       int      `json:"seats"`
 	Assigned    int      `json:"assigned"`
 	TicketTypes []string `json:"ticketTypes"`
@@ -182,12 +184,12 @@ func scanTT(row pgx.Row) (TicketTypeView, error) {
 }
 
 const showCols = `s.id::text, s.event_id::text, s.venue_id::text, v.name, s.name, s.starts_at, s.ends_at, s.status::text,
-  s.max_tickets_per_customer, s.rescheduled_from`
+  s.max_tickets_per_customer, s.rescheduled_from, s.seatmap_view_box`
 
 func scanShow(row pgx.Row) (ShowView, error) {
 	var s ShowView
 	err := row.Scan(&s.ID, &s.EventID, &s.VenueID, &s.VenueName, &s.Name, &s.StartsAt, &s.EndsAt, &s.Status,
-		&s.MaxTicketsPerCustomer, &s.RescheduledFrom)
+		&s.MaxTicketsPerCustomer, &s.RescheduledFrom, &s.SeatmapViewBox)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return s, errNotFound
 	}
@@ -242,7 +244,7 @@ func (r *Repo) Event(ctx context.Context, db pgxQ, id string) (EventView, error)
 	if err := trows.Err(); err != nil {
 		return e, err
 	}
-	srows, err := db.Query(ctx, `SELECT ss.show_id::text, coalesce(ss.code, ''), ss.name, ss.color,
+	srows, err := db.Query(ctx, `SELECT ss.show_id::text, coalesce(ss.code, ''), ss.name, ss.color, ss.geometry,
        count(sh.id)::int, count(sh.ticket_type_id)::int,
        coalesce(array_agg(DISTINCT tt.code ORDER BY tt.code) FILTER (WHERE tt.code IS NOT NULL), '{}')
      FROM show_section ss
@@ -250,7 +252,7 @@ func (r *Repo) Event(ctx context.Context, db pgxQ, id string) (EventView, error)
      LEFT JOIN show_seat sh ON sh.show_id = ss.show_id AND sh.section_id = ss.section_id
      LEFT JOIN ticket_type tt ON tt.id = sh.ticket_type_id
      WHERE s.event_id = $1
-     GROUP BY ss.show_id, ss.section_id, ss.code, ss.name, ss.color, ss.sort_order
+     GROUP BY ss.show_id, ss.section_id, ss.code, ss.name, ss.color, ss.geometry, ss.sort_order
      ORDER BY ss.show_id, ss.sort_order, ss.code`, id)
 	if err != nil {
 		return e, err
@@ -259,7 +261,7 @@ func (r *Repo) Event(ctx context.Context, db pgxQ, id string) (EventView, error)
 	for srows.Next() {
 		var showID string
 		var sec ShowSectionView
-		if err := srows.Scan(&showID, &sec.Code, &sec.Name, &sec.Color, &sec.Seats, &sec.Assigned, &sec.TicketTypes); err != nil {
+		if err := srows.Scan(&showID, &sec.Code, &sec.Name, &sec.Color, &sec.Geometry, &sec.Seats, &sec.Assigned, &sec.TicketTypes); err != nil {
 			return e, err
 		}
 		if i, ok := idx[showID]; ok {

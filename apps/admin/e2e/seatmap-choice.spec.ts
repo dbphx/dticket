@@ -58,18 +58,29 @@ test('event: pick a venue with a seat map, preview it, seats made at once, secti
   await expect(sections.locator('tr[data-section="VIP"]')).toContainText('chưa gán');
 
   // two "Chọn ghế" ticket types
-  for (const [code, name, price] of [['VIP', 'Ghế VIP', '1500000'], ['THUONG', 'Ghế thường', '600000']]) {
-    await page.getByLabel('Mã loại vé mới').fill(code!);
+  await expect(page.locator('[data-ready="seats"]')).toHaveAttribute('data-done', 'false');
+  for (const [code, name, price] of [['GHE-VIP', 'Ghế VIP', '1500000'], ['THUONG', 'Ghế thường', '600000']]) {
     await page.getByLabel('Tên loại vé mới').fill(name!);
     await page.getByLabel('Giá loại vé mới').fill(price!);
-    await page.getByLabel('Kiểu vé').selectOption('SEATED');
+    await expect(page.getByLabel('Chọn chỗ trên sơ đồ')).toBeChecked(); // the show has seats: seated by default
+    if (code === 'THUONG') {
+      await page.getByText('Tuỳ chọn thêm').click();
+      await page.getByLabel('Mã loại vé mới').fill(code);
+    }
     await page.getByRole('button', { name: 'Thêm loại vé' }).click();
     await expect(page.locator(`tr[data-ticket-type="${code}"]`)).toBeVisible();
   }
+  await expect(page.locator('tr[data-ticket-type="GHE-VIP"]')).toContainText('Chọn ghế'); // code made from the name
 
-  // tick VIP → VIP; then STD + BC → THUONG
-  for (const c of ['VIP', 'STD', 'BC']) await page.getByLabel(`Chọn khu ${c}`).setChecked(c === 'VIP');
-  await page.getByLabel('Loại vé chọn ghế').selectOption({ label: 'VIP · Ghế VIP' });
+  // pick sections on the map: all start picked (none priced); click STD and BC off → only VIP
+  const map = page.locator('svg.section-map');
+  await expect(map.locator('[data-section]')).toHaveCount(3);
+  await map.locator('[data-section="STD"]').click();
+  await map.locator('[data-section="BC"]').click();
+  await expect(page.getByLabel('Chọn khu STD')).not.toBeChecked(); // the map and the table stay in step
+  await expect(map.locator('[data-section="VIP"]')).toHaveAttribute('aria-pressed', 'true');
+  await expect(map.locator('[data-section="BC"]')).toHaveAttribute('aria-pressed', 'false');
+  await page.getByLabel('Loại vé chọn ghế').selectOption({ label: 'GHE-VIP · Ghế VIP' });
   await page.getByRole('button', { name: 'Gán', exact: true }).click();
   await expect(page.getByRole('status')).toContainText('Đã gán 64 ghế');
   await expect(sections.locator('tr[data-section="VIP"]')).toContainText('64/64');
@@ -81,6 +92,8 @@ test('event: pick a venue with a seat map, preview it, seats made at once, secti
   await expect(page.getByRole('status')).toContainText('Đã gán 208 ghế');
   await expect(sections.locator('tr[data-section="BC"]')).toContainText('THUONG');
   await expect(sections.locator('tr[data-section="STD"]')).toContainText('160/160');
+  await expect(page.locator('[data-ready="seats"]')).toHaveAttribute('data-done', 'true'); // every seat priced
+  await expect(page.locator('svg.section-map [data-section="BC"]')).toHaveAttribute('data-state', 'done');
   expect(refused).toEqual([]);
 });
 

@@ -49,10 +49,18 @@ test('backoffice: create, schedule, price, publish, open the sale; the public pa
   await page.getByLabel('Kết thúc (giờ VN)').fill(vn(7 * 86_400_000 + 3 * 3600_000));
   await page.getByRole('button', { name: 'Thêm suất' }).click();
   await expect(page.getByRole('status')).toContainText('Đã thêm suất diễn');
-  await page.getByLabel('Mã loại vé mới').fill('GA');
+  // the checklist says what is missing before publishing
+  await expect(page.locator('[data-ready="show"]')).toHaveAttribute('data-done', 'true');
+  await expect(page.locator('[data-ready="tickets"]')).toHaveAttribute('data-done', 'false');
   await page.getByLabel('Tên loại vé mới').fill('Vé đứng');
   await page.getByLabel('Giá loại vé mới').fill('500000');
+  await expect(page.getByLabel('Giá loại vé mới')).toHaveValue('500.000'); // grouped while typing
+  await expect(page.getByLabel('Vé đứng / không chọn chỗ')).toBeChecked(); // no seat map at this venue
+  await expect(page.getByLabel('Chọn chỗ trên sơ đồ')).toBeDisabled();
   await page.getByLabel('Sức chứa loại vé mới').fill('200');
+  await page.getByText('Tuỳ chọn thêm').click();
+  await expect(page.getByLabel('Mã loại vé mới')).toHaveValue('VE-DUNG'); // made from the name
+  await page.getByLabel('Mã loại vé mới').fill('GA');
   await page.getByRole('button', { name: 'Thêm loại vé' }).click();
   const row = page.locator('tr[data-ticket-type="GA"]');
   await expect(row).toBeVisible();
