@@ -63,16 +63,17 @@ type Config struct {
 	MoMoSecretKey        string // MOMO_SECRET_KEY
 	MoMoEndpoint         string // MOMO_ENDPOINT (https://test-payment.momo.vn; /v2/gateway/api/… appended)
 
-	// Media (internal/media, 01 §1.6): the object store over the S3 API (MinIO in dev, AWS S3 in production) and
+	// Media (internal/media, 01 §1.6): the object store over the S3 API (SeaweedFS in dev, AWS S3 in production) and
 	// the CDN origin of the stored keys. Incomplete or invalid S3 settings never stop the api: MediaEnabled is
 	// false, MediaDisabledReason says why (logged at startup) and the upload routes answer 503 MEDIA_UNAVAILABLE.
-	S3Endpoint          string // S3_ENDPOINT: api → store, host[:port] (dev minio:9000 in compose, localhost:9000 on the host)
+	S3Endpoint          string // S3_ENDPOINT: api → store, host[:port] (dev s3:8333 in compose, localhost:9000 on the host)
 	S3PublicEndpoint    string // S3_PUBLIC_ENDPOINT: browser → store origin for presigned PUTs (dev http://localhost:9000)
 	S3Region            string // S3_REGION, default us-east-1
 	S3AccessKey         string // S3_ACCESS_KEY
 	S3SecretKey         string // S3_SECRET_KEY
 	S3UseSSL            bool   // S3_USE_SSL (true | false), default false in dev, true elsewhere
-	S3Bucket            string // S3_BUCKET (dev dticket-media-dev)
+	S3Bucket            string // S3_BUCKET: public media, processed objects only (dev dticket-media-dev)
+	S3UploadBucket      string // S3_UPLOAD_BUCKET: private, presigned PUT target for raw uploads (dev dticket-uploads-dev)
 	MediaPublicBaseURL  string // MEDIA_PUBLIC_BASE_URL: CDN origin of media keys (dev http://localhost:8090, the nginx CDN)
 	MediaEnabled        bool
 	MediaDisabledReason string
@@ -303,6 +304,7 @@ func loadAntiBot(c *Config, get func(...string) string) error {
 func loadMedia(c *Config, get func(...string) string) {
 	c.S3Endpoint, c.S3PublicEndpoint = get("S3_ENDPOINT"), strings.TrimRight(get("S3_PUBLIC_ENDPOINT"), "/")
 	c.S3AccessKey, c.S3SecretKey, c.S3Bucket = get("S3_ACCESS_KEY"), get("S3_SECRET_KEY"), get("S3_BUCKET")
+	c.S3UploadBucket = get("S3_UPLOAD_BUCKET")
 	c.S3Region = get("S3_REGION")
 	if c.S3Region == "" {
 		c.S3Region = "us-east-1"
@@ -327,13 +329,18 @@ func loadMedia(c *Config, get func(...string) string) {
 	}
 	var missing []string
 	for _, kv := range [][2]string{{"S3_ENDPOINT", c.S3Endpoint}, {"S3_ACCESS_KEY", c.S3AccessKey}, {"S3_SECRET_KEY", c.S3SecretKey},
-		{"S3_BUCKET", c.S3Bucket}, {"MEDIA_PUBLIC_BASE_URL", c.MediaPublicBaseURL}} {
+		{"S3_BUCKET", c.S3Bucket}, {"S3_UPLOAD_BUCKET", c.S3UploadBucket}, {"MEDIA_PUBLIC_BASE_URL", c.MediaPublicBaseURL}} {
 		if kv[1] == "" {
 			missing = append(missing, kv[0])
 		}
 	}
 	if len(missing) > 0 {
 		disable("not configured: " + strings.Join(missing, ", ") + " unset")
+		return
+	}
+	if c.S3UploadBucket == c.S3Bucket {
+		// the media bucket is anonymously readable (behind the CDN): raw uploads must never land in it
+		disable(fmt.Sprintf("S3_UPLOAD_BUCKET: %q must differ from S3_BUCKET (raw uploads stay private)", c.S3UploadBucket))
 		return
 	}
 	if strings.Contains(c.S3Endpoint, "/") {

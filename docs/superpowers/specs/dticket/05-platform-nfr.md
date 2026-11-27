@@ -129,7 +129,7 @@ Lệnh developer thường dùng:
 | `pgbouncer` | `edoburu/pgbouncer` (≥ 1.21) | 6432 | Giống prod (transaction mode); app local dùng 6432, migration dùng 5432 |
 | `redis-core` | `redis:7` `--maxmemory-policy noeviction` | 6379 | BullMQ, phòng chờ |
 | `redis-cache` | `redis:7` `--maxmemory-policy allkeys-lru` | 6380 | cache, rate limit |
-| `minio` | `minio/minio` | 9000/9001 | S3 (bucket `dticket-assets`, `dticket-private` tạo bởi job `minio-init`) |
+| `s3` | `chrislusf/seaweedfs` (SeaweedFS) | 9000 | S3 (bucket `dticket-media-dev`, `dticket-uploads-dev` tạo bởi job `s3-init`) |
 | `mailpit` | `axllent/mailpit` | 1025 SMTP / 8025 UI | Bắt mọi email |
 | `mock-pay` | build từ `tools/mock-payment-provider` | 4010 | VNPay + MoMo giả lập |
 | `otel-lgtm` (profile `obs`) | `grafana/otel-lgtm` | 3001/4317/4318 | Tuỳ chọn: xem trace/log local |
@@ -331,7 +331,7 @@ Tối ưu sau: Savings Plan Compute (−20–30% Fargate), Reserved cho RDS/Elas
 | Compute | ECS Fargate | Kubernetes managed (hoặc VM + Docker Compose/Nomad) | Chỉ dùng container OCI + env; không Lambda/Step Functions trong đường nghiệp vụ |
 | Postgres | RDS | Managed PostgreSQL 16 của nhà cung cấp hoặc tự vận hành (Patroni) | Không dùng extension chỉ có ở RDS; pooling bằng PgBouncer (P4) |
 | Redis | ElastiCache | Managed Redis/Valkey hoặc tự vận hành Sentinel | Không cluster mode (P5) |
-| Object storage | S3 | Object storage tương thích S3 | Chỉ dùng S3 API chuẩn (MinIO local chứng minh) |
+| Object storage | S3 | Object storage tương thích S3 | Chỉ dùng S3 API chuẩn (SeaweedFS local chứng minh) |
 | CDN/WAF | CloudFront + WAF | CDN trong nước (VNCDN, Viettel CDN) + WAF; hoặc giữ CDN quốc tế chỉ cho asset tĩnh không có PII | Bot Control/Turnstile: Turnstile là SaaS độc lập, giữ được |
 | Email | SES | SMTP của nhà cung cấp trong nước | Bọc sau interface (master §10) |
 | Secrets/KMS | Secrets Manager + KMS | Vault (tự host) hoặc KMS của nhà cung cấp | Code chỉ thấy env + interface `SecretSource`; khoá QR load in-memory (P6) |

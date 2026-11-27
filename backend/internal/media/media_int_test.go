@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -43,7 +44,8 @@ type object struct {
 	ct, cc string
 }
 
-// harness: the admin routes and the media service on a real Postgres and a store (MinIO, or in memory).
+// harness: the admin routes and the media service on a real Postgres and a store (SeaweedFS, or in memory).
+// get / count take a key of either bucket: uploads/… is the upload bucket, media/… the media bucket.
 type harness struct {
 	h     http.Handler
 	pool  *pgxpool.Pool
@@ -67,11 +69,19 @@ func mount(t *testing.T, h *harness, store media.Store) {
 	h.h = r
 }
 
-// startMinio: the real thing (presigned URLs signed for the store's own address).
-func startMinio(t *testing.T) *harness {
-	endpoint, ak, sk := testkit.StartMinio(t)
+// bucketOf: the bucket of a key in the real store.
+func bucketOf(key string) string {
+	if strings.HasPrefix(key, "uploads/") {
+		return testkit.S3UploadBucket
+	}
+	return testkit.S3Bucket
+}
+
+// startS3: the real thing (SeaweedFS; presigned URLs signed for the store's own address).
+func startS3(t *testing.T) *harness {
+	endpoint, ak, sk := testkit.StartS3(t)
 	store, err := media.NewS3Store(media.StoreConfig{Endpoint: endpoint, PublicEndpoint: "http://" + endpoint, AccessKey: ak,
-		SecretKey: sk, Bucket: testkit.MinioBucket})
+		SecretKey: sk, Bucket: testkit.S3Bucket, UploadBucket: testkit.S3UploadBucket})
 	require.NoError(t, err)
 	cl, err := minio.New(endpoint, &minio.Options{Creds: credentials.NewStaticV4(ak, sk, ""), Region: "us-east-1"})
 	require.NoError(t, err)
@@ -90,7 +100,7 @@ func startMinio(t *testing.T) *harness {
 		return res.StatusCode
 	}
 	h.get = func(key string) (object, bool) {
-		o, err := cl.GetObject(bg, testkit.MinioBucket, key, minio.GetObjectOptions{})
+		o, err := cl.GetObject(bg, bucketOf(key), key, minio.GetObjectOptions{})
 		if err != nil {
 			return object{}, false
 		}
@@ -104,7 +114,7 @@ func startMinio(t *testing.T) *harness {
 	}
 	h.count = func(prefix string) int {
 		n := 0
-		for o := range cl.ListObjects(bg, testkit.MinioBucket, minio.ListObjectsOptions{Prefix: prefix, Recursive: true}) {
+		for o := range cl.ListObjects(bg, bucketOf(prefix), minio.ListObjectsOptions{Prefix: prefix, Recursive: true}) {
 			if o.Err == nil {
 				n++
 			}
@@ -114,40 +124,53 @@ func startMinio(t *testing.T) *harness {
 	return h
 }
 
-// memStore is an in-memory Store: the PUT of a presigned URL lands directly (no signature to check).
+// memStore is an in-memory Store: the PUT of a presigned URL lands directly (no signature to check, so a
+// body of another size than the signed one lands too: the job's own size check is what refuses it). objs holds
+// both buckets; the keys do not overlap (uploads/… vs media/…), and the methods only touch their own bucket's prefix.
 type memStore struct {
 	mu   sync.Mutex
 	objs map[string]object
 }
 
-func (s *memStore) PresignPut(_ context.Context, key, ct string, _ int64, _ time.Duration) (string, map[string]string, error) {
+func upload(key string) bool { return strings.HasPrefix(key, "uploads/") }
+
+func (s *memStore) PresignUpload(_ context.Context, key, ct string, _ int64, _ time.Duration) (string, map[string]string, error) {
 	return "mem://" + key, map[string]string{"Content-Type": ct}, nil
 }
-func (s *memStore) Stat(_ context.Context, key string) (int64, error) {
+func (s *memStore) StatUpload(_ context.Context, key string) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	o, ok := s.objs[key]
-	if !ok {
+	if !ok || !upload(key) {
 		return 0, media.ErrNoObject
 	}
 	return int64(len(o.data)), nil
 }
-func (s *memStore) Get(_ context.Context, key string, max int64) ([]byte, error) {
+func (s *memStore) GetUpload(_ context.Context, key string, max int64) ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	o, ok := s.objs[key]
-	if !ok {
+	if !ok || !upload(key) {
 		return nil, media.ErrNoObject
 	}
 	return o.data, nil
 }
-func (s *memStore) Put(_ context.Context, key string, data []byte, ct, cc string) error {
+func (s *memStore) PutMedia(_ context.Context, key string, data []byte, ct, cc string) error {
+	if upload(key) {
+		return errors.New("memStore: PutMedia into the upload bucket")
+	}
+	return s.put(key, data, ct, cc)
+}
+func (s *memStore) put(key string, data []byte, ct, cc string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.objs[key] = object{data: append([]byte(nil), data...), ct: ct, cc: cc}
 	return nil
 }
-func (s *memStore) Delete(_ context.Context, key string) error {
+func (s *memStore) DeleteUpload(_ context.Context, key string) error {
+	if !upload(key) {
+		return errors.New("memStore: DeleteUpload outside the upload bucket")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.objs, key)
@@ -159,7 +182,7 @@ func startMem(t *testing.T) *harness {
 	h := &harness{pool: startPG(t)}
 	mount(t, h, st)
 	h.put = func(t *testing.T, url string, headers map[string]string, body []byte) int {
-		_ = st.Put(bg, strings.TrimPrefix(url, "mem://"), body, headers["Content-Type"], "")
+		_ = st.put(strings.TrimPrefix(url, "mem://"), body, headers["Content-Type"], "")
 		return 200
 	}
 	h.get = func(key string) (object, bool) {
@@ -378,10 +401,10 @@ func rejects(t *testing.T, h *harness) {
 	require.Equal(t, 0, h.count("media/"), "nothing stored")
 }
 
-func TestMediaPresignCompleteProcess(t *testing.T) { flow(t, startMinio(t)) }
+func TestMediaPresignCompleteProcess(t *testing.T) { flow(t, startS3(t)) }
 
 func TestMediaUploadRejects(t *testing.T) {
-	h := startMinio(t)
+	h := startS3(t)
 	rejects(t, h)
 
 	// the signature binds Content-Type and Content-Length: the store refuses anything else
@@ -402,6 +425,27 @@ func TestMediaFlowMemStore(t *testing.T) {
 	rejects(t, startMem(t))
 }
 
+// An upload of another size than the presigned one is refused by the job (MEDIA_INVALID), whatever the store
+// checks: memStore lands any body, like a store that does not enforce the signed Content-Length.
+func TestMediaProcessSizeMismatch(t *testing.T) {
+	h := startMem(t)
+	data := jpegWithExif(t, 400, 300)
+	for _, body := range [][]byte{data[:len(data)-10], append(append([]byte(nil), data...), 0, 0)} {
+		r := h.api("POST", "/v1/admin/media/presign", map[string]any{"mime": "image/jpeg", "bytes": len(data)})
+		require.Equal(t, 201, r.code, r.raw)
+		id := r.body["id"].(string)
+		require.Equal(t, 200, h.put(t, r.body["uploadUrl"].(string), map[string]string{"Content-Type": "image/jpeg"}, body))
+		require.Equal(t, 202, h.api("POST", "/v1/admin/media/"+id+"/complete", nil).code)
+		h.process(t, id)
+		st := h.status(t, id)
+		require.Equal(t, "FAILED", st.body["status"], st.raw)
+		require.Equal(t, "MEDIA_INVALID", st.body["error"])
+		_, ok := h.get(media.UploadKey(id))
+		require.False(t, ok, "the refused upload is deleted")
+	}
+	require.Equal(t, 0, h.count("media/"), "nothing stored")
+}
+
 func TestMediaProcessConcurrent(t *testing.T) {
 	h := startMem(t)
 	id := h.upload(t, "image/jpeg", jpegWithExif(t, 1000, 600))
@@ -420,6 +464,8 @@ func TestMediaExpireAbandoned(t *testing.T) {
 	h := startMem(t)
 	old := h.api("POST", "/v1/admin/media/presign", map[string]any{"mime": "image/jpeg", "bytes": 1000}).body["id"].(string)
 	fresh := h.api("POST", "/v1/admin/media/presign", map[string]any{"mime": "image/jpeg", "bytes": 1000}).body["id"].(string)
+	// the abandoned one did reach the upload bucket (PUT, never completed): the sweep deletes the raw object
+	require.Equal(t, 200, h.put(t, "mem://"+media.UploadKey(old), map[string]string{"Content-Type": "image/jpeg"}, []byte("x")))
 	ready := h.upload(t, "image/jpeg", jpegWithExif(t, 400, 300))
 	h.process(t, ready)
 	_, err := h.pool.Exec(bg, `UPDATE media_asset SET created_at = now() - interval '25 hours' WHERE id = ANY($1::uuid[])`,
@@ -431,6 +477,8 @@ func TestMediaExpireAbandoned(t *testing.T) {
 	r := h.status(t, old)
 	require.Equal(t, "FAILED", r.body["status"])
 	require.Equal(t, "MEDIA_ABANDONED", r.body["error"])
+	_, ok := h.get(media.UploadKey(old))
+	require.False(t, ok, "the abandoned raw upload is deleted")
 	require.Equal(t, "PENDING", h.status(t, fresh).body["status"])
 	require.Equal(t, "READY", h.status(t, ready).body["status"])
 	n, err = h.svc.ExpireAbandoned(bg)

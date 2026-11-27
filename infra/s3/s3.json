@@ -1,0 +1,13 @@
+{
+  "identities": [
+    {
+      "name": "dticket",
+      "credentials": [{ "accessKey": "dticket", "secretKey": "dticket-dev-secret" }],
+      "actions": ["Admin", "Read", "List", "Tagging", "Write"]
+    },
+    {
+      "name": "anonymous",
+      "actions": ["Read:dticket-media-dev"]
+    }
+  ]
+}

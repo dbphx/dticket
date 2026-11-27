@@ -7,8 +7,8 @@ INSERT INTO venue (id, name, province_code) VALUES
   ('01900000-0000-7000-8000-000000000002', 'Nhà thi đấu Phú Thọ', '79')
 ON CONFLICT DO NOTHING;
 
--- Covers (01 §1.3: a published event has one): placeholders in infra/minio/seed, uploaded to the dev bucket by
--- the minio-init service (infra/minio/init.sh) under the same keys, as media.process would have stored them.
+-- Covers (01 §1.3: a published event has one): placeholders in infra/s3/seed, uploaded to the dev media bucket by
+-- the s3-init service (infra/s3/init.sh) under the same keys, as media.process would have stored them.
 INSERT INTO media_asset (id, s3_key, mime, bytes, width, height, variants, status, created_by)
 SELECT m.id::uuid, 'media/2026/01/' || m.id || '.jpg', 'image/jpeg', 16000, 960, 540,
        jsonb_build_object('orig', 'media/2026/01/' || m.id || '.jpg', 'w480', 'media/2026/01/' || m.id || '_w480.jpg',

@@ -196,7 +196,8 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	var store media.Store
 	if cfg.MediaEnabled {
 		s3, err := media.NewS3Store(media.StoreConfig{Endpoint: cfg.S3Endpoint, PublicEndpoint: cfg.S3PublicEndpoint,
-			Region: cfg.S3Region, AccessKey: cfg.S3AccessKey, SecretKey: cfg.S3SecretKey, UseSSL: cfg.S3UseSSL, Bucket: cfg.S3Bucket})
+			Region: cfg.S3Region, AccessKey: cfg.S3AccessKey, SecretKey: cfg.S3SecretKey, UseSSL: cfg.S3UseSSL, Bucket: cfg.S3Bucket,
+			UploadBucket: cfg.S3UploadBucket})
 		if err != nil {
 			log.Error("media disabled", "reason", err.Error())
 		} else {

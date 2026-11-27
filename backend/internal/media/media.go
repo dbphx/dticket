@@ -1,12 +1,14 @@
 // Package media is the cover image flow (01 §1.6): presigned PUT straight to the object store, then the
 // media.process job checks and re-encodes the upload into immutable keys served by the CDN.
 //
-//	POST /v1/admin/media/presign {mime, bytes} → media_asset PENDING + presigned PUT to uploads/{id} (5 min,
-//	     Content-Type and Content-Length signed)
-//	browser PUT → uploads/{id}
+//	POST /v1/admin/media/presign {mime, bytes} → media_asset PENDING + presigned PUT to uploads/{id} in the
+//	     upload bucket (S3_UPLOAD_BUCKET, private; 5 min, Content-Type and Content-Length signed)
+//	browser PUT → upload bucket uploads/{id}
 //	POST /v1/admin/media/{id}/complete → job media.process (dedupe "media:"+id) → 202
-//	media.process: stat, download, sniff, decode, re-encode orig + w480/w960/w1600 to media/{yyyy}/{mm}/…,
-//	     READY (or FAILED with MEDIA_INVALID | MEDIA_TOO_LARGE | MEDIA_TYPE), uploads/{id} deleted
+//	media.process: stat (size must be the presigned one), download, sniff, decode, re-encode orig +
+//	     w480/w960/w1600 to media/{yyyy}/{mm}/… in the media bucket (S3_BUCKET, read by the CDN), READY (or FAILED
+//	     with MEDIA_INVALID | MEDIA_TOO_LARGE | MEDIA_TYPE), the raw upload deleted
+//	media.abandoned (hourly): PENDING > 24 h → FAILED MEDIA_ABANDONED, raw upload deleted (no store lifecycle rule needed)
 //
 // The HTTP routes are catalogadmin's (staff auth, JSON); this package is the service behind them, the job,
 // and the public URL of a variant set (MEDIA_PUBLIC_BASE_URL: the nginx CDN in dev, CloudFront in production).
@@ -93,18 +95,32 @@ func (s *Service) Register(r *jobs.Runner) {
 }
 
 // AbandonedAfter: a PENDING asset older than this was never uploaded or completed (the presigned URL lasts 5
-// minutes; the bucket drops uploads/ after a day).
+// minutes).
 const AbandonedAfter = 24 * time.Hour
 
 // CodeAbandoned is media_asset.error of an upload that never finished.
 const CodeAbandoned = "MEDIA_ABANDONED"
 
-// ExpireAbandoned marks PENDING assets older than AbandonedAfter FAILED (MEDIA_ABANDONED); idempotent.
+// ExpireAbandoned marks PENDING assets older than AbandonedAfter FAILED (MEDIA_ABANDONED) and deletes their raw
+// uploads (best effort, logged: the store needs no lifecycle rule); idempotent. A raw upload whose delete failed
+// is not retried by a later sweep (the row is no longer PENDING); the log line names it.
 func (s *Service) ExpireAbandoned(ctx context.Context) (int64, error) {
-	tag, err := s.pool.Exec(ctx, `UPDATE media_asset SET status = 'FAILED', error = $1, updated_at = now()
-      WHERE status = 'PENDING' AND created_at < now() - $2::interval`, CodeAbandoned,
+	rows, err := s.pool.Query(ctx, `UPDATE media_asset SET status = 'FAILED', error = $1, updated_at = now()
+      WHERE status = 'PENDING' AND created_at < now() - $2::interval RETURNING id::text`, CodeAbandoned,
 		fmt.Sprintf("%d seconds", int(AbandonedAfter.Seconds())))
-	return tag.RowsAffected(), err
+	if err != nil {
+		return 0, err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return 0, err
+	}
+	for _, id := range ids {
+		if err := s.store.DeleteUpload(ctx, UploadKey(id)); err != nil {
+			s.log.Warn("media.abandoned: raw upload not deleted", "id", id, "key", UploadKey(id), "err", err)
+		}
+	}
+	return int64(len(ids)), nil
 }
 
 // PresignResult is the answer of POST /v1/admin/media/presign.
@@ -115,7 +131,8 @@ type PresignResult struct {
 	ExpiresAt time.Time         `json:"expiresAt"`
 }
 
-// UploadKey is where the browser PUTs the file (expired by the bucket's lifecycle rule after 1 day).
+// UploadKey is where the browser PUTs the file, in the upload bucket (deleted by media.process, or by
+// media.abandoned when it never completes).
 func UploadKey(id string) string { return "uploads/" + id }
 
 // keys of one asset: media/{yyyy}/{mm}/{id}.{ext} and media/{yyyy}/{mm}/{id}_w{N}.jpg
@@ -143,7 +160,7 @@ func (s *Service) Presign(ctx context.Context, staff, mime string, size int64) (
 	}
 	id := uuid.Must(uuid.NewV7()).String()
 	now := s.now()
-	u, headers, err := s.store.PresignPut(ctx, UploadKey(id), mime, size, PresignTTL)
+	u, headers, err := s.store.PresignUpload(ctx, UploadKey(id), mime, size, PresignTTL)
 	if err != nil {
 		return PresignResult{}, fmt.Errorf("presign: %w", err)
 	}
@@ -164,7 +181,7 @@ func (s *Service) Complete(ctx context.Context, id string) (string, error) {
 	if err != nil || status != "PENDING" {
 		return status, err
 	}
-	if _, err := s.store.Stat(ctx, UploadKey(id)); errors.Is(err, ErrNoObject) {
+	if _, err := s.store.StatUpload(ctx, UploadKey(id)); errors.Is(err, ErrNoObject) {
 		return "", ErrNotUploaded
 	} else if err != nil {
 		return "", fmt.Errorf("stat upload: %w", err)
@@ -274,7 +291,9 @@ func (s *Service) Process(ctx context.Context, payload json.RawMessage) error {
 		return nil
 	}
 	var status, mime, key string
-	err := s.pool.QueryRow(ctx, `SELECT status, mime, s3_key FROM media_asset WHERE id = $1`, p.ID).Scan(&status, &mime, &key)
+	var signed int64
+	err := s.pool.QueryRow(ctx, `SELECT status, mime, s3_key, bytes FROM media_asset WHERE id = $1`, p.ID).
+		Scan(&status, &mime, &key, &signed)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -285,7 +304,7 @@ func (s *Service) Process(ctx context.Context, payload json.RawMessage) error {
 		return nil
 	}
 	up := UploadKey(p.ID)
-	out, code, err := s.fetchAndProcess(ctx, up, mime)
+	out, code, err := s.fetchAndProcess(ctx, up, mime, signed)
 	if err != nil {
 		if done, serr := s.finished(ctx, p.ID); serr == nil && done {
 			return nil // a concurrent run finished it (and deleted the upload)
@@ -298,19 +317,19 @@ func (s *Service) Process(ctx context.Context, payload json.RawMessage) error {
 			return err
 		}
 		s.log.Info("media refused", "id", p.ID, "code", code)
-		return s.store.Delete(ctx, up)
+		return s.store.DeleteUpload(ctx, up)
 	}
 	variants := map[string]string{"orig": key}
 	ct := "image/jpeg"
 	if out.ext == "png" {
 		ct = "image/png"
 	}
-	if err := s.store.Put(ctx, key, out.orig, ct, CacheControl); err != nil {
+	if err := s.store.PutMedia(ctx, key, out.orig, ct, CacheControl); err != nil {
 		return fmt.Errorf("put %s: %w", key, err)
 	}
 	for w, b := range out.variants {
 		vk := variantKey(key, w)
-		if err := s.store.Put(ctx, vk, b, "image/jpeg", CacheControl); err != nil {
+		if err := s.store.PutMedia(ctx, vk, b, "image/jpeg", CacheControl); err != nil {
 			return fmt.Errorf("put %s: %w", vk, err)
 		}
 		variants[fmt.Sprintf("w%d", w)] = vk
@@ -320,12 +339,14 @@ func (s *Service) Process(ctx context.Context, payload json.RawMessage) error {
         updated_at = now() WHERE id = $1 AND status = 'PENDING'`, p.ID, string(vj), out.width, out.height); err != nil {
 		return err
 	}
-	return s.store.Delete(ctx, up)
+	return s.store.DeleteUpload(ctx, up)
 }
 
-// fetchAndProcess: a refusal is a code, an infrastructure failure an error.
-func (s *Service) fetchAndProcess(ctx context.Context, up, mime string) (*processed, string, error) {
-	size, err := s.store.Stat(ctx, up)
+// fetchAndProcess: a refusal is a code, an infrastructure failure an error. The upload must be exactly the
+// presigned size: the signature binds Content-Length on S3 and SeaweedFS, and this keeps the guarantee on a
+// store that would not check it.
+func (s *Service) fetchAndProcess(ctx context.Context, up, mime string, signed int64) (*processed, string, error) {
+	size, err := s.store.StatUpload(ctx, up)
 	if errors.Is(err, ErrNoObject) {
 		return nil, CodeInvalid, nil
 	}
@@ -335,7 +356,10 @@ func (s *Service) fetchAndProcess(ctx context.Context, up, mime string) (*proces
 	if size > MaxBytes {
 		return nil, CodeTooLarge, nil
 	}
-	data, err := s.store.Get(ctx, up, MaxBytes)
+	if size != signed {
+		return nil, CodeInvalid, nil
+	}
+	data, err := s.store.GetUpload(ctx, up, MaxBytes)
 	if errors.Is(err, errTooLarge) {
 		return nil, CodeTooLarge, nil
 	}

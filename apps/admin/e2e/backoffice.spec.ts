@@ -2,11 +2,11 @@ import { fileURLToPath } from 'node:url';
 import { expect, test } from '@playwright/test';
 
 // Backoffice event management (apps/admin, api /v1/admin/*): a staff member creates an event, a show and a
-// GA ticket type, uploads a cover (presigned PUT to MinIO, processed, served by the CDN :8090), publishes it and
+// GA ticket type, uploads a cover (presigned PUT to the object store's upload bucket, processed, served by the CDN :8090), publishes it and
 // opens the sale; the buyer site lists it with the price. Then the link (slug) changes: the list shows the
 // thumbnail, and the old public URL lands on the new one (301). Titles are user input: the public page must show
-// them as text. Needs the media services (minio, minio-init, cdn) of docker-compose.yml.
-const COVER = fileURLToPath(new URL('../../../infra/minio/seed/media/2026/01/01900000-0000-7000-8000-000000000031.jpg', import.meta.url));
+// them as text. Needs the media services (s3, s3-init, cdn) of docker-compose.yml.
+const COVER = fileURLToPath(new URL('../../../infra/s3/seed/media/2026/01/01900000-0000-7000-8000-000000000031.jpg', import.meta.url));
 const p2 = (n: number) => String(n).padStart(2, '0');
 /** A datetime-local value in Vietnam time, `ms` from now. */
 function vn(ms: number): string {

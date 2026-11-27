@@ -3,7 +3,7 @@
 #   pnpm full:up   everything in containers: `docker compose -p dticket-full --profile full up -d --build --wait`
 #              (own project name: own containers and volumes, so `down -v` never touches the dev data).
 #              Same host ports as `pnpm dev` (:8080, :5432, :6379, :3000, :4020, :9000, :8090): never both at once.
-# Both run the media store (minio, minio-init) and its fake CDN (cdn): cover images, 01 §1.6.
+# Both run the media store (s3, s3-init) and its fake CDN (cdn): cover images, 01 §1.6.
 services:
   postgres:
     image: postgres:16-alpine
@@ -27,32 +27,54 @@ services:
       timeout: 3s
       retries: 30
   # ---- media (01 §1.6): object store over the S3 API + a fake CDN; production is S3 + CloudFront (OAC) ----
-  # The upstream minio/minio and minio/mc images are no longer published. Override with MINIO_IMAGE / MC_IMAGE
-  # (.env); the defaults here are pgsty/minio and pgsty/mc, the maintained builds of the same (AGPL) source with
-  # the same CLI and environment. The MinIO default is also backend/internal/testkit defaultMinioImage (tests read
-  # MINIO_IMAGE too): change both together.
-  minio:
-    image: ${MINIO_IMAGE:-pgsty/minio:RELEASE.2026-08-04T00-00-00Z}
-    command: ["server", "/data", "--console-address", ":9001"]
-    environment:
-      MINIO_ROOT_USER: dticket
-      MINIO_ROOT_PASSWORD: dticket-dev-secret
-      # the browser PUTs presigned uploads straight here from the backoffice origin (:8081)
-      MINIO_API_CORS_ALLOW_ORIGIN: http://localhost:8081
-    # loopback only: :9000 S3 API (presigned PUTs from the browser), :9001 console
-    ports: ["127.0.0.1:9000:9000", "127.0.0.1:9001:9001"]
-    volumes: ["minio:/data"]
-  minio-init: # one-shot: bucket, anonymous read on media/ only, uploads/ expiry, seed covers (infra/minio/init.sh)
-    image: ${MC_IMAGE:-pgsty/mc:RELEASE.2026-10-26T00-00-00Z}
+  # SeaweedFS (Apache-2.0; master, volume, filer and S3 gateway in one process). Override the image with S3_IMAGE
+  # (.env); the same default is backend/internal/testkit defaultS3Image (the Go tests read S3_IMAGE too): change
+  # both together. Two buckets (infra/s3/init.sh): dticket-uploads-dev (private, presigned PUT target, CORS for the
+  # backoffice origin) and dticket-media-dev (processed objects; anonymous read only, infra/s3/s3.json).
+  s3:
+    image: &s3-image ${S3_IMAGE:-chrislusf/seaweedfs:3.97@sha256:bb05d66d2963b1cc48073190781c3dd29e2c4c88a2ae2986bf58e38c86d89c6e}
+    # not the image's entrypoint script: it preallocates 1 GB per volume. Everything talks to it over the S3 port
+    # (8333), so the internal addresses stay on the container's loopback.
+    entrypoint: ["weed"]
+    command:
+      - -logtostderr=true
+      - server
+      - -dir=/data
+      - -ip=127.0.0.1
+      - -ip.bind=0.0.0.0
+      - -volume.max=0
+      - -master.volumeSizeLimitMB=64
+      - -s3
+      - -s3.config=/etc/seaweedfs/s3.json
+      # fallback CORS of buckets without their own rule; the upload bucket's PUT rule is set by s3-init
+      - -s3.allowedOrigins=http://localhost:8081
+    # loopback only: :9000 is the S3 API (presigned PUTs from the browser)
+    ports: ["127.0.0.1:9000:8333"]
+    volumes:
+      - s3:/data
+      - ./infra/s3/s3.json:/etc/seaweedfs/s3.json:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8333/"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+      start_period: 30s
+  s3-init: # one-shot: both buckets, the upload bucket's CORS, seed covers (infra/s3/init.sh; plain S3 API calls)
+    image: *s3-image
     entrypoint: ["/bin/sh", "/init.sh"]
     environment:
-      MINIO_ROOT_USER: dticket
-      MINIO_ROOT_PASSWORD: dticket-dev-secret
+      S3_HOST: s3
+      S3_PORT: "8333"
+      S3_ACCESS_KEY: dticket
+      S3_SECRET_KEY: dticket-dev-secret
       S3_BUCKET: dticket-media-dev
+      S3_UPLOAD_BUCKET: dticket-uploads-dev
+      CORS_ORIGIN: http://localhost:8081
     volumes:
-      - ./infra/minio/init.sh:/init.sh:ro
-      - ./infra/minio/seed:/seed:ro
-    depends_on: [minio]
+      - ./infra/s3/init.sh:/init.sh:ro
+      - ./infra/s3/seed:/seed:ro
+    depends_on:
+      s3: { condition: service_healthy }
   cdn: # fake CDN (infra/cdn/nginx.conf): MEDIA_PUBLIC_BASE_URL=http://localhost:8090
     image: nginx:1.27-alpine
     ports: ["127.0.0.1:8090:80"]
@@ -63,7 +85,7 @@ services:
       timeout: 3s
       retries: 30
     depends_on:
-      minio-init: { condition: service_completed_successfully }
+      s3-init: { condition: service_completed_successfully }
 
   # `pnpm dev` edge: nginx with the host's Go processes behind it (profile dev: the `full` profile has its own)
   nginx:
@@ -160,12 +182,13 @@ services:
       OTP_MODE: log
       TRUST_PROXY_HOPS: "1" # behind the web nginx
       CHECKOUT_TURNSTILE: "off" # 07 §8.1: refused outside development / test; enforce once the web checkout sends a token
-      # media (01 §1.6): the api talks to minio:9000; the browser PUTs to localhost:9000; covers on the fake CDN
-      S3_ENDPOINT: minio:9000
+      # media (01 §1.6): the api talks to s3:8333; the browser PUTs to localhost:9000; covers on the fake CDN
+      S3_ENDPOINT: s3:8333
       S3_PUBLIC_ENDPOINT: http://localhost:9000
       S3_ACCESS_KEY: dticket
       S3_SECRET_KEY: dticket-dev-secret
       S3_BUCKET: dticket-media-dev
+      S3_UPLOAD_BUCKET: dticket-uploads-dev
       MEDIA_PUBLIC_BASE_URL: http://localhost:8090
     volumes: ["keys:/keys:ro"]
     healthcheck:
@@ -175,7 +198,7 @@ services:
       retries: 30
     depends_on:
       <<: *after-setup
-      minio-init: { condition: service_completed_successfully }
+      s3-init: { condition: service_completed_successfully }
   web: # the edge: nginx with both Vite apps baked in (apps/web/Dockerfile) and infra/compose/nginx.conf
     profiles: ["full"]
     build: { context: ., dockerfile: apps/web/Dockerfile }
@@ -195,4 +218,4 @@ services:
 
 volumes:
   keys:
-  minio:
+  s3:
