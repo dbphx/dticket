@@ -1,0 +1,195 @@
+{
+ "format": "seatmap/v1",
+ "viewBox": [
+  0,
+  0,
+  1000,
+  780
+ ],
+ "sections": [
+  {
+   "code": "VIP",
+   "name": "Khu VIP",
+   "priority": 0,
+   "sortOrder": 0,
+   "geometry": "M150 110H850V290H150Z",
+   "color": "#d4a017",
+   "rows": [
+    {
+     "label": "A",
+     "count": 16,
+     "start": 1,
+     "x": 180,
+     "y": 140,
+     "dx": 40,
+     "aisleAfter": [
+      "8"
+     ]
+    },
+    {
+     "label": "B",
+     "count": 16,
+     "start": 1,
+     "x": 180,
+     "y": 180,
+     "dx": 40,
+     "aisleAfter": [
+      "8"
+     ]
+    },
+    {
+     "label": "C",
+     "count": 16,
+     "start": 1,
+     "x": 180,
+     "y": 220,
+     "dx": 40,
+     "aisleAfter": [
+      "8"
+     ]
+    },
+    {
+     "label": "D",
+     "count": 16,
+     "start": 1,
+     "x": 180,
+     "y": 260,
+     "dx": 40,
+     "aisleAfter": [
+      "8"
+     ]
+    }
+   ]
+  },
+  {
+   "code": "STD",
+   "name": "Khu Thường",
+   "priority": 10,
+   "sortOrder": 1,
+   "geometry": "M70 310H930V650H70Z",
+   "color": "#2f7d6d",
+   "rows": [
+    {
+     "label": "E",
+     "count": 20,
+     "start": 1,
+     "x": 100,
+     "y": 340,
+     "dx": 40,
+     "aisleAfter": [
+      "10"
+     ]
+    },
+    {
+     "label": "F",
+     "count": 20,
+     "start": 1,
+     "x": 100,
+     "y": 380,
+     "dx": 40,
+     "aisleAfter": [
+      "10"
+     ]
+    },
+    {
+     "label": "G",
+     "count": 20,
+     "start": 1,
+     "x": 100,
+     "y": 420,
+     "dx": 40,
+     "aisleAfter": [
+      "10"
+     ]
+    },
+    {
+     "label": "H",
+     "count": 20,
+     "start": 1,
+     "x": 100,
+     "y": 460,
+     "dx": 40,
+     "aisleAfter": [
+      "10"
+     ]
+    },
+    {
+     "label": "I",
+     "count": 20,
+     "start": 1,
+     "x": 100,
+     "y": 500,
+     "dx": 40,
+     "aisleAfter": [
+      "10"
+     ]
+    },
+    {
+     "label": "J",
+     "count": 20,
+     "start": 1,
+     "x": 100,
+     "y": 540,
+     "dx": 40,
+     "aisleAfter": [
+      "10"
+     ]
+    },
+    {
+     "label": "K",
+     "count": 20,
+     "start": 1,
+     "x": 100,
+     "y": 580,
+     "dx": 40,
+     "aisleAfter": [
+      "10"
+     ]
+    },
+    {
+     "label": "L",
+     "count": 20,
+     "start": 1,
+     "x": 100,
+     "y": 620,
+     "dx": 40,
+     "aisleAfter": [
+      "10"
+     ]
+    }
+   ]
+  },
+  {
+   "code": "BC",
+   "name": "Ban công",
+   "priority": 20,
+   "sortOrder": 2,
+   "geometry": "M60 670H940V770H60Z",
+   "color": "#6b7fd7",
+   "rows": [
+    {
+     "label": "M",
+     "count": 24,
+     "start": 1,
+     "x": 68,
+     "y": 700,
+     "dx": 36,
+     "aisleAfter": [
+      "12"
+     ]
+    },
+    {
+     "label": "N",
+     "count": 24,
+     "start": 1,
+     "x": 68,
+     "y": 740,
+     "dx": 36,
+     "aisleAfter": [
+      "12"
+     ]
+    }
+   ]
+  }
+ ]
+}

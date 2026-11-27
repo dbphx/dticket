@@ -4,7 +4,9 @@ INSERT INTO category (id, name) VALUES
 ON CONFLICT DO NOTHING;
 
 INSERT INTO venue (id, name, province_code) VALUES
-  ('01900000-0000-7000-8000-000000000002', 'Nhà thi đấu Phú Thọ', '79')
+  ('01900000-0000-7000-8000-000000000002', 'Nhà thi đấu Phú Thọ', '79'),
+  -- seated venue: its seat map and event come from `pnpm dev:seed-seated` (tools/dev/seatmaps/nha-hat-hoa-binh.json)
+  ('01900000-0000-7000-8000-000000000003', 'Nhà hát Hoà Bình', '79')
 ON CONFLICT DO NOTHING;
 
 -- Covers (01 §1.3: a published event has one): placeholders in infra/s3/seed, uploaded to the dev media bucket by
