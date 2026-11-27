@@ -144,12 +144,19 @@ test('SEC-03 forged admission (bad signature, wrong key, wrong aud/iss/alg, expi
     ['oversized (6 KB)', `${a.admission}${'A'.repeat(6_000)}`, 'ADMISSION_INVALID'],
     ['real key, expired 60 s ago', await signAdmission({ ...payload, iat: now - 1000, nbf: now - 1000, exp: now - 60 }), 'ADMISSION_EXPIRED'],
   ];
-  for (const [what, tok, code] of cases) expectErr(await order(a.token, tok), 403, code, what);
+  // 19 order POSTs from one customer: past the per-customer limit (07 §8.1, 10/min, checked before the guard),
+  // which is not what this case is about; clear its bucket before each one (as SEC-06 does)
+  for (const [what, tok, code] of cases) {
+    await redisDelPattern(`rl:order.create:${a.cid}`);
+    expectErr(await order(a.token, tok), 403, code, what);
+  }
+  await redisDelPattern(`rl:order.create:${a.cid}`);
   const none = await order(a.token, null);
   expectErr(none, 403, 'ADMISSION_REQUIRED', 'no admission');
   expect(String(none.body.error.details.queueUrl)).toMatch(/^\/waiting\?return=/);
 
   expect(await entryField(a.cid, 'holdsUsed')).toBe('0'); // no forged attempt burned budget
+  await redisDelPattern(`rl:order.create:${a.cid}`);
   expect((await order(a.token, a.admission)).status).toBe(201); // the real admission works
   expect(await entryField(a.cid, 'holdsUsed')).toBe('1');
 });
@@ -976,13 +983,19 @@ test('SEC-19a injection hygiene (OTP destination, event slug, admin ids): 4xx, n
       expect([400, 404], `admin GET ${p.slice(0, 30)}${sfx} → ${r.status} ${r.text.slice(0, 100)}`).toContain(r.status);
     }
   }
+  expect(await counts()).toEqual(before); // nothing above wrote a row
+  // openSession adds a session and its probe buyer (POST /dev/token upserts the customer row the checkout needs):
+  // take the counts again after it, so the admin calls below are checked to write nothing either
   const s = await openSession();
+  const mid = (await counts())!;
+  expect(mid[0]).toBe(before[0]);
   for (const body of [{ customerIds: ["' OR 1=1--"], reason: 'x' }, { customerIds: 'x', reason: 'x' }, { customerIds: [randomUUID()], reason: 'r'.repeat(10_000) }]) {
     const r = await admin('POST', `/${s.id}/revoke`, body);
     expect(r.status, JSON.stringify(body).slice(0, 60)).toBeLessThan(500);
   }
   expect((await admin('GET', `/${s.id}/flags?rule=${encodeURIComponent("' OR '1'='1")}`)).status).toBeLessThan(500);
-  expect(await counts()).toEqual(before.map((v, i) => (i === 2 ? String(Number(v) + 1) : v)));
+  expect(mid[2]).toBe(String(Number(before[2]) + 1)); // the one session openSession made
+  expect(await counts()).toEqual(mid);
 });
 
 test('SEC-19b X-Device-Hash: SQL-ish, oversized and invalid UTF-8 values → no 500, stored literally, the ticket batch is not poisoned', async () => {
