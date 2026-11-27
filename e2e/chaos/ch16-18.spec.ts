@@ -27,16 +27,17 @@ test.afterEach(async () => {
  * 5xx, 409 IDEMPOTENCY_IN_PROGRESS; same key) and the per-customer rate limit (429, after Retry-After; it is
  * checked before the idempotency lookup, so the same key is fine there too).
  */
+const rateLimited = (a: ApiAnswer) => a.status === 429 && a.code === 'RATE_LIMITED';
 const retriable = (a: ApiAnswer) => a.status === 0 || a.status >= 500 || (a.status === 409 && a.code === 'IDEMPOTENCY_IN_PROGRESS')
-  || (a.status === 429 && a.code === 'RATE_LIMITED');
+  || rateLimited(a);
 
 /** POST /v1/me/orders with one key until a definitive answer (or `deadlineMs`). */
-async function orderUntilAnswered(b: BuyerApi, body: unknown, key: string, deadlineMs: number): Promise<{ last: ApiAnswer<{ orderId: string; status: string }>; tries: number }> {
+async function orderUntilAnswered(b: BuyerApi, body: unknown, key: string, deadlineMs: number, again: (a: ApiAnswer) => boolean = retriable): Promise<{ last: ApiAnswer<{ orderId: string; status: string }>; tries: number }> {
   let tries = 0;
   for (;;) {
     tries++;
     const last = await b.order(body, key);
-    if (!retriable(last) || Date.now() > deadlineMs) return { last, tries };
+    if (!again(last) || Date.now() > deadlineMs) return { last, tries };
     await sleep(last.retryAfter ? last.retryAfter * 1000 : 300 + Math.random() * 400);
   }
 }
@@ -75,8 +76,8 @@ test('CH-16 api killed between create and response: the retry with the same key 
     if (firstAnswers[i]!.status === 201) expect(f.last.body.orderId).toBe(firstAnswers[i]!.body.orderId);
     // the same key again replays the same order. The retries above (409 IDEMPOTENCY_IN_PROGRESS for up to the
     // 30 s lease of the killed request's key) may have spent this customer's order bucket (07 §8.1, 10/min,
-    // checked before the idempotency lookup): a 429 is waited out like the client does, never a new order
-    const again = await orderUntilAnswered(buyers[i]!, body, keys[i]!, Date.now() + 90_000);
+    // checked before the idempotency lookup): only a 429 RATE_LIMITED is waited out (Retry-After), like the client does; a 5xx, network error or IN_PROGRESS on the replay fails the test
+    const again = await orderUntilAnswered(buyers[i]!, body, keys[i]!, Date.now() + 90_000, rateLimited);
     expect(again.last.status, `buyer ${i} replay: ${JSON.stringify(again.last.body)}`).toBe(201);
     expect(again.last.body.orderId).toBe(f.last.body.orderId);
   }
