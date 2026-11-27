@@ -299,15 +299,27 @@ const adminLockTimeout = "5s"
 
 // lockEvent: SELECT … FOR UPDATE of the event (serialises admin writes of one event). It first sets the tx's
 // lock_timeout (adminLockTimeout) for this and every later lock of the tx (show, ticket type, buckets, seats).
+// lock_timeout is per lock wait: an admin write queued behind another one first waits for that one's tuple
+// lock, then (once it gets it) again for the buyers, so N queued admin writes could wait up to N × 5 s. The
+// event lock statement therefore also runs under statement_timeout = adminLockTimeout (57014 is the same 503),
+// and the tx's previous statement_timeout is put back right after it.
 func lockEvent(ctx context.Context, t pgx.Tx, id string) (status string, err error) {
-	if _, err = t.Exec(ctx, `SET LOCAL lock_timeout = '`+adminLockTimeout+`'`); err != nil {
+	var prev string
+	if err = t.QueryRow(ctx, `SELECT current_setting('statement_timeout'), set_config('lock_timeout', $1, true),
+       set_config('statement_timeout', $1, true)`, adminLockTimeout).Scan(&prev, new(string), new(string)); err != nil {
 		return "", err
 	}
 	err = t.QueryRow(ctx, `SELECT status::text FROM event WHERE id = $1 FOR UPDATE`, id).Scan(&status)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", errNotFound
 	}
-	return status, err
+	if err != nil {
+		return "", err
+	}
+	if _, err = t.Exec(ctx, `SELECT set_config('statement_timeout', $1, true)`, prev); err != nil {
+		return "", err
+	}
+	return status, nil
 }
 
 // syncEventDates keeps first_show_at / last_show_ends_at / province_code in line with the scheduled shows.

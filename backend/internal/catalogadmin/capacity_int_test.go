@@ -254,3 +254,40 @@ func TestAdminLockTimeoutBusy(t *testing.T) {
 	require.Equal(t, 200, e.api("PATCH", "/v1/admin/ticket-types/"+tt, map[string]any{"status": "PAUSED"}).code)
 	require.Equal(t, 200, e.api("POST", "/v1/admin/shows/"+showID+"/cancel", map[string]any{"reason": "mưa bão"}).code)
 }
+
+// The 5 s bound holds for an admin write queued behind another admin write, not only behind the buyer.
+// Postgres' lock_timeout is per lock wait: B first waits for A's tuple lock, gets it when A times out, then
+// waits again for the buyer; with lock_timeout alone B answered after ~9 s (seen in a loaded `make test-int`).
+func TestAdminLockWaitBoundedBehindAdmin(t *testing.T) {
+	e := startEnv(t)
+	showID, tt := e.seedGA(t, 40, 1)
+	share, err := e.pool.Begin(bg)
+	require.NoError(t, err)
+	defer func() { _ = share.Rollback(bg) }()
+	_, err = catalog.LockForSale(bg, share, showID)
+	require.NoError(t, err)
+
+	var a, b resp
+	var tookB time.Duration
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		a = e.api("PATCH", "/v1/admin/ticket-types/"+tt, map[string]any{"status": "PAUSED"})
+	}()
+	go func() {
+		defer wg.Done()
+		time.Sleep(time.Second) // A is the first waiter (it holds the tuple lock)
+		t0 := time.Now()
+		b = e.api("PATCH", "/v1/admin/ticket-types/"+tt, map[string]any{"capacity": 50})
+		tookB = time.Since(t0)
+	}()
+	wg.Wait()
+	for _, r := range []resp{a, b} {
+		require.Equal(t, 503, r.code, r.raw)
+		require.Equal(t, "ADMIN_BUSY_RETRY", r.errCode())
+	}
+	require.Less(t, tookB, 6500*time.Millisecond, "B waited %s", tookB)
+	require.NoError(t, share.Rollback(bg))
+	require.Equal(t, 200, e.api("PATCH", "/v1/admin/ticket-types/"+tt, map[string]any{"capacity": 50}).code, "the event lock is free again")
+}
