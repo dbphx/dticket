@@ -61,6 +61,7 @@ type Module struct {
 	tp       proxyaddr.TrustProxy
 	now      func() time.Time
 	lim      *limiter
+	auth     func(http.Handler) http.Handler // BuyerAuth for /v1/me (WithAuth)
 }
 
 var _ api.Module = (*Module)(nil)
@@ -86,6 +87,7 @@ func (m *Module) Mount(r chi.Router) {
 	r.With(sameSiteJSON).Post("/v1/auth/otp/verify", m.otpVerify)
 	r.With(sameSiteJSON).Post("/v1/auth/refresh", m.refresh)
 	r.With(sameSiteJSON).Post("/v1/auth/logout", m.logout)
+	m.mountMe(r)
 	if m.dev {
 		m.mountDev(r)
 	}

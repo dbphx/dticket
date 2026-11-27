@@ -119,6 +119,9 @@ type OtpChallenge struct {
 	ChallengeID string `json:"challengeId"`
 	ExpiresAt   string `json:"expiresAt"`
 	ResendAfter int64  `json:"resendAfter"` // seconds
+	// DevCode is the code itself, only with IDENTITY_DEV=1 and OTP_MODE=log (both refused outside a dev
+	// env): the web login shows it so a tester needs no log access.
+	DevCode string `json:"devCode,omitempty"`
 }
 
 // pending is what Redis keeps for an open challenge: the plaintext destination, only for the
@@ -201,7 +204,11 @@ func (m *Module) RequestOtp(ctx context.Context, in OtpRequest, ip, userAgent st
 	} else {
 		m.log.Info("otp issued", "destination_masked", masked)
 	}
-	return OtpChallenge{ChallengeID: id, ExpiresAt: isoMs(expires), ResendAfter: int64(ResendAfter / time.Second)}, nil
+	out := OtpChallenge{ChallengeID: id, ExpiresAt: isoMs(expires), ResendAfter: int64(ResendAfter / time.Second)}
+	if m.dev && m.otpMode == "log" {
+		out.DevCode = code
+	}
+	return out, nil
 }
 
 // countAbandoned: the destination's previous challenge, when it was never consumed and got 1 to

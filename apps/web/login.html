@@ -21,6 +21,11 @@
     <p class="muted" id="checking">Đang kiểm tra phiên đăng nhập…</p>
 
     <form id="dest-form" novalidate hidden>
+      <div class="field" id="name-field" hidden>
+        <label for="full-name" id="full-name-lbl">Họ và tên</label>
+        <input type="text" id="full-name" name="name" autocomplete="name" maxlength="100" aria-describedby="full-name-hint dest-error">
+        <span class="hint" id="full-name-hint">Tên in trên vé</span>
+      </div>
       <div class="field">
         <label for="destination" id="destination-lbl">Email hoặc số điện thoại</label>
         <input type="text" id="destination" name="destination" autocomplete="username" autocapitalize="off" spellcheck="false" required aria-describedby="destination-hint dest-error">
@@ -28,7 +33,13 @@
       </div>
       <p class="error" id="dest-error" role="alert" hidden></p>
       <div class="actions"><button type="submit" class="primary" id="send">Gửi mã</button></div>
+      <p class="muted"><a id="switch" href="/signup">Chưa có tài khoản? Đăng ký</a></p>
     </form>
+
+    <div class="dev-otp" id="dev-otp" role="alert" hidden>
+      <span id="dev-otp-text"></span>
+      <button type="button" class="linkish" id="dev-otp-fill">Điền mã</button>
+    </div>
 
     <form id="code-form" novalidate hidden>
       <div class="field">
@@ -41,6 +52,14 @@
         <button type="button" class="linkish" id="resend" disabled>Gửi lại sau 60s</button>
         <button type="button" class="linkish" id="change">Đổi email/số điện thoại</button>
       </div>
+    </form>
+    <form id="profile-form" novalidate hidden>
+      <div class="field">
+        <label for="profile-name" id="profile-name-lbl">Họ và tên</label>
+        <input type="text" id="profile-name" name="name" autocomplete="name" maxlength="100" required aria-describedby="profile-error">
+      </div>
+      <p class="error" id="profile-error" role="alert" hidden></p>
+      <div class="actions"><button type="submit" class="primary" id="profile-save">Lưu và tiếp tục</button></div>
     </form>
     <div id="live" class="sr-only" aria-live="polite" aria-atomic="true"></div>
   </main>

@@ -5,7 +5,7 @@ type D = Record<string, unknown>;
 
 export interface Strings {
   lang: 'vi' | 'en';
-  nav: { events: string; login: string; logout: string };
+  nav: { events: string; login: string; signup: string; logout: string };
   login: {
     title: string;
     lead: string;
@@ -26,6 +26,24 @@ export interface Strings {
     boardLabel: string;
     boardWaiting: string;
     boardSent: string;
+    signupTitle: string;
+    signupLead: string;
+    fullName: string;
+    fullNameHint: string;
+    phone: string;
+    phoneHint: string;
+    signupSend: string;
+    phoneRequired: string;
+    nameInvalid: string;
+    toSignup: string;
+    toLogin: string;
+    profileTitle: string;
+    profileLead: string;
+    profileSave: string;
+    saving: string;
+    existingAccount: string;
+    devCode: (code: string) => string;
+    devFill: string;
   };
   events: {
     title: string;
@@ -42,6 +60,8 @@ export interface Strings {
     available: string;
     soldOut: string;
     buy: string;
+    buyLogin: string;
+    loginNote: string;
     from: (price: string) => string;
     notOnSale: string;
     opensAt: (when: string) => string;
@@ -150,7 +170,7 @@ const queueEn = () => 'This event is busy: please go through the waiting room.';
 
 export const VI: Strings = {
   lang: 'vi',
-  nav: { events: 'Sự kiện', login: 'Đăng nhập', logout: 'Đăng xuất' },
+  nav: { events: 'Sự kiện', login: 'Đăng nhập', signup: 'Đăng ký', logout: 'Đăng xuất' },
   login: {
     title: 'Đăng nhập',
     lead: 'Nhận mã một lần qua email hoặc tin nhắn. Không cần mật khẩu.',
@@ -171,6 +191,24 @@ export const VI: Strings = {
     boardLabel: 'Trạng thái',
     boardWaiting: 'CHỜ MÃ',
     boardSent: 'ĐÃ GỬI',
+    signupTitle: 'Tạo tài khoản',
+    signupLead: 'Nhập họ tên và số điện thoại. Bạn sẽ nhận mã xác thực qua tin nhắn, không cần mật khẩu.',
+    fullName: 'Họ và tên',
+    fullNameHint: 'Tên in trên vé, ví dụ Nguyễn Văn An',
+    phone: 'Số điện thoại',
+    phoneHint: 'Số điện thoại Việt Nam, ví dụ 0912 345 678',
+    signupSend: 'Tạo tài khoản',
+    phoneRequired: 'Vui lòng nhập số điện thoại Việt Nam hợp lệ.',
+    nameInvalid: 'Họ tên cần từ 2 đến 100 ký tự.',
+    toSignup: 'Chưa có tài khoản? Đăng ký',
+    toLogin: 'Đã có tài khoản? Đăng nhập',
+    profileTitle: 'Hoàn tất tài khoản',
+    profileLead: 'Cho chúng tôi biết họ tên của bạn để in trên vé.',
+    profileSave: 'Lưu và tiếp tục',
+    saving: 'Đang lưu…',
+    existingAccount: 'Số điện thoại này đã có tài khoản, bạn đã được đăng nhập.',
+    devCode: (c) => `Môi trường test: mã OTP của bạn là ${c}`,
+    devFill: 'Điền mã',
   },
   events: {
     title: 'Sự kiện đang mở bán',
@@ -187,6 +225,8 @@ export const VI: Strings = {
     available: 'Còn vé',
     soldOut: 'Hết vé',
     buy: 'Mua vé',
+    buyLogin: 'Đăng nhập để mua vé',
+    loginNote: 'Bạn cần đăng nhập hoặc tạo tài khoản trước khi mua vé.',
     from: (p) => `Từ ${p}`,
     notOnSale: 'Chưa mở bán',
     opensAt: (w) => `Mở bán lúc ${w}`,
@@ -293,7 +333,7 @@ export const VI: Strings = {
 
 export const EN: Strings = {
   lang: 'en',
-  nav: { events: 'Events', login: 'Sign in', logout: 'Sign out' },
+  nav: { events: 'Events', login: 'Sign in', signup: 'Sign up', logout: 'Sign out' },
   login: {
     title: 'Sign in',
     lead: 'Get a one-time code by email or text message. No password.',
@@ -314,6 +354,24 @@ export const EN: Strings = {
     boardLabel: 'Status',
     boardWaiting: 'NO CODE',
     boardSent: 'SENT',
+    signupTitle: 'Create an account',
+    signupLead: 'Enter your name and phone number. We text you a code, no password needed.',
+    fullName: 'Full name',
+    fullNameHint: 'The name printed on your tickets',
+    phone: 'Phone number',
+    phoneHint: 'Vietnamese mobile number, e.g. 0912 345 678',
+    signupSend: 'Create account',
+    phoneRequired: 'Please enter a valid Vietnamese phone number.',
+    nameInvalid: 'Your name must be 2 to 100 characters.',
+    toSignup: 'No account yet? Sign up',
+    toLogin: 'Already have an account? Sign in',
+    profileTitle: 'Finish your account',
+    profileLead: 'Tell us your name to print on your tickets.',
+    profileSave: 'Save and continue',
+    saving: 'Saving…',
+    existingAccount: 'This phone number already has an account. You are signed in.',
+    devCode: (c) => `Test environment: your code is ${c}`,
+    devFill: 'Fill in code',
   },
   events: {
     title: 'Events on sale',
@@ -330,6 +388,8 @@ export const EN: Strings = {
     available: 'Available',
     soldOut: 'Sold out',
     buy: 'Buy tickets',
+    buyLogin: 'Sign in to buy',
+    loginNote: 'Sign in or create an account before buying tickets.',
     from: (p) => `From ${p}`,
     notOnSale: 'Not on sale yet',
     opensAt: (w) => `Sale opens ${w}`,

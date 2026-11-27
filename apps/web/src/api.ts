@@ -40,7 +40,7 @@ export interface CallOptions {
 export interface LoginAnswer {
   accessToken: string;
   expiresIn?: number;
-  customer?: { id: string };
+  customer?: { id: string; fullName?: string | null; phone?: string | null };
   isNewCustomer?: boolean;
 }
 

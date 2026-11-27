@@ -24,12 +24,27 @@ export function safeNext(raw: string | null | undefined, origin: string): string
   }
   if (u.origin !== origin || (u.protocol !== 'http:' && u.protocol !== 'https:')) return DEFAULT_NEXT;
   if (u.pathname.startsWith('//') || u.pathname.includes('\\')) return DEFAULT_NEXT;
-  if (u.pathname === '/login' || u.pathname.startsWith('/login/')) return DEFAULT_NEXT;
+  if (isAuthPath(u.pathname)) return DEFAULT_NEXT;
   return u.pathname + u.search + u.hash;
 }
 
 export function loginUrl(next: string): string {
   return `/login?next=${encodeURIComponent(next)}`;
+}
+
+/** The account-creation form (the login page in signup mode, nginx /signup), returning to `next`. */
+export function signupUrl(next: string): string {
+  return `/signup?next=${encodeURIComponent(next)}`;
+}
+
+/** /login and /signup (and anything under them): never a `next` target, it would loop. */
+export function isAuthPath(pathname: string): boolean {
+  return ['/login', '/signup'].some((p) => pathname === p || pathname.startsWith(p + '/'));
+}
+
+/** Which form the login page shows: `/signup` (optional trailing slash) creates an account. */
+export function authMode(pathname: string): 'login' | 'signup' {
+  return pathname.replace(/\/$/, '') === '/signup' ? 'signup' : 'login';
 }
 
 /** "Mua vé": through the waiting room, back to this event's checkout (a no-op pass-through when it is off). */

@@ -162,6 +162,7 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	go blocked.Run(bctx)
 	auth := api.NewBuyerAuth(api.BuyerAuthOptions{Issuer: cfg.IdentityIssuer, Audience: cfg.IdentityAudience, Keys: id.Keys, Log: log,
 		Blocked: blocked.Blocked})
+	id.WithAuth(auth.Middleware) // GET/PATCH /v1/me (the buyer's profile)
 
 	// B2 (chaos CH-09): the order route's health feeds the auto-brake (spec 06 §6.4) through Redis
 	health := apihealth.NewRecorder(nil)

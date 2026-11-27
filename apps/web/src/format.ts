@@ -70,3 +70,13 @@ export function formatMoney(amount: string | number): string {
   const n = typeof amount === 'number' ? amount : /^-?\d+$/.test(amount) ? Number(amount) : Number.NaN;
   return Number.isFinite(n) ? vnd.format(n) : '—';
 }
+
+/**
+ * A full name as the api stores it (PATCH /v1/me): trimmed, whitespace runs folded to one space; null
+ * unless it is 2..100 characters.
+ */
+export function cleanFullName(raw: string): string | null {
+  const name = raw.trim().split(/\s+/).join(' ');
+  const n = [...name].length;
+  return n >= 2 && n <= 100 ? name : null;
+}

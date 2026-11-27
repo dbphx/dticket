@@ -41,15 +41,19 @@ test('buy flow: OTP login → events → event → Mua vé → waiting room → 
   expect(otp.code).toMatch(/^\d{6}$/);
   // pasted with a space, as SMS apps format it: non-digits are dropped, then 6 digits submit by themselves
   await code.fill(`${otp.code.slice(0, 3)} ${otp.code.slice(3)}`);
+  // a new account has no name yet: the profile step comes before `next`
+  await expect(page.getByRole('heading', { name: 'Hoàn tất tài khoản' })).toBeVisible();
+  await page.locator('#profile-name').fill('Người Mua Thử');
+  await page.getByRole('button', { name: 'Lưu và tiếp tục' }).click();
 
-  // 2. events on sale: the 2 seeded
+  // 2. events on sale: the 2 seeded (plus any an earlier e2e run published on this stack)
   await page.waitForURL((u) => u.pathname === '/events');
   const access = await page.evaluate(() => sessionStorage.getItem('dt_access'));
   expect(access).toBeTruthy();
   const sub = jwtPayload(access!).sub;
   const cards = page.locator('.event-card');
-  await expect(cards).toHaveCount(2);
   await expect(page.getByRole('link', { name: /Đêm nhạc Mùa Hạ/ })).toBeVisible();
+  expect(await cards.count()).toBeGreaterThanOrEqual(2);
 
   // 3. event detail: shows and ticket types
   await page.getByRole('link', { name: /Đêm nhạc Mùa Hạ/ }).click();
@@ -112,4 +116,47 @@ test('signed out: /checkout/{slug} → /login?next=; / → /events; unknown even
   const r = await page.goto('/events/khong-ton-tai');
   expect(r?.status()).toBe(200); // CSR page; the 404 is the api's
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Không tìm thấy sự kiện');
+});
+
+test('signed out: "Mua vé" asks to sign in; signup (name + phone, dev OTP shown on the page) → checkout', async ({ page }) => {
+  await endLiveSessions(); // no waiting room: the waiting page passes straight through to checkout
+  await page.goto('/events/dem-nhac-mua-ha');
+  const buy = page.getByRole('link', { name: 'Đăng nhập để mua vé' });
+  await expect(buy).toHaveAttribute('href', '/login?next=%2Fwaiting%3Freturn%3D%2Fcheckout%2Fdem-nhac-mua-ha');
+  await expect(page.locator('#buy-note')).toHaveText('Bạn cần đăng nhập hoặc tạo tài khoản trước khi mua vé.');
+  await expect(page.locator('#signup-link')).toBeVisible();
+  await buy.click();
+  await page.waitForURL((u) => u.pathname === '/login');
+
+  // login → "Đăng ký" keeps next
+  await page.getByRole('link', { name: 'Chưa có tài khoản? Đăng ký' }).click();
+  await page.waitForURL((u) => u.pathname === '/signup' && u.searchParams.get('next') === '/waiting?return=/checkout/dem-nhac-mua-ha');
+  await expect(page.getByRole('heading', { name: 'Tạo tài khoản' })).toBeVisible();
+
+  // the form checks name and phone before asking for a code
+  const phone = `09${String(Math.floor(Math.random() * 1e8)).padStart(8, '0')}`;
+  await page.getByLabel('Số điện thoại').fill(phone);
+  await page.getByRole('button', { name: 'Tạo tài khoản' }).click();
+  await expect(page.locator('#dest-error')).toHaveText('Họ tên cần từ 2 đến 100 ký tự.');
+  await page.locator('#full-name').fill('  Trần   Thị Bình ');
+  await page.getByLabel('Số điện thoại').fill('binh@example.com');
+  await page.getByRole('button', { name: 'Tạo tài khoản' }).click();
+  await expect(page.locator('#dest-error')).toHaveText('Vui lòng nhập số điện thoại Việt Nam hợp lệ.');
+  await page.getByLabel('Số điện thoại').fill(phone);
+  await page.getByRole('button', { name: 'Tạo tài khoản' }).click();
+
+  // dev/test: the code is shown on the page (devCode), the same one the log has
+  await expect(page.getByRole('heading', { name: 'Nhập mã xác thực' })).toBeVisible();
+  const otp = await lastOtp(phone);
+  await expect(page.locator('#dev-otp')).toHaveText(new RegExp(`mã OTP của bạn là ${otp.code}`));
+  await page.getByRole('button', { name: 'Điền mã' }).click();
+
+  // signed in with the name stored, then on to checkout (no waiting room open)
+  await page.waitForURL('**/checkout/dem-nhac-mua-ha', { timeout: 60_000 });
+  const me = await page.evaluate(async () => {
+    const r = await fetch('/v1/me', { headers: { authorization: `Bearer ${sessionStorage.getItem('dt_access')}` } });
+    return r.json();
+  });
+  expect(me.fullName).toBe('Trần Thị Bình');
+  expect(me.phoneVerified).toBe(true);
 });

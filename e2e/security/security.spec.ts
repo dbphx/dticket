@@ -579,7 +579,8 @@ test('SEC-12d OTP: known and unknown destinations get byte-identical answers; no
   const norm = (r: Res) => r.text
     .replace(/"challengeId":"[0-9a-f-]{36}"/, '"challengeId":"<id>"')
     .replace(/"expiresAt":"[0-9TZ:.-]{24}"/, '"expiresAt":"<t>"')
-    .replace(/"retryAfter":\d+/, '"retryAfter":<n>');
+    .replace(/"retryAfter":\d+/, '"retryAfter":<n>')
+    .replace(/"devCode":"\d{6}"/, '"devCode":"<c>"'); // dev/test stacks only (IDENTITY_DEV + OTP_MODE=log)
   const shape = (r: Res) => ({
     status: r.status, body: norm(r), len: r.text.length,
     headers: [...r.headers.keys()].filter((k) => k !== 'date').sort(), type: r.headers.get('content-type'),
@@ -876,14 +877,20 @@ test('SEC-18a open redirect: /login?next= and /waiting?return= stay on-site', as
   await page.getByRole('button', { name: 'Gửi mã' }).click();
   await expect(page.getByRole('heading', { name: 'Nhập mã xác thực' })).toBeVisible();
   await page.locator('#code').fill((await lastCode(phone)).code);
+  // a new account: the profile step first, then `next`
+  await expect(page.getByRole('heading', { name: 'Hoàn tất tài khoản' })).toBeVisible();
+  await page.locator('#profile-name').fill('Sec Tester');
+  await page.getByRole('button', { name: 'Lưu và tiếp tục' }).click();
   await page.waitForURL((u) => u.pathname !== '/login', { timeout: 15_000 });
   expect(page.url()).toBe(`${SITE_ORIGIN}/events`);
-  // signed in now (dt_rt): /login refreshes and leaves for `next` at once
-  for (const next of EVIL) {
-    await page.goto(`/login?next=${encodeURIComponent(next)}`);
-    await page.waitForURL((u) => u.pathname !== '/login', { timeout: 15_000 });
-    // on this origin (some inputs are relative paths: `http:evil.com` → /evil.com, `%2F%2Fevil.com` → /%2F%2Fevil.com)
-    expect(new URL(page.url()).origin, `next=${next} → ${page.url()}`).toBe(SITE_ORIGIN);
+  // signed in now (dt_rt): /login and /signup refresh and leave for `next` at once
+  for (const form of ['/login', '/signup']) {
+    for (const next of EVIL) {
+      await page.goto(`${form}?next=${encodeURIComponent(next)}`);
+      await page.waitForURL((u) => u.pathname !== form, { timeout: 15_000 });
+      // on this origin (some inputs are relative paths: `http:evil.com` → /evil.com, `%2F%2Fevil.com` → /%2F%2Fevil.com)
+      expect(new URL(page.url()).origin, `${form} next=${next} → ${page.url()}`).toBe(SITE_ORIGIN);
+    }
   }
   await page.goto(`/login?next=${encodeURIComponent('/events/dem-nhac-mua-ha')}`);
   await page.waitForURL((u) => u.pathname !== '/login');

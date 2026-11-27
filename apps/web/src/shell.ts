@@ -2,10 +2,10 @@
 import { clearBuyerState } from './admission.js';
 import { Api } from './api.js';
 import { pickStrings, type Strings } from './i18n.js';
-import { loginUrl } from './nav.js';
+import { loginUrl, signupUrl } from './nav.js';
 import { tabStorage } from './storage.js';
 
-export interface Shell { t: Strings; api: Api; storage: Storage }
+export interface Shell { t: Strings; api: Api; storage: Storage; signedIn: Promise<boolean> }
 
 export function $(id: string): HTMLElement {
   const el = document.getElementById(id);
@@ -49,13 +49,18 @@ export function shell(page: 'login' | 'events' | 'event' | 'checkout' | 'payment
       });
       nav.append(out);
     } else {
-      nav.append(el('a', { href: loginUrl(location.pathname + location.search), id: 'login-link', text: t.nav.login }));
+      const here = location.pathname + location.search;
+      nav.append(
+        el('a', { href: loginUrl(here), id: 'login-link', text: t.nav.login }),
+        el('a', { href: signupUrl(here), id: 'signup-link', text: t.nav.signup }),
+      );
     }
   };
   renderNav();
   // signed in through the refresh cookie only (new tab): show it once the silent refresh succeeds
-  if (page !== 'login' && !api.token()) {
-    api.refresh().then((ok) => { if (ok) renderNav(); }, () => {});
-  }
-  return { t, api, storage };
+  // signedIn: settles once the session is known (a token in this tab, or the cookie refresh answered)
+  const signedIn: Promise<boolean> = api.token() || page === 'login'
+    ? Promise.resolve(!!api.token())
+    : api.refresh().then((ok) => { if (ok) renderNav(); return ok; }, () => false);
+  return { t, api, storage, signedIn };
 }

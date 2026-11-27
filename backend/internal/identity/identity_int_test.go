@@ -23,6 +23,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 
+	"github.com/dticket/backend/internal/api"
 	"github.com/dticket/backend/internal/platform"
 	"github.com/dticket/backend/internal/platform/proxyaddr"
 	"github.com/dticket/backend/internal/testkit"
@@ -82,6 +83,7 @@ func (e *env) reset(t *testing.T, mods ...func(*Options)) {
 		f(&o)
 	}
 	m := New(o)
+	m.WithAuth(api.NewBuyerAuth(api.BuyerAuthOptions{Issuer: "dticket-identity", Audience: "web", Keys: m.Keys, Log: o.Log}).Middleware)
 	r := chi.NewRouter()
 	m.Mount(r)
 	e.h = r
@@ -117,6 +119,7 @@ type reqOpt struct {
 	ip     string
 	xff    string
 	cookie string
+	bearer string
 }
 
 func (e *env) do(method, path string, body any, o reqOpt) resp {
@@ -140,6 +143,9 @@ func (e *env) do(method, path string, body any, o reqOpt) resp {
 	}
 	if o.xff != "" {
 		req.Header.Set("X-Forwarded-For", o.xff)
+	}
+	if o.bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+o.bearer)
 	}
 	if o.cookie != "" {
 		req.AddCookie(&http.Cookie{Name: "dt_rt", Value: o.cookie})
@@ -241,7 +247,7 @@ func TestIdentity(t *testing.T) {
 		e.reset(t)
 		r := e.request("  Alice@Example.com", reqOpt{})
 		require.Equal(t, 200, r.code, r.raw)
-		require.ElementsMatch(t, []string{"challengeId", "expiresAt", "resendAfter"}, keys(r.body))
+		require.ElementsMatch(t, []string{"challengeId", "expiresAt", "resendAfter", "devCode"}, keys(r.body))
 		_, err := uuid.Parse(r.body["challengeId"].(string))
 		require.NoError(t, err)
 		exp, err := time.Parse(time.RFC3339, r.body["expiresAt"].(string))
@@ -252,6 +258,7 @@ func TestIdentity(t *testing.T) {
 		id, code := e.lastCode(t, "alice@example.com")
 		require.Equal(t, r.body["challengeId"], id)
 		require.Regexp(t, `^[0-9]{6}$`, code)
+		require.Equal(t, code, r.body["devCode"]) // dev + OTP_MODE=log: the answer carries the code
 		require.Contains(t, e.logs.String(), `"msg":"otp issued","destination_masked":"a***@example.com","code":"`+code+`"`)
 		// the stored hash is HMAC(pepper, challengeId‖code), destination only as a hash + mask
 		var hash []byte
@@ -447,7 +454,9 @@ func TestIdentity(t *testing.T) {
 	t.Run("TestOtpCodeNotLoggedOutsideLogMode", func(t *testing.T) {
 		for _, mode := range []string{"", "real"} {
 			e.reset(t, func(o *Options) { o.OtpMode = mode })
-			require.Equal(t, 200, e.request("quiet@example.com", reqOpt{}).code)
+			rq := e.request("quiet@example.com", reqOpt{})
+			require.Equal(t, 200, rq.code)
+			require.NotContains(t, rq.body, "devCode", mode) // the answer carries the code only in log mode
 			_, code := e.lastCode(t, "quiet@example.com")
 			require.Contains(t, e.logs.String(), `"msg":"otp issued"`, mode)
 			require.Contains(t, e.logs.String(), `"destination_masked":"q***@example.com"`, mode)
@@ -695,5 +704,40 @@ func TestIdentity(t *testing.T) {
 		_, b := e.login(t, "out@example.com")
 		require.Equal(t, 204, e.do("POST", "/v1/auth/logout", map[string]any{"all": true}, reqOpt{cookie: a}).code)
 		require.Equal(t, 401, e.do("POST", "/v1/auth/refresh", nil, reqOpt{cookie: b}).code)
+	})
+	t.Run("TestMeProfile", func(t *testing.T) {
+		e.reset(t)
+		require.Equal(t, 401, e.do("GET", "/v1/me", nil, reqOpt{}).code)
+		require.Equal(t, 401, e.do("PATCH", "/v1/me", map[string]any{"fullName": "An"}, reqOpt{}).code)
+		v, _ := e.login(t, "+84912345678")
+		require.Equal(t, true, v.body["isNewCustomer"])
+		tok := v.body["accessToken"].(string)
+		me := e.do("GET", "/v1/me", nil, reqOpt{bearer: tok})
+		require.Equal(t, 200, me.code, me.raw)
+		require.Equal(t, "+84912345678", me.body["phone"])
+		require.Equal(t, true, me.body["phoneVerified"])
+		require.Nil(t, me.body["fullName"])
+		require.Equal(t, "no-store", me.header.Get("Cache-Control"))
+		// names are trimmed and whitespace runs folded
+		p := e.do("PATCH", "/v1/me", map[string]any{"fullName": "  Nguyễn \t Văn   An "}, reqOpt{bearer: tok})
+		require.Equal(t, 200, p.code, p.raw)
+		require.Equal(t, "Nguyễn Văn An", p.body["fullName"])
+		require.Equal(t, "Nguyễn Văn An", e.do("GET", "/v1/me", nil, reqOpt{bearer: tok}).body["fullName"])
+		for _, bad := range []any{"A", "  ", strings.Repeat("a", 101), "An\u0000h", nil} {
+			r := e.do("PATCH", "/v1/me", map[string]any{"fullName": bad}, reqOpt{bearer: tok})
+			require.Equal(t, 400, r.code, "%v: %s", bad, r.raw)
+			require.Equal(t, "VALIDATION_FAILED", r.errCode())
+		}
+		require.Equal(t, 400, e.do("PATCH", "/v1/me", map[string]any{}, reqOpt{bearer: tok}).code)
+		// the next login of the same phone is the same account, with the name
+		e.clk.Add(61 * time.Second) // 1 code / 60 s per destination
+		v2, _ := e.login(t, "+84912345678")
+		require.Equal(t, false, v2.body["isNewCustomer"])
+		require.Equal(t, "Nguyễn Văn An", v2.body["customer"].(map[string]any)["fullName"])
+		// a deleted account reads as not found
+		_, err := e.pool.Exec(bg, `UPDATE customer SET status = 'deleted' WHERE phone = '+84912345678'`)
+		require.NoError(t, err)
+		require.Equal(t, 404, e.do("GET", "/v1/me", nil, reqOpt{bearer: tok}).code)
+		require.Equal(t, 404, e.do("PATCH", "/v1/me", map[string]any{"fullName": "Bình"}, reqOpt{bearer: tok}).code)
 	})
 }

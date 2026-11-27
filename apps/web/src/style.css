@@ -259,3 +259,8 @@ select { font: inherit; padding: 10px 12px; border-radius: 12px; border: 1px sol
 .methods input { width: 20px; height: 20px; accent-color: var(--accent); }
 #order { display: flex; flex-direction: column; gap: 16px; }
 #order[hidden] { display: none !important; }
+
+/* dev/test builds only: the OTP the api returned (devCode), so testers need no log access */
+.dev-otp { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; justify-content: space-between; margin: 0 0 16px;
+  padding: 10px 14px; border: 1px dashed var(--warn); border-radius: 10px; background: var(--accent-soft); color: var(--fg); font-weight: 600; }
+.dev-otp[hidden] { display: none; }

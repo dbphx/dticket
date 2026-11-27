@@ -2,7 +2,7 @@
 import { ApiError } from './api.js';
 import { formatDateTime, formatPrice } from './format.js';
 import { errorMessage } from './i18n.js';
-import { movedEventPath, slugFrom, waitingUrl } from './nav.js';
+import { loginUrl, movedEventPath, slugFrom, waitingUrl } from './nav.js';
 import { sanitizeHtml } from './sanitize.js';
 import { $, el, shell } from './shell.js';
 
@@ -15,7 +15,7 @@ interface EventDetail {
   ageMin: number | null; shows: Show[];
 }
 
-const { t, api } = shell('event', 'Sự kiện');
+const { t, api, signedIn } = shell('event', 'Sự kiện');
 $('back').textContent = t.event.back;
 $('shows-h').textContent = t.event.shows;
 $('about-h').textContent = t.event.about;
@@ -84,9 +84,15 @@ function render(e: EventDetail): void {
   $('from').textContent = e.minPrice !== null ? formatPrice(e.minPrice, t.lang) : '';
   const note = $('buy-note');
   if (e.status === 'ON_SALE') {
-    buy.href = waitingUrl(e.slug);
+    // buying needs an account (02 D11): a signed-out buyer signs in (or signs up) first, then goes on
+    const toBuy = (ok: boolean) => {
+      buy.href = ok ? waitingUrl(e.slug) : loginUrl(waitingUrl(e.slug));
+      buy.textContent = ok ? t.event.buy : t.event.buyLogin;
+      note.textContent = ok ? t.event.queueNote : t.event.loginNote;
+    };
+    toBuy(!!api.token());
     buy.removeAttribute('aria-disabled');
-    note.textContent = t.event.queueNote;
+    void signedIn.then(toBuy);
   } else {
     buy.removeAttribute('href');
     buy.setAttribute('aria-disabled', 'true');
