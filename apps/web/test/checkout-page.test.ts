@@ -9,8 +9,9 @@ const html = readFileSync(resolve(__dirname, '../checkout.html'), 'utf8');
 const bodyHtml = html.slice(html.indexOf('<body'), html.indexOf('</body>')).replace(/<script[\s\S]*?<\/script>/g, '');
 
 const SHOW = '11111111-1111-4111-8111-111111111111';
+const EV = '0b8f1c2e-6a3d-4f5e-9c7b-1a2b3c4d5e6f';
 const event = {
-  slug: 'dem-nhac', title: 'Đêm nhạc', status: 'ON_SALE',
+  id: EV, slug: 'dem-nhac', title: 'Đêm nhạc', status: 'ON_SALE',
   shows: [{ id: SHOW, name: null, startsAt: '2026-12-20T12:30:00Z', venueName: 'Nhà hát', ticketTypes: [
     { id: 'ga', code: 'GA', name: 'Vé thường', mode: 'GA', onSale: true, price: 500000, available: 5 },
     { id: 'vip', code: 'VIP', name: 'VIP', mode: 'SEATED', onSale: true, price: 1500000, available: null },
@@ -29,7 +30,7 @@ const orderView = (id: string) => ({
   expiresAt: new Date(Date.now() + 600_000).toISOString(), payments: [], refunds: [],
 });
 
-type Answer = { status: number; body?: unknown; headers?: Record<string, string> } | 'network';
+type Answer = { status: number; body?: unknown; headers?: Record<string, string> } | 'network' | 'hang';
 interface Sent { method: string; path: string; search: string; headers: Record<string, string>; body: unknown; cache?: RequestCache }
 
 let orderAnswers: Answer[] = [];
@@ -38,13 +39,25 @@ let orderGet: (id: string) => unknown = (id) => orderView(id);
 let takenSeats = new Set<string>();
 let sent: Sent[] = [];
 let releaseAnswer: Answer = { status: 204 };
+/** An order POST answered 'hang' waits for this (the test calls it with the real answer). */
+let answerHung: ((a: Exclude<Answer, 'network' | 'hang'>) => void) | null = null;
 
-function json(a: Exclude<Answer, 'network'>): Response {
+function json(a: Exclude<Answer, 'network' | 'hang'>): Response {
   return new Response(a.body === undefined ? '' : JSON.stringify(a.body), { status: a.status, headers: a.headers });
 }
 
+// each test imports the page anew; the 1 s repaint of an earlier import would still run (and read this
+// test's DOM by id), so every interval a test starts is stopped after it
+const intervals: ReturnType<typeof setInterval>[] = [];
+const realSetInterval = globalThis.setInterval;
+
 beforeEach(() => {
   vi.resetModules();
+  vi.stubGlobal('setInterval', ((fn: () => void, ms?: number) => {
+    const id = realSetInterval(fn, ms);
+    intervals.push(id);
+    return id;
+  }) as typeof setInterval);
   Object.defineProperty(navigator, 'language', { value: 'vi-VN', configurable: true });
   sent = [];
   orderAnswers = [];
@@ -69,16 +82,17 @@ beforeEach(() => {
     }
     if (path.endsWith('/payments') && s.method === 'POST') {
       const a = payAnswers.shift() ?? { status: 500, body: { error: { code: 'INTERNAL' } } };
-      if (a === 'network') throw new TypeError('Failed to fetch');
+      if (a === 'network' || a === 'hang') throw new TypeError('Failed to fetch');
       return json(a);
     }
     if (path === '/wr/v1/release' && s.method === 'POST') {
-      if (releaseAnswer === 'network') throw new TypeError('Failed to fetch');
+      if (releaseAnswer === 'network' || releaseAnswer === 'hang') throw new TypeError('Failed to fetch');
       return json(releaseAnswer);
     }
     if (path === '/v1/me/orders' && s.method === 'POST') {
       const a = orderAnswers.shift() ?? { status: 500, body: { error: { code: 'INTERNAL' } } };
       if (a === 'network') throw new TypeError('Failed to fetch');
+      if (a === 'hang') return json(await new Promise<Exclude<Answer, 'network' | 'hang'>>((r) => { answerHung = r; }));
       return json(a);
     }
     if (path.startsWith('/v1/me/orders/') && path.endsWith('/cancel') && s.method === 'POST') {
@@ -90,6 +104,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  for (const id of intervals.splice(0)) clearInterval(id);
   vi.unstubAllGlobals();
 });
 
@@ -325,7 +340,6 @@ describe('checkout page', () => {
   });
 });
 
-const EV = '0b8f1c2e-6a3d-4f5e-9c7b-1a2b3c4d5e6f';
 const jwtOf = (claims: unknown) => `h.${btoa(JSON.stringify(claims)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')}.sig`;
 function admitted(token = 'adm.jwt'): void {
   sessionStorage.setItem('dt_wr_admission', JSON.stringify({ admission: token, expiresAt: new Date(Date.now() + 300_000).toISOString() }));
@@ -448,5 +462,76 @@ describe('leaving the checkout gives the place back', () => {
     expect(posts()).toHaveLength(2);
     expect(posts()[1]!.headers['x-admission-token']).toBe('adm.jwt');
     expect(releases()).toHaveLength(0);
+  });
+});
+
+describe('an admission of another event is not this checkout\'s', () => {
+  const OTHER = '9d1e2f3a-4b5c-4d6e-8f70-112233445566';
+
+  it('no timer, no "Rời khỏi trang mua vé", the links just go, it is not sent, and it is kept for its own event', async () => {
+    const token = jwtOf({ qid: OTHER, sub: 'c' });
+    admitted(token);
+    await open();
+    expect(q('#adm-timer').hidden).toBe(true);
+    expect(q('#leave').hidden).toBe(true);
+    const ev = clickLink('#to-events');
+    expect(ev.defaultPrevented).toBe(false);
+    expect(dialog().hidden).toBe(true);
+    // this event is gated: the guard asks for an admission of its own queue
+    q<HTMLButtonElement>('li[data-tt="ga"] .more').click();
+    orderAnswers = [{ status: 403, body: { error: { code: 'ADMISSION_REQUIRED', details: { queueUrl: `/waiting?return=/checkout/dem-nhac&event=${EV}` } } } }];
+    submit();
+    await settle();
+    expect(posts()).toHaveLength(1);
+    expect(posts()[0]!.headers['x-admission-token']).toBeUndefined();
+    expect(releases()).toHaveLength(0);
+    expect(sessionStorage.getItem('dt_wr_admission')).toContain(token);
+  });
+
+  it('a guard refusal on this event (ADMISSION_INVALID) leaves the other event\'s admission alone', async () => {
+    const token = jwtOf({ qid: OTHER, sub: 'c' });
+    admitted(token);
+    await open();
+    q<HTMLButtonElement>('li[data-tt="ga"] .more').click();
+    orderAnswers = [{ status: 403, body: { error: { code: 'ADMISSION_INVALID' } } }];
+    submit();
+    await settle();
+    expect(sessionStorage.getItem('dt_wr_admission')).toContain(token);
+  });
+
+  it('this event\'s own admission and main\'s are this checkout\'s', async () => {
+    for (const token of [jwtOf({ qid: EV }), jwtOf({ qid: 'main' }), jwtOf({ sub: 'legacy' })]) {
+      for (const id of intervals.splice(0)) clearInterval(id);
+      vi.resetModules();
+      document.body.outerHTML = bodyHtml;
+      admitted(token);
+      await open();
+      expect(q('#leave').hidden, token).toBe(false);
+      expect(q('#adm-timer').hidden, token).toBe(false);
+    }
+  });
+});
+
+describe('leaving while "Đặt vé" is on its way', () => {
+  it('no "Rời khỏi trang mua vé" and no leave dialog until the order answers', async () => {
+    admitted();
+    await open();
+    q<HTMLButtonElement>('li[data-tt="ga"] .more').click();
+    orderAnswers = ['hang'];
+    submit();
+    await settle();
+    expect(answerHung).not.toBeNull();
+    expect(q('#leave').hidden).toBe(true);
+    q<HTMLButtonElement>('#leave').click();
+    const ev = clickLink('#to-events');
+    expect(ev.defaultPrevented).toBe(true); // the order's answer decides first
+    expect(dialog().hidden).toBe(true);
+    expect(releases()).toHaveLength(0);
+    answerHung!({ status: 201, body: orderView('o-9') });
+    await settle();
+    expect(document.body.dataset.step).toBe('ORDER');
+    expect(q('#leave').hidden).toBe(false);
+    clickLink('#to-events');
+    expect(dialog().hidden).toBe(false);
   });
 });

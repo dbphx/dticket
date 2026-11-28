@@ -7,7 +7,7 @@
 // The gateway (or the mock pay page) returns to /payment-result?orderId= (payment-result.ts).
 // While the tab holds a waiting-room admission, leaving the checkout by the site's own links (or "Rời khỏi trang
 // mua vé") asks first, then gives the place back (POST /wr/v1/release) so the next number is called at once.
-import { clearAdmission, clearOrder, readAdmission, readOrder, releasePath, saveOrder } from './admission.js';
+import { admissionForEvent, clearAdmissionForEvent, clearOrder, readOrder, releasePath, saveOrder } from './admission.js';
 import { ADMISSION_WARN_MS, admissionDeadline, requeueUrl, soldOut } from './admission-timer.js';
 import { showWithCountdown, stopCountdown as stopRetryCountdown } from './retry-countdown.js';
 import { ZoneMap, zoneOpen, zoneTypes, type MapData, type Zone } from './zonemap.js';
@@ -107,6 +107,22 @@ let retryAction: (() => void) | null = null;
 /** The gateway answered a pay URL we do not allow: no redirect and no further attempt for this order. */
 let payRefused = false;
 let payUnblockTimer: ReturnType<typeof setTimeout> | undefined;
+
+/** A request of the checkout is on its way ("Đặt vé", pay, cancel): no leaving until it answers. */
+function setBusy(v: boolean): void {
+  busy = v;
+  paintLeave();
+}
+
+/** This checkout's admission: main's or this event's own (another event's, in the same tab key, is not). */
+function pageAdmission() {
+  return admissionForEvent(storage, Date.now(), event?.id);
+}
+
+/** Drops this checkout's admission; another event's stays for its own checkout. */
+function dropAdmission(): void {
+  clearAdmissionForEvent(storage, event?.id);
+}
 
 // ------------------------------------------------------------------ view helpers
 
@@ -493,7 +509,7 @@ async function admissionLapsed(): Promise<void> {
   if (admissionEnding || busy || !slug) return; // an order on its way: its answer decides
   admissionEnding = true;
   admissionUntil = null;
-  clearAdmission(storage);
+  dropAdmission();
   paintLeave();
   $('adm-timer').hidden = true;
   await reloadEvent(true);
@@ -537,7 +553,7 @@ async function place(): Promise<void> {
     errorBox.hidden = false;
     return;
   }
-  busy = true;
+  setBusy(true);
   placeBtn.disabled = true;
   body.dataset.result = 'PENDING';
   say(tc.placing);
@@ -545,7 +561,7 @@ async function place(): Promise<void> {
   try {
     token = await turnstile.token();
   } catch (e) {
-    busy = false;
+    setBusy(false);
     placeBtn.disabled = false;
     say('');
     showError(e);
@@ -553,7 +569,7 @@ async function place(): Promise<void> {
   }
   const scope = `order:${slug}`;
   const key = intentKey(storage, scope, b);
-  const adm = readAdmission(storage, Date.now());
+  const adm = pageAdmission();
   try {
     const r = await api.call<OrderView>('POST', '/v1/me/orders', {
       auth: true,
@@ -574,10 +590,10 @@ async function place(): Promise<void> {
     if (!keepsIntent(e)) discardIntent(storage, scope);
     // The admission is spent only when the guard judged it (queue codes, a spent hold budget). Signed out,
     // busy, network, 5xx, a refusal of the order itself: it stays for the next attempt.
-    if (adm && spendsAdmission(e)) { clearAdmission(storage); paintLeave(); }
+    if (adm && spendsAdmission(e)) { dropAdmission(); paintLeave(); }
     await orderFailed(e);
   } finally {
-    busy = false;
+    setBusy(false);
     if (Date.now() >= unblockAt) placeBtn.disabled = false;
   }
 }
@@ -723,7 +739,7 @@ function chosenMethod(): string {
 async function pay(): Promise<void> {
   if (busy || !order || payRefused) return;
   const o = order;
-  busy = true;
+  setBusy(true);
   payBtn.disabled = true;
   cancelBtn.disabled = true;
   clearError();
@@ -767,14 +783,14 @@ async function pay(): Promise<void> {
     }
     cancelBtn.disabled = false;
   } finally {
-    busy = false;
+    setBusy(false);
   }
 }
 
 async function cancel(): Promise<void> {
   if (busy || !order) return;
   const o = order;
-  busy = true;
+  setBusy(true);
   payBtn.disabled = true;
   cancelBtn.disabled = true;
   clearError();
@@ -800,7 +816,7 @@ async function cancel(): Promise<void> {
     payBtn.disabled = payRefused;
     cancelBtn.disabled = false;
   } finally {
-    busy = false;
+    setBusy(false);
   }
 }
 
@@ -820,12 +836,13 @@ async function backToPick(message = ''): Promise<void> {
 
 /** This tab holds the checkout place: a live admission, and no order of it paid (a paid one has left the page). */
 function holdsPlace(): boolean {
-  return readAdmission(storage, Date.now()) !== null && order?.status !== 'PAID';
+  return pageAdmission() !== null && order?.status !== 'PAID';
 }
 
 function paintLeave(): void {
   const step = body.dataset.step;
-  leaveBtn.hidden = !(step === 'PICK' || step === 'ORDER') || !holdsPlace();
+  // hidden while a request of the checkout is on its way ("Đặt vé", pay, cancel): its answer decides first
+  leaveBtn.hidden = !(step === 'PICK' || step === 'ORDER') || busy || !holdsPlace();
 }
 
 /** Where to go once the buyer confirmed (null: the dialog is closed). */
@@ -834,7 +851,7 @@ let leaving = false;
 
 /** `go` at once when there is no place to give back; otherwise ask in the page first. */
 function askLeave(go: () => void): void {
-  if (leaving) return;
+  if (leaving || busy) return;
   if (!holdsPlace()) return go();
   leaveTo = go;
   leaveDialog.hidden = false;
@@ -850,17 +867,17 @@ function stay(): void {
 /** Gives the place back (best effort: the buyer goes even if queue-http does not answer), then goes. */
 async function leaveNow(): Promise<void> {
   const go = leaveTo;
-  if (!go || leaving) return;
+  if (!go || leaving || busy) return;
   leaving = true;
   leaveTo = null;
   leaveGo.disabled = true;
   leaveStay.disabled = true;
-  const adm = readAdmission(storage, Date.now());
+  const adm = pageAdmission();
   if (adm) {
     const release = api.call('POST', releasePath(adm.admission), { auth: true, body: {} }).catch(() => undefined);
     await Promise.race([release, new Promise((r) => setTimeout(r, RELEASE_WAIT_MS))]);
   }
-  clearAdmission(storage);
+  dropAdmission();
   admissionUntil = null;
   // the memo goes too (the pending order itself is left to expire, or to be cancelled from "Đơn của tôi")
   if (slug && order?.status !== 'PAID') clearOrder(storage, slug);
@@ -883,6 +900,7 @@ body.addEventListener('click', (ev) => {
   if (!holdsPlace()) return;
   ev.preventDefault();
   ev.stopImmediatePropagation();
+  if (busy) return; // an order (or payment) on its way: no leaving until it answers
   askLeave(link ? () => location.assign(link.href) : () => logout!.click());
 }, true);
 leaveBtn.addEventListener('click', () => askLeave(() => location.assign('/events')));
@@ -940,7 +958,7 @@ async function init(): Promise<void> {
   $('event-title').textContent = event.title;
   document.title = `${event.title} — DTicket`;
   // a reload (or a return from the gateway's back button) shows the order awaiting payment again
-  admissionUntil = admissionDeadline(readAdmission(storage, Date.now()));
+  admissionUntil = admissionDeadline(pageAdmission());
   const memo = readOrder(storage, slug);
   if (memo && (await resumeOrder(memo.orderId))) return;
   if (memo) clearOrder(storage, slug);

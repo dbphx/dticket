@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ADMISSION_KEY, admissionQid, clearAdmission, clearBuyerState, readAdmission, readOrder, releasePath, saveOrder } from '../src/admission.js';
+import { ADMISSION_KEY, admissionForEvent, admissionQid, clearAdmission, clearAdmissionForEvent, clearBuyerState, readAdmission, readOrder, releasePath, saveOrder } from '../src/admission.js';
 import { memoryStorage } from '../src/storage.js';
 
 const NOW = Date.parse('2026-11-18T10:00:00Z');
@@ -42,6 +42,33 @@ describe('the admission\'s queue (JWT qid) and where to give the place back', ()
     expect(admissionQid(jwt({ sub: 'x' }))).toBe('main');
     expect(admissionQid('adm.jwt')).toBe('main');
     expect(admissionQid('')).toBe('main');
+  });
+
+  it('admissionForEvent: main\'s (or a legacy one) and this event\'s own count; another event\'s is ignored, not cleared', () => {
+    const OTHER = '9d1e2f3a-4b5c-4d6e-8f70-112233445566';
+    const put = (token: string) => {
+      const s = memoryStorage();
+      s.setItem(ADMISSION_KEY, JSON.stringify({ admission: token, expiresAt: '2026-11-18T10:05:00Z' }));
+      return s;
+    };
+    for (const token of [jwt({ qid: EV }), jwt({ qid: 'main' }), jwt({ sub: 'x' }), 'adm.jwt']) {
+      expect(admissionForEvent(put(token), NOW, EV)?.admission, token).toBe(token);
+    }
+    expect(admissionForEvent(put(jwt({ qid: EV })), NOW, undefined)).toBeNull(); // event not known yet
+    const s = put(jwt({ qid: OTHER }));
+    expect(admissionForEvent(s, NOW, EV)).toBeNull();
+    expect(s.getItem(ADMISSION_KEY)).toContain(jwt({ qid: OTHER }));
+    clearAdmissionForEvent(s, EV);
+    expect(s.getItem(ADMISSION_KEY)).toContain(jwt({ qid: OTHER })); // kept for its own checkout
+    clearAdmissionForEvent(s, OTHER);
+    expect(s.getItem(ADMISSION_KEY)).toBeNull();
+    const m = put(jwt({ qid: 'main' }));
+    clearAdmissionForEvent(m, EV);
+    expect(m.getItem(ADMISSION_KEY)).toBeNull();
+    const bad = memoryStorage();
+    bad.setItem(ADMISSION_KEY, '{nope');
+    clearAdmissionForEvent(bad, EV);
+    expect(bad.getItem(ADMISSION_KEY)).toBeNull();
   });
 
   it('release goes to the admission\'s own queue (q omitted for main)', () => {
