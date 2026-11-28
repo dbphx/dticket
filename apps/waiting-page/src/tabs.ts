@@ -1,4 +1,5 @@
-// One tab polls (spec 06 §9.2 "Nhiều tab"; ruling 5): leader election over BroadcastChannel('dt-wr').
+// One tab polls (spec 06 §9.2 "Nhiều tab"; ruling 5): leader election over the queue's
+// BroadcastChannel ('dt-wr' for main, 'dt-wr:<qid>' for an event's queue).
 // The leader announces itself every 1 s; a follower that hears nothing for 3 s takes over. Two tabs that
 // both think they lead (started together, or a partition healed) settle on the smaller id.
 
@@ -15,7 +16,8 @@ export type TabMsg =
   | { t: 'hb'; id: string }
   | { t: 'bye'; id: string }
   | { t: 'hello'; id: string }
-  | { t: 'status'; id: string; s: unknown; at: number }
+  /** `src`: the event the sender asks status for ('' or absent: none). */
+  | { t: 'status'; id: string; s: unknown; at: number; src?: string }
   | { t: 'status-error'; id: string; at: number };
 
 export function isTabMsg(d: unknown): d is TabMsg {

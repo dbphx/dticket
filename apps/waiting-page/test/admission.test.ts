@@ -184,3 +184,25 @@ describe('backoffMs', () => {
     expect(backoffMs(0, () => 0.999)).toBeGreaterThan(3_500);
   });
 });
+
+describe('AdmissionCoordinator.stop (queue switch)', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it('stopped (the page moved to another queue): a redeem in flight is not handed off, none starts', async () => {
+    const bus = new Bus();
+    let resolve!: (r: RedeemResp) => void;
+    const ra = vi.fn(() => new Promise<RedeemResp>((r) => { resolve = r; }));
+    const a = tab(bus, { v: true }, ra);
+    a.c.want();
+    await vi.advanceTimersByTimeAsync(10);
+    a.c.stop();
+    resolve(OK);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(a.onAdmitted).not.toHaveBeenCalled();
+    expect(a.ch.sent).not.toContainEqual(expect.objectContaining({ t: 'admission' }));
+    a.c.want();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(ra).toHaveBeenCalledOnce();
+  });
+});

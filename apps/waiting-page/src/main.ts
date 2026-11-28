@@ -3,7 +3,8 @@ import { AdmissionCoordinator, backoffMs, isTransient, type AdmissionInfo } from
 import { ServerClock } from './clock.js';
 import { pickStrings } from './i18n.js';
 import { chosenLang, langSwitch } from './lang.js';
-import { GenWatcher, QueueClient, TICKET_KEY, WrApiError } from './queue-client.js';
+import { GenWatcher, QueueClient, WrApiError } from './queue-client.js';
+import { eventParam } from './queue-select.js';
 import {
   ACCESS_KEY, ADMISSION_KEY, handoffToken, loginTarget, memoryStorage, purgeExpiredAdmission, safeReturn, sdel, sget, sset, tokenSubject,
 } from './session.js';
@@ -25,6 +26,8 @@ const params = new URLSearchParams(location.search);
 const ret = safeReturn(params.get('return'), location.origin);
 /** Sent back by the checkout because the admission's time ran out (until our turn comes again). */
 const requeued = params.get('expired') === '1';
+/** The event the buyer queues for (`event`, a lower-case uuid; anything else is ignored → the main queue). */
+const event = eventParam(params);
 const fastgen = params.get('fastgen') === '1';
 const lang = chosenLang();
 const strings = pickStrings(lang);
@@ -70,9 +73,10 @@ const keeper = new TokenKeeper({
   refresh: () => refreshAccessToken(),
 });
 const clock = new ServerClock();
-const channel = new BroadcastChannel('dt-wr');
 const client = new QueueClient({
-  base: '', storage: local, channel,
+  base: '', storage: local, event,
+  openChannel: (name) => new BroadcastChannel(name),
+  onQueue: (_qid, ch) => enterQueue(ch),
   accessToken: async () => {
     const t = await keeper.get(); // renewed first when missing or about to lapse
     if (!t) throw new WrApiError(401, 'UNAUTHENTICATED');
@@ -96,6 +100,9 @@ let error: string | null = null;
 let notice: string | null = null;
 /** Our number was called but the checkout is full (maxActive buyers on it): we wait for a free place. */
 let full: { maxActive: number | null } | null = null;
+/** Bumped when the page moves to another queue: work started for the old one does not count for the new one. */
+let queueEpoch = 0;
+let queueKnown = false;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -150,6 +157,7 @@ async function me(): Promise<void> {
 async function bootstrap(): Promise<void> {
   if (bootstrapping || bootstrapped) return;
   bootstrapping = true;
+  const epoch = queueEpoch;
   try {
     for (let attempt = 0; ; attempt++) {
       try {
@@ -160,7 +168,7 @@ async function bootstrap(): Promise<void> {
         await sleep(backoffMs(attempt));
       }
     }
-    bootstrapped = true;
+    if (epoch === queueEpoch) bootstrapped = true; // else the new queue bootstraps on the next render
   } finally {
     bootstrapping = false;
     render();
@@ -207,8 +215,9 @@ function admit(a: AdmissionInfo): void {
   go(ret);
 }
 
-/** Review fix 3: only the leader redeems; the other tabs are told and offer to open checkout there. */
-const admission = new AdmissionCoordinator({
+/** Review fix 3: only the leader redeems; the other tabs are told and offer to open checkout there. One per queue. */
+let admission: AdmissionCoordinator | null = null;
+const newAdmission = (channel: BroadcastChannel) => new AdmissionCoordinator({
   redeem: () => client.redeem(),
   isLeader: () => client.isLeader(),
   channel,
@@ -226,7 +235,31 @@ const admission = new AdmissionCoordinator({
     render();
   },
 });
-admission.start();
+
+/**
+ * The client now waits in a queue (the first status, or its qid changed: the event's queue went live, or ended
+ * → main / OFF). Admissions are coordinated on that queue's channel; on a change the old queue's work is
+ * dropped and the new queue is read afresh (its ticket, if any, comes back with me()).
+ */
+function enterQueue(channel: BroadcastChannel): void {
+  admission?.stop();
+  admission = newAdmission(channel);
+  admission.start();
+  if (!queueKnown) {
+    queueKnown = true;
+    return;
+  }
+  queueEpoch++;
+  bootstrapped = false;
+  autoJoinTried = false;
+  leftByUser = false;
+  lastMeAt = 0;
+  full = null;
+  error = null;
+  notice = null;
+  genWatcher.reset();
+  if (!navigating) sdel(session, ADMISSION_KEY); // an admission of the old queue is not for this one
+}
 
 async function leave(): Promise<void> {
   if (leaving) return;
@@ -249,7 +282,7 @@ const ui = new Ui(strings, {
   onJoin: () => void join(false),
   onLeave: () => void leave(),
   onOpenHere: () => {
-    const a = admission.otherTab();
+    const a = admission?.otherTab();
     if (a) admit(a);
   },
 });
@@ -264,7 +297,7 @@ function render(): void {
   const turn = vm.kind === 'CALLED' || vm.kind === 'ADMITTED';
   ui.render(vm, {
     error, notice: vm.kind === 'JOIN' || vm.kind === 'PREQUEUE' ? notice : null, seq: ticket?.seq ?? null,
-    busy: joining || leaving, otherTab: turn && admission.otherTab() !== null,
+    busy: joining || leaving, otherTab: turn && (admission?.otherTab() ?? null) !== null,
     requeued: requeued && !turn && vm.kind !== 'OFF' ? strings.requeued : null,
   });
   if (!status || navigating) return;
@@ -276,7 +309,7 @@ function render(): void {
     return;
   }
   if (turn) {
-    admission.want(); // no-op unless this tab leads and no other tab took the admission
+    admission?.want(); // no-op unless this tab leads and no other tab took the admission
   } else if (vm.kind === 'PREQUEUE' && !ticket && !autoJoinTried && !leftByUser) {
     autoJoinTried = true; // ruling 7: in PREQUEUE, join right after login
     void join(true);
@@ -314,8 +347,9 @@ const stopPolling = client.pollStatus((s, at) => {
   render();
 });
 
-window.addEventListener('storage', (e) => { if (e.key === TICKET_KEY || e.key === null) render(); });
-window.addEventListener('pagehide', () => { stopPolling(); genWatcher.stop(); admission.stop(); });
+// only this queue's ticket key: a tab waiting for another event writes its own
+window.addEventListener('storage', (e) => { if (e.key === null || e.key === client.ticketKey()) render(); });
+window.addEventListener('pagehide', () => { stopPolling(); genWatcher.stop(); admission?.stop(); });
 // back/forward cache: the poll and leader election were stopped on pagehide; start clean
 window.addEventListener('pageshow', (e) => { if (e.persisted) location.reload(); });
 setInterval(render, 1_000); // countdown, staleness

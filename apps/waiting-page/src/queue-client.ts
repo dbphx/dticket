@@ -1,15 +1,18 @@
 // Queue API client (spec 06 §7.1–7.5) plus the leader-only status poll and the gen watcher.
 import { TabLeader, type TabMsg } from './tabs.js';
+import { MAIN_QID, channelName, queuePath, statusPath, statusQid, ticketKey } from './queue-select.js';
 import type { JoinResp, MeResp, RedeemResp, StatusJson, TicketView } from './types.js';
 
-/** localStorage key holding the TicketView shared by every tab (ruling 5). */
-export const TICKET_KEY = 'dt_wr_ticket';
+/** localStorage key of the main queue's TicketView, shared by every tab (ruling 5); an event queue's is `dt_wr_ticket:<qid>`. */
+export const TICKET_KEY = ticketKey(MAIN_QID);
 export const POLL_MS = 3_000;
 const JITTER = 0.1;
 /** A new tab waits this long for the leader's answer to its hello before fetching once itself. */
 const HELLO_WAIT_MS = 400;
 /** Consecutive failures stretch the poll (§9.2 "thử lại với backoff") up to this. */
 const MAX_BACKOFF_MS = 10_000;
+/** A follower whose leader asks another status URL (an event page under a main tab) checks its own this often. */
+export const SOURCE_CHECK_MS = 10_000;
 // TODO(spec 06 §8.1): render the real Turnstile widget and send its token; the dev adapter accepts 'pass'.
 export const MOCK_TURNSTILE_TOKEN = 'pass';
 
@@ -36,7 +39,14 @@ export interface QueueClientOpts {
   base: string;
   accessToken: () => Promise<string>;
   storage: Storage;
-  channel: BroadcastChannel;
+  /** Opens the BroadcastChannel of a queue (`channelName(qid)`); the client closes the ones it opened. */
+  openChannel?: (name: string) => BroadcastChannel;
+  /** One fixed channel, whatever the queue (tests); used only without `openChannel`. */
+  channel?: BroadcastChannel;
+  /** The event of the page URL (a validated lower-case uuid): status is asked by event; null/absent = main. */
+  event?: string | null;
+  /** The page now waits in `qid` (first status, or the status qid changed), on this channel. */
+  onQueue?: (qid: string, channel: BroadcastChannel) => void;
   fetch?: typeof fetch;
   random?: () => number;
   /** The signed-in account (access token `sub`); the stored ticket is keyed by it. */
@@ -48,46 +58,80 @@ export interface QueueClientOpts {
 export class QueueClient {
   private readonly f: typeof fetch;
   private readonly random: () => number;
-  /** Fallback when storage throws (private mode, blocked site data). */
-  private mem: TicketView | null = null;
+  /** The queue this page waits in: main without an event; unknown (null) until the first status with one. */
+  private qid: string | null;
+  private ch: BroadcastChannel | null = null;
+  /** Fallback when storage throws (private mode, blocked site data); only ever for the current queue. */
+  private mem: { q: string; v: TicketView | null } | null = null;
   private tabs: TabLeader | null = null;
 
   constructor(private readonly o: QueueClientOpts) {
     this.f = o.fetch ?? ((...a: Parameters<typeof fetch>) => fetch(...a));
     this.random = o.random ?? Math.random;
+    this.qid = o.event ? null : MAIN_QID;
+  }
+
+  /** The queue the page waits in (null before the first status of an event page). */
+  queue(): string | null {
+    return this.qid;
+  }
+
+  /** The current queue's channel (null before pollStatus picked one). */
+  channel(): BroadcastChannel | null {
+    return this.ch;
+  }
+
+  /** localStorage key of the current queue's ticket (null before the queue is known). */
+  ticketKey(): string | null {
+    return this.qid === null ? null : ticketKey(this.qid);
   }
 
   // ---------- ticket (localStorage, every access guarded) ----------
 
-  /** The stored ticket, only if it belongs to the signed-in account (review minor: keyed by `sub`). */
+  /** The stored ticket of the current queue, only if it belongs to the signed-in account (keyed by `sub`). */
   ticket(): TicketView | null {
+    return this.qid === null ? null : this.ticketOf(this.qid);
+  }
+
+  /** Stores the current queue's ticket for the signed-in account. The admission JWT never goes to shared storage. */
+  setTicket(v: Omit<TicketView, 'sub'> | null): void {
+    if (this.qid !== null) this.setTicketOf(this.qid, v);
+  }
+
+  private ticketOf(q: string): TicketView | null {
     const sub = this.o.subject?.() ?? null;
+    const memV = this.mem?.q === q ? this.mem.v : null;
     let v: TicketView | null;
     try {
-      const raw = this.o.storage.getItem(TICKET_KEY);
-      v = raw === null ? this.mem : (JSON.parse(raw) as TicketView);
+      const raw = this.o.storage.getItem(ticketKey(q));
+      v = raw === null ? memV : (JSON.parse(raw) as TicketView);
     } catch {
-      v = this.mem;
+      v = memV;
     }
     if (!v || typeof v.ticket !== 'string') return null;
     return v.sub === sub ? v : null;
   }
 
-  /** Stores the ticket for the signed-in account. The admission JWT never goes to shared storage. */
-  setTicket(v: Omit<TicketView, 'sub'> | null): void {
+  /** A call answered after the queue switched still writes its own queue's key, never the new queue's memory. */
+  private setTicketOf(q: string, v: Omit<TicketView, 'sub'> | null): void {
     const t: TicketView | null = v ? { sub: this.o.subject?.() ?? null, ticket: v.ticket, seq: v.seq, status: v.status } : null;
-    this.mem = t;
+    if (q === this.qid) this.mem = { q, v: t };
     try {
-      if (t) this.o.storage.setItem(TICKET_KEY, JSON.stringify(t));
-      else this.o.storage.removeItem(TICKET_KEY);
+      if (t) this.o.storage.setItem(ticketKey(q), JSON.stringify(t));
+      else this.o.storage.removeItem(ticketKey(q));
     } catch {
       // kept in memory only
     }
   }
 
-  private keep(r: JoinResp): JoinResp {
-    this.setTicket({ ticket: r.ticket, seq: r.seq, status: r.status });
+  private keep(q: string, r: JoinResp): JoinResp {
+    this.setTicketOf(q, { ticket: r.ticket, seq: r.seq, status: r.status });
     return r;
+  }
+
+  private current(): string {
+    if (this.qid === null) throw new Error('WR_QUEUE_UNKNOWN'); // before the first status (not a WrApiError: transient)
+    return this.qid;
   }
 
   // ---------- API ----------
@@ -116,52 +160,56 @@ export class QueueClient {
   }
 
   async join(turnstileToken: string = MOCK_TURNSTILE_TOKEN): Promise<JoinResp> {
-    const existing = this.ticket()?.ticket;
+    const q = this.current();
+    const existing = this.ticketOf(q)?.ticket;
     const body: Record<string, string> = { turnstileToken };
     if (existing) body.existingTicket = existing;
-    return this.keep(await this.call<JoinResp>('POST', '/wr/v1/join', body));
+    return this.keep(q, await this.call<JoinResp>('POST', queuePath('/wr/v1/join', q), body));
   }
 
   async me(): Promise<MeResp> {
-    const t = this.ticket()?.ticket;
+    const q = this.current();
+    const t = this.ticketOf(q)?.ticket;
     try {
-      return this.keep(await this.call<MeResp>('GET', '/wr/v1/me', undefined, t ? { 'x-queue-ticket': t } : {}));
+      return this.keep(q, await this.call<MeResp>('GET', queuePath('/wr/v1/me', q), undefined, t ? { 'x-queue-ticket': t } : {}));
     } catch (e) {
       // 404/410 NO_ENTRY: the account is not in this session's queue
-      if (e instanceof WrApiError && e.code === 'WR_TICKET_EXPIRED' && e.details.reason === 'NO_ENTRY') this.setTicket(null);
-      if (e instanceof WrApiError && e.code === 'WR_REVOKED') this.setTicket(this.markStatus('REVOKED'));
+      if (e instanceof WrApiError && e.code === 'WR_TICKET_EXPIRED' && e.details.reason === 'NO_ENTRY') this.setTicketOf(q, null);
+      if (e instanceof WrApiError && e.code === 'WR_REVOKED') this.setTicketOf(q, this.markStatus(q, 'REVOKED'));
       throw e;
     }
   }
 
   /** §7.3. WR_TICKET_STALE: take `details.ticket` and retry (twice at most). Other errors go to the caller. */
   async redeem(): Promise<RedeemResp> {
+    const q = this.current();
     for (let attempt = 0; ; attempt++) {
-      const cur = this.ticket();
+      const cur = this.ticketOf(q);
       try {
-        const r = await this.call<RedeemResp>('POST', '/wr/v1/redeem', { ticket: cur?.ticket ?? '', turnstileToken: MOCK_TURNSTILE_TOKEN });
-        this.setTicket({ ticket: cur?.ticket ?? '', seq: cur?.seq ?? null, status: 'ADMITTED' });
+        const r = await this.call<RedeemResp>('POST', queuePath('/wr/v1/redeem', q), { ticket: cur?.ticket ?? '', turnstileToken: MOCK_TURNSTILE_TOKEN });
+        this.setTicketOf(q, { ticket: cur?.ticket ?? '', seq: cur?.seq ?? null, status: 'ADMITTED' });
         return r;
       } catch (e) {
         if (e instanceof WrApiError && e.code === 'WR_TICKET_STALE' && typeof e.details.ticket === 'string' && attempt < 2) {
           const ticket = e.details.ticket;
-          this.setTicket({ ticket, seq: ticketPayload(ticket)?.seq ?? null, status: cur?.status === 'PRE' ? 'WAITING' : cur?.status ?? 'WAITING' });
+          this.setTicketOf(q, { ticket, seq: ticketPayload(ticket)?.seq ?? null, status: cur?.status === 'PRE' ? 'WAITING' : cur?.status ?? 'WAITING' });
           continue;
         }
-        if (e instanceof WrApiError && e.code === 'WR_TICKET_EXPIRED') this.setTicket(this.markStatus('EXPIRED'));
-        if (e instanceof WrApiError && e.code === 'WR_REVOKED') this.setTicket(this.markStatus('REVOKED'));
+        if (e instanceof WrApiError && e.code === 'WR_TICKET_EXPIRED') this.setTicketOf(q, this.markStatus(q, 'EXPIRED'));
+        if (e instanceof WrApiError && e.code === 'WR_REVOKED') this.setTicketOf(q, this.markStatus(q, 'REVOKED'));
         throw e;
       }
     }
   }
 
   async leave(): Promise<void> {
-    await this.call<void>('DELETE', '/wr/v1/me');
-    this.setTicket(null);
+    const q = this.current();
+    await this.call<void>('DELETE', queuePath('/wr/v1/me', q));
+    this.setTicketOf(q, null);
   }
 
-  private markStatus(status: TicketView['status']): TicketView {
-    const cur = this.ticket();
+  private markStatus(q: string, status: TicketView['status']): TicketView {
+    const cur = this.ticketOf(q);
     return { ticket: cur?.ticket ?? '', seq: cur?.seq ?? null, status };
   }
 
@@ -171,78 +219,164 @@ export class QueueClient {
     return this.tabs?.isLeader() ?? false;
   }
 
+  private openChannel(name: string): BroadcastChannel {
+    if (this.o.openChannel) return this.o.openChannel(name);
+    if (!this.o.channel) throw new Error('QueueClient: no channel');
+    return this.o.channel;
+  }
+
   /**
-   * GET /wr/v1/status every 3 s ±10 %, from the leader tab only; followers get each result over the
-   * channel. A new tab asks the leader for its latest status (hello) and fetches once itself only if
-   * nobody answers. Returns a stop function.
+   * GET /wr/v1/status (`?event=` on an event page) every 3 s ±10 %, from the leader tab of the queue only;
+   * followers get each result over the queue's channel. A new tab asks the leader for its latest status
+   * (hello) and fetches once itself only if nobody answers; an event page fetches first, to learn its queue.
+   * When the status names another queue the page moves there: the old queue's in-memory ticket is dropped
+   * (its stored one stays), the old channel is closed and the leader is elected anew on the new one.
+   * Returns a stop function.
    */
   pollStatus(onStatus: (s: StatusJson, receivedAtMs: number) => void, onError?: () => void): () => void {
+    const src = this.o.event ?? '';
+    const url = `${this.o.base}${statusPath(this.o.event ?? null)}`;
     let stopped = false;
-    let last: { s: StatusJson; at: number } | null = null;
+    let last: { s: StatusJson; at: number; src: string } | null = null;
     let heard = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let helloTimer: ReturnType<typeof setTimeout> | null = null;
+    let bootTimer: ReturnType<typeof setTimeout> | null = null;
     let failures = 0;
+    /** When this tab last saw a status of its own source (its own URL): a follower of another source checks. */
+    let lastOwnAt = Number.NEGATIVE_INFINITY;
+    let ownCheck = false;
+    let tabs: TabLeader | null = null;
 
-    const deliver = (s: StatusJson, at: number) => {
+    const nextDelay = () =>
+      Math.min(MAX_BACKOFF_MS, POLL_MS * 2 ** Math.max(0, failures - 1)) * (1 - JITTER + 2 * JITTER * this.random());
+
+    const deliver = (s: StatusJson, at: number, from: string) => {
       heard = true;
-      last = { s, at };
+      last = { s, at, src: from };
       onStatus(s, at);
     };
 
     const fetchOnce = async () => {
       let s: StatusJson | null = null;
       try {
-        const res = await this.f(`${this.o.base}/wr/v1/status`, { cache: 'no-store', credentials: 'omit' });
+        const res = await this.f(url, { cache: 'no-store', credentials: 'omit' });
         if (res.ok) s = (await res.json()) as StatusJson;
       } catch {
         s = null;
       }
       if (stopped) return;
       const at = Date.now();
-      if (s && typeof s.state === 'string' && typeof s.updatedAt === 'string') {
+      const q = s && typeof s.state === 'string' && typeof s.updatedAt === 'string' ? statusQid(s) : null;
+      if (s && q !== null) {
         failures = 0;
-        deliver(s, at);
-        tabs.post({ t: 'status', id: tabs.id, s, at });
+        lastOwnAt = at;
+        if (q !== this.qid || !tabs) enter(q);
+        deliver(s, at, src);
+        tabs!.post({ t: 'status', id: tabs!.id, s, at, src });
       } else {
         failures++;
         heard = true;
         onError?.();
-        tabs.post({ t: 'status-error', id: tabs.id, at });
+        tabs?.post({ t: 'status-error', id: tabs.id, at });
       }
     };
 
     const loop = async () => {
       timer = null;
-      if (stopped || !tabs.isLeader()) return;
+      const t = tabs;
+      if (stopped || !t?.isLeader()) return;
       await fetchOnce();
-      if (stopped || !tabs.isLeader()) return;
-      const base = Math.min(MAX_BACKOFF_MS, POLL_MS * 2 ** Math.max(0, failures - 1));
-      timer = setTimeout(loop, base * (1 - JITTER + 2 * JITTER * this.random()));
+      if (stopped || tabs !== t || !t.isLeader()) return;
+      timer = setTimeout(loop, nextDelay());
+    };
+
+    const checkOwn = () => {
+      if (ownCheck || stopped || tabs?.isLeader() || Date.now() - lastOwnAt < SOURCE_CHECK_MS) return;
+      ownCheck = true;
+      void fetchOnce().finally(() => { ownCheck = false; });
     };
 
     const onMessage = (m: TabMsg) => {
-      if (m.t === 'status') deliver(m.s as StatusJson, m.at);
-      else if (m.t === 'status-error') { heard = true; onError?.(); }
-      else if (m.t === 'hello' && tabs.isLeader()) {
-        tabs.post({ t: 'hb', id: tabs.id });
-        if (last) tabs.post({ t: 'status', id: tabs.id, s: last.s, at: last.at });
+      const t = tabs!;
+      if (m.t === 'status') {
+        const s = m.s as StatusJson;
+        const from = m.src ?? '';
+        const q = statusQid(s);
+        if (q === null) return;
+        if (q !== this.qid) {
+          // a tab asking the same thing found the queue moved: move too; another source's queue is not ours
+          if (from === src) {
+            lastOwnAt = m.at;
+            enter(q);
+            deliver(s, m.at, from);
+          }
+          return;
+        }
+        deliver(s, m.at, from);
+        if (from === src) lastOwnAt = m.at;
+        else checkOwn(); // the leader asks another URL: it cannot see our event's queue go live
+      } else if (m.t === 'status-error') {
+        heard = true;
+        onError?.();
+      } else if (m.t === 'hello' && t.isLeader()) {
+        t.post({ t: 'hb', id: t.id });
+        if (last) t.post({ t: 'status', id: t.id, s: last.s, at: last.at, src: last.src });
       }
     };
 
-    const tabs = new TabLeader(this.o.channel, (leader) => {
-      if (leader && !timer && !stopped) void loop();
-      if (!leader && timer) { clearTimeout(timer); timer = null; }
-    }, { random: this.random, onMessage });
-    this.tabs = tabs;
-    tabs.start();
-    tabs.post({ t: 'hello', id: tabs.id });
-    const helloTimer = setTimeout(() => { if (!heard && !stopped && !tabs.isLeader()) void fetchOnce(); }, HELLO_WAIT_MS);
+    /** Wait in queue `q`: leave the old channel (its ticket stays stored), elect a leader on the new one. */
+    const enter = (q: string) => {
+      if (timer) clearTimeout(timer);
+      if (helloTimer) clearTimeout(helloTimer);
+      timer = null;
+      helloTimer = null;
+      const oldCh = this.ch;
+      if (tabs) tabs.stop();
+      if (oldCh && this.o.openChannel) {
+        try {
+          oldCh.close();
+        } catch {
+          // already closed
+        }
+      }
+      this.qid = q;
+      this.mem = null;
+      last = null;
+      heard = false;
+      const ch = this.openChannel(channelName(q));
+      this.ch = ch;
+      const t: TabLeader = new TabLeader(ch, (leader) => {
+        if (tabs !== t) return;
+        if (leader && !timer && !stopped) void loop();
+        if (!leader && timer) { clearTimeout(timer); timer = null; }
+      }, { random: this.random, onMessage });
+      tabs = t;
+      this.tabs = t;
+      t.start();
+      t.post({ t: 'hello', id: t.id });
+      helloTimer = setTimeout(() => { if (!heard && !stopped && tabs === t && !t.isLeader()) void fetchOnce(); }, HELLO_WAIT_MS);
+      this.o.onQueue?.(q, ch);
+    };
+
+    /** An event page: ask its URL first (until it answers) to learn which queue to wait in. */
+    const boot = async () => {
+      bootTimer = null;
+      if (stopped || tabs) return;
+      await fetchOnce();
+      if (stopped || tabs) return;
+      bootTimer = setTimeout(boot, nextDelay());
+    };
+
+    if (this.qid === null) void boot();
+    else enter(this.qid);
 
     return () => {
       stopped = true;
-      clearTimeout(helloTimer);
+      if (helloTimer) clearTimeout(helloTimer);
+      if (bootTimer) clearTimeout(bootTimer);
       if (timer) clearTimeout(timer);
-      tabs.stop();
+      tabs?.stop();
     };
   }
 }
@@ -276,5 +410,10 @@ export class GenWatcher {
   stop(): void {
     if (this.pending) clearTimeout(this.pending);
     this.pending = null;
+  }
+  /** The page moved to another queue: its gen is another series. */
+  reset(): void {
+    this.stop();
+    this.seen = null;
   }
 }

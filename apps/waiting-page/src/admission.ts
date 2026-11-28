@@ -1,7 +1,8 @@
 // Leader-only redeem (review fix 3). Exactly one tab of an account redeems and navigates to checkout; it
 // broadcasts the admission so the other tabs show "opened in another tab" (with a button to open it there
 // instead) rather than redeeming and creating a second order. If the leader dies while CALLED, the next
-// leader redeems (redeem is idempotent server-side).
+// leader redeems (redeem is idempotent server-side). One coordinator per queue, on that queue's channel
+// ('dt-wr' / 'dt-wr:<qid>'): tabs waiting for different events never see each other's admissions.
 import { WrApiError } from './queue-client.js';
 import type { ChannelLike } from './tabs.js';
 import type { RedeemResp } from './types.js';
@@ -59,6 +60,8 @@ export class AdmissionCoordinator {
   private notBefore = 0;
   private other: AdmissionInfo | null = null;
   private done = false;
+  /** Stopped (pagehide, or the page moved to another queue): nothing more is redeemed or handed off. */
+  private stopped = false;
   private readonly onMsg = (e: MessageEvent) => {
     if (!isAdmissionMsg(e.data) || this.done) return;
     this.other = { admission: e.data.admission, expiresAt: e.data.expiresAt ?? null };
@@ -72,6 +75,7 @@ export class AdmissionCoordinator {
   }
 
   stop(): void {
+    this.stopped = true;
     this.d.channel.removeEventListener('message', this.onMsg);
   }
 
@@ -82,16 +86,17 @@ export class AdmissionCoordinator {
 
   /** Called on every render while the view is CALLED/ADMITTED. Redeems only as the leader. */
   want(): void {
-    if (this.running || this.done || this.other || !this.d.isLeader() || Date.now() < this.notBefore) return;
+    if (this.stopped || this.running || this.done || this.other || !this.d.isLeader() || Date.now() < this.notBefore) return;
     this.running = true;
     void this.loop().finally(() => { this.running = false; });
   }
 
   private async loop(): Promise<void> {
     for (let attempt = 0; ; ) {
-      if (!this.d.isLeader() || this.other) return;
+      if (this.stopped || !this.d.isLeader() || this.other) return;
       try {
         const r = await this.d.redeem();
+        if (this.stopped) return; // an admission of the queue we left: not ours to use
         this.d.onFull?.(null);
         this.done = true;
         try {
@@ -102,6 +107,7 @@ export class AdmissionCoordinator {
         this.d.onAdmitted(r);
         return;
       } catch (e) {
+        if (this.stopped) return;
         if (e instanceof WrApiError && e.status === 401) return this.d.onAuth();
         if (e instanceof WrApiError && e.status === 429) {
           this.d.onFull?.(checkoutFull(e));

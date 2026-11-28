@@ -198,6 +198,17 @@ describe('GenWatcher', () => {
     expect(me).toHaveBeenCalledTimes(2);
   });
 
+  it('reset() (another queue): drops the pending call; the new queue\'s first gen is a first sighting', async () => {
+    const me = vi.fn(async () => {});
+    const w = new GenWatcher(me, { maxDelayMs: 20_000, random: () => 0.5 });
+    w.observe(1);
+    w.observe(2);
+    w.reset();
+    w.observe(40);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(me).not.toHaveBeenCalled();
+  });
+
   it('?fastgen=1 caps the delay at 1 s', async () => {
     const me = vi.fn(async () => {});
     const w = new GenWatcher(me, { maxDelayMs: 1_000, random: () => 0.999 });
@@ -351,5 +362,168 @@ describe('QueueClient API calls', () => {
       expect(recv).toBeGreaterThanOrEqual(sent);
       expect(recv).toBeLessThanOrEqual(t1);
     }
+  });
+});
+
+describe('QueueClient per-event queues', () => {
+  beforeEach(() => { vi.useFakeTimers(); gen = 1; });
+  afterEach(() => { vi.useRealTimers(); });
+
+  const EV = '0b9c3f6e-8f1a-4c2d-9e7b-1a2b3c4d5e6f';
+  const EV2 = '7d1e2f3a-4b5c-4d6e-8f9a-0b1c2d3e4f5a';
+  const ticketFor = (seq: number) => `${btoa(JSON.stringify({ v: 1, cid: 'c1', seq })).replace(/=+$/, '')}.sig`;
+  const entry = (seq: number) => ({ ticket: ticketFor(seq), status: 'WAITING', seq, admission: null });
+
+  /** Channels by name on one bus each (what `new BroadcastChannel(name)` does). */
+  function channels() {
+    const buses = new Map<string, Bus>();
+    const opened: string[] = [];
+    const open = (name: string) => {
+      opened.push(name);
+      if (!buses.has(name)) buses.set(name, new Bus());
+      return new FakeChannel(buses.get(name)!) as unknown as BroadcastChannel;
+    };
+    return { open, opened, buses };
+  }
+
+  /** A fake origin: status answers `qidNow()`; the API answers per queue. */
+  function origin(qidNow: () => string, seqs: Record<string, number> = {}) {
+    const urls: string[] = [];
+    const f = vi.fn(async (u: string | URL | Request, init?: RequestInit) => {
+      const url = String(u);
+      urls.push(`${init?.method ?? 'GET'} ${url}`);
+      if (url.startsWith('/wr/v1/status')) return json(200, { ...statusBody(), qid: qidNow() });
+      const q = new URL(url, 'http://x').searchParams.get('q') ?? 'main';
+      if (init?.method === 'DELETE') return new Response(null, { status: 204 });
+      if (url.startsWith('/wr/v1/redeem')) return json(200, { admission: `adm-${q}`, expiresAt: '2026-12-01T10:30:00.000Z' });
+      return json(200, entry(seqs[q] ?? 1));
+    });
+    return { f, urls };
+  }
+
+  it('with an event: polls status?event=, then sends ?q=<qid> on join / me / redeem / leave', async () => {
+    const { f, urls } = origin(() => EV, { [EV]: 4 });
+    const ch = channels();
+    const c = new QueueClient({ base: '', accessToken: async () => 'tok', storage: new MemStorage(), openChannel: ch.open, fetch: f as unknown as typeof fetch, subject: () => 'c1', event: EV });
+    const stop = c.pollStatus(() => {});
+    await vi.advanceTimersByTimeAsync(100);
+    expect(urls[0]).toBe(`GET /wr/v1/status?event=${EV}`);
+    expect(c.queue()).toBe(EV);
+    expect(ch.opened).toEqual([`dt-wr:${EV}`]);
+    await c.join();
+    await c.me();
+    await c.redeem();
+    await c.leave();
+    expect(urls.slice(1)).toEqual([
+      `POST /wr/v1/join?q=${EV}`, `GET /wr/v1/me?q=${EV}`, `POST /wr/v1/redeem?q=${EV}`, `DELETE /wr/v1/me?q=${EV}`,
+    ]);
+    await vi.advanceTimersByTimeAsync(10_000); // alone: it leads and keeps polling by event
+    expect(urls.filter((u) => u.includes('status')).every((u) => u === `GET /wr/v1/status?event=${EV}`)).toBe(true);
+    stop();
+  });
+
+  it('without an event (or when the event falls back to main): no ?q= at all, legacy key and channel', async () => {
+    const { f, urls } = origin(() => 'main');
+    const storage = new MemStorage();
+    const ch = channels();
+    const c = new QueueClient({ base: '', accessToken: async () => 'tok', storage, openChannel: ch.open, fetch: f as unknown as typeof fetch, subject: () => 'c1' });
+    const stop = c.pollStatus(() => {});
+    await vi.advanceTimersByTimeAsync(5_000);
+    await c.join();
+    await c.me();
+    await c.redeem();
+    await c.leave();
+    expect(urls.filter((u) => !u.includes('status'))).toEqual(['POST /wr/v1/join', 'GET /wr/v1/me', 'POST /wr/v1/redeem', 'DELETE /wr/v1/me']);
+    expect(urls.filter((u) => u.includes('status')).every((u) => u === 'GET /wr/v1/status')).toBe(true);
+    expect(ch.opened).toEqual(['dt-wr']);
+    stop();
+  });
+
+  it('two qids keep two tickets (two tabs, two events, one account)', async () => {
+    const storage = new MemStorage();
+    const ch = channels();
+    const a = origin(() => EV, { [EV]: 4 });
+    const b = origin(() => EV2, { [EV2]: 9 });
+    const ca = new QueueClient({ base: '', accessToken: async () => 'tok', storage, openChannel: ch.open, fetch: a.f as unknown as typeof fetch, subject: () => 'c1', event: EV });
+    const cb = new QueueClient({ base: '', accessToken: async () => 'tok', storage, openChannel: ch.open, fetch: b.f as unknown as typeof fetch, subject: () => 'c1', event: EV2 });
+    const stopA = ca.pollStatus(() => {});
+    const stopB = cb.pollStatus(() => {});
+    await vi.advanceTimersByTimeAsync(5_000);
+    await ca.join();
+    await cb.join();
+    expect(ca.ticket()).toMatchObject({ seq: 4 });
+    expect(cb.ticket()).toMatchObject({ seq: 9 });
+    expect(JSON.parse(storage.getItem(`dt_wr_ticket:${EV}`)!)).toMatchObject({ seq: 4 });
+    expect(JSON.parse(storage.getItem(`dt_wr_ticket:${EV2}`)!)).toMatchObject({ seq: 9 });
+    expect(storage.getItem(TICKET_KEY)).toBeNull();
+    // separate channels: each leads its own queue
+    expect(ca.isLeader()).toBe(true);
+    expect(cb.isLeader()).toBe(true);
+    // B's join sent no existingTicket from A's queue
+    const joinB = b.f.mock.calls.find((c) => String(c[0]).startsWith('/wr/v1/join'))!;
+    expect(JSON.parse(String(joinB[1]!.body))).toEqual({ turnstileToken: 'pass' });
+    stopA();
+    stopB();
+  });
+
+  it('a status qid switch drops the old queue\'s in-memory ticket, keeps its stored one, and moves the channel', async () => {
+    let qid = 'main';
+    const { f, urls } = origin(() => qid, { main: 3, [EV]: 7 });
+    const storage = new MemStorage();
+    const ch = channels();
+    const switches: string[] = [];
+    const c = new QueueClient({
+      base: '', accessToken: async () => 'tok', storage, openChannel: ch.open, fetch: f as unknown as typeof fetch, subject: () => 'c1', event: EV,
+      onQueue: (q) => switches.push(q),
+    });
+    const seen: string[] = [];
+    const stop = c.pollStatus((s) => seen.push(s.qid));
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(c.queue()).toBe('main');
+    expect(ch.opened).toEqual(['dt-wr']);
+    await c.join();
+    expect(c.ticket()).toMatchObject({ seq: 3 });
+    expect(c.isLeader()).toBe(true);
+
+    qid = EV; // the event's own queue went live
+    await vi.advanceTimersByTimeAsync(3_500);
+    expect(c.queue()).toBe(EV);
+    expect(switches).toEqual(['main', EV]);
+    expect(ch.opened).toEqual(['dt-wr', `dt-wr:${EV}`]);
+    expect(ch.buses.get('dt-wr')!.members.size).toBe(0); // the old channel was closed
+    expect(c.ticket()).toBeNull(); // nothing for the new queue yet
+    expect(JSON.parse(storage.getItem(TICKET_KEY)!)).toMatchObject({ seq: 3 }); // the main ticket survives
+    expect(seen.at(-1)).toBe(EV);
+    // re-elected on the new channel, alone: leads again and polls
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(c.isLeader()).toBe(true);
+    await c.join();
+    expect(urls.at(-1)).toBe(`POST /wr/v1/join?q=${EV}`);
+    expect(c.ticket()).toMatchObject({ seq: 7 });
+    stop();
+  });
+
+  it('a follower of another source still notices its own queue going live', async () => {
+    // tab M (no event) leads 'dt-wr'; tab E (event, queue not live yet → main) follows it
+    let evQid = 'main';
+    const m = origin(() => 'main');
+    const e = origin(() => evQid);
+    const ch = channels();
+    const cm = new QueueClient({ base: '', accessToken: async () => 'tok', storage: new MemStorage(), openChannel: ch.open, fetch: m.f as unknown as typeof fetch, subject: () => 'c1' });
+    const stopM = cm.pollStatus(() => {});
+    await vi.advanceTimersByTimeAsync(5_000);
+    const ce = new QueueClient({ base: '', accessToken: async () => 'tok', storage: new MemStorage(), openChannel: ch.open, fetch: e.f as unknown as typeof fetch, subject: () => 'c1', event: EV });
+    const stopE = ce.pollStatus(() => {});
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(ce.queue()).toBe('main');
+    expect(cm.isLeader()).toBe(true);
+    expect(ce.isLeader()).toBe(false);
+    evQid = EV;
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(ce.queue()).toBe(EV);
+    expect(ce.isLeader()).toBe(true);
+    expect(cm.queue()).toBe('main');
+    stopM();
+    stopE();
   });
 });
