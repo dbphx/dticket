@@ -74,7 +74,7 @@ func TestOrderConsumer(t *testing.T) {
 		if isLeader == nil {
 			isLeader = func() bool { return true }
 		}
-		c := NewOrderConsumer(OrderConsumerDeps{Store: e.st, Repo: e.srp, Source: adapters.NewPgOutboxSource(e.pool), IsLeader: isLeader})
+		c := NewOrderConsumer(OrderConsumerDeps{Stores: store.NewRegistry(e.rdb), Repo: e.srp, Source: adapters.NewPgOutboxSource(e.pool), IsLeader: isLeader})
 		t.Cleanup(func() {
 			ctx, cancel := context.WithTimeout(bg, 5*time.Second)
 			defer cancel()
@@ -240,4 +240,87 @@ func TestOrderConsumer(t *testing.T) {
 		require.True(t, inActive(t, xj))
 		waitFor(t, 4*time.Second, func() bool { return ctl.IsLeader() && !inActive(t, xj) })
 	})
+}
+
+// TestOrderConsumerReleasesAcrossQueues: one consumer (one cursor) serves every queue: an order.paid frees
+// the slot in the queue of the admission's session (main or an event's own queue).
+func TestOrderConsumerReleasesAcrossQueues(t *testing.T) {
+	e := startEnv(t)
+	e.reset(t)
+	reg := store.NewRegistry(e.rdb)
+	ev := uuid.NewString()
+	mainSid := e.insertSession(t, sessOver{State: "ACTIVE"})
+	evRow, err := e.repo.CreateSession(bg, pg.NewSession{PrequeueAt: time.Now().Add(-time.Hour), OpensAt: time.Now().Add(-time.Minute),
+		Rate: 5, CreatedBy: uuid.NewString(), QueueID: ev, EventID: &ev}, nil)
+	require.NoError(t, err)
+	_, err = e.pool.Exec(bg, `UPDATE waiting_room_session SET state = 'ACTIVE' WHERE id = $1`, evRow.ID)
+	require.NoError(t, err)
+
+	admitted := func(t *testing.T, qid, sid string) (cid, jti string) {
+		k := core.NewKeys(qid)
+		cid, jti = uuid.NewString(), uuid.NewString()
+		exp := time.Now().UnixMilli() + 600_000
+		require.NoError(t, e.repo.InsertAdmission(bg, pg.AdmissionRow{
+			JTI: jti, SessionID: sid, CustomerID: cid, Seq: 1, KID: "k", Token: "jwt",
+			RedeemedAt: time.Now().Add(-120 * time.Second), ExpiresAt: time.UnixMilli(exp),
+		}))
+		tok := "jwt"
+		require.NoError(t, e.rdb.HSet(bg, k.Entry(cid), store.EntryToHash(store.Entry{Seq: i64p(1), Status: core.EntryAdmitted,
+			Jti: &jti, AdmExp: &exp, AdmJwt: &tok})).Err())
+		require.NoError(t, e.rdb.ZAdd(bg, k.Active, redis.Z{Score: float64(exp), Member: jti}).Err())
+		return cid, jti
+	}
+	inActive := func(t *testing.T, qid, jti string) bool {
+		_, err := e.rdb.ZScore(bg, core.NewKeys(qid).Active, jti).Result()
+		if errors.Is(err, redis.Nil) {
+			return false
+		}
+		require.NoError(t, err)
+		return true
+	}
+	mc, mj := admitted(t, "main", mainSid)
+	ec, ej := admitted(t, ev, evRow.ID)
+	_, keepJ := admitted(t, ev, evRow.ID) // not paid
+	for _, cid := range []string{mc, ec} {
+		_, err := adapters.InsertOrderEvent(bg, e.pool, "order.paid", map[string]any{"customerId": cid}, "")
+		require.NoError(t, err)
+	}
+	_, err = e.pool.Exec(bg, `UPDATE outbox SET created_at = now() - interval '5 seconds'`)
+	require.NoError(t, err)
+
+	c := NewOrderConsumer(OrderConsumerDeps{Stores: reg, Repo: e.srp, Source: adapters.NewPgOutboxSource(e.pool),
+		IsLeader: func() bool { return true }})
+	n, err := c.PollOnce(bg)
+	require.NoError(t, err)
+	require.Equal(t, 2, n)
+	require.False(t, inActive(t, "main", mj))
+	require.False(t, inActive(t, ev, ej))
+	require.True(t, inActive(t, ev, keepJ))
+	var released int
+	require.NoError(t, e.pool.QueryRow(bg, `SELECT count(*) FROM waiting_room_admission WHERE released_at IS NOT NULL`).Scan(&released))
+	require.Equal(t, 2, released)
+	var consumers int
+	require.NoError(t, e.pool.QueryRow(bg, `SELECT count(*) FROM waiting_room_outbox_cursor`).Scan(&consumers))
+	require.Equal(t, 1, consumers)
+}
+
+// TestRoleWiringPerQueue: only the main role carries the OrderConsumer; every role reads the global
+// writer lag (wr:main:writerLag) and shares the process's stores.
+func TestRoleWiringPerQueue(t *testing.T) {
+	e := startEnv(t)
+	reg := store.NewRegistry(e.rdb)
+	ev := uuid.NewString()
+	mk := func(qid string) *Controller {
+		c, err := NewRole(RoleOptions{Redis: e.rdb, Pool: e.pool, Metrics: &adapters.DevMetrics{}, Qid: qid, Stores: reg,
+			Logger: discardLogger()})
+		require.NoError(t, err)
+		return c
+	}
+	m, x := mk(core.MainQid), mk(ev)
+	require.Len(t, m.sidecars, 1)
+	require.IsType(t, &OrderConsumer{}, m.sidecars[0])
+	require.Empty(t, x.sidecars)
+	require.Same(t, reg.For(ev), x.store)
+	require.Same(t, reg.For(core.MainQid), x.lag)
+	require.Same(t, reg.For(core.MainQid), m.lag)
 }

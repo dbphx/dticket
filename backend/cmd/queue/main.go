@@ -310,27 +310,18 @@ func runController(ctx context.Context, cfg config.Config, o runOptions) error {
 	}
 	// status.events: the catalog's events on sale and what is left of them (spec 06 §7.1, spec 01)
 	var events adapters.EventAvailabilitySource = adapters.NewPgEventAvailability(pool, nil)
-	// RedisEvents stays nil (a private sink, TS `new RedisEventSink()`): POST /internal/redis-events runs in
-	// another process and reaches the controller through Redis.
-	ctl, err := controller.NewRole(controller.RoleOptions{
-		Redis: rdb, Pool: pool, Metrics: metrics, Events: events, Qid: cfg.Qid, Logger: log,
+	// One controller role per live queue: `main` always, plus each event queue with a non-ENDED session
+	// (spec: per-event waiting rooms). Every role reads the global brake input above (wr:main:apiHealth) and
+	// the ticket writers' lag (wr:main:writerLag); the order.paid consumer runs once, in the main role.
+	// RedisEvents stays nil (a private sink per role, TS `new RedisEventSink()`): POST /internal/redis-events
+	// runs in another process and reaches the controller through Redis.
+	sup := controller.NewSupervisor(controller.SupervisorOptions{
+		Redis: rdb, Pool: pool, Metrics: metrics, Events: events, Logger: log, StopTimeout: ControllerStopTimeout,
 	})
-	if err != nil {
+	o.Lifecycle.Info("queue controller supervisor starting")
+	if err := sup.Run(ctx); err != nil {
 		return err
 	}
-	// the loop lives until Stop, not until the signal
-	if err := ctl.Start(context.WithoutCancel(ctx)); err != nil {
-		return err
-	}
-	o.Lifecycle.Info("queue controller started", "id", ctl.ID())
-
-	<-ctx.Done()
-	o.Lifecycle.Info("queue controller shutting down", "id", ctl.ID())
-	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ControllerStopTimeout)
-	defer cancel()
-	if err := ctl.Stop(sctx); err != nil {
-		return fmt.Errorf("shutdown: %w", err)
-	}
-	o.Lifecycle.Info("queue controller stopped", "id", ctl.ID())
+	o.Lifecycle.Info("queue controller supervisor stopped")
 	return nil
 }

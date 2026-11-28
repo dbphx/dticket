@@ -555,6 +555,7 @@ func (c *Controller) updateBrake(ctx context.Context, cfg store.WrCfg, now int64
 			}
 			c.brake = &b
 		}
+		// metrics: the api's order-route health, global (wr:main:apiHealth), the same for every queue's role
 		var h *core.Health
 		if c.metrics != nil {
 			var err error
@@ -698,13 +699,13 @@ func (c *Controller) checkPgOutage(ctx context.Context, cfg store.WrCfg, now int
 	return next, nil
 }
 
-// checkWriterLag is §9.2: the ticket writers (queue-http, `wr:{qid}:writerLag`) are > 30 s behind → the
-// same auto hard-pause. The stale cut-off uses the host wall clock, like the http role that stamps it.
+// checkWriterLag is §9.2: the ticket writers (queue-http, `wr:main:writerLag`, global: every queue's role
+// reads it) are > 30 s behind → the same auto hard-pause. The stale cut-off uses the host wall clock, like the http role that stamps it.
 func (c *Controller) checkWriterLag(ctx context.Context, cfg store.WrCfg) (store.WrCfg, error) {
 	if cfg.HardPause || cfg.State == core.StateOff {
 		return cfg, nil
 	}
-	lag, err := c.store.MaxWriterLagMs(ctx, time.Now().UnixMilli(), store.WriterLagStaleMs)
+	lag, err := c.lag.MaxWriterLagMs(ctx, time.Now().UnixMilli(), store.WriterLagStaleMs)
 	if err != nil {
 		c.log.Warn("writer lag read failed", "err", err)
 		return cfg, nil

@@ -1,7 +1,8 @@
 package controller
 
 // Spec 06 §7.6: `order.paid` frees the buyer's checkout slot, so `active` keeps matching the number of
-// people who may still create orders. Runs in the controller role (one instance) and only while leader.
+// people who may still create orders. Runs once per process, inside the `main` controller role and only
+// while that role leads; one cursor serves every queue (each admission is released in its session's queue).
 
 import (
 	"context"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/dticket/backend/internal/wr/adapters"
+	"github.com/dticket/backend/internal/wr/core"
 	"github.com/dticket/backend/internal/wr/pg"
 	"github.com/dticket/backend/internal/wr/store"
 )
@@ -23,23 +25,18 @@ const (
 	orderBatch        = 500
 )
 
-type orderStore interface {
-	ReleaseActiveMany(ctx context.Context, rows []store.CustomerJti) (int64, error)
-}
-
 type orderRepo interface {
 	OutboxCursor(ctx context.Context, consumer string) (*pg.OutboxCursor, error)
-	LiveSession(ctx context.Context, qid string) (*pg.SessionRow, error)
 	MarkReleasedAndAdvance(ctx context.Context, jtis []string, consumer string, cursor *pg.OutboxCursor) error
 }
 
 type OrderConsumerDeps struct {
-	Store  orderStore
+	// Stores: the Store of each queue; a release goes to the queue of the admission's session.
+	Stores *store.Registry
 	Repo   orderRepo
 	Source adapters.OrderEventSource
-	// IsLeader: polls only while this says true (Controller.IsLeader).
+	// IsLeader: polls only while this says true (the main role's Controller.IsLeader).
 	IsLeader func() bool
-	Qid      string
 	Logger   *slog.Logger
 	// PollInterval 0 = 500 ms.
 	PollInterval time.Duration
@@ -52,7 +49,6 @@ type OrderConsumerDeps struct {
 type OrderConsumer struct {
 	d   OrderConsumerDeps
 	log *slog.Logger
-	qid string
 
 	mu       sync.Mutex
 	stopLoop context.CancelFunc
@@ -61,12 +57,9 @@ type OrderConsumer struct {
 }
 
 func NewOrderConsumer(d OrderConsumerDeps) *OrderConsumer {
-	o := &OrderConsumer{d: d, log: d.Logger, qid: d.Qid}
+	o := &OrderConsumer{d: d, log: d.Logger}
 	if o.log == nil {
 		o.log = slog.New(slog.DiscardHandler)
-	}
-	if o.qid == "" {
-		o.qid = "main"
 	}
 	if o.d.PollInterval <= 0 {
 		o.d.PollInterval = orderPollInterval
@@ -131,14 +124,10 @@ func (o *OrderConsumer) loop(sched, io context.Context, done chan struct{}) {
 }
 
 // PollOnce is one batch: a set-based query (new events after the cursor + the overlap re-read, joined with
-// the live session's unreleased admissions), a pipelined ZREM, then one PG transaction for released_at +
-// cursor. Returns the number of new events consumed (the cursor moved past them).
+// the unreleased admissions of every non-ENDED session), a pipelined ZREM per queue, then one PG
+// transaction for released_at + cursor. Returns the number of new events consumed (the cursor moved past them).
 func (o *OrderConsumer) PollOnce(ctx context.Context) (int, error) {
 	cur, err := o.d.Repo.OutboxCursor(ctx, OrderConsumerName)
-	if err != nil {
-		return 0, err
-	}
-	session, err := o.d.Repo.LiveSession(ctx, o.qid)
 	if err != nil {
 		return 0, err
 	}
@@ -146,25 +135,31 @@ func (o *OrderConsumer) PollOnce(ctx context.Context) (int, error) {
 	if cur != nil {
 		ec = &adapters.OrderEventCursor{ID: cur.ID, CreatedAt: cur.CreatedAt}
 	}
-	var sid *string
-	if session != nil {
-		sid = &session.ID
-	}
-	b, err := o.d.Source.PollPaid(ctx, ec, sid, orderBatch)
+	b, err := o.d.Source.PollPaid(ctx, ec, orderBatch)
 	if err != nil {
 		return 0, err
 	}
 	if len(b.Releases) == 0 && b.Last == nil {
 		return 0, nil
 	}
-	rows := make([]store.CustomerJti, len(b.Releases))
+	byQueue := map[string][]store.CustomerJti{}
+	var order []string
 	jtis := make([]string, len(b.Releases))
 	for i, r := range b.Releases {
-		rows[i] = store.CustomerJti{CustomerID: r.CustomerID, Jti: r.Jti}
+		if _, seen := byQueue[r.QueueID]; !seen {
+			order = append(order, r.QueueID)
+		}
+		byQueue[r.QueueID] = append(byQueue[r.QueueID], store.CustomerJti{CustomerID: r.CustomerID, Jti: r.Jti})
 		jtis[i] = r.Jti
 	}
-	if _, err := o.d.Store.ReleaseActiveMany(ctx, rows); err != nil {
-		return 0, err
+	for _, qid := range order {
+		if !core.ValidQid(qid) { // PG checks queue_id; never stall the cursor on a bad row
+			o.log.Error("order consumer: admission in an invalid queue; not released in Redis", "qid", qid, "n", len(byQueue[qid]))
+			continue
+		}
+		if _, err := o.d.Stores.For(qid).ReleaseActiveMany(ctx, byQueue[qid]); err != nil {
+			return 0, err
+		}
 	}
 	var last *pg.OutboxCursor
 	if b.Last != nil {

@@ -89,6 +89,14 @@ type Deps struct {
 	LeaderTTL time.Duration
 	Interval  time.Duration
 	Sidecars  []Sidecar
+	// WriterLag reads the ticket writers' lag (§9.2), a global main-keyed hash (wr:main:writerLag);
+	// nil = Store (right for the main queue).
+	WriterLag WriterLagReader
+}
+
+// WriterLagReader is the main queue's Store as checkWriterLag sees it.
+type WriterLagReader interface {
+	MaxWriterLagMs(ctx context.Context, nowMs, staleMs int64) (int64, error)
 }
 
 // TickInterval is the default loop period.
@@ -109,6 +117,7 @@ type Controller struct {
 	interval time.Duration
 	lock     *LeaderLock
 	sidecars []Sidecar
+	lag      WriterLagReader
 
 	// errorCount: ticks that failed (Redis errors etc.). PG errors are absorbed and drive the outage brake.
 	errorCount atomic.Int64
@@ -161,7 +170,10 @@ type autoPause struct {
 func New(d Deps) *Controller {
 	c := &Controller{
 		store: d.Store, repo: d.Repo, metrics: d.Metrics, opening: d.Opening, recovery: d.Recovery, events: d.Events,
-		clock: d.Clock, log: d.Logger, qid: d.Qid, interval: d.Interval, sidecars: d.Sidecars,
+		clock: d.Clock, log: d.Logger, qid: d.Qid, interval: d.Interval, sidecars: d.Sidecars, lag: d.WriterLag,
+	}
+	if c.lag == nil {
+		c.lag = d.Store
 	}
 	if c.clock == nil {
 		c.clock = time.Now
@@ -398,10 +410,13 @@ type RoleOptions struct {
 	// OrderEvents: order.paid source for the OrderConsumer (§7.6); nil = the PG outbox.
 	OrderEvents adapters.OrderEventSource
 	Clock       func() time.Time
+	// Stores: the per-queue stores shared by the roles of one process; nil = a private registry.
+	Stores *store.Registry
 }
 
-// NewRole wires the `controller` role (WR_ROLE=controller): store, repo, the controller and one
-// OrderConsumer sidecar that polls only while this instance leads.
+// NewRole wires one queue's controller (WR_ROLE=controller runs one per live queue, see Supervisor):
+// store, repo and the controller. The `main` role also carries the process's one OrderConsumer sidecar
+// (all queues, one cursor), which polls only while that role leads.
 func NewRole(o RoleOptions) (*Controller, error) {
 	if o.Redis == nil || o.Pool == nil {
 		return nil, errors.New("controller: Redis and Pool are required")
@@ -410,7 +425,11 @@ func NewRole(o RoleOptions) (*Controller, error) {
 	if qid == "" {
 		qid = "main"
 	}
-	st := store.New(o.Redis, qid)
+	stores := o.Stores
+	if stores == nil {
+		stores = store.NewRegistry(o.Redis)
+	}
+	st := stores.For(qid)
 	repo := pg.NewRepo(o.Pool)
 	opening := o.Opening
 	if opening == nil {
@@ -426,13 +445,16 @@ func NewRole(o RoleOptions) (*Controller, error) {
 		src = adapters.NewPgOutboxSource(o.Pool)
 	}
 	var ctl *Controller
-	orders := NewOrderConsumer(OrderConsumerDeps{
-		Store: st, Repo: repo, Source: src, Qid: qid, Logger: o.Logger,
-		IsLeader: func() bool { return ctl != nil && ctl.IsLeader() },
-	})
+	var sidecars []Sidecar
+	if qid == core.MainQid {
+		sidecars = append(sidecars, NewOrderConsumer(OrderConsumerDeps{
+			Stores: stores, Repo: repo, Source: src, Logger: o.Logger,
+			IsLeader: func() bool { return ctl != nil && ctl.IsLeader() },
+		}))
+	}
 	ctl = New(Deps{
 		Store: st, Repo: repo, Metrics: o.Metrics, Opening: opening, Recovery: recovery, Events: o.Events,
-		Qid: qid, Logger: o.Logger, ID: o.ID, Clock: o.Clock, Sidecars: []Sidecar{orders},
+		Qid: qid, Logger: o.Logger, ID: o.ID, Clock: o.Clock, Sidecars: sidecars, WriterLag: stores.For(core.MainQid),
 	})
 	return ctl, nil
 }

@@ -48,9 +48,8 @@ func TestPgOutboxSourcePollPaid(t *testing.T) {
 
 	src := NewPgOutboxSource(pool)
 	src.SettleMs = 0
-	sess := sid
 
-	empty, err := src.PollPaid(ctx, nil, &sess, 10)
+	empty, err := src.PollPaid(ctx, nil, 10)
 	require.NoError(t, err)
 	require.Equal(t, 0, empty.Count)
 	require.Nil(t, empty.Last)
@@ -65,16 +64,16 @@ func TestPgOutboxSourcePollPaid(t *testing.T) {
 	require.NoError(t, err)
 	time.Sleep(20 * time.Millisecond)
 
-	b, err := src.PollPaid(ctx, nil, &sess, 10)
+	b, err := src.PollPaid(ctx, nil, 10)
 	require.NoError(t, err)
 	require.Equal(t, 2, b.Count)
-	require.Equal(t, []OrderRelease{{CustomerID: cid, Jti: jti}}, b.Releases)
+	require.Equal(t, []OrderRelease{{CustomerID: cid, Jti: jti, QueueID: "main"}}, b.Releases)
 	require.NotNil(t, b.Last)
 	require.Equal(t, id, b.Last.ID)
 	require.NotEmpty(t, b.Last.CreatedAt)
 
 	// the overlap window re-reads the paid event after the cursor moved; the batch itself is empty
-	again, err := src.PollPaid(ctx, b.Last, &sess, 10)
+	again, err := src.PollPaid(ctx, b.Last, 10)
 	require.NoError(t, err)
 	require.Equal(t, 0, again.Count)
 	require.Nil(t, again.Last)
@@ -83,7 +82,16 @@ func TestPgOutboxSourcePollPaid(t *testing.T) {
 	// a released admission is not released again
 	_, err = pool.Exec(ctx, `UPDATE waiting_room_admission SET released_at = now() WHERE jti = $1`, jti)
 	require.NoError(t, err)
-	done, err := src.PollPaid(ctx, b.Last, &sess, 10)
+	done, err := src.PollPaid(ctx, b.Last, 10)
 	require.NoError(t, err)
 	require.Empty(t, done.Releases)
+
+	// an ENDED session's admissions are out of reach (its queue's Redis no longer holds them)
+	_, err = pool.Exec(ctx, `UPDATE waiting_room_admission SET released_at = NULL WHERE jti = $1`, jti)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `UPDATE waiting_room_session SET state = 'ENDED' WHERE id = $1`, sid)
+	require.NoError(t, err)
+	ended, err := src.PollPaid(ctx, b.Last, 10)
+	require.NoError(t, err)
+	require.Empty(t, ended.Releases)
 }

@@ -21,7 +21,8 @@ type OrderEventCursor struct {
 	CreatedAt string
 }
 
-type OrderRelease struct{ CustomerID, Jti string }
+// OrderRelease is one paid admission; QueueID is the queue of its session (whose `active` holds the jti).
+type OrderRelease struct{ CustomerID, Jti, QueueID string }
 
 // OrderPaidBatch is one poll of order.paid.
 type OrderPaidBatch struct {
@@ -29,12 +30,13 @@ type OrderPaidBatch struct {
 	Count int
 	// Last is the cursor after this batch; nil = no new events.
 	Last *OrderEventCursor
-	// Releases are live admissions (of the given session) that the batch or the overlap window has paid for.
+	// Releases are live admissions (of any non-ENDED session, in any queue) that the batch or the overlap
+	// window has paid for.
 	Releases []OrderRelease
 }
 
 type OrderEventSource interface {
-	PollPaid(ctx context.Context, cursor *OrderEventCursor, sessionID *string, limit int) (OrderPaidBatch, error)
+	PollPaid(ctx context.Context, cursor *OrderEventCursor, limit int) (OrderPaidBatch, error)
 }
 
 // OutboxOverlapMs is the re-read window behind the cursor (see PgOutboxSource).
@@ -48,7 +50,7 @@ const uuidPattern = `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1
 // commits late carries a created_at older than rows already consumed, so a plain keyset cursor would step
 // over it and the customer's slot would stay held until the admission expires (<= 900 s). Each poll
 // therefore also re-reads [cursor.created_at - 30 s, cursor]. Re-reads are idempotent and cheap: only
-// admissions still unreleased, unrevoked and unexpired in the live session match, and only those redeemed
+// admissions still unreleased, unrevoked and unexpired in a non-ENDED session (any queue) match, and only those redeemed
 // before the paying order began. LIMIT: an order transaction that commits more than 30 s after it began is
 // still missed. Rows younger than SettleMs wait one more poll.
 type PgOutboxSource struct {
@@ -63,37 +65,38 @@ func NewPgOutboxSource(pool *pgxpool.Pool) *PgOutboxSource {
 
 const pollPaidSQL = `WITH batch AS (
          SELECT id, created_at, payload->>'customerId' AS cid FROM outbox
-         WHERE type = $7
+         WHERE type = $6
            AND ($1::timestamptz IS NULL OR (created_at, id) > ($1::timestamptz, $2::uuid))
-           AND created_at < now() - make_interval(secs => $5::double precision / 1000)
+           AND created_at < now() - make_interval(secs => $4::double precision / 1000)
          ORDER BY created_at, id LIMIT $3
        ), overlap AS (
          SELECT id, created_at, payload->>'customerId' AS cid FROM outbox
-         WHERE type = $7 AND $1::timestamptz IS NOT NULL
-           AND created_at >= $1::timestamptz - make_interval(secs => $6::double precision / 1000)
+         WHERE type = $6 AND $1::timestamptz IS NOT NULL
+           AND created_at >= $1::timestamptz - make_interval(secs => $5::double precision / 1000)
            AND (created_at, id) <= ($1::timestamptz, $2::uuid)
        ), ev AS (
-         SELECT created_at, CASE WHEN cid ~* $8 THEN cid::uuid END AS cid FROM batch
+         SELECT created_at, CASE WHEN cid ~* $7 THEN cid::uuid END AS cid FROM batch
          UNION ALL
-         SELECT created_at, CASE WHEN cid ~* $8 THEN cid::uuid END AS cid FROM overlap
+         SELECT created_at, CASE WHEN cid ~* $7 THEN cid::uuid END AS cid FROM overlap
        ), rel AS (
-         SELECT DISTINCT a.jti, a.customer_id FROM ev
+         SELECT DISTINCT a.jti, a.customer_id, s.queue_id FROM ev
          JOIN waiting_room_admission a ON a.customer_id = ev.cid
-         WHERE a.session_id = $4::uuid AND a.released_at IS NULL AND a.revoked_at IS NULL
+         JOIN waiting_room_session s ON s.id = a.session_id
+         WHERE s.state <> 'ENDED' AND a.released_at IS NULL AND a.revoked_at IS NULL
            AND a.expires_at > now() AND a.redeemed_at <= ev.created_at
        ), last AS (
          SELECT id, created_at FROM batch ORDER BY created_at DESC, id DESC LIMIT 1
        )
-       SELECT 'r' AS k, jti::text AS a, customer_id::text AS b FROM rel
-       UNION ALL SELECT 'l', id::text, created_at::text FROM last
-       UNION ALL SELECT 'n', count(*)::text, NULL FROM batch`
+       SELECT 'r' AS k, jti::text AS a, customer_id::text AS b, queue_id::text AS q FROM rel
+       UNION ALL SELECT 'l', id::text, created_at::text, NULL FROM last
+       UNION ALL SELECT 'n', count(*)::text, NULL, NULL FROM batch`
 
-func (s *PgOutboxSource) PollPaid(ctx context.Context, cursor *OrderEventCursor, sessionID *string, limit int) (OrderPaidBatch, error) {
+func (s *PgOutboxSource) PollPaid(ctx context.Context, cursor *OrderEventCursor, limit int) (OrderPaidBatch, error) {
 	var createdAt, id *string
 	if cursor != nil {
 		createdAt, id = &cursor.CreatedAt, &cursor.ID
 	}
-	rows, err := s.pool.Query(ctx, pollPaidSQL, createdAt, id, limit, sessionID, s.SettleMs, s.OverlapMs, OrderPaid, uuidPattern)
+	rows, err := s.pool.Query(ctx, pollPaidSQL, createdAt, id, limit, s.SettleMs, s.OverlapMs, OrderPaid, uuidPattern)
 	if err != nil {
 		return OrderPaidBatch{}, err
 	}
@@ -101,14 +104,14 @@ func (s *PgOutboxSource) PollPaid(ctx context.Context, cursor *OrderEventCursor,
 	out := OrderPaidBatch{Releases: []OrderRelease{}}
 	for rows.Next() {
 		var k, a string
-		var b *string
-		if err := rows.Scan(&k, &a, &b); err != nil {
+		var b, q *string
+		if err := rows.Scan(&k, &a, &b, &q); err != nil {
 			return OrderPaidBatch{}, err
 		}
 		switch k {
 		case "r":
-			if b != nil {
-				out.Releases = append(out.Releases, OrderRelease{Jti: a, CustomerID: *b})
+			if b != nil && q != nil {
+				out.Releases = append(out.Releases, OrderRelease{Jti: a, CustomerID: *b, QueueID: *q})
 			}
 		case "l":
 			if b != nil {
