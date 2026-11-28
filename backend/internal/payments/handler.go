@@ -25,6 +25,7 @@ import (
 	"github.com/dticket/backend/internal/api"
 	"github.com/dticket/backend/internal/idempotency"
 	"github.com/dticket/backend/internal/inventory"
+	"github.com/dticket/backend/internal/orders"
 	"github.com/dticket/backend/internal/pgerr"
 	"github.com/dticket/backend/internal/ratelimit"
 )
@@ -122,7 +123,8 @@ func (m *Module) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Method string `json:"method"`
+		Method     string  `json:"method"`
+		BuyerEmail *string `json:"buyerEmail"`
 	}
 	if err := decodeStrict(r, &req); err != nil {
 		m.svc.renderErr(w, err)
@@ -132,11 +134,20 @@ func (m *Module) create(w http.ResponseWriter, r *http.Request) {
 		m.svc.renderErr(w, &apiError{Status: http.StatusBadRequest, Code: "VALIDATION_FAILED", Message: "method is required."})
 		return
 	}
+	email := ""
+	if req.BuyerEmail != nil {
+		var ok bool
+		if email, ok = orders.NormalizeBuyerEmail(*req.BuyerEmail); !ok {
+			m.svc.renderErr(w, &apiError{Status: http.StatusBadRequest, Code: "VALIDATION_FAILED", Message: "Invalid request.",
+				Details: map[string]any{"issues": []string{"buyerEmail: not a valid e-mail address"}, "field": "buyerEmail"}})
+			return
+		}
+	}
 	e, _ := idempotency.FromContext(r.Context())
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), requestTimeout)
 	defer cancel()
 	body, err := m.svc.CreateAttempt(ctx, AttemptInput{OrderID: id, CustomerID: api.CustomerID(r.Context()),
-		Method: strings.ToUpper(req.Method), Key: e.Key, Entry: e, ClientIP: m.clientIP(r), UserAgent: r.UserAgent()})
+		Method: strings.ToUpper(req.Method), Key: e.Key, Entry: e, ClientIP: m.clientIP(r), UserAgent: r.UserAgent(), BuyerEmail: email})
 	if err != nil {
 		m.svc.renderErr(w, err)
 		return

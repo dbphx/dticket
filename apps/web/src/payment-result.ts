@@ -30,7 +30,7 @@ const orderId = new URLSearchParams(location.search).get('orderId');
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const TEXT: Record<ResultState['kind'], { title: string; lead: (o: ResultOrder) => string }> = {
-  paid: { title: tr.paid, lead: () => tr.paidLead },
+  paid: { title: tr.paid, lead: (o) => `${tr.paidLead} ${o.buyerEmail ? tr.paidEmail(o.buyerEmail) : tr.paidView}` },
   pending: { title: tr.pending, lead: () => tr.pendingLead },
   failed: { title: tr.failed, lead: () => tr.failedLead },
   slow: { title: tr.slow, lead: (o) => tr.slowLead(o.orderId) },

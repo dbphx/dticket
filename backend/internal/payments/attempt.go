@@ -30,6 +30,7 @@ type AttemptInput struct {
 	OrderID, CustomerID, Method, Key string
 	Entry                            idempotency.Entry
 	ClientIP, UserAgent              string
+	BuyerEmail                       string // validated (orders.NormalizeBuyerEmail), "" = keep the order's
 }
 
 // AttemptView is the response of POST /v1/me/orders/{id}/payments.
@@ -136,6 +137,12 @@ func (s *Service) prepareAttempt(ctx context.Context, tx pgx.Tx, in AttemptInput
 	if o.Status != orders.StatusPendingPayment || o.HoldID == nil {
 		return Attempt{}, &apiError{Status: http.StatusConflict, Code: "ORDER_NOT_PENDING",
 			Message: "This order is no longer waiting for payment.", Details: map[string]any{"status": o.Status}}
+	}
+	if in.BuyerEmail != "" {
+		if _, err := tx.Exec(ctx, `UPDATE orders SET buyer_email = $2, updated_at = now()
+          WHERE id = $1 AND customer_id::text = $3 AND status = 'PENDING_PAYMENT'`, o.ID, in.BuyerEmail, in.CustomerID); err != nil {
+			return Attempt{}, err
+		}
 	}
 	var holdExp time.Time
 	var usable bool

@@ -77,15 +77,16 @@ type querier interface {
 // OrderView is the buyer's view of an order (02 §9.1, the subset 07 needs). orderId / status are the keys
 // the web and e2e already read.
 type OrderView struct {
-	OrderID   string        `json:"orderId"`
-	Status    Status        `json:"status"`
-	ShowID    string        `json:"showId"`
-	EventSlug string        `json:"eventSlug"`
-	Items     []ItemView    `json:"items"`
-	Pricing   PricingView   `json:"pricing"`
-	ExpiresAt *time.Time    `json:"expiresAt"`
-	Payments  []PaymentView `json:"payments"`
-	Refunds   []RefundView  `json:"refunds"` // the web result page says "đã hoàn tiền" from these (07 §3.4)
+	OrderID    string        `json:"orderId"`
+	Status     Status        `json:"status"`
+	ShowID     string        `json:"showId"`
+	EventSlug  string        `json:"eventSlug"`
+	Items      []ItemView    `json:"items"`
+	Pricing    PricingView   `json:"pricing"`
+	ExpiresAt  *time.Time    `json:"expiresAt"`
+	Payments   []PaymentView `json:"payments"`
+	BuyerEmail *string       `json:"buyerEmail"` // where the ticket mail goes (the owner sees it in full)
+	Refunds    []RefundView  `json:"refunds"`    // the web result page says "đã hoàn tiền" from these (07 §3.4)
 }
 
 // RefundView is one refund of the order: kind (CUSTOMER, LATE_PAYMENT, SALE_CANCELLED, …) and status
@@ -122,10 +123,10 @@ func LoadView(ctx context.Context, q querier, orderID, customerID string) (Order
 	var st string
 	var sub, pay, disc, total int64
 	err := q.QueryRow(ctx, `SELECT o.id::text, o.status::text, o.show_id::text, e.slug, o.subtotal_amount,
-        o.payment_fee_amount, o.discount_amount, o.total_amount, o.expires_at
+        o.payment_fee_amount, o.discount_amount, o.total_amount, o.expires_at, nullif(o.buyer_email, '')
       FROM orders o JOIN event e ON e.id = o.event_id
      WHERE o.id = $1 AND ($2 = '' OR o.customer_id::text = $2)`, orderID, customerID).
-		Scan(&v.OrderID, &st, &v.ShowID, &v.EventSlug, &sub, &pay, &disc, &total, &v.ExpiresAt)
+		Scan(&v.OrderID, &st, &v.ShowID, &v.EventSlug, &sub, &pay, &disc, &total, &v.ExpiresAt, &v.BuyerEmail)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return OrderView{}, ErrNotFound
 	}

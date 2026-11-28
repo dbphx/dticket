@@ -12,6 +12,7 @@ export interface ResultOrder {
   payments: { status: string }[];
   refunds: { kind: string; status: string }[];
   pricing?: { total: string };
+  buyerEmail?: string | null;
 }
 
 export type ResultKind = 'paid' | 'pending' | 'failed' | 'slow' | 'expired' | 'cancelled' | 'refunded';

@@ -41,6 +41,17 @@ describe('payment result page', () => {
     expect(sessionStorage.getItem('dt_order:dem-nhac')).toBeNull();
     expect(q('#pay-again').hidden).toBe(true);
   });
+  it('PAID with a buyer e-mail says where the tickets go; without one, that they are in the order', async () => {
+    view = { ...base, status: 'PAID', buyerEmail: 'buyer@example.com' };
+    await open();
+    expect(q('#detail').textContent).toContain('Vé sẽ được gửi tới email buyer@example.com.');
+    vi.resetModules();
+    document.body.outerHTML = bodyHtml;
+    view = { ...base, status: 'PAID', buyerEmail: null };
+    await open();
+    expect(q('#detail').textContent).toContain('Bạn có thể xem vé trong đơn hàng.');
+    expect(q('#detail').textContent).not.toContain('email');
+  });
   it('EXPIRED with a refund → the expiry message and "đã hoàn tiền"', async () => {
     view = { ...base, status: 'EXPIRED', refunds: [{ kind: 'LATE_PAYMENT', status: 'SUCCEEDED' }] };
     await open();

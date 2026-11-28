@@ -13,7 +13,7 @@ import { showWithCountdown, stopCountdown as stopRetryCountdown } from './retry-
 import { ZoneMap, zoneOpen, zoneTypes, type MapData, type Zone } from './zonemap.js';
 import { ApiError } from './api.js';
 import { checkoutMessage, holdRetryMs, spendsAdmission, unavailableSeatIds } from './checkout-codes.js';
-import { maxQty, MAX_PER_ORDER, orderBody, selectionTotal, type CatalogEvent, type CatalogShow, type CatalogTicketType } from './checkout-model.js';
+import { maxQty, MAX_PER_ORDER, orderBody, selectionTotal, validBuyerEmail, type CatalogEvent, type CatalogShow, type CatalogTicketType } from './checkout-model.js';
 import { PAYMENT_HOSTS, PAYMENT_METHODS, TURNSTILE_SITE_KEY } from './config.js';
 import { deviceHash } from './device.js';
 import { countdown, formatDateTime, formatMoney, formatPrice } from './format.js';
@@ -34,6 +34,7 @@ interface OrderView {
   pricing: { total: string };
   expiresAt: string | null;
   payments: { attemptId: string; method: string; status: string }[];
+  buyerEmail?: string | null;
 }
 
 type Step = 'LOADING' | 'PICK' | 'ORDER' | 'ERROR';
@@ -77,6 +78,8 @@ $('summary-h').textContent = tc.summaryTitle;
 $('buyer-h').textContent = tc.buyerTitle;
 $('adm-lbl').textContent = tc.admissionLeft;
 $('methods-lbl').textContent = tc.methods;
+$('email-lbl').textContent = tc.email;
+$('email-hint').textContent = tc.emailHint;
 cancelBtn.textContent = tc.cancel;
 toQueue.textContent = tc.toQueue;
 retryBtn.textContent = tc.retry;
@@ -668,6 +671,8 @@ function showOrder(v: OrderView, resumed: boolean): void {
   payBtn.disabled = false;
   cancelBtn.disabled = false;
   renderMethods();
+  emailInput.value = v.buyerEmail ?? '';
+  setEmailError(false);
   startCountdown(v);
   const show = event?.shows.find((x) => x.id === v.showId);
   $('order-show').textContent = show ? showLabel(show) : '';
@@ -678,6 +683,8 @@ function showOrder(v: OrderView, resumed: boolean): void {
 async function renderBuyer(): Promise<void> {
   try {
     const me = await api.call<{ fullName: string | null; phone: string | null; email: string | null }>('GET', '/v1/me', { auth: true });
+    // the ticket mail goes to the order's e-mail, else the account's (typed text is never overwritten)
+    if (!emailInput.value && me.data.email) emailInput.value = me.data.email;
     const rows: [string, string][] = [];
     if (me.data.fullName) rows.push([tc.buyerName, me.data.fullName]);
     const contact = maskContact(me.data);
@@ -736,6 +743,15 @@ async function resumeOrder(id: string): Promise<boolean> {
   }
 }
 
+const emailInput = $('buyer-email') as HTMLInputElement;
+function setEmailError(on: boolean): void {
+  const err = $('email-err');
+  err.hidden = !on;
+  err.textContent = on ? tc.emailInvalid : '';
+  if (on) emailInput.setAttribute('aria-invalid', 'true'); else emailInput.removeAttribute('aria-invalid');
+}
+emailInput.addEventListener('input', () => { if (!$('email-err').hidden) setEmailError(false); });
+
 function chosenMethod(): string {
   return document.querySelector<HTMLInputElement>('input[name="method"]:checked')?.value ?? PAYMENT_METHODS[0]!;
 }
@@ -743,11 +759,18 @@ function chosenMethod(): string {
 async function pay(): Promise<void> {
   if (busy || !order || payRefused) return;
   const o = order;
+  const email = validBuyerEmail(emailInput.value);
+  if (!email) {
+    setEmailError(true);
+    emailInput.focus();
+    return;
+  }
+  setEmailError(false);
   setBusy(true);
   payBtn.disabled = true;
   cancelBtn.disabled = true;
   clearError();
-  const b = { method: chosenMethod() };
+  const b = { method: chosenMethod(), buyerEmail: email };
   const scope = `pay:${o.orderId}`;
   const key = intentKey(storage, scope, b);
   try {

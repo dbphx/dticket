@@ -119,6 +119,9 @@ export interface Strings {
     buyerTitle: string;
     buyerName: string;
     buyerContact: string;
+    email: string;
+    emailHint: string;
+    emailInvalid: string;
     holdExpired: string;
     methods: string;
     methodLabel: Record<string, string>;
@@ -143,6 +146,8 @@ export interface Strings {
     checking: string;
     paid: string;
     paidLead: string;
+    paidEmail: (email: string) => string;
+    paidView: string;
     pending: string;
     pendingLead: string;
     slow: string;
@@ -305,6 +310,9 @@ export const VI: Strings = {
     buyerTitle: 'Thông tin người mua',
     buyerName: 'Họ và tên',
     buyerContact: 'Liên hệ',
+    email: 'Email nhận vé',
+    emailHint: 'Chúng tôi gửi chi tiết vé tới email này sau khi thanh toán.',
+    emailInvalid: 'Vui lòng nhập một địa chỉ email hợp lệ để nhận vé.',
     holdExpired: 'Đã hết thời gian giữ vé. Vui lòng chọn lại.',
     methods: 'Phương thức thanh toán',
     methodLabel: { VNPAY: 'VNPay (ATM, thẻ quốc tế, VNPay-QR)', MOMO: 'Ví MoMo', MOCK: 'Thanh toán thử (dev)' },
@@ -327,7 +335,9 @@ export const VI: Strings = {
     title: 'Kết quả thanh toán',
     checking: 'Đang kiểm tra kết quả thanh toán…',
     paid: 'Thanh toán thành công',
-    paidLead: 'Cảm ơn bạn! Đơn hàng đã được thanh toán. Thông tin vé sẽ được gửi qua email.',
+    paidLead: 'Cảm ơn bạn! Đơn hàng đã được thanh toán.',
+    paidEmail: (e) => `Vé sẽ được gửi tới email ${e}.`,
+    paidView: 'Bạn có thể xem vé trong đơn hàng.',
     pending: 'Đang chờ xác nhận thanh toán…',
     pendingLead: 'Vui lòng không đóng trang trong giây lát.',
     slow: 'Đang chờ cổng thanh toán xác nhận',
@@ -487,6 +497,9 @@ export const EN: Strings = {
     buyerTitle: 'Buyer',
     buyerName: 'Full name',
     buyerContact: 'Contact',
+    email: 'Email for your tickets',
+    emailHint: 'We send your ticket details to this email after payment.',
+    emailInvalid: 'Please enter a valid email address for your tickets.',
     holdExpired: 'Your hold has expired. Please choose again.',
     methods: 'Payment method',
     methodLabel: { VNPAY: 'VNPay (ATM, cards, VNPay-QR)', MOMO: 'MoMo wallet', MOCK: 'Test payment (dev)' },
@@ -509,7 +522,9 @@ export const EN: Strings = {
     title: 'Payment result',
     checking: 'Checking your payment…',
     paid: 'Payment successful',
-    paidLead: 'Thank you! Your order is paid. Your tickets will be sent by email.',
+    paidLead: 'Thank you! Your order is paid.',
+    paidEmail: (e) => `Your tickets will be sent to ${e}.`,
+    paidView: 'You can see your tickets in your order.',
     pending: 'Waiting for the payment confirmation…',
     pendingLead: 'Please keep this page open for a moment.',
     slow: 'Waiting for the payment gateway',

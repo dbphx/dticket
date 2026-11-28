@@ -27,7 +27,7 @@ const seats = {
 const orderView = (id: string) => ({
   orderId: id, status: 'PENDING_PAYMENT', showId: SHOW, eventSlug: 'dem-nhac',
   items: [{ ticketTypeId: 'ga', name: 'Vé thường', unitPrice: '500000' }], pricing: { total: '500000' },
-  expiresAt: new Date(Date.now() + 600_000).toISOString(), payments: [], refunds: [],
+  expiresAt: new Date(Date.now() + 600_000).toISOString(), payments: [], refunds: [], buyerEmail: 'buyer@example.com',
 });
 
 type Answer = { status: number; body?: unknown; headers?: Record<string, string> } | 'network' | 'hang';
@@ -39,6 +39,7 @@ let payAnswers: Answer[] = [];
 let orderGet: (id: string) => unknown = (id) => orderView(id);
 let takenSeats = new Set<string>();
 let sent: Sent[] = [];
+let me: Record<string, unknown> = { fullName: 'Nguyễn A', phone: '0901234567', email: null, emailVerified: false };
 let releaseAnswer: Answer = { status: 204 };
 /** An order POST answered 'hang' waits for this (the test calls it with the real answer). */
 let answerHung: ((a: Exclude<Answer, 'network' | 'hang'>) => void) | null = null;
@@ -61,6 +62,7 @@ beforeEach(() => {
   }) as typeof setInterval);
   Object.defineProperty(navigator, 'language', { value: 'vi-VN', configurable: true });
   sent = [];
+  me = { fullName: 'Nguyễn A', phone: '0901234567', email: null, emailVerified: false };
   orderAnswers = [];
   eventBody = event;
   payAnswers = [];
@@ -100,6 +102,7 @@ beforeEach(() => {
     if (path.startsWith('/v1/me/orders/') && path.endsWith('/cancel') && s.method === 'POST') {
       return json({ status: 200, body: { ...orderView(path.split('/')[4]!), status: 'CANCELLED' } });
     }
+    if (path === '/v1/me' && s.method === 'GET') return json({ status: 200, body: me });
     if (path.startsWith('/v1/me/orders/') && s.method === 'GET') return json({ status: 200, body: orderGet(path.split('/').pop()!) });
     return json({ status: 404, body: { error: { code: 'NOT_FOUND' } } });
   }));
@@ -265,6 +268,49 @@ describe('checkout page', () => {
     q<HTMLButtonElement>('#pay').click();
     await settle();
     expect(sent.filter((x) => x.path.endsWith('/payments'))).toHaveLength(1);
+  });
+
+  it('the e-mail field: prefilled from the order, else the account; empty / bad blocks "Thanh toán"; the request carries it', async () => {
+    await open();
+    q<HTMLButtonElement>('li[data-tt="ga"] .more').click();
+    orderAnswers = [{ status: 201, body: { ...orderView('o-7'), buyerEmail: null } }];
+    me = { fullName: 'Nguyễn A', phone: '0901234567', email: 'acct@example.com', emailVerified: true };
+    submit();
+    await settle();
+    const input = q<HTMLInputElement>('#buyer-email');
+    expect(input.value).toBe('acct@example.com');
+    expect(input.type).toBe('email');
+    expect(input.autocomplete).toBe('email');
+    expect(input.required).toBe(true);
+    expect(q('#email-lbl').textContent).toBe('Email nhận vé');
+    expect(q('#email-hint').textContent).toBe('Chúng tôi gửi chi tiết vé tới email này sau khi thanh toán.');
+    for (const bad of ['', 'no-at', 'a@b', 'a b@c.com', 'a@@c.com']) {
+      input.value = bad;
+      q<HTMLButtonElement>('#pay').click();
+      await settle();
+      expect(q('#email-err').hidden, bad).toBe(false);
+      expect(input.getAttribute('aria-invalid')).toBe('true');
+    }
+    expect(sent.filter((x) => x.path.endsWith('/payments'))).toHaveLength(0);
+    input.value = '  Typed@Example.com ';
+    input.dispatchEvent(new Event('input'));
+    expect(q('#email-err').hidden).toBe(true);
+    payAnswers = [{ status: 200, body: { attemptId: 'a', payUrl: '/v1/payments/mock/pay?ref=X', amount: '500000', expiresAt: '2026-12-01T00:00:00Z' } }];
+    q<HTMLButtonElement>('#pay').click();
+    await settle();
+    const p = sent.filter((x) => x.path.endsWith('/payments'));
+    expect(p).toHaveLength(1);
+    expect(p[0]!.body).toEqual({ method: 'VNPAY', buyerEmail: 'Typed@Example.com' });
+  });
+
+  it('the order\'s own e-mail wins over the account\'s', async () => {
+    await open();
+    q<HTMLButtonElement>('li[data-tt="ga"] .more').click();
+    orderAnswers = [{ status: 201, body: orderView('o-6') }];
+    me = { fullName: 'A', phone: null, email: 'acct@example.com', emailVerified: true };
+    submit();
+    await settle();
+    expect(q<HTMLInputElement>('#buyer-email').value).toBe('buyer@example.com');
   });
 
   it('pay: a gateway create error (502 PAYMENT_PROVIDER_UNAVAILABLE) → the next click is a new intent (new key)', async () => {

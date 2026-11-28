@@ -70,6 +70,8 @@ test('GA: choose 2 → Đặt vé → countdown → mock gateway → payment res
 
   // MOCK (the only method of a pages:build bundle) → the mock gateway's page → Pay
   await expect(page.getByLabel('Thanh toán thử (dev)')).toBeChecked();
+  // accounts often have no e-mail: the payment step asks where the tickets go
+  await page.getByLabel('Email nhận vé').fill('buyer-e2e@example.com');
   await page.getByRole('button', { name: /^Thanh toán 500\.000/ }).click();
   await page.waitForURL((u) => u.pathname === '/v1/payments/mock/pay');
   await page.getByRole('button', { name: 'Thanh toán', exact: true }).click();

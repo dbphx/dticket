@@ -297,6 +297,7 @@ func (s *Service) insertOrder(ctx context.Context, tx pgx.Tx, orderID string, in
 		Pricing: PricingView{Subtotal: Money(p.Subtotal), PaymentFee: Money(p.PaymentFee), Discount: Money(p.Discount), Total: Money(p.Total)}}
 	exp := h.ExpiresAt.UTC()
 	v.ExpiresAt = &exp
+	v.BuyerEmail = in.Buyer.Email
 	for i, it := range h.Items {
 		id, err := uuid.NewV7() // monotonic within the process: LoadView's ORDER BY id keeps this order
 		if err != nil {

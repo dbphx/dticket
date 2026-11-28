@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { ApiError } from '../src/api.js';
 import { CHECKOUT_VI, checkoutMessage, holdRetryMs, spendsAdmission, unavailableSeatIds } from '../src/checkout-codes.js';
-import { orderBody, selectionTotal, type CatalogShow } from '../src/checkout-model.js';
+import { orderBody, selectionTotal, validBuyerEmail, type CatalogShow } from '../src/checkout-model.js';
 import { EN, VI } from '../src/i18n.js';
 
 const show: CatalogShow = {
@@ -62,5 +62,14 @@ describe('checkout codes', () => {
     expect(spendsAdmission(new ApiError(403, 'ADMISSION_EXPIRED'))).toBe(true);
     expect(spendsAdmission(new ApiError(409, 'ACTIVE_ORDER_EXISTS', { orderId: 'o' }))).toBe(false);
     expect(holdRetryMs(new ApiError(429, 'HOLD_BUDGET_EXCEEDED', { retryAfterMs: 10 }))).toBe(10);
+  });
+});
+
+describe('validBuyerEmail', () => {
+  it('accepts a basic address, trims spaces, refuses the rest (control characters included)', () => {
+    expect(validBuyerEmail(' a.b+c@sub.example.com ')).toBe('a.b+c@sub.example.com');
+    for (const bad of ['', 'x', 'a@b', '@c.com', 'a@.com', 'a@c.', 'a@@c.com', 'a b@c.com', 'a@c.com\r\nBcc: x@y.z', 'a@c.com\n', 'a\t@c.com', 'a@c..com', `${'a'.repeat(250)}@c.com`]) {
+      expect(validBuyerEmail(bad), JSON.stringify(bad)).toBeNull();
+    }
   });
 });
