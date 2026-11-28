@@ -235,6 +235,24 @@ test('waiting room keeps the sign-in: a new tab (cookie only) or a lapsed token 
   await endLiveSessions();
 });
 
+test('VI / EN: Vietnamese by default even in an English browser; the choice sticks from page to page', async ({ browser }) => {
+  const ctx = await browser.newContext({ locale: 'en-US' });
+  const page = await ctx.newPage();
+  await page.goto('/events');
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Sự kiện đang mở bán');
+  await expect(page.locator('html')).toHaveAttribute('lang', 'vi');
+  await page.locator('#lang-switch').click();
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Events on sale');
+  await expect(page.locator('#lang-switch')).toHaveText('VI');
+  await page.goto('/events/dem-nhac-mua-ha');
+  await expect(page.locator('#lang-switch')).toHaveText('VI'); // still English on the next page
+  await page.goto('/login');
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Sign in');
+  await page.locator('#lang-switch').click(); // back to Vietnamese
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Đăng nhập');
+  await ctx.close();
+});
+
 /** On the waiting page: once it has settled, join when it asks to; then our number is on the body. */
 async function joinIfAsked(page: import('@playwright/test').Page): Promise<void> {
   await expect(page.locator('body')).toHaveAttribute('data-view', /^(JOIN|WAITING|OPENING|CALLED|ADMITTED)$/, { timeout: 30_000 });

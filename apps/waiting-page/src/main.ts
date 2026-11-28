@@ -2,6 +2,7 @@
 import { AdmissionCoordinator, backoffMs, isTransient, type AdmissionInfo } from './admission.js';
 import { ServerClock } from './clock.js';
 import { pickStrings } from './i18n.js';
+import { chosenLang, langSwitch } from './lang.js';
 import { GenWatcher, QueueClient, TICKET_KEY, WrApiError } from './queue-client.js';
 import {
   ACCESS_KEY, ADMISSION_KEY, handoffToken, loginTarget, memoryStorage, purgeExpiredAdmission, safeReturn, sdel, sget, sset, tokenSubject,
@@ -25,7 +26,9 @@ const ret = safeReturn(params.get('return'), location.origin);
 /** Sent back by the checkout because the admission's time ran out (until our turn comes again). */
 const requeued = params.get('expired') === '1';
 const fastgen = params.get('fastgen') === '1';
-const strings = pickStrings(navigator.language);
+const lang = chosenLang();
+const strings = pickStrings(lang);
+document.querySelector('header.top')?.append(langSwitch(document, lang));
 
 let local: Storage;
 try {

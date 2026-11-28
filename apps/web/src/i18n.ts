@@ -1,4 +1,4 @@
-// UI strings. Vietnamese is the default; English when navigator.language says so (as the waiting page).
+// UI strings. Vietnamese is the default; English when the buyer picks EN (lang.ts, the VI / EN switch).
 import { ApiError } from './api.js';
 
 type D = Record<string, unknown>;

@@ -135,3 +135,10 @@ button:disabled { opacity: .6; cursor: progress; }
 .requeued { margin: 0 0 12px; padding: 10px 14px; border-radius: 10px; font-weight: 600;
   background: color-mix(in srgb, var(--led, #f0a020) 16%, transparent); border: 1px solid color-mix(in srgb, var(--led, #f0a020) 45%, transparent); }
 .requeued[hidden] { display: none; }
+
+/* VI / EN switch in the header */
+header.top { display: flex; align-items: center; gap: 12px; }
+.lang-switch { margin-left: 8px; font: inherit; font-size: .75rem; font-weight: 800; letter-spacing: .08em; padding: 4px 9px; border-radius: 999px;
+  border: 1px solid var(--line); background: transparent; color: var(--muted); cursor: pointer; }
+.lang-switch:hover, .lang-switch:focus-visible { color: var(--fg); border-color: var(--fg); }
+.top .room { margin-left: auto; }

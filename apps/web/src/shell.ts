@@ -2,6 +2,7 @@
 import { clearBuyerState } from './admission.js';
 import { Api } from './api.js';
 import { pickStrings, type Strings } from './i18n.js';
+import { chosenLang, langSwitch } from './lang.js';
 import { loginUrl, signupUrl } from './nav.js';
 import { tabStorage } from './storage.js';
 import { accountChip, type Me } from './account.js';
@@ -27,7 +28,8 @@ export function el<K extends keyof HTMLElementTagNameMap>(tag: K, props: Partial
 }
 
 export function shell(page: 'login' | 'events' | 'event' | 'checkout' | 'payment-result', title: string): Shell {
-  const t = pickStrings(navigator.language);
+  const lang = chosenLang();
+  const t = pickStrings(lang);
   const storage = tabStorage();
   const api = new Api({ storage });
   document.documentElement.lang = t.lang;
@@ -43,6 +45,7 @@ export function shell(page: 'login' | 'events' | 'event' | 'checkout' | 'payment
     const events = el('a', { href: '/events', text: t.nav.events });
     if (page === 'events') events.setAttribute('aria-current', 'page');
     nav.append(events);
+    nav.append(langSwitch(document, lang)); // VI / EN, every page
     if (page === 'login' || state === 'unknown') return;
     if (state === 'in') {
       const slot = el('span', { class: 'account-slot' });

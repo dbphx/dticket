@@ -1,4 +1,4 @@
-// UI strings. Vietnamese is the default; English when navigator.language says so.
+// UI strings. Vietnamese is the default; English when the buyer picks EN (lang.ts, the VI / EN switch).
 
 export interface Strings {
   lang: 'vi' | 'en';
