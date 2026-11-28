@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { ApiError } from '../src/api.js';
+import { ApiError, type AdminApi } from '../src/api.js';
 import {
-  actionsFor, createBody, effectiveMaxActive, formatEta, liveSession, sessionsOf, wrError, wrStateLabel, type WrSession,
+  actionsFor, createBody, effectiveMaxActive, formatEta, liveSession, loadSessions, sessionsOf, wrError, wrStateLabel, type WrSession,
 } from '../src/waitingroom.js';
 
 const sess = (o: Partial<WrSession>): WrSession => ({
@@ -16,8 +16,9 @@ describe('waiting room: which session belongs to the event', () => {
     expect(sessionsOf(all, 'e1').map((s) => s.id)).toEqual(['b', 'a']);
     expect(sessionsOf(all, 'e3')).toEqual([]);
   });
-  it('finds the one live session of the site', () => {
-    expect(liveSession(all)!.id).toBe('b');
+  it("finds the event's live session (one per event queue), ignoring other events", () => {
+    expect(liveSession(sessionsOf(all, 'e1'))!.id).toBe('b');
+    expect(liveSession(sessionsOf(all, 'e2'))).toBeNull();
     expect(liveSession([sess({})])).toBeNull();
   });
 });
@@ -82,8 +83,18 @@ describe('waiting room: numbers and errors', () => {
     expect(effectiveMaxActive({ maxActive: 100, rate: 70 })).toBe(100);
   });
   it('explains the queue conflicts', () => {
-    expect(wrError(new ApiError(409, 'CONFLICT', { reason: 'LIVE_SESSION_EXISTS' }))).toContain('phiên phòng chờ khác');
+    expect(wrError(new ApiError(409, 'CONFLICT', { reason: 'LIVE_SESSION_EXISTS' }))).toContain('Sự kiện này đang có một phiên phòng chờ khác');
     expect(wrError(new ApiError(409, 'CONFLICT', { reason: 'QUEUE_NOT_EMPTY', waiting: 12 }))).toContain('12 người');
     expect(wrError(new ApiError(409, 'CONFLICT', { reason: 'BAD_STATE', state: 'ENDED' }))).toContain('Đã kết thúc');
+  });
+});
+
+describe('waiting room: loading', () => {
+  it("asks the server for this event's sessions only", async () => {
+    const calls: string[] = [];
+    const api = { call: async (m: string, p: string) => { calls.push(`${m} ${p}`); return { sessions: [sess({ id: 'x', eventId: 'e 1' })] }; } };
+    const r = await loadSessions(api as unknown as AdminApi, 'e 1');
+    expect(calls).toEqual(['GET /admin/v1/waiting-room/sessions?eventId=e%201']);
+    expect(r).toEqual({ sessions: [sess({ id: 'x', eventId: 'e 1' })], error: null });
   });
 });

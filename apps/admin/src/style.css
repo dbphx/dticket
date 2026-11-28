@@ -225,7 +225,6 @@ details.more summary { cursor: pointer; color: var(--brand); font-size: 13px; ma
 .tile small { font-size: 12px; }
 .ov-show { padding: 12px 0; border-top: 1px solid var(--line); display: grid; gap: 8px; }
 .ov-show:first-of-type { border-top: 0; }
-.warn-card { border-left: 3px solid var(--danger); }
 .wr-session { border-left: 3px solid var(--brand); }
 .live-box { margin: 12px 0; }
 .wr-edit { border-top: 1px solid var(--line); padding-top: 12px; margin-top: 12px; }

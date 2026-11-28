@@ -62,14 +62,20 @@ export async function waitForState(id: string, state: string, timeoutMs = 30_000
   return last!;
 }
 
-/** Waits until the edge (nginx cache) serves `state` (for epoch `ep`, when given) twice in a row. */
-export async function waitForEdgeState(state: string, ep?: number, timeoutMs = 15_000): Promise<void> {
-  const want = ep === undefined ? state : `${state}@${ep}`;
+/**
+ * Waits until the edge (nginx cache) serves `state` (for epoch `ep`, when given) twice in a row: the main status,
+ * or with `event` the status an event page asks (`?event=<id>`), which must then come from queue `qid` (when given).
+ */
+export async function waitForEdgeState(state: string, ep?: number, timeoutMs = 15_000,
+  at: { event?: string; qid?: string } = {}): Promise<void> {
+  const want = (ep === undefined ? state : `${state}@${ep}`) + (at.qid ? ` in ${at.qid}` : '');
+  const url = at.event ? `${EDGE_URL}/wr/v1/status?event=${encodeURIComponent(at.event)}` : `${EDGE_URL}/wr/v1/status`;
   let streak = 0;
   await expect.poll(async () => {
-    const r = await fetch(`${EDGE_URL}/wr/v1/status`);
-    const s = r.ok ? (await r.json()) as { state: string; ep: number | null } : null;
-    const got = !s ? `HTTP ${r.status}` : ep === undefined ? s.state : `${s.state}@${s.ep}`;
+    const r = await fetch(url);
+    const s = r.ok ? (await r.json()) as { state: string; ep: number | null; qid?: string } : null;
+    const got = !s ? `HTTP ${r.status}`
+      : (ep === undefined ? s.state : `${s.state}@${s.ep}`) + (at.qid ? ` in ${s.qid ?? 'main'}` : '');
     streak = got === want ? streak + 1 : 0;
     return streak >= 2 ? got : `${got} (streak ${streak})`;
   }, { timeout: timeoutMs, intervals: [500] }).toBe(want);

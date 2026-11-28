@@ -269,7 +269,7 @@ async function renderEvent(id: string): Promise<void> {
   const tab = tabOf(location.hash);
   const [ev, opts, wr] = await Promise.all([
     attempt(() => api.call<EventView>('GET', `/v1/admin/events/${id}`)), loadOptions(),
-    tab === 'overview' || tab === 'waiting' ? loadSessions(api) : Promise.resolve(null),
+    tab === 'overview' || tab === 'waiting' ? loadSessions(api, id) : Promise.resolve(null),
   ]);
   if (!ev) {
     shell(h('p', {}, h('a', { href: '#/events' }, '← Danh sách sự kiện')));
@@ -304,7 +304,7 @@ async function renderEvent(id: string): Promise<void> {
     case 'tickets': body = ticketsTab(ev, final, reload); break;
     case 'seats': body = seatsTab(ev, opts, final, reload); break;
     case 'waiting': {
-      const t = waitingRoomTab(api, ev, wr ?? { sessions: [], error: null }, (eid) => (eid === ev.id ? ev.title : 'sự kiện khác'), {
+      const t = waitingRoomTab(api, ev, wr ?? { sessions: [], error: null }, {
         ok: (m) => flash('ok', m), err: (m) => flash('err', m), reload, confirm: (m) => window.confirm(m),
       });
       pageStop = t.stop;
@@ -367,21 +367,18 @@ async function overviewTab(ev: EventView, wr: WrViewData | null): Promise<HTMLEl
     wrCard = h('section', { class: 'card', 'aria-label': 'Phòng chờ' }, h('h3', {}, 'Phòng chờ'),
       h('p', { class: 'muted small' }, wr?.error ? `Không đọc được phòng chờ: ${wr.error}` : ''));
   } else {
-    const mine = sessionsOf(wr.sessions, ev.id).find((x) => x.state !== 'ENDED') ?? null;
-    const other = liveSession(wr.sessions);
+    const mine = liveSession(sessionsOf(wr.sessions, ev.id));
     let lives: HTMLElement | null = null;
     if (mine) {
       const l = await api.call<WrLive>('GET', `${WR_BASE}/${mine.id}/live`).catch(() => null);
       if (l) lives = liveTiles(l, mine);
     }
-    wrCard = h('section', { class: 'card', 'aria-label': 'Phòng chờ', 'data-wr-overview': mine ? mine.state : other && other.eventId !== ev.id ? 'OTHER' : 'NONE' },
+    wrCard = h('section', { class: 'card', 'aria-label': 'Phòng chờ', 'data-wr-overview': mine ? mine.state : 'NONE' },
       h('div', { class: 'show-head' }, h('h3', {}, 'Phòng chờ'), h('a', { class: 'button secondary', href: `#/events/${ev.id}?tab=waiting` }, 'Quản lý phòng chờ')),
       mine
         ? h('p', { class: 'small' }, `Phiên #${mine.epoch}: ${wrStateLabel(mine.state)}. Mở cửa ${formatVnTime(mine.opensAt)}, ${mine.rate} người/giây, `
           + `tối đa ${effectiveMaxActive(mine)} người mua cùng lúc, mỗi người ${Math.round(mine.admissionTtlS / 60)} phút.`)
-        : h('p', { class: 'muted small' }, other && other.eventId !== ev.id
-          ? 'Hàng chờ đang dùng cho một sự kiện khác.'
-          : 'Chưa có phiên phòng chờ: khi mở bán, khách vào thẳng trang mua vé (không xếp hàng).'),
+        : h('p', { class: 'muted small' }, 'Chưa có phiên phòng chờ: khi mở bán, khách vào thẳng trang mua vé (không xếp hàng).'),
       lives);
   }
   return h('div', {},

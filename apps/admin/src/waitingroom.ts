@@ -1,6 +1,6 @@
 // The event page's "Phòng chờ" tab (spec 06 §4.1, §7.7): the waiting-room session that sells this event, on
-// queue-http's admin API (/admin/v1/waiting-room/*, proxied by the backoffice listener). There is one queue for
-// the whole site and at most one live (non-ENDED) session at a time; a session names its event (eventId).
+// queue-http's admin API (/admin/v1/waiting-room/*, proxied by the backoffice listener). Each event has its own
+// queue (queue id = event id) with at most one live (non-ENDED) session; sessions of other events do not matter here.
 // Pure helpers first (unit-tested), then the view.
 import { ApiError, type AdminApi } from './api.js';
 import { field, h } from './dom.js';
@@ -35,7 +35,7 @@ export function sessionsOf(all: WrSession[], eventId: string): WrSession[] {
   return all.filter((s) => s.eventId === eventId).sort((a, b) => b.epoch - a.epoch);
 }
 
-/** The live (non-ENDED) session of the site's queue, if any. */
+/** The live (non-ENDED) session among these, if any (one per queue). */
 export function liveSession(all: WrSession[]): WrSession | null {
   return all.find((s) => s.state !== 'ENDED') ?? null;
 }
@@ -111,7 +111,7 @@ export function wrError(e: unknown): string {
   if (e instanceof ApiError) {
     const r = typeof e.details.reason === 'string' ? e.details.reason : '';
     switch (r) {
-      case 'LIVE_SESSION_EXISTS': return 'Đang có một phiên phòng chờ khác chưa kết thúc (một hàng chờ chung cho cả trang). Kết thúc phiên đó trước.';
+      case 'LIVE_SESSION_EXISTS': return 'Sự kiện này đang có một phiên phòng chờ khác chưa kết thúc. Kết thúc phiên đó trước.';
       case 'RATE_CHANGE_NEEDS_CONFIRM': return 'Đổi tốc độ quá 50% một lần: xác nhận lại để áp dụng.';
       case 'QUEUE_NOT_EMPTY': return `Vẫn còn ${String(e.details.waiting ?? 0)} người đang chờ. Kết thúc bắt buộc sẽ bỏ họ lại.`;
       case 'BAD_STATE': return `Không làm được thao tác này khi phiên đang ở trạng thái "${wrStateLabel(String(e.details.state ?? ''))}".`;
@@ -134,9 +134,10 @@ export interface WrHooks {
 
 export interface WrViewData { sessions: WrSession[]; error: string | null }
 
-export async function loadSessions(api: AdminApi): Promise<WrViewData> {
+/** The sessions of this event (the server filters by `?eventId=`). */
+export async function loadSessions(api: AdminApi, eventId: string): Promise<WrViewData> {
   try {
-    const r = await api.call<{ sessions: WrSession[] }>('GET', WR_BASE);
+    const r = await api.call<{ sessions: WrSession[] }>('GET', `${WR_BASE}?eventId=${encodeURIComponent(eventId)}`);
     return { sessions: r.sessions ?? [], error: null };
   } catch (e) {
     return { sessions: [], error: wrError(e) };
@@ -169,30 +170,21 @@ export function liveTiles(l: WrLive, s: WrSession): HTMLElement {
  * itself once the element leaves the document).
  */
 export function waitingRoomTab(api: AdminApi, ev: { id: string; title: string; saleOpensAt: string | null }, data: WrViewData,
-  eventTitle: (id: string) => string, hooks: WrHooks): { el: HTMLElement; stop: () => void } {
+  hooks: WrHooks): { el: HTMLElement; stop: () => void } {
   const wrap = h('section', { 'aria-label': 'Phòng chờ' });
   let timer: ReturnType<typeof setInterval> | undefined;
   const stop = () => { if (timer) clearInterval(timer); timer = undefined; };
   const intro = h('p', { class: 'muted small' },
     'Phòng chờ xếp hàng khách khi mở bán đông người: mỗi giây chỉ cho một số người vào trang mua vé, và không quá một số người đang mua cùng lúc. ',
     'Mỗi người được ở trong trang mua vé một thời gian giới hạn; hết thời gian mà chưa đặt vé thì phải xếp hàng lại. ',
-    'Cả trang dùng chung một hàng chờ, mỗi lúc chỉ chạy một phiên.');
+    'Sự kiện này có hàng chờ riêng, mỗi lúc chạy một phiên.');
   if (data.error) {
     wrap.append(intro, h('p', { class: 'flash flash-err', role: 'alert' }, `Không đọc được phòng chờ: ${data.error}`));
     return { el: wrap, stop };
   }
   const mine = sessionsOf(data.sessions, ev.id);
-  const live = liveSession(data.sessions);
-  const current = mine.find((s) => s.state !== 'ENDED') ?? null;
+  const current = liveSession(mine);
   wrap.append(intro);
-
-  if (live && live.eventId !== ev.id) {
-    wrap.append(h('div', { class: 'card warn-card', 'data-wr': 'other' },
-      h('strong', {}, 'Hàng chờ đang được dùng cho sự kiện khác'),
-      h('p', { class: 'small' }, `Phiên #${live.epoch} (${wrStateLabel(live.state)}) đang chạy cho `,
-        live.eventId ? h('a', { href: `#/events/${live.eventId}?tab=waiting` }, eventTitle(live.eventId)) : 'một đợt mở bán không gắn sự kiện',
-        '. Kết thúc phiên đó rồi mới tạo phiên cho sự kiện này được.')));
-  }
 
   if (current) {
     wrap.append(sessionCard(api, current, hooks, (el) => {
@@ -211,7 +203,7 @@ export function waitingRoomTab(api: AdminApi, ev: { id: string; title: string; s
       setTimeout(() => void poll(), 0); // once the page has attached the tab
       timer = setInterval(() => void poll(), 2000);
     }));
-  } else if (!live) {
+  } else {
     wrap.append(createForm(api, ev, hooks));
   }
 
