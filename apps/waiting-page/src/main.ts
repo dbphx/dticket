@@ -7,6 +7,7 @@ import {
   ACCESS_KEY, ADMISSION_KEY, handoffToken, loginTarget, memoryStorage, purgeExpiredAdmission, safeReturn, sdel, sget, sset, tokenSubject,
 } from './session.js';
 import type { StatusJson } from './types.js';
+import { TokenKeeper, refreshAccessToken } from './token-keeper.js';
 import { Ui } from './ui.js';
 import { view } from './view.js';
 
@@ -55,13 +56,24 @@ function takeToken(): string | null {
 }
 
 let token = takeToken();
+/** Renews the 15 min access token with the dt_rt cookie (as the web app does) instead of sending to /login. */
+const keeper = new TokenKeeper({
+  read: () => token,
+  write: (t) => {
+    token = t;
+    if (t) sset(session, ACCESS_KEY, t);
+    else sdel(session, ACCESS_KEY);
+  },
+  refresh: () => refreshAccessToken(),
+});
 const clock = new ServerClock();
 const channel = new BroadcastChannel('dt-wr');
 const client = new QueueClient({
   base: '', storage: local, channel,
   accessToken: async () => {
-    if (!token) throw new WrApiError(401, 'UNAUTHENTICATED');
-    return token;
+    const t = await keeper.get(); // renewed first when missing or about to lapse
+    if (!t) throw new WrApiError(401, 'UNAUTHENTICATED');
+    return t;
   },
   subject: () => tokenSubject(token),
   onServerTime: (st, sent, received) => clock.observeServerTime(st, sent, received),
@@ -90,10 +102,24 @@ function go(url: string): void {
   location.assign(url);
 }
 
+/**
+ * A 401 (or no token): renew with the cookie and carry on; only when the cookie session is over (or a renewed
+ * token is refused right away) does the buyer go to /login. The queue place is kept either way.
+ */
+let recovering = false;
 function goLogin(): void {
-  sdel(session, ACCESS_KEY);
-  token = null;
-  go(loginTarget(LOGIN_URL, location.pathname, location.search));
+  if (navigating || recovering) return;
+  recovering = true;
+  void keeper.recover().then((ok) => {
+    recovering = false;
+    if (ok) {
+      render(); // the next poll / action runs with the new token
+      return;
+    }
+    sdel(session, ACCESS_KEY);
+    token = null;
+    go(loginTarget(LOGIN_URL, location.pathname, location.search));
+  });
 }
 
 function messageFor(e: unknown): string {

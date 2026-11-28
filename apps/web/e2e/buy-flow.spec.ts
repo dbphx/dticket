@@ -204,6 +204,37 @@ test('time to buy: the admission lapses on the checkout → back to the waiting 
   await endLiveSessions();
 });
 
+test('waiting room keeps the sign-in: a new tab (cookie only) or a lapsed token is renewed, never sent to /login', async ({ page, context }) => {
+  await endLiveSessions();
+  const now = Date.now();
+  const s = await createSession({ prequeueAt: now + 5 * MIN, opensAt: now + 10 * MIN, rate: 200 });
+  await action(s.id, 'open-prequeue');
+  await waitForState(s.id, 'PREQUEUE');
+  await waitForEdgeState('PREQUEUE', s.epoch);
+  const phone = `09${String(Math.floor(Math.random() * 1e8)).padStart(8, '0')}`;
+  await page.goto('/signup?next=%2Fevents');
+  await page.locator('#full-name').fill('Khách Chờ Lâu');
+  await page.getByLabel('Số điện thoại').fill(phone);
+  await page.getByRole('button', { name: 'Tạo tài khoản' }).click();
+  await page.getByRole('button', { name: 'Điền mã' }).click();
+  await page.waitForURL((u) => u.pathname === '/events');
+
+  // a new tab has the dt_rt cookie but no access token in its sessionStorage
+  const tab = await context.newPage();
+  const toLogin: string[] = [];
+  tab.on('framenavigated', (f) => { if (f === tab.mainFrame() && new URL(f.url()).pathname === '/login') toLogin.push(f.url()); });
+  await tab.goto('/waiting?return=/checkout/dem-nhac-mua-ha');
+  await expect(tab.locator('body')).toHaveAttribute('data-view', 'PREQUEUE', { timeout: 30_000 });
+  expect(await tab.evaluate(() => sessionStorage.getItem('dt_access'))).toBeTruthy();
+  // the token lapses (here: replaced by an unusable one) → the next call is renewed, the page stays
+  await tab.evaluate(() => sessionStorage.setItem('dt_access', 'eyJhbGciOiJFZERTQSJ9.eyJzdWIiOiJ4IiwiZXhwIjoxfQ.x'));
+  await tab.reload();
+  await expect(tab.locator('body')).toHaveAttribute('data-view', 'PREQUEUE', { timeout: 30_000 });
+  expect(toLogin).toEqual([]);
+  await tab.close();
+  await endLiveSessions();
+});
+
 /** On the waiting page: once it has settled, join when it asks to; then our number is on the body. */
 async function joinIfAsked(page: import('@playwright/test').Page): Promise<void> {
   await expect(page.locator('body')).toHaveAttribute('data-view', /^(JOIN|WAITING|OPENING|CALLED|ADMITTED)$/, { timeout: 30_000 });
