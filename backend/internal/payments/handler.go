@@ -454,6 +454,24 @@ form{display:inline-block;margin:1rem .5rem 0 0}button{font-size:1rem;padding:.6
 {{else}}<p>Lượt thanh toán đã kết thúc ({{.Status}}).</p>{{end}}
 </div></body></html>`))
 
+// groupVND writes an amount the Vietnamese way: 1500000 → "1.500.000".
+func groupVND(n int64) string {
+	s := strconv.FormatInt(n, 10)
+	neg := strings.HasPrefix(s, "-")
+	s = strings.TrimPrefix(s, "-")
+	var b strings.Builder
+	for i, c := range s {
+		if i > 0 && (len(s)-i)%3 == 0 {
+			b.WriteByte('.')
+		}
+		b.WriteRune(c)
+	}
+	if neg {
+		return "-" + b.String()
+	}
+	return b.String()
+}
+
 type mockForm struct {
 	Label, Class string
 	Fields       map[string]string
@@ -497,7 +515,7 @@ func (m *Module) mockPay(w http.ResponseWriter, r *http.Request) {
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("Cache-Control", "no-store")
 	_ = mockPage.Execute(w, map[string]any{
-		"Code": code, "Amount": strconv.FormatInt(amount, 10), "Status": status,
+		"Code": code, "Amount": groupVND(amount), "Status": status,
 		"Payable": status == attemptCreated || status == attemptPending,
 		"Forms":   []mockForm{form(OutcomeSuccess, "Thanh toán", "pay"), form(OutcomeFailed, "Thất bại", "fail")},
 	})

@@ -48,19 +48,33 @@
 
     <!-- step 2: the order awaiting payment -->
     <section id="order" hidden aria-labelledby="title">
-      <div class="ticket">
-        <div class="stub"><span class="lbl" id="order-lbl">Mã đơn</span><span class="mono-id" id="order-id"></span></div>
-        <div class="board"><span class="lbl" id="status-lbl">Trạng thái</span><span class="num led ok" id="order-status"></span></div>
+      <div class="order-head">
+        <p class="order-show" id="order-show"></p>
+        <p class="hold" id="hold"><span id="hold-lbl">Hoàn tất đặt vé trong</span> <b class="mono" id="countdown" role="timer" aria-live="off">--:--</b></p>
       </div>
-      <p class="hold" id="hold"><span id="hold-lbl">Giữ vé còn</span> <b class="mono" id="countdown" role="timer" aria-live="off">--:--</b></p>
-      <ul class="items" id="items"></ul>
-      <p class="sum"><span id="total-lbl">Tổng cộng</span> <b class="price" id="total"></b></p>
-      <fieldset class="methods" id="methods">
-        <legend id="methods-lbl">Phương thức thanh toán</legend>
-      </fieldset>
-      <div class="actions">
-        <button type="button" class="primary" id="pay">Thanh toán</button>
-        <button type="button" class="secondary" id="cancel">Huỷ đơn</button>
+      <div class="order-grid">
+        <div class="order-main">
+          <div class="ticket">
+            <div class="stub"><span class="lbl" id="order-lbl">Mã đơn</span><span class="mono-id" id="order-id"></span></div>
+            <div class="board"><span class="lbl" id="status-lbl">Trạng thái</span><span class="num led ok" id="order-status"></span></div>
+          </div>
+          <section class="buyer" id="buyer-sec" aria-labelledby="buyer-h" hidden>
+            <h2 id="buyer-h">Thông tin người mua</h2>
+            <dl class="buyer-info" id="buyer"></dl>
+          </section>
+          <fieldset class="methods" id="methods">
+            <legend id="methods-lbl">Phương thức thanh toán</legend>
+          </fieldset>
+        </div>
+        <aside class="order-summary" aria-labelledby="summary-h">
+          <h2 id="summary-h">Thông tin đặt vé</h2>
+          <ul class="items" id="items"></ul>
+          <p class="sum"><span id="total-lbl">Tổng cộng</span> <b class="price" id="total"></b></p>
+          <div class="actions">
+            <button type="button" class="primary" id="pay">Thanh toán</button>
+            <button type="button" class="secondary" id="cancel">Huỷ đơn</button>
+          </div>
+        </aside>
       </div>
     </section>
 

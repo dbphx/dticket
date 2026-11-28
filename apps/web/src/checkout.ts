@@ -16,6 +16,7 @@ import { maxQty, MAX_PER_ORDER, orderBody, selectionTotal, type CatalogEvent, ty
 import { PAYMENT_HOSTS, PAYMENT_METHODS, TURNSTILE_SITE_KEY } from './config.js';
 import { deviceHash } from './device.js';
 import { countdown, formatDateTime, formatMoney, formatPrice } from './format.js';
+import { maskContact } from './account.js';
 import { discardIntent, intentKey, keepsIntent } from './intent.js';
 import { loginUrl, movedEventPath, paymentResultUrl, safePayUrl, slugFrom, waitingUrl } from './nav.js';
 import { SeatPicker, type SeatMapData } from './seatmap.js';
@@ -67,6 +68,8 @@ placeBtn.textContent = tc.place;
 $('order-lbl').textContent = tc.orderLabel;
 $('status-lbl').textContent = tc.statusLabel;
 $('hold-lbl').textContent = tc.holdLeft;
+$('summary-h').textContent = tc.summaryTitle;
+$('buyer-h').textContent = tc.buyerTitle;
 $('adm-lbl').textContent = tc.admissionLeft;
 $('methods-lbl').textContent = tc.methods;
 cancelBtn.textContent = tc.cancel;
@@ -634,6 +637,24 @@ function showOrder(v: OrderView, resumed: boolean): void {
   cancelBtn.disabled = false;
   renderMethods();
   startCountdown(v);
+  const show = event?.shows.find((x) => x.id === v.showId);
+  $('order-show').textContent = show ? showLabel(show) : '';
+  void renderBuyer();
+}
+
+/** Who buys (from the account): name and masked contact, read once per page. */
+async function renderBuyer(): Promise<void> {
+  try {
+    const me = await api.call<{ fullName: string | null; phone: string | null; email: string | null }>('GET', '/v1/me', { auth: true });
+    const rows: [string, string][] = [];
+    if (me.data.fullName) rows.push([tc.buyerName, me.data.fullName]);
+    const contact = maskContact(me.data);
+    if (contact) rows.push([tc.buyerContact, contact]);
+    $('buyer').replaceChildren(...rows.flatMap(([k, v]) => [el('dt', { text: k }), el('dd', { text: v })]));
+    $('buyer-sec').hidden = rows.length === 0;
+  } catch {
+    $('buyer-sec').hidden = true; // the order goes on without it
+  }
 }
 
 function startCountdown(v: OrderView): void {

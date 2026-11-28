@@ -114,6 +114,10 @@ export interface Strings {
     statusLabel: string;
     pending: string;
     holdLeft: string;
+    summaryTitle: string;
+    buyerTitle: string;
+    buyerName: string;
+    buyerContact: string;
     holdExpired: string;
     methods: string;
     methodLabel: Record<string, string>;
@@ -289,7 +293,11 @@ export const VI: Strings = {
     orderLabel: 'Mã đơn',
     statusLabel: 'Trạng thái',
     pending: 'CHỜ THANH TOÁN',
-    holdLeft: 'Giữ vé còn',
+    holdLeft: 'Hoàn tất đặt vé trong',
+    summaryTitle: 'Thông tin đặt vé',
+    buyerTitle: 'Thông tin người mua',
+    buyerName: 'Họ và tên',
+    buyerContact: 'Liên hệ',
     holdExpired: 'Đã hết thời gian giữ vé. Vui lòng chọn lại.',
     methods: 'Phương thức thanh toán',
     methodLabel: { VNPAY: 'VNPay (ATM, thẻ quốc tế, VNPay-QR)', MOMO: 'Ví MoMo', MOCK: 'Thanh toán thử (dev)' },
@@ -462,7 +470,11 @@ export const EN: Strings = {
     orderLabel: 'Order',
     statusLabel: 'Status',
     pending: 'AWAITING PAYMENT',
-    holdLeft: 'Held for',
+    holdLeft: 'Complete your order within',
+    summaryTitle: 'Your order',
+    buyerTitle: 'Buyer',
+    buyerName: 'Full name',
+    buyerContact: 'Contact',
     holdExpired: 'Your hold has expired. Please choose again.',
     methods: 'Payment method',
     methodLabel: { VNPAY: 'VNPay (ATM, cards, VNPay-QR)', MOMO: 'MoMo wallet', MOCK: 'Test payment (dev)' },
