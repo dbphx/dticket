@@ -5,7 +5,7 @@ type D = Record<string, unknown>;
 
 export interface Strings {
   lang: 'vi' | 'en';
-  nav: { events: string; login: string; signup: string; logout: string };
+  nav: { events: string; login: string; signup: string; logout: string; account: string; signedInAs: (name: string) => string };
   login: {
     title: string;
     lead: string;
@@ -83,6 +83,10 @@ export interface Strings {
     seatMapLabel: string;
     seatLabel: (row: string, n: string) => string;
     seatsLost: (seats: string) => string;
+    zones: string;
+    zonesHint: string;
+    zoneLabel: (name: string, price: string, state: string) => string;
+    zonePickFirst: string;
     admissionLeft: string;
     admissionWarn: string;
     admissionLapsed: string;
@@ -151,6 +155,8 @@ export interface Strings {
   loading: string;
   errors: Record<string, (d: D, retryAfterS: number | null) => string>;
   network: string;
+  /** A wait shown in an error ran out (the live countdown's last text). */
+  canRetry: string;
   generic: (ref: string) => string;
 }
 
@@ -175,7 +181,7 @@ const queueEn = () => 'This event is busy: please go through the waiting room.';
 
 export const VI: Strings = {
   lang: 'vi',
-  nav: { events: 'Sự kiện', login: 'Đăng nhập', signup: 'Đăng ký', logout: 'Đăng xuất' },
+  nav: { events: 'Sự kiện', login: 'Đăng nhập', signup: 'Đăng ký', logout: 'Đăng xuất', account: 'Tài khoản', signedInAs: (n) => `Đã đăng nhập: ${n}` },
   login: {
     title: 'Đăng nhập',
     lead: 'Nhận mã một lần qua email hoặc tin nhắn. Không cần mật khẩu.',
@@ -253,6 +259,10 @@ export const VI: Strings = {
     seatMapLabel: 'Sơ đồ ghế',
     seatLabel: (r, n) => `Hàng ${r} ghế ${n}`,
     seatsLost: (s) => `${s} vừa có người giữ nên đã được bỏ chọn. Vui lòng chọn ghế khác.`,
+    zones: 'Chọn khu vực',
+    zonesHint: 'Bấm vào khu vực trên sơ đồ để chọn vé, rồi chọn số lượng.',
+    zoneLabel: (n, p, s) => `Khu ${n}, ${p}, ${s}`,
+    zonePickFirst: 'Chọn một khu vực trên sơ đồ.',
     admissionLeft: 'Thời gian mua vé còn',
     admissionWarn: 'Còn chưa đầy 1 phút để đặt vé. Hết giờ bạn sẽ được đưa lại phòng chờ.',
     admissionLapsed: 'Hết thời gian mua vé. Đang đưa bạn lại phòng chờ…',
@@ -338,12 +348,13 @@ export const VI: Strings = {
     UNAUTHENTICATED: () => 'Vui lòng đăng nhập lại.',
   },
   network: 'Mất kết nối. Kiểm tra mạng rồi thử lại.',
+  canRetry: 'Bạn có thể thử lại.',
   generic: (ref) => `Đã có lỗi xảy ra. Mã tham chiếu: ${ref}.`,
 };
 
 export const EN: Strings = {
   lang: 'en',
-  nav: { events: 'Events', login: 'Sign in', signup: 'Sign up', logout: 'Sign out' },
+  nav: { events: 'Events', login: 'Sign in', signup: 'Sign up', logout: 'Sign out', account: 'Account', signedInAs: (n) => `Signed in as ${n}` },
   login: {
     title: 'Sign in',
     lead: 'Get a one-time code by email or text message. No password.',
@@ -421,6 +432,10 @@ export const EN: Strings = {
     seatMapLabel: 'Seat map',
     seatLabel: (r, n) => `Row ${r} seat ${n}`,
     seatsLost: (s) => `${s} was just taken by someone else and has been unselected. Please pick another seat.`,
+    zones: 'Choose an area',
+    zonesHint: 'Click an area on the map, then choose how many tickets.',
+    zoneLabel: (n, p, s) => `Area ${n}, ${p}, ${s}`,
+    zonePickFirst: 'Choose an area on the map.',
     admissionLeft: 'Time left to buy',
     admissionWarn: 'Less than a minute left to order. Then you go back to the waiting room.',
     admissionLapsed: 'Your time to buy is up. Taking you back to the waiting room…',
@@ -507,6 +522,7 @@ export const EN: Strings = {
     UNAUTHENTICATED: () => 'Please sign in again.',
   },
   network: 'Connection lost. Check your network and try again.',
+  canRetry: 'You can try again now.',
   generic: (ref) => `Something went wrong. Reference: ${ref}.`,
 };
 

@@ -8,6 +8,8 @@
 import { ADMISSION_KEY, clearOrder, putBackAdmission, readAdmission, readOrder, saveOrder, takeAdmission } from './admission.js';
 import { ADMISSION_WARN_MS, admissionDeadline, requeueUrl, soldOut } from './admission-timer.js';
 import { sdel } from './storage.js';
+import { showWithCountdown, stopCountdown as stopRetryCountdown } from './retry-countdown.js';
+import { ZoneMap, zoneOpen, zoneTypes, type MapData, type Zone } from './zonemap.js';
 import { ApiError } from './api.js';
 import { checkoutMessage, holdRetryMs, spendsAdmission, unavailableSeatIds } from './checkout-codes.js';
 import { maxQty, MAX_PER_ORDER, orderBody, selectionTotal, type CatalogEvent, type CatalogShow, type CatalogTicketType } from './checkout-model.js';
@@ -73,6 +75,8 @@ retryBtn.textContent = tc.retry;
 pickAgainBtn.textContent = tc.pickAgain;
 $('to-events').textContent = tc.backToEvents;
 $('seatmap').setAttribute('aria-label', tc.seatMapLabel);
+$('zones-h').textContent = tc.zones;
+$('zones-hint').textContent = tc.zonesHint;
 
 const turnstile = new TurnstileWidget(TURNSTILE_SITE_KEY, $('turnstile'), undefined, t.lang);
 
@@ -80,6 +84,8 @@ let event: CatalogEvent | null = null;
 let show: CatalogShow | null = null;
 const qty = new Map<string, number>();
 let picker: SeatPicker | null = null;
+/** The zone map of the chosen show (zone tickets: an area, then a quantity). */
+let zoneMap: ZoneMap | null = null;
 let order: OrderView | null = null;
 let busy = false;
 let tick: ReturnType<typeof setInterval> | undefined;
@@ -101,17 +107,26 @@ function setStep(step: Step): void {
 }
 
 function clearError(): void {
+  stopRetryCountdown(errorBox);
   errorBox.hidden = true;
   errorBox.textContent = '';
   toQueue.hidden = true;
   retryBtn.hidden = true;
 }
 
+/** When the wait shown in the error box ends (ms), or null. */
+let errorDeadline: number | null = null;
+
 function showError(e: unknown, opts: { retry?: () => void } = {}): void {
   const code = e instanceof ApiError ? e.code : e instanceof Error ? e.message : 'UNKNOWN';
   body.dataset.result = code;
-  errorBox.textContent = checkoutMessage(t, e);
   errorBox.hidden = false;
+  // a message with a wait ("Thử lại sau 12 giây") counts down live; "Đặt vé" comes back at the same instant
+  errorDeadline = showWithCountdown(errorBox, e, {
+    render: (x) => checkoutMessage(t, x),
+    doneText: t.canRetry,
+    onDone: () => { if (!busy && Date.now() >= unblockAt) placeBtn.disabled = false; },
+  });
   const queue = spendsAdmission(e);
   toQueue.hidden = !queue || !slug;
   if (slug) toQueue.href = waitingUrl(slug);
@@ -153,6 +168,7 @@ function renderShows(keep = true): void {
     $('show-one').textContent = tc.noShows;
     $('ga-sec').hidden = true;
     $('seats-sec').hidden = true;
+    $('zones-sec').hidden = true;
     placeBtn.disabled = true;
     show = null;
     return;
@@ -167,6 +183,7 @@ function renderShows(keep = true): void {
 
 function selectShow(s: CatalogShow, keep = false): void {
   const prevSeats = keep && show?.id === s.id ? picker : null;
+  const prevZones = keep && show?.id === s.id ? zoneMap : null;
   show = s;
   showSelect.value = s.id;
   if (!keep) qty.clear();
@@ -174,6 +191,17 @@ function selectShow(s: CatalogShow, keep = false): void {
     const tt = s.ticketTypes.find((x) => x.id === id);
     const m = tt && tt.mode === 'GA' ? maxQty(tt) : 0;
     if (n > m) qty.set(id, m);
+  }
+  const zoned = zoneTypes(s.ticketTypes).length > 0;
+  $('zones-sec').hidden = !zoned;
+  if (!zoned) {
+    zoneMap = null;
+    $('zonemap').replaceChildren();
+  } else if (prevZones) {
+    prevZones.update(s.ticketTypes);
+  } else {
+    zoneMap = null;
+    void loadZones();
   }
   renderGa();
   const seated = s.ticketTypes.some((tt) => tt.mode === 'SEATED');
@@ -206,10 +234,111 @@ function gaRoom(tt: CatalogTicketType): number {
 }
 
 function renderGa(): void {
-  const types = (show?.ticketTypes ?? []).filter((tt) => tt.mode === 'GA');
+  const types = (show?.ticketTypes ?? []).filter((tt) => tt.mode === 'GA' && !tt.zoneCode); // zones: on the zone map
   $('ga-sec').hidden = types.length === 0;
   $('ga').replaceChildren(...types.map(gaRow));
+  renderZones();
 }
+
+// ------------------------------------------------------------------ zones (an area, then a quantity)
+
+function zoneState(tt: CatalogTicketType): string {
+  if (!tt.onSale) return tc.notOnSale;
+  if (tt.available === 0) return tc.soldOut;
+  return tt.available === null ? '' : tc.left(tt.available);
+}
+
+function zoneLabel(z: Zone): string {
+  return tc.zoneLabel(z.name, formatPrice(z.tt.price, t.lang), zoneState(z.tt) || tc.notOnSale);
+}
+
+async function loadZones(): Promise<void> {
+  const s = show;
+  if (!s) return;
+  try {
+    const r = await api.call<MapData>('GET', `/v1/shows/${encodeURIComponent(s.id)}/seats`);
+    if (show !== s) return;
+    zoneMap = new ZoneMap(document, {
+      onSelect: () => { clearError(); renderZones(); focusZoneStepper(); },
+      label: zoneLabel,
+      price: (z) => formatPrice(z.tt.price, t.lang),
+      closedText: (z) => (z.tt.onSale ? tc.soldOut : tc.notOnSale),
+    });
+    $('zonemap').replaceChildren(zoneMap.render(r.data, s.ticketTypes));
+    renderZones();
+  } catch (e) {
+    if (show !== s) return;
+    showError(e, { retry: () => { clearError(); void loadZones(); } });
+  }
+}
+
+/** The legend (every zone with its price and what is left) and the steppers: the chosen zone, plus any zone
+ * that already has tickets in this order (so nothing chosen is hidden). */
+function renderZones(): void {
+  const zm = zoneMap;
+  if (!zm || !show) {
+    $('zone-legend').replaceChildren();
+    $('zone-pick').replaceChildren();
+    return;
+  }
+  const chosen = zm.selected();
+  $('zone-legend').replaceChildren(...zm.list().map((z) => {
+    const open = zoneOpen(z.tt);
+    const b = el('button', { type: 'button', class: `zone-key${open ? '' : ' off'}${chosen === z.code ? ' sel' : ''}`,
+      'aria-pressed': String(chosen === z.code), 'data-zone-key': z.code });
+    const sw = el('span', { class: 'swatch', 'aria-hidden': 'true' });
+    if (z.section.color && /^#[0-9a-fA-F]{6}$/.test(z.section.color)) sw.style.background = z.section.color;
+    b.append(sw, el('span', { class: 'zk-name', text: z.name }), el('span', { class: 'zk-price', text: formatPrice(z.tt.price, t.lang) }),
+      el('span', { class: 'zk-left', text: zoneState(z.tt) }));
+    b.disabled = !open;
+    b.addEventListener('click', () => { zm.select(z.code); clearError(); renderZones(); focusZoneStepper(); });
+    return el('li', {}, b);
+  }));
+  const rows = zm.list().filter((z) => z.code === chosen || (qty.get(z.tt.id) ?? 0) > 0)
+    .map((z) => { const li = gaRow(z.tt); if (z.code === chosen) li.classList.add('chosen'); return li; });
+  $('zone-pick').replaceChildren(...rows);
+}
+
+function focusZoneStepper(): void {
+  const code = zoneMap?.selected();
+  const tt = code ? show?.ticketTypes.find((x) => x.zoneCode === code) : undefined;
+  if (!tt) return;
+  const row = [...document.querySelectorAll<HTMLElement>('#zone-pick li[data-tt]')].find((li) => li.dataset.tt === tt.id);
+  row?.querySelector<HTMLButtonElement>('.more:not(:disabled)')?.focus();
+}
+
+/** Zone counts move while the buyer chooses: re-read them (GET /v1/events/{slug}) and repaint in place. */
+const ZONE_REFRESH_MS = 5_000;
+let zoneRefreshing = false;
+async function refreshZones(): Promise<void> {
+  const s = show;
+  if (!s || !zoneMap || !slug || busy || zoneRefreshing || document.hidden || body.dataset.step !== 'PICK') return;
+  zoneRefreshing = true;
+  try {
+    const fresh = await loadEvent(true);
+    if (show !== s || body.dataset.step !== 'PICK') return;
+    const same = fresh.shows.find((x) => x.id === s.id);
+    if (!same) return;
+    event = fresh;
+    s.ticketTypes = same.ticketTypes; // in place: other code keeps its reference to this show
+    for (const [id, n] of qty) {
+      const tt = s.ticketTypes.find((x) => x.id === id);
+      const m = tt && tt.mode === 'GA' ? maxQty(tt) : 0;
+      if (n > m) {
+        if (m === 0) qty.delete(id);
+        else qty.set(id, m);
+      }
+    }
+    zoneMap.update(s.ticketTypes);
+    renderGa();
+    updateSum();
+  } catch {
+    // the next round tries again
+  } finally {
+    zoneRefreshing = false;
+  }
+}
+setInterval(() => void refreshZones(), ZONE_REFRESH_MS);
 
 function gaMeta(tt: CatalogTicketType): string {
   const price = formatPrice(tt.price, t.lang);
@@ -448,10 +577,12 @@ async function orderFailed(e: unknown): Promise<void> {
   // the guard says the admission lapsed: same as the timer running out (after this attempt's busy flag drops)
   if (code === 'ADMISSION_EXPIRED') setTimeout(() => void admissionLapsed(), 0);
   if (['SOLD_OUT', 'INSUFFICIENT_QUANTITY', 'SALES_CLOSED', 'TICKET_TYPE_NOT_FOUND'].includes(code)) void reloadEvent(true);
+  // "Đặt vé" stays off until the countdown shown in the error box reaches zero (same deadline)
+  const shown = errorDeadline !== null ? Math.max(0, errorDeadline - Date.now()) : null;
   const spacing = holdRetryMs(e);
-  if (spacing !== null) blockPlace(e instanceof ApiError && e.retryAfterS ? e.retryAfterS * 1000 : spacing);
+  if (spacing !== null) blockPlace(shown ?? (e instanceof ApiError && e.retryAfterS ? e.retryAfterS * 1000 : spacing));
   else if (e instanceof ApiError && e.retryAfterS && (e.status === 503 || e.status === 429 || code === 'IDEMPOTENCY_IN_PROGRESS')) {
-    blockPlace(e.retryAfterS * 1000);
+    blockPlace(shown ?? e.retryAfterS * 1000);
   }
 }
 

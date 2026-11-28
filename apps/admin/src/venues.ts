@@ -1,6 +1,6 @@
 // Venues as the event form shows them: which seat map comes with a venue (seatmap/v1, uploaded per venue).
 
-export interface VenueOption { id: string; name: string; provinceCode?: string; seats?: number; sections?: number }
+export interface VenueOption { id: string; name: string; provinceCode?: string; seats?: number; sections?: number; zones?: number }
 
 /** Province codes offered when staff add a venue (the public catalog filters by these two-digit codes). */
 export const PROVINCES: [string, string][] = [
@@ -14,12 +14,17 @@ export function provinceName(code: string | undefined): string {
 }
 
 export function hasSeatMap(v: VenueOption | undefined): boolean {
-  return !!v && (v.seats ?? 0) > 0;
+  return !!v && ((v.seats ?? 0) > 0 || (v.zones ?? 0) > 0);
 }
 
 /** "Nhà hát Hoà Bình · sơ đồ 272 ghế, 3 khu" / "Sân vận động · không sơ đồ (vé đứng)". */
 export function seatMapSummary(v: VenueOption): string {
-  return hasSeatMap(v) ? `sơ đồ ${v.seats} ghế, ${v.sections} khu` : 'không sơ đồ (vé đứng)';
+  const seats = v.seats ?? 0;
+  const zones = v.zones ?? 0;
+  if (seats > 0 && zones > 0) return `sơ đồ ${seats} ghế, ${v.sections} khu + ${zones} khu đứng`;
+  if (seats > 0) return `sơ đồ ${seats} ghế, ${v.sections} khu`;
+  if (zones > 0) return `sơ đồ ${zones} khu đứng`;
+  return 'không sơ đồ (vé đứng)';
 }
 
 export function venueLabel(v: VenueOption): string {

@@ -9,9 +9,9 @@
   <link rel="stylesheet" href="/src/style.css">
 </head>
 <body data-step="LOADING">
-<div class="wrap">
+<div class="wrap wide">
   <header class="top"><a class="logo" href="/events">D<b>Ticket</b></a><nav class="nav" id="nav" aria-label="DTicket"></nav></header>
-  <main class="card" aria-labelledby="title">
+  <main class="card checkout-card" aria-labelledby="title">
     <p class="eyebrow" id="event-title"></p>
     <h1 id="title">Chọn vé</h1>
     <p id="result" role="status" aria-live="polite">Đang tải sự kiện…</p>
@@ -24,6 +24,13 @@
         <select id="show"></select>
       </div>
       <p class="muted" id="show-one" hidden></p>
+      <section id="zones-sec" aria-labelledby="zones-h" hidden>
+        <h2 id="zones-h">Chọn khu vực</h2>
+        <p class="muted" id="zones-hint">Bấm vào khu vực trên sơ đồ để chọn vé.</p>
+        <div class="zonemap" id="zonemap"></div>
+        <ul class="zone-legend" id="zone-legend"></ul>
+      </section>
+      <ul class="qty-list zone-pick" id="zone-pick" aria-live="polite"></ul>
       <section id="ga-sec" aria-labelledby="ga-h" hidden>
         <h2 id="ga-h">Loại vé</h2>
         <ul class="qty-list" id="ga"></ul>

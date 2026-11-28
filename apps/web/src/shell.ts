@@ -4,6 +4,7 @@ import { Api } from './api.js';
 import { pickStrings, type Strings } from './i18n.js';
 import { loginUrl, signupUrl } from './nav.js';
 import { tabStorage } from './storage.js';
+import { accountChip, type Me } from './account.js';
 
 export interface Shell { t: Strings; api: Api; storage: Storage; signedIn: Promise<boolean> }
 
@@ -33,13 +34,18 @@ export function shell(page: 'login' | 'events' | 'event' | 'checkout' | 'payment
   document.title = `${title} — DTicket`;
 
   const nav = $('nav');
-  const renderNav = () => {
+  // who is signed in (GET /v1/me), read once for the page's life
+  let me: Promise<Me | null> | null = null;
+  const loadMe = () => (me ??= api.call<Me>('GET', '/v1/me', { auth: true }).then((r) => r.data, () => null));
+  /** 'unknown' until a cookie-only session is known (no flash of "Đăng nhập" for a signed-in buyer). */
+  const renderNav = (state: 'in' | 'out' | 'unknown') => {
     nav.replaceChildren();
     const events = el('a', { href: '/events', text: t.nav.events });
     if (page === 'events') events.setAttribute('aria-current', 'page');
     nav.append(events);
-    if (page === 'login') return;
-    if (api.token()) {
+    if (page === 'login' || state === 'unknown') return;
+    if (state === 'in') {
+      const slot = el('span', { class: 'account-slot' });
       const out = el('button', { type: 'button', id: 'logout', text: t.nav.logout });
       out.addEventListener('click', async () => {
         out.setAttribute('disabled', '');
@@ -47,20 +53,24 @@ export function shell(page: 'login' | 'events' | 'event' | 'checkout' | 'payment
         clearBuyerState(storage);
         location.assign('/events');
       });
-      nav.append(out);
+      nav.append(slot, out);
+      void loadMe().then((m) => {
+        if (slot.isConnected) slot.replaceChildren(accountChip(document, m, t.nav.account, t.nav.signedInAs));
+      });
     } else {
       const here = location.pathname + location.search;
       nav.append(
         el('a', { href: loginUrl(here), id: 'login-link', text: t.nav.login }),
-        el('a', { href: signupUrl(here), id: 'signup-link', text: t.nav.signup }),
+        el('a', { href: signupUrl(here), id: 'signup-link', class: 'nav-cta', text: t.nav.signup }),
       );
     }
   };
-  renderNav();
-  // signed in through the refresh cookie only (new tab): show it once the silent refresh succeeds
-  // signedIn: settles once the session is known (a token in this tab, or the cookie refresh answered)
-  const signedIn: Promise<boolean> = api.token() || page === 'login'
+  const known = !!api.token() || page === 'login';
+  renderNav(api.token() ? 'in' : known ? 'out' : 'unknown');
+  // signedIn: settles once the session is known (a token in this tab, or the cookie refresh answered); the bar
+  // shows the signed-in or signed-out links only then
+  const signedIn: Promise<boolean> = known
     ? Promise.resolve(!!api.token())
-    : api.refresh().then((ok) => { if (ok) renderNav(); return ok; }, () => false);
+    : api.refresh().then((ok) => { renderNav(ok ? 'in' : 'out'); return ok; }, () => { renderNav('out'); return false; });
   return { t, api, storage, signedIn };
 }

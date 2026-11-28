@@ -3,6 +3,8 @@
 export interface CatalogTicketType {
   id: string; code: string; name: string; mode: string; onSale: boolean; price: number; available: number | null;
   maxPerOrder?: number;
+  /** A zone ticket (GA sold per area of the map): the zone section's code; null/absent = plain GA or seats. */
+  zoneCode?: string | null;
 }
 export interface CatalogShow { id: string; name: string | null; startsAt: string; venueName: string; ticketTypes: CatalogTicketType[] }
 export interface CatalogEvent { slug: string; title: string; status: string; shows: CatalogShow[] }

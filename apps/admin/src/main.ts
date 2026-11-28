@@ -10,7 +10,7 @@
 //   #/risk             checkout anti-bot flags (07 §8.1): score per customer, dismiss / block the customer
 import './style.css';
 import { AdminApi, ApiError } from './api.js';
-import { downloadLink, fetchSeatMap, seatMapPreview, seatMapUploader } from './seatmap.js';
+import { countsText, downloadLink, fetchSeatMap, seatMapPreview, seatMapUploader } from './seatmap.js';
 import { field, h, slugify, val } from './dom.js';
 import { MAX_COVER_BYTES, uploadCover, validSlug } from './media.js';
 import { riskFlagsView } from './risk.js';
@@ -24,13 +24,15 @@ import { PROVINCES, hasSeatMap, provinceName, seatMapSummary, venueLabel, type V
 import { errorMessage, formatVnTime, formatVnd, fromVnInput, parseVnd, statusLabel, toVnInput } from './format.js';
 
 type Option = VenueOption;
-interface ShowSection { code: string; name: string; color: string | null; geometry: string | null; seats: number; assigned: number; ticketTypes: string[] }
+interface ShowSection { code: string; name: string; color: string | null; geometry: string | null; seats: number; assigned: number; ticketTypes: string[]; zone?: boolean }
 interface TicketType {
   id: string; code: string; name: string; price: number; mode: 'GA' | 'SEATED'; capacity: number | null; held: number; sold: number;
   available: number | null; minPerOrder: number; maxPerOrder: number; saleStartsAt: string; saleEndsAt: string; status: string;
+  /** A zone ticket: GA sold in this zone section of the show's map (buyers pick the area, then a quantity). */
+  zoneCode?: string | null;
 }
 interface Show {
-  id: string; venueId: string; venueName: string; name: string | null; startsAt: string; endsAt: string; status: string;
+  id: string; eventId: string; venueId: string; venueName: string; name: string | null; startsAt: string; endsAt: string; status: string;
   rescheduledFrom: string | null; ticketTypes: TicketType[]; sections: ShowSection[]; seatmapViewBox: number[] | null;
   maxTicketsPerCustomer: number | null;
 }
@@ -345,7 +347,7 @@ async function overviewTab(ev: EventView, wr: WrViewData | null): Promise<HTMLEl
     ...(ev.shows.length ? ev.shows.map((s) => h('div', { class: 'ov-show', 'data-show': s.id },
       h('div', {}, h('strong', {}, s.name ?? 'Suất diễn'), ' ', badge(s.status),
         h('div', { class: 'muted small' }, `${formatVnTime(s.startsAt)} → ${formatVnTime(s.endsAt)} · ${s.venueName}`
-          + (s.sections.length ? ` · sơ đồ ${s.sections.reduce((n, x) => n + x.seats, 0)} ghế` : ''))),
+          + mapLine(s))),
       s.ticketTypes.length
         ? h('table', { class: 'grid' },
           h('thead', {}, h('tr', {}, ...['Loại vé', 'Giá', 'Đã bán', 'Đang giữ', 'Còn', 'Trạng thái'].map((x) => h('th', {}, x)))),
@@ -384,6 +386,14 @@ async function overviewTab(ev: EventView, wr: WrViewData | null): Promise<HTMLEl
   return h('div', {},
     ev.status === 'DRAFT' || ev.status === 'PUBLISHED' ? readinessCard(ev) : null,
     facts, shows, wrCard);
+}
+
+/** " · sơ đồ 272 ghế" / " · 12 khu đứng" / both, for a show line. */
+function mapLine(s: Show): string {
+  const seats = s.sections.reduce((n, x) => n + x.seats, 0);
+  const zones = s.sections.filter((x) => x.zone).length;
+  const parts = [seats ? `sơ đồ ${seats} ghế` : '', zones ? `${zones} khu đứng` : ''].filter(Boolean);
+  return parts.length ? ` · ${parts.join(', ')}` : '';
 }
 
 /** Seats of a SEATED ticket type in a show (its sections' assigned seats; the api reports capacity null). */
@@ -693,9 +703,11 @@ function addShowForm(eventId: string, venues: Option[], reload: () => void): HTM
     if (!show) return;
     const v = venues.find((o) => o.id === venue.value);
     if (hasSeatMap(v) && makeSeats.checked) {
-      const r = await attempt(() => api.call<{ seats: number }>('POST', `/v1/admin/shows/${show.id}/seats/materialize`));
+      const r = await attempt(() => api.call<{ seats: number; zones?: number }>('POST', `/v1/admin/shows/${show.id}/seats/materialize`));
       flash(r ? 'ok' : 'err', r
-        ? `Đã thêm suất và tạo ${r.seats} ghế từ sơ đồ. Thêm loại vé "Chọn ghế" rồi gán cho các khu.`
+        ? (r.seats
+          ? `Đã thêm suất và tạo ${r.seats} ghế từ sơ đồ${r.zones ? ` (và ${r.zones} khu đứng)` : ''}. Thêm loại vé "Chọn ghế" rồi gán cho các khu.`
+          : `Đã thêm suất và tạo ${r.zones ?? 0} khu đứng từ sơ đồ. Thêm loại vé "Theo khu" cho từng khu.`)
         : 'Đã thêm suất, nhưng chưa tạo được ghế: bấm "Tạo ghế cho suất" để thử lại.');
     } else {
       flash('ok', 'Đã thêm suất diễn.');
@@ -703,6 +715,12 @@ function addShowForm(eventId: string, venues: Option[], reload: () => void): HTM
     reload();
   });
   return form;
+}
+
+/** "272 ghế (đang chặn tới khi gán loại vé)" / "12 khu đứng" / both, after materialize. */
+function materializedText(r: { seats: number; zones?: number }): string {
+  const parts = [r.seats ? `${r.seats} ghế (đang chặn cho tới khi gán loại vé)` : '', r.zones ? `${r.zones} khu đứng` : ''].filter(Boolean);
+  return parts.join(' và ') || '0 ghế';
 }
 
 /** A section's colour chip (set through CSSOM: the backoffice CSP has no inline style attributes). */
@@ -718,8 +736,8 @@ function seatsPanel(s: Show, draft: boolean, reload: () => void): HTMLElement {
   const made = s.sections.length > 0;
   const materialize = h('button', { type: 'button', class: made ? 'secondary' : '', onclick: async () => {
     if (made && !confirm('Tạo lại ghế cho suất từ sơ đồ hiện tại của địa điểm? Ghế đã gán loại vé sẽ phải gán lại.')) return;
-    const r = await attempt(() => api.call<{ seats: number }>('POST', `/v1/admin/shows/${s.id}/seats/materialize`));
-    if (r) { flash('ok', `Đã tạo ${r.seats} ghế cho suất (đang chặn cho tới khi gán loại vé).`); reload(); }
+    const r = await attempt(() => api.call<{ seats: number; zones?: number }>('POST', `/v1/admin/shows/${s.id}/seats/materialize`));
+    if (r) { flash('ok', `Đã tạo ${materializedText(r)} cho suất.`); reload(); }
   } }, made ? 'Tạo lại ghế từ sơ đồ' : 'Tạo ghế cho suất');
   const head = h('div', { class: 'row' },
     draft ? materialize : h('span', { class: 'muted small' }, 'Chỉ tạo lại ghế được khi sự kiện còn là bản nháp.'),
@@ -728,22 +746,33 @@ function seatsPanel(s: Show, draft: boolean, reload: () => void): HTMLElement {
     return h('div', { class: 'seats-panel' }, h('h4', {}, 'Ghế ngồi'), head,
       h('p', { class: 'muted small' }, 'Suất chưa có ghế. Nếu địa điểm có sơ đồ, bấm "Tạo ghế cho suất" để dùng sơ đồ đó.'));
   }
-  const boxes = s.sections.map((sec) => h('input', { type: 'checkbox', name: 'section', value: sec.code,
+  const seatSecs = s.sections.filter((x) => !x.zone);
+  const zoneTT = (code: string) => s.ticketTypes.find((t) => t.zoneCode === code);
+  const zoneText = (code: string) => { const t = zoneTT(code); return t ? `${t.code} · ${formatVnd(t.price)}` : 'chưa có loại vé'; };
+  const boxes = seatSecs.map((sec) => h('input', { type: 'checkbox', name: 'section', value: sec.code,
     'aria-label': `Chọn khu ${sec.code}`, checked: sec.assigned === 0 }));
   const box = (code: string) => boxes.find((b) => b.value === code);
   const map = drawable(s.sections, s.seatmapViewBox)
-    ? sectionMap(s.sections, s.seatmapViewBox!, (c) => !!box(c)?.checked, (c) => { const b = box(c); if (b) { b.checked = !b.checked; map?.refresh(); } })
+    ? sectionMap(s.sections, s.seatmapViewBox!, (c) => !!box(c)?.checked, (c) => { const b = box(c); if (b) { b.checked = !b.checked; map?.refresh(); } }, zoneText)
     : null;
   for (const b of boxes) b.addEventListener('change', () => map?.refresh());
-  const left = s.sections.reduce((n, x) => n + x.seats - x.assigned, 0);
+  const left = seatSecs.reduce((n, x) => n + x.seats - x.assigned, 0);
+  const ticketsLink = h('a', { href: `#/events/${s.eventId}?tab=tickets` }, 'Loại vé & giá');
   const table = h('table', { class: 'grid sections' },
     h('thead', {}, h('tr', {}, ...['', 'Khu', 'Số ghế', 'Đã gán', 'Loại vé'].map((x) => h('th', {}, x)))),
-    h('tbody', {}, ...s.sections.map((sec, i) => h('tr', { 'data-section': sec.code },
-      h('td', {}, boxes[i]!),
-      h('td', {}, swatch(sec.color), ` ${sec.code} · ${sec.name}`),
-      h('td', {}, String(sec.seats)),
-      h('td', {}, `${sec.assigned}/${sec.seats}`),
-      h('td', {}, sec.ticketTypes.length ? sec.ticketTypes.join(', ') : h('span', { class: 'muted' }, 'chưa gán'))))));
+    h('tbody', {}, ...s.sections.map((sec) => sec.zone
+      ? h('tr', { 'data-section': sec.code, 'data-zone': sec.code },
+        h('td', {}),
+        h('td', {}, swatch(sec.color), ` ${sec.code} · ${sec.name}`),
+        h('td', {}, h('span', { class: 'zone-tag' }, 'Khu đứng')),
+        h('td', { class: 'muted' }, '—'),
+        h('td', {}, zoneTT(sec.code) ? zoneText(sec.code) : h('span', { class: 'muted' }, 'chưa có loại vé — thêm ở ', ticketsLink.cloneNode(true))))
+      : h('tr', { 'data-section': sec.code },
+        h('td', {}, box(sec.code)!),
+        h('td', {}, swatch(sec.color), ` ${sec.code} · ${sec.name}`),
+        h('td', {}, String(sec.seats)),
+        h('td', {}, `${sec.assigned}/${sec.seats}`),
+        h('td', {}, sec.ticketTypes.length ? sec.ticketTypes.join(', ') : h('span', { class: 'muted' }, 'chưa gán'))))));
   const tt = h('select', { name: 'ticketTypeId', 'aria-label': 'Loại vé chọn ghế' },
     ...seated.map((t) => h('option', { value: t.id }, `${t.code} · ${t.name}`)));
   const assign = h('form', { class: 'row assign-bar', 'aria-label': 'Gán loại vé theo khu' },
@@ -759,16 +788,20 @@ function seatsPanel(s: Show, draft: boolean, reload: () => void): HTMLElement {
       reload();
     }
   });
+  const zonesNote = s.sections.some((x) => x.zone)
+    ? h('p', { class: 'small muted' }, 'Khu đứng bán theo số lượng, khách chỉ chọn khu: mỗi khu cần một loại vé "Theo khu" ở tab ', ticketsLink, '.')
+    : null;
   return h('div', { class: 'seats-panel' },
     h('h4', {}, 'Ghế ngồi'),
-    h('p', { class: `small ${left ? 'warn' : 'muted'}` }, left
+    seatSecs.length ? h('p', { class: `small ${left ? 'warn' : 'muted'}` }, left
       ? `Còn ${left} ghế chưa có giá. Bấm chọn khu trên sơ đồ (hoặc tick trong bảng), chọn loại vé rồi bấm "Gán".`
-      : 'Mọi ghế đã có giá. Muốn đổi giá một khu: chọn khu đó rồi gán loại vé khác.'),
+      : 'Mọi ghế đã có giá. Muốn đổi giá một khu: chọn khu đó rồi gán loại vé khác.') : null,
+    zonesNote,
     map ? h('div', { class: 'section-map-wrap' }, map.el,
       h('div', { class: 'legend small muted' }, h('span', { class: 'lg lg-done' }), 'đã gán giá', h('span', { class: 'lg lg-none' }), 'chưa gán',
         h('span', { class: 'lg lg-picked' }), 'đang chọn')) : null,
     head, table,
-    seated.length ? assign : h('p', { class: 'muted small' }, 'Thêm loại vé "Chọn ghế" (ở bảng trên) để gán cho các khu.'));
+    !seatSecs.length ? null : seated.length ? assign : h('p', { class: 'muted small' }, 'Thêm loại vé "Chọn ghế" (ở tab Loại vé & giá) để gán cho các khu.'));
 }
 
 function ticketRow(ev: EventView, t: TicketType, reload: () => void, editable: boolean): HTMLTableRowElement {
@@ -787,7 +820,8 @@ function ticketRow(ev: EventView, t: TicketType, reload: () => void, editable: b
   };
   const canDelete = editable && t.held + t.sold === 0 && (ev.status === 'DRAFT' || ev.status === 'PUBLISHED');
   return h('tr', { 'data-ticket-type': t.code },
-    h('td', {}, h('code', { class: 'tt-code' }, t.code), h('div', { class: 'small muted' }, t.mode === 'SEATED' ? 'Chọn ghế' : 'Vé đứng')),
+    h('td', {}, h('code', { class: 'tt-code' }, t.code), h('div', { class: 'small muted' },
+      t.mode === 'SEATED' ? 'Chọn ghế' : t.zoneCode ? h('span', { class: 'zone-tag', 'data-zone-code': t.zoneCode }, `Khu ${t.zoneCode}`) : 'Vé đứng')),
     h('td', {}, t.name, h('div', { class: 'muted small' }, `${t.minPerOrder}–${t.maxPerOrder} vé/đơn · bán ${formatVnTime(t.saleStartsAt)} → ${formatVnTime(t.saleEndsAt)}`)),
     h('td', {}, price, h('div', { class: 'muted small' }, formatVnd(t.price))),
     h('td', {}, cap),
@@ -803,9 +837,14 @@ function ticketRow(ev: EventView, t: TicketType, reload: () => void, editable: b
   );
 }
 
-/** "Thêm loại vé": name, price, kind (standing with a quantity, or seats on the map); the rest is optional. */
+/**
+ * "Thêm loại vé": name, price, kind (standing with a quantity, seats on the map, or a zone of the map sold by
+ * quantity); the rest is optional.
+ */
 function addTicketForm(s: Show, reload: () => void): HTMLElement {
-  const hasSeats = s.sections.length > 0;
+  const hasSeats = s.sections.some((x) => !x.zone);
+  const freeZones = s.sections.filter((x) => x.zone && !s.ticketTypes.some((t) => t.zoneCode === x.code));
+  const hasZones = freeZones.length > 0;
   const name = h('input', { name: 'name', required: true, maxlength: 200, placeholder: 'Ví dụ: Vé VIP', 'aria-label': 'Tên loại vé mới' });
   const price = h('input', { name: 'price', required: true, inputmode: 'numeric', placeholder: '500.000', 'aria-label': 'Giá loại vé mới' });
   const priceSay = h('span', { class: 'small muted', 'aria-live': 'polite' }, '');
@@ -815,17 +854,35 @@ function addTicketForm(s: Show, reload: () => void): HTMLElement {
     priceSay.textContent = p === null ? '' : formatVnd(p);
   });
   const cap = h('input', { name: 'capacity', type: 'number', min: 1, placeholder: '100', 'aria-label': 'Sức chứa loại vé mới' });
-  const kindGA = h('input', { type: 'radio', name: `kind-${s.id}`, value: 'GA', checked: !hasSeats });
-  const kindSeated = h('input', { type: 'radio', name: `kind-${s.id}`, value: 'SEATED', checked: hasSeats, disabled: !hasSeats });
+  const kindGA = h('input', { type: 'radio', name: `kind-${s.id}`, value: 'GA', checked: !hasSeats && !hasZones });
+  const kindSeated = h('input', { type: 'radio', name: `kind-${s.id}`, value: 'SEATED', checked: hasSeats && !hasZones, disabled: !hasSeats });
+  const kindZone = h('input', { type: 'radio', name: `kind-${s.id}`, value: 'ZONE', checked: hasZones, disabled: !hasZones });
+  const zone = h('select', { name: 'zoneCode', 'aria-label': 'Khu của loại vé mới' },
+    ...freeZones.map((z) => h('option', { value: z.code }, `${z.code} · ${z.name}`)));
+  const zoneField = field('Khu', zone, 'Mỗi khu một loại vé; khách bấm khu trên sơ đồ rồi chọn số lượng.');
   const capField = field('Số lượng vé', cap);
-  const sync = () => { capField.hidden = kindSeated.checked; };
-  kindGA.addEventListener('change', sync);
-  kindSeated.addEventListener('change', sync);
-  sync();
   const code = h('input', { name: 'code', maxlength: 20, placeholder: 'tự tạo từ tên', 'aria-label': 'Mã loại vé mới' });
   let codeTouched = false;
+  let nameTouched = false;
   code.addEventListener('input', () => { codeTouched = true; });
-  name.addEventListener('input', () => { if (!codeTouched) code.value = codeFromName(name.value); });
+  name.addEventListener('input', () => { nameTouched = true; if (!codeTouched) code.value = codeFromName(name.value); });
+  // a zone names the ticket type until staff type their own name / code
+  const fromZone = () => {
+    const z = freeZones.find((x) => x.code === zone.value);
+    if (!kindZone.checked || !z) return;
+    if (!nameTouched) name.value = z.name;
+    if (!codeTouched) code.value = codeFromName(z.code);
+  };
+  const sync = () => {
+    capField.hidden = kindSeated.checked;
+    zoneField.hidden = !kindZone.checked;
+    fromZone();
+  };
+  kindGA.addEventListener('change', sync);
+  kindSeated.addEventListener('change', sync);
+  kindZone.addEventListener('change', sync);
+  zone.addEventListener('change', fromZone);
+  sync();
   const maxPer = h('input', { name: 'maxPerOrder', type: 'number', min: 1, max: 50, value: 10, 'aria-label': 'Tối đa vé mỗi đơn' });
   const saleStarts = h('input', { name: 'saleStartsAt', type: 'datetime-local', value: toVnInput(new Date().toISOString()), 'aria-label': 'Bắt đầu bán' });
   const saleEnds = h('input', { name: 'saleEndsAt', type: 'datetime-local', value: toVnInput(s.startsAt), 'aria-label': 'Kết thúc bán' });
@@ -838,8 +895,12 @@ function addTicketForm(s: Show, reload: () => void): HTMLElement {
       h('legend', {}, 'Khách mua thế nào?'),
       h('label', { class: 'kind' }, kindGA, h('span', {}, h('strong', {}, 'Vé đứng / không chọn chỗ'), h('small', {}, 'Bán theo số lượng, ai đến trước vào trước.'))),
       h('label', { class: `kind${hasSeats ? '' : ' disabled'}` }, kindSeated, h('span', {}, h('strong', {}, 'Chọn chỗ trên sơ đồ'),
-        h('small', {}, hasSeats ? 'Khách chọn ghế. Sau khi thêm, chọn khu trên sơ đồ bên dưới để gán giá.'
-          : 'Cần địa điểm có sơ đồ ghế và đã tạo ghế cho suất.')))),
+        h('small', {}, hasSeats ? 'Khách chọn ghế. Sau khi thêm, chọn khu trên sơ đồ ở tab Sơ đồ ghế để gán giá.'
+          : 'Cần địa điểm có sơ đồ ghế và đã tạo ghế cho suất.'))),
+      h('label', { class: `kind${hasZones ? '' : ' disabled'}` }, kindZone, h('span', {}, h('strong', {}, 'Theo khu (không chọn ghế)'),
+        h('small', {}, hasZones ? 'Khách bấm vào khu trên sơ đồ rồi chọn số lượng, không chọn ghế cụ thể.'
+          : s.sections.some((x) => x.zone) ? 'Mọi khu đứng của suất đã có loại vé.' : 'Cần sơ đồ có khu đứng và đã tạo ghế/khu cho suất.')))),
+    zoneField,
     capField,
     h('details', { class: 'more' },
       h('summary', {}, 'Tuỳ chọn thêm (mã vé, thời gian bán, giới hạn mỗi đơn)'),
@@ -860,11 +921,16 @@ function addTicketForm(s: Show, reload: () => void): HTMLElement {
       code: c, name: name.value.trim(), price: p, mode,
       maxPerOrder: Number(maxPer.value), saleStartsAt: fromVnInput(saleStarts.value), saleEndsAt: fromVnInput(saleEnds.value),
     };
+    if (kindZone.checked) {
+      if (!zone.value) { flash('err', 'Chọn khu.'); return; }
+      body.zoneCode = zone.value;
+    }
     if (mode === 'GA') {
       if (!(Number(cap.value) > 0)) { flash('err', 'Nhập số lượng vé.'); return; }
       body.capacity = Number(cap.value);
     }
-    const ok = mode === 'SEATED' ? `Đã thêm loại vé ${c}. Giờ chọn khu trên sơ đồ để gán giá ${formatVnd(p)}.` : `Đã thêm loại vé ${c}.`;
+    const ok = mode === 'SEATED' ? `Đã thêm loại vé ${c}. Giờ chọn khu trên sơ đồ để gán giá ${formatVnd(p)}.`
+      : kindZone.checked ? `Đã thêm loại vé ${c} cho khu ${zone.value}.` : `Đã thêm loại vé ${c}.`;
     if (await attempt(() => api.call('POST', `/v1/admin/shows/${s.id}/ticket-types`, body), ok)) reload();
   });
   return form;
@@ -906,11 +972,12 @@ async function renderVenue(id: string): Promise<void> {
   } catch (e) {
     flash('err', errorMessage(e));
   }
-  const seats = map ? map.sections.reduce((n, s) => n + s.rows.reduce((m, r) => m + r.seats.length, 0), 0) : 0;
+  const seats = map ? map.sections.reduce((n, s) => n + (s.rows ?? []).reduce((m, r) => m + r.seats.length, 0), 0) : 0;
+  const zones = map ? map.sections.filter((s) => s.zone).length : 0;
   const current = map
     ? h('section', { class: 'card', 'aria-label': 'Sơ đồ hiện tại' },
       h('div', { class: 'show-head' },
-        h('div', {}, h('h3', {}, 'Sơ đồ hiện tại'), h('div', { class: 'muted small' }, `${map.sections.length} khu, ${seats} ghế`)),
+        h('div', {}, h('h3', {}, 'Sơ đồ hiện tại'), h('div', { class: 'muted small' }, countsText({ sections: map.sections.length, seats, zones }))),
         downloadLink(map, `so-do-ghe-${id.slice(0, 8)}.json`)),
       seatMapPreview(map))
     : h('p', { class: 'empty' }, 'Địa điểm chưa có sơ đồ ghế.');

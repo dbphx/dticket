@@ -4,6 +4,8 @@
 
 export interface MapSection {
   code: string; name: string; color: string | null; geometry: string | null; seats: number; assigned: number; ticketTypes: string[];
+  /** A standing area (zone ticket type, sold by quantity): drawn, not picked for seat assignment. */
+  zone?: boolean;
 }
 
 const SVG = 'http://www.w3.org/2000/svg';
@@ -29,12 +31,24 @@ export function sectionState(s: MapSection): 'done' | 'partial' | 'none' {
  * Draws the clickable map. `picked(code)` says whether a section is picked; `toggle(code)` flips it (the caller
  * keeps the state and calls `refresh()` to repaint).
  */
-export function sectionMap(sections: MapSection[], viewBox: number[], picked: (code: string) => boolean, toggle: (code: string) => void):
+export function sectionMap(sections: MapSection[], viewBox: number[], picked: (code: string) => boolean, toggle: (code: string) => void,
+  zoneText: (code: string) => string = () => 'khu đứng'):
   { el: SVGSVGElement; refresh: () => void } {
   const root = svg('svg', { class: 'section-map', viewBox: viewBox.join(' '), role: 'group', 'aria-label': 'Sơ đồ khu: bấm để chọn khu' });
   const parts: { s: MapSection; g: SVGGElement }[] = [];
   for (const s of sections) {
     const color = s.color && COLOR_RE.test(s.color) ? s.color : '#2dc275';
+    if (s.zone) { // a standing area: its ticket type is a zone ticket (Loại vé & giá), nothing to assign here
+      const z = svg('g', { class: 'sec zone-area', 'data-section': s.code, 'data-zone': s.code });
+      const zl = svg('text', { 'text-anchor': 'middle', 'dominant-baseline': 'middle' });
+      zl.textContent = `${s.name} · ${zoneText(s.code)}`;
+      const zt = document.createElementNS(SVG, 'title');
+      zt.textContent = `${s.name}: khu đứng, ${zoneText(s.code)}`;
+      z.append(zt, svg('path', { d: s.geometry!, fill: color, stroke: color }), zl);
+      root.append(z);
+      parts.push({ s, g: z });
+      continue;
+    }
     const g = svg('g', { class: 'sec', tabindex: 0, role: 'button', 'data-section': s.code });
     const path = svg('path', { d: s.geometry!, fill: color, stroke: color });
     const label = svg('text', { 'text-anchor': 'middle', 'dominant-baseline': 'middle' });
@@ -52,6 +66,7 @@ export function sectionMap(sections: MapSection[], viewBox: number[], picked: (c
   }
   const refresh = () => {
     for (const { s, g } of parts) {
+      if (s.zone) continue;
       g.setAttribute('aria-pressed', String(picked(s.code)));
       g.setAttribute('aria-label', `Khu ${s.code} ${s.name}, ${s.seats} ghế, ${s.ticketTypes.length ? `giá ${s.ticketTypes.join(', ')}` : 'chưa gán giá'}`);
       g.dataset.state = sectionState(s);

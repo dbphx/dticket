@@ -50,8 +50,10 @@ p { margin: 0; }
 .muted { color: var(--muted); }
 
 /* layout */
-.wrap { max-width: 34rem; margin: 0 auto; }
-.wrap.wide { max-width: 64rem; }
+/* the top bar spans the page (up to 75rem); forms (login, payment result) stay a readable column; lists, the event
+   page and the checkout use the width */
+.wrap { max-width: 75rem; margin: 0 auto; }
+.wrap:not(.wide) > main.card { max-width: 34rem; margin-left: auto; margin-right: auto; }
 
 /* top bar (as the waiting page) */
 .top { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 20px 0 0; }
@@ -271,3 +273,64 @@ select { font: inherit; padding: 10px 12px; border-radius: 12px; border: 1px sol
 .adm-timer .mono { font-family: var(--mono); font-size: 1.25rem; font-variant-numeric: tabular-nums; }
 .adm-timer.warn { background: color-mix(in srgb, var(--warn) 18%, var(--card)); }
 .adm-timer[hidden] { display: none; }
+
+/* zone tickets: the map of areas, the price legend, the chosen zone's stepper */
+.zonemap { width: 100%; overflow: auto; border: 1px solid var(--line); border-radius: 12px; background: #15191a; max-height: 70vh; }
+.zonemap-svg { display: block; width: 100%; height: auto; min-width: 280px; }
+.zonemap-svg .area path { fill-opacity: .25; }
+.zonemap-svg .zone path { stroke: #15191a; stroke-width: 3; transition: filter .12s; }
+.zonemap-svg .zone.open { cursor: pointer; outline: none; }
+.zonemap-svg .zone.open:hover path { filter: brightness(1.08); }
+.zonemap-svg .zone.off path, .zonemap-svg .zone.none path { fill: #4a5150; }
+.zonemap-svg .zone.sel path { stroke: var(--accent); stroke-width: 8; }
+.zonemap-svg .zone:focus-visible path { stroke: var(--focus); stroke-width: 8; }
+.zonemap-svg text { fill: #1d2420; font-weight: 800; pointer-events: none; }
+.zonemap-svg .zone.off text, .zonemap-svg .zone.none text { fill: #b8c0bc; }
+.zonemap-svg .zprice { font-weight: 700; }
+.zone-legend { list-style: none; margin: 10px 0 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 6px; }
+.zone-key { width: 100%; display: grid; grid-template-columns: 18px 1fr auto; grid-template-rows: auto auto; gap: 0 8px; align-items: center;
+  text-align: left; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); color: var(--fg); cursor: pointer; }
+.zone-key .swatch { grid-row: 1 / span 2; width: 18px; height: 14px; border-radius: 4px; background: var(--seat-off); }
+.zone-key .zk-name { font-weight: 600; }
+.zone-key .zk-price { font-weight: 700; color: var(--accent); }
+.zone-key .zk-left { grid-column: 2 / span 2; font-size: .8rem; color: var(--muted); }
+.zone-key.sel { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+.zone-key:disabled { opacity: .55; cursor: not-allowed; }
+.zone-pick { margin-top: 12px; }
+.zone-pick li.chosen { background: var(--accent-soft); padding-left: 10px; padding-right: 10px; border-radius: 10px; }
+
+/* ---------- desktop: use the width ---------- */
+@media (min-width: 75rem) {
+  .event-list { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .detail { grid-template-columns: minmax(0, 1fr) 22rem; gap: 32px; }
+}
+@media (min-width: 110rem) {
+  .wrap { max-width: 90rem; }
+  .event-list { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+/* checkout: the map large on the left, the choice / sum / "Đặt vé" on the right (stacked below 64rem) */
+@media (min-width: 64rem) {
+  .checkout-card #pick { display: grid; grid-template-columns: minmax(0, 1fr) 22rem; column-gap: 32px; row-gap: 14px; grid-auto-flow: row dense; align-items: start; }
+  .checkout-card #pick > * { grid-column: 2; min-width: 0; }
+  .checkout-card #pick > #zones-sec, .checkout-card #pick > #seats-sec { grid-column: 1; grid-row: 1 / span 12; }
+  .checkout-card #pick > #seats-sec:not([hidden]) ~ #zones-sec, .checkout-card #pick > #zones-sec:not([hidden]) ~ #seats-sec { grid-row: auto; }
+  /* nothing to draw (GA only): one centred column */
+  .checkout-card #pick:not(:has(> #zones-sec:not([hidden]), > #seats-sec:not([hidden]))) { grid-template-columns: minmax(0, 36rem); justify-content: center; }
+  .checkout-card #pick:not(:has(> #zones-sec:not([hidden]), > #seats-sec:not([hidden]))) > * { grid-column: 1; }
+  .checkout-card .seatmap, .checkout-card .zonemap { max-height: 78vh; }
+  .checkout-card #order, .checkout-card #detail, .checkout-card #error { max-width: 40rem; }
+}
+
+/* top bar: who is signed in */
+.account-slot { display: inline-flex; min-width: 0; }
+.account { display: inline-flex; align-items: center; gap: 8px; max-width: 14rem; min-width: 0; padding: 3px 10px 3px 3px; border-radius: 99px;
+  background: var(--card); border: 1px solid var(--line); text-transform: none; letter-spacing: 0; font-size: .88rem; font-weight: 600; color: var(--fg); }
+.account .avatar { flex: none; width: 26px; height: 26px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;
+  background: var(--accent); color: var(--accent-ink); font-size: .8rem; font-weight: 800; }
+.account .account-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.nav .nav-cta { color: var(--accent); }
+@media (max-width: 40rem) {
+  .nav { gap: 10px; }
+  .account { max-width: 9rem; }
+}
+@media (max-width: 22rem) { .account .account-name { display: none; } .account { padding-right: 3px; } }

@@ -11,7 +11,7 @@ const COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 const GRID = 30; // grid layout: seat pitch
 const GAP = 2 * GRID; // grid layout: space between sections
 
-export interface SeatSection { id: string; code: string | null; name: string; geometry: string | null; color: string | null }
+export interface SeatSection { id: string; code: string | null; name: string; geometry: string | null; color: string | null; zone?: boolean }
 export interface PublicSeat {
   id: string; sectionId: string; row: string; number: string; x: number | null; y: number | null;
   ticketTypeId: string | null; status: string;

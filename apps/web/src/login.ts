@@ -7,6 +7,7 @@ import { channelOf, cleanFullName, codeDigits, mmss } from './format.js';
 import { errorMessage } from './i18n.js';
 import { authMode, loginUrl, safeNext, signupUrl } from './nav.js';
 import { $, shell } from './shell.js';
+import { showWithCountdown, stopCountdown } from './retry-countdown.js';
 
 const mode = authMode(location.pathname);
 const { t, api } = shell('login', mode === 'signup' ? 'Đăng ký' : 'Đăng nhập');
@@ -70,6 +71,7 @@ let timer: ReturnType<typeof setInterval> | undefined;
 let busy = false;
 
 function showError(box: HTMLElement, input: HTMLInputElement, msg: string | null): void {
+  stopCountdown(box);
   box.textContent = msg ?? '';
   box.hidden = !msg;
   if (msg) input.setAttribute('aria-invalid', 'true');
@@ -108,6 +110,12 @@ function startCountdown(seconds: number): void {
   if (timer) clearInterval(timer);
   timer = setInterval(tick, 250);
   tick();
+}
+
+/** An api refusal in a box: a message with a wait ("Thử lại sau 12 giây") counts down live to "Bạn có thể thử lại." */
+function showApiError(box: HTMLElement, input: HTMLInputElement, e: unknown): void {
+  showError(box, input, errorMessage(t, e));
+  showWithCountdown(box, e, { render: (x) => errorMessage(t, x), doneText: t.canRetry });
 }
 
 /** Dev/test builds of the api answer the code itself (devCode); show it in place of an SMS. */
@@ -161,7 +169,7 @@ destForm.addEventListener('submit', async (ev) => {
       live.textContent = t.login.codeLead(destination);
     }
   } catch (e) {
-    showError(destErr, destInput, errorMessage(t, e));
+    showApiError(destErr, destInput, e);
     if (e instanceof ApiError && e.code === 'RATE_LIMITED' && e.retryAfterS) startCountdown(e.retryAfterS);
   } finally {
     busy = false;
@@ -217,7 +225,7 @@ async function submitCode(): Promise<void> {
     await afterLogin(r.data);
     return;
   } catch (e) {
-    showError(codeErr, codeInput, errorMessage(t, e));
+    showApiError(codeErr, codeInput, e);
     codeInput.select();
   } finally {
     busy = false;
@@ -255,7 +263,7 @@ resend.addEventListener('click', async () => {
     codeInput.focus();
     live.textContent = t.login.codeLead(destination);
   } catch (e) {
-    showError(codeErr, codeInput, errorMessage(t, e));
+    showApiError(codeErr, codeInput, e);
     if (e instanceof ApiError && e.retryAfterS) startCountdown(e.retryAfterS);
   } finally {
     busy = false;
@@ -286,7 +294,7 @@ profileForm.addEventListener('submit', async (ev) => {
     await saveName(name);
     location.replace(next);
   } catch (e) {
-    showError(profileErr, profileInput, errorMessage(t, e));
+    showApiError(profileErr, profileInput, e);
   } finally {
     busy = false;
     save.disabled = false;

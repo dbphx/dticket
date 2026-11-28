@@ -1,0 +1,119 @@
+{
+ "format": "seatmap/v1",
+ "viewBox": [
+  0,
+  0,
+  1260,
+  620
+ ],
+ "sections": [
+  {
+   "code": "VIP1",
+   "name": "VIP 1",
+   "zone": true,
+   "priority": 0,
+   "sortOrder": 0,
+   "geometry": "M380 95H630V310H410V290H380V270H410V250H380V230H410V210H380V190H410V170H380V150H410V130H380Z",
+   "color": "#c8c6d4"
+  },
+  {
+   "code": "VIP2",
+   "name": "VIP 2",
+   "zone": true,
+   "priority": 1,
+   "sortOrder": 1,
+   "geometry": "M645 95H895V130H865V150H895V170H865V190H895V210H865V230H895V250H865V270H895V290H865V310H645Z",
+   "color": "#c8c6d4"
+  },
+  {
+   "code": "VIP3",
+   "name": "VIP 3",
+   "zone": true,
+   "priority": 2,
+   "sortOrder": 2,
+   "geometry": "M150 95H310V310H150V290H118V265H85V115H150Z",
+   "color": "#e7c6cf"
+  },
+  {
+   "code": "VIP4",
+   "name": "VIP 4",
+   "zone": true,
+   "priority": 3,
+   "sortOrder": 3,
+   "geometry": "M945 95H1110V115H1175V285H1110V305H945Z",
+   "color": "#e7c6cf"
+  },
+  {
+   "code": "A1",
+   "name": "Zone A1",
+   "zone": true,
+   "priority": 4,
+   "sortOrder": 4,
+   "geometry": "M415 325H630V470H415V450H388V420H415V395H388V365H415Z",
+   "color": "#c8c6d4"
+  },
+  {
+   "code": "A2",
+   "name": "Zone A2",
+   "zone": true,
+   "priority": 5,
+   "sortOrder": 5,
+   "geometry": "M645 325H858V365H885V395H858V420H885V450H858V470H645Z",
+   "color": "#c8c6d4"
+  },
+  {
+   "code": "A3",
+   "name": "Zone A3",
+   "zone": true,
+   "priority": 6,
+   "sortOrder": 6,
+   "geometry": "M118 325H310V470H118Z",
+   "color": "#cbd9e4"
+  },
+  {
+   "code": "A4",
+   "name": "Zone A4",
+   "zone": true,
+   "priority": 7,
+   "sortOrder": 7,
+   "geometry": "M945 325H1140V470H945Z",
+   "color": "#cbd9e4"
+  },
+  {
+   "code": "B1",
+   "name": "Zone B1",
+   "zone": true,
+   "priority": 8,
+   "sortOrder": 8,
+   "geometry": "M388 475H630V580H415V555H388V530H415V505H388Z",
+   "color": "#e6dcc4"
+  },
+  {
+   "code": "B2",
+   "name": "Zone B2",
+   "zone": true,
+   "priority": 9,
+   "sortOrder": 9,
+   "geometry": "M645 475H885V505H858V530H885V555H858V580H645Z",
+   "color": "#e6dcc4"
+  },
+  {
+   "code": "B3",
+   "name": "Zone B3",
+   "zone": true,
+   "priority": 10,
+   "sortOrder": 10,
+   "geometry": "M85 475H310V580H118V560H85Z",
+   "color": "#e6dcc4"
+  },
+  {
+   "code": "B4",
+   "name": "Zone B4",
+   "zone": true,
+   "priority": 11,
+   "sortOrder": 11,
+   "geometry": "M945 475H1172V555H1140V580H945Z",
+   "color": "#e6dcc4"
+  }
+ ]
+}

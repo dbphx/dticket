@@ -86,6 +86,15 @@ Spec: `06-waiting-room.md`.
 - **Phạm vi:** CRUD sự kiện, suất, loại vé; vòng đời publish, start-sale, cancel; audit trước và sau.
 - **Sức chứa có bucket** (`capacity.go`, 07 §5.2): khoá mọi bucket, chia lại, không cho xuống dưới số đã giữ cộng đã bán (`CAPACITY_BELOW_COMMITTED`). Đổi số bucket chỉ khi chưa ai giữ hay mua (`BUCKETS_CHANGE_NEEDS_EMPTY`).
 - **Sơ đồ ghế** (`seatmap.go`, `seats.go`): `ParseSeatMap` định dạng `seatmap/v1`. Import `PUT /v1/admin/venues/{id}/seatmap` (có `?dryRun`), export `GET`, `POST /v1/admin/shows/{id}/seats/materialize` (chỉ khi sự kiện DRAFT), `.../assign`.
+- **Vé theo khu (zone):** trong sơ đồ, một khu có `"zone": true` chỉ có hình dạng, không có ghế (migration 00012).
+  - Loại vé GA có `zoneCode` để bán khu đó theo số lượng. Kho vé vẫn là GA.
+  - Trang mua vé vẽ các khu trên sơ đồ; khách bấm khu rồi chọn số lượng.
+  - Admin có kiểu vé "Theo khu" khi thêm loại vé.
+  - Dữ liệu mẫu: `pnpm dev:seed-seated` tạo thêm `fan-meeting-zones` (12 khu).
+- **Phòng chờ, khi trang mua vé đủ người:** redeem trả `WR_BUSY` kèm `details.reason`.
+  - `CHECKOUT_FULL` (kèm `maxActive`, thử lại sau ít nhất 2 giây): trang chờ hiện "Sắp tới lượt bạn: trang mua vé đang đủ N người" thay vì "Đến lượt bạn".
+  - `RATE`: van giới hạn số người vào mỗi giây.
+- **Danh sách sự kiện ở phòng chờ** (`status.events`) đọc từ catalog (`PgEventAvailability`): các sự kiện đang bán hoặc vừa hết vé, gắn nhãn AVAILABLE / LOW (còn ≤ 10%) / SOLD_OUT. File `tools/dev/events.json` chỉ còn dùng trong test.
 - **Trang quản lý theo sự kiện** (backoffice `#/events/{id}?tab=…`): gồm 8 tab Tổng quan, Thông tin, Thời gian & suất diễn, Loại vé & giá, Sơ đồ ghế, Phòng chờ, Giới hạn mua, Chống bot.
   - Tab Phòng chờ gọi `/admin/v1/waiting-room/*` của queue-http, qua proxy trên :8081.
   - Phiên phòng chờ có `eventId` (migration 00011). Hàng đợi vẫn là một (`main`), mỗi lúc một phiên đang chạy.

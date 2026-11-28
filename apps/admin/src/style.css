@@ -229,3 +229,8 @@ details.more summary { cursor: pointer; color: var(--brand); font-size: 13px; ma
 .wr-session { border-left: 3px solid var(--brand); }
 .live-box { margin: 12px 0; }
 .wr-edit { border-top: 1px solid var(--line); padding-top: 12px; margin-top: 12px; }
+
+/* zone (standing) areas on the backoffice maps */
+.section-map .sec.zone-area { cursor: default; }
+.section-map .sec.zone-area path { fill-opacity: .55; stroke-dasharray: none; stroke-width: 2; }
+.zone-tag { display: inline-block; font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 999px; background: var(--panel-2); color: var(--muted); }

@@ -5,14 +5,27 @@
 import { ApiError, type AdminApi } from './api.js';
 import { h } from './dom.js';
 import { errorMessage } from './format.js';
+import { pathBox } from './pathbox.js';
 
 export interface SeatMapSeat { number: string; x?: number; y?: number; obstructed?: boolean }
 export interface SeatMapRow { label: string; seats: SeatMapSeat[] }
 export interface SeatMapSection {
-  code: string; name: string; priority: number; sortOrder: number; geometry?: string; color?: string; rows: SeatMapRow[];
+  code: string; name: string; priority: number; sortOrder: number; geometry?: string; color?: string; rows?: SeatMapRow[];
+  /** A standing area sold by quantity (zone ticket type): geometry, no rows. */
+  zone?: boolean;
 }
 export interface SeatMapJson { format: 'seatmap/v1'; viewBox?: number[]; sections: SeatMapSection[] }
-export interface SeatMapCounts { version: number; sections: number; seats: number; dryRun?: boolean }
+export interface SeatMapCounts { version: number; sections: number; seats: number; zones?: number; dryRun?: boolean }
+
+/** "3 khu, 272 ghế" / "12 khu đứng" / both, for the import messages. */
+export function countsText(c: Pick<SeatMapCounts, 'sections' | 'seats' | 'zones'>): string {
+  const z = c.zones ?? 0;
+  const seated = c.sections - z;
+  const parts: string[] = [];
+  if (c.seats > 0) parts.push(`${seated} khu, ${c.seats} ghế`);
+  if (z > 0) parts.push(`${z} khu đứng`);
+  return parts.join(', ') || `${c.sections} khu`;
+}
 
 /** Anything with text(): a File from an <input type=file>, or a stand-in in tests. */
 export interface TextSource { name?: string; text(): Promise<string> }
@@ -55,7 +68,7 @@ export function seatMapUploader(api: AdminApi, venueId: string, onDone: (c: Seat
       try {
         const done = await api.sendJsonText<SeatMapCounts>('PUT', seatMapPath(venueId), text);
         result.replaceChildren(h('p', { class: 'flash flash-ok', role: 'status' },
-          `Đã thay sơ đồ (phiên bản ${done.version}): ${done.sections} khu, ${done.seats} ghế.`));
+          `Đã thay sơ đồ (phiên bản ${done.version}): ${countsText(done)}.`));
         onDone(done);
       } catch (e) {
         confirm.disabled = false;
@@ -63,7 +76,7 @@ export function seatMapUploader(api: AdminApi, venueId: string, onDone: (c: Seat
       }
     });
     result.replaceChildren(
-      h('p', {}, `${file.name ? `${file.name}: ` : ''}hợp lệ, sẽ nhập ${dry.sections} khu, ${dry.seats} ghế.`),
+      h('p', {}, `${file.name ? `${file.name}: ` : ''}hợp lệ, sẽ nhập ${countsText(dry)}.`),
       h('p', { class: 'muted small' }, 'Suất đã tạo ghế giữ nguyên ghế cũ cho tới khi bấm "Tạo ghế cho suất" lại.'),
       h('div', { class: 'row' }, confirm, cancel));
   }
@@ -115,20 +128,35 @@ function svg<K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string,
  */
 export function seatMapPreview(map: SeatMapJson): SVGSVGElement {
   const root = svg('svg', { class: 'seatmap-preview', role: 'img', 'aria-label': 'Xem trước sơ đồ ghế' });
-  const isPlaced = (s: SeatMapSection) => s.rows.every((r) => r.seats.every((seat) => seat.x !== undefined && seat.y !== undefined));
+  const isPlaced = (s: SeatMapSection) => (s.rows ?? []).every((r) => r.seats.every((seat) => seat.x !== undefined && seat.y !== undefined));
   let gridX = 0; // grid sections start right of every placed seat
-  for (const s of map.sections) if (isPlaced(s)) for (const r of s.rows) for (const seat of r.seats) gridX = Math.max(gridX, seat.x! + 4 * GRID);
+  for (const s of map.sections) if (isPlaced(s)) for (const r of s.rows ?? []) for (const seat of r.seats) gridX = Math.max(gridX, seat.x! + 4 * GRID);
   const box = { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity };
   const shapes = svg('g', { class: 'sections' });
   const seats = svg('g', { class: 'seats' });
   let allPlaced = true;
   for (const s of map.sections) {
     const color = s.color ?? '#2dc275';
+    if (s.zone && s.geometry) { // a standing area: filled, named, no seats
+      const g = svg('g', { class: 'zone', 'data-zone': s.code });
+      g.append(svg('path', { d: s.geometry, fill: color, 'fill-opacity': 0.8, stroke: '#18181b', 'stroke-width': 2 }));
+      const b = pathBox(s.geometry);
+      if (b) {
+        box.minX = Math.min(box.minX, b.x); box.minY = Math.min(box.minY, b.y);
+        box.maxX = Math.max(box.maxX, b.x + b.w); box.maxY = Math.max(box.maxY, b.y + b.h);
+        const t = svg('text', { x: b.x + b.w / 2, y: b.y + b.h / 2, 'text-anchor': 'middle', 'dominant-baseline': 'central',
+          'font-size': Math.round(Math.max(10, Math.min(36, b.h / 4, b.w / 5))), 'font-weight': 700, fill: '#18181b' });
+        t.textContent = s.name;
+        g.append(t);
+      }
+      shapes.append(g);
+      continue;
+    }
     if (s.geometry) shapes.append(svg('path', { d: s.geometry, fill: color, 'fill-opacity': 0.12, stroke: color }));
     const placed = isPlaced(s);
     allPlaced &&= placed;
     let widest = 0;
-    s.rows.forEach((r, ri) => {
+    (s.rows ?? []).forEach((r, ri) => {
       widest = Math.max(widest, r.seats.length);
       r.seats.forEach((seat, si) => {
         const cx = placed ? seat.x! : gridX + si * GRID;
