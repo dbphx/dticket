@@ -18,8 +18,8 @@ export function soldOut(e: CatalogEvent): boolean {
 }
 
 /** The waiting room again, telling it why (it shows "your time ran out, you are back in the queue"). */
-export function requeueUrl(slug: string): string {
-  return `${waitingUrl(slug)}&expired=1`;
+export function requeueUrl(slug: string, eventId?: string): string {
+  return `${waitingUrl(slug, eventId)}&expired=1`;
 }
 
 /** The last minute: the timer turns to a warning. */

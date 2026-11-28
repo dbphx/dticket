@@ -79,6 +79,7 @@ type ShowView struct {
 // EventDetail is an event with its scheduled shows.
 type EventDetail struct {
 	EventSummary
+	ID              string     `json:"id"` // the event's lower-case uuid = its waiting-room queue id
 	DescriptionHTML string     `json:"descriptionHtml"`
 	Tags            []string   `json:"tags"`
 	AgeMin          *int16     `json:"ageMin"`
@@ -123,6 +124,7 @@ func (r *Repo) Get(ctx context.Context, slug string) (*EventDetail, error) {
 	err := r.pool.QueryRow(ctx, `SELECT `+summaryCols+`, e.description_html, e.tags, e.age_min, e.id::text FROM event e
     WHERE e.slug = $1 AND e.status <> 'DRAFT'`, slug).Scan(&d.Slug, &d.Title, &d.Summary, &d.OrganizerName, &d.SaleOpensAt,
 		&d.FirstShowAt, &d.ProvinceCode, &d.Status, &d.MinPrice, &variants, &d.DescriptionHTML, &d.Tags, &d.AgeMin, &id)
+	d.ID = id
 	d.DescriptionHTML = htmlsafe.Description(d.DescriptionHTML) // only allowlisted HTML leaves the API
 	if errors.Is(err, pgx.ErrNoRows) {
 		var current string

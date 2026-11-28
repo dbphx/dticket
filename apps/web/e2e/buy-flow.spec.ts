@@ -62,7 +62,7 @@ test('buy flow: OTP login → events → event → Mua vé → waiting room → 
   await expect(page.locator('.tt li')).toHaveCount(2);
   await expect(page.locator('.tt li[data-code="VIP"]')).toContainText('1.500.000');
   const buy = page.getByRole('link', { name: 'Mua vé' });
-  await expect(buy).toHaveAttribute('href', '/waiting?return=/checkout/dem-nhac-mua-ha');
+  await expect(buy).toHaveAttribute('href', '/waiting?return=/checkout/dem-nhac-mua-ha&event=01900000-0000-7000-8000-000000000011');
 
   // 4. "Mua vé" → waiting room (signed in already: same tab token) → join → called → admitted
   const orders: { status: number; admission: string | undefined }[] = [];
@@ -122,7 +122,7 @@ test('signed out: "Mua vé" asks to sign in; signup (name + phone, dev OTP shown
   await endLiveSessions(); // no waiting room: the waiting page passes straight through to checkout
   await page.goto('/events/dem-nhac-mua-ha');
   const buy = page.getByRole('link', { name: 'Đăng nhập để mua vé' });
-  await expect(buy).toHaveAttribute('href', '/login?next=%2Fwaiting%3Freturn%3D%2Fcheckout%2Fdem-nhac-mua-ha');
+  await expect(buy).toHaveAttribute('href', '/login?next=%2Fwaiting%3Freturn%3D%2Fcheckout%2Fdem-nhac-mua-ha%26event%3D01900000-0000-7000-8000-000000000011');
   await expect(page.locator('#buy-note')).toHaveText('Bạn cần đăng nhập hoặc tạo tài khoản trước khi mua vé.');
   await expect(page.locator('#signup-link')).toBeVisible();
   await buy.click();
@@ -130,7 +130,7 @@ test('signed out: "Mua vé" asks to sign in; signup (name + phone, dev OTP shown
 
   // login → "Đăng ký" keeps next
   await page.getByRole('link', { name: 'Chưa có tài khoản? Đăng ký' }).click();
-  await page.waitForURL((u) => u.pathname === '/signup' && u.searchParams.get('next') === '/waiting?return=/checkout/dem-nhac-mua-ha');
+  await page.waitForURL((u) => u.pathname === '/signup' && u.searchParams.get('next') === '/waiting?return=/checkout/dem-nhac-mua-ha&event=01900000-0000-7000-8000-000000000011');
   await expect(page.getByRole('heading', { name: 'Tạo tài khoản' })).toBeVisible();
 
   // the form checks name and phone before asking for a code

@@ -21,5 +21,6 @@ describe('admission time on the checkout', () => {
   });
   it('back to the queue for this event, flagged as a lapsed time', () => {
     expect(requeueUrl('hoa-nhac-mua-dong')).toBe('/waiting?return=/checkout/hoa-nhac-mua-dong&expired=1');
+    expect(requeueUrl('hoa-nhac-mua-dong', 'abc-1')).toBe('/waiting?return=/checkout/hoa-nhac-mua-dong&event=abc-1&expired=1');
   });
 });

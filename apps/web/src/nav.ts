@@ -48,8 +48,9 @@ export function authMode(pathname: string): 'login' | 'signup' {
 }
 
 /** "Mua vé": through the waiting room, back to this event's checkout (a no-op pass-through when it is off). */
-export function waitingUrl(slug: string): string {
-  return `/waiting?return=/checkout/${slug}`;
+export function waitingUrl(slug: string, eventId?: string): string {
+  const base = `/waiting?return=/checkout/${slug}`;
+  return eventId ? `${base}&event=${encodeURIComponent(eventId)}` : base;
 }
 
 /**

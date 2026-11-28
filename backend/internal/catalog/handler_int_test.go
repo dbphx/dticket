@@ -87,8 +87,8 @@ func TestEventDetail(t *testing.T) {
 	// live availability inside: at most 1 s in a browser cache (01 §2.5), not the list's 15 s
 	require.Equal(t, "public, max-age=1", rec.Header().Get("Cache-Control"))
 	var d struct {
-		Slug  string
-		Shows []struct {
+		ID, Slug string
+		Shows    []struct {
 			ID, Name, StartsAt, VenueName string
 			TicketTypes                   []struct {
 				ID, Mode, Code, Name string
@@ -100,6 +100,7 @@ func TestEventDetail(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &d))
 	require.Equal(t, "lien-hoan-am-nhac-thanh-pho", d.Slug)
+	require.Regexp(t, `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`, d.ID) // the event uuid = its queue id
 	require.Len(t, d.Shows, 2)
 	require.Equal(t, "Đêm 1", d.Shows[0].Name)
 	require.Equal(t, "Đêm 2", d.Shows[1].Name)

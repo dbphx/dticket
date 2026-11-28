@@ -117,6 +117,12 @@ function clearError(): void {
 /** When the wait shown in the error box ends (ms), or null. */
 let errorDeadline: number | null = null;
 
+/** The api's own queue link (ADMISSION_REQUIRED details.queueUrl), when it is a same-site /waiting path. */
+function queueLink(e: unknown): string | null {
+  const u = e instanceof ApiError ? e.details.queueUrl : null;
+  return typeof u === 'string' && u.startsWith('/waiting?') ? u : null;
+}
+
 function showError(e: unknown, opts: { retry?: () => void } = {}): void {
   const code = e instanceof ApiError ? e.code : e instanceof Error ? e.message : 'UNKNOWN';
   body.dataset.result = code;
@@ -129,7 +135,7 @@ function showError(e: unknown, opts: { retry?: () => void } = {}): void {
   });
   const queue = spendsAdmission(e);
   toQueue.hidden = !queue || !slug;
-  if (slug) toQueue.href = waitingUrl(slug);
+  if (slug) toQueue.href = queueLink(e) ?? waitingUrl(slug, event?.id);
   retryAction = opts.retry ?? null;
   retryBtn.hidden = !retryAction;
 }
@@ -487,7 +493,7 @@ async function admissionLapsed(): Promise<void> {
   say(tc.admissionLapsed);
   errorBox.textContent = tc.admissionLapsed;
   errorBox.hidden = false;
-  location.replace(requeueUrl(slug));
+  location.replace(requeueUrl(slug, event?.id));
 }
 setInterval(paintAdmission, 1_000);
 

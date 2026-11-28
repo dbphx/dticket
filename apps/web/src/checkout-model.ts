@@ -7,7 +7,7 @@ export interface CatalogTicketType {
   zoneCode?: string | null;
 }
 export interface CatalogShow { id: string; name: string | null; startsAt: string; venueName: string; ticketTypes: CatalogTicketType[] }
-export interface CatalogEvent { slug: string; title: string; status: string; shows: CatalogShow[] }
+export interface CatalogEvent { id?: string; slug: string; title: string; status: string; shows: CatalogShow[] }
 export interface OrderBody { showId: string; items?: { ticketTypeId: string; qty: number }[]; seats?: string[]; turnstileToken?: string }
 
 /** Per order (spec 04: min(perOrderLimit, 10)); the api enforces the real limits (QUANTITY_LIMIT_EXCEEDED). */

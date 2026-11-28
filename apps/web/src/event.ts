@@ -9,6 +9,7 @@ import { $, el, shell } from './shell.js';
 interface TicketType { id: string; code: string; mode: string; onSale: boolean; name: string; price: number; available: number | null }
 interface Show { id: string; name: string | null; startsAt: string; venueName: string; ticketTypes: TicketType[] }
 interface EventDetail {
+  id?: string;
   slug: string; title: string; summary: string; organizerName: string; saleOpensAt: string | null;
   coverUrl: string | null; coverSrcset: string | null;
   firstShowAt: string | null; status: string; minPrice: number | null; descriptionHtml: string; tags: string[];
@@ -86,7 +87,7 @@ function render(e: EventDetail): void {
   if (e.status === 'ON_SALE') {
     // buying needs an account (02 D11): a signed-out buyer signs in (or signs up) first, then goes on
     const toBuy = (ok: boolean) => {
-      buy.href = ok ? waitingUrl(e.slug) : loginUrl(waitingUrl(e.slug));
+      buy.href = ok ? waitingUrl(e.slug, e.id) : loginUrl(waitingUrl(e.slug, e.id));
       buy.textContent = ok ? t.event.buy : t.event.buyLogin;
       note.textContent = ok ? t.event.queueNote : t.event.loginNote;
     };

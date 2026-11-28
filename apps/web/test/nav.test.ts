@@ -46,6 +46,8 @@ describe('URL builders', () => {
 
   it('waitingUrl returns to the checkout of the event', () => {
     expect(waitingUrl('dem-nhac-mua-ha')).toBe('/waiting?return=/checkout/dem-nhac-mua-ha');
+    expect(waitingUrl('dem-nhac-mua-ha', '01900000-0000-7000-8000-000000000011')).toBe(
+      '/waiting?return=/checkout/dem-nhac-mua-ha&event=01900000-0000-7000-8000-000000000011');
   });
 
   it('slugFrom reads a valid slug after the prefix, else null', () => {
