@@ -66,7 +66,7 @@ Mỗi mục ghi bốn thứ: package làm gì, API chính, ai gọi nó, bảng 
 | `core` | logic thuần: phanh, trạng thái, lỗi (`WR_*`) |
 | `store` | khoá Redis và các script Lua |
 | `pg` | ghi bền `waiting_room_*` |
-| `httpapi` | route `/wr/v1/*` (join có Turnstile, redeem, status, me), admin, internal. Mọi route nhận `q` (mặc định `main`; sai thì 400 `WR_QUEUE_INVALID`); `status?event=<uuid>` trả trạng thái hàng đang phục vụ sự kiện (`q` và `event` cùng lúc thì 400). Chỉ `main` và hàng sống có bundle (snapshot 1 s), hàng lạ thì OFF / 409 `WR_OFF`. Cache nginx của status khoá theo `q` và `event` |
+| `httpapi` | route `/wr/v1/*` (join có Turnstile, redeem, status, me, release: rời trang mua vé trả suất ngay, spec 06 §7.5a), admin, internal. Mọi route nhận `q` (mặc định `main`; sai thì 400 `WR_QUEUE_INVALID`); `status?event=<uuid>` trả trạng thái hàng đang phục vụ sự kiện (`q` và `event` cùng lúc thì 400). Chỉ `main` và hàng sống có bundle (snapshot 1 s), hàng lạ thì OFF / 409 `WR_OFF`. Cache nginx của status khoá theo `q` và `event` |
 | `controller` | supervisor dò hàng sống mỗi 2 s và chạy một role (leader, tick, opening, reconcile 5 s, cờ bot, recovery) cho mỗi hàng cộng `main`; role của hàng đã kết thúc còn chạy thêm 10 phút. Order consumer chạy một lần (role main, một cursor). Sức khoẻ api và độ trễ writer chỉ theo `main` |
 | `keys` | ký admission JWT và ticket |
 | `adapters` | Turnstile, access-token verifier, staff auth, metrics |

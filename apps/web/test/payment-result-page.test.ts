@@ -29,9 +29,11 @@ const q = (s: string) => document.querySelector(s) as HTMLElement;
 const base = { orderId: ID, eventSlug: 'dem-nhac', payments: [], refunds: [] };
 
 describe('payment result page', () => {
-  it('PAID → success, the order memo of the event is cleared', async () => {
+  it('PAID → success, the order memo of the event and the waiting-room admission are cleared', async () => {
     view = { ...base, status: 'PAID' };
+    sessionStorage.setItem('dt_wr_admission', JSON.stringify({ admission: 'adm.jwt', expiresAt: new Date(Date.now() + 300_000).toISOString() }));
     await open();
+    expect(sessionStorage.getItem('dt_wr_admission')).toBeNull();
     expect(document.body.dataset.state).toBe('PAID');
     expect(q('h1').textContent).toBe('Thanh toán thành công');
     expect(q('#order-id').textContent).toBe(ID);
@@ -50,8 +52,10 @@ describe('payment result page', () => {
   });
   it('CANCELLED without a refund → no refund line', async () => {
     view = { ...base, status: 'CANCELLED' };
+    sessionStorage.setItem('dt_wr_admission', JSON.stringify({ admission: 'adm.jwt', expiresAt: new Date(Date.now() + 300_000).toISOString() }));
     await open();
     expect(document.body.dataset.state).toBe('CANCELLED');
+    expect(sessionStorage.getItem('dt_wr_admission')).toContain('adm.jwt'); // not paid: it may order again
     expect(q('#refund').hidden).toBe(true);
   });
   it('a failed attempt while pending → "pay again" back to the checkout', async () => {

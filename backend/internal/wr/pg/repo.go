@@ -538,6 +538,20 @@ func (r *Repo) SyncHoldsUsed(ctx context.Context, rows []HoldsUsed) error {
 	return err
 }
 
+// ReleaseAdmission (POST /wr/v1/release, PG half, written before Redis): the buyer gave the admission back,
+// so it is released (no longer holds a place) and revoked (the guard's PG list and recovery's rv:{jti} keep the
+// token dead after a Redis loss). Only the jti: no waiting_room_revocation row, the customer may join again.
+// Idempotent; false = no such admission of (session, customer).
+func (r *Repo) ReleaseAdmission(ctx context.Context, sessionID, cid, jti string) (bool, error) {
+	tag, err := r.pool.Exec(ctx, `UPDATE waiting_room_admission
+       SET released_at = COALESCE(released_at, now()), revoked_at = COALESCE(revoked_at, now())
+     WHERE jti = $1 AND session_id = $2 AND customer_id = $3`, jti, sessionID, cid)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
 func (r *Repo) MarkReleased(ctx context.Context, jti string) error {
 	_, err := r.pool.Exec(ctx, `UPDATE waiting_room_admission SET released_at = now() WHERE jti = $1 AND released_at IS NULL`, jti)
 	return err

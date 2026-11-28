@@ -873,6 +873,12 @@ func (s *Store) ReleaseActive(ctx context.Context, cid, jti string) (bool, error
 	return s.runBool(ctx, wrReleaseActive, []string{s.K.Entry(cid), s.K.Active}, jti)
 }
 
+// ReleaseAdmission (POST /wr/v1/release): the buyer gives the place back: jti out of `active`, rv:{jti} until
+// the admission's exp, entry USED_UP; only while e:{cid} is ADMITTED with that committed jti. false = no-op.
+func (s *Store) ReleaseAdmission(ctx context.Context, cid, jti string) (bool, error) {
+	return s.runBool(ctx, wrReleaseAdmission, []string{s.K.Entry(cid), s.K.Active}, jti, s.K.Prefix)
+}
+
 // MaxWriterLagMs is the max ticket-writer lag over the http instances (0 when none). Fields are
 // `lagMs:publishedAtMs` (WriterLifecycle); one older than staleMs is ignored: the hash TTL is refreshed
 // by every live publisher, so a dead instance's last report would otherwise count forever.

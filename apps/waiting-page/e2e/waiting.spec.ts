@@ -46,8 +46,8 @@ async function expectOrderCreated(page: Page, orders: string[]): Promise<string>
   await expect(page.locator('body')).toHaveAttribute('data-result', '201');
   expect(orders).toHaveLength(1);
   expect(orders[0]).toBeTruthy();
-  // used once: the checkout cleared it, so a revisit cannot replay a stale admission
-  expect(await page.evaluate(() => sessionStorage.getItem('dt_wr_admission'))).toBeNull();
+  // kept after the order: the guard's hold budget lets the same admission order again after a cancel
+  expect(await page.evaluate(() => sessionStorage.getItem('dt_wr_admission'))).toContain(orders[0]!);
   return orders[0]!;
 }
 

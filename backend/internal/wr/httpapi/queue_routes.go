@@ -140,3 +140,20 @@ func (s *Server) deleteMe(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
+
+// postRelease (Task 10): the buyer leaves the checkout; the place goes back at once. 204 whether or not
+// there was an admission to release (idempotent); the dt_wr cookie is cleared either way.
+func (s *Server) postRelease(w http.ResponseWriter, r *http.Request, _ any) {
+	ctx := detached(r)
+	g, err := s.gate(ctx, r)
+	if err != nil {
+		writeError(w, err, s.log)
+		return
+	}
+	if _, err := g.svc.Release(ctx, g.cfg, g.who); err != nil {
+		writeError(w, err, s.log)
+		return
+	}
+	w.Header().Add("Set-Cookie", admissionCookie("", 0))
+	w.WriteHeader(http.StatusNoContent)
+}

@@ -5,9 +5,10 @@
 //    build has a Turnstile site key, a fresh turnstileToken;
 // 3. the order: countdown to expiresAt, payment method → POST …/payments → location.assign(payUrl); "Huỷ đơn".
 // The gateway (or the mock pay page) returns to /payment-result?orderId= (payment-result.ts).
-import { ADMISSION_KEY, clearOrder, putBackAdmission, readAdmission, readOrder, saveOrder, takeAdmission } from './admission.js';
+// While the tab holds a waiting-room admission, leaving the checkout by the site's own links (or "Rời khỏi trang
+// mua vé") asks first, then gives the place back (POST /wr/v1/release) so the next number is called at once.
+import { clearAdmission, clearOrder, readAdmission, readOrder, releasePath, saveOrder } from './admission.js';
 import { ADMISSION_WARN_MS, admissionDeadline, requeueUrl, soldOut } from './admission-timer.js';
-import { sdel } from './storage.js';
 import { showWithCountdown, stopCountdown as stopRetryCountdown } from './retry-countdown.js';
 import { ZoneMap, zoneOpen, zoneTypes, type MapData, type Zone } from './zonemap.js';
 import { ApiError } from './api.js';
@@ -55,6 +56,10 @@ const retryBtn = $('retry') as HTMLButtonElement;
 const pickAgainBtn = $('pick-again') as HTMLButtonElement;
 const toQueue = $('to-queue') as HTMLAnchorElement;
 const showSelect = $('show') as HTMLSelectElement;
+const leaveBtn = $('leave') as HTMLButtonElement;
+const leaveDialog = $('leave-dialog');
+const leaveStay = $('leave-stay') as HTMLButtonElement;
+const leaveGo = $('leave-go') as HTMLButtonElement;
 
 document.title = `${tc.title} — DTicket`;
 $('title').textContent = tc.title;
@@ -77,6 +82,10 @@ toQueue.textContent = tc.toQueue;
 retryBtn.textContent = tc.retry;
 pickAgainBtn.textContent = tc.pickAgain;
 $('to-events').textContent = tc.backToEvents;
+leaveBtn.textContent = tc.leave;
+$('leave-ask').textContent = tc.leaveAsk;
+leaveStay.textContent = tc.leaveStay;
+leaveGo.textContent = tc.leaveGo;
 $('seatmap').setAttribute('aria-label', tc.seatMapLabel);
 $('zones-h').textContent = tc.zones;
 $('zones-hint').textContent = tc.zonesHint;
@@ -107,6 +116,7 @@ function setStep(step: Step): void {
   orderSec.hidden = step !== 'ORDER';
   pickAgainBtn.hidden = true;
   if (step !== 'ORDER') stopCountdown();
+  paintLeave();
 }
 
 function clearError(): void {
@@ -458,7 +468,8 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) void
 /**
  * When the admission this tab came in with lapses (null: no queue running, no limit). While choosing, a timer
  * shows the time left; at zero the buyer goes back to the waiting room (a new number) unless nothing is left
- * to buy. Once an order exists the hold's own countdown takes over (the admission is spent on it).
+ * to buy. While an order awaits payment the hold's own countdown shows instead; the admission is kept (the
+ * guard's hold budget lets it order again after a cancel), so its timer is back on the choose step.
  */
 let admissionUntil: number | null = null;
 let admissionWarned = false;
@@ -482,7 +493,8 @@ async function admissionLapsed(): Promise<void> {
   if (admissionEnding || busy || !slug) return; // an order on its way: its answer decides
   admissionEnding = true;
   admissionUntil = null;
-  sdel(storage, ADMISSION_KEY);
+  clearAdmission(storage);
+  paintLeave();
   $('adm-timer').hidden = true;
   await reloadEvent(true);
   if (event && soldOut(event)) {
@@ -498,7 +510,7 @@ async function admissionLapsed(): Promise<void> {
   errorBox.hidden = false;
   location.replace(requeueUrl(slug, event?.id));
 }
-setInterval(paintAdmission, 1_000);
+setInterval(() => { paintAdmission(); paintLeave(); }, 1_000);
 
 function renderLegend(): void {
   const dot = (cls: string, text: string) => el('li', {}, el('span', { class: `dot ${cls}`, 'aria-hidden': 'true' }), text);
@@ -541,7 +553,7 @@ async function place(): Promise<void> {
   }
   const scope = `order:${slug}`;
   const key = intentKey(storage, scope, b);
-  const adm = takeAdmission(storage, Date.now());
+  const adm = readAdmission(storage, Date.now());
   try {
     const r = await api.call<OrderView>('POST', '/v1/me/orders', {
       auth: true,
@@ -553,16 +565,16 @@ async function place(): Promise<void> {
       },
     });
     discardIntent(storage, scope);
-    admissionUntil = null; // spent on this order: the hold's countdown takes over
+    // the admission stays: after a cancel the same one orders again (hold budget); the hold's countdown shows now
     saveOrder(storage, slug, { orderId: r.data.orderId, status: r.data.status });
     qty.clear();
     picker?.clear();
     showOrder(r.data, false);
   } catch (e) {
     if (!keepsIntent(e)) discardIntent(storage, scope);
-    // The admission is spent only when the guard judged it (queue codes, a spent hold budget) or the order
-    // exists. Signed out, busy, network, 5xx, a refusal of the order itself: keep it for the next attempt.
-    if (adm && !spendsAdmission(e)) putBackAdmission(storage, adm);
+    // The admission is spent only when the guard judged it (queue codes, a spent hold budget). Signed out,
+    // busy, network, 5xx, a refusal of the order itself: it stays for the next attempt.
+    if (adm && spendsAdmission(e)) { clearAdmission(storage); paintLeave(); }
     await orderFailed(e);
   } finally {
     busy = false;
@@ -800,8 +812,83 @@ async function backToPick(message = ''): Promise<void> {
   $('title').textContent = tc.title;
   await reloadEvent(true); // the order just ended (cancelled, expired …): the counts changed since our last read
   setStep('PICK');
+  paintAdmission(); // the admission is still this tab's: its time to buy shows again
   say(message);
 }
+
+// ------------------------------------------------------------------ leaving gives the place back
+
+/** This tab holds the checkout place: a live admission, and no order of it paid (a paid one has left the page). */
+function holdsPlace(): boolean {
+  return readAdmission(storage, Date.now()) !== null && order?.status !== 'PAID';
+}
+
+function paintLeave(): void {
+  const step = body.dataset.step;
+  leaveBtn.hidden = !(step === 'PICK' || step === 'ORDER') || !holdsPlace();
+}
+
+/** Where to go once the buyer confirmed (null: the dialog is closed). */
+let leaveTo: (() => void) | null = null;
+let leaving = false;
+
+/** `go` at once when there is no place to give back; otherwise ask in the page first. */
+function askLeave(go: () => void): void {
+  if (leaving) return;
+  if (!holdsPlace()) return go();
+  leaveTo = go;
+  leaveDialog.hidden = false;
+  leaveStay.focus();
+}
+
+function stay(): void {
+  leaveTo = null;
+  leaveDialog.hidden = true;
+  leaveBtn.focus();
+}
+
+/** Gives the place back (best effort: the buyer goes even if queue-http does not answer), then goes. */
+async function leaveNow(): Promise<void> {
+  const go = leaveTo;
+  if (!go || leaving) return;
+  leaving = true;
+  leaveTo = null;
+  leaveGo.disabled = true;
+  leaveStay.disabled = true;
+  const adm = readAdmission(storage, Date.now());
+  if (adm) {
+    const release = api.call('POST', releasePath(adm.admission), { auth: true, body: {} }).catch(() => undefined);
+    await Promise.race([release, new Promise((r) => setTimeout(r, RELEASE_WAIT_MS))]);
+  }
+  clearAdmission(storage);
+  admissionUntil = null;
+  // the memo goes too (the pending order itself is left to expire, or to be cancelled from "Đơn của tôi")
+  if (slug && order?.status !== 'PAID') clearOrder(storage, slug);
+  leaveDialog.hidden = true;
+  body.dataset.result = 'LEFT';
+  go();
+}
+/** How long leaving waits for the release before going anyway. */
+const RELEASE_WAIT_MS = 3_000;
+
+// the site's own ways off this page: the logo, the top bar's links (Sự kiện, the account), "Về danh sách sự
+// kiện", and "Đăng xuất". Captured (on body, their ancestor) before their own handlers; a modified click (new
+// tab) leaves this page alone.
+body.addEventListener('click', (ev) => {
+  if (leaving || !(ev.target instanceof Element)) return;
+  const link = ev.target.closest<HTMLAnchorElement>('a.logo[href], #nav a[href], #to-events[href]');
+  const logout = link ? null : ev.target.closest<HTMLButtonElement>('#logout');
+  if (!link && !logout) return;
+  if (link && (ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey)) return;
+  if (!holdsPlace()) return;
+  ev.preventDefault();
+  ev.stopImmediatePropagation();
+  askLeave(link ? () => location.assign(link.href) : () => logout!.click());
+}, true);
+leaveBtn.addEventListener('click', () => askLeave(() => location.assign('/events')));
+leaveStay.addEventListener('click', stay);
+leaveGo.addEventListener('click', () => void leaveNow());
+leaveDialog.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') stay(); });
 
 // ------------------------------------------------------------------ load
 
@@ -853,10 +940,10 @@ async function init(): Promise<void> {
   $('event-title').textContent = event.title;
   document.title = `${event.title} — DTicket`;
   // a reload (or a return from the gateway's back button) shows the order awaiting payment again
+  admissionUntil = admissionDeadline(readAdmission(storage, Date.now()));
   const memo = readOrder(storage, slug);
   if (memo && (await resumeOrder(memo.orderId))) return;
   if (memo) clearOrder(storage, slug);
-  admissionUntil = admissionDeadline(readAdmission(storage, Date.now()));
   setStep('PICK');
   paintAdmission();
   say('');

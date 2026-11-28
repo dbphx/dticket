@@ -131,6 +131,7 @@ func (s *Server) routes() chi.Router {
 	// Spec 06 §7.2–7.5.
 	r.Post("/wr/v1/join", s.withBody(s.postJoin))
 	r.Post("/wr/v1/redeem", s.withBody(s.postRedeem))
+	r.Post("/wr/v1/release", s.withBody(s.postRelease))
 	r.Get("/wr/v1/me", s.getMe)
 	r.Delete("/wr/v1/me", s.withBody(func(w http.ResponseWriter, r *http.Request, _ any) { s.deleteMe(w, r) }))
 

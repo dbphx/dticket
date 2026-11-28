@@ -776,6 +776,39 @@ func (s *QueueService) Leave(ctx context.Context, cfg *store.WrCfg, who Caller) 
 	return nil
 }
 
+// ---------- POST /wr/v1/release (Task 10) ----------
+
+// Release: the buyer leaves the checkout and gives the place back at once (the controller calls the next
+// number on its next tick instead of waiting for the admission to expire). Only an ADMITTED entry with a
+// committed admission is released; anything else is a no-op (idempotent). PG first (admission
+// released + revoked), then Redis (release_admission.lua), then the ticket row (USED_UP). Returns whether
+// an admission was released.
+func (s *QueueService) Release(ctx context.Context, cfg *store.WrCfg, who Caller) (bool, error) {
+	e, err := s.d.Store.GetEntry(ctx, who.Cid)
+	if err != nil {
+		return false, err
+	}
+	if e == nil || e.Status != core.EntryAdmitted || e.Jti == nil || *e.Jti == "" || e.AdmJwt == nil || *e.AdmJwt == "" {
+		return false, nil
+	}
+	jti := *e.Jti
+	if _, err := s.d.Repo.ReleaseAdmission(ctx, cfg.SessionID, who.Cid, jti); err != nil {
+		s.log.Warn("release: PG write failed", "err", err.Error())
+		return false, recovering()
+	}
+	ok, err := s.d.Store.ReleaseAdmission(ctx, who.Cid, jti)
+	if err != nil || !ok {
+		return false, err
+	}
+	if e, err = s.d.Store.GetEntry(ctx, who.Cid); err != nil {
+		return true, err
+	}
+	if e != nil {
+		return true, s.enqueue(cfg, who, *e)
+	}
+	return true, nil
+}
+
 // ---------- helpers ----------
 
 // flag: §8.2 flagging is detached and best effort: it must never fail or slow the request.

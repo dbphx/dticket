@@ -37,6 +37,7 @@ type Store interface {
 	CommitAdmission(ctx context.Context, cid, jti, admJwt string) (bool, error)
 	CidRevoked(ctx context.Context, cid string) (bool, error)
 	Leave(ctx context.Context, cid string) (bool, error)
+	ReleaseAdmission(ctx context.Context, cid, jti string) (bool, error)
 	StatsWindow(ctx context.Context, fromSec, toSec int64) (map[store.StatsField]int64, error)
 	PublishFailoverEvent(ctx context.Context, ev adapters.RedisEvent) error
 }
@@ -46,6 +47,7 @@ type Repo interface {
 	LiveSession(ctx context.Context, qid string) (*pg.SessionRow, error)
 	AdmissionForSeq(ctx context.Context, sessionID, cid string, seq int64) (*pg.AdmissionRow, error)
 	InsertAdmission(ctx context.Context, a pg.AdmissionRow) error
+	ReleaseAdmission(ctx context.Context, sessionID, cid, jti string) (bool, error)
 	// LiveQueueSessions: every queue with a live session and its prequeue_at (the live-queue snapshot).
 	LiveQueueSessions(ctx context.Context) ([]pg.LiveQueue, error)
 	Pool() *pgxpool.Pool
@@ -176,6 +178,12 @@ func (d *DeadlineRepo) InsertAdmission(ctx context.Context, a pg.AdmissionRow) e
 	ctx, cancel := d.ctx(ctx)
 	defer cancel()
 	return d.inner.InsertAdmission(ctx, a)
+}
+
+func (d *DeadlineRepo) ReleaseAdmission(ctx context.Context, sessionID, cid, jti string) (bool, error) {
+	ctx, cancel := d.ctx(ctx)
+	defer cancel()
+	return d.inner.ReleaseAdmission(ctx, sessionID, cid, jti)
 }
 
 func (d *DeadlineRepo) LiveQueueSessions(ctx context.Context) ([]pg.LiveQueue, error) {

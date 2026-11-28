@@ -2,9 +2,10 @@
 // OTP login (code from /dev/otp/last) → events on sale (the 2 seeded) → event → "Mua vé" → waiting page
 // (session open, ACTIVE) → admitted → /checkout/{slug} → 1 GA ticket, "Đặt vé" → POST /v1/me/orders 201 with the
 // admission token. Payment and the result page: e2e/checkout.spec.ts.
+import { randomUUID } from 'node:crypto';
 import { expect, test } from '@playwright/test';
 import {
-  action, bookOne, createSession, endLiveSessions, jwtPayload, lastOtp, waitForEdgeState, waitForState,
+  action, bookOne, createSession, endLiveSessions, jwtPayload, lastOtp, signIn, waitForEdgeState, waitForState,
 } from '../../waiting-page/e2e/helpers.js';
 
 const MIN = 60_000;
@@ -89,7 +90,8 @@ test('buy flow: OTP login → events → event → Mua vé → waiting room → 
   expect(orders[0]!.status).toBe(201);
   const claims = jwtPayload(orders[0]!.admission!);
   expect(claims.sub).toBe(sub); // the admission belongs to the OTP-logged-in customer
-  expect(await page.evaluate(() => sessionStorage.getItem('dt_wr_admission'))).toBeNull();
+  // kept after the order (the hold budget lets it order again after a cancel)
+  expect(await page.evaluate(() => sessionStorage.getItem('dt_wr_admission'))).toContain(orders[0]!.admission!);
 
   // a reload shows the same order and does not post again
   const shown = await page.locator('#order-id').textContent();
@@ -101,8 +103,10 @@ test('buy flow: OTP login → events → event → Mua vé → waiting room → 
   const tab = await page.context().newPage();
   await tab.goto('/events');
   await expect(tab.locator('#logout')).toBeVisible();
-  // logout clears this tab's purchase state (order memo, admission)
+  // logout clears this tab's purchase state (order memo, admission); still admitted, it asks first
   await page.locator('#logout').click();
+  await expect(page.locator('#leave-dialog')).toBeVisible();
+  await page.locator('#leave-go').click();
   await page.waitForURL((u) => u.pathname === '/events');
   expect(await page.evaluate(() => Object.keys(sessionStorage).filter((k) => k.startsWith('dt_order:') || k === 'dt_wr_admission' || k === 'dt_access'))).toEqual([]);
   await tab.close();
@@ -251,6 +255,62 @@ test('VI / EN: Vietnamese by default even in an English browser; the choice stic
   await page.locator('#lang-switch').click(); // back to Vietnamese
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Đăng nhập');
   await ctx.close();
+});
+
+test('leaving the checkout gives the place back: maxActive 1, A leaves (confirmed) → B is let in within seconds', async ({ browser }) => {
+  test.setTimeout(3 * MIN);
+  await endLiveSessions();
+  const now = Date.now();
+  const s = await createSession({ prequeueAt: now + 5 * MIN, opensAt: now + 10 * MIN, rate: 200, maxActive: 1 });
+  await action(s.id, 'open-prequeue');
+  await waitForState(s.id, 'PREQUEUE');
+  await action(s.id, 'open');
+  await waitForState(s.id, 'ACTIVE');
+  await waitForEdgeState('ACTIVE', s.epoch);
+  const inCheckout = (u: URL) => u.pathname === '/checkout/dem-nhac-mua-ha';
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  try {
+    // A is let in and takes the only checkout place
+    const a = await ctxA.newPage();
+    await signIn(a, randomUUID());
+    await a.goto('/waiting?return=/checkout/dem-nhac-mua-ha');
+    await joinIfAsked(a);
+    await a.waitForURL(inCheckout, { timeout: 60_000 });
+    await expect(a.locator('body')).toHaveAttribute('data-step', 'PICK');
+    await expect(a.locator('#leave')).toBeVisible();
+
+    // B queues behind and is not called while A holds the place
+    const b = await ctxB.newPage();
+    await signIn(b, randomUUID());
+    await b.goto('/waiting?return=/checkout/dem-nhac-mua-ha');
+    await joinIfAsked(b);
+    await b.waitForTimeout(4_000);
+    expect(inCheckout(new URL(b.url()))).toBe(false);
+
+    // "Ở lại" keeps A on the page; "Rời trang" gives the place back
+    await a.locator('#leave').click();
+    await expect(a.locator('#leave-dialog')).toBeVisible();
+    await expect(a.locator('#leave-ask')).toHaveText('Rời trang mua vé? Bạn sẽ mất lượt mua và người tiếp theo trong hàng chờ sẽ được vào.');
+    await a.locator('#leave-stay').click();
+    await expect(a.locator('#leave-dialog')).toBeHidden();
+    expect(inCheckout(new URL(a.url()))).toBe(true);
+    const released = a.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === '/wr/v1/release');
+    await a.locator('#leave').click();
+    await a.locator('#leave-go').click();
+    const left = Date.now();
+    expect((await released).status()).toBe(204);
+    await a.waitForURL((u) => u.pathname === '/events');
+    expect(await a.evaluate(() => sessionStorage.getItem('dt_wr_admission'))).toBeNull();
+
+    // the controller calls B on its next tick (1 s); B's page sees it on its next status poll (3 s, ±10 %) through
+    // the edge's 1 s status cache, then redeems and opens the checkout: ~4–7 s, never the admission's 15 min
+    await b.waitForURL(inCheckout, { timeout: 8_000 });
+    expect(Date.now() - left).toBeLessThan(8_000);
+  } finally {
+    await ctxA.close();
+    await ctxB.close();
+  }
 });
 
 /** On the waiting page: once it has settled, join when it asks to; then our number is on the body. */

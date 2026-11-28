@@ -113,6 +113,11 @@ func TestRecovery(t *testing.T) {
 		_, err := e.repo.Revoke(bg, sid, []string{revoked}, "bot", staff, nil)
 		require.NoError(t, err)
 		require.NoError(t, e.rdb.Set(bg, e.k.RvCid(revoked), "1", time.Hour).Err())
+		released := cids[7] // seq 8: gave the admission back (POST /wr/v1/release)
+		relJti, _ := e.admit(t, sid, released, 8)
+		ok, err := e.repo.ReleaseAdmission(bg, sid, released, relJti)
+		require.NoError(t, err)
+		require.True(t, ok)
 		e.writeTickets(t, sid, cids)
 
 		e.flushAll(t)
@@ -167,6 +172,9 @@ func TestRecovery(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, store.RedeemError, rd.Kind)
 		require.Equal(t, core.ErrRevoked, rd.Code)
+		// a released admission: its token stays dead, the customer is not revoked
+		require.NotNil(t, e.get(t, e.k.RvJti(relJti)), "rv:{jti} restored for the released admission")
+		require.Nil(t, e.get(t, e.k.RvCid(released)), "a release is not a customer revocation")
 		// passed restored → the window is measured from the real call time
 		rd, err = e.st.Redeem(bg, cids[1], 2, uuid.NewString())
 		require.NoError(t, err)

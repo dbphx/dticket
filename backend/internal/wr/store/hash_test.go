@@ -44,12 +44,12 @@ func TestEntryHashRoundTrip(t *testing.T) {
 func TestEmbeddedScriptsMatchDisk(t *testing.T) {
 	files, err := filepath.Glob("lua/*.lua")
 	require.NoError(t, err)
-	require.Len(t, files, 37)
+	require.Len(t, files, 38)
 	used := map[string]bool{"common": true}
 	for _, f := range scriptFiles {
 		used[f] = true
 	}
-	require.Len(t, scripts, 36)
+	require.Len(t, scripts, 37)
 	for _, f := range files {
 		name := filepath.Base(f[:len(f)-len(".lua")])
 		require.True(t, used[name], "lua/%s.lua is not wired to a script", name)

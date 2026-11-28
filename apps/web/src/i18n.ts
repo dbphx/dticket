@@ -131,6 +131,11 @@ export interface Strings {
     toQueue: string;
     retry: string;
     backToEvents: string;
+    /** Leaving the checkout while admitted: the place goes to the next number (Task 10). */
+    leave: string;
+    leaveAsk: string;
+    leaveStay: string;
+    leaveGo: string;
   };
   result: {
     title: string;
@@ -311,6 +316,10 @@ export const VI: Strings = {
     toQueue: 'Vào hàng chờ',
     retry: 'Thử lại',
     backToEvents: 'Về danh sách sự kiện',
+    leave: 'Rời khỏi trang mua vé',
+    leaveAsk: 'Rời trang mua vé? Bạn sẽ mất lượt mua và người tiếp theo trong hàng chờ sẽ được vào.',
+    leaveStay: 'Ở lại',
+    leaveGo: 'Rời trang',
   },
   result: {
     title: 'Kết quả thanh toán',
@@ -488,6 +497,10 @@ export const EN: Strings = {
     toQueue: 'Go to the waiting room',
     retry: 'Try again',
     backToEvents: 'Back to events',
+    leave: 'Leave the ticket page',
+    leaveAsk: 'Leave the ticket page? You will lose your turn and the next person in the queue will get in.',
+    leaveStay: 'Stay',
+    leaveGo: 'Leave',
   },
   result: {
     title: 'Payment result',

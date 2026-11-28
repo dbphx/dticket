@@ -5,11 +5,7 @@ import { sdel, sget, sset } from './storage.js';
 export const ADMISSION_KEY = 'dt_wr_admission';
 const ORDER_PREFIX = 'dt_order:';
 
-/**
- * idemKey is the Idempotency-Key of the order this admission buys (added by the checkout on first use and
- * kept through putBack, so a retry of the same attempt replays instead of ordering twice).
- */
-export interface StoredAdmission { admission: string; expiresAt: string; idemKey?: string }
+export interface StoredAdmission { admission: string; expiresAt: string }
 export interface StoredOrder { orderId: string; status: string }
 
 /** The live admission, if any; an expired, undated or unreadable one is cleared. */
@@ -20,9 +16,7 @@ export function readAdmission(s: Storage, nowMs: number): StoredAdmission | null
     const v = JSON.parse(raw) as Partial<StoredAdmission> | null;
     const exp = typeof v?.expiresAt === 'string' ? Date.parse(v.expiresAt) : Number.NaN;
     if (v && typeof v.admission === 'string' && v.admission && Number.isFinite(exp) && exp > nowMs) {
-      const a: StoredAdmission = { admission: v.admission, expiresAt: v.expiresAt! };
-      if (typeof v.idemKey === 'string' && v.idemKey) a.idemKey = v.idemKey;
-      return a;
+      return { admission: v.admission, expiresAt: v.expiresAt! };
     }
   } catch {
     // unreadable: drop it
@@ -32,24 +26,36 @@ export function readAdmission(s: Storage, nowMs: number): StoredAdmission | null
 }
 
 /**
- * Read and clear: an admission is used for one order attempt. It comes back with an idemKey (newKey() on
- * first use), which putBackAdmission keeps for the retry.
+ * The admission is kept for the whole checkout: the api guard lets one admission place several orders (its
+ * hold budget), so a buyer who cancels can choose again. It is cleared when it is given back (leaving the
+ * checkout), when it lapses, when the order is paid, and when the guard says it is spent.
  */
-export function takeAdmission(s: Storage, nowMs: number, newKey: () => string = randomKey): StoredAdmission | null {
-  const a = readAdmission(s, nowMs);
+export function clearAdmission(s: Storage): void {
   sdel(s, ADMISSION_KEY);
-  if (a && !a.idemKey) a.idemKey = newKey();
-  return a;
+}
+
+/** The queue an admission belongs to: its JWT `qid` claim ('main' when absent or unreadable). */
+export function admissionQid(token: string): string {
+  try {
+    const p = token.split('.')[1];
+    if (!p) return 'main';
+    const b64 = p.replace(/-/g, '+').replace(/_/g, '/');
+    const v = JSON.parse(atob(b64.padEnd(Math.ceil(b64.length / 4) * 4, '='))) as { qid?: unknown } | null;
+    return typeof v?.qid === 'string' && v.qid ? v.qid : 'main';
+  } catch {
+    return 'main';
+  }
+}
+
+/** POST here gives the admission's checkout place back to its queue (queue-http, `q` omitted for main). */
+export function releasePath(token: string): string {
+  const q = admissionQid(token);
+  return q === 'main' ? '/wr/v1/release' : `/wr/v1/release?q=${encodeURIComponent(q)}`;
 }
 
 /** A fresh Idempotency-Key. */
 export function randomKey(): string {
   return crypto.randomUUID();
-}
-
-/** The attempt never reached the guard (signed out): keep the admission for after login. */
-export function putBackAdmission(s: Storage, a: StoredAdmission): void {
-  sset(s, ADMISSION_KEY, JSON.stringify(a));
 }
 
 export function saveOrder(s: Storage, slug: string, o: StoredOrder): void {

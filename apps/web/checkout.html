@@ -84,9 +84,20 @@
       <a class="btn primary" id="to-queue" href="#" hidden>Vào hàng chờ</a>
       <button type="button" class="primary" id="retry" hidden>Thử lại</button>
       <button type="button" class="secondary" id="pick-again" hidden>Chọn lại vé</button>
+      <button type="button" class="secondary" id="leave" hidden>Rời khỏi trang mua vé</button>
       <a class="btn secondary" id="to-events" href="/events">Về danh sách sự kiện</a>
     </div>
   </main>
+  <!-- leaving while admitted gives the checkout place back to the queue: asked first, in the page -->
+  <div class="leave-dialog" id="leave-dialog" role="dialog" aria-modal="true" aria-labelledby="leave-ask" hidden>
+    <div class="leave-box">
+      <p id="leave-ask">Rời trang mua vé? Bạn sẽ mất lượt mua và người tiếp theo trong hàng chờ sẽ được vào.</p>
+      <div class="actions">
+        <button type="button" class="primary" id="leave-stay">Ở lại</button>
+        <button type="button" class="secondary" id="leave-go">Rời trang</button>
+      </div>
+    </div>
+  </div>
 </div>
 <script type="module" src="/src/checkout.ts"></script>
 </body>

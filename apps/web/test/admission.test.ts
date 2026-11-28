@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ADMISSION_KEY, clearBuyerState, putBackAdmission, readAdmission, readOrder, saveOrder, takeAdmission } from '../src/admission.js';
+import { ADMISSION_KEY, admissionQid, clearAdmission, clearBuyerState, readAdmission, readOrder, releasePath, saveOrder } from '../src/admission.js';
 import { memoryStorage } from '../src/storage.js';
 
 const NOW = Date.parse('2026-11-18T10:00:00Z');
@@ -24,27 +24,30 @@ describe('admission handed over by the waiting page (sessionStorage dt_wr_admiss
     }
   });
 
-  it('take consumes it once; putBack restores it (login round trip)', () => {
+  it('clearAdmission drops it', () => {
     const s = memoryStorage();
     s.setItem(ADMISSION_KEY, live);
-    const a = takeAdmission(s, NOW);
-    expect(a?.admission).toBe('adm.jwt');
-    expect(takeAdmission(s, NOW)).toBeNull();
-    putBackAdmission(s, a!);
-    expect(readAdmission(s, NOW)?.admission).toBe('adm.jwt');
+    clearAdmission(s);
+    expect(readAdmission(s, NOW)).toBeNull();
+  });
+});
+
+describe('the admission\'s queue (JWT qid) and where to give the place back', () => {
+  const jwt = (claims: unknown) => `h.${btoa(JSON.stringify(claims)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')}.sig`;
+  const EV = '0b8f1c2e-6a3d-4f5e-9c7b-1a2b3c4d5e6f';
+
+  it('reads qid; main when absent or unreadable', () => {
+    expect(admissionQid(jwt({ qid: EV, sub: 'x' }))).toBe(EV);
+    expect(admissionQid(jwt({ qid: 'main' }))).toBe('main');
+    expect(admissionQid(jwt({ sub: 'x' }))).toBe('main');
+    expect(admissionQid('adm.jwt')).toBe('main');
+    expect(admissionQid('')).toBe('main');
   });
 
-  it('take gives the admission an Idempotency-Key once; putBack keeps it for the retry', () => {
-    const s = memoryStorage();
-    s.setItem(ADMISSION_KEY, live);
-    let n = 0;
-    const a = takeAdmission(s, NOW, () => `key-${++n}`);
-    expect(a?.idemKey).toBe('key-1');
-    putBackAdmission(s, a!);
-    expect(readAdmission(s, NOW)?.idemKey).toBe('key-1');
-    expect(takeAdmission(s, NOW, () => `key-${++n}`)?.idemKey).toBe('key-1'); // same attempt, same key
-    s.setItem(ADMISSION_KEY, live); // a new admission from the queue: a new order
-    expect(takeAdmission(s, NOW, () => `key-${++n}`)?.idemKey).toBe('key-2');
+  it('release goes to the admission\'s own queue (q omitted for main)', () => {
+    expect(releasePath(jwt({ qid: EV }))).toBe(`/wr/v1/release?q=${EV}`);
+    expect(releasePath(jwt({ qid: 'main' }))).toBe('/wr/v1/release');
+    expect(releasePath('adm.jwt')).toBe('/wr/v1/release');
   });
 });
 

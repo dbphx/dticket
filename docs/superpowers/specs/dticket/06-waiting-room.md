@@ -475,9 +475,13 @@ Trả `{ ticket, status, seq, admission? }`. Dùng khi `gen` đổi, khi client 
 
 `e.status = ABANDONED` (**giữ** `seq` trong bản ghi để thống kê, nhưng không trả lại được), `SREM pre`, tăng `stats.abandons`, ghi batch. Trả `204`.
 
+### 7.5a `POST /wr/v1/release?q=<qid>` (2026-11-28)
+
+Khách rời trang mua vé (bấm "Rời khỏi trang mua vé" hoặc link của trang, đã xác nhận) trả suất ngay. Xác thực như `me`. Chỉ khi `e:{cid}` đang `ADMITTED` với admission đã commit: PG trước (`waiting_room_admission.released_at` + `revoked_at` của **jti đó**, không ghi `waiting_room_revocation`: khách không bị thu hồi), rồi `release_admission.lua` nguyên tử: `ZREM active jti`, `rv:{jti}` đến `exp` của admission (guard từ chối token), `e.status = USED_UP` (vào lại hàng nhận số mới ở cuối), ghi batch. Xoá cookie `dt_wr`. Trả `204`, kể cả khi không có gì để trả (idempotent). Recovery khôi phục `rv:{jti}` từ `revoked_at`; `rvc:{cid}` chỉ từ `waiting_room_revocation`.
+
 ### 7.6 Suất checkout
 
-`queue` tiêu thụ outbox `order.paid` của `02` → `ZREM active jti` (khách đã mua xong). `order.expired`/`order.cancelled` **không** giải phóng suất, vì khách vẫn đang dùng quyền mua. Suất chỉ được giải phóng khi khách mua xong hoặc token hết hạn. Nhờ vậy `active` luôn khớp số người còn quyền tạo đơn.
+`queue` tiêu thụ outbox `order.paid` của `02` → `ZREM active jti` (khách đã mua xong). `order.expired`/`order.cancelled` **không** giải phóng suất, vì khách vẫn đang dùng quyền mua (huỷ đơn xong vẫn chọn lại được trong hold budget). Suất được giải phóng khi khách mua xong, khi khách rời trang mua vé (§7.5a) hoặc khi token hết hạn. Nhờ vậy `active` luôn khớp số người còn quyền tạo đơn.
 
 ### 7.7 Admin (`/v1/admin/waiting-room/*` trên `api`, quyền `waiting_room.control`, step-up 2FA cho thao tác ghi)
 

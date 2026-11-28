@@ -3,7 +3,7 @@
 // PAID → success, EXPIRED / CANCELLED → why (and that the money is or is being refunded when a refund exists),
 // a failed attempt → "pay again" while the hold lasts, still pending after 2 min → "we wait for the gateway".
 import { ApiError } from './api.js';
-import { clearOrder } from './admission.js';
+import { clearAdmission, clearOrder } from './admission.js';
 import { checkoutMessage } from './checkout-codes.js';
 import { isSlug, loginUrl } from './nav.js';
 import { pollOrder, type ResultOrder, type ResultState } from './result-state.js';
@@ -63,6 +63,8 @@ function render(s: ResultState, o: ResultOrder): void {
   toEvent.href = slug ? `/events/${slug}` : '/events';
   // settled: the checkout of this event starts from a new choice next time
   if (s.final && s.kind !== 'slow' && slug) clearOrder(storage, slug);
+  // bought: the waiting-room admission of this tab is done with (an unpaid order may still order again)
+  if (s.kind === 'paid') clearAdmission(storage);
 }
 
 function fail(e: unknown): void {

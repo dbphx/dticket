@@ -433,10 +433,12 @@ func (j *WrRecoveryJob) recover(ctx context.Context, reason RecoveryReason, jc J
 	if err != nil {
 		return err
 	}
+	// a revoked admission restores rv:{jti} only: a customer revocation always has its waiting_room_revocation
+	// row (Repo.Revoke writes both in one tx), while an admission the buyer gave back (POST /wr/v1/release)
+	// is revoked alone and must not bar the customer from joining again
 	for _, a := range radm {
 		revoked = append(revoked,
-			store.RestoreRevocation{Kind: "jti", ID: a.JTI, TtlMs: a.ExpiresAt.Sub(now).Milliseconds()},
-			store.RestoreRevocation{Kind: "cid", ID: a.CustomerID, TtlMs: store.RvcTTLMs})
+			store.RestoreRevocation{Kind: "jti", ID: a.JTI, TtlMs: a.ExpiresAt.Sub(now).Milliseconds()})
 	}
 	for _, lot := range chunks(revoked) {
 		if aborted() {

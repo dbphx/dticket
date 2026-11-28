@@ -30,13 +30,14 @@ const orderView = (id: string) => ({
 });
 
 type Answer = { status: number; body?: unknown; headers?: Record<string, string> } | 'network';
-interface Sent { method: string; path: string; headers: Record<string, string>; body: unknown; cache?: RequestCache }
+interface Sent { method: string; path: string; search: string; headers: Record<string, string>; body: unknown; cache?: RequestCache }
 
 let orderAnswers: Answer[] = [];
 let payAnswers: Answer[] = [];
 let orderGet: (id: string) => unknown = (id) => orderView(id);
 let takenSeats = new Set<string>();
 let sent: Sent[] = [];
+let releaseAnswer: Answer = { status: 204 };
 
 function json(a: Exclude<Answer, 'network'>): Response {
   return new Response(a.body === undefined ? '' : JSON.stringify(a.body), { status: a.status, headers: a.headers });
@@ -50,13 +51,15 @@ beforeEach(() => {
   payAnswers = [];
   orderGet = (id) => orderView(id);
   takenSeats = new Set();
+  releaseAnswer = { status: 204 };
   sessionStorage.clear();
   localStorage.clear();
   sessionStorage.setItem('dt_access', 'tok');
   document.body.outerHTML = bodyHtml;
   vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
-    const path = new URL(url, 'http://localhost:8080').pathname;
-    const s: Sent = { method: init.method ?? 'GET', path, headers: init.headers as Record<string, string>, body: init.body ? JSON.parse(init.body as string) : undefined, cache: init.cache };
+    const u = new URL(url, 'http://localhost:8080');
+    const path = u.pathname;
+    const s: Sent = { method: init.method ?? 'GET', path, search: u.search, headers: init.headers as Record<string, string>, body: init.body ? JSON.parse(init.body as string) : undefined, cache: init.cache };
     sent.push(s);
     if (path === '/v1/events/dem-nhac') return json({ status: 200, body: event });
     if (path === `/v1/shows/${SHOW}/seats`) {
@@ -68,6 +71,10 @@ beforeEach(() => {
       const a = payAnswers.shift() ?? { status: 500, body: { error: { code: 'INTERNAL' } } };
       if (a === 'network') throw new TypeError('Failed to fetch');
       return json(a);
+    }
+    if (path === '/wr/v1/release' && s.method === 'POST') {
+      if (releaseAnswer === 'network') throw new TypeError('Failed to fetch');
+      return json(releaseAnswer);
     }
     if (path === '/v1/me/orders' && s.method === 'POST') {
       const a = orderAnswers.shift() ?? { status: 500, body: { error: { code: 'INTERNAL' } } };
@@ -162,7 +169,8 @@ describe('checkout page', () => {
     submit();
     await settle();
     expect(posts()[1]!.headers['x-admission-token']).toBe('adm.jwt');
-    expect(sessionStorage.getItem('dt_wr_admission')).toBeNull(); // used by the order
+    // kept after the order too: the guard's hold budget lets it order again after a cancel
+    expect(sessionStorage.getItem('dt_wr_admission')).toContain('adm.jwt');
   });
 
   it('SEAT_UNAVAILABLE marks those seats on the map and reloads it; the others stay chosen', async () => {
@@ -314,5 +322,131 @@ describe('checkout page', () => {
     const maps = after.filter((x) => x.path === `/v1/shows/${SHOW}/seats`);
     expect(maps.length).toBeGreaterThanOrEqual(1);
     expect(maps.every((x) => x.cache === 'no-cache')).toBe(true);
+  });
+});
+
+const EV = '0b8f1c2e-6a3d-4f5e-9c7b-1a2b3c4d5e6f';
+const jwtOf = (claims: unknown) => `h.${btoa(JSON.stringify(claims)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')}.sig`;
+function admitted(token = 'adm.jwt'): void {
+  sessionStorage.setItem('dt_wr_admission', JSON.stringify({ admission: token, expiresAt: new Date(Date.now() + 300_000).toISOString() }));
+}
+const releases = () => sent.filter((x) => x.method === 'POST' && x.path === '/wr/v1/release');
+const dialog = () => q('#leave-dialog');
+function clickLink(sel: string): MouseEvent {
+  const ev = new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });
+  q(sel).dispatchEvent(ev);
+  return ev;
+}
+
+describe('leaving the checkout gives the place back', () => {
+  it('no admission (queue off): no "Rời khỏi trang mua vé", the links just go', async () => {
+    await open();
+    expect(q('#leave').hidden).toBe(true);
+    const ev = clickLink('#to-events');
+    expect(ev.defaultPrevented).toBe(false);
+    expect(dialog().hidden).toBe(true);
+    expect(releases()).toHaveLength(0);
+  });
+
+  it('admitted: the site\'s links ask first; "Ở lại" keeps everything', async () => {
+    admitted();
+    await open();
+    expect(q('#leave').hidden).toBe(false);
+    expect(q('#leave').textContent).toBe('Rời khỏi trang mua vé');
+    for (const sel of ['a.logo', '#nav a[href="/events"]', '#to-events']) {
+      const ev = clickLink(sel);
+      expect(ev.defaultPrevented, sel).toBe(true);
+      expect(dialog().hidden, sel).toBe(false);
+      expect(dialog().getAttribute('role')).toBe('dialog');
+      expect(q('#leave-ask').textContent).toBe('Rời trang mua vé? Bạn sẽ mất lượt mua và người tiếp theo trong hàng chờ sẽ được vào.');
+      expect(q('#leave-stay').textContent).toBe('Ở lại');
+      expect(q('#leave-go').textContent).toBe('Rời trang');
+      q<HTMLButtonElement>('#leave-stay').click();
+      await settle();
+      expect(dialog().hidden).toBe(true);
+    }
+    expect(releases()).toHaveLength(0);
+    expect(sessionStorage.getItem('dt_wr_admission')).toContain('adm.jwt');
+    expect(document.body.dataset.step).toBe('PICK');
+  });
+
+  it('confirm: one release to the admission\'s own queue, the admission is cleared, then the page goes', async () => {
+    const token = jwtOf({ qid: EV, sub: 'c' });
+    admitted(token);
+    await open();
+    q<HTMLButtonElement>('#leave').click();
+    expect(dialog().hidden).toBe(false);
+    q<HTMLButtonElement>('#leave-go').click();
+    q<HTMLButtonElement>('#leave-go').click(); // a double click releases once
+    await settle();
+    expect(releases()).toHaveLength(1);
+    expect(releases()[0]!.search).toBe(`?q=${EV}`);
+    expect(releases()[0]!.headers.authorization).toBe('Bearer tok');
+    expect(sessionStorage.getItem('dt_wr_admission')).toBeNull();
+    expect(document.body.dataset.result).toBe('LEFT');
+  });
+
+  it('confirm on the order step: release, admission and order memo cleared, the order itself is not cancelled', async () => {
+    admitted();
+    await open();
+    q<HTMLButtonElement>('li[data-tt="ga"] .more').click();
+    orderAnswers = [{ status: 201, body: orderView('o-5') }];
+    submit();
+    await settle();
+    expect(document.body.dataset.step).toBe('ORDER');
+    expect(q('#leave').hidden).toBe(false);
+    clickLink('a.logo');
+    q<HTMLButtonElement>('#leave-go').click();
+    await settle();
+    expect(releases()).toHaveLength(1);
+    expect(releases()[0]!.search).toBe('');
+    expect(sessionStorage.getItem('dt_wr_admission')).toBeNull();
+    expect(sessionStorage.getItem('dt_order:dem-nhac')).toBeNull();
+    expect(sent.some((x) => x.path.endsWith('/cancel'))).toBe(false);
+  });
+
+  it('a failed release does not keep the buyer: the admission is cleared and the page goes', async () => {
+    releaseAnswer = 'network';
+    admitted();
+    await open();
+    q<HTMLButtonElement>('#leave').click();
+    q<HTMLButtonElement>('#leave-go').click();
+    await settle();
+    expect(releases()).toHaveLength(1);
+    expect(sessionStorage.getItem('dt_wr_admission')).toBeNull();
+    expect(document.body.dataset.result).toBe('LEFT');
+  });
+
+  it('logout asks too; "Ở lại" does not log out', async () => {
+    admitted();
+    await open();
+    q<HTMLButtonElement>('#logout').click();
+    await settle();
+    expect(dialog().hidden).toBe(false);
+    q<HTMLButtonElement>('#leave-stay').click();
+    await settle();
+    expect(sent.some((x) => x.path === '/v1/auth/logout')).toBe(false);
+    expect(sessionStorage.getItem('dt_wr_admission')).toContain('adm.jwt');
+  });
+
+  it('"Huỷ đơn" keeps the admission: the buyer chooses again and orders with the same one', async () => {
+    admitted();
+    await open();
+    q<HTMLButtonElement>('li[data-tt="ga"] .more').click();
+    orderAnswers = [{ status: 201, body: orderView('o-1') }, { status: 201, body: orderView('o-2') }];
+    submit();
+    await settle();
+    q<HTMLButtonElement>('#cancel').click();
+    await settle();
+    expect(document.body.dataset.step).toBe('PICK');
+    expect(sessionStorage.getItem('dt_wr_admission')).toContain('adm.jwt');
+    expect(q('#leave').hidden).toBe(false);
+    expect(q('#adm-timer').hidden).toBe(false); // the time to buy shows again
+    q<HTMLButtonElement>('li[data-tt="ga"] .more').click();
+    submit();
+    await settle();
+    expect(posts()).toHaveLength(2);
+    expect(posts()[1]!.headers['x-admission-token']).toBe('adm.jwt');
+    expect(releases()).toHaveLength(0);
   });
 });
