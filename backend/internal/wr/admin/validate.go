@@ -424,6 +424,8 @@ var patchFields = []struct{ key, column string }{
 	{"rate", "rate"}, {"holdRate", "hold_rate"}, {"holdBudget", "hold_budget"}, {"maxActive", "max_active"},
 	{"burst", "burst"}, {"messageVi", "message_vi"}, {"messageEn", "message_en"}, {"autoBrake", "auto_brake"},
 	{"closesAt", "closes_at"}, {"turnstileMode", "turnstile_mode"}, {"opensAt", "opens_at"}, {"prequeueAt", "prequeue_at"},
+	// how long an admission lets the buyer stay on the checkout; applies to admissions issued from now on
+	{"admissionTtlS", "admission_ttl_s"},
 }
 
 // patchValue is one present patch field: Value is the PG value (nil = NULL), JSON its audit/JSON form.
@@ -469,6 +471,8 @@ func parsePatch(body map[string]any) (patchInput, issues) {
 			addInt(f.key, f.column, optInt(&is, body, f.key, holdBudgetRule, false))
 		case "maxActive", "burst":
 			addInt(f.key, f.column, optInt(&is, body, f.key, positiveIntRule, true))
+		case "admissionTtlS":
+			addInt(f.key, f.column, optInt(&is, body, f.key, admissionTtl, false))
 		case "messageVi", "messageEn":
 			if o := optMessage(&is, body, f.key); o.Set {
 				var v any

@@ -192,3 +192,17 @@ func TestCreateSessionEventID(t *testing.T) {
 		t.Fatalf("audit carries eventId: %v", m)
 	}
 }
+
+// The time an admission lets a buyer stay on the checkout can be changed on a session (60 s … 24 h).
+func TestPatchAdmissionTtl(t *testing.T) {
+	in, is := parsePatch(map[string]any{"admissionTtlS": 300.0}) // JSON numbers decode as float64
+	require.Empty(t, is)
+	f, ok := in.get("admissionTtlS")
+	require.True(t, ok)
+	require.Equal(t, "admission_ttl_s", f.Column)
+	require.Equal(t, 300, f.Value)
+	for _, bad := range []any{59.0, 86_401.0, 1.5, "300", nil} {
+		_, is := parsePatch(map[string]any{"admissionTtlS": bad})
+		require.NotEmpty(t, is, "%v", bad)
+	}
+}
