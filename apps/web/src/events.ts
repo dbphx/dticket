@@ -18,7 +18,7 @@ interface EventSummary {
 }
 
 const { t, api } = shell('events', 'Sự kiện');
-document.title = `${t.events.title} — dticket`;
+document.title = `${t.events.title} — DTicket`;
 $('title').textContent = t.events.title;
 $('lead').textContent = t.events.lead;
 const status = $('status');

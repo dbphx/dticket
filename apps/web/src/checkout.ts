@@ -51,7 +51,7 @@ const pickAgainBtn = $('pick-again') as HTMLButtonElement;
 const toQueue = $('to-queue') as HTMLAnchorElement;
 const showSelect = $('show') as HTMLSelectElement;
 
-document.title = `${tc.title} — dticket`;
+document.title = `${tc.title} — DTicket`;
 $('title').textContent = tc.title;
 result.textContent = tc.loadingEvent;
 $('show-lbl').textContent = tc.show;
@@ -640,7 +640,7 @@ async function init(): Promise<void> {
     return;
   }
   $('event-title').textContent = event.title;
-  document.title = `${event.title} — dticket`;
+  document.title = `${event.title} — DTicket`;
   // a reload (or a return from the gateway's back button) shows the order awaiting payment again
   const memo = readOrder(storage, slug);
   if (memo && (await resumeOrder(memo.orderId))) return;

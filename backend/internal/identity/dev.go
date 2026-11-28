@@ -166,7 +166,7 @@ const devLoginHTML = `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
-<title>Đăng nhập (giả lập) — dticket</title>
+<title>Đăng nhập (giả lập) — DTicket</title>
 <style>
   body { font: 16px/1.5 system-ui, sans-serif; max-width: 28rem; margin: 3rem auto; padding: 0 1rem; color: #1a1a1a; }
   label { display: block; margin: .75rem 0 .25rem; }

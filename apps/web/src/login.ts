@@ -13,7 +13,7 @@ const { t, api } = shell('login', mode === 'signup' ? 'Đăng ký' : 'Đăng nh�
 const next = safeNext(new URLSearchParams(location.search).get('next'), location.origin);
 const pageTitle = mode === 'signup' ? t.login.signupTitle : t.login.title;
 const pageLead = mode === 'signup' ? t.login.signupLead : t.login.lead;
-document.title = `${pageTitle} — dticket`;
+document.title = `${pageTitle} — DTicket`;
 
 const destForm = $('dest-form') as HTMLFormElement;
 const codeForm = $('code-form') as HTMLFormElement;

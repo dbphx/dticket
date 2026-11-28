@@ -47,8 +47,8 @@ export interface Strings {
 
 export const VI: Strings = {
   lang: 'vi',
-  docTitle: 'Phòng chờ — dticket',
-  admittedTitle: '✅ Đến lượt bạn — dticket',
+  docTitle: 'Phòng chờ — DTicket',
+  admittedTitle: '✅ Đến lượt bạn — DTicket',
   countdown: (t) => `Còn ${t} tới giờ mở bán`,
   prequeueNote: 'Vào sớm không có lợi thế — mọi người vào trước giờ mở được xếp ngẫu nhiên',
   inPrequeue: 'Bạn đã ở trong hàng chờ. Khi mở bán, bạn sẽ được xếp thứ tự.',
@@ -99,8 +99,8 @@ export const VI: Strings = {
 
 export const EN: Strings = {
   lang: 'en',
-  docTitle: 'Waiting room — dticket',
-  admittedTitle: "✅ It's your turn — dticket",
+  docTitle: 'Waiting room — DTicket',
+  admittedTitle: "✅ It's your turn — DTicket",
   countdown: (t) => `${t} until the sale opens`,
   prequeueNote: 'Joining early gives no advantage — everyone who joins before opening is ordered at random',
   inPrequeue: "You're in the queue. When the sale opens you'll get your place.",

@@ -30,7 +30,7 @@ export function shell(page: 'login' | 'events' | 'event' | 'checkout' | 'payment
   const storage = tabStorage();
   const api = new Api({ storage });
   document.documentElement.lang = t.lang;
-  document.title = `${title} — dticket`;
+  document.title = `${title} — DTicket`;
 
   const nav = $('nav');
   const renderNav = () => {

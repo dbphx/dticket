@@ -17,7 +17,7 @@ const detail = $('detail');
 const refund = $('refund');
 const payAgain = $('pay-again') as HTMLAnchorElement;
 const toEvent = $('to-event') as HTMLAnchorElement;
-document.title = `${tr.title} — dticket`;
+document.title = `${tr.title} — DTicket`;
 $('title').textContent = tr.title;
 result.textContent = tr.checking;
 $('order-lbl').textContent = t.checkout.orderLabel;
@@ -44,7 +44,7 @@ function render(s: ResultState, o: ResultOrder): void {
   body.dataset.state = s.kind.toUpperCase();
   body.dataset.status = o.status;
   $('title').textContent = x.title;
-  document.title = `${x.title} — dticket`;
+  document.title = `${x.title} — DTicket`;
   result.textContent = x.title;
   $('order').hidden = false;
   $('order-id').textContent = o.orderId;

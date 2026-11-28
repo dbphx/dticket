@@ -78,7 +78,7 @@ function shell(...content: (Node | null)[]): void {
   app.replaceChildren(
     h('div', { class: 'layout' },
       h('aside', { class: 'side' },
-        h('a', { href: '#/events', class: 'brand' }, 'dticket', h('span', {}, 'Ban tổ chức')),
+        h('a', { href: '#/events', class: 'brand' }, 'DTicket', h('span', {}, 'Ban tổ chức')),
         h('a', { href: '#/events/new', class: 'button create' }, '+ Tạo sự kiện'),
         h('nav', {},
           h('a', { href: '#/events', class: here === '#/events' || here.startsWith('#/events/') && here !== '#/events/new' ? 'active' : '' }, 'Sự kiện của tôi'),

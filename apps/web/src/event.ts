@@ -23,7 +23,7 @@ const main = $('main');
 const slug = slugFrom(location.pathname, '/events/');
 
 function notFound(): void {
-  document.title = `${t.event.notFound} — dticket`;
+  document.title = `${t.event.notFound} — DTicket`;
   $('title').textContent = t.event.notFound;
   const err = $('error');
   err.className = 'lead';
@@ -49,7 +49,7 @@ function show(s: Show): HTMLElement {
 }
 
 function render(e: EventDetail): void {
-  document.title = `${e.title} — dticket`;
+  document.title = `${e.title} — DTicket`;
   const cover = $('cover') as HTMLImageElement;
   if (e.coverUrl) {
     if (e.coverSrcset) {
@@ -114,7 +114,7 @@ async function load(): Promise<void> {
     render(r.data);
   } catch (e) {
     if (e instanceof ApiError && e.status === 404) return notFound();
-    document.title = `${t.event.loadFailed} — dticket`;
+    document.title = `${t.event.loadFailed} — DTicket`;
     $('title').textContent = t.event.loadFailed;
     const err = $('error');
     err.textContent = errorMessage(t, e);
