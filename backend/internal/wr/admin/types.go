@@ -51,6 +51,7 @@ type Session struct {
 	CreatedBy            string  `json:"createdBy"`
 	CreatedAt            JSDate  `json:"createdAt"`
 	UpdatedAt            JSDate  `json:"updatedAt"`
+	EventID              *string `json:"eventId"`
 }
 
 // ToSession is toSession.
@@ -62,7 +63,7 @@ func ToSession(r *pg.SessionRow) Session {
 		AdmissionTtlS: r.AdmissionTtlS, RedeemWindowS: r.RedeemWindowS, AutoBrake: r.AutoBrake, HardPause: r.HardPause,
 		HardPauseClearedAt: jsDatePtr(r.HardPauseClearedAt), RequirePhoneVerified: r.RequirePhoneVerified,
 		TurnstileMode: r.TurnstileMode, MessageVi: r.MessageVi, MessageEn: r.MessageEn, IssuedCeiling: r.IssuedCeiling,
-		CreatedBy: r.CreatedBy, CreatedAt: JSDate(r.CreatedAt), UpdatedAt: JSDate(r.UpdatedAt),
+		CreatedBy: r.CreatedBy, CreatedAt: JSDate(r.CreatedAt), UpdatedAt: JSDate(r.UpdatedAt), EventID: r.EventID,
 	}
 }
 

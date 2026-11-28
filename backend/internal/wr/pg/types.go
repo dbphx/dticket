@@ -36,6 +36,7 @@ type SessionRow struct {
 	CreatedBy            string
 	CreatedAt            time.Time
 	UpdatedAt            time.Time
+	EventID              *string // the event this session sells (backoffice), nil = not tied to one
 }
 
 // TicketRow is waiting_room_ticket without the session id.
@@ -95,6 +96,7 @@ type NewSession struct {
 	TurnstileMode        *string
 	MessageVi            *string
 	MessageEn            *string
+	EventID              *string
 }
 
 // RevokedAdmission is one revoked admission (rv:{jti} lives until ExpiresAt).

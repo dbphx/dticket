@@ -247,6 +247,7 @@ func (s *Service) CreateSession(ctx context.Context, body map[string]any, staffI
 		HoldBudget: v.HoldBudget.ptr(), AdmissionTtlS: v.AdmissionTtlS.ptr(), RedeemWindowS: v.RedeemWindowS.ptr(),
 		AutoBrake: v.AutoBrake.ptr(), RequirePhoneVerified: v.RequirePhoneVerified.ptr(),
 		TurnstileMode: v.TurnstileMode.ptr(), MessageVi: v.MessageVi.ptr(), MessageEn: v.MessageEn.ptr(),
+		EventID: v.EventID.ptr(),
 	}
 	var out *pg.SessionRow
 	err := s.tx(ctx, func(ctx context.Context, c pg.Querier) error {
@@ -282,6 +283,7 @@ func createAudit(v createInput, prequeueAt time.Time, epoch int) map[string]any 
 	putOpt(m, "turnstileMode", v.TurnstileMode, func(s string) any { return s })
 	putOpt(m, "messageVi", v.MessageVi, func(s string) any { return s })
 	putOpt(m, "messageEn", v.MessageEn, func(s string) any { return s })
+	putOpt(m, "eventId", v.EventID, func(s string) any { return s })
 	return m
 }
 

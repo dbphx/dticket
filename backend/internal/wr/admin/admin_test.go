@@ -172,3 +172,23 @@ func TestAdminTextRefusesNulAndInvalidUTF8(t *testing.T) {
 	ok := "IP_FANOUT"
 	require.NoError(t, checkFlagFilter(pg.FlagFilter{Rule: &ok}))
 }
+
+// A session may name the event it sells (backoffice event page); the id is a uuid, stored lower-case.
+func TestCreateSessionEventID(t *testing.T) {
+	ok, is := parseCreate(map[string]any{"opensAt": "2026-12-01T12:00:00.000Z", "eventId": "01A220CB-18A2-734C-9BA4-A5F9D11CA26A"})
+	if len(is) != 0 || !ok.EventID.Set || ok.EventID.Value != "01a220cb-18a2-734c-9ba4-a5f9d11ca26a" {
+		t.Fatalf("valid eventId: %+v %v", ok.EventID, is)
+	}
+	if _, is := parseCreate(map[string]any{"opensAt": "2026-12-01T12:00:00.000Z"}); len(is) != 0 {
+		t.Fatalf("eventId is optional: %v", is)
+	}
+	for _, bad := range []any{"x", 12, nil, "01a220cb-18a2-734c-9ba4-a5f9d11ca26"} {
+		if _, is := parseCreate(map[string]any{"opensAt": "2026-12-01T12:00:00.000Z", "eventId": bad}); len(is) == 0 {
+			t.Fatalf("eventId %v must be refused", bad)
+		}
+	}
+	m := createAudit(ok, ok.OpensAt, 3)
+	if m["eventId"] != "01a220cb-18a2-734c-9ba4-a5f9d11ca26a" {
+		t.Fatalf("audit carries eventId: %v", m)
+	}
+}

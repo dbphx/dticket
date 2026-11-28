@@ -72,14 +72,14 @@ func (r *Repo) q(c Querier) Querier {
 
 const sessionCols = `id, queue_id, epoch, state, prequeue_at, opens_at, closes_at, rate, burst, max_active,
  hold_rate, hold_budget, admission_ttl_s, redeem_window_s, auto_brake, hard_pause, hard_pause_cleared_at,
- require_phone_verified, turnstile_mode, message_vi, message_en, issued_ceiling, created_by, created_at, updated_at`
+ require_phone_verified, turnstile_mode, message_vi, message_en, issued_ceiling, created_by, created_at, updated_at, event_id::text`
 
 func scanSession(row pgx.Row) (*SessionRow, error) {
 	var s SessionRow
 	var state string
 	err := row.Scan(&s.ID, &s.QueueID, &s.Epoch, &state, &s.PrequeueAt, &s.OpensAt, &s.ClosesAt, &s.Rate, &s.Burst, &s.MaxActive,
 		&s.HoldRate, &s.HoldBudget, &s.AdmissionTtlS, &s.RedeemWindowS, &s.AutoBrake, &s.HardPause, &s.HardPauseClearedAt,
-		&s.RequirePhoneVerified, &s.TurnstileMode, &s.MessageVi, &s.MessageEn, &s.IssuedCeiling, &s.CreatedBy, &s.CreatedAt, &s.UpdatedAt)
+		&s.RequirePhoneVerified, &s.TurnstileMode, &s.MessageVi, &s.MessageEn, &s.IssuedCeiling, &s.CreatedBy, &s.CreatedAt, &s.UpdatedAt, &s.EventID)
 	if err != nil {
 		return nil, err
 	}
@@ -180,16 +180,16 @@ func (r *Repo) CreateSession(ctx context.Context, s NewSession, c Querier) (*Ses
 		`INSERT INTO waiting_room_session
          (id, queue_id, epoch, state, prequeue_at, opens_at, closes_at, rate, burst, max_active,
           hold_rate, hold_budget, admission_ttl_s, redeem_window_s, auto_brake, require_phone_verified,
-          turnstile_mode, message_vi, message_en, created_by)
+          turnstile_mode, message_vi, message_en, created_by, event_id)
        SELECT $1, $2, COALESCE(max(epoch), 0) + 1, 'SCHEDULED', $3, $4, $5, $6, $7, $8,
           COALESCE($9, 150), COALESCE($10, 6), COALESCE($11, 900), COALESCE($12, 600), COALESCE($13, true),
-          COALESCE($14, true), COALESCE($15, 'managed'), $16, $17, $18
+          COALESCE($14, true), COALESCE($15, 'managed'), $16, $17, $18, $19::uuid
        FROM waiting_room_session WHERE queue_id = $2
        RETURNING `+sessionCols,
 		uuid.NewString(), qid, s.PrequeueAt, s.OpensAt, s.ClosesAt, s.Rate,
 		s.Burst, s.MaxActive, s.HoldRate, s.HoldBudget, s.AdmissionTtlS,
 		s.RedeemWindowS, s.AutoBrake, s.RequirePhoneVerified, s.TurnstileMode,
-		s.MessageVi, s.MessageEn, s.CreatedBy))
+		s.MessageVi, s.MessageEn, s.CreatedBy, s.EventID))
 }
 
 // UpdateSessionState is a CAS: it moves the session to state only while its PG state is one of from.

@@ -352,7 +352,10 @@ func optTurnstile(is *issues, body map[string]any, key string) opt[string] {
 // ---------- createSchema ----------
 
 var createKeys = []string{"opensAt", "prequeueAt", "closesAt", "rate", "burst", "maxActive", "holdRate", "holdBudget",
-	"admissionTtlS", "redeemWindowS", "autoBrake", "requirePhoneVerified", "turnstileMode", "messageVi", "messageEn"}
+	"admissionTtlS", "redeemWindowS", "autoBrake", "requirePhoneVerified", "turnstileMode", "messageVi", "messageEn", "eventId"}
+
+// eventIDRe: a session's eventId is a uuid (any version; lower-cased when stored).
+var eventIDRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
 // createInput is z.output<typeof createSchema>.
 type createInput struct {
@@ -371,6 +374,7 @@ type createInput struct {
 	TurnstileMode        opt[string]
 	MessageVi            opt[string]
 	MessageEn            opt[string]
+	EventID              opt[string] // a uuid: the event this session sells
 }
 
 func parseCreate(body map[string]any) (createInput, issues) {
@@ -401,6 +405,14 @@ func parseCreate(body map[string]any) (createInput, issues) {
 	in.TurnstileMode = optTurnstile(&is, body, "turnstileMode")
 	in.MessageVi = optMessage(&is, body, "messageVi")
 	in.MessageEn = optMessage(&is, body, "messageEn")
+	if v, present := field(body, "eventId"); present {
+		s, ok := v.(string)
+		if !ok || !eventIDRe.MatchString(s) {
+			is.add("eventId", "Invalid uuid")
+		} else {
+			in.EventID = opt[string]{Set: true, Value: strings.ToLower(s)}
+		}
+	}
 	strictKeys(&is, body, createKeys)
 	return in, is
 }
