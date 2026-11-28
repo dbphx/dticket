@@ -398,7 +398,7 @@ Lỗi theo spec nền §6. Mọi endpoint trừ `/status` và `jwks` cần đăn
 
 ### 7.1 `GET /wr/v1/status` (công khai)
 
-Query (2026-11-28): `q=<qid>` hỏi thẳng một hàng, hoặc `event=<uuid>` hỏi hàng đang phục vụ sự kiện đó (theo Resolve, §3); body trả `qid` cho biết client phải dùng `q` nào ở các lần gọi sau. Gửi cả `q` và `event` → `400 WR_QUEUE_INVALID`. Khoá cache nginx/CDN: `$scheme$uri?q=$arg_q&event=$arg_event`.
+Query (2026-11-28): `q=<qid>` hỏi thẳng một hàng, hoặc `event=<uuid>` hỏi hàng đang phục vụ sự kiện đó (theo Resolve, §3); body trả `qid` cho biết client phải dùng `q` nào ở các lần gọi sau. Gửi cả `q` và `event` → `400 WR_QUEUE_INVALID`. Khoá cache nginx/CDN: `$scheme$uri?q=$arg_q&event=$arg_event`. `$arg_*` khớp tên không phân biệt hoa thường và không giải mã giá trị, nên server chỉ trả 200 cho đúng một dạng query: rỗng, `q=<qid>`, hoặc `event=<uuid chữ thường>` (không tham số khác, không %-encoding, không lặp); mọi dạng khác `400 WR_QUEUE_INVALID` với `Cache-Control: no-store` (không vào cache).
 
 Header: `Cache-Control: public, s-maxage=1, stale-while-revalidate=2, stale-if-error=300`. Origin Shield bật.
 

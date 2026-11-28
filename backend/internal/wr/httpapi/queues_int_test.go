@@ -162,10 +162,17 @@ func TestStatusByEvent(t *testing.T) {
 		body := `{"v":1,"qid":"` + ev + `","state":"ACTIVE"}`
 		require.NoError(t, e.rdb.Set(bg, core.NewKeys(ev).Status, body, 0).Err())
 		a := e.makeApp(t, nil)
-		r := a.do("GET", "/wr/v1/status?event="+strings.ToUpper(ev), nil, nil)
+		r := a.do("GET", "/wr/v1/status?event="+ev, nil, nil)
 		require.Equal(t, 200, r.code, string(r.body))
 		require.Equal(t, body, string(r.body))
 		require.Equal(t, StatusCacheControl, r.header.Get("Cache-Control"))
+		// any other spelling of the same query is refused, never cached (the edge key ignores name case)
+		for _, raw := range []string{"event=" + strings.ToUpper(ev), "EVENT=" + ev, "%65vent=" + ev, "Q=" + ev} {
+			r = a.do("GET", "/wr/v1/status?"+raw, nil, nil)
+			require.Equal(t, 400, r.code, raw+" "+string(r.body))
+			require.Equal(t, "WR_QUEUE_INVALID", r.errCode(t))
+			require.Equal(t, "no-store", r.header.Get("Cache-Control"), raw)
+		}
 		// q=E serves the same queue
 		r = a.do("GET", "/wr/v1/status?q="+ev, nil, nil)
 		require.Equal(t, 200, r.code, string(r.body))
@@ -223,7 +230,8 @@ func TestQueueInvalid(t *testing.T) {
 			require.Equal(t, "WR_QUEUE_INVALID", r.errCode(t))
 		}
 	}
-	for _, q := range []string{"event=nope", "event=main", "event=&x=1", "event=" + uuid.NewString() + "&q=main"} {
+	for _, q := range []string{"event=nope", "event=main", "event=&x=1", "event=" + uuid.NewString() + "&q=main",
+		"%71=main", "q=%6dain", "Q=main", "q=main&x=1", "x=1", "event=" + uuid.NewString() + "&x=1"} {
 		r := a.do("GET", "/wr/v1/status?"+q, nil, nil)
 		require.Equal(t, 400, r.code, q+" "+string(r.body))
 		require.Equal(t, "WR_QUEUE_INVALID", r.errCode(t))

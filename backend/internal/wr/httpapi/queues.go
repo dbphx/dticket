@@ -183,6 +183,11 @@ func (s *Server) queueOf(ctx context.Context, r *http.Request) (*queueBundle, er
 	if err != nil {
 		return nil, err
 	}
+	return s.queueFor(ctx, qid)
+}
+
+// queueFor is queueOf for a parsed qid ("" = the default queue).
+func (s *Server) queueFor(ctx context.Context, qid string) (*queueBundle, error) {
 	if qid == "" || qid == s.d.Qid {
 		return s.queues.main, nil
 	}
@@ -196,16 +201,24 @@ func (s *Server) queueOf(ctx context.Context, r *http.Request) (*queueBundle, er
 	return s.queues.get(qid), nil
 }
 
-// eventOf reads `event` for /status: "" = absent. An event id is a uuid (any case; lower-cased).
-func eventOf(r *http.Request) (string, error) {
-	vs, ok := r.URL.Query()["event"]
-	if !ok {
-		return "", nil
+// statusQuery reads /status's query from the raw string, not URL.Query(): the edge caches /status under
+// $arg_q/$arg_event, whose names match in any case and whose values are not decoded, so a 200 is answered
+// only for the one canonical spelling of each key — "" (main), `q=<qid>` or `event=<lower-case uuid>`, no
+// other parameter, no %-encoding, no duplicate. Anything else is WR_QUEUE_INVALID (no-store, never cached).
+func statusQuery(raw string) (q, event string, err error) {
+	switch {
+	case raw == "":
+		return "", "", nil
+	case strings.HasPrefix(raw, "q="):
+		if v := raw[len("q="):]; core.ValidQid(v) {
+			return v, "", nil
+		}
+	case strings.HasPrefix(raw, "event="):
+		if v := raw[len("event="):]; v != core.MainQid && core.ValidQid(v) {
+			return "", v, nil
+		}
 	}
-	if len(vs) != 1 || !uuidRe.MatchString(vs[0]) {
-		return "", queueInvalid()
-	}
-	return strings.ToLower(vs[0]), nil
+	return "", "", queueInvalid()
 }
 
 // resolve is Resolve(event) answered from the snapshot (pg.Repo.ResolveQueue's rule): the event's queue

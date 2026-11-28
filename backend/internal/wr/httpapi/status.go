@@ -125,14 +125,15 @@ func (s *Server) getStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 // statusBody: `q` names the queue; `event` (never with `q`) resolves it: that queue's status while it is
-// live, else the OFF body of main. The body's qid tells the page which `q` to use.
+// live, else the OFF body of main. The body's qid tells the page which `q` to use. The query must be
+// canonical (statusQuery): the edge cache key depends on it.
 func (s *Server) statusBody(ctx context.Context, r *http.Request) ([]byte, error) {
-	event, err := eventOf(r)
+	q, event, err := statusQuery(r.URL.RawQuery)
 	if err != nil {
 		return nil, err
 	}
 	if event == "" {
-		b, err := s.queueOf(ctx, r)
+		b, err := s.queueFor(ctx, q)
 		if err != nil {
 			return nil, err
 		}
@@ -140,9 +141,6 @@ func (s *Server) statusBody(ctx context.Context, r *http.Request) ([]byte, error
 			return json.Marshal(controller.BuildOffStatus(nowMs(), core.MainQid))
 		}
 		return b.status.Body(ctx)
-	}
-	if _, both := r.URL.Query()["q"]; both {
-		return nil, queueInvalid()
 	}
 	now := nowMs()
 	res := s.queues.resolve(ctx, event, now)
