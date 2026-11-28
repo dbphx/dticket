@@ -86,17 +86,22 @@ type ColumnValue struct {
 }
 
 // SessionFilter narrows ListSessionsFiltered; nil EventID = every queue.
-type SessionFilter struct{ EventID *string }
+// SessionFilter: nil fields match every session.
+type SessionFilter struct{ EventID, QueueID *string }
 
 // ListSessionsFiltered lists sessions across all queues, newest first.
 func (r *Repo) ListSessionsFiltered(ctx context.Context, f SessionFilter, limit int) ([]*SessionRow, error) {
-	var ev any
+	var ev, qid any
 	if f.EventID != nil {
 		ev = *f.EventID
 	}
+	if f.QueueID != nil {
+		qid = *f.QueueID
+	}
 	rows, err := r.pool.Query(ctx,
 		`SELECT `+sessionCols+` FROM waiting_room_session WHERE ($1::uuid IS NULL OR event_id = $1::uuid)
-       ORDER BY created_at DESC, epoch DESC LIMIT $2`, ev, limit)
+       AND ($3::text IS NULL OR queue_id = $3::text)
+       ORDER BY created_at DESC, epoch DESC LIMIT $2`, ev, limit, qid)
 	if err != nil {
 		return nil, err
 	}

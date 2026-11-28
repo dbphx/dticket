@@ -132,16 +132,39 @@ export interface WrHooks {
   confirm: (msg: string) => boolean;
 }
 
-export interface WrViewData { sessions: WrSession[]; error: string | null }
+/** mainLive: the main queue's live session (null: none, or unknown); the tab warns before taking buyers off it. */
+export interface WrViewData { sessions: WrSession[]; error: string | null; mainLive?: WrSession | null }
 
-/** The sessions of this event (the server filters by `?eventId=`). */
+/** The sessions of this event (the server filters by `?eventId=`), and the main queue's live one. */
 export async function loadSessions(api: AdminApi, eventId: string): Promise<WrViewData> {
+  const main = api.call<{ sessions: WrSession[] }>('GET', `${WR_BASE}?queueId=main`)
+    .then((r) => liveSession(r.sessions ?? []), () => null); // unknown: no warning, the tab still works
   try {
     const r = await api.call<{ sessions: WrSession[] }>('GET', `${WR_BASE}?eventId=${encodeURIComponent(eventId)}`);
-    return { sessions: r.sessions ?? [], error: null };
+    return { sessions: r.sessions ?? [], error: null, mainLive: await main };
   } catch (e) {
+    await main;
     return { sessions: [], error: wrError(e) };
   }
+}
+
+export const MAIN_LIVE_WARNING = 'Phòng chờ chung đang chạy. Khi hàng chờ riêng của sự kiện này mở, khách của sự kiện này '
+  + 'đã vào trang mua vé qua phòng chờ chung sẽ phải xếp hàng lại trong hàng chờ của sự kiện (đơn đang đặt dở sẽ báo lượt '
+  + 'mua không còn hiệu lực).';
+
+/**
+ * Asks in the page (not window.confirm) before `go`: a warning box before `anchor` with "goLabel" and "Thôi".
+ * Only one at a time; a second ask replaces the first.
+ */
+function askInPage(anchor: HTMLElement, text: string, goLabel: string, go: () => void): void {
+  anchor.parentElement?.querySelector('[data-warn="main-live"]')?.remove();
+  const box = h('div', { class: 'flash flash-warn', role: 'alert', 'data-warn': 'main-live' },
+    h('p', {}, text),
+    h('div', { class: 'row' },
+      h('button', { type: 'button', 'data-warn-go': true, onclick: () => { box.remove(); go(); } }, goLabel),
+      h('button', { type: 'button', class: 'secondary', 'data-warn-cancel': true, onclick: () => box.remove() }, 'Thôi')));
+  anchor.before(box);
+  box.querySelector<HTMLButtonElement>('[data-warn-cancel]')?.focus();
 }
 
 /** One live-number tile. */
@@ -187,7 +210,7 @@ export function waitingRoomTab(api: AdminApi, ev: { id: string; title: string; s
   wrap.append(intro);
 
   if (current) {
-    wrap.append(sessionCard(api, current, hooks, (el) => {
+    wrap.append(sessionCard(api, current, hooks, data.mainLive ?? null, (el) => {
       let shown = false;
       const poll = async () => {
         if (el.isConnected) shown = true;
@@ -204,7 +227,7 @@ export function waitingRoomTab(api: AdminApi, ev: { id: string; title: string; s
       timer = setInterval(() => void poll(), 2000);
     }));
   } else {
-    wrap.append(createForm(api, ev, hooks));
+    wrap.append(createForm(api, ev, hooks, data.mainLive ?? null));
   }
 
   const past = mine.filter((s) => s.state === 'ENDED');
@@ -216,7 +239,8 @@ export function waitingRoomTab(api: AdminApi, ev: { id: string; title: string; s
   return { el: wrap, stop };
 }
 
-function createForm(api: AdminApi, ev: { id: string; saleOpensAt: string | null }, hooks: WrHooks): HTMLElement {
+function createForm(api: AdminApi, ev: { id: string; saleOpensAt: string | null }, hooks: WrHooks,
+  mainLive: WrSession | null): HTMLElement {
   const opens = h('input', { name: 'opensAt', type: 'datetime-local', required: true, value: toVnInput(ev.saleOpensAt) });
   const pre = h('input', { name: 'prequeueMin', type: 'number', min: 0, max: 1440, value: 15 });
   const rate = h('input', { name: 'rate', type: 'number', min: 1, max: 2000, value: 70 });
@@ -238,20 +262,30 @@ function createForm(api: AdminApi, ev: { id: string; saleOpensAt: string | null 
     const r = createBody({ opensAt: opens.value, prequeueMin: pre.value, rate: rate.value, maxActive: maxActive.value,
       ttlMin: ttl.value, message: msg.value }, ev.id);
     if ('error' in r) { hooks.err(r.error); return; }
-    try {
-      await api.call('POST', WR_BASE, r.body);
-      hooks.ok('Đã tạo phiên phòng chờ.');
-      hooks.reload();
-    } catch (err) {
-      hooks.err(wrError(err));
-    }
+    const create = async () => {
+      try {
+        await api.call('POST', WR_BASE, r.body);
+        hooks.ok('Đã tạo phiên phòng chờ.');
+        hooks.reload();
+      } catch (err) {
+        hooks.err(wrError(err));
+      }
+    };
+    if (mainLive) askInPage(form, MAIN_LIVE_WARNING, 'Vẫn tạo phiên', () => void create());
+    else await create();
   });
   return form;
 }
 
-function sessionCard(api: AdminApi, s: WrSession, hooks: WrHooks, startLive: (box: HTMLElement) => void): HTMLElement {
+function sessionCard(api: AdminApi, s: WrSession, hooks: WrHooks, mainLive: WrSession | null,
+  startLive: (box: HTMLElement) => void): HTMLElement {
   const liveBox = h('div', { class: 'live-box', 'aria-live': 'polite' }, h('p', { class: 'muted small' }, 'Đang tải số liệu…'));
-  const act = async (a: WrAction, btn: HTMLButtonElement) => {
+  const act = async (a: WrAction, btn: HTMLButtonElement, warned = false) => {
+    // opening the pre-queue is when the event's queue takes its buyers off main
+    if (a.action === 'open-prequeue' && mainLive && !warned) {
+      askInPage(card, MAIN_LIVE_WARNING, a.label, () => void act(a, btn, true));
+      return;
+    }
     if (a.confirm && !hooks.confirm(a.confirm)) return;
     btn.disabled = true;
     try {

@@ -92,9 +92,20 @@ describe('waiting room: numbers and errors', () => {
 describe('waiting room: loading', () => {
   it("asks the server for this event's sessions only", async () => {
     const calls: string[] = [];
-    const api = { call: async (m: string, p: string) => { calls.push(`${m} ${p}`); return { sessions: [sess({ id: 'x', eventId: 'e 1' })] }; } };
+    const main = [sess({ id: 'm0', epoch: 1 }), sess({ id: 'm1', epoch: 2, state: 'ACTIVE' })];
+    const api = { call: async (m: string, p: string) => {
+      calls.push(`${m} ${p}`);
+      return { sessions: p.endsWith('queueId=main') ? main : [sess({ id: 'x', eventId: 'e 1' })] };
+    } };
     const r = await loadSessions(api as unknown as AdminApi, 'e 1');
-    expect(calls).toEqual(['GET /admin/v1/waiting-room/sessions?eventId=e%201']);
-    expect(r).toEqual({ sessions: [sess({ id: 'x', eventId: 'e 1' })], error: null });
+    expect(calls.sort()).toEqual(['GET /admin/v1/waiting-room/sessions?eventId=e%201', 'GET /admin/v1/waiting-room/sessions?queueId=main']);
+    expect(r).toEqual({ sessions: [sess({ id: 'x', eventId: 'e 1' })], error: null, mainLive: main[1] });
+  });
+  it('main unreadable: no main session known (the tab still works)', async () => {
+    const api = { call: async (_m: string, p: string) => {
+      if (p.endsWith('queueId=main')) throw new ApiError(503, 'WR_RECOVERING');
+      return { sessions: [] };
+    } };
+    expect(await loadSessions(api as unknown as AdminApi, 'e1')).toEqual({ sessions: [], error: null, mainLive: null });
   });
 });

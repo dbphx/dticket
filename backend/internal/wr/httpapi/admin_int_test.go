@@ -242,6 +242,14 @@ func TestAdmin(t *testing.T) {
 		require.Equal(t, []string{sid(sa)}, ids)
 		require.Len(t, a.api("GET", adminBase, nil).json(t)["sessions"], 3)
 		require.Equal(t, 400, a.api("GET", adminBase+"?eventId=nope", nil).code)
+		// ?queueId=main: main's sessions only (the admin warns before an event session while main is live)
+		ids = nil
+		for _, x := range a.api("GET", adminBase+"?queueId=main", nil).json(t)["sessions"].([]any) {
+			ids = append(ids, x.(map[string]any)["id"].(string))
+		}
+		require.Equal(t, []string{sid(sm)}, ids)
+		require.Len(t, a.api("GET", adminBase+"?queueId="+eb, nil).json(t)["sessions"], 1)
+		require.Equal(t, 400, a.api("GET", adminBase+"?queueId=MAIN", nil).code)
 	})
 
 	run("Review#3: editing opensAt/prequeueAt after PREQUEUE → 409", func(t *testing.T, a *app) {

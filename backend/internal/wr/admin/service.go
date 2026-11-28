@@ -224,7 +224,8 @@ func (s *Service) lockSession(ctx context.Context, c pg.Querier, id string) (*pg
 
 // ListSessions lists every queue's sessions newest first; eventID "" = all, else only that event's
 // (a lower- or upper-case uuid, else 400).
-func (s *Service) ListSessions(ctx context.Context, eventID string) ([]Session, error) {
+// ListSessions: eventID / queueID "" = any. queueID is a queue id as stored ("main" or a lower-case uuid).
+func (s *Service) ListSessions(ctx context.Context, eventID, queueID string) ([]Session, error) {
 	var f pg.SessionFilter
 	if eventID != "" {
 		if !IsUUID(eventID) {
@@ -232,6 +233,12 @@ func (s *Service) ListSessions(ctx context.Context, eventID string) ([]Session, 
 		}
 		ev := strings.ToLower(eventID)
 		f.EventID = &ev
+	}
+	if queueID != "" {
+		if !core.ValidQid(queueID) {
+			return nil, issuesErr(issues{"queueId: Invalid queue id"})
+		}
+		f.QueueID = &queueID
 	}
 	ctx, cancel := s.pgCtx(ctx)
 	defer cancel()
