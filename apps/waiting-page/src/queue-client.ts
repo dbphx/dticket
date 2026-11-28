@@ -13,6 +13,8 @@ const HELLO_WAIT_MS = 400;
 const MAX_BACKOFF_MS = 10_000;
 /** A follower whose leader asks another status URL (an event page under a main tab) checks its own this often. */
 export const SOURCE_CHECK_MS = 10_000;
+/** refreshStatus() fetches at most once per this gap; calls inside it are coalesced into one at its end. */
+export const REFRESH_GAP_MS = 1_000;
 // TODO(spec 06 §8.1): render the real Turnstile widget and send its token; the dev adapter accepts 'pass'.
 export const MOCK_TURNSTILE_TOKEN = 'pass';
 
@@ -65,6 +67,10 @@ export class QueueClient {
   private mem: { q: string; v: TicketView | null } | null = null;
   private tabs: TabLeader | null = null;
   private refresh: (() => void) | null = null;
+  private refreshAt = Number.NEGATIVE_INFINITY;
+  private refreshTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Asked before pollStatus started: fetch as soon as it does. */
+  private refreshWanted = false;
 
   constructor(private readonly o: QueueClientOpts) {
     this.f = o.fetch ?? ((...a: Parameters<typeof fetch>) => fetch(...a));
@@ -225,7 +231,20 @@ export class QueueClient {
 
   /** Ask the status now (a call said WR_OFF: the OFF view sends the buyer back without waiting for the poll). */
   refreshStatus(): void {
-    this.refresh?.();
+    if (!this.refresh) {
+      this.refreshWanted = true;
+      return;
+    }
+    if (this.refreshTimer) return; // one is already scheduled at the end of the gap
+    const wait = this.refreshAt + REFRESH_GAP_MS - Date.now();
+    const run = () => {
+      this.refreshTimer = null;
+      this.refreshAt = Date.now();
+      this.refresh?.();
+    };
+    // a me() → WR_OFF → status (still live) → me() … chain cannot run faster than once a second
+    if (wait <= 0) run();
+    else this.refreshTimer = setTimeout(run, wait);
   }
 
   private openChannel(name: string): BroadcastChannel {
@@ -387,10 +406,16 @@ export class QueueClient {
     if (this.qid === null) void boot();
     else enter(this.qid);
     this.refresh = () => { if (!stopped) void fetchOnce(); };
+    if (this.refreshWanted) {
+      this.refreshWanted = false;
+      if (this.qid !== null) this.refreshStatus(); // an event page's boot is already fetching
+    }
 
     return () => {
       stopped = true;
       this.refresh = null;
+      if (this.refreshTimer) clearTimeout(this.refreshTimer);
+      this.refreshTimer = null;
       if (helloTimer) clearTimeout(helloTimer);
       if (bootTimer) clearTimeout(bootTimer);
       if (timer) clearTimeout(timer);

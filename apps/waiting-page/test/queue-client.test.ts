@@ -619,5 +619,32 @@ describe('QueueClient per-event queues', () => {
     expect(urls.at(-1)).toBe('GET /wr/v1/status');
     stop();
   });
+
+  it('fix round 2: 5 rapid WR_OFF refreshes cause at most 2 status requests within 1.5 s', async () => {
+    const { f, urls } = origin(() => 'main');
+    const c = new QueueClient({ base: '', accessToken: async () => 'tok', storage: new MemStorage(), openChannel: channels().open, fetch: f as unknown as typeof fetch, subject: () => 'c1' });
+    const stop = c.pollStatus(() => {});
+    await vi.advanceTimersByTimeAsync(3_500); // leader; its next poll is ≥ 2.7 s away
+    const count = urls.length;
+    for (let i = 0; i < 5; i++) {
+      c.refreshStatus();
+      await vi.advanceTimersByTimeAsync(100);
+    }
+    await vi.advanceTimersByTimeAsync(1_000); // 1.5 s since the first
+    expect(urls.length - count).toBeGreaterThanOrEqual(1);
+    expect(urls.length - count).toBeLessThanOrEqual(2);
+    stop();
+  });
+
+  it('fix round 2: refreshStatus() before polling starts fetches as soon as it does', async () => {
+    const { f, urls } = origin(() => 'main');
+    const c = new QueueClient({ base: '', accessToken: async () => 'tok', storage: new MemStorage(), openChannel: channels().open, fetch: f as unknown as typeof fetch, subject: () => 'c1' });
+    c.refreshStatus();
+    expect(urls).toEqual([]);
+    const stop = c.pollStatus(() => {});
+    await vi.advanceTimersByTimeAsync(10); // well before the 400 ms hello timeout
+    expect(urls).toEqual(['GET /wr/v1/status']);
+    stop();
+  });
 });
 
