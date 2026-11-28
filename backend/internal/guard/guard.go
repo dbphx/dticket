@@ -20,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/dticket/backend/internal/api"
 	"github.com/dticket/backend/internal/wr/core"
 )
 
@@ -170,7 +171,8 @@ func (g *Guard) partsOf(qid string) *queueParts {
 	return p
 }
 
-// Check returns nil when the request may create a hold, else a *core.WrError. customerID is the
+// Check returns nil when the request may create a hold, else a *core.WrError, or ErrBodyTooLarge (the
+// order body is over idempotency.MaxBodyBytes; Middleware answers 413 PAYLOAD_TOO_LARGE). customerID is the
 // authenticated buyer (identity token sub).
 func (g *Guard) Check(ctx context.Context, r *http.Request, customerID string) error {
 	_, err := g.CheckAdmission(ctx, r, customerID)
@@ -194,6 +196,9 @@ func (g *Guard) checkVerified(ctx context.Context, r *http.Request, customerID s
 }
 
 func (g *Guard) classify(err error) error {
+	if errors.Is(err, ErrBodyTooLarge) {
+		return err
+	}
 	var we *core.WrError
 	if errors.As(err, &we) {
 		return we
@@ -211,6 +216,9 @@ func (g *Guard) classify(err error) error {
 func (g *Guard) check(ctx context.Context, r *http.Request, customerID string) (VerifiedAdmission, error) {
 	// 0. the order's queue: its show's event queue while live, else main
 	tg, err := g.queues.target(ctx, r)
+	if errors.Is(err, ErrBodyTooLarge) {
+		return VerifiedAdmission{}, err
+	}
 	if err != nil {
 		g.log.Warn("admission guard: cannot resolve the order's queue, answering INVENTORY_BUSY", "err", err.Error())
 		return VerifiedAdmission{}, busy()
@@ -299,7 +307,12 @@ func Middleware(g *Guard, customerID func(*http.Request) string) func(http.Handl
 				next.ServeHTTP(w, r)
 				return
 			}
-			we, ok := err.(*core.WrError) // Check only returns *core.WrError
+			if errors.Is(err, ErrBodyTooLarge) {
+				api.RenderError(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "The request body is too large.",
+					map[string]any{"maxBytes": int64(maxPeekBody)})
+				return
+			}
+			we, ok := err.(*core.WrError) // otherwise Check only returns *core.WrError
 			if !ok {
 				we = busy()
 			}

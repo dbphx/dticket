@@ -7,7 +7,9 @@ package orders
 
 import (
 	"encoding/json"
+	"fmt"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -169,4 +171,44 @@ func TestGuardMainStillWorks(t *testing.T) {
 	r = e.doBody("POST", "/v1/me/orders", `{"showId":`, map[string]string{"Authorization": a.auth,
 		"X-Admission-Token": a.token, "Idempotency-Key": uuid.NewString()})
 	require.Equal(t, 400, r.Code, r.Body.String())
+}
+
+// paddedBody is a valid order for s with > 16 KiB of whitespace inside (decodeStrict accepts it).
+func paddedBody(s seededShow) string {
+	return fmt.Sprintf(`{"showId":%q,%s"items":[{"ticketTypeId":%q,"qty":1}]}`, s.ShowID, strings.Repeat(" ", 17<<10), s.TTID)
+}
+
+func TestGuardPaddedBodyStaysInItsQueue(t *testing.T) {
+	e := startEnv(t)
+	e.reset(t)
+	ev := seedShow(t, e.pool, showOpts{Capacity: 1000})
+	e.seedQueueLive(t, ev.EventID, 3)
+	orders := func(cid string) int {
+		var n int
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT count(*) FROM orders WHERE customer_id = $1`, cid).Scan(&n))
+		return n
+	}
+
+	// E live, main off: a padded body still needs E's admission
+	b := e.buyer(t)
+	r := e.doBody("POST", "/v1/me/orders", paddedBody(ev), map[string]string{"Authorization": b.auth, "Idempotency-Key": uuid.NewString()})
+	require.Equal(t, 403, r.Code, r.Body.String())
+	require.Equal(t, "ADMISSION_REQUIRED", errOf(t, r).Error.Code)
+	require.Equal(t, map[string]any{"queueUrl": eventQueueURL(ev)}, errOf(t, r).Error.Details)
+	require.Zero(t, orders(b.cid))
+
+	// main live too: a main admission does not buy E through a padded body
+	e.seedQueueLive(t, core.MainQid, 3)
+	a := e.admittedIn(t, core.MainQid, 3)
+	r = e.doBody("POST", "/v1/me/orders", paddedBody(ev), map[string]string{"Authorization": a.auth,
+		"X-Admission-Token": a.token, "Idempotency-Key": uuid.NewString()})
+	require.Equal(t, 403, r.Code, r.Body.String())
+	require.Equal(t, "ADMISSION_INVALID", errOf(t, r).Error.Code)
+	require.Zero(t, orders(a.cid))
+
+	// and E's admission buys with the same padded body
+	ea := e.admittedIn(t, ev.EventID, 3)
+	r = e.doBody("POST", "/v1/me/orders", paddedBody(ev), map[string]string{"Authorization": ea.auth,
+		"X-Admission-Token": ea.token, "Idempotency-Key": uuid.NewString()})
+	require.Equal(t, 201, r.Code, r.Body.String())
 }

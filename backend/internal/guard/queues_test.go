@@ -17,22 +17,50 @@ import (
 
 func TestPeekShowID(t *testing.T) {
 	const id = "0CD697CE-A6CF-4109-8730-15893C759195"
+	padded := `{"showId":"` + id + `",` + strings.Repeat(" ", 17<<10) + `"items":[]}`
 	cases := []struct{ body, want string }{
 		{`{"showId":"` + id + `","items":[]}`, strings.ToLower(id)},
+		{padded, strings.ToLower(id)}, // whitespace padding: the guard sees what the handler parses
 		{`{"showId":"nope"}`, ""},
 		{`{"showId":`, ""},
 		{`{}`, ""},
 		{``, ""},
-		{`{"showId":"` + id + `","pad":"` + strings.Repeat("x", maxPeekBody) + `"}`, ""}, // oversized
 	}
 	for _, c := range cases {
 		r := httptest.NewRequest(http.MethodPost, "/v1/me/orders", strings.NewReader(c.body))
-		require.Equal(t, c.want, peekShowID(r), c.body[:min(len(c.body), 40)])
+		got, err := peekShowID(r)
+		require.NoError(t, err)
+		require.Equal(t, c.want, got, c.body[:min(len(c.body), 40)])
 		rest, err := io.ReadAll(r.Body)
 		require.NoError(t, err)
 		require.Equal(t, c.body, string(rest), "the handler reads the body unchanged")
 	}
-	require.Equal(t, "", peekShowID(httptest.NewRequest(http.MethodPost, "/v1/me/orders", nil)))
+	got, err := peekShowID(httptest.NewRequest(http.MethodPost, "/v1/me/orders", nil))
+	require.NoError(t, err)
+	require.Equal(t, "", got)
+
+	// over the idempotency limit → ErrBodyTooLarge, never "" (a fallback to main)
+	huge := `{"showId":"` + id + `",` + strings.Repeat(" ", maxPeekBody) + `"items":[]}`
+	_, err = peekShowID(httptest.NewRequest(http.MethodPost, "/v1/me/orders", strings.NewReader(huge)))
+	require.ErrorIs(t, err, ErrBodyTooLarge)
+	// a MaxBytesReader an outer middleware put on the body counts as too large too
+	r := httptest.NewRequest(http.MethodPost, "/v1/me/orders", strings.NewReader(padded))
+	r.Body = http.MaxBytesReader(httptest.NewRecorder(), r.Body, 100)
+	_, err = peekShowID(r)
+	require.ErrorIs(t, err, ErrBodyTooLarge)
+}
+
+func TestMiddlewareBodyTooLarge(t *testing.T) {
+	g := New(Deps{JwksURL: "http://127.0.0.1:1/jwks"})
+	h := Middleware(g, func(*http.Request) string { return "c" })(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Fatal("next must not run")
+	}))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/me/orders",
+		strings.NewReader(`{"showId":"x",`+strings.Repeat(" ", maxPeekBody)+`}`)))
+	require.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+	require.JSONEq(t, `{"error":{"code":"PAYLOAD_TOO_LARGE","message":"The request body is too large.","details":{"maxBytes":1048576}}}`,
+		rec.Body.String())
 }
 
 func TestTTLCache(t *testing.T) {
@@ -73,6 +101,30 @@ func TestTTLCache(t *testing.T) {
 	_, err = c.get(ctx, "never", load("N"))
 	require.Error(t, err)
 	fail = false
+
+	// a stale value is served only while it is at most maxStale old, then the error (fail closed)
+	now = now.Add(maxStale)
+	fail = true
+	_, err = c.get(ctx, "a", load("A4"))
+	require.Error(t, err)
+	fail = false
+
+	// a per-value TTL: a negative result is fresh for a shorter time
+	n := newTTLCache[string](30*time.Second, 10, clock).withTTL(func(v string) time.Duration {
+		if v == "" {
+			return time.Second
+		}
+		return 30 * time.Second
+	})
+	_, _ = n.get(ctx, "neg", load(""))
+	_, _ = n.get(ctx, "pos", load("P"))
+	now = now.Add(2 * time.Second)
+	before := loads.Load()
+	v, _ = n.get(ctx, "neg", load("now known"))
+	require.Equal(t, "now known", v, "the negative entry expired after 1 s")
+	v, _ = n.get(ctx, "pos", load("P2"))
+	require.Equal(t, "P", v, "the positive entry is still fresh")
+	require.Equal(t, before+1, loads.Load())
 
 	// bounded: arbitrary keys never grow it past max
 	for i := range 50 {

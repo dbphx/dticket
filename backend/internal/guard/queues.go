@@ -19,22 +19,36 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/dticket/backend/internal/idempotency"
 	"github.com/dticket/backend/internal/wr/core"
 	wrpg "github.com/dticket/backend/internal/wr/pg"
 )
 
 const (
-	// maxPeekBody: the guard reads at most this much of the order body for its showId.
-	maxPeekBody = 16 << 10
+	// maxPeekBody: the guard reads the whole order body the handler may parse (the idempotency
+	// middleware's limit, which already buffered it), so the guard and the handler see the same showId.
+	maxPeekBody = idempotency.MaxBodyBytes
 	// maxQueueCacheEntries bounds the show → event and event → queue caches each.
 	maxQueueCacheEntries = 10_000
+	// unknownShowCache: "no such show" is cached this long only (a show created just now is found soon).
+	unknownShowCache = time.Second
+	// maxStale: a failed load serves the key's last value only while it is at most this old.
+	maxStale = 30 * time.Second
 )
 
+// ErrBodyTooLarge: the order body is over maxPeekBody. Never a fallback to main: Middleware answers
+// 413 PAYLOAD_TOO_LARGE (the idempotency middleware's code and shape).
+var ErrBodyTooLarge = errors.New("order body too large")
+
+// errBodyUnreadable: reading the order body failed (the guard answers INVENTORY_BUSY).
+var errBodyUnreadable = errors.New("order body unreadable")
+
 // peekShowID returns the order body's showId (canonical lower-case uuid), "" when the body is absent,
-// over maxPeekBody, not JSON, or has no uuid showId. r.Body is restored so the handler reads it unchanged.
-func peekShowID(r *http.Request) string {
+// not JSON, or has no uuid showId (the handler then rejects it). A body over maxPeekBody →
+// ErrBodyTooLarge; a read failure → errBodyUnreadable. r.Body is restored so the handler reads it unchanged.
+func peekShowID(r *http.Request) (string, error) {
 	if r.Body == nil || r.Body == http.NoBody {
-		return ""
+		return "", nil
 	}
 	orig := r.Body
 	buf, err := io.ReadAll(io.LimitReader(orig, maxPeekBody+1))
@@ -42,20 +56,23 @@ func peekShowID(r *http.Request) string {
 		io.Reader
 		io.Closer
 	}{io.MultiReader(bytes.NewReader(buf), orig), orig}
-	if err != nil || len(buf) > maxPeekBody {
-		return ""
+	if mbe := (*http.MaxBytesError)(nil); errors.As(err, &mbe) || len(buf) > maxPeekBody {
+		return "", ErrBodyTooLarge
+	}
+	if err != nil {
+		return "", errBodyUnreadable
 	}
 	var v struct {
 		ShowID string `json:"showId"`
 	}
 	if json.Unmarshal(buf, &v) != nil {
-		return ""
+		return "", nil
 	}
 	id, err := uuid.Parse(v.ShowID)
 	if err != nil {
-		return ""
+		return "", nil
 	}
-	return id.String()
+	return id.String(), nil
 }
 
 // showEvent is a show's event ("" = unknown show).
@@ -77,14 +94,22 @@ type queueResolver struct {
 
 func newQueueResolver(pool *pgxpool.Pool, fallback string, now func() time.Time, showTTL, queueTTL time.Duration) *queueResolver {
 	return &queueResolver{pool: pool, repo: wrpg.NewRepo(pool), fallback: fallback,
-		shows:  newTTLCache[showEvent](showTTL, maxQueueCacheEntries, now),
+		shows: newTTLCache[showEvent](showTTL, maxQueueCacheEntries, now).withTTL(func(s showEvent) time.Duration {
+			if s.EventID == "" {
+				return min(unknownShowCache, showTTL)
+			}
+			return showTTL
+		}),
 		queues: newTTLCache[string](queueTTL, maxQueueCacheEntries, now)}
 }
 
 // target: no readable showId → the fallback queue (main), as before per-event queues. Errors only when PG
 // fails with nothing cached for the key (the caller answers INVENTORY_BUSY).
 func (q *queueResolver) target(ctx context.Context, r *http.Request) (target, error) {
-	showID := peekShowID(r)
+	showID, err := peekShowID(r)
+	if err != nil {
+		return target{}, err
+	}
 	if showID == "" || q.pool == nil {
 		return target{qid: q.fallback}, nil
 	}
@@ -93,7 +118,7 @@ func (q *queueResolver) target(ctx context.Context, r *http.Request) (target, er
 		err := q.pool.QueryRow(ctx, `SELECT s.event_id::text, e.slug FROM show s JOIN event e ON e.id = s.event_id
 			WHERE s.id = $1`, showID).Scan(&s.EventID, &s.Slug)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return showEvent{}, nil // cached too: an unknown show is answered from the cache like a known one
+			return showEvent{}, nil // cached too (unknownShowCache): a burst of unknown shows costs one read each
 		}
 		return s, err
 	})
@@ -119,11 +144,13 @@ func (q *queueResolver) target(ctx context.Context, r *http.Request) (target, er
 // ---------- bounded TTL cache ----------
 
 // ttlCache: an LRU of at most max entries, each fresh for ttl. A cold key is loaded once for all its
-// concurrent callers; a failed load serves the last value of the key (however old) when there is one.
+// concurrent callers; a failed load serves the last value of the key while it is at most maxStale old,
+// else returns the error (the guard fails closed).
 type ttlCache[V any] struct {
-	ttl time.Duration
-	max int
-	now func() time.Time
+	ttl    time.Duration
+	ttlFor func(V) time.Duration // per value; nil = ttl
+	max    int
+	now    func() time.Time
 
 	mu      sync.Mutex
 	ll      *list.List
@@ -135,6 +162,7 @@ type ttlEntry[V any] struct {
 	key string
 	v   V
 	at  time.Time
+	ttl time.Duration
 }
 
 func newTTLCache[V any](ttl time.Duration, max int, now func() time.Time) *ttlCache[V] {
@@ -142,11 +170,17 @@ func newTTLCache[V any](ttl time.Duration, max int, now func() time.Time) *ttlCa
 		flights: map[string]*call[V]{}}
 }
 
+// withTTL sets a per-value freshness (e.g. shorter for a negative result).
+func (c *ttlCache[V]) withTTL(f func(V) time.Duration) *ttlCache[V] {
+	c.ttlFor = f
+	return c
+}
+
 func (c *ttlCache[V]) get(ctx context.Context, key string, load func(context.Context) (V, error)) (V, error) {
 	now := c.now()
 	c.mu.Lock()
 	if el, ok := c.items[key]; ok {
-		if e := el.Value.(*ttlEntry[V]); now.Sub(e.at) < c.ttl {
+		if e := el.Value.(*ttlEntry[V]); now.Sub(e.at) < e.ttl {
 			c.ll.MoveToFront(el)
 			c.mu.Unlock()
 			return e.v, nil
@@ -164,7 +198,9 @@ func (c *ttlCache[V]) get(ctx context.Context, key string, load func(context.Con
 			if err == nil {
 				c.put(key, v, now)
 			} else if el, ok := c.items[key]; ok {
-				v, err = el.Value.(*ttlEntry[V]).v, nil // stale beats nothing
+				if e := el.Value.(*ttlEntry[V]); now.Sub(e.at) <= maxStale {
+					v, err = e.v, nil // a recent stale value beats nothing
+				}
 			}
 			delete(c.flights, key)
 			c.mu.Unlock()
@@ -177,13 +213,17 @@ func (c *ttlCache[V]) get(ctx context.Context, key string, load func(context.Con
 
 // put: caller holds mu.
 func (c *ttlCache[V]) put(key string, v V, at time.Time) {
+	ttl := c.ttl
+	if c.ttlFor != nil {
+		ttl = c.ttlFor(v)
+	}
 	if el, ok := c.items[key]; ok {
 		e := el.Value.(*ttlEntry[V])
-		e.v, e.at = v, at
+		e.v, e.at, e.ttl = v, at, ttl
 		c.ll.MoveToFront(el)
 		return
 	}
-	c.items[key] = c.ll.PushFront(&ttlEntry[V]{key: key, v: v, at: at})
+	c.items[key] = c.ll.PushFront(&ttlEntry[V]{key: key, v: v, at: at, ttl: ttl})
 	for c.ll.Len() > c.max {
 		old := c.ll.Back()
 		c.ll.Remove(old)
