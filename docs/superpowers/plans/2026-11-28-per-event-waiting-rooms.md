@@ -135,3 +135,18 @@
 ### Task 9: Spec and system docs
 
 - [ ] Update `docs/superpowers/specs/dticket/06-waiting-room.md` (§3, §4.1, §5.3, §7, §7.9: queues per event, Resolve, `q`/`event` params, guard), `docs/system/modules.md`, `flows.md`; commit `GO-API-54 docs`.
+
+### Task 10: Give the place back — leaving the checkout frees it for the next buyer
+
+Why: with maxActive reached the controller calls nobody (§6.3 `ZCARD active ≥ maxActive × 0.9 → step 0`); a buyer who cancels and goes home kept the place until the admission expired (15 min default), so the next numbers waited for nothing.
+
+**Files:**
+- Create: `backend/internal/wr/store/lua/release_admission.lua`, route in `backend/internal/wr/httpapi/queue_routes.go` + `queue_service.go`
+- Modify: `apps/web/src/checkout.ts`, `apps/web/src/admission.ts`, `apps/web/checkout.html`, `apps/web/src/i18n.ts`
+- Test: `backend/internal/wr/httpapi/release_int_test.go`, `backend/internal/guard/*_int_test.go`, `apps/web/test/*`, `apps/web/e2e/buy-flow.spec.ts`
+
+**Interfaces:**
+- `POST /wr/v1/release?q=<qid>` (buyer auth, same gate as `me`): when the caller's entry is ADMITTED, atomically ZREM its jti from `active`, set `rv:{jti}` until the admission's exp (and the PG revocation row, reason `RELEASED`), mark the entry `USED_UP` (a later join gives a new number at the back). `204`; idempotent (`204` again when nothing to release).
+- Web: the admission is no longer thrown away when an order is created (the guard's holdBudget lets the same admission order again after a cancel). While the tab holds an admission and has no paid order, "Rời khỏi trang mua vé" (button) and the site's own links (logo, Sự kiện, Về danh sách sự kiện) ask: "Rời trang mua vé? Bạn sẽ mất lượt mua và người tiếp theo trong hàng chờ sẽ được vào." → on confirm: release, clear the admission, go. Cancel keeps the buyer on the page.
+
+- [ ] Steps: tests — `TestReleaseFreesPlace` (maxActive 1, A admitted → B's redeem WR_BUSY CHECKOUT_FULL; A releases → B's redeem RESERVED; A's admission on POST /v1/me/orders → ADMISSION_INVALID/revoked; A joins again → a new seq > B's), `TestReleaseIdempotent`; web unit (confirm on leave links only while admitted; cancel keeps the admission; release called once); e2e: two buyers, maxActive 1, A leaves with confirm → B admitted within 3 s. Commit `GO-API-57 feat(wr,web): leaving the checkout gives the place back`.
