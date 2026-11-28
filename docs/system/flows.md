@@ -39,6 +39,8 @@ Thứ tự middleware. Mọi bước trước guard đều rẻ và **không t�
    - chế độ off: chỉ dùng ở dev.
 6. Risk gate: điểm (khách, suất) ≥ `RISK_BLOCK_SCORE` (mặc định 80) thì 403 `BOT_CHECK_FAILED`.
 7. `guard` (van 2): trừ 1 trong tối đa 6 lượt của admission. Có thể trả 429 `HOLD_BUDGET_EXCEEDED` hoặc 503.
+   - Từ 2026-11-28 guard chọn hàng trước: đọc body đơn (tối đa 1 MiB, vượt thì 413), `showId` → `eventId` (cache 30 s), Resolve(event) → `qid` (cache 1 s; cũ tối đa 30 s rồi 503). Hàng của sự kiện nếu có session đang sống và đã qua `prequeue_at`, không thì `main`, không thì OFF (cho qua).
+   - Admission phải đúng hàng đó (`qid` khớp, claim thiếu = `main`), sai thì 403 `ADMISSION_INVALID`. Thiếu admission thì `ADMISSION_REQUIRED` với `queueUrl = /waiting?return=/checkout/{slug}&event={eventId}`.
 8. Kiểm SĐT đã xác minh trong DB, đây là nguồn đúng.
 9. idempotency **Begin**: có thể trả 409 `IDEMPOTENCY_IN_PROGRESS` hoặc 422 `IDEMPOTENCY_KEY_REUSED`.
 10. Handler tính `orderId = UUIDv5(customerId|key)`, kiểm dữ liệu vào ngoài tx, rồi chạy một tx:
@@ -228,4 +230,14 @@ Spec 07 §8.1, mã ở `risk/rules.go`.
 
 - Các luật fan-out gắn cờ mọi khách trong nhóm, tối đa 50 khách chưa bị gắn cờ cho mỗi lần đánh giá (`FanoutWriteCap`).
 - Điểm (khách, suất) cộng từ các cờ OPEN trong 24 giờ. Đạt từ 80 thì chặn giữ chỗ mới; đơn đã trả không bị đụng tới.
-- Staff ở backoffice có hai nút: "bỏ qua" và "chặn khách" (dùng luồng block có sẵn). Nút chặn không thu hồi admission đang dùng; block marker đã đủ để chặn.
+- Staff ở backoffice có hai nút: "bỏ qua" và "chặn khách" (dùng luồng block có sẵn). Nút chặn không thu hồi admission đang dùng; block marker đã đủ để chặn. (Phòng chờ: `BlockCustomer` thu hồi ở mọi hàng sống.)
+
+## 10. Phòng chờ theo sự kiện (2026-11-28)
+
+Spec `06-waiting-room.md` §3, §7. Khách đi từ trang sự kiện tới checkout như sau:
+
+1. Link phòng chờ mang `&event=<eventId>`. Trang `/waiting` gọi `GET /wr/v1/status?event=<id>`; `qid` trong body cho biết hàng phục vụ (hàng của sự kiện, hoặc `main`).
+2. Các lần sau trang gửi `?q=<qid>` (bỏ khi `main`) cho `join`, `redeem`, `me`, `status`. `q` sai định dạng thì 400 `WR_QUEUE_INVALID`; hàng không sống thì 409 `WR_OFF`.
+3. Ticket lưu ở `dt_wr_ticket:<qid>`, kênh đồng bộ tab `dt-wr:<qid>` (`main` giữ `dt_wr_ticket`, `dt-wr`). Admission mang `qid` của hàng đó.
+4. Guard (mục 1) kiểm admission đúng hàng. Khi đơn thanh toán xong, outbox `order.paid` mang `admissionJti`; consumer (chạy một lần, role main) nhả đúng admission đó trong hàng của nó. Chỉ khi thiếu `admissionJti` mới nhả theo customer, và chỉ ở `main`.
+5. Controller: supervisor dò hàng sống mỗi 2 s, chạy một role cho mỗi hàng cộng `main`; hàng kết thúc và status `OFF` còn linger 10 phút. Sức khoẻ api và độ trễ writer chỉ theo `main`.

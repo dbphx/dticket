@@ -52,7 +52,11 @@ Mỗi mục ghi bốn thứ: package làm gì, API chính, ai gọi nó, bảng 
 - **Ai dùng:** BuyerAuth, queue (join, redeem), nút "chặn khách" của risk.
 
 ### `guard`
-- **Trách nhiệm:** AdmissionGuard của `POST /v1/me/orders` (06 §7.9): state → token → verify → revocation → van 2 cho mỗi admission → van 2 toàn cục (Lua atomic).
+- **Trách nhiệm:** AdmissionGuard của `POST /v1/me/orders` (06 §7.9): chọn hàng → state → token → verify → revocation → van 2 cho mỗi admission → van 2 toàn cục (Lua atomic).
+- **Hàng theo sự kiện (2026-11-28):**
+  - Guard đọc body đơn (cùng giới hạn 1 MiB như handler, vượt thì 413), lấy `showId` → `eventId` (cache 30 s; show lạ cache 1 s), rồi Resolve(event) (cache 1 s) ra `qid`. Resolve cũ dùng được tối đa 30 s, quá thì 503.
+  - State, van 2 và danh sách thu hồi tính theo từng `qid`. Admission có `qid` khác hàng đã Resolve (claim thiếu coi là `main`) thì 403 `ADMISSION_INVALID`.
+  - `ADMISSION_REQUIRED` kèm `queueUrl = /waiting?return=/checkout/{slug}&event={eventId}`.
 - **API:** `Middleware`, `AdmissionJti(ctx)`, `AdmissionIssuedAt(ctx)` (ưu tiên `iatMs`).
 - **Hành vi khi Redis lỗi:** lỗi kết nối thì dùng fallback trong tiến trình; OOM thì đóng (fail closed).
 
@@ -62,13 +66,19 @@ Mỗi mục ghi bốn thứ: package làm gì, API chính, ai gọi nó, bảng 
 | `core` | logic thuần: phanh, trạng thái, lỗi (`WR_*`) |
 | `store` | khoá Redis và các script Lua |
 | `pg` | ghi bền `waiting_room_*` |
-| `httpapi` | route `/wr/v1/*` (join có Turnstile, redeem, status, me), admin, internal |
-| `controller` | leader, tick, opening, reconcile 5 s, order consumer, cờ bot, recovery |
+| `httpapi` | route `/wr/v1/*` (join có Turnstile, redeem, status, me), admin, internal. Mọi route nhận `q` (mặc định `main`; sai thì 400 `WR_QUEUE_INVALID`); `status?event=<uuid>` trả trạng thái hàng đang phục vụ sự kiện (`q` và `event` cùng lúc thì 400). Chỉ `main` và hàng sống có bundle (snapshot 1 s), hàng lạ thì OFF / 409 `WR_OFF`. Cache nginx của status khoá theo `q` và `event` |
+| `controller` | supervisor dò hàng sống mỗi 2 s và chạy một role (leader, tick, opening, reconcile 5 s, cờ bot, recovery) cho mỗi hàng cộng `main`; role của hàng đã kết thúc còn chạy thêm 10 phút. Order consumer chạy một lần (role main, một cursor). Sức khoẻ api và độ trễ writer chỉ theo `main` |
 | `keys` | ký admission JWT và ticket |
 | `adapters` | Turnstile, access-token verifier, staff auth, metrics |
 | `apihealth` | api ghi sức khoẻ route đặt vé để controller phanh |
-| `admin` | API admin phiên |
+| `admin` | API admin phiên: registry store theo hàng, thao tác trên hàng của chính session; danh sách session qua mọi hàng (`?eventId=`); chặn khách thu hồi ở mọi hàng sống |
 | `config` | env của queue |
+
+**Hàng đợi theo sự kiện (2026-11-28):**
+- Session tạo kèm `eventId` chạy trong hàng `queue_id = eventId` (uuid viết thường), nếu không thì `main`. Mỗi hàng một session sống; nhiều hàng sự kiện chạy song song với `main`.
+- **Resolve(event):** hàng của sự kiện nếu có session `state <> 'ENDED'` và `prequeue_at <= now()`; không thì `main` nếu đang sống; không thì OFF.
+- Order consumer nhả đúng admission đã thanh toán (`admissionJti` trong outbox) trong hàng của nó; fallback theo customer chỉ ở `main`. Failover Redis báo cho mọi hàng sống.
+- Ticket và admission mang `qid` thật.
 
 Spec: `06-waiting-room.md`.
 
@@ -97,7 +107,8 @@ Spec: `06-waiting-room.md`.
 - **Danh sách sự kiện ở phòng chờ** (`status.events`) đọc từ catalog (`PgEventAvailability`): các sự kiện đang bán hoặc vừa hết vé, gắn nhãn AVAILABLE / LOW (còn ≤ 10%) / SOLD_OUT. File `tools/dev/events.json` chỉ còn dùng trong test.
 - **Trang quản lý theo sự kiện** (backoffice `#/events/{id}?tab=…`): gồm 8 tab Tổng quan, Thông tin, Thời gian & suất diễn, Loại vé & giá, Sơ đồ ghế, Phòng chờ, Giới hạn mua, Chống bot.
   - Tab Phòng chờ gọi `/admin/v1/waiting-room/*` của queue-http, qua proxy trên :8081.
-  - Phiên phòng chờ có `eventId` (migration 00011). Hàng đợi vẫn là một (`main`), mỗi lúc một phiên đang chạy.
+  - Phiên phòng chờ có `eventId` (migration 00011). Từ 2026-11-28 mỗi sự kiện có hàng riêng (`queue_id = eventId`), chạy song song với `main`; tab chỉ quản lý phiên của sự kiện đó (`?eventId=`).
+  - Trang web công khai: chi tiết sự kiện có `id`; link phòng chờ mang `&event=`; trang chờ đọc `event`, poll `status?event=`, gửi `?q=` (bỏ khi `main`), ticket `dt_wr_ticket:<qid>` và kênh `dt-wr:<qid>` (`main` giữ `dt_wr_ticket`, `dt-wr`).
   - `admissionTtlS` (thời gian được ở trong trang mua vé) sửa được bằng PATCH; giá trị mới áp dụng cho người vào từ lúc sửa.
 - **Thời gian mua vé** (web checkout): khách vào qua phòng chờ sẽ thấy đồng hồ đếm hạn token vào cửa.
   - Hết giờ khi chưa có đơn: nếu còn vé thì khách được đưa về `/waiting?…&expired=1`; phòng chờ báo lý do, tự xếp lại vào hàng và cấp số mới. Nếu hết vé thì chỉ báo hết vé.
