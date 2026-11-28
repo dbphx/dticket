@@ -50,9 +50,14 @@ const uuidPattern = `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1
 // commits late carries a created_at older than rows already consumed, so a plain keyset cursor would step
 // over it and the customer's slot would stay held until the admission expires (<= 900 s). Each poll
 // therefore also re-reads [cursor.created_at - 30 s, cursor]. Re-reads are idempotent and cheap: only
-// admissions still unreleased, unrevoked and unexpired in a non-ENDED session (any queue) match, and only those redeemed
-// before the paying order began. LIMIT: an order transaction that commits more than 30 s after it began is
-// still missed. Rows younger than SettleMs wait one more poll.
+// admissions still unreleased, unrevoked and unexpired in a non-ENDED session match, and only those
+// redeemed before the paying order began. LIMIT: an order transaction that commits more than 30 s after it
+// began is still missed. Rows younger than SettleMs wait one more poll.
+//
+// Which admission an event frees: payload.admissionJti (the admission the order was created with) names
+// exactly one, in its own queue. A buyer may hold admissions in several queues at once; matching by
+// customer alone would free their slot in every queue and over-admit the others. An event without an
+// admissionJti (no waiting room at checkout, older rows) falls back to the customer match in `main` only.
 type PgOutboxSource struct {
 	pool      *pgxpool.Pool
 	SettleMs  float64
@@ -64,25 +69,26 @@ func NewPgOutboxSource(pool *pgxpool.Pool) *PgOutboxSource {
 }
 
 const pollPaidSQL = `WITH batch AS (
-         SELECT id, created_at, payload->>'customerId' AS cid FROM outbox
+         SELECT id, created_at, payload->>'customerId' AS cid, payload->>'admissionJti' AS jti FROM outbox
          WHERE type = $6
            AND ($1::timestamptz IS NULL OR (created_at, id) > ($1::timestamptz, $2::uuid))
            AND created_at < now() - make_interval(secs => $4::double precision / 1000)
          ORDER BY created_at, id LIMIT $3
        ), overlap AS (
-         SELECT id, created_at, payload->>'customerId' AS cid FROM outbox
+         SELECT id, created_at, payload->>'customerId' AS cid, payload->>'admissionJti' AS jti FROM outbox
          WHERE type = $6 AND $1::timestamptz IS NOT NULL
            AND created_at >= $1::timestamptz - make_interval(secs => $5::double precision / 1000)
            AND (created_at, id) <= ($1::timestamptz, $2::uuid)
        ), ev AS (
-         SELECT created_at, CASE WHEN cid ~* $7 THEN cid::uuid END AS cid FROM batch
+         SELECT created_at, CASE WHEN cid ~* $7 THEN cid::uuid END AS cid, CASE WHEN jti ~* $7 THEN jti::uuid END AS jti FROM batch
          UNION ALL
-         SELECT created_at, CASE WHEN cid ~* $7 THEN cid::uuid END AS cid FROM overlap
+         SELECT created_at, CASE WHEN cid ~* $7 THEN cid::uuid END AS cid, CASE WHEN jti ~* $7 THEN jti::uuid END AS jti FROM overlap
        ), rel AS (
          SELECT DISTINCT a.jti, a.customer_id, s.queue_id FROM ev
-         JOIN waiting_room_admission a ON a.customer_id = ev.cid
+         JOIN waiting_room_admission a ON a.customer_id = ev.cid AND (ev.jti IS NULL OR a.jti = ev.jti)
          JOIN waiting_room_session s ON s.id = a.session_id
-         WHERE s.state <> 'ENDED' AND a.released_at IS NULL AND a.revoked_at IS NULL
+         WHERE (ev.jti IS NOT NULL OR s.queue_id = 'main')
+           AND s.state <> 'ENDED' AND a.released_at IS NULL AND a.revoked_at IS NULL
            AND a.expires_at > now() AND a.redeemed_at <= ev.created_at
        ), last AS (
          SELECT id, created_at FROM batch ORDER BY created_at DESC, id DESC LIMIT 1

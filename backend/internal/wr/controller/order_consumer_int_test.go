@@ -281,8 +281,8 @@ func TestOrderConsumerReleasesAcrossQueues(t *testing.T) {
 	mc, mj := admitted(t, "main", mainSid)
 	ec, ej := admitted(t, ev, evRow.ID)
 	_, keepJ := admitted(t, ev, evRow.ID) // not paid
-	for _, cid := range []string{mc, ec} {
-		_, err := adapters.InsertOrderEvent(bg, e.pool, "order.paid", map[string]any{"customerId": cid}, "")
+	for _, p := range []map[string]any{{"customerId": mc}, {"customerId": ec, "admissionJti": ej}} {
+		_, err := adapters.InsertOrderEvent(bg, e.pool, "order.paid", p, "")
 		require.NoError(t, err)
 	}
 	_, err = e.pool.Exec(bg, `UPDATE outbox SET created_at = now() - interval '5 seconds'`)
@@ -323,4 +323,93 @@ func TestRoleWiringPerQueue(t *testing.T) {
 	require.Same(t, reg.For(ev), x.store)
 	require.Same(t, reg.For(core.MainQid), x.lag)
 	require.Same(t, reg.For(core.MainQid), m.lag)
+}
+
+// TestOrderConsumerReleasesOnlyThePaidAdmission: a buyer admitted in two event queues who pays an E order
+// (payload.admissionJti = E's jti) is released in E only; F keeps the slot (the buyer can still check out
+// there). A payload without admissionJti falls back to the customer match, in main only (as before).
+func TestOrderConsumerReleasesOnlyThePaidAdmission(t *testing.T) {
+	e := startEnv(t)
+	e.reset(t)
+	reg := store.NewRegistry(e.rdb)
+	evSession := func(ev string) string {
+		row, err := e.repo.CreateSession(bg, pg.NewSession{PrequeueAt: time.Now().Add(-time.Hour), OpensAt: time.Now().Add(-time.Minute),
+			Rate: 5, CreatedBy: uuid.NewString(), QueueID: ev, EventID: &ev}, nil)
+		require.NoError(t, err)
+		_, err = e.pool.Exec(bg, `UPDATE waiting_room_session SET state = 'ACTIVE' WHERE id = $1`, row.ID)
+		require.NoError(t, err)
+		return row.ID
+	}
+	admit := func(t *testing.T, qid, sid, cid string) string {
+		k := core.NewKeys(qid)
+		jti := uuid.NewString()
+		exp := time.Now().UnixMilli() + 600_000
+		require.NoError(t, e.repo.InsertAdmission(bg, pg.AdmissionRow{
+			JTI: jti, SessionID: sid, CustomerID: cid, Seq: 1, KID: "k", Token: "jwt",
+			RedeemedAt: time.Now().Add(-120 * time.Second), ExpiresAt: time.UnixMilli(exp),
+		}))
+		tok := "jwt"
+		require.NoError(t, e.rdb.HSet(bg, k.Entry(cid), store.EntryToHash(store.Entry{Seq: i64p(1), Status: core.EntryAdmitted,
+			Jti: &jti, AdmExp: &exp, AdmJwt: &tok})).Err())
+		require.NoError(t, e.rdb.ZAdd(bg, k.Active, redis.Z{Score: float64(exp), Member: jti}).Err())
+		return jti
+	}
+	inActive := func(t *testing.T, qid, jti string) bool {
+		_, err := e.rdb.ZScore(bg, core.NewKeys(qid).Active, jti).Result()
+		if errors.Is(err, redis.Nil) {
+			return false
+		}
+		require.NoError(t, err)
+		return true
+	}
+	releasedAt := func(t *testing.T, jti string) *time.Time {
+		var at *time.Time
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT released_at FROM waiting_room_admission WHERE jti = $1`, jti).Scan(&at))
+		return at
+	}
+	E, F := uuid.NewString(), uuid.NewString()
+	eSid, fSid := evSession(E), evSession(F)
+	mainSid := e.insertSession(t, sessOver{State: "ACTIVE"})
+	buyer := uuid.NewString()
+	ej, fj := admit(t, E, eSid, buyer), admit(t, F, fSid, buyer)
+	mainBuyer := uuid.NewString()
+	mj := admit(t, "main", mainSid, mainBuyer)
+	// a main admission of the same buyer: not touched by an order that names its E admission
+	bmj := admit(t, "main", mainSid, buyer)
+
+	for _, p := range []map[string]any{
+		{"customerId": buyer, "admissionJti": ej},
+		{"customerId": mainBuyer, "admissionJti": nil}, // no admission: today's customer match, main only
+	} {
+		_, err := adapters.InsertOrderEvent(bg, e.pool, "order.paid", p, "")
+		require.NoError(t, err)
+	}
+	_, err := e.pool.Exec(bg, `UPDATE outbox SET created_at = now() - interval '5 seconds'`)
+	require.NoError(t, err)
+
+	c := NewOrderConsumer(OrderConsumerDeps{Stores: reg, Repo: e.srp, Source: adapters.NewPgOutboxSource(e.pool),
+		IsLeader: func() bool { return true }})
+	n, err := c.PollOnce(bg)
+	require.NoError(t, err)
+	require.Equal(t, 2, n)
+	require.False(t, inActive(t, E, ej))
+	require.NotNil(t, releasedAt(t, ej))
+	require.True(t, inActive(t, F, fj), "F keeps the buyer's slot")
+	require.Nil(t, releasedAt(t, fj))
+	require.True(t, inActive(t, "main", bmj))
+	require.Nil(t, releasedAt(t, bmj))
+	require.False(t, inActive(t, "main", mj))
+	require.NotNil(t, releasedAt(t, mj))
+
+	// without admissionJti a customer's event-queue admission is never released (main only)
+	other := uuid.NewString()
+	oj := admit(t, E, eSid, other)
+	_, err = adapters.InsertOrderEvent(bg, e.pool, "order.paid", map[string]any{"customerId": other}, "")
+	require.NoError(t, err)
+	_, err = e.pool.Exec(bg, `UPDATE outbox SET created_at = now() - interval '2 seconds' WHERE payload->>'customerId' = $1`, other)
+	require.NoError(t, err)
+	_, err = c.PollOnce(bg)
+	require.NoError(t, err)
+	require.True(t, inActive(t, E, oj))
+	require.Nil(t, releasedAt(t, oj))
 }
