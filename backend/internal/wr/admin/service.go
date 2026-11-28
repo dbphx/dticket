@@ -14,10 +14,12 @@
 package admin
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"log/slog"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -98,6 +100,7 @@ type Repo interface {
 	LockFlag(ctx context.Context, c pg.Querier, flagID, sessionID string) (*string, error)
 	DismissFlag(ctx context.Context, c pg.Querier, flagID string) error
 	Report(ctx context.Context, sessionID string, events []string) (*pg.ReportRows, error)
+	LiveQueues(ctx context.Context) ([]string, error)
 }
 
 // Store is the Redis surface the admin uses (*store.Store).
@@ -121,8 +124,12 @@ var (
 
 // Deps is AdminDeps.
 type Deps struct {
-	Repo  Repo
+	Repo Repo
+	// Store is the main queue's store (writer lag, the customer blocklist: global, main-keyed). It is also
+	// every queue's store when Stores is nil.
 	Store Store
+	// Stores hands out one Store per queue id; the admin acts on the queue of the session it is asked about.
+	Stores *store.Registry
 	// Qid "" = "main".
 	Qid string
 	// Clock is the wall clock (revoke TTLs, live windows, Redis TIME fallback); nil = time.Now.
@@ -136,6 +143,8 @@ type Deps struct {
 type Service struct {
 	repo      Repo
 	store     Store
+	stores    *store.Registry
+	sessQueue sync.Map // session id -> queue id, last seen (Live's PG-down fallback)
 	qid       string
 	clock     func() time.Time
 	log       *slog.Logger
@@ -143,7 +152,7 @@ type Service struct {
 }
 
 func New(d Deps) *Service {
-	s := &Service{repo: d.Repo, store: d.Store, qid: d.Qid, clock: d.Clock, log: d.Logger, pgTimeout: d.PGTimeout}
+	s := &Service{repo: d.Repo, store: d.Store, stores: d.Stores, qid: d.Qid, clock: d.Clock, log: d.Logger, pgTimeout: d.PGTimeout}
 	if s.qid == "" {
 		s.qid = "main"
 	}
@@ -154,6 +163,14 @@ func New(d Deps) *Service {
 		s.log = slog.New(slog.DiscardHandler)
 	}
 	return s
+}
+
+// storeFor is the Store of one queue (a session's queue_id); without a registry the one Store.
+func (s *Service) storeFor(qid string) Store {
+	if s.stores == nil || qid == "" {
+		return s.store
+	}
+	return s.stores.For(qid)
 }
 
 // pgCtx is the deadline of one PG call (or transaction).
@@ -492,7 +509,8 @@ func (s *Service) queued(ctx context.Context, sess *pg.SessionRow) queuedSize {
 	if sess.State == core.SessionScheduled || sess.State == core.SessionEnded {
 		return queuedSize{}
 	}
-	cfg, err := s.store.ReadCfg(ctx)
+	st := s.storeFor(sess.QueueID)
+	cfg, err := st.ReadCfg(ctx)
 	if err != nil {
 		s.log.Warn("end: queue size unreadable", "err", err.Error())
 		return queuedSize{Unknown: true}
@@ -504,8 +522,8 @@ func (s *Service) queued(ctx context.Context, sess *pg.SessionRow) queuedSize {
 	var pre int64
 	var cErr, pErr error
 	var wg sync.WaitGroup
-	wg.Go(func() { c, cErr = s.store.Counters(ctx) })
-	wg.Go(func() { pre, pErr = s.store.PreCount(ctx) })
+	wg.Go(func() { c, cErr = st.Counters(ctx) })
+	wg.Go(func() { pre, pErr = st.PreCount(ctx) })
 	wg.Wait()
 	if err := errors.Join(cErr, pErr); err != nil {
 		s.log.Warn("end: queue size unreadable", "err", err.Error())
@@ -540,9 +558,11 @@ func (s *Service) Revoke(ctx context.Context, id string, body map[string]any, st
 			cids = append(cids, c)
 		}
 	}
-	if _, err := s.sessionOr404(ctx, id); err != nil {
+	sess, err := s.sessionOr404(ctx, id)
+	if err != nil {
 		return RevokeResult{}, err
 	}
+	st := s.storeFor(sess.QueueID)
 	pctx, cancel := s.pgCtx(ctx)
 	rows, err := s.repo.Revoke(pctx, id, cids, v.Reason, staffID, &pg.Audit{
 		Action: "WR_REVOKE", Details: map[string]any{"customerIds": cids, "reason": v.Reason},
@@ -552,7 +572,7 @@ func (s *Service) Revoke(ctx context.Context, id string, body map[string]any, st
 		return RevokeResult{}, err
 	}
 	// the keys carry no epoch: only touch Redis while it runs this session (else recovery restores from PG)
-	cfg, err := s.store.ReadCfg(ctx)
+	cfg, err := st.ReadCfg(ctx)
 	if err != nil {
 		return RevokeResult{}, err
 	}
@@ -565,7 +585,7 @@ func (s *Service) Revoke(ctx context.Context, id string, body map[string]any, st
 					jtis = append(jtis, store.RevokedJti{Jti: r.JTI, TtlMs: r.ExpiresAt.UnixMilli() - now})
 				}
 			}
-			if err := s.store.RevokeCustomer(ctx, cid, jtis); err != nil {
+			if err := st.RevokeCustomer(ctx, cid, jtis); err != nil {
 				return RevokeResult{}, err
 			}
 		}
@@ -631,17 +651,41 @@ func (s *Service) BlockCustomer(ctx context.Context, cid string, body map[string
 		return BlockResult{}, err
 	}
 	out := BlockResult{CustomerID: cid, Locked: true, Status: "locked"}
-	cfg, err := s.store.ReadCfg(ctx)
+	// every queue that runs a session: main and each event's own
+	lctx, lcancel := s.pgCtx(ctx)
+	qids, err := s.repo.LiveQueues(lctx)
+	lcancel()
 	if err != nil {
 		return BlockResult{}, err
 	}
-	if cfg != nil && cfg.SessionID != "" && cfg.State != core.StateOff {
+	slices.SortStableFunc(qids, func(a, b string) int { // main first: it is the one a single sessionId names
+		isMain := func(q string) int {
+			if q == core.MainQid {
+				return 0
+			}
+			return 1
+		}
+		return cmp.Compare(isMain(a), isMain(b))
+	})
+	done := map[string]bool{}
+	for _, qid := range qids {
+		cfg, err := s.storeFor(qid).ReadCfg(ctx)
+		if err != nil {
+			return BlockResult{}, err
+		}
+		if cfg == nil || cfg.SessionID == "" || cfg.State == core.StateOff || done[cfg.SessionID] {
+			continue
+		}
+		done[cfg.SessionID] = true
 		r, err := s.Revoke(ctx, cfg.SessionID, map[string]any{"customerIds": []any{cid}, "reason": reason}, staffID)
 		if err != nil {
 			return BlockResult{}, err
 		}
-		sid := cfg.SessionID
-		out.SessionID, out.Admissions = &sid, r.Admissions
+		if out.SessionID == nil {
+			sid := cfg.SessionID
+			out.SessionID = &sid
+		}
+		out.Admissions += r.Admissions
 	}
 	s.log.Warn("customer blocked", "customerId", cid, "staffId", staffID)
 	return out, nil
@@ -684,25 +728,39 @@ func (s *Service) UnblockCustomer(ctx context.Context, cid string, body map[stri
 // Live: S4 — Redis first. When Redis runs this session the gauges are the point of /live, so a saturated
 // PG pool only blanks pgState; otherwise PG answers (a PG outage → 503 via the error filter).
 func (s *Service) Live(ctx context.Context, id string) (any, error) {
-	var cfg *store.WrCfg
-	if IsUUID(id) {
-		c, err := s.store.ReadCfg(ctx)
-		if err != nil {
-			return nil, err
-		}
-		cfg = c
+	if !IsUUID(id) {
+		return nil, notFound()
+	}
+	// the session's own queue: its queue_id from PG; when PG cannot answer, the queue this session was last
+	// seen in, else main (a PG hiccup then only blanks pgState for a session Redis runs)
+	sess, pgErr := s.sessionByID(ctx, id)
+	qid := core.MainQid
+	if pgErr == nil && sess != nil {
+		qid = sess.QueueID
+		s.sessQueue.Store(id, qid)
+	} else if q, ok := s.sessQueue.Load(id); ok && pgErr != nil {
+		qid = q.(string)
+	}
+	if pgErr != nil {
+		s.log.Warn("live: PG session read failed", "err", pgErr.Error())
+	}
+	st := s.storeFor(qid)
+	cfg, err := st.ReadCfg(ctx)
+	if err != nil {
+		return nil, err
 	}
 	if cfg == nil || cfg.SessionID != id {
-		sess, err := s.sessionOr404(ctx, id)
-		if err != nil {
-			return nil, err
+		if pgErr != nil {
+			return nil, pgErr
+		}
+		if sess == nil {
+			return nil, notFound()
 		}
 		return LiveOff{SessionID: id, Live: false, State: string(sess.State)}, nil
 	}
 	now := s.clock().UnixMilli()
 	sec := now / 1000
 	var (
-		sess                      *pg.SessionRow
 		c                         store.Counters
 		pre, origin, hold503, lag int64
 		w10, w120, w60            map[store.StatsField]int64
@@ -710,22 +768,14 @@ func (s *Service) Live(ctx context.Context, id string) (any, error) {
 		errs                      [9]error
 	)
 	var wg sync.WaitGroup
-	wg.Go(func() {
-		r, err := s.sessionByID(ctx, id)
-		if err != nil {
-			s.log.Warn("live: PG session read failed", "err", err.Error())
-			return
-		}
-		sess = r
-	})
-	wg.Go(func() { c, errs[0] = s.store.Counters(ctx) })
-	wg.Go(func() { pre, errs[1] = s.store.PreCount(ctx) })
-	wg.Go(func() { w10, errs[2] = s.store.StatsWindow(ctx, sec-statsWindowS+1, sec) })
-	wg.Go(func() { w120, errs[3] = s.store.StatsWindow(ctx, sec-120, sec-20) })
-	wg.Go(func() { w60, errs[4] = s.store.StatsWindow(ctx, sec-60, sec) })
-	wg.Go(func() { origin, errs[5] = s.store.StatsFieldWindow(ctx, "statusOrigin", sec-statsWindowS+1, sec) })
+	wg.Go(func() { c, errs[0] = st.Counters(ctx) })
+	wg.Go(func() { pre, errs[1] = st.PreCount(ctx) })
+	wg.Go(func() { w10, errs[2] = st.StatsWindow(ctx, sec-statsWindowS+1, sec) })
+	wg.Go(func() { w120, errs[3] = st.StatsWindow(ctx, sec-120, sec-20) })
+	wg.Go(func() { w60, errs[4] = st.StatsWindow(ctx, sec-60, sec) })
+	wg.Go(func() { origin, errs[5] = st.StatsFieldWindow(ctx, "statusOrigin", sec-statsWindowS+1, sec) })
 	// written by the api's AdmissionGuard (internal/guard, hold_budget.lua) on a global valve 2 reject
-	wg.Go(func() { hold503, errs[6] = s.store.StatsFieldWindow(ctx, "hold503", sec-statsWindowS+1, sec) })
+	wg.Go(func() { hold503, errs[6] = st.StatsFieldWindow(ctx, "hold503", sec-statsWindowS+1, sec) })
 	wg.Go(func() { lag, errs[7] = s.store.MaxWriterLagMs(ctx, time.Now().UnixMilli(), store.WriterLagStaleMs) })
 	// the Redis gauges are the point of /live: a PG hiccup only blanks this one
 	wg.Go(func() {
@@ -837,10 +887,10 @@ func (s *Service) Report(ctx context.Context, id string) (SessionReport, error) 
 		return SessionReport{}, err
 	}
 	called := r.Called
-	if cfg, err := s.store.ReadCfg(ctx); err != nil {
+	if cfg, err := s.storeFor(sess.QueueID).ReadCfg(ctx); err != nil {
 		s.log.Warn("report: Redis unreadable; called from PG only", "err", err.Error())
 	} else if cfg != nil && cfg.SessionID == id {
-		c, err := s.store.Counters(ctx)
+		c, err := s.storeFor(sess.QueueID).Counters(ctx)
 		if err != nil {
 			s.log.Warn("report: Redis unreadable; called from PG only", "err", err.Error())
 		} else {
