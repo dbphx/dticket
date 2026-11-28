@@ -33,12 +33,12 @@ function notFound(): void {
   main.setAttribute('aria-busy', 'false');
 }
 
-function show(s: Show): HTMLElement {
+function show(s: Show, eventSoldOut: boolean): HTMLElement {
   const head = el('div', { class: 'show-head' },
     el('span', { class: 'show-when', text: formatDateTime(s.startsAt, t.lang) }),
     el('span', { class: 'muted', text: [s.name, s.venueName].filter(Boolean).join(' · ') }));
   const rows = s.ticketTypes.map((tt) => {
-    const out = tt.available === 0;
+    const out = tt.available === 0 || eventSoldOut; // SOLD_OUT (staff stopped the sale): every type reads "Hết vé"
     // GA: how many are left (the counters the checkout gives back on cancel / expiry); seated: just "Còn vé"
     const badge = out ? t.event.soldOut : tt.available !== null ? t.event.left(tt.available) : t.event.available;
     return el('li', { 'data-code': tt.code, 'data-mode': tt.mode, ...(tt.available !== null ? { 'data-available': String(tt.available) } : {}) },
@@ -71,7 +71,7 @@ function render(e: EventDetail): void {
   $('facts').replaceChildren(...facts.map((f) => el('li', { text: f })));
 
   const shows = $('shows');
-  shows.replaceChildren(...e.shows.map(show));
+  shows.replaceChildren(...e.shows.map((s) => show(s, e.status === 'SOLD_OUT')));
   $('shows-sec').hidden = e.shows.length === 0;
 
   const about = $('about');

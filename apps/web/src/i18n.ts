@@ -107,6 +107,7 @@ export interface Strings {
     placing: string;
     pickFirst: string;
     noShows: string;
+    eventSoldOut: string;
     creating: string;
     created: string;
     resumed: string;
@@ -250,7 +251,7 @@ export const VI: Strings = {
     from: (p) => `Từ ${p}`,
     notOnSale: 'Chưa mở bán',
     opensAt: (w) => `Mở bán lúc ${w}`,
-    soldOutAll: 'Đã bán hết',
+    soldOutAll: 'Hết vé',
     about: 'Giới thiệu',
     notFound: 'Không tìm thấy sự kiện',
     loadFailed: 'Không tải được sự kiện',
@@ -292,6 +293,7 @@ export const VI: Strings = {
     placing: 'Đang giữ vé…',
     pickFirst: 'Hãy chọn ít nhất một vé.',
     noShows: 'Hiện không có suất nào đang mở bán.',
+    eventSoldOut: 'Sự kiện đã hết vé.',
     creating: 'Đang tạo đơn…',
     created: 'Đã giữ vé',
     resumed: 'Bạn đang có một đơn chờ thanh toán cho suất này.',
@@ -473,6 +475,7 @@ export const EN: Strings = {
     placing: 'Holding your tickets…',
     pickFirst: 'Choose at least one ticket.',
     noShows: 'No show is on sale right now.',
+    eventSoldOut: 'This event is sold out.',
     creating: 'Creating your order…',
     created: 'Tickets held',
     resumed: 'You already have an order awaiting payment for this show.',

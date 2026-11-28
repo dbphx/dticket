@@ -44,7 +44,8 @@ export const CHECKOUT_VI: Record<string, Msg> = {
     return n !== null ? `Mỗi đơn tối đa ${n} vé.` : 'Bạn đã chọn quá số vé cho phép.';
   },
   ACTIVE_ORDER_EXISTS: () => 'Bạn đang có một đơn chờ thanh toán cho suất này. Hãy thanh toán hoặc huỷ đơn đó.',
-  SALES_CLOSED: (d) => d.reason === 'NOT_STARTED' ? 'Loại vé này chưa mở bán.' : 'Loại vé này đã ngừng bán.',
+  SALES_CLOSED: (d) => d.reason === 'STOPPED' ? 'Sự kiện đã ngừng bán.'
+    : d.reason === 'NOT_STARTED' ? 'Loại vé này chưa mở bán.' : 'Loại vé này đã ngừng bán.',
   PHONE_NOT_VERIFIED: () => 'Bạn cần xác minh số điện thoại trước khi đặt vé.',
   BOT_CHECK_FAILED: () => 'Không xác minh được bạn không phải robot. Vui lòng thử lại.',
   BOT_CHECK_UNAVAILABLE: () => 'Không tải được bước xác minh. Kiểm tra mạng (hoặc trình chặn quảng cáo) rồi thử lại.',
@@ -82,7 +83,8 @@ export const CHECKOUT_EN: Record<string, Msg> = {
     return n !== null ? `At most ${n} tickets per order.` : 'Too many tickets selected.';
   },
   ACTIVE_ORDER_EXISTS: () => 'You already have an order awaiting payment for this show. Pay or cancel it first.',
-  SALES_CLOSED: (d) => d.reason === 'NOT_STARTED' ? 'This ticket type is not on sale yet.' : 'This ticket type is no longer on sale.',
+  SALES_CLOSED: (d) => d.reason === 'STOPPED' ? 'Sales for this event have stopped.'
+    : d.reason === 'NOT_STARTED' ? 'This ticket type is not on sale yet.' : 'This ticket type is no longer on sale.',
   PHONE_NOT_VERIFIED: () => 'Please verify your phone number before ordering.',
   BOT_CHECK_FAILED: () => 'We could not verify you are human. Please try again.',
   BOT_CHECK_UNAVAILABLE: () => 'The verification step could not load. Check your network (or ad blocker) and try again.',

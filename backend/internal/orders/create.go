@@ -237,6 +237,8 @@ func closedReason(st catalog.SaleState) string {
 		return "CANCELLED"
 	case st.EventStatus == "ENDED" || st.ShowStatus == "ENDED":
 		return "ENDED"
+	case st.Stopped:
+		return "STOPPED"
 	}
 	return "NOT_ON_SALE"
 }

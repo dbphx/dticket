@@ -46,3 +46,18 @@ export function val(form: HTMLElement, name: string): string {
   const el = form.querySelector<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(`[name="${name}"]`);
   return el ? el.value.trim() : '';
 }
+
+/**
+ * Asks in the page (not window.confirm) before `go`: a warning box before `anchor` with "goLabel" and "Thôi".
+ * Only one per `key` at a time; a second ask replaces the first.
+ */
+export function askInPage(anchor: HTMLElement, text: string, goLabel: string, go: () => void, key = 'main-live'): void {
+  anchor.parentElement?.querySelector(`[data-warn="${key}"]`)?.remove();
+  const box = h('div', { class: 'flash flash-warn', role: 'alert', 'data-warn': key },
+    h('p', {}, text),
+    h('div', { class: 'row' },
+      h('button', { type: 'button', 'data-warn-go': true, onclick: () => { box.remove(); go(); } }, goLabel),
+      h('button', { type: 'button', class: 'secondary', 'data-warn-cancel': true, onclick: () => box.remove() }, 'Thôi')));
+  anchor.before(box);
+  box.querySelector<HTMLButtonElement>('[data-warn-cancel]')?.focus();
+}

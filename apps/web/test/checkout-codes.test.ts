@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { ApiError } from '../src/api.js';
-import { holdRetryMs, spendsAdmission } from '../src/checkout-codes.js';
+import { checkoutMessage, holdRetryMs, spendsAdmission } from '../src/checkout-codes.js';
 import { EN, VI, errorMessage } from '../src/i18n.js';
 
 // M2: HOLD_BUDGET_EXCEEDED with details.retryAfterMs is the guard's spacing refusal (budget left): keep the
@@ -32,5 +32,14 @@ describe('checkout: which refusals spend the admission', () => {
     expect(errorMessage(VI, new ApiError(429, 'HOLD_BUDGET_EXCEEDED', { retryAfterMs: 2400 }, 3))).toBe('Bạn đặt quá nhanh. Thử lại sau 3 giây.');
     expect(errorMessage(EN, new ApiError(429, 'HOLD_BUDGET_EXCEEDED', { retryAfterMs: 2400 }, 3))).toBe('Too many order attempts in a row. Try again in 3 s.');
     expect(errorMessage(VI, new ApiError(429, 'HOLD_BUDGET_EXCEEDED', { retryAfterMs: null }))).toBe('Bạn đã thử đặt quá nhiều lần với lượt vào này. Hãy vào lại hàng chờ.');
+  });
+});
+
+describe('SALES_CLOSED reasons', () => {
+  it('STOPPED (staff stopped the event sale) names the event, vi and en', () => {
+    const e = new ApiError(409, 'SALES_CLOSED', { reason: 'STOPPED' });
+    expect(checkoutMessage(VI, e)).toBe('Sự kiện đã ngừng bán.');
+    expect(checkoutMessage(EN, e)).toBe('Sales for this event have stopped.');
+    expect(checkoutMessage(VI, new ApiError(409, 'SALES_CLOSED', { reason: 'NOT_ON_SALE' }))).toBe('Loại vé này đã ngừng bán.');
   });
 });

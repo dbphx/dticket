@@ -4,6 +4,7 @@ package catalog
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -59,4 +60,42 @@ func TestLockForSaleSerialisesWithAdminCancel(t *testing.T) {
 	defer func() { _ = late.Rollback(ctx) }()
 	_, err = LockForSale(ctx, late, showID)
 	require.True(t, errors.Is(err, ErrSalesClosed), "a hold after the cancel is refused, got %v", err)
+}
+
+// A stopped sale (event.sale_stopped_at, "Hết vé") refuses new holds with Stopped set, and is not Closed():
+// payments of holds already made still go through.
+func TestLockForSaleStopped(t *testing.T) {
+	h, pool := setup(t)
+	ctx := context.Background()
+	var showID, eventID string
+	require.NoError(t, pool.QueryRow(ctx, `SELECT s.id::text, e.id::text FROM show s JOIN event e ON e.id = s.event_id
+      WHERE e.slug = 'dem-nhac-mua-ha' LIMIT 1`).Scan(&showID, &eventID))
+	_, err := pool.Exec(ctx, `UPDATE event SET status = 'SOLD_OUT', sale_stopped_at = now() WHERE id = $1`, eventID)
+	require.NoError(t, err)
+
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback(ctx) }()
+	st, err := LockForSale(ctx, tx, showID)
+	require.True(t, errors.Is(err, ErrSalesClosed), "got %v", err)
+	require.True(t, st.Stopped)
+	require.False(t, st.Closed(), "a stop does not cancel: existing holds still pay")
+
+	// the public detail shows the event sold out, nothing on sale
+	rec := get(h, "/v1/events/dem-nhac-mua-ha")
+	require.Equal(t, 200, rec.Code)
+	var d map[string]any
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &d))
+	require.Equal(t, "SOLD_OUT", d["status"])
+	for _, s := range d["shows"].([]any) {
+		for _, tt := range s.(map[string]any)["ticketTypes"].([]any) {
+			require.Equal(t, false, tt.(map[string]any)["onSale"])
+		}
+	}
+	// the on_sale listing leaves it out
+	var b listBody
+	require.NoError(t, json.Unmarshal(get(h, "/v1/events?status=on_sale").Body.Bytes(), &b))
+	for _, it := range b.Items {
+		require.NotEqual(t, "dem-nhac-mua-ha", it["slug"])
+	}
 }

@@ -94,6 +94,7 @@ type EventView struct {
 	PublishedAt                  *time.Time `json:"publishedAt"`
 	CancelledAt                  *time.Time `json:"cancelledAt"`
 	CancelReason                 *string    `json:"cancelReason"`
+	SaleStoppedAt                *time.Time `json:"saleStoppedAt"` // staff stopped the sale ("Hết vé"); status is SOLD_OUT
 	CoverMediaID                 *string    `json:"coverMediaId"`
 	CoverURL                     *string    `json:"coverUrl"`
 	CoverSrcset                  *string    `json:"coverSrcset"`
@@ -145,14 +146,14 @@ var errNotFound = errors.New("not found")
 const eventCols = `id::text, slug, title, title_en, summary, description_html, category_id::text, tags, organizer_name, age_min,
   status::text, is_listed, sale_opens_at, first_show_at, last_show_ends_at, province_code, hold_ttl_seconds,
   max_tickets_per_customer_per_show, published_at, cancelled_at, cancel_reason, created_at, updated_at, cover_media_id::text,
-  (SELECT m.variants FROM media_asset m WHERE m.id = event.cover_media_id AND m.status = 'READY')`
+  (SELECT m.variants FROM media_asset m WHERE m.id = event.cover_media_id AND m.status = 'READY'), sale_stopped_at`
 
 func scanEvent(row pgx.Row) (EventView, error) {
 	var e EventView
 	err := row.Scan(&e.ID, &e.Slug, &e.Title, &e.TitleEn, &e.Summary, &e.DescriptionHTML, &e.CategoryID, &e.Tags,
 		&e.OrganizerName, &e.AgeMin, &e.Status, &e.IsListed, &e.SaleOpensAt, &e.FirstShowAt, &e.LastShowEndsAt,
 		&e.ProvinceCode, &e.HoldTTLSeconds, &e.MaxTicketsPerCustomerPerShow, &e.PublishedAt, &e.CancelledAt,
-		&e.CancelReason, &e.CreatedAt, &e.UpdatedAt, &e.CoverMediaID, &e.coverVariants)
+		&e.CancelReason, &e.CreatedAt, &e.UpdatedAt, &e.CoverMediaID, &e.coverVariants, &e.SaleStoppedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return e, errNotFound
 	}

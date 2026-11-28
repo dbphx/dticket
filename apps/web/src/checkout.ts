@@ -200,7 +200,11 @@ function renderShows(keep = true): void {
   if (shows.length === 0) {
     $('show-field').hidden = true;
     $('show-one').hidden = false;
-    $('show-one').textContent = tc.noShows;
+    // a sold-out event (staff stopped the sale, "Hết vé"): say so rather than "no show on sale"
+    const out = !!event && soldOut(event);
+    $('show-one').textContent = out ? tc.eventSoldOut : tc.noShows;
+    if (out) $('show-one').dataset.state = 'SOLD_OUT';
+    else delete $('show-one').dataset.state;
     $('ga-sec').hidden = true;
     $('seats-sec').hidden = true;
     $('zones-sec').hidden = true;

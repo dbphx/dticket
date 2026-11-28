@@ -13,6 +13,9 @@ var ErrSalesClosed = errors.New("sales closed")
 // SaleState is the status pair LockForSale read under its locks.
 type SaleState struct {
 	EventID, EventStatus, ShowStatus string
+	// Stopped: staff stopped the sale ("Hết vé", event.sale_stopped_at set; the event shows SOLD_OUT). New
+	// holds are refused (reason STOPPED); like a paused ticket type it does not block paying an existing hold.
+	Stopped bool
 }
 
 // Closed reports a sale cancelled after holds were taken (07 §3.3): the event or the show is CANCELLED. A
@@ -42,13 +45,14 @@ func LockForSale(ctx context.Context, tx pgx.Tx, showID string) (SaleState, erro
 	if err != nil {
 		return st, err
 	}
-	if err := tx.QueryRow(ctx, `SELECT status::text FROM event WHERE id = $1 FOR SHARE`, st.EventID).Scan(&st.EventStatus); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT status::text, sale_stopped_at IS NOT NULL FROM event WHERE id = $1 FOR SHARE`,
+		st.EventID).Scan(&st.EventStatus, &st.Stopped); err != nil {
 		return st, err
 	}
 	if err := tx.QueryRow(ctx, `SELECT status::text FROM show WHERE id = $1 FOR SHARE`, showID).Scan(&st.ShowStatus); err != nil {
 		return st, err
 	}
-	if (st.EventStatus != "ON_SALE" && st.EventStatus != "SOLD_OUT") || st.ShowStatus != "SCHEDULED" {
+	if (st.EventStatus != "ON_SALE" && st.EventStatus != "SOLD_OUT") || st.ShowStatus != "SCHEDULED" || st.Stopped {
 		return st, ErrSalesClosed
 	}
 	return st, nil

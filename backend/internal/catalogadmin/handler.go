@@ -183,6 +183,8 @@ func (m *Module) Mount(r chi.Router) {
 	r.Patch("/v1/admin/events/{id}", m.route(true, m.patchEvent))
 	r.Post("/v1/admin/events/{id}/publish", m.route(true, m.publish))
 	r.Post("/v1/admin/events/{id}/start-sale", m.route(true, m.startSale))
+	r.Post("/v1/admin/events/{id}/stop-sale", m.route(true, m.stopSale))
+	r.Post("/v1/admin/events/{id}/resume-sale", m.route(true, m.resumeSale))
 	r.Post("/v1/admin/events/{id}/cancel", m.route(true, m.cancelEvent))
 	r.Post("/v1/admin/events/{id}/shows", m.route(true, m.createShow))
 	r.Patch("/v1/admin/shows/{id}", m.route(true, m.patchShow))
@@ -509,6 +511,34 @@ func (m *Module) startSale(ctx context.Context, r *http.Request, staff string, b
 		_, err := t.Exec(ctx, `UPDATE event SET status = 'ON_SALE', sale_opens_at = least(coalesce(sale_opens_at, now()), now()),
          updated_at = now() WHERE id = $1`, id)
 		return err
+	})
+}
+
+// stopSale stops the sale ("Ngừng bán / Hết vé"): ON_SALE → SOLD_OUT with sale_stopped_at, so every show
+// refuses new holds (catalog.LockForSale, SALES_CLOSED reason STOPPED). The event lock (FOR UPDATE, bounded by
+// ADMIN_BUSY_RETRY) waits for holds in flight; holds and PENDING_PAYMENT orders already made still pay or expire.
+func (m *Module) stopSale(ctx context.Context, r *http.Request, staff string, b *in) (int, any, error) {
+	b.only()
+	return m.transition(ctx, r, staff, "SOLD_OUT", "CATALOG_EVENT_STOP_SALE", []string{"ON_SALE"}, func(t pgx.Tx, id string) error {
+		_, err := t.Exec(ctx, `UPDATE event SET status = 'SOLD_OUT', sale_stopped_at = now(), updated_at = now() WHERE id = $1`, id)
+		return err
+	})
+}
+
+// resumeSale reopens a sale stopped by stopSale: SOLD_OUT (with sale_stopped_at) → ON_SALE. A show whose
+// inventory is exhausted stays sold out by its counters, not by the flag.
+func (m *Module) resumeSale(ctx context.Context, r *http.Request, staff string, b *in) (int, any, error) {
+	b.only()
+	return m.transition(ctx, r, staff, "ON_SALE", "CATALOG_EVENT_RESUME_SALE", []string{"SOLD_OUT"}, func(t pgx.Tx, id string) error {
+		tag, err := t.Exec(ctx, `UPDATE event SET status = 'ON_SALE', sale_stopped_at = NULL, updated_at = now()
+         WHERE id = $1 AND sale_stopped_at IS NOT NULL`, id)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 { // SOLD_OUT not set by a stop: nothing to resume
+			return badTransition("SOLD_OUT", "ON_SALE")
+		}
+		return nil
 	})
 }
 

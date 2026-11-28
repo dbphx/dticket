@@ -34,6 +34,7 @@ type Answer = { status: number; body?: unknown; headers?: Record<string, string>
 interface Sent { method: string; path: string; search: string; headers: Record<string, string>; body: unknown; cache?: RequestCache }
 
 let orderAnswers: Answer[] = [];
+let eventBody: unknown = event;
 let payAnswers: Answer[] = [];
 let orderGet: (id: string) => unknown = (id) => orderView(id);
 let takenSeats = new Set<string>();
@@ -61,6 +62,7 @@ beforeEach(() => {
   Object.defineProperty(navigator, 'language', { value: 'vi-VN', configurable: true });
   sent = [];
   orderAnswers = [];
+  eventBody = event;
   payAnswers = [];
   orderGet = (id) => orderView(id);
   takenSeats = new Set();
@@ -74,7 +76,7 @@ beforeEach(() => {
     const path = u.pathname;
     const s: Sent = { method: init.method ?? 'GET', path, search: u.search, headers: init.headers as Record<string, string>, body: init.body ? JSON.parse(init.body as string) : undefined, cache: init.cache };
     sent.push(s);
-    if (path === '/v1/events/dem-nhac') return json({ status: 200, body: event });
+    if (path === '/v1/events/dem-nhac') return json({ status: 200, body: eventBody });
     if (path === `/v1/shows/${SHOW}/seats`) {
       const d = structuredClone(seats);
       for (const x of d.seats) if (takenSeats.has(x.id)) x.status = 'unavailable';
@@ -351,6 +353,31 @@ function clickLink(sel: string): MouseEvent {
   q(sel).dispatchEvent(ev);
   return ev;
 }
+
+// staff stop the sale ("Hết vé"): the event reads SOLD_OUT with nothing on sale
+const stopped = { ...event, status: 'SOLD_OUT', shows: event.shows.map((s) => ({ ...s, ticketTypes: s.ticketTypes.map((tt) => ({ ...tt, onSale: false })) })) };
+
+describe('checkout: the sale stopped', () => {
+  it('an order refused SALES_CLOSED STOPPED says "Sự kiện đã ngừng bán." and the re-read event shows sold out', async () => {
+    await open();
+    q<HTMLButtonElement>('li[data-tt="ga"] .more').click();
+    orderAnswers = [{ status: 409, body: { error: { code: 'SALES_CLOSED', message: 'x', details: { reason: 'STOPPED' } } } }];
+    eventBody = stopped;
+    submit();
+    await settle();
+    expect(q('#error').textContent).toBe('Sự kiện đã ngừng bán.');
+    expect(q('#show-one').textContent).toBe('Sự kiện đã hết vé.');
+    expect(q('#show-one').dataset.state).toBe('SOLD_OUT');
+    expect(q<HTMLButtonElement>('#place').disabled).toBe(true);
+    expect(q('#ga-sec').hidden).toBe(true);
+  });
+  it('opening the checkout of a stopped event: sold out, nothing to book', async () => {
+    eventBody = stopped;
+    await open();
+    expect(q('#show-one').textContent).toBe('Sự kiện đã hết vé.');
+    expect(q<HTMLButtonElement>('#place').disabled).toBe(true);
+  });
+});
 
 describe('leaving the checkout gives the place back', () => {
   it('no admission (queue off): no "Rời khỏi trang mua vé", the links just go', async () => {

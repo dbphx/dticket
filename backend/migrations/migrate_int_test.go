@@ -121,7 +121,7 @@ func TestUpAdoptsPrismaMigratedDB(t *testing.T) {
 	url := freshDB(t, "prisma_full")
 	prismaMigrate(t, url, "00001_waiting_room.sql", "00002_admin.sql")
 	require.NoError(t, migrations.Up(context.Background(), url))
-	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, gooseVersions(t, url))
+	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}, gooseVersions(t, url))
 	require.NoError(t, migrations.Up(context.Background(), url), "second Up is a no-op")
 }
 
@@ -129,7 +129,7 @@ func TestUpAdoptsPartialPrismaDB(t *testing.T) {
 	url := freshDB(t, "prisma_partial")
 	prismaMigrate(t, url, "00001_waiting_room.sql")
 	require.NoError(t, migrations.Up(context.Background(), url))
-	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, gooseVersions(t, url))
+	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}, gooseVersions(t, url))
 	conn, err := pgx.Connect(context.Background(), url)
 	require.NoError(t, err)
 	defer conn.Close(context.Background())
@@ -254,4 +254,30 @@ func TestCheckoutSchema(t *testing.T) {
 	}
 	require.NoError(t, attempt(1))
 	require.Equal(t, "pa_provider_ref_uq", constraintOf(t, attempt(2)))
+}
+
+// 00013: event.sale_stopped_at, ticket and email_message (stop sale and ticket e-mail).
+func TestStopSaleEmailSchema(t *testing.T) {
+	ctx := context.Background()
+	url := testkit.StartPG(t)
+	conn, err := pgx.Connect(ctx, url)
+	require.NoError(t, err)
+	defer conn.Close(ctx)
+	cols := func(table string) []string {
+		rows, err := conn.Query(ctx, `SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name=$1`, table)
+		require.NoError(t, err)
+		got, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		require.NoError(t, err)
+		sort.Strings(got)
+		return got
+	}
+	require.Contains(t, cols("event"), "sale_stopped_at")
+	require.Equal(t, []string{"code", "created_at", "event_id", "id", "order_id", "order_item_id", "show_id"}, cols("ticket"))
+	require.Equal(t, []string{"attempts", "created_at", "html", "id", "last_error", "order_id", "sent_at", "status", "subject", "text", "to_addr"},
+		cols("email_message"))
+	_, err = conn.Exec(ctx, `INSERT INTO email_message (order_id, to_addr, subject, html, text, status)
+	  VALUES (gen_random_uuid(), 'a@b.vn', 's', 'h', 't', 'BOUNCED')`)
+	var pe *pgconn.PgError
+	require.ErrorAs(t, err, &pe)
+	require.Equal(t, "23514", pe.Code, "status CHECK (checked before the order FK)")
 }

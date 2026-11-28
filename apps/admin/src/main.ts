@@ -11,7 +11,8 @@
 import './style.css';
 import { AdminApi, ApiError } from './api.js';
 import { countsText, downloadLink, fetchSeatMap, seatMapPreview, seatMapUploader } from './seatmap.js';
-import { field, h, slugify, val } from './dom.js';
+import { askInPage, field, h, slugify, val } from './dom.js';
+import { saleAction, stoppedLine } from './sale.js';
 import { MAX_COVER_BYTES, uploadCover, validSlug } from './media.js';
 import { riskFlagsView } from './risk.js';
 import { publicEventUrl } from './public-site.js';
@@ -40,7 +41,7 @@ interface Show {
 interface EventView {
   id: string; slug: string; title: string; summary: string; descriptionHtml: string; categoryId: string; organizerName: string;
   status: string; isListed: boolean; saleOpensAt: string | null; firstShowAt: string | null; holdTtlSeconds: number;
-  maxTicketsPerCustomerPerShow: number; cancelReason: string | null; shows: Show[];
+  maxTicketsPerCustomerPerShow: number; cancelReason: string | null; saleStoppedAt: string | null; shows: Show[];
   coverMediaId: string | null; coverUrl: string | null; coverSrcset: string | null;
 }
 interface ListItem {
@@ -286,6 +287,15 @@ async function renderEvent(id: string): Promise<void> {
     } }, label);
   if (ev.status === 'DRAFT') actions.append(act('Xuất bản', 'publish', 'Đã xuất bản.'));
   if (ev.status === 'PUBLISHED') actions.append(act('Mở bán ngay', 'start-sale', 'Đã mở bán.'));
+  const sale = saleAction(ev);
+  if (sale) {
+    const run = async () => {
+      if (await attempt(() => api.call('POST', `/v1/admin/events/${id}/${sale.path}`), sale.ok)) reload();
+    };
+    actions.append(h('button', { type: 'button', class: sale.confirm ? 'secondary' : '', 'data-sale-action': sale.path,
+      onclick: () => sale.confirm ? askInPage(document.querySelector<HTMLElement>('nav.tabs') ?? actions, sale.confirm, 'Ngừng bán', () => void run(), 'stop-sale') : void run() },
+    sale.label));
+  }
   if (ev.status !== 'DRAFT') actions.append(h('a', { class: 'button secondary', href: publicEventUrl(ev.slug, location, import.meta.env.VITE_PUBLIC_WEB_URL), target: '_blank', rel: 'noopener' }, 'Xem trang công khai'));
   if (!final) {
     const reason = h('input', { name: 'cancelReason', placeholder: 'Lý do huỷ', maxlength: 500 });
@@ -383,6 +393,8 @@ async function overviewTab(ev: EventView, wr: WrViewData | null): Promise<HTMLEl
   }
   return h('div', {},
     ev.status === 'DRAFT' || ev.status === 'PUBLISHED' ? readinessCard(ev) : null,
+    stoppedLine(ev) ? h('p', { class: 'flash flash-warn', 'data-fact': 'sale-stopped' }, `${stoppedLine(ev)}. `,
+      'Khách thấy "Hết vé" và không đặt được vé mới; đơn đang chờ thanh toán vẫn thanh toán được. Bấm "Mở bán lại" để bán tiếp.') : null,
     facts, shows, wrCard);
 }
 

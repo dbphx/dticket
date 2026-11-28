@@ -58,7 +58,7 @@ type EventSummary struct {
 type TicketTypeView struct {
 	ID        string `json:"id"`
 	Mode      string `json:"mode"`   // GA | SEATED
-	OnSale    bool   `json:"onSale"` // now within its sale window
+	OnSale    bool   `json:"onSale"` // now within its sale window and the event's sale not stopped (Hết vé)
 	Code      string `json:"code"`
 	Name      string `json:"name"`
 	Price     int64  `json:"price"`
@@ -170,11 +170,11 @@ func (r *Repo) Get(ctx context.Context, slug string) (*EventDetail, error) {
 		return nil, err
 	}
 	trows, err := r.pool.Query(ctx, `SELECT tt.show_id::text, tt.id::text, tt.mode::text,
-      now() >= tt.sale_starts_at AND now() < tt.sale_ends_at, tt.code, tt.name, tt.price,
+      now() >= tt.sale_starts_at AND now() < tt.sale_ends_at AND e.sale_stopped_at IS NULL, tt.code, tt.name, tt.price,
       CASE WHEN tt.mode = 'GA' THEN greatest(tt.capacity - tt.held_count - tt.sold_count
         - coalesce((SELECT sum(b.held_count + b.sold_count) FROM ticket_type_bucket b WHERE b.ticket_type_id = tt.id), 0), 0)::int END,
       tt.zone_code
-    FROM ticket_type tt JOIN show s ON s.id = tt.show_id
+    FROM ticket_type tt JOIN show s ON s.id = tt.show_id JOIN event e ON e.id = s.event_id
     WHERE s.event_id = $1 AND s.status = 'SCHEDULED' AND tt.status = 'ACTIVE' ORDER BY tt.sort_order, tt.seq_no`, id)
 	if err != nil {
 		return nil, err

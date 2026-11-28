@@ -3,7 +3,7 @@
 // queue (queue id = event id) with at most one live (non-ENDED) session; sessions of other events do not matter here.
 // Pure helpers first (unit-tested), then the view.
 import { ApiError, type AdminApi } from './api.js';
-import { field, h } from './dom.js';
+import { askInPage, field, h } from './dom.js';
 import { errorMessage, formatVnTime, fromVnInput, toVnInput } from './format.js';
 
 export const WR_BASE = '/admin/v1/waiting-room/sessions';
@@ -151,21 +151,6 @@ export async function loadSessions(api: AdminApi, eventId: string): Promise<WrVi
 export const MAIN_LIVE_WARNING = 'Phòng chờ chung đang chạy. Khi hàng chờ riêng của sự kiện này mở, khách của sự kiện này '
   + 'đã vào trang mua vé qua phòng chờ chung sẽ phải xếp hàng lại trong hàng chờ của sự kiện (đơn đang đặt dở sẽ báo lượt '
   + 'mua không còn hiệu lực).';
-
-/**
- * Asks in the page (not window.confirm) before `go`: a warning box before `anchor` with "goLabel" and "Thôi".
- * Only one at a time; a second ask replaces the first.
- */
-function askInPage(anchor: HTMLElement, text: string, goLabel: string, go: () => void): void {
-  anchor.parentElement?.querySelector('[data-warn="main-live"]')?.remove();
-  const box = h('div', { class: 'flash flash-warn', role: 'alert', 'data-warn': 'main-live' },
-    h('p', {}, text),
-    h('div', { class: 'row' },
-      h('button', { type: 'button', 'data-warn-go': true, onclick: () => { box.remove(); go(); } }, goLabel),
-      h('button', { type: 'button', class: 'secondary', 'data-warn-cancel': true, onclick: () => box.remove() }, 'Thôi')));
-  anchor.before(box);
-  box.querySelector<HTMLButtonElement>('[data-warn-cancel]')?.focus();
-}
 
 /** One live-number tile. */
 function tile(label: string, value: string, hint: string, key: string): HTMLElement {
