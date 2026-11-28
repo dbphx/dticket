@@ -39,7 +39,7 @@ export function maxQty(tt: CatalogTicketType): number {
 /** Where the ticket mail goes: the same rule as the api (one "@", a dot in the domain, no space / control character, ≤ 254). */
 export function validBuyerEmail(raw: string): string | null {
   const s = raw.replace(/^ +| +$/g, '');
-  if (!s || s.length > 254 || /[\u0000-\u0020\u007f<>,;"()\\]/.test(s)) return null;
+  if (!s || s.length > 254 || /[^\u0021-\u007e]|[<>,;"()\\]/.test(s)) return null;
   const at = s.indexOf('@');
   if (at < 1 || at !== s.lastIndexOf('@') || at > 64) return null;
   const d = s.slice(at + 1);

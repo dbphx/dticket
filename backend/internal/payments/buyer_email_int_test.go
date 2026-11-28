@@ -5,6 +5,7 @@ package payments
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -55,7 +56,8 @@ func TestBuyerEmailOnPay(t *testing.T) {
 		before := stored(o)
 		for i, bad := range []string{`"no-at"`, `"a@b"`, `"a@@b.com"`, `"a b@c.com"`, `"@c.com"`, `"a@.com"`, `""`,
 			`"a@b.com\r\nBcc: x@y.com"`, `"a@b.com\n"`, `"a\t@b.com"`, `"a@b.com\u007f"`, `"a@b.com\u0000"`,
-			`"` + string(make([]byte, 0)) + `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@example.com"`} {
+			`"a\u0085@example.com"`, `"a@example.com\u2028"`, `"a\u2029@example.com"`, `"é@example.com"`, `"a@example.com\ufffd"`, `"a＠example.com"`,
+			`"` + strings.Repeat("a", 250) + `@example.com"`} {
 			c, b := payWith(o, "bad"+string(rune('a'+i)), `{"method":"MOCK","buyerEmail":`+bad+`}`)
 			require.Equal(t, http.StatusBadRequest, c, bad+" "+b)
 			require.Contains(t, b, "VALIDATION_FAILED")

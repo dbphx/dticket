@@ -68,7 +68,7 @@ describe('checkout codes', () => {
 describe('validBuyerEmail', () => {
   it('accepts a basic address, trims spaces, refuses the rest (control characters included)', () => {
     expect(validBuyerEmail(' a.b+c@sub.example.com ')).toBe('a.b+c@sub.example.com');
-    for (const bad of ['', 'x', 'a@b', '@c.com', 'a@.com', 'a@c.', 'a@@c.com', 'a b@c.com', 'a@c.com\r\nBcc: x@y.z', 'a@c.com\n', 'a\t@c.com', 'a@c..com', `${'a'.repeat(250)}@c.com`]) {
+    for (const bad of ['', 'x', 'a@b', '@c.com', 'a@.com', 'a@c.', 'a@@c.com', 'a b@c.com', 'a@c.com\r\nBcc: x@y.z', 'a@c.com\n', 'a\t@c.com', 'a@c..com', 'a\u0085@c.com', 'a@c.com\u2028', 'a\u2029@c.com', 'é@c.com', 'a@c.com\ufffd', 'a＠c.com', `${'a'.repeat(250)}@c.com`]) {
       expect(validBuyerEmail(bad), JSON.stringify(bad)).toBeNull();
     }
   });

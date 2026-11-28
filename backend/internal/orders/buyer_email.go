@@ -15,7 +15,7 @@ func NormalizeBuyerEmail(s string) (string, bool) {
 		return "", false
 	}
 	for _, r := range s {
-		if r <= 0x20 || r == 0x7f || r == '<' || r == '>' || r == ',' || r == ';' || r == '"' || r == '(' || r == ')' || r == '\\' {
+		if r < 0x21 || r > 0x7e || r == '<' || r == '>' || r == ',' || r == ';' || r == '"' || r == '(' || r == ')' || r == '\\' {
 			return "", false
 		}
 	}
