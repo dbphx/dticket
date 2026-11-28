@@ -30,6 +30,9 @@ const clockTolerance = 5 * time.Second
 
 // VerifiedAdmission holds the claims the guard uses.
 type VerifiedAdmission struct {
+	// Qid is the queue the admission was minted in (claim qid; "main" when absent: admissions minted before
+	// per-event queues).
+	Qid string
 	Sub string
 	Jti string
 	Ep  int64
@@ -182,7 +185,15 @@ func admissionOf(c jwt.MapClaims) (VerifiedAdmission, error) {
 	if sub == "" || jti == "" || !okEp || ep != math.Trunc(ep) || math.IsInf(ep, 0) || !okExp {
 		return VerifiedAdmission{}, invalid
 	}
-	a := VerifiedAdmission{Sub: sub, Jti: jti, Ep: int64(ep), Exp: int64(exp)}
+	qid := core.MainQid
+	if q, present := c["qid"]; present {
+		s, ok := q.(string)
+		if !ok || !core.ValidQid(s) {
+			return VerifiedAdmission{}, invalid
+		}
+		qid = s
+	}
+	a := VerifiedAdmission{Qid: qid, Sub: sub, Jti: jti, Ep: int64(ep), Exp: int64(exp)}
 	if s, ok := c["seq"].(float64); ok {
 		n := int64(s)
 		a.Seq = &n

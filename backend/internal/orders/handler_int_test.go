@@ -294,7 +294,8 @@ func TestOrders(t *testing.T) {
 		body := errOf(t, r)
 		require.Equal(t, "ADMISSION_REQUIRED", body.Error.Code)
 		require.NotEmpty(t, body.Error.Message)
-		require.Equal(t, map[string]any{"queueUrl": "/waiting?return=%2Fv1%2Fme%2Forders"}, body.Error.Details)
+		// the order names its show: the queue URL sends the buyer back to that event's checkout (GO-API-51)
+		require.Equal(t, map[string]any{"queueUrl": eventQueueURL(e.show)}, body.Error.Details)
 	})
 
 	run("POST with an admission (header or dt_wr cookie) → 201 {orderId: uuidv5(customer|key), status: PENDING_PAYMENT}", func(t *testing.T) {

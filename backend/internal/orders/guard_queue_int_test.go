@@ -1,0 +1,172 @@
+//go:build int
+
+package orders
+
+// Per-event waiting rooms (GO-API-51): the admission guard checks the order's own queue: the show's event
+// queue when it has a live session, else main. An admission for one queue never buys in another.
+
+import (
+	"encoding/json"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+
+	"github.com/dticket/backend/internal/wr/core"
+)
+
+// seedQueueLive makes queue qid live: a PG session (event_id = the event for an event queue) and its
+// Redis cfg + boot, epoch ep.
+func (e *env) seedQueueLive(t *testing.T, qid string, ep int64) {
+	t.Helper()
+	sid := uuid.NewString()
+	var eventID any
+	if qid != core.MainQid {
+		eventID = qid
+	}
+	pre := time.Now().Add(-20 * time.Minute)
+	_, err := e.pool.Exec(bg, `INSERT INTO waiting_room_session (id, queue_id, epoch, state, prequeue_at, opens_at, rate,
+		hold_rate, hold_budget, created_by, event_id) VALUES ($1, $2, $3, 'ACTIVE', $4, $5, 70, 150, 6, $6, $7::uuid)`,
+		sid, qid, ep, pre, pre.Add(15*time.Minute), uuid.NewString(), eventID)
+	require.NoError(t, err)
+	qk := core.NewKeys(qid)
+	require.NoError(t, e.rdb.Set(bg, qk.Boot, "test-boot", 0).Err())
+	require.NoError(t, e.rdb.HSet(bg, qk.Cfg, "state", "ACTIVE", "epoch", strconv.FormatInt(ep, 10), "sessionId", sid,
+		"holdRate", "150", "holdBudget", "6").Err())
+}
+
+// admittedIn: a buyer admitted in queue qid (e:{cid} of that queue) and its admission token. qid "" signs
+// a token without the qid claim (an admission minted before per-event queues), admitted in main.
+func (e *env) admittedIn(t *testing.T, qid string, ep int64) admittedT {
+	t.Helper()
+	b := e.buyer(t)
+	jti := uuid.NewString()
+	inQ := qid
+	if inQ == "" {
+		inQ = core.MainQid
+	}
+	require.NoError(t, e.rdb.HSet(bg, core.NewKeys(inQ).Entry(b.cid), "status", "ADMITTED", "jti", jti, "holdsUsed", "0", "seq", "1").Err())
+	now := time.Now().Unix()
+	c := jwt.MapClaims{"ep": ep, "seq": 1, "iss": "dticket-wr", "aud": "dticket-api", "sub": b.cid, "jti": jti,
+		"iat": now, "nbf": now, "exp": now + 900}
+	if qid != "" {
+		c["qid"] = qid
+	}
+	return admittedT{buyerT: b, jti: jti, token: e.queue.sign(t, c)}
+}
+
+func (e *env) orderOf(s seededShow, a admittedT) (int, errBody, string) {
+	h := map[string]string{"Idempotency-Key": uuid.NewString(), "Authorization": a.auth}
+	if a.token != "" {
+		h["X-Admission-Token"] = a.token
+	}
+	r := e.doBody("POST", "/v1/me/orders", gaBody(s, 1), h)
+	var b errBody
+	_ = json.Unmarshal(r.Body.Bytes(), &b)
+	return r.Code, b, r.Body.String()
+}
+
+func eventQueueURL(s seededShow) string {
+	return "/waiting?return=/checkout/" + s.Slug + "&event=" + s.EventID
+}
+
+func TestGuardUsesEventQueue(t *testing.T) {
+	e := startEnv(t)
+	e.reset(t)
+	// E live, main off
+	ev := seedShow(t, e.pool, showOpts{Capacity: 1000})
+	e.seedQueueLive(t, ev.EventID, 3)
+
+	// no admission → ADMISSION_REQUIRED pointing at E's waiting room
+	b := e.buyer(t)
+	code, body, raw := e.orderOf(ev, admittedT{buyerT: b})
+	require.Equal(t, 403, code, raw)
+	require.Equal(t, "ADMISSION_REQUIRED", body.Error.Code)
+	require.Equal(t, map[string]any{"queueUrl": eventQueueURL(ev)}, body.Error.Details)
+
+	// E's admission → 201, its jti kept on the order
+	a := e.admittedIn(t, ev.EventID, 3)
+	code, _, raw = e.orderOf(ev, a)
+	require.Equal(t, 201, code, raw)
+	var jti string
+	require.NoError(t, e.pool.QueryRow(bg, `SELECT admission_jti FROM orders WHERE customer_id = $1`, a.cid).Scan(&jti))
+	require.Equal(t, a.jti, jti)
+
+	// E's budget is E's: the hold is counted in wr:{E}:e:{cid}, not main
+	used, err := e.rdb.HGet(bg, core.NewKeys(ev.EventID).Entry(a.cid), "holdsUsed").Int()
+	require.NoError(t, err)
+	require.Equal(t, 1, used)
+
+	// the default show's event has no queue and main is off → no admission needed there
+	code, _, raw = e.orderOf(e.show, admittedT{buyerT: e.buyer(t)})
+	require.Equal(t, 201, code, raw)
+}
+
+func TestGuardRefusesOtherQueueAdmission(t *testing.T) {
+	e := startEnv(t)
+	e.reset(t)
+	evA := seedShow(t, e.pool, showOpts{Capacity: 1000})
+	evB := seedShow(t, e.pool, showOpts{Capacity: 1000})
+	e.seedQueueLive(t, evA.EventID, 4)
+	e.seedQueueLive(t, evB.EventID, 4) // same epoch on purpose: only the qid tells them apart
+	e.seedQueueLive(t, core.MainQid, 4)
+
+	forB := e.admittedIn(t, evB.EventID, 4)
+	code, body, raw := e.orderOf(evA, forB)
+	require.Equal(t, 403, code, raw)
+	require.Equal(t, "ADMISSION_INVALID", body.Error.Code)
+
+	forMain := e.admittedIn(t, core.MainQid, 4)
+	code, body, raw = e.orderOf(evA, forMain)
+	require.Equal(t, 403, code, raw)
+	require.Equal(t, "ADMISSION_INVALID", body.Error.Code)
+
+	// an old admission (no qid claim) counts as main: it does not buy in E either
+	legacy := e.admittedIn(t, "", 4)
+	code, body, raw = e.orderOf(evA, legacy)
+	require.Equal(t, 403, code, raw)
+	require.Equal(t, "ADMISSION_INVALID", body.Error.Code)
+
+	// an event admission on a show without a live event queue (main covers it) is refused too
+	forA := e.admittedIn(t, evA.EventID, 4)
+	code, body, raw = e.orderOf(e.show, forA)
+	require.Equal(t, 403, code, raw)
+	require.Equal(t, "ADMISSION_INVALID", body.Error.Code)
+
+	// and each admission buys in its own queue
+	code, _, raw = e.orderOf(evA, forA)
+	require.Equal(t, 201, code, raw)
+	code, _, raw = e.orderOf(evB, forB)
+	require.Equal(t, 201, code, raw)
+	code, _, raw = e.orderOf(e.show, forMain)
+	require.Equal(t, 201, code, raw)
+}
+
+func TestGuardMainStillWorks(t *testing.T) {
+	e := startEnv(t)
+	e.reset(t)
+	e.seedQueueLive(t, core.MainQid, 7)
+
+	code, body, raw := e.orderOf(e.show, admittedT{buyerT: e.buyer(t)})
+	require.Equal(t, 403, code, raw)
+	require.Equal(t, "ADMISSION_REQUIRED", body.Error.Code)
+	require.Equal(t, map[string]any{"queueUrl": eventQueueURL(e.show)}, body.Error.Details)
+
+	code, _, raw = e.orderOf(e.show, e.admittedIn(t, core.MainQid, 7))
+	require.Equal(t, 201, code, raw)
+	code, _, raw = e.orderOf(e.show, e.admittedIn(t, "", 7))
+	require.Equal(t, 201, code, raw)
+
+	// a body the guard cannot read a showId from: main decides (today's queueUrl), the handler rejects later
+	b := e.buyer(t)
+	r := e.doBody("POST", "/v1/me/orders", `{"showId":`, map[string]string{"Authorization": b.auth, "Idempotency-Key": uuid.NewString()})
+	require.Equal(t, 403, r.Code, r.Body.String())
+	require.Equal(t, map[string]any{"queueUrl": "/waiting?return=%2Fv1%2Fme%2Forders"}, errOf(t, r).Error.Details)
+	a := e.admittedIn(t, core.MainQid, 7)
+	r = e.doBody("POST", "/v1/me/orders", `{"showId":`, map[string]string{"Authorization": a.auth,
+		"X-Admission-Token": a.token, "Idempotency-Key": uuid.NewString()})
+	require.Equal(t, 400, r.Code, r.Body.String())
+}

@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -42,6 +43,10 @@ type Tuning struct {
 	HoldSpacing time.Duration
 	// LocalBudgetMaxEntries bounds the in-process per-jti budget, default 100 000.
 	LocalBudgetMaxEntries int
+	// ShowCache: show → event (and slug) of the order, default 30 s (unknown shows are cached too).
+	ShowCache time.Duration
+	// QueueCache: event → its queue (the event queue while live, else main), default 1 s.
+	QueueCache time.Duration
 }
 
 func DefaultTuning() Tuning {
@@ -49,6 +54,7 @@ func DefaultTuning() Tuning {
 		StateCache: time.Second, PgStateCache: 5 * time.Second, RevocationCache: time.Second,
 		PgRevocationRefresh: 30 * time.Second, RedisTimeout: 250 * time.Millisecond, JwksCacheMaxAge: 10 * time.Minute,
 		JwksTimeout: 500 * time.Millisecond, HoldSpacing: 3 * time.Second, LocalBudgetMaxEntries: 100_000,
+		ShowCache: 30 * time.Second, QueueCache: time.Second,
 	}
 }
 
@@ -59,7 +65,9 @@ type Deps struct {
 	Pool  *pgxpool.Pool
 	// JwksURL: the queue's GET /wr/v1/.well-known/jwks.json.
 	JwksURL string
-	Qid     string // default "main"
+	// Qid: the queue of an order whose event has no live queue of its own (or whose body names no show),
+	// default "main".
+	Qid string
 	// ApiTaskCount: api tasks sharing holdRate when Redis is down (§7.9 step 6).
 	ApiTaskCount int
 	Now          func() time.Time
@@ -86,6 +94,8 @@ func TuneRedisOptions(o *redis.Options, redisTimeout time.Duration) {
 	}
 }
 
+// Guard checks an order against its own queue: the parts (state, revocations, valve 2) are per queue,
+// created the first time a queue is resolved; State / Revocations / Valve are the fallback queue's (main).
 type Guard struct {
 	State       *StateResolver
 	Verifier    *Verifier
@@ -93,6 +103,18 @@ type Guard struct {
 	Valve       *HoldValve
 	Breaker     *Breaker
 	log         *slog.Logger
+
+	queues   *queueResolver
+	newParts func(qid string) *queueParts
+	mu       sync.Mutex
+	parts    map[string]*queueParts
+}
+
+// queueParts are one queue's state resolver, revocation checker and valve 2.
+type queueParts struct {
+	state *StateResolver
+	rev   *RevocationChecker
+	valve *HoldValve
 }
 
 func New(d Deps) *Guard {
@@ -109,18 +131,43 @@ func New(d Deps) *Guard {
 	log := logOrDiscard(d.Log)
 	// M2: one breaker for the guard's Redis calls: a burst of connection failures anywhere means Redis is down
 	breaker := NewBreaker(d.Now)
+	newParts := func(qid string) *queueParts {
+		return &queueParts{
+			state: NewStateResolver(StateResolverOptions{Redis: d.Redis, Pool: d.Pool, Qid: qid, Now: d.Now,
+				Cache: t.StateCache, PgCache: t.PgStateCache, RedisTimeout: t.RedisTimeout, Log: log}),
+			rev: NewRevocationChecker(RevocationOptions{Redis: d.Redis, Pool: d.Pool, Qid: qid, Now: d.Now,
+				Cache: t.RevocationCache, PgRefresh: t.PgRevocationRefresh, RedisTimeout: t.RedisTimeout, Breaker: breaker, Log: log}),
+			valve: NewHoldValve(HoldValveOptions{Redis: d.Redis, Qid: qid, Now: d.Now, ApiTaskCount: d.ApiTaskCount,
+				Spacing: t.HoldSpacing, RedisTimeout: t.RedisTimeout, LocalMaxEntries: t.LocalBudgetMaxEntries, Breaker: breaker, Log: log}),
+		}
+	}
+	main := newParts(d.Qid)
 	return &Guard{
-		State: NewStateResolver(StateResolverOptions{Redis: d.Redis, Pool: d.Pool, Qid: d.Qid, Now: d.Now,
-			Cache: t.StateCache, PgCache: t.PgStateCache, RedisTimeout: t.RedisTimeout, Log: log}),
+		State: main.state,
 		Verifier: NewVerifier(VerifierOptions{JwksURL: d.JwksURL, Now: d.Now, MaxAge: t.JwksCacheMaxAge,
 			FetchTimeout: t.JwksTimeout, HTTPClient: d.HTTPClient, Log: log}),
-		Revocations: NewRevocationChecker(RevocationOptions{Redis: d.Redis, Pool: d.Pool, Qid: d.Qid, Now: d.Now,
-			Cache: t.RevocationCache, PgRefresh: t.PgRevocationRefresh, RedisTimeout: t.RedisTimeout, Breaker: breaker, Log: log}),
-		Valve: NewHoldValve(HoldValveOptions{Redis: d.Redis, Qid: d.Qid, Now: d.Now, ApiTaskCount: d.ApiTaskCount,
-			Spacing: t.HoldSpacing, RedisTimeout: t.RedisTimeout, LocalMaxEntries: t.LocalBudgetMaxEntries, Breaker: breaker, Log: log}),
-		Breaker: breaker,
-		log:     log,
+		Revocations: main.rev,
+		Valve:       main.valve,
+		Breaker:     breaker,
+		log:         log,
+		queues:      newQueueResolver(d.Pool, d.Qid, d.Now, t.ShowCache, t.QueueCache),
+		newParts:    newParts,
+		parts:       map[string]*queueParts{d.Qid: main},
 	}
+}
+
+// partsOf returns queue qid's parts, creating them on first use. Only a qid the resolver returned gets
+// here (the fallback queue, or an event queue that had a live session), so the map does not grow from
+// request input.
+func (g *Guard) partsOf(qid string) *queueParts {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	p := g.parts[qid]
+	if p == nil {
+		p = g.newParts(qid)
+		g.parts[qid] = p
+	}
+	return p
 }
 
 // Check returns nil when the request may create a hold, else a *core.WrError. customerID is the
@@ -162,8 +209,15 @@ func (g *Guard) classify(err error) error {
 }
 
 func (g *Guard) check(ctx context.Context, r *http.Request, customerID string) (VerifiedAdmission, error) {
+	// 0. the order's queue: its show's event queue while live, else main
+	tg, err := g.queues.target(ctx, r)
+	if err != nil {
+		g.log.Warn("admission guard: cannot resolve the order's queue, answering INVENTORY_BUSY", "err", err.Error())
+		return VerifiedAdmission{}, busy()
+	}
+	p := g.partsOf(tg.qid)
 	// 1. state
-	snap, err := g.State.Snapshot(ctx)
+	snap, err := p.state.Snapshot(ctx)
 	if err != nil {
 		return VerifiedAdmission{}, err
 	}
@@ -173,8 +227,11 @@ func (g *Guard) check(ctx context.Context, r *http.Request, customerID string) (
 	// 2. token
 	token := ExtractToken(r)
 	if token == "" {
-		return VerifiedAdmission{}, core.NewWrError(core.ErrAdmissionRequired, map[string]any{
-			"queueUrl": "/waiting?return=" + encodeURIComponent(r.URL.RequestURI())})
+		queueURL := "/waiting?return=" + encodeURIComponent(r.URL.RequestURI())
+		if tg.ev.EventID != "" {
+			queueURL = "/waiting?return=/checkout/" + encodeURIComponent(tg.ev.Slug) + "&event=" + tg.ev.EventID
+		}
+		return VerifiedAdmission{}, core.NewWrError(core.ErrAdmissionRequired, map[string]any{"queueUrl": queueURL})
 	}
 	// 3. verify
 	a, err := g.Verifier.Verify(ctx, token)
@@ -186,14 +243,15 @@ func (g *Guard) check(ctx context.Context, r *http.Request, customerID string) (
 		g.log.Error("admission guard: no epoch known, refusing holds")
 		return VerifiedAdmission{}, busy()
 	}
-	if a.Ep != *snap.Epoch || !strings.EqualFold(a.Sub, customerID) {
+	// an admission buys only in its own queue (one for event A never buys event B, nor main's)
+	if a.Qid != tg.qid || a.Ep != *snap.Epoch || !strings.EqualFold(a.Sub, customerID) {
 		return VerifiedAdmission{}, core.NewWrError(core.ErrAdmissionInvalid, nil)
 	}
 	// 4. revocation: rv:/rvc: are only trusted when the state was read from a Redis that has not lost its
 	// data and is not RECOVERING (recovery restores revocations last, §9.1); otherwise PG is checked too
 	recovering := snap.State == core.StateRecovering || snap.BootMissing
 	pgAuthoritative := snap.Source != SourceRedis || recovering
-	revoked, err := g.Revocations.IsRevoked(ctx, a.Jti, a.Sub, snap.SessionID, pgAuthoritative)
+	revoked, err := p.rev.IsRevoked(ctx, a.Jti, a.Sub, snap.SessionID, pgAuthoritative)
 	if errors.Is(err, ErrRevocationUnknown) {
 		return VerifiedAdmission{}, busy()
 	}
@@ -204,7 +262,7 @@ func (g *Guard) check(ctx context.Context, r *http.Request, customerID string) (
 		return VerifiedAdmission{}, core.NewWrError(core.ErrAdmissionInvalid, nil)
 	}
 	// 5–6. valve 2
-	if err := g.Valve.Check(ctx, a.Sub, a.Jti, HoldCheckOpts{
+	if err := p.valve.Check(ctx, a.Sub, a.Jti, HoldCheckOpts{
 		Limits: &HoldLimits{HoldBudget: snap.HoldBudget, HoldRate: snap.HoldRate}, Recovering: recovering}); err != nil {
 		return VerifiedAdmission{}, err
 	}
