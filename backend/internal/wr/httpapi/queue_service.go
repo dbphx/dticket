@@ -788,7 +788,16 @@ func (s *QueueService) Release(ctx context.Context, cfg *store.WrCfg, who Caller
 	if err != nil {
 		return false, err
 	}
-	if e == nil || e.Status != core.EntryAdmitted || e.Jti == nil || *e.Jti == "" || e.AdmJwt == nil || *e.AdmJwt == "" {
+	if e == nil || e.Jti == nil || *e.Jti == "" {
+		return false, nil
+	}
+	// a retry (I1): an earlier release_admission.lua may have committed behind a lost reply, or its ticket
+	// enqueue failed. The entry is USED_UP with the admission's jti still on it: persist it again
+	// (idempotent) so PG does not keep the ticket ADMITTED (a Redis loss would restore the admission).
+	if e.Status == core.EntryUsedUp {
+		return false, s.enqueue(cfg, who, *e)
+	}
+	if e.Status != core.EntryAdmitted || e.AdmJwt == nil || *e.AdmJwt == "" {
 		return false, nil
 	}
 	jti := *e.Jti

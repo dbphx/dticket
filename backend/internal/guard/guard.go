@@ -229,6 +229,16 @@ func (g *Guard) check(ctx context.Context, r *http.Request, customerID string) (
 	if err != nil {
 		return VerifiedAdmission{}, err
 	}
+	if snap.State == core.StateOff && tg.qid != g.queues.fallback {
+		// the go-live / end window: PG already names E's queue (prequeue_at has come) but E's Redis cfg says
+		// OFF until its controller ticks (or E has just ended). Check against main meanwhile, so with main
+		// live the order still needs main's admission instead of passing with none.
+		tg.qid = g.queues.fallback
+		p = g.partsOf(tg.qid)
+		if snap, err = p.state.Snapshot(ctx); err != nil {
+			return VerifiedAdmission{}, err
+		}
+	}
 	if snap.State == core.StateOff {
 		return VerifiedAdmission{}, nil
 	}

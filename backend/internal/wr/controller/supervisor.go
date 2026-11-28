@@ -52,7 +52,6 @@ type role interface {
 	Start(ctx context.Context) error
 	Stop(ctx context.Context) error
 	ID() string
-	Running() bool
 }
 
 type roleEntry struct {
@@ -176,11 +175,9 @@ func (s *Supervisor) start(ctx context.Context, qid string) (err error) {
 
 func (s *Supervisor) ensure(ctx context.Context, qid string) {
 	s.mu.Lock()
+	// a role in the map is always running: only the supervisor stops roles, and it takes them out of the map
+	// first; a tick that panics is recovered inside the role's loop (safeTick), so it never stops by itself
 	e := s.roles[qid]
-	if e != nil && !e.r.Running() {
-		delete(s.roles, qid) // stopped under us: build a fresh one
-		e = nil
-	}
 	if e != nil {
 		e.goneSince = time.Time{}
 	}

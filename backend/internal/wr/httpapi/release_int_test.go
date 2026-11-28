@@ -169,3 +169,30 @@ func TestReleaseOnEventQueue(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, core.EntryUsedUp, en.Status)
 }
+
+// A release whose Lua ran but whose reply was lost (or whose ticket enqueue failed): the retry finds the
+// entry USED_UP with the admission's jti and persists the ticket again, so PG does not keep it ADMITTED.
+func TestReleaseRetryAfterLostReply(t *testing.T) {
+	e := startEnv(t)
+	sid := e.seed(t, "")
+	a := e.makeApp(t, nil)
+
+	c, adm := e.redeemCalled(t, a)
+	require.NoError(t, a.writer.Flush(bg))
+	require.Equal(t, core.EntryAdmitted, e.ticketRow(t, sid, c.cid).Status)
+
+	// the first release: PG + Lua committed, nothing reached the ticket writer
+	_, err := e.pool.Exec(bg, `UPDATE waiting_room_admission SET released_at = now(), revoked_at = now() WHERE jti = $1`,
+		admissionJti(t, adm))
+	require.NoError(t, err)
+	ok, err := e.st.ReleaseAdmission(bg, c.cid, admissionJti(t, adm))
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.NoError(t, a.writer.Flush(bg))
+	require.Equal(t, core.EntryAdmitted, e.ticketRow(t, sid, c.cid).Status, "precondition: PG still ADMITTED")
+
+	r := a.release(c.auth, "")
+	require.Equal(t, 204, r.code, string(r.body))
+	require.NoError(t, a.writer.Flush(bg))
+	require.Equal(t, core.EntryUsedUp, e.ticketRow(t, sid, c.cid).Status)
+}

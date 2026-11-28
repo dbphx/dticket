@@ -212,3 +212,37 @@ func TestGuardPaddedBodyStaysInItsQueue(t *testing.T) {
 		"X-Admission-Token": ea.token, "Idempotency-Key": uuid.NewString()})
 	require.Equal(t, 201, r.Code, r.Body.String())
 }
+
+// The go-live / end window: PG already resolves the show's event to E (prequeue_at has come) while E's
+// Redis cfg still says OFF until its controller ticks. The order is then checked against main, so with main
+// live it still needs main's admission (it never slips through without one).
+func TestGuardEventQueueOffFallsBackToMain(t *testing.T) {
+	e := startEnv(t)
+	e.reset(t)
+	ev := seedShow(t, e.pool, showOpts{Capacity: 1000})
+	e.seedQueueLive(t, ev.EventID, 5)
+	require.NoError(t, e.rdb.HSet(bg, core.NewKeys(ev.EventID).Cfg, "state", "OFF").Err())
+
+	e.seedQueueLive(t, core.MainQid, 5)
+	t.Run("main live: an order without an admission is refused", func(t *testing.T) {
+		code, body, raw := e.orderOf(ev, admittedT{buyerT: e.buyer(t)})
+		require.Equal(t, 403, code, raw)
+		require.Equal(t, "ADMISSION_REQUIRED", body.Error.Code)
+	})
+	t.Run("main live: main's admission buys", func(t *testing.T) {
+		a := e.admittedIn(t, core.MainQid, 5)
+		code, _, raw := e.orderOf(ev, a)
+		require.Equal(t, 201, code, raw)
+	})
+}
+
+func TestGuardEventQueueOffMainOff(t *testing.T) {
+	e := startEnv(t)
+	e.reset(t)
+	ev := seedShow(t, e.pool, showOpts{Capacity: 1000})
+	e.seedQueueLive(t, ev.EventID, 5)
+	require.NoError(t, e.rdb.HSet(bg, core.NewKeys(ev.EventID).Cfg, "state", "OFF").Err())
+	// main off too: no admission needed (as before)
+	code, _, raw := e.orderOf(ev, admittedT{buyerT: e.buyer(t)})
+	require.Equal(t, 201, code, raw)
+}
