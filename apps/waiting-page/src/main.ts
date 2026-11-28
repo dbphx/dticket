@@ -137,18 +137,27 @@ function messageFor(e: unknown): string {
   return strings.genericError;
 }
 
+/** WR_OFF: the queue is not live (any more). No error text: ask the status now and the OFF view sends the buyer back. */
+function isOff(e: unknown): boolean {
+  if (!(e instanceof WrApiError) || e.code !== 'WR_OFF') return false;
+  client.refreshStatus();
+  return true;
+}
+
+/** The text to show for a failed call (null for WR_OFF, see isOff). */
+function failText(e: unknown): string | null {
+  return isOff(e) ? null : messageFor(e);
+}
+
 async function me(): Promise<void> {
   lastMeAt = Date.now();
   try {
     await client.me();
   } catch (e) {
     if (e instanceof WrApiError && e.status === 401) return goLogin();
-    if (e instanceof WrApiError && e.code === 'WR_TICKET_EXPIRED') {
-      // NO_ENTRY: not in this session's queue (the client dropped the ticket); otherwise the number is spent
-      if (e.details.reason !== 'NO_ENTRY') client.setTicket({ ticket: '', seq: null, status: 'EXPIRED' });
-    } else {
-      throw e;
-    }
+    // WR_TICKET_EXPIRED: the client already dropped (NO_ENTRY) or marked spent the ticket of the queue the call was for
+    if (isOff(e)) return;
+    if (!(e instanceof WrApiError && e.code === 'WR_TICKET_EXPIRED')) throw e;
   } finally {
     render();
   }
@@ -190,7 +199,7 @@ async function join(auto: boolean): Promise<void> {
       } catch (e) {
         if (e instanceof WrApiError && e.status === 401) return goLogin();
         if (!auto || !isTransient(e)) {
-          error = messageFor(e);
+          error = failText(e);
           return;
         }
         await sleep(backoffMs(attempt));
@@ -231,7 +240,7 @@ const newAdmission = (channel: BroadcastChannel) => new AdmissionCoordinator({
     if (changed) render();
   },
   onError: (e) => {
-    error = e instanceof WrApiError && (e.code === 'WR_TICKET_EXPIRED' || e.code === 'WR_REVOKED') ? null : messageFor(e);
+    error = e instanceof WrApiError && (e.code === 'WR_TICKET_EXPIRED' || e.code === 'WR_REVOKED') ? null : failText(e);
     render();
   },
 });
@@ -271,7 +280,7 @@ async function leave(): Promise<void> {
     notice = strings.left;
   } catch (e) {
     if (e instanceof WrApiError && e.status === 401) return goLogin();
-    error = messageFor(e);
+    error = failText(e);
   } finally {
     leaving = false;
     render();

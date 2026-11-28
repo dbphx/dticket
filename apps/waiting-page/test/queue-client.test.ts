@@ -526,4 +526,98 @@ describe('QueueClient per-event queues', () => {
     stopM();
     stopE();
   });
+
+  it('fix 1: a me() for the old queue that fails WR_TICKET_EXPIRED after a switch leaves the new queue\'s ticket alone', async () => {
+    let qid = EV;
+    const storage = new MemStorage();
+    const ch = channels();
+    let releaseMe!: () => void;
+    const f = vi.fn(async (u: string | URL | Request, init?: RequestInit) => {
+      const url = String(u);
+      if (url.startsWith('/wr/v1/status')) return json(200, { ...statusBody(), qid });
+      if (url.startsWith('/wr/v1/me')) {
+        await new Promise<void>((r) => { releaseMe = r; });
+        return json(410, { error: { code: 'WR_TICKET_EXPIRED', details: {} } });
+      }
+      expect(init?.method).toBe('POST');
+      return json(200, entry(url.includes(EV2) ? 9 : 4));
+    });
+    const c = new QueueClient({ base: '', accessToken: async () => 'tok', storage, openChannel: ch.open, fetch: f as unknown as typeof fetch, subject: () => 'c1', event: EV });
+    const stop = c.pollStatus(() => {});
+    await vi.advanceTimersByTimeAsync(5_000);
+    await c.join();
+    const pending = c.me(); // for EV
+    await vi.advanceTimersByTimeAsync(10);
+    qid = EV2;
+    await vi.advanceTimersByTimeAsync(3_500);
+    expect(c.queue()).toBe(EV2);
+    await c.join();
+    expect(c.ticket()).toMatchObject({ seq: 9 });
+    releaseMe();
+    await expect(pending).rejects.toMatchObject({ code: 'WR_TICKET_EXPIRED' });
+    expect(c.ticket()).toMatchObject({ seq: 9, status: 'WAITING' });
+    expect(JSON.parse(storage.getItem(`dt_wr_ticket:${EV2}`)!)).toMatchObject({ seq: 9, status: 'WAITING' });
+    expect(JSON.parse(storage.getItem(`dt_wr_ticket:${EV}`)!)).toMatchObject({ status: 'EXPIRED' }); // spent on its own queue
+    stop();
+  });
+
+  it('fix 2: status answers arriving out of order never flip the queue back', async () => {
+    let n = 0;
+    const ch = channels();
+    const switches: string[] = [];
+    const f = vi.fn(async () => {
+      const i = ++n;
+      if (i === 1) { // the hello-timeout fetch: slow, and its (older) answer names another queue
+        await new Promise((r) => setTimeout(r, 5_000));
+        return json(200, { ...statusBody(), qid: EV });
+      }
+      return json(200, { ...statusBody(), qid: 'main' });
+    });
+    const c = new QueueClient({ base: '', accessToken: async () => 'tok', storage: new MemStorage(), openChannel: ch.open, fetch: f as unknown as typeof fetch, subject: () => 'c1', onQueue: (q) => switches.push(q) });
+    const stop = c.pollStatus(() => {});
+    await vi.advanceTimersByTimeAsync(4_000); // takeover at ~3 s: the leader's fetch answers main first
+    expect(n).toBeGreaterThanOrEqual(2);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(c.queue()).toBe('main');
+    expect(switches).toEqual(['main']);
+    stop();
+  });
+
+  it('fix 3: a follower\'s failed own check is not reported (the leader is healthy)', async () => {
+    const m = origin(() => 'main');
+    let failE = false;
+    const e = vi.fn(async () => (failE ? json(503, {}) : json(200, { ...statusBody(), qid: 'main' })));
+    const ch = channels();
+    const cm = new QueueClient({ base: '', accessToken: async () => 'tok', storage: new MemStorage(), openChannel: ch.open, fetch: m.f as unknown as typeof fetch, subject: () => 'c1' });
+    const errM = vi.fn();
+    const errE = vi.fn();
+    const stopM = cm.pollStatus(() => {}, errM);
+    await vi.advanceTimersByTimeAsync(5_000);
+    const ce = new QueueClient({ base: '', accessToken: async () => 'tok', storage: new MemStorage(), openChannel: ch.open, fetch: e as unknown as typeof fetch, subject: () => 'c1', event: EV });
+    const stopE = ce.pollStatus(() => {}, errE);
+    await vi.advanceTimersByTimeAsync(2_000);
+    failE = true;
+    const before = e.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect(e.mock.calls.length).toBeGreaterThan(before); // it did check
+    expect(errE).not.toHaveBeenCalled();
+    expect(errM).not.toHaveBeenCalled();
+    stopM();
+    stopE();
+  });
+
+  it('fix 4: refreshStatus() asks the status at once (after a WR_OFF)', async () => {
+    const { f, urls } = origin(() => 'main');
+    const c = new QueueClient({ base: '', accessToken: async () => 'tok', storage: new MemStorage(), openChannel: channels().open, fetch: f as unknown as typeof fetch, subject: () => 'c1' });
+    const seen: number[] = [];
+    const stop = c.pollStatus(() => seen.push(Date.now()));
+    await vi.advanceTimersByTimeAsync(3_500); // leader, first poll done
+    const count = urls.length;
+    c.refreshStatus();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(urls.length).toBe(count + 1);
+    expect(urls.at(-1)).toBe('GET /wr/v1/status');
+    stop();
+  });
 });
+

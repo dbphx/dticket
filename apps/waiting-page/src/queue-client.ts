@@ -64,6 +64,7 @@ export class QueueClient {
   /** Fallback when storage throws (private mode, blocked site data); only ever for the current queue. */
   private mem: { q: string; v: TicketView | null } | null = null;
   private tabs: TabLeader | null = null;
+  private refresh: (() => void) | null = null;
 
   constructor(private readonly o: QueueClientOpts) {
     this.f = o.fetch ?? ((...a: Parameters<typeof fetch>) => fetch(...a));
@@ -173,8 +174,11 @@ export class QueueClient {
     try {
       return this.keep(q, await this.call<MeResp>('GET', queuePath('/wr/v1/me', q), undefined, t ? { 'x-queue-ticket': t } : {}));
     } catch (e) {
-      // 404/410 NO_ENTRY: the account is not in this session's queue
-      if (e instanceof WrApiError && e.code === 'WR_TICKET_EXPIRED' && e.details.reason === 'NO_ENTRY') this.setTicketOf(q, null);
+      // 404/410 NO_ENTRY: the account is not in this session's queue; any other expiry: the number is spent.
+      // Written on the queue the call was for (q), never on the one the page may have moved to meanwhile.
+      if (e instanceof WrApiError && e.code === 'WR_TICKET_EXPIRED') {
+        this.setTicketOf(q, e.details.reason === 'NO_ENTRY' ? null : { ticket: '', seq: null, status: 'EXPIRED' });
+      }
       if (e instanceof WrApiError && e.code === 'WR_REVOKED') this.setTicketOf(q, this.markStatus(q, 'REVOKED'));
       throw e;
     }
@@ -219,6 +223,11 @@ export class QueueClient {
     return this.tabs?.isLeader() ?? false;
   }
 
+  /** Ask the status now (a call said WR_OFF: the OFF view sends the buyer back without waiting for the poll). */
+  refreshStatus(): void {
+    this.refresh?.();
+  }
+
   private openChannel(name: string): BroadcastChannel {
     if (this.o.openChannel) return this.o.openChannel(name);
     if (!this.o.channel) throw new Error('QueueClient: no channel');
@@ -247,6 +256,9 @@ export class QueueClient {
     let lastOwnAt = Number.NEGATIVE_INFINITY;
     let ownCheck = false;
     let tabs: TabLeader | null = null;
+    /** Several fetches can be in flight (hello timeout, own check, takeover, refresh): only the newest answer counts. */
+    let fetchSeq = 0;
+    let appliedSeq = 0;
 
     const nextDelay = () =>
       Math.min(MAX_BACKOFF_MS, POLL_MS * 2 ** Math.max(0, failures - 1)) * (1 - JITTER + 2 * JITTER * this.random());
@@ -258,6 +270,7 @@ export class QueueClient {
     };
 
     const fetchOnce = async () => {
+      const mySeq = ++fetchSeq;
       let s: StatusJson | null = null;
       try {
         const res = await this.f(url, { cache: 'no-store', credentials: 'omit' });
@@ -265,7 +278,8 @@ export class QueueClient {
       } catch {
         s = null;
       }
-      if (stopped) return;
+      if (stopped || mySeq < appliedSeq) return; // a newer answer was applied already: this one is stale
+      appliedSeq = mySeq;
       const at = Date.now();
       const q = s && typeof s.state === 'string' && typeof s.updatedAt === 'string' ? statusQid(s) : null;
       if (s && q !== null) {
@@ -274,12 +288,14 @@ export class QueueClient {
         if (q !== this.qid || !tabs) enter(q);
         deliver(s, at, src);
         tabs!.post({ t: 'status', id: tabs!.id, s, at, src });
-      } else {
+      } else if (!tabs || tabs.isLeader() || !heard) {
+        // the leader's poll, an event page's first ask, or nobody answered our hello: tell (and, leading, every tab)
         failures++;
         heard = true;
         onError?.();
-        tabs?.post({ t: 'status-error', id: tabs.id, at });
+        if (tabs?.isLeader()) tabs.post({ t: 'status-error', id: tabs.id, at });
       }
+      // else: a follower's own check / refresh failed while the leader keeps everyone informed: say nothing
     };
 
     const loop = async () => {
@@ -370,9 +386,11 @@ export class QueueClient {
 
     if (this.qid === null) void boot();
     else enter(this.qid);
+    this.refresh = () => { if (!stopped) void fetchOnce(); };
 
     return () => {
       stopped = true;
+      this.refresh = null;
       if (helloTimer) clearTimeout(helloTimer);
       if (bootTimer) clearTimeout(bootTimer);
       if (timer) clearTimeout(timer);
