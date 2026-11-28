@@ -275,6 +275,43 @@ async function loadSeats(fresh = false): Promise<void> {
   }
 }
 
+/** How often the seat map's statuses are re-read while the buyer is choosing (seats others take turn grey). */
+const SEAT_REFRESH_MS = 5_000;
+let seatRefreshing = false;
+
+/**
+ * Re-reads the seat statuses while the buyer is on the choose step with the tab visible, and applies them in
+ * place: a seat someone else took meanwhile turns grey, and if it was chosen here it is dropped and the buyer is
+ * told. The api stays the referee (POST /v1/me/orders answers SEAT_UNAVAILABLE); this only keeps the map honest.
+ */
+async function refreshSeats(): Promise<void> {
+  const s = show;
+  if (!s || !picker || busy || seatRefreshing || document.hidden || body.dataset.step !== 'PICK') return;
+  seatRefreshing = true;
+  try {
+    const r = await api.call<SeatMapData>('GET', `/v1/shows/${encodeURIComponent(s.id)}/seats`);
+    if (show !== s || !picker || body.dataset.step !== 'PICK') return;
+    const lost = picker.updateStatuses(r.data.seats);
+    if (lost === null) { // the show's seats were re-made: draw them again
+      picker.mount($('seatmap'), r.data);
+      updateSum();
+      return;
+    }
+    if (lost.length) {
+      const msg = tc.seatsLost(lost.map((x) => tc.seatLabel(x.row, x.number)).join(', '));
+      errorBox.textContent = msg;
+      errorBox.hidden = false;
+      say(msg);
+    }
+  } catch {
+    // offline or busy: the next round tries again
+  } finally {
+    seatRefreshing = false;
+  }
+}
+setInterval(() => void refreshSeats(), SEAT_REFRESH_MS);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) void refreshSeats(); });
+
 function renderLegend(): void {
   const dot = (cls: string, text: string) => el('li', {}, el('span', { class: `dot ${cls}`, 'aria-hidden': 'true' }), text);
   const prices = (show?.ticketTypes ?? []).filter((tt) => tt.mode === 'SEATED')

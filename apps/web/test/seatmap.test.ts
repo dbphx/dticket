@@ -188,3 +188,50 @@ describe('seat positions', () => {
     }
   });
 });
+
+describe('live seat statuses (updateStatuses: a seat someone else just took)', () => {
+  const statuses = (over: Record<string, string>) => data().seats.map((s) => ({ ...s, status: over[s.id] ?? s.status }));
+
+  it('a seat taken meanwhile turns off in place; a chosen one is dropped and returned', () => {
+    const { p, svg, seat, onChange } = picker();
+    p.toggle('s1');
+    p.toggle('s2');
+    const node = seat('s3');
+    onChange.mockClear();
+    const lost = p.updateStatuses(statuses({ s1: 'unavailable', s3: 'unavailable' }));
+    expect(lost!.map((s) => s.id)).toEqual(['s1']);
+    expect(p.selected()).toEqual(['s2']);
+    expect(seat('s1').getAttribute('class')).toBe('seat off');
+    expect(seat('s1').getAttribute('aria-disabled')).toBe('true');
+    expect(seat('s3').getAttribute('class')).toBe('seat off');
+    expect(seat('s3')).toBe(node); // repainted, not redrawn
+    expect(svg.isConnected).toBe(true);
+    expect(onChange).toHaveBeenCalledWith(['s2']);
+    p.toggle('s3'); // cannot be chosen any more
+    expect(p.selected()).toEqual(['s2']);
+  });
+
+  it('a seat freed meanwhile (hold expired) can be chosen again', () => {
+    const { p, seat, onChange } = picker();
+    expect(p.updateStatuses(statuses({ s4: 'available' }))).toEqual([]);
+    expect(onChange).not.toHaveBeenCalled(); // nothing chosen changed
+    expect(seat('s4').getAttribute('class')).toBe('seat free');
+    p.toggle('s4');
+    expect(p.selected()).toEqual(['s4']);
+  });
+
+  it('a "just taken" mark stays until the server says the seat is free again', () => {
+    const { p, seat } = picker();
+    p.markUnavailable(['s2']);
+    p.updateStatuses(statuses({ s2: 'unavailable' }));
+    expect(seat('s2').getAttribute('class')).toContain('taken');
+    p.updateStatuses(statuses({}));
+    expect(seat('s2').getAttribute('class')).toBe('seat free');
+  });
+
+  it('a different seat map (re-made seats) answers null: the caller redraws', () => {
+    const { p } = picker();
+    expect(p.updateStatuses([...data().seats, { id: 's9', sectionId: 'sec-a', row: 'C', number: '1', x: 0, y: 0, ticketTypeId: 'vip', status: 'available' }])).toBeNull();
+    expect(p.updateStatuses(data().seats.slice(1))).toBeNull();
+  });
+});

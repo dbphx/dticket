@@ -219,6 +219,34 @@ export class SeatPicker {
     this.o.onChange(this.selected());
   }
 
+  /**
+   * Live statuses from a fresh GET /v1/shows/{id}/seats, applied in place (no redraw: focus and scroll stay).
+   * A chosen seat someone else took meanwhile is dropped and returned (to tell the buyer); a seat freed
+   * meanwhile can be chosen again. A "just taken" mark (markUnavailable) holds until the server says free.
+   * null: not the same seats (the show's seats were re-made), the caller redraws with mount().
+   */
+  updateStatuses(seats: readonly PublicSeat[]): PublicSeat[] | null {
+    if (seats.length !== this.seats.size || seats.some((s) => !this.seats.has(s.id))) return null;
+    const lost: PublicSeat[] = [];
+    for (const fresh of seats) {
+      const s = this.seats.get(fresh.id)!;
+      const unmarked = fresh.status === 'available' && this.taken.delete(s.id);
+      if (s.status === fresh.status && s.ticketTypeId === fresh.ticketTypeId) {
+        if (unmarked) this.paint(s.id);
+        continue;
+      }
+      s.status = fresh.status;
+      s.ticketTypeId = fresh.ticketTypeId;
+      if (this.sel.has(s.id) && !this.canPick(s)) {
+        this.sel.delete(s.id);
+        lost.push(s);
+      }
+      this.paint(s.id);
+    }
+    if (lost.length) this.o.onChange(this.selected());
+    return lost;
+  }
+
   clear(): void {
     const ids = this.selected();
     this.sel.clear();

@@ -134,6 +134,36 @@ test('seated: two buyers take the same two seats at once → one order, the othe
   }
 });
 
+test('seated, live: a seat another buyer takes turns grey on an open map; a chosen one is dropped with a note', async ({ browser }) => {
+  const ev = await createSaleEvent({ seats: 6 });
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  try {
+    const [a, b] = [await ctxA.newPage(), await ctxB.newPage()];
+    await openCheckout(a, ev.slug);
+    await openCheckout(b, ev.slug); // B's map is drawn now, every seat free
+    const seat = (p: Page, n: string) => p.getByRole('button', { name: `Hàng A ghế ${n}` });
+    await seat(b, '5').click(); // B is holding A5 in its selection (not ordered yet)
+    await expect(seat(b, '5')).toHaveAttribute('aria-pressed', 'true');
+    await seat(a, '5').click();
+    await seat(a, '6').click();
+    await a.locator('#place').click();
+    await expect(a.locator('body')).toHaveAttribute('data-result', '201');
+    // without a reload, B's map catches up within a few seconds: A6 grey, A5 unselected with a note
+    await expect(seat(b, '6')).toHaveAttribute('aria-disabled', 'true', { timeout: 15_000 });
+    await expect(seat(b, '5')).toHaveAttribute('aria-pressed', 'false');
+    await expect(seat(b, '5')).toHaveAttribute('aria-disabled', 'true');
+    await expect(b.locator('#error')).toHaveText('Hàng A ghế 5 vừa có người giữ nên đã được bỏ chọn. Vui lòng chọn ghế khác.');
+    await expect(b.locator('#seat-count')).toHaveText('Chưa chọn ghế nào');
+    await seat(b, '6').click({ force: true }); // a click on a grey seat does nothing
+    await expect(seat(b, '6')).toHaveAttribute('aria-pressed', 'false');
+    expect(await invariantViolations()).toEqual([]);
+  } finally {
+    await ctxA.close();
+    await ctxB.close();
+  }
+});
+
 test('cancel: "Huỷ đơn" gives the tickets back (event page counters)', async ({ page, context }) => {
   const ev = await createSaleEvent({ ga: { capacity: 20 } });
   const info = await context.newPage();

@@ -82,6 +82,7 @@ export interface Strings {
     seats: string;
     seatMapLabel: string;
     seatLabel: (row: string, n: string) => string;
+    seatsLost: (seats: string) => string;
     less: (name: string) => string;
     more: (name: string) => string;
     left: (n: number) => string;
@@ -247,6 +248,7 @@ export const VI: Strings = {
     seats: 'Chọn ghế',
     seatMapLabel: 'Sơ đồ ghế',
     seatLabel: (r, n) => `Hàng ${r} ghế ${n}`,
+    seatsLost: (s) => `${s} vừa có người giữ nên đã được bỏ chọn. Vui lòng chọn ghế khác.`,
     less: (n) => `Bớt 1 ${n}`,
     more: (n) => `Thêm 1 ${n}`,
     left: (n) => `Còn ${n} vé`,
@@ -410,6 +412,7 @@ export const EN: Strings = {
     seats: 'Choose seats',
     seatMapLabel: 'Seat map',
     seatLabel: (r, n) => `Row ${r} seat ${n}`,
+    seatsLost: (s) => `${s} was just taken by someone else and has been unselected. Please pick another seat.`,
     less: (n) => `One less ${n}`,
     more: (n) => `One more ${n}`,
     left: (n) => `${n} left`,
