@@ -7,15 +7,18 @@ export interface ReadySection { seats: number; assigned: number }
 export interface ReadyShow { status: string; ticketTypes: ReadyTicketType[]; sections: ReadySection[] }
 export interface ReadyEvent { coverMediaId: string | null; saleOpensAt: string | null; shows: ReadyShow[] }
 
-export interface ReadyItem { key: string; label: string; done: boolean; hint: string; tab: 'info' | 'tickets' | 'settings' }
+/** The event page's tabs (#/events/{id}?tab=…). */
+export type EventTab = 'overview' | 'info' | 'schedule' | 'tickets' | 'seats' | 'waiting' | 'limits' | 'risk';
+
+export interface ReadyItem { key: string; label: string; done: boolean; hint: string; tab: EventTab }
 
 export function readiness(ev: ReadyEvent): ReadyItem[] {
   const shows = ev.shows.filter((s) => s.status !== 'CANCELLED');
   const items: ReadyItem[] = [
-    { key: 'cover', label: 'Ảnh bìa', done: !!ev.coverMediaId, hint: 'Tải ảnh bìa ở bước 1.', tab: 'info' },
-    { key: 'show', label: 'Ít nhất một suất diễn', done: shows.length > 0, hint: 'Thêm suất diễn ở bước 2.', tab: 'tickets' },
+    { key: 'cover', label: 'Ảnh bìa', done: !!ev.coverMediaId, hint: 'Tải ảnh bìa ở tab Thông tin.', tab: 'info' },
+    { key: 'show', label: 'Ít nhất một suất diễn', done: shows.length > 0, hint: 'Thêm suất diễn ở tab Thời gian & suất diễn.', tab: 'schedule' },
     { key: 'tickets', label: 'Mỗi suất có loại vé', done: shows.length > 0 && shows.every((s) => s.ticketTypes.length > 0),
-      hint: 'Thêm loại vé cho từng suất ở bước 2.', tab: 'tickets' },
+      hint: 'Thêm loại vé cho từng suất ở tab Loại vé & giá.', tab: 'tickets' },
   ];
   const seated = shows.filter((s) => s.sections.length > 0 || s.ticketTypes.some((t) => t.mode === 'SEATED'));
   if (seated.length) {
@@ -23,11 +26,11 @@ export function readiness(ev: ReadyEvent): ReadyItem[] {
     const left = seated.reduce((n, s) => n + s.sections.reduce((m, x) => m + (x.seats - x.assigned), 0), 0);
     items.push({
       key: 'seats', label: 'Ghế đã gán giá', done: !noSeats && left === 0,
-      hint: noSeats ? 'Có suất bán vé chọn ghế nhưng chưa tạo ghế từ sơ đồ.' : `Còn ${left} ghế chưa gán loại vé: chọn khu trên sơ đồ ở bước 2.`,
-      tab: 'tickets',
+      hint: noSeats ? 'Có suất bán vé chọn ghế nhưng chưa tạo ghế từ sơ đồ.' : `Còn ${left} ghế chưa gán loại vé: chọn khu trên sơ đồ ở tab Sơ đồ ghế.`,
+      tab: 'seats',
     });
   }
-  items.push({ key: 'saleOpens', label: 'Giờ mở bán', done: !!ev.saleOpensAt, hint: 'Đặt giờ mở bán ở bước 3.', tab: 'settings' });
+  items.push({ key: 'saleOpens', label: 'Giờ mở bán', done: !!ev.saleOpensAt, hint: 'Đặt giờ mở bán ở tab Thời gian & suất diễn.', tab: 'schedule' });
   return items;
 }
 

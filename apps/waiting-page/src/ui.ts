@@ -41,6 +41,8 @@ export interface UiExtras {
   busy?: boolean;
   /** Our turn, and another tab of this account already opened checkout. */
   otherTab?: boolean;
+  /** Why the buyer is here again (the checkout's time ran out); null = nothing to say. */
+  requeued?: string | null;
 }
 
 function $(id: string): HTMLElement {
@@ -57,7 +59,7 @@ function show(el: HTMLElement, text: string | null | undefined): void {
 export class Ui {
   private readonly live: LiveAnnouncer;
   private readonly els = {
-    headline: $('headline'), detail: $('detail'), note: $('note'), waiting: $('waiting'), progress: $('progress'),
+    headline: $('headline'), requeued: $('requeued'), detail: $('detail'), note: $('note'), waiting: $('waiting'), progress: $('progress'),
     bar: $('bar'), eta: $('eta'), message: $('message'), events: $('events'), error: $('error'),
     join: $('join') as HTMLButtonElement, openHere: $('open-here') as HTMLButtonElement, leave: $('leave') as HTMLButtonElement, confirm: $('confirm'),
     mySeq: $('my-seq'), serving: $('serving'),
@@ -105,6 +107,7 @@ export class Ui {
     else delete document.body.dataset.otherTab;
 
     e.headline.textContent = vm.headline;
+    show(e.requeued, x.requeued ?? null);
     show(e.detail, x.otherTab ? this.t.otherTab : x.notice ?? vm.detail);
     e.openHere.hidden = !x.otherTab;
     show(e.note, vm.note);

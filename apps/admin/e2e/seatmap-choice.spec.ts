@@ -36,7 +36,10 @@ test('event: pick a venue with a seat map, preview it, seats made at once, secti
   await page.getByLabel('Đơn vị tổ chức').fill('dticket e2e');
   await page.getByLabel('Giờ mở bán (giờ Việt Nam)').fill(vn(3600_000));
   await page.getByRole('button', { name: 'Tạo bản nháp' }).click();
-  await page.getByRole('link', { name: '2. Thời gian & Loại vé' }).click();
+  // the event page opens on "Tổng quan"; the tabs hold everything about the event
+  await expect(page.getByRole('navigation', { name: 'Quản lý sự kiện' }).getByRole('link')).toHaveText([
+    'Tổng quan', 'Thông tin', 'Thời gian & suất diễn', 'Loại vé & giá', 'Sơ đồ ghế', 'Phòng chờ', 'Giới hạn mua', 'Chống bot']);
+  await page.getByRole('navigation', { name: 'Quản lý sự kiện' }).getByRole('link', { name: 'Thời gian & suất diễn', exact: true }).click();
 
   // the venue list says which seat map comes with each venue; picking one shows it
   const venue = page.getByLabel('Địa điểm & sơ đồ ghế');
@@ -52,13 +55,16 @@ test('event: pick a venue with a seat map, preview it, seats made at once, secti
   await expect(page.getByRole('status')).toContainText('tạo 272 ghế từ sơ đồ');
 
   // the show's sections, none priced yet
+  await page.getByRole('navigation', { name: 'Quản lý sự kiện' }).getByRole('link', { name: 'Sơ đồ ghế', exact: true }).click();
   const sections = page.locator('table.sections');
   await expect(sections.locator('tbody tr')).toHaveCount(3);
   await expect(sections.locator('tr[data-section="VIP"]')).toContainText('64');
   await expect(sections.locator('tr[data-section="VIP"]')).toContainText('chưa gán');
 
   // two "Chọn ghế" ticket types
+  await page.getByRole('navigation', { name: 'Quản lý sự kiện' }).getByRole('link', { name: 'Tổng quan', exact: true }).click();
   await expect(page.locator('[data-ready="seats"]')).toHaveAttribute('data-done', 'false');
+  await page.getByRole('navigation', { name: 'Quản lý sự kiện' }).getByRole('link', { name: 'Loại vé & giá', exact: true }).click();
   for (const [code, name, price] of [['GHE-VIP', 'Ghế VIP', '1500000'], ['THUONG', 'Ghế thường', '600000']]) {
     await page.getByLabel('Tên loại vé mới').fill(name!);
     await page.getByLabel('Giá loại vé mới').fill(price!);
@@ -73,6 +79,7 @@ test('event: pick a venue with a seat map, preview it, seats made at once, secti
   await expect(page.locator('tr[data-ticket-type="GHE-VIP"]')).toContainText('Chọn ghế'); // code made from the name
 
   // pick sections on the map: all start picked (none priced); click STD and BC off → only VIP
+  await page.getByRole('navigation', { name: 'Quản lý sự kiện' }).getByRole('link', { name: 'Sơ đồ ghế', exact: true }).click();
   const map = page.locator('svg.section-map');
   await expect(map.locator('[data-section]')).toHaveCount(3);
   await map.locator('[data-section="STD"]').click();
@@ -92,8 +99,21 @@ test('event: pick a venue with a seat map, preview it, seats made at once, secti
   await expect(page.getByRole('status')).toContainText('Đã gán 208 ghế');
   await expect(sections.locator('tr[data-section="BC"]')).toContainText('THUONG');
   await expect(sections.locator('tr[data-section="STD"]')).toContainText('160/160');
-  await expect(page.locator('[data-ready="seats"]')).toHaveAttribute('data-done', 'true'); // every seat priced
   await expect(page.locator('svg.section-map [data-section="BC"]')).toHaveAttribute('data-state', 'done');
+  await page.getByRole('navigation', { name: 'Quản lý sự kiện' }).getByRole('link', { name: 'Tổng quan', exact: true }).click();
+  await expect(page.locator('[data-ready="seats"]')).toHaveAttribute('data-done', 'true'); // every seat priced
+  await expect(page.locator('.ov-show tr[data-ticket-type="THUONG"]')).toContainText('600.000');
+
+  // per-account limits live in "Giới hạn mua"
+  await page.getByRole('navigation', { name: 'Quản lý sự kiện' }).getByRole('link', { name: 'Giới hạn mua', exact: true }).click();
+  await page.getByLabel('Tối đa vé / khách / suất').fill('4');
+  await page.getByRole('button', { name: 'Lưu giới hạn' }).click();
+  await expect(page.getByRole('status')).toContainText('Đã lưu giới hạn');
+  await expect(page.getByLabel('Tối đa vé / khách / suất')).toHaveValue('4');
+  await page.getByLabel('Tối đa vé mỗi đơn GHE-VIP').fill('2');
+  await page.locator('tr[data-ticket-type="GHE-VIP"]').getByRole('button', { name: 'Lưu' }).click();
+  await expect(page.getByRole('status')).toContainText('Đã lưu giới hạn của GHE-VIP');
+  await expect(page.getByLabel('Tối đa vé mỗi đơn GHE-VIP')).toHaveValue('2');
   expect(refused).toEqual([]);
 });
 

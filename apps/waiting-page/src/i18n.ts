@@ -14,6 +14,8 @@ export interface Strings {
   leaveYes: string;
   leaveNo: string;
   left: string;
+  /** Sent back from the checkout: the admission's time ran out (checkout `&expired=1`). */
+  requeued: string;
   opening: string;
   joinPrompt: string;
   position: (n: string) => string;
@@ -59,6 +61,7 @@ export const VI: Strings = {
   leaveYes: 'Rời hàng',
   leaveNo: 'Ở lại',
   left: 'Bạn đã rời hàng chờ.',
+  requeued: 'Hết thời gian mua vé nên bạn đã được xếp lại vào hàng chờ với số mới.',
   opening: 'Đang xếp thứ tự…',
   joinPrompt: 'Vào hàng chờ để mua vé.',
   position: (n) => `Có ${n} người trước bạn`,
@@ -111,6 +114,7 @@ export const EN: Strings = {
   leaveYes: 'Leave',
   leaveNo: 'Stay',
   left: 'You left the queue.',
+  requeued: 'Your time to buy ran out, so you are back in the queue with a new number.',
   opening: 'Assigning places…',
   joinPrompt: 'Join the queue to buy tickets.',
   position: (n) => `${n} people ahead of you`,

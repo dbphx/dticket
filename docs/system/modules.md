@@ -86,6 +86,13 @@ Spec: `06-waiting-room.md`.
 - **Phạm vi:** CRUD sự kiện, suất, loại vé; vòng đời publish, start-sale, cancel; audit trước và sau.
 - **Sức chứa có bucket** (`capacity.go`, 07 §5.2): khoá mọi bucket, chia lại, không cho xuống dưới số đã giữ cộng đã bán (`CAPACITY_BELOW_COMMITTED`). Đổi số bucket chỉ khi chưa ai giữ hay mua (`BUCKETS_CHANGE_NEEDS_EMPTY`).
 - **Sơ đồ ghế** (`seatmap.go`, `seats.go`): `ParseSeatMap` định dạng `seatmap/v1`. Import `PUT /v1/admin/venues/{id}/seatmap` (có `?dryRun`), export `GET`, `POST /v1/admin/shows/{id}/seats/materialize` (chỉ khi sự kiện DRAFT), `.../assign`.
+- **Trang quản lý theo sự kiện** (backoffice `#/events/{id}?tab=…`): gồm 8 tab Tổng quan, Thông tin, Thời gian & suất diễn, Loại vé & giá, Sơ đồ ghế, Phòng chờ, Giới hạn mua, Chống bot.
+  - Tab Phòng chờ gọi `/admin/v1/waiting-room/*` của queue-http, qua proxy trên :8081.
+  - Phiên phòng chờ có `eventId` (migration 00011). Hàng đợi vẫn là một (`main`), mỗi lúc một phiên đang chạy.
+  - `admissionTtlS` (thời gian được ở trong trang mua vé) sửa được bằng PATCH; giá trị mới áp dụng cho người vào từ lúc sửa.
+- **Thời gian mua vé** (web checkout): khách vào qua phòng chờ sẽ thấy đồng hồ đếm hạn token vào cửa.
+  - Hết giờ khi chưa có đơn: nếu còn vé thì khách được đưa về `/waiting?…&expired=1`; phòng chờ báo lý do, tự xếp lại vào hàng và cấp số mới. Nếu hết vé thì chỉ báo hết vé.
+  - `ADMISSION_EXPIRED` từ server khi bấm "Đặt vé" được xử lý giống hệt.
 - **Chọn sơ đồ cho sự kiện** (`venues.go`): sơ đồ ghế đi theo địa điểm, nên chọn địa điểm khi thêm suất diễn là chọn sơ đồ.
   - `POST /v1/admin/venues {name, provinceCode}` tạo địa điểm mới, chưa có sơ đồ.
   - `GET /v1/admin/catalog/options` trả kèm `seats` và `sections` (số ghế và số khu còn hiệu lực) cho từng địa điểm.

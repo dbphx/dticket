@@ -21,6 +21,8 @@ const PRE_RECHECK_MS = 25_000;
 const params = new URLSearchParams(location.search);
 /** Always an absolute URL on this origin (review fix 1). */
 const ret = safeReturn(params.get('return'), location.origin);
+/** Sent back by the checkout because the admission's time ran out (until our turn comes again). */
+const requeued = params.get('expired') === '1';
 const fastgen = params.get('fastgen') === '1';
 const strings = pickStrings(navigator.language);
 
@@ -223,6 +225,7 @@ function render(): void {
   ui.render(vm, {
     error, notice: vm.kind === 'JOIN' || vm.kind === 'PREQUEUE' ? notice : null, seq: ticket?.seq ?? null,
     busy: joining || leaving, otherTab: turn && admission.otherTab() !== null,
+    requeued: requeued && !turn && vm.kind !== 'OFF' ? strings.requeued : null,
   });
   if (!status || navigating) return;
 
@@ -236,6 +239,9 @@ function render(): void {
     admission.want(); // no-op unless this tab leads and no other tab took the admission
   } else if (vm.kind === 'PREQUEUE' && !ticket && !autoJoinTried && !leftByUser) {
     autoJoinTried = true; // ruling 7: in PREQUEUE, join right after login
+    void join(true);
+  } else if (requeued && (vm.kind === 'EXPIRED' || vm.kind === 'JOIN') && vm.canJoin && !autoJoinTried && !leftByUser) {
+    autoJoinTried = true; // sent back by the checkout (time to buy ran out): back in the queue, a new number
     void join(true);
   } else if (vm.kind === 'OPENING' && status.state !== 'OPENING' && ticket?.status === 'PRE'
     && client.isLeader() && Date.now() - lastMeAt > PRE_RECHECK_MS) {

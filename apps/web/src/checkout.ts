@@ -5,7 +5,9 @@
 //    build has a Turnstile site key, a fresh turnstileToken;
 // 3. the order: countdown to expiresAt, payment method → POST …/payments → location.assign(payUrl); "Huỷ đơn".
 // The gateway (or the mock pay page) returns to /payment-result?orderId= (payment-result.ts).
-import { clearOrder, putBackAdmission, readOrder, saveOrder, takeAdmission } from './admission.js';
+import { ADMISSION_KEY, clearOrder, putBackAdmission, readAdmission, readOrder, saveOrder, takeAdmission } from './admission.js';
+import { ADMISSION_WARN_MS, admissionDeadline, requeueUrl, soldOut } from './admission-timer.js';
+import { sdel } from './storage.js';
 import { ApiError } from './api.js';
 import { checkoutMessage, holdRetryMs, spendsAdmission, unavailableSeatIds } from './checkout-codes.js';
 import { maxQty, MAX_PER_ORDER, orderBody, selectionTotal, type CatalogEvent, type CatalogShow, type CatalogTicketType } from './checkout-model.js';
@@ -63,6 +65,7 @@ placeBtn.textContent = tc.place;
 $('order-lbl').textContent = tc.orderLabel;
 $('status-lbl').textContent = tc.statusLabel;
 $('hold-lbl').textContent = tc.holdLeft;
+$('adm-lbl').textContent = tc.admissionLeft;
 $('methods-lbl').textContent = tc.methods;
 cancelBtn.textContent = tc.cancel;
 toQueue.textContent = tc.toQueue;
@@ -312,6 +315,53 @@ async function refreshSeats(): Promise<void> {
 setInterval(() => void refreshSeats(), SEAT_REFRESH_MS);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) void refreshSeats(); });
 
+// ------------------------------------------------------------------ the waiting room's time limit
+
+/**
+ * When the admission this tab came in with lapses (null: no queue running, no limit). While choosing, a timer
+ * shows the time left; at zero the buyer goes back to the waiting room (a new number) unless nothing is left
+ * to buy. Once an order exists the hold's own countdown takes over (the admission is spent on it).
+ */
+let admissionUntil: number | null = null;
+let admissionWarned = false;
+let admissionEnding = false;
+
+function paintAdmission(): void {
+  const box = $('adm-timer');
+  if (admissionUntil === null || body.dataset.step !== 'PICK') { box.hidden = true; return; }
+  const left = admissionUntil - Date.now();
+  box.hidden = false;
+  $('adm-left').textContent = countdown(left);
+  box.classList.toggle('warn', left <= ADMISSION_WARN_MS);
+  if (left <= ADMISSION_WARN_MS && left > 0 && !admissionWarned) {
+    admissionWarned = true;
+    say(tc.admissionWarn);
+  }
+  if (left <= 0) void admissionLapsed();
+}
+
+async function admissionLapsed(): Promise<void> {
+  if (admissionEnding || busy || !slug) return; // an order on its way: its answer decides
+  admissionEnding = true;
+  admissionUntil = null;
+  sdel(storage, ADMISSION_KEY);
+  $('adm-timer').hidden = true;
+  await reloadEvent(true);
+  if (event && soldOut(event)) {
+    body.dataset.result = 'ADMISSION_LAPSED_SOLD_OUT';
+    errorBox.textContent = tc.admissionSoldOut;
+    errorBox.hidden = false;
+    say(tc.admissionSoldOut);
+    return;
+  }
+  body.dataset.result = 'ADMISSION_LAPSED';
+  say(tc.admissionLapsed);
+  errorBox.textContent = tc.admissionLapsed;
+  errorBox.hidden = false;
+  location.replace(requeueUrl(slug));
+}
+setInterval(paintAdmission, 1_000);
+
 function renderLegend(): void {
   const dot = (cls: string, text: string) => el('li', {}, el('span', { class: `dot ${cls}`, 'aria-hidden': 'true' }), text);
   const prices = (show?.ticketTypes ?? []).filter((tt) => tt.mode === 'SEATED')
@@ -365,6 +415,7 @@ async function place(): Promise<void> {
       },
     });
     discardIntent(storage, scope);
+    admissionUntil = null; // spent on this order: the hold's countdown takes over
     saveOrder(storage, slug, { orderId: r.data.orderId, status: r.data.status });
     qty.clear();
     picker?.clear();
@@ -394,6 +445,8 @@ async function orderFailed(e: unknown): Promise<void> {
   showError(e);
   if (code === 'SEAT_UNAVAILABLE') void loadSeats(true); // past the browser cache: its copy had them free
   if (code === 'BOT_CHECK_FAILED') turnstile.reset();
+  // the guard says the admission lapsed: same as the timer running out (after this attempt's busy flag drops)
+  if (code === 'ADMISSION_EXPIRED') setTimeout(() => void admissionLapsed(), 0);
   if (['SOLD_OUT', 'INSUFFICIENT_QUANTITY', 'SALES_CLOSED', 'TICKET_TYPE_NOT_FOUND'].includes(code)) void reloadEvent(true);
   const spacing = holdRetryMs(e);
   if (spacing !== null) blockPlace(e instanceof ApiError && e.retryAfterS ? e.retryAfterS * 1000 : spacing);
@@ -645,7 +698,9 @@ async function init(): Promise<void> {
   const memo = readOrder(storage, slug);
   if (memo && (await resumeOrder(memo.orderId))) return;
   if (memo) clearOrder(storage, slug);
+  admissionUntil = admissionDeadline(readAdmission(storage, Date.now()));
   setStep('PICK');
+  paintAdmission();
   say('');
   renderShows(false);
   turnstile.ready().catch(() => { /* reported on "Đặt vé" */ });

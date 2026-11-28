@@ -130,3 +130,8 @@ button:disabled { opacity: .6; cursor: progress; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
 }
+
+/* sent back from the checkout: the time to buy ran out */
+.requeued { margin: 0 0 12px; padding: 10px 14px; border-radius: 10px; font-weight: 600;
+  background: color-mix(in srgb, var(--led, #f0a020) 16%, transparent); border: 1px solid color-mix(in srgb, var(--led, #f0a020) 45%, transparent); }
+.requeued[hidden] { display: none; }

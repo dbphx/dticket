@@ -41,7 +41,7 @@ test('backoffice: create, schedule, price, publish, open the sale; the public pa
   await expect(page.getByRole('alert')).toContainText('suất diễn');
 
   // 2. a show and a GA ticket type
-  await page.getByRole('link', { name: '2. Thời gian & Loại vé' }).click();
+  await page.getByRole('navigation', { name: 'Quản lý sự kiện' }).getByRole('link', { name: 'Thời gian & suất diễn', exact: true }).click();
   // a standing (GA) venue: no seat map comes with it
   await page.getByLabel('Địa điểm & sơ đồ ghế').selectOption({ label: 'Nhà thi đấu Phú Thọ · không sơ đồ (vé đứng)' });
   await expect(page.locator('.venue-preview')).toContainText('chưa có sơ đồ ghế');
@@ -49,9 +49,12 @@ test('backoffice: create, schedule, price, publish, open the sale; the public pa
   await page.getByLabel('Kết thúc (giờ VN)').fill(vn(7 * 86_400_000 + 3 * 3600_000));
   await page.getByRole('button', { name: 'Thêm suất' }).click();
   await expect(page.getByRole('status')).toContainText('Đã thêm suất diễn');
-  // the checklist says what is missing before publishing
+  // the checklist ("Tổng quan") says what is missing before publishing
+  await page.getByRole('navigation', { name: 'Quản lý sự kiện' }).getByRole('link', { name: 'Tổng quan', exact: true }).click();
   await expect(page.locator('[data-ready="show"]')).toHaveAttribute('data-done', 'true');
   await expect(page.locator('[data-ready="tickets"]')).toHaveAttribute('data-done', 'false');
+  await page.locator('[data-ready="tickets"]').getByRole('link', { name: 'Làm ngay' }).click(); // → "Loại vé & giá"
+  await expect(page.getByRole('navigation', { name: 'Quản lý sự kiện' }).getByRole('link', { name: 'Loại vé & giá' })).toHaveAttribute('aria-current', 'page');
   await page.getByLabel('Tên loại vé mới').fill('Vé đứng');
   await page.getByLabel('Giá loại vé mới').fill('500000');
   await expect(page.getByLabel('Giá loại vé mới')).toHaveValue('500.000'); // grouped while typing
@@ -74,7 +77,7 @@ test('backoffice: create, schedule, price, publish, open the sale; the public pa
   // publishing needs a cover (01 §1.3): pick a file → uploaded, processed, previewed, saved
   await page.getByRole('button', { name: 'Xuất bản' }).click();
   await expect(page.getByRole('alert')).toContainText('ảnh bìa');
-  await page.getByRole('link', { name: '1. Thông tin sự kiện' }).click();
+  await page.getByRole('navigation', { name: 'Quản lý sự kiện' }).getByRole('link', { name: 'Thông tin', exact: true }).click();
   await page.getByLabel('Chọn ảnh bìa').setInputFiles(COVER);
   await expect(page.locator('#flash').getByRole('status')).toContainText('Đã cập nhật ảnh bìa', { timeout: 40_000 });
   const preview = page.locator('img[data-cover]');
@@ -118,6 +121,7 @@ test('backoffice: create, schedule, price, publish, open the sale; the public pa
   // 4. change the link of the published event: the old one redirects (01 §1.5)
   const moved = `${slug}-moi`;
   await page.locator(`[data-event="${slug}"]`).getByRole('link', { name: 'Quản lý' }).click();
+  await page.getByRole('navigation', { name: 'Quản lý sự kiện' }).getByRole('link', { name: 'Thông tin', exact: true }).click();
   await expect(page.locator('[data-slug-hint]')).toHaveText('Đổi link sẽ chuyển hướng link cũ sang link mới.');
   await page.getByLabel('Đường dẫn').fill(moved);
   page.once('dialog', (d) => void d.accept());

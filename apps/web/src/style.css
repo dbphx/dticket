@@ -264,3 +264,10 @@ select { font: inherit; padding: 10px 12px; border-radius: 12px; border: 1px sol
 .dev-otp { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; justify-content: space-between; margin: 0 0 16px;
   padding: 10px 14px; border: 1px dashed var(--warn); border-radius: 10px; background: var(--accent-soft); color: var(--fg); font-weight: 600; }
 .dev-otp[hidden] { display: none; }
+
+/* time left on the checkout (waiting-room admission) */
+.adm-timer { display: flex; justify-content: space-between; align-items: baseline; padding: 10px 14px; border-radius: 12px;
+  background: var(--accent-soft); margin: 0 0 16px; }
+.adm-timer .mono { font-family: var(--mono); font-size: 1.25rem; font-variant-numeric: tabular-nums; }
+.adm-timer.warn { background: color-mix(in srgb, var(--warn) 18%, var(--card)); }
+.adm-timer[hidden] { display: none; }

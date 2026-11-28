@@ -8,7 +8,7 @@ describe('readiness ("Chuẩn bị mở bán")', () => {
   it('an empty draft needs a cover, a show, ticket types and the sale time', () => {
     const r = readiness({ coverMediaId: null, saleOpensAt: null, shows: [] });
     expect(r.map((i) => [i.key, i.done])).toEqual([['cover', false], ['show', false], ['tickets', false], ['saleOpens', false]]);
-    expect(r.find((i) => i.key === 'cover')!.tab).toBe('info');
+    expect(r.map((i) => i.tab)).toEqual(['info', 'schedule', 'tickets', 'schedule']);
   });
   it('a GA event with everything set is ready (no seats item)', () => {
     const r = readiness({ coverMediaId: 'm', saleOpensAt: 'x', shows: [{ status: 'SCHEDULED', ticketTypes: [ga], sections: [] }] });
@@ -21,6 +21,7 @@ describe('readiness ("Chuẩn bị mở bán")', () => {
       sections: [{ seats: 64, assigned: 64 }, { seats: 160, assigned: 0 }] }] }).find((i) => i.key === 'seats')!;
     expect(seats.done).toBe(false);
     expect(seats.hint).toContain('Còn 160 ghế');
+    expect(seats.tab).toBe('seats');
     seats = readiness({ ...base, shows: [{ status: 'SCHEDULED', ticketTypes: [seatedTT], sections: [] }] }).find((i) => i.key === 'seats')!;
     expect(seats.done).toBe(false);
     expect(seats.hint).toContain('chưa tạo ghế');

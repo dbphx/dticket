@@ -160,3 +160,54 @@ test('signed out: "Mua vé" asks to sign in; signup (name + phone, dev OTP shown
   expect(me.fullName).toBe('Trần Thị Bình');
   expect(me.phoneVerified).toBe(true);
 });
+
+test('time to buy: the admission lapses on the checkout → back to the waiting room with a note, a new number', async ({ page }) => {
+  test.setTimeout(4 * MIN);
+  await endLiveSessions();
+  const now = Date.now();
+  const s = await createSession({ prequeueAt: now + 5 * MIN, opensAt: now + 10 * MIN, rate: 200, admissionTtlS: 60 });
+  await action(s.id, 'open-prequeue');
+  await waitForState(s.id, 'PREQUEUE');
+  await action(s.id, 'open');
+  await waitForState(s.id, 'ACTIVE');
+  await waitForEdgeState('ACTIVE', s.epoch);
+
+  // signed up (dev OTP on the page), then "Mua vé" → queue → admitted → checkout
+  const phone = `09${String(Math.floor(Math.random() * 1e8)).padStart(8, '0')}`;
+  await page.goto('/signup?next=%2Fwaiting%3Freturn%3D%2Fcheckout%2Fdem-nhac-mua-ha');
+  await page.locator('#full-name').fill('Khách Hết Giờ');
+  await page.getByLabel('Số điện thoại').fill(phone);
+  await page.getByRole('button', { name: 'Tạo tài khoản' }).click();
+  await page.getByRole('button', { name: 'Điền mã' }).click();
+  await page.waitForURL((u) => u.pathname === '/waiting');
+  const inCheckout = (u: URL) => u.pathname === '/checkout/dem-nhac-mua-ha';
+  await joinIfAsked(page);
+  const firstSeq = Number(await page.locator('body').getAttribute('data-seq')) || 0;
+  await page.waitForURL(inCheckout, { timeout: 60_000 });
+
+  // the time left shows while choosing (60 s admission), turns to a warning within the last minute
+  const timer = page.locator('#adm-timer');
+  await expect(timer).toBeVisible();
+  await expect(page.locator('#adm-left')).toHaveText(/^0[01]:\d\d$/);
+  await expect(timer).toHaveClass(/warn/);
+
+  // at zero: back to the waiting room for this event, told why; the old admission is gone
+  await page.waitForURL((u) => u.pathname === '/waiting' && u.searchParams.get('expired') === '1', { timeout: 90_000 });
+  expect(new URL(page.url()).searchParams.get('return')).toBe('/checkout/dem-nhac-mua-ha');
+  await expect(page.locator('#requeued')).toContainText('Hết thời gian mua vé');
+  expect(await page.evaluate(() => sessionStorage.getItem('dt_wr_admission'))).toBeNull();
+  // back in the queue by itself, with a new number at the back (spec 06: a lapsed admission is used up)
+  await expect.poll(async () => Number(await page.locator('body').getAttribute('data-seq')) || 0, { timeout: 30_000 })
+    .toBeGreaterThan(firstSeq);
+  await page.waitForURL(inCheckout, { timeout: 60_000 });
+  await expect(timer).toBeVisible();
+  await endLiveSessions();
+});
+
+/** On the waiting page: once it has settled, join when it asks to; then our number is on the body. */
+async function joinIfAsked(page: import('@playwright/test').Page): Promise<void> {
+  await expect(page.locator('body')).toHaveAttribute('data-view', /^(JOIN|WAITING|OPENING|CALLED|ADMITTED)$/, { timeout: 30_000 });
+  if ((await page.locator('body').getAttribute('data-view')) === 'JOIN') await page.locator('#join').click();
+  await expect(page.locator('body')).toHaveAttribute('data-seq', /^\d+$/, { timeout: 30_000 });
+}
+

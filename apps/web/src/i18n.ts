@@ -83,6 +83,10 @@ export interface Strings {
     seatMapLabel: string;
     seatLabel: (row: string, n: string) => string;
     seatsLost: (seats: string) => string;
+    admissionLeft: string;
+    admissionWarn: string;
+    admissionLapsed: string;
+    admissionSoldOut: string;
     less: (name: string) => string;
     more: (name: string) => string;
     left: (n: number) => string;
@@ -249,6 +253,10 @@ export const VI: Strings = {
     seatMapLabel: 'Sơ đồ ghế',
     seatLabel: (r, n) => `Hàng ${r} ghế ${n}`,
     seatsLost: (s) => `${s} vừa có người giữ nên đã được bỏ chọn. Vui lòng chọn ghế khác.`,
+    admissionLeft: 'Thời gian mua vé còn',
+    admissionWarn: 'Còn chưa đầy 1 phút để đặt vé. Hết giờ bạn sẽ được đưa lại phòng chờ.',
+    admissionLapsed: 'Hết thời gian mua vé. Đang đưa bạn lại phòng chờ…',
+    admissionSoldOut: 'Hết thời gian mua vé, và sự kiện đã bán hết vé.',
     less: (n) => `Bớt 1 ${n}`,
     more: (n) => `Thêm 1 ${n}`,
     left: (n) => `Còn ${n} vé`,
@@ -413,6 +421,10 @@ export const EN: Strings = {
     seatMapLabel: 'Seat map',
     seatLabel: (r, n) => `Row ${r} seat ${n}`,
     seatsLost: (s) => `${s} was just taken by someone else and has been unselected. Please pick another seat.`,
+    admissionLeft: 'Time left to buy',
+    admissionWarn: 'Less than a minute left to order. Then you go back to the waiting room.',
+    admissionLapsed: 'Your time to buy is up. Taking you back to the waiting room…',
+    admissionSoldOut: 'Your time to buy is up, and the event is sold out.',
     less: (n) => `One less ${n}`,
     more: (n) => `One more ${n}`,
     left: (n) => `${n} left`,
