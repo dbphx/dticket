@@ -13,7 +13,6 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
-	"github.com/redis/go-redis/v9"
 
 	"github.com/dticket/backend/internal/wr/admin"
 	"github.com/dticket/backend/internal/wr/store"
@@ -93,10 +92,10 @@ func newAdmin(d Deps) (*admin.Service, error) {
 	if repo == nil || st == nil {
 		return nil, errors.New("httpapi: admin routes enabled but Deps.AdminRepo / Deps.AdminStore are not set")
 	}
-	var stores *store.Registry
-	if rdb, ok := d.Redis.(*redis.Client); ok && rdb != nil {
-		stores = store.NewRegistry(rdb)
+	if d.Redis == nil {
+		return nil, errors.New("httpapi: admin routes enabled but Deps.Redis is not set")
 	}
+	stores := store.NewRegistry(d.Redis)
 	return admin.New(admin.Deps{Repo: repo, Store: st, Stores: stores, Qid: d.Qid, Logger: d.Log.With("role", "queue-http"), PGTimeout: d.PGTimeout}), nil
 }
 

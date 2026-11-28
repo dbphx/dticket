@@ -280,11 +280,11 @@ type Seal struct{ Base, Size int64 }
 
 // Store is the Redis store of one queue.
 type Store struct {
-	r *redis.Client
+	r redis.Cmdable
 	K core.Keys
 }
 
-func New(rdb *redis.Client, qid string) *Store {
+func New(rdb redis.Cmdable, qid string) *Store {
 	return &Store{r: rdb, K: core.NewKeys(qid)}
 }
 
@@ -359,7 +359,7 @@ func (s *Store) runOK(ctx context.Context, op string, name scriptName, keys []st
 	return okOrThrow(op, r)
 }
 
-func hgetall(ctx context.Context, r *redis.Client, key string) (map[string]string, error) {
+func hgetall(ctx context.Context, r redis.Cmdable, key string) (map[string]string, error) {
 	return r.HGetAll(ctx, key).Result()
 }
 

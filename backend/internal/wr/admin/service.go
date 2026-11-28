@@ -144,7 +144,6 @@ type Service struct {
 	repo      Repo
 	store     Store
 	stores    *store.Registry
-	sessQueue sync.Map // session id -> queue id, last seen (Live's PG-down fallback)
 	qid       string
 	clock     func() time.Time
 	log       *slog.Logger
@@ -668,10 +667,12 @@ func (s *Service) BlockCustomer(ctx context.Context, cid string, body map[string
 		return cmp.Compare(isMain(a), isMain(b))
 	})
 	done := map[string]bool{}
+	var errs []error
 	for _, qid := range qids {
 		cfg, err := s.storeFor(qid).ReadCfg(ctx)
 		if err != nil {
-			return BlockResult{}, err
+			errs = append(errs, err)
+			continue
 		}
 		if cfg == nil || cfg.SessionID == "" || cfg.State == core.StateOff || done[cfg.SessionID] {
 			continue
@@ -679,13 +680,17 @@ func (s *Service) BlockCustomer(ctx context.Context, cid string, body map[string
 		done[cfg.SessionID] = true
 		r, err := s.Revoke(ctx, cfg.SessionID, map[string]any{"customerIds": []any{cid}, "reason": reason}, staffID)
 		if err != nil {
-			return BlockResult{}, err
+			errs = append(errs, err)
+			continue
 		}
 		if out.SessionID == nil {
 			sid := cfg.SessionID
 			out.SessionID = &sid
 		}
 		out.Admissions += r.Admissions
+	}
+	if err := errors.Join(errs...); err != nil {
+		return BlockResult{}, err
 	}
 	s.log.Warn("customer blocked", "customerId", cid, "staffId", staffID)
 	return out, nil
@@ -731,23 +736,38 @@ func (s *Service) Live(ctx context.Context, id string) (any, error) {
 	if !IsUUID(id) {
 		return nil, notFound()
 	}
-	// the session's own queue: its queue_id from PG; when PG cannot answer, the queue this session was last
-	// seen in, else main (a PG hiccup then only blanks pgState for a session Redis runs)
+	// the session's own queue: its queue_id from PG. When PG cannot answer, probe the queues this process
+	// already has a store for: the first that runs this session serves the gauges (pgState blank).
 	sess, pgErr := s.sessionByID(ctx, id)
-	qid := core.MainQid
+	var st Store
+	var cfg *store.WrCfg
 	if pgErr == nil && sess != nil {
-		qid = sess.QueueID
-		s.sessQueue.Store(id, qid)
-	} else if q, ok := s.sessQueue.Load(id); ok && pgErr != nil {
-		qid = q.(string)
-	}
-	if pgErr != nil {
+		st = s.storeFor(sess.QueueID)
+		c, err := st.ReadCfg(ctx)
+		if err != nil {
+			return nil, err
+		}
+		cfg = c
+	} else if pgErr != nil {
 		s.log.Warn("live: PG session read failed", "err", pgErr.Error())
+		qids := []string{core.MainQid}
+		if s.stores != nil {
+			qids = append(qids, s.stores.Known()...)
+		}
+		for _, q := range qids {
+			cand := s.storeFor(q)
+			c, err := cand.ReadCfg(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if c != nil && c.SessionID == id {
+				st, cfg = cand, c
+				break
+			}
+		}
 	}
-	st := s.storeFor(qid)
-	cfg, err := st.ReadCfg(ctx)
-	if err != nil {
-		return nil, err
+	if st == nil {
+		st = s.store
 	}
 	if cfg == nil || cfg.SessionID != id {
 		if pgErr != nil {

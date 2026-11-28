@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
+	"github.com/dticket/backend/internal/wr/admin"
 	"github.com/dticket/backend/internal/wr/core"
 	"github.com/dticket/backend/internal/wr/store"
 )
@@ -76,13 +77,22 @@ func TestAdminActsOnSessionQueue(t *testing.T) {
 		require.EqualValues(t, 200, r.json(t)["called"])
 	})
 
-	t.Run("live survives a PG outage for a session seen before", func(t *testing.T) {
+	t.Run("live survives a PG outage for a fresh service whose registry knows the queue", func(t *testing.T) {
 		down := &downAdminRepo{Repo: e.repo}
-		b := e.makeApp(t, func(d *Deps) { d.AdminRepo = down })
-		require.Equal(t, 200, b.api("GET", adminBase+"/"+id+"/live", nil).code)
 		down.down.Store(true)
-		r := b.api("GET", adminBase+"/"+id+"/live", nil)
-		require.Equal(t, 200, r.code, string(r.body))
-		require.Nil(t, r.json(t)["pgState"])
+		reg := store.NewRegistry(e.rdb)
+		reg.For(ev) // a queue this process has a store for
+		svc := admin.New(admin.Deps{Repo: down, Store: e.st, Stores: reg, Qid: "main"})
+		out, err := svc.Live(bg, id)
+		require.NoError(t, err)
+		ls, ok := out.(admin.LiveStats)
+		require.True(t, ok, "%T", out)
+		require.EqualValues(t, 500, ls.Issued)
+		require.Nil(t, ls.PgState)
+
+		// a registry that does not know the queue: 503 path (an error), never main's numbers
+		bare := admin.New(admin.Deps{Repo: down, Store: e.st, Stores: store.NewRegistry(e.rdb), Qid: "main"})
+		_, err = bare.Live(bg, id)
+		require.Error(t, err)
 	})
 }
