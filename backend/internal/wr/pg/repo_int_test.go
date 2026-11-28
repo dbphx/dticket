@@ -578,3 +578,84 @@ func TestCreateSession(t *testing.T) {
 		return err
 	}))
 }
+
+func TestResolveQueue(t *testing.T) {
+	top := startTop(t)
+	e := top.reset(t)
+	ev := uuid.NewString()
+	seed := func(state, qid, pre string) string {
+		id := uuid.NewString()
+		_, err := e.pool.Exec(ctx, `INSERT INTO waiting_room_session (id, queue_id, epoch, state, prequeue_at, opens_at, rate, created_by)
+      VALUES ($1,$2,1,$3,`+pre+`,now(),70,$4)`, id, qid, state, uuid.NewString())
+		require.NoError(t, err)
+		return id
+	}
+	reset := func() { e.truncateAll(t) }
+	resolve := func(event string) (string, bool) {
+		q, live, err := e.repo.ResolveQueue(ctx, event)
+		require.NoError(t, err)
+		return q, live
+	}
+	reset()
+	q, live := resolve(ev)
+	require.Equal(t, "", q)
+	require.False(t, live)
+
+	seed("ACTIVE", "main", "now()")
+	q, live = resolve(ev)
+	require.Equal(t, "main", q)
+	require.True(t, live)
+	q, live = resolve("")
+	require.Equal(t, "main", q)
+	require.True(t, live)
+
+	seed("PREQUEUE", ev, "now() - interval '1 minute'")
+	q, live = resolve(ev)
+	require.Equal(t, ev, q)
+	require.True(t, live)
+	qs, err := e.repo.LiveQueues(ctx)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"main", ev}, qs)
+
+	reset()
+	seed("ACTIVE", "main", "now()")
+	seed("SCHEDULED", ev, "now() + interval '1 hour'")
+	q, _ = resolve(ev)
+	require.Equal(t, "main", q)
+
+	reset()
+	seed("ENDED", ev, "now() - interval '1 hour'")
+	q, live = resolve(ev)
+	require.Equal(t, "", q)
+	require.False(t, live)
+	seed("ACTIVE", "main", "now()")
+	q, _ = resolve(ev)
+	require.Equal(t, "main", q)
+}
+
+func TestCreateSessionEventQueue(t *testing.T) {
+	top := startTop(t)
+	e := top.reset(t)
+	a, b := uuid.NewString(), uuid.NewString()
+	mk := func(ev string) (*SessionRow, error) {
+		return e.repo.CreateSession(ctx, NewSession{PrequeueAt: time.Now(), OpensAt: time.Now().Add(time.Hour), Rate: 5,
+			CreatedBy: uuid.NewString(), QueueID: ev, EventID: &ev}, nil)
+	}
+	sa, err := mk(a)
+	require.NoError(t, err)
+	sb, err := mk(b)
+	require.NoError(t, err)
+	require.Equal(t, a, sa.QueueID)
+	require.Equal(t, 1, sa.Epoch)
+	require.Equal(t, 1, sb.Epoch)
+	_, err = mk(a)
+	require.Error(t, err)
+
+	all, err := e.repo.ListSessionsFiltered(ctx, SessionFilter{}, 50)
+	require.NoError(t, err)
+	require.Len(t, all, 3) // seeded main + a + b
+	only, err := e.repo.ListSessionsFiltered(ctx, SessionFilter{EventID: &a}, 50)
+	require.NoError(t, err)
+	require.Len(t, only, 1)
+	require.Equal(t, sa.ID, only[0].ID)
+}

@@ -84,7 +84,7 @@ func pgCode(err error) string {
 type Repo interface {
 	Tx(ctx context.Context, fn func(q pg.Querier) error) error
 	SessionByID(ctx context.Context, id string) (*pg.SessionRow, error)
-	ListSessions(ctx context.Context, qid string, limit int) ([]pg.SessionRow, error)
+	ListSessionsFiltered(ctx context.Context, f pg.SessionFilter, limit int) ([]*pg.SessionRow, error)
 	CreateSession(ctx context.Context, s pg.NewSession, c pg.Querier) (*pg.SessionRow, error)
 	LockSession(ctx context.Context, c pg.Querier, id string) (*pg.SessionRow, error)
 	PatchSession(ctx context.Context, c pg.Querier, id string, set []pg.ColumnValue) (*pg.SessionRow, error)
@@ -206,16 +206,26 @@ func (s *Service) lockSession(ctx context.Context, c pg.Querier, id string) (*pg
 
 // ---------- sessions ----------
 
-func (s *Service) ListSessions(ctx context.Context) ([]Session, error) {
+// ListSessions lists every queue's sessions newest first; eventID "" = all, else only that event's
+// (a lower- or upper-case uuid, else 400).
+func (s *Service) ListSessions(ctx context.Context, eventID string) ([]Session, error) {
+	var f pg.SessionFilter
+	if eventID != "" {
+		if !IsUUID(eventID) {
+			return nil, issuesErr(issues{"eventId: Invalid uuid"})
+		}
+		ev := strings.ToLower(eventID)
+		f.EventID = &ev
+	}
 	ctx, cancel := s.pgCtx(ctx)
 	defer cancel()
-	rows, err := s.repo.ListSessions(ctx, s.qid, listLimit)
+	rows, err := s.repo.ListSessionsFiltered(ctx, f, listLimit)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]Session, len(rows))
 	for i := range rows {
-		out[i] = ToSession(&rows[i])
+		out[i] = ToSession(rows[i])
 	}
 	return out, nil
 }
@@ -241,9 +251,13 @@ func (s *Service) CreateSession(ctx context.Context, body map[string]any, staffI
 	if err := checkSchedule(prequeueAt, v.OpensAt, v.ClosesAt.ptr()); err != nil {
 		return Session{}, err
 	}
+	qid := s.qid
+	if v.EventID.Set {
+		qid = v.EventID.Value // an event's session runs in that event's own queue
+	}
 	ns := pg.NewSession{
 		PrequeueAt: prequeueAt, OpensAt: v.OpensAt, ClosesAt: v.ClosesAt.ptr(), Rate: v.Rate, CreatedBy: staffID,
-		QueueID: s.qid, Burst: v.Burst.ptr(), MaxActive: v.MaxActive.ptr(), HoldRate: v.HoldRate.ptr(),
+		QueueID: qid, Burst: v.Burst.ptr(), MaxActive: v.MaxActive.ptr(), HoldRate: v.HoldRate.ptr(),
 		HoldBudget: v.HoldBudget.ptr(), AdmissionTtlS: v.AdmissionTtlS.ptr(), RedeemWindowS: v.RedeemWindowS.ptr(),
 		AutoBrake: v.AutoBrake.ptr(), RequirePhoneVerified: v.RequirePhoneVerified.ptr(),
 		TurnstileMode: v.TurnstileMode.ptr(), MessageVi: v.MessageVi.ptr(), MessageEn: v.MessageEn.ptr(),

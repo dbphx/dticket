@@ -36,7 +36,7 @@ type HTTP struct {
 func Register(r chi.Router, svc *Service, h HTTP) {
 	rt := &routes{svc: svc, h: h}
 	r.Get(BasePath, rt.read(func(ctx context.Context, r *http.Request, _ string) (any, error) {
-		sessions, err := svc.ListSessions(ctx)
+		sessions, err := svc.ListSessions(ctx, r.URL.Query().Get("eventId"))
 		if err != nil {
 			return nil, err
 		}

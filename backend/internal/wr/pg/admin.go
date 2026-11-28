@@ -85,23 +85,22 @@ type ColumnValue struct {
 	Value  any
 }
 
-// ListSessions lists the queue's sessions, newest epoch first.
-func (r *Repo) ListSessions(ctx context.Context, qid string, limit int) ([]SessionRow, error) {
-	if qid == "" {
-		qid = "main"
+// SessionFilter narrows ListSessionsFiltered; nil EventID = every queue.
+type SessionFilter struct{ EventID *string }
+
+// ListSessionsFiltered lists sessions across all queues, newest first.
+func (r *Repo) ListSessionsFiltered(ctx context.Context, f SessionFilter, limit int) ([]*SessionRow, error) {
+	var ev any
+	if f.EventID != nil {
+		ev = *f.EventID
 	}
 	rows, err := r.pool.Query(ctx,
-		`SELECT `+sessionCols+` FROM waiting_room_session WHERE queue_id = $1 ORDER BY epoch DESC LIMIT $2`, qid, limit)
+		`SELECT `+sessionCols+` FROM waiting_room_session WHERE ($1::uuid IS NULL OR event_id = $1::uuid)
+       ORDER BY created_at DESC, epoch DESC LIMIT $2`, ev, limit)
 	if err != nil {
 		return nil, err
 	}
-	return collect(rows, func(row pgx.Row) (SessionRow, error) {
-		s, err := scanSession(row)
-		if err != nil {
-			return SessionRow{}, err
-		}
-		return *s, nil
-	})
+	return collect(rows, scanSession)
 }
 
 // LockSession is SELECT … FOR UPDATE inside c's transaction; nil when there is no such session.

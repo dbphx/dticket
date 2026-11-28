@@ -225,6 +225,25 @@ func TestAdmin(t *testing.T) {
 		require.Equal(t, 404, a.api("GET", adminBase+"/"+uuid.NewString(), nil).code)
 	})
 
+	run("an event's session lives in the event's queue; one live per queue; list filters by eventId", func(t *testing.T, a *app) {
+		ea, eb := uuid.NewString(), uuid.NewString()
+		sa := a.create(t, map[string]any{"eventId": ea})
+		sb := a.create(t, map[string]any{"eventId": eb})
+		sm := a.create(t, nil)
+		require.Equal(t, ea, e.pgSession(t, sid(sa)).QueueID)
+		require.Equal(t, eb, e.pgSession(t, sid(sb)).QueueID)
+		require.Equal(t, "main", e.pgSession(t, sid(sm)).QueueID)
+		r := a.api("POST", adminBase, map[string]any{"opensAt": time.Now().Add(time.Hour).Format(time.RFC3339), "eventId": ea})
+		require.Equal(t, 409, r.code)
+		var ids []string
+		for _, x := range a.api("GET", adminBase+"?eventId="+ea, nil).json(t)["sessions"].([]any) {
+			ids = append(ids, x.(map[string]any)["id"].(string))
+		}
+		require.Equal(t, []string{sid(sa)}, ids)
+		require.Len(t, a.api("GET", adminBase, nil).json(t)["sessions"], 3)
+		require.Equal(t, 400, a.api("GET", adminBase+"?eventId=nope", nil).code)
+	})
+
 	run("Review#3: editing opensAt/prequeueAt after PREQUEUE → 409", func(t *testing.T, a *app) {
 		s := a.create(t, nil)
 		later := time.Now().Add(120 * time.Minute).UTC().Format(time.RFC3339Nano)

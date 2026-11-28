@@ -168,6 +168,44 @@ func (r *Repo) LiveSession(ctx context.Context, qid string) (*SessionRow, error)
 		`SELECT `+sessionCols+` FROM waiting_room_session WHERE queue_id = $1 AND state <> 'ENDED'`, qid), scanSession)
 }
 
+// LiveQueues are the distinct queue ids that have a non-ENDED session.
+func (r *Repo) LiveQueues(ctx context.Context) ([]string, error) {
+	rows, err := r.pool.Query(ctx, `SELECT DISTINCT queue_id FROM waiting_room_session WHERE state <> 'ENDED' ORDER BY queue_id`)
+	if err != nil {
+		return nil, err
+	}
+	return collect(rows, func(row pgx.Row) (string, error) {
+		var q string
+		err := row.Scan(&q)
+		return q, err
+	})
+}
+
+// ResolveQueue is the one rule for which queue serves an event: the event's own queue while it has a
+// non-ENDED session whose prequeue_at has come; else "main" while main has a non-ENDED session; else
+// ("", false). eventID "" skips the event step.
+func (r *Repo) ResolveQueue(ctx context.Context, eventID string) (qid string, live bool, err error) {
+	if eventID != "" && core.ValidQid(eventID) && eventID != core.MainQid {
+		var n int
+		if err = r.pool.QueryRow(ctx,
+			`SELECT count(*) FROM waiting_room_session WHERE queue_id = $1 AND state <> 'ENDED' AND prequeue_at <= now()`,
+			eventID).Scan(&n); err != nil {
+			return "", false, err
+		}
+		if n > 0 {
+			return eventID, true, nil
+		}
+	}
+	m, err := r.LiveSession(ctx, core.MainQid)
+	if err != nil {
+		return "", false, err
+	}
+	if m != nil {
+		return core.MainQid, true, nil
+	}
+	return "", false, nil
+}
+
 // CreateSession inserts a SCHEDULED session with the queue's next epoch (max + 1). It fails on the
 // one-live-session unique index (wrs_one_live, 23505) if a non-ENDED session exists. c: a caller's
 // transaction (nil = the pool).
