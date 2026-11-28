@@ -121,7 +121,7 @@ func TestUpAdoptsPrismaMigratedDB(t *testing.T) {
 	url := freshDB(t, "prisma_full")
 	prismaMigrate(t, url, "00001_waiting_room.sql", "00002_admin.sql")
 	require.NoError(t, migrations.Up(context.Background(), url))
-	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}, gooseVersions(t, url))
+	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}, gooseVersions(t, url))
 	require.NoError(t, migrations.Up(context.Background(), url), "second Up is a no-op")
 }
 
@@ -129,7 +129,7 @@ func TestUpAdoptsPartialPrismaDB(t *testing.T) {
 	url := freshDB(t, "prisma_partial")
 	prismaMigrate(t, url, "00001_waiting_room.sql")
 	require.NoError(t, migrations.Up(context.Background(), url))
-	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}, gooseVersions(t, url))
+	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}, gooseVersions(t, url))
 	conn, err := pgx.Connect(context.Background(), url)
 	require.NoError(t, err)
 	defer conn.Close(context.Background())
@@ -280,4 +280,27 @@ func TestStopSaleEmailSchema(t *testing.T) {
 	var pe *pgconn.PgError
 	require.ErrorAs(t, err, &pe)
 	require.Equal(t, "23514", pe.Code, "status CHECK (checked before the order FK)")
+}
+
+// 00014: one ticket e-mail per order (email_message.order_id unique).
+func TestEmailOnePerOrder(t *testing.T) {
+	ctx := context.Background()
+	url := testkit.StartPG(t)
+	conn, err := pgx.Connect(ctx, url)
+	require.NoError(t, err)
+	defer conn.Close(ctx)
+	var cust, ord string
+	require.NoError(t, conn.QueryRow(ctx, `INSERT INTO customer (email) VALUES ('one-per-order@b.vn') RETURNING id`).Scan(&cust))
+	require.NoError(t, conn.QueryRow(ctx, `WITH c AS (INSERT INTO category (name) VALUES ('c') RETURNING id),
+	  v AS (INSERT INTO venue (name, province_code) VALUES ('v','79') RETURNING id),
+	  e AS (INSERT INTO event (slug, title, category_id, organizer_name) SELECT 'ev-mail','Event mail',c.id,'org' FROM c RETURNING id),
+	  s AS (INSERT INTO show (event_id, venue_id, starts_at, ends_at) SELECT e.id, v.id, now()+interval '1 day', now()+interval '2 day' FROM e, v RETURNING id, event_id)
+	  INSERT INTO orders (code, customer_id, event_id, show_id, subtotal_amount, total_amount, pricing_snapshot)
+	  SELECT 'DT261128MAIL01', $1, s.event_id, s.id, 1, 1, '{}' FROM s RETURNING id`, cust).Scan(&ord))
+	ins := func() error {
+		_, err := conn.Exec(ctx, `INSERT INTO email_message (order_id, to_addr, subject, html, text) VALUES ($1,'a@b.vn','s','h','t')`, ord)
+		return err
+	}
+	require.NoError(t, ins())
+	require.Equal(t, "email_message_order_uq", constraintOf(t, ins()))
 }

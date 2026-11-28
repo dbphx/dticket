@@ -20,6 +20,7 @@ import (
 	"github.com/dticket/backend/internal/orders"
 	"github.com/dticket/backend/internal/outbox"
 	"github.com/dticket/backend/internal/pgerr"
+	"github.com/dticket/backend/internal/tickets"
 )
 
 // Service owns payment attempts, results and refunds. Build one per pool (request pool for the HTTP module,
@@ -237,7 +238,7 @@ func (s *Service) apply(ctx context.Context, r VerifiedResult) (ApplyOutcome, st
 }
 
 // markPaid makes the order PAID by attempt a (PENDING_PAYMENT, or EXPIRED after Reacquire) and writes
-// order.paid — the only place it is written; the conditional transition succeeds once.
+// order.paid — the only place it is written; the conditional transition succeeds once — and queues tickets.issue.
 func (s *Service) markPaid(ctx context.Context, tx pgx.Tx, o orders.Order, a Attempt, late bool) error {
 	if _, err := tx.Exec(ctx, `UPDATE orders SET paid_attempt_id = $2, payment_fee_amount = $3, pricing_locked = true,
         total_amount = subtotal_amount - discount_amount + service_fee_amount + $3 WHERE id = $1`, o.ID, a.ID, a.PaymentFee); err != nil {
@@ -254,6 +255,11 @@ func (s *Service) markPaid(ctx context.Context, tx pgx.Tx, o orders.Order, a Att
 	}
 	if !ok {
 		return fmt.Errorf("payments: order %s left %s under its lock", o.ID, o.Status)
+	}
+	// the tickets and their e-mail (tickets.issue), in this tx: this transition succeeds once and the job's
+	// dedupe key makes any replay a no-op
+	if err := tickets.Enqueue(ctx, tx, o.ID, time.Now()); err != nil {
+		return err
 	}
 	return outbox.Add(ctx, tx, "order", "order.paid", map[string]any{
 		"orderId": o.ID, "customerId": o.CustomerID, "admissionJti": o.AdmissionJti, "showId": o.ShowID,

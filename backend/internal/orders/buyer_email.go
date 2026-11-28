@@ -7,8 +7,9 @@ const MaxEmailLen = 254
 
 // NormalizeBuyerEmail trims spaces around the e-mail the buyer typed for the ticket mail and checks its basic RFC 5322
 // shape: exactly one "@", a non-empty local part and domain, a dot inside the domain (not first / last),
-// no whitespace, no control character (C0 / DEL: a CR or LF would be header injection in the mail), at most
-// MaxEmailLen bytes. The text is kept as typed otherwise.
+// ASCII printable only (every byte 0x21–0x7e: no whitespace, no control character — a CR or LF would be header
+// injection in the mail — and no non-ASCII), none of <>,;"()\, at most MaxEmailLen bytes. The text is kept as
+// typed otherwise.
 func NormalizeBuyerEmail(s string) (string, bool) {
 	s = strings.Trim(s, " ") // only spaces: a tab / CR / LF is refused below, not trimmed away
 	if s == "" || len(s) > MaxEmailLen {

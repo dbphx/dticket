@@ -1,0 +1,14 @@
+Vé của bạn — {{.EventTitle}}
+{{if .ShowName}}{{.ShowName}}
+{{end}}
+Thời gian: {{.When}} (giờ Việt Nam / Vietnam time)
+Địa điểm: {{.VenueName}}{{if .VenueProvince}}, {{.VenueProvince}}{{end}}
+
+Vé:
+{{range .Tickets}}- {{.TypeName}} · {{if .Seat}}Ghế {{.Seat}}{{else if .Zone}}Khu {{.Zone}}{{else}}Tự do{{end}} · Mã vé: {{.Code}}
+{{end}}
+Mã đơn hàng: {{.OrderCode}} ({{.OrderID}})
+Tổng tiền: {{.Total}}
+
+Xuất trình mã vé tại cổng soát vé.
+Show the ticket code at the gate.

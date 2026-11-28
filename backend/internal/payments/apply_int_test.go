@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/dticket/backend/internal/tickets"
 )
 
 func TestApply(t *testing.T) {
@@ -50,6 +52,21 @@ func TestApply(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, Duplicate, out)
 		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM outbox WHERE type = 'order.paid' AND payload->>'orderId' = $1`, o.id))
+		// tickets.issue was queued with PAID, once; replays (the result again, the handler twice) issue one set
+		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM job WHERE queue = 'tickets.issue' AND dedupe_key = $1
+            AND payload->>'orderId' = $2`, "tickets.issue:"+o.id, o.id))
+		out, err = e.svc.Apply(bg, success(a, SourceReturn))
+		require.NoError(t, err)
+		require.Equal(t, Duplicate, out)
+		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM job WHERE queue = 'tickets.issue' AND payload->>'orderId' = $1`, o.id))
+		ts := tickets.NewService(e.pool, e.log)
+		job := json.RawMessage(`{"orderId":"` + o.id + `"}`)
+		require.NoError(t, ts.HandleIssue(bg, job))
+		require.NoError(t, ts.HandleIssue(bg, job))
+		require.Equal(t, 2, e.count(t, `SELECT count(*) FROM ticket WHERE order_id = $1`, o.id))
+		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM email_message WHERE order_id = $1 AND to_addr = $2`, o.id,
+			o.b.cid+"@test.local"), "one mail, to the e-mail the order took from the account")
+		require.Equal(t, "PAID", e.orderStatus(t, o.id))
 		// unknown reference
 		out, err = e.svc.Apply(bg, VerifiedResult{Provider: MethodMock, ProviderRef: "NOPE", Outcome: OutcomeSuccess, Amount: 1})
 		require.NoError(t, err)

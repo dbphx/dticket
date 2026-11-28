@@ -36,7 +36,7 @@ export function maxQty(tt: CatalogTicketType): number {
   return Math.max(0, Math.min(MAX_PER_ORDER, tt.maxPerOrder ?? MAX_PER_ORDER, tt.available ?? MAX_PER_ORDER));
 }
 
-/** Where the ticket mail goes: the same rule as the api (one "@", a dot in the domain, no space / control character, ≤ 254). */
+/** Where the ticket mail goes: the same rule as the api (one "@", a dot in the domain, ASCII printable only, none of <>,;"()\, ≤ 254). */
 export function validBuyerEmail(raw: string): string | null {
   const s = raw.replace(/^ +| +$/g, '');
   if (!s || s.length > 254 || /[^\u0021-\u007e]|[<>,;"()\\]/.test(s)) return null;

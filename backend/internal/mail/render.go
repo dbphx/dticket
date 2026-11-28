@@ -1,0 +1,100 @@
+// Package mail renders the ticket e-mail of a paid order and delivers queued email_message rows (job
+// email.send): over SMTP when SMTP_HOST is set, else the message is kept as LOGGED (dev).
+package mail
+
+import (
+	"bytes"
+	"embed"
+	htmltemplate "html/template"
+	"strconv"
+	"strings"
+	texttemplate "text/template"
+	"time"
+)
+
+//go:embed templates/*
+var templatesFS embed.FS
+
+var (
+	htmlTmpl = htmltemplate.Must(htmltemplate.New("ticket.html.tmpl").ParseFS(templatesFS, "templates/ticket.html.tmpl"))
+	textTmpl = texttemplate.Must(texttemplate.New("ticket.txt.tmpl").ParseFS(templatesFS, "templates/ticket.txt.tmpl"))
+)
+
+// vnZone is Asia/Ho_Chi_Minh (UTC+7, no DST); a fixed zone so the image needs no tzdata.
+var vnZone = time.FixedZone("ICT", 7*3600)
+
+// TicketLine is one ticket of the e-mail.
+type TicketLine struct {
+	TypeName string // ticket type name
+	Seat     string // seat label (seated), or ""
+	Zone     string // zone code (zone GA), or ""
+	Code     string // the ticket code shown at the gate
+}
+
+// TicketMail is what the ticket e-mail shows.
+type TicketMail struct {
+	EventTitle    string
+	ShowName      string // optional
+	StartsAt      time.Time
+	VenueName     string
+	VenueProvince string // province name (from the venue's province code), optional
+	OrderCode     string
+	OrderID       string
+	Total         int64 // VND
+	Tickets       []TicketLine
+}
+
+type view struct {
+	TicketMail
+	When, Total string
+}
+
+// Subject is the e-mail subject: "Vé của bạn — {event title}".
+func Subject(m TicketMail) string { return "Vé của bạn — " + m.EventTitle }
+
+// Render returns the subject, the HTML body (html/template: event / venue text escaped) and the text body.
+func Render(m TicketMail) (subject, html, text string, err error) {
+	v := view{TicketMail: m, When: FormatWhen(m.StartsAt), Total: FormatVND(m.Total)}
+	var hb, tb bytes.Buffer
+	if err := htmlTmpl.Execute(&hb, v); err != nil {
+		return "", "", "", err
+	}
+	if err := textTmpl.Execute(&tb, v); err != nil {
+		return "", "", "", err
+	}
+	return Subject(m), hb.String(), tb.String(), nil
+}
+
+// FormatWhen is the show date / time in Asia/Ho_Chi_Minh, e.g. "20:00, 28/12/2026".
+func FormatWhen(t time.Time) string { return t.In(vnZone).Format("15:04, 02/01/2006") }
+
+// FormatVND formats an amount like 1.500.000 ₫.
+func FormatVND(n int64) string {
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	s := strconv.FormatInt(n, 10)
+	var b strings.Builder
+	for i, c := range s {
+		if i > 0 && (len(s)-i)%3 == 0 {
+			b.WriteByte('.')
+		}
+		b.WriteRune(c)
+	}
+	out := b.String() + " ₫"
+	if neg {
+		out = "-" + out
+	}
+	return out
+}
+
+// provinces names the common two-digit province codes of the catalog (venue.province_code).
+var provinces = map[string]string{
+	"01": "Hà Nội", "79": "TP. Hồ Chí Minh", "48": "Đà Nẵng", "31": "Hải Phòng", "92": "Cần Thơ",
+	"46": "Huế", "56": "Khánh Hòa", "75": "Đồng Nai", "74": "Bình Dương", "77": "Bà Rịa - Vũng Tàu",
+	"68": "Lâm Đồng", "22": "Quảng Ninh",
+}
+
+// ProvinceName is the name of a province code, "" when unknown.
+func ProvinceName(code string) string { return provinces[code] }

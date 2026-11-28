@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/dticket/backend/internal/platform"
+	"net/mail"
 	"net/url"
 	"strconv"
 	"strings"
@@ -91,6 +92,15 @@ type Config struct {
 	// RiskPGMaxConns: RISK_PG_MAX_CONNS ≥ 1 (default 2), the risk evaluations' own pool; it also caps the
 	// evaluations in flight (beyond it they are dropped and counted, never queued behind hold expiry).
 	RiskPGMaxConns int
+
+	// Ticket e-mail (internal/mail): SMTP_HOST unset → the messages are kept as LOGGED (a log line, no send).
+	// SMTP_PORT default 587 (STARTTLS when offered); PLAIN auth only when SMTP_USER is set; SMTP_FROM default
+	// "DTicket <no-reply@dticket.local>" (an RFC 5322 address, refused at startup otherwise).
+	SMTPHost     string
+	SMTPPort     int
+	SMTPUser     string
+	SMTPPassword string
+	SMTPFrom     string
 
 	LogLevel string // LOG_LEVEL
 	AppEnv   string // APP_ENV
@@ -244,7 +254,32 @@ func LoadConfig(env map[string]string) (Config, error) {
 		return Config{}, err
 	}
 	loadMedia(&c, get)
+	if err := loadSMTP(&c, get, atoi); err != nil {
+		return Config{}, err
+	}
 	return c, nil
+}
+
+// loadSMTP reads the SMTP_* settings (see Config.SMTPHost).
+func loadSMTP(c *Config, get func(...string) string, atoi func(int, string, ...string) (int, error)) error {
+	c.SMTPHost, c.SMTPUser, c.SMTPPassword = get("SMTP_HOST"), get("SMTP_USER"), get("SMTP_PASSWORD")
+	var err error
+	if c.SMTPPort, err = atoi(587, "SMTP_PORT", "SMTP_PORT"); err != nil {
+		return err
+	}
+	if c.SMTPPort < 1 || c.SMTPPort > 65535 {
+		return fmt.Errorf("SMTP_PORT: %d out of range", c.SMTPPort)
+	}
+	if c.SMTPFrom = get("SMTP_FROM"); c.SMTPFrom == "" {
+		c.SMTPFrom = "DTicket <no-reply@dticket.local>"
+	}
+	if strings.ContainsAny(c.SMTPFrom, "\r\n") {
+		return errors.New("SMTP_FROM: CR / LF not allowed")
+	}
+	if _, err := mail.ParseAddress(c.SMTPFrom); err != nil {
+		return fmt.Errorf("SMTP_FROM: %q is not an e-mail address: %w", c.SMTPFrom, err)
+	}
+	return nil
 }
 
 // loadAntiBot reads the checkout anti-bot settings (see Config.CheckoutTurnstile). Uses c.DevEnv.

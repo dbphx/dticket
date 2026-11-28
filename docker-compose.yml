@@ -190,6 +190,12 @@ services:
       S3_BUCKET: dticket-media-dev
       S3_UPLOAD_BUCKET: dticket-uploads-dev
       MEDIA_PUBLIC_BASE_URL: http://localhost:8090
+      # ticket e-mail: passed through from the shell / .env; SMTP_HOST empty → messages kept as LOGGED
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-DTicket <no-reply@dticket.local>}
     volumes: ["keys:/keys:ro"]
     healthcheck:
       test: ["CMD", "/app", "-healthcheck"]

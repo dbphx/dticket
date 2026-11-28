@@ -199,6 +199,10 @@ RETURNING j.id, j.payload, j.attempts, j.max_attempts`, q.name, q.batch, fmt.Spr
 	return out, rows.Err()
 }
 
+// Backoff is the runner's retry delay after the n-th failed attempt (2 s, 4 s, 8 s, … capped at 10 min), for
+// handlers that count their own attempts and reschedule with ErrRetryAt.
+func Backoff(attempts int) time.Duration { return backoff(attempts) }
+
 func backoff(attempts int) time.Duration {
 	if attempts >= 10 {
 		return 10 * time.Minute

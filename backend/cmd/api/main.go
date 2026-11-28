@@ -30,6 +30,7 @@ import (
 	"github.com/dticket/backend/internal/idempotency"
 	"github.com/dticket/backend/internal/identity"
 	"github.com/dticket/backend/internal/jobs"
+	"github.com/dticket/backend/internal/mail"
 	"github.com/dticket/backend/internal/media"
 	"github.com/dticket/backend/internal/orders"
 	"github.com/dticket/backend/internal/payments"
@@ -38,6 +39,7 @@ import (
 	"github.com/dticket/backend/internal/platform/reqinfo"
 	"github.com/dticket/backend/internal/ratelimit"
 	"github.com/dticket/backend/internal/risk"
+	"github.com/dticket/backend/internal/tickets"
 	"github.com/dticket/backend/internal/wr/apihealth"
 )
 
@@ -193,6 +195,22 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	orderWorker := orders.NewService(wpool, log)
 	orderWorker.Payments = payWorker // hold expiry step (1): query PENDING attempts first
 	orderWorker.Register(runner)     // hold.expire, inventory.sweeper, orders.cancel (show / event cancel consumer)
+	// tickets of a paid order (tickets.issue, queued by payments with PAID) and their e-mail (email.send):
+	// over SMTP when SMTP_HOST is set, else kept as LOGGED
+	var sender mail.Sender = mail.LogSender{Log: log}
+	if cfg.SMTPHost != "" {
+		smtpSender, err := mail.NewSMTPSender(mail.SMTPConfig{Host: cfg.SMTPHost, Port: cfg.SMTPPort, User: cfg.SMTPUser,
+			Password: cfg.SMTPPassword, From: cfg.SMTPFrom})
+		if err != nil {
+			return err
+		}
+		sender = smtpSender
+		log.Info("ticket e-mail over SMTP", "host", cfg.SMTPHost, "port", cfg.SMTPPort, "auth", cfg.SMTPUser != "")
+	} else {
+		log.Warn("ticket e-mail not sent: SMTP_HOST unset, messages are kept as LOGGED")
+	}
+	tickets.NewService(wpool, log).Register(runner)
+	mail.NewService(wpool, sender, log).Register(runner)
 	// cover images (01 §1.6): media.process re-encodes uploads; without S3 settings the upload routes answer 503
 	var store media.Store
 	if cfg.MediaEnabled {

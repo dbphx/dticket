@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/dticket/backend/internal/tickets"
 )
 
 func TestBuyerEmailOnPay(t *testing.T) {
@@ -40,6 +42,20 @@ func TestBuyerEmailOnPay(t *testing.T) {
 		}
 		require.NoError(t, json.Unmarshal(g.Body.Bytes(), &v))
 		require.Equal(t, "Buyer@Example.com", *v.BuyerEmail)
+
+		// paid: tickets.issue mails the tickets to that address, once
+		a := e.attemptRow(t, e.str(t, `SELECT id::text FROM payment_attempt WHERE order_id = $1`, o.id))
+		out, err := e.svc.Apply(bg, success(a, SourceIPN))
+		require.NoError(t, err)
+		require.Equal(t, Applied, out)
+		ts := tickets.NewService(e.pool, e.log)
+		for range 2 {
+			require.NoError(t, ts.HandleIssue(bg, json.RawMessage(`{"orderId":"`+o.id+`"}`)))
+		}
+		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM ticket WHERE order_id = $1`, o.id))
+		require.Equal(t, "Buyer@Example.com", e.str(t, `SELECT to_addr FROM email_message WHERE order_id = $1 AND status = 'QUEUED'`, o.id))
+		code := e.str(t, `SELECT code FROM ticket WHERE order_id = $1`, o.id)
+		require.Contains(t, e.str(t, `SELECT text FROM email_message WHERE order_id = $1`, o.id), code)
 	})
 
 	t.Run("absent keeps the order's e-mail", func(t *testing.T) {
