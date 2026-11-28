@@ -6,6 +6,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"sort"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -41,7 +42,7 @@ func (m *Module) putSeatMap(ctx context.Context, r *http.Request, staff string, 
 		return 0, nil, fail(422, "SEATMAP_INVALID", "The seat map file is not valid.", map[string]any{"issues": issues})
 	}
 	dryRun := r.URL.Query().Get("dryRun") == "true"
-	out := map[string]any{"sections": len(sm.Sections), "seats": sm.SeatCount()}
+	out := map[string]any{"sections": len(sm.Sections), "seats": sm.SeatCount(), "zones": sm.ZoneCount()}
 	err = m.repo.tx(ctx, func(t pgx.Tx) error {
 		var version int
 		err := t.QueryRow(ctx, `SELECT seatmap_version FROM venue WHERE id = $1 FOR UPDATE`, venueID).Scan(&version)
@@ -68,7 +69,7 @@ func (m *Module) putSeatMap(ctx context.Context, r *http.Request, staff string, 
 		}
 		out["version"] = version
 		return audit(ctx, t, staff, "CATALOG_SEATMAP_IMPORT", venueID, map[string]any{"version": version,
-			"sections": len(sm.Sections), "seats": sm.SeatCount()})
+			"sections": len(sm.Sections), "seats": sm.SeatCount(), "zones": sm.ZoneCount()})
 	})
 	return 200, out, err
 }
@@ -91,11 +92,11 @@ func replaceSeatMap(ctx context.Context, t pgx.Tx, venueID string, sm SeatMap) (
 	var rows [][]any
 	for _, sec := range sm.Sections {
 		var secID string
-		if err := t.QueryRow(ctx, `INSERT INTO venue_section (venue_id, code, name, priority, sort_order, geometry, color)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)
+		if err := t.QueryRow(ctx, `INSERT INTO venue_section (venue_id, code, name, priority, sort_order, geometry, color, is_zone)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
            ON CONFLICT (venue_id, code) DO UPDATE SET name = EXCLUDED.name, priority = EXCLUDED.priority,
-             sort_order = EXCLUDED.sort_order, geometry = EXCLUDED.geometry, color = EXCLUDED.color
-           RETURNING id::text`, venueID, sec.Code, sec.Name, sec.Priority, sec.SortOrder, sec.Geometry, sec.Color).Scan(&secID); err != nil {
+             sort_order = EXCLUDED.sort_order, geometry = EXCLUDED.geometry, color = EXCLUDED.color, is_zone = EXCLUDED.is_zone
+           RETURNING id::text`, venueID, sec.Code, sec.Name, sec.Priority, sec.SortOrder, sec.Geometry, sec.Color, sec.Zone).Scan(&secID); err != nil {
 			return 0, err
 		}
 		for ri, row := range sec.Rows {
@@ -177,6 +178,31 @@ func exportSeatMap(ctx context.Context, db pgxQ, venueID string) (SeatMap, error
 	if err := rows.Err(); err != nil {
 		return sm, err
 	}
+	rows.Close()
+	// zones have no seats: read them on their own and put them in map order
+	zrows, err := db.Query(ctx, `SELECT code, name, priority, sort_order, geometry, color FROM venue_section
+     WHERE venue_id = $1 AND is_zone ORDER BY sort_order, code`, venueID)
+	if err != nil {
+		return sm, err
+	}
+	defer zrows.Close()
+	for zrows.Next() {
+		z := SeatMapSection{Zone: true}
+		if err := zrows.Scan(&z.Code, &z.Name, &z.Priority, &z.SortOrder, &z.Geometry, &z.Color); err != nil {
+			return sm, err
+		}
+		sm.Sections = append(sm.Sections, z)
+	}
+	if err := zrows.Err(); err != nil {
+		return sm, err
+	}
+	sort.SliceStable(sm.Sections, func(i, j int) bool {
+		a, b := sm.Sections[i], sm.Sections[j]
+		if a.SortOrder != b.SortOrder {
+			return a.SortOrder < b.SortOrder
+		}
+		return a.Code < b.Code
+	})
 	if len(sm.Sections) == 0 {
 		return sm, fail(404, "SEATMAP_MISSING", "This venue has no seat map.", nil)
 	}
@@ -217,12 +243,24 @@ func (m *Module) materialize(ctx context.Context, r *http.Request, staff string,
 		if err := seatsInUse(ctx, t, showID); err != nil {
 			return err
 		}
-		var seats int
-		if err := t.QueryRow(ctx, `SELECT count(*) FROM seat WHERE venue_id = $1 AND NOT is_deleted`, venueID).Scan(&seats); err != nil {
+		var seats, zones int
+		if err := t.QueryRow(ctx, `SELECT (SELECT count(*) FROM seat WHERE venue_id = $1 AND NOT is_deleted),
+             (SELECT count(*) FROM venue_section WHERE venue_id = $1 AND is_zone)`, venueID).Scan(&seats, &zones); err != nil {
 			return err
 		}
-		if seats == 0 {
+		if seats == 0 && zones == 0 {
 			return fail(422, "SEATMAP_MISSING", "The venue has no seat map: upload one first.", nil)
+		}
+		// a zone a ticket type sells must still be in the venue's map (the snapshot is redrawn from it)
+		var lost []string
+		if err := t.QueryRow(ctx, `SELECT coalesce(array_agg(tt.zone_code ORDER BY tt.zone_code), '{}') FROM ticket_type tt
+             WHERE tt.show_id = $1 AND tt.zone_code IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM venue_section vs WHERE vs.venue_id = $2 AND vs.is_zone AND vs.code = tt.zone_code)`,
+			showID, venueID).Scan(&lost); err != nil {
+			return err
+		}
+		if len(lost) > 0 {
+			return fail(409, "ZONE_IN_USE", "Ticket types sell zones the venue's map no longer has.", map[string]any{"zones": lost})
 		}
 		if _, err := t.Exec(ctx, `DELETE FROM show_seat WHERE show_id = $1`, showID); err != nil {
 			if isFK(err) { // refunded order items still point at the old seats
@@ -248,17 +286,18 @@ func (m *Module) materialize(ctx context.Context, r *http.Request, staff string,
 		if _, err := t.Exec(ctx, `DELETE FROM show_section WHERE show_id = $1`, showID); err != nil {
 			return err
 		}
-		if _, err := t.Exec(ctx, `INSERT INTO show_section (show_id, section_id, code, name, geometry, color, sort_order)
-           SELECT $1, vs.id, vs.code, vs.name, vs.geometry, vs.color, vs.sort_order FROM venue_section vs
-            WHERE vs.id IN (SELECT DISTINCT section_id FROM show_seat WHERE show_id = $1)`, showID); err != nil {
+		if _, err := t.Exec(ctx, `INSERT INTO show_section (show_id, section_id, code, name, geometry, color, sort_order, is_zone)
+           SELECT $1, vs.id, vs.code, vs.name, vs.geometry, vs.color, vs.sort_order, vs.is_zone FROM venue_section vs
+            WHERE vs.id IN (SELECT DISTINCT section_id FROM show_seat WHERE show_id = $1)
+               OR (vs.venue_id = $2 AND vs.is_zone)`, showID, venueID); err != nil {
 			return err
 		}
-		if _, err := t.Exec(ctx, `UPDATE show SET has_seating = true, seats_materialized_at = now(), updated_at = now(),
+		if _, err := t.Exec(ctx, `UPDATE show SET has_seating = $3, seats_materialized_at = now(), updated_at = now(),
              seatmap_view_box = (SELECT seatmap_view_box FROM venue WHERE id = $2)
-           WHERE id = $1`, showID, venueID); err != nil {
+           WHERE id = $1`, showID, venueID, tag.RowsAffected() > 0); err != nil {
 			return err
 		}
-		out = map[string]any{"seats": tag.RowsAffected(), "seatmapVersion": version}
+		out = map[string]any{"seats": tag.RowsAffected(), "zones": zones, "seatmapVersion": version}
 		return audit(ctx, t, staff, "CATALOG_SEATS_MATERIALIZE", showID, out)
 	})
 	return 200, out, err

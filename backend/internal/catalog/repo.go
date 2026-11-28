@@ -63,6 +63,9 @@ type TicketTypeView struct {
 	Name      string `json:"name"`
 	Price     int64  `json:"price"`
 	Available *int   `json:"available"` // null for SEATED
+	// ZoneCode: a GA type sold as a zone of the show's map (GET /v1/shows/{id}/seats draws it; buyers pick the
+	// area, then a quantity). null = a plain GA list entry, or SEATED.
+	ZoneCode *string `json:"zoneCode"`
 }
 
 type ShowView struct {
@@ -167,7 +170,8 @@ func (r *Repo) Get(ctx context.Context, slug string) (*EventDetail, error) {
 	trows, err := r.pool.Query(ctx, `SELECT tt.show_id::text, tt.id::text, tt.mode::text,
       now() >= tt.sale_starts_at AND now() < tt.sale_ends_at, tt.code, tt.name, tt.price,
       CASE WHEN tt.mode = 'GA' THEN greatest(tt.capacity - tt.held_count - tt.sold_count
-        - coalesce((SELECT sum(b.held_count + b.sold_count) FROM ticket_type_bucket b WHERE b.ticket_type_id = tt.id), 0), 0)::int END
+        - coalesce((SELECT sum(b.held_count + b.sold_count) FROM ticket_type_bucket b WHERE b.ticket_type_id = tt.id), 0), 0)::int END,
+      tt.zone_code
     FROM ticket_type tt JOIN show s ON s.id = tt.show_id
     WHERE s.event_id = $1 AND s.status = 'SCHEDULED' AND tt.status = 'ACTIVE' ORDER BY tt.sort_order, tt.seq_no`, id)
 	if err != nil {
@@ -178,7 +182,7 @@ func (r *Repo) Get(ctx context.Context, slug string) (*EventDetail, error) {
 		var showID string
 		var t TicketTypeView
 		var avail *int32
-		if err := trows.Scan(&showID, &t.ID, &t.Mode, &t.OnSale, &t.Code, &t.Name, &t.Price, &avail); err != nil {
+		if err := trows.Scan(&showID, &t.ID, &t.Mode, &t.OnSale, &t.Code, &t.Name, &t.Price, &avail, &t.ZoneCode); err != nil {
 			return nil, err
 		}
 		if avail != nil {
@@ -202,6 +206,7 @@ type SeatSection struct {
 	Name     string  `json:"name"`
 	Geometry *string `json:"geometry"`
 	Color    *string `json:"color"`
+	Zone     bool    `json:"zone"` // an area sold by quantity (its ticket type has zoneCode = code); no seats
 }
 
 // PublicSeat is one seat of a show. Status is available | unavailable: held, sold and blocked all read as
@@ -236,14 +241,14 @@ func (r *Repo) ShowSeats(ctx context.Context, showID string) (*SeatMapView, erro
 	if err != nil {
 		return nil, err
 	}
-	rows, err := r.pool.Query(ctx, `SELECT section_id::text, code, name, geometry, color FROM show_section
+	rows, err := r.pool.Query(ctx, `SELECT section_id::text, code, name, geometry, color, is_zone FROM show_section
     WHERE show_id = $1 ORDER BY sort_order, code`, showID)
 	if err != nil {
 		return nil, err
 	}
 	v.Sections, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (SeatSection, error) {
 		var s SeatSection
-		return s, row.Scan(&s.ID, &s.Code, &s.Name, &s.Geometry, &s.Color)
+		return s, row.Scan(&s.ID, &s.Code, &s.Name, &s.Geometry, &s.Color, &s.Zone)
 	})
 	if err != nil {
 		return nil, err

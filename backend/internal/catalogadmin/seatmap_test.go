@@ -163,3 +163,42 @@ func TestParseSeatMapRejects(t *testing.T) {
 	_, issues = ParseSeatMap([]byte(`{"format":"seatmap/v1","sections":[{"code":"A","name":"A","rows":[{"label":"A","count":1e400}]}]}`))
 	require.Contains(t, strings.Join(issues, "\n"), "sections[0].rows[0].count")
 }
+
+// Zones: areas with an outline and no rows (sold by quantity); a map may be zones only, or mix them with seats.
+func TestParseSeatMapZones(t *testing.T) {
+	zoneOnly := `{"format":"seatmap/v1","viewBox":[0,0,1200,620],"sections":[
+	  {"code":"VIP1","name":"VIP 1","zone":true,"geometry":"M380 0H630V210H380Z","color":"#c4c2d0"},
+	  {"code":"A1","name":"Zone A1","zone":true,"geometry":"M380 230H630V380H380Z"}]}`
+	m, issues := ParseSeatMap([]byte(zoneOnly))
+	require.Empty(t, issues)
+	require.Equal(t, 0, m.SeatCount())
+	require.Equal(t, 2, m.ZoneCount())
+	require.True(t, m.Sections[0].Zone)
+	require.Empty(t, m.Sections[0].Rows)
+	// export form (rows omitted for zones) parses back to the same map
+	out, err := json.Marshal(m)
+	require.NoError(t, err)
+	require.NotContains(t, string(out), `"rows"`)
+	again, issues := ParseSeatMap(out)
+	require.Empty(t, issues)
+	require.Equal(t, m, again)
+
+	mixed := `{"format":"seatmap/v1","sections":[
+	  {"code":"Z","name":"Đứng","zone":true,"geometry":"M0 0H10V10H0Z"},
+	  {"code":"A","name":"Khu A","rows":[{"label":"A","count":3}]}]}`
+	m, issues = ParseSeatMap([]byte(mixed))
+	require.Empty(t, issues)
+	require.Equal(t, 3, m.SeatCount())
+	require.Equal(t, 1, m.ZoneCount())
+
+	for name, bad := range map[string]string{
+		"zone without outline": `{"format":"seatmap/v1","sections":[{"code":"Z","name":"Z","zone":true}]}`,
+		"zone with rows":       `{"format":"seatmap/v1","sections":[{"code":"Z","name":"Z","zone":true,"geometry":"M0 0H1V1Z","rows":[{"label":"A","count":1}]}]}`,
+		"zone not a boolean":   `{"format":"seatmap/v1","sections":[{"code":"Z","name":"Z","zone":"yes","geometry":"M0 0H1V1Z"}]}`,
+		"seated without rows":  `{"format":"seatmap/v1","sections":[{"code":"Z","name":"Z","geometry":"M0 0H1V1Z"}]}`,
+		"neither seat nor zone": `{"format":"seatmap/v1","sections":[{"code":"Z","name":"Z","zone":false,"rows":[]}]}`,
+	} {
+		_, issues := ParseSeatMap([]byte(bad))
+		require.NotEmpty(t, issues, name)
+	}
+}

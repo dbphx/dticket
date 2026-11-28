@@ -752,10 +752,14 @@ type ttFields struct {
 	price, capacity, minPer, maxPer *int64
 	buckets                         *int64
 	saleStartsAt, saleEndsAt        *time.Time
+	// zone: the zone section of the show's map this GA type sells (nil + zoneSet = clear it on a PATCH)
+	zone    *string
+	zoneSet bool
 }
 
 func readTT(b *in, create bool) ttFields {
-	b.only("code", "name", "description", "price", "capacity", "minPerOrder", "maxPerOrder", "saleStartsAt", "saleEndsAt", "status", "mode", "inventoryBuckets")
+	b.only("code", "name", "description", "price", "capacity", "minPerOrder", "maxPerOrder", "saleStartsAt", "saleEndsAt", "status", "mode",
+		"inventoryBuckets", "zoneCode")
 	var f ttFields
 	seated := false
 	if create {
@@ -793,7 +797,39 @@ func readTT(b *in, create bool) ttFields {
 	if f.minPer != nil && f.maxPer != nil && *f.maxPer < *f.minPer {
 		b.bad("maxPerOrder", "must be >= minPerOrder")
 	}
+	if v, present := b.m["zoneCode"]; present {
+		f.zoneSet = true
+		if v != nil {
+			f.zone, _ = b.match("zoneCode", sectionCodeRe, false, 20)
+			if seated && f.zone != nil {
+				b.bad("zoneCode", "a zone is sold by quantity: only a GA ticket type sells one")
+			}
+		} else {
+			b.set["zoneCode"] = true
+		}
+	}
 	return f
+}
+
+var (
+	errZoneNotFound = fail(422, "ZONE_NOT_FOUND", "The show's seat map has no such zone: make the show's seats first.", nil)
+	errZoneTaken    = fail(409, "ZONE_TAKEN", "Another ticket type of the show already sells this zone.", nil)
+)
+
+// checkZone: the zone is a zone section of the show's snapshot (show_section, made by materialize).
+func checkZone(ctx context.Context, t pgx.Tx, showID string, zone *string) error {
+	if zone == nil {
+		return nil
+	}
+	var ok bool
+	if err := t.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM show_section WHERE show_id = $1 AND code = $2 AND is_zone)`,
+		showID, *zone).Scan(&ok); err != nil {
+		return err
+	}
+	if !ok {
+		return errZoneNotFound
+	}
+	return nil
 }
 
 func (m *Module) createTT(ctx context.Context, r *http.Request, staff string, b *in) (int, any, error) {
@@ -817,6 +853,9 @@ func (m *Module) createTT(ctx context.Context, r *http.Request, staff string, b 
 		if status != "SCHEDULED" {
 			return fail(409, "SHOW_NOT_EDITABLE", "Ticket types can only be added to a scheduled show.", map[string]any{"status": status})
 		}
+		if err := checkZone(ctx, t, showID, f.zone); err != nil {
+			return err
+		}
 		var seq int16
 		if err := t.QueryRow(ctx, `UPDATE show SET ticket_type_seq = ticket_type_seq + 1 WHERE id = $1 RETURNING ticket_type_seq`,
 			showID).Scan(&seq); err != nil {
@@ -824,18 +863,21 @@ func (m *Module) createTT(ctx context.Context, r *http.Request, staff string, b 
 		}
 		id := uuid.Must(uuid.NewV7()).String()
 		_, err = t.Exec(ctx, `INSERT INTO ticket_type (id, show_id, seq_no, code, name, description, price, mode, capacity,
-             min_per_order, max_per_order, sale_starts_at, sale_ends_at, status, sort_order)
+             min_per_order, max_per_order, sale_starts_at, sale_ends_at, status, sort_order, zone_code)
            VALUES ($1,$2,$3,$4,$5,coalesce($6,''),$7,coalesce($15,'GA')::inventory_mode,$8,coalesce($9,1),coalesce($10,10),$11,$12,
-                   coalesce($13,'ACTIVE'),$14)`,
+                   coalesce($13,'ACTIVE'),$14,$16)`,
 			id, showID, seq, f.code, f.name, f.desc, f.price, f.capacity, f.minPer, f.maxPer, f.saleStartsAt, f.saleEndsAt, f.status,
-			int(seq), f.mode)
+			int(seq), f.mode, f.zone)
 		if isUniqueOn(err, "ticket_type_show_id_code_key") {
 			return fail(409, "CODE_TAKEN", "This code is already used in the show.", map[string]any{"code": *f.code})
+		}
+		if isUniqueOn(err, "ticket_type_show_zone_uq") {
+			return errZoneTaken
 		}
 		if err != nil {
 			return err
 		}
-		if err := audit(ctx, t, staff, "CATALOG_TICKET_TYPE_CREATE", id, map[string]any{"showId": showID, "code": *f.code}); err != nil {
+		if err := audit(ctx, t, staff, "CATALOG_TICKET_TYPE_CREATE", id, map[string]any{"showId": showID, "code": *f.code, "zoneCode": f.zone}); err != nil {
 			return err
 		}
 		out, err = scanTT(t.QueryRow(ctx, `SELECT `+ttCols+` FROM ticket_type WHERE id = $1`, id))
@@ -879,6 +921,18 @@ func (m *Module) patchTT(ctx context.Context, r *http.Request, staff string, b *
 		if err := editableEvent(evStatus); err != nil {
 			return err
 		}
+		if f.zoneSet && f.zone != nil {
+			var showID, mode string
+			if err := t.QueryRow(ctx, `SELECT show_id::text, mode::text FROM ticket_type WHERE id = $1`, id).Scan(&showID, &mode); err != nil {
+				return err
+			}
+			if mode != "GA" {
+				return fail(400, "VALIDATION_FAILED", "Invalid request.", map[string]any{"issues": []string{"zoneCode: only a GA ticket type sells a zone"}})
+			}
+			if err := checkZone(ctx, t, showID, f.zone); err != nil {
+				return err
+			}
+		}
 		// capacity never below held + sold, decided on the locked rows; with buckets they are redistributed
 		// (spec 07 §5.2, capacity.go)
 		if err := applyCapacity(ctx, t, id, f.capacity, f.buckets); err != nil {
@@ -905,8 +959,12 @@ func (m *Module) patchTT(ctx context.Context, r *http.Request, staff string, b *
 		add("saleStartsAt", "sale_starts_at", f.saleStartsAt)
 		add("saleEndsAt", "sale_ends_at", f.saleEndsAt)
 		add("status", "status", f.status)
+		add("zoneCode", "zone_code", f.zone)
 		if len(sets) > 0 {
 			if _, err := t.Exec(ctx, `UPDATE ticket_type SET `+strings.Join(sets, ", ")+`, updated_at = now() WHERE id = $1`, args...); err != nil {
+				if isUniqueOn(err, "ticket_type_show_zone_uq") {
+					return errZoneTaken
+				}
 				return err
 			}
 			if err := auditChange(ctx, t, staff, "CATALOG_TICKET_TYPE_UPDATE", "ticket_type", id, before); err != nil {

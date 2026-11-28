@@ -31,7 +31,7 @@ func (m *Module) createVenue(ctx context.Context, _ *http.Request, staff string,
 		return 0, nil, nil
 	}
 	zero, zero2 := 0, 0
-	out := Option{ID: uuid.Must(uuid.NewV7()).String(), Name: n, ProvinceCode: prov, Seats: &zero, Sections: &zero2}
+	out := Option{ID: uuid.Must(uuid.NewV7()).String(), Name: n, ProvinceCode: prov, Seats: &zero, Sections: &zero2, Zones: new(int)}
 	err := m.repo.tx(ctx, func(t pgx.Tx) error {
 		if _, err := t.Exec(ctx, `INSERT INTO venue (id, name, province_code) VALUES ($1, $2, $3)`, out.ID, out.Name, *prov); err != nil {
 			return err

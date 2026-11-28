@@ -51,7 +51,10 @@ type SeatMapSection struct {
 	SortOrder int          `json:"sortOrder"`
 	Geometry  *string      `json:"geometry,omitempty"`
 	Color     *string      `json:"color,omitempty"`
-	Rows      []SeatMapRow `json:"rows"`
+	// Zone: an area drawn on the map with no seats (geometry required, no rows); a GA ticket type sells it by
+	// quantity (ticket_type.zone_code), the buyer picks the area on the map, not a seat.
+	Zone bool         `json:"zone,omitempty"`
+	Rows []SeatMapRow `json:"rows,omitempty"`
 }
 
 type SeatMapRow struct {
@@ -73,6 +76,17 @@ func (r SeatMapRow) PosOf(i int) int {
 		return *p
 	}
 	return i
+}
+
+// ZoneCount is the number of zone sections in the map.
+func (m SeatMap) ZoneCount() int {
+	n := 0
+	for _, s := range m.Sections {
+		if s.Zone {
+			n++
+		}
+	}
+	return n
 }
 
 // SeatCount is the number of seats in the map.
@@ -237,8 +251,8 @@ func ParseSeatMap(b []byte) (SeatMap, []string) {
 	}
 	if p.seats > maxSeats {
 		p.bad("sections", "at most %d seats", maxSeats)
-	} else if p.seats < 1 {
-		p.bad("sections", "at least one seat")
+	} else if p.seats < 1 && m.ZoneCount() == 0 {
+		p.bad("sections", "at least one seat or one zone")
 	}
 	if len(p.issues) > 0 {
 		return SeatMap{}, p.issues
@@ -269,7 +283,7 @@ func (p *smParser) viewBox(v any) []int {
 
 func (p *smParser) section(path string, v any, idx int) (SeatMapSection, bool) {
 	var s SeatMapSection
-	m, ok := p.object(path, v, "code", "name", "priority", "sortOrder", "geometry", "color", "rows")
+	m, ok := p.object(path, v, "code", "name", "priority", "sortOrder", "geometry", "color", "rows", "zone")
 	if !ok {
 		return s, false
 	}
@@ -288,6 +302,22 @@ func (p *smParser) section(path string, v any, idx int) (SeatMapSection, bool) {
 	}
 	s.Geometry = p.optText(path, m, "geometry", geometryRe, 20_000, "only SVG path data (≤ 20000 of MLHVCSQTAZ digits space , . - e)")
 	s.Color = p.optText(path, m, "color", colorRe, 7, "must be #rrggbb")
+	if z, present := m["zone"]; present {
+		b, isBool := z.(bool)
+		if !isBool {
+			p.bad(path+".zone", "must be true or false")
+		}
+		s.Zone = b
+	}
+	if s.Zone {
+		if s.Geometry == nil {
+			p.bad(path+".geometry", "a zone needs its outline (SVG path data)")
+		}
+		if _, hasRows := m["rows"]; hasRows {
+			p.bad(path+".rows", "a zone has no rows (buyers pick the area, not a seat)")
+		}
+		return s, true
+	}
 	rows, ok := m["rows"].([]any)
 	if !ok || len(rows) == 0 {
 		p.bad(path+".rows", "at least one row")

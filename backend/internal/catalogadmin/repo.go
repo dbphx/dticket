@@ -52,6 +52,7 @@ type TicketTypeView struct {
 	SaleStartsAt time.Time `json:"saleStartsAt"`
 	SaleEndsAt   time.Time `json:"saleEndsAt"`
 	Status       string    `json:"status"`
+	ZoneCode     *string   `json:"zoneCode"` // GA sold as a zone of the show's map (buyers pick the area)
 }
 
 type ShowView struct {
@@ -123,6 +124,7 @@ type Option struct {
 	// venues only: the live seat map (0 seats = none, a standing / GA venue)
 	Seats    *int `json:"seats,omitempty"`
 	Sections *int `json:"sections,omitempty"`
+	Zones    *int `json:"zones,omitempty"` // zone sections (areas sold by quantity)
 }
 
 // ShowSectionView is one section of a show's seat snapshot (show_section) with its seats and the ticket types
@@ -132,6 +134,7 @@ type ShowSectionView struct {
 	Name        string   `json:"name"`
 	Color       *string  `json:"color"`
 	Geometry    *string  `json:"geometry"` // SVG path data (validated on import), in the show's seatmapViewBox
+	Zone        bool     `json:"zone"` // an area sold by quantity (no seats); TicketTypes = the type selling it
 	Seats       int      `json:"seats"`
 	Assigned    int      `json:"assigned"`
 	TicketTypes []string `json:"ticketTypes"`
@@ -167,12 +170,12 @@ const (
 )
 
 const ttCols = `id::text, show_id::text, seq_no, code, name, description, price, mode::text, capacity, ` + ttHeld + `, ` + ttSold + `,
-  min_per_order, max_per_order, sale_starts_at, sale_ends_at, status`
+  min_per_order, max_per_order, sale_starts_at, sale_ends_at, status, zone_code`
 
 func scanTT(row pgx.Row) (TicketTypeView, error) {
 	var t TicketTypeView
 	err := row.Scan(&t.ID, &t.ShowID, &t.SeqNo, &t.Code, &t.Name, &t.Description, &t.Price, &t.Mode, &t.Capacity,
-		&t.Held, &t.Sold, &t.MinPerOrder, &t.MaxPerOrder, &t.SaleStartsAt, &t.SaleEndsAt, &t.Status)
+		&t.Held, &t.Sold, &t.MinPerOrder, &t.MaxPerOrder, &t.SaleStartsAt, &t.SaleEndsAt, &t.Status, &t.ZoneCode)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return t, errNotFound
 	}
@@ -244,15 +247,17 @@ func (r *Repo) Event(ctx context.Context, db pgxQ, id string) (EventView, error)
 	if err := trows.Err(); err != nil {
 		return e, err
 	}
-	srows, err := db.Query(ctx, `SELECT ss.show_id::text, coalesce(ss.code, ''), ss.name, ss.color, ss.geometry,
+	srows, err := db.Query(ctx, `SELECT ss.show_id::text, coalesce(ss.code, ''), ss.name, ss.color, ss.geometry, ss.is_zone,
        count(sh.id)::int, count(sh.ticket_type_id)::int,
-       coalesce(array_agg(DISTINCT tt.code ORDER BY tt.code) FILTER (WHERE tt.code IS NOT NULL), '{}')
+       CASE WHEN ss.is_zone
+         THEN coalesce((SELECT array_agg(z.code ORDER BY z.code) FROM ticket_type z WHERE z.show_id = ss.show_id AND z.zone_code = ss.code), '{}')
+         ELSE coalesce(array_agg(DISTINCT tt.code ORDER BY tt.code) FILTER (WHERE tt.code IS NOT NULL), '{}') END
      FROM show_section ss
      JOIN show s ON s.id = ss.show_id
      LEFT JOIN show_seat sh ON sh.show_id = ss.show_id AND sh.section_id = ss.section_id
      LEFT JOIN ticket_type tt ON tt.id = sh.ticket_type_id
      WHERE s.event_id = $1
-     GROUP BY ss.show_id, ss.section_id, ss.code, ss.name, ss.color, ss.geometry, ss.sort_order
+     GROUP BY ss.show_id, ss.section_id, ss.code, ss.name, ss.color, ss.geometry, ss.is_zone, ss.sort_order
      ORDER BY ss.show_id, ss.sort_order, ss.code`, id)
 	if err != nil {
 		return e, err
@@ -261,7 +266,7 @@ func (r *Repo) Event(ctx context.Context, db pgxQ, id string) (EventView, error)
 	for srows.Next() {
 		var showID string
 		var sec ShowSectionView
-		if err := srows.Scan(&showID, &sec.Code, &sec.Name, &sec.Color, &sec.Geometry, &sec.Seats, &sec.Assigned, &sec.TicketTypes); err != nil {
+		if err := srows.Scan(&showID, &sec.Code, &sec.Name, &sec.Color, &sec.Geometry, &sec.Zone, &sec.Seats, &sec.Assigned, &sec.TicketTypes); err != nil {
 			return e, err
 		}
 		if i, ok := idx[showID]; ok {
@@ -313,15 +318,16 @@ func (r *Repo) Options(ctx context.Context) (cats, venues []Option, err error) {
 	rows.Close()
 	rows, err = r.pool.Query(ctx, `SELECT v.id::text, v.name, v.province_code,
        (SELECT count(*) FROM seat s WHERE s.venue_id = v.id AND NOT s.is_deleted)::int,
-       (SELECT count(DISTINCT s.section_id) FROM seat s WHERE s.venue_id = v.id AND NOT s.is_deleted)::int
+       (SELECT count(DISTINCT s.section_id) FROM seat s WHERE s.venue_id = v.id AND NOT s.is_deleted)::int,
+       (SELECT count(*) FROM venue_section vs WHERE vs.venue_id = v.id AND vs.is_zone)::int
      FROM venue v ORDER BY v.name`)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		o := Option{Seats: new(int), Sections: new(int)}
-		if err := rows.Scan(&o.ID, &o.Name, &o.ProvinceCode, o.Seats, o.Sections); err != nil {
+		o := Option{Seats: new(int), Sections: new(int), Zones: new(int)}
+		if err := rows.Scan(&o.ID, &o.Name, &o.ProvinceCode, o.Seats, o.Sections, o.Zones); err != nil {
 			return nil, nil, err
 		}
 		venues = append(venues, o)

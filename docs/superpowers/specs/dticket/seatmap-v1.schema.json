@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://dticket.vn/schemas/seatmap-v1.schema.json",
   "title": "dticket seat map, format seatmap/v1",
-  "description": "One venue's seat map, uploaded by staff as a JSON file (PUT /v1/admin/venues/{id}/seatmap, at most 2 MB) and exported in the same format with every row written as explicit seats (GET). The server (backend/internal/catalogadmin/seatmap.go, ParseSeatMap) is the authority and also enforces what JSON Schema cannot: section codes unique, row labels unique in a section, seat numbers unique in a row, 1..50000 seats in total, coordinates finite and inside viewBox when both are given. pos_in_row = the seat's pos (explicit) or its index, plus 1 per aisleAfter passed (shorthand): adjacent seats differ by 1, an aisle by >= 2, and best available never crosses an aisle, row_order = index of the row in its section. Example: backend/migrations/seed/seatmap-example.json. Names, labels and numbers are plain text without control or bidi override/isolate characters (U+202A-U+202E, U+2066-U+2069); clients must render them as text (textContent / text nodes), never as HTML.",
+  "description": "One venue's seat map, uploaded by staff as a JSON file (PUT /v1/admin/venues/{id}/seatmap, at most 2 MB) and exported in the same format with every row written as explicit seats (GET). The server (backend/internal/catalogadmin/seatmap.go, ParseSeatMap) is the authority and also enforces what JSON Schema cannot: section codes unique, row labels unique in a section, seat numbers unique in a row, 1..50000 seats in total (a map of zones only may have none), coordinates finite and inside viewBox when both are given. pos_in_row = the seat's pos (explicit) or its index, plus 1 per aisleAfter passed (shorthand): adjacent seats differ by 1, an aisle by >= 2, and best available never crosses an aisle, row_order = index of the row in its section. Example: backend/migrations/seed/seatmap-example.json. Names, labels and numbers are plain text without control or bidi override/isolate characters (U+202A-U+202E, U+2066-U+2069); clients must render them as text (textContent / text nodes), never as HTML.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -61,8 +61,7 @@
       "additionalProperties": false,
       "required": [
         "code",
-        "name",
-        "rows"
+        "name"
       ],
       "properties": {
         "code": {
@@ -110,8 +109,42 @@
           "items": {
             "$ref": "#/$defs/row"
           }
+        },
+        "zone": {
+          "type": "boolean",
+          "default": false,
+          "description": "A zone: an area drawn on the map with no seats (geometry required, no rows). A GA ticket type sells it by quantity (ticket_type.zone_code = code): buyers pick the area, not a seat."
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "zone": {
+                "const": true
+              }
+            },
+            "required": [
+              "zone"
+            ]
+          },
+          "then": {
+            "required": [
+              "geometry"
+            ],
+            "not": {
+              "required": [
+                "rows"
+              ]
+            }
+          },
+          "else": {
+            "required": [
+              "rows"
+            ]
+          }
+        }
+      ]
     },
     "label": {
       "allOf": [

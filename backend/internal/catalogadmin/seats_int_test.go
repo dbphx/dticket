@@ -102,7 +102,7 @@ func TestSeatMapImportMaterializeAssign(t *testing.T) {
 	require.Equal(t, 404, e.api("GET", path, nil).code, "no map yet")
 	r := e.call("PUT", path, in, staff, "application/json")
 	require.Equal(t, 200, r.code, r.raw)
-	require.EqualValues(t, map[string]any{"version": 1.0, "sections": 2.0, "seats": 62.0}, r.body)
+	require.EqualValues(t, map[string]any{"version": 1.0, "sections": 2.0, "seats": 62.0, "zones": 0.0}, r.body)
 	require.EqualValues(t, 62, e.scalar(`SELECT count(*) FROM seat WHERE venue_id = $1 AND NOT is_deleted`, e.venueID))
 	require.EqualValues(t, 1, e.scalar(`SELECT count(*) FROM audit_log WHERE action = 'CATALOG_SEATMAP_IMPORT' AND target = $1
       AND details->>'seats' = '62'`, e.venueID))
@@ -255,7 +255,7 @@ func TestSeatMapDryRunWritesNothing(t *testing.T) {
 	path := "/v1/admin/venues/" + e.venueID + "/seatmap"
 	r := e.call("PUT", path+"?dryRun=true", mustJSON(gridMap(2, 5, "A")), staff, "application/json")
 	require.Equal(t, 200, r.code, r.raw)
-	require.EqualValues(t, map[string]any{"version": 0.0, "sections": 1.0, "seats": 10.0, "dryRun": true}, r.body)
+	require.EqualValues(t, map[string]any{"version": 0.0, "sections": 1.0, "seats": 10.0, "zones": 0.0, "dryRun": true}, r.body)
 	require.EqualValues(t, 0, e.scalar(`SELECT count(*) FROM seat`))
 	require.EqualValues(t, 0, e.scalar(`SELECT count(*) FROM venue_section`))
 	require.EqualValues(t, 0, e.scalar(`SELECT seatmap_version FROM venue WHERE id = $1`, e.venueID))
