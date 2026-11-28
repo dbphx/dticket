@@ -75,6 +75,10 @@ export async function emailDetailView(api: AdminApi, id: string, hooks: EmailDet
       });
     }, 'resend-email');
   } }, 'Gửi lại');
+  if (m.status === 'QUEUED') { // a job is already on its way: the api answers 409 EMAIL_QUEUED
+    resend.disabled = true;
+    resend.title = 'Email đang chờ gửi';
+  }
   return h('div', { class: 'email-detail', 'data-email': m.id },
     h('section', { class: 'card' },
       h('div', { class: 'show-head' }, h('h3', {}, m.subject), resend),

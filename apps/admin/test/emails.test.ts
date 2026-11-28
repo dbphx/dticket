@@ -43,6 +43,15 @@ describe('emails', () => {
     expect(row.querySelector('a')!.getAttribute('href')).toBe(`#/emails/${ID}`);
   });
 
+  it('disables "Gửi lại" while the message is QUEUED', async () => {
+    const api = new AdminApi({ storage: memStorage(), fetch: (async () => json(200, { ...mail, status: 'QUEUED' })) as unknown as typeof fetch });
+    const v = await emailDetailView(api, ID, { onResent: () => {}, onError: () => {} });
+    expect(v.querySelector<HTMLButtonElement>('[data-act="resend"]')!.disabled).toBe(true);
+    const api2 = new AdminApi({ storage: memStorage(), fetch: (async () => json(200, mail)) as unknown as typeof fetch });
+    const v2 = await emailDetailView(api2, ID, { onResent: () => {}, onError: () => {} });
+    expect(v2.querySelector<HTMLButtonElement>('[data-act="resend"]')!.disabled).toBe(false);
+  });
+
   it('shows the html in an empty sandbox with the CSP, the text in a pre, and resends after the in-page confirm', async () => {
     const fetchMock = vi.fn(async (_p: string, init?: RequestInit) => init?.method === 'POST' ? json(200, { ...mail, status: 'QUEUED' }) : json(200, mail));
     const api = new AdminApi({ storage: memStorage(), fetch: fetchMock as unknown as typeof fetch });

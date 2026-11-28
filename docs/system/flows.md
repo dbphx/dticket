@@ -109,7 +109,7 @@ thành công:
 tickets.issue → (tx, đơn PAID) INSERT ticket cho mỗi order_item ACTIVE
               → nếu có buyer_email: INSERT email_message (UNIQUE order_id) + enqueue email.send
 email.send    → Sender (SMTP hoặc log) → SENT | LOGGED
-                lỗi tạm: retry 2/4/8/16 s, lần 5 → FAILED; lỗi vĩnh viễn → FAILED ngay
+                lỗi tạm: retry sau 1 phút / 5 phút / 15 phút / 1 giờ, lần 5 → FAILED; lỗi vĩnh viễn → FAILED ngay
 ```
 Backoffice "Email đã gửi" xem và gửi lại (mục `catalogadmin`).
 

@@ -138,7 +138,11 @@ func (m *Module) resendEmail(ctx context.Context, r *http.Request, staff string,
 		if err != nil {
 			return err
 		}
-		if orderStatus != "PAID" {
+		if prev == "QUEUED" {
+			// a job is already on its way: a second chain could send the mail twice
+			return fail(409, "EMAIL_QUEUED", "The e-mail is already queued for delivery.", nil)
+		}
+		if orderStatus != "PAID" && orderStatus != "FULFILLED" {
 			return fail(409, "ORDER_NOT_PAID", "The order is no longer paid, its tickets are not sent again.", map[string]any{"status": orderStatus})
 		}
 		if _, err := t.Exec(ctx, `UPDATE email_message SET status = 'QUEUED', attempts = 0, last_error = NULL, sent_at = NULL WHERE id = $1`, id); err != nil {

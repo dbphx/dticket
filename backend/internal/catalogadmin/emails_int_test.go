@@ -88,7 +88,7 @@ func TestAdminEmails(t *testing.T) {
 	var d map[string]any
 	require.NoError(t, json.Unmarshal([]byte(raw), &d))
 	require.Equal(t, "FAILED", d["from"])
-	// any status may be resent
+	// any settled status may be resent
 	require.Equal(t, 200, e.api("POST", "/v1/admin/emails/"+m2+"/resend", nil).code)
 
 	// the order is no longer paid: 409, nothing changes
@@ -97,5 +97,21 @@ func TestAdminEmails(t *testing.T) {
 	require.Equal(t, "ORDER_NOT_PAID", r.errCode())
 	require.Equal(t, "SENT", e.scalar(`SELECT status FROM email_message WHERE id = $1`, m3))
 	require.EqualValues(t, 0, e.scalar(`SELECT count(*) FROM audit_log WHERE action = 'ADMIN_EMAIL_RESEND' AND target = $1`, m3))
+	// FULFILLED orders may be resent; PARTIALLY_REFUNDED / CANCELLED may not
+	_, m4 := emailFor(t, e, ev2, "FULFILLED", "SENT", 4)
+	require.Equal(t, 200, e.api("POST", "/v1/admin/emails/"+m4+"/resend", nil).code)
+	for i, st := range []string{"PARTIALLY_REFUNDED", "CANCELLED"} {
+		_, m := emailFor(t, e, ev2, st, "FAILED", 5+i)
+		r = e.api("POST", "/v1/admin/emails/"+m+"/resend", nil)
+		require.Equal(t, 409, r.code, st)
+		require.Equal(t, "ORDER_NOT_PAID", r.errCode(), st)
+	}
+	// a QUEUED message is not queued twice (two job chains could double-send); m1 is QUEUED since its resend
+	jobsBefore := e.scalar(`SELECT count(*) FROM job WHERE queue = 'email.send'`)
+	r = e.api("POST", "/v1/admin/emails/"+m1+"/resend", nil)
+	require.Equal(t, 409, r.code, r.raw)
+	require.Equal(t, "EMAIL_QUEUED", r.errCode())
+	require.Equal(t, jobsBefore, e.scalar(`SELECT count(*) FROM job WHERE queue = 'email.send'`))
+	require.EqualValues(t, 1, e.scalar(`SELECT count(*) FROM audit_log WHERE action = 'ADMIN_EMAIL_RESEND' AND target = $1`, m1))
 	require.Equal(t, 404, e.api("POST", "/v1/admin/emails/00000000-0000-4000-8000-000000000999/resend", nil).code)
 }

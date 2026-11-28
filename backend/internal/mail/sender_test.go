@@ -226,7 +226,7 @@ func TestLogSender(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, DeliveryLogged, d)
 	require.Contains(t, b.String(), "m-9")
-	require.Contains(t, b.String(), "a@b.vn")
+	require.Contains(t, b.String(), "a***@b.vn")
 	require.NotContains(t, b.String(), "SECRET-BODY")
 }
 
@@ -272,4 +272,39 @@ func TestPermanentErrors(t *testing.T) {
 	require.ErrorContains(t, err, "451")
 	require.False(t, IsPermanent(err), "%v", err)
 	require.False(t, IsPermanent(errors.New("smtp dial: connection refused")))
+}
+
+func TestMaskAddr(t *testing.T) {
+	require.Equal(t, "n***@example.com", MaskAddr("nguyen@example.com"))
+	require.Equal(t, "a***@b.vn", MaskAddr("a@b.vn"))
+	require.Equal(t, "Đ***@b.vn", MaskAddr("Đạt@b.vn"))
+	require.Equal(t, "***@b.vn", MaskAddr("@b.vn"))
+	require.Equal(t, "x***", MaskAddr("xyz"))
+	require.Equal(t, "n***@example.com", MaskAddr(MaskAddr("nguyen@example.com")), "idempotent")
+	require.Equal(t, `smtp rcpt to: 550 <n***@example.com> unknown`, MaskErr(errors.New(`smtp rcpt to: 550 <nguyen@example.com> unknown`)))
+	require.Equal(t, `mail: recipient "n***@x.vn": bad`, MaskErr(errors.New(`mail: recipient "nguyen@x.vn": bad`)))
+	require.Equal(t, "", MaskErr(nil))
+}
+
+func TestLogSenderMasksRecipient(t *testing.T) {
+	var b strings.Builder
+	_, err := LogSender{Log: slog.New(slog.NewTextHandler(&b, nil))}.Send(context.Background(), Message{ID: "m-1", To: "nguyen@example.com", Subject: "Vé"})
+	require.NoError(t, err)
+	require.NotContains(t, b.String(), "nguyen")
+	require.Contains(t, b.String(), "n***@example.com")
+}
+
+func TestSMTPSenderBadRecipientErrorIsMasked(t *testing.T) {
+	s, err := NewSMTPSender(SMTPConfig{Host: "127.0.0.1", From: "x@y.vn"})
+	require.NoError(t, err)
+	_, err = s.Send(context.Background(), Message{To: "nguyen@@example.com", Subject: "s"})
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "nguyen")
+}
+
+func TestRetryDelay(t *testing.T) {
+	require.Equal(t, []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute, time.Hour, time.Hour},
+		[]time.Duration{RetryDelay(1), RetryDelay(2), RetryDelay(3), RetryDelay(4), RetryDelay(9)})
+	require.Equal(t, time.Minute, RetryDelay(0))
+	require.Equal(t, 5, MaxAttempts)
 }

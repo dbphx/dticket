@@ -211,7 +211,7 @@ func TestIssue(t *testing.T) {
 			err := ms.HandleSend(bg, job)
 			var retry jobs.ErrRetryAt
 			require.ErrorAs(t, err, &retry, "attempt %d", i)
-			require.WithinDuration(t, time.Now().Add(jobs.Backoff(i)), retry.At, 2*time.Second)
+			require.WithinDuration(t, time.Now().Add(mail.RetryDelay(i)), retry.At, 2*time.Second)
 			require.Equal(t, 1, e.count(t, `SELECT count(*) FROM email_message WHERE id = $1 AND status = 'QUEUED' AND attempts = $2`, msg, i))
 		}
 		require.NoError(t, ms.HandleSend(bg, job), "the 5th failure ends the job")

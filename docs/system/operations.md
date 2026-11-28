@@ -53,7 +53,7 @@ Phí giao dịch nằm trong bảng `payment_method_config`, không lấy từ e
 
 Nguồn: `api/config.go`, khối chú thích trong `.env.example`; compose truyền `${SMTP_*:-}` vào api, không có container mail.
 
-**Đọc mail ở dev (`LOGGED`):** không có hộp thư. Xem trong backoffice mục "Email đã gửi" (`#/emails`, kèm nội dung html và text), hoặc `SELECT to_addr, subject, status, attempts, last_error FROM email_message ORDER BY created_at DESC;` hoặc `GET /v1/admin/emails/{id}` (header `X-Dev-Staff` khi `STAFF_AUTH_MODE=mock`). Log chỉ có to, subject và message id. Mail `FAILED` gửi lại bằng nút "Gửi lại" (chỉ đơn `PAID`).
+**Đọc mail ở dev (`LOGGED`):** không có hộp thư. Xem trong backoffice mục "Email đã gửi" (`#/emails`, kèm nội dung html và text), hoặc `SELECT to_addr, subject, status, attempts, last_error FROM email_message ORDER BY created_at DESC;` hoặc `GET /v1/admin/emails/{id}` (header `X-Dev-Staff` khi `STAFF_AUTH_MODE=mock`). Log chỉ có to (che phần trước `@`, dạng `n***@example.com`), subject và message id; `last_error` cũng che địa chỉ. Mail `FAILED` gửi lại bằng nút "Gửi lại" (đơn `PAID` hoặc `FULFILLED`, mail không đang `QUEUED`; nếu không thì `409 ORDER_NOT_PAID` / `EMAIL_QUEUED`).
 
 ### api: chống bot
 | Biến | Mặc định | Ghi chú |
@@ -89,7 +89,7 @@ Tất cả chạy trong tiến trình api, trên pool worker.
 | `payment.query` | job | 60 s / 8 | +2m, +5m, +15m, +60m | `payments/query.go:40` |
 | `refund.execute` | job | 60 s / 4 | khi có refund | `payments/query.go:41` |
 | `tickets.issue` | job | 60 s / 4 | khi đơn `PAID` (cùng tx) | `tickets/issue.go:50` |
-| `email.send` | job | 60 s / 4 | sau `tickets.issue`; thử lại +2/4/8/16 s, tối đa 5 lần | `mail/service.go:58` |
+| `email.send` | job | 60 s / 4 | sau `tickets.issue`; thử lại +1 phút / 5 phút / 15 phút / 1 giờ, tối đa 5 lần (chịu được SMTP chết cỡ một giờ) | `mail/service.go:58` |
 | `media.process` | job | 2 phút / 1 | sau complete | `media/media.go:90` |
 | `inventory.sweeper` | định kỳ | – | 30 s | `orders/expire.go:47` |
 | `orders.cancel` | định kỳ | – | 5 s | `orders/expire.go:51` |

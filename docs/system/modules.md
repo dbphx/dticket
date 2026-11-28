@@ -121,7 +121,7 @@ Spec: `06-waiting-room.md`.
 - **Slug** (`slug.go`): đổi được trừ khi CANCELLED hoặc ENDED. Slug cũ vào `event_slug_history`. Có advisory xact lock theo hashtext, xếp theo giá trị hash. Trùng thì `SLUG_TAKEN`.
 - **Cover:** route media `presign`, `complete`, `get`. Publish bắt buộc có cover READY (`COVER_REQUIRED`).
 - **Ngừng bán:** `POST /v1/admin/events/{id}/stop-sale` (`ON_SALE → SOLD_OUT` cộng `sale_stopped_at`) và `/resume-sale` (ngược lại; `SOLD_OUT` không có cờ thì `409 INVALID_STATE_TRANSITION`). Audit `CATALOG_EVENT_STOP_SALE` / `CATALOG_EVENT_RESUME_SALE`. Public: `SOLD_OUT`, `onSale=false`.
-- **Email vé** (`emails.go`): `GET /v1/admin/emails` (lọc, phân trang), `GET /v1/admin/emails/{id}` (kèm html, text), `POST /v1/admin/emails/{id}/resend` (đơn phải đang `PAID`, nếu không `409`; gọi `mail.EnqueueResend` với dedupe key mới). Route nằm trong `catalogadmin`, không có package `admin` riêng.
+- **Email vé** (`emails.go`): `GET /v1/admin/emails` (lọc `orderId`, `eventId`, `status`; chỉ có `limit` ≤ 200, không phân trang), `GET /v1/admin/emails/{id}` (kèm html, text), `POST /v1/admin/emails/{id}/resend` (đơn phải `PAID` hoặc `FULFILLED`, nếu không `409 ORDER_NOT_PAID`; mail đang `QUEUED` thì `409 EMAIL_QUEUED`; gọi `mail.EnqueueResend` với dedupe key mới). Route nằm trong `catalogadmin`, không có package `admin` riêng.
 - **Cờ bot:** `GET /v1/admin/risk-flags`, `POST …/{id}/dismiss|action`.
 - **Khoá:** đường admin khoá event, show FOR UPDATE với `lock_timeout 5s`; quá hạn thì `503 ADMIN_BUSY_RETRY` kèm `Retry-After: 2`.
 
@@ -199,7 +199,7 @@ Spec: `06-waiting-room.md`.
 ### `mail`
 - **Job:** `email.send` (lease 60 s, batch 4).
 - **`Sender`:** `LogSender` (khi không đặt `SMTP_HOST`: trạng thái `LOGGED`, log có to, subject, message id, **không** có thân thư) và `SMTPSender` (`net/smtp`: dial 10 s, I/O 30 s hoặc deadline của ctx nếu sớm hơn; STARTTLS nếu server có; PLAIN auth chỉ khi có `SMTP_USER`; thư multipart text + html base64, subject mã hoá Q).
-- **`HandleSend`:** dòng không còn `QUEUED` thì xong. Thành công → `SENT`/`LOGGED` + `sent_at`. Lỗi tạm thời (dial, SMTP 4xx, quá deadline lease) → `attempts+1`, `last_error` (cắt 500 byte), `ErrRetryAt` với `jobs.Backoff` 2/4/8/16 s; lần thứ 5 → `FAILED`. Lỗi vĩnh viễn (`mail.Permanent`: SMTP 5xx, địa chỉ nhận không parse được, CR/LF trong header) → `FAILED` ngay, không thử lại. Chỉ `context.Canceled` (tắt runner) để nguyên dòng. Đơn không bị đụng tới khi mail lỗi.
+- **`HandleSend`:** dòng không còn `QUEUED` thì xong. Thành công → `SENT`/`LOGGED` + `sent_at`. Lỗi tạm thời (dial, SMTP 4xx, quá deadline lease) → `attempts+1`, `last_error` (cắt 500 byte), `ErrRetryAt` với `mail.RetryDelay` (1 phút, 5 phút, 15 phút, 1 giờ; riêng email.send, không dùng `jobs.Backoff`); lần thứ 5 → `FAILED`. Lỗi vĩnh viễn (`mail.Permanent`: SMTP 5xx, địa chỉ nhận không parse được, CR/LF trong header) → `FAILED` ngay, không thử lại. Chỉ `context.Canceled` (tắt runner) để nguyên dòng. Đơn không bị đụng tới khi mail lỗi.
 - **Giao ít nhất một lần:** không giữ khoá dòng trong lúc gửi; nếu tiến trình chết sau khi SMTP nhận thư mà trước khi ghi `SENT` thì mail có thể gửi hai lần.
 - **Nội dung:** tiếng Việt, kèm tên sự kiện, suất, giờ (ICT), địa điểm, từng vé (loại, ghế/khu, mã), mã đơn, tổng tiền. `OneLine` gộp mọi xuống dòng trong tiêu đề và các trường một dòng.
 - **Bảng:** `email_message`.

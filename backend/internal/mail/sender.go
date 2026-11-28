@@ -15,9 +15,11 @@ import (
 	"net/mail"
 	"net/smtp"
 	"net/textproto"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Message is one e-mail to deliver (an email_message row).
@@ -70,6 +72,31 @@ func IsPermanent(err error) bool {
 	return false
 }
 
+// MaskAddr hides the local part of an e-mail address for logs and last_error: "nguyen@example.com" →
+// "n***@example.com". Text without an "@" is masked to its first character.
+func MaskAddr(a string) string {
+	at := strings.LastIndexByte(a, '@')
+	if at < 0 {
+		at = len(a)
+	}
+	local, rest := a[:at], a[at:]
+	if local == "" {
+		return "***" + rest
+	}
+	_, n := utf8.DecodeRuneInString(local)
+	return local[:n] + "***" + rest
+}
+
+// MaskErr is err's text without e-mail addresses (a net/smtp error can echo the recipient).
+func MaskErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	return addrRe.ReplaceAllStringFunc(err.Error(), MaskAddr)
+}
+
+var addrRe = regexp.MustCompile(`[^\s<>"',;:()]+@[^\s<>"',;:()]+`)
+
 func hasCRLF(s ...string) bool {
 	for _, v := range s {
 		if strings.ContainsAny(v, "\r\n") {
@@ -91,7 +118,7 @@ func (l LogSender) Send(_ context.Context, m Message) (Delivery, error) {
 	if log == nil {
 		log = slog.Default()
 	}
-	log.Info("mail logged (SMTP not configured)", "to", m.To, "subject", m.Subject, "messageId", m.ID)
+	log.Info("mail logged (SMTP not configured)", "to", MaskAddr(m.To), "subject", m.Subject, "messageId", m.ID)
 	return DeliveryLogged, nil
 }
 
@@ -145,7 +172,7 @@ func (s *SMTPSender) Send(ctx context.Context, m Message) (Delivery, error) {
 	}
 	to, err := mail.ParseAddress(m.To)
 	if err != nil {
-		return "", Permanent(fmt.Errorf("mail: recipient %q: %w", m.To, err))
+		return "", Permanent(fmt.Errorf("mail: recipient %q: %w", MaskAddr(m.To), err))
 	}
 	body, err := s.build(m, to)
 	if err != nil {

@@ -5,6 +5,7 @@ package migrations_test
 import (
 	"context"
 	"sort"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -303,4 +304,47 @@ func TestEmailOnePerOrder(t *testing.T) {
 	}
 	require.NoError(t, ins())
 	require.Equal(t, "email_message_order_uq", constraintOf(t, ins()))
+}
+
+// 00014 on a database that already holds several e-mails per order (pre-fix code): the Up section keeps the
+// earliest per order, then the unique index is created.
+func TestEmailOnePerOrderDedupes(t *testing.T) {
+	ctx := context.Background()
+	url := testkit.StartPG(t)
+	conn, err := pgx.Connect(ctx, url)
+	require.NoError(t, err)
+	defer conn.Close(ctx)
+	var cust string
+	require.NoError(t, conn.QueryRow(ctx, `INSERT INTO customer (email) VALUES ('dup@b.vn') RETURNING id`).Scan(&cust))
+	require.NoError(t, conn.QueryRow(ctx, `WITH c AS (INSERT INTO category (name) VALUES ('c') RETURNING id),
+	  v AS (INSERT INTO venue (name, province_code) VALUES ('v','79') RETURNING id),
+	  e AS (INSERT INTO event (slug, title, category_id, organizer_name) SELECT 'ev-dup','Event dup',c.id,'org' FROM c RETURNING id),
+	  s AS (INSERT INTO show (event_id, venue_id, starts_at, ends_at) SELECT e.id, v.id, now()+interval '1 day', now()+interval '2 day' FROM e, v RETURNING id, event_id)
+	  INSERT INTO orders (code, customer_id, event_id, show_id, subtotal_amount, total_amount, pricing_snapshot)
+	  SELECT 'DT261128DUP001', $1, s.event_id, s.id, 1, 1, '{}' FROM s RETURNING id`, cust).Scan(&cust))
+	ord := cust
+	_, err = conn.Exec(ctx, `DROP INDEX email_message_order_uq; CREATE INDEX email_message_order_idx ON email_message (order_id)`)
+	require.NoError(t, err)
+	var first string
+	for i, age := range []string{"3 hours", "2 hours", "1 hour"} {
+		var id string
+		require.NoError(t, conn.QueryRow(ctx, `INSERT INTO email_message (order_id, to_addr, subject, html, text, created_at)
+		  VALUES ($1,'a@b.vn',$2,'h','t', now() - $3::interval) RETURNING id`, ord, fmt.Sprint("s", i), age).Scan(&id))
+		if i == 0 {
+			first = id
+		}
+	}
+	b, err := migrations.FS.ReadFile("00014_email_one_per_order.sql")
+	require.NoError(t, err)
+	up, _, _ := strings.Cut(string(b), "-- +goose Down")
+	_, err = conn.Exec(ctx, strings.Replace(up, "-- +goose Up", "", 1))
+	require.NoError(t, err)
+	var ids []string
+	rows, err := conn.Query(ctx, `SELECT id::text FROM email_message WHERE order_id = $1`, ord)
+	require.NoError(t, err)
+	ids, err = pgx.CollectRows(rows, pgx.RowTo[string])
+	require.NoError(t, err)
+	require.Equal(t, []string{first}, ids, "the earliest e-mail is kept")
+	_, err = conn.Exec(ctx, `INSERT INTO email_message (order_id, to_addr, subject, html, text) VALUES ($1,'a@b.vn','s','h','t')`, ord)
+	require.Equal(t, "email_message_order_uq", constraintOf(t, err))
 }

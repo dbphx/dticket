@@ -21,6 +21,21 @@ const QueueSend = "email.send"
 // MaxAttempts is how many sends a message gets before it is FAILED (the order is not touched).
 const MaxAttempts = 5
 
+// retryDelays is the wait after the n-th failed send (index n-1): the whole schedule spans ~1 h 21 min, so an SMTP
+// outage of an hour during an on-sale does not FAIL every ticket mail.
+var retryDelays = [...]time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute, time.Hour}
+
+// RetryDelay is the wait before the next send after the n-th failed attempt (n ≥ 1; the last step repeats).
+func RetryDelay(attempts int) time.Duration {
+	if attempts < 1 {
+		attempts = 1
+	}
+	if attempts > len(retryDelays) {
+		attempts = len(retryDelays)
+	}
+	return retryDelays[attempts-1]
+}
+
 // maxErrLen bounds email_message.last_error.
 const maxErrLen = 500
 
@@ -58,7 +73,7 @@ func NewService(pool *pgxpool.Pool, sender Sender, log *slog.Logger) *Service {
 func (s *Service) Register(r *jobs.Runner) { r.Handle(QueueSend, s.HandleSend, time.Minute, 4) }
 
 // HandleSend delivers one QUEUED message: success → SENT / LOGGED with sent_at; a failure counts an attempt
-// (last_error kept) and retries with the runner's backoff until MaxAttempts, then the message is FAILED; a
+// (last_error kept) and retries on RetryDelay (1 min, 5 min, 15 min, 1 h) until MaxAttempts, then the message is FAILED; a
 // permanent failure (IsPermanent) is FAILED at once. A send cut by the lease deadline counts as a failure; one
 // cut by the runner's shutdown does not.
 // Any other status is done (idempotent). The row is not locked during the send (no tx held over the
@@ -103,7 +118,7 @@ func (s *Service) HandleSend(ctx context.Context, payload json.RawMessage) error
 	var attempts int
 	if err := s.pool.QueryRow(wctx, `UPDATE email_message SET attempts = attempts + 1, last_error = $2,
         status = CASE WHEN attempts + 1 >= $3 THEN 'FAILED' ELSE status END
-        WHERE id = $1 AND status = 'QUEUED' RETURNING attempts, status`, m.ID, truncate(serr.Error(), maxErrLen), limit).
+        WHERE id = $1 AND status = 'QUEUED' RETURNING attempts, status`, m.ID, truncate(MaskErr(serr), maxErrLen), limit).
 		Scan(&attempts, &status); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil // finished elsewhere meanwhile
@@ -111,11 +126,11 @@ func (s *Service) HandleSend(ctx context.Context, payload json.RawMessage) error
 		return err
 	}
 	if status == "FAILED" {
-		s.log.Error("email.send: failed permanently", "messageId", m.ID, "attempts", attempts, "permanent", limit == 0, "err", serr)
+		s.log.Error("email.send: failed permanently", "messageId", m.ID, "attempts", attempts, "permanent", limit == 0, "err", MaskErr(serr))
 		return nil
 	}
-	s.log.Warn("email.send: failed, will retry", "messageId", m.ID, "attempts", attempts, "err", serr)
-	return jobs.ErrRetryAt{At: s.now().Add(jobs.Backoff(attempts))}
+	s.log.Warn("email.send: failed, will retry", "messageId", m.ID, "attempts", attempts, "err", MaskErr(serr))
+	return jobs.ErrRetryAt{At: s.now().Add(RetryDelay(attempts))}
 }
 
 // truncate cuts s to at most n bytes on a rune boundary.
