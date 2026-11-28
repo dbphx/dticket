@@ -659,7 +659,20 @@ func (s *QueueService) redeemError(ctx context.Context, cfg *store.WrCfg, who Ca
 			est = v
 		}
 		ms := core.RetryAfterMs(est.Backlog, est.EffRate, rand.Float64)
-		return wrError(core.ErrBusy, map[string]any{"retryAfterMs": ms}, withRetryAfter(max(1, int(math.Ceil(float64(ms)/1000)))))
+		d := map[string]any{"retryAfterMs": ms}
+		// why the turn waits: CHECKOUT_FULL (maxActive buyers are on the checkout already) or RATE (valve 1)
+		if reason, ok := details["reason"].(string); ok {
+			d["reason"] = reason
+			if reason == "CHECKOUT_FULL" {
+				if n, ok := details["maxActive"].(float64); ok {
+					d["maxActive"] = int64(n)
+				}
+				if ms < 2000 { // a buyer must finish or time out first: no point asking every few ms
+					d["retryAfterMs"], ms = 2000, 2000
+				}
+			}
+		}
+		return wrError(core.ErrBusy, d, withRetryAfter(max(1, int(math.Ceil(float64(ms)/1000)))))
 	case core.ErrTicketExpired:
 		if reason, ok := details["reason"].(string); ok {
 			return wrError(core.ErrTicketExpired, map[string]any{"reason": reason})

@@ -308,11 +308,8 @@ func runController(ctx context.Context, cfg config.Config, o runOptions) error {
 	if _, dev := cfg.Adapters.Metrics.(*adapters.DevMetrics); dev {
 		metrics = adapters.PreferFresh{Override: adapters.NewRedisHealthMetrics(rdb, cfg.Qid), Base: apiHealth}
 	}
-	var events adapters.EventAvailabilitySource
-	if cfg.NodeEnv != "production" {
-		// TODO(spec 01): real availability source; the dev file until then
-		events = adapters.NewFileEventAvailability(adapters.DevEventsPathFrom(o.Env), nil)
-	}
+	// status.events: the catalog's events on sale and what is left of them (spec 06 §7.1, spec 01)
+	var events adapters.EventAvailabilitySource = adapters.NewPgEventAvailability(pool, nil)
 	// RedisEvents stays nil (a private sink, TS `new RedisEventSink()`): POST /internal/redis-events runs in
 	// another process and reaches the controller through Redis.
 	ctl, err := controller.NewRole(controller.RoleOptions{

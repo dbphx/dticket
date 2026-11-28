@@ -24,6 +24,9 @@ export interface Strings {
   etaLabel: string;
   called: string;
   calledDetail: string;
+  /** Called, but the checkout already has its maximum of buyers. */
+  calledFull: string;
+  calledFullDetail: (maxActive: number | null) => string;
   otherTab: string;
   openHere: string;
   admitted: string;
@@ -70,6 +73,8 @@ export const VI: Strings = {
   etaLabel: 'Thời gian chờ ước tính',
   called: 'Đến lượt bạn!',
   calledDetail: 'Đang chuyển bạn tới trang mua vé…',
+  calledFull: 'Sắp tới lượt bạn',
+  calledFullDetail: (n) => `Trang mua vé đang đủ người${n ? ` (tối đa ${n} người cùng lúc)` : ''}. Bạn sẽ được vào ngay khi có người mua xong hoặc hết thời gian, đừng tải lại trang.`,
   otherTab: 'Đã mở trang thanh toán ở tab khác',
   openHere: 'Mở ở tab này',
   admitted: 'Đến lượt bạn!',
@@ -123,6 +128,8 @@ export const EN: Strings = {
   etaLabel: 'Estimated wait',
   called: "It's your turn!",
   calledDetail: 'Taking you to checkout…',
+  calledFull: 'Almost your turn',
+  calledFullDetail: (n) => `Checkout is full${n ? ` (at most ${n} buyers at once)` : ''}. You go in as soon as someone finishes or their time runs out; please do not reload.`,
   otherTab: 'Checkout is open in another tab',
   openHere: 'Open it in this tab',
   admitted: "It's your turn!",

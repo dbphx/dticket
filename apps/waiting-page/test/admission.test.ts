@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AdmissionCoordinator, backoffMs } from '../src/admission.js';
+import { AdmissionCoordinator, backoffMs, checkoutFull } from '../src/admission.js';
 import { WrApiError } from '../src/queue-client.js';
 import type { RedeemResp } from '../src/types.js';
 
@@ -21,7 +21,7 @@ const OK: RedeemResp = { admission: 'adm.jwt', expiresAt: '2026-12-01T10:30:00.0
 function tab(bus: Bus, leader: { v: boolean }, redeem: () => Promise<RedeemResp>) {
   const ch = new Ch(bus);
   const d = {
-    onAdmitted: vi.fn(), onOtherTab: vi.fn(), onAuth: vi.fn(), onNotYet: vi.fn(), onError: vi.fn(),
+    onAdmitted: vi.fn(), onOtherTab: vi.fn(), onAuth: vi.fn(), onNotYet: vi.fn(), onError: vi.fn(), onFull: vi.fn(),
   };
   const c = new AdmissionCoordinator({ redeem, isLeader: () => leader.v, channel: ch, random: () => 0.5, ...d });
   c.start();
@@ -105,6 +105,30 @@ describe('AdmissionCoordinator (leader-only redeem, review fix 3)', () => {
     await vi.advanceTimersByTimeAsync(1);
     expect(r).toHaveBeenCalledTimes(3);
     expect(a.onAdmitted).toHaveBeenCalledOnce();
+  });
+
+  it('checkout full: tells the page (with the cap) while it waits, and clears it once admitted', async () => {
+    const r = vi.fn()
+      .mockRejectedValueOnce(new WrApiError(429, 'WR_BUSY', { reason: 'CHECKOUT_FULL', maxActive: 1, retryAfterMs: 2000 }))
+      .mockRejectedValueOnce(new WrApiError(429, 'WR_BUSY', { reason: 'RATE', retryAfterMs: 300 }))
+      .mockResolvedValueOnce(OK);
+    const a = tab(new Bus(), { v: true }, r);
+    a.c.want();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(a.onFull).toHaveBeenLastCalledWith({ maxActive: 1 });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(a.onFull).toHaveBeenLastCalledWith(null); // the per-second valve is not "full"
+    await vi.advanceTimersByTimeAsync(300);
+    expect(a.onAdmitted).toHaveBeenCalledOnce();
+    expect(a.onFull).toHaveBeenLastCalledWith(null);
+  });
+
+  it('checkoutFull reads only WR_BUSY CHECKOUT_FULL', () => {
+    expect(checkoutFull(new WrApiError(429, 'WR_BUSY', { reason: 'CHECKOUT_FULL', maxActive: 5 }))).toEqual({ maxActive: 5 });
+    expect(checkoutFull(new WrApiError(429, 'WR_BUSY', { reason: 'CHECKOUT_FULL' }))).toEqual({ maxActive: null });
+    expect(checkoutFull(new WrApiError(429, 'WR_BUSY', { reason: 'RATE' }))).toBeNull();
+    expect(checkoutFull(new WrApiError(409, 'WR_NOT_YET', {}))).toBeNull();
+    expect(checkoutFull(new Error('x'))).toBeNull();
   });
 
   it('transient errors back off exponentially (3 s base, cap 15 s) and stop when leadership is lost', async () => {

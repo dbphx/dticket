@@ -18,6 +18,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dticket/backend/internal/wr/core"
@@ -464,7 +465,19 @@ func TestAPI(t *testing.T) {
 		require.LessOrEqual(t, ms, float64(6500))
 		ra, _ := strconv.Atoi(r.header.Get("Retry-After"))
 		require.GreaterOrEqual(t, ra, 1)
+		require.Equal(t, "RATE", r.errDetails(t)["reason"]) // valve 1: the bucket is empty
 		require.NoError(t, e.rdb.Del(bg, e.k.Bucket1).Err())
+
+		// checkout full: maxActive buyers hold an unexpired admission → WR_BUSY CHECKOUT_FULL with the cap, ≥ 2 s
+		e.patchCfg(t, "maxActive", "1")
+		require.NoError(t, e.rdb.ZAdd(bg, e.k.Active, redis.Z{Score: float64(time.Now().UnixMilli() + 600_000), Member: "someone-else"}).Err())
+		r = a.redeem(auth, map[string]any{"ticket": jt})
+		require.Equal(t, 429, r.code)
+		require.Equal(t, "WR_BUSY", r.errCode(t))
+		require.Equal(t, "CHECKOUT_FULL", r.errDetails(t)["reason"])
+		require.EqualValues(t, 1, r.errDetails(t)["maxActive"])
+		require.GreaterOrEqual(t, r.errDetails(t)["retryAfterMs"].(float64), float64(2000))
+		require.NoError(t, e.rdb.ZRem(bg, e.k.Active, "someone-else").Err())
 
 		e.putEntry(t, cid, store.Entry{Seq: &jseq, Status: core.EntryWaiting, FirstTryAt: i64(700_000)})
 		e.addPassed(t, 0, jseq)

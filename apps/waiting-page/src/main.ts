@@ -79,6 +79,8 @@ let navigating = false;
 let lastMeAt = 0;
 let error: string | null = null;
 let notice: string | null = null;
+/** Our number was called but the checkout is full (maxActive buyers on it): we wait for a free place. */
+let full: { maxActive: number | null } | null = null;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -185,6 +187,11 @@ const admission = new AdmissionCoordinator({
   onOtherTab: () => render(),
   onAuth: () => goLogin(),
   onNotYet: () => void me().catch(() => {}),
+  onFull: (f) => {
+    const changed = (f?.maxActive ?? -1) !== (full?.maxActive ?? -1) || !!f !== !!full;
+    full = f;
+    if (changed) render();
+  },
   onError: (e) => {
     error = e instanceof WrApiError && (e.code === 'WR_TICKET_EXPIRED' || e.code === 'WR_REVOKED') ? null : messageFor(e);
     render();
@@ -220,7 +227,11 @@ const ui = new Ui(strings, {
 
 function render(): void {
   const ticket = client.ticket();
-  const vm = view(status, ticket, clock, { strings, pollFailed });
+  const base = view(status, ticket, clock, { strings, pollFailed });
+  // called, but every checkout place is taken: say so instead of "taking you to checkout"
+  const vm = base.kind === 'CALLED' && full
+    ? { ...base, headline: strings.calledFull, detail: strings.calledFullDetail(full.maxActive) }
+    : base;
   const turn = vm.kind === 'CALLED' || vm.kind === 'ADMITTED';
   ui.render(vm, {
     error, notice: vm.kind === 'JOIN' || vm.kind === 'PREQUEUE' ? notice : null, seq: ticket?.seq ?? null,

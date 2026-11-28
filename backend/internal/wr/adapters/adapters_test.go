@@ -542,3 +542,23 @@ func TestJwksVerifier_CancelledRequestContextDoesNotPoisonFetch(t *testing.T) {
 func TestDefaultJWKSURLIsTheApiIdentity(t *testing.T) {
 	require.Equal(t, "http://localhost:4020/v1/auth/.well-known/jwks.json", defaultJWKSURL)
 }
+
+// status.events from the catalog: SOLD_OUT at nothing left (or the event says so), LOW at ≤ 10 % left.
+func TestAvailabilityStatus(t *testing.T) {
+	for _, c := range []struct {
+		status      string
+		left, total int64
+		want        string
+	}{
+		{"ON_SALE", 500, 1000, "AVAILABLE"},
+		{"ON_SALE", 100, 1000, "LOW"},
+		{"ON_SALE", 1, 1000, "LOW"},
+		{"ON_SALE", 0, 1000, "SOLD_OUT"},
+		{"SOLD_OUT", 10, 1000, "SOLD_OUT"},
+		{"ON_SALE", 0, 0, "AVAILABLE"}, // nothing priced yet: not "sold out"
+	} {
+		if got := AvailabilityStatus(c.status, c.left, c.total); got != c.want {
+			t.Errorf("%s %d/%d: %s, want %s", c.status, c.left, c.total, got, c.want)
+		}
+	}
+}

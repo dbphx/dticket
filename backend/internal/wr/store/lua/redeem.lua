@@ -96,7 +96,7 @@ end
 -- 10. checkout full (expired admissions do not count)
 if redis.call('ZCOUNT', KEYS[7], '(' .. int_str(now), '+inf') >= tonumber(c[6]) then
   bump(ARGV[3], 'redeem429', 1)
-  return err('WR_BUSY')
+  return err('WR_BUSY', { reason = 'CHECKOUT_FULL', maxActive = tonumber(c[6]) })
 end
 
 -- 11. valve 1: token bucket, refill rate × brakeFactor per second, capacity burst
@@ -109,7 +109,7 @@ tokens = math.min(burst, tokens + math.max(0, now - ts) * rate / 1000)
 if tokens < 1 then
   redis.call('HSET', KEYS[8], 'tokens', tostring(tokens), 'ts', int_str(now))
   bump(ARGV[3], 'redeem429', 1)
-  return err('WR_BUSY')
+  return err('WR_BUSY', { reason = 'RATE' })
 end
 redis.call('HSET', KEYS[8], 'tokens', tostring(tokens - 1), 'ts', int_str(now))
 

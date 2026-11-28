@@ -12,6 +12,7 @@
       "code": "WR_BUSY",
       "message": "Checkout is busy; retry after the given delay.",
       "details": {
+        "reason": "RATE",
         "retryAfterMs": 0
       }
     },

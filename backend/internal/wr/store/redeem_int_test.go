@@ -210,7 +210,9 @@ func TestRedeem(t *testing.T) {
 	e.run(t, "429 retries never expire once first try is inside window", func(t *testing.T) {
 		e.setCfg(t, 1_000_000, func(c *store.WrCfg) { c.MaxActive = 0 })
 		called(t, "c1", 1, 0, 500_000)
-		errOf(core.ErrBusy, e.redeem(t, "c1", 1, "j"))
+		full := e.redeem(t, "c1", 1, "j")
+		errOf(core.ErrBusy, full)
+		require.Equal(t, map[string]any{"reason": "CHECKOUT_FULL", "maxActive": float64(0)}, full.Details) // step 10: why the turn waits
 		require.EqualValues(t, 500_000, *e.getEntry(t, "c1").FirstTryAt)
 		e.setActiveClock(t, 5_000_000)
 		errOf(core.ErrBusy, e.redeem(t, "c1", 1, "j"))
@@ -323,8 +325,9 @@ func TestRedeem(t *testing.T) {
 	e.run(t, "Task 9 fix: meta reports a newly set firstTryAt and the ADMITTED to USED_UP flip", func(t *testing.T) {
 		called(t, "c1", 1, 0, 5_000)
 		require.NoError(t, e.rdb.HSet(ctx, e.k.Bucket1, "tokens", "0", "ts", fmt.Sprint(time.Now().UnixMilli()+60_000)).Err())
-		require.Equal(t, store.RedeemOutcome{Kind: store.RedeemError, Code: core.ErrBusy, FirstTryAt: i64(5_000)}, e.redeem(t, "c1", 1, "j1"))
-		require.Equal(t, store.RedeemOutcome{Kind: store.RedeemError, Code: core.ErrBusy}, e.redeem(t, "c1", 1, "j1"))
+		rate := map[string]any{"reason": "RATE"} // valve 1 (the bucket), not a full checkout
+		require.Equal(t, store.RedeemOutcome{Kind: store.RedeemError, Code: core.ErrBusy, Details: rate, FirstTryAt: i64(5_000)}, e.redeem(t, "c1", 1, "j1"))
+		require.Equal(t, store.RedeemOutcome{Kind: store.RedeemError, Code: core.ErrBusy, Details: rate}, e.redeem(t, "c1", 1, "j1"))
 		e.putEntry(t, "c2", store.Entry{Seq: i64(1), Status: core.EntryAdmitted, Jti: str("old"), AdmExp: i64(time.Now().UnixMilli() - 60_000), AdmJwt: str("jwt")})
 		require.Equal(t, store.RedeemOutcome{Kind: store.RedeemError, Code: core.ErrTicketExpired, UsedUp: true}, e.redeem(t, "c2", 1, "x"))
 	})

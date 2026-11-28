@@ -40,7 +40,18 @@ export interface AdmissionDeps {
   /** The server says not yet: re-sync the entry. */
   onNotYet(): void;
   onError(e: unknown): void;
+  /**
+   * Called but held: the checkout already has maxActive buyers (WR_BUSY CHECKOUT_FULL), with the cap; null once
+   * that is over (admitted, or another answer).
+   */
+  onFull?(full: { maxActive: number | null } | null): void;
   random?: () => number;
+}
+
+/** WR_BUSY because the checkout is full (not the per-second valve): the cap the session runs, if given. */
+export function checkoutFull(e: unknown): { maxActive: number | null } | null {
+  if (!(e instanceof WrApiError) || e.code !== 'WR_BUSY' || e.details.reason !== 'CHECKOUT_FULL') return null;
+  return { maxActive: typeof e.details.maxActive === 'number' ? e.details.maxActive : null };
 }
 
 export class AdmissionCoordinator {
@@ -81,6 +92,7 @@ export class AdmissionCoordinator {
       if (!this.d.isLeader() || this.other) return;
       try {
         const r = await this.d.redeem();
+        this.d.onFull?.(null);
         this.done = true;
         try {
           this.d.channel.postMessage({ t: 'admission', admission: r.admission, expiresAt: r.expiresAt } satisfies AdmissionMsg);
@@ -92,6 +104,7 @@ export class AdmissionCoordinator {
       } catch (e) {
         if (e instanceof WrApiError && e.status === 401) return this.d.onAuth();
         if (e instanceof WrApiError && e.status === 429) {
+          this.d.onFull?.(checkoutFull(e));
           const ms = typeof e.details.retryAfterMs === 'number' ? e.details.retryAfterMs : 1_000;
           await sleep(Math.max(MIN_RETRY_AFTER_MS, ms));
           continue;
