@@ -132,9 +132,12 @@ func (s *Server) statusBody(ctx context.Context, r *http.Request) ([]byte, error
 		return nil, err
 	}
 	if event == "" {
-		b, err := s.queueOf(r)
+		b, err := s.queueOf(ctx, r)
 		if err != nil {
 			return nil, err
+		}
+		if b == nil { // not a live queue: OFF, pointing at main
+			return json.Marshal(controller.BuildOffStatus(nowMs(), core.MainQid))
 		}
 		return b.status.Body(ctx)
 	}
@@ -155,7 +158,7 @@ func (s *Server) statusBody(ctx context.Context, r *http.Request) ([]byte, error
 
 func (s *Server) getJWKS(w http.ResponseWriter, r *http.Request) {
 	// one key set for every queue; `q` is still checked like on every /wr/v1 route
-	if _, err := s.queueOf(r); err != nil {
+	if _, err := parseQ(r); err != nil {
 		writeError(w, err, s.log)
 		return
 	}

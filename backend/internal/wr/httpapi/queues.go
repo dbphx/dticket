@@ -1,8 +1,8 @@
 package httpapi
 
-// Per-event waiting rooms: queue-http serves any queue. A request names its queue with `q` (default main);
-// each queue gets a service bundle (queue service + status) on its own store and restorer, built on first
-// use and cached. The ticket writer (keyed by session id) and the flag recorder (keys passed per call, hits
+// Per-event waiting rooms: queue-http serves any live queue. A request names its queue with `q` (default
+// main); each live queue gets a service bundle (queue service + status) on its own store and restorer, built
+// on first use and cached while the queue stays live. The ticket writer (keyed by session id) and the flag recorder (keys passed per call, hits
 // keyed by session) are shared by every queue.
 
 import (
@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/dticket/backend/internal/wr/adapters"
 	"github.com/dticket/backend/internal/wr/controller"
@@ -19,12 +20,8 @@ import (
 	"github.com/dticket/backend/internal/wr/store"
 )
 
-const (
-	// resolveCacheMs: Resolve(event) is cached ≤ 1 s per event (plan: Global Constraints).
-	resolveCacheMs = 1_000
-	// resolveCacheMax bounds the per-event cache; past it, expired entries are dropped (then all of them).
-	resolveCacheMax = 4_096
-)
+// snapshotMs: the live-queue snapshot is refreshed at most once a second (one PG query for the process).
+const snapshotMs = 1_000
 
 // queueBundle is everything bound to one queue.
 type queueBundle struct {
@@ -34,35 +31,38 @@ type queueBundle struct {
 }
 
 type resolved struct {
-	at    int64
 	qid   string
 	live  bool
-	known bool // false = PG could not answer
+	known bool // false = PG has not answered yet
 }
 
-// queueSet hands out the bundle of each valid queue id.
+// liveSnapshot: every queue with a non-ENDED session → its prequeue_at.
+type liveSnapshot struct {
+	at     int64
+	ok     bool // loaded at least once
+	queues map[string]time.Time
+}
+
+// queueSet hands out the bundle of main and of each live queue. A queue id that is not live gets no bundle,
+// store, Redis key or PG query: the routes answer OFF for it. Bundles of queues that left the snapshot are
+// dropped (main is kept).
 type queueSet struct {
-	base   Deps
-	repo   *DeadlineRepo
-	log    *slog.Logger
-	flags  *FlagRecorder
-	stores *store.Registry
-	main   *queueBundle
+	base  Deps
+	repo  *DeadlineRepo
+	log   *slog.Logger
+	flags *FlagRecorder
+	main  *queueBundle
 
 	mu sync.Mutex
 	m  map[string]*queueBundle
 
-	rmu      sync.Mutex
-	resolved map[string]resolved
+	smu       sync.Mutex
+	snap      liveSnapshot
+	refreshMu sync.Mutex
 }
 
 func newQueueSet(d Deps, repo *DeadlineRepo, flags *FlagRecorder, log *slog.Logger) *queueSet {
-	q := &queueSet{
-		base: d, repo: repo, log: log, flags: flags, m: map[string]*queueBundle{}, resolved: map[string]resolved{},
-	}
-	if d.Redis != nil {
-		q.stores = store.NewRegistry(d.Redis)
-	}
+	q := &queueSet{base: d, repo: repo, log: log, flags: flags, m: map[string]*queueBundle{}}
 	q.main = q.build(d)
 	q.m[d.Qid] = q.main
 	return q
@@ -72,7 +72,7 @@ func (q *queueSet) build(d Deps) *queueBundle {
 	return &queueBundle{qid: d.Qid, svc: newQueueService(d, q.flags, q.log), status: newStatusService(d, q.log)}
 }
 
-// get is the bundle of qid; the caller has validated it (core.ValidQid).
+// get is the bundle of qid; the caller has checked that qid is main or live.
 func (q *queueSet) get(qid string) *queueBundle {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -80,11 +80,69 @@ func (q *queueSet) get(qid string) *queueBundle {
 		return b
 	}
 	d := q.base
-	st := q.stores.For(qid)
+	st := store.New(q.base.Redis, qid)
 	d.Qid, d.Store, d.Restorer = qid, st, q.restorerFor(qid, st)
 	b := q.build(d)
 	q.m[qid] = b
 	return b
+}
+
+// bundles is how many queues have a bundle (tests).
+func (q *queueSet) bundles() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.m)
+}
+
+// snapshot is the live-queue snapshot, refreshed at most once a second. While one caller refreshes, the
+// others use the previous snapshot (only the very first load waits). A failed refresh keeps the previous
+// snapshot and is retried a second later. ok=false: PG has never answered.
+func (q *queueSet) snapshot(ctx context.Context, now int64) (map[string]time.Time, bool) {
+	q.smu.Lock()
+	s := q.snap
+	q.smu.Unlock()
+	if s.ok && now-s.at < snapshotMs {
+		return s.queues, true
+	}
+	if !q.refreshMu.TryLock() {
+		if s.ok {
+			return s.queues, true
+		}
+		q.refreshMu.Lock()
+	}
+	defer q.refreshMu.Unlock()
+	q.smu.Lock()
+	s = q.snap
+	q.smu.Unlock()
+	if (s.ok || s.at > 0) && now-s.at < snapshotMs {
+		return s.queues, s.ok
+	}
+	rows, err := q.repo.LiveQueueSessions(ctx)
+	if err != nil {
+		q.log.Warn("live-queue snapshot: PG lookup failed; keeping the previous one", "err", err.Error())
+		q.smu.Lock()
+		q.snap.at = now
+		s = q.snap
+		q.smu.Unlock()
+		return s.queues, s.ok
+	}
+	live := make(map[string]time.Time, len(rows))
+	for _, r := range rows {
+		if core.ValidQid(r.Qid) { // never build keys from a queue id PG should not hold
+			live[r.Qid] = r.PrequeueAt
+		}
+	}
+	q.smu.Lock()
+	q.snap = liveSnapshot{at: now, ok: true, queues: live}
+	q.smu.Unlock()
+	q.mu.Lock()
+	for qid := range q.m {
+		if _, ok := live[qid]; !ok && qid != q.base.Qid {
+			delete(q.m, qid)
+		}
+	}
+	q.mu.Unlock()
+	return live, true
 }
 
 func (q *queueSet) restorerFor(qid string, st *store.Store) EntryRestorer {
@@ -106,16 +164,36 @@ func (noRestorer) RestoreEntryFromPG(context.Context, string, string, *int64) (*
 
 func queueInvalid() *ApiError { return wrError(core.ErrQueueInvalid, nil) }
 
-// queueOf reads `q` (default main). An invalid value never reaches a Redis key.
-func (s *Server) queueOf(r *http.Request) (*queueBundle, error) {
+// parseQ reads `q`: "" = absent (the default queue). An invalid value never reaches a Redis key.
+func parseQ(r *http.Request) (string, error) {
 	vs, ok := r.URL.Query()["q"]
 	if !ok {
-		return s.queues.main, nil // Deps.Qid: main
+		return "", nil
 	}
 	if len(vs) != 1 || !core.ValidQid(vs[0]) {
-		return nil, queueInvalid()
+		return "", queueInvalid()
 	}
-	return s.queues.get(vs[0]), nil
+	return vs[0], nil
+}
+
+// queueOf is the request's queue bundle; nil (no error) = a queue that is not live: the caller answers OFF.
+// PG never answered about live queues → 503 for any queue but the default one.
+func (s *Server) queueOf(ctx context.Context, r *http.Request) (*queueBundle, error) {
+	qid, err := parseQ(r)
+	if err != nil {
+		return nil, err
+	}
+	if qid == "" || qid == s.d.Qid {
+		return s.queues.main, nil
+	}
+	live, ok := s.queues.snapshot(ctx, nowMs())
+	if !ok {
+		return nil, recovering()
+	}
+	if _, in := live[qid]; !in {
+		return nil, nil
+	}
+	return s.queues.get(qid), nil
 }
 
 // eventOf reads `event` for /status: "" = absent. An event id is a uuid (any case; lower-cased).
@@ -130,58 +208,46 @@ func eventOf(r *http.Request) (string, error) {
 	return strings.ToLower(vs[0]), nil
 }
 
-// resolve is Resolve(event), cached ≤ 1 s per event (a PG failure too: known=false).
+// resolve is Resolve(event) answered from the snapshot (pg.Repo.ResolveQueue's rule): the event's queue
+// once its session's prequeue_at has come, else main while main is live, else not live.
 func (q *queueSet) resolve(ctx context.Context, event string, now int64) resolved {
-	q.rmu.Lock()
-	if r, ok := q.resolved[event]; ok && now-r.at < resolveCacheMs {
-		q.rmu.Unlock()
-		return r
+	live, ok := q.snapshot(ctx, now)
+	if !ok {
+		return resolved{}
 	}
-	q.rmu.Unlock()
-	qid, live, err := q.repo.ResolveQueue(ctx, event)
-	r := resolved{at: now, qid: qid, live: live, known: true}
-	if err != nil {
-		q.log.Warn("status: PG queue lookup failed", "err", err.Error())
-		r = resolved{at: now}
-	} else if live && !core.ValidQid(qid) {
-		r = resolved{at: now} // never build keys from a queue id PG should not hold
+	if pq, in := live[event]; in && event != core.MainQid && !pq.After(time.UnixMilli(now)) {
+		return resolved{qid: event, live: true, known: true}
 	}
-	q.rmu.Lock()
-	if len(q.resolved) >= resolveCacheMax {
-		for k, v := range q.resolved {
-			if now-v.at >= resolveCacheMs {
-				delete(q.resolved, k)
-			}
-		}
-		if len(q.resolved) >= resolveCacheMax {
-			q.resolved = map[string]resolved{}
-		}
+	if _, in := live[core.MainQid]; in {
+		return resolved{qid: core.MainQid, live: true, known: true}
 	}
-	q.resolved[event] = r
-	q.rmu.Unlock()
-	return r
+	return resolved{known: true}
 }
 
 // publishFailover writes the event to every live queue (LiveQueues ∪ main): a Redis failover hits them
-// all. PG down: main plus every queue this process serves. All are tried; the first error is returned.
+// all. PG down: main plus the last snapshot. All are tried; the first error is returned.
 func (q *queueSet) publishFailover(ctx context.Context, ev adapters.RedisEvent) error {
-	qids, err := q.repo.LiveQueues(ctx)
+	var qids []string
+	rows, err := q.repo.LiveQueueSessions(ctx)
 	if err != nil {
-		q.log.Warn("redis event: PG live-queue lookup failed; using the queues served here", "err", err.Error())
-		q.mu.Lock()
-		for k := range q.m {
+		q.log.Warn("redis event: PG live-queue lookup failed; using the last snapshot", "err", err.Error())
+		q.smu.Lock()
+		for k := range q.snap.queues {
 			qids = append(qids, k)
 		}
-		q.mu.Unlock()
+		q.smu.Unlock()
 	}
-	seen := map[string]bool{}
-	var first error
+	for _, r := range rows {
+		qids = append(qids, r.Qid)
+	}
+	seen := map[string]bool{q.base.Qid: true}
+	first := q.main.svc.d.Store.PublishFailoverEvent(ctx, ev)
 	for _, qid := range append([]string{core.MainQid}, qids...) {
 		if seen[qid] || !core.ValidQid(qid) {
 			continue
 		}
 		seen[qid] = true
-		if err := q.get(qid).svc.d.Store.PublishFailoverEvent(ctx, ev); err != nil && first == nil {
+		if err := store.New(q.base.Redis, qid).PublishFailoverEvent(ctx, ev); err != nil && first == nil {
 			first = err
 		}
 	}

@@ -6,7 +6,9 @@ package httpapi
 // (`event`), and signs tickets and admissions with the queue they belong to.
 
 import (
+	"context"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/dticket/backend/internal/wr/core"
+	"github.com/dticket/backend/internal/wr/pg"
 	"github.com/dticket/backend/internal/wr/store"
 )
 
@@ -246,4 +249,84 @@ func TestFailoverEventReachesEveryLiveQueue(t *testing.T) {
 		require.NotNil(t, got, q)
 		require.Equal(t, "FAILOVER", got.Type)
 	}
+}
+
+// countRepo counts the PG reads the status/queue routes may issue.
+type countRepo struct {
+	Repo
+	snapshots, sessions atomic.Int32
+}
+
+func (r *countRepo) LiveQueueSessions(ctx context.Context) ([]pg.LiveQueue, error) {
+	r.snapshots.Add(1)
+	return r.Repo.LiveQueueSessions(ctx)
+}
+
+func (r *countRepo) LiveSession(ctx context.Context, qid string) (*pg.SessionRow, error) {
+	r.sessions.Add(1)
+	return r.Repo.LiveSession(ctx, qid)
+}
+
+// A flood of random queue / event ids costs no bundle, no store, no Redis key and no PG query per request.
+func TestUnknownQueueFlood(t *testing.T) {
+	e := startEnv(t)
+	e.seed(t, "")
+	require.NoError(t, e.rdb.Set(bg, e.k.Status, `{"v":1,"qid":"main","state":"ACTIVE"}`, 0).Err())
+	cr := &countRepo{}
+	a := e.makeApp(t, func(d *Deps) { cr.Repo = d.Repo; d.Repo = cr })
+	_, auth := e.token(t)
+	start := time.Now()
+	var ids []string
+	for range 100 {
+		id := uuid.NewString()
+		ids = append(ids, id)
+		r := a.do("GET", "/wr/v1/status?q="+id, nil, nil)
+		require.Equal(t, 200, r.code, string(r.body))
+		require.Equal(t, "OFF", r.json(t)["state"])
+		require.Equal(t, "main", r.json(t)["qid"])
+		r = a.do("GET", "/wr/v1/status?event="+id, nil, nil)
+		require.Equal(t, 200, r.code, string(r.body))
+		require.Equal(t, "main", r.json(t)["qid"], "the event resolves to main")
+		r = a.do("POST", "/wr/v1/join?q="+id, map[string]any{"turnstileToken": "pass"}, authH(auth))
+		require.Equal(t, 409, r.code, string(r.body))
+		require.Equal(t, "WR_OFF", r.errCode(t))
+		r = a.do("GET", "/wr/v1/me?q="+id, nil, authH(auth))
+		require.Equal(t, "WR_OFF", r.errCode(t))
+		r = a.do("GET", "/wr/v1/.well-known/jwks.json?q="+id, nil, nil)
+		require.Equal(t, 200, r.code)
+	}
+	secs := int32(time.Since(start)/time.Second) + 1
+	require.Equal(t, 1, a.srv.queues.bundles(), "main only")
+	require.LessOrEqual(t, cr.snapshots.Load(), secs+1, "snapshot at most once a second")
+	require.LessOrEqual(t, cr.sessions.Load(), secs+1, "main's own 1 s session cache only")
+	keys, err := e.rdb.Keys(bg, "*").Result()
+	require.NoError(t, err)
+	for _, k := range keys {
+		require.True(t, strings.HasPrefix(k, "wr:main:"), k)
+	}
+}
+
+func TestEndedQueueBundleDropped(t *testing.T) {
+	e := startEnv(t)
+	e.seed(t, "")
+	ev := uuid.NewString()
+	sidE := e.seedQueue(t, ev, time.Now().Add(-time.Minute))
+	body := `{"v":1,"qid":"` + ev + `","state":"ACTIVE"}`
+	require.NoError(t, e.rdb.Set(bg, core.NewKeys(ev).Status, body, 0).Err())
+	a := e.makeApp(t, nil)
+	r := a.do("GET", "/wr/v1/status?q="+ev, nil, nil)
+	require.Equal(t, body, string(r.body))
+	require.Equal(t, 2, a.srv.queues.bundles())
+
+	_, err := e.pool.Exec(bg, `UPDATE waiting_room_session SET state = 'ENDED' WHERE id = $1`, sidE)
+	require.NoError(t, err)
+	time.Sleep(1100 * time.Millisecond)
+	r = a.do("GET", "/wr/v1/status?q="+ev, nil, nil)
+	require.Equal(t, 200, r.code, string(r.body))
+	require.Equal(t, "OFF", r.json(t)["state"])
+	require.Equal(t, 1, a.srv.queues.bundles(), "the ended queue's bundle is dropped; main kept")
+	_, auth := e.token(t)
+	r = a.do("POST", "/wr/v1/join?q="+ev, map[string]any{"turnstileToken": "pass"}, authH(auth))
+	require.Equal(t, "WR_OFF", r.errCode(t))
+	require.Equal(t, 1, a.srv.queues.bundles())
 }

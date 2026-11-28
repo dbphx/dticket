@@ -52,11 +52,14 @@ type cfgAndCaller struct {
 	svc *QueueService
 }
 
-// gate is the request's queue (`q`, 400 WR_QUEUE_INVALID) + requireCfg + authenticate.
+// gate is the request's queue (`q`: 400 WR_QUEUE_INVALID, 409 WR_OFF when not live) + requireCfg + authenticate.
 func (s *Server) gate(ctx context.Context, r *http.Request) (*cfgAndCaller, error) {
-	b, err := s.queueOf(r)
+	b, err := s.queueOf(ctx, r)
 	if err != nil {
 		return nil, err
+	}
+	if b == nil {
+		return nil, wrError(core.ErrOff, nil) // not a live queue
 	}
 	cfg, err := b.svc.RequireCfg(ctx)
 	if err != nil {

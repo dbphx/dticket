@@ -46,9 +46,8 @@ type Repo interface {
 	LiveSession(ctx context.Context, qid string) (*pg.SessionRow, error)
 	AdmissionForSeq(ctx context.Context, sessionID, cid string, seq int64) (*pg.AdmissionRow, error)
 	InsertAdmission(ctx context.Context, a pg.AdmissionRow) error
-	// ResolveQueue: the queue serving an event (pg.Repo.ResolveQueue); LiveQueues: every queue with a live session.
-	ResolveQueue(ctx context.Context, eventID string) (qid string, live bool, err error)
-	LiveQueues(ctx context.Context) ([]string, error)
+	// LiveQueueSessions: every queue with a live session and its prequeue_at (the live-queue snapshot).
+	LiveQueueSessions(ctx context.Context) ([]pg.LiveQueue, error)
 	Pool() *pgxpool.Pool
 }
 
@@ -179,16 +178,10 @@ func (d *DeadlineRepo) InsertAdmission(ctx context.Context, a pg.AdmissionRow) e
 	return d.inner.InsertAdmission(ctx, a)
 }
 
-func (d *DeadlineRepo) ResolveQueue(ctx context.Context, eventID string) (string, bool, error) {
+func (d *DeadlineRepo) LiveQueueSessions(ctx context.Context) ([]pg.LiveQueue, error) {
 	ctx, cancel := d.ctx(ctx)
 	defer cancel()
-	return d.inner.ResolveQueue(ctx, eventID)
-}
-
-func (d *DeadlineRepo) LiveQueues(ctx context.Context) ([]string, error) {
-	ctx, cancel := d.ctx(ctx)
-	defer cancel()
-	return d.inner.LiveQueues(ctx)
+	return d.inner.LiveQueueSessions(ctx)
 }
 
 func (d *DeadlineRepo) Pool() *pgxpool.Pool { return d.inner.Pool() }

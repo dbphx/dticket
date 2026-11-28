@@ -181,6 +181,27 @@ func (r *Repo) LiveQueues(ctx context.Context) ([]string, error) {
 	})
 }
 
+// LiveQueue is one queue with a non-ENDED session and that session's prequeue_at.
+type LiveQueue struct {
+	Qid        string
+	PrequeueAt time.Time
+}
+
+// LiveQueueSessions lists every queue with a non-ENDED session (at most one per queue: wrs_one_live) and its
+// prequeue_at: one query from which queue-http answers both "is this queue live" and ResolveQueue.
+func (r *Repo) LiveQueueSessions(ctx context.Context) ([]LiveQueue, error) {
+	rows, err := r.pool.Query(ctx, `SELECT queue_id, prequeue_at FROM waiting_room_session WHERE state <> 'ENDED' ORDER BY queue_id`)
+	if err != nil {
+		return nil, err
+	}
+	return collect(rows, func(row pgx.Row) (LiveQueue, error) {
+		var q LiveQueue
+		err := row.Scan(&q.Qid, &q.PrequeueAt)
+		q.PrequeueAt = q.PrequeueAt.UTC()
+		return q, err
+	})
+}
+
 // ResolveQueue is the one rule for which queue serves an event: the event's own queue while it has a
 // non-ENDED session whose prequeue_at has come; else "main" while main has a non-ENDED session; else
 // ("", false). eventID "" skips the event step.
