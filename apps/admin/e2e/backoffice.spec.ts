@@ -105,6 +105,8 @@ test('backoffice: create, schedule, price, publish, open the sale; the public pa
   await page.getByRole('button', { name: 'Mở bán ngay' }).click();
   await expect(page.locator('h1 [data-status]')).toHaveAttribute('data-status', 'ON_SALE');
 
+  // "Xem trang công khai" opens the buyer site (:8080), not the backoffice (:8081)
+  await expect(page.getByRole('link', { name: 'Xem trang công khai' })).toHaveAttribute('href', `http://localhost:8080/events/${slug}`);
   // the list shows it under "Đang bán"
   await page.getByRole('link', { name: '← Sự kiện của tôi' }).click();
   await page.getByRole('link', { name: 'Đang bán' }).click();

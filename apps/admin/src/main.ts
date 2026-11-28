@@ -14,6 +14,7 @@ import { countsText, downloadLink, fetchSeatMap, seatMapPreview, seatMapUploader
 import { field, h, slugify, val } from './dom.js';
 import { MAX_COVER_BYTES, uploadCover, validSlug } from './media.js';
 import { riskFlagsView } from './risk.js';
+import { publicEventUrl } from './public-site.js';
 import { codeFromName, readiness, type EventTab } from './readiness.js';
 import {
   WR_BASE, effectiveMaxActive, liveSession, liveTiles, loadSessions, sessionsOf, waitingRoomTab, wrStateLabel,
@@ -285,7 +286,7 @@ async function renderEvent(id: string): Promise<void> {
     } }, label);
   if (ev.status === 'DRAFT') actions.append(act('Xuất bản', 'publish', 'Đã xuất bản.'));
   if (ev.status === 'PUBLISHED') actions.append(act('Mở bán ngay', 'start-sale', 'Đã mở bán.'));
-  if (ev.status !== 'DRAFT') actions.append(h('a', { class: 'button secondary', href: `/events/${ev.slug}`, target: '_blank', rel: 'noopener' }, 'Xem trang công khai'));
+  if (ev.status !== 'DRAFT') actions.append(h('a', { class: 'button secondary', href: publicEventUrl(ev.slug, location, import.meta.env.VITE_PUBLIC_WEB_URL), target: '_blank', rel: 'noopener' }, 'Xem trang công khai'));
   if (!final) {
     const reason = h('input', { name: 'cancelReason', placeholder: 'Lý do huỷ', maxlength: 500 });
     const cancelBox = h('div', { class: 'row danger-zone', hidden: true }, reason,
