@@ -8,6 +8,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -30,6 +31,12 @@ type sendJob struct {
 // EnqueueSend queues the delivery of message id in the caller's tx (dedupe "email.send:{id}").
 func EnqueueSend(ctx context.Context, tx pgx.Tx, id string, at time.Time) error {
 	return jobs.Enqueue(ctx, tx, QueueSend, QueueSend+":"+id, sendJob{MessageID: id}, at)
+}
+
+// EnqueueResend queues one more delivery of message id (a staff resend): the old job row keeps its dedupe key,
+// so this one gets a fresh key.
+func EnqueueResend(ctx context.Context, tx pgx.Tx, id string, at time.Time) error {
+	return jobs.Enqueue(ctx, tx, QueueSend, QueueSend+":"+id+":"+uuid.NewString(), sendJob{MessageID: id}, at)
 }
 
 // Service runs the email.send job.

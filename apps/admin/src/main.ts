@@ -8,6 +8,7 @@
 //                      limits (per account / show / order), risk (anti-bot flags of its shows); publish / sale / cancel
 //   #/venues           venues; #/venues/{id}: upload / download the seat map (JSON), preview
 //   #/risk             checkout anti-bot flags (07 §8.1): score per customer, dismiss / block the customer
+//   #/emails           ticket e-mails (status / orderId / eventId filters); #/emails/{id}: preview, text, resend
 import './style.css';
 import { AdminApi, ApiError } from './api.js';
 import { countsText, downloadLink, fetchSeatMap, seatMapPreview, seatMapUploader } from './seatmap.js';
@@ -15,6 +16,7 @@ import { askInPage, field, h, slugify, val } from './dom.js';
 import { saleAction, stoppedLine } from './sale.js';
 import { MAX_COVER_BYTES, uploadCover, validSlug } from './media.js';
 import { riskFlagsView } from './risk.js';
+import { EMAIL_FILTERS, emailDetailView, emailsTable } from './emails.js';
 import { publicEventUrl } from './public-site.js';
 import { codeFromName, readiness, type EventTab } from './readiness.js';
 import {
@@ -94,7 +96,8 @@ function shell(...content: (Node | null)[]): void {
         h('nav', {},
           h('a', { href: '#/events', class: here === '#/events' || here.startsWith('#/events/') && here !== '#/events/new' ? 'active' : '' }, 'Sự kiện của tôi'),
           h('a', { href: '#/venues', class: here.startsWith('#/venues') ? 'active' : '' }, 'Địa điểm & sơ đồ ghế'),
-          h('a', { href: '#/risk', class: here.startsWith('#/risk') ? 'active' : '' }, 'Cờ chống bot')),
+          h('a', { href: '#/risk', class: here.startsWith('#/risk') ? 'active' : '' }, 'Cờ chống bot'),
+          h('a', { href: '#/emails', class: here.startsWith('#/emails') ? 'active' : '' }, 'Email đã gửi')),
         h('div', { class: 'who' },
           h('span', { class: 'small muted' }, 'Nhân viên'),
           h('code', { title: api.staff() ?? '' }, staffShort(api.staff())),
@@ -395,7 +398,8 @@ async function overviewTab(ev: EventView, wr: WrViewData | null): Promise<HTMLEl
     ev.status === 'DRAFT' || ev.status === 'PUBLISHED' ? readinessCard(ev) : null,
     stoppedLine(ev) ? h('p', { class: 'flash flash-warn', 'data-fact': 'sale-stopped' }, `${stoppedLine(ev)}. `,
       'Khách thấy "Hết vé" và không đặt được vé mới; đơn đang chờ thanh toán vẫn thanh toán được. Bấm "Mở bán lại" để bán tiếp.') : null,
-    facts, shows, wrCard);
+    facts, shows, wrCard,
+    h('p', { class: 'small' }, h('a', { href: `#/emails?eventId=${ev.id}`, 'data-link': 'emails' }, 'Email đã gửi')));
 }
 
 /** " · sơ đồ 272 ghế" / " · 12 khu đứng" / both, for a show line. */
@@ -1042,6 +1046,55 @@ async function renderRisk(): Promise<void> {
   );
 }
 
+// ---------- ticket e-mails ----------
+
+async function renderEmails(): Promise<void> {
+  const params = new URLSearchParams(location.hash.split('?')[1] ?? '');
+  const lower = (k: string) => (params.get(k) ?? '').trim().toLowerCase();
+  const orderId = UUID_RE.test(lower('orderId')) ? lower('orderId') : '';
+  const eventId = UUID_RE.test(lower('eventId')) ? lower('eventId') : '';
+  const status = ['QUEUED', 'SENT', 'LOGGED', 'FAILED'].includes(params.get('status') ?? '') ? params.get('status')! : '';
+  const link = (st: string, order: string, event: string) => {
+    const q = new URLSearchParams();
+    if (st) q.set('status', st);
+    if (order) q.set('orderId', order);
+    if (event) q.set('eventId', event);
+    const qs = q.toString();
+    return qs ? `#/emails?${qs}` : '#/emails';
+  };
+  const table = await attempt(() => emailsTable(api, { status, orderId, eventId }, (id) => `#/emails/${id}`));
+  const orderInput = h('input', { name: 'orderId', value: orderId, placeholder: 'Mã đơn (UUID)', 'aria-label': 'Tìm theo mã đơn', spellcheck: 'false' });
+  const form = h('form', { class: 'row' }, orderInput, h('button', { type: 'submit', class: 'secondary' }, 'Tìm'));
+  form.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const v = orderInput.value.trim().toLowerCase();
+    if (v && !UUID_RE.test(v)) {
+      flash('err', 'Mã đơn phải là một UUID.');
+      return;
+    }
+    go(link(status, v, eventId));
+  });
+  shell(
+    h('div', { class: 'page-head' }, h('h1', {}, 'Email đã gửi'), form),
+    eventId ? h('p', { class: 'muted small' }, `Chỉ email của sự kiện ${eventId.slice(0, 8)}. `, h('a', { href: link(status, orderId, '') }, 'Bỏ lọc sự kiện')) : null,
+    h('nav', { class: 'tabs', 'aria-label': 'Lọc theo trạng thái' },
+      ...EMAIL_FILTERS.map(([v, label]) => h('a', { href: link(v, orderId, eventId), class: v === status ? 'active' : '',
+        'aria-current': v === status ? 'page' : null }, label))),
+    table,
+  );
+}
+
+async function renderEmail(id: string): Promise<void> {
+  const view = await attempt(() => emailDetailView(api, id, {
+    onResent: () => { flash('ok', 'Đã xếp lịch gửi lại email.'); void renderEmail(id); },
+    onError: (m) => flash('err', m),
+  }));
+  shell(
+    h('p', { class: 'small' }, h('a', { href: '#/emails' }, '← Email đã gửi')),
+    view,
+  );
+}
+
 // ---------- router ----------
 
 async function route(): Promise<void> {
@@ -1057,6 +1110,9 @@ async function route(): Promise<void> {
   if (path === '/events/new') return renderNewEvent();
   if (path === '/venues') return renderVenues();
   if (path === '/risk') return renderRisk();
+  if (path === '/emails') return renderEmails();
+  const em = /^\/emails\/([0-9a-f-]{36})$/.exec(path);
+  if (em) return renderEmail(em[1]!);
   const v = /^\/venues\/([0-9a-f-]{36})$/.exec(path);
   if (v) return renderVenue(v[1]!);
   const m = /^\/events\/([0-9a-f-]{36})$/.exec(path);
