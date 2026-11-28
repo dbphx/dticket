@@ -49,11 +49,16 @@ func detached(r *http.Request) context.Context { return context.WithoutCancel(r.
 type cfgAndCaller struct {
 	cfg *store.WrCfg
 	who Caller
+	svc *QueueService
 }
 
-// gate is requireCfg + authenticate.
+// gate is the request's queue (`q`, 400 WR_QUEUE_INVALID) + requireCfg + authenticate.
 func (s *Server) gate(ctx context.Context, r *http.Request) (*cfgAndCaller, error) {
-	cfg, err := s.svc.RequireCfg(ctx)
+	b, err := s.queueOf(r)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := b.svc.RequireCfg(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -61,7 +66,7 @@ func (s *Server) gate(ctx context.Context, r *http.Request) (*cfgAndCaller, erro
 	if err != nil {
 		return nil, err
 	}
-	return &cfgAndCaller{cfg, who}, nil
+	return &cfgAndCaller{cfg, who, b.svc}, nil
 }
 
 func (s *Server) postJoin(w http.ResponseWriter, r *http.Request, body any) {
@@ -71,7 +76,7 @@ func (s *Server) postJoin(w http.ResponseWriter, r *http.Request, body any) {
 		writeError(w, err, s.log)
 		return
 	}
-	res, err := s.svc.Join(ctx, g.cfg, g.who, obj(body))
+	res, err := g.svc.Join(ctx, g.cfg, g.who, obj(body))
 	if err != nil {
 		writeError(w, err, s.log)
 		return
@@ -87,7 +92,7 @@ func (s *Server) postRedeem(w http.ResponseWriter, r *http.Request, body any) {
 		writeError(w, err, s.log)
 		return
 	}
-	res, err := s.svc.Redeem(ctx, g.cfg, g.who, obj(body))
+	res, err := g.svc.Redeem(ctx, g.cfg, g.who, obj(body))
 	if err != nil {
 		writeError(w, err, s.log)
 		return
@@ -110,7 +115,7 @@ func (s *Server) getMe(w http.ResponseWriter, r *http.Request) {
 	if vs := r.Header.Values("X-Queue-Ticket"); len(vs) > 0 {
 		tickets[1] = vs[0]
 	}
-	res, err := s.svc.Me(ctx, g.cfg, g.who, tickets)
+	res, err := g.svc.Me(ctx, g.cfg, g.who, tickets)
 	if err != nil {
 		writeError(w, err, s.log)
 		return
@@ -126,7 +131,7 @@ func (s *Server) deleteMe(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err, s.log)
 		return
 	}
-	if err := s.svc.Leave(ctx, g.cfg, g.who); err != nil {
+	if err := g.svc.Leave(ctx, g.cfg, g.who); err != nil {
 		writeError(w, err, s.log)
 		return
 	}

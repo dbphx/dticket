@@ -161,7 +161,8 @@ type acceptedResponse struct {
 	Type     string `json:"type"`
 }
 
-// postRedisEvent: ElastiCache failover/reboot notifications. The controller picks the event up from Redis.
+// postRedisEvent: ElastiCache failover/reboot notifications, written to every live queue's failoverEvent; each
+// queue's controller picks its own up from Redis.
 func (s *Server) postRedisEvent(w http.ResponseWriter, r *http.Request, body any) {
 	if !tokenMatches(s.d.InternalToken, r.Header.Values("X-Internal-Token")) {
 		writeError(w, &ApiError{Code: CodeUnauthenticated, Status: 401}, s.log)
@@ -173,7 +174,7 @@ func (s *Server) postRedisEvent(w http.ResponseWriter, r *http.Request, body any
 		return
 	}
 	ev := adapters.RedisEvent{Type: typ, At: nowMs()}
-	if err := s.d.Store.PublishFailoverEvent(detached(r), ev); err != nil {
+	if err := s.queues.publishFailover(detached(r), ev); err != nil {
 		writeError(w, err, s.log)
 		return
 	}

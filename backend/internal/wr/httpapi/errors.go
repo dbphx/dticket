@@ -40,6 +40,7 @@ var messages = map[string]string{
 	"WR_TICKET_STALE":        "This ticket is out of date; use the ticket in details.",
 	"WR_TICKET_EXPIRED":      "This ticket is no longer valid; join the queue again.",
 	"WR_TICKET_INVALID":      "The queue ticket is invalid.",
+	"WR_QUEUE_INVALID":       "The queue id is invalid.",
 	"WR_REVOKED":             "Access to this sale has been revoked.",
 	"WR_BUSY":                "Checkout is busy; retry after the given delay.",
 	"BOT_CHECK_FAILED":       "The bot check failed.",

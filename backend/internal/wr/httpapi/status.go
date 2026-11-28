@@ -115,7 +115,7 @@ func (s *StatusService) countOrigin(ctx context.Context, now int64) {
 
 func (s *Server) getStatus(w http.ResponseWriter, r *http.Request) {
 	// detached: a dropped client must not cache "PG unknown" for everyone for 1 s
-	body, err := s.status.Body(detached(r)) // fails before any 200 header is set
+	body, err := s.statusBody(detached(r), r) // fails before any 200 header is set
 	if err != nil {
 		writeError(w, err, s.log)
 		return
@@ -124,7 +124,41 @@ func (s *Server) getStatus(w http.ResponseWriter, r *http.Request) {
 	writeRawJSON(w, http.StatusOK, body)
 }
 
-func (s *Server) getJWKS(w http.ResponseWriter, _ *http.Request) {
+// statusBody: `q` names the queue; `event` (never with `q`) resolves it: that queue's status while it is
+// live, else the OFF body of main. The body's qid tells the page which `q` to use.
+func (s *Server) statusBody(ctx context.Context, r *http.Request) ([]byte, error) {
+	event, err := eventOf(r)
+	if err != nil {
+		return nil, err
+	}
+	if event == "" {
+		b, err := s.queueOf(r)
+		if err != nil {
+			return nil, err
+		}
+		return b.status.Body(ctx)
+	}
+	if _, both := r.URL.Query()["q"]; both {
+		return nil, queueInvalid()
+	}
+	now := nowMs()
+	res := s.queues.resolve(ctx, event, now)
+	if !res.known {
+		return nil, recovering()
+	}
+	if !res.live {
+		s.queues.main.status.countOrigin(ctx, now)
+		return json.Marshal(controller.BuildOffStatus(now, core.MainQid))
+	}
+	return s.queues.get(res.qid).status.Body(ctx)
+}
+
+func (s *Server) getJWKS(w http.ResponseWriter, r *http.Request) {
+	// one key set for every queue; `q` is still checked like on every /wr/v1 route
+	if _, err := s.queueOf(r); err != nil {
+		writeError(w, err, s.log)
+		return
+	}
 	w.Header().Set("Cache-Control", "public, max-age=600")
 	writeRawJSON(w, http.StatusOK, s.d.Signer.JWKS())
 }

@@ -73,14 +73,14 @@ func TestFlags(t *testing.T) {
 			return controller.JoinEvent{Kind: "join", Cid: cid, IP: &ip, DeviceHash: &dev, At: time.Now().UnixMilli()}
 		}
 		for range 5 {
-			_, err := f.joinIndex(bg, "session-a", ev(uuid.NewString()))
+			_, err := f.joinIndex(bg, e.k, "session-a", ev(uuid.NewString()))
 			require.NoError(t, err)
 		}
-		r, err := f.joinIndex(bg, "session-b", ev(uuid.NewString()))
+		r, err := f.joinIndex(bg, e.k, "session-b", ev(uuid.NewString()))
 		require.NoError(t, err)
 		require.EqualValues(t, 1, r.IPAccounts)
 		require.EqualValues(t, 1, r.DeviceAccounts)
-		r, err = f.joinIndex(bg, "session-a", ev(uuid.NewString()))
+		r, err = f.joinIndex(bg, e.k, "session-a", ev(uuid.NewString()))
 		require.NoError(t, err)
 		require.EqualValues(t, 6, r.IPAccounts)
 	})

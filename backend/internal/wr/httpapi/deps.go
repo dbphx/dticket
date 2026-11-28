@@ -46,6 +46,9 @@ type Repo interface {
 	LiveSession(ctx context.Context, qid string) (*pg.SessionRow, error)
 	AdmissionForSeq(ctx context.Context, sessionID, cid string, seq int64) (*pg.AdmissionRow, error)
 	InsertAdmission(ctx context.Context, a pg.AdmissionRow) error
+	// ResolveQueue: the queue serving an event (pg.Repo.ResolveQueue); LiveQueues: every queue with a live session.
+	ResolveQueue(ctx context.Context, eventID string) (qid string, live bool, err error)
+	LiveQueues(ctx context.Context) ([]string, error)
 	Pool() *pgxpool.Pool
 }
 
@@ -91,15 +94,20 @@ type Deps struct {
 	// Writer is started by NewServer and stopped (final flush) by Server.Close.
 	Writer Writer
 	// Restorer should read PG through a DeadlineRepo (controller.NewEntryRestorer(st, NewDeadlineRepo(repo, 0), nil));
-	// the service also caps the whole restore at 3 × PGTimeout.
+	// the service also caps the whole restore at 3 × PGTimeout. It is the restorer of queue Qid (on Store).
 	Restorer EntryRestorer
+	// RestorerFor builds the restorer of another queue on that queue's store; nil = controller.NewEntryRestorer
+	// on the DeadlineRepo around Repo (needs Repo to be a *pg.Repo or to have its restorer reads).
+	RestorerFor func(qid string, st *store.Store) EntryRestorer
 	// InternalToken guards POST /internal/redis-events; "" = always 401.
 	InternalToken string
 	// NodeEnv "production" disables the /internal/dev/* routes.
 	NodeEnv string
 	// InstanceID is the field name in `wr:{qid}:writerLag`.
 	InstanceID string
-	Qid        string
+	// Qid is the default queue (no `q`), served on Store/Restorer; every other queue gets a store of its own.
+	// The writer lag and the dev health hash are global and stay under this queue's keys.
+	Qid string
 	// TrustProxyHops (nil = 1, the TS default) or TrustProxyCIDRs (non-nil wins): Fastify trustProxy. The
 	// client IP is the address the trusted proxy appended, never a client-supplied X-Forwarded-For entry.
 	TrustProxyHops  *int
@@ -171,7 +179,22 @@ func (d *DeadlineRepo) InsertAdmission(ctx context.Context, a pg.AdmissionRow) e
 	return d.inner.InsertAdmission(ctx, a)
 }
 
+func (d *DeadlineRepo) ResolveQueue(ctx context.Context, eventID string) (string, bool, error) {
+	ctx, cancel := d.ctx(ctx)
+	defer cancel()
+	return d.inner.ResolveQueue(ctx, eventID)
+}
+
+func (d *DeadlineRepo) LiveQueues(ctx context.Context) ([]string, error) {
+	ctx, cancel := d.ctx(ctx)
+	defer cancel()
+	return d.inner.LiveQueues(ctx)
+}
+
 func (d *DeadlineRepo) Pool() *pgxpool.Pool { return d.inner.Pool() }
+
+// hasRestorerReads: the restorer methods below work (the wrapped repo has them).
+func (d *DeadlineRepo) hasRestorerReads() bool { return d.restore != nil }
 
 // Exec runs one statement on the pool under the deadline (flag batches).
 func (d *DeadlineRepo) Exec(ctx context.Context, sql string, args ...any) error {

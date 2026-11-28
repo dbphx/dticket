@@ -77,7 +77,7 @@ func stateError(state core.WrState) *ApiError {
 	return recovering() // RECOVERING, or anything unexpected: never claim OFF when unsure
 }
 
-// QueueService is queue.service.ts.
+// QueueService is queue.service.ts, bound to one queue: d.Store, d.Restorer and d.Qid are that queue's.
 type QueueService struct {
 	d       Deps
 	log     *slog.Logger
@@ -138,7 +138,7 @@ func (s *QueueService) Join(ctx context.Context, cfg *store.WrCfg, who Caller, b
 	if err != nil {
 		return r, err
 	}
-	s.flag(func() { s.flags.OnJoin(cfg, who, nowMs()) })
+	s.flag(func() { s.flags.OnJoin(s.k, cfg, who, nowMs()) })
 	return r, nil
 }
 
@@ -341,7 +341,7 @@ func (s *QueueService) Redeem(ctx context.Context, cfg *store.WrCfg, who Caller,
 	}
 	if t.Seq != nil {
 		seq := *t.Seq
-		s.flag(func() { s.flags.OnRedeem(cfg, who, seq, nowMs()) })
+		s.flag(func() { s.flags.OnRedeem(s.k, cfg, who, seq, nowMs()) })
 	}
 	return r, nil
 }
@@ -545,7 +545,7 @@ func (s *QueueService) issueAdmission(ctx context.Context, cfg *store.WrCfg, who
 	now := time.Now()
 	iat := now.Unix()
 	token, err := s.d.Signer.Sign(ctx, keys.AdmissionClaims{
-		Sub: who.Cid, Qid: "main", Ep: cfg.Epoch, Jti: jti, Seq: seq, Iat: iat, Nbf: iat, Exp: expMs / 1000,
+		Sub: who.Cid, Qid: s.d.Qid, Ep: cfg.Epoch, Jti: jti, Seq: seq, Iat: iat, Nbf: iat, Exp: expMs / 1000,
 		IatMs: now.UnixMilli(),
 	})
 	if err == nil {

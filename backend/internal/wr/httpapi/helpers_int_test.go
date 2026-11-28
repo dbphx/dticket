@@ -477,6 +477,10 @@ func (e *env) makeApp(t *testing.T, over func(*Deps)) *app {
 	d := Deps{
 		Redis: e.rdb, Store: a.st, Repo: a.repo, Ring: e.ring, Signer: a.signer, Adapters: ad, Writer: a.writer,
 		Restorer: controller.NewEntryRestorer(e.st, NewDeadlineRepo(e.repo, 0), nil), InternalToken: "itok", NodeEnv: "test",
+		// a.repo (the spy) has no restorer reads: other queues restore through e.repo, as cmd/queue does
+		RestorerFor: func(_ string, st *store.Store) EntryRestorer {
+			return controller.NewEntryRestorer(st, NewDeadlineRepo(e.repo, 0), nil)
+		},
 		InstanceID: "http-test", Qid: "main", WriterLagInterval: time.Hour, Log: log,
 		AdminRepo: e.repo, AdminStore: e.st,
 		Blocked: blocklist.New(blocklist.Options{Redis: e.rdb, Pool: e.pool}).Blocked,

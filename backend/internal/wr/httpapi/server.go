@@ -24,10 +24,12 @@ const BodyLimit = 16 * 1024
 // Server is the queue-http handler plus the work it owns (ticket writer, writer-lag publisher, flag
 // recorder). NewServer starts that work (TS createHttpApp → app.init()); Close stops it (app.close()).
 type Server struct {
-	d       Deps
-	log     *slog.Logger
-	router  chi.Router
-	tp      trustProxy
+	d      Deps
+	log    *slog.Logger
+	router chi.Router
+	tp     trustProxy
+	queues *queueSet
+	// svc and status are the default queue's (Deps.Qid); requests pick theirs with queueOf.
 	svc     *QueueService
 	status  *StatusService
 	flags   *FlagRecorder
@@ -63,8 +65,8 @@ func NewServer(d Deps) (*Server, error) {
 	d.Repo = repo
 	s := &Server{d: d, log: d.Log.With("role", "queue-http"), tp: tp, admin: adm}
 	s.flags = newFlagRecorder(d, repo, s.log)
-	s.svc = newQueueService(d, s.flags, s.log)
-	s.status = newStatusService(d, s.log)
+	s.queues = newQueueSet(d, repo, s.flags, s.log)
+	s.svc, s.status = s.queues.main.svc, s.queues.main.status
 	s.writerL = newWriterLifecycle(d, s.log)
 	s.router = s.routes()
 	s.writerL.start()
