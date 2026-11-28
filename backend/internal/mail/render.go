@@ -10,6 +10,7 @@ import (
 	"strings"
 	texttemplate "text/template"
 	"time"
+	"unicode"
 )
 
 //go:embed templates/*
@@ -49,11 +50,32 @@ type view struct {
 	When, Total string
 }
 
-// Subject is the e-mail subject: "Vé của bạn — {event title}".
-func Subject(m TicketMail) string { return "Vé của bạn — " + m.EventTitle }
+// Subject is the e-mail subject: "Vé của bạn — {event title}", on one line (OneLine): a title may hold a line
+// break, which the send-time guard would otherwise refuse as header injection.
+func Subject(m TicketMail) string { return "Vé của bạn — " + OneLine(m.EventTitle) }
+
+// OneLine collapses every run of whitespace / control characters (CR, LF, tab, other C0 / C1, U+2028 …) into one
+// space and trims the ends.
+func OneLine(s string) string {
+	return strings.Join(strings.FieldsFunc(s, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }), " ")
+}
+
+// oneLine returns m with its single-line fields flattened (OneLine).
+func oneLine(m TicketMail) TicketMail {
+	m.EventTitle, m.ShowName, m.VenueName = OneLine(m.EventTitle), OneLine(m.ShowName), OneLine(m.VenueName)
+	m.VenueProvince, m.OrderCode, m.OrderID = OneLine(m.VenueProvince), OneLine(m.OrderCode), OneLine(m.OrderID)
+	ts := make([]TicketLine, len(m.Tickets))
+	for i, t := range m.Tickets {
+		ts[i] = TicketLine{TypeName: OneLine(t.TypeName), Seat: OneLine(t.Seat), Zone: OneLine(t.Zone), Code: OneLine(t.Code)}
+	}
+	m.Tickets = ts
+	return m
+}
 
 // Render returns the subject, the HTML body (html/template: event / venue text escaped) and the text body.
+// Every field is shown on one line (OneLine) in both parts.
 func Render(m TicketMail) (subject, html, text string, err error) {
+	m = oneLine(m)
 	v := view{TicketMail: m, When: FormatWhen(m.StartsAt), Total: FormatVND(m.Total)}
 	var hb, tb bytes.Buffer
 	if err := htmlTmpl.Execute(&hb, v); err != nil {

@@ -51,7 +51,9 @@ func NewService(pool *pgxpool.Pool, sender Sender, log *slog.Logger) *Service {
 func (s *Service) Register(r *jobs.Runner) { r.Handle(QueueSend, s.HandleSend, time.Minute, 4) }
 
 // HandleSend delivers one QUEUED message: success → SENT / LOGGED with sent_at; a failure counts an attempt
-// (last_error kept) and retries with the runner's backoff until MaxAttempts, then the message is FAILED.
+// (last_error kept) and retries with the runner's backoff until MaxAttempts, then the message is FAILED; a
+// permanent failure (IsPermanent) is FAILED at once. A send cut by the lease deadline counts as a failure; one
+// cut by the runner's shutdown does not.
 // Any other status is done (idempotent). The row is not locked during the send (no tx held over the
 // network); the finishing updates are conditional on status QUEUED.
 func (s *Service) HandleSend(ctx context.Context, payload json.RawMessage) error {
@@ -75,26 +77,34 @@ func (s *Service) HandleSend(ctx context.Context, payload json.RawMessage) error
 		return nil
 	}
 	d, serr := s.sender.Send(ctx, m)
+	if serr != nil && errors.Is(ctx.Err(), context.Canceled) {
+		return ctx.Err() // runner shutdown: not the message's fault, the job is retried after its lease
+	}
+	// the finishing writes outlive a send cut by the lease deadline: the row must not stay QUEUED behind a job
+	// that the runner then reschedules or dead-letters
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
 	if serr == nil {
-		_, err := s.pool.Exec(ctx, `UPDATE email_message SET status = $2, sent_at = $3, last_error = NULL
+		_, err := s.pool.Exec(wctx, `UPDATE email_message SET status = $2, sent_at = $3, last_error = NULL
             WHERE id = $1 AND status = 'QUEUED'`, m.ID, string(d), s.now())
 		return err
 	}
-	if ctx.Err() != nil {
-		return ctx.Err() // shutdown / lease timeout: not the message's fault, the runner retries
+	limit := MaxAttempts
+	if IsPermanent(serr) {
+		limit = 0 // a retry cannot fix it: FAILED at once
 	}
 	var attempts int
-	if err := s.pool.QueryRow(ctx, `UPDATE email_message SET attempts = attempts + 1, last_error = $2,
+	if err := s.pool.QueryRow(wctx, `UPDATE email_message SET attempts = attempts + 1, last_error = $2,
         status = CASE WHEN attempts + 1 >= $3 THEN 'FAILED' ELSE status END
-        WHERE id = $1 AND status = 'QUEUED' RETURNING attempts`, m.ID, truncate(serr.Error(), maxErrLen), MaxAttempts).
-		Scan(&attempts); err != nil {
+        WHERE id = $1 AND status = 'QUEUED' RETURNING attempts, status`, m.ID, truncate(serr.Error(), maxErrLen), limit).
+		Scan(&attempts, &status); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil // finished elsewhere meanwhile
 		}
 		return err
 	}
-	if attempts >= MaxAttempts {
-		s.log.Error("email.send: failed permanently", "messageId", m.ID, "attempts", attempts, "err", serr)
+	if status == "FAILED" {
+		s.log.Error("email.send: failed permanently", "messageId", m.ID, "attempts", attempts, "permanent", limit == 0, "err", serr)
 		return nil
 	}
 	s.log.Warn("email.send: failed, will retry", "messageId", m.ID, "attempts", attempts, "err", serr)

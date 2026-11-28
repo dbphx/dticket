@@ -251,3 +251,89 @@ func TestIssue(t *testing.T) {
 		require.Len(t, e.codes(t, o), items)
 	})
 }
+
+type stubSender struct {
+	err   error
+	block bool
+	calls int
+}
+
+func (f *stubSender) Send(ctx context.Context, _ mail.Message) (mail.Delivery, error) {
+	f.calls++
+	if f.block {
+		<-ctx.Done()
+		return "", fmt.Errorf("smtp data: %w", ctx.Err())
+	}
+	return "", f.err
+}
+
+func TestSendFailures(t *testing.T) {
+	e := startEnv(t)
+	email := "buyer@example.com"
+	queued := func(t *testing.T, title string) (msg string, job json.RawMessage) {
+		t.Helper()
+		o, _ := e.paidOrder(t, title, "PAID", &email)
+		require.NoError(t, e.svc.HandleIssue(bg, payload(o)))
+		msg = e.messageOf(t, o)
+		return msg, json.RawMessage(fmt.Sprintf(`{"messageId":%q}`, msg))
+	}
+	row := func(t *testing.T, msg string) (status string, attempts int, lastErr string) {
+		t.Helper()
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT status, attempts, coalesce(last_error, '') FROM email_message WHERE id = $1`, msg).
+			Scan(&status, &attempts, &lastErr))
+		return
+	}
+
+	t.Run("a title with a line break still mails", func(t *testing.T) {
+		msg, job := queued(t, "Đêm nhạc\r\nBcc: x@y.vn")
+		require.NoError(t, mail.NewService(e.pool, mail.LogSender{Log: e.log}, e.log).HandleSend(bg, job))
+		st, _, _ := row(t, msg)
+		require.Equal(t, "LOGGED", st)
+		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM email_message WHERE id = $1 AND subject = 'Vé của bạn — Đêm nhạc Bcc: x@y.vn'`, msg))
+	})
+
+	t.Run("permanent errors fail at once", func(t *testing.T) {
+		smtpClosed, err := mail.NewSMTPSender(mail.SMTPConfig{Host: "127.0.0.1", Port: 1, From: "no-reply@dticket.local"})
+		require.NoError(t, err)
+		for name, c := range map[string]struct {
+			sender mail.Sender
+			toAddr string
+			want   string
+		}{
+			"header injection": {&stubSender{err: fmt.Errorf("wrapped: %w", mail.ErrHeaderInjection)}, "", "CR / LF"},
+			"bad recipient":    {smtpClosed, "not an address", "recipient"},
+			"5xx reply":        {&stubSender{err: mail.Permanent(errors.New("smtp rcpt to: 550 5.1.1 no such user"))}, "", "550"},
+		} {
+			msg, job := queued(t, "Đêm nhạc "+name)
+			if c.toAddr != "" {
+				_, err := e.pool.Exec(bg, `UPDATE email_message SET to_addr = $2 WHERE id = $1`, msg, c.toAddr)
+				require.NoError(t, err)
+			}
+			require.NoError(t, mail.NewService(e.pool, c.sender, e.log).HandleSend(bg, job), name)
+			st, attempts, lastErr := row(t, msg)
+			require.Equal(t, "FAILED", st, name)
+			require.Equal(t, 1, attempts, name)
+			require.Contains(t, lastErr, c.want, name)
+		}
+	})
+
+	t.Run("a send cut by the lease deadline counts as a failure; a shutdown does not", func(t *testing.T) {
+		msg, job := queued(t, "Đêm nhạc chậm")
+		ms := mail.NewService(e.pool, &stubSender{block: true}, e.log)
+		ctx, cancel := context.WithTimeout(bg, 100*time.Millisecond)
+		err := ms.HandleSend(ctx, job)
+		cancel()
+		var retry jobs.ErrRetryAt
+		require.ErrorAs(t, err, &retry)
+		st, attempts, lastErr := row(t, msg)
+		require.Equal(t, "QUEUED", st)
+		require.Equal(t, 1, attempts)
+		require.Contains(t, lastErr, "deadline exceeded")
+
+		ctx, cancel = context.WithCancel(bg)
+		go func() { time.Sleep(50 * time.Millisecond); cancel() }()
+		require.ErrorIs(t, ms.HandleSend(ctx, job), context.Canceled)
+		_, attempts, _ = row(t, msg)
+		require.Equal(t, 1, attempts, "shutdown: not counted")
+	})
+}

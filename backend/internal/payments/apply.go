@@ -33,6 +33,7 @@ type Service struct {
 	// Risk evaluates PAYMENT_FANOUT after an order became PAID (async, best effort; nil = skipped). Set before
 	// serving.
 	Risk PaidHook
+	now  func() time.Time
 }
 
 // PaidHook is told about an order that just became PAID (risk.Service.AfterPaid). It must not block.
@@ -49,7 +50,7 @@ func NewService(pool *pgxpool.Pool, log *slog.Logger, providers ...Provider) *Se
 	}
 	st := idempotency.NewStore(pool)
 	st.Log = log
-	s := &Service{pool: pool, idem: st, log: log, providers: map[Method]Provider{}}
+	s := &Service{pool: pool, idem: st, log: log, providers: map[Method]Provider{}, now: time.Now}
 	for _, p := range providers {
 		s.providers[p.Method()] = p
 	}
@@ -258,7 +259,7 @@ func (s *Service) markPaid(ctx context.Context, tx pgx.Tx, o orders.Order, a Att
 	}
 	// the tickets and their e-mail (tickets.issue), in this tx: this transition succeeds once and the job's
 	// dedupe key makes any replay a no-op
-	if err := tickets.Enqueue(ctx, tx, o.ID, time.Now()); err != nil {
+	if err := tickets.Enqueue(ctx, tx, o.ID, s.now()); err != nil {
 		return err
 	}
 	return outbox.Add(ctx, tx, "order", "order.paid", map[string]any{

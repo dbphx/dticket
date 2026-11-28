@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
+	"errors"
 	"io"
 	"log/slog"
 	"mime"
@@ -70,7 +71,16 @@ func (f *fakeSMTP) serve(c net.Conn) {
 			w("250-fake")
 			w("250-AUTH PLAIN")
 			w("250 8BITMIME")
-		case "HELO", "MAIL", "RCPT", "RSET", "NOOP":
+		case "RCPT":
+			switch {
+			case strings.Contains(line, "reject@"):
+				w("550 5.1.1 no such user")
+			case strings.Contains(line, "busy@"):
+				w("451 4.3.0 try later")
+			default:
+				w("250 ok")
+			}
+		case "HELO", "MAIL", "RSET", "NOOP":
 			w("250 ok")
 		case "AUTH":
 			w("235 ok")
@@ -223,4 +233,43 @@ func TestLogSender(t *testing.T) {
 func TestTruncate(t *testing.T) {
 	require.Equal(t, "abc", truncate("abc", 5))
 	require.Equal(t, "ab", truncate("abé", 3), "never cuts a rune")
+}
+
+func TestSMTPSenderTitleWithLineBreakSends(t *testing.T) {
+	f := startFakeSMTP(t)
+	s, err := NewSMTPSender(SMTPConfig{Host: "127.0.0.1", Port: f.port(), From: "no-reply@dticket.local"})
+	require.NoError(t, err)
+	m := sample()
+	m.EventTitle = "A\r\nBcc: x@y"
+	subject, html, text, err := Render(m)
+	require.NoError(t, err)
+	_, err = s.Send(context.Background(), Message{ID: "m-3", To: "a@b.vn", Subject: subject, HTML: html, Text: text})
+	require.NoError(t, err)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	require.Len(t, f.data, 1)
+	msg, err := mail.ReadMessage(strings.NewReader(f.data[0]))
+	require.NoError(t, err)
+	require.Empty(t, msg.Header.Get("Bcc"))
+	dec, err := new(mime.WordDecoder).DecodeHeader(msg.Header.Get("Subject"))
+	require.NoError(t, err)
+	require.Equal(t, "Vé của bạn — A Bcc: x@y", dec)
+}
+
+// Permanent: header injection, an unparsable recipient, a 5xx SMTP reply. A 4xx or a dial error is not.
+func TestPermanentErrors(t *testing.T) {
+	f := startFakeSMTP(t)
+	s, err := NewSMTPSender(SMTPConfig{Host: "127.0.0.1", Port: f.port(), From: "no-reply@dticket.local"})
+	require.NoError(t, err)
+	_, err = s.Send(context.Background(), Message{ID: "x", To: "a@b.vn", Subject: "s\r\nBcc: e@x.vn"})
+	require.True(t, IsPermanent(err))
+	_, err = s.Send(context.Background(), Message{ID: "x", To: "not an address", Subject: "s"})
+	require.True(t, IsPermanent(err), "%v", err)
+	_, err = s.Send(context.Background(), Message{ID: "x", To: "reject@b.vn", Subject: "s"})
+	require.ErrorContains(t, err, "550")
+	require.True(t, IsPermanent(err), "%v", err)
+	_, err = s.Send(context.Background(), Message{ID: "x", To: "busy@b.vn", Subject: "s"})
+	require.ErrorContains(t, err, "451")
+	require.False(t, IsPermanent(err), "%v", err)
+	require.False(t, IsPermanent(errors.New("smtp dial: connection refused")))
 }

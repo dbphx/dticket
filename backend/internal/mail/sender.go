@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/mail"
 	"net/smtp"
+	"net/textproto"
 	"strconv"
 	"strings"
 	"time"
@@ -38,7 +39,36 @@ type Sender interface {
 }
 
 // ErrHeaderInjection: an address or the subject carries CR / LF (refused at send time, defence in depth).
+// Permanent.
 var ErrHeaderInjection = errors.New("mail: CR / LF in a header value")
+
+type permanentError struct{ err error }
+
+func (p permanentError) Error() string { return p.err.Error() }
+func (p permanentError) Unwrap() error { return p.err }
+
+// Permanent marks err as one a retry cannot fix (the message is FAILED at once).
+func Permanent(err error) error {
+	if err == nil {
+		return nil
+	}
+	return permanentError{err}
+}
+
+// IsPermanent: err was marked Permanent, is ErrHeaderInjection, or is a 5xx SMTP reply.
+func IsPermanent(err error) bool {
+	var p permanentError
+	var tp *textproto.Error
+	switch {
+	case err == nil:
+		return false
+	case errors.As(err, &p), errors.Is(err, ErrHeaderInjection):
+		return true
+	case errors.As(err, &tp):
+		return tp.Code >= 500 && tp.Code < 600
+	}
+	return false
+}
 
 func hasCRLF(s ...string) bool {
 	for _, v := range s {
@@ -115,7 +145,7 @@ func (s *SMTPSender) Send(ctx context.Context, m Message) (Delivery, error) {
 	}
 	to, err := mail.ParseAddress(m.To)
 	if err != nil {
-		return "", fmt.Errorf("mail: recipient %q: %w", m.To, err)
+		return "", Permanent(fmt.Errorf("mail: recipient %q: %w", m.To, err))
 	}
 	body, err := s.build(m, to)
 	if err != nil {

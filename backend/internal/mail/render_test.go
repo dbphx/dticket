@@ -53,3 +53,24 @@ func TestRenderEscapesHTML(t *testing.T) {
 	require.Contains(t, text, `<script>alert(1)</script>`, "the text part is plain text")
 	require.Equal(t, `Vé của bạn — <script>alert(1)</script> & "x"`, subject)
 }
+
+// An event title may hold a line break (platform.ValidText): the subject and the single-line fields of the
+// text part are flattened to one line, so the mail still goes out.
+func TestRenderFlattensLineBreaks(t *testing.T) {
+	m := sample()
+	m.EventTitle = "A\r\nBcc: x@y"
+	m.ShowName = "Suất\ttối\u0085muộn"
+	m.VenueName = "Nhà hát\nLớn \x1b[0m"
+	m.Tickets[0].TypeName = "Ghế\r\nVIP"
+	subject, _, text, err := Render(m)
+	require.NoError(t, err)
+	require.Equal(t, "Vé của bạn — A Bcc: x@y", subject)
+	require.Equal(t, "Vé của bạn — A Bcc: x@y", Subject(m))
+	require.Contains(t, text, "Vé của bạn — A Bcc: x@y\n")
+	require.Contains(t, text, "Suất tối muộn\n")
+	require.Contains(t, text, "Địa điểm: Nhà hát Lớn [0m, Hà Nội\n")
+	require.Contains(t, text, "- Ghế VIP · Ghế A-1")
+	require.NotContains(t, text, "\r")
+	require.NotContains(t, text, "\x1b")
+	require.Equal(t, "a b c", OneLine(" a\r\n\tb \u0007c "))
+}
