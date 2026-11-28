@@ -90,7 +90,7 @@ Spec: `06-waiting-room.md`.
   - `GET /v1/events/{slug}`: slug cũ trả `301` với `Location` và body `{code:"EVENT_MOVED", slug}`.
   - `GET /v1/shows/{id}/seats`: đọc bản chụp `show_section` và `show.seatmap_view_box`.
 - **Số vé còn lại:** cộng số ở `ticket_type` với số ở các bucket.
-- **`LockForSale(ctx, tx, showID) (SaleState, error)`:** khoá event rồi show `FOR SHARE`. Là bước đầu của mọi tx giữ chỗ, thanh toán, huỷ, hết hạn. `SaleState.Closed()` cho biết suất hoặc sự kiện đã huỷ.
+- **`LockForSale(ctx, tx, showID) (SaleState, error)`:** khoá event rồi show `FOR SHARE`. Là bước đầu của mọi tx giữ chỗ, thanh toán, huỷ, hết hạn. `SaleState.Closed()` cho biết suất hoặc sự kiện đã huỷ; `SaleState.Stopped` (từ `event.sale_stopped_at`) cho biết admin đã ngừng bán. Stopped làm `LockForSale` trả `ErrSalesClosed` (đơn mới bị `409 SALES_CLOSED {reason:"STOPPED"}`), nhưng `Closed()` vẫn false nên thanh toán, huỷ và hoàn tiền của đơn có sẵn không bị chặn.
 
 ### `catalogadmin` (chỉ trên listener :8081)
 - **Phạm vi:** CRUD sự kiện, suất, loại vé; vòng đời publish, start-sale, cancel; audit trước và sau.
@@ -120,6 +120,8 @@ Spec: `06-waiting-room.md`.
   - Backoffice: dropdown địa điểm ghi rõ "sơ đồ N ghế, K khu" hoặc "không sơ đồ (vé đứng)", có xem trước sơ đồ, và tự tạo ghế khi thêm suất. Gán loại vé bằng cách tick các khu.
 - **Slug** (`slug.go`): đổi được trừ khi CANCELLED hoặc ENDED. Slug cũ vào `event_slug_history`. Có advisory xact lock theo hashtext, xếp theo giá trị hash. Trùng thì `SLUG_TAKEN`.
 - **Cover:** route media `presign`, `complete`, `get`. Publish bắt buộc có cover READY (`COVER_REQUIRED`).
+- **Ngừng bán:** `POST /v1/admin/events/{id}/stop-sale` (`ON_SALE → SOLD_OUT` cộng `sale_stopped_at`) và `/resume-sale` (ngược lại; `SOLD_OUT` không có cờ thì `409 INVALID_STATE_TRANSITION`). Audit `CATALOG_EVENT_STOP_SALE` / `CATALOG_EVENT_RESUME_SALE`. Public: `SOLD_OUT`, `onSale=false`.
+- **Email vé** (`emails.go`): `GET /v1/admin/emails` (lọc, phân trang), `GET /v1/admin/emails/{id}` (kèm html, text), `POST /v1/admin/emails/{id}/resend` (đơn phải đang `PAID`, nếu không `409`; gọi `mail.EnqueueResend` với dedupe key mới). Route nằm trong `catalogadmin`, không có package `admin` riêng.
 - **Cờ bot:** `GET /v1/admin/risk-flags`, `POST …/{id}/dismiss|action`.
 - **Khoá:** đường admin khoá event, show FOR UPDATE với `lock_timeout 5s`; quá hạn thì `503 ADMIN_BUSY_RETRY` kèm `Retry-After: 2`.
 
@@ -174,18 +176,33 @@ Spec: `06-waiting-room.md`.
 
 ### `payments`
 - **Provider:** `Provider` (VNPay HMAC-SHA512, MoMo HMAC-SHA256, Mock HMAC chỉ ở dev).
-- **Route:** `POST /v1/me/orders/{id}/payments`, `GET|POST /v1/payments/{provider}/ipn`, `GET …/return`, `GET /v1/payments/mock/pay`.
+- **Route:** `POST /v1/me/orders/{id}/payments` (nhận `buyerEmail` tuỳ chọn: ASCII in được, ≤ 254, lưu vào `orders.buyer_email` trong tx tạo attempt, nằm trong hash idempotency), `GET|POST /v1/payments/{provider}/ipn`, `GET …/return`, `GET /v1/payments/mock/pay`.
 - **`Apply(ctx, VerifiedResult)`:** con đường duy nhất làm đổi trạng thái thanh toán.
 - **Worker:** `payment.query`, `refund.execute`. Tác vụ `payments.reconcile`, `inventory.invariants`.
 - **Hàm khác:** `MaskCard` (giữ tối đa 6 số đầu và 4 số cuối), `CheckMoneyInvariants`.
 - **Bất biến:**
   - SUCCEEDED và AMOUNT_MISMATCH là trạng thái cuối.
-  - `order.paid` chỉ ghi qua transition có điều kiện.
+  - `order.paid` chỉ ghi qua transition có điều kiện; cùng tx đó enqueue `tickets.issue`.
   - `refund_auto_uq` cộng `ON CONFLICT` đảm bảo hoàn tiền tự động chỉ một lần cho mỗi cặp (attempt, kind).
   - So chữ ký constant-time, kiểm số tiền, ref và merchant.
   - Mỗi callback được log vào `payment_callback_log` trước khi verify.
   - Lượt thanh toán EXPIRED vẫn được hỏi lại cổng.
 - **Bảng:** `payment_attempt`, `payment_callback_log`, `payment_incident`, `payment_method_config`, `refund`, `refund_item`, `refund_batch`.
+
+### `tickets`
+- **Job:** `tickets.issue` (lease 60 s, batch 4), enqueue bởi `payments.markPaid` trong cùng tx với `PAID` (dedupe `tickets.issue:{orderId}`).
+- **`HandleIssue`:** một tx; `LockOrder`, đơn không `PAID` thì không làm gì. Chèn một `ticket` cho mỗi `order_item` ACTIVE (`ON CONFLICT DO NOTHING`); mã trùng thì thử lại tối đa 8 lần. Nếu đơn có `buyer_email` hợp lệ (kiểm lại bằng `orders.NormalizeBuyerEmail`): render mail, chèn `email_message` `ON CONFLICT (order_id) DO NOTHING`, và chỉ khi chèn được mới enqueue `email.send`. Chạy lại hay chạy song song vẫn một bộ vé và một mail.
+- **`NewCode`:** 10 ký tự Crockford base32 từ `crypto/rand`, không thiên lệch.
+- **Chưa có:** QR, PDF, chuyển đơn sang `FULFILLED`, thu hồi vé khi hoàn tiền. Soát vé sau này phải kiểm tra đơn còn `PAID`/`FULFILLED`.
+- **Bảng:** `ticket`.
+
+### `mail`
+- **Job:** `email.send` (lease 60 s, batch 4).
+- **`Sender`:** `LogSender` (khi không đặt `SMTP_HOST`: trạng thái `LOGGED`, log có to, subject, message id, **không** có thân thư) và `SMTPSender` (`net/smtp`: dial 10 s, I/O 30 s hoặc deadline của ctx nếu sớm hơn; STARTTLS nếu server có; PLAIN auth chỉ khi có `SMTP_USER`; thư multipart text + html base64, subject mã hoá Q).
+- **`HandleSend`:** dòng không còn `QUEUED` thì xong. Thành công → `SENT`/`LOGGED` + `sent_at`. Lỗi tạm thời (dial, SMTP 4xx, quá deadline lease) → `attempts+1`, `last_error` (cắt 500 byte), `ErrRetryAt` với `jobs.Backoff` 2/4/8/16 s; lần thứ 5 → `FAILED`. Lỗi vĩnh viễn (`mail.Permanent`: SMTP 5xx, địa chỉ nhận không parse được, CR/LF trong header) → `FAILED` ngay, không thử lại. Chỉ `context.Canceled` (tắt runner) để nguyên dòng. Đơn không bị đụng tới khi mail lỗi.
+- **Giao ít nhất một lần:** không giữ khoá dòng trong lúc gửi; nếu tiến trình chết sau khi SMTP nhận thư mà trước khi ghi `SENT` thì mail có thể gửi hai lần.
+- **Nội dung:** tiếng Việt, kèm tên sự kiện, suất, giờ (ICT), địa điểm, từng vé (loại, ghế/khu, mã), mã đơn, tổng tiền. `OneLine` gộp mọi xuống dòng trong tiêu đề và các trường một dòng.
+- **Bảng:** `email_message`.
 
 ### `risk`
 - **Trách nhiệm:** luật gắn cờ bot ở checkout (`rules.go`: các hàm thuần và bảng điểm), lưu cờ, tính điểm, chặn.

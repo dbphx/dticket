@@ -29,6 +29,8 @@ Các quy tắc đi kèm:
 
 Thứ tự middleware. Mọi bước trước guard đều rẻ và **không tốn lượt giữ chỗ**:
 
+**Ngừng bán:** `LockForSale` thấy `sale_stopped_at` thì trả `409 SALES_CLOSED {reason:"STOPPED"}` ở bước giữ chỗ. Chỉ đơn mới bị chặn: attempt, `Apply`, huỷ và hoàn tiền của đơn có sẵn không đọc cờ này, nên đơn `PENDING_PAYMENT` vẫn trả tiền được.
+
 1. `BuyerAuth`: trả 401, hoặc 403 `ACCOUNT_BLOCKED`.
 2. Rate limit `order.create` 10/phút: trả 429.
 3. Kiểm claim `phone_verified` trong JWT, không đọc DB: trả 403 `PHONE_NOT_VERIFIED`.
@@ -66,12 +68,13 @@ Các trường hợp đặc biệt:
 
 ## 2. Tạo lượt thanh toán
 
-`POST /v1/me/orders/{id}/payments {method}`, có Idempotency-Key. Mã: `payments/attempt.go`.
+`POST /v1/me/orders/{id}/payments {method, buyerEmail?}`, có Idempotency-Key. Mã: `payments/attempt.go`. `buyerEmail` (ASCII in được, ≤ 254) được kiểm trước khi vào tx và nằm trong hash idempotency.
 
 - **Id:** `attemptId = UUIDv5(orderId|key)`, `provider_ref = base32(attemptId)[:20]`.
 - **Tx:** khoá orders, rồi kiểm:
   - đơn phải ở `PENDING_PAYMENT`, nếu không thì `ORDER_NOT_PENDING`;
   - `now() < hold.expires_at − 30s`, nếu không thì `HOLD_ABOUT_TO_EXPIRE`;
+  - nếu có `buyerEmail`: `UPDATE orders SET buyer_email` (chỉ khi đơn còn `PENDING_PAYMENT`); không gửi thì giữ giá trị cũ;
   - đã có lượt PENDING cùng phương thức thì trả lại `payUrl` cũ (và đặt lại giá của đơn theo lượt đó);
   - `PriceOrder(method)` theo `payment_method_config`;
   - `INSERT payment_attempt … ON CONFLICT (id) DO NOTHING`;
@@ -100,6 +103,15 @@ thành công:
   CANCELLED               → refund LATE_PAYMENT
   PAID bằng lượt khác     → refund DUPLICATE_PAYMENT
 ```
+
+**Sau `PAID` (vé và mail):** `markPaid` enqueue `tickets.issue` trong cùng tx.
+```
+tickets.issue → (tx, đơn PAID) INSERT ticket cho mỗi order_item ACTIVE
+              → nếu có buyer_email: INSERT email_message (UNIQUE order_id) + enqueue email.send
+email.send    → Sender (SMTP hoặc log) → SENT | LOGGED
+                lỗi tạm: retry 2/4/8/16 s, lần 5 → FAILED; lỗi vĩnh viễn → FAILED ngay
+```
+Backoffice "Email đã gửi" xem và gửi lại (mục `catalogadmin`).
 
 Mỗi refund tự động đều có `ON CONFLICT` với `refund_auto_uq` và enqueue `refund.execute` (dedupe `refund:<id>`).
 

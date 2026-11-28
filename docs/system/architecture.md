@@ -62,7 +62,7 @@ Admin chỉ mở trên loopback từ commit 812f46d. Buyer edge không đặt CS
 
 | Binary | File | Nội dung |
 |---|---|---|
-| `cmd/api` | `backend/cmd/api/main.go` | Đọc config (`internal/api/config.go`). Mở 3 pool PG: request (`PG_MAX_CONNS`, 10), worker (`WORKER_PG_MAX_CONNS`, 8), risk (`RISK_PG_MAX_CONNS`, 2). Mở các Redis client (guard, identity, rate limit). Mount module HTTP: identity, catalog, catalogadmin (backoffice), orders, payments, guard, wr/admin hook. Chạy `jobs.Runner` cùng tiến trình (xem [operations.md](operations.md#job-và-tác-vụ-định-kỳ)). |
+| `cmd/api` | `backend/cmd/api/main.go` | Đọc config (`internal/api/config.go`). Mở 3 pool PG: request (`PG_MAX_CONNS`, 10), worker (`WORKER_PG_MAX_CONNS`, 8), risk (`RISK_PG_MAX_CONNS`, 2). Mở các Redis client (guard, identity, rate limit). Mount module HTTP: identity, catalog, catalogadmin (backoffice), orders, payments, guard, wr/admin hook. Đăng ký job `tickets.issue` và `email.send` (module `tickets`, `mail`). Chạy `jobs.Runner` cùng tiến trình (xem [operations.md](operations.md#job-và-tác-vụ-định-kỳ)). |
 | `cmd/queue` | `backend/cmd/queue/main.go` | `WR_ROLE=http`: API công khai `/wr/v1` (join, redeem, status, me, JWKS), route admin và internal, cấp admission JWT (Ed25519, có claim `iatMs`). `WR_ROLE=controller`: vòng tick do leader điều khiển (`wr/controller`). |
 | `cmd/migrate` | `backend/cmd/migrate` | goose up (`backend/migrations`); `-seed` chạy `migrations/seed/*.sql` (chỉ dev). |
 | `cmd/keys` | `backend/cmd/keys` | sinh khoá dev ra `-out`. |
@@ -90,4 +90,5 @@ Các việc của queue-controller (`backend/internal/wr/controller/`):
 - **VNPay, MoMo:** tạo giao dịch, querydr/query, hoàn tiền. IPN và return đi vào buyer edge ở `/v1/payments/{provider}/ipn|return`. Mỗi lần gọi cổng có timeout tối đa 10 s.
 - **Mock:** cổng giả, chỉ bật ở dev/test (`PAYMENT_METHODS` chứa `MOCK`). Có trang `/v1/payments/mock/pay`.
 - **Cloudflare Turnstile:** kiểm tra khi vào hàng chờ (queue-http) và khi tạo đơn (api, action `checkout`). siteverify có timeout 2 s.
+- **SMTP:** mail vé (`email.send`) đi qua `SMTP_HOST`; chưa đặt thì chỉ ghi log (`LOGGED`). Chưa chọn nhà cung cấp, chưa có bounce hay complaint.
 - **SMS/email OTP:** `OTP_MODE=log` ở dev. Adapter thật chưa xác minh trong tài liệu này.

@@ -217,6 +217,10 @@ DRAFT ──publish──► PUBLISHED ──(now ≥ sale_opens_at, cron 15s / 
 | CANCELLED | Có, nhãn "Đã huỷ" | Không | Không; phát `catalog.event.cancelled` → 02 hoàn tiền, 03 VOID vé |
 
 - `SOLD_OUT` **tính lại** (không phải trạng thái cuối): job `catalog.recompute-sellout` (BullMQ, `jobId = sellout:{eventId}`, delay 2s, gộp trùng) chạy sau mỗi `inventory.hold.*`; điều kiện: mọi ticket_type ACTIVE trong cửa sổ bán của mọi show SCHEDULED có `available = 0`.
+- **Ngừng bán thủ công (GO-API-59, bản Go):** `event.sale_stopped_at` (migration 00013) phân biệt "admin ngừng bán" với hết chỗ tự nhiên.
+  - `POST /v1/admin/events/{id}/stop-sale`: `ON_SALE → SOLD_OUT` và đặt `sale_stopped_at = now()`. `POST .../resume-sale`: `SOLD_OUT` có cờ → `ON_SALE`, xoá cờ. Sai trạng thái, hoặc `SOLD_OUT` không có cờ → `409 INVALID_STATE_TRANSITION`. Audit `CATALOG_EVENT_STOP_SALE` / `CATALOG_EVENT_RESUME_SALE` `{from,to}`.
+  - Khi đang ngừng: tạo đơn mới trả `409 SALES_CLOSED {reason:"STOPPED"}`; catalog công khai báo `SOLD_OUT`, `ticketTypes[].onSale=false`. Đơn `PENDING_PAYMENT` có từ trước **vẫn thanh toán được** (thanh toán, huỷ, hoàn tiền không đọc cờ này).
+  - Mở lại không đổi tồn kho: chỗ vẫn như lúc ngừng.
 - Điều kiện `publish`: có ≥1 show SCHEDULED, ≥1 ticket_type, có cover, `sale_opens_at` không null; show có ghế đã materialize (§2.3) và mọi `show_seat` (trừ blocked) có `ticket_type_id`.
 - Show: `SCHEDULED → CANCELLED` (admin) hoặc `→ ENDED` (cron khi `now > ends_at`). Huỷ 1 show không huỷ event trừ khi là show cuối cùng còn lại.
 - Đổi lịch show (`starts_at/ends_at` thay đổi) cho phép ở mọi trạng thái trừ ENDED/CANCELLED; ghi `rescheduled_from`, phát `catalog.show.rescheduled`. Không được đổi `venue_id` khi đã có `show_seat` (xem §7).

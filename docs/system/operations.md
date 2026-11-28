@@ -43,6 +43,18 @@ Mỗi task api mở tối đa 10 + 8 + 2 = **20 kết nối PG**. Khi đặt `ma
 
 Phí giao dịch nằm trong bảng `payment_method_config`, không lấy từ env.
 
+### api: email vé
+| Biến | Mặc định | Ghi chú |
+|---|---|---|
+| `SMTP_HOST` | trống | trống thì dùng `LogSender`: không gửi thật, mail được giữ ở `LOGGED`, api log cảnh báo khi khởi động |
+| `SMTP_PORT` | 587 | 1–65535; STARTTLS nếu server hỗ trợ |
+| `SMTP_USER`, `SMTP_PASSWORD` | trống | PLAIN auth chỉ khi có `SMTP_USER` |
+| `SMTP_FROM` | `DTicket <no-reply@dticket.local>` | phải parse được, không có CR/LF |
+
+Nguồn: `api/config.go`, khối chú thích trong `.env.example`; compose truyền `${SMTP_*:-}` vào api, không có container mail.
+
+**Đọc mail ở dev (`LOGGED`):** không có hộp thư. Xem trong backoffice mục "Email đã gửi" (`#/emails`, kèm nội dung html và text), hoặc `SELECT to_addr, subject, status, attempts, last_error FROM email_message ORDER BY created_at DESC;` hoặc `GET /v1/admin/emails/{id}` (header `X-Dev-Staff` khi `STAFF_AUTH_MODE=mock`). Log chỉ có to, subject và message id. Mail `FAILED` gửi lại bằng nút "Gửi lại" (chỉ đơn `PAID`).
+
 ### api: chống bot
 | Biến | Mặc định | Ghi chú |
 |---|---|---|
@@ -76,6 +88,8 @@ Tất cả chạy trong tiến trình api, trên pool worker.
 | `hold.expire` | job | 30 s / 8 | hết hạn + 2 s | `orders/expire.go:46` |
 | `payment.query` | job | 60 s / 8 | +2m, +5m, +15m, +60m | `payments/query.go:40` |
 | `refund.execute` | job | 60 s / 4 | khi có refund | `payments/query.go:41` |
+| `tickets.issue` | job | 60 s / 4 | khi đơn `PAID` (cùng tx) | `tickets/issue.go:50` |
+| `email.send` | job | 60 s / 4 | sau `tickets.issue`; thử lại +2/4/8/16 s, tối đa 5 lần | `mail/service.go:58` |
 | `media.process` | job | 2 phút / 1 | sau complete | `media/media.go:90` |
 | `inventory.sweeper` | định kỳ | – | 30 s | `orders/expire.go:47` |
 | `orders.cancel` | định kỳ | – | 5 s | `orders/expire.go:51` |
@@ -87,6 +101,7 @@ Tất cả chạy trong tiến trình api, trên pool worker.
 
 Ghi chú:
 - **Tác vụ định kỳ:** lease bằng `max(period, 2 phút)` trừ khi dùng `EveryMax`. Hết lease thì context của tác vụ bị huỷ. Với N instance, một tác vụ có thể chạy tối đa N lần mỗi chu kỳ, nên hàm phải idempotent.
+- **`email.send`:** giao ít nhất một lần (chết giữa lúc SMTP nhận và lúc ghi `SENT` thì có thể gửi hai lần). Lỗi vĩnh viễn (5xx, địa chỉ hỏng) thành `FAILED` ngay. Mail `FAILED` không tự gửi lại, phải bấm "Gửi lại" ở backoffice.
 - **Job hết lượt thử:** job chạy quá `max_attempts` bị đánh dấu xong kèm `last_error`. Job làm sập tiến trình nhiều lần thì bị đánh dấu "max attempts exceeded (crashed)".
 
 ## Cảnh báo
@@ -107,7 +122,7 @@ Trước khi bật thanh toán thật:
 2. **Allowlist IP** của cổng, hoặc `limit_req` của nginx, trên `/v1/payments/`. IPN và return hiện không giới hạn tần suất ở edge.
 3. **Rule cảnh báo** cho `alert=P1` (hoặc thêm endpoint `/metrics`).
 4. **`CHECKOUT_TURNSTILE=enforce`** chỉ sau khi web mới đã deploy. Phải build web với `VITE_TURNSTILE_SITE_KEY`, nếu không mọi đơn sẽ bị 403.
-5. **Cấu hình prod:** `PAYMENT_PUBLIC_BASE_URL` dùng https; khoá identity thật; `STAFF_AUTH_MODE` thật (RBAC chưa có); `S3_*` trỏ AWS S3 kèm CloudFront OAC, thay cho nginx CDN của dev. Với hai bucket: bucket media chỉ cho CloudFront đọc (OAC), bucket upload private hoàn toàn; đặt `S3_UPLOAD_BUCKET`; **CORS trên bucket upload** cho origin backoffice (method `PUT`, header `*`, expose `ETag`), vì ở dev việc này do `s3-init` làm (PutBucketCors) còn prod phải tự đặt; cân nhắc lifecycle rule trên bucket upload làm lớp dự phòng cho upload thô không xoá được; chính sách đọc ẩn danh của dev (`infra/s3/s3.json`) không áp dụng ở prod.
+5. **Cấu hình prod:** `SMTP_HOST` (và `SMTP_USER`/`SMTP_PASSWORD`/`SMTP_FROM` thật), nếu không mọi mail vé chỉ ở `LOGGED` và khách không nhận được vé; `PAYMENT_PUBLIC_BASE_URL` dùng https; khoá identity thật; `STAFF_AUTH_MODE` thật (RBAC chưa có); `S3_*` trỏ AWS S3 kèm CloudFront OAC, thay cho nginx CDN của dev. Với hai bucket: bucket media chỉ cho CloudFront đọc (OAC), bucket upload private hoàn toàn; đặt `S3_UPLOAD_BUCKET`; **CORS trên bucket upload** cho origin backoffice (method `PUT`, header `*`, expose `ETag`), vì ở dev việc này do `s3-init` làm (PutBucketCors) còn prod phải tự đặt; cân nhắc lifecycle rule trên bucket upload làm lớp dự phòng cho upload thô không xoá được; chính sách đọc ẩn danh của dev (`infra/s3/s3.json`) không áp dụng ở prod.
 6. **Index:** nếu chạy trên một DB lớn đã có dữ liệu thì cân nhắc tạo index bằng `CREATE INDEX CONCURRENTLY` (`00009` hiện không dùng CONCURRENTLY).
 
 ## Runbook

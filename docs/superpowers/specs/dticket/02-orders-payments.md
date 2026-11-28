@@ -510,6 +510,11 @@ apply(r):
 Bảo đảm:
 - Khoá `orders FOR UPDATE` tuần tự hoá IPN, polling, đối soát, hết hạn, huỷ của **cùng đơn**.
 - `SUCCEEDED` không bao giờ bị ghi đè ⇒ IPN trùng = no-op; outbox `order.paid` chỉ được insert trong nhánh `transition → PAID` (chuyển trạng thái có điều kiện `WHERE status=...` nên không thể chạy 2 lần).
+- **Bản Go (GO-API-60/61):** `markPaid` enqueue job `tickets.issue` (dedupe `tickets.issue:{orderId}`) **trong cùng tx** với `PAID` và outbox `order.paid`; không có consumer outbox cho việc này. Job phát vé rồi gửi mail, xem `03-tickets-checkin.md` §2.3.
+- **`buyerEmail` khi thanh toán (GO-API-60, bản Go):** body của `POST /v1/me/orders/{id}/payments` nhận thêm `buyerEmail` tuỳ chọn.
+  - Hợp lệ: chỉ ký tự ASCII in được (0x21–0x7e), một `@`, tối đa 254 ký tự, phần local ≤ 64, miền có dấu chấm, không chứa `<>,;"()\`. Sai → `400 VALIDATION_FAILED` (`details.field = "buyerEmail"`).
+  - Lưu vào `orders.buyer_email` trong tx tạo attempt (chỉ khi đơn `PENDING_PAYMENT`); không gửi thì giữ giá trị cũ (mặc định là email tài khoản lúc tạo đơn). `GET /v1/me/orders/{id}` trả `buyerEmail`.
+  - `buyerEmail` nằm trong hash của `Idempotency-Key`: cùng key khác email → `IDEMPOTENCY_KEY_REUSED`.
 - Consumer outbox vẫn phải idempotent (giao ít nhất một lần): `tickets` dedupe theo `order_id`.
 
 ### 4.2 Bảng tình huống

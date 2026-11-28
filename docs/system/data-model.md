@@ -16,6 +16,9 @@ Migration nằm trong `backend/migrations/`. Đây là migration goose; phần `
 | `00008_risk.sql` | `risk_flag` (index `risk_flag_score`), `risk_checkout_event` (index theo IP, theo thiết bị), `pa_payer_fingerprint` |
 | `00009_payment_awaiting_result.sql` | index `pa_awaiting_result`, cho các lượt thanh toán còn chờ kết quả từ cổng (gồm cả EXPIRED) |
 | `00010_payment_pending_code.sql` | `payment_attempt.pending_code`: mã cổng trả về lần "đang xử lý" gần nhất, dùng cho R2 |
+| `00011_wr_session_event.sql`, `00012_zones.sql` | phiên phòng chờ theo sự kiện (`eventId`); khu `zone` trên sơ đồ |
+| `00013_stop_sale_email.sql` | `event.sale_stopped_at`; bảng `ticket`, `email_message` (xem dưới) |
+| `00014_email_one_per_order.sql` | thay index `email_message_order_idx` bằng unique `email_message_order_uq (order_id)`: mỗi đơn một mail |
 
 Đổi kho S3 sang SeaweedFS không thêm migration. Lưu ý: ràng buộc CHECK `MEDIA_ABANDONED` được sửa trực tiếp trong `00007`, nên volume dev cũ cần `docker compose down -v`.
 
@@ -43,6 +46,11 @@ Migration nằm trong `backend/migrations/`. Đây là migration goose; phần `
 - `refund`, `refund_item`, `refund_batch`. Có enum `refund_kind`, `refund_status`, `refund_method`.
 - **`refund_auto_uq`:** unique `(payment_attempt_id, kind)` cho các kind LATE_PAYMENT, DUPLICATE_PAYMENT, SALE_CANCELLED, AMOUNT_MISMATCH, với điều kiện `status <> 'REJECTED'`.
 
+**Ngừng bán, vé và mail (00013, 00014)**
+- `event.sale_stopped_at timestamptz NULL`: khác NULL khi admin ngừng bán (event `SOLD_OUT` do ngừng, không phải do hết chỗ). Resume xoá cột này.
+- `ticket`: `order_item_id UNIQUE` (một vé cho mỗi dòng `order_item`, mà mỗi dòng là một ghế hoặc một vé GA), `code UNIQUE` (10 ký tự Crockford base32), index theo `order_id`.
+- `email_message`: `order_id` (UNIQUE), `to_addr`, `subject`, nội dung HTML và text, `status` CHECK `QUEUED|SENT|LOGGED|FAILED`, `attempts`, `last_error`, `sent_at`. `orders.buyer_email` có từ 00005.
+
 **Hạ tầng**
 - `idempotency_key`: gồm scope, key, route, hash, trạng thái, `lease`, `locked_until`, `expires_at`.
 - `job`: theo 07 §4.4, `dedupe_key UNIQUE`, index `job_due`.
@@ -56,12 +64,13 @@ Migration nằm trong `backend/migrations/`. Đây là migration goose; phần `
 | `show_status` | SCHEDULED, CANCELLED, ENDED |
 | `hold_status` | ACTIVE, CONVERTED, RELEASED, EXPIRED |
 | `show_seat_status` | available, held, sold, blocked |
-| `order_status` | PENDING_PAYMENT, PAID, FULFILLED (chưa dùng vì chưa có module tickets), EXPIRED, CANCELLED, PARTIALLY_REFUNDED, REFUNDED |
+| `order_status` | PENDING_PAYMENT, PAID, FULFILLED (chưa dùng: module tickets giữ đơn ở PAID), EXPIRED, CANCELLED, PARTIALLY_REFUNDED, REFUNDED |
 | `attempt_status` | CREATED, PENDING, SUCCEEDED, FAILED, EXPIRED, AMOUNT_MISMATCH |
 | `payment_provider` | VNPAY, MOMO, ZALOPAY, FREE, OFFLINE, MOCK |
 | `refund_kind` | CUSTOMER, EVENT_CANCELLED, LATE_PAYMENT, DUPLICATE_PAYMENT, AMOUNT_MISMATCH, SALE_CANCELLED |
 | `refund_status` | REQUESTED, APPROVED, PROCESSING, SUCCEEDED, FAILED, MANUAL_REQUIRED, REJECTED |
 | `media_asset.status` | PENDING, READY, FAILED (lỗi: MEDIA_INVALID, MEDIA_TOO_LARGE, MEDIA_TYPE, MEDIA_ABANDONED) |
+| `email_message.status` | QUEUED, SENT, LOGGED (không có SMTP, chỉ ghi log), FAILED |
 | `risk_flag.status` | OPEN, DISMISSED, ACTIONED |
 
 ## Ba lớp chống bán vượt

@@ -164,6 +164,8 @@ UX:
 - Checkbox "Tôi đồng ý với Điều khoản mua vé và Chính sách hoàn vé" (bắt buộc, không tick sẵn).
 - Nút "Thanh toán 3.000.000 ₫" → `POST` thanh toán (02) với `Idempotency-Key` (UUID sinh 1 lần cho mỗi lần bấm, giữ khi retry mạng) → `window.location.assign(redirectUrl)`. Nút bị khoá trong lúc gửi.
 - "Huỷ đơn" → xác nhận → gọi huỷ (02) để nhả chỗ sớm.
+- **Bản Go (GO-API-60):** bước đơn có ô "Email nhận vé", điền sẵn từ `buyerEmail` của đơn, nếu trống thì từ email tài khoản; không ghi đè chữ người dùng đã gõ. Kiểm tra phía client giống server (ASCII in được, ≤ 254). Body thanh toán là `{method, buyerEmail}`.
+- **Ngừng bán (GO-API-59):** khi sự kiện `SOLD_OUT`, nút mua trên trang sự kiện là "Hết vé" (khoá) và mọi loại vé có nhãn "Hết vé". Checkout báo "Sự kiện đã hết vé." (Đặt vé tắt) khi không còn loại nào đang bán; `SALES_CLOSED {reason:"STOPPED"}` hiện "Sự kiện đã ngừng bán."
 - Tải lại trang / mở lại từ link: đọc lại đơn; nếu đơn không còn `PENDING_PAYMENT` → chuyển sang trang kết quả.
 
 ```
@@ -202,6 +204,7 @@ UX:
   - poll mỗi 2 giây trong 30 giây đầu, sau đó mỗi 5 giây đến 3 phút; dừng khi trạng thái là kết thúc.
   - `PAID` / `FULFILLED` → "Thanh toán thành công", danh sách vé (nếu `PAID` chưa `FULFILLED`: "Vé đang được phát hành…", tiếp tục poll), nút "Xem vé của tôi", gửi sự kiện analytics `purchase` **một lần** (khoá theo `orderId` trong localStorage).
   - `PENDING_PAYMENT` quá 3 phút → "Chúng tôi đang chờ xác nhận từ cổng thanh toán. Bạn sẽ nhận email khi có kết quả; không cần thanh toán lại." + liên kết hỗ trợ kèm mã đơn.
+  - **Bản Go (GO-API-60):** khi `PAID` hiện "Vé sẽ được gửi tới email {buyerEmail}." (không có email thì "Bạn có thể xem vé trong đơn hàng."); không hứa chắc chắn đã gửi, vì mail là job chạy sau.
   - `CANCELLED` / thanh toán thất bại → lý do (theo §3.3), nút "Thử lại thanh toán" nếu hold còn hạn (quay về checkout), ngược lại "Chọn lại vé".
   - `EXPIRED` → "Đơn đã hết hạn giữ chỗ. Nếu bạn đã bị trừ tiền, hệ thống sẽ tự xử lý (giữ lại chỗ hoặc hoàn tiền) và thông báo qua email." (spec nền §4, thanh toán đến muộn).
 
@@ -604,6 +607,10 @@ Hiệu năng editor: canvas (Konva hoặc PixiJS) thay vì SVG để chịu 20.0
 **Phòng chờ (tab sự kiện, P2, `waiting_room.control`)** — bật/tắt theo sự kiện; giờ mở hàng chờ trước; tốc độ cho vào (người/phút, slider + ô nhập); thời hạn admission token; tạm dừng cho vào; thông điệp hiển thị cho người chờ; số liệu live (trong hàng, đã vào, đang trong checkout, tỉ lệ bỏ hàng). Mọi thay đổi có xác nhận và audit. Backend 01.
 
 **Mã giảm giá** — chiến dịch & mã (đơn lẻ hoặc sinh hàng loạt), loại giảm (%/số tiền, trần), phạm vi (sự kiện/suất/loại vé), hiệu lực, tổng lượt, lượt/khách, điều kiện tối thiểu; thống kê lượt dùng. Quy tắc nghiệp vụ ở 02 (cơ bản P1, nâng cao P3).
+
+**Bản Go, backoffice (GO-API-59/62):**
+- **Ngừng bán:** trên trang sự kiện, nút "Ngừng bán (hết vé)" (khi `ON_SALE`, có hộp xác nhận ngay trong trang) và "Mở bán lại" (khi `SOLD_OUT` do ngừng). Tab Tổng quan hiện "Đã ngừng bán lúc …".
+- **Email đã gửi** (`#/emails`, `#/emails/{id}`, mục menu "Email đã gửi", link ở Tổng quan): danh sách mail vé, gồm trạng thái `QUEUED|SENT|LOGGED|FAILED`, số lần thử, `last_error`; chi tiết một mail; nút gửi lại. API: `GET /v1/admin/emails`, `GET /v1/admin/emails/{id}`, `POST /v1/admin/emails/{id}/resend`. Gửi lại chỉ cho đơn đang đúng `PAID` (`FULFILLED`, `PARTIALLY_REFUNDED` → `409`) và tạo một job mới.
 
 **Đơn hàng** — tìm theo mã đơn, email, SĐT (khớp chính xác), mã vé; lọc theo sự kiện, suất, trạng thái, cổng, khoảng ngày. Chi tiết: lịch sử trạng thái (`order_status_history`), các `payment_attempt` (cổng, mã giao dịch cổng, kết quả, thời điểm IPN), danh sách vé (trạng thái, lần soát), khách hàng (PII che nếu thiếu `order.read_pii`), ghi chú nội bộ. Hành động: **Gửi lại vé** (email/SMS, 03), **Hoàn tiền** toàn phần/một phần (P3, 02 — form chọn vé, lý do, số tiền; tạo yêu cầu chờ duyệt), đánh dấu sự cố đối soát.
 

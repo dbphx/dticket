@@ -99,6 +99,14 @@ Consumer `tickets.on-order-paid` (chạy trong `worker`, nhận từ outbox rela
 - Ký số nằm trong transaction (tác vụ CPU, khoá trong bộ nhớ); nếu không nạp được khoá hoặc ký lỗi thì rollback cả transaction và để BullMQ retry (backoff mũ, 10 lần, tối đa ~30 phút) — **không** phát vé chưa ký.
 - SLO: p95 từ `order.paid` đến `tickets.issued` < 5 giây; email đến hộp thư < 60 giây. Cảnh báo nếu có order ở `PAID` quá 5 phút mà chưa `FULFILLED` (job đối soát mỗi phút, xem `05-platform-nfr.md`).
 
+> **Bản Go (GO-API-61), khác bản trên:** chưa có QR, PDF, `version`, outbox consumer hay `FULFILLED`.
+> - `markPaid` enqueue job `tickets.issue` (dedupe theo đơn) trong tx `PAID`. Handler giữ `LockOrder`; đơn không `PAID` thì bỏ qua. Mỗi `order_item` ACTIVE (một dòng cho mỗi ghế hoặc mỗi vé GA) có đúng một `ticket` (`order_item_id UNIQUE`, `ON CONFLICT DO NOTHING`), chạy lại không tạo thêm.
+> - Mã vé: 10 ký tự Crockford base32 từ `crypto/rand`, không có tiền tố `DT-` và không có checksum; trùng `ticket.code` thì thử lại tối đa 8 lần.
+> - Nếu đơn có `buyer_email` hợp lệ: chèn `email_message` (`UNIQUE(order_id)`, `ON CONFLICT DO NOTHING`) rồi enqueue `email.send`. Mỗi đơn đúng một mail.
+> - `email.send`: `QUEUED → SENT` (SMTP) hoặc `LOGGED` (khi không đặt `SMTP_HOST`, chỉ ghi log). Lỗi tạm thời: `attempts+1`, backoff 2/4/8/16 s, lần thứ 5 → `FAILED`. Lỗi vĩnh viễn (SMTP 5xx, địa chỉ không parse được, CR/LF trong header) → `FAILED` ngay. Tiêu đề và các trường một dòng bị làm phẳng xuống dòng. Giao **ít nhất một lần**: nếu tiến trình chết sau khi SMTP nhận nhưng trước khi đánh dấu `SENT` thì mail có thể gửi hai lần.
+> - Đơn vẫn `PAID`, không chuyển `FULFILLED`. Mail lỗi không đụng tới đơn. Backoffice xem và gửi lại: `04-frontend-apps.md` §5.3.
+> - **Soát vé phải kiểm tra đơn còn `PAID`/`FULFILLED`:** hoàn tiền chưa thu hồi (`VOID`) vé của đơn, nên `ticket` của đơn đã `REFUNDED` vẫn còn trong bảng.
+
 ### 2.4 PDF vé
 
 - Thư viện: `@react-pdf/renderer` trong worker (không cần headless Chrome). Template nằm ở `packages/ui/ticket-pdf/`, dùng chung component với email.
