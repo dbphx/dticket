@@ -1,0 +1,212 @@
+package admin
+
+// The staff switch of an event's waiting room ("Phòng chờ: Đang bật / Đang tắt"). An event is gated only by
+// its own session (queue id = the event id), so ON creates that session and OFF ends it: the same PG state
+// the admin `end` action writes, which the controller applies to Redis (endIfPgEnded). The gate has no
+// closes_at: it never ends by itself, only OFF, or the event becoming ENDED / CANCELLED, ends it.
+
+import (
+	"context"
+	"strings"
+
+	"github.com/dticket/backend/internal/wr/core"
+	"github.com/dticket/backend/internal/wr/pg"
+)
+
+// gateOnKeys are the settings ON may set; anything else is a 400 like the create schema's strict keys.
+var gateOnKeys = []string{"maxActive", "rate", "burst", "admissionTtlS"}
+
+// ReasonAdminOff is the end reason in WR_GATE_OFF's audit details.
+const ReasonAdminOff = "ADMIN_OFF"
+
+func notSellable(status string) *Error {
+	return &Error{Code: "EVENT_NOT_SELLABLE", Status: 409, Details: map[string]any{"status": status}}
+}
+
+// GateLive is the numbers the "Phòng chờ" tab shows next to the switch (zeros while nothing runs).
+type GateLive struct {
+	Waiting          int64 `json:"waiting"`
+	ActiveAdmissions int64 `json:"activeAdmissions"`
+	Carried          int64 `json:"carried"`
+	MaxActive        int64 `json:"maxActive"`
+}
+
+// GateState is GET …/events/{id}.
+type GateState struct {
+	On      bool     `json:"on"`
+	Session *Session `json:"session"`
+	Live    GateLive `json:"live"`
+}
+
+// GateOffResult is POST …/off: the session it ended (null when the gate was already off).
+type GateOffResult struct {
+	On      bool     `json:"on"`
+	Session *Session `json:"session"`
+}
+
+func gateEventID(id string) (string, error) {
+	if !IsUUID(id) {
+		return "", &Error{Code: "EVENT_NOT_FOUND", Status: 404}
+	}
+	return strings.ToLower(id), nil
+}
+
+// Gate: whether the event's waiting room is on, its session and the live numbers.
+func (s *Service) Gate(ctx context.Context, id string) (GateState, error) {
+	ev, err := gateEventID(id)
+	if err != nil {
+		return GateState{}, err
+	}
+	pctx, cancel := s.pgCtx(ctx)
+	defer cancel()
+	g, err := s.repo.GateEventRow(pctx, nil, ev)
+	if err != nil {
+		return GateState{}, err
+	}
+	if g == nil {
+		return GateState{}, &Error{Code: "EVENT_NOT_FOUND", Status: 404}
+	}
+	row, err := s.repo.LiveEventSession(pctx, nil, ev, false)
+	if err != nil {
+		return GateState{}, err
+	}
+	if row == nil {
+		return GateState{}, nil
+	}
+	sess := ToSession(row)
+	out := GateState{On: true, Session: &sess}
+	live, err := s.Live(ctx, row.ID)
+	if err != nil {
+		return GateState{}, err
+	}
+	if ls, ok := live.(LiveStats); ok {
+		out.Live = GateLive{Waiting: ls.Waiting, ActiveAdmissions: ls.ActiveAdmissions, Carried: ls.Carried, MaxActive: ls.MaxActive}
+	}
+	return out, nil
+}
+
+// GateOn switches the event's waiting room on: 200 with the live session when there is one (settings
+// untouched), else a new one with prequeue_at = now, opens_at = max(now, the event's earliest ticket-type
+// sale_starts_at), closes_at = NULL and the create defaults. Concurrent calls end in one session: the loser
+// of wrs_one_live (23505) returns the winner.
+func (s *Service) GateOn(ctx context.Context, id string, body map[string]any, staffID string) (Session, error) {
+	ev, err := gateEventID(id)
+	if err != nil {
+		return Session{}, err
+	}
+	var is issues
+	strictKeys(&is, body, gateOnKeys)
+	in := map[string]any{"opensAt": float64(0)}
+	for _, k := range gateOnKeys {
+		if v, ok := body[k]; ok {
+			in[k] = v
+		}
+	}
+	v, cis := parseCreate(in)
+	for _, m := range cis {
+		is = append(is, m)
+	}
+	if len(is) > 0 {
+		return Session{}, issuesErr(is)
+	}
+	var out *pg.SessionRow
+	err = s.tx(ctx, func(ctx context.Context, c pg.Querier) error {
+		g, err := s.repo.GateEventRow(ctx, c, ev)
+		if err != nil {
+			return err
+		}
+		if g == nil {
+			return &Error{Code: "EVENT_NOT_FOUND", Status: 404}
+		}
+		switch g.Status {
+		case "PUBLISHED", "ON_SALE", "SOLD_OUT":
+		default:
+			return notSellable(g.Status)
+		}
+		live, err := s.repo.LiveEventSession(ctx, c, ev, false)
+		if err != nil {
+			return err
+		}
+		if live != nil {
+			out = live
+			return nil
+		}
+		opens := g.Now
+		if g.FirstSaleStart != nil && g.FirstSaleStart.After(opens) {
+			opens = *g.FirstSaleStart
+		}
+		row, err := s.repo.CreateSession(ctx, pg.NewSession{
+			PrequeueAt: g.Now, OpensAt: opens, ClosesAt: nil, Rate: v.Rate, CreatedBy: staffID, QueueID: ev,
+			Burst: v.Burst.ptr(), MaxActive: v.MaxActive.ptr(), AdmissionTtlS: v.AdmissionTtlS.ptr(), EventID: &ev,
+		}, c)
+		if err != nil {
+			return err
+		}
+		out = row
+		return s.repo.Audit(ctx, staffID, "WR_GATE_ON", ev, map[string]any{
+			"sessionId": row.ID, "epoch": row.Epoch, "prequeueAt": JSDate(row.PrequeueAt), "opensAt": JSDate(row.OpensAt),
+			"rate": row.Rate, "burst": row.Burst, "maxActive": row.MaxActive, "admissionTtlS": row.AdmissionTtlS,
+		}, c)
+	})
+	if err != nil {
+		if pgCode(err) == "23505" { // a concurrent ON won wrs_one_live: it is the answer
+			row, rerr := s.liveEventSession(ctx, ev)
+			if rerr != nil {
+				return Session{}, rerr
+			}
+			if row != nil {
+				return ToSession(row), nil
+			}
+		}
+		return Session{}, err
+	}
+	return ToSession(out), nil
+}
+
+func (s *Service) liveEventSession(ctx context.Context, ev string) (*pg.SessionRow, error) {
+	ctx, cancel := s.pgCtx(ctx)
+	defer cancel()
+	return s.repo.LiveEventSession(ctx, nil, ev, false)
+}
+
+// GateOff ends the event's live session now (state ENDED; the controller ends it in Redis): queued buyers
+// are no longer gated, admitted ones keep their admission. Already off → 200 with no session.
+func (s *Service) GateOff(ctx context.Context, id, staffID string) (GateOffResult, error) {
+	ev, err := gateEventID(id)
+	if err != nil {
+		return GateOffResult{}, err
+	}
+	var out *pg.SessionRow
+	err = s.tx(ctx, func(ctx context.Context, c pg.Querier) error {
+		g, err := s.repo.GateEventRow(ctx, c, ev)
+		if err != nil {
+			return err
+		}
+		if g == nil {
+			return &Error{Code: "EVENT_NOT_FOUND", Status: 404}
+		}
+		cur, err := s.repo.LiveEventSession(ctx, c, ev, true)
+		if err != nil || cur == nil {
+			return err
+		}
+		q := s.queued(ctx, cur)
+		row, err := s.repo.ApplyAdminTransition(ctx, c, pg.AdminTransition{ID: cur.ID, To: string(core.SessionEnded), At: g.Now})
+		if err != nil {
+			return err
+		}
+		out = row
+		s.log.Info("gate off", "eventId", ev, "sessionId", cur.ID, "from", cur.State, "staffId", staffID)
+		return s.repo.Audit(ctx, staffID, "WR_GATE_OFF", ev, map[string]any{
+			"sessionId": cur.ID, "from": cur.State, "to": core.SessionEnded, "reason": ReasonAdminOff,
+			"waiting": q.Waiting, "pre": q.Pre, "unknown": q.Unknown,
+		}, c)
+	})
+	if err != nil {
+		return GateOffResult{}, err
+	}
+	if out == nil {
+		return GateOffResult{}, nil
+	}
+	sess := ToSession(out)
+	return GateOffResult{Session: &sess}, nil
+}

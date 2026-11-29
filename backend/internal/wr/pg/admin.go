@@ -321,3 +321,67 @@ func (r *Repo) UnlockCustomer(ctx context.Context, c Querier, customerID string)
 	}
 	return restore, true, nil
 }
+
+// ---- event gate (the staff switch of an event's waiting room)
+
+// GateEvent is what the gate switch reads of an event.
+type GateEvent struct {
+	Status string
+	// FirstSaleStart is the earliest sale_starts_at of the event's non-cancelled shows' ticket types (nil: none).
+	FirstSaleStart *time.Time
+	// Now is the database clock: prequeue_at = Now is live for ResolveQueue's `prequeue_at <= now()` at once.
+	Now time.Time
+}
+
+// GateEventRow reads the event under a share lock (a concurrent cancel, which holds the row FOR UPDATE, is
+// waited for, and a cancel after it ends the session this transaction creates). nil: no such event.
+func (r *Repo) GateEventRow(ctx context.Context, c Querier, eventID string) (*GateEvent, error) {
+	var g GateEvent
+	err := r.q(c).QueryRow(ctx, `SELECT e.status::text, now(),
+		(SELECT min(tt.sale_starts_at) FROM ticket_type tt JOIN show s ON s.id = tt.show_id
+		  WHERE s.event_id = e.id AND s.status <> 'CANCELLED')
+		FROM event e WHERE e.id = $1 FOR SHARE OF e`, eventID).Scan(&g.Status, &g.Now, &g.FirstSaleStart)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	g.Now = g.Now.UTC()
+	if g.FirstSaleStart != nil {
+		t := g.FirstSaleStart.UTC()
+		g.FirstSaleStart = &t
+	}
+	return &g, nil
+}
+
+// LiveEventSession is the event queue's non-ENDED session (at most one: wrs_one_live), nil when none.
+// lock: SELECT … FOR UPDATE (inside c's transaction).
+func (r *Repo) LiveEventSession(ctx context.Context, c Querier, eventID string, lock bool) (*SessionRow, error) {
+	q := `SELECT ` + sessionCols + ` FROM waiting_room_session WHERE queue_id = $1 AND state <> 'ENDED'`
+	if lock {
+		q += ` FOR UPDATE`
+	}
+	return one(r.q(c).QueryRow(ctx, q, eventID), scanSession)
+}
+
+// EndEventSessions ends every non-ENDED session of the event's queue in c's transaction (the event became
+// CANCELLED / ENDED) and returns their ids. It is the same PG write as the admin end action: the controller
+// applies it to Redis on its next tick (endIfPgEnded).
+func EndEventSessions(ctx context.Context, c Querier, eventID string) ([]string, error) {
+	rows, err := c.Query(ctx, `UPDATE waiting_room_session SET state = 'ENDED', updated_at = clock_timestamp()
+		WHERE queue_id = $1 AND state <> 'ENDED' RETURNING id::text`, eventID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}

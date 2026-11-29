@@ -101,6 +101,8 @@ type Repo interface {
 	DismissFlag(ctx context.Context, c pg.Querier, flagID string) error
 	Report(ctx context.Context, sessionID string, events []string) (*pg.ReportRows, error)
 	LiveQueues(ctx context.Context) ([]string, error)
+	GateEventRow(ctx context.Context, c pg.Querier, eventID string) (*pg.GateEvent, error)
+	LiveEventSession(ctx context.Context, c pg.Querier, eventID string, lock bool) (*pg.SessionRow, error)
 }
 
 // Store is the Redis surface the admin uses (*store.Store).

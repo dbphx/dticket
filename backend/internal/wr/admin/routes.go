@@ -17,6 +17,9 @@ const BasePath = "/admin/v1/waiting-room/sessions"
 // CustomersPath is the customer-level admin routes (block).
 const CustomersPath = "/admin/v1/waiting-room/customers"
 
+// EventsPath is the per-event gate switch (gate.go): GET, POST …/on, POST …/off.
+const EventsPath = "/admin/v1/waiting-room/events"
+
 // HTTP is what the routes borrow from the http layer that mounts them (body parsing, rendering).
 type HTTP struct {
 	// ParseBody is the http role's content-type parser (Fastify's); it returns the parsed JSON value.
@@ -109,6 +112,19 @@ func Register(r chi.Router, svc *Service, h HTTP) {
 	}))
 	r.Post(BasePath+"/{id}/flags/{flagId}/dismiss", rt.write(http.StatusNoContent, func(ctx context.Context, r *http.Request, staff string, _ any) (any, error) {
 		return nil, svc.DismissFlag(ctx, chi.URLParam(r, "id"), chi.URLParam(r, "flagId"), staff)
+	}))
+	r.Get(EventsPath+"/{id}", rt.read(func(ctx context.Context, r *http.Request, _ string) (any, error) {
+		return svc.Gate(ctx, chi.URLParam(r, "id"))
+	}))
+	r.Post(EventsPath+"/{id}/on", rt.write(http.StatusOK, func(ctx context.Context, r *http.Request, staff string, raw any) (any, error) {
+		body, err := schemaInput(raw)
+		if err != nil {
+			return nil, err
+		}
+		return svc.GateOn(ctx, chi.URLParam(r, "id"), body, staff)
+	}))
+	r.Post(EventsPath+"/{id}/off", rt.write(http.StatusOK, func(ctx context.Context, r *http.Request, staff string, _ any) (any, error) {
+		return svc.GateOff(ctx, chi.URLParam(r, "id"), staff)
 	}))
 	r.Get(BasePath+"/{id}/report", rt.read(func(ctx context.Context, r *http.Request, _ string) (any, error) {
 		return svc.Report(ctx, chi.URLParam(r, "id"))

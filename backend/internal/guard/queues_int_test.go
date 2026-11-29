@@ -15,7 +15,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
+	wradmin "github.com/dticket/backend/internal/wr/admin"
 	wrpg "github.com/dticket/backend/internal/wr/pg"
+	wrstore "github.com/dticket/backend/internal/wr/store"
 )
 
 func TestQueueResolverNotOpen(t *testing.T) {
@@ -93,4 +95,43 @@ func TestQueueResolverNotOpen(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "main", tg.qid)
 	require.False(t, tg.ungated)
+}
+
+// The staff switch (GO-API-74) end to end for the guard: ON gates the event's order, OFF lets it through
+// without an admission at once (after the ≤ 1 s cache), ON again gates it again.
+func TestQueueResolverFollowsTheGateSwitch(t *testing.T) {
+	e := startEnv(t)
+	e.reset(t)
+	var cat, venue, eventID, showID string
+	require.NoError(t, e.pool.QueryRow(bg, `INSERT INTO category (name) VALUES ('Nhạc') RETURNING id::text`).Scan(&cat))
+	require.NoError(t, e.pool.QueryRow(bg, `INSERT INTO venue (name, province_code) VALUES ('Nhà hát', '79') RETURNING id::text`).Scan(&venue))
+	require.NoError(t, e.pool.QueryRow(bg, `INSERT INTO event (slug, title, category_id, organizer_name, status)
+		VALUES ('gate-switch', 'Đêm nhạc', $1, 'BTC', 'ON_SALE') RETURNING id::text`, cat).Scan(&eventID))
+	require.NoError(t, e.pool.QueryRow(bg, `INSERT INTO show (event_id, venue_id, starts_at, ends_at)
+		VALUES ($1, $2, now() + interval '30 days', now() + interval '30 days 3 hours') RETURNING id::text`, eventID, venue).Scan(&showID))
+	svc := wradmin.New(wradmin.Deps{Repo: wrpg.NewRepo(e.pool), Store: wrstore.New(e.rdb, "main")})
+
+	now := time.Now()
+	q := newQueueResolver(e.pool, "main", func() time.Time { return now }, time.Minute, time.Second)
+	q.shows.put(showID, showEvent{EventID: eventID, Slug: "gate-switch"}, now)
+	target := func() target {
+		now = now.Add(1100 * time.Millisecond) // past the 1 s cache
+		tg, err := q.target(bg, httptest.NewRequest(http.MethodPost, "/v1/me/orders", strings.NewReader(`{"showId":"`+showID+`"}`)))
+		require.NoError(t, err)
+		return tg
+	}
+	require.True(t, target().ungated, "no gate yet")
+	_, err := svc.GateOn(bg, eventID, nil, uuid.NewString())
+	require.NoError(t, err)
+	tg := target()
+	require.False(t, tg.ungated)
+	require.Equal(t, eventID, tg.qid)
+	_, err = svc.GateOff(bg, eventID, uuid.NewString())
+	require.NoError(t, err)
+	tg = target()
+	require.True(t, tg.ungated, "off: orders pass without an admission")
+	require.Equal(t, "", tg.qid)
+	_, err = svc.GateOn(bg, eventID, nil, uuid.NewString())
+	require.NoError(t, err)
+	require.Equal(t, eventID, target().qid)
 }

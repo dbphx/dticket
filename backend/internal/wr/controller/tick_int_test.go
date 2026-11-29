@@ -120,6 +120,32 @@ func TestTick(t *testing.T) {
 		require.Nil(t, live)
 	})
 
+	// An event gate (closes_at NULL) never ends by itself: not as time passes, not across a controller restart,
+	// not when Redis lost its state; only an admin / event write of PG ENDED ends it.
+	e.run(t, "closes_at NULL: the session stays ACTIVE across ticks, a controller restart and a Redis loss", func(t *testing.T) {
+		sid := e.insertSession(t, sessOver{State: "ACTIVE"})
+		e.setIssued(t, 10)
+		hn := e.makeController(t, t0+30_000)
+		require.Equal(t, core.StateActive, hn.tick(t).State)
+		hn.clock.set(t0 + 400*24*60*minute) // more than a year later
+		hn.ticks(t, 10)
+		require.Equal(t, core.StateActive, e.cfg(t).State)
+		require.Equal(t, "ACTIVE", e.pgSessionState(t, sid))
+
+		restarted := e.makeController(t, t0+400*24*60*minute)
+		restarted.ticks(t, 10)
+		require.Equal(t, core.StateActive, e.cfg(t).State)
+		require.Equal(t, "ACTIVE", e.pgSessionState(t, sid))
+
+		require.NoError(t, e.rdb.FlushDB(bg).Err()) // Redis lost everything, boot key included
+		again := e.makeController(t, t0+401*24*60*minute)
+		again.ticks(t, 10)
+		require.Equal(t, "ACTIVE", e.pgSessionState(t, sid), "PG is never ended by a restart or a Redis loss")
+		live, err := e.repo.LiveSession(bg, "main")
+		require.NoError(t, err)
+		require.NotNil(t, live)
+	})
+
 	e.run(t, "PAUSED→DRAINING at closesAt", func(t *testing.T) {
 		e.insertSession(t, sessOver{State: "PAUSED", ClosesAt: i64p(t0 + minute)})
 		hn := e.makeController(t, t0+minute)

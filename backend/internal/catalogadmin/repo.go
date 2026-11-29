@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/dticket/backend/internal/media"
+	wrpg "github.com/dticket/backend/internal/wr/pg"
 )
 
 // Repo is the admin side of the catalog tables (spec 01 §1.2–§1.3, §5.3).
@@ -413,4 +414,20 @@ func outbox(ctx context.Context, t pgx.Tx, aggregate, typ string, payload any) e
 	_, err = t.Exec(ctx, `INSERT INTO outbox (id, aggregate, type, payload) VALUES ($1,$2,$3,$4)`,
 		uuid.NewString(), aggregate, typ, string(b))
 	return err
+}
+
+// endGate ends the event's waiting-room session in the transaction that cancels (or ends) the event: the same
+// PG write as the waiting-room admin's OFF (state ENDED, which the controller applies to Redis), audited
+// WR_GATE_OFF with the reason. No session: nothing. Atomic with the status change, so no retry is needed.
+func endGate(ctx context.Context, t pgx.Tx, actor, eventID, reason string) error {
+	ids, err := wrpg.EndEventSessions(ctx, t, eventID)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if err := audit(ctx, t, actor, "WR_GATE_OFF", eventID, map[string]any{"sessionId": id, "to": "ENDED", "reason": reason}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
