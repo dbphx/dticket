@@ -112,7 +112,7 @@ func (m *Module) getMe(w http.ResponseWriter, r *http.Request) {
 
 // sessionAlive answers 401 when the access token's session was revoked (signed out, or a password change
 // elsewhere): the token outlives it by up to its TTL, and must not edit the account meanwhile. A sid with
-// no session row at all is not a revoked one: only POST /dev/token mints those (random sid, no row; the
+// no session row at all is forgiven only in dev mode (m.dev, which mounts POST /dev/token): only it mints those (random sid, no row; the
 // route is mounted only with IDENTITY_DEV=1, which config refuses outside dev/test); every real login,
 // OTP and refresh writes the row before it mints the token (TestSessionRowsBehindRealTokens).
 func (m *Module) sessionAlive(ctx context.Context, customerID, sid string) error {
@@ -123,7 +123,10 @@ func (m *Module) sessionAlive(ctx context.Context, customerID, sid string) error
 	err := m.pool.QueryRow(ctx, `SELECT revoked_at IS NULL FROM session WHERE id = $1 AND subject_type = 'customer' AND subject_id = $2`,
 		sid, customerID).Scan(&live)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
+		if m.dev {
+			return nil
+		}
+		return errNoSession
 	}
 	if err == nil && !live {
 		return errNoSession

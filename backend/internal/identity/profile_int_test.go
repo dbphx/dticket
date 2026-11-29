@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
 
@@ -178,6 +179,19 @@ func TestAccountAndProfile(t *testing.T) {
 		require.Equal(t, 200, dev.code, dev.raw)
 		r := e.do("PATCH", "/v1/me", map[string]any{"email": "dev@example.com"}, bearer(dev))
 		require.Equal(t, 200, r.code, r.raw)
+	})
+
+	t.Run("TestMissingSessionOnlyForgivenInDev", func(t *testing.T) {
+		e.reset(t, func(o *Options) { o.Dev = false })
+		var id string
+		require.NoError(t, e.pool.QueryRow(bg, `INSERT INTO customer (phone, phone_verified_at) VALUES ('+84912340036', now()) RETURNING id::text`).Scan(&id))
+		sid, err := uuid.NewV7()
+		require.NoError(t, err)
+		tok, err := e.signer.Mint(AccessClaims{Sub: id, Sid: sid.String(), PhoneVerified: true}, e.clk.Now(), AccessTokenTTL)
+		require.NoError(t, err)
+		r := e.do("PATCH", "/v1/me", map[string]any{"email": "x@example.com"}, reqOpt{bearer: tok})
+		require.Equal(t, 401, r.code, r.raw)
+		require.Equal(t, 401, e.do("PUT", "/v1/me/account", full("khong.dev"), reqOpt{bearer: tok}).code)
 	})
 
 	t.Run("TestAccountValidation", func(t *testing.T) {
