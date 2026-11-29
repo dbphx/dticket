@@ -4,7 +4,7 @@
 //   #/events/new       create (DRAFT)
 //   #/events/{id}?tab= one workspace per event: overview (checklist, sales, waiting room), info (content, link /
 //                      slug with a 301 once published, cover, listed), schedule (sale time, shows), tickets (types,
-//                      prices), seats (seat map per show), waiting (its waiting-room session, live numbers),
+//                      prices), seats (seat map per show), waiting (the waiting-room switch, settings, live numbers),
 //                      limits (per account / show / order), risk (anti-bot flags of its shows); publish / sale / cancel
 //   #/venues           venues; #/venues/{id}: upload / download the seat map (JSON), preview
 //   #/risk             checkout anti-bot flags (07 §8.1): score per customer, dismiss / block the customer
@@ -19,10 +19,7 @@ import { riskFlagsView } from './risk.js';
 import { EMAIL_FILTERS, emailDetailView, emailsTable } from './emails.js';
 import { publicEventUrl } from './public-site.js';
 import { codeFromName, readiness, type EventTab } from './readiness.js';
-import {
-  WR_BASE, earlySaleNotice, effectiveMaxActive, liveSession, liveTiles, loadSessions, sessionsOf, waitingRoomTab, wrStateLabel,
-  type WrLive, type WrViewData,
-} from './waitingroom.js';
+import { earlySaleNotice, effectiveMaxActive, gateLabel, liveBox, loadGate, waitingRoomTab, type WrViewData } from './waitingroom.js';
 import { drawable, sectionMap } from './sectionmap.js';
 import { PROVINCES, hasSeatMap, provinceName, seatMapSummary, venueLabel, type VenueOption } from './venues.js';
 import { errorMessage, formatVnTime, formatVnd, fromVnInput, parseVnd, statusLabel, toVnInput } from './format.js';
@@ -273,7 +270,7 @@ async function renderEvent(id: string): Promise<void> {
   const tab = tabOf(location.hash);
   const [ev, opts, wr] = await Promise.all([
     attempt(() => api.call<EventView>('GET', `/v1/admin/events/${id}`)), loadOptions(),
-    tab === 'overview' || tab === 'waiting' || tab === 'tickets' ? loadSessions(api, id) : Promise.resolve(null),
+    tab === 'overview' || tab === 'waiting' || tab === 'tickets' ? loadGate(api, id) : Promise.resolve(null),
   ]);
   if (!ev) {
     shell(h('p', {}, h('a', { href: '#/events' }, '← Danh sách sự kiện')));
@@ -317,8 +314,8 @@ async function renderEvent(id: string): Promise<void> {
     case 'tickets': body = ticketsTab(ev, final, reload, wr); break;
     case 'seats': body = seatsTab(ev, opts, final, reload); break;
     case 'waiting': {
-      const t = waitingRoomTab(api, ev, wr ?? { sessions: [], error: null }, {
-        ok: (m) => flash('ok', m), err: (m) => flash('err', m), reload, confirm: (m) => window.confirm(m),
+      const t = waitingRoomTab(api, ev, wr ?? { gate: null, error: null }, {
+        ok: (m) => flash('ok', m), err: (m) => flash('err', m), reload,
       });
       pageStop = t.stop;
       body = t.el;
@@ -376,23 +373,18 @@ async function overviewTab(ev: EventView, wr: WrViewData | null): Promise<HTMLEl
       : [h('p', { class: 'muted' }, 'Chưa có suất diễn. ', h('a', { href: `#/events/${ev.id}?tab=schedule` }, 'Thêm suất diễn'))]));
   // the waiting room, in one card (the tab has the controls)
   let wrCard: HTMLElement;
-  if (!wr || wr.error) {
+  if (!wr || wr.error || !wr.gate) {
     wrCard = h('section', { class: 'card', 'aria-label': 'Phòng chờ' }, h('h3', {}, 'Phòng chờ'),
       h('p', { class: 'muted small' }, wr?.error ? `Không đọc được phòng chờ: ${wr.error}` : ''));
   } else {
-    const mine = liveSession(sessionsOf(wr.sessions, ev.id));
-    let lives: HTMLElement | null = null;
-    if (mine) {
-      const l = await api.call<WrLive>('GET', `${WR_BASE}/${mine.id}/live`).catch(() => null);
-      if (l) lives = liveTiles(l, mine);
-    }
-    wrCard = h('section', { class: 'card', 'aria-label': 'Phòng chờ', 'data-wr-overview': mine ? mine.state : 'NONE' },
-      h('div', { class: 'show-head' }, h('h3', {}, 'Phòng chờ'), h('a', { class: 'button secondary', href: `#/events/${ev.id}?tab=waiting` }, 'Quản lý phòng chờ')),
+    const mine = wr.gate.on ? wr.gate.session : null;
+    wrCard = h('section', { class: 'card', 'aria-label': 'Phòng chờ', 'data-wr-overview': mine ? 'ON' : 'OFF' },
+      h('div', { class: 'show-head' }, h('h3', {}, gateLabel(!!mine)), h('a', { class: 'button secondary', href: `#/events/${ev.id}?tab=waiting` }, 'Quản lý phòng chờ')),
       mine
-        ? h('p', { class: 'small' }, `Phiên #${mine.epoch}: ${wrStateLabel(mine.state)}. Mở cửa ${formatVnTime(mine.opensAt)}, ${mine.rate} người/giây, `
+        ? h('p', { class: 'small' }, `Khách mua vé phải xếp hàng: ${mine.rate} người/giây, `
           + `tối đa ${effectiveMaxActive(mine)} người mua cùng lúc, mỗi người ${Math.round(mine.admissionTtlS / 60)} phút.`)
-        : h('p', { class: 'muted small' }, 'Chưa có phiên phòng chờ: khi mở bán, khách vào thẳng trang mua vé (không xếp hàng).'),
-      lives);
+        : h('p', { class: 'muted small' }, 'Khách vào thẳng trang mua vé (không xếp hàng).'),
+      mine ? liveBox(wr.gate.live, mine) : null);
   }
   return h('div', {},
     ev.status === 'DRAFT' || ev.status === 'PUBLISHED' ? readinessCard(ev) : null,
@@ -497,7 +489,7 @@ function noShows(ev: EventView): HTMLElement {
 function ticketsTab(ev: EventView, final: boolean, reload: () => void, wr: WrViewData | null = null): HTMLElement {
   if (!ev.shows.length) return noShows(ev);
   // informational: a ticket type on sale before the event queue opens sells only once it opens (GO-API-58)
-  const mine = wr && !wr.error ? liveSession(sessionsOf(wr.sessions, ev.id)) : null;
+  const mine = wr?.gate?.on ? wr.gate.session : null;
   const early = earlySaleNotice(ev.shows.flatMap((s) => s.ticketTypes), mine);
   return h('section', { 'aria-label': 'Loại vé' }, early, ...ev.shows.map((s) => {
     const editable = !final && s.status === 'SCHEDULED';

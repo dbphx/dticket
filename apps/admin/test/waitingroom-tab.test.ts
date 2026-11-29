@@ -1,103 +1,153 @@
 // @vitest-environment jsdom
-// The "Phòng chờ" tab: while the main queue has a live session, creating or opening this event's own session
-// asks first in the page (buyers of this event admitted through main will have to queue again).
-import { afterEach, describe, expect, it } from 'vitest';
-import type { AdminApi } from '../src/api.js';
-import { waitingRoomTab, type WrSession, type WrViewData } from '../src/waitingroom.js';
+// The "Phòng chờ" tab: one switch with an in-page confirm (never window.confirm), the settings of a live gate,
+// and its live numbers re-read every 3 s while the tab is on screen.
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ApiError, type AdminApi } from '../src/api.js';
+import { waitingRoomTab, type GateLive, type GateState, type WrSession } from '../src/waitingroom.js';
 
 const EV = '0b8f1c2e-6a3d-4f5e-9c7b-1a2b3c4d5e6f';
-const sess = (o: Partial<WrSession>): WrSession => ({
-  id: 's', epoch: 1, state: 'ENDED', prequeueAt: '', opensAt: '', closesAt: null, rate: 70, maxActive: null, burst: null,
-  holdBudget: 6, admissionTtlS: 900, redeemWindowS: 600, hardPause: false, messageVi: null, eventId: null, ...o,
+const sess = (o: Partial<WrSession> = {}): WrSession => ({
+  id: 's1', epoch: 1, state: 'ACTIVE', prequeueAt: '', opensAt: new Date(Date.now() - 60_000).toISOString(), closesAt: null,
+  rate: 70, maxActive: 50, burst: null, holdBudget: 6, admissionTtlS: 900, redeemWindowS: 600, hardPause: false, messageVi: null,
+  eventId: EV, ...o,
 });
+const zero: GateLive = { waiting: 0, activeAdmissions: 0, carried: 0, maxActive: 0 };
+const OFF: GateState = { on: false, session: null, live: zero };
+const ON = (live: GateLive = zero, s = sess()): GateState => ({ on: true, session: s, live });
 
-function mount(data: WrViewData) {
+function mount(gate: GateState, answer: (m: string, p: string, b?: unknown) => unknown = () => ({})) {
   const calls: string[] = [];
-  const confirms: string[] = [];
-  const api = { call: async (m: string, p: string) => { calls.push(`${m} ${p}`); return { live: false, state: 'OFF' }; } };
-  const ev = { id: EV, title: 'Đêm nhạc', saleOpensAt: new Date(Date.now() + 86_400_000).toISOString() };
-  const t = waitingRoomTab(api as unknown as AdminApi, ev, data, {
-    ok: () => undefined, err: () => undefined, reload: () => undefined,
-    confirm: (m) => { confirms.push(m); return true; },
+  const bodies: unknown[] = [];
+  const msgs: { ok: string[]; err: string[]; reloads: number } = { ok: [], err: [], reloads: 0 };
+  const api = { call: async (m: string, p: string, b?: unknown) => { calls.push(`${m} ${p}`); bodies.push(b); return answer(m, p, b); } };
+  const confirm = vi.spyOn(window, 'confirm');
+  const t = waitingRoomTab(api as unknown as AdminApi, { id: EV }, { gate, error: null }, {
+    ok: (m) => msgs.ok.push(m), err: (m) => msgs.err.push(m), reload: () => { msgs.reloads++; },
   });
   document.body.replaceChildren(t.el);
-  return { calls, confirms, stop: t.stop };
+  stops.push(t.stop);
+  return { calls, bodies, msgs, confirm };
 }
-const flush = async () => { for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0)); };
-const warn = () => document.querySelector<HTMLElement>('[data-warn="main-live"]');
-const submit = () => document.querySelector('form[aria-label="Tạo phiên phòng chờ"]')!
-  .dispatchEvent(new Event('submit', { cancelable: true }));
-const posts = (calls: string[]) => calls.filter((c) => c.startsWith('POST'));
+const flush = async () => { for (let i = 0; i < 5; i++) await Promise.resolve(); };
+const sw = () => document.querySelector<HTMLButtonElement>('[role="switch"]')!;
+const warn = () => document.querySelector<HTMLElement>('[data-warn="gate"]');
+const posts = (calls: string[]) => calls.filter((c) => !c.startsWith('GET'));
 let stops: (() => void)[] = [];
-afterEach(() => { stops.forEach((s) => s()); stops = []; });
+beforeEach(() => { vi.useFakeTimers(); });
+afterEach(() => { stops.forEach((s) => s()); stops = []; vi.useRealTimers(); vi.restoreAllMocks(); });
 
-describe('waiting room tab: main is live', () => {
-  const mainLive = sess({ id: 'm', state: 'ACTIVE', eventId: null });
-
-  it('creating the event\'s session warns in the page first; "Vẫn tạo phiên" creates it', async () => {
-    const m = mount({ sessions: [], error: null, mainLive });
-    stops.push(m.stop);
-    submit();
-    await flush();
+describe('the switch', () => {
+  it('OFF: "Đang tắt"; turning it on asks in the page first, then POSTs …/on', async () => {
+    const m = mount(OFF);
+    expect(sw().textContent).toBe('Phòng chờ: Đang tắt');
+    expect(sw().getAttribute('aria-checked')).toBe('false');
+    expect(document.querySelector('form[aria-label="Cài đặt phòng chờ"]')).toBeNull();
+    sw().click();
+    expect(warn()!.textContent).toContain('Bật phòng chờ? Mọi khách mua vé sự kiện này phải xếp hàng.');
     expect(posts(m.calls)).toEqual([]);
-    expect(warn()).not.toBeNull();
-    expect(warn()!.textContent).toContain('phải xếp hàng lại');
-    expect(m.confirms).toEqual([]); // not window.confirm
     warn()!.querySelector<HTMLButtonElement>('[data-warn-go]')!.click();
     await flush();
-    expect(posts(m.calls)).toEqual(['POST /admin/v1/waiting-room/sessions']);
-    expect(warn()).toBeNull();
+    expect(posts(m.calls)).toEqual([`POST /admin/v1/waiting-room/events/${EV}/on`]);
+    expect(m.msgs.ok).toEqual(['Đã bật phòng chờ.']);
+    expect(m.msgs.reloads).toBe(1);
+    expect(m.confirm).not.toHaveBeenCalled();
   });
 
-  it('"Thôi" closes the warning without creating', async () => {
-    const m = mount({ sessions: [], error: null, mainLive });
-    stops.push(m.stop);
-    submit();
-    await flush();
+  it('"Thôi" changes nothing', async () => {
+    const m = mount(OFF);
+    sw().click();
     warn()!.querySelector<HTMLButtonElement>('[data-warn-cancel]')!.click();
     await flush();
     expect(warn()).toBeNull();
     expect(posts(m.calls)).toEqual([]);
   });
 
-  it('opening the pre-queue of a scheduled session warns first too', async () => {
-    const m = mount({ sessions: [sess({ id: 'e1', state: 'SCHEDULED', eventId: EV })], error: null, mainLive });
-    stops.push(m.stop);
-    document.querySelector<HTMLButtonElement>('[data-wr-action="open-prequeue"]')!.click();
-    await flush();
-    expect(posts(m.calls)).toEqual([]);
-    expect(warn()).not.toBeNull();
+  it('a draft event: the 409 says why', async () => {
+    const m = mount(OFF, () => { throw new ApiError(409, 'EVENT_NOT_SELLABLE', { status: 'DRAFT' }); });
+    sw().click();
     warn()!.querySelector<HTMLButtonElement>('[data-warn-go]')!.click();
     await flush();
-    expect(posts(m.calls)).toEqual(['POST /admin/v1/waiting-room/sessions/e1/actions/open-prequeue']);
+    expect(m.msgs.err).toEqual(['Sự kiện phải được xuất bản hoặc đang bán để bật phòng chờ.']);
+    expect(sw().disabled).toBe(false);
+  });
+
+  it('ON: "Đang bật"; turning it off asks first, then POSTs …/off', async () => {
+    const m = mount(ON());
+    expect(sw().textContent).toBe('Phòng chờ: Đang bật');
+    expect(sw().getAttribute('aria-checked')).toBe('true');
+    sw().click();
+    expect(warn()!.textContent).toContain('Tắt phòng chờ? Khách vào thẳng trang mua vé; người đang xếp hàng được vào mua ngay.');
+    warn()!.querySelector<HTMLButtonElement>('[data-warn-go]')!.click();
+    await flush();
+    expect(posts(m.calls)).toEqual([`POST /admin/v1/waiting-room/events/${EV}/off`]);
+    expect(m.msgs.ok).toEqual(['Đã tắt phòng chờ.']);
   });
 });
 
-describe('waiting room tab: a ticket type on sale before the queue opens (GO-API-58)', () => {
-  it('shows the early-sale warning next to the scheduled session; nothing is blocked', () => {
-    const api = { call: async () => ({ live: false, state: 'OFF' }) };
+describe('a live gate', () => {
+  it('shows the numbers and re-reads them every 3 s', async () => {
+    let live: GateLive = { waiting: 7, activeAdmissions: 20, carried: 3, maxActive: 50 };
+    const m = mount(ON(live), () => ON(live));
+    const text = (k: string) => document.querySelector(`[data-live="${k}"]`)!.textContent;
+    expect(text('waiting')).toContain('Đang chờ: 7');
+    expect(text('buying')).toContain('Đang mua: 23 / 50');
+    expect(text('split')).toBe('qua phòng chờ: 20 · vào trước khi bật: 3');
+    live = { waiting: 2, activeAdmissions: 25, carried: 1, maxActive: 50 };
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(m.calls.filter((c) => c.startsWith('GET'))).toEqual([`GET /admin/v1/waiting-room/events/${EV}`]);
+    expect(text('waiting')).toContain('Đang chờ: 2');
+    expect(text('buying')).toContain('Đang mua: 26 / 50');
+  });
+
+  it('no poll while the browser tab is hidden', async () => {
+    const m = mount(ON(), () => ON());
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    await vi.advanceTimersByTimeAsync(9_000);
+    expect(m.calls).toEqual([]);
+  });
+
+  it('saves the changed settings with the session PATCH', async () => {
+    const m = mount(ON());
+    const form = document.querySelector<HTMLFormElement>('form[aria-label="Cài đặt phòng chờ"]')!;
+    const input = (n: string) => form.querySelector<HTMLInputElement>(`[name="${n}"]`)!;
+    expect(input('maxActive').value).toBe('50');
+    expect(input('ttlMin').value).toBe('15');
+    input('maxActive').value = '80';
+    input('ttlMin').value = '10';
+    form.dispatchEvent(new Event('submit', { cancelable: true }));
+    await flush();
+    expect(posts(m.calls)).toEqual(['PATCH /admin/v1/waiting-room/sessions/s1']);
+    expect(m.bodies.at(-1)).toEqual({ maxActive: 80, admissionTtlS: 600 });
+    expect(m.msgs.ok).toEqual(['Đã lưu cài đặt phòng chờ.']);
+  });
+
+  it('a big rate change asks in the page, then resends with confirm', async () => {
+    const m = mount(ON(), (_m, _p, b) => {
+      if (!(b as { confirm?: boolean }).confirm) throw new ApiError(409, 'CONFLICT', { reason: 'RATE_CHANGE_NEEDS_CONFIRM', from: 70, to: 500 });
+      return sess();
+    });
+    const form = document.querySelector<HTMLFormElement>('form[aria-label="Cài đặt phòng chờ"]')!;
+    form.querySelector<HTMLInputElement>('[name="rate"]')!.value = '500';
+    form.dispatchEvent(new Event('submit', { cancelable: true }));
+    await flush();
+    const ask = document.querySelector<HTMLElement>('[data-warn="rate-confirm"]')!;
+    expect(ask.textContent).toContain('từ 70 lên 500');
+    ask.querySelector<HTMLButtonElement>('[data-warn-go]')!.click();
+    await flush();
+    expect(m.bodies.at(-1)).toEqual({ rate: 500, confirm: true });
+    expect(m.confirm).not.toHaveBeenCalled();
+  });
+
+  it('a gate that opens later says when; ticket types on sale before it warn (GO-API-58)', () => {
     const opensAt = new Date(Date.now() + 3_600_000).toISOString();
-    const ev = { id: EV, title: 'Đêm nhạc', saleOpensAt: null,
-      shows: [{ ticketTypes: [{ name: 'VIP', saleStartsAt: new Date(Date.now() - 60_000).toISOString() },
-        { name: 'Vé thường', saleStartsAt: opensAt }] }] };
-    const t = waitingRoomTab(api as unknown as AdminApi, ev, {
-      sessions: [sess({ id: 'e1', state: 'SCHEDULED', eventId: EV, opensAt, prequeueAt: opensAt })], error: null, mainLive: null,
-    }, { ok: () => undefined, err: () => undefined, reload: () => undefined, confirm: () => true });
+    const t = waitingRoomTab({ call: async () => ({}) } as unknown as AdminApi, {
+      id: EV, shows: [{ ticketTypes: [{ name: 'VIP', saleStartsAt: new Date(Date.now() - 60_000).toISOString() },
+        { name: 'Vé thường', saleStartsAt: opensAt }] }],
+    }, { gate: ON(zero, sess({ state: 'SCHEDULED', opensAt })), error: null }, { ok: () => {}, err: () => {}, reload: () => {} });
     stops.push(t.stop);
     document.body.replaceChildren(t.el);
-    const w = document.querySelector<HTMLElement>('[data-warn="early-sale"]');
-    expect(w?.textContent).toBe('Vé loại VIP mở bán trước giờ mở hàng chờ — khách chỉ mua được sau khi hàng chờ mở.');
-    expect(document.querySelector('[data-wr-action="open-prequeue"]')).not.toBeNull();
-  });
-});
-
-describe('waiting room tab: main is not live', () => {
-  it('creates at once, no warning', async () => {
-    const m = mount({ sessions: [], error: null, mainLive: null });
-    stops.push(m.stop);
-    submit();
-    await flush();
-    expect(warn()).toBeNull();
-    expect(posts(m.calls)).toEqual(['POST /admin/v1/waiting-room/sessions']);
+    expect(document.querySelector('[data-gate-line]')!.textContent).toContain('bắt đầu gọi vào mua lúc');
+    expect(document.querySelector('[data-warn="early-sale"]')!.textContent)
+      .toBe('Vé loại VIP mở bán trước giờ mở hàng chờ — khách chỉ mua được sau khi hàng chờ mở.');
   });
 });

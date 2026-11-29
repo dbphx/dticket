@@ -48,21 +48,22 @@ export function admissionQid(token: string): string {
 }
 
 /**
- * The admission of this checkout (event `eventId`), if any: one the main queue issued (it covers every event
- * without a queue of its own) or the event's own queue. dt_wr_admission is one key per tab, so it may hold
- * another event's admission: that one is ignored here, not cleared (its own checkout still uses it). Unknown
- * event (not loaded yet): only main's counts.
+ * The admission of this checkout (event `eventId`), if any: only the event's own queue's (qid = event id). An
+ * event is gated by its own waiting room only; the site-wide `main` queue gates none, so its admissions buy
+ * nothing here. dt_wr_admission is one key per tab, so it may hold another event's admission: that one is
+ * ignored here, not cleared (its own checkout still uses it). Unknown event (not loaded yet): none.
  */
 export function admissionForEvent(s: Storage, nowMs: number, eventId: string | null | undefined): StoredAdmission | null {
   const a = readAdmission(s, nowMs);
   return a && ownsAdmission(a.admission, eventId) ? a : null;
 }
 
-/** Clears the stored admission unless it is another event's (kept for that event's checkout). */
+/** Clears the stored admission unless it is another event's (kept for that event's checkout); main's goes too. */
 export function clearAdmissionForEvent(s: Storage, eventId: string | null | undefined): void {
   try {
     const v = JSON.parse(sget(s, ADMISSION_KEY) ?? 'null') as Partial<StoredAdmission> | null;
-    if (v && typeof v.admission === 'string' && v.admission && !ownsAdmission(v.admission, eventId)) return;
+    if (v && typeof v.admission === 'string' && v.admission && admissionQid(v.admission) !== 'main'
+      && !ownsAdmission(v.admission, eventId)) return;
   } catch {
     // unreadable: drop it
   }
@@ -71,7 +72,7 @@ export function clearAdmissionForEvent(s: Storage, eventId: string | null | unde
 
 function ownsAdmission(token: string, eventId: string | null | undefined): boolean {
   const q = admissionQid(token);
-  return q === 'main' || (!!eventId && q === eventId.toLowerCase());
+  return !!eventId && q === eventId.toLowerCase();
 }
 
 /** POST here gives the admission's checkout place back to its queue (queue-http, `q` omitted for main). */

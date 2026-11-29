@@ -48,6 +48,43 @@ export async function patchSession(id: string, patch: Record<string, unknown>): 
   return admin<Session>('PATCH', `/${id}`, patch);
 }
 
+/** The seeded ON_SALE event "Đêm nhạc Mùa Hạ" (/events/dem-nhac-mua-ha): its buy link waits in its own queue. */
+export const SEED_EVENT = '01900000-0000-7000-8000-000000000011';
+export const SEED_SLUG = 'dem-nhac-mua-ha';
+
+async function gate<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const r = await fetch(`${QUEUE_URL}/admin/v1/waiting-room/events/${path}`, {
+    method,
+    headers: { 'x-dev-staff': STAFF_ID, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(30_000),
+  });
+  const text = await r.text();
+  if (!r.ok) throw new Error(`gate ${method} ${path} → ${r.status} ${text}`);
+  return (text ? JSON.parse(text) : undefined) as T;
+}
+
+/** Switches the event's waiting room on (staff API; idempotent): every buyer of the event queues. */
+export async function gateOn(eventId: string, settings: { maxActive?: number; rate?: number; burst?: number; admissionTtlS?: number } = {}): Promise<Session> {
+  return gate<Session>('POST', `${eventId}/on`, settings);
+}
+
+/** Switches the event's waiting room off: its buyers go straight to the checkout. */
+export async function gateOff(eventId: string): Promise<void> {
+  await gate('POST', `${eventId}/off`, {});
+}
+
+/**
+ * The event's gate switched on and running: the controller has made it ACTIVE (the sale has started, so it opens
+ * at once) and the edge serves ACTIVE for the event's page, from the event's own queue.
+ */
+export async function openGate(eventId: string, settings: Parameters<typeof gateOn>[1] = {}): Promise<Session> {
+  const s = await gateOn(eventId, { rate: 200, ...settings });
+  await waitForState(s.id, 'ACTIVE');
+  await waitForEdgeState('ACTIVE', s.epoch, 30_000, { event: eventId, qid: eventId });
+  return s;
+}
+
 export async function liveStats(id: string): Promise<LiveStats> {
   return admin<LiveStats>('GET', `/${id}/live`);
 }
@@ -89,9 +126,9 @@ export async function token(customerId: string = randomUUID()): Promise<string> 
   return ((await r.json()) as { accessToken: string }).accessToken;
 }
 
-/** A filler customer joining through the edge, like a browser would (mock Turnstile 'pass'). */
-export async function apiJoin(accessToken: string): Promise<{ seq: number | null; status: string }> {
-  const r = await fetch(`${EDGE_URL}/wr/v1/join`, {
+/** A filler customer joining through the edge, like a browser would (mock Turnstile 'pass'); `q`: an event's queue. */
+export async function apiJoin(accessToken: string, q?: string): Promise<{ seq: number | null; status: string }> {
+  const r = await fetch(`${EDGE_URL}/wr/v1/join${q ? `?q=${encodeURIComponent(q)}` : ''}`, {
     method: 'POST',
     headers: { authorization: `Bearer ${accessToken}`, 'content-type': 'application/json' },
     body: JSON.stringify({ turnstileToken: 'pass' }),

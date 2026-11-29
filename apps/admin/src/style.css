@@ -229,6 +229,8 @@ details.more summary { cursor: pointer; color: var(--brand); font-size: 13px; ma
 .wr-session { border-left: 3px solid var(--brand); }
 .live-box { margin: 12px 0; }
 .wr-edit { border-top: 1px solid var(--line); padding-top: 12px; margin-top: 12px; }
+.switch { background: var(--panel-2); color: inherit; border: 1px solid var(--line); border-radius: 999px; padding: 8px 18px; font-weight: 600; }
+.switch.on { background: var(--brand); color: #fff; border-color: var(--brand); }
 
 /* zone (standing) areas on the backoffice maps */
 .section-map .sec.zone-area { cursor: default; }

@@ -14,6 +14,8 @@ const bodyHtml = html.slice(html.indexOf('<body'), html.indexOf('</body>')).repl
 
 const SHOW = '11111111-1111-4111-8111-111111111111';
 const EV = '0b8f1c2e-6a3d-4f5e-9c7b-1a2b3c4d5e6f';
+/** An admission of this event's own queue (qid = event id): the only kind this checkout uses. */
+const ADM = `h.${btoa(JSON.stringify({ qid: EV })).replace(/=+$/, '')}.sig`;
 const event = {
   id: EV, slug: 'dem-nhac', title: 'Đêm nhạc', status: 'ON_SALE',
   shows: [{ id: SHOW, name: null, startsAt: '2026-12-20T12:30:00Z', venueName: 'Nhà hát', ticketTypes: [
@@ -185,14 +187,14 @@ describe('checkout page', () => {
   });
 
   it('sends the waiting-room admission once and keeps it after a refusal of the order itself', async () => {
-    sessionStorage.setItem('dt_wr_admission', JSON.stringify({ admission: 'adm.jwt', expiresAt: new Date(Date.now() + 300_000).toISOString() }));
+    sessionStorage.setItem('dt_wr_admission', JSON.stringify({ admission: ADM, expiresAt: new Date(Date.now() + 300_000).toISOString() }));
     await open();
     q<HTMLButtonElement>('li[data-tt="ga"] .more').click();
     orderAnswers = [{ status: 409, body: { error: { code: 'INSUFFICIENT_QUANTITY', details: { remaining: 0 } } } }, { status: 201, body: orderView('o-2') }];
     submit();
     await settle();
-    expect(posts()[0]!.headers['x-admission-token']).toBe('adm.jwt');
-    expect(sessionStorage.getItem('dt_wr_admission')).toContain('adm.jwt'); // kept
+    expect(posts()[0]!.headers['x-admission-token']).toBe(ADM);
+    expect(sessionStorage.getItem('dt_wr_admission')).toContain(ADM); // kept
     // the counts are re-read past the browser cache (the detail is max-age 1 s; its copy is the refused one)
     const details = sent.filter((x) => x.path === '/v1/events/dem-nhac');
     expect(details.length).toBe(2);
@@ -200,9 +202,9 @@ describe('checkout page', () => {
     expect(details[1]!.cache).toBe('no-cache');
     submit();
     await settle();
-    expect(posts()[1]!.headers['x-admission-token']).toBe('adm.jwt');
+    expect(posts()[1]!.headers['x-admission-token']).toBe(ADM);
     // kept after the order too: the guard's hold budget lets it order again after a cancel
-    expect(sessionStorage.getItem('dt_wr_admission')).toContain('adm.jwt');
+    expect(sessionStorage.getItem('dt_wr_admission')).toContain(ADM);
   });
 
   it('SEAT_UNAVAILABLE marks those seats on the map and reloads it; the others stay chosen', async () => {
@@ -401,7 +403,7 @@ describe('checkout page', () => {
 });
 
 const jwtOf = (claims: unknown) => `h.${btoa(JSON.stringify(claims)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')}.sig`;
-function admitted(token = 'adm.jwt'): void {
+function admitted(token = ADM): void {
   sessionStorage.setItem('dt_wr_admission', JSON.stringify({ admission: token, expiresAt: new Date(Date.now() + 300_000).toISOString() }));
 }
 const releases = () => sent.filter((x) => x.method === 'POST' && x.path === '/wr/v1/release');
@@ -480,7 +482,7 @@ describe('leaving the checkout gives the place back', () => {
       expect(dialog().hidden).toBe(true);
     }
     expect(releases()).toHaveLength(0);
-    expect(sessionStorage.getItem('dt_wr_admission')).toContain('adm.jwt');
+    expect(sessionStorage.getItem('dt_wr_admission')).toContain(ADM);
     expect(document.body.dataset.step).toBe('PICK');
   });
 
@@ -513,7 +515,7 @@ describe('leaving the checkout gives the place back', () => {
     q<HTMLButtonElement>('#leave-go').click();
     await settle();
     expect(releases()).toHaveLength(1);
-    expect(releases()[0]!.search).toBe('');
+    expect(releases()[0]!.search).toBe(`?q=${EV}`); // back to the event's own queue
     expect(sessionStorage.getItem('dt_wr_admission')).toBeNull();
     expect(sessionStorage.getItem('dt_order:dem-nhac')).toBeNull();
     expect(sent.some((x) => x.path.endsWith('/cancel'))).toBe(false);
@@ -540,7 +542,7 @@ describe('leaving the checkout gives the place back', () => {
     q<HTMLButtonElement>('#leave-stay').click();
     await settle();
     expect(sent.some((x) => x.path === '/v1/auth/logout')).toBe(false);
-    expect(sessionStorage.getItem('dt_wr_admission')).toContain('adm.jwt');
+    expect(sessionStorage.getItem('dt_wr_admission')).toContain(ADM);
   });
 
   it('"Huỷ đơn" keeps the admission: the buyer chooses again and orders with the same one', async () => {
@@ -553,14 +555,14 @@ describe('leaving the checkout gives the place back', () => {
     q<HTMLButtonElement>('#cancel').click();
     await settle();
     expect(document.body.dataset.step).toBe('PICK');
-    expect(sessionStorage.getItem('dt_wr_admission')).toContain('adm.jwt');
+    expect(sessionStorage.getItem('dt_wr_admission')).toContain(ADM);
     expect(q('#leave').hidden).toBe(false);
     expect(q('#adm-timer').hidden).toBe(false); // the time to buy shows again
     q<HTMLButtonElement>('li[data-tt="ga"] .more').click();
     submit();
     await settle();
     expect(posts()).toHaveLength(2);
-    expect(posts()[1]!.headers['x-admission-token']).toBe('adm.jwt');
+    expect(posts()[1]!.headers['x-admission-token']).toBe(ADM);
     expect(releases()).toHaveLength(0);
   });
 });
@@ -599,15 +601,15 @@ describe('an admission of another event is not this checkout\'s', () => {
     expect(sessionStorage.getItem('dt_wr_admission')).toContain(token);
   });
 
-  it('this event\'s own admission and main\'s are this checkout\'s', async () => {
-    for (const token of [jwtOf({ qid: EV }), jwtOf({ qid: 'main' }), jwtOf({ sub: 'legacy' })]) {
+  it('only this event\'s own admission is this checkout\'s; main\'s (or a legacy one) is not: main gates no event', async () => {
+    for (const [token, mine] of [[jwtOf({ qid: EV }), true], [jwtOf({ qid: 'main' }), false], [jwtOf({ sub: 'legacy' }), false]] as const) {
       for (const id of intervals.splice(0)) clearInterval(id);
       vi.resetModules();
       document.body.outerHTML = bodyHtml;
       admitted(token);
       await open();
-      expect(q('#leave').hidden, token).toBe(false);
-      expect(q('#adm-timer').hidden, token).toBe(false);
+      expect(q('#leave').hidden, token).toBe(!mine);
+      expect(q('#adm-timer').hidden, token).toBe(!mine);
     }
   });
 });

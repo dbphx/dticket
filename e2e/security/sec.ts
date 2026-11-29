@@ -6,7 +6,7 @@ import { createHmac, generateKeyPairSync, randomInt, randomUUID } from 'node:cry
 import { expect } from '@playwright/test';
 import { SignJWT, base64url, importJWK, type JWK } from 'jose';
 import {
-  EDGE_URL, IDENTITY_URL, QUEUE_URL, action, createSession, endLiveSessions, waitForState, type Session,
+  EDGE_URL, IDENTITY_URL, QUEUE_URL, action, createSession, endLiveSessions as endAllSessions, waitForState, type Session,
 } from '../../apps/waiting-page/e2e/helpers.js';
 import { docker, compose, redisCli, psql, sleep } from '../chaos/harness.js';
 
@@ -264,14 +264,32 @@ export function admin(method: string, path: string, body?: unknown, headers: Rec
 }
 
 /**
- * A fresh ACTIVE session (every live one ended first). `rate` defaults to 200/s so a joined buyer is called
+ * The queue the current case's session runs in: the order target's event (its own waiting room, queue id = event
+ * id), since an event is gated by its own queue only (GO-API-73); `main` (no `?q=`) when no session was opened.
+ * join / redeem / me / entryField follow it.
+ */
+let gateQ: string | null = null;
+export const wrQ = (): string => gateQ ?? 'main';
+/** `?q=<event id>` while a case's session runs in the event's queue, else ''. */
+export const qParam = (): string => (gateQ ? `?q=${gateQ}` : '');
+
+/** Ends every live session; the next case starts on main again until it opens one. */
+export async function endLiveSessions(): Promise<void> {
+  gateQ = null;
+  await endAllSessions();
+}
+
+/**
+ * A fresh ACTIVE session (every live one ended first) in the order target's event queue. `rate` defaults to 200/s so a joined buyer is called
  * within a tick. Waits until the api's AdmissionGuard enforces it (its cfg cache is 1 s): until then an order
  * without admission would pass as if the room were OFF.
  */
 export async function openSession(extra: Record<string, unknown> = {}, o: { paused?: boolean } = {}): Promise<Session> {
   await endLiveSessions();
+  const { eventId } = await orderTarget();
+  gateQ = eventId;
   const now = Date.now();
-  const s = await createSession({ prequeueAt: now + 5 * MIN, opensAt: now + 10 * MIN, rate: 200, ...extra });
+  const s = await createSession({ eventId, prequeueAt: now + 5 * MIN, opensAt: now + 10 * MIN, rate: 200, ...extra });
   await action(s.id, 'open-prequeue');
   await waitForState(s.id, 'PREQUEUE');
   await action(s.id, 'open');
@@ -296,27 +314,27 @@ export async function flags(sessionId: string, rule?: string): Promise<any[]> {
 export interface Buyer { cid: string; token: string; ticket: string; seq: number | null; admission: string | null }
 
 export function join(token: string, body: unknown = { turnstileToken: 'pass' }, headers: Record<string, string> = {}, base = EDGE_URL): Promise<Res> {
-  return req('POST', `${base}/wr/v1/join`, { bearer: token, json: body, headers });
+  return req('POST', `${base}/wr/v1/join${qParam()}`, { bearer: token, json: body, headers });
 }
 
 export function redeem(token: string, ticket: unknown, extra: Record<string, unknown> = {}, headers: Record<string, string> = {}): Promise<Res> {
-  return req('POST', `${EDGE_URL}/wr/v1/redeem`, { bearer: token, json: { ticket, ...extra }, headers });
+  return req('POST', `${EDGE_URL}/wr/v1/redeem${qParam()}`, { bearer: token, json: { ticket, ...extra }, headers });
 }
 
 export function me(token: string, headers: Record<string, string> = {}): Promise<Res> {
-  return req('GET', `${EDGE_URL}/wr/v1/me`, { bearer: token, headers });
+  return req('GET', `${EDGE_URL}/wr/v1/me${qParam()}`, { bearer: token, headers });
 }
 
 /** The first on-sale GA ticket type of a scheduled show (the dev seed: Đêm nhạc Mùa Hạ, "Vé thường"), cached. */
-let saleTarget: Promise<{ showId: string; ticketTypeId: string }> | undefined;
-export function orderTarget(): Promise<{ showId: string; ticketTypeId: string }> {
-  saleTarget ??= psql(`SELECT tt.show_id, tt.id FROM ticket_type tt JOIN show s ON s.id = tt.show_id JOIN event e ON e.id = s.event_id
+let saleTarget: Promise<{ showId: string; ticketTypeId: string; eventId: string }> | undefined;
+export function orderTarget(): Promise<{ showId: string; ticketTypeId: string; eventId: string }> {
+  saleTarget ??= psql(`SELECT tt.show_id, tt.id, e.id FROM ticket_type tt JOIN show s ON s.id = tt.show_id JOIN event e ON e.id = s.event_id
       WHERE e.status IN ('ON_SALE','SOLD_OUT') AND s.status = 'SCHEDULED' AND tt.mode = 'GA' AND tt.status = 'ACTIVE'
         AND now() >= tt.sale_starts_at AND now() < tt.sale_ends_at AND tt.capacity > 0
       ORDER BY e.slug, s.starts_at, tt.seq_no LIMIT 1`).then((rows) => {
     const [row] = rows;
     if (!row) throw new Error('no on-sale GA ticket type: is the dev seed loaded (cmd/migrate -seed)?');
-    return { showId: row[0]!, ticketTypeId: row[1]! };
+    return { showId: row[0]!, ticketTypeId: row[1]!, eventId: row[2]! };
   });
   return saleTarget;
 }
@@ -373,7 +391,7 @@ export async function admitted(o: DevTokenOpts = {}): Promise<Buyer & { admissio
 }
 
 export async function entryField(cid: string, field: string): Promise<string> {
-  return (await redisCli(['HGET', `wr:main:e:${cid}`, field])).trim();
+  return (await redisCli(['HGET', `wr:${wrQ()}:e:${cid}`, field])).trim();
 }
 
 // ---------------------------------------------------------------- containers
@@ -421,4 +439,4 @@ export async function runImage(image: string, env: Record<string, string>, timeo
   }
 }
 
-export { endLiveSessions, waitForState, action, createSession };
+export { waitForState, action, createSession };

@@ -2,13 +2,15 @@
 // Two ON_SALE events E1, E2, each with a live session capped at one buyer at a time (maxActive 1): buyer A queues
 // for E1 and buyer B for E2 from the buyer site's link (/waiting?return=/checkout/{slug}&event={id}); both are
 // admitted at once (one shared queue with cap 1 would hold B back). A's E1 admission does not buy E2 (the api
-// guard resolves E2's queue → 403 ADMISSION_INVALID). With no event queue live, an event page waits in main.
+// guard resolves E2's queue → 403 ADMISSION_INVALID). The staff switch (POST …/events/{id}/on) gates an event the
+// same way; `main` gates no event (GO-API-73).
 // Runs against `pnpm full:up` (createSaleEvent seeds a venue through psql in the compose project).
 import { randomUUID } from 'node:crypto';
 import { expect, test, type Browser, type Page } from '@playwright/test';
 import { createSaleEvent, type SaleEvent } from '../../../e2e/checkout-fixtures.js';
 import {
-  EDGE_URL, action, bookOne, createSession, endLiveSessions, jwtPayload, liveStats, loginVia, token, waitForEdgeState, waitForState,
+  EDGE_URL, action, bookOne, createSession, endLiveSessions, gateOff, jwtPayload, liveStats, loginVia, openGate, token, waitForEdgeState,
+  waitForState,
   type Session,
 } from './helpers.js';
 
@@ -57,12 +59,12 @@ async function admissionOn(page: Page, e: SaleEvent): Promise<string> {
   return adm!;
 }
 
-/** POST /v1/me/orders for one GA ticket of `e` with this admission (header); a 201 is cancelled right away. */
+/** POST /v1/me/orders for one GA ticket of `e` with this admission (header; '' = none); a 201 is cancelled right away. */
 async function order(accessToken: string, e: SaleEvent, admission: string): Promise<{ status: number; code: string | null }> {
   const r = await fetch(`${EDGE_URL}/v1/me/orders`, {
     method: 'POST',
     headers: { authorization: `Bearer ${accessToken}`, 'content-type': 'application/json', 'idempotency-key': randomUUID(),
-      'x-admission-token': admission },
+      ...(admission ? { 'x-admission-token': admission } : {}) },
     body: JSON.stringify({ showId: e.showId, items: [{ ticketTypeId: e.gaId, qty: 1 }] }),
   });
   const body = (await r.json().catch(() => null)) as { orderId?: string; error?: { code?: string } } | null;
@@ -123,20 +125,22 @@ test('two events, two queues: A (E1) and B (E2) admitted at once with maxActive 
     await b.context().close();
   });
 
-test('no event queue live: an event page waits in main and buys', async ({ browser }) => {
+test('the event\'s waiting room switched on: its page waits in the event\'s own queue and buys; main stays off', async ({ browser }) => {
   await endLiveSessions();
-  const m = await liveSession(null, 200, 50);
-  await waitForEdgeState('ACTIVE', m.epoch);
-  await waitForEdgeState('ACTIVE', m.epoch, 30_000, { event: e1.eventId, qid: 'main' });
+  const g = await openGate(e1.eventId, { maxActive: 50 });
+  await waitForEdgeState('OFF'); // the switch does not touch main
 
   const cid = randomUUID();
   const page = await queueFor(browser, e1, cid);
   const adm = await admissionOn(page, e1);
   const c = jwtPayload(adm);
   expect(c.sub).toBe(cid);
-  expect(c.qid ?? 'main').toBe('main');
+  expect(c.qid).toBe(e1.eventId);
+  expect((await liveStats(g.id)).activeAdmissions).toBe(1);
+  // without the admission the order is refused while the gate is on
+  expect(await order(await token(randomUUID()), e1, '')).toEqual({ status: 403, code: 'ADMISSION_REQUIRED' });
   await bookOne(page);
   await expect(page.locator('body')).toHaveAttribute('data-result', '201', { timeout: 15_000 });
-  await action(m.id, 'end', { force: true, reason: 'e2e per-event' });
+  await gateOff(e1.eventId);
   await page.context().close();
 });

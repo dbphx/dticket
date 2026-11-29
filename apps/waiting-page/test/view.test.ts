@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { ServerClock } from '../src/clock.js';
 import { EN, VI } from '../src/i18n.js';
 import type { StatusJson, TicketView } from '../src/types.js';
-import { etaText, view } from '../src/view.js';
+import { GATE_OFF_NOTICE_MS, etaText, switchedOff, view } from '../src/view.js';
 
 const NOW = Date.parse('2026-12-01T10:12:31.000+07:00');
 
@@ -165,5 +165,23 @@ describe('view()', () => {
     const vm = view(status({ message: { vi: 'vi', en: 'en' } }), waiting(500), clockAt(NOW), { strings: EN });
     expect(vm.headline).toBe("It's your turn!");
     expect(vm.message).toBe('en');
+  });
+});
+
+describe('switchedOff() — the event\'s waiting room switched off while waiting (GO-API-75)', () => {
+  const ev = '0b8f1c2e-6a3d-4f5e-9c7b-1a2b3c4d5e6f';
+  const off = () => view(status({ qid: ev, state: 'OFF', opensAt: null }), null, clockAt(NOW));
+  it('a page that saw the queue live says so before going to the checkout', () => {
+    const vm = switchedOff(off(), true);
+    expect(vm.kind).toBe('OFF');
+    expect(vm.redirect).toBe(true);
+    expect(vm.headline).toBe('Phòng chờ đã tắt — bạn có thể mua ngay.');
+    expect(switchedOff(off(), true, EN).headline).toBe('The waiting room has been switched off — you can buy now.');
+    expect(GATE_OFF_NOTICE_MS).toBeLessThanOrEqual(2_000);
+  });
+  it('OFF on arrival (gate never on here) or a live queue: unchanged', () => {
+    expect(switchedOff(off(), false).headline).toBe('Phòng chờ đang tắt.');
+    const live = view(status({ qid: ev, state: 'ACTIVE' }), null, clockAt(NOW));
+    expect(switchedOff(live, true)).toEqual(live);
   });
 });

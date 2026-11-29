@@ -4,16 +4,22 @@
 //
 // Platform note: W16b pauses the queue controller with SIGSTOP/SIGCONT and finds its process with `lsof`
 // (macOS/Linux only). It is skipped on Windows or when lsof is missing.
+//
+// Every session here is the seeded event's own waiting room (eventId = SEED_EVENT, queue id = the event id): the
+// site-wide `main` queue gates no event's orders (GO-API-73), so a buyer who reaches the checkout through it would
+// buy without an admission.
 import { randomUUID } from 'node:crypto';
 import { expect, test, type Page } from '@playwright/test';
 import {
-  action, apiJoin, bookOne, canPauseController, createSession, endLiveSessions, jwtPayload, loginVia, patchSession, redisFlushAll, token,
-  waitForEdgeState, waitForState, withControllerStopped,
+  SEED_EVENT, action, apiJoin, bookOne, canPauseController, createSession, endLiveSessions, jwtPayload, loginVia, patchSession,
+  redisFlushAll, token, waitForEdgeState, waitForState, withControllerStopped,
 } from './helpers.js';
 
 /** The waiting page returns to the web checkout of a seeded ON_SALE event (apps/web, Plan 2 Task 6). */
 const CHECKOUT_PATH = '/checkout/dem-nhac-mua-ha';
-const WAITING_URL = `/waiting?return=${encodeURIComponent(CHECKOUT_PATH)}&fastgen=1`;
+const WAITING_URL = `/waiting?return=${encodeURIComponent(CHECKOUT_PATH)}&event=${SEED_EVENT}&fastgen=1`;
+/** The edge serves `state` (of epoch `ep`) for the seeded event's page, from its own queue. */
+const edgeAt = (state: string, ep: number) => waitForEdgeState(state, ep, 30_000, { event: SEED_EVENT, qid: SEED_EVENT });
 const MIN = 60_000;
 
 function countStatusPolls(page: Page): { n: number } {
@@ -23,9 +29,9 @@ function countStatusPolls(page: Page): { n: number } {
 }
 
 async function ticketInStorage(page: Page): Promise<{ seq: number | null; status: string } | null> {
-  return page.evaluate(() => {
-    try { return JSON.parse(localStorage.getItem('dt_wr_ticket') ?? 'null'); } catch { return null; }
-  });
+  return page.evaluate((ev) => {
+    try { return JSON.parse(localStorage.getItem(`dt_wr_ticket:${ev}`) ?? 'null'); } catch { return null; }
+  }, SEED_EVENT);
 }
 
 /** Records the X-Admission-Token of every POST /v1/me/orders the page makes (attach before it can happen). */
@@ -73,13 +79,13 @@ test('W16: prequeue → open → called → redeem → POST /v1/me/orders 201, w
   await endLiveSessions();
   const now = Date.now();
   // opensAt far enough for a visible countdown; `open` pulls it forward. High rate: called within seconds.
-  const s = await createSession({ prequeueAt: now + 5 * MIN, opensAt: now + 10 * MIN, rate: 200 });
+  const s = await createSession({ eventId: SEED_EVENT, prequeueAt: now + 5 * MIN, opensAt: now + 10 * MIN, rate: 200 });
   await action(s.id, 'open-prequeue');
   await waitForState(s.id, 'PREQUEUE');
-  await waitForEdgeState('PREQUEUE', s.epoch);
+  await edgeAt('PREQUEUE', s.epoch);
 
   // a few others in the pre-queue too (shuffled with us at opening)
-  for (let i = 0; i < 3; i++) await apiJoin(await token());
+  for (let i = 0; i < 3; i++) await apiJoin(await token(), SEED_EVENT);
 
   const cid = randomUUID();
   const orders = watchOrders(page);
@@ -131,6 +137,7 @@ test('W16: prequeue → open → called → redeem → POST /v1/me/orders 201, w
   const claims = jwtPayload(admission);
   expect(claims.sub).toBe(cid);
   expect(typeof claims.seq).toBe('number');
+  expect(claims.qid).toBe(SEED_EVENT); // the event's own queue admitted it
 });
 
 test('W16b: FLUSHALL redis mid-wait → page shows reconnecting, then same seq resumes, then admitted', async ({ page }) => {
@@ -138,16 +145,16 @@ test('W16b: FLUSHALL redis mid-wait → page shows reconnecting, then same seq r
   await endLiveSessions();
   const now = Date.now();
   // rate 1 → ceil(1/0.8) = 2 numbers called per 1 s tick: 20 people ahead ≈ 10 s of waiting
-  const s = await createSession({ prequeueAt: now + 5 * MIN, opensAt: now + 10 * MIN, rate: 1 });
+  const s = await createSession({ eventId: SEED_EVENT, prequeueAt: now + 5 * MIN, opensAt: now + 10 * MIN, rate: 1 });
   await action(s.id, 'open-prequeue');
   await waitForState(s.id, 'PREQUEUE');
   await action(s.id, 'open');
   await waitForState(s.id, 'ACTIVE');
-  await waitForEdgeState('ACTIVE', s.epoch);
+  await edgeAt('ACTIVE', s.epoch);
 
   // 20 others join first, so we wait behind them
   const tokens = await Promise.all(Array.from({ length: 20 }, () => token()));
-  for (const t of tokens) await apiJoin(t);
+  for (const t of tokens) await apiJoin(t, SEED_EVENT);
 
   const cid = randomUUID();
   const orders = watchOrders(page);
@@ -187,12 +194,12 @@ test('W16b: FLUSHALL redis mid-wait → page shows reconnecting, then same seq r
 test('W16c: one account, two tabs, called → only the leader redeems → exactly one POST /v1/me/orders', async ({ context }) => {
   await endLiveSessions();
   const now = Date.now();
-  const s = await createSession({ prequeueAt: now + 5 * MIN, opensAt: now + 10 * MIN, rate: 200 });
+  const s = await createSession({ eventId: SEED_EVENT, prequeueAt: now + 5 * MIN, opensAt: now + 10 * MIN, rate: 200 });
   await action(s.id, 'open-prequeue');
   await waitForState(s.id, 'PREQUEUE');
   await action(s.id, 'open');
   await waitForState(s.id, 'ACTIVE');
-  await waitForEdgeState('ACTIVE', s.epoch);
+  await edgeAt('ACTIVE', s.epoch);
 
   const orders: string[] = [];
   const redeems: string[] = [];

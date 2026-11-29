@@ -44,15 +44,16 @@ describe('the admission\'s queue (JWT qid) and where to give the place back', ()
     expect(admissionQid('')).toBe('main');
   });
 
-  it('admissionForEvent: main\'s (or a legacy one) and this event\'s own count; another event\'s is ignored, not cleared', () => {
+  it('admissionForEvent: only this event\'s own counts; main\'s, a legacy one or another event\'s is ignored', () => {
     const OTHER = '9d1e2f3a-4b5c-4d6e-8f70-112233445566';
     const put = (token: string) => {
       const s = memoryStorage();
       s.setItem(ADMISSION_KEY, JSON.stringify({ admission: token, expiresAt: '2026-11-18T10:05:00Z' }));
       return s;
     };
-    for (const token of [jwt({ qid: EV }), jwt({ qid: 'main' }), jwt({ sub: 'x' }), 'adm.jwt']) {
-      expect(admissionForEvent(put(token), NOW, EV)?.admission, token).toBe(token);
+    expect(admissionForEvent(put(jwt({ qid: EV })), NOW, EV)?.admission).toBe(jwt({ qid: EV }));
+    for (const token of [jwt({ qid: 'main' }), jwt({ sub: 'x' }), 'adm.jwt']) {
+      expect(admissionForEvent(put(token), NOW, EV), token).toBeNull(); // main gates no event
     }
     expect(admissionForEvent(put(jwt({ qid: EV })), NOW, undefined)).toBeNull(); // event not known yet
     const s = put(jwt({ qid: OTHER }));

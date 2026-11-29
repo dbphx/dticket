@@ -13,7 +13,7 @@ import {
   clearOtpIpLimit, devKeys, devToken, endLiveSessions, entryField, errCode, expectErr, flags, flipSig, freshEmail, freshPhone, hs256,
   http500s, inNetwork, jwtParts, join, joined, lastCode, logout, me, openSession, order, otpLogin, otpRequest, otpVerify, psql,
   redeem, redisDelPattern, refresh, req, runImage, seen, setRefreshCookie, signAccess, signAdmission, signTicket, sleep,
-  startRealModeQueue, stopRealModeQueue, tamper, ticketPayload, unsigned, wrongCode, type Buyer, type Res,
+  qParam, startRealModeQueue, stopRealModeQueue, tamper, ticketPayload, unsigned, wrongCode, wrQ, type Buyer, type Res,
 } from './sec.js';
 
 let caseStart = 0;
@@ -104,7 +104,7 @@ test("SEC-02 customer B uses customer A's ticket: refused on /redeem, /join, /me
   expectErr(await join(b.token, { existingTicket: a.ticket }), 403, 'BOT_CHECK_FAILED', "B joins with A's ticket, no turnstile");
   expectErr(await me(b.token, { 'x-queue-ticket': a.ticket }), 404, 'WR_TICKET_EXPIRED', "B /me with A's ticket header");
   expectErr(await me(b.token, { cookie: `dt_wrt=${a.ticket}` }), 404, 'WR_TICKET_EXPIRED', "B /me with A's ticket cookie");
-  expect((await req('DELETE', `${EDGE_URL}/wr/v1/me`, { bearer: b.token, headers: { cookie: `dt_wrt=${a.ticket}` } })).status).toBe(204);
+  expect((await req('DELETE', `${EDGE_URL}/wr/v1/me${qParam()}`, { bearer: b.token, headers: { cookie: `dt_wrt=${a.ticket}` } })).status).toBe(204);
 
   await admit(a);
   // still refused once A is admitted: B never sees A's admission
@@ -227,7 +227,7 @@ test('SEC-06 admin revokes a customer: admission refused at the guard within the
   expectErr(await redeem(a.token, a.ticket), 403, 'WR_REVOKED', 'redeem after revoke');
   expectErr(await join(a.token), 403, 'WR_REVOKED', 'join after revoke');
   expectErr(await me(a.token), 403, 'WR_REVOKED', 'me after revoke');
-  await req('DELETE', `${EDGE_URL}/wr/v1/me`, { bearer: a.token });
+  await req('DELETE', `${EDGE_URL}/wr/v1/me${qParam()}`, { bearer: a.token });
   expectErr(await join(a.token), 403, 'WR_REVOKED', 'leave, then join again'); // revoked is final for the session
   const rows = await psql(`SELECT customer_id, reason FROM waiting_room_revocation WHERE session_id = '${s.id}'`);
   expect(rows).toEqual([[a.cid, 'SEC-06 abuse']]);
@@ -397,8 +397,8 @@ test('SEC-09 join flood from one customer → 429 RATE_LIMITED after 5/min; one 
 test('SEC-10 multi-account farm: > 8 accounts per IP → IP_FANOUT, > 3 per device_hash → DEVICE_FANOUT; flagged only, never revoked', async () => {
   test.setTimeout(180_000);
   const s = await openSession();
-  // the activity index is per session (wr:main:fl:{sessionId}:{kind}:{value}); start from a clean slate anyway
-  await redisDelPattern('wr:main:fl:*');
+  // the activity index is per session (wr:{qid}:fl:{sessionId}:{kind}:{value}); start from a clean slate anyway
+  await redisDelPattern(`wr:${wrQ()}:fl:*`);
 
   // (a) through the edge: a spoofed X-Forwarded-For is ignored (TRUST_PROXY_HOPS=1: nginx appends the real peer)
   const host: Buyer[] = [];
@@ -412,7 +412,7 @@ test('SEC-10 multi-account farm: > 8 accounts per IP → IP_FANOUT, > 3 per devi
   const farm = await Promise.all(Array.from({ length: 9 }, () => devToken()));
   const spread = await Promise.all(Array.from({ length: 9 }, () => devToken()));
   const wget = (tok: string, ip: string) => `wget -q -O - --header "Authorization: Bearer ${tok}" --header "X-Forwarded-For: ${ip}" `
-    + `--header "Content-Type: application/json" --post-data '{"turnstileToken":"pass"}' http://queue-http:3000/wr/v1/join; echo " rc=$?"`;
+    + `--header "Content-Type: application/json" --post-data '{"turnstileToken":"pass"}' http://queue-http:3000/wr/v1/join${qParam()}; echo " rc=$?"`;
   const script = [...farm.map((t) => wget(t.token, '203.0.113.77')), ...spread.map((t, i) => wget(t.token, `198.51.100.${i + 1}`))].join('\n');
   const out = await inNetwork(script);
   expect((out.match(/ rc=0/g) ?? []).length, out).toBe(18);
@@ -450,7 +450,7 @@ test('SEC-10 multi-account farm: > 8 accounts per IP → IP_FANOUT, > 3 per devi
 test('SEC-11 SUPERHUMAN_REDEEM: several accounts from one IP redeem < 300 ms after being called → flagged; a human is not', async () => {
   test.setTimeout(120_000);
   const s = await openSession({ rate: 50 }, { paused: true });
-  await redisDelPattern('wr:main:fl:*'); // per session: wr:main:fl:{sessionId}:fast:{ip|dev}:…
+  await redisDelPattern(`wr:${wrQ()}:fl:*`); // per session: wr:{qid}:fl:{sessionId}:fast:{ip|dev}:…
   const bots = await Promise.all(Array.from({ length: 4 }, () => joined()));
   const human = await joined();
   // bots hammer /redeem every 25 ms; the numbers are called on the first tick after resume
@@ -466,7 +466,7 @@ test('SEC-11 SUPERHUMAN_REDEEM: several accounts from one IP redeem < 300 ms aft
   });
   await action(s.id, 'resume');
   const humanRun = (async () => {
-    await expect.poll(async () => (await req('GET', `${QUEUE_URL}/wr/v1/status`)).body.serving, { timeout: 15_000, intervals: [200] })
+    await expect.poll(async () => (await req('GET', `${QUEUE_URL}/wr/v1/status${qParam()}`)).body.serving, { timeout: 15_000, intervals: [200] })
       .toBeGreaterThanOrEqual(human.seq!);
     await sleep(2_500); // reads the page, clicks
     return admit(human);
@@ -707,7 +707,7 @@ test('SEC-15a a production build of the waiting page ignores #token= (and strips
   const indexHtml = readFileSync(pathJoin(out, 'index.html'), 'utf8');
 
   const s = await openSession(); // a live room: a signed-out tab is sent to /login, a signed-in one stays
-  await waitForEdgeState('ACTIVE', s.epoch, 30_000);
+  await waitForEdgeState('ACTIVE', s.epoch, 30_000, { event: wrQ(), qid: wrQ() }); // the event's own room
   const { token } = await devToken();
   let servedProd = 0;
   const check = async (prod: boolean) => {
@@ -722,7 +722,7 @@ test('SEC-15a a production build of the waiting page ignores #token= (and strips
       });
     }
     const page = await ctx.newPage();
-    await page.goto(`/waiting?return=%2Fevents#token=${encodeURIComponent(token)}`);
+    await page.goto(`/waiting?return=%2Fevents&event=${wrQ()}#token=${encodeURIComponent(token)}`);
     const stored = () => page.evaluate(() => sessionStorage.getItem('dt_access')).catch(() => 'navigating');
     if (prod) await page.waitForURL((u) => u.pathname === '/login', { timeout: 15_000 });
     else await expect.poll(stored, { timeout: 15_000 }).toBe(token); // may already have moved on to `return`
@@ -788,7 +788,7 @@ test('SEC-16a Turnstile (stack: mock verifier, managed mode): a join without a v
     ['number', { turnstileToken: 1 }], ['text/plain body', 'pass']] as [string, unknown][]) {
     const { token } = await devToken(); // fresh account each time: refused joins count toward the 5/min limit
     const r = typeof body === 'string'
-      ? await req('POST', `${EDGE_URL}/wr/v1/join`, { bearer: token, raw: body, headers: { 'content-type': 'text/plain' } })
+      ? await req('POST', `${EDGE_URL}/wr/v1/join${qParam()}`, { bearer: token, raw: body, headers: { 'content-type': 'text/plain' } })
       : await join(token, body);
     expectErr(r, 403, 'BOT_CHECK_FAILED', what);
   }
@@ -954,8 +954,8 @@ test('SEC-18b stored XSS: an event title / summary / description and a waiting-r
     // admin-set waiting-room message, shown to every waiting buyer
     const msg = `<img src=x onerror="window.__xss='msg'"><b>bold</b>`;
     const s = await openSession({ messageVi: msg });
-    await waitForEdgeState('ACTIVE', s.epoch, 30_000);
-    await page.goto(`/waiting?return=%2Fevents#token=${encodeURIComponent((await devToken()).token)}`);
+    await waitForEdgeState('ACTIVE', s.epoch, 30_000, { event: wrQ(), qid: wrQ() }); // the event's own room
+    await page.goto(`/waiting?return=%2Fevents&event=${wrQ()}#token=${encodeURIComponent((await devToken()).token)}`);
     await expect(page.locator('#message')).toHaveText(msg, { timeout: 15_000 });
     await sleep(1_000);
     expect(await xss()).toEqual({ flag: null, handlers: 0 });

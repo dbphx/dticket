@@ -118,7 +118,7 @@ function setBusy(v: boolean): void {
   paintLeave();
 }
 
-/** This checkout's admission: main's or this event's own (another event's, in the same tab key, is not). */
+/** This checkout's admission: this event's own queue's (main's or another event's, in the same tab key, is not). */
 function pageAdmission() {
   return admissionForEvent(storage, Date.now(), event?.id);
 }

@@ -157,7 +157,7 @@ test('seated: two buyers take the same two seats at once → one order, the othe
       return p.locator('body').getAttribute('data-result');
     };
     const results = [await outcome(a), await outcome(b)];
-    expect(results.sort()).toEqual(['201', 'SEAT_UNAVAILABLE']);
+    expect([...results].sort()).toEqual(['201', 'SEAT_UNAVAILABLE']); // a copy: results[0] still says who lost
     const loser = results[0] === 'SEAT_UNAVAILABLE' ? a : b;
     const winner = loser === a ? b : a;
     await expect(winner.locator('#items li')).toHaveCount(2);

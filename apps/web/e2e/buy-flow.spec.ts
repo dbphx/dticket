@@ -1,11 +1,11 @@
 // Buyer web flow (Plan 2 Task 6) against the running local stack (`pnpm dev`, catalog seeded):
 // OTP login (code from /dev/otp/last) → events on sale (the 2 seeded) → event → "Mua vé" → waiting page
-// (session open, ACTIVE) → admitted → /checkout/{slug} → 1 GA ticket, "Đặt vé" → POST /v1/me/orders 201 with the
+// (the event's own waiting room switched on, ACTIVE) → admitted → /checkout/{slug} → 1 GA ticket, "Đặt vé" → POST /v1/me/orders 201 with the
 // admission token. Payment and the result page: e2e/checkout.spec.ts.
 import { randomUUID } from 'node:crypto';
 import { expect, test, type Page } from '@playwright/test';
 import {
-  action, bookOne, createSession, endLiveSessions, jwtPayload, lastOtp, signIn, waitForEdgeState, waitForState,
+  SEED_EVENT, action, bookOne, createSession, endLiveSessions, jwtPayload, lastOtp, openGate, signIn, waitForEdgeState, waitForState,
 } from '../../waiting-page/e2e/helpers.js';
 
 const MIN = 60_000;
@@ -35,15 +35,9 @@ test.afterAll(async () => {
 });
 
 test('buy flow: OTP login → events → event → Mua vé → waiting room → checkout → Đặt vé creates the order', async ({ page }) => {
-  // an open waiting room, so "Mua vé" really goes through the queue
+  // the event's waiting room switched on, so "Mua vé" really goes through the queue
   await endLiveSessions();
-  const now = Date.now();
-  const s = await createSession({ prequeueAt: now + 5 * MIN, opensAt: now + 10 * MIN, rate: 200 });
-  await action(s.id, 'open-prequeue');
-  await waitForState(s.id, 'PREQUEUE');
-  await action(s.id, 'open');
-  await waitForState(s.id, 'ACTIVE');
-  await waitForEdgeState('ACTIVE', s.epoch);
+  await openGate(SEED_EVENT);
 
   // 1. login: destination → code (fresh number each run: 1 code / 60 s per destination)
   const phone = `09${String(Math.floor(Math.random() * 1e8)).padStart(8, '0')}`;
@@ -107,6 +101,7 @@ test('buy flow: OTP login → events → event → Mua vé → waiting room → 
   expect(orders[0]!.status).toBe(201);
   const claims = jwtPayload(orders[0]!.admission!);
   expect(claims.sub).toBe(sub); // the admission belongs to the OTP-logged-in customer
+  expect(claims.qid).toBe(SEED_EVENT); // issued by the event's own queue
   // kept after the order (the hold budget lets it order again after a cancel)
   expect(await page.evaluate(() => sessionStorage.getItem('dt_wr_admission'))).toContain(orders[0]!.admission!);
 
@@ -192,17 +187,11 @@ test('signed out: "Mua vé" asks to sign in; signup (phone, dev OTP shown on the
 test('time to buy: the admission lapses on the checkout → back to the waiting room with a note, a new number', async ({ page }) => {
   test.setTimeout(4 * MIN);
   await endLiveSessions();
-  const now = Date.now();
-  const s = await createSession({ prequeueAt: now + 5 * MIN, opensAt: now + 10 * MIN, rate: 200, admissionTtlS: 60 });
-  await action(s.id, 'open-prequeue');
-  await waitForState(s.id, 'PREQUEUE');
-  await action(s.id, 'open');
-  await waitForState(s.id, 'ACTIVE');
-  await waitForEdgeState('ACTIVE', s.epoch);
+  await openGate(SEED_EVENT, { admissionTtlS: 60 }); // the event's waiting room, 1 minute to buy
 
   // signed up (dev OTP on the page), then "Mua vé" → queue → admitted → checkout
   const phone = `09${String(Math.floor(Math.random() * 1e8)).padStart(8, '0')}`;
-  await page.goto('/signup?next=%2Fwaiting%3Freturn%3D%2Fcheckout%2Fdem-nhac-mua-ha');
+  await page.goto(`/signup?next=${encodeURIComponent(`/waiting?return=/checkout/dem-nhac-mua-ha&event=${SEED_EVENT}`)}`);
   await signUp(page, phone, 'Khách Hết Giờ');
   await page.waitForURL((u) => u.pathname === '/waiting');
   const inCheckout = (u: URL) => u.pathname === '/checkout/dem-nhac-mua-ha';
@@ -278,13 +267,7 @@ test('VI / EN: Vietnamese by default even in an English browser; the choice stic
 test('leaving the checkout gives the place back: maxActive 1, A leaves (confirmed) → B is let in within seconds', async ({ browser }) => {
   test.setTimeout(3 * MIN);
   await endLiveSessions();
-  const now = Date.now();
-  const s = await createSession({ prequeueAt: now + 5 * MIN, opensAt: now + 10 * MIN, rate: 200, maxActive: 1 });
-  await action(s.id, 'open-prequeue');
-  await waitForState(s.id, 'PREQUEUE');
-  await action(s.id, 'open');
-  await waitForState(s.id, 'ACTIVE');
-  await waitForEdgeState('ACTIVE', s.epoch);
+  await openGate(SEED_EVENT, { maxActive: 1 }); // the event's waiting room: one buyer at a time
   const inCheckout = (u: URL) => u.pathname === '/checkout/dem-nhac-mua-ha';
   const ctxA = await browser.newContext();
   const ctxB = await browser.newContext();
@@ -292,7 +275,7 @@ test('leaving the checkout gives the place back: maxActive 1, A leaves (confirme
     // A is let in and takes the only checkout place
     const a = await ctxA.newPage();
     await signIn(a, randomUUID());
-    await a.goto('/waiting?return=/checkout/dem-nhac-mua-ha');
+    await a.goto(`/waiting?return=/checkout/dem-nhac-mua-ha&event=${SEED_EVENT}`);
     await joinIfAsked(a);
     await a.waitForURL(inCheckout, { timeout: 60_000 });
     await expect(a.locator('body')).toHaveAttribute('data-step', 'PICK');
@@ -301,7 +284,7 @@ test('leaving the checkout gives the place back: maxActive 1, A leaves (confirme
     // B queues behind and is not called while A holds the place
     const b = await ctxB.newPage();
     await signIn(b, randomUUID());
-    await b.goto('/waiting?return=/checkout/dem-nhac-mua-ha');
+    await b.goto(`/waiting?return=/checkout/dem-nhac-mua-ha&event=${SEED_EVENT}`);
     await joinIfAsked(b);
     await b.waitForTimeout(4_000);
     expect(inCheckout(new URL(b.url()))).toBe(false);

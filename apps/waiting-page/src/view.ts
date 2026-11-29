@@ -66,6 +66,17 @@ export function etaText(position: number, advancePerSec: number, t: Strings): st
   return t.eta(lo, hi);
 }
 
+/** How long "Phòng chờ đã tắt — bạn có thể mua ngay." stays on screen before the page goes to the checkout. */
+export const GATE_OFF_NOTICE_MS = 1_500;
+
+/**
+ * The queue went OFF while this page had seen it live (`sawQueue`): staff switched the event's waiting room off,
+ * so the buyer is told before being sent on. A page that finds it OFF on arrival passes straight through.
+ */
+export function switchedOff(vm: ViewModel, sawQueue: boolean, t: Strings = VI): ViewModel {
+  return vm.kind === 'OFF' && sawQueue ? { ...vm, headline: t.gateOff } : vm;
+}
+
 export function view(s: StatusJson | null, ticket: TicketView | null, clock: ServerClock, opts: ViewOpts = {}): ViewModel {
   const t = opts.strings ?? VI;
   const base: ViewModel = {

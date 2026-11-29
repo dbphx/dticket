@@ -1,12 +1,16 @@
-// The event page's "Phòng chờ" tab (spec 06 §4.1, §7.7): the waiting-room session that sells this event, on
-// queue-http's admin API (/admin/v1/waiting-room/*, proxied by the backoffice listener). Each event has its own
-// queue (queue id = event id) with at most one live (non-ENDED) session; sessions of other events do not matter here.
+// The event page's "Phòng chờ" tab (spec 06 §3, §4.1): the event's waiting room is one switch. ON = the event's
+// own waiting-room session (queue id = event id) is live: every buyer of this event queues, with no end time;
+// OFF = buyers go straight to the checkout. queue-http's admin API (/admin/v1/waiting-room/*, proxied by the
+// backoffice listener): GET/POST …/events/{id}[/on|/off]; the settings of a live gate are the session PATCH.
 // Pure helpers first (unit-tested), then the view.
 import { ApiError, type AdminApi } from './api.js';
 import { askInPage, field, h } from './dom.js';
-import { errorMessage, formatVnTime, fromVnInput, toVnInput } from './format.js';
+import { errorMessage, formatVnTime } from './format.js';
 
 export const WR_BASE = '/admin/v1/waiting-room/sessions';
+export const WR_GATE = '/admin/v1/waiting-room/events';
+/** The live numbers are re-read this often while the tab is on screen. */
+export const LIVE_POLL_MS = 3_000;
 
 export interface WrSession {
   id: string; epoch: number; state: string; prequeueAt: string; opensAt: string; closesAt: string | null;
@@ -14,91 +18,18 @@ export interface WrSession {
   redeemWindowS: number; hardPause: boolean; messageVi: string | null; eventId: string | null;
 }
 
-export interface WrLive {
-  live: boolean; state: string; waiting?: number; preCount?: number; activeAdmissions?: number; maxActive?: number;
-  effectiveRate?: number; rate?: number; brakeFactor?: number; etaLastSeconds?: number | null; hardPause?: boolean;
-  redeemsPerSec?: number;
-}
+/** The gate's numbers: zeros while nothing runs in the queue yet. */
+export interface GateLive { waiting: number; activeAdmissions: number; carried: number; maxActive: number }
 
-const STATES: Record<string, string> = {
-  SCHEDULED: 'Đã lên lịch', PREQUEUE: 'Đang nhận người vào hàng', OPENING: 'Đang mở cửa',
-  ACTIVE: 'Đang gọi khách vào mua', PAUSED: 'Tạm dừng', DRAINING: 'Đang đóng dần (không nhận người mới)',
-  RECOVERING: 'Đang khôi phục', ENDED: 'Đã kết thúc',
-};
+/** GET …/events/{id}. */
+export interface GateState { on: boolean; session: WrSession | null; live: GateLive }
 
-export function wrStateLabel(state: string): string {
-  return STATES[state] ?? state;
-}
+export const GATE_ON_CONFIRM = 'Bật phòng chờ? Mọi khách mua vé sự kiện này phải xếp hàng.';
+export const GATE_OFF_CONFIRM = 'Tắt phòng chờ? Khách vào thẳng trang mua vé; người đang xếp hàng được vào mua ngay.';
+export const NOT_SELLABLE = 'Sự kiện phải được xuất bản hoặc đang bán để bật phòng chờ.';
 
-/** This event's sessions, newest first. */
-export function sessionsOf(all: WrSession[], eventId: string): WrSession[] {
-  return all.filter((s) => s.eventId === eventId).sort((a, b) => b.epoch - a.epoch);
-}
-
-/** The live (non-ENDED) session among these, if any (one per queue). */
-export function liveSession(all: WrSession[]): WrSession | null {
-  return all.find((s) => s.state !== 'ENDED') ?? null;
-}
-
-export interface WrAction { action: string; label: string; danger?: boolean; confirm?: string }
-
-/** The buttons a session offers in its state (the service's transitionFor). */
-export function actionsFor(state: string, hardPause: boolean): WrAction[] {
-  const end: WrAction = { action: 'end', label: 'Kết thúc phiên', danger: true,
-    confirm: 'Kết thúc phiên phòng chờ? Người đang chờ sẽ không được gọi vào nữa.' };
-  switch (state) {
-    case 'SCHEDULED': return [{ action: 'open-prequeue', label: 'Mở hàng chờ ngay' }, end];
-    case 'PREQUEUE': return [{ action: 'open', label: 'Mở cửa ngay (bắt đầu gọi khách)' }, end];
-    case 'ACTIVE': return [
-      ...(hardPause ? [{ action: 'resume', label: 'Tiếp tục' }] : [{ action: 'pause', label: 'Tạm dừng gọi khách' }]),
-      { action: 'drain', label: 'Ngừng nhận người mới', confirm: 'Ngừng nhận người mới vào hàng? Người đang chờ vẫn được gọi.' }, end];
-    case 'PAUSED': return [{ action: 'resume', label: 'Tiếp tục' },
-      { action: 'drain', label: 'Ngừng nhận người mới', confirm: 'Ngừng nhận người mới vào hàng? Người đang chờ vẫn được gọi.' }, end];
-    case 'DRAINING': return [...(hardPause ? [{ action: 'resume', label: 'Tiếp tục' }] : []), end];
-    case 'ENDED': return [];
-    default: return [end];
-  }
-}
-
-export interface WrCreateInput {
-  opensAt: string; // datetime-local, Vietnam time
-  prequeueMin: string; rate: string; maxActive: string; ttlMin: string; message: string;
-}
-
-/** The POST body of a new session for this event, or the reason it cannot be sent. */
-export function createBody(i: WrCreateInput, eventId: string, now = Date.now()): { body: Record<string, unknown> } | { error: string } {
-  const opens = fromVnInput(i.opensAt);
-  if (!opens) return { error: 'Nhập giờ mở cửa phòng chờ.' };
-  const opensMs = Date.parse(opens);
-  if (opensMs <= now) return { error: 'Giờ mở cửa phải ở tương lai.' };
-  const int = (s: string) => (/^\d+$/.test(s.trim()) ? Number(s.trim()) : NaN);
-  const pre = int(i.prequeueMin);
-  if (!(pre >= 0 && pre <= 24 * 60)) return { error: 'Thời gian mở hàng chờ trước phải từ 0 đến 1440 phút.' };
-  const rate = int(i.rate);
-  if (!(rate >= 1 && rate <= 2000)) return { error: 'Số người vào mỗi giây phải từ 1 đến 2000.' };
-  const ttl = int(i.ttlMin);
-  if (!(ttl >= 1 && ttl <= 1440)) return { error: 'Thời gian ở trong trang mua vé phải từ 1 đến 1440 phút.' };
-  const body: Record<string, unknown> = {
-    eventId, opensAt: new Date(opensMs).toISOString(), prequeueAt: new Date(Math.max(now, opensMs - pre * 60_000)).toISOString(),
-    rate, admissionTtlS: ttl * 60,
-  };
-  if (i.maxActive.trim()) {
-    const m = int(i.maxActive);
-    if (!(m >= 1)) return { error: 'Số người tối đa đang mua cùng lúc phải là số nguyên dương (để trống = tự tính).' };
-    body.maxActive = m;
-  }
-  const msg = i.message.trim();
-  if (msg.length > 2000) return { error: 'Thông báo tối đa 2000 ký tự.' };
-  if (msg) body.messageVi = msg;
-  return { body };
-}
-
-/** "khoảng 3 phút" / "dưới 1 phút" / "—". */
-export function formatEta(s: number | null | undefined): string {
-  if (s === null || s === undefined || !Number.isFinite(s)) return '—';
-  if (s < 60) return 'dưới 1 phút';
-  if (s < 3600) return `khoảng ${Math.round(s / 60)} phút`;
-  return `khoảng ${Math.floor(s / 3600)} giờ ${Math.round((s % 3600) / 60)} phút`;
+export function gateLabel(on: boolean): string {
+  return on ? 'Phòng chờ: Đang bật' : 'Phòng chờ: Đang tắt';
 }
 
 /** maxActive as the session runs it (NULL = rate × 300, §4.1). */
@@ -106,51 +37,73 @@ export function effectiveMaxActive(s: Pick<WrSession, 'maxActive' | 'rate'>): nu
   return s.maxActive ?? s.rate * 300;
 }
 
-/** The queue's CONFLICT / BAD_REQUEST reasons in plain words. */
+/** The three live lines: "Đang chờ: N", "Đang mua: X / max", "qua phòng chờ: A · vào trước khi bật: C". */
+export function liveLines(l: GateLive, s: Pick<WrSession, 'maxActive' | 'rate'>): { waiting: string; buying: string; split: string } {
+  const max = l.maxActive > 0 ? l.maxActive : effectiveMaxActive(s);
+  return {
+    waiting: `Đang chờ: ${l.waiting}`,
+    buying: `Đang mua: ${l.activeAdmissions + l.carried} / ${max}`,
+    split: `qua phòng chờ: ${l.activeAdmissions} · vào trước khi bật: ${l.carried}`,
+  };
+}
+
+export interface GateSettingsInput { maxActive: string; rate: string; burst: string; ttlMin: string }
+
+/**
+ * The PATCH body for the settings that changed (maxActive / burst empty = derived by the queue), {} when none
+ * did, or the reason the input cannot be sent.
+ */
+export function settingsPatch(i: GateSettingsInput, s: Pick<WrSession, 'maxActive' | 'rate' | 'burst' | 'admissionTtlS'>):
+  { body: Record<string, unknown> } | { error: string } {
+  const int = (x: string) => (/^\d+$/.test(x.trim()) ? Number(x.trim()) : NaN);
+  const body: Record<string, unknown> = {};
+  let maxActive: number | null = null;
+  if (i.maxActive.trim()) {
+    maxActive = int(i.maxActive);
+    if (!(maxActive >= 1)) return { error: 'Số người mua cùng lúc phải là số nguyên dương (để trống = tự tính).' };
+  }
+  const rate = int(i.rate);
+  if (!(rate >= 1 && rate <= 2000)) return { error: 'Tốc độ vào phải từ 1 đến 2000 người/giây.' };
+  let burst: number | null = null;
+  if (i.burst.trim()) {
+    burst = int(i.burst);
+    if (!(burst >= 1)) return { error: 'Burst phải là số nguyên dương (để trống = tự tính).' };
+  }
+  const ttl = int(i.ttlMin);
+  if (!(ttl >= 1 && ttl <= 1440)) return { error: 'Thời gian được mua phải từ 1 đến 1440 phút.' };
+  if (maxActive !== s.maxActive) body.maxActive = maxActive;
+  if (rate !== s.rate) body.rate = rate;
+  if (burst !== s.burst) body.burst = burst;
+  if (ttl * 60 !== s.admissionTtlS) body.admissionTtlS = ttl * 60;
+  return { body };
+}
+
+/** The queue's errors in plain words. */
 export function wrError(e: unknown): string {
   if (e instanceof ApiError) {
+    if (e.code === 'EVENT_NOT_SELLABLE') return NOT_SELLABLE;
+    if (e.code === 'EVENT_NOT_FOUND') return 'Không tìm thấy sự kiện.';
     const r = typeof e.details.reason === 'string' ? e.details.reason : '';
     switch (r) {
-      case 'LIVE_SESSION_EXISTS': return 'Sự kiện này đang có một phiên phòng chờ khác chưa kết thúc. Kết thúc phiên đó trước.';
+      case 'GATE_SWITCHING': return 'Phòng chờ vừa được bật / tắt ở nơi khác. Tải lại trang rồi thử lại.';
       case 'RATE_CHANGE_NEEDS_CONFIRM': return 'Đổi tốc độ quá 50% một lần: xác nhận lại để áp dụng.';
-      case 'QUEUE_NOT_EMPTY': return `Vẫn còn ${String(e.details.waiting ?? 0)} người đang chờ. Kết thúc bắt buộc sẽ bỏ họ lại.`;
-      case 'BAD_STATE': return `Không làm được thao tác này khi phiên đang ở trạng thái "${wrStateLabel(String(e.details.state ?? ''))}".`;
-      case 'CAUSE_PERSISTS': return 'Hệ thống ghi dữ liệu đang trễ, chưa tiếp tục được. Thử lại sau ít giây.';
-      case 'CHECK_VIOLATION': return 'Thời gian không hợp lệ: giờ mở hàng chờ phải trước giờ mở cửa.';
+      case 'BAD_STATE': return 'Phòng chờ vừa thay đổi trạng thái. Tải lại trang rồi thử lại.';
     }
-    if (e.code === 'NOT_FOUND') return 'Không tìm thấy phiên phòng chờ.';
+    if (e.code === 'NOT_FOUND') return 'Không tìm thấy phòng chờ.';
   }
   return errorMessage(e);
 }
 
-// ---------- view ----------
+/** The tab's data: the gate, or why it could not be read. */
+export interface WrViewData { gate: GateState | null; error: string | null }
 
-export interface WrHooks {
-  ok: (msg: string) => void;
-  err: (msg: string) => void;
-  reload: () => void;
-  confirm: (msg: string) => boolean;
-}
-
-/** mainLive: the main queue's live session (null: none, or unknown); the tab warns before taking buyers off it. */
-export interface WrViewData { sessions: WrSession[]; error: string | null; mainLive?: WrSession | null }
-
-/** The sessions of this event (the server filters by `?eventId=`), and the main queue's live one. */
-export async function loadSessions(api: AdminApi, eventId: string): Promise<WrViewData> {
-  const main = api.call<{ sessions: WrSession[] }>('GET', `${WR_BASE}?queueId=main`)
-    .then((r) => liveSession(r.sessions ?? []), () => null); // unknown: no warning, the tab still works
+export async function loadGate(api: AdminApi, eventId: string): Promise<WrViewData> {
   try {
-    const r = await api.call<{ sessions: WrSession[] }>('GET', `${WR_BASE}?eventId=${encodeURIComponent(eventId)}`);
-    return { sessions: r.sessions ?? [], error: null, mainLive: await main };
+    return { gate: await api.call<GateState>('GET', `${WR_GATE}/${encodeURIComponent(eventId)}`), error: null };
   } catch (e) {
-    await main;
-    return { sessions: [], error: wrError(e) };
+    return { gate: null, error: wrError(e) };
   }
 }
-
-export const MAIN_LIVE_WARNING = 'Phòng chờ chung đang chạy. Khi hàng chờ riêng của sự kiện này mở, khách của sự kiện này '
-  + 'đã vào trang mua vé qua phòng chờ chung sẽ phải xếp hàng lại trong hàng chờ của sự kiện (đơn đang đặt dở sẽ báo lượt '
-  + 'mua không còn hiệu lực).';
 
 /** A ticket type as the early-sale check needs it. */
 export interface SaleWindow { name: string; saleStartsAt: string }
@@ -161,14 +114,16 @@ export function earlySaleWarning(name: string): string {
 }
 
 /**
- * The ticket types whose sale starts before the event queue's opensAt, as warnings (one per name). The api
- * refuses every order of the event until its own queue opens (SALES_CLOSED QUEUE_NOT_OPEN), so the sale
- * really starts with the queue. Only a non-ENDED session counts; no session → none.
+ * The ticket types whose sale starts before the gate opens, as warnings (one per name). Switching the gate on
+ * opens it at the earliest sale start, so this only happens when a sale start is moved earlier while the gate
+ * waits to open: the api refuses the event's orders until then (QUEUE_NOT_OPEN). An open gate (opensAt passed)
+ * or none: no warning.
  */
-export function earlySaleWarnings(types: SaleWindow[], session: Pick<WrSession, 'state' | 'opensAt'> | null): string[] {
+export function earlySaleWarnings(types: SaleWindow[], session: Pick<WrSession, 'state' | 'opensAt'> | null,
+  now = Date.now()): string[] {
   if (!session || session.state === 'ENDED') return [];
   const opens = Date.parse(session.opensAt);
-  if (!Number.isFinite(opens)) return [];
+  if (!Number.isFinite(opens) || opens <= now) return [];
   const names = new Set<string>();
   for (const t of types) {
     const starts = Date.parse(t.saleStartsAt);
@@ -184,204 +139,130 @@ export function earlySaleNotice(types: SaleWindow[], session: Pick<WrSession, 's
   return h('div', { class: 'flash flash-warn', 'data-warn': 'early-sale' }, ...ws.map((w) => h('p', {}, w)));
 }
 
-/** One live-number tile. */
-function tile(label: string, value: string, hint: string, key: string): HTMLElement {
-  return h('div', { class: 'tile', 'data-live': key }, h('span', { class: 'tile-label' }, label), h('strong', {}, value),
-    h('small', { class: 'muted' }, hint));
+// ---------- view ----------
+
+export interface WrHooks {
+  ok: (msg: string) => void;
+  err: (msg: string) => void;
+  reload: () => void;
 }
 
-export function liveTiles(l: WrLive, s: WrSession): HTMLElement {
-  if (!l.live) {
-    return h('p', { class: 'muted small', 'data-live': 'off' },
-      'Phiên chưa chạy trên hàng chờ (chưa tới giờ mở hàng chờ, hoặc đã kết thúc): chưa có số liệu trực tiếp.');
-  }
-  const max = l.maxActive ?? effectiveMaxActive(s);
+/** The live numbers box (data-live="waiting|buying|split"). */
+export function liveBox(l: GateLive, s: WrSession): HTMLElement {
+  const t = liveLines(l, s);
   return h('div', { class: 'tiles' },
-    tile('Đang chờ', String(l.waiting ?? 0), 'Người đã có số, chưa tới lượt vào.', 'waiting'),
-    tile('Đang trong trang mua', `${l.activeAdmissions ?? 0} / ${max}`, 'Người đang được phép mua / trần cùng lúc. Đủ trần thì người sau phải chờ.', 'active'),
-    tile('Tốc độ gọi vào', `${(l.effectiveRate ?? 0).toFixed(0)} người/giây`,
-      (l.brakeFactor ?? 1) < 1 ? `Đang tự giảm tốc (${Math.round((l.brakeFactor ?? 1) * 100)}%) vì hệ thống chậm.` : 'Theo cấu hình "Số người vào mỗi giây".', 'rate'),
-    tile('Người cuối vào sau', formatEta(l.etaLastSeconds), 'Ước tính theo tốc độ hiện tại.', 'eta'),
-    tile('Đã vào hàng sớm', String(l.preCount ?? 0), 'Vào trước giờ mở cửa; sẽ được xáo trộn công bằng khi mở.', 'pre'));
+    h('div', { class: 'tile', 'data-live': 'waiting' }, h('strong', {}, t.waiting),
+      h('small', { class: 'muted' }, 'Người đang xếp hàng, chưa tới lượt vào.')),
+    h('div', { class: 'tile', 'data-live': 'buying' }, h('strong', {}, t.buying),
+      h('small', { class: 'muted', 'data-live': 'split' }, t.split)));
+}
+
+/** The gate's state in one line (the switch shows ON / OFF; this says when it opens). */
+function openLine(s: WrSession): string {
+  const opens = Date.parse(s.opensAt);
+  return Number.isFinite(opens) && opens > Date.now()
+    ? `Khách xếp hàng từ bây giờ; bắt đầu gọi vào mua lúc ${formatVnTime(s.opensAt)}.`
+    : 'Khách mua vé sự kiện này phải xếp hàng, không có giờ kết thúc.';
 }
 
 /**
- * The tab. `stop()` ends the 2 s live poll (the page calls it when it navigates away; the poll also stops by
- * itself once the element leaves the document).
+ * The tab. `stop()` ends the live poll (the page calls it when it navigates away; the poll also stops by itself
+ * once the element leaves the document, and skips its rounds while the browser tab is hidden).
  */
-export function waitingRoomTab(api: AdminApi, ev: { id: string; title: string; saleOpensAt: string | null;
-  shows?: { ticketTypes: SaleWindow[] }[] }, data: WrViewData,
-  hooks: WrHooks): { el: HTMLElement; stop: () => void } {
+export function waitingRoomTab(api: AdminApi, ev: { id: string; status?: string; shows?: { ticketTypes: SaleWindow[] }[] },
+  data: WrViewData, hooks: WrHooks): { el: HTMLElement; stop: () => void } {
   const wrap = h('section', { 'aria-label': 'Phòng chờ' });
   let timer: ReturnType<typeof setInterval> | undefined;
   const stop = () => { if (timer) clearInterval(timer); timer = undefined; };
   const intro = h('p', { class: 'muted small' },
-    'Phòng chờ xếp hàng khách khi mở bán đông người: mỗi giây chỉ cho một số người vào trang mua vé, và không quá một số người đang mua cùng lúc. ',
-    'Mỗi người được ở trong trang mua vé một thời gian giới hạn; hết thời gian mà chưa đặt vé thì phải xếp hàng lại. ',
-    'Sự kiện này có hàng chờ riêng, mỗi lúc chạy một phiên.');
-  if (data.error) {
-    wrap.append(intro, h('p', { class: 'flash flash-err', role: 'alert' }, `Không đọc được phòng chờ: ${data.error}`));
+    'Khi phòng chờ bật, khách mua vé sự kiện này xếp hàng: mỗi giây chỉ một số người được vào trang mua vé, và không quá một số người đang mua cùng lúc. ',
+    'Khi tắt, khách vào thẳng trang mua vé.');
+  if (data.error || !data.gate) {
+    wrap.append(intro, h('p', { class: 'flash flash-err', role: 'alert' }, `Không đọc được phòng chờ: ${data.error ?? ''}`));
     return { el: wrap, stop };
   }
-  const mine = sessionsOf(data.sessions, ev.id);
-  const current = liveSession(mine);
-  wrap.append(intro);
-
-  if (current) {
-    const early = earlySaleNotice((ev.shows ?? []).flatMap((x) => x.ticketTypes), current);
-    if (early) wrap.append(early);
-    wrap.append(sessionCard(api, current, hooks, data.mainLive ?? null, (el) => {
-      let shown = false;
-      const poll = async () => {
-        if (el.isConnected) shown = true;
-        else if (shown) { stop(); return; } // the page moved on
-        else return; // not on the page yet
-        try {
-          const l = await api.call<WrLive>('GET', `${WR_BASE}/${current.id}/live`);
-          el.replaceChildren(liveTiles(l, current));
-        } catch {
-          /* next round */
-        }
-      };
-      setTimeout(() => void poll(), 0); // once the page has attached the tab
-      timer = setInterval(() => void poll(), 2000);
-    }));
-  } else {
-    wrap.append(createForm(api, ev, hooks, data.mainLive ?? null));
-  }
-
-  const past = mine.filter((s) => s.state === 'ENDED');
-  if (past.length) {
-    wrap.append(h('section', { class: 'card', 'aria-label': 'Phiên đã kết thúc' }, h('h3', {}, 'Các phiên đã kết thúc'),
-      h('ul', { class: 'small' }, ...past.map((s) => h('li', {},
-        `Phiên #${s.epoch}: mở cửa ${formatVnTime(s.opensAt)}, ${s.rate} người/giây, tối đa ${effectiveMaxActive(s)} người cùng lúc`)))));
-  }
-  return { el: wrap, stop };
-}
-
-function createForm(api: AdminApi, ev: { id: string; saleOpensAt: string | null }, hooks: WrHooks,
-  mainLive: WrSession | null): HTMLElement {
-  const opens = h('input', { name: 'opensAt', type: 'datetime-local', required: true, value: toVnInput(ev.saleOpensAt) });
-  const pre = h('input', { name: 'prequeueMin', type: 'number', min: 0, max: 1440, value: 15 });
-  const rate = h('input', { name: 'rate', type: 'number', min: 1, max: 2000, value: 70 });
-  const maxActive = h('input', { name: 'maxActive', type: 'number', min: 1, placeholder: 'để trống = số người/giây × 300' });
-  const ttl = h('input', { name: 'ttlMin', type: 'number', min: 1, max: 1440, value: 15 });
-  const msg = h('textarea', { name: 'messageVi', rows: 2, maxlength: 2000, placeholder: 'Ví dụ: Vé mở bán lúc 20:00, vui lòng không tải lại trang.' });
-  const form = h('form', { class: 'card', 'aria-label': 'Tạo phiên phòng chờ' },
-    h('h3', {}, 'Tạo phiên phòng chờ cho sự kiện này'),
-    h('div', { class: 'cols' },
-      field('Giờ mở cửa phòng chờ (giờ VN)', opens, 'Lúc bắt đầu gọi khách vào mua.'),
-      field('Mở hàng chờ trước (phút)', pre, 'Khách vào hàng sớm từ lúc này; ai vào trước giờ mở cửa được xáo trộn công bằng.'),
-      field('Số người vào mỗi giây', rate, 'Tốc độ cho khách vào trang mua vé.'),
-      field('Số người tối đa đang mua cùng lúc', maxActive, 'Đủ số này thì người tới lượt sau phải chờ cho tới khi có người mua xong hoặc hết thời gian.'),
-      field('Thời gian được ở trong trang mua vé (phút)', ttl, 'Hết thời gian mà chưa đặt vé thì khách quay lại phòng chờ.')),
-    field('Thông báo cho người chờ', msg),
-    h('button', { type: 'submit' }, 'Tạo phiên phòng chờ'));
-  form.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const r = createBody({ opensAt: opens.value, prequeueMin: pre.value, rate: rate.value, maxActive: maxActive.value,
-      ttlMin: ttl.value, message: msg.value }, ev.id);
-    if ('error' in r) { hooks.err(r.error); return; }
-    const create = async () => {
-      try {
-        await api.call('POST', WR_BASE, r.body);
-        hooks.ok('Đã tạo phiên phòng chờ.');
-        hooks.reload();
-      } catch (err) {
-        hooks.err(wrError(err));
-      }
-    };
-    if (mainLive) askInPage(form, MAIN_LIVE_WARNING, 'Vẫn tạo phiên', () => void create());
-    else await create();
+  const gate = data.gate;
+  const on = gate.on && !!gate.session;
+  const sw = h('button', { type: 'button', role: 'switch', 'aria-checked': on ? 'true' : 'false', class: on ? 'switch on' : 'switch',
+    'data-gate': on ? 'on' : 'off' }, gateLabel(on));
+  const head = h('section', { class: 'card wr-gate', 'aria-label': 'Công tắc phòng chờ' }, h('div', { class: 'show-head' }, sw));
+  sw.addEventListener('click', () => {
+    askInPage(head, on ? GATE_OFF_CONFIRM : GATE_ON_CONFIRM, on ? 'Tắt phòng chờ' : 'Bật phòng chờ', () => void flip(), 'gate');
   });
-  return form;
-}
-
-function sessionCard(api: AdminApi, s: WrSession, hooks: WrHooks, mainLive: WrSession | null,
-  startLive: (box: HTMLElement) => void): HTMLElement {
-  const liveBox = h('div', { class: 'live-box', 'aria-live': 'polite' }, h('p', { class: 'muted small' }, 'Đang tải số liệu…'));
-  const act = async (a: WrAction, btn: HTMLButtonElement, warned = false) => {
-    // opening the pre-queue is when the event's queue takes its buyers off main
-    if (a.action === 'open-prequeue' && mainLive && !warned) {
-      askInPage(card, MAIN_LIVE_WARNING, a.label, () => void act(a, btn, true));
-      return;
-    }
-    if (a.confirm && !hooks.confirm(a.confirm)) return;
-    btn.disabled = true;
+  const flip = async () => {
+    sw.disabled = true;
     try {
-      await api.call('POST', `${WR_BASE}/${s.id}/actions/${a.action}`, {});
-      hooks.ok(`Đã thực hiện: ${a.label}.`);
+      await api.call('POST', `${WR_GATE}/${encodeURIComponent(ev.id)}/${on ? 'off' : 'on'}`, {});
+      hooks.ok(on ? 'Đã tắt phòng chờ.' : 'Đã bật phòng chờ.');
       hooks.reload();
     } catch (e) {
-      btn.disabled = false;
-      if (a.action === 'end' && e instanceof ApiError && e.details.reason === 'QUEUE_NOT_EMPTY'
-        && hooks.confirm(`${wrError(e)} Vẫn kết thúc?`)) {
-        try {
-          await api.call('POST', `${WR_BASE}/${s.id}/actions/end`, { force: true, reason: 'Kết thúc từ trang sự kiện' });
-          hooks.ok('Đã kết thúc phiên.');
-          hooks.reload();
-        } catch (e2) {
-          hooks.err(wrError(e2));
-        }
-        return;
-      }
+      sw.disabled = false;
       hooks.err(wrError(e));
     }
   };
-  const buttons = actionsFor(s.state, s.hardPause).map((a) => h('button', { type: 'button', class: a.danger ? 'danger secondary' : 'secondary',
-    'data-wr-action': a.action, onclick: (e: Event) => void act(a, e.currentTarget as HTMLButtonElement) }, a.label));
+  wrap.append(intro, head);
+  if (!on || !gate.session) return { el: wrap, stop };
 
-  const rate = h('input', { name: 'rate', type: 'number', min: 1, max: 2000, value: s.rate });
-  const maxActive = h('input', { name: 'maxActive', type: 'number', min: 1, value: s.maxActive ?? '', placeholder: `tự tính: ${s.rate * 300}` });
-  const holdBudget = h('input', { name: 'holdBudget', type: 'number', min: 1, max: 1000, value: s.holdBudget });
-  const ttl = h('input', { name: 'ttlMin', type: 'number', min: 1, max: 1440, value: Math.round(s.admissionTtlS / 60) });
-  const msg = h('textarea', { name: 'messageVi', rows: 2, maxlength: 2000 }, s.messageVi ?? '');
-  const edit = h('form', { class: 'wr-edit', 'aria-label': 'Sửa phiên phòng chờ' },
-    h('div', { class: 'cols' },
-      field('Số người vào mỗi giây', rate),
-      field('Số người tối đa đang mua cùng lúc', maxActive, 'Để trống = số người/giây × 300.'),
-      field('Số lần đặt vé tối đa mỗi lượt vào', holdBudget, 'Chống giữ chỗ liên tục bằng script.'),
-      field('Thời gian được ở trong trang mua vé (phút)', ttl, 'Hết giờ mà chưa đặt vé thì khách được đưa lại phòng chờ. Áp dụng cho người vào từ bây giờ.')),
-    field('Thông báo cho người chờ', msg),
-    h('button', { type: 'submit' }, 'Lưu thay đổi'));
-  edit.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const body: Record<string, unknown> = {};
-    const n = (x: HTMLInputElement) => Number(x.value);
-    if (n(rate) !== s.rate) body.rate = n(rate);
-    const ma = maxActive.value.trim() ? n(maxActive) : null;
-    if (ma !== s.maxActive) body.maxActive = ma;
-    if (n(holdBudget) !== s.holdBudget) body.holdBudget = n(holdBudget);
-    if (n(ttl) * 60 !== s.admissionTtlS) body.admissionTtlS = n(ttl) * 60;
-    const m = msg.value.trim() || null;
-    if (m !== (s.messageVi ?? null)) body.messageVi = m;
-    if (!Object.keys(body).length) { hooks.ok('Không có gì thay đổi.'); return; }
-    const send = async (b: Record<string, unknown>) => api.call('PATCH', `${WR_BASE}/${s.id}`, b);
+  const s = gate.session;
+  head.append(h('p', { class: 'small', 'data-gate-line': true }, openLine(s)));
+  const early = earlySaleNotice((ev.shows ?? []).flatMap((x) => x.ticketTypes), s);
+  if (early) wrap.append(early);
+  const box = h('div', { class: 'live-box', 'aria-live': 'polite' }, liveBox(gate.live, s));
+  wrap.append(h('section', { class: 'card', 'aria-label': 'Số liệu phòng chờ' }, h('h3', {}, 'Đang diễn ra'), box));
+  wrap.append(settingsForm(api, s, hooks));
+
+  let shown = false;
+  const poll = async () => {
+    if (box.isConnected) shown = true;
+    else if (shown) { stop(); return; } // the page moved on
+    else return; // not on the page yet
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
     try {
-      await send(body);
+      const g = await api.call<GateState>('GET', `${WR_GATE}/${encodeURIComponent(ev.id)}`);
+      if (!g.on || !g.session || g.session.id !== s.id) { stop(); hooks.reload(); return; } // switched elsewhere
+      box.replaceChildren(liveBox(g.live, s));
+    } catch {
+      /* next round */
+    }
+  };
+  timer = setInterval(() => void poll(), LIVE_POLL_MS);
+  return { el: wrap, stop };
+}
+
+function settingsForm(api: AdminApi, s: WrSession, hooks: WrHooks): HTMLElement {
+  const maxActive = h('input', { name: 'maxActive', type: 'number', min: 1, value: s.maxActive ?? '', placeholder: `tự tính: ${s.rate * 300}` });
+  const rate = h('input', { name: 'rate', type: 'number', min: 1, max: 2000, value: s.rate });
+  const burst = h('input', { name: 'burst', type: 'number', min: 1, value: s.burst ?? '', placeholder: 'tự tính' });
+  const ttl = h('input', { name: 'ttlMin', type: 'number', min: 1, max: 1440, value: Math.round(s.admissionTtlS / 60) });
+  const form = h('form', { class: 'card wr-edit', 'aria-label': 'Cài đặt phòng chờ' },
+    h('h3', {}, 'Cài đặt'),
+    h('div', { class: 'cols' },
+      field('Số người mua cùng lúc', maxActive, 'Đủ số này thì người tới lượt sau phải chờ có người mua xong. Để trống = tốc độ × 300.'),
+      field('Tốc độ vào (người/giây)', rate, 'Số người được cho vào trang mua vé mỗi giây.'),
+      field('Burst', burst, 'Số người được cho vào dồn một lúc khi có chỗ. Để trống = tự tính.'),
+      field('Thời gian được mua (phút)', ttl, 'Hết thời gian mà chưa đặt vé thì khách quay lại phòng chờ. Áp dụng cho người vào từ bây giờ.')),
+    h('button', { type: 'submit' }, 'Lưu cài đặt'));
+  const send = async (b: Record<string, unknown>) => {
+    try {
+      await api.call('PATCH', `${WR_BASE}/${s.id}`, b);
     } catch (err) {
-      if (err instanceof ApiError && err.details.reason === 'RATE_CHANGE_NEEDS_CONFIRM'
-        && hooks.confirm(`Đổi tốc độ từ ${String(err.details.from)} lên ${String(err.details.to)} người/giây (hơn 50%)?`)) {
-        try { await send({ ...body, confirm: true }); } catch (e2) { hooks.err(wrError(e2)); return; }
-      } else {
-        hooks.err(wrError(err));
+      if (err instanceof ApiError && err.details.reason === 'RATE_CHANGE_NEEDS_CONFIRM' && b.confirm !== true) {
+        askInPage(form, `Đổi tốc độ từ ${String(err.details.from)} lên ${String(err.details.to)} người/giây (hơn 50%)?`,
+          'Vẫn đổi', () => void send({ ...b, confirm: true }), 'rate-confirm');
         return;
       }
+      hooks.err(wrError(err));
+      return;
     }
-    hooks.ok('Đã lưu phiên phòng chờ.');
+    hooks.ok('Đã lưu cài đặt phòng chờ.');
     hooks.reload();
+  };
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const r = settingsPatch({ maxActive: maxActive.value, rate: rate.value, burst: burst.value, ttlMin: ttl.value }, s);
+    if ('error' in r) { hooks.err(r.error); return; }
+    if (!Object.keys(r.body).length) { hooks.ok('Không có gì thay đổi.'); return; }
+    void send(r.body);
   });
-  const card = h('section', { class: 'card wr-session', 'aria-label': 'Phiên phòng chờ', 'data-wr-state': s.state },
-    h('div', { class: 'show-head' },
-      h('div', {},
-        h('h3', {}, `Phiên phòng chờ #${s.epoch}`),
-        h('div', {}, h('span', { class: 'badge', 'data-wr-badge': s.state }, wrStateLabel(s.state)),
-          s.hardPause ? h('span', { class: 'badge badge-cancelled' }, ' Đang dừng khẩn cấp') : null),
-        h('div', { class: 'muted small' }, `Mở hàng chờ: ${formatVnTime(s.prequeueAt)} · Mở cửa: ${formatVnTime(s.opensAt)}`
-          + ` · Mỗi người được ở trong trang mua vé ${Math.round(s.admissionTtlS / 60)} phút`)),
-      h('div', { class: 'row' }, ...buttons)),
-    liveBox,
-    s.state === 'ENDED' ? null : edit);
-  startLive(liveBox);
-  return card;
+  return form;
 }

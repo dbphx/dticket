@@ -1,24 +1,21 @@
-import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
-import { action, createSession, endLiveSessions, waitForState } from '../../waiting-page/e2e/helpers.js';
+import { randomUUID } from 'node:crypto';
+import { expect, test, type APIRequestContext, type Browser, type Page } from '@playwright/test';
+import { createSaleEvent, type SaleEvent } from '../../../e2e/checkout-fixtures.js';
+import { EDGE_URL, bookOne, endLiveSessions, jwtPayload, signIn as buyerSignIn, waitForEdgeState } from '../../waiting-page/e2e/helpers.js';
 
-// The event page's "Phòng chờ" tab: the waiting-room session that sells this event (queue-http's admin API,
-// proxied by the backoffice listener at /admin/v1/waiting-room/). Each event has its own queue with one live
-// session at a time; another event's live session does not block this one. The tests end every live session
-// first and at the end.
+// The event page's "Phòng chờ" tab (GO-API-75): one switch "Phòng chờ: Đang bật / Đang tắt" in front of the event.
+// ON: every buyer of the event queues in the event's own waiting room; OFF: buyers go straight to the checkout,
+// and those still queued are sent on at once. Runs against `pnpm full:up` (createSaleEvent seeds a venue through
+// psql in the compose project). The tests end every live session first and at the end.
 const STAFF = '00000000-0000-4000-8000-0000000000e2';
 const CATEGORY = '01900000-0000-7000-8000-000000000001'; // dev seed "Âm nhạc"
-const p2 = (n: number) => String(n).padStart(2, '0');
-function vn(ms: number): string {
-  const d = new Date(Date.now() + ms + 7 * 3600_000);
-  return `${d.getUTCFullYear()}-${p2(d.getUTCMonth() + 1)}-${p2(d.getUTCDate())}T${p2(d.getUTCHours())}:${p2(d.getUTCMinutes())}`;
-}
 
 test.describe.configure({ mode: 'serial' });
 test.beforeAll(async () => { await endLiveSessions(); });
 test.afterAll(async () => { await endLiveSessions(); });
 
-async function newEvent(request: APIRequestContext, tag: string): Promise<{ id: string }> {
-  const slug = `e2e-phong-cho-${tag}-${Date.now()}`;
+async function newDraft(request: APIRequestContext): Promise<{ id: string }> {
+  const slug = `e2e-phong-cho-${Date.now()}`;
   const r = await request.post('/v1/admin/events', {
     headers: { 'x-dev-staff': STAFF }, data: { slug, title: `E2E phòng chờ ${slug.slice(-6)}`, categoryId: CATEGORY, organizerName: 'dticket e2e' },
   });
@@ -26,86 +23,121 @@ async function newEvent(request: APIRequestContext, tag: string): Promise<{ id: 
   return (await r.json()) as { id: string };
 }
 
-async function signIn(page: Page): Promise<void> {
-  page.on('dialog', (d) => void d.accept());
+async function staffSignIn(page: Page): Promise<void> {
+  page.on('dialog', (d) => { throw new Error(`unexpected window dialog: ${d.message()}`); }); // confirms are in the page
   await page.goto('/backoffice/');
   await page.getByRole('button', { name: 'Dùng mã dev' }).click();
   await page.getByRole('button', { name: 'Đăng nhập' }).click();
 }
 
-test('event page → Phòng chờ: create the session for this event, change the cap, see it on Tổng quan, end it', async ({ page, request }) => {
-  const ev = await newEvent(request, 'a');
-  await signIn(page);
+/** Flips the switch and confirms in the page. */
+async function flip(page: Page, ask: string, go: string): Promise<void> {
+  await page.getByRole('switch').click();
+  const box = page.locator('[data-warn="gate"]');
+  await expect(box).toContainText(ask);
+  await box.getByRole('button', { name: go }).click();
+}
+
+/** A signed-in buyer in their own browser context on the event page, pressing "Mua vé". */
+async function buyerOnEvent(browser: Browser, e: SaleEvent): Promise<Page> {
+  const page = await (await browser.newContext({ locale: 'vi-VN', baseURL: EDGE_URL })).newPage();
+  await buyerSignIn(page, randomUUID());
+  await page.goto(`/events/${e.slug}`);
+  await page.getByRole('link', { name: 'Mua vé' }).click();
+  return page;
+}
+
+/** On the waiting page: join when asked; resolves once the buyer holds a number (or already left for the checkout). */
+async function joinIfAsked(page: Page, e: SaleEvent): Promise<void> {
+  await expect.poll(async () => {
+    if (new URL(page.url()).pathname === `/checkout/${e.slug}`) return 'checkout';
+    const view = await page.locator('body').getAttribute('data-view').catch(() => null);
+    if (view === 'JOIN') await page.locator('#join').click().catch(() => {});
+    const seq = await page.locator('body').getAttribute('data-seq').catch(() => null);
+    return seq && /^\d+$/.test(seq) ? 'queued' : view ?? 'loading';
+  }, { timeout: 30_000, intervals: [300] }).toMatch(/^(queued|checkout)$/);
+}
+
+test('switch on (confirm) → a buyer queues and buys; switch off → the queued buyer and a new one go straight to the checkout and buy',
+  async ({ page, browser }) => {
+    test.setTimeout(4 * 60_000);
+    const ev = await createSaleEvent({ ga: { capacity: 20 }, slugPrefix: 'e2e-gate' });
+    await staffSignIn(page);
+    await page.goto(`/backoffice/#/events/${ev.eventId}?tab=waiting`);
+
+    // OFF: the switch says so; nothing else to set
+    const sw = page.getByRole('switch');
+    await expect(sw).toHaveText('Phòng chờ: Đang tắt');
+    await expect(sw).toHaveAttribute('aria-checked', 'false');
+    await expect(page.getByRole('form', { name: 'Cài đặt phòng chờ' })).toHaveCount(0);
+
+    // "Thôi" changes nothing; "Bật phòng chờ" switches it on
+    await sw.click();
+    await page.locator('[data-warn="gate"]').getByRole('button', { name: 'Thôi' }).click();
+    await expect(sw).toHaveAttribute('aria-checked', 'false');
+    await flip(page, 'Bật phòng chờ? Mọi khách mua vé sự kiện này phải xếp hàng.', 'Bật phòng chờ');
+    await expect(page.getByRole('status')).toContainText('Đã bật phòng chờ');
+    await expect(page.getByRole('switch')).toHaveText('Phòng chờ: Đang bật');
+    await expect(page.getByRole('switch')).toHaveAttribute('aria-checked', 'true');
+
+    // one buyer at a time, so the next one has to wait
+    const form = page.getByRole('form', { name: 'Cài đặt phòng chờ' });
+    await form.getByLabel('Số người mua cùng lúc').fill('1');
+    await form.getByLabel('Thời gian được mua (phút)').fill('10');
+    await form.getByRole('button', { name: 'Lưu cài đặt' }).click();
+    await expect(page.getByRole('status')).toContainText('Đã lưu cài đặt phòng chờ');
+    await expect(page.getByRole('form', { name: 'Cài đặt phòng chờ' }).getByLabel('Số người mua cùng lúc')).toHaveValue('1');
+    await waitForEdgeState('ACTIVE', undefined, 30_000, { event: ev.eventId, qid: ev.eventId });
+
+    // buyer A: the event page's "Mua vé" → the waiting room → admitted by the event's queue → buys
+    const a = await buyerOnEvent(browser, ev);
+    await a.waitForURL((u) => u.pathname === '/waiting', { timeout: 15_000 });
+    await joinIfAsked(a, ev);
+    await a.waitForURL(`**/checkout/${ev.slug}`, { timeout: 60_000 });
+    const admA = await a.evaluate(() => (JSON.parse(sessionStorage.getItem('dt_wr_admission') ?? 'null') as { admission?: string } | null)?.admission ?? null);
+    expect(jwtPayload(admA!).qid).toBe(ev.eventId);
+    await bookOne(a);
+    await expect(a.locator('body')).toHaveAttribute('data-result', '201', { timeout: 15_000 });
+
+    // buyer Q queues behind A (A holds the only place: Q waits, or is called but finds the checkout full); the
+    // tab's numbers follow within a few polls (3 s)
+    const qb = await buyerOnEvent(browser, ev);
+    await qb.waitForURL((u) => u.pathname === '/waiting', { timeout: 15_000 });
+    await joinIfAsked(qb, ev);
+    await qb.waitForTimeout(3_000);
+    expect(qb.url()).toContain('/waiting');
+    await expect(page.locator('[data-live="buying"]')).toContainText('Đang mua: 1 / 1', { timeout: 15_000 });
+    await expect(page.locator('[data-live="waiting"]')).toContainText(/Đang chờ: \d+/);
+    await expect(page.locator('[data-live="split"]')).toHaveText('qua phòng chờ: 1 · vào trước khi bật: 0');
+
+    // switch off: Q is told and sent to the checkout, where the order needs no admission
+    await flip(page, 'Tắt phòng chờ? Khách vào thẳng trang mua vé; người đang xếp hàng được vào mua ngay.', 'Tắt phòng chờ');
+    await expect(page.getByRole('status')).toContainText('Đã tắt phòng chờ');
+    await expect(page.getByRole('switch')).toHaveText('Phòng chờ: Đang tắt');
+    await expect(qb.locator('#headline')).toHaveText('Phòng chờ đã tắt — bạn có thể mua ngay.', { timeout: 15_000 });
+    await qb.waitForURL(`**/checkout/${ev.slug}`, { timeout: 15_000 });
+    await bookOne(qb);
+    await expect(qb.locator('body')).toHaveAttribute('data-result', '201', { timeout: 15_000 });
+
+    // buyer B after the switch-off: "Mua vé" goes straight through to the checkout and buys
+    const b = await buyerOnEvent(browser, ev);
+    await b.waitForURL(`**/checkout/${ev.slug}`, { timeout: 15_000 });
+    await bookOne(b);
+    await expect(b.locator('body')).toHaveAttribute('data-result', '201', { timeout: 15_000 });
+
+    // Tổng quan says it is off
+    await page.getByRole('navigation', { name: 'Quản lý sự kiện' }).getByRole('link', { name: 'Tổng quan', exact: true }).click();
+    await expect(page.locator('[data-wr-overview]')).toHaveAttribute('data-wr-overview', 'OFF');
+    await expect(page.locator('[data-wr-overview] h3')).toHaveText('Phòng chờ: Đang tắt');
+    for (const p of [a, qb, b]) await p.context().close();
+  });
+
+test('a draft event cannot switch its waiting room on: the page says why', async ({ page, request }) => {
+  const ev = await newDraft(request);
+  await staffSignIn(page);
   await page.goto(`/backoffice/#/events/${ev.id}?tab=waiting`);
-
-  // no session yet: the create form, in plain words
-  const form = page.getByRole('form', { name: 'Tạo phiên phòng chờ' });
-  await form.getByLabel('Giờ mở cửa phòng chờ (giờ VN)').fill(vn(2 * 3600_000));
-  await form.getByLabel('Số người tối đa đang mua cùng lúc').fill('50');
-  await form.getByLabel('Thời gian được ở trong trang mua vé (phút)').fill('10');
-  await form.getByRole('button', { name: 'Tạo phiên phòng chờ' }).click();
-  await expect(page.getByRole('status')).toContainText('Đã tạo phiên phòng chờ');
-  const card = page.locator('.wr-session');
-  await expect(card).toHaveAttribute('data-wr-state', 'SCHEDULED');
-  await expect(card).toContainText('Mỗi người được ở trong trang mua vé 10 phút');
-  await expect(card.locator('[data-wr-action]')).toHaveText(['Mở hàng chờ ngay', 'Kết thúc phiên']);
-
-  // change the cap of people buying at the same time
-  const cap = card.getByLabel('Số người tối đa đang mua cùng lúc');
-  await expect(cap).toHaveValue('50');
-  await cap.fill('80');
-  await card.getByRole('button', { name: 'Lưu thay đổi' }).click();
-  await expect(page.getByRole('status')).toContainText('Đã lưu phiên phòng chờ');
-  await expect(page.locator('.wr-session').getByLabel('Số người tối đa đang mua cùng lúc')).toHaveValue('80');
-
-  // Tổng quan shows it
-  await page.getByRole('navigation', { name: 'Quản lý sự kiện' }).getByRole('link', { name: 'Tổng quan', exact: true }).click();
-  const ov = page.locator('[data-wr-overview]');
-  await expect(ov).toHaveAttribute('data-wr-overview', 'SCHEDULED');
-  await expect(ov).toContainText('tối đa 80 người mua cùng lúc, mỗi người 10 phút');
-
-  // end it: the create form comes back, the ended session is listed
-  await ov.getByRole('link', { name: 'Quản lý phòng chờ' }).click();
-  await page.locator('.wr-session').getByRole('button', { name: 'Kết thúc phiên' }).click();
-  await expect(page.getByRole('status')).toContainText('Kết thúc phiên');
-  await expect(page.getByRole('form', { name: 'Tạo phiên phòng chờ' })).toBeVisible();
-  await expect(page.getByRole('region', { name: 'Phiên đã kết thúc' })).toContainText('tối đa 80 người cùng lúc');
-  // keep the dev catalog clean
+  await flip(page, 'Bật phòng chờ?', 'Bật phòng chờ');
+  await expect(page.locator('#flash')).toContainText('Sự kiện phải được xuất bản hoặc đang bán để bật phòng chờ.');
+  await expect(page.getByRole('switch')).toHaveAttribute('aria-checked', 'false');
   await request.post(`/v1/admin/events/${ev.id}/cancel`, { headers: { 'x-dev-staff': STAFF }, data: { reason: 'e2e dọn dẹp' } });
-});
-
-test("E1's session is live: E2's tab still offers the form and creating E2's session succeeds; each tab shows only its own", async ({ page, request }) => {
-  const [e1, e2] = [await newEvent(request, 'e1'), await newEvent(request, 'e2')];
-  const now = Date.now();
-  const s1 = await createSession({ eventId: e1.id, prequeueAt: new Date(now + 5 * 60_000).toISOString(),
-    opensAt: new Date(now + 10 * 60_000).toISOString(), rate: 70, maxActive: 10 });
-  await action(s1.id, 'open-prequeue');
-  await waitForState(s1.id, 'PREQUEUE');
-
-  await signIn(page);
-  await page.goto(`/backoffice/#/events/${e2.id}?tab=waiting`);
-  const tab = page.getByRole('region', { name: 'Phòng chờ' });
-  await expect(tab).toContainText('Sự kiện này có hàng chờ riêng');
-  await expect(tab).not.toContainText('Cả trang dùng chung một hàng chờ');
-  await expect(page.locator('[data-wr="other"]')).toHaveCount(0);
-  const form = page.getByRole('form', { name: 'Tạo phiên phòng chờ' });
-  await form.getByLabel('Giờ mở cửa phòng chờ (giờ VN)').fill(vn(2 * 3600_000));
-  await form.getByLabel('Số người tối đa đang mua cùng lúc').fill('5');
-  await form.getByRole('button', { name: 'Tạo phiên phòng chờ' }).click();
-  await expect(page.getByRole('status')).toContainText('Đã tạo phiên phòng chờ');
-  const card = page.locator('.wr-session');
-  await expect(card).toHaveAttribute('data-wr-state', 'SCHEDULED');
-  await expect(card.getByLabel('Số người tối đa đang mua cùng lúc')).toHaveValue('5');
-
-  // E1's tab shows E1's live session (not E2's); its overview too
-  await page.goto(`/backoffice/#/events/${e1.id}?tab=waiting`);
-  await expect(page.locator('.wr-session')).toHaveAttribute('data-wr-state', 'PREQUEUE');
-  await expect(page.locator('.wr-session h3')).toHaveText(`Phiên phòng chờ #${s1.epoch}`);
-  await page.goto(`/backoffice/#/events/${e1.id}`);
-  await expect(page.locator('[data-wr-overview]')).toHaveAttribute('data-wr-overview', 'PREQUEUE');
-
-  await endLiveSessions();
-  for (const ev of [e1, e2]) {
-    await request.post(`/v1/admin/events/${ev.id}/cancel`, { headers: { 'x-dev-staff': STAFF }, data: { reason: 'e2e dọn dẹp' } });
-  }
 });
