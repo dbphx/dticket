@@ -5,6 +5,8 @@
 # APP_ENV=development (the queue's mock adapters need it), LOG_LEVEL=warn.
 # PIDs go to tools/loadtest/wr/.stack/pids, logs to tools/loadtest/wr/results/logs/.
 # Stop everything with tools/loadtest/wr/stop-stack.sh.
+# WR_HTTP_PORTS (default "3000 3001") picks the replicas' ports; nginx's queue_http upstream follows it. The
+# start refuses when one of the host ports is taken and fails when a started process has died (stack-lib.sh).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -21,6 +23,15 @@ if [[ -s "$STACK/pids" ]]; then
   echo "bench stack already running ($STACK/pids exists); run stop-stack.sh first" >&2
   exit 1
 fi
+source "$WR/stack-lib.sh"
+# the host processes' ports (queue-http public + internal, api public + internal): a replica that cannot bind
+# exits, and whatever already holds the port would serve its share of nginx's upstream
+host_ports=()
+for p in $HTTP_PORTS; do host_ports+=("$p" "$((p + 90))"); done
+ports_free "${host_ports[@]}" 4020 9020 || exit 1
+# nginx's queue_http upstream = the replicas started here (WR_HTTP_PORTS), not a fixed :3000/:3001
+upstream_conf "$WR/nginx.bench.conf" $HTTP_PORTS >"$STACK/nginx.bench.conf"
+export WR_NGINX_CONF="$STACK/nginx.bench.conf"
 
 echo "== keys, build"
 pnpm -s keys:dev >/dev/null
@@ -63,6 +74,8 @@ wait_http http://127.0.0.1:8080/wr/v1/status "nginx :8080 → queue-http"
 wait_http http://127.0.0.1:4020/v1/auth/.well-known/jwks.json "api :4020"
 sleep 2
 grep -q "controller.* started" "$LOGS/queue-controller.log" && echo "   up: queue-controller"
+# every process still running (one that died on a bind error leaves its port to whoever answered wait_http)
+pids_alive "$STACK/pids" || { echo "!! see $LOGS; stop with stop-stack.sh" >&2; exit 1; }
 
 echo "== bench stack running"
 cat "$STACK/pids"

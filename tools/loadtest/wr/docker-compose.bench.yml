@@ -4,7 +4,8 @@
 services:
   nginx:
     volumes:
-      - ./tools/loadtest/wr/nginx.bench.conf:/etc/nginx/nginx.conf:ro
+      # run-stack.sh: nginx.bench.conf with the upstream servers of WR_HTTP_PORTS
+      - ${WR_NGINX_CONF:-./tools/loadtest/wr/nginx.bench.conf}:/etc/nginx/nginx.conf:ro
     ulimits:
       nofile: { soft: 200000, hard: 200000 }
   kafka:
