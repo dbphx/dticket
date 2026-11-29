@@ -405,14 +405,6 @@ func upsertCustomer(ctx context.Context, tx pgx.Tx, channel, dest string, now ti
 	if channel == ChannelSMS {
 		col, verified = "phone", "phone_verified_at"
 	}
-	if channel == ChannelEmail {
-		// an e-mail typed into another account's profile is unverified: whoever proves it by OTP owns it, so it
-		// leaves that account instead of signing the prover into it (pre-hijack)
-		if _, err := tx.Exec(ctx, `UPDATE customer SET email = NULL, updated_at = $2 WHERE email = $1 AND email_verified_at IS NULL
-			AND (phone IS NOT NULL OR google_sub IS NOT NULL)`, dest, now); err != nil {
-			return Customer{}, false, fmt.Errorf("release unverified email: %w", err)
-		}
-	}
 	q := `INSERT INTO customer (id, ` + col + `, ` + verified + `, created_at, updated_at) VALUES ($1, $2, $3, $3, $3)
 		ON CONFLICT (` + col + `) DO UPDATE SET ` + verified + ` = COALESCE(customer.` + verified + `, EXCLUDED.` + verified + `)
 		RETURNING ` + customerCols + `, (xmax = 0)`

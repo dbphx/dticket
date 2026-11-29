@@ -122,7 +122,7 @@ func TestUpAdoptsPrismaMigratedDB(t *testing.T) {
 	url := freshDB(t, "prisma_full")
 	prismaMigrate(t, url, "00001_waiting_room.sql", "00002_admin.sql")
 	require.NoError(t, migrations.Up(context.Background(), url))
-	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, gooseVersions(t, url))
+	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, gooseVersions(t, url))
 	require.NoError(t, migrations.Up(context.Background(), url), "second Up is a no-op")
 }
 
@@ -130,7 +130,7 @@ func TestUpAdoptsPartialPrismaDB(t *testing.T) {
 	url := freshDB(t, "prisma_partial")
 	prismaMigrate(t, url, "00001_waiting_room.sql")
 	require.NoError(t, migrations.Up(context.Background(), url))
-	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, gooseVersions(t, url))
+	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, gooseVersions(t, url))
 	conn, err := pgx.Connect(context.Background(), url)
 	require.NoError(t, err)
 	defer conn.Close(context.Background())
@@ -400,4 +400,29 @@ func TestPasswordLoginSchema(t *testing.T) {
 	_, err = conn.Exec(ctx, strings.Replace(up, "-- +goose Up", "", 1))
 	require.NoError(t, err)
 	require.NoError(t, sess("password"))
+}
+
+// 00016: customer.contact_email, not unique (never a sign-in), at most 254 characters.
+func TestContactEmailSchema(t *testing.T) {
+	ctx := context.Background()
+	url := testkit.StartPG(t)
+	conn, err := pgx.Connect(ctx, url)
+	require.NoError(t, err)
+	defer conn.Close(ctx)
+	_, err = conn.Exec(ctx, `INSERT INTO customer (phone, contact_email) VALUES ('+84900000021', 'same@example.com'),
+	  ('+84900000022', 'SAME@example.com')`)
+	require.NoError(t, err, "two customers may hold one contact e-mail")
+	var n int
+	require.NoError(t, conn.QueryRow(ctx, `SELECT count(*) FROM customer WHERE contact_email = 'same@EXAMPLE.com'`).Scan(&n))
+	require.Equal(t, 2, n, "citext")
+	_, err = conn.Exec(ctx, `INSERT INTO customer (phone, contact_email) VALUES ('+84900000023', $1)`, strings.Repeat("a", 250)+"@b.vn")
+	require.Equal(t, "customer_contact_email_length", constraintOf(t, err))
+
+	b, err := migrations.FS.ReadFile("00016_contact_email.sql")
+	require.NoError(t, err)
+	up, down, _ := strings.Cut(string(b), "-- +goose Down")
+	_, err = conn.Exec(ctx, down)
+	require.NoError(t, err)
+	_, err = conn.Exec(ctx, strings.Replace(up, "-- +goose Up", "", 1))
+	require.NoError(t, err)
 }

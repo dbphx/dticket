@@ -38,8 +38,8 @@ func TestAccountAndProfile(t *testing.T) {
 		me := e.do("GET", "/v1/me", nil, bearer(v))
 		require.Equal(t, 200, me.code, me.raw)
 		require.ElementsMatch(t, []string{"id", "email", "emailVerified", "phone", "phoneVerified", "fullName", "locale", "status",
-			"username", "hasPassword", "dateOfBirth", "gender", "profileComplete"}, keys(me.body))
-		for _, k := range []string{"email", "fullName", "username", "dateOfBirth", "gender"} {
+			"loginEmail", "username", "hasPassword", "dateOfBirth", "gender", "profileComplete"}, keys(me.body))
+		for _, k := range []string{"email", "loginEmail", "fullName", "username", "dateOfBirth", "gender"} {
 			require.Nil(t, me.body[k], k)
 		}
 		require.Equal(t, false, me.body["hasPassword"])
@@ -62,6 +62,7 @@ func TestAccountAndProfile(t *testing.T) {
 		require.Equal(t, "Lê Minh", r.body["fullName"])
 		require.Equal(t, "Minh@Example.com", r.body["email"])
 		require.Equal(t, false, r.body["emailVerified"])
+		require.Nil(t, r.body["loginEmail"], "the profile e-mail is never a sign-in")
 		require.Equal(t, "1990-05-01", r.body["dateOfBirth"])
 		require.Equal(t, "male", r.body["gender"])
 		require.NotContains(t, r.raw, "argon2")
@@ -100,11 +101,6 @@ func TestAccountAndProfile(t *testing.T) {
 			require.Equal(t, 409, r.code, u+": "+r.raw)
 			require.Equal(t, "USERNAME_TAKEN", r.errCode())
 		}
-		body = full("minh.le2")
-		body["email"] = "MINH@example.com"
-		r := account(bearer(b), body)
-		require.Equal(t, 409, r.code, r.raw)
-		require.Equal(t, "EMAIL_TAKEN", r.errCode())
 		// nothing half-written
 		var user, hash, name *string
 		require.NoError(t, e.pool.QueryRow(bg, `SELECT username::text, password_hash, full_name FROM customer WHERE phone = '+84912340004'`).
@@ -112,7 +108,12 @@ func TestAccountAndProfile(t *testing.T) {
 		require.Nil(t, user)
 		require.Nil(t, hash)
 		require.Nil(t, name)
-		require.Equal(t, 200, account(bearer(b), full("minh.le2")).code)
+		// a contact e-mail is not unique: two buyers may give the same one
+		body = full("minh.le2")
+		body["email"] = "MINH@example.com"
+		r := account(bearer(b), body)
+		require.Equal(t, 200, r.code, r.raw)
+		require.Equal(t, "MINH@example.com", r.body["email"])
 	})
 
 	t.Run("TestAccountValidation", func(t *testing.T) {
@@ -250,14 +251,6 @@ func TestAccountAndProfile(t *testing.T) {
 		require.Equal(t, "1995-02-28", r.body["dateOfBirth"])
 		require.Equal(t, "female", r.body["gender"])
 		require.Nil(t, r.body["fullName"], "untouched")
-		// a case-only change keeps the verification; another address drops it
-		_, err := e.pool.Exec(bg, `UPDATE customer SET email_verified_at = now() WHERE phone = '+84912340007'`)
-		require.NoError(t, err)
-		r = e.do("PATCH", "/v1/me", map[string]any{"email": "AN@example.com"}, o)
-		require.Equal(t, true, r.body["emailVerified"], r.raw)
-		r = e.do("PATCH", "/v1/me", map[string]any{"email": "an2@example.com"}, o)
-		require.Equal(t, 200, r.code, r.raw)
-		require.Equal(t, false, r.body["emailVerified"])
 		// clears
 		r = e.do("PATCH", "/v1/me", map[string]any{"email": "", "dateOfBirth": nil, "gender": nil}, o)
 		require.Equal(t, 200, r.code, r.raw)
@@ -268,6 +261,10 @@ func TestAccountAndProfile(t *testing.T) {
 		require.Equal(t, 200, r.code)
 		r = e.do("PATCH", "/v1/me", map[string]any{"email": nil}, o)
 		require.Nil(t, r.body["email"])
+		var login, contact *string
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT email::text, contact_email::text FROM customer WHERE phone = '+84912340007'`).Scan(&login, &contact))
+		require.Nil(t, login, "PATCH never writes the login e-mail")
+		require.Nil(t, contact)
 		// refused
 		for _, c := range []struct {
 			field string
@@ -285,30 +282,60 @@ func TestAccountAndProfile(t *testing.T) {
 		} {
 			require.Contains(t, fields(t, e.do("PATCH", "/v1/me", c.body, o)), c.field, c.body)
 		}
-		// another customer's e-mail
+		// another customer's contact or login e-mail is no conflict
 		w, _ := e.login(t, "+84912340008")
-		require.Equal(t, 200, e.do("PATCH", "/v1/me", map[string]any{"email": "taken@example.com"}, bearer(w)).code)
-		r = e.do("PATCH", "/v1/me", map[string]any{"email": "Taken@Example.com"}, o)
-		require.Equal(t, 409, r.code, r.raw)
-		require.Equal(t, "EMAIL_TAKEN", r.errCode())
-		// an e-mail-only account cannot drop its only identifier
-		m, _ := e.login(t, "only@example.com")
-		f := fields(t, e.do("PATCH", "/v1/me", map[string]any{"email": nil}, bearer(m)))
-		require.Contains(t, f, "email")
+		require.Equal(t, 200, e.do("PATCH", "/v1/me", map[string]any{"email": "shared@example.com"}, bearer(w)).code)
+		require.Equal(t, 200, e.do("PATCH", "/v1/me", map[string]any{"email": "Shared@Example.com"}, o).code)
+		lg, _ := e.login(t, "login@example.com")
+		require.Equal(t, 200, e.do("PATCH", "/v1/me", map[string]any{"email": "login@example.com"}, o).code)
+
+		// an e-mail-OTP account: the login e-mail shows (verified) until a contact e-mail is given
+		me := e.do("GET", "/v1/me", nil, bearer(lg))
+		require.Equal(t, "login@example.com", me.body["email"])
+		require.Equal(t, true, me.body["emailVerified"])
+		require.Equal(t, "login@example.com", me.body["loginEmail"])
+		r = e.do("PATCH", "/v1/me", map[string]any{"email": "LOGIN@example.com"}, bearer(lg))
+		require.Equal(t, "LOGIN@example.com", r.body["email"])
+		require.Equal(t, true, r.body["emailVerified"], "the same address as the verified login e-mail")
+		r = e.do("PATCH", "/v1/me", map[string]any{"email": "khac@example.com"}, bearer(lg))
+		require.Equal(t, "khac@example.com", r.body["email"])
+		require.Equal(t, false, r.body["emailVerified"])
+		require.Equal(t, "login@example.com", r.body["loginEmail"])
+		r = e.do("PATCH", "/v1/me", map[string]any{"email": nil}, bearer(lg))
+		require.Equal(t, "login@example.com", r.body["email"], "cleared: back to the login e-mail")
+		require.Equal(t, true, r.body["emailVerified"])
+		// the login e-mail cannot be cleared through the profile
+		require.Equal(t, "login@example.com", r.body["loginEmail"])
 	})
 
-	// An unverified e-mail typed into a profile does not let its real owner's OTP sign-in land in that account.
-	t.Run("TestUnverifiedEmailReleasedByOtp", func(t *testing.T) {
+	// Review round 1 (critical): an e-mail-OTP account that completes its account and types a victim's
+	// e-mail into its profile must not receive the victim's later e-mail-OTP sign-in.
+	t.Run("TestProfileEmailIsNeverASignIn", func(t *testing.T) {
 		e.reset(t)
-		a, _ := e.login(t, "+84912340009")
-		require.Equal(t, 200, e.do("PATCH", "/v1/me", map[string]any{"email": "victim@example.com"}, bearer(a)).code)
+		att, _ := e.login(t, "attacker@example.com")
+		attID := att.body["customer"].(map[string]any)["id"]
+		require.Equal(t, 200, account(bearer(att), full("ke.xau")).code)
+		require.Equal(t, 200, e.do("PATCH", "/v1/me", map[string]any{"email": "victim@example.com"}, bearer(att)).code)
+
 		v, _ := e.login(t, "victim@example.com")
-		require.Equal(t, true, v.body["isNewCustomer"])
-		require.NotEqual(t, a.body["customer"].(map[string]any)["id"], v.body["customer"].(map[string]any)["id"])
-		require.Nil(t, e.do("GET", "/v1/me", nil, bearer(a)).body["email"])
+		require.Equal(t, true, v.body["isNewCustomer"], "the victim gets their own account")
+		require.NotEqual(t, attID, v.body["customer"].(map[string]any)["id"])
 		me := e.do("GET", "/v1/me", nil, bearer(v))
 		require.Equal(t, "victim@example.com", me.body["email"])
+		require.Equal(t, "victim@example.com", me.body["loginEmail"])
 		require.Equal(t, true, me.body["emailVerified"])
+		require.Nil(t, me.body["username"])
+
+		var login, contact string
+		var verified bool
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT email::text, contact_email::text, email_verified_at IS NOT NULL FROM customer WHERE id = $1`,
+			attID).Scan(&login, &contact, &verified))
+		require.Equal(t, "attacker@example.com", login)
+		require.Equal(t, "victim@example.com", contact, "untouched")
+		require.True(t, verified)
+		am := e.do("GET", "/v1/me", nil, bearer(att))
+		require.Equal(t, "victim@example.com", am.body["email"])
+		require.Equal(t, false, am.body["emailVerified"])
 	})
 
 	t.Run("TestPasswordChange", func(t *testing.T) {
@@ -381,6 +408,9 @@ func TestAccountAndProfile(t *testing.T) {
 		require.Equal(t, 401, refresh(c2).code, "the password session is revoked")
 		require.Equal(t, 200, refresh(c4).code, "the OTP session stays")
 		require.Equal(t, 200, pwLogin("doi.mk", "quen12345").code)
+		// one reset per OTP sign-in: the same family (still inside the window) needs the current password now
+		require.Contains(t, fields(t, changePw(bearer(s4), map[string]any{"newPassword": "lai12345"})), "currentPassword")
+		require.Equal(t, 200, pwLogin("doi.mk", "quen12345").code, "unchanged")
 
 		// a later OTP session, past the window: the current password is required again
 		e.clk.Add(2 * time.Minute)

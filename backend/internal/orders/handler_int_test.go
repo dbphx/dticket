@@ -277,6 +277,26 @@ func TestOrders(t *testing.T) {
 		require.Equal(t, 401, e.do(http.MethodGet, "/v1/me/orders/"+created.OrderID, nil).Code)
 	})
 
+	run("the buyer e-mail snapshot is the profile's contact e-mail, else the login e-mail", func(t *testing.T) {
+		e.seedCfg(t, cfgOpts{})
+		snap := func(a admittedT) *string {
+			t.Helper()
+			r := e.order(map[string]string{"Authorization": a.auth, "X-Admission-Token": a.token})
+			require.Equal(t, 201, r.Code, r.Body.String())
+			var body struct{ OrderID string }
+			require.NoError(t, json.Unmarshal(r.Body.Bytes(), &body))
+			var em *string
+			require.NoError(t, e.pool.QueryRow(bg, `SELECT buyer_email FROM orders WHERE id = $1`, body.OrderID).Scan(&em))
+			return em
+		}
+		a := e.admitted(t)
+		_, err := e.pool.Exec(bg, `UPDATE customer SET contact_email = 'lien.he@example.com' WHERE id = $1`, a.cid)
+		require.NoError(t, err)
+		require.Equal(t, "lien.he@example.com", *snap(a))
+		b := e.admitted(t)
+		require.Equal(t, b.cid+"@test.local", *snap(b))
+	})
+
 	run("POST without a valid bearer → 401 UNAUTHENTICATED", func(t *testing.T) {
 		e.seedCfg(t, cfgOpts{})
 		for _, h := range []map[string]string{{}, {"Authorization": "Bearer nope"}} {

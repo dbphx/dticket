@@ -24,10 +24,14 @@ import (
 
 // Profile is the buyer's own account (spec 04 §7.2 GET /v1/me). ProfileComplete = full name, username and
 // password all set (plan Global Constraints); the password itself is never returned, only HasPassword.
+// Email is the contact e-mail the buyer typed (customer.contact_email, unverified, not unique, never a
+// sign-in), else the login e-mail; EmailVerified is true only when that address is the verified login
+// e-mail. LoginEmail is customer.email: written only by the e-mail OTP / Google sign-in.
 type Profile struct {
 	ID              string  `json:"id"`
 	Email           *string `json:"email"`
 	EmailVerified   bool    `json:"emailVerified"`
+	LoginEmail      *string `json:"loginEmail"`
 	Phone           *string `json:"phone"`
 	PhoneVerified   bool    `json:"phoneVerified"`
 	FullName        *string `json:"fullName"`
@@ -66,7 +70,6 @@ var (
 	errAccountAlreadySet = &apiError{Status: http.StatusConflict, Code: "ACCOUNT_ALREADY_SET",
 		Message: "The username and password of this account are already set."}
 	errUsernameTaken = &apiError{Status: http.StatusConflict, Code: "USERNAME_TAKEN", Message: "This username is taken."}
-	errEmailTaken    = &apiError{Status: http.StatusConflict, Code: "EMAIL_TAKEN", Message: "This e-mail belongs to another account."}
 	errNoSession     = &apiError{Status: http.StatusUnauthorized, Code: "UNAUTHENTICATED", Message: "Authentication required."}
 )
 
@@ -296,8 +299,8 @@ func fieldMessage(err error, field string) string {
 	return err.Error()
 }
 
-// setClauses appends the UPDATE assignments of e (args continue after the given ones). An e-mail change
-// drops its verification (citext compare: a case-only change keeps it).
+// setClauses appends the UPDATE assignments of e (args continue after the given ones). The e-mail goes to
+// contact_email only: customer.email is the verified login identifier and is never written from a profile.
 func (e edit) setClauses(sets []string, args []any) ([]string, []any) {
 	arg := func(v any) string {
 		args = append(args, v)
@@ -313,9 +316,7 @@ func (e edit) setClauses(sets []string, args []any) ([]string, []any) {
 		sets = append(sets, "full_name = "+arg(*e.fullName))
 	}
 	if e.email != nil {
-		n := arg(orNull(e.email))
-		sets = append(sets, "email = "+n+"::text::citext",
-			"email_verified_at = CASE WHEN email IS NOT DISTINCT FROM "+n+"::text::citext THEN email_verified_at ELSE NULL END")
+		sets = append(sets, "contact_email = "+arg(orNull(e.email))+"::text::citext")
 	}
 	if e.dateOfBirth != nil {
 		sets = append(sets, "date_of_birth = "+arg(orNull(e.dateOfBirth))+"::text::date")
@@ -328,24 +329,20 @@ func (e edit) setClauses(sets []string, args []any) ([]string, []any) {
 
 // detailsErr maps a constraint violation of a details UPDATE to its answer (nil = not one).
 func detailsErr(err error) error {
-	switch {
-	case pgerr.Is(err, "23505", "customer_email_key"):
-		return errEmailTaken
-	case pgerr.Is(err, "23505", "customer_username_key"):
+	if pgerr.Is(err, "23505", "customer_username_key") {
 		return errUsernameTaken
-	case pgerr.Is(err, "23514", "customer_has_identifier"):
-		return validation("email", "required: it is the only way to sign in to this account")
 	}
 	return nil
 }
 
-const profileCols = `id::text, email::text, email_verified_at IS NOT NULL, phone, phone_verified_at IS NOT NULL, full_name, locale,
+const profileCols = `id::text, COALESCE(contact_email, email)::text,
+	(email IS NOT NULL AND email_verified_at IS NOT NULL AND COALESCE(contact_email, email) = email), email::text, phone, phone_verified_at IS NOT NULL, full_name, locale,
 	status, username::text, password_hash IS NOT NULL, to_char(date_of_birth, 'YYYY-MM-DD'), gender,
 	(full_name IS NOT NULL AND username IS NOT NULL AND password_hash IS NOT NULL)`
 
 func scanProfile(row pgx.Row) (Profile, error) {
 	var p Profile
-	err := row.Scan(&p.ID, &p.Email, &p.EmailVerified, &p.Phone, &p.PhoneVerified, &p.FullName, &p.Locale, &p.Status,
+	err := row.Scan(&p.ID, &p.Email, &p.EmailVerified, &p.LoginEmail, &p.Phone, &p.PhoneVerified, &p.FullName, &p.Locale, &p.Status,
 		&p.Username, &p.HasPassword, &p.DateOfBirth, &p.Gender, &p.ProfileComplete)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Profile{}, errMeNotFound
@@ -511,12 +508,13 @@ func (m *Module) ChangePassword(ctx context.Context, customerID, sid string, f F
 
 	var (
 		phone, username, hash *string
+		setAt                 *time.Time
 		family, method        string
 		live                  bool
 		root                  time.Time
 	)
-	err := m.pool.QueryRow(ctx, `SELECT phone, username::text, password_hash FROM customer WHERE id = $1 AND status IN ('active', 'locked')`,
-		customerID).Scan(&phone, &username, &hash)
+	err := m.pool.QueryRow(ctx, `SELECT phone, username::text, password_hash, password_set_at FROM customer
+		WHERE id = $1 AND status IN ('active', 'locked')`, customerID).Scan(&phone, &username, &hash, &setAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return errMeNotFound
 	}
@@ -541,8 +539,10 @@ func (m *Module) ChangePassword(ctx context.Context, customerID, sid string, f F
 	}
 
 	now := m.now()
-	// the family's first session: a refresh rotates into a child session with a new created_at
-	recentOTP := (method == "otp_sms" || method == "otp_email") && now.Sub(root) <= PasswordResetWindow
+	// the family's first session: a refresh rotates into a child session with a new created_at. One reset
+	// per OTP sign-in: a password set since that sign-in needs to be given to change it again.
+	recentOTP := (method == "otp_sms" || method == "otp_email") && now.Sub(root) <= PasswordResetWindow &&
+		(setAt == nil || setAt.Before(root))
 	if hash != nil && !recentOTP {
 		if !hasCurrent || current == "" {
 			return validation("currentPassword", "required")
@@ -575,6 +575,11 @@ func (m *Module) ChangePassword(ctx context.Context, customerID, sid string, f F
 	}
 	if !live {
 		return errNoSession
+	}
+	// the current password was skipped (none yet, or the OTP reset): a password set meanwhile by a
+	// concurrent request needs to be given now
+	if (hash == nil || recentOTP) && deref(stored) != deref(hash) {
+		return validation("currentPassword", "required")
 	}
 	if _, err := tx.Exec(ctx, `UPDATE customer SET password_hash = $2, password_set_at = $3, updated_at = $3,
 		profile_completed_at = CASE WHEN profile_completed_at IS NULL AND full_name IS NOT NULL AND username IS NOT NULL
@@ -619,10 +624,11 @@ func (m *Module) checkCurrentPassword(ctx context.Context, now time.Time, custom
 		cancel()
 		return err
 	}
-	if verr != nil {
-		m.log.Error("password change: stored hash unreadable", "customer_id", customerID, "err", verr.Error())
+	if verr != nil { // not the buyer's mistake, but still no proof of the current password
+		m.log.Error("password change: stored hash unreadable, current password cannot be checked", "customer_id", customerID, "err", verr.Error())
+		return validation("currentPassword", "wrong password")
 	}
-	if !ok || verr != nil {
+	if !ok {
 		m.log.Info("password change: wrong current password", "customer_id", customerID, "ip", ip)
 		return validation("currentPassword", "wrong password")
 	}

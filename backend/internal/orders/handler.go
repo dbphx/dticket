@@ -143,7 +143,7 @@ func (m *Module) phoneVerified(next http.Handler) http.Handler {
 		verified := false
 		status := ""
 		if _, perr := uuid.Parse(cid); perr == nil {
-			err := m.svc.pool.QueryRow(r.Context(), `SELECT status, phone_verified_at IS NOT NULL, full_name, email::text, phone
+			err := m.svc.pool.QueryRow(r.Context(), `SELECT status, phone_verified_at IS NOT NULL, full_name, COALESCE(contact_email, email)::text, phone
               FROM customer WHERE id = $1`, cid).Scan(&status, &verified, &b.Name, &b.Email, &b.Phone)
 			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 				m.svc.log.Warn("orders: customer lookup failed", "err", err.Error())
