@@ -61,7 +61,7 @@ func TestAdminActsOnSessionQueue(t *testing.T) {
 		mc.SessionID, mc.State = mid, core.StateActive
 		require.NoError(t, e.rdb.HSet(bg, e.k.Cfg, store.CfgToHash(mc)).Err())
 		cid, _ := e.token(t)
-		_, err := e.pool.Exec(bg, `INSERT INTO customer (id, email) VALUES ($1, $2)`, cid, cid+"@x.vn")
+		_, err := e.pool.Exec(bg, `INSERT INTO identity.customer (id, email) VALUES ($1, $2)`, cid, cid+"@x.vn")
 		require.NoError(t, err)
 		r := a.api("POST", "/admin/v1/waiting-room/customers/"+cid+"/block", map[string]any{"reason": "fraud"})
 		require.Equal(t, 200, r.code, string(r.body))

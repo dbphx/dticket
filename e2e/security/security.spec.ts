@@ -9,10 +9,10 @@ import { expect, test, type Page } from '@playwright/test';
 import { REPO_ROOT, liveStats, patchSession, waitForEdgeState } from '../../apps/waiting-page/e2e/helpers.js';
 import { restoreStack } from '../chaos/harness.js';
 import {
-  EDGE_URL, QUEUE_URL, REAL_QH_URL, SITE_ORIGIN, STAFF, action, admin, admit, admitted, clearDestinationLimits,
+  EDGE_URL, IDENTITY_URL, QUEUE_URL, REAL_QH_URL, SITE_ORIGIN, STAFF, action, admin, admit, admitted, clearDestinationLimits,
   clearOtpIpLimit, devKeys, devToken, endLiveSessions, entryField, errCode, expectErr, flags, flipSig, freshEmail, freshPhone, hs256,
   http500s, inNetwork, jwtParts, join, joined, lastCode, logout, me, openSession, order, otpLogin, otpRequest, otpVerify, psql,
-  redeem, redisDelPattern, refresh, req, runImage, seen, setRefreshCookie, signAccess, signAdmission, signTicket, sleep,
+  redeem, redisCli, redisDelPattern, refresh, req, runImage, seen, setRefreshCookie, signAccess, signAdmission, signTicket, sleep,
   qParam, startRealModeQueue, stopRealModeQueue, tamper, ticketPayload, unsigned, wrongCode, wrQ, type Buyer, type Res,
 } from './sec.js';
 
@@ -350,20 +350,31 @@ test('SEC-08 join needs a valid access token; phone_verified=false and blocked=t
   expect((await join(good.token)).status).toBe(200);
 
   // the real identity: an email login has no verified phone; an SMS login does; a locked customer gets no new
-  // token (round 5: refresh answers 403 ACCOUNT_LOCKED) and its current one is refused (the PG locked set, ≤ 2 s)
+  // token (round 5: refresh answers 403 ACCOUNT_LOCKED) and its current one is refused. The lock is identity's
+  // dev route (the real block: sessions revoked, the marker, a state event), not an UPDATE of its table.
   const email = await otpLogin(freshEmail());
   expectErr(await join(email.accessToken), 403, 'PHONE_NOT_VERIFIED', 'email login');
   const sms = await otpLogin(freshPhone());
   expect((await join(sms.accessToken)).status).toBe(200);
-  await psql(`UPDATE customer SET status = 'locked' WHERE id = '${sms.customerId}'`);
+  const setStatus = async (status: string) => {
+    const r = await req('POST', `${IDENTITY_URL}/dev/customers/${sms.customerId}/status`, { json: { status } });
+    expect(r.status, r.text).toBe(200);
+  };
+  await setStatus('locked');
   try {
+    // the real block revokes the customer's sessions, so the refresh is refused before the status check
+    // (401 REFRESH_INVALID; a session that escaped the revoke would get 403 ACCOUNT_LOCKED): no new token
     const rf = await refresh(sms.rt);
-    expectErr(rf, 403, 'ACCOUNT_LOCKED', 'refresh of a locked customer');
+    expectErr(rf, 401, 'REFRESH_INVALID', 'refresh of a locked customer (session revoked by the block)');
     expect(rf.body?.accessToken).toBeUndefined();
-    await sleep(3_500); // one PG refresh (≤ 2 s) + the decision cache (1 s); join is limited to 5/min per account
+    await sleep(3_500); // the decision cache (1 s) + one locked-set refresh (≤ 2 s); join is limited to 5/min per account
     expectErr(await join(sms.accessToken), 403, 'ACCOUNT_BLOCKED', 'locked customer, current token');
+    // the marker gone (Redis data loss): the queue's locked set from identity (ListLockedCustomers) still holds
+    await redisCli(['DEL', `id:blocked:${sms.customerId}`]);
+    await sleep(3_500);
+    expectErr(await join(sms.accessToken), 403, 'ACCOUNT_BLOCKED', 'locked customer, marker lost');
   } finally {
-    await psql(`UPDATE customer SET status = 'active' WHERE id = '${sms.customerId}'`);
+    await setStatus('active');
   }
 
   // a session that does not require a verified phone lets the unverified buyer in, still not the blocked one
@@ -508,7 +519,7 @@ test('SEC-12a OTP: 5 wrong codes kill the challenge, even for the right code', a
   const right = await otpVerify(challengeId, code);
   expectErr(right, 429, 'OTP_LOCKED', 'right code after 5 wrong');
   expect(setRefreshCookie(right)).toBeNull();
-  const row = await psql(`SELECT attempts, consumed_at IS NULL FROM otp_challenge WHERE id = '${challengeId}'`);
+  const row = await psql(`SELECT attempts, consumed_at IS NULL FROM identity.otp_challenge WHERE id = '${challengeId}'`);
   expect(row).toEqual([['5', 't']]);
   expectErr(await otpVerify('not-a-uuid', code), 400, 'OTP_INVALID', 'challengeId not a uuid');
   expectErr(await otpVerify(randomUUID(), code), 400, 'OTP_INVALID', 'unknown challenge');
@@ -598,13 +609,13 @@ test('SEC-12d OTP: known and unknown destinations get byte-identical answers; no
     await clearDestinationLimits(known);
     await clearDestinationLimits(unknown);
   }
-  const before = (await psql('SELECT count(*) FROM otp_challenge'))[0]![0];
+  const before = (await psql('SELECT count(*) FROM identity.otp_challenge'))[0]![0];
   for (const d of ['+14155550123', '+8613800138000', '+447911123456', '+33612345678', '0084912345678', '+84 12', '+840912345678', '+85291234567']) {
     const r = await otpRequest(d, 'sms');
     expectErr(r, 400, 'VALIDATION_FAILED', `sms to ${d}`);
     expect(r.body.error.details.fields.destination).toMatch(/\+84/);
   }
-  expect((await psql('SELECT count(*) FROM otp_challenge'))[0]![0]).toBe(before);
+  expect((await psql('SELECT count(*) FROM identity.otp_challenge'))[0]![0]).toBe(before);
   expect((await otpRequest(`09${String(Date.now()).slice(-8)}`, 'sms')).status).toBe(200); // local 0-prefixed VN number
 });
 
@@ -624,7 +635,7 @@ test('SEC-13 refresh token reuse after rotation revokes the family; logout and l
   expectErr(reuse, 401, 'REFRESH_INVALID', 'rotated token reused after the grace');
   expect(setRefreshCookie(reuse)).toBe('');
   expectErr(await refresh(rt2), 401, 'REFRESH_INVALID', 'the current token of the stolen family');
-  const fam = await psql(`SELECT count(*), count(revoked_at), string_agg(DISTINCT revoke_reason, ',') FROM session WHERE subject_id = '${l.customerId}'`);
+  const fam = await psql(`SELECT count(*), count(revoked_at), string_agg(DISTINCT revoke_reason, ',') FROM identity.session WHERE subject_id = '${l.customerId}'`);
   expect(fam).toEqual([['2', '2', 'reuse_detected']]);
 
   const l2 = await otpLogin(freshPhone());
@@ -638,10 +649,10 @@ test('SEC-13 refresh token reuse after rotation revokes the family; logout and l
   const b = await otpLogin(phone); // a second device: another family
   expect(b.customerId).toBe(a.customerId);
   expect((await refresh(b.rt)).status).toBe(200);
-  const b2 = (await psql(`SELECT count(*) FROM session WHERE subject_id = '${a.customerId}' AND revoked_at IS NULL AND rotated_at IS NULL`))[0]![0];
+  const b2 = (await psql(`SELECT count(*) FROM identity.session WHERE subject_id = '${a.customerId}' AND revoked_at IS NULL AND rotated_at IS NULL`))[0]![0];
   expect(b2).toBe('2');
   expect((await logout(a.rt, true)).status).toBe(204);
-  expect((await psql(`SELECT count(*) FROM session WHERE subject_id = '${a.customerId}' AND revoked_at IS NULL`))[0]![0]).toBe('0');
+  expect((await psql(`SELECT count(*) FROM identity.session WHERE subject_id = '${a.customerId}' AND revoked_at IS NULL`))[0]![0]).toBe('0');
 });
 
 test('SEC-14 CSRF on the auth POSTs: non-JSON → 415, cross-site → 403, same-origin JSON passes', async ({ browser }) => {
@@ -740,7 +751,7 @@ test('SEC-15a a production build of the waiting page ignores #token= (and strips
   expect(new URL(prod.url).searchParams.get('next')).toMatch(/^\/waiting\?return=/);
 });
 
-test('SEC-15b the api refuses to boot with dev settings under APP_ENV=production; the queue refuses mock adapters in production', async () => {
+test('SEC-15b identity (and the api in the inprocess rollback) refuses to boot with dev settings under APP_ENV=production; the queue refuses mock adapters in production', async () => {
   test.setTimeout(180_000);
   const prodBase = { APP_ENV: 'production', OTP_PEPPER: 'x'.repeat(43), IDENTITY_PRIVATE_JWK: '{"kty":"OKP"}' };
   const api: [string, Record<string, string>, RegExp][] = [
@@ -753,22 +764,28 @@ test('SEC-15b the api refuses to boot with dev settings under APP_ENV=production
     ['APP_ENV=development but NODE_ENV=production', { APP_ENV: 'development', NODE_ENV: 'production', IDENTITY_DEV: '1' }, /IDENTITY_DEV=1 is only accepted/],
     ['APP_ENV unset', { IDENTITY_DEV: '1' }, /IDENTITY_DEV=1 is only accepted/],
   ];
-  for (const [what, env, msg] of api) {
-    const r = await runImage('dticket-api:local', env);
-    expect(r.code, `${what}: ${r.out}`).not.toBe(0);
-    expect(r.out, what).toContain('invalid configuration');
-    expect(r.out, what).toMatch(msg);
+  // identity's settings are checked by the identity service, and by the api only when it runs identity
+  // (IDENTITY_MODE=inprocess, the rollback); the api in remote mode mounts no identity route
+  for (const [image, extra] of [['dticket-identity:local', {}], ['dticket-api:local', { IDENTITY_MODE: 'inprocess' }]] as const) {
+    for (const [what, env, msg] of api) {
+      const r = await runImage(image, { ...env, ...extra });
+      expect(r.code, `${image} ${what}: ${r.out}`).not.toBe(0);
+      expect(r.out, `${image} ${what}`).toContain('invalid configuration');
+      expect(r.out, `${image} ${what}`).toMatch(msg);
+    }
+    // control: the same image in a dev env gets past its configuration (then fails on the missing Postgres)
+    const ctl = await runImage(image, { APP_ENV: 'development', IDENTITY_DEV: '1', OTP_MODE: 'log', DATABASE_URL: 'postgres://u:p@127.0.0.1:1/x', ...extra });
+    expect(ctl.out, image).not.toContain('invalid configuration');
+    expect(ctl.code, image).not.toBe(0);
   }
-  // control: the same image in a dev env gets past its configuration (then fails on the missing Postgres)
-  const ctl = await runImage('dticket-api:local', { APP_ENV: 'development', IDENTITY_DEV: '1', OTP_MODE: 'log', DATABASE_URL: 'postgres://u:p@127.0.0.1:1/x' });
-  expect(ctl.out).not.toContain('invalid configuration');
-  expect(ctl.code).not.toBe(0);
 
   const k = await devKeys();
   const queueBase = {
     NODE_ENV: 'production', WR_ROLE: 'http', WR_TICKET_KEYS: k.WR_TICKET_KEYS!, WR_TICKET_ACTIVE_KID: k.WR_TICKET_ACTIVE_KID!,
     WR_ADMISSION_KEYS: k.WR_ADMISSION_KEYS!, WR_ADMISSION_ACTIVE_KID: k.WR_ADMISSION_ACTIVE_KID!, INTERNAL_TOKEN: 'i'.repeat(32),
-    IDENTITY_JWKS_URL: 'http://api:4020/v1/auth/.well-known/jwks.json', IDENTITY_ISSUER: 'dticket-identity', IDENTITY_AUDIENCE: 'web',
+    IDENTITY_JWKS_URL: 'http://identity:4021/v1/auth/.well-known/jwks.json', IDENTITY_ISSUER: 'dticket-identity', IDENTITY_AUDIENCE: 'web',
+    // production: mTLS to identity's gRPC (the files are only read after the configuration check)
+    GRPC_TLS_CERT: '/tls/queue.pem', GRPC_TLS_KEY: '/tls/queue-key.pem', GRPC_TLS_CA: '/tls/ca.pem',
   };
   const realModes = { IDENTITY_MODE: 'real', TURNSTILE_MODE: 'real', TURNSTILE_SECRET: 's', METRICS_MODE: 'real', STAFF_AUTH_MODE: 'real' };
   for (const mode of ['IDENTITY_MODE', 'TURNSTILE_MODE', 'METRICS_MODE', 'STAFF_AUTH_MODE']) {
@@ -968,7 +985,7 @@ test('SEC-18b stored XSS: an event title / summary / description and a waiting-r
 });
 
 test('SEC-19a injection hygiene (OTP destination, event slug, admin ids): 4xx, never 500; the database is intact', async () => {
-  const counts = async () => (await psql('SELECT (SELECT count(*) FROM event), (SELECT count(*) FROM customer), (SELECT count(*) FROM waiting_room_session)'))[0];
+  const counts = async () => (await psql('SELECT (SELECT count(*) FROM event), (SELECT count(*) FROM identity.customer), (SELECT count(*) FROM waiting_room_session)'))[0];
   const before = (await counts())!;
   const dests: [string, unknown][] = [
     ['sms', "0912345678' OR '1'='1"], ['sms', '0912345678; DROP TABLE customer;--'], ['sms', '+84912345678\u0000'],

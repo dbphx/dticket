@@ -178,7 +178,7 @@ func requireNoViolations(t *testing.T, pool *pgxpool.Pool) {
 // rows I3 counts. Used where a test converts / reacquires and then checks invariants.
 func seedPaidOrder(t *testing.T, ctx context.Context, tx pgx.Tx, s seeded, orderID, customerID string, qty int) {
 	t.Helper()
-	_, err := tx.Exec(ctx, `INSERT INTO customer (id, email) VALUES ($1, $2) ON CONFLICT DO NOTHING`, customerID, customerID+"@x.vn")
+	_, err := tx.Exec(ctx, `INSERT INTO identity.customer (id, email) VALUES ($1, $2) ON CONFLICT DO NOTHING`, customerID, customerID+"@x.vn")
 	require.NoError(t, err)
 	total := s.Price * int64(qty)
 	_, err = tx.Exec(ctx, `INSERT INTO orders (id, code, customer_id, event_id, show_id, status, subtotal_amount,

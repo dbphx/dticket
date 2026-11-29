@@ -62,7 +62,7 @@ func seedCarriedOrder(t *testing.T, pool *pgxpool.Pool, s carriedShow, o carried
 	}
 	cid, oid, hid := uuid.NewString(), uuid.NewString(), uuid.NewString()
 	exp := time.Now().Add(o.HoldTTL).UTC().Truncate(time.Millisecond)
-	_, err := pool.Exec(ctx, `INSERT INTO customer (id, phone) VALUES ($1, $2)`, cid, "+84"+cid[:9])
+	_, err := pool.Exec(ctx, `INSERT INTO identity.customer (id, phone) VALUES ($1, $2)`, cid, "+84"+cid[:9])
 	require.NoError(t, err)
 	_, err = pool.Exec(ctx, `INSERT INTO orders (id, code, customer_id, event_id, show_id, status, hold_id,
         subtotal_amount, total_amount, pricing_snapshot, expires_at, admission_jti)
@@ -116,7 +116,7 @@ func TestCarriedOrders(t *testing.T) {
 	repo := NewRepo(c.pool)
 	reset := func(t *testing.T) {
 		c.truncateAll(t)
-		_, err := c.pool.Exec(ctx, `TRUNCATE hold, orders, customer, show, event, venue, category CASCADE`)
+		_, err := c.pool.Exec(ctx, `TRUNCATE hold, orders, identity.customer, show, event, venue, category CASCADE`)
 		require.NoError(t, err)
 	}
 

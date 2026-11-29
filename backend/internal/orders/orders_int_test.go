@@ -513,7 +513,7 @@ func TestCheckout(t *testing.T) {
 
 		// phone not verified (or no customer row at all) → 403 PHONE_NOT_VERIFIED, nothing held
 		u := e.buyer(t)
-		_, err := e.pool.Exec(bg, `UPDATE customer SET phone_verified_at = NULL WHERE id = $1`, u.cid)
+		_, err := e.pool.Exec(bg, `UPDATE identity.customer SET phone_verified_at = NULL WHERE id = $1`, u.cid)
 		require.NoError(t, err)
 		ghost := e.token(t, uuid.NewString())
 		for _, by := range []buyerT{u, ghost} {
@@ -527,7 +527,7 @@ func TestCheckout(t *testing.T) {
 		// marker lost): the customer row is the authority, and the answer is ACCOUNT_BLOCKED, not "verify your
 		// phone" (SEC-20 got PHONE_NOT_VERIFIED, which sends the buyer to the phone step)
 		l := e.buyer(t)
-		_, err = e.pool.Exec(bg, `UPDATE customer SET status = 'locked' WHERE id = $1`, l.cid)
+		_, err = e.pool.Exec(bg, `UPDATE identity.customer SET status = 'locked' WHERE id = $1`, l.cid)
 		require.NoError(t, err)
 		r = e.create(l, "k", gaBody(e.show, 1))
 		require.Equal(t, 403, r.Code, r.Body.String())

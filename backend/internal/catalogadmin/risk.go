@@ -80,6 +80,9 @@ func (m *Module) riskErr(err error) error {
 		return fail(409, "RISK_FLAG_NOT_OPEN", "This flag was already decided.", nil)
 	case errors.Is(err, risk.ErrCustomerGone):
 		return fail(409, "CUSTOMER_NOT_FOUND", "The customer no longer exists.", nil)
+	case errors.Is(err, risk.ErrIdentityUnavailable):
+		m.log.Warn("risk flag action: identity unavailable", "err", err.Error())
+		return fail(503, "SERVICE_UNAVAILABLE", "Temporarily unavailable, try again shortly.", nil)
 	}
 	return err
 }

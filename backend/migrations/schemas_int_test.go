@@ -45,9 +45,8 @@ var transitional = []transitionalGrant{
 	{"svc_commerce", "waitingroom.waiting_room_session", "SELECT", 14},
 	{"svc_commerce", "waitingroom.waiting_room_revocation", "SELECT", 14},
 	{"svc_commerce", "waitingroom.waiting_room_admission", "SELECT", 14},
-	// block / unblock (#14): none after Task 8; listed so that the test proves it is gone
-	{"svc_waitingroom", "identity.customer", "UPDATE", 8},
-	{"svc_waitingroom", "identity.session", "UPDATE", 8},
+	// block / unblock (#14): revoked in Task 8 (the queue calls identity's CustomerAdminService), so no
+	// entry: the test proves svc_waitingroom holds nothing on identity.customer / identity.session
 }
 
 func allowed(role, table, priv string) bool {
@@ -183,9 +182,23 @@ func TestUpAllFreshAndRepeat(t *testing.T) {
 		require.Contains(t, first, "goose "+s+" 1")
 		var n int
 		require.NoError(t, conn.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s.outbox`, s)).Scan(&n))
+		if s == "identity" { // identity/00002: one state event per existing customer (the customer_proj backfill)
+			continue
+		}
 		require.Zero(t, n, "%s.outbox starts empty", s)
 		require.Contains(t, first, "role svc_"+s+" login=false", "NOLOGIN group")
 	}
+	// 00022 moved customer to identity; identity/00002 wrote its state snapshot (version 1, not bumped) for the
+	// relay, as identity.EmitState would (protojson: zero values omitted, int64 as a string)
+	var cust, payload string
+	require.NoError(t, conn.QueryRow(ctx, `SELECT id::text FROM identity.customer WHERE email = 'up@b.vn'`).Scan(&cust))
+	require.NoError(t, conn.QueryRow(ctx, `SELECT payload::text FROM identity.outbox WHERE type = 'identity.customer.state' AND key = $1 AND aggregate = 'customer'`,
+		cust).Scan(&payload))
+	require.JSONEq(t, `{"customerId":"`+cust+`","status":"active","email":"up@b.vn","version":"1"}`, payload)
+	var states int
+	require.NoError(t, conn.QueryRow(ctx, `SELECT count(*) FROM identity.outbox`).Scan(&states))
+	require.Equal(t, 1, states, "one state event per customer, written once (a second UpAll adds none)")
+	require.Contains(t, first, "goose identity 2")
 	var legacy int
 	require.NoError(t, conn.QueryRow(ctx, `SELECT count(*) FROM public.outbox WHERE key = 'o-1'`).Scan(&legacy))
 	require.Equal(t, 1, legacy, "no data moved")
@@ -244,7 +257,8 @@ func TestServiceRolesIsolated(t *testing.T) {
 	initSet := []string{"audit_log", "goose_db_version", "inbox", "job", "outbox", "periodic_lease"}
 	// tables of an extracted service, beside its init set (moved from public or new)
 	extracted := map[string][]string{"ticketing": {"order_snapshot", "order_state", "ticket"}, "notification": {"email_message"},
-		"commerce": {"customer_proj"}} // customer_proj: new in 00021 (commerce's customer projection)
+		"commerce": {"customer_proj"}, // customer_proj: new in 00021 (commerce's customer projection)
+		"identity": {"customer", "otp_challenge", "session"}} // moved from public in 00022
 	nExtracted := 0
 	for _, x := range extracted {
 		nExtracted += len(x)
@@ -400,6 +414,9 @@ func TestSchemasDown(t *testing.T) {
 	_, err = p.DownTo(ctx, 17)
 	require.ErrorContains(t, err, "-down-service=notification")
 	require.NoError(t, migrations.DownService(ctx, u, "notification"))
+	_, err = p.DownTo(ctx, 17)
+	require.ErrorContains(t, err, "-down-service=identity")
+	require.NoError(t, migrations.DownService(ctx, u, "identity"))
 	_, err = p.DownTo(ctx, 17)
 	require.ErrorContains(t, err, "-down-service=ticketing")
 	require.NoError(t, migrations.DownService(ctx, u, "ticketing"))

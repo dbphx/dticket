@@ -38,10 +38,10 @@ func TestChecker(t *testing.T) {
 
 	now := time.Unix(1_800_000_000, 0)
 	clock := func() time.Time { return now }
-	c := New(Options{Redis: rdb, Pool: pool, Now: clock})
+	c := New(Options{Redis: rdb, Pool: pool, Now: clock}) // TableSource: identity.customer
 
 	cid := uuid.NewString()
-	_, err = pool.Exec(bg, `INSERT INTO customer (id, email) VALUES ($1, $2)`, cid, cid+"@x.vn")
+	_, err = pool.Exec(bg, `INSERT INTO identity.customer (id, email) VALUES ($1, $2)`, cid, cid+"@x.vn")
 	require.NoError(t, err)
 
 	b, err := c.Blocked(bg, cid)
@@ -63,8 +63,8 @@ func TestChecker(t *testing.T) {
 	b, _ = c.Blocked(bg, cid)
 	require.False(t, b)
 
-	// Redis down: PG customer.status is the source of truth
-	_, err = pool.Exec(bg, `UPDATE customer SET status = 'locked' WHERE id = $1`, cid)
+	// Redis down: the source (identity.customer.status, TableSource) answers for the customer
+	_, err = pool.Exec(bg, `UPDATE identity.customer SET status = 'locked' WHERE id = $1`, cid)
 	require.NoError(t, err)
 	other := uuid.NewString() // no customer row: not blocked
 	stop()
@@ -103,7 +103,7 @@ func TestCheckerSurvivesRedisLoss(t *testing.T) {
 	c := New(Options{Redis: rdb, Pool: pool, Now: func() time.Time { return now }})
 
 	cid := uuid.NewString()
-	_, err = pool.Exec(bg, `INSERT INTO customer (id, email, status) VALUES ($1, $2, 'locked')`, cid, cid+"@x.vn")
+	_, err = pool.Exec(bg, `INSERT INTO identity.customer (id, email, status) VALUES ($1, $2, 'locked')`, cid, cid+"@x.vn")
 	require.NoError(t, err)
 	require.NoError(t, Mark(bg, rdb, cid))
 	require.NoError(t, rdb.FlushAll(bg).Err()) // the marker is gone, without any Redis error
@@ -114,7 +114,7 @@ func TestCheckerSurvivesRedisLoss(t *testing.T) {
 	require.True(t, b, "PG says locked")
 
 	// unlocked in PG (unblock): free again after the next refresh and the cache window
-	_, err = pool.Exec(bg, `UPDATE customer SET status = 'active' WHERE id = $1`, cid)
+	_, err = pool.Exec(bg, `UPDATE identity.customer SET status = 'active' WHERE id = $1`, cid)
 	require.NoError(t, err)
 	require.NoError(t, c.Refresh(bg))
 	now = now.Add(2 * time.Second)
@@ -127,7 +127,7 @@ func TestCheckerSurvivesRedisLoss(t *testing.T) {
 	defer cancel()
 	real := New(Options{Redis: rdb, Pool: pool})
 	go real.Run(ctx)
-	_, err = pool.Exec(bg, `UPDATE customer SET status = 'locked' WHERE id = $1`, cid)
+	_, err = pool.Exec(bg, `UPDATE identity.customer SET status = 'locked' WHERE id = $1`, cid)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { b, _ := real.Blocked(bg, cid); return b }, 5*time.Second, 100*time.Millisecond)
 }

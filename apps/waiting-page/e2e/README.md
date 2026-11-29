@@ -3,7 +3,7 @@
 Runs against the whole local stack; the tests never start it.
 
 1. `pnpm dev` must be running (compose: postgres, redis, nginx :8080; queue http :3000 + controller; the
-   Go api :4020 with identity, `IDENTITY_DEV=1` from `pnpm keys:dev`: buyer tokens from `POST /dev/token`,
+   identity (`backend/bin/identity` :4021, reached through the nginx api facade :4020), `IDENTITY_DEV=1` from `pnpm keys:dev`: buyer tokens from `POST /dev/token`,
    OTP codes from `GET /dev/otp/last`; `pnpm dev` also seeds the catalog with `pnpm db:seed`). Docker commands use `DOCKER_HOST` from your environment (e.g.
    OrbStack: `DOCKER_HOST=unix:///Users/<you>/.orbstack/run/docker.sock`).
 2. nginx serves `apps/waiting-page/dist` (/waiting) and `apps/web/dist` (/login, /events, /events/{slug},

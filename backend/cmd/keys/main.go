@@ -113,7 +113,7 @@ func generate() ([][2]string, error) {
 		{"IDENTITY_DEV", "1"},
 		{"COOKIE_INSECURE", "1"},
 		{"TRUST_PROXY_HOPS", "1"},
-		{"IDENTITY_JWKS_URL", "http://localhost:4020/v1/auth/.well-known/jwks.json"},
+		{"IDENTITY_JWKS_URL", "http://localhost:4021/v1/auth/.well-known/jwks.json"},
 		{"IDENTITY_ISSUER", "dticket-identity"},
 		{"IDENTITY_AUDIENCE", "web"},
 	}, nil

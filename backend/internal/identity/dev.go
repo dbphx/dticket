@@ -26,6 +26,37 @@ func (m *Module) mountDev(r chi.Router) {
 	r.Post("/dev/token", m.devToken)
 	r.Get("/dev/otp/last", m.devOtpLast)
 	r.Get("/dev/login", m.devLogin)
+	r.Post("/dev/customers/{id}/status", m.devCustomerStatus)
+}
+
+// devCustomerStatus is POST /dev/customers/{id}/status (dev only): body {status: locked | active |
+// deletion_pending} → {customerId, status}. The e2e and tools' way to lock or unlock a customer instead of an
+// UPDATE on identity's table: it runs the real block / unblock (sessions revoked, the blocklist marker, one
+// identity.customer.state event, audited with the system actor), so commerce's projection learns it too.
+// Unknown or deleted customer: 404.
+func (m *Module) devCustomerStatus(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Status string `json:"status"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody)).Decode(&in); err != nil {
+		api.RenderError(w, http.StatusBadRequest, "VALIDATION_FAILED", "Invalid JSON body.", nil)
+		return
+	}
+	a := &Admin{Pool: m.pool, Log: m.log}
+	if m.rdb != nil {
+		a.Redis = m.rdb
+	}
+	st, err := a.SetStatus(r.Context(), chi.URLParam(r, "id"), in.Status)
+	switch {
+	case errors.Is(err, ErrCustomerNotFound):
+		api.RenderError(w, http.StatusNotFound, "NOT_FOUND", "No such customer.", nil)
+	case errors.Is(err, ErrInvalidStatus):
+		api.RenderError(w, http.StatusBadRequest, "VALIDATION_FAILED", "status must be locked, active or deletion_pending.", nil)
+	case err != nil:
+		m.fail(w, r, err)
+	default:
+		writeJSON(w, http.StatusOK, map[string]string{"customerId": strings.ToLower(chi.URLParam(r, "id")), "status": st})
+	}
 }
 
 // devToken is POST /dev/token (dev only): body {customerId?, phoneVerified?, blocked?,

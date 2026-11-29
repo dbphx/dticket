@@ -93,8 +93,6 @@ type Repo interface {
 	ApplyAdminTransition(ctx context.Context, c pg.Querier, t pg.AdminTransition) (*pg.SessionRow, error)
 	Audit(ctx context.Context, actor, action, target string, details any, c pg.Querier) error
 	Revoke(ctx context.Context, sessionID string, customerIDs []string, reason, by string, audit *pg.Audit) ([]pg.RevokedAdmission, error)
-	LockCustomer(ctx context.Context, c pg.Querier, customerID string) (prev string, found bool, err error)
-	UnlockCustomer(ctx context.Context, c pg.Querier, customerID string) (status string, found bool, err error)
 	Flags(ctx context.Context, sessionID string, f pg.FlagFilter, priorityScore int) ([]pg.ScoredFlag, error)
 	OpenFlagCount(ctx context.Context, sessionID string) (int, error)
 	LockFlag(ctx context.Context, c pg.Querier, flagID, sessionID string) (*string, error)
@@ -139,6 +137,9 @@ type Deps struct {
 	Logger *slog.Logger
 	// PGTimeout bounds every PG call (the http role's 3 s query timeout); 0 = none.
 	PGTimeout time.Duration
+	// Customers is identity's customer administration (GRPCCustomers): the block / unblock routes answer 503
+	// without it.
+	Customers CustomerAdmin
 }
 
 // Service is AdminService.
@@ -150,10 +151,12 @@ type Service struct {
 	clock     func() time.Time
 	log       *slog.Logger
 	pgTimeout time.Duration
+	customers CustomerAdmin
 }
 
 func New(d Deps) *Service {
-	s := &Service{repo: d.Repo, store: d.Store, stores: d.Stores, qid: d.Qid, clock: d.Clock, log: d.Logger, pgTimeout: d.PGTimeout}
+	s := &Service{repo: d.Repo, store: d.Store, stores: d.Stores, qid: d.Qid, clock: d.Clock, log: d.Logger, pgTimeout: d.PGTimeout,
+		customers: d.Customers}
 	if s.qid == "" {
 		s.qid = "main"
 	}
@@ -624,13 +627,17 @@ func parseBlock(cid string, body map[string]any) (string, string, issues) {
 	return strings.ToLower(cid), reason, is
 }
 
+// errNoIdentity: the queue was started without identity's CustomerAdminService client.
+var errNoIdentity = &Error{Code: "SERVICE_UNAVAILABLE", Status: 503}
+
 // BlockCustomer locks the account at once instead of waiting for its access token to expire (≤ 15 min,
 // the token says blocked=false until then):
-//  1. PG, one transaction (the source of truth): customer.status = 'locked' (active or deletion_pending;
-//     deleted → 404) and its identity sessions revoked, audited CUSTOMER_BLOCK {reason, previousStatus};
-//  2. the session-independent marker id:blocked:{cid} (no TTL), which the api (BuyerAuth), and the queue's
-//     join read on every request (blocklist.Checker; PG when Redis cannot answer); identity refuses a
-//     locked customer at OTP login;
+//  1. identity (CustomerAdminService.BlockCustomer, the source of truth): customer.status = 'locked' (active
+//     or deletion_pending; deleted → 404), its sessions revoked, the state event commerce projects, identity's
+//     own CUSTOMER_BLOCK audit and the session-independent marker id:blocked:{cid} (no TTL), which the api
+//     (BuyerAuth) and the queue's join read on every request (blocklist.Checker; the locked set from identity
+//     every 2 s holds it without Redis); identity refuses a locked customer at login and refresh;
+//  2. the waiting room's audit CUSTOMER_BLOCK {reason, previousStatus} and the marker again (idempotent);
 //  3. in the session Redis is running, the customer revocation (as Revoke), so admissions die too.
 //
 // Every step is idempotent: a failure after 1 answers an error and a retry completes the rest.
@@ -640,15 +647,15 @@ func (s *Service) BlockCustomer(ctx context.Context, cid string, body map[string
 	if len(is) > 0 {
 		return BlockResult{}, issuesErr(is)
 	}
+	if s.customers == nil {
+		return BlockResult{}, errNoIdentity
+	}
+	prev, err := s.customers.Block(ctx, cid, reason, staffID)
+	if err != nil {
+		return BlockResult{}, err
+	}
 	pctx, cancel := s.pgCtx(ctx)
-	err := s.repo.Tx(pctx, func(q pg.Querier) error {
-		prev, ok, err := s.repo.LockCustomer(pctx, q, cid)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return notFound()
-		}
+	err = s.repo.Tx(pctx, func(q pg.Querier) error {
 		return s.repo.Audit(pctx, staffID, "CUSTOMER_BLOCK", cid, map[string]any{"reason": reason, "previousStatus": prev}, q)
 	})
 	cancel()
@@ -705,26 +712,25 @@ func (s *Service) BlockCustomer(ctx context.Context, cid string, body map[string
 	return out, nil
 }
 
-// UnblockCustomer reverses BlockCustomer (audited CUSTOMER_UNBLOCK): the status before the block comes
-// back and the marker is removed. Not undone: revoked identity sessions (the customer logs in again) and a
-// waiting-room revocation in a running session (final for that session, spec §9.1). Idempotent.
+// UnblockCustomer reverses BlockCustomer (identity's UnblockCustomer, then the waiting room's audit
+// CUSTOMER_UNBLOCK): the status before the block comes back and the marker is removed. Not undone: revoked
+// identity sessions (the customer logs in again) and a waiting-room revocation in a running session (final
+// for that session, spec §9.1). Idempotent.
 func (s *Service) UnblockCustomer(ctx context.Context, cid string, body map[string]any, staffID string) (BlockResult, error) {
 	cid, reason, is := parseBlock(cid, body)
 	if len(is) > 0 {
 		return BlockResult{}, issuesErr(is)
 	}
-	var status string
+	if s.customers == nil {
+		return BlockResult{}, errNoIdentity
+	}
+	status, err := s.customers.Unblock(ctx, cid, reason, staffID)
+	if err != nil {
+		return BlockResult{}, err
+	}
 	pctx, cancel := s.pgCtx(ctx)
-	err := s.repo.Tx(pctx, func(q pg.Querier) error {
-		st, ok, err := s.repo.UnlockCustomer(pctx, q, cid)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return notFound()
-		}
-		status = st
-		return s.repo.Audit(pctx, staffID, "CUSTOMER_UNBLOCK", cid, map[string]any{"reason": reason, "status": st}, q)
+	err = s.repo.Tx(pctx, func(q pg.Querier) error {
+		return s.repo.Audit(pctx, staffID, "CUSTOMER_UNBLOCK", cid, map[string]any{"reason": reason, "status": status}, q)
 	})
 	cancel()
 	if err != nil {

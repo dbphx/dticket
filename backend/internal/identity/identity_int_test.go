@@ -62,7 +62,9 @@ func startEnv(t *testing.T) *env {
 	rdb, err := platform.NewRedis(rurl)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = rdb.Close() })
-	pool, err := platform.NewPGPool(bg, purl, 10, 3*time.Second)
+	iurl, err := platform.WithSearchPath(purl, Schema) // identity's own schema (00022)
+	require.NoError(t, err)
+	pool, err := platform.NewPGPool(bg, iurl, 10, 3*time.Second)
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
 	return &env{pool: pool, rdb: rdb}

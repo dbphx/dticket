@@ -154,7 +154,7 @@ func withEventID(rs []rec, id string) []rec {
 func newOrder(t *testing.T, pool *pgxpool.Pool) string {
 	t.Helper()
 	var id string
-	require.NoError(t, pool.QueryRow(context.Background(), `WITH cu AS (INSERT INTO customer (email) VALUES ('relay@b.vn') RETURNING id),
+	require.NoError(t, pool.QueryRow(context.Background(), `WITH cu AS (INSERT INTO identity.customer (email) VALUES ('relay@b.vn') RETURNING id),
 	  c AS (INSERT INTO category (name) VALUES ('c') RETURNING id),
 	  v AS (INSERT INTO venue (name, province_code) VALUES ('v','79') RETURNING id),
 	  e AS (INSERT INTO event (slug, title, category_id, organizer_name) SELECT 'ev-relay','Event relay',c.id,'org' FROM c RETURNING id),

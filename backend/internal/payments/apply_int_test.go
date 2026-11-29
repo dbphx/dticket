@@ -363,7 +363,7 @@ func TestApply(t *testing.T) {
 		s := seedShow(t, e.pool, 100)
 		o := e.newOrder(t, s, 1)
 		a := e.attempt(t, o)
-		_, err := e.pool.Exec(bg, `UPDATE customer SET status = 'locked' WHERE id = $1`, o.b.cid)
+		_, err := e.pool.Exec(bg, `UPDATE identity.customer SET status = 'locked' WHERE id = $1`, o.b.cid)
 		require.NoError(t, err)
 		e.blocked.Store(o.b.cid, true)
 		// BuyerAuth refuses the buyer…

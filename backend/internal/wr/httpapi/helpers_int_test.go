@@ -32,9 +32,12 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 
+	identityv1 "github.com/dticket/backend/gen/dticket/identity/v1"
+	"github.com/dticket/backend/internal/identity/identitytest"
 	"github.com/dticket/backend/internal/platform"
 	"github.com/dticket/backend/internal/testkit"
 	"github.com/dticket/backend/internal/wr/adapters"
+	"github.com/dticket/backend/internal/wr/admin"
 	"github.com/dticket/backend/internal/wr/controller"
 	"github.com/dticket/backend/internal/wr/core"
 	"github.com/dticket/backend/internal/wr/keys"
@@ -484,6 +487,9 @@ func (e *env) makeApp(t *testing.T, over func(*Deps)) *app {
 		InstanceID: "http-test", Qid: "main", WriterLagInterval: time.Hour, Log: log,
 		AdminRepo: e.repo, AdminStore: e.st,
 		Blocked: blocklist.New(blocklist.Options{Redis: e.rdb, Pool: e.pool}).Blocked,
+		// identity's CustomerAdminService over real gRPC (caller waiting-room), on the same database
+		Customers: admin.GRPCCustomers{Client: identityv1.NewCustomerAdminServiceClient(
+			identitytest.Start(t, e.pool.Config().ConnString(), e.rdb, "waiting-room"))},
 	}
 	if over != nil {
 		over(&d)

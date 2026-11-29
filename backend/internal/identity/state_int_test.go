@@ -1,6 +1,6 @@
 //go:build int
 
-// External test package: the block / unblock writes live in wr/pg (until Task 8), which imports identity.
+// External test package: it drives identity through its exported surface (HTTP routes, Admin, gRPC).
 package identity_test
 
 import (
@@ -28,7 +28,6 @@ import (
 	"github.com/dticket/backend/internal/identity"
 	"github.com/dticket/backend/internal/platform"
 	"github.com/dticket/backend/internal/testkit"
-	wrpg "github.com/dticket/backend/internal/wr/pg"
 )
 
 var ctx = context.Background()
@@ -37,6 +36,7 @@ type stateEnv struct {
 	pool *pgxpool.Pool
 	rdb  *redis.Client
 	h    http.Handler
+	purl string // the owner's URL (search_path public)
 }
 
 func startStateEnv(t *testing.T) *stateEnv {
@@ -53,7 +53,9 @@ func startStateEnv(t *testing.T) *stateEnv {
 	rdb, err := platform.NewRedis(rurl)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = rdb.Close() })
-	pool, err := platform.NewPGPool(ctx, purl, 30, 3*time.Second)
+	iurl, err := platform.WithSearchPath(purl, identity.Schema) // identity's pool: its own schema (00022)
+	require.NoError(t, err)
+	pool, err := platform.NewPGPool(ctx, iurl, 30, 3*time.Second)
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
 	signer, err := identity.GenerateSigner("idk-1", "dticket-identity", "web")
@@ -63,7 +65,7 @@ func startStateEnv(t *testing.T) *stateEnv {
 	m.WithAuth(api.NewBuyerAuth(api.BuyerAuthOptions{Issuer: "dticket-identity", Audience: "web", Keys: m.Keys, Log: log}).Middleware)
 	r := chi.NewRouter()
 	m.Mount(r)
-	return &stateEnv{pool: pool, rdb: rdb, h: r}
+	return &stateEnv{pool: pool, rdb: rdb, h: r, purl: purl}
 }
 
 func (e *stateEnv) do(t *testing.T, method, path string, body any, bearer string) map[string]any {
@@ -141,7 +143,7 @@ func cv(t *testing.T, token string) int64 {
 // version as cv.
 func TestEveryCustomerWriteEmitsState(t *testing.T) {
 	e := startStateEnv(t)
-	repo := wrpg.NewRepo(e.pool)
+	admin := &identity.Admin{Pool: e.pool, Redis: e.rdb}
 
 	// a buyer signed in by OTP, no password yet (the later paths write to it)
 	token, cid := e.login(t, "+84912000001")
@@ -175,19 +177,13 @@ func TestEveryCustomerWriteEmitsState(t *testing.T) {
 		}},
 		{name: "PUT /v1/me/account", cid: uuid.Nil.String(), write: nil}, // filled below (a buyer without a password)
 		{name: "block", cid: cid, write: func(t *testing.T) string {
-			require.NoError(t, repo.Tx(ctx, func(q wrpg.Querier) error {
-				_, found, err := repo.LockCustomer(ctx, q, cid)
-				require.True(t, found)
-				return err
-			}))
+			_, err := admin.Block(ctx, cid, "test", uuid.NewString())
+			require.NoError(t, err)
 			return ""
 		}, check: func(t *testing.T, st *eventsv1.CustomerState) { require.Equal(t, "locked", st.GetStatus()) }},
 		{name: "unblock", cid: cid, write: func(t *testing.T) string {
-			require.NoError(t, repo.Tx(ctx, func(q wrpg.Querier) error {
-				_, found, err := repo.UnlockCustomer(ctx, q, cid)
-				require.True(t, found)
-				return err
-			}))
+			_, err := admin.Unblock(ctx, cid, "", "test", uuid.NewString())
+			require.NoError(t, err)
 			return ""
 		}, check: func(t *testing.T, st *eventsv1.CustomerState) { require.Equal(t, "active", st.GetStatus()) }},
 	}

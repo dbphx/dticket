@@ -39,13 +39,16 @@ type AccessTokenVerifier interface {
 }
 
 // JWKSCooldown is the minimum gap between JWKS refreshes triggered by an unknown kid.
-const JWKSCooldown = jwks.DefaultCooldown
+const JWKSCooldown = jwks.BuyerCooldown
 
 // JWKSFetchTimeout bounds one JWKS fetch.
 const JWKSFetchTimeout = jwks.DefaultFetchTimeout
 
-// JWKSCacheMaxAge: a key set older than this is refetched before use (jose cacheMaxAge).
-const JWKSCacheMaxAge = jwks.DefaultMaxAge
+// JWKSCacheMaxAge: a key set older than this is refetched before use (the buyer-token rule, 5 min).
+const JWKSCacheMaxAge = jwks.BuyerMaxAge
+
+// JWKSStaleIfError: identity down, the cached keys keep verifying this long past JWKSCacheMaxAge (1 h).
+const JWKSStaleIfError = jwks.BuyerStaleIfError
 
 // JWKSFailureBackoff: after a failed fetch no new fetch starts for this long (negative cache).
 const JWKSFailureBackoff = jwks.DefaultFailureBackoff
@@ -66,7 +69,8 @@ type JwksVerifierOptions struct {
 // JwksAccessTokenVerifier verifies an EdDSA access token against a remote JWKS (port of jose
 // createRemoteJWKSet, see package jwks): keys cached by kid, one shared pending fetch, an unknown kid
 // refreshes at most once per JWKSCooldown, a set older than JWKSCacheMaxAge is refetched before use (if
-// that fails the stale set keeps being served), and no fetch starts within JWKSFailureBackoff of a failed one.
+// that fails the stale set keeps being served for up to JWKSStaleIfError), and no fetch starts within
+// JWKSFailureBackoff of a failed one.
 type JwksAccessTokenVerifier struct {
 	opts JwksVerifierOptions
 	set  *jwks.Set
@@ -81,7 +85,9 @@ func NewJwksAccessTokenVerifier(jwksURL string, opts JwksVerifierOptions) *JwksA
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-	set := jwks.New(jwksURL, jwks.Options{HTTPClient: opts.HTTPClient, Now: opts.Now})
+	o := jwks.BuyerOptions() // the buyer-token rules every service shares (plan services-split "gRPC rules")
+	o.HTTPClient, o.Now = opts.HTTPClient, opts.Now
+	set := jwks.New(jwksURL, o)
 	return &JwksAccessTokenVerifier{opts: opts, set: set}
 }
 

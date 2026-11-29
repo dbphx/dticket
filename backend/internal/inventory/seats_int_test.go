@@ -339,7 +339,7 @@ func TestBestAvailableContiguous(t *testing.T) {
 // seedSeatOrder inserts a PAID order with one order_item per held seat of h (the rows releaseSold reads).
 func seedSeatOrder(t *testing.T, ctx context.Context, tx pgx.Tx, s seeded, orderID, customerID string, h Hold) {
 	t.Helper()
-	_, err := tx.Exec(ctx, `INSERT INTO customer (id, email) VALUES ($1, $2) ON CONFLICT DO NOTHING`, customerID, customerID+"@x.vn")
+	_, err := tx.Exec(ctx, `INSERT INTO identity.customer (id, email) VALUES ($1, $2) ON CONFLICT DO NOTHING`, customerID, customerID+"@x.vn")
 	require.NoError(t, err)
 	_, err = tx.Exec(ctx, `INSERT INTO orders (id, code, customer_id, event_id, show_id, status, subtotal_amount,
         total_amount, pricing_snapshot, paid_at) VALUES ($1::uuid, $1::text, $2, $3, $4, 'PAID', 0, 0, '{}', now())`,

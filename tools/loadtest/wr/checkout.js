@@ -9,7 +9,7 @@
 // One iteration = one customer (shared-iterations, at most CUSTOMERS = TOKENS − 100): wait, redeem, order QTY
 // tickets (INSUFFICIENT_QUANTITY → retry with what is left, 503 INVENTORY_BUSY / 409 IDEMPOTENCY_IN_PROGRESS →
 // retry after Retry-After with the same Idempotency-Key, at most 5 times), pay. SOLD_OUT ends the customer.
-// The event is created in setup() through the backoffice API on the api's own listener (API, :4020,
+// The event is created in setup() through the backoffice API on the api's own listener (API, :4023,
 // X-Dev-Staff; STAFF_AUTH_MODE=mock): it is not the seeded show, so runs do not share inventory.
 //
 // Pass:
@@ -33,7 +33,7 @@ const RATE = envNum('RATE', 200);
 const HOLD_RATE = envNum('HOLD_RATE', 300);
 const HOLD_P95_MS = envNum('HOLD_P95_MS', 500);
 const PAY = env('PAY', '1') === '1';
-const API = env('API', 'http://host.docker.internal:4020');
+const API = env('API', 'http://host.docker.internal:4023');
 const STAFF = '00000000-0000-4000-8000-00000000b001';
 const CATEGORY = '01900000-0000-7000-8000-000000000001'; // dev seed
 const VENUE = '01900000-0000-7000-8000-000000000002'; // dev seed (GA only: no seat map needed)

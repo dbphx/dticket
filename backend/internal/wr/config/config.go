@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/dticket/backend/internal/platform/grpcx"
 	"github.com/dticket/backend/internal/wr/adapters"
 	"github.com/dticket/backend/internal/wr/core"
 	"github.com/dticket/backend/internal/wr/keys"
@@ -48,6 +49,11 @@ type Config struct {
 	// AdminEnabled defaults to true outside production, false in production.
 	AdminEnabled bool
 	Adapters     adapters.Adapters
+	// IdentityGRPCAddr is IDENTITY_GRPC (default localhost:9021): identity's
+	// CustomerAdminService (the admin block / unblock, the locked set of the blocklist). GRPCTLS are
+	// GRPC_TLS_CERT / KEY / CA: the client's mTLS (caller waiting-room), required in production.
+	IdentityGRPCAddr string
+	GRPCTLS          grpcx.TLSFiles
 	// Ring and Signer are set for the http role only.
 	Ring   *core.TicketKeyring
 	Signer *keys.AdmissionSigner
@@ -135,6 +141,17 @@ func Load(rawEnv map[string]string) (Config, error) {
 	} else if p == strconv.Itoa(c.Port) {
 		problems = append(problems, "WR_HTTP_INTERNAL_ADDR must not use the public PORT")
 	}
+	c.IdentityGRPCAddr = "localhost:9021"
+	if v := strings.TrimSpace(env["IDENTITY_GRPC"]); v != "" {
+		c.IdentityGRPCAddr = v
+	}
+	if _, p, err := net.SplitHostPort(c.IdentityGRPCAddr); err != nil || p == "" {
+		problems = append(problems, "IDENTITY_GRPC must be host:port")
+	}
+	c.GRPCTLS = grpcx.TLSFilesFromEnv(env)
+	if err := c.GRPCTLS.Validate(); err != nil {
+		problems = append(problems, err.Error())
+	}
 	// NodeEnv is the production switch the routes read: "production" under APP_ENV=production too (one
 	// switch for api and queue, adapters.IsProduction)
 	c.NodeEnv = env["NODE_ENV"]
@@ -207,6 +224,9 @@ func Load(rawEnv map[string]string) (Config, error) {
 		}
 		if prod && len(env["INTERNAL_TOKEN"]) < internalTokenMinChars {
 			problems = append(problems, "INTERNAL_TOKEN (>= 16 chars) is required in production")
+		}
+		if prod && !c.GRPCTLS.Set() {
+			problems = append(problems, "GRPC_TLS_CERT, GRPC_TLS_KEY and GRPC_TLS_CA are required in production (mTLS to identity)")
 		}
 	}
 	if len(problems) > 0 {

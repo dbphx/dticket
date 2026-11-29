@@ -19,7 +19,7 @@ import (
 
 // Config is the api process configuration, read from the environment by LoadConfig.
 type Config struct {
-	Port int // API_PORT, legacy API_STUB_PORT, default 4020
+	Port int // API_PORT, legacy API_STUB_PORT, default 4023 (the gateway's facade owns 4020 since Task 8)
 	// InternalAddr is API_INTERNAL_ADDR (default ":9020"): the internal listener (/healthz, /readyz,
 	// /metrics), never published or routed by the gateway.
 	InternalAddr string
@@ -48,8 +48,18 @@ type Config struct {
 	// commerce.customer_proj, with ProfileService.GetBuyerProfile on a miss or a row older than the token's
 	// cv) or "table" (the rollback: identity's customer row, read directly while it shares the database).
 	CustomerSource string
-	// IdentityGRPCAddr is IDENTITY_GRPC_ADDR: identity's gRPC (ProfileService). Empty (default, while
-	// identity runs in the api) = this api's own gRPC server, which registers ProfileService.
+	// IdentityMode is IDENTITY_MODE: "remote" (default: cmd/identity serves /v1/auth/*, /v1/me, /dev/* and the
+	// identity gRPC; the api mounts no identity route, verifies buyer tokens against IdentityJwksURL and calls
+	// IdentityGRPCAddr) or "inprocess" (the rollback: the api runs identity on its own pool with
+	// search_path=identity, registers its gRPC services on API_GRPC_ADDR and relays identity.outbox). The
+	// queue's adapter values of the same variable (mock, real), which a shared env file carries, read as remote.
+	IdentityMode string
+	// IdentityJwksURL is IDENTITY_JWKS_URL (default http://localhost:4021/v1/auth/.well-known/jwks.json):
+	// identity's key set, cached (jwks.BuyerOptions), in remote mode.
+	IdentityJwksURL string
+	// IdentityGRPCAddr is IDENTITY_GRPC (default localhost:9021 in remote
+	// mode): identity's gRPC (ProfileService for the customer_proj fallback, CustomerAdminService for a risk
+	// flag's block). inprocess with it unset = this api's own gRPC server.
 	IdentityGRPCAddr string
 
 	WrJwksURL    string // WR_JWKS_URL (admission tokens), default http://localhost:$QUEUE_HTTP_PORT/wr/v1/.well-known/jwks.json
@@ -167,7 +177,7 @@ func LoadConfig(env map[string]string) (Config, error) {
 	}
 	var c Config
 	var err error
-	if c.Port, err = atoi(4020, "API_PORT", "API_PORT", "API_STUB_PORT"); err != nil {
+	if c.Port, err = atoi(4023, "API_PORT", "API_PORT", "API_STUB_PORT"); err != nil {
 		return Config{}, err
 	}
 	if c.Port < 1 || c.Port > 65535 {
@@ -241,10 +251,28 @@ func LoadConfig(env map[string]string) (Config, error) {
 	default:
 		return Config{}, fmt.Errorf("CUSTOMER_SOURCE: %q is not projection or table", c.CustomerSource)
 	}
-	if c.IdentityGRPCAddr = get("IDENTITY_GRPC_ADDR"); c.IdentityGRPCAddr != "" {
+	switch c.IdentityMode = get("IDENTITY_MODE"); c.IdentityMode {
+	case "", "mock", "real": // unset, or the queue's adapter mode from a shared env file
+		c.IdentityMode = "remote"
+	case "remote", "inprocess":
+	default:
+		return Config{}, fmt.Errorf("IDENTITY_MODE: %q is not remote or inprocess", c.IdentityMode)
+	}
+	// IDENTITY_GRPC only: IDENTITY_GRPC_ADDR is cmd/identity's own listen address (Task 7's api name for this
+	// client is gone, so a shared env file cannot point the api at a bare ":9021")
+	if c.IdentityGRPCAddr = get("IDENTITY_GRPC"); c.IdentityGRPCAddr == "" && c.IdentityMode == "remote" {
+		c.IdentityGRPCAddr = "localhost:9021"
+	}
+	if c.IdentityGRPCAddr != "" {
 		if _, p, err := net.SplitHostPort(c.IdentityGRPCAddr); err != nil || p == "" {
-			return Config{}, fmt.Errorf("IDENTITY_GRPC_ADDR: %q is not host:port", c.IdentityGRPCAddr)
+			return Config{}, fmt.Errorf("IDENTITY_GRPC: %q is not host:port", c.IdentityGRPCAddr)
 		}
+	}
+	if c.IdentityJwksURL = get("IDENTITY_JWKS_URL"); c.IdentityJwksURL == "" {
+		c.IdentityJwksURL = "http://localhost:4021/v1/auth/.well-known/jwks.json"
+	}
+	if u, err := url.Parse(c.IdentityJwksURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return Config{}, fmt.Errorf("IDENTITY_JWKS_URL: %q is not an http(s) URL", c.IdentityJwksURL)
 	}
 	c.GRPCTLS = grpcx.TLSFiles{Cert: get("GRPC_TLS_CERT"), Key: get("GRPC_TLS_KEY"), CA: get("GRPC_TLS_CA")}
 	if err := c.GRPCTLS.Validate(); err != nil {
@@ -257,24 +285,6 @@ func LoadConfig(env map[string]string) (Config, error) {
 			qp = "3000"
 		}
 		c.WrJwksURL = "http://localhost:" + qp + "/wr/v1/.well-known/jwks.json"
-	}
-	c.IdentityIssuer = get("IDENTITY_ISSUER")
-	if c.IdentityIssuer == "" {
-		c.IdentityIssuer = "dticket-identity"
-	}
-	c.IdentityAudience = get("IDENTITY_AUDIENCE")
-	if c.IdentityAudience == "" {
-		c.IdentityAudience = "web"
-	}
-	c.OtpMode = get("OTP_MODE")
-	switch c.OtpMode {
-	case "":
-		c.OtpMode = "log"
-	case "log":
-	case "real":
-		return Config{}, errors.New("OTP_MODE=real: no SMS/email provider yet; use OTP_MODE=log")
-	default:
-		return Config{}, fmt.Errorf("OTP_MODE: unknown %q", c.OtpMode)
 	}
 	c.AppEnv = get("APP_ENV")
 	c.DevEnv = platform.IsDevelopment(env) // one switch for api and queue (round 5 M2)
@@ -291,47 +301,11 @@ func LoadConfig(env map[string]string) (Config, error) {
 	if err := loadPayments(&c, get); err != nil {
 		return Config{}, err
 	}
-	c.IdentityDev = get("IDENTITY_DEV") == "1"
-	if c.IdentityDev && !c.DevEnv {
-		return Config{}, fmt.Errorf("IDENTITY_DEV=1 is only accepted with APP_ENV=development or test (APP_ENV=%q)", c.AppEnv)
-	}
-	c.CookieInsecure = get("COOKIE_INSECURE") == "1"
-	if c.CookieInsecure && !c.DevEnv {
-		return Config{}, fmt.Errorf("COOKIE_INSECURE=1 is only accepted with APP_ENV=development or test (APP_ENV=%q)", c.AppEnv)
-	}
-	c.OtpPepper = get("OTP_PEPPER")
-	if c.OtpPepper == "" {
-		if !c.DevEnv {
-			return Config{}, errors.New("OTP_PEPPER is required unless APP_ENV=development or test")
-		}
-		c.OtpPepper = devPepper
-	}
-	c.PrivateJWK = get("IDENTITY_PRIVATE_JWK")
-	if c.PrivateJWK == "" && !c.DevEnv {
-		return Config{}, errors.New("IDENTITY_PRIVATE_JWK is required unless APP_ENV=development or test")
-	}
-	if c.OtpMode == "log" && !c.DevEnv {
-		return Config{}, fmt.Errorf("OTP_MODE=log prints OTP codes to the log: only accepted with APP_ENV=development or test (APP_ENV=%q)", c.AppEnv)
-	}
-	if c.TrustProxyHops, err = atoi(0, "TRUST_PROXY_HOPS", "TRUST_PROXY_HOPS"); err != nil {
+	// identity's own settings: always the token's iss / aud (BuyerAuth checks them) and the client-IP rule;
+	// the signing key, OTP and dev switches only when identity runs here (the rollback): cmd/identity checks
+	// them otherwise (LoadIdentityConfig)
+	if err := loadIdentity(&c, get, atoi, c.IdentityMode == "inprocess"); err != nil {
 		return Config{}, err
-	}
-	if c.TrustProxyHops < 0 {
-		return Config{}, errors.New("TRUST_PROXY_HOPS must be >= 0")
-	}
-	if v := get("TRUST_PROXY_CIDRS"); v != "" {
-		for _, p := range strings.Split(v, ",") {
-			if p = strings.TrimSpace(p); p != "" {
-				c.TrustProxyCIDRs = append(c.TrustProxyCIDRs, p)
-			}
-		}
-		if _, err := proxyaddr.New(nil, c.TrustProxyCIDRs); err != nil {
-			return Config{}, fmt.Errorf("TRUST_PROXY_CIDRS: %w", err)
-		}
-	}
-	c.Kid = get("IDENTITY_KID")
-	if c.Kid == "" {
-		c.Kid = "dticket-identity-1"
 	}
 	c.LogLevel = get("LOG_LEVEL")
 	if err := loadAntiBot(&c, get); err != nil {
@@ -345,6 +319,75 @@ func LoadConfig(env map[string]string) (Config, error) {
 		return Config{}, errors.New("GRPC_TLS_CERT, GRPC_TLS_KEY and GRPC_TLS_CA are required outside development / test (the gRPC server's mTLS)")
 	}
 	return c, nil
+}
+
+// loadIdentity reads the identity settings (see Config.IdentityIssuer …). own: identity runs in this process,
+// so its signing key, OTP and dev switches are read and checked too. Uses c.DevEnv and c.AppEnv.
+func loadIdentity(c *Config, get func(...string) string, atoi func(int, string, ...string) (int, error), own bool) error {
+	var err error
+	c.IdentityIssuer = get("IDENTITY_ISSUER")
+	if c.IdentityIssuer == "" {
+		c.IdentityIssuer = "dticket-identity"
+	}
+	c.IdentityAudience = get("IDENTITY_AUDIENCE")
+	if c.IdentityAudience == "" {
+		c.IdentityAudience = "web"
+	}
+	c.OtpMode = get("OTP_MODE")
+	switch c.OtpMode {
+	case "":
+		c.OtpMode = "log"
+	case "log":
+	case "real":
+		return errors.New("OTP_MODE=real: no SMS/email provider yet; use OTP_MODE=log")
+	default:
+		return fmt.Errorf("OTP_MODE: unknown %q", c.OtpMode)
+	}
+	if c.TrustProxyHops, err = atoi(0, "TRUST_PROXY_HOPS", "TRUST_PROXY_HOPS"); err != nil {
+		return err
+	}
+	if c.TrustProxyHops < 0 {
+		return errors.New("TRUST_PROXY_HOPS must be >= 0")
+	}
+	if v := get("TRUST_PROXY_CIDRS"); v != "" {
+		for _, p := range strings.Split(v, ",") {
+			if p = strings.TrimSpace(p); p != "" {
+				c.TrustProxyCIDRs = append(c.TrustProxyCIDRs, p)
+			}
+		}
+		if _, err := proxyaddr.New(nil, c.TrustProxyCIDRs); err != nil {
+			return fmt.Errorf("TRUST_PROXY_CIDRS: %w", err)
+		}
+	}
+	if c.Kid = get("IDENTITY_KID"); c.Kid == "" {
+		c.Kid = "dticket-identity-1"
+	}
+	if !own {
+		return nil
+	}
+	c.IdentityDev = get("IDENTITY_DEV") == "1"
+	if c.IdentityDev && !c.DevEnv {
+		return fmt.Errorf("IDENTITY_DEV=1 is only accepted with APP_ENV=development or test (APP_ENV=%q)", c.AppEnv)
+	}
+	c.CookieInsecure = get("COOKIE_INSECURE") == "1"
+	if c.CookieInsecure && !c.DevEnv {
+		return fmt.Errorf("COOKIE_INSECURE=1 is only accepted with APP_ENV=development or test (APP_ENV=%q)", c.AppEnv)
+	}
+	c.OtpPepper = get("OTP_PEPPER")
+	if c.OtpPepper == "" {
+		if !c.DevEnv {
+			return errors.New("OTP_PEPPER is required unless APP_ENV=development or test")
+		}
+		c.OtpPepper = devPepper
+	}
+	c.PrivateJWK = get("IDENTITY_PRIVATE_JWK")
+	if c.PrivateJWK == "" && !c.DevEnv {
+		return errors.New("IDENTITY_PRIVATE_JWK is required unless APP_ENV=development or test")
+	}
+	if c.OtpMode == "log" && !c.DevEnv {
+		return fmt.Errorf("OTP_MODE=log prints OTP codes to the log: only accepted with APP_ENV=development or test (APP_ENV=%q)", c.AppEnv)
+	}
+	return nil
 }
 
 // loadSMTP reads the SMTP_* settings (see Config.SMTPHost).
@@ -552,4 +595,49 @@ func loadPayments(c *Config, get func(...string) string) error {
 	}
 	c.PaymentPublicBaseURL = base
 	return nil
+}
+
+// LoadIdentityConfig is the configuration of the identity service (cmd/identity): the identity settings of
+// LoadConfig, all of them checked (its signing key, OTP and dev switches included), plus REDIS_URL,
+// KAFKA_BROKERS (its outbox relay), GRPC_TLS_* (its gRPC server's mTLS, required outside development / test),
+// LOG_LEVEL and the environment switch. DatabaseURL is left to the caller (IDENTITY_DATABASE_URL).
+func LoadIdentityConfig(env map[string]string) (Config, error) {
+	get := func(keys ...string) string {
+		for _, k := range keys {
+			if v := strings.TrimSpace(env[k]); v != "" {
+				return v
+			}
+		}
+		return ""
+	}
+	atoi := func(def int, name string, keys ...string) (int, error) {
+		v := get(keys...)
+		if v == "" {
+			return def, nil
+		}
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return 0, fmt.Errorf("%s: %q is not an integer", name, v)
+		}
+		return n, nil
+	}
+	c := Config{AppEnv: get("APP_ENV"), DevEnv: platform.IsDevelopment(env), LogLevel: get("LOG_LEVEL"), IdentityMode: "inprocess"}
+	if c.RedisURL = get("REDIS_URL"); c.RedisURL == "" {
+		c.RedisURL = "redis://localhost:6379"
+	}
+	var err error
+	if c.KafkaBrokers, err = kafkax.ParseBrokers(get("KAFKA_BROKERS")); err != nil {
+		return Config{}, fmt.Errorf("KAFKA_BROKERS: %w", err)
+	}
+	c.GRPCTLS = grpcx.TLSFiles{Cert: get("GRPC_TLS_CERT"), Key: get("GRPC_TLS_KEY"), CA: get("GRPC_TLS_CA")}
+	if err := c.GRPCTLS.Validate(); err != nil {
+		return Config{}, err
+	}
+	if err := loadIdentity(&c, get, atoi, true); err != nil {
+		return Config{}, err
+	}
+	if !c.DevEnv && !c.GRPCTLS.Set() {
+		return Config{}, errors.New("GRPC_TLS_CERT, GRPC_TLS_KEY and GRPC_TLS_CA are required outside development / test (the gRPC server's mTLS)")
+	}
+	return c, nil
 }

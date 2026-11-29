@@ -29,8 +29,8 @@ const (
 // ProfileService answers buyer reads for other services (plan services-split "Proto packages"). Callers:
 // commerce (the customer_proj fallback of POST /v1/me/orders: a missing projection row, or one older than the
 // access token's cv claim), later catalog, notification and waiting-room. Deadline 300 ms, retried on
-// UNAVAILABLE (an idempotent read). Until identity leaves the monolith (Task 8) the api serves it on its own
-// gRPC port (API_GRPC_ADDR, :9023).
+// UNAVAILABLE (an idempotent read). Served by cmd/identity on IDENTITY_GRPC_ADDR (:9021); in the api's
+// IDENTITY_MODE=inprocess rollback by the api's own gRPC port (API_GRPC_ADDR, :9023).
 type ProfileServiceClient interface {
 	// GetBuyerProfile is the buyer's current state, the same snapshot as identity.customer.state. An unknown
 	// customer (or a customer_id that is not a uuid) is NOT_FOUND (reason NOT_FOUND).
@@ -62,8 +62,8 @@ func (c *profileServiceClient) GetBuyerProfile(ctx context.Context, in *GetBuyer
 // ProfileService answers buyer reads for other services (plan services-split "Proto packages"). Callers:
 // commerce (the customer_proj fallback of POST /v1/me/orders: a missing projection row, or one older than the
 // access token's cv claim), later catalog, notification and waiting-room. Deadline 300 ms, retried on
-// UNAVAILABLE (an idempotent read). Until identity leaves the monolith (Task 8) the api serves it on its own
-// gRPC port (API_GRPC_ADDR, :9023).
+// UNAVAILABLE (an idempotent read). Served by cmd/identity on IDENTITY_GRPC_ADDR (:9021); in the api's
+// IDENTITY_MODE=inprocess rollback by the api's own gRPC port (API_GRPC_ADDR, :9023).
 type ProfileServiceServer interface {
 	// GetBuyerProfile is the buyer's current state, the same snapshot as identity.customer.state. An unknown
 	// customer (or a customer_id that is not a uuid) is NOT_FOUND (reason NOT_FOUND).
@@ -130,6 +130,212 @@ var ProfileService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetBuyerProfile",
 			Handler:    _ProfileService_GetBuyerProfile_Handler,
+		},
+	},
+	Streams:  []grpc.StreamDesc{},
+	Metadata: "dticket/identity/v1/identity.proto",
+}
+
+const (
+	CustomerAdminService_BlockCustomer_FullMethodName       = "/dticket.identity.v1.CustomerAdminService/BlockCustomer"
+	CustomerAdminService_UnblockCustomer_FullMethodName     = "/dticket.identity.v1.CustomerAdminService/UnblockCustomer"
+	CustomerAdminService_ListLockedCustomers_FullMethodName = "/dticket.identity.v1.CustomerAdminService/ListLockedCustomers"
+)
+
+// CustomerAdminServiceClient is the client API for CustomerAdminService service.
+//
+// For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
+//
+// CustomerAdminService is the staff side of a customer account (plan services-split Task 8): blocking and
+// unblocking, and the locked set every buyer-token verifier keeps in memory. Callers: commerce (a risk flag's
+// "Chặn khách") and waiting-room (the admin block). Writes are never retried automatically (6 s deadline);
+// ListLockedCustomers is a read (1 s, retried on UNAVAILABLE). The staff actor travels in the request and as
+// the metadata x-dticket-actor; identity writes its own audit row (identity.audit_log).
+type CustomerAdminServiceClient interface {
+	// BlockCustomer locks the account in one identity transaction: customer.status = 'locked', its live
+	// sessions revoked (no refresh), a new identity.customer.state, audited CUSTOMER_BLOCK; then the blocklist
+	// marker id:blocked:{cid} in Redis. Idempotent (an already locked customer answers previous_status
+	// "locked"). A deleted or unknown customer is NOT_FOUND.
+	BlockCustomer(ctx context.Context, in *BlockCustomerRequest, opts ...grpc.CallOption) (*BlockCustomerResponse, error)
+	// UnblockCustomer gives a locked customer back restore_status (empty: the status it had before its block,
+	// from identity's CUSTOMER_BLOCK audit; "active" when none) and clears the marker. Revoked sessions stay
+	// revoked. A customer that is not locked is left as it is. Deleted or unknown: NOT_FOUND.
+	UnblockCustomer(ctx context.Context, in *UnblockCustomerRequest, opts ...grpc.CallOption) (*UnblockCustomerResponse, error)
+	// ListLockedCustomers pages through the locked customers by id (page_size 1..5000, default 5000).
+	ListLockedCustomers(ctx context.Context, in *ListLockedCustomersRequest, opts ...grpc.CallOption) (*ListLockedCustomersResponse, error)
+}
+
+type customerAdminServiceClient struct {
+	cc grpc.ClientConnInterface
+}
+
+func NewCustomerAdminServiceClient(cc grpc.ClientConnInterface) CustomerAdminServiceClient {
+	return &customerAdminServiceClient{cc}
+}
+
+func (c *customerAdminServiceClient) BlockCustomer(ctx context.Context, in *BlockCustomerRequest, opts ...grpc.CallOption) (*BlockCustomerResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(BlockCustomerResponse)
+	err := c.cc.Invoke(ctx, CustomerAdminService_BlockCustomer_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *customerAdminServiceClient) UnblockCustomer(ctx context.Context, in *UnblockCustomerRequest, opts ...grpc.CallOption) (*UnblockCustomerResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(UnblockCustomerResponse)
+	err := c.cc.Invoke(ctx, CustomerAdminService_UnblockCustomer_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *customerAdminServiceClient) ListLockedCustomers(ctx context.Context, in *ListLockedCustomersRequest, opts ...grpc.CallOption) (*ListLockedCustomersResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListLockedCustomersResponse)
+	err := c.cc.Invoke(ctx, CustomerAdminService_ListLockedCustomers_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// CustomerAdminServiceServer is the server API for CustomerAdminService service.
+// All implementations must embed UnimplementedCustomerAdminServiceServer
+// for forward compatibility.
+//
+// CustomerAdminService is the staff side of a customer account (plan services-split Task 8): blocking and
+// unblocking, and the locked set every buyer-token verifier keeps in memory. Callers: commerce (a risk flag's
+// "Chặn khách") and waiting-room (the admin block). Writes are never retried automatically (6 s deadline);
+// ListLockedCustomers is a read (1 s, retried on UNAVAILABLE). The staff actor travels in the request and as
+// the metadata x-dticket-actor; identity writes its own audit row (identity.audit_log).
+type CustomerAdminServiceServer interface {
+	// BlockCustomer locks the account in one identity transaction: customer.status = 'locked', its live
+	// sessions revoked (no refresh), a new identity.customer.state, audited CUSTOMER_BLOCK; then the blocklist
+	// marker id:blocked:{cid} in Redis. Idempotent (an already locked customer answers previous_status
+	// "locked"). A deleted or unknown customer is NOT_FOUND.
+	BlockCustomer(context.Context, *BlockCustomerRequest) (*BlockCustomerResponse, error)
+	// UnblockCustomer gives a locked customer back restore_status (empty: the status it had before its block,
+	// from identity's CUSTOMER_BLOCK audit; "active" when none) and clears the marker. Revoked sessions stay
+	// revoked. A customer that is not locked is left as it is. Deleted or unknown: NOT_FOUND.
+	UnblockCustomer(context.Context, *UnblockCustomerRequest) (*UnblockCustomerResponse, error)
+	// ListLockedCustomers pages through the locked customers by id (page_size 1..5000, default 5000).
+	ListLockedCustomers(context.Context, *ListLockedCustomersRequest) (*ListLockedCustomersResponse, error)
+	mustEmbedUnimplementedCustomerAdminServiceServer()
+}
+
+// UnimplementedCustomerAdminServiceServer must be embedded to have
+// forward compatible implementations.
+//
+// NOTE: this should be embedded by value instead of pointer to avoid a nil
+// pointer dereference when methods are called.
+type UnimplementedCustomerAdminServiceServer struct{}
+
+func (UnimplementedCustomerAdminServiceServer) BlockCustomer(context.Context, *BlockCustomerRequest) (*BlockCustomerResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method BlockCustomer not implemented")
+}
+func (UnimplementedCustomerAdminServiceServer) UnblockCustomer(context.Context, *UnblockCustomerRequest) (*UnblockCustomerResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method UnblockCustomer not implemented")
+}
+func (UnimplementedCustomerAdminServiceServer) ListLockedCustomers(context.Context, *ListLockedCustomersRequest) (*ListLockedCustomersResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListLockedCustomers not implemented")
+}
+func (UnimplementedCustomerAdminServiceServer) mustEmbedUnimplementedCustomerAdminServiceServer() {}
+func (UnimplementedCustomerAdminServiceServer) testEmbeddedByValue()                              {}
+
+// UnsafeCustomerAdminServiceServer may be embedded to opt out of forward compatibility for this service.
+// Use of this interface is not recommended, as added methods to CustomerAdminServiceServer will
+// result in compilation errors.
+type UnsafeCustomerAdminServiceServer interface {
+	mustEmbedUnimplementedCustomerAdminServiceServer()
+}
+
+func RegisterCustomerAdminServiceServer(s grpc.ServiceRegistrar, srv CustomerAdminServiceServer) {
+	// If the following call panics, it indicates UnimplementedCustomerAdminServiceServer was
+	// embedded by pointer and is nil.  This will cause panics if an
+	// unimplemented method is ever invoked, so we test this at initialization
+	// time to prevent it from happening at runtime later due to I/O.
+	if t, ok := srv.(interface{ testEmbeddedByValue() }); ok {
+		t.testEmbeddedByValue()
+	}
+	s.RegisterService(&CustomerAdminService_ServiceDesc, srv)
+}
+
+func _CustomerAdminService_BlockCustomer_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(BlockCustomerRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CustomerAdminServiceServer).BlockCustomer(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: CustomerAdminService_BlockCustomer_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CustomerAdminServiceServer).BlockCustomer(ctx, req.(*BlockCustomerRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _CustomerAdminService_UnblockCustomer_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(UnblockCustomerRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CustomerAdminServiceServer).UnblockCustomer(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: CustomerAdminService_UnblockCustomer_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CustomerAdminServiceServer).UnblockCustomer(ctx, req.(*UnblockCustomerRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _CustomerAdminService_ListLockedCustomers_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListLockedCustomersRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CustomerAdminServiceServer).ListLockedCustomers(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: CustomerAdminService_ListLockedCustomers_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CustomerAdminServiceServer).ListLockedCustomers(ctx, req.(*ListLockedCustomersRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+// CustomerAdminService_ServiceDesc is the grpc.ServiceDesc for CustomerAdminService service.
+// It's only intended for direct use with grpc.RegisterService,
+// and not to be introspected or modified (even as a copy)
+var CustomerAdminService_ServiceDesc = grpc.ServiceDesc{
+	ServiceName: "dticket.identity.v1.CustomerAdminService",
+	HandlerType: (*CustomerAdminServiceServer)(nil),
+	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "BlockCustomer",
+			Handler:    _CustomerAdminService_BlockCustomer_Handler,
+		},
+		{
+			MethodName: "UnblockCustomer",
+			Handler:    _CustomerAdminService_UnblockCustomer_Handler,
+		},
+		{
+			MethodName: "ListLockedCustomers",
+			Handler:    _CustomerAdminService_ListLockedCustomers_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

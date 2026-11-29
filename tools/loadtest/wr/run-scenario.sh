@@ -37,9 +37,10 @@ TOKENS="${TOKENS:-$def_tokens}"
 mkdir -p "$RES"
 run="$name-$(date +%Y%m%d-%H%M%S)${RUN_TAG:+-$RUN_TAG}"
 echo "== run $run (tokens $TOKENS)"
-# token issuer of the running stack (run-stack.sh: the Go api :4020)
+# token issuer of the running stack (run-stack.sh: identity :4021) and the api's own listener (backoffice setup)
 if [[ -z "${IDENTITY_URL:-}" && -f "$WR/.stack/env" ]]; then IDENTITY_URL="$(sed -n 's/^IDENTITY_URL=//p' "$WR/.stack/env")"; fi
-(cd "$ROOT" && IDENTITY_URL="${IDENTITY_URL:-http://127.0.0.1:4020}" npx tsx "$WR/gen-tokens.ts" "$TOKENS") || exit 1
+if [[ -z "${API:-}" && -f "$WR/.stack/env" ]]; then API="$(sed -n 's/^API=//p' "$WR/.stack/env")"; export API; fi
+(cd "$ROOT" && IDENTITY_URL="${IDENTITY_URL:-http://127.0.0.1:4021}" npx tsx "$WR/gen-tokens.ts" "$TOKENS") || exit 1
 
 # --- resource sampler ---
 pids=$(awk '{print $1}' "$WR/.stack/pids" | paste -sd, -)

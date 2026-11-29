@@ -124,7 +124,7 @@ func TestUpAdoptsPrismaMigratedDB(t *testing.T) {
 	url := freshDB(t, "prisma_full")
 	prismaMigrate(t, url, "00001_waiting_room.sql", "00002_admin.sql")
 	require.NoError(t, migrations.Up(context.Background(), url))
-	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21}, gooseVersions(t, url))
+	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22}, gooseVersions(t, url))
 	require.NoError(t, migrations.Up(context.Background(), url), "second Up is a no-op")
 }
 
@@ -132,7 +132,7 @@ func TestUpAdoptsPartialPrismaDB(t *testing.T) {
 	url := freshDB(t, "prisma_partial")
 	prismaMigrate(t, url, "00001_waiting_room.sql")
 	require.NoError(t, migrations.Up(context.Background(), url))
-	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21}, gooseVersions(t, url))
+	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22}, gooseVersions(t, url))
 	conn, err := pgx.Connect(context.Background(), url)
 	require.NoError(t, err)
 	defer conn.Close(context.Background())
@@ -147,9 +147,11 @@ func TestMigrationsCreateIdentityCatalog(t *testing.T) {
 	conn, err := pgx.Connect(ctx, url)
 	require.NoError(t, err)
 	defer conn.Close(ctx)
-	for _, tbl := range []string{"customer", "session", "otp_challenge", "category", "venue", "event", "show", "ticket_type"} {
+	for _, tbl := range []string{"identity.customer", "identity.session", "identity.otp_challenge", "public.category", "public.venue",
+		"public.event", "public.show", "public.ticket_type"} { // identity's tables moved to its schema in 00022
+		schema, name, _ := strings.Cut(tbl, ".")
 		var n int
-		require.NoError(t, conn.QueryRow(ctx, `SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_name=$1`, tbl).Scan(&n))
+		require.NoError(t, conn.QueryRow(ctx, `SELECT count(*) FROM information_schema.tables WHERE table_schema=$1 AND table_name=$2`, schema, name).Scan(&n))
 		require.Equal(t, 1, n, tbl)
 	}
 	require.NoError(t, migrations.Seed(ctx, url))
@@ -212,7 +214,7 @@ func TestCheckoutSchema(t *testing.T) {
 	require.NoError(t, conn.QueryRow(ctx, `INSERT INTO show (event_id, venue_id, starts_at, ends_at) VALUES ($1,$2, now()+interval '1 day', now()+interval '2 day') RETURNING id`, ev, ven).Scan(&show))
 	require.NoError(t, conn.QueryRow(ctx, `INSERT INTO ticket_type (show_id, seq_no, code, name, price, mode, capacity, sale_starts_at, sale_ends_at)
 	  VALUES ($1,1,'GA','GA',100000,'GA',10, now(), now()+interval '1 day') RETURNING id`, show).Scan(&tt))
-	require.NoError(t, conn.QueryRow(ctx, `INSERT INTO customer (email) VALUES ('a@b.vn') RETURNING id`).Scan(&cust))
+	require.NoError(t, conn.QueryRow(ctx, `INSERT INTO identity.customer (email) VALUES ('a@b.vn') RETURNING id`).Scan(&cust))
 
 	// (a) bucket oversell
 	mustExec(`INSERT INTO ticket_type_bucket (ticket_type_id, bucket_no, capacity) VALUES ($1,0,5)`, tt)
@@ -297,7 +299,7 @@ func TestEmailOnePerOrder(t *testing.T) {
 	_, err = conn.Exec(ctx, `SET search_path = public, notification`)
 	require.NoError(t, err)
 	var cust, ord string
-	require.NoError(t, conn.QueryRow(ctx, `INSERT INTO customer (email) VALUES ('one-per-order@b.vn') RETURNING id`).Scan(&cust))
+	require.NoError(t, conn.QueryRow(ctx, `INSERT INTO identity.customer (email) VALUES ('one-per-order@b.vn') RETURNING id`).Scan(&cust))
 	require.NoError(t, conn.QueryRow(ctx, `WITH c AS (INSERT INTO category (name) VALUES ('c') RETURNING id),
 	  v AS (INSERT INTO venue (name, province_code) VALUES ('v','79') RETURNING id),
 	  e AS (INSERT INTO event (slug, title, category_id, organizer_name) SELECT 'ev-mail','Event mail',c.id,'org' FROM c RETURNING id),
@@ -323,7 +325,7 @@ func TestEmailOnePerOrderDedupes(t *testing.T) {
 	_, err = conn.Exec(ctx, `SET search_path = public, notification`) // email_message is notification's since 00020
 	require.NoError(t, err)
 	var cust string
-	require.NoError(t, conn.QueryRow(ctx, `INSERT INTO customer (email) VALUES ('dup@b.vn') RETURNING id`).Scan(&cust))
+	require.NoError(t, conn.QueryRow(ctx, `INSERT INTO identity.customer (email) VALUES ('dup@b.vn') RETURNING id`).Scan(&cust))
 	require.NoError(t, conn.QueryRow(ctx, `WITH c AS (INSERT INTO category (name) VALUES ('c') RETURNING id),
 	  v AS (INSERT INTO venue (name, province_code) VALUES ('v','79') RETURNING id),
 	  e AS (INSERT INTO event (slug, title, category_id, organizer_name) SELECT 'ev-dup','Event dup',c.id,'org' FROM c RETURNING id),
@@ -364,7 +366,9 @@ func TestPasswordLoginSchema(t *testing.T) {
 	conn, err := pgx.Connect(ctx, url)
 	require.NoError(t, err)
 	defer conn.Close(ctx)
-	rows, err := conn.Query(ctx, `SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name='customer'`)
+	_, err = conn.Exec(ctx, `SET search_path = identity`) // customer, session and citext are identity's since 00022
+	require.NoError(t, err)
+	rows, err := conn.Query(ctx, `SELECT column_name FROM information_schema.columns WHERE table_schema='identity' AND table_name='customer'`)
 	require.NoError(t, err)
 	cols, err := pgx.CollectRows(rows, pgx.RowTo[string])
 	require.NoError(t, err)
@@ -425,6 +429,8 @@ func TestContactEmailSchema(t *testing.T) {
 	conn, err := pgx.Connect(ctx, url)
 	require.NoError(t, err)
 	defer conn.Close(ctx)
+	_, err = conn.Exec(ctx, `SET search_path = identity`) // customer and citext are identity's since 00022
+	require.NoError(t, err)
 	_, err = conn.Exec(ctx, `INSERT INTO customer (phone, contact_email) VALUES ('+84900000021', 'same@example.com'),
 	  ('+84900000022', 'SAME@example.com')`)
 	require.NoError(t, err, "two customers may hold one contact e-mail")
@@ -479,6 +485,7 @@ func TestOutboxRelaySchema(t *testing.T) {
 	// a schema chain past 00001_init goes first (00020 / 00018 Down refuse otherwise)
 	require.NoError(t, migrations.DownService(ctx, url, "notification"))
 	require.NoError(t, migrations.DownService(ctx, url, "ticketing"))
+	require.NoError(t, migrations.DownService(ctx, url, "identity"))
 	_, err = p.DownTo(ctx, 16)
 	require.NoError(t, err)
 

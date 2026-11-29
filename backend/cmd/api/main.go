@@ -74,7 +74,7 @@ func main() {
 	}
 	env := environ()
 	if *healthcheck {
-		if err := platform.Healthcheck(platform.LocalHealthURL(env, 4020, "/healthz", "API_PORT", "API_STUB_PORT"), 2*time.Second); err != nil {
+		if err := platform.Healthcheck(platform.LocalHealthURL(env, 4023, "/healthz", "API_PORT", "API_STUB_PORT"), 2*time.Second); err != nil {
 			fmt.Fprintln(os.Stderr, "[api] unhealthy:", err)
 			os.Exit(1)
 		}
@@ -164,32 +164,76 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	}
 	defer grdb.Close()
 	g := guard.New(guard.Deps{Redis: grdb, Pool: pool, JwksURL: cfg.WrJwksURL, ApiTaskCount: cfg.ApiTaskCount, Log: log})
-	signer, err := newSigner(cfg, log)
-	if err != nil {
-		return err
-	}
 	tp, err := proxyaddr.New(&cfg.TrustProxyHops, cfg.TrustProxyCIDRs)
 	if err != nil {
 		return err
 	}
-	// identity gets its own Redis client: short timeouts, no command retry (I4, M1)
+	// the identity Redis client (rate limits, risk; identity itself in the inprocess rollback): short
+	// timeouts, no command retry (I4, M1)
 	irdb, err := newIdentityRedis(cfg.RedisURL)
 	if err != nil {
 		return fmt.Errorf("identity redis: %w", err)
 	}
 	defer irdb.Close()
-	id := identity.New(identity.Options{Pool: pool, Redis: irdb, Log: log, Signer: signer, Pepper: cfg.OtpPepper,
-		Dev: cfg.IdentityDev, CookieInsecure: cfg.CookieInsecure, OtpMode: cfg.OtpMode, TrustProxy: tp})
-	// buyer access tokens are this process's own: verified against the in-process key, no JWKS fetch
+	// identity (plan services-split Task 8). remote (default): cmd/identity owns /v1/auth/*, /v1/me and /dev/*;
+	// buyer tokens are verified against its JWKS (cached: max-age 5 min, an unknown kid refetches at most once
+	// per 30 s, stale-if-error 1 h; no per-request call to identity) and the blocklist's locked set comes from
+	// commerce.customer_proj. inprocess (the rollback): the api runs identity on its own pool (search_path
+	// identity), with its in-process keys and identity's table as the locked set.
+	var (
+		id      *identity.Module
+		ipool   *pgxpool.Pool
+		auth    *api.BuyerAuth
+		blocked *blocklist.Checker
+	)
+	if cfg.IdentityMode == "inprocess" {
+		signer, err := newSigner(cfg, log)
+		if err != nil {
+			return err
+		}
+		iurl, err := platform.WithSearchPath(cfg.DatabaseURL, identity.Schema)
+		if err != nil {
+			return fmt.Errorf("DATABASE_URL: %w", err)
+		}
+		if ipool, err = platform.NewPGPool(ctx, iurl, int32(cfg.PGMaxConns), 0); err != nil {
+			return fmt.Errorf("postgres (identity): %w", err)
+		}
+		defer ipool.Close()
+		id = identity.New(identity.Options{Pool: ipool, Redis: irdb, Log: log, Signer: signer, Pepper: cfg.OtpPepper,
+			Dev: cfg.IdentityDev, CookieInsecure: cfg.CookieInsecure, OtpMode: cfg.OtpMode, TrustProxy: tp})
+		auth = api.NewBuyerAuth(api.BuyerAuthOptions{Issuer: cfg.IdentityIssuer, Audience: cfg.IdentityAudience, Keys: id.Keys, Log: log})
+		blocked = blocklist.New(blocklist.Options{Redis: irdb, Source: blocklist.TableSource{Pool: ipool}, Log: log})
+	} else {
+		auth = api.NewRemoteBuyerAuth(cfg.IdentityJwksURL, cfg.IdentityIssuer, cfg.IdentityAudience, log)
+		blocked = blocklist.New(blocklist.Options{Redis: irdb, Source: blocklist.ProjectionSource{Pool: pool}, Log: log})
+	}
 	// an admin block holds at once (Redis marker, identity client: short timeouts, no retry) and survives a
-	// Redis data loss (the locked set from PG, refreshed every 2 s; round 5 I5)
-	blocked := blocklist.New(blocklist.Options{Redis: irdb, Pool: pool, Log: log})
+	// Redis data loss (the locked set, refreshed every 2 s; round 5 I5)
 	bctx, stopBlocked := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopBlocked()
 	go blocked.Run(bctx)
-	auth := api.NewBuyerAuth(api.BuyerAuthOptions{Issuer: cfg.IdentityIssuer, Audience: cfg.IdentityAudience, Keys: id.Keys, Log: log,
-		Blocked: blocked.Blocked})
-	id.WithAuth(auth.Middleware) // GET/PATCH /v1/me (the buyer's profile)
+	auth.SetBlocked(blocked.Blocked)
+	if id != nil {
+		id.WithAuth(auth.Middleware) // GET/PATCH /v1/me (the buyer's profile)
+	}
+	log.Info("identity", "mode", cfg.IdentityMode, "jwks", cfg.IdentityJwksURL, "grpc", cfg.IdentityGRPCAddr)
+
+	// the gRPC listener first: identity's client (the customer_proj fallback, a risk flag's block) dials this
+	// process's own server in the inprocess rollback when IDENTITY_GRPC is unset
+	grpcAddr := cfg.GRPCAddr
+	if ln != nil {
+		grpcAddr = "127.0.0.1:0"
+	}
+	gln, err := net.Listen("tcp", grpcAddr)
+	if err != nil {
+		return fmt.Errorf("grpc listener: %w", err)
+	}
+	defer func() { _ = gln.Close() }()
+	icc, err := dialIdentity(cfg, gln.Addr())
+	if err != nil {
+		return err
+	}
+	defer func() { _ = icc.Close() }()
 
 	// B2 (chaos CH-09): the order route's health feeds the auto-brake (spec 06 §6.4) through Redis
 	health := apihealth.NewRecorder(nil)
@@ -212,7 +256,7 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	}
 	defer rpool.Close()
 	riskSvc := risk.NewService(risk.Options{Pool: pool, EvalPool: rpool, Redis: irdb, Log: log, BlockScore: cfg.RiskBlockScore,
-		MaxInFlight: cfg.RiskPGMaxConns})
+		MaxInFlight: cfg.RiskPGMaxConns, Customers: risk.GRPCBlocker{Client: identityv1.NewCustomerAdminServiceClient(icc)}})
 	defer riskSvc.Wait()
 	payWorker.Risk = riskSvc // PAYMENT_FANOUT when the query worker makes an order PAID
 	// payment.query, refund.execute, payments.reconcile (daily after 03:00 ICT), inventory.invariants (hourly)
@@ -346,22 +390,7 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	}
 	log.Info("checkout anti-bot", "turnstile", cfg.CheckoutTurnstile, "verifier", cfg.TurnstileMode, "riskBlockScore", cfg.RiskBlockScore)
 
-	// the gRPC listener first: the buy path's identity client (CUSTOMER_SOURCE=projection, fallback) dials this
-	// process's own server while identity runs in the api (IDENTITY_GRPC_ADDR unset)
-	grpcAddr := cfg.GRPCAddr
-	if ln != nil {
-		grpcAddr = "127.0.0.1:0"
-	}
-	gln, err := net.Listen("tcp", grpcAddr)
-	if err != nil {
-		return fmt.Errorf("grpc listener: %w", err)
-	}
-	defer func() { _ = gln.Close() }()
-	customers, closeCustomers, err := customerSource(cfg, pool, gln.Addr(), log)
-	if err != nil {
-		return err
-	}
-	defer closeCustomers()
+	customers := customerSource(cfg, pool, icc, log)
 	// identity.customer.state → commerce.customer_proj (group commerce.customer-projection, blocking), in
 	// either CUSTOMER_SOURCE mode, so that a flip back to projection finds it current
 	proj, err := kafkax.NewConsumer((&orders.CustomerProjection{Pool: wpool, Log: log}).Config(cfg.KafkaBrokers))
@@ -373,6 +402,30 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	go func() { _ = proj.Run(cpctx); close(projDone) }()
 	defer func() { stopProj(); <-projDone }()
 	log.Info("customer source", "mode", cfg.CustomerSource, "identity_grpc", identityTarget(cfg, gln.Addr()))
+	if cfg.IdentityMode == "inprocess" {
+		// identity.outbox → Kafka (identity.customer.state), as cmd/identity's relay does: one leader per
+		// schema (periodic_lease in identity), so a cmd/identity left running would share the work, not double it
+		irelay := outboxrelay.New(outboxrelay.Options{Pool: ipool, Producer: producer, Routes: outboxrelay.IdentityRoutes,
+			Schema: identity.Schema, Log: log})
+		irctx, stopIRelay := context.WithCancel(context.WithoutCancel(ctx))
+		irelayDone := make(chan struct{})
+		go func() { _ = irelay.Run(irctx); close(irelayDone) }()
+		defer func() { stopIRelay(); <-irelayDone }()
+		go func() { // identity.outbox retention (cmd/identity's hourly cleanup)
+			t := time.NewTicker(time.Hour)
+			defer t.Stop()
+			for {
+				select {
+				case <-irctx.Done():
+					return
+				case <-t.C:
+					if _, err := outboxrelay.Cleanup(irctx, ipool); err != nil && irctx.Err() == nil {
+						log.Warn("identity outbox cleanup failed", "err", err.Error())
+					}
+				}
+			}
+		}()
+	}
 
 	paySvc := payments.NewService(pool, log, providers...)
 	paySvc.Risk = riskSvc
@@ -384,7 +437,11 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	if store != nil {
 		admin.WithMedia(media.NewService(pool, store, cfg.MediaPublicBaseURL, log))
 	}
-	h := api.NewServer(api.Deps{Pool: pool, Redis: rdb, Log: log, Identity: id,
+	var idModule api.Module
+	if id != nil {
+		idModule = id
+	}
+	h := api.NewServer(api.Deps{Pool: pool, Redis: rdb, Log: log, Identity: idModule,
 		Catalog:  catalog.New(catalog.NewRepo(pool).WithMediaBase(cfg.MediaPublicBaseURL), log),
 		Orders:   orders.New(orderSvc, auth, g).WithHealth(health).WithAntiBot(antiBot).WithCustomerSource(customers),
 		Payments: payments.New(paySvc, auth).WithClientIP(tp.RequestIP).WithRateLimit(limiter),
@@ -410,13 +467,17 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	go func() { _ = ihs.Serve(iln) }()
 	defer func() { _ = ihs.Close() }()
 	log.Info("api internal listening", "addr", iln.Addr().String())
-	// commerce gRPC (plan services-split, dticket.commerce.v1): OrderQueryService ← notification; and, while
-	// identity runs in the api (Task 8 moves it to cmd/identity), identity's ProfileService ← commerce, ….
-	// Internal only (never published, never routed by the gateway); plaintext with the header identity in
-	// dev, mTLS outside. Its grpc.health.v1 follows the same readiness.
+	// commerce gRPC (plan services-split, dticket.commerce.v1): OrderQueryService ← notification; in the
+	// IDENTITY_MODE=inprocess rollback also identity's ProfileService and CustomerAdminService (the queue's
+	// IDENTITY_GRPC then names this port). Internal only (never published, never routed by the gateway);
+	// plaintext with the header identity in dev, mTLS outside. Its grpc.health.v1 follows the same readiness.
+	var register []func(grpc.ServiceRegistrar)
+	if ipool != nil {
+		admin := &identity.Admin{Pool: ipool, Redis: irdb, Log: log}
+		register = append(register, func(s grpc.ServiceRegistrar) { identity.RegisterServices(s, admin) })
+	}
 	gs, err := commerce.NewGRPCServer(commerce.ServerOptions{Log: log, Dev: cfg.DevEnv, TLS: cfg.GRPCTLS,
-		Orders:   commerce.PGOrders{Pool: pool},
-		Register: []func(grpc.ServiceRegistrar){func(s grpc.ServiceRegistrar) { identity.RegisterProfileService(s, pool) }}})
+		Orders: commerce.PGOrders{Pool: pool}, Register: register})
 	if err != nil {
 		return fmt.Errorf("grpc server: %w", err)
 	}
@@ -460,8 +521,8 @@ func stopGRPC(s *grpc.Server, d time.Duration) {
 	}
 }
 
-// identityTarget is identity's gRPC address: IDENTITY_GRPC_ADDR, else this process's own gRPC listener
-// (ProfileService registered on it while identity runs in the api), dialled on loopback.
+// identityTarget is identity's gRPC address: IDENTITY_GRPC, else (the inprocess rollback) this process's own
+// gRPC listener, dialled on loopback.
 func identityTarget(cfg api.Config, own net.Addr) string {
 	if cfg.IdentityGRPCAddr != "" {
 		return cfg.IdentityGRPCAddr
@@ -470,32 +531,38 @@ func identityTarget(cfg api.Config, own net.Addr) string {
 	return net.JoinHostPort("127.0.0.1", port)
 }
 
-// customerSource is the buy path's customer read (CUSTOMER_SOURCE): the projection with identity's
-// ProfileService as its miss / stale fallback (caller commerce, ProfileTimeout, retried on UNAVAILABLE inside
-// it), or the identity table (rollback). The commerce side talks to identity only through this client.
-func customerSource(cfg api.Config, pool *pgxpool.Pool, own net.Addr, log *slog.Logger) (orders.CustomerSource, func(), error) {
-	if cfg.CustomerSource == "table" {
-		return orders.TableSource{Pool: pool}, func() {}, nil
-	}
+// dialIdentity is the api's one client of identity's gRPC (caller commerce): ProfileService (the
+// customer_proj fallback, a retried read) and CustomerAdminService (a risk flag's block, never retried).
+// Outside dev it is mTLS to the server named "identity" (cmd/identity's certificate), or "commerce" when it
+// dials its own server in the inprocess rollback.
+func dialIdentity(cfg api.Config, own net.Addr) (*grpc.ClientConn, error) {
 	o := grpcx.ClientOptions{Caller: "commerce", RetryReads: grpcx.ReadMethods(identityv1.ProfileService_ServiceDesc)}
 	if cfg.GRPCTLS.Set() {
-		// the api's own server presents the commerce certificate until identity has its own (Task 8)
-		name := "commerce"
-		if cfg.IdentityGRPCAddr != "" {
-			name = "identity"
+		name := "identity"
+		if cfg.IdentityGRPCAddr == "" {
+			name = "commerce"
 		}
 		tc, err := grpcx.ClientTLS(cfg.GRPCTLS, name)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		o.TLS = tc
 	}
 	cc, err := grpcx.Dial(context.Background(), identityTarget(cfg, own), o)
 	if err != nil {
-		return nil, nil, fmt.Errorf("identity grpc: %w", err)
+		return nil, fmt.Errorf("identity grpc: %w", err)
 	}
-	src := &orders.ProjectionSource{Pool: pool, Profiles: identityv1.NewProfileServiceClient(cc), Log: log}
-	return src, func() { _ = cc.Close() }, nil
+	return cc, nil
+}
+
+// customerSource is the buy path's customer read (CUSTOMER_SOURCE): the projection with identity's
+// ProfileService as its miss / stale fallback (ProfileTimeout, retried on UNAVAILABLE inside it), or
+// identity's table (the rollback, identity.customer; ops/grant-identity-to-commerce.sql for a non-owner role).
+func customerSource(cfg api.Config, pool *pgxpool.Pool, icc *grpc.ClientConn, log *slog.Logger) orders.CustomerSource {
+	if cfg.CustomerSource == "table" {
+		return orders.TableSource{Pool: pool}
+	}
+	return &orders.ProjectionSource{Pool: pool, Profiles: identityv1.NewProfileServiceClient(icc), Log: log}
 }
 
 // emailRoutes is the api's /v1/admin/emails*. inprocess (the rollback): the real routes on npool (search_path

@@ -98,7 +98,8 @@ func newAdmin(d Deps) (*admin.Service, error) {
 		return nil, errors.New("httpapi: admin routes enabled but Deps.Redis is not set")
 	}
 	stores := store.NewRegistry(d.Redis)
-	return admin.New(admin.Deps{Repo: repo, Store: st, Stores: stores, Qid: d.Qid, Logger: d.Log.With("role", "queue-http"), PGTimeout: d.PGTimeout}), nil
+	return admin.New(admin.Deps{Repo: repo, Store: st, Stores: stores, Qid: d.Qid, Logger: d.Log.With("role", "queue-http"), PGTimeout: d.PGTimeout,
+		Customers: d.Customers}), nil
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.router.ServeHTTP(w, r) }

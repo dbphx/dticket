@@ -30,12 +30,17 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
+	"google.golang.org/grpc"
+
+	identityv1 "github.com/dticket/backend/gen/dticket/identity/v1"
 
 	"github.com/dticket/backend/internal/platform"
+	"github.com/dticket/backend/internal/platform/grpcx"
 	"github.com/dticket/backend/internal/platform/health"
 	"github.com/dticket/backend/internal/platform/metrics"
 	"github.com/dticket/backend/internal/platform/tracing"
 	"github.com/dticket/backend/internal/wr/adapters"
+	wradmin "github.com/dticket/backend/internal/wr/admin"
 	"github.com/dticket/backend/internal/wr/apihealth"
 	"github.com/dticket/backend/internal/wr/config"
 	"github.com/dticket/backend/internal/wr/controller"
@@ -176,6 +181,26 @@ func run(ctx context.Context, cfg config.Config, o runOptions) error {
 	return runController(ctx, cfg, o)
 }
 
+// dialIdentity is the queue's client of identity's gRPC (IDENTITY_GRPC): caller waiting-room, mTLS to the
+// server named identity when GRPC_TLS_* are set (required in production), ListLockedCustomers retried on
+// UNAVAILABLE (a read), the block / unblock never.
+func dialIdentity(cfg config.Config) (*grpc.ClientConn, error) {
+	o := grpcx.ClientOptions{Caller: "waiting-room",
+		RetryReads: []string{identityv1.CustomerAdminService_ListLockedCustomers_FullMethodName, "dticket.identity.v1.ProfileService/*"}}
+	if cfg.GRPCTLS.Set() {
+		tc, err := grpcx.ClientTLS(cfg.GRPCTLS, "identity")
+		if err != nil {
+			return nil, err
+		}
+		o.TLS = tc
+	}
+	cc, err := grpcx.Dial(context.Background(), cfg.IdentityGRPCAddr, o)
+	if err != nil {
+		return nil, fmt.Errorf("identity grpc: %w", err)
+	}
+	return cc, nil
+}
+
 // QueueRedisReadTimeout bounds every Redis reply on both roles (explicit, not the 5 s go-redis default).
 const QueueRedisReadTimeout = 3 * time.Second
 
@@ -231,8 +256,16 @@ func runHTTP(ctx context.Context, cfg config.Config, o runOptions) error {
 	}
 	hops := cfg.TrustProxyHops
 	admin := cfg.AdminEnabled
-	// the admin block: Redis marker + the locked set from PG refreshed every 2 s (round 5 I5)
-	blocked := blocklist.New(blocklist.Options{Redis: rdb, Pool: pool, Log: log})
+	// identity's gRPC (caller waiting-room): the admin block / unblock (CustomerAdminService) and the
+	// blocklist's locked set (ListLockedCustomers, paged, every 2 s; on error the last set is kept)
+	icc, err := dialIdentity(cfg)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = icc.Close() }()
+	customers := identityv1.NewCustomerAdminServiceClient(icc)
+	// the admin block: identity's Redis marker + the locked set from identity refreshed every 2 s (round 5 I5)
+	blocked := blocklist.New(blocklist.Options{Redis: rdb, Source: blocklist.GRPCSource{Client: customers}, Log: log})
 	bctx, stopBlocked := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopBlocked()
 	go blocked.Run(bctx)
@@ -244,8 +277,9 @@ func runHTTP(ctx context.Context, cfg config.Config, o runOptions) error {
 		InternalToken: cfg.InternalToken, NodeEnv: cfg.NodeEnv, InstanceID: instanceID(), Qid: cfg.Qid,
 		TrustProxyHops: &hops, TrustProxyCIDRs: cfg.TrustProxyCIDRs, TrustCloudfrontHeader: cfg.TrustCloudfrontHeader,
 		AdminEnabled: &admin, AdminRepo: repo, AdminStore: st, Log: log,
-		// round 4 I2: the admin block marker (Redis, PG customer.status when Redis cannot answer)
-		Blocked: blocked.Blocked,
+		// round 4 I2: the admin block marker (Redis; the locked set from identity when Redis cannot answer)
+		Blocked:   blocked.Blocked,
+		Customers: wradmin.GRPCCustomers{Client: customers},
 	})
 	if err != nil {
 		return err

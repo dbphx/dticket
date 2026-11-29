@@ -21,8 +21,15 @@ var TicketingRoutes = map[string]string{
 	"tickets.issued": TopicTicket,
 }
 
-// CommerceCatalogRoutes routes every outbox type the monolith (commerce + catalog, and identity until it is
-// extracted in Task 8: identity.customer.state) writes. "" = dropped:
+// IdentityRoutes routes the outbox of the identity schema (cmd/identity, or the api in the IDENTITY_MODE=
+// inprocess rollback).
+var IdentityRoutes = map[string]string{
+	"identity.customer.state": TopicCustomer,
+}
+
+// CommerceCatalogRoutes routes every outbox type the monolith (commerce + catalog) writes; it keeps
+// identity.customer.state so that rows an api wrote to public.outbox before identity moved to its own
+// schema (Task 8) still drain. "" = dropped:
 // marked published with topic NULL, never sent (hold / sold bookkeeping, and catalog.show.rescheduled,
 // which the topic table does not carry). A type missing here is not published and stays pending (and
 // counted in dticket_outbox_pending), so a new event type cannot be lost by forgetting its route.

@@ -43,7 +43,8 @@ type CustomerSource interface {
 }
 
 // TableSource reads identity's customer row directly (CUSTOMER_SOURCE=table: the read before the projection,
-// kept as the rollback until identity's tables leave the shared database in Task 8).
+// kept as the rollback). The table is identity's (schema identity since 00022): the api's role needs
+// migrations/ops/grant-identity-to-commerce.sql when it is not the owner.
 type TableSource struct{ Pool *pgxpool.Pool }
 
 // Get implements CustomerSource. A missing row is CustomerStatus{} without error.
@@ -54,7 +55,7 @@ func (s TableSource) Get(ctx context.Context, customerID string, _ int64) (Buyer
 		return b, st, nil
 	}
 	err := s.Pool.QueryRow(ctx, `SELECT status, phone_verified_at IS NOT NULL, full_name, COALESCE(contact_email, email)::text, phone
-              FROM customer WHERE id = $1`, customerID).Scan(&st.Status, &st.PhoneVerified, &b.Name, &b.Email, &b.Phone)
+              FROM identity.customer WHERE id = $1`, customerID).Scan(&st.Status, &st.PhoneVerified, &b.Name, &b.Email, &b.Phone)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Buyer{}, CustomerStatus{}, nil
 	}

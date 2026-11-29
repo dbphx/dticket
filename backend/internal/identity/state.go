@@ -15,6 +15,10 @@ import (
 	"github.com/dticket/backend/internal/outbox"
 )
 
+// Schema is identity's PG schema (role svc_identity): its pools set search_path to it, so the module's
+// unqualified SQL reads identity's customer, session, otp_challenge, outbox and audit_log.
+const Schema = "identity"
+
 // StateEventType is the outbox type of the customer state snapshot (topic dticket.identity.customer-state.v1,
 // key customerId, compacted; consumer group commerce.customer-projection).
 const StateEventType = "identity.customer.state"

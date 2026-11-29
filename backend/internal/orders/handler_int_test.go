@@ -109,7 +109,13 @@ func startProfileServer(t *testing.T, pool *pgxpool.Pool) (identityv1.ProfileSer
 	t.Helper()
 	gs := grpcx.NewServer(grpcx.ServerOptions{Name: "identity", Dev: true, Authz: grpcx.Allowlist,
 		Log: slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))})
-	identity.RegisterProfileService(gs, pool)
+	// identity's pool: its own schema (00022), as cmd/identity runs it
+	iurl, err := platform.WithSearchPath(pool.Config().ConnString(), identity.Schema)
+	require.NoError(t, err)
+	ipool, err := platform.NewPGPool(bg, iurl, 4, 3*time.Second)
+	require.NoError(t, err)
+	t.Cleanup(ipool.Close)
+	identity.RegisterProfileService(gs, ipool)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	go func() { _ = gs.Serve(ln) }()
@@ -220,7 +226,7 @@ type buyerT struct{ cid, auth string }
 func (e *env) buyer(t *testing.T) buyerT {
 	t.Helper()
 	cid := uuid.NewString()
-	_, err := e.pool.Exec(bg, `INSERT INTO customer (id, email, phone, phone_verified_at, full_name)
+	_, err := e.pool.Exec(bg, `INSERT INTO identity.customer (id, email, phone, phone_verified_at, full_name)
       VALUES ($1::uuid, $1::text || '@test.local', '+84' || $1::text, now(), 'Khách thử')`, cid)
 	require.NoError(t, err)
 	return e.token(t, cid)
@@ -344,7 +350,7 @@ func TestOrders(t *testing.T) {
 			return em
 		}
 		a := e.admitted(t)
-		_, err := e.pool.Exec(bg, `UPDATE customer SET contact_email = 'lien.he@example.com' WHERE id = $1`, a.cid)
+		_, err := e.pool.Exec(bg, `UPDATE identity.customer SET contact_email = 'lien.he@example.com' WHERE id = $1`, a.cid)
 		require.NoError(t, err)
 		require.Equal(t, "lien.he@example.com", *snap(a))
 		b := e.admitted(t)

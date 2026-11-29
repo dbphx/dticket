@@ -48,10 +48,15 @@ func (a *BuyerAuth) SetBlocked(fn func(ctx context.Context, cid string) (bool, e
 	a.o.Blocked = fn
 }
 
-// NewRemoteBuyerAuth verifies against a remote JWKS (e.g. a test key server); JWKS fetch
-// failures are logged through log (nil = slog.Default()).
+// NewRemoteBuyerAuth verifies against identity's JWKS at jwksURL (IDENTITY_JWKS_URL) with the buyer-token
+// cache rules (jwks.BuyerOptions: max-age 5 min, an unknown kid refetches at most once per 30 s, stale-if-error
+// 1 h): no per-request call to identity. JWKS fetch failures are logged through log (nil = slog.Default()).
 func NewRemoteBuyerAuth(jwksURL, issuer, audience string, log *slog.Logger) *BuyerAuth {
-	set := jwks.New(jwksURL, jwks.Options{})
+	return NewJWKSBuyerAuth(jwks.New(jwksURL, jwks.BuyerOptions()), issuer, audience, log)
+}
+
+// NewJWKSBuyerAuth is NewRemoteBuyerAuth over a given key set (tests pass one with their clock).
+func NewJWKSBuyerAuth(set *jwks.Set, issuer, audience string, log *slog.Logger) *BuyerAuth {
 	return NewBuyerAuth(BuyerAuthOptions{Issuer: issuer, Audience: audience, Keys: set.Key, Log: log})
 }
 

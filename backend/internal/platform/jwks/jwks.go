@@ -4,7 +4,8 @@
 // Keys are cached by kid and read without blocking on a fetch; all callers that need a refresh share one
 // pending fetch. An unknown kid refreshes at most once per Cooldown, a key set older than MaxAge is
 // refetched before use (if that fails the last good set keeps being served), and no fetch starts within
-// FailureBackoff of a failed one.
+// FailureBackoff of a failed one. With StaleIfError set, a set that could not be refreshed is served for at
+// most StaleIfError past MaxAge; after that no key verifies until a fetch succeeds.
 package jwks
 
 import (
@@ -36,10 +37,27 @@ type Options struct {
 	Cooldown time.Duration
 	// FailureBackoff: after a failed fetch no new fetch starts for this long (default DefaultFailureBackoff).
 	FailureBackoff time.Duration
+	// StaleIfError bounds how long past MaxAge a set that cannot be refreshed keeps being served (0 = no
+	// bound: the last good set is served for ever). Buyer tokens use BuyerStaleIfError.
+	StaleIfError time.Duration
 	// HTTPClient overrides the fetch client (its Timeout is not used; FetchTimeout bounds each fetch).
 	HTTPClient *http.Client
 	// Now overrides the clock (tests).
 	Now func() time.Time
+}
+
+// Buyer-token verification (plan services-split "gRPC rules": every service verifies identity's access tokens
+// through its JWKS): cache max-age 5 min, an unknown kid refetches at most once per 30 s, and identity being
+// down keeps the cached keys verifying for 1 h past their max-age (stale-if-error).
+const (
+	BuyerMaxAge       = 5 * time.Minute
+	BuyerCooldown     = 30 * time.Second
+	BuyerStaleIfError = time.Hour
+)
+
+// BuyerOptions are the Options of a buyer-token JWKS (BuyerMaxAge, BuyerCooldown, BuyerStaleIfError).
+func BuyerOptions() Options {
+	return Options{MaxAge: BuyerMaxAge, Cooldown: BuyerCooldown, StaleIfError: BuyerStaleIfError}
 }
 
 // Set is one remote JWKS.
@@ -140,9 +158,22 @@ func pickKey(keys map[string]ed25519.PublicKey, kid string) ed25519.PublicKey {
 	return nil
 }
 
+// usable: the cached set may still be served at now (StaleIfError). Callers hold s.mu.
+func (s *Set) usable(now time.Time) bool {
+	return s.opts.StaleIfError <= 0 || s.fetchedAt.IsZero() || now.Sub(s.fetchedAt) < s.opts.MaxAge+s.opts.StaleIfError
+}
+
+// current is the key for kid from the cached set, nil once the set is past StaleIfError. Callers hold s.mu.
+func (s *Set) current(now time.Time, kid string) ed25519.PublicKey {
+	if !s.usable(now) {
+		return nil
+	}
+	return pickKey(s.keys, kid)
+}
+
 // lookup picks the key for kid from the current set and says whether a fetch is due. Callers hold s.mu.
 func (s *Set) lookup(now time.Time, kid string, ignoreBackoff bool) (ed25519.PublicKey, bool) {
-	k := pickKey(s.keys, kid)
+	k := s.current(now, kid)
 	if !ignoreBackoff && s.backingOff(now) {
 		return k, false
 	}
@@ -205,7 +236,7 @@ func (s *Set) key(kid string, ignoreBackoff bool) (ed25519.PublicKey, error) {
 	// request must not turn into a spurious "no key" (the result is shared).
 	<-f.done
 	s.mu.RLock()
-	k = pickKey(s.keys, kid)
+	k = s.current(s.opts.Now(), kid)
 	s.mu.RUnlock()
 	return k, f.err
 }

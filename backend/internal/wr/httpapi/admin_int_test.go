@@ -502,9 +502,9 @@ func TestAdmin(t *testing.T) {
 		e.setState(t, id, "ACTIVE")
 		e.setCfg(t, func(c *store.WrCfg) { c.SessionID, c.State, c.Epoch = id, core.StateActive, ep }, 1_000_000)
 		x := liveAdmitted(t, id)
-		_, err := e.pool.Exec(bg, `INSERT INTO customer (id, email) VALUES ($1, $2)`, x.cid, x.cid+"@x.vn")
+		_, err := e.pool.Exec(bg, `INSERT INTO identity.customer (id, email) VALUES ($1, $2)`, x.cid, x.cid+"@x.vn")
 		require.NoError(t, err)
-		_, err = e.pool.Exec(bg, `INSERT INTO session (subject_type, subject_id, family_id, refresh_token_hash, auth_method, expires_at, absolute_expires_at)
+		_, err = e.pool.Exec(bg, `INSERT INTO identity.session (subject_type, subject_id, family_id, refresh_token_hash, auth_method, expires_at, absolute_expires_at)
 			VALUES ('customer', $1, gen_random_uuid(), decode(md5(random()::text), 'hex'), 'otp_email', now() + interval '1 day', now() + interval '30 days')`, x.cid)
 		require.NoError(t, err)
 
@@ -514,10 +514,10 @@ func TestAdmin(t *testing.T) {
 		require.Equal(t, id, r.json(t)["sessionId"])
 
 		var status string
-		require.NoError(t, e.pool.QueryRow(bg, `SELECT status FROM customer WHERE id = $1`, x.cid).Scan(&status))
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT status FROM identity.customer WHERE id = $1`, x.cid).Scan(&status))
 		require.Equal(t, "locked", status)
 		var open int
-		require.NoError(t, e.pool.QueryRow(bg, `SELECT count(*)::int FROM session WHERE subject_id = $1 AND revoked_at IS NULL`, x.cid).Scan(&open))
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT count(*)::int FROM identity.session WHERE subject_id = $1 AND revoked_at IS NULL`, x.cid).Scan(&open))
 		require.Zero(t, open)
 		require.EqualValues(t, 1, e.rdb.Exists(bg, e.k.RvCid(x.cid)).Val())
 		require.EqualValues(t, 1, e.rdb.Exists(bg, blocklist.Key(x.cid)).Val(), "session-independent marker")
@@ -542,13 +542,13 @@ func TestAdmin(t *testing.T) {
 		u := "/admin/v1/waiting-room/customers/"
 		for _, st := range []string{"active", "deletion_pending"} {
 			cid := uuid.NewString()
-			_, err := e.pool.Exec(bg, `INSERT INTO customer (id, email, status) VALUES ($1, $2, $3)`, cid, cid+"@x.vn", st)
+			_, err := e.pool.Exec(bg, `INSERT INTO identity.customer (id, email, status) VALUES ($1, $2, $3)`, cid, cid+"@x.vn", st)
 			require.NoError(t, err)
 			r := a.api("POST", u+cid+"/block", map[string]any{"reason": "fraud"})
 			require.Equal(t, 200, r.code, string(r.body))
 			require.Nil(t, r.json(t)["sessionId"], "no session running")
 			var got string
-			require.NoError(t, e.pool.QueryRow(bg, `SELECT status FROM customer WHERE id = $1`, cid).Scan(&got))
+			require.NoError(t, e.pool.QueryRow(bg, `SELECT status FROM identity.customer WHERE id = $1`, cid).Scan(&got))
 			require.Equal(t, "locked", got)
 			require.EqualValues(t, 1, e.rdb.Exists(bg, blocklist.Key(cid)).Val())
 			// a second block keeps the status to restore
@@ -557,7 +557,7 @@ func TestAdmin(t *testing.T) {
 			r = a.api("POST", u+cid+"/unblock", map[string]any{"reason": "appeal accepted"})
 			require.Equal(t, 200, r.code, string(r.body))
 			require.Equal(t, false, r.json(t)["locked"])
-			require.NoError(t, e.pool.QueryRow(bg, `SELECT status FROM customer WHERE id = $1`, cid).Scan(&got))
+			require.NoError(t, e.pool.QueryRow(bg, `SELECT status FROM identity.customer WHERE id = $1`, cid).Scan(&got))
 			require.Equal(t, st, got)
 			require.Zero(t, e.rdb.Exists(bg, blocklist.Key(cid)).Val())
 			// unblock is idempotent
@@ -565,7 +565,7 @@ func TestAdmin(t *testing.T) {
 		}
 		require.Len(t, e.audits(t, "CUSTOMER_UNBLOCK"), 4)
 		gone := uuid.NewString()
-		_, err := e.pool.Exec(bg, `INSERT INTO customer (id, email, status) VALUES ($1, $2, 'deleted')`, gone, gone+"@x.vn")
+		_, err := e.pool.Exec(bg, `INSERT INTO identity.customer (id, email, status) VALUES ($1, $2, 'deleted')`, gone, gone+"@x.vn")
 		require.NoError(t, err)
 		require.Equal(t, 404, a.api("POST", u+gone+"/block", map[string]any{"reason": "r"}).code)
 		require.Equal(t, 404, a.api("POST", u+gone+"/unblock", map[string]any{"reason": "r"}).code)
@@ -576,7 +576,7 @@ func TestAdmin(t *testing.T) {
 	// form encoding, never JSON without a preflight); a bodyless POST still works
 	run("admin writes refuse a non-JSON body with 415", func(t *testing.T, a *app) {
 		cid := uuid.NewString()
-		_, err := e.pool.Exec(bg, `INSERT INTO customer (id, email) VALUES ($1, $2)`, cid, cid+"@x.vn")
+		_, err := e.pool.Exec(bg, `INSERT INTO identity.customer (id, email) VALUES ($1, $2)`, cid, cid+"@x.vn")
 		require.NoError(t, err)
 		u := "/admin/v1/waiting-room/customers/" + cid + "/block"
 		for _, ct := range []string{"text/plain", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x", ""} {
@@ -591,7 +591,7 @@ func TestAdmin(t *testing.T) {
 			require.Equal(t, 415, r.code, ct)
 		}
 		var st string
-		require.NoError(t, e.pool.QueryRow(bg, `SELECT status FROM customer WHERE id = $1`, cid).Scan(&st))
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT status FROM identity.customer WHERE id = $1`, cid).Scan(&st))
 		require.Equal(t, "active", st, "nothing was written")
 		h := staffH()
 		h["content-type"] = "application/json; charset=utf-8"
@@ -606,7 +606,7 @@ func TestAdmin(t *testing.T) {
 		require.Equal(t, 404, a.api("POST", u+uuid.NewString()+"/block", map[string]any{"reason": "r"}).code)
 		require.Equal(t, 400, a.api("POST", u+"nope/block", map[string]any{"reason": "r"}).code)
 		cid := uuid.NewString()
-		_, err := e.pool.Exec(bg, `INSERT INTO customer (id, email) VALUES ($1, $2)`, cid, cid+"@x.vn")
+		_, err := e.pool.Exec(bg, `INSERT INTO identity.customer (id, email) VALUES ($1, $2)`, cid, cid+"@x.vn")
 		require.NoError(t, err)
 		require.Equal(t, 400, a.api("POST", u+cid+"/block", map[string]any{}).code)
 		require.Equal(t, 400, a.api("POST", u+cid+"/block", map[string]any{"reason": "a\x00b"}).code)

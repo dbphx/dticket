@@ -154,8 +154,11 @@ func (m *Module) phoneVerified(next http.Handler) http.Handler {
 			return
 		}
 		status, verified := st.Status, st.PhoneVerified
-		// the customer is the authority: a block shows here even while BuyerAuth's blocklist (1 s cache, Redis
-		// marker) has not caught up or lost the marker
+		// a block the source already shows is refused here as well. It is not the guard of a block within
+		// relay lag: commerce.customer_proj learns a block only from identity.customer.state (< 1 s), and a
+		// token minted before the block carries the old cv, so it forces no fallback. That window is held in
+		// front of this read by BuyerAuth's blocklist: the Redis marker identity sets with the block (1 s
+		// decision cache) and the locked set refreshed every 2 s, which keeps holding without the marker.
 		if status == "locked" {
 			api.RenderError(w, http.StatusForbidden, "ACCOUNT_BLOCKED", "This account is blocked.", nil)
 			return

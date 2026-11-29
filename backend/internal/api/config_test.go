@@ -26,7 +26,10 @@ func TestLoadConfigDefaults(t *testing.T) {
 
 	c, err = LoadConfig(testEnv)
 	require.NoError(t, err)
-	require.Equal(t, 4020, c.Port)
+	require.Equal(t, 4023, c.Port, "the gateway's facade owns 4020 (plan services-split Task 8)")
+	require.Equal(t, "remote", c.IdentityMode)
+	require.Equal(t, "localhost:9021", c.IdentityGRPCAddr)
+	require.Equal(t, "http://localhost:4021/v1/auth/.well-known/jwks.json", c.IdentityJwksURL)
 	require.Equal(t, 1, c.ApiTaskCount)
 	require.Equal(t, 10, c.PGMaxConns)
 	require.Equal(t, 8, c.WorkerPGMaxConns) // ≥ the busiest queue's batch (hold.expire, payment.query: 8)
@@ -35,8 +38,10 @@ func TestLoadConfigDefaults(t *testing.T) {
 	require.Equal(t, "log", c.OtpMode)
 	require.False(t, c.IdentityDev)
 	require.True(t, c.DevEnv)
-	require.Equal(t, devPepper, c.OtpPepper)
 	require.Equal(t, "dticket-identity-1", c.Kid)
+	ic, err := LoadIdentityConfig(testEnv)
+	require.NoError(t, err)
+	require.Equal(t, devPepper, ic.OtpPepper, "the dev pepper: identity's (the api in remote mode has none)")
 	require.Equal(t, "http://localhost:3000/wr/v1/.well-known/jwks.json", c.WrJwksURL)
 	require.Equal(t, []string{"127.0.0.1:19092"}, c.KafkaBrokers)
 
@@ -61,44 +66,83 @@ func TestLoadConfigDefaults(t *testing.T) {
 	require.Equal(t, "k9", c.Kid)
 }
 
+// identityLoaders are the two places identity's settings are checked: the identity service, and the api in
+// the IDENTITY_MODE=inprocess rollback.
+var identityLoaders = map[string]func(map[string]string) (Config, error){
+	"identity": LoadIdentityConfig,
+	"api inprocess": func(env map[string]string) (Config, error) {
+		e := map[string]string{"IDENTITY_MODE": "inprocess"}
+		for k, v := range env {
+			e[k] = v
+		}
+		return LoadConfig(e)
+	},
+}
+
 func TestLoadConfigRejects(t *testing.T) {
 	for name, env := range map[string]map[string]string{
-		"otp real":       with(map[string]string{"OTP_MODE": "real"}),
-		"port":           with(map[string]string{"API_PORT": "abc"}),
-		"task count":     with(map[string]string{"API_TASK_COUNT": "0"}),
-		"pg conns":       with(map[string]string{"PG_MAX_CONNS": "0"}),
-		"worker conns":   with(map[string]string{"WORKER_PG_MAX_CONNS": "1"}),
-		"kafka brokers":  with(map[string]string{"KAFKA_BROKERS": "kafka"}),
-		"dev in prod":    {"IDENTITY_DEV": "1", "APP_ENV": "production", "OTP_PEPPER": "p", "IDENTITY_PRIVATE_JWK": "{}"},
-		"dev node prod":  {"IDENTITY_DEV": "1", "APP_ENV": "development", "NODE_ENV": "production", "OTP_PEPPER": "p", "IDENTITY_PRIVATE_JWK": "{}"},
-		"insecure prod":  {"COOKIE_INSECURE": "1", "APP_ENV": "production", "OTP_PEPPER": "p", "IDENTITY_PRIVATE_JWK": "{}"},
-		"pepper in prod": {"APP_ENV": "production", "IDENTITY_PRIVATE_JWK": "{}"},
-		"jwk in prod":    {"APP_ENV": "production", "OTP_PEPPER": "p"},
+		"otp real":      with(map[string]string{"OTP_MODE": "real"}),
+		"port":          with(map[string]string{"API_PORT": "abc"}),
+		"task count":    with(map[string]string{"API_TASK_COUNT": "0"}),
+		"pg conns":      with(map[string]string{"PG_MAX_CONNS": "0"}),
+		"worker conns":  with(map[string]string{"WORKER_PG_MAX_CONNS": "1"}),
+		"kafka brokers": with(map[string]string{"KAFKA_BROKERS": "kafka"}),
+		"identity mode": with(map[string]string{"IDENTITY_MODE": "bogus"}),
+		"identity grpc": with(map[string]string{"IDENTITY_GRPC": "identity"}),
+		"jwks url":      with(map[string]string{"IDENTITY_JWKS_URL": "identity:4021"}),
 	} {
 		_, err := LoadConfig(env)
 		require.Error(t, err, name)
 	}
+	for loader, load := range identityLoaders {
+		for name, env := range map[string]map[string]string{
+			"dev in prod":    {"IDENTITY_DEV": "1", "APP_ENV": "production", "OTP_PEPPER": "p", "IDENTITY_PRIVATE_JWK": "{}"},
+			"dev node prod":  {"IDENTITY_DEV": "1", "APP_ENV": "development", "NODE_ENV": "production", "OTP_PEPPER": "p", "IDENTITY_PRIVATE_JWK": "{}"},
+			"insecure prod":  {"COOKIE_INSECURE": "1", "APP_ENV": "production", "OTP_PEPPER": "p", "IDENTITY_PRIVATE_JWK": "{}"},
+			"pepper in prod": {"APP_ENV": "production", "IDENTITY_PRIVATE_JWK": "{}"},
+			"jwk in prod":    {"APP_ENV": "production", "OTP_PEPPER": "p"},
+		} {
+			_, err := load(env)
+			require.Error(t, err, "%s: %s", loader, name)
+		}
 
-	c, err := LoadConfig(with(map[string]string{"IDENTITY_DEV": "1", "COOKIE_INSECURE": "1"}))
-	require.NoError(t, err)
-	require.True(t, c.IdentityDev)
-	require.True(t, c.CookieInsecure)
-	c, err = LoadConfig(map[string]string{"APP_ENV": "development", "IDENTITY_DEV": "1"})
-	require.NoError(t, err)
-	require.True(t, c.IdentityDev)
+		c, err := load(with(map[string]string{"IDENTITY_DEV": "1", "COOKIE_INSECURE": "1"}))
+		require.NoError(t, err, loader)
+		require.True(t, c.IdentityDev)
+		require.True(t, c.CookieInsecure)
+		c, err = load(map[string]string{"APP_ENV": "development", "IDENTITY_DEV": "1"})
+		require.NoError(t, err, loader)
+		require.True(t, c.IdentityDev)
 
-	// I1: OTP_MODE=log (codes in the log) only in a dev env; with no provider yet a non-dev api does not boot
-	for _, e := range []map[string]string{
-		{"APP_ENV": "production", "OTP_PEPPER": "p", "IDENTITY_PRIVATE_JWK": "{}"},
-		{"APP_ENV": "staging", "OTP_PEPPER": "p", "IDENTITY_PRIVATE_JWK": "{}", "OTP_MODE": "log"},
-		{"OTP_PEPPER": "p", "IDENTITY_PRIVATE_JWK": "{}", "OTP_MODE": "log"},
-	} {
-		_, err = LoadConfig(e)
-		require.ErrorContains(t, err, "OTP_MODE=log", e)
+		// I1: OTP_MODE=log (codes in the log) only in a dev env; with no provider yet a non-dev identity does not boot
+		for _, e := range []map[string]string{
+			{"APP_ENV": "production", "OTP_PEPPER": "p", "IDENTITY_PRIVATE_JWK": "{}", "GRPC_TLS_CERT": "c", "GRPC_TLS_KEY": "k", "GRPC_TLS_CA": "a"},
+			{"APP_ENV": "staging", "OTP_PEPPER": "p", "IDENTITY_PRIVATE_JWK": "{}", "OTP_MODE": "log"},
+			{"OTP_PEPPER": "p", "IDENTITY_PRIVATE_JWK": "{}", "OTP_MODE": "log"},
+		} {
+			_, err = load(e)
+			require.ErrorContains(t, err, "OTP_MODE=log", "%s %v", loader, e)
+		}
+		c, err = load(map[string]string{"APP_ENV": "development", "OTP_MODE": "log"})
+		require.NoError(t, err, loader)
+		require.Equal(t, "log", c.OtpMode)
 	}
-	c, err = LoadConfig(map[string]string{"APP_ENV": "development", "OTP_MODE": "log"})
+
+	// remote (the default): identity's secrets and dev switches are identity's; the api ignores them
+	c, err := LoadConfig(with(map[string]string{"IDENTITY_DEV": "1"}))
 	require.NoError(t, err)
-	require.Equal(t, "log", c.OtpMode)
+	require.False(t, c.IdentityDev, "remote: the api mounts no identity route")
+	for _, m := range []string{"mock", "real"} { // the queue's adapter mode from a shared env file
+		c, err = LoadConfig(with(map[string]string{"IDENTITY_MODE": m}))
+		require.NoError(t, err)
+		require.Equal(t, "remote", c.IdentityMode)
+	}
+	c, err = LoadConfig(with(map[string]string{"IDENTITY_MODE": "inprocess"}))
+	require.NoError(t, err)
+	require.Empty(t, c.IdentityGRPCAddr, "inprocess: the api's own gRPC unless IDENTITY_GRPC names one")
+	c, err = LoadConfig(with(map[string]string{"IDENTITY_GRPC": "id:9021", "IDENTITY_GRPC_ADDR": ":9999"}))
+	require.NoError(t, err)
+	require.Equal(t, "id:9021", c.IdentityGRPCAddr, "IDENTITY_GRPC_ADDR is identity's listener, never the api's client")
 }
 
 func TestLoadConfigTrustProxy(t *testing.T) {
@@ -124,18 +168,20 @@ func TestLoadConfigNoDevDefaultsWithoutDevEnv(t *testing.T) {
 		if appEnv != "" {
 			base["APP_ENV"] = appEnv
 		}
-		_, err := LoadConfig(base)
+		_, err := LoadIdentityConfig(base)
 		require.ErrorContains(t, err, "OTP_PEPPER", "APP_ENV=%q", appEnv)
 
 		e := map[string]string{"IDENTITY_DEV": "1", "OTP_PEPPER": "p", "IDENTITY_PRIVATE_JWK": "{}"}
 		if appEnv != "" {
 			e["APP_ENV"] = appEnv
 		}
-		_, err = LoadConfig(e)
+		_, err = LoadIdentityConfig(e)
 		require.ErrorContains(t, err, "IDENTITY_DEV", "APP_ENV=%q", appEnv)
 
-		_, err = LoadConfig(map[string]string{"APP_ENV": appEnv, "NODE_ENV": "development", "OTP_PEPPER": "p"})
+		_, err = LoadIdentityConfig(map[string]string{"APP_ENV": appEnv, "NODE_ENV": "development", "OTP_PEPPER": "p"})
 		require.ErrorContains(t, err, "IDENTITY_PRIVATE_JWK", "NODE_ENV alone is not a dev env (APP_ENV=%q)", appEnv)
+		_, err = LoadIdentityConfig(map[string]string{"APP_ENV": appEnv, "OTP_PEPPER": "p", "IDENTITY_PRIVATE_JWK": "{}", "OTP_MODE": "log"})
+		require.Error(t, err, "no dev default anywhere (APP_ENV=%q)", appEnv)
 	}
 }
 
@@ -156,12 +202,12 @@ func TestLoadConfigStaffAuthMode(t *testing.T) {
 
 // Round 5 / M2: the api reads the same normalised switch as the queue (platform.IsDevelopment).
 func TestLoadConfigSharedProductionSwitch(t *testing.T) {
-	c, err := LoadConfig(map[string]string{"APP_ENV": " Development ", "IDENTITY_DEV": "1"})
+	c, err := LoadIdentityConfig(map[string]string{"APP_ENV": " Development ", "IDENTITY_DEV": "1"})
 	require.NoError(t, err)
 	require.True(t, c.DevEnv)
 	_, err = LoadConfig(map[string]string{"APP_ENV": "TEST", "STAFF_AUTH_MODE": "mock"})
 	require.NoError(t, err)
-	_, err = LoadConfig(map[string]string{"APP_ENV": "development", "NODE_ENV": "Production", "IDENTITY_DEV": "1"})
+	_, err = LoadIdentityConfig(map[string]string{"APP_ENV": "development", "NODE_ENV": "Production", "IDENTITY_DEV": "1"})
 	require.ErrorContains(t, err, "IDENTITY_DEV=1 is only accepted")
 }
 
@@ -361,6 +407,6 @@ func TestInternalAddr(t *testing.T) {
 	require.Equal(t, "0.0.0.0:9030", c.InternalAddr)
 	_, err = LoadConfig(with(map[string]string{"API_INTERNAL_ADDR": "9030"}))
 	require.ErrorContains(t, err, "API_INTERNAL_ADDR")
-	_, err = LoadConfig(with(map[string]string{"API_INTERNAL_ADDR": ":4020"}))
+	_, err = LoadConfig(with(map[string]string{"API_INTERNAL_ADDR": ":4023"}))
 	require.ErrorContains(t, err, "uses API_PORT")
 }

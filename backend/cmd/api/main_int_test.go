@@ -95,6 +95,9 @@ func TestRunGuardRedisDown(t *testing.T) {
 
 	cfg, err := api.LoadConfig(map[string]string{
 		"DATABASE_URL": purl, "REDIS_URL": rurl, "WR_JWKS_URL": queue.url, "APP_ENV": "test", "IDENTITY_DEV": "1",
+		// the rollback wiring (plan services-split Task 8): identity in the api, on its own schema; the
+		// customer_proj fallback and a block reach it over this api's own gRPC
+		"IDENTITY_MODE": "inprocess",
 	})
 	require.NoError(t, err)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -141,7 +144,7 @@ func TestRunGuardRedisDown(t *testing.T) {
 	type buyer struct{ auth, token string }
 	admit := func(seq int) buyer {
 		cid, jti := uuid.NewString(), uuid.NewString()
-		_, err := pool.Exec(ctx, `INSERT INTO customer (id, phone, phone_verified_at) VALUES ($1::uuid, '+84' || $1::text, now())`, cid)
+		_, err := pool.Exec(ctx, `INSERT INTO identity.customer (id, phone, phone_verified_at) VALUES ($1::uuid, '+84' || $1::text, now())`, cid)
 		require.NoError(t, err)
 		now := time.Now().Unix()
 		require.NoError(t, rdb.HSet(ctx, k.Entry(cid), "status", "ADMITTED", "jti", jti, "holdsUsed", "0", "seq", "1").Err())

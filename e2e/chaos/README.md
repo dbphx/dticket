@@ -4,7 +4,7 @@ End-to-end failure tests for the waiting room (spec 06 §7, §9) against the who
 
 ```sh
 pnpm full:up            # compose project dticket-full, profile full (postgres, redis, queue-http ×2,
-                        # queue-controller ×2, api, web on :8080; admin :3000; api dev endpoints :4020)
+                        # queue-controller ×2, api, web on :8080; admin :3000; api facade :4020 → identity / api)
 pnpm e2e:chaos          # E2E_CHAOS=1 E2E_COMPOSE_PROJECT=dticket-full playwright test --project chaos
 pnpm e2e:chaos -g CH-07 # one case
 ```

@@ -15,7 +15,7 @@ const generated: Record<string, string> = {
   WR_TICKET_ACTIVE_KID: 'wrt-dev-1',
   WR_ADMISSION_KEYS: JSON.stringify([{ kid: 'wra-dev-1', privateJwk: await ed25519() }]),
   WR_ADMISSION_ACTIVE_KID: 'wra-dev-1',
-  // Go api identity (backend/internal/identity): it issues buyer access tokens on :4020; the queue verifies
+  // identity service (backend/cmd/identity :4021; :4020 is the nginx facade): it issues buyer access tokens; the api and queue verify
   // them through its JWKS. APP_ENV=development enables the dev conveniences below (refused elsewhere).
   IDENTITY_PRIVATE_JWK: JSON.stringify(await ed25519()),
   IDENTITY_KID: 'idk-dev-1',
@@ -24,7 +24,7 @@ const generated: Record<string, string> = {
   IDENTITY_DEV: '1', // /dev/token, /dev/otp/last, /dev/login
   COOKIE_INSECURE: '1', // dt_rt without Secure over plain http
   TRUST_PROXY_HOPS: '1', // nginx :8080 proxies /v1/ to the api (and /wr/ to the queue, whose default is 1 too)
-  IDENTITY_JWKS_URL: 'http://localhost:4020/v1/auth/.well-known/jwks.json',
+  IDENTITY_JWKS_URL: 'http://localhost:4021/v1/auth/.well-known/jwks.json',
   IDENTITY_ISSUER: 'dticket-identity',
   IDENTITY_AUDIENCE: 'web',
 };

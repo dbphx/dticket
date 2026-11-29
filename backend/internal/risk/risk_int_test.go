@@ -19,7 +19,10 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 
+	identityv1 "github.com/dticket/backend/gen/dticket/identity/v1"
 	"github.com/dticket/backend/internal/blocklist"
+	"github.com/dticket/backend/internal/identity/identitytest"
+	"github.com/dticket/backend/internal/platform/grpcx"
 	"github.com/dticket/backend/internal/platform"
 	"github.com/dticket/backend/internal/testkit"
 )
@@ -46,7 +49,10 @@ func setup(t *testing.T) *fixture {
 	require.NoError(t, err)
 	rdb := redis.NewClient(opt)
 	t.Cleanup(func() { _ = rdb.Close() })
-	f := &fixture{pool: pool, rdb: rdb, svc: NewService(Options{Pool: pool, Redis: rdb})}
+	// a flag's block goes through identity's CustomerAdminService over gRPC (caller commerce): identity sets
+	// the marker in Redis
+	ids := identityv1.NewCustomerAdminServiceClient(identitytest.Start(t, purl, rdb, "commerce"))
+	f := &fixture{pool: pool, rdb: rdb, svc: NewService(Options{Pool: pool, Redis: rdb, Customers: GRPCBlocker{Client: ids}})}
 	f.eventID, f.show, f.tts = f.seedShow(t, 3)
 	return f
 }
@@ -74,7 +80,7 @@ func (f *fixture) seedShow(t *testing.T, types int) (eventID, showID string, tts
 func (f *fixture) customer(t *testing.T) string {
 	t.Helper()
 	cid := uuid.NewString()
-	_, err := f.pool.Exec(bg, `INSERT INTO customer (id, email, phone, phone_verified_at, full_name)
+	_, err := f.pool.Exec(bg, `INSERT INTO identity.customer (id, email, phone, phone_verified_at, full_name)
       VALUES ($1::uuid, $1::text || '@test.local', '+84' || $1::text, now(), 'Khách thử')`, cid)
 	require.NoError(t, err)
 	return cid
@@ -380,7 +386,7 @@ func TestRiskStore(t *testing.T) {
 		require.Equal(t, StatusActioned, v.Status)
 		require.Equal(t, "locked", v.CustomerState)
 		var status string
-		require.NoError(t, f.pool.QueryRow(bg, `SELECT status FROM customer WHERE id = $1`, cid).Scan(&status))
+		require.NoError(t, f.pool.QueryRow(bg, `SELECT status FROM identity.customer WHERE id = $1`, cid).Scan(&status))
 		require.Equal(t, "locked", status)
 		marked, err := f.rdb.Exists(bg, blocklist.Key(cid)).Result()
 		require.NoError(t, err)
@@ -390,4 +396,42 @@ func TestRiskStore(t *testing.T) {
           OR (action IN ('RISK_FLAG_ACTION', 'RISK_FLAG_DISMISS') AND target IN ($2, $3))`, cid, mine[0].ID, mine[1].ID).Scan(&audits))
 		require.Equal(t, 3, audits)
 	})
+}
+
+// Action when identity cannot block (down: a closed port): nothing changes, the flag stays OPEN, no audit is
+// written and the answer is ErrIdentityUnavailable (503) with no view, so the backoffice never shows the
+// customer as locked (Task 7 review: CustomerState "locked" only on success). A deleted customer is
+// ErrCustomerGone (409 CUSTOMER_NOT_FOUND).
+func TestActionIdentityDownChangesNothing(t *testing.T) {
+	f := setup(t)
+	cid := f.customer(t)
+	hits := []Hit{{Rule: SuperhumanCheckout, Score: 40, Details: map[string]any{"gapMs": 100}}}
+	_, err := f.svc.Record(bg, cid, f.show, nil, hits)
+	require.NoError(t, err)
+	var flag string
+	require.NoError(t, f.pool.QueryRow(bg, `SELECT id::text FROM risk_flag WHERE customer_id = $1`, cid).Scan(&flag))
+
+	cc, err := grpcx.Dial(bg, "127.0.0.1:1", grpcx.ClientOptions{Caller: "commerce"})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cc.Close() })
+	down := NewService(Options{Pool: f.pool, Customers: GRPCBlocker{Client: identityv1.NewCustomerAdminServiceClient(cc)}})
+	v, err := down.Action(bg, flag, uuid.NewString(), "bot")
+	require.ErrorIs(t, err, ErrIdentityUnavailable)
+	require.Empty(t, v.CustomerState, "no view claims a block that did not happen")
+	var status, cust string
+	var audits int
+	require.NoError(t, f.pool.QueryRow(bg, `SELECT status FROM risk_flag WHERE id = $1`, flag).Scan(&status))
+	require.NoError(t, f.pool.QueryRow(bg, `SELECT status FROM identity.customer WHERE id = $1`, cid).Scan(&cust))
+	require.NoError(t, f.pool.QueryRow(bg, `SELECT count(*) FROM audit_log WHERE target IN ($1, $2)`, cid, flag).Scan(&audits))
+	require.Equal(t, []any{StatusOpen, "active", 0}, []any{status, cust, audits})
+	_, err = NewService(Options{Pool: f.pool}).Action(bg, flag, uuid.NewString(), "bot")
+	require.ErrorIs(t, err, ErrIdentityUnavailable, "no identity client configured")
+
+	// a deleted customer: identity answers NOT_FOUND
+	_, err = f.pool.Exec(bg, `UPDATE identity.customer SET status = 'deleted' WHERE id = $1`, cid)
+	require.NoError(t, err)
+	_, err = f.svc.Action(bg, flag, uuid.NewString(), "bot")
+	require.ErrorIs(t, err, ErrCustomerGone)
+	require.NoError(t, f.pool.QueryRow(bg, `SELECT status FROM risk_flag WHERE id = $1`, flag).Scan(&status))
+	require.Equal(t, StatusOpen, status)
 }

@@ -7,6 +7,7 @@
 package identityv1
 
 import (
+	v1 "github.com/dticket/backend/gen/dticket/common/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	reflect "reflect"
@@ -207,11 +208,336 @@ func (x *BuyerProfile) GetVersion() int64 {
 	return 0
 }
 
+type BlockCustomerRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	CustomerId    string                 `protobuf:"bytes,1,opt,name=customer_id,json=customerId,proto3" json:"customer_id,omitempty"`
+	Reason        string                 `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"`
+	Actor         *v1.Actor              `protobuf:"bytes,3,opt,name=actor,proto3" json:"actor,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *BlockCustomerRequest) Reset() {
+	*x = BlockCustomerRequest{}
+	mi := &file_dticket_identity_v1_identity_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *BlockCustomerRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*BlockCustomerRequest) ProtoMessage() {}
+
+func (x *BlockCustomerRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_dticket_identity_v1_identity_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use BlockCustomerRequest.ProtoReflect.Descriptor instead.
+func (*BlockCustomerRequest) Descriptor() ([]byte, []int) {
+	return file_dticket_identity_v1_identity_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *BlockCustomerRequest) GetCustomerId() string {
+	if x != nil {
+		return x.CustomerId
+	}
+	return ""
+}
+
+func (x *BlockCustomerRequest) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+func (x *BlockCustomerRequest) GetActor() *v1.Actor {
+	if x != nil {
+		return x.Actor
+	}
+	return nil
+}
+
+type BlockCustomerResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// previous_status is the status before this call (active, deletion_pending, or locked when it was already).
+	PreviousStatus string `protobuf:"bytes,1,opt,name=previous_status,json=previousStatus,proto3" json:"previous_status,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *BlockCustomerResponse) Reset() {
+	*x = BlockCustomerResponse{}
+	mi := &file_dticket_identity_v1_identity_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *BlockCustomerResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*BlockCustomerResponse) ProtoMessage() {}
+
+func (x *BlockCustomerResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_dticket_identity_v1_identity_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use BlockCustomerResponse.ProtoReflect.Descriptor instead.
+func (*BlockCustomerResponse) Descriptor() ([]byte, []int) {
+	return file_dticket_identity_v1_identity_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *BlockCustomerResponse) GetPreviousStatus() string {
+	if x != nil {
+		return x.PreviousStatus
+	}
+	return ""
+}
+
+type UnblockCustomerRequest struct {
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	CustomerId string                 `protobuf:"bytes,1,opt,name=customer_id,json=customerId,proto3" json:"customer_id,omitempty"`
+	// restore_status is active or deletion_pending; empty = the status before the block.
+	RestoreStatus string    `protobuf:"bytes,2,opt,name=restore_status,json=restoreStatus,proto3" json:"restore_status,omitempty"`
+	Actor         *v1.Actor `protobuf:"bytes,3,opt,name=actor,proto3" json:"actor,omitempty"`
+	Reason        string    `protobuf:"bytes,4,opt,name=reason,proto3" json:"reason,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UnblockCustomerRequest) Reset() {
+	*x = UnblockCustomerRequest{}
+	mi := &file_dticket_identity_v1_identity_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UnblockCustomerRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UnblockCustomerRequest) ProtoMessage() {}
+
+func (x *UnblockCustomerRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_dticket_identity_v1_identity_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UnblockCustomerRequest.ProtoReflect.Descriptor instead.
+func (*UnblockCustomerRequest) Descriptor() ([]byte, []int) {
+	return file_dticket_identity_v1_identity_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *UnblockCustomerRequest) GetCustomerId() string {
+	if x != nil {
+		return x.CustomerId
+	}
+	return ""
+}
+
+func (x *UnblockCustomerRequest) GetRestoreStatus() string {
+	if x != nil {
+		return x.RestoreStatus
+	}
+	return ""
+}
+
+func (x *UnblockCustomerRequest) GetActor() *v1.Actor {
+	if x != nil {
+		return x.Actor
+	}
+	return nil
+}
+
+func (x *UnblockCustomerRequest) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+type UnblockCustomerResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// status is the customer's status after the call.
+	Status        string `protobuf:"bytes,1,opt,name=status,proto3" json:"status,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UnblockCustomerResponse) Reset() {
+	*x = UnblockCustomerResponse{}
+	mi := &file_dticket_identity_v1_identity_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UnblockCustomerResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UnblockCustomerResponse) ProtoMessage() {}
+
+func (x *UnblockCustomerResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_dticket_identity_v1_identity_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UnblockCustomerResponse.ProtoReflect.Descriptor instead.
+func (*UnblockCustomerResponse) Descriptor() ([]byte, []int) {
+	return file_dticket_identity_v1_identity_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *UnblockCustomerResponse) GetStatus() string {
+	if x != nil {
+		return x.Status
+	}
+	return ""
+}
+
+type ListLockedCustomersRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// page_token is the next_page_token of the previous page ("" = from the start).
+	PageToken     string `protobuf:"bytes,1,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"`
+	PageSize      int32  `protobuf:"varint,2,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListLockedCustomersRequest) Reset() {
+	*x = ListLockedCustomersRequest{}
+	mi := &file_dticket_identity_v1_identity_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListLockedCustomersRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListLockedCustomersRequest) ProtoMessage() {}
+
+func (x *ListLockedCustomersRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_dticket_identity_v1_identity_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListLockedCustomersRequest.ProtoReflect.Descriptor instead.
+func (*ListLockedCustomersRequest) Descriptor() ([]byte, []int) {
+	return file_dticket_identity_v1_identity_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *ListLockedCustomersRequest) GetPageToken() string {
+	if x != nil {
+		return x.PageToken
+	}
+	return ""
+}
+
+func (x *ListLockedCustomersRequest) GetPageSize() int32 {
+	if x != nil {
+		return x.PageSize
+	}
+	return 0
+}
+
+type ListLockedCustomersResponse struct {
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	CustomerIds []string               `protobuf:"bytes,1,rep,name=customer_ids,json=customerIds,proto3" json:"customer_ids,omitempty"`
+	// next_page_token is "" on the last page.
+	NextPageToken string `protobuf:"bytes,2,opt,name=next_page_token,json=nextPageToken,proto3" json:"next_page_token,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListLockedCustomersResponse) Reset() {
+	*x = ListLockedCustomersResponse{}
+	mi := &file_dticket_identity_v1_identity_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListLockedCustomersResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListLockedCustomersResponse) ProtoMessage() {}
+
+func (x *ListLockedCustomersResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_dticket_identity_v1_identity_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListLockedCustomersResponse.ProtoReflect.Descriptor instead.
+func (*ListLockedCustomersResponse) Descriptor() ([]byte, []int) {
+	return file_dticket_identity_v1_identity_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *ListLockedCustomersResponse) GetCustomerIds() []string {
+	if x != nil {
+		return x.CustomerIds
+	}
+	return nil
+}
+
+func (x *ListLockedCustomersResponse) GetNextPageToken() string {
+	if x != nil {
+		return x.NextPageToken
+	}
+	return ""
+}
+
 var File_dticket_identity_v1_identity_proto protoreflect.FileDescriptor
 
 const file_dticket_identity_v1_identity_proto_rawDesc = "" +
 	"\n" +
-	"\"dticket/identity/v1/identity.proto\x12\x13dticket.identity.v1\"9\n" +
+	"\"dticket/identity/v1/identity.proto\x12\x13dticket.identity.v1\x1a\x1edticket/common/v1/common.proto\"9\n" +
 	"\x16GetBuyerProfileRequest\x12\x1f\n" +
 	"\vcustomer_id\x18\x01 \x01(\tR\n" +
 	"customerId\"V\n" +
@@ -225,9 +551,35 @@ const file_dticket_identity_v1_identity_proto_rawDesc = "" +
 	"\tfull_name\x18\x04 \x01(\tR\bfullName\x12\x14\n" +
 	"\x05email\x18\x05 \x01(\tR\x05email\x12\x14\n" +
 	"\x05phone\x18\x06 \x01(\tR\x05phone\x12\x18\n" +
-	"\aversion\x18\a \x01(\x03R\aversion2~\n" +
+	"\aversion\x18\a \x01(\x03R\aversion\"\x7f\n" +
+	"\x14BlockCustomerRequest\x12\x1f\n" +
+	"\vcustomer_id\x18\x01 \x01(\tR\n" +
+	"customerId\x12\x16\n" +
+	"\x06reason\x18\x02 \x01(\tR\x06reason\x12.\n" +
+	"\x05actor\x18\x03 \x01(\v2\x18.dticket.common.v1.ActorR\x05actor\"@\n" +
+	"\x15BlockCustomerResponse\x12'\n" +
+	"\x0fprevious_status\x18\x01 \x01(\tR\x0epreviousStatus\"\xa8\x01\n" +
+	"\x16UnblockCustomerRequest\x12\x1f\n" +
+	"\vcustomer_id\x18\x01 \x01(\tR\n" +
+	"customerId\x12%\n" +
+	"\x0erestore_status\x18\x02 \x01(\tR\rrestoreStatus\x12.\n" +
+	"\x05actor\x18\x03 \x01(\v2\x18.dticket.common.v1.ActorR\x05actor\x12\x16\n" +
+	"\x06reason\x18\x04 \x01(\tR\x06reason\"1\n" +
+	"\x17UnblockCustomerResponse\x12\x16\n" +
+	"\x06status\x18\x01 \x01(\tR\x06status\"X\n" +
+	"\x1aListLockedCustomersRequest\x12\x1d\n" +
+	"\n" +
+	"page_token\x18\x01 \x01(\tR\tpageToken\x12\x1b\n" +
+	"\tpage_size\x18\x02 \x01(\x05R\bpageSize\"h\n" +
+	"\x1bListLockedCustomersResponse\x12!\n" +
+	"\fcustomer_ids\x18\x01 \x03(\tR\vcustomerIds\x12&\n" +
+	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken2~\n" +
 	"\x0eProfileService\x12l\n" +
-	"\x0fGetBuyerProfile\x12+.dticket.identity.v1.GetBuyerProfileRequest\x1a,.dticket.identity.v1.GetBuyerProfileResponseB?Z=github.com/dticket/backend/gen/dticket/identity/v1;identityv1b\x06proto3"
+	"\x0fGetBuyerProfile\x12+.dticket.identity.v1.GetBuyerProfileRequest\x1a,.dticket.identity.v1.GetBuyerProfileResponse2\xe6\x02\n" +
+	"\x14CustomerAdminService\x12f\n" +
+	"\rBlockCustomer\x12).dticket.identity.v1.BlockCustomerRequest\x1a*.dticket.identity.v1.BlockCustomerResponse\x12l\n" +
+	"\x0fUnblockCustomer\x12+.dticket.identity.v1.UnblockCustomerRequest\x1a,.dticket.identity.v1.UnblockCustomerResponse\x12x\n" +
+	"\x13ListLockedCustomers\x12/.dticket.identity.v1.ListLockedCustomersRequest\x1a0.dticket.identity.v1.ListLockedCustomersResponseB?Z=github.com/dticket/backend/gen/dticket/identity/v1;identityv1b\x06proto3"
 
 var (
 	file_dticket_identity_v1_identity_proto_rawDescOnce sync.Once
@@ -241,21 +593,36 @@ func file_dticket_identity_v1_identity_proto_rawDescGZIP() []byte {
 	return file_dticket_identity_v1_identity_proto_rawDescData
 }
 
-var file_dticket_identity_v1_identity_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
+var file_dticket_identity_v1_identity_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
 var file_dticket_identity_v1_identity_proto_goTypes = []any{
-	(*GetBuyerProfileRequest)(nil),  // 0: dticket.identity.v1.GetBuyerProfileRequest
-	(*GetBuyerProfileResponse)(nil), // 1: dticket.identity.v1.GetBuyerProfileResponse
-	(*BuyerProfile)(nil),            // 2: dticket.identity.v1.BuyerProfile
+	(*GetBuyerProfileRequest)(nil),      // 0: dticket.identity.v1.GetBuyerProfileRequest
+	(*GetBuyerProfileResponse)(nil),     // 1: dticket.identity.v1.GetBuyerProfileResponse
+	(*BuyerProfile)(nil),                // 2: dticket.identity.v1.BuyerProfile
+	(*BlockCustomerRequest)(nil),        // 3: dticket.identity.v1.BlockCustomerRequest
+	(*BlockCustomerResponse)(nil),       // 4: dticket.identity.v1.BlockCustomerResponse
+	(*UnblockCustomerRequest)(nil),      // 5: dticket.identity.v1.UnblockCustomerRequest
+	(*UnblockCustomerResponse)(nil),     // 6: dticket.identity.v1.UnblockCustomerResponse
+	(*ListLockedCustomersRequest)(nil),  // 7: dticket.identity.v1.ListLockedCustomersRequest
+	(*ListLockedCustomersResponse)(nil), // 8: dticket.identity.v1.ListLockedCustomersResponse
+	(*v1.Actor)(nil),                    // 9: dticket.common.v1.Actor
 }
 var file_dticket_identity_v1_identity_proto_depIdxs = []int32{
 	2, // 0: dticket.identity.v1.GetBuyerProfileResponse.profile:type_name -> dticket.identity.v1.BuyerProfile
-	0, // 1: dticket.identity.v1.ProfileService.GetBuyerProfile:input_type -> dticket.identity.v1.GetBuyerProfileRequest
-	1, // 2: dticket.identity.v1.ProfileService.GetBuyerProfile:output_type -> dticket.identity.v1.GetBuyerProfileResponse
-	2, // [2:3] is the sub-list for method output_type
-	1, // [1:2] is the sub-list for method input_type
-	1, // [1:1] is the sub-list for extension type_name
-	1, // [1:1] is the sub-list for extension extendee
-	0, // [0:1] is the sub-list for field type_name
+	9, // 1: dticket.identity.v1.BlockCustomerRequest.actor:type_name -> dticket.common.v1.Actor
+	9, // 2: dticket.identity.v1.UnblockCustomerRequest.actor:type_name -> dticket.common.v1.Actor
+	0, // 3: dticket.identity.v1.ProfileService.GetBuyerProfile:input_type -> dticket.identity.v1.GetBuyerProfileRequest
+	3, // 4: dticket.identity.v1.CustomerAdminService.BlockCustomer:input_type -> dticket.identity.v1.BlockCustomerRequest
+	5, // 5: dticket.identity.v1.CustomerAdminService.UnblockCustomer:input_type -> dticket.identity.v1.UnblockCustomerRequest
+	7, // 6: dticket.identity.v1.CustomerAdminService.ListLockedCustomers:input_type -> dticket.identity.v1.ListLockedCustomersRequest
+	1, // 7: dticket.identity.v1.ProfileService.GetBuyerProfile:output_type -> dticket.identity.v1.GetBuyerProfileResponse
+	4, // 8: dticket.identity.v1.CustomerAdminService.BlockCustomer:output_type -> dticket.identity.v1.BlockCustomerResponse
+	6, // 9: dticket.identity.v1.CustomerAdminService.UnblockCustomer:output_type -> dticket.identity.v1.UnblockCustomerResponse
+	8, // 10: dticket.identity.v1.CustomerAdminService.ListLockedCustomers:output_type -> dticket.identity.v1.ListLockedCustomersResponse
+	7, // [7:11] is the sub-list for method output_type
+	3, // [3:7] is the sub-list for method input_type
+	3, // [3:3] is the sub-list for extension type_name
+	3, // [3:3] is the sub-list for extension extendee
+	0, // [0:3] is the sub-list for field type_name
 }
 
 func init() { file_dticket_identity_v1_identity_proto_init() }
@@ -269,9 +636,9 @@ func file_dticket_identity_v1_identity_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_dticket_identity_v1_identity_proto_rawDesc), len(file_dticket_identity_v1_identity_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   3,
+			NumMessages:   9,
 			NumExtensions: 0,
-			NumServices:   1,
+			NumServices:   2,
 		},
 		GoTypes:           file_dticket_identity_v1_identity_proto_goTypes,
 		DependencyIndexes: file_dticket_identity_v1_identity_proto_depIdxs,

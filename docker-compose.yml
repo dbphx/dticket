@@ -5,6 +5,8 @@
 #              scripts start everything else with `--scale kafka-init=0` and run the topic bootstrap after it)
 #              (own project name: own containers and volumes, so `down -v` never touches the dev data).
 #              Same host ports as `pnpm dev` (:8080, :5432, :6379, :3000, :4020, :9000, :8090): never both at once.
+#              :4020 is the gateway's api facade (nginx, plan services-split Task 8): identity routes to the
+#              identity service, the rest to the api (:4023 inside the network).
 # Both run the media store (s3, s3-init) and its fake CDN (cdn): cover images, 01 §1.6.
 # Both run Kafka (kafka, single KRaft node) and its topic bootstrap (kafka-init): plan services-split Task 2.
 services:
@@ -138,8 +140,8 @@ services:
   nginx:
     profiles: ["dev"]
     image: nginx:1.27-alpine
-    # loopback only: the dev stack runs mock staff auth and dev identity routes
-    ports: ["127.0.0.1:8080:80", "127.0.0.1:8081:8081"]
+    # loopback only: the dev stack runs mock staff auth and dev identity routes; :4020 is the api facade
+    ports: ["127.0.0.1:8080:80", "127.0.0.1:8081:8081", "127.0.0.1:4020:4020"]
     extra_hosts: ["host.docker.internal:host-gateway"]
     volumes:
       - ./infra/local/nginx.conf:/etc/nginx/nginx.conf:ro
@@ -184,9 +186,10 @@ services:
       TURNSTILE_MODE: mock
       METRICS_MODE: mock
       STAFF_AUTH_MODE: mock
-      IDENTITY_JWKS_URL: http://api:4020/v1/auth/.well-known/jwks.json
+      IDENTITY_JWKS_URL: http://identity:4021/v1/auth/.well-known/jwks.json
       IDENTITY_ISSUER: dticket-identity
       IDENTITY_AUDIENCE: web
+      IDENTITY_GRPC: ${IDENTITY_GRPC:-identity:9021} # CustomerAdminService: the admin block / unblock, the blocklist's locked set (rollback: api:9023)
       WR_DEV_EVENTS_PATH: /etc/dticket/events.json
     volumes: ["keys:/keys:ro"]
     healthcheck:
@@ -216,13 +219,13 @@ services:
     build: { context: ., dockerfile: backend/Dockerfile, args: { BIN: api } }
     image: dticket-api:local
     command: ["-envfile", "-root", "/keys"]
-    ports: ["127.0.0.1:4020:4020"] # dev endpoints (/dev/token, /dev/otp/last) for the e2e helpers
+    # no host port since plan services-split Task 8: the e2e helpers and tools reach it through web's :4020 facade
     environment:
       APP_ENV: development
       STAFF_AUTH_MODE: mock # admin event management (X-Dev-Staff); refused outside development / test
       PAYMENT_METHODS: MOCK # mock gateway (Pay / Fail page); refused outside development / test
       PAYMENT_PUBLIC_BASE_URL: http://localhost:8080 # the buyer edge
-      API_PORT: "4020"
+      API_PORT: "4023"
       DATABASE_URL: postgres://dticket:dticket@postgres:5432/dticket
       REDIS_URL: redis://redis:6379
       # the outbox relay publishes here. No depends_on on kafka / kafka-init on purpose: the api must start and
@@ -232,8 +235,13 @@ services:
       KAFKA_BROKERS: kafka:9092
       TICKETING_MODE: ${TICKETING_MODE:-service} # cmd/ticketing (service below) issues the tickets; inprocess = the rollback
       NOTIFICATION_MODE: ${NOTIFICATION_MODE:-service} # cmd/notification (service below) owns the ticket e-mail; inprocess = the rollback
-      API_GRPC_ADDR: ":9023" # commerce gRPC (OrderQueryService ← notification) + identity's ProfileService until Task 8: internal network only, never published
+      API_GRPC_ADDR: ":9023" # commerce gRPC (OrderQueryService ← notification; identity's services in the inprocess rollback): internal network only, never published
       CUSTOMER_SOURCE: ${CUSTOMER_SOURCE:-projection} # the buy path reads commerce.customer_proj (gRPC fallback to identity); table = the rollback
+      # identity (Task 8): remote = cmd/identity (service below) owns the identity routes; buyer tokens are
+      # verified against its JWKS; inprocess = the rollback (the api runs identity; see docs/system/operations.md)
+      IDENTITY_MODE: ${IDENTITY_MODE:-remote}
+      IDENTITY_JWKS_URL: http://identity:4021/v1/auth/.well-known/jwks.json
+      IDENTITY_GRPC: ${IDENTITY_GRPC:-identity:9021}
       WR_JWKS_URL: http://queue-http:3000/wr/v1/.well-known/jwks.json
       API_TASK_COUNT: "1"
       OTP_MODE: log
@@ -263,6 +271,30 @@ services:
     depends_on:
       <<: *after-setup
       s3-init: { condition: service_completed_successfully }
+  identity: # plan services-split Task 8: login, sessions, the JWKS, /v1/me*, /dev/* (gateway); its gRPC :9021; relays identity.outbox
+    profiles: ["full"]
+    build: { context: ., dockerfile: backend/Dockerfile, args: { BIN: identity } }
+    image: dticket-identity:local
+    # keys from the volume (IDENTITY_PRIVATE_JWK, OTP_PEPPER, IDENTITY_DEV, COOKIE_INSECURE); the environment wins
+    command: ["-envfile", "-root", "/keys"]
+    environment:
+      APP_ENV: development
+      # its own role (LOGIN from the migrate seed) and schema: unqualified SQL lands in identity's tables only
+      IDENTITY_DATABASE_URL: postgres://svc_identity:${SVC_DB_PASSWORD:-dticket-svc-dev}@postgres:5432/dticket?search_path=identity
+      REDIS_URL: redis://redis:6379
+      KAFKA_BROKERS: kafka:9092 # no depends_on on kafka, as for the api: the relay waits, identity serves without it
+      IDENTITY_HTTP_ADDR: ":4021" # the routes, reached through the gateway (:80, :4020 facade); not published
+      IDENTITY_GRPC_ADDR: ":9021" # ProfileService, CustomerAdminService: internal network only, never published
+      IDENTITY_INTERNAL_ADDR: ":9121" # health, metrics
+      OTP_MODE: log
+      TRUST_PROXY_HOPS: "1" # behind the web nginx
+    volumes: ["keys:/keys:ro"]
+    healthcheck:
+      test: ["CMD", "/app", "-healthcheck"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    depends_on: *after-setup
   ticketing: # plan services-split Task 5: order.paid (Kafka) → tickets in schema ticketing → tickets.issued
     profiles: ["full"]
     build: { context: ., dockerfile: backend/Dockerfile, args: { BIN: ticketing } }
@@ -314,6 +346,7 @@ services:
       - "127.0.0.1:8080:80" # buyer edge; loopback only (mock staff auth, dev identity in this stack)
       - "127.0.0.1:8081:8081" # backoffice (/backoffice/, /v1/admin/*), never on the buyer edge
       - "127.0.0.1:3000:3000" # queue-http (admin API) for dev tooling, like `pnpm dev`'s :3000
+      - "127.0.0.1:4020:4020" # the api facade (Task 8): /dev/*, /v1/*, /v1/admin/* for the e2e helpers, tools and k6
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/waiting"]
       interval: 2s
@@ -322,6 +355,7 @@ services:
     depends_on:
       queue-http: { condition: service_healthy }
       api: { condition: service_healthy }
+      identity: { condition: service_healthy } # /v1/auth/*, /v1/me*, /dev/* and the :4020 facade's identity routes
       ticketing: { condition: service_healthy } # full:up --wait: the stack is up only with its issuer
       # the :8081 /v1/admin/emails* upstream. Not a hard dependency of the edge: in the rollback it is scaled
       # to 0 (the api serves the routes, nginx's backup server), so only "started"

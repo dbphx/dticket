@@ -48,7 +48,7 @@ func (e *env) tokenCV(t *testing.T, cid string, cv int64) buyerT {
 func (e *env) newCustomer(t *testing.T, v int64) string {
 	t.Helper()
 	cid := uuid.NewString()
-	_, err := e.pool.Exec(bg, `INSERT INTO customer (id, email, phone, phone_verified_at, full_name, state_version)
+	_, err := e.pool.Exec(bg, `INSERT INTO identity.customer (id, email, phone, phone_verified_at, full_name, state_version)
       VALUES ($1::uuid, $1::text || '@test.local', '+84' || $1::text, now(), 'Khách thử', $2)`, cid, v)
 	require.NoError(t, err)
 	return cid

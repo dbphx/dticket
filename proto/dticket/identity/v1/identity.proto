@@ -4,11 +4,13 @@ package dticket.identity.v1;
 
 option go_package = "github.com/dticket/backend/gen/dticket/identity/v1;identityv1";
 
+import "dticket/common/v1/common.proto";
+
 // ProfileService answers buyer reads for other services (plan services-split "Proto packages"). Callers:
 // commerce (the customer_proj fallback of POST /v1/me/orders: a missing projection row, or one older than the
 // access token's cv claim), later catalog, notification and waiting-room. Deadline 300 ms, retried on
-// UNAVAILABLE (an idempotent read). Until identity leaves the monolith (Task 8) the api serves it on its own
-// gRPC port (API_GRPC_ADDR, :9023).
+// UNAVAILABLE (an idempotent read). Served by cmd/identity on IDENTITY_GRPC_ADDR (:9021); in the api's
+// IDENTITY_MODE=inprocess rollback by the api's own gRPC port (API_GRPC_ADDR, :9023).
 service ProfileService {
   // GetBuyerProfile is the buyer's current state, the same snapshot as identity.customer.state. An unknown
   // customer (or a customer_id that is not a uuid) is NOT_FOUND (reason NOT_FOUND).
@@ -37,4 +39,59 @@ message BuyerProfile {
   // version is customer.state_version: it grows with every write of the customer (the cv claim of the
   // buyer's access tokens, the version of identity.customer.state).
   int64 version = 7;
+}
+
+// CustomerAdminService is the staff side of a customer account (plan services-split Task 8): blocking and
+// unblocking, and the locked set every buyer-token verifier keeps in memory. Callers: commerce (a risk flag's
+// "Chặn khách") and waiting-room (the admin block). Writes are never retried automatically (6 s deadline);
+// ListLockedCustomers is a read (1 s, retried on UNAVAILABLE). The staff actor travels in the request and as
+// the metadata x-dticket-actor; identity writes its own audit row (identity.audit_log).
+service CustomerAdminService {
+  // BlockCustomer locks the account in one identity transaction: customer.status = 'locked', its live
+  // sessions revoked (no refresh), a new identity.customer.state, audited CUSTOMER_BLOCK; then the blocklist
+  // marker id:blocked:{cid} in Redis. Idempotent (an already locked customer answers previous_status
+  // "locked"). A deleted or unknown customer is NOT_FOUND.
+  rpc BlockCustomer(BlockCustomerRequest) returns (BlockCustomerResponse);
+  // UnblockCustomer gives a locked customer back restore_status (empty: the status it had before its block,
+  // from identity's CUSTOMER_BLOCK audit; "active" when none) and clears the marker. Revoked sessions stay
+  // revoked. A customer that is not locked is left as it is. Deleted or unknown: NOT_FOUND.
+  rpc UnblockCustomer(UnblockCustomerRequest) returns (UnblockCustomerResponse);
+  // ListLockedCustomers pages through the locked customers by id (page_size 1..5000, default 5000).
+  rpc ListLockedCustomers(ListLockedCustomersRequest) returns (ListLockedCustomersResponse);
+}
+
+message BlockCustomerRequest {
+  string customer_id = 1;
+  string reason = 2;
+  dticket.common.v1.Actor actor = 3;
+}
+
+message BlockCustomerResponse {
+  // previous_status is the status before this call (active, deletion_pending, or locked when it was already).
+  string previous_status = 1;
+}
+
+message UnblockCustomerRequest {
+  string customer_id = 1;
+  // restore_status is active or deletion_pending; empty = the status before the block.
+  string restore_status = 2;
+  dticket.common.v1.Actor actor = 3;
+  string reason = 4;
+}
+
+message UnblockCustomerResponse {
+  // status is the customer's status after the call.
+  string status = 1;
+}
+
+message ListLockedCustomersRequest {
+  // page_token is the next_page_token of the previous page ("" = from the start).
+  string page_token = 1;
+  int32 page_size = 2;
+}
+
+message ListLockedCustomersResponse {
+  repeated string customer_ids = 1;
+  // next_page_token is "" on the last page.
+  string next_page_token = 2;
 }

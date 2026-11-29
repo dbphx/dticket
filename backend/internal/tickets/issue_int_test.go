@@ -93,7 +93,7 @@ func (e *env) paidOrder(t *testing.T, title, status string, email *string) (orde
 	tt(&seated, 1, "SEAT", "Ghế ngồi", "SEATED", nil)
 	tt(&zone, 2, "ZONE", "Khu đứng VIP", "GA", &vip)
 	tt(&ga, 3, "GA", "Vé thường", "GA", nil)
-	q(&cust, `INSERT INTO customer (email) VALUES ($1) RETURNING id::text`, fmt.Sprintf("c%d@test.local", n))
+	q(&cust, `INSERT INTO identity.customer (email) VALUES ($1) RETURNING id::text`, fmt.Sprintf("c%d@test.local", n))
 	code = fmt.Sprintf("DT2611%08d", n)
 	q(&orderID, `INSERT INTO orders (code, customer_id, event_id, show_id, status, subtotal_amount, total_amount, pricing_snapshot,
         buyer_email, paid_at) VALUES ($1, $2, $3, $4, $5, 1500000, 1500000, '{}', $6, now()) RETURNING id::text`,

@@ -52,7 +52,7 @@ func (e *env) seedCOrder(t *testing.T, s cShow, ttl time.Duration, jti string) s
 		j = jti
 	}
 	exp := time.Now().Add(ttl)
-	_, err := e.pool.Exec(bg, `INSERT INTO customer (id, phone) VALUES ($1, $2)`, cid, "+84"+cid[:9])
+	_, err := e.pool.Exec(bg, `INSERT INTO identity.customer (id, phone) VALUES ($1, $2)`, cid, "+84"+cid[:9])
 	require.NoError(t, err)
 	_, err = e.pool.Exec(bg, `INSERT INTO orders (id, code, customer_id, event_id, show_id, status, hold_id,
         subtotal_amount, total_amount, pricing_snapshot, expires_at, admission_jti)
@@ -77,7 +77,7 @@ func (e *env) finishOrder(t *testing.T, oid, orderStatus, holdStatus string) {
 
 func (e *env) runCarried(t *testing.T, name string, fn func(t *testing.T)) {
 	e.run(t, name, func(t *testing.T) {
-		_, err := e.pool.Exec(bg, `TRUNCATE hold, orders, customer, show, event, venue, category CASCADE`)
+		_, err := e.pool.Exec(bg, `TRUNCATE hold, orders, identity.customer, show, event, venue, category CASCADE`)
 		require.NoError(t, err)
 		fn(t)
 	})

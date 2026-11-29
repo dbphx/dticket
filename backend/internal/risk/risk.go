@@ -15,8 +15,13 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
-	"github.com/dticket/backend/internal/blocklist"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	commonv1 "github.com/dticket/backend/gen/dticket/common/v1"
+	identityv1 "github.com/dticket/backend/gen/dticket/identity/v1"
 	"github.com/dticket/backend/internal/pgerr"
+	"github.com/dticket/backend/internal/platform/grpcx"
 	wrpg "github.com/dticket/backend/internal/wr/pg"
 )
 
@@ -42,7 +47,39 @@ var (
 	ErrNotOpen  = errors.New("risk flag is not open")
 	// ErrCustomerGone: the flag's customer was deleted; it cannot be blocked.
 	ErrCustomerGone = errors.New("customer not found")
+	// ErrIdentityUnavailable: identity's CustomerAdminService could not block the customer (down, slow, or
+	// not configured); nothing changed, the staff member retries.
+	ErrIdentityUnavailable = errors.New("identity unavailable")
 )
+
+// CustomerBlocker is identity's block (CustomerAdminService.BlockCustomer): the customer status, its
+// sessions, the state event, identity's audit and the blocklist marker are identity's writes. A deleted or
+// unknown customer is ErrCustomerGone.
+type CustomerBlocker interface {
+	Block(ctx context.Context, customerID, reason, staffID string) (prev string, err error)
+}
+
+// BlockTimeout is the deadline of the block call (plan "gRPC rules": admin writes 6 s, never retried).
+const BlockTimeout = 6 * time.Second
+
+// GRPCBlocker is CustomerBlocker over identity's gRPC (caller commerce).
+type GRPCBlocker struct {
+	Client identityv1.CustomerAdminServiceClient
+}
+
+func (g GRPCBlocker) Block(ctx context.Context, cid, reason, staffID string) (string, error) {
+	ctx, cancel := context.WithTimeout(grpcx.WithActor(ctx, staffID), BlockTimeout)
+	defer cancel()
+	res, err := g.Client.BlockCustomer(ctx, &identityv1.BlockCustomerRequest{CustomerId: cid, Reason: reason,
+		Actor: &commonv1.Actor{StaffId: staffID}})
+	if err != nil {
+		if status.Code(err) == codes.NotFound {
+			return "", ErrCustomerGone
+		}
+		return "", fmt.Errorf("%w: %w", ErrIdentityUnavailable, err)
+	}
+	return res.GetPreviousStatus(), nil
+}
 
 // Flag statuses.
 const (
@@ -57,9 +94,10 @@ type Options struct {
 	// EvalPool runs the background evaluations and flag writes (its own pool in cmd/api, RISK_PG_MAX_CONNS:
 	// a burst of evaluations never takes a request's or a worker's connection, 07 §2; nil = Pool).
 	EvalPool *pgxpool.Pool
-	// Redis gets the blocklist marker of a customer blocked from a flag (nil: PG only; the api's blocklist
-	// Checker picks the lock up on its next refresh).
+	// Redis is the api's identity-tuned client (rate limits beside the risk reads).
 	Redis redis.Cmdable
+	// Customers blocks a flag's customer through identity (nil: Action answers ErrIdentityUnavailable).
+	Customers CustomerBlocker
 	Log   *slog.Logger
 	// BlockScore: RISK_BLOCK_SCORE (≤ 0: DefaultBlockScore).
 	BlockScore int
@@ -77,6 +115,7 @@ type Service struct {
 	sem        chan struct{}
 	wg         sync.WaitGroup
 	wr         *wrpg.Repo
+	customers  CustomerBlocker
 	// recordTx counts Record transactions (one per hit): tests check the fan-out write bound with it.
 	recordTx atomic.Int64
 }
@@ -95,7 +134,7 @@ func NewService(o Options) *Service {
 		o.EvalPool = o.Pool
 	}
 	return &Service{pool: o.Pool, evalPool: o.EvalPool, rdb: o.Redis, log: o.Log, blockScore: o.BlockScore,
-		sem: make(chan struct{}, o.MaxInFlight), wr: wrpg.NewRepo(o.Pool)}
+		sem: make(chan struct{}, o.MaxInFlight), wr: wrpg.NewRepo(o.Pool), customers: o.Customers}
 }
 
 // BlockScore is the (customer, show) score at which new holds are refused.
@@ -511,12 +550,18 @@ func (s *Service) Dismiss(ctx context.Context, id, staffID, reason string) (Flag
 	return s.get(ctx, s.pool, id)
 }
 
-// Action blocks the flag's customer with the admin block flow (the same PG lock + identity session revocation
-// + CUSTOMER_BLOCK audit as POST /admin/v1/waiting-room/customers/{cid}/block, then the blocklist marker) and
-// marks the flag ACTIONED (audited RISK_FLAG_ACTION). The live waiting-room revocation step of that flow runs
-// in the queue process; here the marker already refuses the customer at the api (BuyerAuth) and at join.
-// Paid orders are left to staff (05 §6.5).
+// Action blocks the flag's customer through identity (CustomerAdminService.BlockCustomer: status locked,
+// sessions revoked, the state event, identity's CUSTOMER_BLOCK audit and the blocklist marker, the same block
+// as POST /admin/v1/waiting-room/customers/{cid}/block) and marks the flag ACTIONED, audited here as
+// CUSTOMER_BLOCK {previousStatus, riskFlagId} and RISK_FLAG_ACTION. The block runs while this transaction
+// holds the flag's row lock, so two staff members cannot action one flag twice; it is idempotent, so a commit
+// failure after it leaves an OPEN flag of a blocked customer that a retry completes. The live waiting-room
+// revocation step of the queue's flow runs in the queue process; here the marker already refuses the customer
+// at the api (BuyerAuth) and at join. Paid orders are left to staff (05 §6.5).
 func (s *Service) Action(ctx context.Context, id, staffID, reason string) (FlagView, error) {
+	if s.customers == nil {
+		return FlagView{}, ErrIdentityUnavailable
+	}
 	var cid string
 	err := s.wr.Tx(ctx, func(q wrpg.Querier) error {
 		c, show, err := lockOpen(ctx, q, id)
@@ -524,15 +569,12 @@ func (s *Service) Action(ctx context.Context, id, staffID, reason string) (FlagV
 			return err
 		}
 		cid = c
-		prev, found, err := s.wr.LockCustomer(ctx, q, cid)
-		if err != nil {
-			return err
-		}
-		if !found {
-			return ErrCustomerGone
-		}
 		if reason == "" {
 			reason = "risk flag " + id
+		}
+		prev, err := s.customers.Block(ctx, cid, reason, staffID)
+		if err != nil {
+			return err
 		}
 		if err := s.wr.Audit(ctx, staffID, "CUSTOMER_BLOCK", cid, map[string]any{"reason": reason, "previousStatus": prev,
 			"riskFlagId": id}, q); err != nil {
@@ -547,15 +589,12 @@ func (s *Service) Action(ctx context.Context, id, staffID, reason string) (FlagV
 	if err != nil {
 		return FlagView{}, err
 	}
-	if s.rdb != nil {
-		if err := blocklist.Mark(ctx, s.rdb, cid); err != nil {
-			// PG is the source of truth: the blocklist refresh (≤ 2 s) applies the block without the marker
-			s.log.Warn("risk: blocklist marker not written", "customerId", cid, "err", err.Error())
-		}
-	}
 	s.log.Warn("customer blocked from a risk flag", "customerId", cid, "flagId", id, "staffId", staffID)
 	v, err := s.get(ctx, s.pool, id)
-	// the block is committed; the projection learns it from its state event within the relay lag
+	if err != nil {
+		return v, err
+	}
+	// the block is committed in identity; the projection learns it from its state event within the relay lag
 	v.CustomerState = "locked"
-	return v, err
+	return v, nil
 }
