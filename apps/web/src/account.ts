@@ -4,6 +4,9 @@
 export interface Me {
   id: string; email: string | null; emailVerified?: boolean; phone: string | null; phoneVerified?: boolean;
   fullName: string | null; locale?: string; status?: string;
+  /** GET /v1/me since the password login: absent from older answers (treated as unknown, never as incomplete). */
+  loginEmail?: string | null; username?: string | null; hasPassword?: boolean; dateOfBirth?: string | null;
+  gender?: 'male' | 'female' | 'other' | 'undisclosed' | null; profileComplete?: boolean;
 }
 
 /** "+84912345678" → "•••• 5678"; "an@example.com" → "a***@example.com". */

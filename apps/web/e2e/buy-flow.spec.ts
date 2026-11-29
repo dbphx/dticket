@@ -3,12 +3,30 @@
 // (session open, ACTIVE) → admitted → /checkout/{slug} → 1 GA ticket, "Đặt vé" → POST /v1/me/orders 201 with the
 // admission token. Payment and the result page: e2e/checkout.spec.ts.
 import { randomUUID } from 'node:crypto';
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 import {
   action, bookOne, createSession, endLiveSessions, jwtPayload, lastOtp, signIn, waitForEdgeState, waitForState,
 } from '../../waiting-page/e2e/helpers.js';
 
 const MIN = 60_000;
+
+/**
+ * /signup (already on it): phone → dev code → the "Thông tin tài khoản" form. Returns the username. The page
+ * then leaves for `next`.
+ */
+async function signUp(page: Page, phone: string, fullName: string): Promise<string> {
+  const username = `u${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+  await page.getByLabel('Số điện thoại').fill(phone);
+  await page.getByRole('button', { name: 'Tạo tài khoản' }).click();
+  await page.getByRole('button', { name: 'Điền mã' }).click();
+  await expect(page.getByRole('heading', { name: 'Thông tin tài khoản' })).toBeVisible();
+  await page.locator('#acc-username').fill(username);
+  await page.locator('#acc-password').fill('matkhau123');
+  await page.locator('#acc-confirm').fill('matkhau123');
+  await page.locator('#acc-full-name').fill(fullName);
+  await page.getByRole('button', { name: 'Lưu và tiếp tục' }).click();
+  return username;
+}
 
 test.describe.configure({ mode: 'serial' });
 
@@ -31,6 +49,7 @@ test('buy flow: OTP login → events → event → Mua vé → waiting room → 
   const phone = `09${String(Math.floor(Math.random() * 1e8)).padStart(8, '0')}`;
   await page.goto('/login?next=%2Fevents');
   await expect(page.getByRole('heading', { name: 'Đăng nhập' })).toBeVisible();
+  await page.getByRole('tab', { name: 'Số điện thoại' }).click();
   await page.getByLabel('Email hoặc số điện thoại').fill(phone);
   await page.getByRole('button', { name: 'Gửi mã' }).click();
   await expect(page.getByRole('heading', { name: 'Nhập mã xác thực' })).toBeVisible();
@@ -42,10 +61,10 @@ test('buy flow: OTP login → events → event → Mua vé → waiting room → 
   expect(otp.code).toMatch(/^\d{6}$/);
   // pasted with a space, as SMS apps format it: non-digits are dropped, then 6 digits submit by themselves
   await code.fill(`${otp.code.slice(0, 3)} ${otp.code.slice(3)}`);
-  // a new account has no name yet: the profile step comes before `next`
+  // a new account has no username / password yet: the one-time setup page comes before `next` ("Để sau" skips it)
+  await page.waitForURL((u) => u.pathname === '/account' && u.searchParams.get('setup') === '1');
   await expect(page.getByRole('heading', { name: 'Hoàn tất tài khoản' })).toBeVisible();
-  await page.locator('#profile-name').fill('Người Mua Thử');
-  await page.getByRole('button', { name: 'Lưu và tiếp tục' }).click();
+  await page.getByRole('button', { name: 'Để sau' }).click();
 
   // 2. events on sale: the 2 seeded (plus any an earlier e2e run published on this stack)
   await page.waitForURL((u) => u.pathname === '/events');
@@ -122,7 +141,7 @@ test('signed out: /checkout/{slug} → /login?next=; / → /events; unknown even
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Không tìm thấy sự kiện');
 });
 
-test('signed out: "Mua vé" asks to sign in; signup (name + phone, dev OTP shown on the page) → checkout', async ({ page }) => {
+test('signed out: "Mua vé" asks to sign in; signup (phone, dev OTP shown on the page, account form) → checkout', async ({ page }) => {
   await endLiveSessions(); // no waiting room: the waiting page passes straight through to checkout
   await page.goto('/events/dem-nhac-mua-ha');
   const buy = page.getByRole('link', { name: 'Đăng nhập để mua vé' });
@@ -137,12 +156,8 @@ test('signed out: "Mua vé" asks to sign in; signup (name + phone, dev OTP shown
   await page.waitForURL((u) => u.pathname === '/signup' && u.searchParams.get('next') === '/waiting?return=/checkout/dem-nhac-mua-ha&event=01900000-0000-7000-8000-000000000011');
   await expect(page.getByRole('heading', { name: 'Tạo tài khoản' })).toBeVisible();
 
-  // the form checks name and phone before asking for a code
+  // the form takes a Vietnamese phone number only
   const phone = `09${String(Math.floor(Math.random() * 1e8)).padStart(8, '0')}`;
-  await page.getByLabel('Số điện thoại').fill(phone);
-  await page.getByRole('button', { name: 'Tạo tài khoản' }).click();
-  await expect(page.locator('#dest-error')).toHaveText('Họ tên cần từ 2 đến 100 ký tự.');
-  await page.locator('#full-name').fill('  Trần   Thị Bình ');
   await page.getByLabel('Số điện thoại').fill('binh@example.com');
   await page.getByRole('button', { name: 'Tạo tài khoản' }).click();
   await expect(page.locator('#dest-error')).toHaveText('Vui lòng nhập số điện thoại Việt Nam hợp lệ.');
@@ -155,6 +170,16 @@ test('signed out: "Mua vé" asks to sign in; signup (name + phone, dev OTP shown
   await expect(page.locator('#dev-otp')).toHaveText(new RegExp(`mã OTP của bạn là ${otp.code}`));
   await page.getByRole('button', { name: 'Điền mã' }).click();
 
+  // then the "Thông tin tài khoản" form: its rules are checked before anything is sent
+  await expect(page.getByRole('heading', { name: 'Thông tin tài khoản' })).toBeVisible();
+  await page.getByRole('button', { name: 'Lưu và tiếp tục' }).click();
+  await expect(page.locator('#acc-full-name-error')).toHaveText('Họ tên cần từ 2 đến 100 ký tự.');
+  await page.locator('#acc-username').fill(`b${randomUUID().replace(/-/g, '').slice(0, 12)}`);
+  await page.locator('#acc-password').fill('matkhau123');
+  await page.locator('#acc-confirm').fill('matkhau123');
+  await page.locator('#acc-full-name').fill('  Trần   Thị Bình ');
+  await page.getByRole('button', { name: 'Lưu và tiếp tục' }).click();
+
   // signed in with the name stored, then on to checkout (no waiting room open)
   await page.waitForURL('**/checkout/dem-nhac-mua-ha', { timeout: 60_000 });
   const me = await page.evaluate(async () => {
@@ -163,6 +188,7 @@ test('signed out: "Mua vé" asks to sign in; signup (name + phone, dev OTP shown
   });
   expect(me.fullName).toBe('Trần Thị Bình');
   expect(me.phoneVerified).toBe(true);
+  expect(me.profileComplete).toBe(true);
 });
 
 test('time to buy: the admission lapses on the checkout → back to the waiting room with a note, a new number', async ({ page }) => {
@@ -179,10 +205,7 @@ test('time to buy: the admission lapses on the checkout → back to the waiting 
   // signed up (dev OTP on the page), then "Mua vé" → queue → admitted → checkout
   const phone = `09${String(Math.floor(Math.random() * 1e8)).padStart(8, '0')}`;
   await page.goto('/signup?next=%2Fwaiting%3Freturn%3D%2Fcheckout%2Fdem-nhac-mua-ha');
-  await page.locator('#full-name').fill('Khách Hết Giờ');
-  await page.getByLabel('Số điện thoại').fill(phone);
-  await page.getByRole('button', { name: 'Tạo tài khoản' }).click();
-  await page.getByRole('button', { name: 'Điền mã' }).click();
+  await signUp(page, phone, 'Khách Hết Giờ');
   await page.waitForURL((u) => u.pathname === '/waiting');
   const inCheckout = (u: URL) => u.pathname === '/checkout/dem-nhac-mua-ha';
   await joinIfAsked(page);
@@ -217,10 +240,7 @@ test('waiting room keeps the sign-in: a new tab (cookie only) or a lapsed token 
   await waitForEdgeState('PREQUEUE', s.epoch);
   const phone = `09${String(Math.floor(Math.random() * 1e8)).padStart(8, '0')}`;
   await page.goto('/signup?next=%2Fevents');
-  await page.locator('#full-name').fill('Khách Chờ Lâu');
-  await page.getByLabel('Số điện thoại').fill(phone);
-  await page.getByRole('button', { name: 'Tạo tài khoản' }).click();
-  await page.getByRole('button', { name: 'Điền mã' }).click();
+  await signUp(page, phone, 'Khách Chờ Lâu');
   await page.waitForURL((u) => u.pathname === '/events');
 
   // a new tab has the dt_rt cookie but no access token in its sessionStorage

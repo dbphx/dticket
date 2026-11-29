@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f1513">
+  <meta name="robots" content="noindex">
+  <title>Tài khoản — DTicket</title>
+  <link rel="stylesheet" href="/src/style.css">
+</head>
+<body data-step="checking">
+<div class="wrap">
+  <header class="top"><a class="logo" href="/events">D<b>Ticket</b></a><nav class="nav" id="nav" aria-label="DTicket"></nav></header>
+  <main class="card account-page" aria-labelledby="title">
+    <h1 id="title">Tài khoản</h1>
+    <p class="lead" id="lead" hidden></p>
+    <p class="muted" id="checking">Đang tải…</p>
+    <p class="error" id="load-error" role="alert" hidden></p>
+
+    <div id="setup" hidden></div>
+
+    <section id="details" class="account-section" aria-labelledby="details-title" hidden>
+      <h2 id="details-title">Thông tin cá nhân</h2>
+      <form id="details-form" novalidate></form>
+    </section>
+
+    <section id="password" class="account-section" aria-labelledby="password-title" hidden>
+      <h2 id="password-title">Mật khẩu</h2>
+      <p class="note" id="reset-note" hidden></p>
+      <form id="password-form" novalidate></form>
+    </section>
+
+    <p class="muted" id="back-row" hidden><a id="back" href="/events">Quay lại</a></p>
+  </main>
+</div>
+<script type="module" src="/src/account-page.ts"></script>
+</body>
+</html>

@@ -371,3 +371,28 @@ select { font: inherit; padding: 10px 12px; border-radius: 12px; border: 1px sol
   box-shadow: 0 20px 50px -20px rgba(10, 30, 22, .5); }
 .leave-box p { margin: 0; line-height: 1.5; }
 .leave-box .actions { justify-content: flex-end; }
+
+/* sign-in tabs (login.ts): "Tên đăng nhập" / "Số điện thoại" */
+.tabs { display: flex; gap: 4px; padding: 4px; border-radius: 14px; background: var(--accent-soft); margin-bottom: 18px; }
+.tabs [role="tab"] { flex: 1 1 0; padding: 10px 12px; border-radius: 10px; background: transparent; color: var(--muted); font-size: .95rem; }
+.tabs [role="tab"][aria-selected="true"] { background: var(--card); color: var(--fg); box-shadow: 0 1px 2px color-mix(in srgb, var(--fg) 18%, transparent); }
+.tabs [role="tab"]:hover { color: var(--fg); }
+.switch { margin-top: 16px; }
+
+/* password, date and select inputs: as the text inputs */
+input[type="password"], input[type="date"], select {
+  font: inherit; font-size: 1.05rem; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--line);
+  background: var(--card); color: var(--fg); width: 100%; min-width: 0;
+}
+input[readonly] { background: var(--accent-soft); color: var(--muted); }
+select:focus-visible { outline: 3px solid var(--focus); outline-offset: 1px; border-color: transparent; }
+select[aria-invalid="true"] { border-color: var(--danger); }
+.pw { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.pw input { width: 100%; }
+.pw-toggle { font-size: .85rem; }
+.field-error { font-size: .88rem; }
+
+/* account page */
+.account-page .account-section { display: flex; flex-direction: column; gap: 14px; margin-top: 26px; padding-top: 22px; border-top: 1px solid var(--line); }
+.account-page #setup { margin-top: 18px; }
+.account-page #back-row { margin-top: 22px; }

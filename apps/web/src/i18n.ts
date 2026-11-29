@@ -5,7 +5,7 @@ type D = Record<string, unknown>;
 
 export interface Strings {
   lang: 'vi' | 'en';
-  nav: { events: string; login: string; signup: string; logout: string; account: string; signedInAs: (name: string) => string };
+  nav: { events: string; login: string; signup: string; logout: string; account: string; finishAccount: string; signedInAs: (name: string) => string };
   login: {
     title: string;
     lead: string;
@@ -28,23 +28,29 @@ export interface Strings {
     boardSent: string;
     signupTitle: string;
     signupLead: string;
-    fullName: string;
-    fullNameHint: string;
     phone: string;
     phoneHint: string;
     signupSend: string;
     phoneRequired: string;
-    nameInvalid: string;
     toSignup: string;
     toLogin: string;
-    profileTitle: string;
-    profileLead: string;
-    profileSave: string;
-    saving: string;
     existingAccount: string;
     devCode: (code: string) => string;
     devFill: string;
+    tabsLabel: string;
+    tabUsername: string;
+    tabPhone: string;
+    username: string;
+    password: string;
+    showPassword: string;
+    hidePassword: string;
+    signIn: string;
+    signingIn: string;
+    forgot: string;
+    resetNote: string;
+    credentialsRequired: string;
   };
+  account: AccountStrings;
   events: {
     title: string;
     lead: string;
@@ -175,6 +181,51 @@ export interface Strings {
   generic: (ref: string) => string;
 }
 
+export type AccountProblem =
+  | 'usernameRule' | 'usernameTaken' | 'passwordRequired' | 'passwordLength' | 'passwordWeak' | 'passwordIdentity'
+  | 'passwordChars' | 'confirmMismatch' | 'nameInvalid' | 'emailInvalid' | 'dobInvalid' | 'dobAge' | 'genderInvalid'
+  | 'currentRequired' | 'currentWrong' | 'invalid';
+
+export interface AccountStrings {
+  pageTitle: string;
+  formTitle: string;
+  formLead: string;
+  setupTitle: string;
+  setupLead: string;
+  username: string;
+  usernameHint: string;
+  password: string;
+  passwordHint: string;
+  confirm: string;
+  fullName: string;
+  fullNameHint: string;
+  email: string;
+  emailHint: string;
+  dob: string;
+  gender: string;
+  genders: Record<'' | 'male' | 'female' | 'other' | 'undisclosed', string>;
+  save: string;
+  saving: string;
+  later: string;
+  back: string;
+  fixFields: string;
+  alreadySet: string;
+  problems: Record<AccountProblem, string>;
+  personalTitle: string;
+  phone: string;
+  saveProfile: string;
+  profileSaved: string;
+  passwordTitle: string;
+  current: string;
+  currentOptional: string;
+  newPassword: string;
+  confirmNew: string;
+  changePassword: string;
+  passwordChanged: string;
+  resetNote: string;
+  loadFailed: string;
+}
+
 function waitVi(s: number): string {
   return s >= 120 ? `${Math.ceil(s / 60)} phút` : `${s} giây`;
 }
@@ -196,10 +247,10 @@ const queueEn = () => 'This event is busy: please go through the waiting room.';
 
 export const VI: Strings = {
   lang: 'vi',
-  nav: { events: 'Sự kiện', login: 'Đăng nhập', signup: 'Đăng ký', logout: 'Đăng xuất', account: 'Tài khoản', signedInAs: (n) => `Đã đăng nhập: ${n}` },
+  nav: { events: 'Sự kiện', login: 'Đăng nhập', signup: 'Đăng ký', logout: 'Đăng xuất', account: 'Tài khoản', finishAccount: 'Hoàn tất tài khoản', signedInAs: (n) => `Đã đăng nhập: ${n}` },
   login: {
     title: 'Đăng nhập',
-    lead: 'Nhận mã một lần qua email hoặc tin nhắn. Không cần mật khẩu.',
+    lead: 'Đăng nhập bằng tên đăng nhập và mật khẩu, hoặc bằng mã gửi tới số điện thoại.',
     destination: 'Email hoặc số điện thoại',
     destinationHint: 'Số điện thoại Việt Nam, ví dụ 0912 345 678',
     send: 'Gửi mã',
@@ -218,23 +269,84 @@ export const VI: Strings = {
     boardWaiting: 'CHỜ MÃ',
     boardSent: 'ĐÃ GỬI',
     signupTitle: 'Tạo tài khoản',
-    signupLead: 'Nhập họ tên và số điện thoại. Bạn sẽ nhận mã xác thực qua tin nhắn, không cần mật khẩu.',
-    fullName: 'Họ và tên',
-    fullNameHint: 'Tên in trên vé, ví dụ Nguyễn Văn An',
+    signupLead: 'Nhập số điện thoại để nhận mã xác thực qua tin nhắn, rồi đặt tên đăng nhập và mật khẩu.',
     phone: 'Số điện thoại',
     phoneHint: 'Số điện thoại Việt Nam, ví dụ 0912 345 678',
     signupSend: 'Tạo tài khoản',
     phoneRequired: 'Vui lòng nhập số điện thoại Việt Nam hợp lệ.',
-    nameInvalid: 'Họ tên cần từ 2 đến 100 ký tự.',
     toSignup: 'Chưa có tài khoản? Đăng ký',
     toLogin: 'Đã có tài khoản? Đăng nhập',
-    profileTitle: 'Hoàn tất tài khoản',
-    profileLead: 'Cho chúng tôi biết họ tên của bạn để in trên vé.',
-    profileSave: 'Lưu và tiếp tục',
-    saving: 'Đang lưu…',
-    existingAccount: 'Số điện thoại này đã có tài khoản, bạn đã được đăng nhập.',
+    existingAccount: 'Số điện thoại này đã có tài khoản — bạn đã được đăng nhập.',
     devCode: (c) => `Môi trường test: mã OTP của bạn là ${c}`,
     devFill: 'Điền mã',
+    tabsLabel: 'Cách đăng nhập',
+    tabUsername: 'Tên đăng nhập',
+    tabPhone: 'Số điện thoại',
+    username: 'Tên đăng nhập',
+    password: 'Mật khẩu',
+    showPassword: 'Hiện mật khẩu',
+    hidePassword: 'Ẩn mật khẩu',
+    signIn: 'Đăng nhập',
+    signingIn: 'Đang đăng nhập…',
+    forgot: 'Quên mật khẩu? Đăng nhập bằng số điện thoại',
+    resetNote: 'Đăng nhập bằng mã gửi tới số điện thoại của bạn, rồi đặt mật khẩu mới.',
+    credentialsRequired: 'Vui lòng nhập tên đăng nhập và mật khẩu.',
+  },
+  account: {
+    pageTitle: 'Tài khoản',
+    formTitle: 'Thông tin tài khoản',
+    formLead: 'Đặt tên đăng nhập và mật khẩu cho lần sau, và cho chúng tôi biết họ tên in trên vé.',
+    setupTitle: 'Hoàn tất tài khoản',
+    setupLead: 'Tài khoản của bạn chưa có tên đăng nhập và mật khẩu. Điền một lần, lần sau bạn có thể đăng nhập bằng tên đăng nhập.',
+    username: 'Tên đăng nhập',
+    usernameHint: 'Từ 3 đến 30 ký tự: chữ thường không dấu, số, dấu chấm hoặc gạch dưới, bắt đầu bằng chữ. Không đổi được sau này.',
+    password: 'Mật khẩu',
+    passwordHint: 'Từ 8 đến 72 ký tự, có ít nhất một chữ cái và một chữ số.',
+    confirm: 'Nhập lại mật khẩu',
+    fullName: 'Họ và tên',
+    fullNameHint: 'Tên in trên vé, ví dụ Nguyễn Văn An',
+    email: 'Email (không bắt buộc)',
+    emailHint: 'Để nhận vé và thông báo về đơn hàng.',
+    dob: 'Ngày sinh (không bắt buộc)',
+    gender: 'Giới tính (không bắt buộc)',
+    genders: { '': 'Không chọn', male: 'Nam', female: 'Nữ', other: 'Khác', undisclosed: 'Không muốn nói' },
+    save: 'Lưu và tiếp tục',
+    saving: 'Đang lưu…',
+    later: 'Để sau',
+    back: 'Quay lại',
+    fixFields: 'Vui lòng kiểm tra các ô được đánh dấu.',
+    alreadySet: 'Tài khoản này đã được hoàn tất trước đó.',
+    problems: {
+      usernameRule: 'Tên đăng nhập cần 3–30 ký tự: bắt đầu bằng chữ cái, sau đó là chữ thường không dấu, số, dấu chấm hoặc gạch dưới.',
+      usernameTaken: 'Tên đăng nhập này đã có người dùng. Hãy chọn tên khác.',
+      passwordRequired: 'Vui lòng nhập mật khẩu.',
+      passwordLength: 'Mật khẩu cần từ 8 đến 72 ký tự.',
+      passwordWeak: 'Mật khẩu cần có ít nhất một chữ cái và một chữ số.',
+      passwordIdentity: 'Mật khẩu không được trùng tên đăng nhập hoặc số điện thoại.',
+      passwordChars: 'Mật khẩu có ký tự không hợp lệ.',
+      confirmMismatch: 'Mật khẩu nhập lại không khớp.',
+      nameInvalid: 'Họ tên cần từ 2 đến 100 ký tự.',
+      emailInvalid: 'Email không hợp lệ.',
+      dobInvalid: 'Ngày sinh không hợp lệ.',
+      dobAge: 'Tuổi cần từ 13 đến 120.',
+      genderInvalid: 'Giới tính không hợp lệ.',
+      currentRequired: 'Vui lòng nhập mật khẩu hiện tại.',
+      currentWrong: 'Mật khẩu hiện tại không đúng.',
+      invalid: 'Giá trị không hợp lệ.',
+    },
+    personalTitle: 'Thông tin cá nhân',
+    phone: 'Số điện thoại',
+    saveProfile: 'Lưu thay đổi',
+    profileSaved: 'Đã lưu thông tin.',
+    passwordTitle: 'Mật khẩu',
+    current: 'Mật khẩu hiện tại',
+    currentOptional: 'Mật khẩu hiện tại (không bắt buộc)',
+    newPassword: 'Mật khẩu mới',
+    confirmNew: 'Nhập lại mật khẩu mới',
+    changePassword: 'Đổi mật khẩu',
+    passwordChanged: 'Đã đổi mật khẩu. Các thiết bị khác đã được đăng xuất.',
+    resetNote: 'Đặt mật khẩu mới (không cần mật khẩu cũ trong 15 phút)',
+    loadFailed: 'Không tải được thông tin tài khoản.',
   },
   events: {
     title: 'Sự kiện đang mở bán',
@@ -375,6 +487,10 @@ export const VI: Strings = {
     EVENT_NOT_FOUND: () => 'Không tìm thấy sự kiện.',
     REFRESH_INVALID: () => 'Phiên đăng nhập đã hết. Vui lòng đăng nhập lại.',
     UNAUTHENTICATED: () => 'Vui lòng đăng nhập lại.',
+    INVALID_CREDENTIALS: () => 'Tên đăng nhập hoặc mật khẩu không đúng.',
+    USERNAME_TAKEN: () => 'Tên đăng nhập này đã có người dùng. Hãy chọn tên khác.',
+    ACCOUNT_ALREADY_SET: () => 'Tài khoản này đã được hoàn tất trước đó.',
+    SERVICE_UNAVAILABLE: () => 'Hệ thống đang bận. Vui lòng thử lại sau ít phút.',
   },
   network: 'Mất kết nối. Kiểm tra mạng rồi thử lại.',
   canRetry: 'Bạn có thể thử lại.',
@@ -383,10 +499,10 @@ export const VI: Strings = {
 
 export const EN: Strings = {
   lang: 'en',
-  nav: { events: 'Events', login: 'Sign in', signup: 'Sign up', logout: 'Sign out', account: 'Account', signedInAs: (n) => `Signed in as ${n}` },
+  nav: { events: 'Events', login: 'Sign in', signup: 'Sign up', logout: 'Sign out', account: 'Account', finishAccount: 'Finish your account', signedInAs: (n) => `Signed in as ${n}` },
   login: {
     title: 'Sign in',
-    lead: 'Get a one-time code by email or text message. No password.',
+    lead: 'Sign in with your username and password, or with a code sent to your phone.',
     destination: 'Email or phone number',
     destinationHint: 'Vietnamese mobile number, e.g. 0912 345 678',
     send: 'Send code',
@@ -405,23 +521,84 @@ export const EN: Strings = {
     boardWaiting: 'NO CODE',
     boardSent: 'SENT',
     signupTitle: 'Create an account',
-    signupLead: 'Enter your name and phone number. We text you a code, no password needed.',
-    fullName: 'Full name',
-    fullNameHint: 'The name printed on your tickets',
+    signupLead: 'Enter your phone number to get a code by text message, then choose a username and password.',
     phone: 'Phone number',
     phoneHint: 'Vietnamese mobile number, e.g. 0912 345 678',
     signupSend: 'Create account',
     phoneRequired: 'Please enter a valid Vietnamese phone number.',
-    nameInvalid: 'Your name must be 2 to 100 characters.',
     toSignup: 'No account yet? Sign up',
     toLogin: 'Already have an account? Sign in',
-    profileTitle: 'Finish your account',
-    profileLead: 'Tell us your name to print on your tickets.',
-    profileSave: 'Save and continue',
-    saving: 'Saving…',
     existingAccount: 'This phone number already has an account. You are signed in.',
     devCode: (c) => `Test environment: your code is ${c}`,
     devFill: 'Fill in code',
+    tabsLabel: 'How to sign in',
+    tabUsername: 'Username',
+    tabPhone: 'Phone number',
+    username: 'Username',
+    password: 'Password',
+    showPassword: 'Show password',
+    hidePassword: 'Hide password',
+    signIn: 'Sign in',
+    signingIn: 'Signing in…',
+    forgot: 'Forgot your password? Sign in with your phone',
+    resetNote: 'Sign in with a code sent to your phone, then set a new password.',
+    credentialsRequired: 'Please enter your username and password.',
+  },
+  account: {
+    pageTitle: 'Account',
+    formTitle: 'Account details',
+    formLead: 'Choose a username and password for next time, and tell us the name to print on your tickets.',
+    setupTitle: 'Finish your account',
+    setupLead: 'Your account has no username and password yet. Fill this in once; next time you can sign in with your username.',
+    username: 'Username',
+    usernameHint: '3 to 30 characters: lower-case letters, digits, dots or underscores, starting with a letter. It cannot be changed later.',
+    password: 'Password',
+    passwordHint: '8 to 72 characters, with at least one letter and one digit.',
+    confirm: 'Repeat the password',
+    fullName: 'Full name',
+    fullNameHint: 'The name printed on your tickets',
+    email: 'Email (optional)',
+    emailHint: 'For your tickets and order updates.',
+    dob: 'Date of birth (optional)',
+    gender: 'Gender (optional)',
+    genders: { '': 'Not set', male: 'Male', female: 'Female', other: 'Other', undisclosed: 'Prefer not to say' },
+    save: 'Save and continue',
+    saving: 'Saving…',
+    later: 'Later',
+    back: 'Back',
+    fixFields: 'Please check the highlighted fields.',
+    alreadySet: 'This account was already completed.',
+    problems: {
+      usernameRule: 'Usernames are 3–30 characters: a letter first, then lower-case letters, digits, dots or underscores.',
+      usernameTaken: 'This username is taken. Please choose another.',
+      passwordRequired: 'Please enter a password.',
+      passwordLength: 'Passwords are 8 to 72 characters.',
+      passwordWeak: 'Use at least one letter and one digit.',
+      passwordIdentity: 'The password must not be your username or phone number.',
+      passwordChars: 'The password contains characters that are not allowed.',
+      confirmMismatch: 'The passwords do not match.',
+      nameInvalid: 'Your name must be 2 to 100 characters.',
+      emailInvalid: 'Invalid email address.',
+      dobInvalid: 'Invalid date of birth.',
+      dobAge: 'Your age must be between 13 and 120.',
+      genderInvalid: 'Invalid gender.',
+      currentRequired: 'Please enter your current password.',
+      currentWrong: 'The current password is wrong.',
+      invalid: 'Invalid value.',
+    },
+    personalTitle: 'Personal details',
+    phone: 'Phone number',
+    saveProfile: 'Save changes',
+    profileSaved: 'Saved.',
+    passwordTitle: 'Password',
+    current: 'Current password',
+    currentOptional: 'Current password (optional)',
+    newPassword: 'New password',
+    confirmNew: 'Repeat the new password',
+    changePassword: 'Change password',
+    passwordChanged: 'Password changed. Your other devices were signed out.',
+    resetNote: 'Set a new password (no old password needed for 15 minutes)',
+    loadFailed: 'Could not load your account.',
   },
   events: {
     title: 'Events on sale',
@@ -563,6 +740,10 @@ export const EN: Strings = {
     EVENT_NOT_FOUND: () => 'Event not found.',
     REFRESH_INVALID: () => 'Your session has ended. Please sign in again.',
     UNAUTHENTICATED: () => 'Please sign in again.',
+    INVALID_CREDENTIALS: () => 'Wrong username or password.',
+    USERNAME_TAKEN: () => 'This username is taken. Please choose another.',
+    ACCOUNT_ALREADY_SET: () => 'This account was already completed.',
+    SERVICE_UNAVAILABLE: () => 'We are busy right now. Please try again in a few minutes.',
   },
   network: 'Connection lost. Check your network and try again.',
   canRetry: 'You can try again now.',

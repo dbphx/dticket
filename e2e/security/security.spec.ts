@@ -873,16 +873,28 @@ test('SEC-18a open redirect: /login?next= and /waiting?return= stay on-site', as
   const phone = freshPhone();
   await clearDestinationLimits(phone);
   await page.goto(`/login?next=${encodeURIComponent('//evil.com')}`);
+  await page.getByRole('tab', { name: 'Số điện thoại' }).click();
   await page.getByLabel('Email hoặc số điện thoại').fill(phone);
   await page.getByRole('button', { name: 'Gửi mã' }).click();
   await expect(page.getByRole('heading', { name: 'Nhập mã xác thực' })).toBeVisible();
   await page.locator('#code').fill((await lastCode(phone)).code);
-  // a new account: the profile step first, then `next`
+  // a new account: the one-time setup page first (its next is the safe one too), filled in, then `next`
+  await page.waitForURL((u) => u.pathname === '/account', { timeout: 15_000 });
+  expect(new URL(page.url()).searchParams.get('next')).toBe('/events');
   await expect(page.getByRole('heading', { name: 'Hoàn tất tài khoản' })).toBeVisible();
-  await page.locator('#profile-name').fill('Sec Tester');
+  await page.locator('#acc-username').fill(`sec${randomUUID().replace(/-/g, '').slice(0, 12)}`);
+  await page.locator('#acc-password').fill('matkhau123');
+  await page.locator('#acc-confirm').fill('matkhau123');
+  await page.locator('#acc-full-name').fill('Sec Tester');
   await page.getByRole('button', { name: 'Lưu và tiếp tục' }).click();
-  await page.waitForURL((u) => u.pathname !== '/login', { timeout: 15_000 });
+  await page.waitForURL((u) => u.pathname !== '/account', { timeout: 15_000 });
   expect(page.url()).toBe(`${SITE_ORIGIN}/events`);
+  // the setup page's own next is judged the same way (a complete account leaves for it at once)
+  for (const next of EVIL) {
+    await page.goto(`/account?setup=1&next=${encodeURIComponent(next)}`);
+    await page.waitForURL((u) => u.pathname !== '/account', { timeout: 15_000 });
+    expect(new URL(page.url()).origin, `/account next=${next} → ${page.url()}`).toBe(SITE_ORIGIN);
+  }
   // signed in now (dt_rt): /login and /signup refresh and leave for `next` at once
   for (const form of ['/login', '/signup']) {
     for (const next of EVIL) {

@@ -17,24 +17,49 @@
       <div class="board"><span class="lbl" id="board-lbl">Trạng thái</span><span class="num led" id="board">CHỜ MÃ</span></div>
     </div>
     <h1 id="title">Đăng nhập</h1>
-    <p class="lead" id="lead">Nhận mã một lần qua email hoặc tin nhắn. Không cần mật khẩu.</p>
+    <p class="lead" id="lead">Đăng nhập bằng tên đăng nhập và mật khẩu, hoặc bằng mã gửi tới số điện thoại.</p>
     <p class="muted" id="checking">Đang kiểm tra phiên đăng nhập…</p>
 
-    <form id="dest-form" novalidate hidden>
-      <div class="field" id="name-field" hidden>
-        <label for="full-name" id="full-name-lbl">Họ và tên</label>
-        <input type="text" id="full-name" name="name" autocomplete="name" maxlength="100" aria-describedby="full-name-hint dest-error">
-        <span class="hint" id="full-name-hint">Tên in trên vé</span>
+    <div id="signin" hidden>
+      <div class="tabs" role="tablist" id="tabs" aria-label="Cách đăng nhập">
+        <button type="button" role="tab" id="tab-username" data-tab="username" aria-controls="panel-username" aria-selected="true">Tên đăng nhập</button>
+        <button type="button" role="tab" id="tab-phone" data-tab="phone" aria-controls="panel-phone" aria-selected="false" tabindex="-1">Số điện thoại</button>
       </div>
-      <div class="field">
-        <label for="destination" id="destination-lbl">Email hoặc số điện thoại</label>
-        <input type="text" id="destination" name="destination" autocomplete="username" autocapitalize="off" spellcheck="false" required aria-describedby="destination-hint dest-error">
-        <span class="hint" id="destination-hint">Số điện thoại Việt Nam, ví dụ 0912 345 678</span>
+
+      <div role="tabpanel" id="panel-username" aria-labelledby="tab-username">
+        <form id="pw-form" novalidate>
+          <div class="field">
+            <label for="username" id="username-lbl">Tên đăng nhập</label>
+            <input type="text" id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="64" required aria-describedby="pw-error">
+          </div>
+          <div class="field">
+            <label for="password" id="password-lbl">Mật khẩu</label>
+            <div class="pw">
+              <input type="password" id="password" name="password" autocomplete="current-password" maxlength="256" required aria-describedby="pw-error">
+              <button type="button" class="linkish pw-toggle" id="password-toggle">Hiện mật khẩu</button>
+            </div>
+          </div>
+          <p class="error" id="pw-error" role="alert" hidden></p>
+          <div class="actions"><button type="submit" class="primary" id="pw-submit">Đăng nhập</button></div>
+          <p class="muted"><button type="button" class="linkish" id="forgot">Quên mật khẩu? Đăng nhập bằng số điện thoại</button></p>
+        </form>
       </div>
-      <p class="error" id="dest-error" role="alert" hidden></p>
-      <div class="actions"><button type="submit" class="primary" id="send">Gửi mã</button></div>
-      <p class="muted"><a id="switch" href="/signup">Chưa có tài khoản? Đăng ký</a></p>
-    </form>
+
+      <div role="tabpanel" id="panel-phone" aria-labelledby="tab-phone" hidden>
+        <form id="dest-form" novalidate>
+          <p class="note" id="reset-note" hidden></p>
+          <div class="field">
+            <label for="destination" id="destination-lbl">Email hoặc số điện thoại</label>
+            <input type="text" id="destination" name="destination" autocomplete="tel" autocapitalize="off" spellcheck="false" required aria-describedby="destination-hint dest-error">
+            <span class="hint" id="destination-hint">Số điện thoại Việt Nam, ví dụ 0912 345 678</span>
+          </div>
+          <p class="error" id="dest-error" role="alert" hidden></p>
+          <div class="actions"><button type="submit" class="primary" id="send">Gửi mã</button></div>
+        </form>
+      </div>
+
+      <p class="muted switch"><a id="switch" href="/signup">Chưa có tài khoản? Đăng ký</a></p>
+    </div>
 
     <div class="dev-otp" id="dev-otp" role="alert" hidden>
       <span id="dev-otp-text"></span>
@@ -53,14 +78,9 @@
         <button type="button" class="linkish" id="change">Đổi email/số điện thoại</button>
       </div>
     </form>
-    <form id="profile-form" novalidate hidden>
-      <div class="field">
-        <label for="profile-name" id="profile-name-lbl">Họ và tên</label>
-        <input type="text" id="profile-name" name="name" autocomplete="name" maxlength="100" required aria-describedby="profile-error">
-      </div>
-      <p class="error" id="profile-error" role="alert" hidden></p>
-      <div class="actions"><button type="submit" class="primary" id="profile-save">Lưu và tiếp tục</button></div>
-    </form>
+
+    <div id="account-step" hidden></div>
+    <p class="note" id="done-note" role="status" hidden></p>
     <div id="live" class="sr-only" aria-live="polite" aria-atomic="true"></div>
   </main>
 </div>

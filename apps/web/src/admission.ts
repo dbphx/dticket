@@ -103,6 +103,16 @@ export function readOrder(s: Storage, slug: string): StoredOrder | null {
   }
 }
 
+/** True when this tab remembers an order of any event (a memo is kept while the order awaits payment). */
+export function hasOrderMemo(s: Storage): boolean {
+  try {
+    for (let i = 0; i < s.length; i++) if (s.key(i)?.startsWith(ORDER_PREFIX)) return true;
+  } catch {
+    // storage unavailable: nothing stored either
+  }
+  return false;
+}
+
 /** Logout: nothing of this account's purchase state stays in the tab for the next one. */
 export function clearBuyerState(s: Storage): void {
   sdel(s, ADMISSION_KEY);

@@ -6,8 +6,9 @@ import { chosenLang, langSwitch } from './lang.js';
 import { loginUrl, signupUrl } from './nav.js';
 import { tabStorage } from './storage.js';
 import { accountChip, type Me } from './account.js';
+import { setupUrl } from './setup.js';
 
-export interface Shell { t: Strings; api: Api; storage: Storage; signedIn: Promise<boolean> }
+export interface Shell { t: Strings; api: Api; storage: Storage; signedIn: Promise<boolean>; me: () => Promise<Me | null> }
 
 export function $(id: string): HTMLElement {
   const el = document.getElementById(id);
@@ -27,7 +28,9 @@ export function el<K extends keyof HTMLElementTagNameMap>(tag: K, props: Partial
   return e;
 }
 
-export function shell(page: 'login' | 'events' | 'event' | 'checkout' | 'payment-result', title: string): Shell {
+export type Page = 'login' | 'events' | 'event' | 'checkout' | 'payment-result' | 'account';
+
+export function shell(page: Page, title: string): Shell {
   const lang = chosenLang();
   const t = pickStrings(lang);
   const storage = tabStorage();
@@ -56,9 +59,18 @@ export function shell(page: 'login' | 'events' | 'event' | 'checkout' | 'payment
         clearBuyerState(storage);
         location.assign('/events');
       });
-      nav.append(slot, out);
+      // "Tài khoản": the account page (profile, password)
+      const acct = el('a', { href: '/account', id: 'account-link', text: t.nav.account });
+      if (page === 'account') acct.setAttribute('aria-current', 'page');
+      // an account still without username / password: a quiet reminder (the setup page is never forced on a
+      // buyer who is paying, setup.ts)
+      const finish = el('span', { class: 'finish-slot' });
+      nav.append(finish, slot, acct, out);
       void loadMe().then((m) => {
         if (slot.isConnected) slot.replaceChildren(accountChip(document, m, t.nav.account, t.nav.signedInAs));
+        if (finish.isConnected && m?.profileComplete === false && page !== 'account') {
+          finish.replaceChildren(el('a', { href: setupUrl(location.pathname + location.search), id: 'finish-account', class: 'nav-cta', text: t.nav.finishAccount }));
+        }
       });
     } else {
       const here = location.pathname + location.search;
@@ -75,5 +87,5 @@ export function shell(page: 'login' | 'events' | 'event' | 'checkout' | 'payment
   const signedIn: Promise<boolean> = known
     ? Promise.resolve(!!api.token())
     : api.refresh().then((ok) => { renderNav(ok ? 'in' : 'out'); return ok; }, () => { renderNav('out'); return false; });
-  return { t, api, storage, signedIn };
+  return { t, api, storage, signedIn, me: loadMe };
 }

@@ -1,38 +1,56 @@
-// /login?next= and /signup?next= (spec 04 §1.3, §4.3): destination → 6-digit code (autocomplete
-// one-time-code), resend countdown, then back to `next` (same origin only). /signup also asks the full name
-// and takes a phone number only (checkout needs a verified phone); a signed-in buyer without a name gets
-// the profile step before `next`. A live dt_rt cookie skips the form.
+// /login?next= and /signup?next= (spec 04 §1.3, §4.3; plan "Password login and one-time profile").
+// /login: two tabs, "Tên đăng nhập" (username + password, the default) and "Số điện thoại" (a one-time code; an
+// e-mail still works for older accounts); the last tab is remembered per browser. "Quên mật khẩu" switches to
+// the phone tab and, once signed in, lands on the account page's password section.
+// /signup: phone → code → the "Thông tin tài khoản" form (PUT /v1/me/account) → next; a phone that already has a
+// complete account is simply signed in.
+// After a sign-in, an account without username / password goes once to /account?setup=1 (setup.ts: never on the
+// way to paying). A live dt_rt cookie skips the forms.
+import type { Me } from './account.js';
+import { accountForm, showApiError, wirePasswordToggle } from './account-form.js';
 import { ApiError, type LoginAnswer } from './api.js';
-import { channelOf, cleanFullName, codeDigits, mmss } from './format.js';
+import { channelOf, codeDigits, mmss } from './format.js';
 import { errorMessage } from './i18n.js';
+import { go } from './go.js';
 import { authMode, loginUrl, safeNext, signupUrl } from './nav.js';
+import { afterSignIn } from './setup.js';
 import { $, shell } from './shell.js';
 import { showWithCountdown, stopCountdown } from './retry-countdown.js';
+import { localStore } from './storage.js';
+import { tablist } from './tabs.js';
+
+export const LOGIN_TAB_KEY = 'dt_login_tab';
 
 const mode = authMode(location.pathname);
-const { t, api } = shell('login', mode === 'signup' ? 'Đăng ký' : 'Đăng nhập');
-const next = safeNext(new URLSearchParams(location.search).get('next'), location.origin);
+const { t, api, storage } = shell('login', mode === 'signup' ? 'Đăng ký' : 'Đăng nhập');
+const params = new URLSearchParams(location.search);
+const next = safeNext(params.get('next'), location.origin);
+let reset = mode === 'login' && params.get('reset') === '1';
 const pageTitle = mode === 'signup' ? t.login.signupTitle : t.login.title;
 const pageLead = mode === 'signup' ? t.login.signupLead : t.login.lead;
 document.title = `${pageTitle} — DTicket`;
 
+const signin = $('signin');
+const pwForm = $('pw-form') as HTMLFormElement;
 const destForm = $('dest-form') as HTMLFormElement;
 const codeForm = $('code-form') as HTMLFormElement;
-const profileForm = $('profile-form') as HTMLFormElement;
+const accountStep = $('account-step');
+const userInput = $('username') as HTMLInputElement;
+const passInput = $('password') as HTMLInputElement;
 const destInput = $('destination') as HTMLInputElement;
-const nameInput = $('full-name') as HTMLInputElement;
 const codeInput = $('code') as HTMLInputElement;
-const profileInput = $('profile-name') as HTMLInputElement;
+const pwErr = $('pw-error');
 const destErr = $('dest-error');
 const codeErr = $('code-error');
-const profileErr = $('profile-error');
+const pwSubmit = $('pw-submit') as HTMLButtonElement;
 const send = $('send') as HTMLButtonElement;
 const verify = $('verify') as HTMLButtonElement;
 const resend = $('resend') as HTMLButtonElement;
-const save = $('profile-save') as HTMLButtonElement;
 const devBox = $('dev-otp');
 const board = $('board');
 const live = $('live');
+const doneNote = $('done-note');
+const resetNote = $('reset-note');
 
 // static copy
 $('title').textContent = pageTitle;
@@ -41,56 +59,162 @@ $('checking').textContent = t.login.checking;
 $('stub-lbl').textContent = t.login.stubLabel;
 $('board-lbl').textContent = t.login.boardLabel;
 board.textContent = t.login.boardWaiting;
+$('tabs').setAttribute('aria-label', t.login.tabsLabel);
+$('tab-username').textContent = t.login.tabUsername;
+$('tab-phone').textContent = t.login.tabPhone;
+$('username-lbl').textContent = t.login.username;
+$('password-lbl').textContent = t.login.password;
+pwSubmit.textContent = t.login.signIn;
+$('forgot').textContent = t.login.forgot;
+resetNote.textContent = t.login.resetNote;
 $('destination-lbl').textContent = mode === 'signup' ? t.login.phone : t.login.destination;
 $('destination-hint').textContent = mode === 'signup' ? t.login.phoneHint : t.login.destinationHint;
-$('full-name-lbl').textContent = t.login.fullName;
-$('full-name-hint').textContent = t.login.fullNameHint;
-$('profile-name-lbl').textContent = t.login.fullName;
 $('dev-otp-fill').textContent = t.login.devFill;
 send.textContent = mode === 'signup' ? t.login.signupSend : t.login.send;
 $('code-lbl').textContent = t.login.code;
 verify.textContent = t.login.verify;
 $('change').textContent = t.login.change;
-save.textContent = t.login.profileSave;
 const sw = $('switch') as HTMLAnchorElement;
 sw.textContent = mode === 'signup' ? t.login.toLogin : t.login.toSignup;
 sw.href = mode === 'signup' ? loginUrl(next) : signupUrl(next);
+wirePasswordToggle($('password-toggle') as HTMLButtonElement, passInput, t);
+
+const tabs = mode === 'signup' ? null : tablist($('tabs'), {
+  storage: localStore(), key: LOGIN_TAB_KEY, fallback: 'username', initial: reset ? 'phone' : null,
+  onChange: () => { showError(pwErr, null); showError(destErr, null); },
+});
 if (mode === 'signup') {
-  $('name-field').hidden = false;
-  nameInput.required = true;
+  // sign-up is phone only: no tabs, the phone form alone (and no tabpanel naming it "Số điện thoại")
+  $('tabs').hidden = true;
+  $('panel-username').hidden = true;
+  const panel = $('panel-phone');
+  panel.hidden = false;
+  panel.removeAttribute('role');
+  panel.removeAttribute('aria-labelledby');
   destInput.setAttribute('inputmode', 'tel');
-  destInput.setAttribute('autocomplete', 'tel');
 }
+resetNote.hidden = !reset;
 
 let challengeId = '';
 let destination = '';
-let fullName: string | null = null; // signup: the name to store once the code is right
 let devCode = '';
 let resendAt = 0;
 let timer: ReturnType<typeof setInterval> | undefined;
 let busy = false;
 
-function showError(box: HTMLElement, input: HTMLInputElement, msg: string | null): void {
+function showError(box: HTMLElement, msg: string | null, ...inputs: HTMLInputElement[]): void {
   stopCountdown(box);
   box.textContent = msg ?? '';
   box.hidden = !msg;
-  if (msg) input.setAttribute('aria-invalid', 'true');
-  else input.removeAttribute('aria-invalid');
+  for (const i of inputs) {
+    if (msg) i.setAttribute('aria-invalid', 'true');
+    else i.removeAttribute('aria-invalid');
+  }
 }
 
-function step(s: 'destination' | 'code' | 'profile'): void {
+type Step = 'signin' | 'code' | 'account' | 'done';
+
+function step(s: Step): void {
   document.body.dataset.step = s;
   $('checking').hidden = true;
-  destForm.hidden = s !== 'destination';
+  signin.hidden = s !== 'signin';
   codeForm.hidden = s !== 'code';
-  profileForm.hidden = s !== 'profile';
+  accountStep.hidden = s !== 'account';
+  doneNote.hidden = s !== 'done';
   devBox.hidden = s !== 'code' || !devCode;
-  $('title').textContent = s === 'code' ? t.login.codeTitle : s === 'profile' ? t.login.profileTitle : pageTitle;
-  $('lead').textContent = s === 'code' ? t.login.codeLead(destination) : s === 'profile' ? t.login.profileLead : pageLead;
-  board.textContent = s === 'destination' ? t.login.boardWaiting : t.login.boardSent;
-  const focus = s === 'code' ? codeInput : s === 'profile' ? profileInput : mode === 'signup' ? nameInput : destInput;
-  focus.focus();
+  $('title').textContent = s === 'code' ? t.login.codeTitle : s === 'account' ? t.account.formTitle : pageTitle;
+  $('lead').textContent = s === 'code' ? t.login.codeLead(destination) : s === 'account' ? t.account.formLead : pageLead;
+  board.textContent = s === 'signin' ? t.login.boardWaiting : s === 'code' ? t.login.boardSent : 'OK';
+  if (s === 'code') codeInput.focus();
+  else if (s === 'signin') (mode === 'signup' || tabs?.current() === 'phone' ? destInput : userInput).focus();
 }
+
+// --- after a sign-in -------------------------------------------------------------------------------------
+
+async function readMe(): Promise<Me | null> {
+  try {
+    return (await api.call<Me>('GET', '/v1/me', { auth: true })).data;
+  } catch {
+    return null; // unreadable: `next` still works (the checkout reads the profile itself)
+  }
+}
+
+/** /signup after the code (or with a live session): the "Thông tin tài khoản" form, then `next`. */
+function showAccountForm(me: Me | null): void {
+  const f = accountForm(document, {
+    t, api, me, submitLabel: t.account.save,
+    onDone: () => go.replace(next),
+  });
+  accountStep.replaceChildren(f.form);
+  step('account');
+  f.focus();
+}
+
+/** Signed in (a token is stored): where to now. */
+async function afterLogin(): Promise<void> {
+  const me = await readMe();
+  if (mode === 'signup') {
+    if (me?.profileComplete === false) return showAccountForm(me);
+    // this phone already has a complete account: signed in, nothing to fill in
+    doneNote.textContent = t.login.existingAccount;
+    step('done');
+    live.textContent = t.login.existingAccount;
+    setTimeout(() => go.replace(next), 1500);
+    return;
+  }
+  go.replace(afterSignIn({ me, next, storage, now: Date.now(), reset }));
+}
+
+// --- username + password -------------------------------------------------------------------------------
+
+pwForm.addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  if (busy || pwSubmit.disabled) return;
+  const username = userInput.value.trim();
+  const password = passInput.value;
+  if (!username || !password) {
+    showError(pwErr, t.login.credentialsRequired, ...(username ? [] : [userInput]), ...(password ? [] : [passInput]));
+    (username ? passInput : userInput).focus();
+    return;
+  }
+  busy = true;
+  pwSubmit.disabled = true;
+  pwSubmit.textContent = t.login.signingIn;
+  showError(pwErr, null, userInput, passInput);
+  let wait = false;
+  try {
+    const r = await api.call<LoginAnswer>('POST', '/v1/auth/password/login', { body: { username, password } });
+    api.setToken(r.data.accessToken);
+    board.textContent = 'OK';
+    await afterLogin();
+    return;
+  } catch (e) {
+    showError(pwErr, errorMessage(t, e), userInput, passInput);
+    if (e instanceof ApiError && e.code === 'RATE_LIMITED') {
+      // the wait counts down in the message; the button comes back at zero
+      wait = true;
+      showApiError(pwErr, t, e, () => { pwSubmit.disabled = false; });
+    } else if (e instanceof ApiError && e.code === 'INVALID_CREDENTIALS') {
+      passInput.select();
+    }
+  } finally {
+    busy = false;
+    pwSubmit.textContent = t.login.signIn;
+    if (!wait) pwSubmit.disabled = false;
+  }
+});
+
+$('forgot').addEventListener('click', () => {
+  reset = true;
+  resetNote.hidden = false;
+  const u = new URL(location.href);
+  u.searchParams.set('reset', '1');
+  history.replaceState(history.state, '', u.pathname + u.search + u.hash);
+  tabs?.select('phone', { focus: false });
+  destInput.focus();
+});
+
+// --- phone (one-time code) -----------------------------------------------------------------------------
 
 function tick(): void {
   const left = (resendAt - Date.now()) / 1000;
@@ -113,8 +237,8 @@ function startCountdown(seconds: number): void {
 }
 
 /** An api refusal in a box: a message with a wait ("Thử lại sau 12 giây") counts down live to "Bạn có thể thử lại." */
-function showApiError(box: HTMLElement, input: HTMLInputElement, e: unknown): void {
-  showError(box, input, errorMessage(t, e));
+function showOtpError(box: HTMLElement, input: HTMLInputElement, e: unknown): void {
+  showError(box, errorMessage(t, e), input);
   showWithCountdown(box, e, { render: (x) => errorMessage(t, x), doneText: t.canRetry });
 }
 
@@ -127,21 +251,12 @@ function showDevCode(code: string | undefined): void {
 
 async function requestCode(): Promise<boolean> {
   const raw = destInput.value.trim();
-  if (mode === 'signup') {
-    const name = cleanFullName(nameInput.value);
-    if (!name) {
-      showError(destErr, nameInput, t.login.nameInvalid);
-      return false;
-    }
-    nameInput.removeAttribute('aria-invalid');
-    if (!raw || channelOf(raw) !== 'sms') {
-      showError(destErr, destInput, t.login.phoneRequired);
-      return false;
-    }
-    fullName = name;
+  if (mode === 'signup' && (!raw || channelOf(raw) !== 'sms')) {
+    showError(destErr, t.login.phoneRequired, destInput);
+    return false;
   }
   if (!raw) {
-    showError(destErr, destInput, errorMessage(t, new ApiError(400, 'VALIDATION_FAILED')));
+    showError(destErr, errorMessage(t, new ApiError(400, 'VALIDATION_FAILED')), destInput);
     return false;
   }
   const r = await api.call<{ challengeId: string; resendAfter?: number; devCode?: string }>('POST', '/v1/auth/otp/request', {
@@ -160,16 +275,16 @@ destForm.addEventListener('submit', async (ev) => {
   busy = true;
   send.disabled = true;
   send.textContent = t.login.sending;
-  showError(destErr, destInput, null);
+  showError(destErr, null, destInput);
   try {
     if (await requestCode()) {
       codeInput.value = '';
-      showError(codeErr, codeInput, null);
+      showError(codeErr, null, codeInput);
       step('code');
       live.textContent = t.login.codeLead(destination);
     }
   } catch (e) {
-    showApiError(destErr, destInput, e);
+    showOtpError(destErr, destInput, e);
     if (e instanceof ApiError && e.code === 'RATE_LIMITED' && e.retryAfterS) startCountdown(e.retryAfterS);
   } finally {
     busy = false;
@@ -178,54 +293,26 @@ destForm.addEventListener('submit', async (ev) => {
   }
 });
 
-/** PATCH /v1/me with the full name (throws ApiError when it is not stored). */
-async function saveName(name: string): Promise<void> {
-  await api.call('PATCH', '/v1/me', { auth: true, body: { fullName: name } });
-}
-
-/** Signed in: store the signup name, or ask for one, then `next`. */
-async function afterLogin(a: LoginAnswer): Promise<void> {
-  const known = a.customer?.fullName ?? null;
-  if (mode === 'signup' && fullName && !(a.isNewCustomer === false && known)) {
-    try {
-      await saveName(fullName);
-      location.replace(next);
-      return;
-    } catch {
-      profileInput.value = fullName; // could not store it: the profile step retries with the same name
-      step('profile');
-      return;
-    }
-  }
-  if (mode === 'signup' && a.isNewCustomer === false && known) live.textContent = t.login.existingAccount;
-  if (!known) {
-    if (fullName) profileInput.value = fullName;
-    step('profile');
-    return;
-  }
-  location.replace(next);
-}
-
 async function submitCode(): Promise<void> {
   if (busy) return;
   const code = codeDigits(codeInput.value);
   codeInput.value = code;
   if (code.length !== 6) {
-    showError(codeErr, codeInput, errorMessage(t, new ApiError(400, 'OTP_INVALID')));
+    showError(codeErr, errorMessage(t, new ApiError(400, 'OTP_INVALID')), codeInput);
     return;
   }
   busy = true;
   verify.disabled = true;
   verify.textContent = t.login.verifying;
-  showError(codeErr, codeInput, null);
+  showError(codeErr, null, codeInput);
   try {
     const r = await api.call<LoginAnswer>('POST', '/v1/auth/otp/verify', { body: { challengeId, code } });
     api.setToken(r.data.accessToken);
     board.textContent = 'OK';
-    await afterLogin(r.data);
+    await afterLogin();
     return;
   } catch (e) {
-    showApiError(codeErr, codeInput, e);
+    showOtpError(codeErr, codeInput, e);
     codeInput.select();
   } finally {
     busy = false;
@@ -255,7 +342,7 @@ resend.addEventListener('click', async () => {
   if (busy || Date.now() < resendAt) return;
   busy = true;
   resend.disabled = true;
-  showError(codeErr, codeInput, null);
+  showError(codeErr, null, codeInput);
   try {
     await requestCode();
     codeInput.value = '';
@@ -263,7 +350,7 @@ resend.addEventListener('click', async () => {
     codeInput.focus();
     live.textContent = t.login.codeLead(destination);
   } catch (e) {
-    showApiError(codeErr, codeInput, e);
+    showOtpError(codeErr, codeInput, e);
     if (e instanceof ApiError && e.retryAfterS) startCountdown(e.retryAfterS);
   } finally {
     busy = false;
@@ -272,45 +359,19 @@ resend.addEventListener('click', async () => {
 });
 
 $('change').addEventListener('click', () => {
-  showError(destErr, destInput, null);
+  showError(destErr, null, destInput);
   showDevCode(undefined);
-  step('destination');
+  step('signin');
   destInput.select();
 });
 
-profileForm.addEventListener('submit', async (ev) => {
-  ev.preventDefault();
-  if (busy) return;
-  const name = cleanFullName(profileInput.value);
-  if (!name) {
-    showError(profileErr, profileInput, t.login.nameInvalid);
-    return;
-  }
-  busy = true;
-  save.disabled = true;
-  save.textContent = t.login.saving;
-  showError(profileErr, profileInput, null);
-  try {
-    await saveName(name);
-    location.replace(next);
-  } catch (e) {
-    showApiError(profileErr, profileInput, e);
-  } finally {
-    busy = false;
-    save.disabled = false;
-    save.textContent = t.login.profileSave;
-  }
-});
-
-// Already signed in on this browser (refresh cookie): straight to `next`, through the profile step when
-// the account has no name yet.
+// Already signed in on this browser (refresh cookie): straight to `next` (not a new sign-in: no setup page);
+// /signup with an account still to complete shows its form.
 void api.refresh().then(async (ok) => {
-  if (!ok) return step('destination');
-  try {
-    const me = await api.call<{ fullName: string | null }>('GET', '/v1/me', { auth: true });
-    if (!me.data.fullName) return step('profile');
-  } catch {
-    // profile unreadable: the checkout still works without it
+  if (!ok) return step('signin');
+  if (mode === 'signup') {
+    const me = await readMe();
+    if (me?.profileComplete === false) return showAccountForm(me);
   }
-  location.replace(next);
-}, () => step('destination')); // api unreachable: the form shows the error on submit
+  go.replace(next);
+}, () => step('signin')); // api unreachable: the form shows the error on submit
