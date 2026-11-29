@@ -30,7 +30,7 @@ type RunOptions struct {
 }
 
 // Run is ticketing: the order consumer (group ticketing), the tickets.issue job runner, the relay of the
-// ticketing outbox and the hourly cleanups (outbox / inbox, order snapshots and states past Retention). It returns when ctx is done and all of them have stopped. Kafka
+// ticketing outbox and the hourly cleanups (outbox / inbox; order snapshots past Retention, order states kept). It returns when ctx is done and all of them have stopped. Kafka
 // down: the consumer waits, jobs already queued are issued, tickets.issued rows wait in the outbox.
 func Run(ctx context.Context, o RunOptions) error {
 	if o.Log == nil {

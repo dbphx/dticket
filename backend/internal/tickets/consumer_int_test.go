@@ -6,8 +6,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -102,9 +104,11 @@ func paidValue(t *testing.T, s *eventsv1.OrderSnapshot) []byte {
 func eventID() string { return uuid.Must(uuid.NewV7()).String() }
 
 // consume runs the ticketing consumer on pool until the test ends.
-func (e *kenv) consume(t *testing.T, pool *pgxpool.Pool) {
+func (e *kenv) consume(t *testing.T, pool *pgxpool.Pool) { e.consumeLog(t, pool, nil) }
+
+func (e *kenv) consumeLog(t *testing.T, pool *pgxpool.Pool, log *slog.Logger) {
 	t.Helper()
-	c, err := kafkax.NewConsumer(tickets.NewConsumer(pool, nil).Config([]string{e.brokers}))
+	c, err := kafkax.NewConsumer(tickets.NewConsumer(pool, log).Config([]string{e.brokers}))
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(bg)
 	done := make(chan struct{})
@@ -278,10 +282,14 @@ func TestDualModeNoDuplicate(t *testing.T) {
 	require.NoError(t, tickets.AcceptInProcess(bg, tx, b, tickets.Version{Src: "public", Seq: 10}, time.Now()))
 	require.NoError(t, tx.Commit(bg))
 	e.publish(t, "order.paid", s.OrderId, eventID(), 10, paidValue(t, s))
-	e.consume(t, e.svc)
+	// the stale counter is process-wide (other tests run in parallel): count this consumer's stale events,
+	// the WARN that goes with every increment of dticket_ticketing_stale_order_event_total
+	stale := &staleLog{}
+	e.consumeLog(t, e.svc, slog.New(stale))
 	require.Eventually(t, func() bool {
 		return e.n(t, `SELECT count(*) FROM ticketing.inbox WHERE consumer = 'ticketing'`) == 1
 	}, 30*time.Second, 50*time.Millisecond)
+	require.Zero(t, stale.n.Load(), "the same order.paid from Kafka after the in-process path is a no-op, not stale")
 	require.Equal(t, 1, e.n(t, `SELECT count(*) FROM ticketing.job WHERE dedupe_key = $1`, "tickets.issue:"+s.OrderId))
 
 	inproc, svc := tickets.NewService(e.inproc, nil), tickets.NewService(e.svc, nil)
@@ -350,3 +358,16 @@ func pgxCollect(p *pgxpool.Pool, dst *[]string, sql string, args ...any) error {
 	*dst, err = pgx.CollectRows(rows, pgx.RowTo[string])
 	return err
 }
+
+// staleLog counts the "not applied" WARNs of applyState (one per stale-counter increment).
+type staleLog struct{ n atomic.Int64 }
+
+func (h *staleLog) Enabled(context.Context, slog.Level) bool { return true }
+func (h *staleLog) Handle(_ context.Context, r slog.Record) error {
+	if r.Message == "ticketing: order event not applied to order_state" {
+		h.n.Add(1)
+	}
+	return nil
+}
+func (h *staleLog) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *staleLog) WithGroup(string) slog.Handler      { return h }

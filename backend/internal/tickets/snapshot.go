@@ -105,15 +105,18 @@ func acceptPaid(ctx context.Context, tx pgx.Tx, schema string, snap *eventsv1.Or
 	if snap.GetOrderId() == "" {
 		return errors.New("tickets: snapshot without orderId")
 	}
+	// state first: an order.paid that does not leave the order issuable (a DLQ replay after the refund, kept
+	// as a tombstone forever) writes no snapshot (PII) and queues no job
+	state, err := applyState(ctx, tx, schema, snap.GetOrderId(), StatusPaid, v, log)
+	if err != nil || !issuable(state) {
+		return err
+	}
 	b, err := protojson.Marshal(snap)
 	if err != nil {
 		return fmt.Errorf("tickets: snapshot: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO `+table(schema, "order_snapshot")+` (order_id, payload) VALUES ($1, $2)
         ON CONFLICT (order_id) DO NOTHING`, snap.GetOrderId(), string(b)); err != nil {
-		return err
-	}
-	if _, err := applyState(ctx, tx, schema, snap.GetOrderId(), StatusPaid, v, log); err != nil {
 		return err
 	}
 	return jobs.EnqueueIn(ctx, tx, schema, QueueIssue, QueueIssue+":"+snap.GetOrderId(), issueJob{OrderID: snap.GetOrderId()}, now)
@@ -126,9 +129,11 @@ func acceptPaid(ctx context.Context, tx pgx.Tx, schema string, snap *eventsv1.Or
 //   - another source, or a seq missing on either side: applied when stateWins (a refund or cancel after
 //     PAID always lands; REFUNDED / CANCELLED never go back to PAID), logged.
 //
-// An event not applied is logged at WARN and counted (dticket_ticketing_stale_order_event_total): the caller
-// has a fresh inbox row, so it is a real event that lost, never silently.
-func applyState(ctx context.Context, tx pgx.Tx, schema, orderID, status string, v Version, log *slog.Logger) (applied bool, err error) {
+// The same event again (same source, seq and status: the in-process path and the consumer both apply one
+// order.paid, a duplicate publish) is a no-op, not counted. Any other event not applied is logged at WARN
+// and counted (dticket_ticketing_stale_order_event_total): the caller has a fresh inbox row, so it is a real
+// event that lost, never silently. state is the order's status afterwards ("" = no row).
+func applyState(ctx context.Context, tx pgx.Tx, schema, orderID, status string, v Version, log *slog.Logger) (state string, err error) {
 	registerMetrics()
 	if log == nil {
 		log = slog.Default()
@@ -137,8 +142,11 @@ func applyState(ctx context.Context, tx pgx.Tx, schema, orderID, status string, 
 	if status != StatusExpired {
 		tag, err := tx.Exec(ctx, `INSERT INTO `+t+` (order_id, status, version_src, version_seq) VALUES ($1, $2, $3, $4)
             ON CONFLICT (order_id) DO NOTHING`, orderID, status, v.Src, v.Seq)
-		if err != nil || tag.RowsAffected() == 1 {
-			return err == nil, err
+		if err != nil {
+			return "", err
+		}
+		if tag.RowsAffected() == 1 {
+			return status, nil
 		}
 	}
 	var cur Version
@@ -146,18 +154,22 @@ func applyState(ctx context.Context, tx pgx.Tx, schema, orderID, status string, 
 	err = tx.QueryRow(ctx, `SELECT status, version_src, version_seq FROM `+t+` WHERE order_id = $1 FOR UPDATE`, orderID).
 		Scan(&curStatus, &cur.Src, &cur.Seq)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil // order.expired of an order ticketing does not know
+		return "", nil // order.expired of an order ticketing does not know
 	}
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	comparable := v.Src != "" && v.Src == cur.Src && v.Seq > 0 && cur.Seq > 0
+	if comparable && v.Seq == cur.Seq && status == curStatus {
+		log.Debug("ticketing: order event already applied", "orderId", orderID, "status", status, "src", v.Src, "seq", v.Seq)
+		return curStatus, nil
+	}
 	if comparable && v.Seq <= cur.Seq || !comparable && !stateWins(curStatus, status) {
 		staleTotal.Add(1)
 		log.Warn("ticketing: order event not applied to order_state", "orderId", orderID, "status", status,
 			"src", v.Src, "seq", v.Seq, "current", curStatus, "currentSrc", cur.Src, "currentSeq", cur.Seq,
 			"reason", map[bool]string{true: "older seq", false: "step back from a final state"}[comparable])
-		return false, nil
+		return curStatus, nil
 	}
 	if !comparable {
 		log.Info("ticketing: order state across sources, applied by its meaning", "orderId", orderID, "status", status,
@@ -165,7 +177,10 @@ func applyState(ctx context.Context, tx pgx.Tx, schema, orderID, status string, 
 	}
 	_, err = tx.Exec(ctx, `UPDATE `+t+` SET status = $2, version_src = $3, version_seq = $4, updated_at = now() WHERE order_id = $1`,
 		orderID, status, v.Src, v.Seq)
-	return err == nil, err
+	if err != nil {
+		return "", err
+	}
+	return status, nil
 }
 
 // AcceptInProcess is the TICKETING_MODE=inprocess path, run by payments in the transaction that makes the
@@ -181,23 +196,23 @@ func AcceptInProcess(ctx context.Context, tx pgx.Tx, snapshot []byte, v Version,
 	return acceptPaid(ctx, tx, Schema, &snap, v, now, nil)
 }
 
-// Retention: ticketing keeps an order's snapshot and state this long after the order reached a final state
-// or got its tickets (the topic keeps records 7 days, the inbox 14: no replay can need them later).
+// Retention: ticketing keeps an order's snapshot (the buyer's e-mail: PII) this long after the order reached
+// a final state or got its tickets (topic 7 d, inbox 14 d, DLQ 30 d).
 const Retention = 30 * 24 * time.Hour
 
-// CleanupOrders deletes the order_snapshot and order_state rows of orders that are final (REFUNDED,
-// CANCELLED, EXPIRED) or issued (a ticket exists) and unchanged for Retention, in batches. A PAID order
-// still waiting for its tickets is kept. For the hourly tickets.retention periodic task.
+// CleanupOrders deletes, in batches, the order_snapshot rows of orders that are final (REFUNDED, CANCELLED,
+// EXPIRED, PARTIALLY_REFUNDED) or issued (a ticket exists), received and unchanged for Retention. A PAID
+// order still waiting for its tickets keeps its snapshot. order_state rows are never deleted: they are the
+// tombstones that stop a late replay (the DLQ keeps records 30 days, a replay may come later still) from
+// reviving a refunded or cancelled order. For the hourly tickets.retention periodic task.
 func CleanupOrders(ctx context.Context, pool *pgxpool.Pool) (deleted int64, err error) {
 	for {
-		tag, err := pool.Exec(ctx, `WITH old AS (
-            SELECT s.order_id FROM order_state s
-             WHERE s.updated_at < now() - make_interval(secs => $1)
-               AND (s.status IN ('REFUNDED', 'CANCELLED', 'EXPIRED')
-                    OR EXISTS (SELECT 1 FROM ticket t WHERE t.order_id = s.order_id))
-             LIMIT 1000),
-          snap AS (DELETE FROM order_snapshot WHERE order_id IN (SELECT order_id FROM old))
-        DELETE FROM order_state WHERE order_id IN (SELECT order_id FROM old)`, Retention.Seconds())
+		tag, err := pool.Exec(ctx, `DELETE FROM order_snapshot WHERE order_id IN (
+            SELECT p.order_id FROM order_snapshot p JOIN order_state s ON s.order_id = p.order_id
+             WHERE p.received_at < now() - make_interval(secs => $1) AND s.updated_at < now() - make_interval(secs => $1)
+               AND (s.status IN ('REFUNDED', 'CANCELLED', 'EXPIRED', 'PARTIALLY_REFUNDED')
+                    OR EXISTS (SELECT 1 FROM ticket t WHERE t.order_id = p.order_id))
+             LIMIT 1000)`, Retention.Seconds())
 		if err != nil {
 			return deleted, err
 		}

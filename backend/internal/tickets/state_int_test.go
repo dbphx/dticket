@@ -110,3 +110,38 @@ func TestSameSourceStaleIgnoredAndCounted(t *testing.T) {
 	require.Equal(t, "public", src)
 	require.Equal(t, int64(11), seq)
 }
+
+// Retention drops the snapshot (PII) of a final order but keeps its order_state as a tombstone: a DLQ replay
+// of the order.paid weeks later (after the inbox forgot it) cannot revive the refunded order.
+func TestRetentionKeepsTombstoneAgainstLateReplay(t *testing.T) {
+	e := startStateEnv(t)
+	s := snapshot()
+	e.handle(t, "order.paid", s.OrderId, "public", 10, paidValue(t, s))
+	e.handle(t, "order.refunded", s.OrderId, "public", 11, refundValue(t, s.OrderId))
+	_, err := e.owner.Exec(bg, `UPDATE ticketing.order_snapshot SET received_at = now() - interval '31 days' WHERE order_id = $1`, s.OrderId)
+	require.NoError(t, err)
+	_, err = e.owner.Exec(bg, `UPDATE ticketing.order_state SET updated_at = now() - interval '31 days' WHERE order_id = $1`, s.OrderId)
+	require.NoError(t, err)
+	// the job of the paid order ran long ago and its row was cleaned (7 days), the inbox forgot the event (14 days)
+	_, err = e.owner.Exec(bg, `DELETE FROM ticketing.job; DELETE FROM ticketing.inbox`)
+	require.NoError(t, err)
+	n, err := tickets.CleanupOrders(bg, e.svc)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), n)
+	var snaps, states int
+	require.NoError(t, e.owner.QueryRow(bg, `SELECT (SELECT count(*) FROM ticketing.order_snapshot WHERE order_id = $1),
+	  (SELECT count(*) FROM ticketing.order_state WHERE order_id = $1)`, s.OrderId).Scan(&snaps, &states))
+	require.Equal(t, []int{0, 1}, []int{snaps, states}, "snapshot gone, tombstone kept")
+
+	before := tickets.StaleEvents()
+	e.handle(t, "order.paid", s.OrderId, "public", 10, paidValue(t, s)) // the DLQ replay
+	require.Equal(t, tickets.StatusRefunded, e.state(t, s.OrderId))
+	require.GreaterOrEqual(t, tickets.StaleEvents(), before+1, "counted stale")
+	require.NoError(t, e.owner.QueryRow(bg, `SELECT (SELECT count(*) FROM ticketing.order_snapshot WHERE order_id = $1),
+	  (SELECT count(*) FROM ticketing.job)`, s.OrderId).Scan(&snaps, &states))
+	require.Equal(t, []int{0, 0}, []int{snaps, states}, "no snapshot written back, no job queued")
+	require.NoError(t, tickets.NewService(e.svc, nil).HandleIssue(bg, json.RawMessage(`{"orderId":"`+s.OrderId+`"}`)))
+	var tk int
+	require.NoError(t, e.owner.QueryRow(bg, `SELECT count(*) FROM ticketing.ticket WHERE order_id = $1`, s.OrderId).Scan(&tk))
+	require.Zero(t, tk, "no tickets for a refunded order")
+}
