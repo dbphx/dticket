@@ -1,11 +1,13 @@
 package identity
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -136,9 +138,12 @@ func TestPasswordLoginRedisDownAnswers503(t *testing.T) {
 	r := chi.NewRouter()
 	m.Mount(r)
 	calls := 0
-	orig := passwordVerify
-	passwordVerify = func(e, p string) (bool, error) { calls++; return orig(e, p) }
-	t.Cleanup(func() { passwordVerify = orig })
+	orig := argonKey
+	argonKey = func(pw, salt []byte, t, m uint32, p uint8, n uint32) []byte {
+		calls++
+		return orig(pw, salt, t, m, p, n)
+	}
+	t.Cleanup(func() { argonKey = orig })
 	req := httptest.NewRequest("POST", "/v1/auth/password/login", strings.NewReader(`{"username":"alice","password":"abcdefg1"}`))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
@@ -146,4 +151,90 @@ func TestPasswordLoginRedisDownAnswers503(t *testing.T) {
 	require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
 	require.Contains(t, rec.Body.String(), `"code":"SERVICE_UNAVAILABLE"`)
 	require.Zero(t, calls)
+}
+
+// A stored hash may not ask for more work than m=64 MiB, t=4, p=4 (a tampered row is unreadable).
+func TestPHCParamBounds(t *testing.T) {
+	h, err := HashPassword("abcdefg1")
+	require.NoError(t, err)
+	with := func(params string) string { return strings.Replace(h, "m=19456,t=2,p=1", params, 1) }
+	for _, ok := range []string{"m=65536,t=2,p=1", "m=19456,t=4,p=1", "m=19456,t=2,p=4"} {
+		_, err := parsePHC(with(ok))
+		require.NoError(t, err, ok)
+	}
+	for _, bad := range []string{"m=65537,t=2,p=1", "m=19456,t=5,p=1", "m=19456,t=2,p=5"} {
+		_, err := parsePHC(with(bad))
+		require.Error(t, err, bad)
+	}
+}
+
+func fillArgonSlots(t *testing.T) {
+	t.Helper()
+	for i := 0; i < cap(argonSem); i++ {
+		argonSem <- struct{}{}
+	}
+	t.Cleanup(func() {
+		for len(argonSem) > 0 {
+			<-argonSem
+		}
+	})
+}
+
+// The argon2id slots are full: the verify waits at most argonWait, then answers 503, with no hash work.
+func TestVerifyLoginSlotsFull(t *testing.T) {
+	require.Equal(t, 2*runtime.GOMAXPROCS(0), cap(argonSem))
+	m := New(Options{Signer: mustSigner(t), Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	calls := 0
+	orig, origWait := argonKey, argonWait
+	argonKey = func(pw, salt []byte, t, m uint32, p uint8, n uint32) []byte {
+		calls++
+		return orig(pw, salt, t, m, p, n)
+	}
+	argonWait = 50 * time.Millisecond
+	t.Cleanup(func() { argonKey, argonWait = orig, origWait })
+	fillArgonSlots(t)
+	start := time.Now()
+	_, _, err := m.verifyLogin(context.Background(), dummyHash(), "abcdefg1")
+	require.Equal(t, errUnavailable, err)
+	require.Less(t, time.Since(start), time.Second)
+	// a cancelled request stops waiting too
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	argonWait = time.Hour
+	_, _, err = m.verifyLogin(ctx, dummyHash(), "abcdefg1")
+	require.Equal(t, errUnavailable, err)
+	require.Zero(t, calls)
+}
+
+// Slots come back on every path: a match, a mismatch, an unreadable hash, and a panic.
+func TestVerifyLoginReleasesSlots(t *testing.T) {
+	m := New(Options{Signer: mustSigner(t), Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	h, err := HashPassword("abcdefg1")
+	require.NoError(t, err)
+	ok, verr, err := m.verifyLogin(context.Background(), h, "abcdefg1")
+	require.True(t, ok)
+	require.NoError(t, verr)
+	require.NoError(t, err)
+	ok, _, _ = m.verifyLogin(context.Background(), h, "nope12345")
+	require.False(t, ok)
+	require.Zero(t, len(argonSem))
+
+	// unreadable stored hash: the dummy is verified instead (one argon2id run, same timing)
+	calls := 0
+	orig := argonKey
+	argonKey = func(pw, salt []byte, t, m uint32, p uint8, n uint32) []byte {
+		calls++
+		return orig(pw, salt, t, m, p, n)
+	}
+	t.Cleanup(func() { argonKey = orig })
+	ok, verr, err = m.verifyLogin(context.Background(), "$argon2id$v=19$m=999999,t=2,p=1$x$y", "abcdefg1")
+	require.False(t, ok)
+	require.Error(t, verr)
+	require.NoError(t, err)
+	require.Equal(t, 1, calls)
+	require.Zero(t, len(argonSem))
+
+	argonKey = func([]byte, []byte, uint32, uint32, uint8, uint32) []byte { panic("boom") }
+	require.Panics(t, func() { _, _, _ = m.verifyLogin(context.Background(), h, "abcdefg1") })
+	require.Zero(t, len(argonSem), "released on panic")
 }

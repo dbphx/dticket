@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,9 +34,9 @@ const (
 	argonKeyLen    = 32
 
 	// Bounds on parameters read back from a stored hash: a tampered row must not cost unbounded work.
-	maxArgonMemoryKiB = 256 * 1024
-	maxArgonTime      = 10
-	maxArgonThreads   = 16
+	maxArgonMemoryKiB = 64 * 1024
+	maxArgonTime      = 4
+	maxArgonThreads   = 4
 )
 
 // Password and username rules (plan Global Constraints).
@@ -124,7 +125,7 @@ func VerifyPassword(encoded, plain string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	got := argon2.IDKey([]byte(plain), h.salt, h.time, h.memory, h.threads, uint32(len(h.key)))
+	got := argonKey([]byte(plain), h.salt, h.time, h.memory, h.threads, uint32(len(h.key)))
 	return subtle.ConstantTimeCompare(got, h.key) == 1, nil
 }
 
@@ -231,8 +232,39 @@ func loginRateLimited(d time.Duration) *apiError {
 		Details: map[string]any{"retryAfter": retrySeconds(d)}, RetryAfter: d}
 }
 
-// passwordVerify is VerifyPassword; tests swap it to count argon2id runs.
-var passwordVerify = VerifyPassword
+// argonKey is argon2.IDKey; tests swap it to count (or break) argon2id runs.
+var argonKey = argon2.IDKey
+
+// argonSem bounds the argon2id runs of sign-in in flight (each ~19 MiB and a core for tens of ms): logins
+// from many IPs and usernames, each under its limits, must not exhaust memory. A login waits at most
+// argonWait for a slot, then answers 503.
+var (
+	argonSem  = make(chan struct{}, 2*runtime.GOMAXPROCS(0))
+	argonWait = 2 * time.Second
+)
+
+// verifyLogin runs exactly one argon2id verify under a slot of argonSem: against encoded, or against the
+// dummy hash when encoded is unreadable (verr != nil), so that path costs the same. err is errUnavailable
+// when no slot came free in time (no hash work done).
+func (m *Module) verifyLogin(ctx context.Context, encoded, plain string) (ok bool, verr, err error) {
+	t := time.NewTimer(argonWait)
+	defer t.Stop()
+	select {
+	case argonSem <- struct{}{}:
+	case <-ctx.Done():
+		return false, nil, errUnavailable
+	case <-t.C:
+		m.log.Warn("password login: no argon2id slot", "slots", cap(argonSem))
+		return false, nil, errUnavailable
+	}
+	defer func() { <-argonSem }()
+	ok, verr = VerifyPassword(encoded, plain)
+	if verr != nil {
+		_, _ = VerifyPassword(dummyHash(), plain)
+		return false, verr, nil
+	}
+	return ok, nil, nil
+}
 
 // maskUsername: "a***" (first rune, for logs).
 func maskUsername(u string) string {
@@ -284,7 +316,10 @@ func (m *Module) PasswordLogin(ctx context.Context, rawUsername, password, ip, u
 	if found {
 		encoded = *hash
 	}
-	ok, verr := passwordVerify(encoded, password)
+	ok, verr, err := m.verifyLogin(ctx, encoded, password)
+	if err != nil {
+		return LoginResult{}, err
+	}
 	if verr != nil {
 		m.log.Error("password login: stored hash unreadable", "customer_id", cust.ID, "err", verr.Error())
 	}

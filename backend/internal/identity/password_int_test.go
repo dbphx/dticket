@@ -18,9 +18,12 @@ func TestPasswordLogin(t *testing.T) {
 	e := startEnv(t)
 
 	var verifies atomic.Int32
-	orig := passwordVerify
-	passwordVerify = func(enc, pw string) (bool, error) { verifies.Add(1); return orig(enc, pw) }
-	t.Cleanup(func() { passwordVerify = orig })
+	orig := argonKey // counts argon2id runs (the real hash work)
+	argonKey = func(pw, salt []byte, t, m uint32, p uint8, n uint32) []byte {
+		verifies.Add(1)
+		return orig(pw, salt, t, m, p, n)
+	}
+	t.Cleanup(func() { argonKey = orig })
 
 	// customer with a username and a password, set through SetPassword (Task 2 reuses it)
 	mk := func(t *testing.T, username, phone, password, status string) string {
@@ -86,6 +89,9 @@ func TestPasswordLogin(t *testing.T) {
 		mk(t, "locked.one", "+84912345603", "abcdefg1", "locked")
 		mk(t, "gone.one", "+84912345604", "abcdefg1", "deletion_pending")
 		mk(t, "nopass", "+84912345605", "", "active")
+		corrupt := mk(t, "corrupt", "+84912345611", "abcdefg1", "active")
+		_, err := e.pool.Exec(bg, `UPDATE customer SET password_hash = replace(password_hash, 'm=19456', 'm=65537') WHERE id = $1`, corrupt)
+		require.NoError(t, err)
 		cases := []struct{ name, u, p string }{
 			{"wrong password", "bob", "abcdefg2"},
 			{"unknown user", "nobody", "abcdefg1"},
@@ -95,6 +101,7 @@ func TestPasswordLogin(t *testing.T) {
 			{"deletion pending", "gone.one", "abcdefg1"},
 			{"no password set", "nopass", "abcdefg1"},
 			{"empty password", "bob", ""},
+			{"stored hash over the bounds", "corrupt", "abcdefg1"},
 		}
 		var first resp
 		for i, c := range cases {
@@ -115,7 +122,9 @@ func TestPasswordLogin(t *testing.T) {
 		var n int
 		require.NoError(t, e.pool.QueryRow(bg, `SELECT count(*) FROM session`).Scan(&n))
 		require.Zero(t, n)
+		require.Zero(t, len(argonSem), "every slot released")
 		logs := e.logs.String()
+		require.Contains(t, logs, "stored hash unreadable")
 		require.Contains(t, logs, `"username_masked":"b***"`)
 		require.Contains(t, logs, `"ip":"198.51.100.1"`)
 		require.NotContains(t, logs, "abcdefg")
@@ -189,6 +198,28 @@ func TestPasswordLogin(t *testing.T) {
 		n, err := e.rdb.ZCard(bg, passwordIPKeyPrefix+"203.0.113.60").Result()
 		require.NoError(t, err)
 		require.EqualValues(t, 9, n)
+	})
+
+	t.Run("TestPasswordLoginArgonSlotsFull", func(t *testing.T) {
+		e.reset(t)
+		mk(t, "hank", "+84912345612", "abcdefg1", "active")
+		origWait := argonWait
+		argonWait = 100 * time.Millisecond
+		t.Cleanup(func() { argonWait = origWait })
+		fillArgonSlots(t)
+		verifies.Store(0)
+		start := time.Now()
+		r := login("hank", "abcdefg1", reqOpt{ip: "203.0.113.70"})
+		require.Equal(t, 503, r.code, r.raw)
+		require.Equal(t, "SERVICE_UNAVAILABLE", r.errCode())
+		require.NotEmpty(t, r.header.Get("Retry-After"))
+		require.Less(t, time.Since(start), time.Second)
+		require.Zero(t, verifies.Load())
+		for len(argonSem) > 0 {
+			<-argonSem
+		}
+		require.Equal(t, 200, login("hank", "abcdefg1", reqOpt{ip: "203.0.113.70"}).code)
+		require.Zero(t, len(argonSem))
 	})
 
 	t.Run("TestPasswordLoginSameSite", func(t *testing.T) {
