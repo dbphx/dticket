@@ -3,9 +3,13 @@ package grpcx
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"errors"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -133,4 +137,47 @@ func TestAuthzDenied(t *testing.T) {
 	require.Contains(t, devLogs.String(), "dev: allowed")
 	require.Contains(t, devLogs.String(), `"caller":"evil"`)
 	require.Equal(t, "evil", Caller(dev.seen.Load().(context.Context)), "dev identity is the header")
+}
+
+// Outside dev, a server that cannot authenticate callers is refused at startup: no TLS, or TLS that
+// does not require and verify a client certificate.
+func TestServerRefusesWithoutMTLS(t *testing.T) {
+	pki := newPKI(t)
+	require.Panics(t, func() { NewServer(ServerOptions{Name: "commerce"}) })
+	weak := pki.serverTLS(t, "commerce")
+	weak.ClientAuth = tls.VerifyClientCertIfGiven
+	require.Panics(t, func() { NewServer(ServerOptions{Name: "commerce", TLS: weak}) })
+	require.NotPanics(t, func() { NewServer(ServerOptions{Name: "commerce", TLS: pki.serverTLS(t, "commerce")}) })
+	require.NotPanics(t, func() { NewServer(ServerOptions{Name: "commerce", Dev: true}) })
+}
+
+// grpc.health.v1 Watch("") follows the readiness function: the current status at once, then each change.
+func TestHealthWatchFollowsReadiness(t *testing.T) {
+	old := WatchInterval
+	WatchInterval = 20 * time.Millisecond
+	t.Cleanup(func() { WatchInterval = old })
+	var down atomic.Bool
+	down.Store(true)
+	s := NewServer(ServerOptions{Name: "t", Dev: true})
+	require.True(t, SetReadiness(s, func(context.Context) error {
+		if down.Load() {
+			return errors.New("pg down")
+		}
+		return nil
+	}))
+	addr := serve(t, s, &testSrv{})
+	cc := rawClient(t, addr, insecure.NewCredentials())
+	w, err := healthpb.NewHealthClient(cc).Watch(withTimeout(t), &healthpb.HealthCheckRequest{})
+	require.NoError(t, err)
+	r, err := w.Recv()
+	require.NoError(t, err)
+	require.Equal(t, healthpb.HealthCheckResponse_NOT_SERVING, r.GetStatus())
+	down.Store(false)
+	r, err = w.Recv()
+	require.NoError(t, err)
+	require.Equal(t, healthpb.HealthCheckResponse_SERVING, r.GetStatus())
+	down.Store(true)
+	r, err = w.Recv()
+	require.NoError(t, err)
+	require.Equal(t, healthpb.HealthCheckResponse_NOT_SERVING, r.GetStatus())
 }

@@ -48,6 +48,7 @@ func Dial(_ context.Context, target string, o ClientOptions) (*grpc.ClientConn, 
 	caller := o.Caller
 	return grpc.NewClient(target,
 		grpc.WithTransportCredentials(creds),
+		grpc.WithKeepaliveParams(ClientKeepalive),
 		grpc.WithStatsHandler(otelgrpc.NewClientHandler(otelgrpc.WithPropagators(tracing.Propagator()))),
 		grpc.WithDefaultServiceConfig(sc),
 		grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, inv grpc.UnaryInvoker, opts ...grpc.CallOption) error {

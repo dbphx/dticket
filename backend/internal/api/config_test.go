@@ -344,3 +344,17 @@ func TestLoadConfigSMTP(t *testing.T) {
 	_, err = LoadConfig(with(map[string]string{"SMTP_FROM": "a@b.vn\r\nBcc: x@y.vn"}))
 	require.ErrorContains(t, err, "SMTP_FROM")
 }
+
+// The internal listener (/readyz, /metrics): default :9020, never API_PORT.
+func TestInternalAddr(t *testing.T) {
+	c, err := LoadConfig(testEnv)
+	require.NoError(t, err)
+	require.Equal(t, ":9020", c.InternalAddr)
+	c, err = LoadConfig(with(map[string]string{"API_INTERNAL_ADDR": "0.0.0.0:9030"}))
+	require.NoError(t, err)
+	require.Equal(t, "0.0.0.0:9030", c.InternalAddr)
+	_, err = LoadConfig(with(map[string]string{"API_INTERNAL_ADDR": "9030"}))
+	require.ErrorContains(t, err, "API_INTERNAL_ADDR")
+	_, err = LoadConfig(with(map[string]string{"API_INTERNAL_ADDR": ":4020"}))
+	require.ErrorContains(t, err, "uses API_PORT")
+}

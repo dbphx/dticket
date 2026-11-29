@@ -43,7 +43,8 @@ start_go() { # binary, name, env... (the Go binaries load .env.example/.env/.env
 
 echo "== services"
 for p in $HTTP_PORTS; do
-  start_go queue "queue-http-$p" WR_ROLE=http PORT="$p" QUEUE_HTTP_PORT="$p"
+  # each replica's internal listener (/readyz, /metrics) on its own port: 3090, 3091, ...
+  start_go queue "queue-http-$p" WR_ROLE=http PORT="$p" QUEUE_HTTP_PORT="$p" WR_HTTP_INTERNAL_ADDR=":$((p + 90))"
 done
 start_go queue queue-controller WR_ROLE=controller
 start_go api api API_PORT=4020

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/dticket/backend/internal/platform"
+	"net"
 	"net/mail"
 	"net/url"
 	"strconv"
@@ -16,7 +17,10 @@ import (
 
 // Config is the api process configuration, read from the environment by LoadConfig.
 type Config struct {
-	Port         int    // API_PORT, legacy API_STUB_PORT, default 4020
+	Port int // API_PORT, legacy API_STUB_PORT, default 4020
+	// InternalAddr is API_INTERNAL_ADDR (default ":9020"): the internal listener (/healthz, /readyz,
+	// /metrics), never published or routed by the gateway.
+	InternalAddr string
 	DatabaseURL  string // DATABASE_URL
 	RedisURL     string // REDIS_URL
 	WrJwksURL    string // WR_JWKS_URL (admission tokens), default http://localhost:$QUEUE_HTTP_PORT/wr/v1/.well-known/jwks.json
@@ -139,6 +143,15 @@ func LoadConfig(env map[string]string) (Config, error) {
 	}
 	if c.Port < 1 || c.Port > 65535 {
 		return Config{}, fmt.Errorf("API_PORT: %d out of range", c.Port)
+	}
+	c.InternalAddr = ":9020"
+	if v := get("API_INTERNAL_ADDR"); v != "" {
+		c.InternalAddr = v
+	}
+	if _, p, err := net.SplitHostPort(c.InternalAddr); err != nil || p == "" {
+		return Config{}, fmt.Errorf("API_INTERNAL_ADDR: %q is not host:port or :port", c.InternalAddr)
+	} else if p == strconv.Itoa(c.Port) {
+		return Config{}, fmt.Errorf("API_INTERNAL_ADDR: %q uses API_PORT", c.InternalAddr)
 	}
 	if c.ApiTaskCount, err = atoi(1, "API_TASK_COUNT", "API_TASK_COUNT"); err != nil {
 		return Config{}, err

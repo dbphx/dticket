@@ -216,3 +216,17 @@ func TestProductionSwitchAndMockAdaptersFailClosed(t *testing.T) {
 	_, err := Load(merge(ctl(t), map[string]string{"APP_ENV": "development", "NODE_ENV": "production"}))
 	require.ErrorContains(t, err, "refusing to start in production")
 }
+
+// The http role's internal listener (/readyz, /metrics): default :3090, never the public port.
+func TestInternalAddr(t *testing.T) {
+	c, err := Load(ctl(t))
+	require.NoError(t, err)
+	require.Equal(t, ":3090", c.InternalAddr)
+	c, err = Load(merge(ctl(t), map[string]string{"WR_HTTP_INTERNAL_ADDR": "127.0.0.1:3091"}))
+	require.NoError(t, err)
+	require.Equal(t, "127.0.0.1:3091", c.InternalAddr)
+	_, err = Load(merge(ctl(t), map[string]string{"WR_HTTP_INTERNAL_ADDR": "3091"}))
+	require.ErrorContains(t, err, "WR_HTTP_INTERNAL_ADDR")
+	_, err = Load(merge(ctl(t), map[string]string{"WR_HTTP_INTERNAL_ADDR": ":3000"}))
+	require.ErrorContains(t, err, "must not use the public PORT")
+}

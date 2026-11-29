@@ -32,6 +32,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/dticket/backend/internal/platform"
+	"github.com/dticket/backend/internal/platform/health"
 	"github.com/dticket/backend/internal/platform/metrics"
 	"github.com/dticket/backend/internal/platform/tracing"
 	"github.com/dticket/backend/internal/wr/adapters"
@@ -259,7 +260,27 @@ func runHTTP(ctx context.Context, cfg config.Config, o runOptions) error {
 		}
 	}
 	// Fastify defaults: no request timeout, keep-alive 72 s (nginx keeps upstream connections open)
-	hs := &http.Server{Handler: withMetrics(tracing.HTTPMiddleware("queue-http")(srv)), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 72 * time.Second}
+	// internal listener (WR_HTTP_INTERNAL_ADDR; tests: a free loopback port): /healthz, /readyz, /metrics.
+	// Readiness: Redis is fatal (queue-http cannot work without it); PG is reported, not fatal (the
+	// TicketWriter buffers and retries)
+	ready := health.New(health.Ping("redis", func(ctx context.Context) error { return rdb.Ping(ctx).Err() }),
+		health.Optional("postgres", pool.Ping)).WithLog(log)
+	internalAddr := cfg.InternalAddr
+	if o.Listener != nil {
+		internalAddr = "127.0.0.1:0"
+	}
+	iln, err := net.Listen("tcp", internalAddr)
+	if err != nil {
+		_ = ln.Close()
+		_ = srv.Close(context.Background())
+		return fmt.Errorf("internal listener: %w", err)
+	}
+	ihs := &http.Server{Handler: health.InternalHandler(ready), ReadHeaderTimeout: 10 * time.Second}
+	go func() { _ = ihs.Serve(iln) }()
+	defer func() { _ = ihs.Close() }()
+	o.Lifecycle.Info("queue http internal listening", "addr", iln.Addr().String())
+
+	hs := &http.Server{Handler: tracing.HTTPMiddleware("queue-http")(srv), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 72 * time.Second}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- hs.Serve(ln) }()
 	o.Lifecycle.Info("queue http listening", "addr", ln.Addr().String())
@@ -276,20 +297,6 @@ func runHTTP(ctx context.Context, cfg config.Config, o runOptions) error {
 	}
 	o.Lifecycle.Info("queue http stopped")
 	return nil
-}
-
-// withMetrics serves GET /metrics (Prometheus text) next to h. The gateway routes only /wr/v1/ (buyer),
-// /admin/v1/waiting-room/ (backoffice) and the dev tooling port to queue-http, and denies /metrics on
-// each: internal port only.
-func withMetrics(h http.Handler) http.Handler {
-	m := metrics.Handler()
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/metrics" && r.Method == http.MethodGet {
-			m.ServeHTTP(w, r)
-			return
-		}
-		h.ServeHTTP(w, r)
-	})
 }
 
 // serveControllerMetrics serves /metrics and /healthz on WR_CONTROLLER_METRICS_PORT (plan port 3100) until

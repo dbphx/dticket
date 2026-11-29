@@ -15,7 +15,6 @@ import (
 
 	"github.com/dticket/backend/internal/platform/grpcx"
 	"github.com/dticket/backend/internal/platform/health"
-	"github.com/dticket/backend/internal/platform/metrics"
 	"github.com/dticket/backend/internal/platform/tracing"
 )
 
@@ -38,14 +37,11 @@ type Deps struct {
 	Payments Module
 	// Admin is the staff catalog API (internal/catalogadmin): events, shows, ticket types.
 	Admin Module
-
-	// Ready answers /readyz (health.Registry.Readiness: PG, Redis); nil = always ready.
-	Ready http.Handler
 }
 
-// NewServer returns the api router: /healthz (liveness, unchanged), /readyz, /metrics (Prometheus text;
-// the gateway never routes either: internal port only), trace propagation (tracing.HTTPMiddleware),
-// request logging, the JSON error renderer for 404/405, and the mounted modules.
+// NewServer returns the buyer / backoffice api router: /healthz (liveness, unchanged), edge tracing
+// (tracing.HTTPMiddleware), request logging, the JSON error renderer for 404/405, and the mounted
+// modules. /readyz and /metrics are not here: they are on the internal listener (NewInternalServer).
 func NewServer(d Deps) http.Handler {
 	log := d.Log
 	if log == nil {
@@ -63,12 +59,6 @@ func NewServer(d Deps) http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
-	ready := d.Ready
-	if ready == nil {
-		ready = health.New().Readiness()
-	}
-	r.Method(http.MethodGet, "/readyz", ready)
-	r.Method(http.MethodGet, "/metrics", metrics.Handler())
 	for _, m := range []Module{d.Guard, d.Identity, d.Catalog, d.Orders, d.Payments, d.Admin} {
 		if m != nil {
 			m.Mount(r)
@@ -85,6 +75,12 @@ func RenderError(w http.ResponseWriter, status int, code, message string, detail
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": code, "message": message, "details": details}})
+}
+
+// NewInternalServer is the internal listener's handler (API_INTERNAL_ADDR, never published or routed
+// by the gateway): GET /healthz, /readyz (ready's readiness; nil = always ready) and /metrics.
+func NewInternalServer(ready *health.Registry) http.Handler {
+	return health.InternalHandler(ready)
 }
 
 // RenderGRPCError writes the contract error body of a failed gRPC call (grpcx.HTTPError: the callee's

@@ -5,6 +5,7 @@ package config
 import (
 	"fmt"
 	"math"
+	"net"
 	"net/url"
 	"strconv"
 	"strings"
@@ -23,12 +24,15 @@ const (
 
 type Config struct {
 	// Role is "http" or "controller".
-	Role        string
-	Port        int
-	Host        string
-	DatabaseURL string
-	RedisURL    string
-	NodeEnv     string
+	Role string
+	Port int
+	Host string
+	// InternalAddr is WR_HTTP_INTERNAL_ADDR (default ":3090"): the http role's internal listener (/healthz,
+	// /readyz, /metrics), never published or routed by the gateway.
+	InternalAddr string
+	DatabaseURL  string
+	RedisURL     string
+	NodeEnv      string
 	// InternalToken guards POST /internal/redis-events; empty = the route always answers 401.
 	InternalToken string
 	Qid           string
@@ -121,6 +125,15 @@ func Load(rawEnv map[string]string) (Config, error) {
 	c.Host = "0.0.0.0"
 	if h, ok := env["HOST"]; ok {
 		c.Host = h
+	}
+	c.InternalAddr = ":3090"
+	if v := strings.TrimSpace(env["WR_HTTP_INTERNAL_ADDR"]); v != "" {
+		c.InternalAddr = v
+	}
+	if _, p, err := net.SplitHostPort(c.InternalAddr); err != nil || p == "" {
+		problems = append(problems, "WR_HTTP_INTERNAL_ADDR must be host:port or :port")
+	} else if p == strconv.Itoa(c.Port) {
+		problems = append(problems, "WR_HTTP_INTERNAL_ADDR must not use the public PORT")
 	}
 	// NodeEnv is the production switch the routes read: "production" under APP_ENV=production too (one
 	// switch for api and queue, adapters.IsProduction)

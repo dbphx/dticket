@@ -284,10 +284,24 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 		Orders:   orders.New(orderSvc, auth, g).WithHealth(health).WithAntiBot(antiBot),
 		Payments: payments.New(paySvc, auth).WithClientIP(tp.RequestIP).WithRateLimit(limiter),
 		// staff event management; mock staff auth (X-Dev-Staff) only in dev (LoadConfig), real = 401 until spec 04
-		Admin: admin,
-		// /readyz: the request pool and the main Redis client answer (internal port only)
-		Ready: platformhealth.New(platformhealth.Ping("postgres", pool.Ping),
-			platformhealth.Ping("redis", func(ctx context.Context) error { return rdb.Ping(ctx).Err() })).Readiness()})
+		Admin: admin})
+	// internal listener (API_INTERNAL_ADDR; tests: a free loopback port): /healthz, /readyz, /metrics.
+	// Readiness: PG is fatal; Redis is reported (logged) but not fatal: rate limits fail open, the guard
+	// and identity have their own Redis-down rules
+	ready := platformhealth.New(platformhealth.Ping("postgres", pool.Ping),
+		platformhealth.Optional("redis", func(ctx context.Context) error { return rdb.Ping(ctx).Err() })).WithLog(log)
+	internalAddr := cfg.InternalAddr
+	if ln != nil {
+		internalAddr = "127.0.0.1:0"
+	}
+	iln, err := net.Listen("tcp", internalAddr)
+	if err != nil {
+		return fmt.Errorf("internal listener: %w", err)
+	}
+	ihs := &http.Server{Handler: api.NewInternalServer(ready), ReadHeaderTimeout: 10 * time.Second}
+	go func() { _ = ihs.Serve(iln) }()
+	defer func() { _ = ihs.Close() }()
+	log.Info("api internal listening", "addr", iln.Addr().String())
 	if ln == nil {
 		if ln, err = net.Listen("tcp", ":"+strconv.Itoa(cfg.Port)); err != nil {
 			return err

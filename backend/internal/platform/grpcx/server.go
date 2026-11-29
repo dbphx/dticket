@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/health"
+	"google.golang.org/grpc/keepalive"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/reflection"
@@ -42,22 +43,47 @@ type ServerOptions struct {
 	Dev bool
 }
 
+// Server limits (explicit, not grpc-go defaults that may move).
+const (
+	MaxRecvMsgSize       = 4 << 20
+	MaxConcurrentStreams = 1000
+)
+
+// Keepalive: clients ping at most every 30 s (ClientKeepalive); the server tolerates pings down to 10 s,
+// pings an idle transport after 60 s and closes connections idle for 5 min.
+var (
+	serverKeepaliveEnforcement = keepalive.EnforcementPolicy{MinTime: 10 * time.Second, PermitWithoutStream: true}
+	serverKeepalive            = keepalive.ServerParameters{MaxConnectionIdle: 5 * time.Minute, Time: 60 * time.Second, Timeout: 10 * time.Second}
+	// ClientKeepalive is the client side of the policy above (Dial).
+	ClientKeepalive = keepalive.ClientParameters{Time: 30 * time.Second, Timeout: 10 * time.Second, PermitWithoutStream: true}
+)
+
+// WatchInterval is how often a grpc.health.v1 Watch("") re-evaluates readiness.
+var WatchInterval = 5 * time.Second
+
 // NewServer returns a gRPC server with the dticket interceptor chain, in order: recovery → otel (stats
 // handler, propagates traceparent) → deadline check → caller identity → authz allowlist → logging
 // (method, code, duration, caller) → error mapping (a non-status error becomes INTERNAL, its text only
 // in the log). grpc.health.v1 is registered (readiness: SetReadiness / health.Registry.GRPC), and
 // reflection in dev only. The caller registers its services and calls Serve.
+//
+// Outside dev it refuses (panics at startup) a configuration that cannot authenticate callers: no TLS,
+// or a TLS config without ClientAuth RequireAndVerifyClientCert.
 func NewServer(o ServerOptions) *grpc.Server {
 	log := o.Log
 	if log == nil {
 		log = slog.Default()
 	}
 	log = log.With("grpc_server", o.Name)
-	if !o.Dev && o.TLS == nil {
-		log.Warn("grpc server without TLS outside dev: no caller can be authenticated, every call is refused")
+	if !o.Dev && (o.TLS == nil || o.TLS.ClientAuth != tls.RequireAndVerifyClientCert) {
+		panic("grpcx: server " + o.Name + " outside dev needs mTLS (TLS with ClientAuth RequireAndVerifyClientCert)")
 	}
 	c := chain{log: log, authz: o.Authz, dev: o.Dev}
 	opts := []grpc.ServerOption{
+		grpc.MaxRecvMsgSize(MaxRecvMsgSize),
+		grpc.MaxConcurrentStreams(MaxConcurrentStreams),
+		grpc.KeepaliveEnforcementPolicy(serverKeepaliveEnforcement),
+		grpc.KeepaliveParams(serverKeepalive),
 		grpc.StatsHandler(otelgrpc.NewServerHandler(otelgrpc.WithPropagators(tracing.Propagator()),
 			otelgrpc.WithFilter(filters.Not(filters.HealthCheck())))),
 		grpc.ChainUnaryInterceptor(c.recoverUnary, c.deadlineUnary, c.identityUnary, c.authzUnary, c.logUnary, c.mapUnary),
@@ -98,6 +124,38 @@ func (h *healthService) Check(ctx context.Context, req *healthpb.HealthCheckRequ
 		return &healthpb.HealthCheckResponse{Status: healthpb.HealthCheckResponse_SERVING}, nil
 	}
 	return h.Server.Check(ctx, req)
+}
+
+// Watch of the overall service ("") follows the readiness function: the current status at once, then
+// every change, re-evaluated every WatchInterval. Other services: the stock server.
+func (h *healthService) Watch(req *healthpb.HealthCheckRequest, stream healthpb.Health_WatchServer) error {
+	h.mu.RLock()
+	ready := h.ready
+	h.mu.RUnlock()
+	if req.GetService() != "" || ready == nil {
+		return h.Server.Watch(req, stream)
+	}
+	ctx := stream.Context()
+	t := time.NewTicker(WatchInterval)
+	defer t.Stop()
+	last := healthpb.HealthCheckResponse_SERVICE_UNKNOWN
+	for {
+		st := healthpb.HealthCheckResponse_SERVING
+		if ready(ctx) != nil {
+			st = healthpb.HealthCheckResponse_NOT_SERVING
+		}
+		if st != last {
+			if err := stream.Send(&healthpb.HealthCheckResponse{Status: st}); err != nil {
+				return err
+			}
+			last = st
+		}
+		select {
+		case <-ctx.Done():
+			return status.FromContextError(ctx.Err()).Err()
+		case <-t.C:
+		}
+	}
 }
 
 // SetReadiness makes grpc.health.v1 Check("") of s (a NewServer server) answer ready: SERVING when it
