@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/dticket/backend/internal/platform/kafkax"
 	"github.com/dticket/backend/internal/platform/proxyaddr"
 )
 
@@ -23,6 +24,10 @@ type Config struct {
 	InternalAddr string
 	DatabaseURL  string // DATABASE_URL
 	RedisURL     string // REDIS_URL
+	// KafkaBrokers is KAFKA_BROKERS (comma list of host:port, default localhost:19092, the compose EXTERNAL
+	// listener). Nothing in the api publishes or consumes yet: the outbox relay (plan services-split Task 3)
+	// is its first user, and the api starts and serves without a reachable Kafka.
+	KafkaBrokers []string
 	WrJwksURL    string // WR_JWKS_URL (admission tokens), default http://localhost:$QUEUE_HTTP_PORT/wr/v1/.well-known/jwks.json
 	ApiTaskCount int    // API_TASK_COUNT, api tasks sharing holdRate when Redis is down
 	// Pools (07 §2): requests and background workers (job queue, sweeper) never share connections.
@@ -178,6 +183,9 @@ func LoadConfig(env map[string]string) (Config, error) {
 	c.RedisURL = get("REDIS_URL")
 	if c.RedisURL == "" {
 		c.RedisURL = "redis://localhost:6379"
+	}
+	if c.KafkaBrokers, err = kafkax.ParseBrokers(get("KAFKA_BROKERS")); err != nil {
+		return Config{}, fmt.Errorf("KAFKA_BROKERS: %w", err)
 	}
 	c.WrJwksURL = get("WR_JWKS_URL")
 	if c.WrJwksURL == "" {

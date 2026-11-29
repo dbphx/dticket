@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Starts the load-test ("bench") stack: postgres + redis + nginx (bench config) in docker, then the Go
+# Starts the load-test ("bench") stack: postgres + redis + kafka (+ kafka-init topics) + nginx (bench config) in docker, then the Go
 # services: queue-http :3000 and :3001 and one queue-controller (backend/bin/queue), and the api :4020
 # (backend/bin/api: identity, which issues the buyer tokens, catalog and orders).
 # APP_ENV=development (the queue's mock adapters need it), LOG_LEVEL=warn.
@@ -27,8 +27,9 @@ pnpm -s keys:dev >/dev/null
 pnpm -s build >/dev/null              # turbo build (waiting-page dist served by nginx)
 (cd "$ROOT/backend" && go build -o bin/ ./cmd/queue ./cmd/api)   # Go queue, api → backend/bin/
 
-echo "== docker (postgres, redis, nginx bench config)"
-"${COMPOSE[@]}" up -d --wait --force-recreate nginx postgres redis
+echo "== docker (postgres, redis, kafka + topics, nginx bench config)"
+"${COMPOSE[@]}" up -d --wait --force-recreate nginx postgres redis kafka
+"${COMPOSE[@]}" run --rm kafka-init   # topics (idempotent)
 pnpm -s db:seed   # migrations + the dev seed (the show / ticket type the order scenarios buy)
 
 export NODE_ENV=development APP_ENV=development LOG_LEVEL=warn

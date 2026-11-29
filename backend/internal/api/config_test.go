@@ -38,6 +38,11 @@ func TestLoadConfigDefaults(t *testing.T) {
 	require.Equal(t, devPepper, c.OtpPepper)
 	require.Equal(t, "dticket-identity-1", c.Kid)
 	require.Equal(t, "http://localhost:3000/wr/v1/.well-known/jwks.json", c.WrJwksURL)
+	require.Equal(t, []string{"localhost:19092"}, c.KafkaBrokers)
+
+	c, err = LoadConfig(with(map[string]string{"KAFKA_BROKERS": " kafka:9092, kafka2:9092 ,"}))
+	require.NoError(t, err)
+	require.Equal(t, []string{"kafka:9092", "kafka2:9092"}, c.KafkaBrokers)
 
 	c, err = LoadConfig(with(map[string]string{"PG_MAX_CONNS": "40", "WORKER_PG_MAX_CONNS": "6"}))
 	require.NoError(t, err)
@@ -63,6 +68,7 @@ func TestLoadConfigRejects(t *testing.T) {
 		"task count":     with(map[string]string{"API_TASK_COUNT": "0"}),
 		"pg conns":       with(map[string]string{"PG_MAX_CONNS": "0"}),
 		"worker conns":   with(map[string]string{"WORKER_PG_MAX_CONNS": "1"}),
+		"kafka brokers":  with(map[string]string{"KAFKA_BROKERS": "kafka"}),
 		"dev in prod":    {"IDENTITY_DEV": "1", "APP_ENV": "production", "OTP_PEPPER": "p", "IDENTITY_PRIVATE_JWK": "{}"},
 		"dev node prod":  {"IDENTITY_DEV": "1", "APP_ENV": "development", "NODE_ENV": "production", "OTP_PEPPER": "p", "IDENTITY_PRIVATE_JWK": "{}"},
 		"insecure prod":  {"COOKIE_INSECURE": "1", "APP_ENV": "production", "OTP_PEPPER": "p", "IDENTITY_PRIVATE_JWK": "{}"},

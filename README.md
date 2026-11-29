@@ -26,7 +26,7 @@ Ticketing with a virtual waiting room. Backend in Go (`backend/`: `cmd/queue`, `
 ## Compose (whole stack in containers)
 
 ```bash
-pnpm full:up     # docker compose -p dticket-full --profile full up -d --build --wait
+pnpm full:up     # docker compose -p dticket-full --profile full up -d --build --wait (then run --rm kafka-init: topics)
 curl -s 'localhost:8080/v1/events?status=on_sale' | jq '.items | length'   # 2 (seeded)
 pnpm exec playwright test --project=web apps/web/e2e/buy-flow.spec.ts
 pnpm full:down   # add -v to drop its data and dev keys

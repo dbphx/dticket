@@ -43,7 +43,7 @@ Docker: các script dùng OrbStack. Nếu docker context mặc định không ph
 
 ### 1.1 Compose (cả hệ thống trong container)
 
-`pnpm full:up` = `docker compose -p dticket-full --profile full up -d --build --wait`; dừng: `pnpm full:down` (thêm `-v` để xoá dữ liệu và khoá dev).
+`pnpm full:up` = `docker compose -p dticket-full --profile full up -d --build --wait --scale kafka-init=0`, rồi `run --rm kafka-init` (tạo topic Kafka, idempotent); dừng: `pnpm full:down` (thêm `-v` để xoá dữ liệu và khoá dev).
 
 - Project riêng `dticket-full`: container, network, volume (postgres, `keys`) tách khỏi project `dticket` của `pnpm dev`, nên `down -v` không đụng dữ liệu dev. Mọi lệnh khác cũng cần `-p dticket-full --profile full` (vd. `docker compose -p dticket-full --profile full logs queue-controller`).
 - Cùng cổng host với `pnpm dev` (`:8080`, `:5432`, `:6379`, `:3000`, `:4020`): không chạy song song. Trước khi dựng: dừng `pnpm dev` (Ctrl-C) hoặc `pnpm load:stop`, rồi `docker compose --profile dev stop`.

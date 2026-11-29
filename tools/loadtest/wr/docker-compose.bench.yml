@@ -1,8 +1,14 @@
 # Overlay for the load-test stack: `docker compose -f docker-compose.yml -f tools/loadtest/wr/docker-compose.bench.yml`.
-# Only nginx changes (bench config: two queue-http upstreams, keepalive, more connections).
+# nginx: bench config (two queue-http upstreams, keepalive, more connections). kafka: a bigger heap and file limit
+# (run-stack.sh starts kafka + kafka-init with the rest).
 services:
   nginx:
     volumes:
       - ./tools/loadtest/wr/nginx.bench.conf:/etc/nginx/nginx.conf:ro
+    ulimits:
+      nofile: { soft: 200000, hard: 200000 }
+  kafka:
+    environment:
+      KAFKA_HEAP_OPTS: -Xms1g -Xmx1g
     ulimits:
       nofile: { soft: 200000, hard: 200000 }
