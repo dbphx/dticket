@@ -25,6 +25,7 @@
     "dev:order-paid": "tsx --env-file-if-exists=.env.example --env-file-if-exists=.env --env-file-if-exists=.env.local tools/dev/order-paid.ts",
     "dev:seed-session": "tsx --env-file-if-exists=.env.example --env-file-if-exists=.env --env-file-if-exists=.env.local tools/dev/seed-session.ts",
     "dev:seed-seated": "tsx tools/dev/seed-seated.ts",
+    "dev:seed-demo": "tsx tools/dev/seed-demo.ts",
     "e2e": "pnpm pages:build && playwright test",
     "test:invariants": "node --test tools/invariants/invariants.test.mjs",
     "e2e:checkout": "E2E_CHECKOUT=1 E2E_COMPOSE_PROJECT=dticket-full playwright test --project checkout",

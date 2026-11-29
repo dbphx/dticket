@@ -6,10 +6,12 @@
 //   - "Fan Meeting — chọn khu" (fan-meeting-zones) at Nhà hát Bến Thành: 12 zones, no seats, one GA ticket type
 //     per zone (tools/dev/seatmaps/nha-hat-ben-thanh-zones.json): buyers pick an area, then a quantity.
 // Idempotent: an event already on sale on its slug is left as it is; a run that stopped half-way (a draft on the
-// slug) is picked up where it stopped. The venues come from the dev seed (backend/migrations/seed/dev.sql); needs
+// slug) is picked up where it stopped. At the end it runs the demo seed (tools/dev/seed-demo.ts, also `pnpm
+// dev:seed-demo`): their own covers and six GA events. The venues come from the dev seed (backend/migrations/seed/dev.sql); needs
 // the stack running (`pnpm full:up` or `pnpm dev`).
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { seedDemo } from './seed-demo.js';
 
 if (process.env.NODE_ENV === 'production' || process.env.APP_ENV === 'production') {
   console.error('dev:seed-seated refuses to run with NODE_ENV=production or APP_ENV=production');
@@ -107,6 +109,7 @@ async function seed(d: DemoEvent): Promise<void> {
 
 try {
   for (const d of EVENTS) await seed(d);
+  await seedDemo(); // covers for these two events and the six GA demo events (tools/dev/seed-demo.ts)
 } catch (e) {
   console.error(`dev:seed-seated failed: ${(e as Error).message}`);
   process.exit(1);
