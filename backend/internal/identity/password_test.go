@@ -20,7 +20,7 @@ import (
 var phcRe = regexp.MustCompile(`^\$argon2id\$v=19\$m=19456,t=2,p=1\$[A-Za-z0-9+/]{22}\$[A-Za-z0-9+/]{43}$`)
 
 func TestPasswordPHCRoundTrip(t *testing.T) {
-	h, err := HashPassword("correct horse 1")
+	h, err := HashPassword(context.Background(), "correct horse 1")
 	require.NoError(t, err)
 	require.Regexp(t, phcRe, h)
 	ok, err := VerifyPassword(h, "correct horse 1")
@@ -29,14 +29,14 @@ func TestPasswordPHCRoundTrip(t *testing.T) {
 	ok, err = VerifyPassword(h, "correct horse 2")
 	require.NoError(t, err)
 	require.False(t, ok)
-	h2, err := HashPassword("correct horse 1")
+	h2, err := HashPassword(context.Background(), "correct horse 1")
 	require.NoError(t, err)
 	require.NotEqual(t, h, h2, "fresh salt per hash")
 }
 
 func TestPasswordVerifyAcceptsOtherParams(t *testing.T) {
 	// a hash written with raised parameters later still verifies (params are read from the string)
-	h, err := HashPassword("abcdefg1")
+	h, err := HashPassword(context.Background(), "abcdefg1")
 	require.NoError(t, err)
 	p, err := parsePHC(h)
 	require.NoError(t, err)
@@ -48,7 +48,7 @@ func TestPasswordVerifyAcceptsOtherParams(t *testing.T) {
 }
 
 func TestPasswordTamperedPHC(t *testing.T) {
-	h, err := HashPassword("abcdefg1")
+	h, err := HashPassword(context.Background(), "abcdefg1")
 	require.NoError(t, err)
 	parts := strings.Split(h, "$")
 	bad := []string{
@@ -155,7 +155,7 @@ func TestPasswordLoginRedisDownAnswers503(t *testing.T) {
 
 // A stored hash may not ask for more work than m=64 MiB, t=4, p=4 (a tampered row is unreadable).
 func TestPHCParamBounds(t *testing.T) {
-	h, err := HashPassword("abcdefg1")
+	h, err := HashPassword(context.Background(), "abcdefg1")
 	require.NoError(t, err)
 	with := func(params string) string { return strings.Replace(h, "m=19456,t=2,p=1", params, 1) }
 	for _, ok := range []string{"m=65536,t=2,p=1", "m=19456,t=4,p=1", "m=19456,t=2,p=4"} {
@@ -209,7 +209,7 @@ func TestVerifyLoginSlotsFull(t *testing.T) {
 // Slots come back on every path: a match, a mismatch, an unreadable hash, and a panic.
 func TestVerifyLoginReleasesSlots(t *testing.T) {
 	m := New(Options{Signer: mustSigner(t), Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
-	h, err := HashPassword("abcdefg1")
+	h, err := HashPassword(context.Background(), "abcdefg1")
 	require.NoError(t, err)
 	ok, verr, err := m.verifyLogin(context.Background(), h, "abcdefg1")
 	require.True(t, ok)
@@ -237,4 +237,30 @@ func TestVerifyLoginReleasesSlots(t *testing.T) {
 	argonKey = func([]byte, []byte, uint32, uint32, uint8, uint32) []byte { panic("boom") }
 	require.Panics(t, func() { _, _, _ = m.verifyLogin(context.Background(), h, "abcdefg1") })
 	require.Zero(t, len(argonSem), "released on panic")
+}
+
+// HashPassword (SetPassword, the account routes) runs under the same slots: full → 503, no hash work.
+func TestHashPasswordUsesSlots(t *testing.T) {
+	calls := 0
+	orig, origWait := argonKey, argonWait
+	argonKey = func(pw, salt []byte, t, m uint32, p uint8, n uint32) []byte {
+		calls++
+		return orig(pw, salt, t, m, p, n)
+	}
+	argonWait = 50 * time.Millisecond
+	t.Cleanup(func() { argonKey, argonWait = orig, origWait })
+	_, err := HashPassword(context.Background(), "abcdefg1")
+	require.NoError(t, err)
+	require.Equal(t, 1, calls)
+	require.Zero(t, len(argonSem), "released")
+	fillArgonSlots(t)
+	calls = 0
+	_, err = HashPassword(context.Background(), "abcdefg1")
+	require.Equal(t, errUnavailable, err)
+	require.Zero(t, calls)
+}
+
+func TestDummyHashComputedAtNew(t *testing.T) {
+	_ = New(Options{Signer: mustSigner(t), Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	require.NotEmpty(t, dummyPHC)
 }

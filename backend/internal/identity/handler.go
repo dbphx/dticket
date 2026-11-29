@@ -73,7 +73,7 @@ func New(o Options) *Module {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
-	go dummyHash() // warm: the first unknown-username login costs one verify, not a hash + a verify
+	dummyHash() // eager (once per process): the first unknown-username login costs one verify, not a hash + a verify
 	return &Module{pool: o.Pool, rdb: o.Redis, log: o.Log, signer: o.Signer, pepper: []byte(o.Pepper),
 		dev: o.Dev, insecure: o.CookieInsecure, otpMode: o.OtpMode, tp: o.TrustProxy, now: o.Now, lim: &limiter{rdb: o.Redis}}
 }

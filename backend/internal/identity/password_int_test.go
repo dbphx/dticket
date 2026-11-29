@@ -222,6 +222,32 @@ func TestPasswordLogin(t *testing.T) {
 		require.Zero(t, len(argonSem))
 	})
 
+	// A busy sign-in (503, no verify) is refunded: filling the pool + requests naming a victim must not
+	// lock the victim out.
+	t.Run("TestPasswordLoginBusyIsNotAFailure", func(t *testing.T) {
+		e.reset(t)
+		mk(t, "ivy", "+84912345613", "abcdefg1", "active")
+		origWait := argonWait
+		argonWait = 20 * time.Millisecond
+		t.Cleanup(func() { argonWait = origWait })
+		// one real failure first: the refund must not clear it
+		require.Equal(t, 401, login("ivy", "wrong-pass1", reqOpt{ip: "203.0.113.80"}).code)
+		fillArgonSlots(t)
+		for i := 0; i < PasswordFailsPerUser+1; i++ {
+			r := login("ivy", "wrong-pass1", reqOpt{ip: "203.0.113.80"})
+			require.Equal(t, 503, r.code, r.raw)
+		}
+		for len(argonSem) > 0 {
+			<-argonSem
+		}
+		n, err := e.rdb.ZCard(bg, passwordIPKeyPrefix+"203.0.113.80").Result()
+		require.NoError(t, err)
+		require.EqualValues(t, 1, n, "only the real failure counts")
+		r := login("ivy", "wrong-pass2", reqOpt{ip: "203.0.113.80"})
+		require.Equal(t, 401, r.code, r.raw)
+		require.Equal(t, 200, login("ivy", "abcdefg1", reqOpt{ip: "203.0.113.80"}).code)
+	})
+
 	t.Run("TestPasswordLoginSameSite", func(t *testing.T) {
 		e.reset(t)
 		mk(t, "gina", "+84912345610", "abcdefg1", "active")

@@ -49,13 +49,23 @@ var usernameRe = regexp.MustCompile(`^[a-z][a-z0-9._]{2,29}$`)
 
 var b64 = base64.RawStdEncoding
 
-// HashPassword returns the argon2id PHC string of plain with a fresh random salt.
-func HashPassword(plain string) (string, error) {
+// HashPassword returns the argon2id PHC string of plain with a fresh random salt. It runs under a slot
+// of argonSem like a sign-in verify (errUnavailable when none comes free within argonWait).
+func HashPassword(ctx context.Context, plain string) (string, error) {
+	release, err := acquireArgon(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	return hashPassword(plain)
+}
+
+func hashPassword(plain string) (string, error) {
 	salt := make([]byte, argonSaltLen)
 	if _, err := rand.Read(salt); err != nil {
 		return "", err
 	}
-	key := argon2.IDKey([]byte(plain), salt, argonTime, argonMemoryKiB, argonThreads, argonKeyLen)
+	key := argonKey([]byte(plain), salt, argonTime, argonMemoryKiB, argonThreads, argonKeyLen)
 	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s", argon2.Version, argonMemoryKiB, argonTime, argonThreads,
 		b64.EncodeToString(salt), b64.EncodeToString(key)), nil
 }
@@ -140,7 +150,7 @@ func dummyHash() string {
 	dummyOnce.Do(func() {
 		b := make([]byte, 32)
 		_, _ = rand.Read(b)
-		h, err := HashPassword(b64.EncodeToString(b))
+		h, err := hashPassword(b64.EncodeToString(b)) // once, at New: outside the pool
 		if err != nil {
 			panic("identity: dummy password hash: " + err.Error())
 		}
@@ -207,7 +217,7 @@ func CheckPasswordPolicy(plain, username, phone string) error {
 // SetPassword hashes plain and stores it on the customer (password_set_at = now). It does not check the
 // policy: callers run CheckPasswordPolicy first (they know the username and phone).
 func (m *Module) SetPassword(ctx context.Context, customerID, plain string) error {
-	h, err := HashPassword(plain)
+	h, err := HashPassword(ctx, plain)
 	if err != nil {
 		return err
 	}
@@ -243,21 +253,30 @@ var (
 	argonWait = 2 * time.Second
 )
 
-// verifyLogin runs exactly one argon2id verify under a slot of argonSem: against encoded, or against the
-// dummy hash when encoded is unreadable (verr != nil), so that path costs the same. err is errUnavailable
-// when no slot came free in time (no hash work done).
-func (m *Module) verifyLogin(ctx context.Context, encoded, plain string) (ok bool, verr, err error) {
+// acquireArgon takes a slot of argonSem, waiting at most argonWait (or until ctx is done): errUnavailable.
+func acquireArgon(ctx context.Context) (release func(), err error) {
 	t := time.NewTimer(argonWait)
 	defer t.Stop()
 	select {
 	case argonSem <- struct{}{}:
+		return func() { <-argonSem }, nil
 	case <-ctx.Done():
-		return false, nil, errUnavailable
+		return nil, errUnavailable
 	case <-t.C:
-		m.log.Warn("password login: no argon2id slot", "slots", cap(argonSem))
-		return false, nil, errUnavailable
+		return nil, errUnavailable
 	}
-	defer func() { <-argonSem }()
+}
+
+// verifyLogin runs exactly one argon2id verify under a slot of argonSem: against encoded, or against the
+// dummy hash when encoded is unreadable (verr != nil), so that path costs the same. err is errUnavailable
+// when no slot came free in time (no hash work done).
+func (m *Module) verifyLogin(ctx context.Context, encoded, plain string) (ok bool, verr, err error) {
+	release, err := acquireArgon(ctx)
+	if err != nil {
+		m.log.Warn("password login: no argon2id slot", "slots", cap(argonSem))
+		return false, nil, err
+	}
+	defer release()
 	ok, verr = VerifyPassword(encoded, plain)
 	if verr != nil {
 		_, _ = VerifyPassword(dummyHash(), plain)
@@ -296,10 +315,26 @@ func (m *Module) PasswordLogin(ctx context.Context, rawUsername, password, ip, u
 		m.log.Info("password login rate limited", "username_masked", maskUsername(limitKey), "ip", ip)
 		return LoginResult{}, loginRateLimited(wait)
 	}
+	res, err := m.passwordLoginAdmitted(ctx, now, username, uerr, limitKey, password, ip, userAgent, att)
+	if err != nil && !errors.Is(err, errInvalidCredentials) {
+		// busy (no argon2id slot) or broken (DB): not a failed sign-in, so it must not count toward the
+		// limits (else filling the pool + 5 requests naming a victim would lock the victim out)
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		if rerr := m.lim.passwordRefund(rctx, att); rerr != nil {
+			m.log.Warn("password attempt refund", "err", rerr.Error())
+		}
+		cancel()
+	}
+	return res, err
+}
 
+// passwordLoginAdmitted is the part of PasswordLogin after the limiter admitted (and recorded) the attempt.
+func (m *Module) passwordLoginAdmitted(ctx context.Context, now time.Time, username string, uerr error, limitKey,
+	password, ip, userAgent string, att pwAttempt) (LoginResult, error) {
 	var (
 		cust Customer
 		hash *string
+		err  error
 	)
 	found := false
 	if uerr == nil {

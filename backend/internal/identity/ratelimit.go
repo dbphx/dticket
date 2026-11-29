@@ -205,3 +205,15 @@ func (l *limiter) passwordSucceeded(ctx context.Context, a pwAttempt) error {
 	_, err := pipe.Exec(ctx)
 	return redisDown(err)
 }
+
+// passwordRefund takes an admitted attempt back from both windows without clearing earlier failures (the
+// attempt ended without a credential check: busy or an internal error).
+func (l *limiter) passwordRefund(ctx context.Context, a pwAttempt) error {
+	pipe := l.rdb.TxPipeline()
+	pipe.ZRem(ctx, a.userKey, a.member)
+	if a.ipKey != "" {
+		pipe.ZRem(ctx, a.ipKey, a.member)
+	}
+	_, err := pipe.Exec(ctx)
+	return redisDown(err)
+}
