@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -347,4 +348,37 @@ func TestUnroutedTypesDropped(t *testing.T) {
 	require.Equal(t, "order", h[kafkax.HeaderAggregate])
 	_, err := time.Parse(time.RFC3339, h[kafkax.HeaderOccurredAt])
 	require.NoError(t, err)
+}
+
+// A record the broker will never take (here a payload over the record limit) is parked: its key stops there
+// (the next row of that key waits, so the key keeps its order), every other key keeps moving. Unparked
+// after the cause is fixed, the key resumes in order.
+func TestRelayParksPermanentRecord(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	e.relay(t, "r1", nil)
+	rd := e.reader(t, outboxrelay.TopicOrder)
+
+	big := e.add(t, "park-a", "order.paid", map[string]any{"orderId": "park-a", "pad": strings.Repeat("x", 1_100_000)})
+	next := e.add(t, "park-a", "order.cancelled", map[string]any{"orderId": "park-a"})
+	other := e.add(t, "park-b", "order.paid", map[string]any{"orderId": "park-b"})
+
+	rd.until(t, 20*time.Second, func(rs []rec) bool { return len(withEventID(rs, other)) > 0 })
+	var reason string
+	require.Eventually(t, func() bool {
+		return e.pool.QueryRow(ctx, `SELECT parked_reason FROM outbox WHERE id = $1 AND parked_at IS NOT NULL`, big).Scan(&reason) == nil
+	}, 5*time.Second, 50*time.Millisecond, "the oversize record is parked")
+	require.Contains(t, reason, "exceeds")
+	time.Sleep(time.Second) // several batches
+	got := rd.until(t, time.Second, func([]rec) bool { return true })
+	require.Empty(t, withKey(got, "park-a"), "its key is stopped: the later row waits")
+	var waiting bool
+	require.NoError(t, e.pool.QueryRow(ctx, `SELECT published_at IS NULL FROM outbox WHERE id = $1`, next).Scan(&waiting))
+	require.True(t, waiting)
+
+	// fixed (here: the payload is rewritten) and unparked: the key resumes, in order
+	_, err := e.pool.Exec(ctx, `UPDATE outbox SET payload = '{"orderId":"park-a"}', parked_at = NULL, parked_reason = NULL WHERE id = $1`, big)
+	require.NoError(t, err)
+	got = withKey(rd.until(t, 20*time.Second, func(rs []rec) bool { return len(withKey(rs, "park-a")) >= 2 }), "park-a")
+	require.Equal(t, []string{big, next}, []string{got[0].Headers[kafkax.HeaderEventID], got[1].Headers[kafkax.HeaderEventID]})
 }

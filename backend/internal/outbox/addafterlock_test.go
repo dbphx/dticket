@@ -13,6 +13,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/dticket/backend/internal/platform/outboxrelay"
 )
 
 const outboxImport = "github.com/dticket/backend/internal/outbox"
@@ -50,12 +52,35 @@ var unlocked = map[string]string{
 	"wr/adapters/order_events.go:InsertOrderEvent": "dev/test: a synthetic event, no order row",
 }
 
-// lockCalls are the functions that take an aggregate's row lock.
-var lockCalls = map[string]bool{"LockOrder": true, "lockEvent": true, "lockShow": true}
+// lock is what serializes the transactions of one key: calls of the key's row-lock functions, and (for the
+// event that creates the aggregate) the SQL that inserts its row, invisible to every other transaction
+// until this one commits. Any other UPDATE (refund, payment_attempt, …) does not count: it locks another row.
+type lock struct {
+	calls  map[string]bool
+	insert *regexp.Regexp // nil: none
+}
 
-// rowUpdate is SQL that locks the aggregate's row: UPDATE … SET, SELECT … FOR UPDATE, or the INSERT of a new
-// order (invisible to every other transaction until this one commits, so no event of it can come first).
-var rowUpdate = regexp.MustCompile(`\bUPDATE\b|\bINSERT INTO orders\b`)
+var (
+	orderLock   = lock{calls: map[string]bool{"LockOrder": true}}
+	orderCreate = lock{calls: orderLock.calls, insert: regexp.MustCompile(`\bINSERT INTO orders\b`)}
+	eventLock   = lock{calls: map[string]bool{"lockEvent": true, "lockShow": true}}
+)
+
+// lockFor is the lock an outbox row needs: by its aggregate (the key's kind: order / payment rows are keyed
+// by orderId, event / show rows by eventId; the catalog helper's aggregate is a parameter, catalog keys are
+// event ids). ok=false: an unknown kind (the test fails: add it here).
+func lockFor(dir, aggregate, typ string) (lock, bool) {
+	switch {
+	case aggregate == "order" || aggregate == "payment":
+		if typ == "order.created" {
+			return orderCreate, true
+		}
+		return orderLock, true
+	case aggregate == "event" || aggregate == "show" || dir == "catalogadmin":
+		return eventLock, true
+	}
+	return lock{}, false
+}
 
 type fn struct {
 	decl *ast.FuncDecl
@@ -68,9 +93,10 @@ type pkg struct {
 	files map[string]*ast.File
 }
 
-// TestOutboxAddAfterLock: every outbox.Add (AddID) call site is preceded, in its function, by a row lock
-// (LockOrder / lockEvent / lockShow, or SQL with UPDATE); in a helper without one, every caller in the
-// package is (recursively). Then two transactions of one key are serialized before they take their seq,
+// TestOutboxAddAfterLock: every outbox.Add (AddID) call site of a published type is preceded, in its
+// function, by the row lock of its key (lockFor: LockOrder for orderId keys, lockEvent / lockShow for eventId
+// keys, the orders INSERT only for order.created); in a helper without one, every caller in the package is
+// (recursively). Then two transactions of one key are serialized before they take their seq,
 // and seq order is commit order per key (the relay's ordering argument). The call sites match golden.
 func TestOutboxAddAfterLock(t *testing.T) {
 	root, err := filepath.Abs("..")
@@ -141,7 +167,19 @@ func TestOutboxAddAfterLock(t *testing.T) {
 					if _, ok := unlocked[site]; ok {
 						return true
 					}
-					if why := lockedAt(p, fn{fd, file}, c.Pos(), 0, map[*ast.FuncDecl]bool{}); why != "" {
+					if topic, routed := outboxrelay.CommerceCatalogRoutes[typ]; routed && topic == "" {
+						return true // dropped by the relay, never published: no order to keep
+					}
+					aggregate := ""
+					if lit, ok := c.Args[2].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+						aggregate, _ = strconv.Unquote(lit.Value)
+					}
+					need, ok := lockFor(p.dir, aggregate, typ)
+					if !ok {
+						t.Errorf("%s (%s): unknown key kind (aggregate %q): add it to lockFor", site, typ, aggregate)
+						return true
+					}
+					if why := lockedAt(p, fn{fd, file}, c.Pos(), need, 0, map[*ast.FuncDecl]bool{}); why != "" {
 						t.Errorf("%s (%s, %s): outbox insert not preceded by the aggregate's row lock: %s",
 							site, typ, fset.Position(c.Pos()), why)
 					}
@@ -169,8 +207,8 @@ func importName(f *ast.File) string {
 
 // lockedAt is "" when f takes a row lock before pos, or when f has callers in its package and each one does
 // before its call (recursively); else why not.
-func lockedAt(p *pkg, f fn, pos token.Pos, depth int, seen map[*ast.FuncDecl]bool) string {
-	if locksBefore(f.decl.Body, pos) {
+func lockedAt(p *pkg, f fn, pos token.Pos, need lock, depth int, seen map[*ast.FuncDecl]bool) string {
+	if locksBefore(p, f.decl.Body, pos, need) {
 		return ""
 	}
 	if depth > 5 || seen[f.decl] {
@@ -187,7 +225,7 @@ func lockedAt(p *pkg, f fn, pos token.Pos, depth int, seen map[*ast.FuncDecl]boo
 					return true
 				}
 				callers++
-				if w := lockedAt(p, g, c.Pos(), depth+1, seen); w != "" {
+				if w := lockedAt(p, g, c.Pos(), need, depth+1, seen); w != "" {
 					why = w
 				}
 				return true
@@ -203,22 +241,73 @@ func lockedAt(p *pkg, f fn, pos token.Pos, depth int, seen map[*ast.FuncDecl]boo
 	return ""
 }
 
-// locksBefore reports a lock call or a row-locking SQL literal in body before pos.
-func locksBefore(body *ast.BlockStmt, pos token.Pos) bool {
+// locksBefore reports, in body before pos, a call of need's lock functions or its INSERT; or a call that
+// encloses pos (pos is in a callback passed to it) of a package function whose body takes the lock
+// (catalogadmin's transition(…, func(t, id) {…}) locks the event, then calls back). A lock counts only when
+// every block around it also holds pos: a lock taken in one branch (if showID != "" { LockOrder }) does
+// not cover an insert after the branch. A loop body counts as on the path (a retry loop that returns when
+// it never succeeds).
+func locksBefore(p *pkg, body *ast.BlockStmt, pos token.Pos, need lock) bool {
 	found := false
-	ast.Inspect(body, func(n ast.Node) bool {
-		if found || n == nil || n.Pos() >= pos {
-			return !found && n != nil && n.Pos() < pos
+	var stack []ast.Node
+	covers := func() bool {
+		for i, a := range stack {
+			switch a.(type) {
+			case *ast.BlockStmt, *ast.CaseClause, *ast.CommClause:
+				if i > 0 {
+					switch stack[i-1].(type) {
+					case *ast.ForStmt, *ast.RangeStmt:
+						continue // a retry loop (insertOrder's code salt): its body is the path, not a branch
+					}
+				}
+				if !(a.Pos() <= pos && pos < a.End()) {
+					return false
+				}
+			}
 		}
+		return true
+	}
+	ast.Inspect(body, func(n ast.Node) bool {
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return false
+		}
+		if found || n.Pos() >= pos {
+			return false
+		}
+		hit := false
 		switch x := n.(type) {
 		case *ast.CallExpr:
-			found = lockCalls[calleeName(x)]
+			name := calleeName(x)
+			hit = need.calls[name] || (x.End() > pos && callbackLocks(p, name, need))
 		case *ast.BasicLit:
-			found = x.Kind == token.STRING && rowUpdate.MatchString(x.Value)
+			hit = need.insert != nil && x.Kind == token.STRING && need.insert.MatchString(x.Value)
 		}
-		return !found
+		if hit && covers() {
+			found = true
+			return false
+		}
+		stack = append(stack, n)
+		return true
 	})
 	return found
+}
+
+// callbackLocks: a package function named name calls one of need's lock functions.
+func callbackLocks(p *pkg, name string, need lock) bool {
+	for _, f := range p.funcs[name] {
+		hit := false
+		ast.Inspect(f.decl.Body, func(n ast.Node) bool {
+			if c, ok := n.(*ast.CallExpr); ok && need.calls[calleeName(c)] {
+				hit = true
+			}
+			return !hit
+		})
+		if hit {
+			return true
+		}
+	}
+	return false
 }
 
 func calleeName(c *ast.CallExpr) string {

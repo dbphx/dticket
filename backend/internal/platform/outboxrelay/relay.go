@@ -1,23 +1,30 @@
 // Package outboxrelay publishes the outbox table to Kafka (plan services-split, "Outbox and relay"). It runs
 // in the process that owns the schema; one relay per schema is the leader (lease row outbox.relay in
 // periodic_lease) and the others wait. Publishing is never on a request path: outbox.Add only inserts, and
-// with Kafka down the rows stay pending (dticket_outbox_pending grows) until it is back.
+// with Kafka down the rows stay pending (dticket_outbox_pending grows) until it is back. No NOTIFY: it would
+// take a cluster-wide lock at every outbox writer's commit; the relay polls every PollEvery.
 //
 // Ordering. The relay keeps no cursor. Every batch re-reads the unpublished rows in seq order
 // (SELECT … WHERE published_at IS NULL ORDER BY seq, partial index outbox_unpublished), produces them in
 // that order and marks them published. Hence:
-//   - Per key, Kafka order = commit order: every outbox.Add follows the aggregate's row lock in its
-//     transaction (TestOutboxAddAfterLock), so two transactions of one key are serialized and the second
-//     takes its seq (nextval at insert) after the first committed. A snapshot that sees the later row
-//     therefore sees the earlier one, and seq order is commit order within the key. Records of one key
+//   - Per key, Kafka order = commit order: every outbox.Add of a published type follows its key's row lock
+//     in its transaction (TestOutboxAddAfterLock), so two transactions of one key are serialized and the
+//     second takes its seq (nextval at insert) after the first committed. A snapshot that sees the later
+//     row therefore sees the earlier one, and seq order is commit order within the key. Records of one key
 //     go to one partition and the idempotent producer keeps their order.
 //   - A late commit is never skipped: a row of another key whose transaction took a lower seq but commits
 //     after higher rows were published is still unpublished, so the next batch reads it (published late,
 //     out of seq order across keys, which Kafka does not order anyway).
 //   - Crash between produce and mark: the batch is produced again (same dt-event-id); consumers dedupe.
 //     The mark is WHERE published_at IS NULL, so published_at is set once.
-//   - Handover: a relay that lost its lease stops before its next batch; one still producing when another
-//     takes over only adds duplicates of rows the new leader also produces in seq order.
+//   - Handover: a relay that lost its lease stops before its next batch, and a produce in flight is cut at
+//     the end of its lease; one still producing when another takes over only adds duplicates of rows the
+//     new leader also produces in seq order.
+//   - A record the broker will never take (kafkax.IsPermanent: too large, invalid, topic refused) is parked
+//     (parked_at, parked_reason; alert=P1, dticket_outbox_parked): its key stops there, its later rows wait
+//     (per-key order), every other key keeps moving. A payload over MaxRecordBytes is parked before it is
+//     produced, so no later record of its key overtakes it. Unpark: UPDATE outbox SET parked_at = NULL,
+//     parked_reason = NULL WHERE id = '<id>' (after fixing the cause).
 package outboxrelay
 
 import (
@@ -41,7 +48,7 @@ import (
 	"github.com/dticket/backend/internal/platform/metrics"
 )
 
-// Lease and loop timings (plan: lease 10 s, renewed every 3 s; wake on NOTIFY or every 200 ms).
+// Lease and loop timings (plan: lease 10 s, renewed every 3 s; poll every 200 ms).
 const (
 	LeaseName     = "outbox.relay"
 	LeaseTTL      = 10 * time.Second
@@ -52,6 +59,9 @@ const (
 	metricsEvery  = 5 * time.Second
 	leaseSafety   = time.Second // a leader stops this long before its lease would run out (clock drift, slow renewal)
 	maxErrBackoff = 10 * time.Second
+	// MaxRecordBytes bounds key + value + headers of one record: below the producer's 1 000 012-byte batch
+	// limit (and the broker's default max.message.bytes), with room for the record framing.
+	MaxRecordBytes = 1_000_000
 )
 
 // Options configures New.
@@ -59,9 +69,9 @@ type Options struct {
 	Pool     *pgxpool.Pool
 	Producer *kafkax.Producer
 	// Routes maps an outbox type to its topic; "" = drop (marked published, topic NULL). A type that is not
-	// in Routes is left pending.
+	// in Routes is left pending (dticket_outbox_unrouted).
 	Routes map[string]string
-	// Schema is the PG schema of the outbox (metric label, NOTIFY channel <schema>_outbox).
+	// Schema is the PG schema of the outbox (metric label).
 	Schema string
 	// Holder names this relay in the lease row (unique per process; default host-pid-random).
 	Holder string
@@ -70,9 +80,8 @@ type Options struct {
 
 // Relay is one schema's outbox publisher.
 type Relay struct {
-	o       Options
-	types   []string
-	channel string
+	o     Options
+	types []string
 
 	leaderUntil atomic.Int64 // unix nanos; the relay publishes only while now < leaderUntil
 	wake        chan struct{}
@@ -87,18 +96,24 @@ var (
 	metricsOnce    sync.Once
 	pendingGauge   *prometheus.GaugeVec
 	oldestGauge    *prometheus.GaugeVec
+	unroutedGauge  *prometheus.GaugeVec
+	parkedGauge    *prometheus.GaugeVec
 	publishedTotal *prometheus.CounterVec
 )
 
 func registerMetrics() {
 	metricsOnce.Do(func() {
 		pendingGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "dticket_outbox_pending",
-			Help: "Outbox rows not yet published (published_at IS NULL)."}, []string{"schema"})
+			Help: "Unpublished outbox rows of a routed type, parked rows excluded (exported by the leader)."}, []string{"schema"})
 		oldestGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "dticket_outbox_oldest_pending_seconds",
-			Help: "Age of the oldest unpublished outbox row (0 when none)."}, []string{"schema"})
+			Help: "Age of the oldest pending row of dticket_outbox_pending (0 when none)."}, []string{"schema"})
+		unroutedGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "dticket_outbox_unrouted",
+			Help: "Unpublished outbox rows of a type the relay has no route for (never published until one is added)."}, []string{"schema"})
+		parkedGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "dticket_outbox_parked",
+			Help: "Outbox rows the broker refused for good (parked_at): their key is stopped. Alert P1."}, []string{"schema"})
 		publishedTotal = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "dticket_relay_published_total",
 			Help: "Outbox records the relay published, by topic."}, []string{"topic"})
-		metrics.Registry().MustRegister(pendingGauge, oldestGauge, publishedTotal)
+		metrics.Registry().MustRegister(pendingGauge, oldestGauge, unroutedGauge, parkedGauge, publishedTotal)
 	})
 }
 
@@ -120,16 +135,15 @@ func New(o Options) *Relay {
 		types = append(types, t)
 	}
 	sort.Strings(types)
-	return &Relay{o: o, types: types, channel: o.Schema + "_outbox", wake: make(chan struct{}, 1), releaseOnExit: true}
+	return &Relay{o: o, types: types, wake: make(chan struct{}, 1), releaseOnExit: true}
 }
 
 // Run publishes until ctx is done, then gives the lease back. It returns nil on ctx cancellation; Kafka and
 // PG errors are logged and retried, never returned.
 func (r *Relay) Run(ctx context.Context) error {
 	var wg sync.WaitGroup
-	wg.Add(3)
+	wg.Add(2)
 	go func() { defer wg.Done(); r.leaseLoop(ctx) }()
-	go func() { defer wg.Done(); r.listen(ctx) }()
 	go func() { defer wg.Done(); r.metricsLoop(ctx) }()
 	defer wg.Wait()
 
@@ -160,7 +174,7 @@ func (r *Relay) Run(ctx context.Context) error {
 
 func (r *Relay) isLeader() bool { return time.Now().UnixNano() < r.leaderUntil.Load() }
 
-// sleep waits d, or less when a NOTIFY (or a new leadership) wakes the relay.
+// sleep waits d, or less when a new leadership wakes the relay.
 func (r *Relay) sleep(ctx context.Context, d time.Duration) {
 	t := time.NewTimer(d)
 	defer t.Stop()
@@ -244,52 +258,38 @@ func (r *Relay) takeLease(ctx context.Context) (bool, error) {
 	return err == nil, err
 }
 
-// listen wakes the relay on NOTIFY <schema>_outbox (sent at the commit of every outbox insert) over its
-// own connection (not one of the pool's). Without it the relay still polls every PollEvery.
-func (r *Relay) listen(ctx context.Context) {
-	for ctx.Err() == nil {
-		err := r.listenOnce(ctx)
-		if ctx.Err() != nil {
-			return
-		}
-		r.o.Log.Warn("outbox relay: listen", "schema", r.o.Schema, "err", fmt.Sprint(err))
-		sleepCtx(ctx, time.Second)
-	}
-}
-
-func (r *Relay) listenOnce(ctx context.Context) error {
-	conn, err := pgx.ConnectConfig(ctx, r.o.Pool.Config().ConnConfig.Copy())
-	if err != nil {
-		return err
-	}
-	defer func() { _ = conn.Close(context.WithoutCancel(ctx)) }()
-	if _, err := conn.Exec(ctx, "LISTEN "+pgx.Identifier{r.channel}.Sanitize()); err != nil {
-		return err
-	}
-	for {
-		if _, err := conn.WaitForNotification(ctx); err != nil {
-			return err
-		}
-		if r.isLeader() {
-			r.poke()
-		}
-	}
-}
-
-// metricsLoop refreshes the backlog gauges (every relay, leader or not: they describe the table).
+// metricsLoop refreshes the backlog gauges on the leader (one query per schema, not per instance); a
+// relay that is not the leader exports none.
 func (r *Relay) metricsLoop(ctx context.Context) {
+	exported := false
 	for ctx.Err() == nil {
+		if !r.isLeader() {
+			if exported {
+				for _, g := range []*prometheus.GaugeVec{pendingGauge, oldestGauge, unroutedGauge, parkedGauge} {
+					g.DeleteLabelValues(r.o.Schema)
+				}
+				exported = false
+			}
+			sleepCtx(ctx, metricsEvery)
+			continue
+		}
 		qctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		var n, unrouted int64
+		var pending, unrouted, parked int64
 		var oldest float64
-		err := r.o.Pool.QueryRow(qctx, `SELECT count(*), count(*) FILTER (WHERE type <> ALL($1::text[])),
-            coalesce(extract(epoch FROM now() - min(created_at)), 0)::float8
-          FROM outbox WHERE published_at IS NULL`, r.types).Scan(&n, &unrouted, &oldest)
+		err := r.o.Pool.QueryRow(qctx, `SELECT
+            count(*) FILTER (WHERE type = ANY($1::text[]) AND parked_at IS NULL),
+            count(*) FILTER (WHERE type <> ALL($1::text[])),
+            count(*) FILTER (WHERE parked_at IS NOT NULL),
+            coalesce(extract(epoch FROM now() - min(created_at) FILTER (WHERE type = ANY($1::text[]) AND parked_at IS NULL)), 0)::float8
+          FROM outbox WHERE published_at IS NULL`, r.types).Scan(&pending, &unrouted, &parked, &oldest)
 		cancel()
 		if err == nil {
-			pendingGauge.WithLabelValues(r.o.Schema).Set(float64(n))
+			pendingGauge.WithLabelValues(r.o.Schema).Set(float64(pending))
 			oldestGauge.WithLabelValues(r.o.Schema).Set(max(oldest, 0))
-			if unrouted > 0 && r.isLeader() {
+			unroutedGauge.WithLabelValues(r.o.Schema).Set(float64(unrouted))
+			parkedGauge.WithLabelValues(r.o.Schema).Set(float64(parked))
+			exported = true
+			if unrouted > 0 {
 				r.o.Log.Error("outbox relay: rows of a type without a route stay pending", "schema", r.o.Schema, "rows", unrouted)
 			}
 		} else if ctx.Err() == nil {
@@ -305,11 +305,22 @@ type row struct {
 	createdAt                        time.Time
 }
 
-// publishBatch reads up to BatchSize unpublished rows of a routed type in seq order, produces the routed
-// ones (synchronously, all acknowledged) and marks them all published. It returns the rows read.
+// readBatchSQL: the unpublished rows of a routed type in seq order, minus every row at or after a parked row
+// of its key (outbox_parked: only parked rows are indexed).
+const readBatchSQL = `SELECT o.id::text, o.key, o.type, o.aggregate, o.payload::text, o.traceparent, o.created_at
+  FROM outbox o WHERE o.published_at IS NULL AND o.type = ANY($1::text[])
+   AND NOT EXISTS (SELECT 1 FROM outbox p WHERE p.parked_at IS NOT NULL AND p.published_at IS NULL
+                     AND p.key = o.key AND p.seq <= o.seq)
+  ORDER BY o.seq LIMIT $2`
+
+// parked is a row the broker will never take.
+type parked struct{ id, key, reason string }
+
+// publishBatch reads up to BatchSize publishable rows in seq order, produces the routed ones
+// (synchronously, all acknowledged) and marks them published, parking records refused for good. It returns
+// the rows read.
 func (r *Relay) publishBatch(ctx context.Context) (int, error) {
-	rows, err := r.o.Pool.Query(ctx, `SELECT id::text, key, type, aggregate, payload::text, traceparent, created_at
-      FROM outbox WHERE published_at IS NULL AND type = ANY($1::text[]) ORDER BY seq LIMIT $2`, r.types, BatchSize)
+	rows, err := r.o.Pool.Query(ctx, readBatchSQL, r.types, BatchSize)
 	if err != nil {
 		return 0, err
 	}
@@ -320,30 +331,46 @@ func (r *Relay) publishBatch(ctx context.Context) (int, error) {
 	if err != nil || len(batch) == 0 {
 		return 0, err
 	}
-	ids := make([]string, len(batch))
-	topics := make([]string, len(batch))
-	msgs := make([]kafkax.Message, 0, len(batch))
+	var park []parked
+	stopped := map[string]bool{} // keys parked in this batch: their later rows wait
+	var ids, topics []string
+	var msgs []kafkax.Message
+	var msgRow []int // msgs[i] is batch[msgRow[i]]
 	for i, x := range batch {
-		ids[i], topics[i] = x.id, r.o.Routes[x.typ]
-		if topics[i] == "" {
+		if stopped[x.key] {
 			continue
 		}
-		h := map[string]string{
-			kafkax.HeaderEventID:    x.id,
-			kafkax.HeaderEventType:  x.typ,
-			kafkax.HeaderAggregate:  x.aggregate,
-			kafkax.HeaderOccurredAt: x.createdAt.UTC().Format("2006-01-02T15:04:05.000Z07:00"),
+		topic := r.o.Routes[x.typ]
+		if topic == "" {
+			ids, topics = append(ids, x.id), append(topics, "")
+			continue
 		}
-		if s := Schemas[x.typ]; s != "" {
-			h[kafkax.HeaderSchema] = s
+		m := message(topic, x)
+		if n := recordSize(m); n > MaxRecordBytes {
+			park = append(park, parked{x.id, x.key, fmt.Sprintf("record of %d bytes exceeds %d", n, MaxRecordBytes)})
+			stopped[x.key] = true
+			continue
 		}
-		if x.traceparent != nil && *x.traceparent != "" {
-			h[kafkax.HeaderTraceParent] = *x.traceparent
-		}
-		msgs = append(msgs, kafkax.Message{Topic: topics[i], Key: x.key, Value: []byte(x.payload), Headers: h})
+		msgs, msgRow = append(msgs, m), append(msgRow, i)
 	}
-	if err := r.o.Producer.PublishSync(ctx, msgs); err != nil {
-		return 0, fmt.Errorf("produce %d records: %w", len(msgs), err)
+	// a produce in flight never outlives this relay's lease
+	pctx, cancel := context.WithDeadline(ctx, time.Unix(0, r.leaderUntil.Load()))
+	errs := r.o.Producer.PublishEach(pctx, msgs)
+	cancel()
+	var failed error
+	for i, err := range errs {
+		x := batch[msgRow[i]]
+		switch {
+		case err == nil:
+			ids, topics = append(ids, x.id), append(topics, msgs[i].Topic)
+		case kafkax.IsPermanent(err):
+			park = append(park, parked{x.id, x.key, err.Error()})
+		case failed == nil:
+			failed = err
+		}
+	}
+	if failed != nil { // retried as a whole (nothing marked); consumers dedupe what was written
+		return 0, fmt.Errorf("produce %d records: %w", len(msgs), failed)
 	}
 	if r.afterProduce != nil {
 		if err := r.afterProduce(); err != nil {
@@ -351,17 +378,56 @@ func (r *Relay) publishBatch(ctx context.Context) (int, error) {
 		}
 	}
 	// the mark must not be lost to a cancel between produce and here: a short detached context
-	mctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer cancel()
-	if _, err := r.o.Pool.Exec(mctx, `UPDATE outbox o SET published_at = now(), topic = nullif(r.topic, '')
-      FROM unnest($1::uuid[], $2::text[]) AS r(id, topic) WHERE o.id = r.id AND o.published_at IS NULL`, ids, topics); err != nil {
-		return 0, fmt.Errorf("mark published: %w", err)
+	mctx, mcancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer mcancel()
+	if len(ids) > 0 {
+		if _, err := r.o.Pool.Exec(mctx, `UPDATE outbox o SET published_at = now(), topic = nullif(r.topic, '')
+          FROM unnest($1::uuid[], $2::text[]) AS r(id, topic) WHERE o.id = r.id AND o.published_at IS NULL`, ids, topics); err != nil {
+			return 0, fmt.Errorf("mark published: %w", err)
+		}
 	}
-	for _, m := range msgs {
-		publishedTotal.WithLabelValues(m.Topic).Inc()
+	for _, p := range park {
+		if _, err := r.o.Pool.Exec(mctx, `UPDATE outbox SET parked_at = now(), parked_reason = left($2, 500)
+          WHERE id = $1 AND published_at IS NULL AND parked_at IS NULL`, p.id, p.reason); err != nil {
+			return 0, fmt.Errorf("park %s: %w", p.id, err)
+		}
+		r.o.Log.Error("outbox relay: record parked, its key is stopped", "alert", "P1", "schema", r.o.Schema,
+			"id", p.id, "key", p.key, "reason", p.reason,
+			"unpark", "UPDATE outbox SET parked_at = NULL, parked_reason = NULL WHERE id = '"+p.id+"'")
 	}
-	r.published.Add(int64(len(msgs)))
+	for i, err := range errs {
+		if err == nil {
+			publishedTotal.WithLabelValues(msgs[i].Topic).Inc()
+			r.published.Add(1)
+		}
+	}
 	return len(batch), nil
+}
+
+// message is the Kafka record of x on topic (the plan's envelope).
+func message(topic string, x row) kafkax.Message {
+	h := map[string]string{
+		kafkax.HeaderEventID:    x.id,
+		kafkax.HeaderEventType:  x.typ,
+		kafkax.HeaderAggregate:  x.aggregate,
+		kafkax.HeaderOccurredAt: x.createdAt.UTC().Format("2006-01-02T15:04:05.000Z07:00"),
+	}
+	if s := Schemas[x.typ]; s != "" {
+		h[kafkax.HeaderSchema] = s
+	}
+	if x.traceparent != nil && *x.traceparent != "" {
+		h[kafkax.HeaderTraceParent] = *x.traceparent
+	}
+	return kafkax.Message{Topic: topic, Key: x.key, Value: []byte(x.payload), Headers: h}
+}
+
+// recordSize is key + value + header bytes of m.
+func recordSize(m kafkax.Message) int {
+	n := len(m.Key) + len(m.Value)
+	for k, v := range m.Headers {
+		n += len(k) + len(v)
+	}
+	return n
 }
 
 // Retention of published outbox rows and of inbox rows (plan: outbox 7 d after publishing, inbox 14 d, longer
@@ -372,16 +438,16 @@ const (
 	cleanupBatch    = 5000
 )
 
-// Cleanup deletes published outbox rows older than OutboxRetention and inbox rows older than InboxRetention,
-// in batches of cleanupBatch (short transactions). Unpublished rows are never deleted. For the hourly
-// outbox.cleanup periodic task.
+// Cleanup deletes published outbox rows older than OutboxRetention (index outbox_published) and inbox rows
+// older than InboxRetention (inbox_received), in batches of cleanupBatch (short transactions). Unpublished
+// and parked rows are never deleted. For the hourly outbox.cleanup periodic task.
 func Cleanup(ctx context.Context, pool *pgxpool.Pool) (deleted int64, err error) {
 	for _, q := range []struct {
 		sql string
 		age time.Duration
 	}{
 		{`DELETE FROM outbox WHERE id IN (SELECT id FROM outbox
-           WHERE published_at < now() - make_interval(secs => $1) LIMIT $2)`, OutboxRetention},
+           WHERE published_at IS NOT NULL AND published_at < now() - make_interval(secs => $1) LIMIT $2)`, OutboxRetention},
 		{`DELETE FROM inbox WHERE (consumer, event_id) IN (SELECT consumer, event_id FROM inbox
            WHERE received_at < now() - make_interval(secs => $1) LIMIT $2)`, InboxRetention},
 	} {

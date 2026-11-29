@@ -2,7 +2,13 @@
 -- +goose Up
 -- Outbox v2 (plan services-split, "Outbox and relay"): the relay (internal/platform/outboxrelay) publishes
 -- unpublished rows to Kafka in seq order and marks them published_at; topic is the topic it went to (NULL for
--- an unrouted type, dropped). key is the Kafka record key (the aggregate id of the topic table).
+-- an unrouted type, dropped). key is the Kafka record key (the aggregate id of the topic table). parked_at /
+-- parked_reason: a record the broker will never take (too large, invalid, topic refused); the relay stops
+-- that key there (its later rows wait: per-key order) and keeps the others moving. Unpark (after fixing
+-- the cause, e.g. raising the topic's max.message.bytes, or rewriting / deleting the row):
+--   UPDATE outbox SET parked_at = NULL, parked_reason = NULL WHERE id = '<id>';
+-- No NOTIFY trigger: NOTIFY takes a cluster-wide lock at commit (PreCommit_Notify) and would serialize every
+-- buy-path commit; the relay polls every 200 ms.
 --
 -- Lock cost, on a large outbox with the api running: the file runs WITHOUT a transaction, one statement at
 -- a time, so no lock outlives its statement.
@@ -13,7 +19,7 @@
 --     no long transaction holding back vacuum.
 --   * NOT NULL: CHECK … NOT VALID (instant), VALIDATE (SHARE UPDATE EXCLUSIVE: reads and writes go on during
 --     the scan), then SET NOT NULL, which uses the validated CHECK instead of scanning (PG ≥ 12).
---   * The partial index is built CONCURRENTLY.
+--   * The partial indexes are built CONCURRENTLY (an INVALID one left by a failed run is dropped first).
 -- Rows written before the migration are history: they get published_at = now() and are never replayed.
 -- Rows an old api writes while this runs (rolling deploy) get seq from the default and key from the
 -- outbox_fill_key trigger, and are published.
@@ -30,7 +36,9 @@ BEGIN
     ADD COLUMN IF NOT EXISTS key text,
     ADD COLUMN IF NOT EXISTS traceparent text,
     ADD COLUMN IF NOT EXISTS published_at timestamptz,
-    ADD COLUMN IF NOT EXISTS topic text;
+    ADD COLUMN IF NOT EXISTS topic text,
+    ADD COLUMN IF NOT EXISTS parked_at timestamptz,
+    ADD COLUMN IF NOT EXISTS parked_reason text;
   ALTER SEQUENCE outbox_seq OWNED BY outbox.seq;
 END $$;
 -- +goose StatementEnd
@@ -100,26 +108,28 @@ BEGIN
 END $$;
 -- +goose StatementEnd
 
+-- A failed CREATE INDEX CONCURRENTLY (lock timeout, a cancelled run) leaves an INVALID index that IF NOT
+-- EXISTS would keep: drop it first.
+-- +goose StatementBegin
+DO $$
+DECLARE ix text;
+BEGIN
+  SET LOCAL lock_timeout = '5s';
+  FOR ix IN SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+             WHERE c.relname IN ('outbox_unpublished', 'outbox_published', 'outbox_parked') AND NOT i.indisvalid LOOP
+    EXECUTE format('DROP INDEX %I', ix);
+  END LOOP;
+END $$;
+-- +goose StatementEnd
+
 -- The relay's read: SELECT … WHERE published_at IS NULL ORDER BY seq LIMIT 500.
 CREATE INDEX CONCURRENTLY IF NOT EXISTS outbox_unpublished ON outbox (seq) WHERE published_at IS NULL;
 
--- Wakes the relay (LISTEN <schema>_outbox) at commit; one notification per statement, merged per transaction.
--- +goose StatementBegin
-CREATE OR REPLACE FUNCTION outbox_notify() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-  PERFORM pg_notify(TG_TABLE_SCHEMA || '_outbox', '');
-  RETURN NULL;
-END $$;
--- +goose StatementEnd
+-- outbox.cleanup: DELETE … WHERE published_at < now() - 7 days, in batches.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS outbox_published ON outbox (published_at) WHERE published_at IS NOT NULL;
 
--- +goose StatementBegin
-DO $$
-BEGIN
-  SET LOCAL lock_timeout = '5s';
-  DROP TRIGGER IF EXISTS outbox_notify ON outbox;
-  CREATE TRIGGER outbox_notify AFTER INSERT ON outbox FOR EACH STATEMENT EXECUTE FUNCTION outbox_notify();
-END $$;
--- +goose StatementEnd
+-- The relay's per-key stop behind a parked row (NOT EXISTS … key = o.key AND seq <= o.seq): only parked rows.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS outbox_parked ON outbox (key, seq) WHERE parked_at IS NOT NULL AND published_at IS NULL;
 
 -- Consumer dedupe (kafkax.Inbox): one row per (consumer, dt-event-id), written in the effect's transaction.
 -- Deleted after 14 days (inbox.cleanup), longer than any topic's retention (7 d).
@@ -135,17 +145,18 @@ CREATE INDEX IF NOT EXISTS inbox_received ON inbox (received_at);
 -- +goose Down
 DROP TABLE IF EXISTS inbox;
 
-DROP TRIGGER IF EXISTS outbox_notify ON outbox;
-
-DROP FUNCTION IF EXISTS outbox_notify();
-
 DROP TRIGGER IF EXISTS outbox_fill_key ON outbox;
 
 DROP FUNCTION IF EXISTS outbox_fill_key();
 
 DROP INDEX IF EXISTS outbox_unpublished;
 
+DROP INDEX IF EXISTS outbox_published;
+
+DROP INDEX IF EXISTS outbox_parked;
+
 ALTER TABLE outbox DROP COLUMN IF EXISTS seq, DROP COLUMN IF EXISTS key, DROP COLUMN IF EXISTS traceparent,
-  DROP COLUMN IF EXISTS published_at, DROP COLUMN IF EXISTS topic;
+  DROP COLUMN IF EXISTS published_at, DROP COLUMN IF EXISTS topic, DROP COLUMN IF EXISTS parked_at,
+  DROP COLUMN IF EXISTS parked_reason;
 
 DROP SEQUENCE IF EXISTS outbox_seq;

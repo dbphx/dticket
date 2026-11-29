@@ -9,7 +9,6 @@ import (
 	"sort"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -29,7 +28,7 @@ var expected = map[string][]string{
 	"waiting_room_serving_log":   {"session_id", "active_clock_ms", "serving", "issued", "at"},
 	"waiting_room_open_batch":    {"session_id", "batch_no", "base_seq", "size", "seed", "status"},
 	"waiting_room_flag":          {"id", "session_id", "customer_id", "rule", "score", "details", "status", "created_at"},
-	"outbox":                     {"id", "aggregate", "type", "payload", "created_at", "seq", "key", "traceparent", "published_at", "topic"}, // + 00017
+	"outbox":                     {"id", "aggregate", "type", "payload", "created_at", "seq", "key", "traceparent", "published_at", "topic", "parked_at", "parked_reason"}, // + 00017
 	"waiting_room_outbox_cursor": {"consumer", "last_id", "last_created_at"},
 	"audit_log":                  {"id", "actor", "action", "target", "details", "created_at"},
 }
@@ -462,7 +461,7 @@ func TestContactEmailSchema(t *testing.T) {
 
 // 00017 on a database with history: existing rows get seq, key (payload orderId, else eventId, else the
 // aggregate) and published_at (never replayed); later rows are pending, a writer without key gets it from
-// the trigger, every insert notifies <schema>_outbox; NOT NULL without a validation left behind; inbox.
+// the trigger; no NOTIFY trigger; parked columns; NOT NULL without a validation left behind; inbox.
 func TestOutboxRelaySchema(t *testing.T) {
 	ctx := context.Background()
 	url := testkit.StartPG(t)
@@ -501,16 +500,11 @@ func TestOutboxRelaySchema(t *testing.T) {
 	var leftover int
 	require.NoError(t, conn.QueryRow(ctx, `SELECT count(*) FROM pg_constraint WHERE conname IN ('outbox_seq_nn','outbox_key_nn')`).Scan(&leftover))
 	require.Zero(t, leftover)
-	var valid bool
-	require.NoError(t, conn.QueryRow(ctx, `SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
-	  WHERE c.relname = 'outbox_unpublished'`).Scan(&valid))
-	require.True(t, valid, "partial index built")
+	var valid int
+	require.NoError(t, conn.QueryRow(ctx, `SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+	  WHERE c.relname IN ('outbox_unpublished','outbox_published','outbox_parked') AND i.indisvalid`).Scan(&valid))
+	require.Equal(t, 3, valid, "partial indexes built")
 
-	lc, err := pgx.Connect(ctx, url)
-	require.NoError(t, err)
-	defer lc.Close(ctx)
-	_, err = lc.Exec(ctx, `LISTEN public_outbox`)
-	require.NoError(t, err)
 	var maxOld, seq int64
 	require.NoError(t, conn.QueryRow(ctx, `SELECT max(seq) FROM outbox`).Scan(&maxOld))
 	var key string
@@ -521,11 +515,16 @@ func TestOutboxRelaySchema(t *testing.T) {
 	require.Greater(t, seq, maxOld)
 	require.Equal(t, "o-2", key, "a writer without key gets the backfill rule")
 	require.True(t, pending)
-	wctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	n, err := lc.WaitForNotification(wctx)
-	require.NoError(t, err)
-	require.Equal(t, "public_outbox", n.Channel)
+
+	// no NOTIFY on the write path (it would serialize every outbox writer's commit)
+	var notify int
+	require.NoError(t, conn.QueryRow(ctx, `SELECT count(*) FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid
+	  WHERE t.tgrelid = 'outbox'::regclass AND NOT t.tgisinternal AND p.prosrc ILIKE '%notify%'`).Scan(&notify))
+	require.Zero(t, notify)
+	var parkCols int
+	require.NoError(t, conn.QueryRow(ctx, `SELECT count(*) FROM information_schema.columns WHERE table_name = 'outbox'
+	  AND column_name IN ('parked_at','parked_reason')`).Scan(&parkCols))
+	require.Equal(t, 2, parkCols)
 
 	_, err = conn.Exec(ctx, `INSERT INTO inbox (consumer, event_id) VALUES ('t', gen_random_uuid())`)
 	require.NoError(t, err)

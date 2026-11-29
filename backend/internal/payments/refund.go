@@ -202,6 +202,10 @@ func (s *Service) refundSucceeded(ctx context.Context, r refundRow, res RefundRe
 			if to, err = s.refundOrder(ctx, tx, o, r); err != nil {
 				return struct{}{}, err
 			}
+		} else if _, err := orders.LockOrder(ctx, tx, r.OrderID); err != nil {
+			// refund.completed is keyed by the order: its events of one order are written under the order lock
+			// (orders → refund), so their seq order is their commit order (outbox relay, per-key order)
+			return struct{}{}, err
 		}
 		tag, err := tx.Exec(ctx, `UPDATE refund SET status = 'SUCCEEDED', completed_at = now(), failure_reason = NULL,
             provider_refund_txn_id = coalesce($2, provider_refund_txn_id), updated_at = now()
@@ -285,6 +289,10 @@ func (s *Service) refundProcessing(ctx context.Context, r refundRow) error {
 // refundManual hands the refund to staff (MANUAL_REQUIRED + incident REFUND_FAILED + refund.failed).
 func (s *Service) refundManual(ctx context.Context, r refundRow, reason, code string) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		// orders → refund: refund.failed and payment.incident_opened are keyed by the order (per-key order)
+		if _, err := orders.LockOrder(ctx, tx, r.OrderID); err != nil {
+			return err
+		}
 		tag, err := tx.Exec(ctx, `UPDATE refund SET status = 'MANUAL_REQUIRED', failure_reason = left($2, 500), updated_at = now()
           WHERE id = $1 AND status IN ('APPROVED','FAILED','PROCESSING')`, r.ID, reason)
 		if err != nil || tag.RowsAffected() == 0 {
