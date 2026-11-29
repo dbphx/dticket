@@ -110,9 +110,31 @@ func (m *Module) getMe(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, p)
 }
 
+// sessionAlive answers 401 when the access token's session was revoked (signed out, or a password change
+// elsewhere): the token outlives it by up to its TTL, and must not edit the account meanwhile.
+func (m *Module) sessionAlive(ctx context.Context, customerID, sid string) error {
+	if _, perr := uuid.Parse(sid); perr != nil {
+		return errNoSession
+	}
+	var live bool
+	err := m.pool.QueryRow(ctx, `SELECT revoked_at IS NULL FROM session WHERE id = $1 AND subject_type = 'customer' AND subject_id = $2`,
+		sid, customerID).Scan(&live)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !live) {
+		return errNoSession
+	}
+	if err != nil {
+		return fmt.Errorf("select session: %w", err)
+	}
+	return nil
+}
+
 func (m *Module) patchMe(w http.ResponseWriter, r *http.Request) {
 	in, ok := decodeFields(w, r)
 	if !ok {
+		return
+	}
+	if err := m.sessionAlive(r.Context(), api.CustomerID(r.Context()), api.SessionID(r.Context())); err != nil {
+		m.fail(w, r, err)
 		return
 	}
 	p, err := m.EditProfile(r.Context(), api.CustomerID(r.Context()), in)
@@ -127,6 +149,10 @@ func (m *Module) patchMe(w http.ResponseWriter, r *http.Request) {
 func (m *Module) putAccount(w http.ResponseWriter, r *http.Request) {
 	in, ok := decodeFields(w, r)
 	if !ok {
+		return
+	}
+	if err := m.sessionAlive(r.Context(), api.CustomerID(r.Context()), api.SessionID(r.Context())); err != nil {
+		m.fail(w, r, err)
 		return
 	}
 	p, err := m.CompleteAccount(r.Context(), api.CustomerID(r.Context()), in)
@@ -454,12 +480,22 @@ func (m *Module) CompleteAccount(ctx context.Context, customerID string, f Field
 	if username != nil {
 		return Profile{}, errAccountAlreadySet
 	}
-	// a name already taken answers before the hash work (the UNIQUE index still decides a race)
+	// a name already taken answers before the hash work (the UNIQUE index still decides a race); the
+	// customer's USERNAME_TAKEN answers are limited, so the lookup cannot probe names at full speed
+	if wait, err := m.lim.usernameLookupWait(ctx, m.now(), customerID); err != nil {
+		return Profile{}, err
+	} else if wait > 0 {
+		return Profile{}, &apiError{Status: http.StatusTooManyRequests, Code: "RATE_LIMITED",
+			Message: "Too many taken usernames, try again later.", Details: map[string]any{"retryAfter": retrySeconds(wait)}, RetryAfter: wait}
+	}
 	var taken bool
 	if err := m.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM customer WHERE username = $1)`, user).Scan(&taken); err != nil {
 		return Profile{}, fmt.Errorf("username lookup: %w", err)
 	}
 	if taken {
+		if err := m.lim.usernameTaken(ctx, m.now(), customerID); err != nil {
+			return Profile{}, err
+		}
 		return Profile{}, errUsernameTaken
 	}
 	hash, err := HashPassword(ctx, pw)

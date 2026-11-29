@@ -116,6 +116,48 @@ func TestAccountAndProfile(t *testing.T) {
 		require.Equal(t, "MINH@example.com", r.body["email"])
 	})
 
+	// Final review M1: USERNAME_TAKEN answers are limited per customer (30 per hour), before the lookup.
+	t.Run("TestUsernameTakenLimit", func(t *testing.T) {
+		e.reset(t)
+		a, _ := e.login(t, "+84912340031")
+		require.Equal(t, 200, account(bearer(a), full("da.co.ten")).code)
+		b, _ := e.login(t, "+84912340032")
+		for i := 0; i < UsernameTakenPerCustomer; i++ {
+			r := account(bearer(b), full("da.co.ten"))
+			require.Equal(t, "USERNAME_TAKEN", r.errCode(), "%d: %s", i, r.raw)
+		}
+		r := account(bearer(b), full("da.co.ten"))
+		require.Equal(t, 429, r.code, r.raw)
+		require.Equal(t, "RATE_LIMITED", r.errCode())
+		require.NotEmpty(t, r.header.Get("Retry-After"))
+		// the lookup is refused before it is made: a free name answers 429 too; another customer is unaffected
+		require.Equal(t, 429, account(bearer(b), full("ten.trong")).code)
+		c, _ := e.login(t, "+84912340033")
+		require.Equal(t, "USERNAME_TAKEN", account(bearer(c), full("da.co.ten")).errCode())
+		// the window slides
+		e.clk.Add(UsernameTakenWindow + time.Minute)
+		b2, _ := e.login(t, "+84912340032")
+		require.Equal(t, 200, account(bearer(b2), full("ten.trong")).code)
+	})
+
+	// Final review M2: a revoked session's access token cannot edit the account.
+	t.Run("TestRevokedSessionCannotEdit", func(t *testing.T) {
+		e.reset(t)
+		s1, _ := e.login(t, "+84912340034")
+		require.Equal(t, 200, account(bearer(s1), full("thu.hoi")).code)
+		s2 := pwLogin("thu.hoi", "matkhau123")
+		require.Equal(t, 200, s2.code, s2.raw)
+		require.Equal(t, 200, e.do("PATCH", "/v1/me", map[string]any{"email": "a@example.com"}, bearer(s1)).code)
+		require.Equal(t, 204, changePw(bearer(s2), map[string]any{"currentPassword": "matkhau123", "newPassword": "moi12345"}).code)
+		r := e.do("PATCH", "/v1/me", map[string]any{"email": "ke.xau@example.com"}, bearer(s1))
+		require.Equal(t, 401, r.code, r.raw)
+		require.Equal(t, 401, account(bearer(s1), full("khac.ten")).code)
+		var contact *string
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT contact_email::text FROM customer WHERE username = 'thu.hoi'`).Scan(&contact))
+		require.Equal(t, "a@example.com", *contact)
+		require.Equal(t, 200, e.do("PATCH", "/v1/me", map[string]any{"email": "b@example.com"}, bearer(s2)).code, "the current session still edits")
+	})
+
 	t.Run("TestAccountValidation", func(t *testing.T) {
 		e.reset(t)
 		// today in Vietnam: 2027-06-15 01:00 ICT (still 2027-06-14 in UTC); later than the wall clock, so tokens stay valid

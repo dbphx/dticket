@@ -217,3 +217,43 @@ func (l *limiter) passwordRefund(ctx context.Context, a pwAttempt) error {
 	_, err := pipe.Exec(ctx)
 	return redisDown(err)
 }
+
+// USERNAME_TAKEN answers per customer (PUT /v1/me/account): a phone-verified session must not probe names
+// at full speed. Only taken answers count: the lookup is refused above the limit, before it is made.
+const (
+	UsernameTakenWindow      = time.Hour
+	UsernameTakenPerCustomer = 30
+	usernameTakenKeyPrefix   = keyPrefix + "acct:taken:"
+)
+
+// peekScript is the wait in ms until the window has room again (0 = it has room); it records nothing.
+var peekScript = redis.NewScript(`
+local now = tonumber(ARGV[1])
+local size = tonumber(ARGV[2])
+local limit = tonumber(ARGV[3])
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - size)
+local n = redis.call('ZCARD', KEYS[1])
+if n < limit then return 0 end
+local e = redis.call('ZRANGE', KEYS[1], n - limit, n - limit, 'WITHSCORES')
+return tonumber(e[2]) + size - now
+`)
+
+// usernameLookupWait is how long the customer must wait before the next username lookup (0 = allowed).
+func (l *limiter) usernameLookupWait(ctx context.Context, now time.Time, customerID string) (time.Duration, error) {
+	ms, err := peekScript.Run(ctx, l.rdb, []string{usernameTakenKeyPrefix + customerID},
+		now.UnixMilli(), UsernameTakenWindow.Milliseconds(), UsernameTakenPerCustomer).Int64()
+	if err != nil {
+		return 0, fmt.Errorf("username rate limit: %w", redisDown(err))
+	}
+	return time.Duration(ms) * time.Millisecond, nil
+}
+
+// usernameTaken records one USERNAME_TAKEN answer.
+func (l *limiter) usernameTaken(ctx context.Context, now time.Time, customerID string) error {
+	key := usernameTakenKeyPrefix + customerID
+	pipe := l.rdb.TxPipeline()
+	pipe.ZAdd(ctx, key, redis.Z{Score: float64(now.UnixMilli()), Member: member(now)})
+	pipe.PExpire(ctx, key, UsernameTakenWindow)
+	_, err := pipe.Exec(ctx)
+	return redisDown(err)
+}

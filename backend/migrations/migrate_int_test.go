@@ -387,6 +387,14 @@ func TestPasswordLoginSchema(t *testing.T) {
 	require.NoError(t, sess("otp_sms"))
 	require.Equal(t, "session_auth_method_check", constraintOf(t, sess("magic_link")))
 
+	// the CHECKs are added NOT VALID (no table scan under an exclusive lock): enforced, not validated
+	rows, err = conn.Query(ctx, `SELECT conname FROM pg_constraint WHERE NOT convalidated AND conname IN
+	  ('customer_username_format','customer_password_hash_format','session_auth_method_check')`)
+	require.NoError(t, err)
+	notValid, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"customer_username_format", "customer_password_hash_format", "session_auth_method_check"}, notValid)
+
 	// Down then Up again: password sessions are dropped, the columns go and come back
 	b, err := migrations.FS.ReadFile("00015_password_login.sql")
 	require.NoError(t, err)
