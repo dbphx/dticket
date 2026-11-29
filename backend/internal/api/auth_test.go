@@ -52,9 +52,11 @@ func TestBuyerAuth(t *testing.T) {
 	a := NewRemoteBuyerAuth(url, "mock-identity", "dticket", nil)
 	var seen string
 	var pv bool
+	var sid string
 	h := a.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seen = CustomerID(r.Context())
 		pv = PhoneVerifiedClaim(r.Context())
+		sid = SessionID(r.Context())
 		w.WriteHeader(204)
 	}))
 	call := func(auth string) *httptest.ResponseRecorder {
@@ -74,6 +76,11 @@ func TestBuyerAuth(t *testing.T) {
 	for claim, want := range map[any]bool{true: true, false: false, nil: false} {
 		require.Equal(t, 204, call("Bearer "+mint(jwt.MapClaims{"phone_verified": claim})).Code)
 		require.Equal(t, want, pv, claim)
+	}
+	// sid claim: the session id, "" when absent (or not a string)
+	for claim, want := range map[any]string{"0190a1b2-0000-7000-8000-000000000001": "0190a1b2-0000-7000-8000-000000000001", nil: "", 7: ""} {
+		require.Equal(t, 204, call("Bearer "+mint(jwt.MapClaims{"sid": claim})).Code)
+		require.Equal(t, want, sid, claim)
 	}
 
 	now := time.Now().Unix()

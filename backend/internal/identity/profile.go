@@ -2,28 +2,42 @@ package identity
 
 import (
 	"context"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
 	"github.com/dticket/backend/internal/api"
+	"github.com/dticket/backend/internal/pgerr"
+	"github.com/dticket/backend/internal/platform"
 )
 
-// Profile is the buyer's own account (spec 04 §7.2 GET /v1/me; the fields the web uses today).
+// Profile is the buyer's own account (spec 04 §7.2 GET /v1/me). ProfileComplete = full name, username and
+// password all set (plan Global Constraints); the password itself is never returned, only HasPassword.
 type Profile struct {
-	ID            string  `json:"id"`
-	Email         *string `json:"email"`
-	EmailVerified bool    `json:"emailVerified"`
-	Phone         *string `json:"phone"`
-	PhoneVerified bool    `json:"phoneVerified"`
-	FullName      *string `json:"fullName"`
-	Locale        string  `json:"locale"`
-	Status        string  `json:"status"`
+	ID              string  `json:"id"`
+	Email           *string `json:"email"`
+	EmailVerified   bool    `json:"emailVerified"`
+	Phone           *string `json:"phone"`
+	PhoneVerified   bool    `json:"phoneVerified"`
+	FullName        *string `json:"fullName"`
+	Locale          string  `json:"locale"`
+	Status          string  `json:"status"`
+	Username        *string `json:"username"`
+	HasPassword     bool    `json:"hasPassword"`
+	DateOfBirth     *string `json:"dateOfBirth"` // YYYY-MM-DD
+	Gender          *string `json:"gender"`
+	ProfileComplete bool    `json:"profileComplete"`
 }
 
 // Full names: 2..100 letters after trimming and folding runs of spaces; no control characters.
@@ -32,7 +46,39 @@ const (
 	maxNameRunes = 100
 )
 
-var errMeNotFound = &apiError{Status: http.StatusNotFound, Code: "NOT_FOUND", Message: "Account not found."}
+// Age bounds of a date of birth, in whole years on today's date in Vietnam.
+const (
+	MinAgeYears = 13
+	MaxAgeYears = 120
+)
+
+// PasswordResetWindow: a session opened by an OTP sign-in at most this long ago may set a new password
+// without the current one ("Quên mật khẩu": sign in by phone, then set a new password).
+const PasswordResetWindow = 15 * time.Minute
+
+// vnZone is Asia/Ho_Chi_Minh (UTC+7, no DST), fixed so that no tzdata is needed.
+var vnZone = time.FixedZone("ICT", 7*3600)
+
+var genders = map[string]bool{"male": true, "female": true, "other": true, "undisclosed": true}
+
+var (
+	errMeNotFound        = &apiError{Status: http.StatusNotFound, Code: "NOT_FOUND", Message: "Account not found."}
+	errAccountAlreadySet = &apiError{Status: http.StatusConflict, Code: "ACCOUNT_ALREADY_SET",
+		Message: "The username and password of this account are already set."}
+	errUsernameTaken = &apiError{Status: http.StatusConflict, Code: "USERNAME_TAKEN", Message: "This username is taken."}
+	errEmailTaken    = &apiError{Status: http.StatusConflict, Code: "EMAIL_TAKEN", Message: "This e-mail belongs to another account."}
+	errNoSession     = &apiError{Status: http.StatusUnauthorized, Code: "UNAUTHENTICATED", Message: "Authentication required."}
+)
+
+func validations(issues map[string]string) *apiError {
+	return &apiError{Status: http.StatusBadRequest, Code: "VALIDATION_FAILED", Message: "Invalid request.",
+		Details: map[string]any{"fields": issues}}
+}
+
+func passwordChangeLimited(d time.Duration) *apiError {
+	return &apiError{Status: http.StatusTooManyRequests, Code: "RATE_LIMITED", Message: "Too many wrong passwords, try again later.",
+		Details: map[string]any{"retryAfter": retrySeconds(d)}, RetryAfter: d}
+}
 
 // WithAuth mounts the signed-in buyer's routes (/v1/me) behind mw (api.BuyerAuth.Middleware). The
 // identity module is built before BuyerAuth (which takes its key lookup), so the middleware arrives here.
@@ -47,6 +93,8 @@ func (m *Module) mountMe(r chi.Router) {
 	}
 	r.With(m.auth).Get("/v1/me", m.getMe)
 	r.With(m.auth).Patch("/v1/me", m.patchMe)
+	r.With(m.auth).Put("/v1/me/account", m.putAccount)
+	r.With(m.auth).Put("/v1/me/password", m.putPassword)
 }
 
 func (m *Module) getMe(w http.ResponseWriter, r *http.Request) {
@@ -60,17 +108,11 @@ func (m *Module) getMe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *Module) patchMe(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		FullName *string `json:"fullName"`
-	}
-	if !decode(w, r, &in) {
+	in, ok := decodeFields(w, r)
+	if !ok {
 		return
 	}
-	if in.FullName == nil {
-		m.fail(w, r, validation("fullName", "required"))
-		return
-	}
-	p, err := m.SetFullName(r.Context(), api.CustomerID(r.Context()), *in.FullName)
+	p, err := m.EditProfile(r.Context(), api.CustomerID(r.Context()), in)
 	if err != nil {
 		m.fail(w, r, err)
 		return
@@ -79,11 +121,232 @@ func (m *Module) patchMe(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, p)
 }
 
-const profileCols = `id::text, email::text, email_verified_at IS NOT NULL, phone, phone_verified_at IS NOT NULL, full_name, locale, status`
+func (m *Module) putAccount(w http.ResponseWriter, r *http.Request) {
+	in, ok := decodeFields(w, r)
+	if !ok {
+		return
+	}
+	p, err := m.CompleteAccount(r.Context(), api.CustomerID(r.Context()), in)
+	if err != nil {
+		m.fail(w, r, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, p)
+}
+
+func (m *Module) putPassword(w http.ResponseWriter, r *http.Request) {
+	in, ok := decodeFields(w, r)
+	if !ok {
+		return
+	}
+	if err := m.ChangePassword(r.Context(), api.CustomerID(r.Context()), api.SessionID(r.Context()), in, m.clientIP(r)); err != nil {
+		m.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// Fields is a JSON object body read field by field: an absent key, a null and a value are three cases.
+type Fields map[string]json.RawMessage
+
+// decodeFields reads a JSON object body (an empty body is an empty object).
+func decodeFields(w http.ResponseWriter, r *http.Request) (Fields, bool) {
+	var in Fields
+	if !decode(w, r, &in) {
+		return nil, false
+	}
+	if in == nil {
+		in = Fields{}
+	}
+	return in, true
+}
+
+// str reads key as a string: present=false when absent, null=true for JSON null; a non-string is an issue.
+func (f Fields) str(key string, issues map[string]string) (val string, present, null bool) {
+	raw, ok := f[key]
+	if !ok {
+		return "", false, false
+	}
+	if string(raw) == "null" {
+		return "", true, true
+	}
+	if err := json.Unmarshal(raw, &val); err != nil {
+		issues[key] = "must be a string"
+		return "", true, false
+	}
+	return val, true, false
+}
+
+// unknown adds an issue for every key not in allowed (and a specific one for the keys in fixed).
+func (f Fields) unknown(issues map[string]string, fixed map[string]string, allowed ...string) {
+	for k := range f {
+		known := false
+		for _, a := range allowed {
+			known = known || k == a
+		}
+		if known {
+			continue
+		}
+		if msg, ok := fixed[k]; ok {
+			issues[k] = msg
+		} else {
+			issues[k] = "unknown field"
+		}
+	}
+}
+
+// edit is a parsed change of the personal details: nil = keep; for email / dateOfBirth / gender a pointer
+// to "" = clear.
+type edit struct {
+	fullName, email, dateOfBirth, gender *string
+}
+
+var clearValue = new(string)
+
+// parseDetails reads fullName, email, dateOfBirth and gender. With account (PUT /v1/me/account) fullName is
+// required and a null / "" optional field means "not given"; otherwise (PATCH) a null / "" clears it.
+func (m *Module) parseDetails(f Fields, issues map[string]string, account bool) edit {
+	var e edit
+	if v, present, null := f.str("fullName", issues); present || account {
+		if _, bad := issues["fullName"]; !bad {
+			if !present || null {
+				issues["fullName"] = "required"
+			} else if name, err := normalizeName(v); err != nil {
+				issues["fullName"] = fieldMessage(err, "fullName")
+			} else {
+				e.fullName = &name
+			}
+		}
+	}
+	if v, present, null := f.str("email", issues); present {
+		if _, bad := issues["email"]; !bad {
+			switch {
+			case null || strings.Trim(v, " ") == "":
+				if !account {
+					e.email = clearValue
+				}
+			default:
+				if em, ok := platform.NormalizeEmail(v); ok {
+					e.email = &em
+				} else {
+					issues["email"] = "invalid e-mail address"
+				}
+			}
+		}
+	}
+	if v, present, null := f.str("dateOfBirth", issues); present {
+		if _, bad := issues["dateOfBirth"]; !bad {
+			switch {
+			case null || v == "":
+				if !account {
+					e.dateOfBirth = clearValue
+				}
+			default:
+				if d, msg := m.parseDOB(v); msg != "" {
+					issues["dateOfBirth"] = msg
+				} else {
+					e.dateOfBirth = &d
+				}
+			}
+		}
+	}
+	if v, present, null := f.str("gender", issues); present {
+		if _, bad := issues["gender"]; !bad {
+			switch {
+			case null || v == "":
+				if !account {
+					e.gender = clearValue
+				}
+			case genders[v]:
+				e.gender = &v
+			default:
+				issues["gender"] = "must be male, female, other or undisclosed"
+			}
+		}
+	}
+	return e
+}
+
+// parseDOB checks "YYYY-MM-DD" (a real date) and an age of MinAgeYears..MaxAgeYears today in Vietnam.
+func (m *Module) parseDOB(s string) (string, string) {
+	d, err := time.Parse("2006-01-02", s)
+	if err != nil || len(s) != 10 {
+		return "", "must be a date YYYY-MM-DD"
+	}
+	today := m.now().In(vnZone)
+	age := today.Year() - d.Year()
+	if today.Month() < d.Month() || (today.Month() == d.Month() && today.Day() < d.Day()) {
+		age--
+	}
+	if age < MinAgeYears || age > MaxAgeYears {
+		return "", "age must be " + strconv.Itoa(MinAgeYears) + "-" + strconv.Itoa(MaxAgeYears) + " years"
+	}
+	return s, ""
+}
+
+// fieldMessage is the field message of a validation error (or err's text).
+func fieldMessage(err error, field string) string {
+	var ae *apiError
+	if errors.As(err, &ae) {
+		if fs, ok := ae.Details["fields"].(map[string]string); ok && fs[field] != "" {
+			return fs[field]
+		}
+	}
+	return err.Error()
+}
+
+// setClauses appends the UPDATE assignments of e (args continue after the given ones). An e-mail change
+// drops its verification (citext compare: a case-only change keeps it).
+func (e edit) setClauses(sets []string, args []any) ([]string, []any) {
+	arg := func(v any) string {
+		args = append(args, v)
+		return "$" + strconv.Itoa(len(args))
+	}
+	orNull := func(p *string) any {
+		if *p == "" {
+			return nil
+		}
+		return *p
+	}
+	if e.fullName != nil {
+		sets = append(sets, "full_name = "+arg(*e.fullName))
+	}
+	if e.email != nil {
+		n := arg(orNull(e.email))
+		sets = append(sets, "email = "+n+"::text::citext",
+			"email_verified_at = CASE WHEN email IS NOT DISTINCT FROM "+n+"::text::citext THEN email_verified_at ELSE NULL END")
+	}
+	if e.dateOfBirth != nil {
+		sets = append(sets, "date_of_birth = "+arg(orNull(e.dateOfBirth))+"::text::date")
+	}
+	if e.gender != nil {
+		sets = append(sets, "gender = "+arg(orNull(e.gender))+"::text")
+	}
+	return sets, args
+}
+
+// detailsErr maps a constraint violation of a details UPDATE to its answer (nil = not one).
+func detailsErr(err error) error {
+	switch {
+	case pgerr.Is(err, "23505", "customer_email_key"):
+		return errEmailTaken
+	case pgerr.Is(err, "23505", "customer_username_key"):
+		return errUsernameTaken
+	case pgerr.Is(err, "23514", "customer_has_identifier"):
+		return validation("email", "required: it is the only way to sign in to this account")
+	}
+	return nil
+}
+
+const profileCols = `id::text, email::text, email_verified_at IS NOT NULL, phone, phone_verified_at IS NOT NULL, full_name, locale,
+	status, username::text, password_hash IS NOT NULL, to_char(date_of_birth, 'YYYY-MM-DD'), gender,
+	(full_name IS NOT NULL AND username IS NOT NULL AND password_hash IS NOT NULL)`
 
 func scanProfile(row pgx.Row) (Profile, error) {
 	var p Profile
-	err := row.Scan(&p.ID, &p.Email, &p.EmailVerified, &p.Phone, &p.PhoneVerified, &p.FullName, &p.Locale, &p.Status)
+	err := row.Scan(&p.ID, &p.Email, &p.EmailVerified, &p.Phone, &p.PhoneVerified, &p.FullName, &p.Locale, &p.Status,
+		&p.Username, &p.HasPassword, &p.DateOfBirth, &p.Gender, &p.ProfileComplete)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Profile{}, errMeNotFound
 	}
@@ -101,8 +364,272 @@ func (m *Module) SetFullName(ctx context.Context, customerID, raw string) (Profi
 	if err != nil {
 		return Profile{}, err
 	}
-	return scanProfile(m.pool.QueryRow(ctx, `UPDATE customer SET full_name = $2, updated_at = now()
-		WHERE id = $1 AND status IN ('active', 'locked') RETURNING `+profileCols, customerID, name))
+	return m.update(ctx, customerID, edit{fullName: &name})
+}
+
+// EditProfile is PATCH /v1/me: fullName, email, dateOfBirth, gender (null / "" clears the optional ones).
+// The username and the password are not edited here.
+func (m *Module) EditProfile(ctx context.Context, customerID string, f Fields) (Profile, error) {
+	issues := map[string]string{}
+	f.unknown(issues, map[string]string{
+		"username": "cannot be changed",
+		"password": "use PUT /v1/me/password",
+	}, "fullName", "email", "dateOfBirth", "gender")
+	e := m.parseDetails(f, issues, false)
+	if len(f) == 0 {
+		issues["fullName"] = "required"
+	}
+	if len(issues) > 0 {
+		return Profile{}, validations(issues)
+	}
+	return m.update(ctx, customerID, e)
+}
+
+func (m *Module) update(ctx context.Context, customerID string, e edit) (Profile, error) {
+	sets, args := e.setClauses([]string{"updated_at = $2"}, []any{customerID, m.now()})
+	p, err := scanProfile(m.pool.QueryRow(ctx, `UPDATE customer SET `+strings.Join(sets, ", ")+`
+		WHERE id = $1 AND status IN ('active', 'locked') RETURNING `+profileCols, args...))
+	if mapped := detailsErr(err); mapped != nil {
+		return Profile{}, mapped
+	}
+	return p, err
+}
+
+// CompleteAccount is PUT /v1/me/account: the one-time username + password + personal details. Everything is
+// validated first, the password is hashed before the transaction, and the customer row is locked so that two
+// tabs cannot both set it (the second answers ACCOUNT_ALREADY_SET); the citext UNIQUE username settles two
+// customers racing for one name (USERNAME_TAKEN). profile_completed_at is set the first time.
+func (m *Module) CompleteAccount(ctx context.Context, customerID string, f Fields) (Profile, error) {
+	var phone, username *string
+	err := m.pool.QueryRow(ctx, `SELECT phone, username::text FROM customer WHERE id = $1 AND status IN ('active', 'locked')`,
+		customerID).Scan(&phone, &username)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Profile{}, errMeNotFound
+	}
+	if err != nil {
+		return Profile{}, fmt.Errorf("select customer: %w", err)
+	}
+
+	issues := map[string]string{}
+	f.unknown(issues, nil, "username", "password", "fullName", "email", "dateOfBirth", "gender")
+	e := m.parseDetails(f, issues, true)
+	rawUser, _, _ := f.str("username", issues)
+	user, uerr := NormalizeUsername(rawUser)
+	if _, bad := issues["username"]; !bad && uerr != nil {
+		issues["username"] = uerr.Error()
+	}
+	pw, present, null := f.str("password", issues)
+	if _, bad := issues["password"]; !bad {
+		policyUser := user
+		if uerr != nil {
+			policyUser = strings.TrimSpace(rawUser)
+		}
+		if !present || null {
+			issues["password"] = "required"
+		} else if perr := CheckPasswordPolicy(pw, policyUser, deref(phone)); perr != nil {
+			issues["password"] = perr.Error()
+		}
+	}
+	if len(issues) > 0 {
+		return Profile{}, validations(issues)
+	}
+	if username != nil {
+		return Profile{}, errAccountAlreadySet
+	}
+	// a name already taken answers before the hash work (the UNIQUE index still decides a race)
+	var taken bool
+	if err := m.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM customer WHERE username = $1)`, user).Scan(&taken); err != nil {
+		return Profile{}, fmt.Errorf("username lookup: %w", err)
+	}
+	if taken {
+		return Profile{}, errUsernameTaken
+	}
+	hash, err := HashPassword(ctx, pw)
+	if err != nil {
+		return Profile{}, err
+	}
+
+	now := m.now()
+	tx, err := m.pool.Begin(ctx)
+	if err != nil {
+		return Profile{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	err = tx.QueryRow(ctx, `SELECT username::text FROM customer WHERE id = $1 AND status IN ('active', 'locked') FOR UPDATE`,
+		customerID).Scan(&username)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Profile{}, errMeNotFound
+	}
+	if err != nil {
+		return Profile{}, fmt.Errorf("lock customer: %w", err)
+	}
+	if username != nil {
+		return Profile{}, errAccountAlreadySet
+	}
+	sets, args := e.setClauses([]string{"updated_at = $2", "username = $3", "password_hash = $4", "password_set_at = $2",
+		"profile_completed_at = COALESCE(profile_completed_at, $2)"}, []any{customerID, now, user, hash})
+	p, err := scanProfile(tx.QueryRow(ctx, `UPDATE customer SET `+strings.Join(sets, ", ")+` WHERE id = $1 RETURNING `+profileCols, args...))
+	if mapped := detailsErr(err); mapped != nil {
+		return Profile{}, mapped
+	}
+	if err != nil {
+		return Profile{}, fmt.Errorf("complete account: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		if mapped := detailsErr(err); mapped != nil {
+			return Profile{}, mapped
+		}
+		return Profile{}, err
+	}
+	m.log.Info("account completed", "customer_id", customerID, "username_masked", maskUsername(user))
+	return p, nil
+}
+
+func deref(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
+// ChangePassword is PUT /v1/me/password {currentPassword?, newPassword}. The current password is required
+// when the customer has one, unless the current session family was opened by an OTP sign-in at most
+// PasswordResetWindow ago ("Quên mật khẩu"). Wrong current passwords count toward the per-username
+// password limiter (as sign-in failures). On success every other session of the customer is revoked; the
+// current session family stays signed in.
+func (m *Module) ChangePassword(ctx context.Context, customerID, sid string, f Fields, ip string) error {
+	issues := map[string]string{}
+	f.unknown(issues, nil, "currentPassword", "newPassword")
+	current, hasCurrent, _ := f.str("currentPassword", issues)
+	newPw, present, null := f.str("newPassword", issues)
+	if _, bad := issues["newPassword"]; !bad && (!present || null) {
+		issues["newPassword"] = "required"
+	}
+	if len(issues) > 0 {
+		return validations(issues)
+	}
+
+	var (
+		phone, username, hash *string
+		family, method        string
+		live                  bool
+		root                  time.Time
+	)
+	err := m.pool.QueryRow(ctx, `SELECT phone, username::text, password_hash FROM customer WHERE id = $1 AND status IN ('active', 'locked')`,
+		customerID).Scan(&phone, &username, &hash)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return errMeNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("select customer: %w", err)
+	}
+	if _, perr := uuid.Parse(sid); perr != nil {
+		return errNoSession
+	}
+	err = m.pool.QueryRow(ctx, `SELECT s.family_id::text, s.auth_method, s.revoked_at IS NULL,
+		(SELECT min(f.created_at) FROM session f WHERE f.family_id = s.family_id)
+		FROM session s WHERE s.id = $1 AND s.subject_type = 'customer' AND s.subject_id = $2`, sid, customerID).
+		Scan(&family, &method, &live, &root)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !live) {
+		return errNoSession // the access token outlived its session (signed out, or a password change elsewhere)
+	}
+	if err != nil {
+		return fmt.Errorf("select session: %w", err)
+	}
+	if perr := CheckPasswordPolicy(newPw, deref(username), deref(phone)); perr != nil {
+		return validation("newPassword", perr.Error())
+	}
+
+	now := m.now()
+	// the family's first session: a refresh rotates into a child session with a new created_at
+	recentOTP := (method == "otp_sms" || method == "otp_email") && now.Sub(root) <= PasswordResetWindow
+	if hash != nil && !recentOTP {
+		if !hasCurrent || current == "" {
+			return validation("currentPassword", "required")
+		}
+		if err := m.checkCurrentPassword(ctx, now, customerID, deref(username), *hash, current, ip); err != nil {
+			return err
+		}
+	}
+	newHash, err := HashPassword(ctx, newPw)
+	if err != nil {
+		return err
+	}
+
+	tx, err := m.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var stored *string
+	err = tx.QueryRow(ctx, `SELECT password_hash FROM customer WHERE id = $1 AND status IN ('active', 'locked') FOR UPDATE`, customerID).Scan(&stored)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return errMeNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("lock customer: %w", err)
+	}
+	// under the customer lock: a password change from another session in the meantime revoked this one
+	if err := tx.QueryRow(ctx, `SELECT revoked_at IS NULL FROM session WHERE id = $1`, sid).Scan(&live); err != nil {
+		return fmt.Errorf("recheck session: %w", err)
+	}
+	if !live {
+		return errNoSession
+	}
+	if _, err := tx.Exec(ctx, `UPDATE customer SET password_hash = $2, password_set_at = $3, updated_at = $3,
+		profile_completed_at = CASE WHEN profile_completed_at IS NULL AND full_name IS NOT NULL AND username IS NOT NULL
+			THEN $3 ELSE profile_completed_at END
+		WHERE id = $1`, customerID, newHash, now); err != nil {
+		return fmt.Errorf("set password: %w", err)
+	}
+	// 'logout_all': the owner ends every other session (the same reason as "sign out everywhere")
+	tag, err := tx.Exec(ctx, `UPDATE session SET revoked_at = $3, revoke_reason = 'logout_all', updated_at = $3
+		WHERE subject_type = 'customer' AND subject_id = $1 AND family_id <> $2 AND revoked_at IS NULL`, customerID, family, now)
+	if err != nil {
+		return fmt.Errorf("revoke other sessions: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	m.log.Info("password changed", "customer_id", customerID, "reset", hash != nil && recentOTP, "first", hash == nil,
+		"other_sessions_revoked", tag.RowsAffected())
+	return nil
+}
+
+// checkCurrentPassword verifies the current password through the argon2id pool under the per-username
+// password limiter: a wrong one is a 400 on currentPassword (the buyer is signed in) and a counted failure.
+func (m *Module) checkCurrentPassword(ctx context.Context, now time.Time, customerID, username, hash, current, ip string) error {
+	key := username
+	if key == "" { // a password without a username (SetPassword): limit by the customer
+		key = "customer:" + customerID
+	}
+	att, wait, err := m.lim.passwordAttempt(ctx, now, hex.EncodeToString(DestinationHash(m.pepper, "username", key)), ip)
+	if err != nil {
+		return err
+	}
+	if wait > 0 {
+		return passwordChangeLimited(wait)
+	}
+	ok, verr, err := m.verifyLogin(ctx, hash, current)
+	if err != nil { // busy: not a failure
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		if rerr := m.lim.passwordRefund(rctx, att); rerr != nil {
+			m.log.Warn("password attempt refund", "err", rerr.Error())
+		}
+		cancel()
+		return err
+	}
+	if verr != nil {
+		m.log.Error("password change: stored hash unreadable", "customer_id", customerID, "err", verr.Error())
+	}
+	if !ok || verr != nil {
+		m.log.Info("password change: wrong current password", "customer_id", customerID, "ip", ip)
+		return validation("currentPassword", "wrong password")
+	}
+	if err := m.lim.passwordSucceeded(ctx, att); err != nil {
+		m.log.Warn("password fail count reset", "err", err.Error())
+	}
+	return nil
 }
 
 // normalizeName trims, folds whitespace runs to one space and checks length and characters.

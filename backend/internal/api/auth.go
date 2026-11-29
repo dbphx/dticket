@@ -101,6 +101,15 @@ type customerKey struct{}
 
 type phoneVerifiedKey struct{}
 
+type sessionKey struct{}
+
+// SessionID is the access token's sid claim (the buyer session it was minted for; "" when absent), set by
+// BuyerAuth.Middleware. Identity uses it to keep the current session on a password change.
+func SessionID(ctx context.Context) string {
+	s, _ := ctx.Value(sessionKey{}).(string)
+	return s
+}
+
 // PhoneVerifiedClaim is the access token's phone_verified claim (false when absent), set by
 // BuyerAuth.Middleware. A cheap hint only: the customer row is the source of truth.
 func PhoneVerifiedClaim(ctx context.Context) bool {
@@ -146,7 +155,9 @@ func (a *BuyerAuth) Middleware(next http.Handler) http.Handler {
 			}
 		}
 		pv, _ := claims["phone_verified"].(bool)
+		sid, _ := claims["sid"].(string)
 		ctx := context.WithValue(context.WithValue(r.Context(), customerKey{}, sub), phoneVerifiedKey{}, pv)
+		ctx = context.WithValue(ctx, sessionKey{}, sid)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }

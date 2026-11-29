@@ -1,0 +1,409 @@
+//go:build int
+
+package identity
+
+import (
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestAccountAndProfile(t *testing.T) {
+	e := startEnv(t)
+
+	bearer := func(v resp) reqOpt { return reqOpt{bearer: v.body["accessToken"].(string)} }
+	fields := func(t *testing.T, r resp) map[string]any {
+		t.Helper()
+		require.Equal(t, 400, r.code, r.raw)
+		require.Equal(t, "VALIDATION_FAILED", r.errCode())
+		return r.body["error"].(map[string]any)["details"].(map[string]any)["fields"].(map[string]any)
+	}
+	account := func(o reqOpt, body map[string]any) resp { return e.do("PUT", "/v1/me/account", body, o) }
+	full := func(username string) map[string]any {
+		return map[string]any{"username": username, "password": "matkhau123", "fullName": "Lê Minh"}
+	}
+	pwLogin := func(u, p string) resp {
+		return e.do("POST", "/v1/auth/password/login", map[string]any{"username": u, "password": p}, reqOpt{})
+	}
+	refresh := func(cookie string) resp { return e.do("POST", "/v1/auth/refresh", nil, reqOpt{cookie: cookie}) }
+	changePw := func(o reqOpt, body map[string]any) resp { return e.do("PUT", "/v1/me/password", body, o) }
+
+	t.Run("TestMeFields", func(t *testing.T) {
+		e.reset(t)
+		v, _ := e.login(t, "+84912340001")
+		me := e.do("GET", "/v1/me", nil, bearer(v))
+		require.Equal(t, 200, me.code, me.raw)
+		require.ElementsMatch(t, []string{"id", "email", "emailVerified", "phone", "phoneVerified", "fullName", "locale", "status",
+			"username", "hasPassword", "dateOfBirth", "gender", "profileComplete"}, keys(me.body))
+		for _, k := range []string{"email", "fullName", "username", "dateOfBirth", "gender"} {
+			require.Nil(t, me.body[k], k)
+		}
+		require.Equal(t, false, me.body["hasPassword"])
+		require.Equal(t, false, me.body["profileComplete"])
+		require.Equal(t, "+84912340001", me.body["phone"])
+	})
+
+	t.Run("TestAccountCompleteOnce", func(t *testing.T) {
+		e.reset(t)
+		v, _ := e.login(t, "+84912340002")
+		body := full("  Minh.Le ")
+		body["email"] = " Minh@Example.com "
+		body["dateOfBirth"] = "1990-05-01"
+		body["gender"] = "male"
+		r := account(bearer(v), body)
+		require.Equal(t, 200, r.code, r.raw)
+		require.Equal(t, "minh.le", r.body["username"])
+		require.Equal(t, true, r.body["hasPassword"])
+		require.Equal(t, true, r.body["profileComplete"])
+		require.Equal(t, "Lê Minh", r.body["fullName"])
+		require.Equal(t, "Minh@Example.com", r.body["email"])
+		require.Equal(t, false, r.body["emailVerified"])
+		require.Equal(t, "1990-05-01", r.body["dateOfBirth"])
+		require.Equal(t, "male", r.body["gender"])
+		require.NotContains(t, r.raw, "argon2")
+		require.NotContains(t, r.raw, "matkhau123")
+		require.Equal(t, "no-store", r.header.Get("Cache-Control"))
+		var completed, setAt *time.Time
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT profile_completed_at, password_set_at FROM customer WHERE phone = '+84912340002'`).
+			Scan(&completed, &setAt))
+		require.NotNil(t, completed)
+		require.NotNil(t, setAt)
+		me := e.do("GET", "/v1/me", nil, bearer(v))
+		require.Equal(t, true, me.body["profileComplete"])
+		// the password signs in
+		require.Equal(t, 200, pwLogin("MINH.LE", "matkhau123").code)
+		// once only
+		again := account(bearer(v), full("other.name"))
+		require.Equal(t, 409, again.code, again.raw)
+		require.Equal(t, "ACCOUNT_ALREADY_SET", again.errCode())
+		require.Equal(t, "minh.le", e.do("GET", "/v1/me", nil, bearer(v)).body["username"])
+		// PATCH does not change profile_completed_at
+		require.Equal(t, 200, e.do("PATCH", "/v1/me", map[string]any{"fullName": "Lê Văn Minh"}, bearer(v)).code)
+		var completed2 *time.Time
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT profile_completed_at FROM customer WHERE phone = '+84912340002'`).Scan(&completed2))
+		require.True(t, completed.Equal(*completed2))
+	})
+
+	t.Run("TestAccountTaken", func(t *testing.T) {
+		e.reset(t)
+		a, _ := e.login(t, "+84912340003")
+		body := full("Minh.Le")
+		body["email"] = "minh@example.com"
+		require.Equal(t, 200, account(bearer(a), body).code)
+		b, _ := e.login(t, "+84912340004")
+		for _, u := range []string{"minh.le", "MINH.LE", "Minh.Le"} {
+			r := account(bearer(b), full(u))
+			require.Equal(t, 409, r.code, u+": "+r.raw)
+			require.Equal(t, "USERNAME_TAKEN", r.errCode())
+		}
+		body = full("minh.le2")
+		body["email"] = "MINH@example.com"
+		r := account(bearer(b), body)
+		require.Equal(t, 409, r.code, r.raw)
+		require.Equal(t, "EMAIL_TAKEN", r.errCode())
+		// nothing half-written
+		var user, hash, name *string
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT username::text, password_hash, full_name FROM customer WHERE phone = '+84912340004'`).
+			Scan(&user, &hash, &name))
+		require.Nil(t, user)
+		require.Nil(t, hash)
+		require.Nil(t, name)
+		require.Equal(t, 200, account(bearer(b), full("minh.le2")).code)
+	})
+
+	t.Run("TestAccountValidation", func(t *testing.T) {
+		e.reset(t)
+		// today in Vietnam: 2027-06-15 01:00 ICT (still 2027-06-14 in UTC); later than the wall clock, so tokens stay valid
+		e.clk.Add(time.Date(2027, 6, 14, 18, 0, 0, 0, time.UTC).Sub(e.clk.Now()))
+		v, _ := e.login(t, "+84912340005")
+		o := bearer(v)
+		with := func(k string, val any) map[string]any {
+			b := full("valid.user")
+			if val == nil {
+				delete(b, k)
+			} else {
+				b[k] = val
+			}
+			return b
+		}
+		cases := []struct {
+			name, field string
+			body        map[string]any
+		}{
+			{"username too short", "username", with("username", "ab")},
+			{"username starts with a digit", "username", with("username", "1abc")},
+			{"username with a space", "username", with("username", "minh le")},
+			{"username too long", "username", with("username", "a"+strings.Repeat("b", 30))},
+			{"username missing", "username", with("username", nil)},
+			{"username not a string", "username", with("username", 12)},
+			{"password missing", "password", with("password", nil)},
+			{"password too short", "password", with("password", "abc123")},
+			{"password no digit", "password", with("password", "abcdefgh")},
+			{"password no letter", "password", with("password", "12345678")},
+			{"password equals phone", "password", with("password", "+84912340005")},
+			{"password equals national phone", "password", with("password", "0912340005")},
+			{"password equals username", "password", with("password", "VALID.USER")},
+			{"password too long", "password", with("password", "a1"+strings.Repeat("x", 71))},
+			{"fullName missing", "fullName", with("fullName", nil)},
+			{"fullName too short", "fullName", with("fullName", "A")},
+			{"email no dot", "email", with("email", "a@b")},
+			{"email with space", "email", with("email", "bad email@example.com")},
+			{"email non-ascii", "email", with("email", "ä@example.com")},
+			{"email two @", "email", with("email", "a@b@example.com")},
+			{"dob under 13", "dateOfBirth", with("dateOfBirth", "2014-06-16")},
+			{"dob over 120", "dateOfBirth", with("dateOfBirth", "1906-06-14")},
+			{"dob in the future", "dateOfBirth", with("dateOfBirth", "2031-01-01")},
+			{"dob bad month", "dateOfBirth", with("dateOfBirth", "1990-13-01")},
+			{"dob other format", "dateOfBirth", with("dateOfBirth", "01/05/1990")},
+			{"dob with time", "dateOfBirth", with("dateOfBirth", "1990-05-01T00:00:00Z")},
+			{"gender not in enum", "gender", with("gender", "robot")},
+			{"gender capitalised", "gender", with("gender", "Male")},
+			{"unknown field", "foo", with("foo", "bar")},
+		}
+		for _, c := range cases {
+			r := account(o, c.body)
+			f := fields(t, r)
+			require.Contains(t, f, c.field, c.name+": "+r.raw)
+		}
+		// every issue at once
+		f := fields(t, account(o, map[string]any{"username": "1x", "password": "short", "gender": "robot", "dateOfBirth": "x"}))
+		require.ElementsMatch(t, []string{"username", "password", "fullName", "gender", "dateOfBirth"}, keys(f))
+		var user *string
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT username::text FROM customer WHERE phone = '+84912340005'`).Scan(&user))
+		require.Nil(t, user)
+		// the age bounds themselves are accepted (13 today, 120 today)
+		b := with("dateOfBirth", "2014-06-15")
+		b["gender"] = "undisclosed"
+		r := account(o, b)
+		require.Equal(t, 200, r.code, r.raw)
+		w, _ := e.login(t, "+84912340006")
+		b = full("old.timer")
+		b["dateOfBirth"] = "1907-06-15"
+		require.Equal(t, 200, account(bearer(w), b).code)
+	})
+
+	// Review Focus 3: two tabs of one buyer → one 200, the other ACCOUNT_ALREADY_SET; two buyers racing for
+	// one username → one 200, the other USERNAME_TAKEN; nothing half-written.
+	t.Run("TestAccountRaces", func(t *testing.T) {
+		e.reset(t)
+		race := func(reqs ...func() resp) []resp {
+			out := make([]resp, len(reqs))
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			for i, f := range reqs {
+				wg.Add(1)
+				go func() { defer wg.Done(); <-start; out[i] = f() }()
+			}
+			close(start)
+			wg.Wait()
+			return out
+		}
+		codes := func(rs []resp) []string {
+			var c []string
+			for _, r := range rs {
+				c = append(c, strconv.Itoa(r.code)+" "+r.errCode())
+			}
+			return c
+		}
+		for i := 0; i < 3; i++ {
+			phone := "+8491234010" + strconv.Itoa(i)
+			v, _ := e.login(t, phone)
+			o := bearer(v)
+			rs := race(func() resp { return account(o, full("tab.one"+strconv.Itoa(i))) },
+				func() resp { return account(o, full("tab.two"+strconv.Itoa(i))) })
+			require.ElementsMatch(t, []string{"200 ", "409 ACCOUNT_ALREADY_SET"}, codes(rs))
+			var user, hash string
+			require.NoError(t, e.pool.QueryRow(bg, `SELECT username::text, password_hash FROM customer WHERE phone = $1`, phone).Scan(&user, &hash))
+			winner := rs[0]
+			if rs[0].code != 200 {
+				winner = rs[1]
+			}
+			require.Equal(t, winner.body["username"], user)
+		}
+		for i := 0; i < 3; i++ {
+			a, _ := e.login(t, "+8491234020"+strconv.Itoa(i))
+			b, _ := e.login(t, "+8491234030"+strconv.Itoa(i))
+			name := "same.name" + strconv.Itoa(i)
+			rs := race(func() resp { return account(bearer(a), full(name)) },
+				func() resp { return account(bearer(b), full("Same.Name"+strconv.Itoa(i))) })
+			require.ElementsMatch(t, []string{"200 ", "409 USERNAME_TAKEN"}, codes(rs))
+			var n, half int
+			require.NoError(t, e.pool.QueryRow(bg, `SELECT count(*) FILTER (WHERE username IS NOT NULL),
+				count(*) FILTER (WHERE username IS NULL AND (password_hash IS NOT NULL OR full_name IS NOT NULL OR profile_completed_at IS NOT NULL))
+				FROM customer WHERE phone IN ($1, $2)`, "+8491234020"+strconv.Itoa(i), "+8491234030"+strconv.Itoa(i)).Scan(&n, &half))
+			require.Equal(t, 1, n)
+			require.Zero(t, half)
+		}
+	})
+
+	t.Run("TestPatchProfile", func(t *testing.T) {
+		e.reset(t)
+		v, _ := e.login(t, "+84912340007")
+		o := bearer(v)
+		r := e.do("PATCH", "/v1/me", map[string]any{"email": "an@example.com", "dateOfBirth": "1995-02-28", "gender": "female"}, o)
+		require.Equal(t, 200, r.code, r.raw)
+		require.Equal(t, "an@example.com", r.body["email"])
+		require.Equal(t, "1995-02-28", r.body["dateOfBirth"])
+		require.Equal(t, "female", r.body["gender"])
+		require.Nil(t, r.body["fullName"], "untouched")
+		// a case-only change keeps the verification; another address drops it
+		_, err := e.pool.Exec(bg, `UPDATE customer SET email_verified_at = now() WHERE phone = '+84912340007'`)
+		require.NoError(t, err)
+		r = e.do("PATCH", "/v1/me", map[string]any{"email": "AN@example.com"}, o)
+		require.Equal(t, true, r.body["emailVerified"], r.raw)
+		r = e.do("PATCH", "/v1/me", map[string]any{"email": "an2@example.com"}, o)
+		require.Equal(t, 200, r.code, r.raw)
+		require.Equal(t, false, r.body["emailVerified"])
+		// clears
+		r = e.do("PATCH", "/v1/me", map[string]any{"email": "", "dateOfBirth": nil, "gender": nil}, o)
+		require.Equal(t, 200, r.code, r.raw)
+		require.Nil(t, r.body["email"])
+		require.Nil(t, r.body["dateOfBirth"])
+		require.Nil(t, r.body["gender"])
+		r = e.do("PATCH", "/v1/me", map[string]any{"email": "an2@example.com"}, o)
+		require.Equal(t, 200, r.code)
+		r = e.do("PATCH", "/v1/me", map[string]any{"email": nil}, o)
+		require.Nil(t, r.body["email"])
+		// refused
+		for _, c := range []struct {
+			field string
+			body  map[string]any
+		}{
+			{"username", map[string]any{"username": "an.nguyen"}},
+			{"password", map[string]any{"password": "matkhau123"}},
+			{"phone", map[string]any{"phone": "+84900000000"}},
+			{"fullName", map[string]any{"fullName": nil}},
+			{"fullName", map[string]any{}},
+			{"email", map[string]any{"email": "nope"}},
+			{"email", map[string]any{"email": 5}},
+			{"dateOfBirth", map[string]any{"dateOfBirth": "2024-01-01"}},
+			{"gender", map[string]any{"gender": "x"}},
+		} {
+			require.Contains(t, fields(t, e.do("PATCH", "/v1/me", c.body, o)), c.field, c.body)
+		}
+		// another customer's e-mail
+		w, _ := e.login(t, "+84912340008")
+		require.Equal(t, 200, e.do("PATCH", "/v1/me", map[string]any{"email": "taken@example.com"}, bearer(w)).code)
+		r = e.do("PATCH", "/v1/me", map[string]any{"email": "Taken@Example.com"}, o)
+		require.Equal(t, 409, r.code, r.raw)
+		require.Equal(t, "EMAIL_TAKEN", r.errCode())
+		// an e-mail-only account cannot drop its only identifier
+		m, _ := e.login(t, "only@example.com")
+		f := fields(t, e.do("PATCH", "/v1/me", map[string]any{"email": nil}, bearer(m)))
+		require.Contains(t, f, "email")
+	})
+
+	// An unverified e-mail typed into a profile does not let its real owner's OTP sign-in land in that account.
+	t.Run("TestUnverifiedEmailReleasedByOtp", func(t *testing.T) {
+		e.reset(t)
+		a, _ := e.login(t, "+84912340009")
+		require.Equal(t, 200, e.do("PATCH", "/v1/me", map[string]any{"email": "victim@example.com"}, bearer(a)).code)
+		v, _ := e.login(t, "victim@example.com")
+		require.Equal(t, true, v.body["isNewCustomer"])
+		require.NotEqual(t, a.body["customer"].(map[string]any)["id"], v.body["customer"].(map[string]any)["id"])
+		require.Nil(t, e.do("GET", "/v1/me", nil, bearer(a)).body["email"])
+		me := e.do("GET", "/v1/me", nil, bearer(v))
+		require.Equal(t, "victim@example.com", me.body["email"])
+		require.Equal(t, true, me.body["emailVerified"])
+	})
+
+	t.Run("TestPasswordChange", func(t *testing.T) {
+		e.reset(t)
+		const phone = "+84912340010"
+		s1, c1 := e.login(t, phone) // OTP session
+		require.Equal(t, 200, account(bearer(s1), full("doi.mk")).code)
+		e.clk.Add(PasswordResetWindow + time.Minute)
+		// the OTP session is now too old, also after a refresh (the window counts from the family's first session)
+		r1 := refresh(c1)
+		require.Equal(t, 200, r1.code, r1.raw)
+		c1 = rtCookie(t, r1).Value
+		f := fields(t, changePw(bearer(r1), map[string]any{"newPassword": "moi12345"}))
+		require.Contains(t, f, "currentPassword")
+
+		s2 := pwLogin("doi.mk", "matkhau123")
+		require.Equal(t, 200, s2.code, s2.raw)
+		c2 := rtCookie(t, s2).Value
+		s3 := pwLogin("doi.mk", "matkhau123")
+		c3 := rtCookie(t, s3).Value
+
+		// policy and shape
+		require.Contains(t, fields(t, changePw(bearer(s2), map[string]any{"currentPassword": "matkhau123", "newPassword": "short1"})), "newPassword")
+		require.Contains(t, fields(t, changePw(bearer(s2), map[string]any{"currentPassword": "matkhau123", "newPassword": "DOI.MK"})), "newPassword")
+		require.Contains(t, fields(t, changePw(bearer(s2), map[string]any{"currentPassword": "matkhau123"})), "newPassword")
+		require.Contains(t, fields(t, changePw(bearer(s2), map[string]any{"newPassword": "moi12345", "x": 1})), "x")
+
+		// with the current password
+		r := changePw(bearer(s2), map[string]any{"currentPassword": "matkhau123", "newPassword": "moi12345"})
+		require.Equal(t, 204, r.code, r.raw)
+		require.Equal(t, 401, refresh(c1).code, "other session revoked")
+		require.Equal(t, 401, refresh(c3).code, "other session revoked")
+		r2 := refresh(c2)
+		require.Equal(t, 200, r2.code, "current session kept: "+r2.raw)
+		c2 = rtCookie(t, r2).Value
+		var reasons []string
+		rows, err := e.pool.Query(bg, `SELECT DISTINCT revoke_reason FROM session WHERE revoke_reason IS NOT NULL`)
+		require.NoError(t, err)
+		for rows.Next() {
+			var s string
+			require.NoError(t, rows.Scan(&s))
+			reasons = append(reasons, s)
+		}
+		require.Equal(t, []string{"logout_all"}, reasons)
+		require.Equal(t, 401, pwLogin("doi.mk", "matkhau123").code)
+		require.Equal(t, 200, pwLogin("doi.mk", "moi12345").code)
+		// a revoked session's access token cannot change the password
+		r = changePw(bearer(s3), map[string]any{"currentPassword": "moi12345", "newPassword": "khac12345"})
+		require.Equal(t, 401, r.code, r.raw)
+		require.Contains(t, e.logs.String(), `"password changed"`)
+		require.NotContains(t, e.logs.String(), "moi12345")
+
+		// wrong current: 400 on currentPassword, then the per-username limiter
+		for i := 0; i < PasswordFailsPerUser; i++ {
+			r := changePw(bearer(r2), map[string]any{"currentPassword": "sai12345", "newPassword": "khac12345"})
+			require.Contains(t, fields(t, r), "currentPassword", i)
+		}
+		r = changePw(bearer(r2), map[string]any{"currentPassword": "moi12345", "newPassword": "khac12345"})
+		require.Equal(t, 429, r.code, r.raw)
+		require.Equal(t, "RATE_LIMITED", r.errCode())
+		require.NotEmpty(t, r.header.Get("Retry-After"))
+		require.Equal(t, 429, pwLogin("doi.mk", "moi12345").code, "the same per-username limiter")
+		e.clk.Add(PasswordFailWindow + time.Second)
+
+		// "Quên mật khẩu": an OTP sign-in sets a new password without the current one, within the window
+		s4, c4 := e.login(t, phone)
+		e.clk.Add(PasswordResetWindow - time.Minute)
+		r = changePw(bearer(s4), map[string]any{"newPassword": "quen12345"})
+		require.Equal(t, 204, r.code, r.raw)
+		require.Equal(t, 401, refresh(c2).code, "the password session is revoked")
+		require.Equal(t, 200, refresh(c4).code, "the OTP session stays")
+		require.Equal(t, 200, pwLogin("doi.mk", "quen12345").code)
+
+		// a later OTP session, past the window: the current password is required again
+		e.clk.Add(2 * time.Minute)
+		s5, _ := e.login(t, phone)
+		e.clk.Add(PasswordResetWindow + time.Second)
+		require.Contains(t, fields(t, changePw(bearer(s5), map[string]any{"newPassword": "lan12345"})), "currentPassword")
+		require.Equal(t, 204, changePw(bearer(s5), map[string]any{"currentPassword": "quen12345", "newPassword": "lan12345"}).code)
+	})
+
+	t.Run("TestPasswordFirstSet", func(t *testing.T) {
+		e.reset(t)
+		v, c := e.login(t, "+84912340011")
+		e.clk.Add(PasswordResetWindow + time.Minute) // no password yet: no current needed, whatever the session
+		r := changePw(bearer(v), map[string]any{"newPassword": "dau12345"})
+		require.Equal(t, 204, r.code, r.raw)
+		me := e.do("GET", "/v1/me", nil, bearer(v))
+		require.Equal(t, true, me.body["hasPassword"])
+		require.Equal(t, false, me.body["profileComplete"], "no username yet")
+		require.Equal(t, 200, refresh(c).code)
+		// dev tokens carry a sid without a session row: refused
+		dt := e.do("POST", "/dev/token", map[string]any{"customerId": me.body["id"]}, reqOpt{})
+		require.Equal(t, 200, dt.code, dt.raw)
+		r = changePw(reqOpt{bearer: dt.body["accessToken"].(string)}, map[string]any{"currentPassword": "dau12345", "newPassword": "hai12345"})
+		require.Equal(t, 401, r.code, r.raw)
+	})
+}
