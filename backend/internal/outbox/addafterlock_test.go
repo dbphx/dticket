@@ -245,13 +245,19 @@ func lockedAt(p *pkg, f fn, pos token.Pos, need lock, depth int, seen map[*ast.F
 // encloses pos (pos is in a callback passed to it) of a package function whose body takes the lock
 // (catalogadmin's transition(…, func(t, id) {…}) locks the event, then calls back). A lock counts only when
 // every block around it also holds pos: a lock taken in one branch (if showID != "" { LockOrder }) does
-// not cover an insert after the branch. A loop body counts as on the path (a retry loop that returns when
+// not cover an insert after the branch (an else-if's Init is in a branch too). A loop body counts as on the path (a retry loop that returns when
 // it never succeeds).
 func locksBefore(p *pkg, body *ast.BlockStmt, pos token.Pos, need lock) bool {
 	found := false
 	var stack []ast.Node
 	covers := func() bool {
 		for i, a := range stack {
+			if elif, ok := a.(*ast.IfStmt); ok && i > 0 {
+				// an else-if (its Init included) is a branch of the if above it
+				if parent, ok := stack[i-1].(*ast.IfStmt); ok && parent.Else == elif && !(a.Pos() <= pos && pos < a.End()) {
+					return false
+				}
+			}
 			switch a.(type) {
 			case *ast.BlockStmt, *ast.CaseClause, *ast.CommClause:
 				if i > 0 {

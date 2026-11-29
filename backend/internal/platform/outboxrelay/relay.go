@@ -21,10 +21,17 @@
 //     the end of its lease; one still producing when another takes over only adds duplicates of rows the
 //     new leader also produces in seq order.
 //   - A record the broker will never take (kafkax.IsPermanent: too large, invalid, topic refused) is parked
-//     (parked_at, parked_reason; alert=P1, dticket_outbox_parked): its key stops there, its later rows wait
-//     (per-key order), every other key keeps moving. A payload over MaxRecordBytes is parked before it is
-//     produced, so no later record of its key overtakes it. Unpark: UPDATE outbox SET parked_at = NULL,
-//     parked_reason = NULL WHERE id = '<id>' (after fixing the cause).
+//     (parked_at, parked_reason; alert=P1, dticket_outbox_parked). Its key stops at it: the key's later rows
+//     wait (on every topic: the relay holds them back, though Kafka itself orders a key only within one
+//     topic), every other key keeps moving. Nothing of the key after the parked row is delivered first:
+//   - a record over MaxRecordBytes (framing counted) is parked before it is produced;
+//   - a batch is produced in chunks of at most ChunkBytes, so each partition gets one record batch per
+//     produce call and the broker accepts or rejects it whole (later same-key records fail with it);
+//   - records that failed for good are produced again one at a time, in seq order, before anything of
+//     their key is marked: only the record that fails alone is parked, and a key stopped there sends no
+//     later record (the rest of a rejected partition batch goes through).
+//     Unpark: UPDATE outbox SET parked_at = NULL, parked_reason = NULL WHERE id = '<id>' (after fixing the
+//     cause); the key then resumes in order.
 package outboxrelay
 
 import (
@@ -59,9 +66,13 @@ const (
 	metricsEvery  = 5 * time.Second
 	leaseSafety   = time.Second // a leader stops this long before its lease would run out (clock drift, slow renewal)
 	maxErrBackoff = 10 * time.Second
-	// MaxRecordBytes bounds key + value + headers of one record: below the producer's 1 000 012-byte batch
-	// limit (and the broker's default max.message.bytes), with room for the record framing.
-	MaxRecordBytes = 1_000_000
+	// MaxRecordBytes bounds one record as recordSize counts it (key, value, headers and their framing, plus
+	// the batch header): 4 KiB under the producer's 1 000 012-byte record batch limit (the broker's default
+	// max.message.bytes), so the client-side MESSAGE_TOO_LARGE never happens.
+	MaxRecordBytes = 1_000_012 - 4096
+	// ChunkBytes bounds the records of one produce call (recordSize summed): under one record batch, so no
+	// partition gets two batches in one call (one rejected, the next accepted would reorder a key).
+	ChunkBytes = 900_000
 )
 
 // Options configures New.
@@ -316,8 +327,15 @@ const readBatchSQL = `SELECT o.id::text, o.key, o.type, o.aggregate, o.payload::
 // parked is a row the broker will never take.
 type parked struct{ id, key, reason string }
 
-// publishBatch reads up to BatchSize publishable rows in seq order, produces the routed ones
-// (synchronously, all acknowledged) and marks them published, parking records refused for good. It returns
+// item is one routed row of a batch and its record.
+type item struct {
+	x row
+	m kafkax.Message
+}
+
+// publishBatch reads up to BatchSize publishable rows in seq order, produces the routed ones in chunks
+// (synchronously, all acknowledged), parks the records refused for good and marks the rest published. A
+// parked record stops its key for the rest of the batch (and for later batches: readBatchSQL). It returns
 // the rows read.
 func (r *Relay) publishBatch(ctx context.Context) (int, error) {
 	rows, err := r.o.Pool.Query(ctx, readBatchSQL, r.types, BatchSize)
@@ -332,11 +350,10 @@ func (r *Relay) publishBatch(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	var park []parked
-	stopped := map[string]bool{} // keys parked in this batch: their later rows wait
-	var ids, topics []string
-	var msgs []kafkax.Message
-	var msgRow []int // msgs[i] is batch[msgRow[i]]
-	for i, x := range batch {
+	stopped := map[string]bool{} // keys parked in this batch, or held back by a failed record: later rows wait
+	var ids, topics []string     // rows to mark published (dropped ones: topic "")
+	var items []item
+	for _, x := range batch {
 		if stopped[x.key] {
 			continue
 		}
@@ -351,33 +368,63 @@ func (r *Relay) publishBatch(ctx context.Context) (int, error) {
 			stopped[x.key] = true
 			continue
 		}
-		msgs, msgRow = append(msgs, m), append(msgRow, i)
+		items = append(items, item{x, m})
 	}
 	// a produce in flight never outlives this relay's lease
 	pctx, cancel := context.WithDeadline(ctx, time.Unix(0, r.leaderUntil.Load()))
-	errs := r.o.Producer.PublishEach(pctx, msgs)
-	cancel()
+	defer cancel()
 	var failed error
-	for i, err := range errs {
-		x := batch[msgRow[i]]
-		switch {
-		case err == nil:
-			ids, topics = append(ids, x.id), append(topics, msgs[i].Topic)
-		case kafkax.IsPermanent(err):
-			park = append(park, parked{x.id, x.key, err.Error()})
-		case failed == nil:
-			failed = err
+	var sent []string // topics of the records produced and marked
+	for start := 0; start < len(items) && failed == nil; {
+		end, size := start, 0
+		for end < len(items) && (end == start || size+recordSize(items[end].m) <= ChunkBytes) {
+			size += recordSize(items[end].m)
+			end++
+		}
+		chunk := make([]item, 0, end-start)
+		for _, it := range items[start:end] {
+			if !stopped[it.x.key] {
+				chunk = append(chunk, it)
+			}
+		}
+		start = end
+		msgs := make([]kafkax.Message, len(chunk))
+		for i, it := range chunk {
+			msgs[i] = it.m
+		}
+		errs := r.o.Producer.PublishEach(pctx, msgs)
+		for i, it := range chunk {
+			err := errs[i]
+			if stopped[it.x.key] {
+				continue // after a parked / failed record of its key: not marked, produced again later
+			}
+			if kafkax.IsPermanent(err) {
+				// maybe only its partition batch was refused (another record): alone, in seq order
+				err = r.o.Producer.PublishEach(pctx, msgs[i:i+1])[0]
+				if kafkax.IsPermanent(err) {
+					park = append(park, parked{it.x.id, it.x.key, err.Error()})
+					stopped[it.x.key] = true
+					continue
+				}
+			}
+			if err != nil {
+				if failed == nil {
+					failed = err
+				}
+				stopped[it.x.key] = true
+				continue
+			}
+			ids, topics = append(ids, it.x.id), append(topics, it.m.Topic)
+			sent = append(sent, it.m.Topic)
 		}
 	}
-	if failed != nil { // retried as a whole (nothing marked); consumers dedupe what was written
-		return 0, fmt.Errorf("produce %d records: %w", len(msgs), failed)
-	}
-	if r.afterProduce != nil {
+	if failed == nil && r.afterProduce != nil {
 		if err := r.afterProduce(); err != nil {
 			return 0, err
 		}
 	}
-	// the mark must not be lost to a cancel between produce and here: a short detached context
+	// what was delivered is marked even when a later chunk failed (fewer duplicates); the mark must not be
+	// lost to a cancel between produce and here: a short detached context
 	mctx, mcancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer mcancel()
 	if len(ids) > 0 {
@@ -395,11 +442,12 @@ func (r *Relay) publishBatch(ctx context.Context) (int, error) {
 			"id", p.id, "key", p.key, "reason", p.reason,
 			"unpark", "UPDATE outbox SET parked_at = NULL, parked_reason = NULL WHERE id = '"+p.id+"'")
 	}
-	for i, err := range errs {
-		if err == nil {
-			publishedTotal.WithLabelValues(msgs[i].Topic).Inc()
-			r.published.Add(1)
-		}
+	for _, t := range sent {
+		publishedTotal.WithLabelValues(t).Inc()
+	}
+	r.published.Add(int64(len(sent)))
+	if failed != nil { // the rest is produced again (consumers dedupe on dt-event-id)
+		return 0, fmt.Errorf("produce: %w", failed)
 	}
 	return len(batch), nil
 }
@@ -421,11 +469,12 @@ func message(topic string, x row) kafkax.Message {
 	return kafkax.Message{Topic: topic, Key: x.key, Value: []byte(x.payload), Headers: h}
 }
 
-// recordSize is key + value + header bytes of m.
+// recordSize is m's size in a record batch, rounded up: key, value, header keys and values, a varint
+// length for each (≤ 5 bytes), the record's own framing (≤ 32 bytes) and a record batch header (61 bytes).
 func recordSize(m kafkax.Message) int {
-	n := len(m.Key) + len(m.Value)
+	n := 61 + 32 + len(m.Key) + 5 + len(m.Value) + 5 + 5
 	for k, v := range m.Headers {
-		n += len(k) + len(v)
+		n += len(k) + 5 + len(v) + 5
 	}
 	return n
 }

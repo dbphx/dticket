@@ -4,8 +4,11 @@ package outboxrelay_test
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -381,4 +384,90 @@ func TestRelayParksPermanentRecord(t *testing.T) {
 	require.NoError(t, err)
 	got = withKey(rd.until(t, 20*time.Second, func(rs []rec) bool { return len(withKey(rs, "park-a")) >= 2 }), "park-a")
 	require.Equal(t, []string{big, next}, []string{got[0].Headers[kafkax.HeaderEventID], got[1].Headers[kafkax.HeaderEventID]})
+}
+
+// A record just under the old 1 000 000-byte bound, over the producer's limit once framed, followed by a
+// row of its key in the same batch: the first is parked before produce, the second is not published (nor
+// delivered) before the first is resolved; then the key resumes in order.
+func TestRelayParkedRecordStopsItsKeyInBatch(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	rd := e.reader(t, outboxrelay.TopicOrder)
+	// written before the relay starts: both rows in its first batch. Key, value (jsonb text) and envelope
+	// headers come to 1 000 000 − 30 bytes
+	big := e.add(t, "near-a", "order.paid", map[string]any{"orderId": "near-a", "pad": strings.Repeat("x", 999_771)})
+	next := e.add(t, "near-a", "order.cancelled", map[string]any{"orderId": "near-a"})
+	other := e.add(t, "near-b", "order.paid", map[string]any{"orderId": "near-b"})
+	e.relay(t, "r1", nil)
+
+	rd.until(t, 20*time.Second, func(rs []rec) bool { return len(withEventID(rs, other)) > 0 })
+	require.Eventually(t, func() bool {
+		var parked bool
+		return e.pool.QueryRow(ctx, `SELECT parked_at IS NOT NULL FROM outbox WHERE id = $1`, big).Scan(&parked) == nil && parked
+	}, 5*time.Second, 50*time.Millisecond, "the oversize record is parked")
+	time.Sleep(time.Second)
+	got := rd.until(t, time.Second, func([]rec) bool { return true })
+	require.Empty(t, withKey(got, "near-a"), "nothing of the key is delivered while it is stopped")
+	var pending bool
+	require.NoError(t, e.pool.QueryRow(ctx, `SELECT published_at IS NULL FROM outbox WHERE id = $1`, next).Scan(&pending))
+	require.True(t, pending)
+
+	_, err := e.pool.Exec(ctx, `UPDATE outbox SET payload = '{"orderId":"near-a"}', parked_at = NULL, parked_reason = NULL WHERE id = $1`, big)
+	require.NoError(t, err)
+	got = withKey(rd.until(t, 20*time.Second, func(rs []rec) bool { return len(withKey(rs, "near-a")) >= 2 }), "near-a")
+	require.Equal(t, []string{big, next}, []string{got[0].Headers[kafkax.HeaderEventID], got[1].Headers[kafkax.HeaderEventID]})
+}
+
+// The broker refuses a whole partition batch (the topic's max.message.bytes is below one record of it):
+// the refused records are retried one by one, so only the oversize one is parked, its key's later row
+// waits, and the other keys of that batch are published.
+func TestRelayBrokerRejectionSplitsBeforeParking(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	cl, err := kgo.NewClient(kgo.SeedBrokers(e.brokers))
+	require.NoError(t, err)
+	defer cl.Close()
+	v := "4000"
+	resps, err := kadm.NewClient(cl).AlterTopicConfigs(ctx, []kadm.AlterConfig{{Op: kadm.SetConfig, Name: "max.message.bytes", Value: &v}},
+		outboxrelay.TopicPayment)
+	require.NoError(t, err)
+	for _, r := range resps {
+		require.NoError(t, r.Err)
+	}
+	noise := make([]byte, 30_000)
+	_, _ = rand.Read(noise)
+	// the config change is applied asynchronously: wait until the broker refuses such a record
+	require.Eventually(t, func() bool {
+		err := cl.ProduceSync(ctx, &kgo.Record{Topic: outboxrelay.TopicPayment, Value: []byte(base64.StdEncoding.EncodeToString(noise))}).FirstErr()
+		return kafkax.IsPermanent(err)
+	}, 15*time.Second, 200*time.Millisecond, "max.message.bytes in force")
+	rd := e.reader(t, outboxrelay.TopicPayment)
+	big := e.add(t, "split-a", "refund.approved", map[string]any{"orderId": "split-a", "pad": base64.StdEncoding.EncodeToString(noise)})
+	next := e.add(t, "split-a", "refund.failed", map[string]any{"orderId": "split-a"})
+	var others []string
+	for i := 0; i < 8; i++ {
+		others = append(others, e.add(t, fmt.Sprint("split-b", i), "refund.approved", map[string]any{"orderId": fmt.Sprint("split-b", i)}))
+	}
+	e.relay(t, "r1", nil)
+
+	got := rd.until(t, 30*time.Second, func(rs []rec) bool {
+		for _, id := range others {
+			if len(withEventID(rs, id)) == 0 {
+				return false
+			}
+		}
+		return true
+	})
+	var reason string
+	require.Eventually(t, func() bool {
+		return e.pool.QueryRow(ctx, `SELECT parked_reason FROM outbox WHERE id = $1 AND parked_at IS NOT NULL`, big).Scan(&reason) == nil
+	}, 5*time.Second, 50*time.Millisecond)
+	require.Contains(t, reason, "MESSAGE_TOO_LARGE")
+	var parked int
+	require.NoError(t, e.pool.QueryRow(ctx, `SELECT count(*) FROM outbox WHERE parked_at IS NOT NULL`).Scan(&parked))
+	require.Equal(t, 1, parked, "only the record refused alone is parked")
+	require.Empty(t, withKey(got, "split-a"))
+	var pending bool
+	require.NoError(t, e.pool.QueryRow(ctx, `SELECT published_at IS NULL FROM outbox WHERE id = $1`, next).Scan(&pending))
+	require.True(t, pending, "its key waits")
 }

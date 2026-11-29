@@ -195,17 +195,17 @@ func (s *Service) refundSucceeded(ctx context.Context, r refundRow, res RefundRe
 			if _, err := catalog.LockForSale(ctx, tx, showID); err != nil && !errors.Is(err, catalog.ErrSalesClosed) {
 				return struct{}{}, err
 			}
-			o, err := orders.LockOrder(ctx, tx, r.OrderID)
-			if err != nil {
-				return struct{}{}, err
-			}
+		}
+		// every refund: refund.completed is keyed by the order, so its events of one order are written under
+		// the order lock (orders → refund) and their seq order is their commit order (outbox relay)
+		o, err := orders.LockOrder(ctx, tx, r.OrderID)
+		if err != nil {
+			return struct{}{}, err
+		}
+		if showID != "" {
 			if to, err = s.refundOrder(ctx, tx, o, r); err != nil {
 				return struct{}{}, err
 			}
-		} else if _, err := orders.LockOrder(ctx, tx, r.OrderID); err != nil {
-			// refund.completed is keyed by the order: its events of one order are written under the order lock
-			// (orders → refund), so their seq order is their commit order (outbox relay, per-key order)
-			return struct{}{}, err
 		}
 		tag, err := tx.Exec(ctx, `UPDATE refund SET status = 'SUCCEEDED', completed_at = now(), failure_reason = NULL,
             provider_refund_txn_id = coalesce($2, provider_refund_txn_id), updated_at = now()
