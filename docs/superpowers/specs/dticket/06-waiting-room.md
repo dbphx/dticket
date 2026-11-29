@@ -2,6 +2,7 @@
 
 > Ngày: 2026-11-15 · Trạng thái: bản nháp chờ duyệt (bản 2, đã sửa theo builder review) · Giai đoạn: P2
 > Spec nền: `../2026-11-15-dticket-design.md` (D3, D5, D11, §5.8). Spec này **thay thế** §4 của `01-catalog-inventory.md`.
+> **Cập nhật 2026-11-29 (GO-API-71..75):** phòng chờ là **công tắc của từng sự kiện**: sự kiện chỉ bị gác bởi hàng của chính nó, `main` không còn gác đơn của sự kiện (§3, §7.7, §7.9); người đã có đơn trong checkout được tính vào `maxActive` (§5.3, §6.3).
 > **Cập nhật 2026-11-28:** hàng đợi **theo từng sự kiện** chạy song song với hàng `main` (các mục đánh dấu "2026-11-28": §0, §1, §3, §4.1, §5.3, §7, §7.9, §13).
 > Liên quan: `02` (tạo đơn, outbox `order.*`), `04` (trang chờ, màn hình admin, quyền `waiting_room.control`), `05` (hạ tầng, WAF, deploy freeze, load test).
 
@@ -22,6 +23,8 @@ Phòng chờ là **cửa duy nhất vào checkout** trong các đợt mở bán 
 **Phạm vi (đã chốt với chủ dự án):** ban đầu chỉ **một hàng đợi chung cho tất cả sự kiện** (`queueId = "main"`).
 
 **Cập nhật 2026-11-28:** mỗi sự kiện có thể có hàng đợi **riêng**. Session tạo kèm `eventId` chạy trong hàng `queue_id = eventId` (uuid viết thường); session không gắn sự kiện vẫn chạy trong `main`. Nhiều hàng sự kiện chạy song song với `main`, mỗi hàng có số, rate, van 1 và trạng thái độc lập. Sự kiện nào có phòng chờ thì khách của sự kiện đó chỉ cần admission của hàng đó (§7.9).
+
+**Cập nhật 2026-11-29:** hàng của sự kiện là **công tắc bật/tắt** của nhân viên (§3, §7.7). Sự kiện không có session riêng thì khách mua thẳng, không qua `main`.
 
 ---
 
@@ -100,7 +103,13 @@ Phòng chờ là **cửa duy nhất vào checkout** trong các đợt mở bán 
   - `queue-controller` có một **supervisor**: mỗi 2 giây dò các hàng sống, chạy một role (leader, tick, mở cửa, đối soát, cờ bot, khôi phục) cho mỗi hàng cộng `main`. Hàng đã `ENDED` và status `OFF` thì role còn chạy thêm 10 phút (linger) rồi dừng.
   - Phần **toàn cục** vẫn gắn với `main`: sức khoẻ api (`health`) và độ trễ writer; consumer outbox `order.paid` chạy **một lần** (role main, một cursor), nhả đúng admission đã thanh toán (`admissionJti` trong outbox) trong hàng của admission đó; chỉ khi outbox không có `admissionJti` mới nhả theo customer, và chỉ trong `main`.
   - Sự kiện failover Redis (§9.1) được gửi cho mọi hàng sống.
-- **Resolve (2026-11-28):** hàng phục vụ một sự kiện E là hàng của E nếu E có session `state <> 'ENDED'` **và** `prequeue_at ≤ now()`; nếu không thì `main` khi `main` đang sống; nếu không thì `OFF`.
+- **Phòng chờ là công tắc của sự kiện (2026-11-29):**
+  - **Mỗi sự kiện có tối đa một cổng** = một session sống (`queue_id = eventId`, `state <> 'ENDED'`, unique `wrs_one_live`). **BẬT** = sự kiện có session chưa `ENDED`; **TẮT** = không có.
+  - Cổng **không có `closes_at`**: không tự kết thúc theo giờ. Chỉ kết thúc khi nhân viên tắt, khi sự kiện bị huỷ (huỷ sự kiện hoặc suất cuối cùng, `end` ngay trong tx huỷ, audit `WR_GATE_OFF` lý do `EVENT_CANCELLED`) hoặc qua action `end` của session.
+  - **BẬT** (`POST /admin/v1/waiting-room/events/{id}/on`): tạo session với `prequeue_at = now()` và `opens_at = max(now(), giờ mở bán sớm nhất của các loại vé thuộc suất chưa huỷ)`, `closes_at = NULL`. Sự kiện phải `PUBLISHED` hoặc `ON_SALE` (không thì `409 EVENT_NOT_SELLABLE`). Idempotent; hai lệnh bật song song: bên thua `wrs_one_live` đọc lại và trả session của bên thắng (nếu bên thắng đã kết thúc thì thử tạo lại một lần, vẫn thua thì `409 CONFLICT {reason:"GATE_SWITCHING"}`).
+  - **TẮT** (`POST …/off`): cùng ghi PG như action `end` (`ENDED`), không đòi `force` dù còn người xếp hàng; controller áp vào Redis. Người đang xếp hàng thấy "Phòng chờ đã tắt" rồi vào thẳng checkout. Audit `WR_GATE_OFF` lý do `ADMIN_OFF` (không đọc được số người xếp hàng thì ghi `unknown`).
+  - **`main` không còn gác đơn của sự kiện**: `main` chỉ quyết định đơn có body không đọc được `showId` (handler vẫn từ chối các đơn đó). Phiên bản trước rơi về `main` khi sự kiện không có hàng; nay không.
+- **Resolve (2026-11-29, thay bản 2026-11-28):** hàng phục vụ một sự kiện E là hàng của E nếu E có session `state <> 'ENDED'` (kể cả `SCHEDULED`, chưa tới `prequeue_at`: guard chặn bằng `QUEUE_NOT_OPEN`, §7.9). Không có session thì E **không bị gác**: guard cho đơn qua không cần admission; `status?event=E` trả OFF với `qid = E` và `opensAt` null (trang chờ coi là OFF, chuyển thẳng sang checkout). Không bao giờ rơi về `main`.
 - Dùng chung `redis-core` (noeviction, cluster mode tắt) và PostgreSQL qua PgBouncer. Module `waiting-room` sở hữu các bảng `waiting_room_*`.
 - Controller đăng ký nhận **sự kiện ElastiCache qua SNS** (failover, khởi động lại node) để chạy đối soát (§9.1).
 
@@ -112,13 +121,15 @@ Phòng chờ là **cửa duy nhất vào checkout** trong các đợt mở bán 
 
 Mỗi đợt mở bán là một **session**. Mỗi session có `epoch` riêng; ticket và admission của session khác không có giá trị.
 
+**Cổng của sự kiện (2026-11-29):** session tạo bằng API bật/tắt (§3) luôn có `closesAt = null`, và các tham số mặc định như bảng dưới; nhân viên chỉ sửa được `maxActive`, `rate`, `burst`, `admissionTtlS` qua PATCH (lỗi cũ: PATCH `admissionTtlS` trả 500 vì cột `admission_ttl_s` thiếu trong whitelist PG, đã sửa GO-API-75).
+
 **Hàng của session (2026-11-28):** session tạo kèm `eventId` chạy trong hàng `queue_id = eventId`; không kèm thì `queue_id = main`. Mỗi hàng chỉ một session sống (unique `wrs_one_live (queue_id) WHERE state <> 'ENDED'`), nên admin chỉ bị chặn trùng **trong cùng hàng**; session của nhiều sự kiện chạy song song. Admin thao tác trên đúng hàng của session đó. `admissionTtl` (`admissionTtlS`) sửa được bằng PATCH, giá trị mới áp cho người vào từ lúc sửa.
 
 | Trường | Mặc định | Ý nghĩa |
 |---|---|---|
 | `prequeueAt` | `opensAt − 15 phút` | Bắt đầu nhận người vào hàng. **Từ lúc này mọi checkout cần admission** (§4.2) |
 | `opensAt` | (bắt buộc) | Giờ mở: xáo trộn nhóm vào trước, bắt đầu gọi số |
-| `closesAt` | null | Tự chuyển `DRAINING` (tuỳ chọn) |
+| `closesAt` | null | Tự chuyển `DRAINING` (tuỳ chọn). Cổng của sự kiện không có |
 | `rate` | 70 người/s | **Van 1**: số admission mới tối đa mỗi giây |
 | `burst` | `rate × 2` | Dung lượng bucket van 1. Tính lại khi đổi `rate`, trừ khi admin đặt riêng |
 | `maxActive` | `rate × 300` | Trần số người đang trong checkout. Tính lại khi đổi `rate`, trừ khi đặt riêng |
@@ -224,7 +235,8 @@ JWT **EdDSA (Ed25519)**, do `queue` ký. `api` kiểm bằng `GET /wr/v1/.well-k
 | `passed` | ZSET | member = `activeClock` tại thời điểm, score = N. Giữ 2 giờ. Biết số nào được gọi lúc nào |
 | `pre` | SET | `cid` trong nhóm vào trước |
 | `e:{cid}` | HASH | bản ghi khách (§4.3). TTL = hết session + 1 giờ |
-| `active` | ZSET | member = `jti`, score = `exp`. Người đang trong checkout |
+| `active` | ZSET | member = `jti` hoặc `carry:{orderId}`, score = `exp`. Người đang trong checkout. Đếm vào `maxActive` cả người đã có đơn (xem `carried`) |
+| `carried` | ZSET | (2026-11-29) bản sao của các member `carry:{orderId}` trong `active`, cùng score. Dùng để đếm bằng ZCOUNT, không quét `active` |
 | `bucket1` | HASH | token bucket van 1 (`tokens`, `ts`) |
 | `bucket2` | HASH | token bucket van 2 chung (`holdRate`) |
 | `rv:{jti}`, `rvc:{cid}` | STRING | đánh dấu thu hồi, TTL = `admissionTtl` (jti) hoặc hết session (cid) |
@@ -232,6 +244,8 @@ JWT **EdDSA (Ed25519)**, do `queue` ký. `api` kiểm bằng `GET /wr/v1/.well-k
 | `health` | HASH | `holdP95Ms`, `pgCpu`, `api5xxPct`, `ts` |
 | `leader`, `openLock` | STRING | khoá leader và khoá job mở cửa |
 | `status` | STRING | JSON dựng sẵn cho `/status` |
+
+**Người đã có đơn (carried, 2026-11-29):** khách có đơn `PENDING_PAYMENT` còn hold chưa hết hạn, mà đơn không mang admission (đặt lúc sự kiện chưa gác), vẫn đang chiếm chỗ trong checkout. Mỗi nhịp controller đọc PG (`CarriedOrders`: hold ACTIVE, `expires_at > now()`, đơn `PENDING_PAYMENT`, `admission_jti` rỗng, `o.event_id = E`; sắp theo `expires_at` giảm dần, tối đa 100.000) và đồng bộ vào `active` + `carried` bằng `sync_carried.lua` (có leader fence; thêm theo score = hạn hold, bỏ member không còn trong danh sách, không đụng member là `jti`). `active` còn nguyên khi PG lỗi: member hết hạn theo score. Hàng `main` không có carried. Đếm `maxActive` = `ZCOUNT active` (gồm carried); số liệu hiển thị tách: đang mua = `activeAdmissions` (không gồm carried) + `carried`. Khi hàng kết thúc (DRAINING → OFF/ENDED, hoặc mọi nhịp không còn session sống), `clear_carried.lua` xoá cả hai tập (idempotent).
 
 Mọi thao tác nhiều key chạy bằng **Lua**. Thời gian lấy từ `redis.call('TIME')`, không lấy giờ của task.
 
@@ -330,15 +344,16 @@ Mọi thao tác admin ghi `audit_log`. Dữ liệu `waiting_room_ticket` và `wa
 1. Gia hạn leader (Lua so value, PX 3000). Mất leader → dừng ngay.
 2. `boot` thiếu hoặc vừa nhận sự kiện failover qua SNS → RECOVERING (§9.1).
 3. Đồng bộ cfg nếu version trong PG mới hơn.
-4. Tăng activeClock thêm Δt, trừ khi hardPause hoặc RECOVERING.
+4. Dọn active: ZREMRANGEBYSCORE active/carried -inf now. Rồi đồng bộ người đã có đơn (§5.3) và đọc bộ đếm một lần.
+   Làm TRƯỚC bước chuyển trạng thái: một nhịp mở cửa không được cho ai vào khi chưa tính người đang ở checkout.
 5. Chuyển trạng thái theo giờ (§4.2). OPENING do job riêng xử lý (§6.2); nhịp không chờ job.
-6. Dọn active: ZREMRANGEBYSCORE active -inf now.
-7. Nếu ACTIVE hoặc DRAINING: tính bước (§6.3), N := min(N + step, issued); ZADD passed activeClock N;
-   cộng stats.called.
-8. Giữ ceiling (§5.5).
-9. Dựng status JSON (§7.1).
-10. INSERT waiting_room_serving_log. Mỗi 5 nhịp: đọc health, cập nhật brakeFactor (§6.4), ghi cfg.
-11. Phát metric (§10).
+   DRAINING → OFF chờ số người đã được admit về 0 (không tính carried); khi tới ENDED/OFF thì xoá carried.
+6. Tăng activeClock thêm Δt (trừ khi hardPause hoặc RECOVERING) và, nếu ACTIVE hoặc DRAINING, tính bước (§6.3),
+   N := min(N + step, issued); ZADD passed activeClock N; cộng stats.called. Một Lua có kiểm leader.
+7. Giữ ceiling (§5.5).
+8. Dựng status JSON (§7.1).
+9. INSERT waiting_room_serving_log. Mỗi 5 nhịp: đọc health, cập nhật brakeFactor (§6.4), ghi cfg.
+10. Phát metric (§10).
 ```
 
 ### 6.2 Mở cửa: xáo trộn công bằng nhóm vào trước
@@ -364,7 +379,7 @@ effRate     = rate × brakeFactor
 backlog     = Σ called(t−60s..t) × redeemRatio − Σ redeems(t−60s..t)   -- người được gọi, dự kiến sẽ đổi, chưa đổi
 step        = ceil(effRate / redeemRatio)
 nếu backlog > effRate × 10              → step = 0       -- đã đủ người chờ ở cửa, không gọi thêm
-nếu ZCARD active ≥ maxActive × 0.9      → step = 0
+nếu ZCARD active ≥ maxActive × 0.9      → step = 0       -- active gồm cả người đã có đơn (carried, §5.3)
 nếu effRate == 0                        → step = 0
 step        = min(step, issued − N)
 -- Đoạn số trống (sau khôi phục, §5.5) hoặc số của người đã rời: không tốn suất, nên khi
@@ -459,7 +474,7 @@ Kiểm chữ ký ticket, `cid == sub` của phiên đăng nhập, `ep == epoch`.
 | 7 | `hardPause` hoặc `brakeFactor = 0` | `503 WR_PAUSED` |
 | 8 | Hết hạn: `calledClock = activeClock` đầu tiên trong `passed` có score ≥ `e.seq`; `ref = e.firstTryAt ?? activeClock`; nếu `ref − calledClock > redeemWindow` | đặt `EXPIRED`, `410 WR_TICKET_EXPIRED` |
 | 9 | Lần thử đầu: ghi `e.firstTryAt = activeClock` (nếu chưa có) | — |
-| 10 | `ZCARD active ≥ maxActive` | `429 WR_BUSY` |
+| 10 | `ZCARD active ≥ maxActive` (gồm carried, §5.3) | `429 WR_BUSY` |
 | 11 | bucket van 1 (`rate × brakeFactor`/s, `burst`) hết token | `429 WR_BUSY` |
 | 12 | Thành công: sinh `jti`, `exp`; `ZADD active`; `e.status = ADMITTED`, `e.jti`, `e.admExp`, `e.holdsUsed = 0` | — |
 
@@ -495,11 +510,23 @@ Khách rời trang mua vé (bấm "Rời khỏi trang mua vé" hoặc link của
 | `GET /sessions/{id}/flags`, `POST …/flags/{flagId}/dismiss` | Nghi bot (§8.2) |
 | `GET /sessions/{id}/report` | Báo cáo sau đợt (§11.3) |
 
+**Công tắc của sự kiện (2026-11-29, trên queue-http, cùng quyền và proxy `/admin/v1/waiting-room/`):**
+
+| Method & path | Mục đích |
+|---|---|
+| `GET /events/{id}` | `{on, session\|null, live:{waiting, activeAdmissions, carried, maxActive, unavailable?}}`. Số liệu chỉ của session đang sống (không phải session cũ trong cfg Redis); toàn 0 khi tắt. Redis không đọc được thì vẫn `200` từ PG, số liệu 0 và `live.unavailable = true` |
+| `POST /events/{id}/on` | Body tuỳ chọn `{maxActive?, rate?, burst?, admissionTtlS?}` (khoá lạ, kể cả `closesAt`, → `400`). Trả `200` session. Idempotent |
+| `POST /events/{id}/off` | `200 {on:false, session}`; `session = null` nếu đã tắt. Idempotent |
+
+Lỗi: `404 EVENT_NOT_FOUND`, `409 EVENT_NOT_SELLABLE {details.status}` (sự kiện không `PUBLISHED`/`ON_SALE`), `409 CONFLICT {reason:"GATE_SWITCHING"}` (đang bị bật/tắt ở nơi khác), `400` sai tham số. Các route `/sessions` ở trên vẫn dùng được (tab admin chỉ gọi PATCH để sửa cài đặt).
+
 `api` ghi PG trước rồi tăng `version`. Controller áp dụng trong vòng 1 giây.
 
 ### 7.8 Mã lỗi
 
 `WR_OFF` 409 · `WR_CLOSED` 409 · `WR_RECOVERING` 503 · `WR_PAUSED` 503 · `WR_NOT_YET` 409 · `WR_TICKET_STALE` 409 · `WR_TICKET_EXPIRED` 410 · `WR_TICKET_INVALID` 400 · `WR_REVOKED` 403 · `WR_BUSY` 429 · `WR_QUEUE_INVALID` 400 (2026-11-28) · `BOT_CHECK_FAILED` 403 · `PHONE_NOT_VERIFIED` 403 · `ACCOUNT_BLOCKED` 403 · `RATE_LIMITED` 429.
+
+Admin công tắc (2026-11-29): `EVENT_NOT_FOUND` 404 · `EVENT_NOT_SELLABLE` 409 · `GATE_SWITCHING` 409 (`CONFLICT` kèm `reason`).
 
 Phía `api`: `ADMISSION_REQUIRED`, `ADMISSION_INVALID`, `ADMISSION_EXPIRED` (403, giữ tên của `01`/`04`), `HOLD_BUDGET_EXCEEDED` (429), `INVENTORY_BUSY` (503, có sẵn của `01`).
 
@@ -507,11 +534,13 @@ Phía `api`: `ADMISSION_REQUIRED`, `ADMISSION_INVALID`, `ADMISSION_EXPIRED` (403
 
 **Phạm vi:** chỉ `POST /v1/me/orders` của `02`. Đây là endpoint duy nhất tạo hold (hold và đơn được tạo trong cùng một lệnh). Các endpoint thanh toán của đơn đã có, xem đơn và huỷ đơn **không** bị gác. Admission hết hạn giữa chừng không chặn được việc thanh toán một đơn đang giữ.
 
-0. **Chọn hàng (2026-11-28):** guard đọc body đơn (cùng giới hạn 1 MiB như handler, vượt → `413`), lấy `showId` → `eventId` (cache 30 giây; show lạ cache âm 1 giây), rồi Resolve(event) (cache 1 giây) ra `qid` của hàng phục vụ. Nếu không lấy được Resolve mới, dùng giá trị cũ tối đa 30 giây, quá hạn → `503`. Các bước dưới chạy theo `qid` đó: trạng thái, van 2, danh sách thu hồi đều theo từng `qid`.
-   - **Hàng của sự kiện chưa mở (2026-11-29):** sự kiện có session riêng `state <> 'ENDED'` mà `prequeue_at > now()` → `409 SALES_CLOSED` `{reason:"QUEUE_NOT_OPEN", prequeueAt, opensAt}` (RFC 3339), bất kể trạng thái `main` (hàng sắp mở của sự kiện thắng `main`, nếu không khách có admission `main` mua trước giờ hàng của sự kiện mở). Đọc cùng lần, cùng cache với Resolve. Session lên lịch của `main` không chặn. `status?event=` lúc này trả status của chính hàng sự kiện (OFF kèm `opensAt`). Trang chờ hiện view `SCHEDULED` (state OFF, `qid` khác `main`, `opensAt` ở tương lai): "Hàng chờ chưa mở. Mở lúc …", không chuyển trang, không đòi đăng nhập, vẫn poll. Thông điệp của `SALES_CLOSED` là "The waiting room for this event is not open yet."; web hiện "Hàng chờ chưa mở. Mở lúc …" kèm liên kết "Vào hàng chờ" (`/waiting?return=…&event=`) và giữ admission. Guard chỉ chặn từ `prequeue_at` trở đi qua cửa Resolve, còn countdown của trang đếm tới `opensAt`; hai mốc lệch nhau chỉ là hiển thị (màn PREQUEUE thay thế lúc `prequeue_at`).
-   - **Cửa sổ go-live (2026-11-29):** PG đã chỉ hàng của sự kiện (tới `prequeue_at`) nhưng `wr:{qid}:cfg.state` trong Redis còn `OFF` (controller chưa tick, hoặc vừa kết thúc) thì guard rơi về snapshot của `main`. Nếu `main` cũng `OFF` thì **không** cho đơn qua không hàng: trả `503 INVENTORY_BUSY {retryAfterS:1}` (cửa sổ khoảng 1–2 giây; web đếm ngược theo `Retry-After`). Nếu `main` đang gác thì vẫn cần admission của `main` như trước.
-1. **Trạng thái:** đọc `wr:{qid}:cfg.state` (cache trong process 1 giây; `qid = main` khi không có hàng riêng).
-   - `OFF` → cho qua (không áp dụng van 2).
+0. **Chọn hàng (2026-11-28, sửa 2026-11-29):** guard đọc body đơn (cùng giới hạn 1 MiB như handler, vượt → `413`), lấy `showId` → `eventId` (cache 30 giây; show lạ cache âm 1 giây), rồi Resolve(event) (cache 1 giây). Nếu không lấy được Resolve mới, dùng giá trị cũ tối đa 30 giây, quá hạn → `503`. **Một sự kiện chỉ bị gác bởi session của chính nó; `main` không bao giờ gác đơn của sự kiện.** Kết quả:
+   - **Sự kiện không có session `state <> 'ENDED'` (cổng TẮT):** đơn qua **không cần admission** (và không qua van 2); token gửi kèm, nếu có, bị bỏ qua, `admission_jti` của đơn là NULL.
+   - **Cổng chưa mở:** session `state <> 'ENDED'` mà `prequeue_at > now()` → `409 SALES_CLOSED {reason:"QUEUE_NOT_OPEN", prequeueAt, opensAt}` (RFC 3339), bất kể `main`. Đọc cùng lần, cùng cache với Resolve. `status?event=` trả status của chính hàng sự kiện (OFF kèm `opensAt`); trang chờ hiện "Hàng chờ chưa mở. Mở lúc …", không chuyển trang, không đòi đăng nhập, vẫn poll. Thông điệp: "The waiting room for this event is not open yet."; web hiện thêm liên kết "Vào hàng chờ" và giữ admission. Guard chặn từ `prequeue_at`, còn countdown của trang đếm tới `opensAt`; hai mốc lệch nhau chỉ là hiển thị.
+   - **Cửa sổ go-live / kết thúc:** PG đã chỉ hàng của sự kiện (tới `prequeue_at`) nhưng `wr:{qid}:cfg.state` trong Redis còn `OFF` (controller chưa tick, hoặc vừa kết thúc) → `503 INVENTORY_BUSY {retryAfterS:1}` (web đếm ngược theo `Retry-After`), **bất kể trạng thái `main`** và dù đơn có admission nào. Cửa sổ khoảng 1–2 giây. (Không cho qua không hàng, không rơi về `main`.)
+   - **Cổng BẬT và Redis đã sống:** các bước 2–6 chạy theo `qid` của sự kiện.
+   - **Body không đọc được `showId` hay show lạ:** `main` quyết định như trước (handler từ chối các đơn này sau đó).
+1. **Trạng thái:** đọc `wr:{qid}:cfg.state` (cache trong process 1 giây). Bước này chỉ cho qua khi `qid = main` đang `OFF` (đơn không rõ sự kiện); với hàng của sự kiện, `OFF` đã được xử lý ở bước 0 (cổng tắt: cho qua, cửa sổ go-live: 503), nên **một hàng đang `OFF` không bao giờ "cho qua" một đơn của sự kiện đã có session**.
    - Không đọc được Redis → dùng trạng thái đọc được gần nhất. Nếu process chưa từng đọc được, đọc `waiting_room_session` trong PG (cache 5 s): có session đã tới `prequeue_at` mà chưa `ENDED` thì coi là đang bật.
    - **Không bao giờ coi là `OFF` khi không chắc.**
 2. **Token:** lấy từ `X-Admission-Token` hoặc cookie `dt_wr`. Thiếu → `ADMISSION_REQUIRED`, `details.queueUrl = "/waiting?return=/checkout/{slug}&event={eventId}"` (2026-11-28: thêm `event` để trang chờ vào đúng hàng).

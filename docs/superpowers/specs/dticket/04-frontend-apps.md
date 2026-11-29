@@ -30,7 +30,7 @@ Tiếng Việt không có tiền tố, tiếng Anh có tiền tố `/en` (next-i
 /c/{categorySlug}                   Danh mục (alias có SEO của /search?category=)
 /e/{eventSlug}                      Chi tiết sự kiện (chọn suất, chọn loại vé GA)
 /e/{eventSlug}/s/{showId}/seats     Chọn ghế (sự kiện có sơ đồ)
-/waiting?return=…                   Phòng chờ ảo, một hàng chung (P2, 06)
+/waiting?return=…&event=…           Phòng chờ ảo, hàng riêng của sự kiện (P2, 06)
 /login?next=                        Đăng nhập: tên đăng nhập + mật khẩu, hoặc OTP SĐT / Google
 /signup?next=                       Đăng ký: SĐT → OTP → thông tin tài khoản (2026-11-29)
 /checkout/{orderId}                 Thanh toán (đơn PENDING_PAYMENT)
@@ -150,6 +150,10 @@ UX:
 - Client poll endpoint phòng chờ (01) theo khoảng `retryAfter` server trả về (mặc định 5–15 giây, có jitter). Khi được vào: lưu admission token theo hợp đồng 01 (sessionStorage + gửi kèm request giữ chỗ), chuyển về trang chọn vé/ghế, hiện đếm ngược "Lượt vào còn hiệu lực 10:00".
 - Trước giờ mở bán: chế độ "phòng chờ trước" với đồng hồ đếm ngược đến giờ mở; ai vào trước giờ mở được xếp ngẫu nhiên lúc mở (theo 01).
 - Turnstile được kiểm tra khi vào hàng (P2).
+- **Công tắc theo sự kiện (2026-11-29, GO-API-75; `06` §3 thắng khi mâu thuẫn):**
+  - Nút "Mua vé" của trang sự kiện luôn dẫn tới `/waiting?return=/checkout/{slug}&event={id}`. Trang chờ là nơi duy nhất quyết định: đọc `status?event={id}`; nếu phòng chờ của sự kiện đang tắt (OFF, `qid` = id sự kiện, không có `opensAt`) thì chuyển thẳng sang checkout, không cần đăng nhập, không có thông báo. Trang sự kiện không đọc status lần thứ hai.
+  - Phòng chờ bật: xếp hàng, được cho vào, mua với admission `qid = id sự kiện` (admission của `main` hay hàng khác không dùng được; `admissionForEvent` chỉ nhận đúng `qid` này).
+  - **Công tắc tắt khi đang xếp hàng:** trang chờ đã thấy hàng sống mà status chuyển OFF thì hiện "Phòng chờ đã tắt — bạn có thể mua ngay." (có bản EN), 1,5 giây sau chuyển sang checkout. Mở trang khi đã OFF thì chuyển thẳng. Đổi hàng (sang `qid` khác) thì xoá trạng thái "đã thấy hàng sống" của hàng cũ.
 
 #### Đăng nhập `/login` và đăng ký `/signup` (cập nhật 2026-11-29)
 - **`/login` có hai tab**, tab cuối được nhớ trong `localStorage` (`dt_login_tab`, có try/catch):
@@ -621,7 +625,12 @@ Quy tắc: luôn có ≥ 1 Owner `active` (không tự gỡ Owner cuối); Admin
 ```
 Hiệu năng editor: canvas (Konva hoặc PixiJS) thay vì SVG để chịu 20.000+ ghế với lasso mượt; web người mua vẫn dùng SVG (§1.3). Logic hình học (lasso point-in-polygon, sinh lưới, đánh số) đặt trong `packages/domain` để test thuần.
 
-**Phòng chờ (tab sự kiện, P2, `waiting_room.control`)** — bật/tắt theo sự kiện; giờ mở hàng chờ trước; tốc độ cho vào (người/phút, slider + ô nhập); thời hạn admission token; tạm dừng cho vào; thông điệp hiển thị cho người chờ; số liệu live (trong hàng, đã vào, đang trong checkout, tỉ lệ bỏ hàng). Mọi thay đổi có xác nhận và audit. Backend 01.
+**Phòng chờ (tab sự kiện, P2, `waiting_room.control`)** — công tắc bật/tắt phòng chờ của sự kiện (2026-11-29, GO-API-75, API `06` §7.7; thay bản thiết kế cũ có giờ mở hàng chờ trước, slider, tạm dừng, thông điệp):
+- **Công tắc** `button[role=switch][aria-checked]` "Phòng chờ: Đang bật / Đang tắt". Bật và tắt đều hỏi xác nhận trong trang (không dùng `window.confirm`): "Bật phòng chờ? Mọi khách mua vé sự kiện này phải xếp hàng." / "Tắt phòng chờ? Khách vào thẳng trang mua vé; người đang xếp hàng được vào mua ngay." Sự kiện chưa xuất bản hay đang nháp: "Sự kiện phải được xuất bản hoặc đang bán để bật phòng chờ." (`409 EVENT_NOT_SELLABLE`). `409 GATE_SWITCHING` (bật/tắt ở nơi khác): thông báo "Tải lại trang rồi thử lại" và tải lại tab. Phòng chờ không có giờ kết thúc.
+- **Cài đặt** (chỉ khi bật): Số người mua cùng lúc (`maxActive`, trống = tốc độ × 300), Tốc độ vào (người/giây, 1–2000), Burst, Thời gian được mua (phút, 1–1440, áp dụng cho người vào từ lúc lưu). Chỉ gửi các trường đổi, qua PATCH session. Đổi tốc độ quá 50% thì hỏi lại trong trang và gửi lại kèm `confirm: true`.
+- **Số liệu trực tiếp** (làm mới mỗi 3 giây, nối tiếp nhau không chồng lượt, dừng khi tab ẩn hoặc rời trang): ba dòng "Đang chờ: N", "Đang mua: X / max" (X = `activeAdmissions + carried`), "qua phòng chờ: A · vào trước khi bật: C" (C = carried: người đã có đơn từ trước khi bật). Redis không đọc được (`live.unavailable`): công tắc vẫn hiện và dùng được, thay ba dòng bằng "Không đọc được số liệu trực tiếp."
+- Thẻ Tổng quan hiện "Phòng chờ: Đang bật/Đang tắt" cùng số liệu. Cảnh báo bán sớm (GO-API-58) chỉ hiện khi giờ mở của cổng còn ở tương lai.
+- Mọi thay đổi có xác nhận và audit (`WR_GATE_OFF`, v.v.).
 
 **Mã giảm giá** — chiến dịch & mã (đơn lẻ hoặc sinh hàng loạt), loại giảm (%/số tiền, trần), phạm vi (sự kiện/suất/loại vé), hiệu lực, tổng lượt, lượt/khách, điều kiện tối thiểu; thống kê lượt dùng. Quy tắc nghiệp vụ ở 02 (cơ bản P1, nâng cao P3).
 

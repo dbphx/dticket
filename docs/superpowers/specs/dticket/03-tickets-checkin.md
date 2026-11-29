@@ -9,7 +9,7 @@
 
 ## 1. Tóm tắt thiết kế
 
-- Vé được phát hành bởi **outbox consumer** của `order.paid`, idempotent theo `order_item_id`. Mỗi vé có **mã ngắn** đọc được (`DT-7K3M-9QXA2`) và **QR ký Ed25519** (D7) xác thực offline.
+- Vé được phát hành bởi **outbox consumer** của `order.paid`, idempotent theo `order_item_id`. Mỗi vé có **mã ngắn** đọc được (thiết kế: `DT-7K3M-9QXA2`; bản Go: 10 ký tự, §2.2) và **QR ký Ed25519** (D7) xác thực offline.
 - QR là **tĩnh** (không xoay) ở P1. Chống vé chụp màn hình vào hai lần bằng **khử trùng theo `ticket_id` ở thiết bị và server** (first-scan-wins), không phải bằng QR động. QR động là tuỳ chọn P3.
 - App soát vé là PWA (D8): thiết bị được admin **enroll** gắn với một show + một cổng, tải toàn bộ danh sách vé của show vào IndexedDB trước giờ mở cửa, đồng bộ delta mỗi 5 giây khi có mạng, quét được khi mất mạng hoàn toàn.
 - Thông báo đi qua BullMQ (D9) với ba kênh: email (SES), SMS brandname (eSMS/SpeedSMS, bọc sau interface), Zalo ZNS (tuỳ chọn). Template viết bằng **React Email** (TypeScript, D2).
@@ -71,9 +71,10 @@ Chuyển trạng thái chỉ qua `TicketStateMachine`; mọi lần chuyển ghi 
 
 ### 2.2 Mã vé ngắn
 
-- 10 ký tự **Crockford base32** (bỏ I, L, O, U; không phân biệt hoa thường; người nhập gõ `0`/`O`, `1`/`I`/`L` đều được chuẩn hoá): 9 ký tự ngẫu nhiên (45 bit, từ CSPRNG) + 1 ký tự checksum (mod 37 theo chuẩn Crockford).
+- **Mã đã làm (Go, `backend/internal/tickets/code.go`, GO-API-76 sửa mâu thuẫn trong spec):** 10 ký tự **Crockford base32** (bỏ I, L, O, U), **cả 10 đều ngẫu nhiên** (50 bit, `crypto/rand`), **không có checksum**, không tiền tố `DT-`. Trùng `ticket.code` thì thử lại tối đa 8 lần.
+- **Thiết kế gốc (chưa làm, các dòng dưới cho tới hết mục là mục tiêu, không phải mã hiện tại):** 10 ký tự Crockford base32 (không phân biệt hoa thường; người nhập gõ `0`/`O`, `1`/`I`/`L` đều được chuẩn hoá): 9 ký tự ngẫu nhiên (45 bit, từ CSPRNG) + 1 ký tự checksum (mod 37 theo chuẩn Crockford).
 - Hiển thị: `DT-` + 4 ký tự + `-` + 5 ký tự cuối gồm checksum, ví dụ `DT-7K3M-9QXA2`. In trên PDF, email, "Vé của tôi", dùng cho tra cứu thủ công tại cổng và CSKH.
-- Không suy ra được từ `id`; va chạm xử lý bằng retry khi vi phạm unique (xác suất không đáng kể ở 2^45).
+- Không suy ra được từ `id`; va chạm xử lý bằng retry khi vi phạm unique (xác suất không đáng kể ở 2^45 (bản Go: 2^50)).
 - Mã ngắn **không** đủ để vào cổng mà không có kiểm tra thêm: tra cứu thủ công cần nhân viên xác nhận (§4.7).
 - Khi phát lại vé (`version + 1`) mã ngắn **đổi mới** để mã cũ bị lộ không còn dùng được.
 
@@ -329,7 +330,7 @@ Thứ tự kiểm tra và kết quả:
 
 ### 4.7 Tra cứu thủ công
 
-- Khi QR hỏng/điện thoại khách hết pin: nhân viên nhập **mã ngắn** (bàn phím lớn, chuẩn hoá Crockford, kiểm checksum ngay khi gõ) → tra `tickets` Map theo `code` (offline được) → hiện thông tin vé + nút "Cho vào" (yêu cầu xác nhận lần hai). Scan ghi `method = MANUAL_CODE`.
+- Khi QR hỏng/điện thoại khách hết pin: nhân viên nhập **mã ngắn** (bàn phím lớn, chuẩn hoá Crockford; kiểm checksum ngay khi gõ chỉ khi mã có checksum, bản Go chưa có, §2.2) → tra `tickets` Map theo `code` (offline được) → hiện thông tin vé + nút "Cho vào" (yêu cầu xác nhận lần hai). Scan ghi `method = MANUAL_CODE`.
 - Tra theo **SĐT** (P2): chỉ online, `GET /v1/checkin/lookup?phone=` trả danh sách vé của show thuộc SĐT đó (che bớt tên), giới hạn 10 lần/phút/thiết bị, ghi audit. Khách phải đọc OTP gửi về SĐT đó hoặc xuất trình giấy tờ theo chính sách sự kiện.
 - `allow_offline_manual = false` (mặc định): nhập mã khi offline vẫn tra được nhưng hiển thị cảnh báo vàng "Dữ liệu chưa đồng bộ — kiểm tra kỹ".
 
@@ -548,7 +549,7 @@ Tên/payload event của module khác theo spec sở hữu (`01`, `02`); tên d�
 - Test vector cố định (khoá cố định → chuỗi `DT1:` cố định) chạy trên cả Node và trình duyệt (Playwright) để đảm bảo verify giống nhau.
 - Lật 1 bit bất kỳ trong payload hoặc chữ ký → verify thất bại. Sai tiền tố domain → thất bại.
 - `fmt` lạ, `seat_len` vượt độ dài thực, chuỗi base45 sai → `MALFORMED`, không throw.
-- Mã ngắn: checksum bắt mọi lỗi gõ sai một ký tự và hoán vị hai ký tự kề nhau; chuẩn hoá `O→0`, `I/L→1`.
+- Mã ngắn (khi có checksum, §2.2; bản Go chưa có): checksum bắt mọi lỗi gõ sai một ký tự và hoán vị hai ký tự kề nhau; chuẩn hoá `O→0`, `I/L→1`.
 
 **Tích hợp (`tickets`)**
 - `order.paid` giao hai lần (cùng `event_id`) và hai event khác `id` cùng order → đúng N vé.

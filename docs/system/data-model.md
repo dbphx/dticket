@@ -16,7 +16,7 @@ Migration nằm trong `backend/migrations/`. Đây là migration goose; phần `
 | `00008_risk.sql` | `risk_flag` (index `risk_flag_score`), `risk_checkout_event` (index theo IP, theo thiết bị), `pa_payer_fingerprint` |
 | `00009_payment_awaiting_result.sql` | index `pa_awaiting_result`, cho các lượt thanh toán còn chờ kết quả từ cổng (gồm cả EXPIRED) |
 | `00010_payment_pending_code.sql` | `payment_attempt.pending_code`: mã cổng trả về lần "đang xử lý" gần nhất, dùng cho R2 |
-| `00011_wr_session_event.sql`, `00012_zones.sql` | phiên phòng chờ theo sự kiện (`eventId`); khu `zone` trên sơ đồ |
+| `00011_wr_session_event.sql`, `00012_zones.sql` | phiên phòng chờ theo sự kiện (`eventId`); khu `zone` trên sơ đồ. Công tắc phòng chờ (2026-11-29) không thêm migration: bật = session `closes_at NULL`, `state <> 'ENDED'` (unique `wrs_one_live`); tắt = `ENDED`; `audit_log` ghi `WR_GATE_OFF` (details.reason `ADMIN_OFF` / `EVENT_CANCELLED` / `unknown`, không phải enum) |
 | `00013_stop_sale_email.sql` | `event.sale_stopped_at`; bảng `ticket`, `email_message` (xem dưới) |
 | `00014_email_one_per_order.sql` | thay index `email_message_order_idx` bằng unique `email_message_order_uq (order_id)`: mỗi đơn một mail |
 | `00015_password_login.sql` | `customer.username` (citext UNIQUE, CHECK `customer_username_format` `^[a-z][a-z0-9._]{2,29}$`), `password_hash` (CHECK `customer_password_hash_format` `LIKE '$argon2id$%'`), `password_set_at`, `profile_completed_at`; `session_auth_method_check` thêm `'password'`. Down xoá session `password`, trả CHECK cũ và bỏ cột |
@@ -84,3 +84,7 @@ Theo spec 07 §1:
 3. **Đối soát:** `inventory/invariants.sql` chạy mỗi giờ, cộng thêm M1–M3, R1, R2.
 
 Nếu lớp 2 có bug thì câu lệnh gặp lỗi `23514`, được ánh xạ thành `409 SOLD_OUT` và tăng counter `inventory.CheckViolations`. Bình thường counter này luôn bằng 0.
+
+## Redis của phòng chờ (2026-11-29)
+
+`wr:{qid}:active` (ZSET) chứa `jti` của admission và `carry:{orderId}` của người đã có đơn (score = hạn). `wr:{qid}:carried` (ZSET, key mới ở `core.Keys.Carried`) là bản sao riêng của các `carry:` để đếm bằng ZCOUNT mà không quét `active`; luôn ghi cùng lúc với `active` bởi `sync_carried.lua`, dọn bởi `prune_active.lua`, xoá bởi `clear_carried.lua`. Mất Redis thì dựng lại từ PG (đơn `PENDING_PAYMENT` + hold ACTIVE) ở nhịp kế tiếp hoặc job recovery; carried không có bản bền riêng.
