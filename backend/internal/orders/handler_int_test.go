@@ -44,7 +44,9 @@ const redisTimeout = 2 * time.Second
 
 var (
 	bg = context.Background()
-	k  = core.NewKeys("main")
+	// k: the keys of the default show's event queue, the queue that gates e.show (set by startEnv: an event
+	// is gated only by its own queue)
+	k core.Keys
 )
 
 // keyServer serves one Ed25519 key as a JWKS at path and signs tokens with it.
@@ -118,6 +120,7 @@ func startEnv(t *testing.T) *env {
 		queue:    startKeyServer(t, "/wr/v1/.well-known/jwks.json", "wra-1"),
 	}
 	e.show = seedShow(t, pool, showOpts{Capacity: 100_000})
+	k = core.NewKeys(e.show.EventID)
 	return e
 }
 
@@ -147,6 +150,9 @@ type cfgOpts struct {
 	holdRate int
 }
 
+// seedCfg switches the default show's event gate: state OFF = no session (the gate is off, orders pass
+// without an admission); any other state = a live PG session of e.show's event queue (epoch 7) and its
+// Redis cfg in that state.
 func (e *env) seedCfg(t *testing.T, o cfgOpts) {
 	t.Helper()
 	if o.state == "" {
@@ -154,6 +160,13 @@ func (e *env) seedCfg(t *testing.T, o cfgOpts) {
 	}
 	if o.holdRate == 0 {
 		o.holdRate = 150
+	}
+	if o.state != "OFF" {
+		pre := time.Now().Add(-20 * time.Minute)
+		_, err := e.pool.Exec(bg, `INSERT INTO waiting_room_session (id, queue_id, epoch, state, prequeue_at, opens_at, rate,
+			hold_rate, hold_budget, created_by, event_id) VALUES ($1, $2::text, 7, 'ACTIVE', $3, $4, 70, $5, 6, $6, $2::uuid)
+			ON CONFLICT DO NOTHING`, uuid.NewString(), e.show.EventID, pre, pre.Add(15*time.Minute), o.holdRate, uuid.NewString())
+		require.NoError(t, err)
 	}
 	require.NoError(t, e.rdb.Set(bg, k.Boot, "test-boot", 0).Err())
 	require.NoError(t, e.rdb.HSet(bg, k.Cfg, "state", o.state, "epoch", "7", "sessionId", uuid.NewString(),
@@ -201,7 +214,7 @@ func (e *env) admitted(t *testing.T) admittedT {
 	require.NoError(t, e.rdb.HSet(bg, k.Entry(b.cid), "status", "ADMITTED", "jti", jti, "holdsUsed", "0", "seq", "1").Err())
 	now := time.Now().Unix()
 	tok := e.queue.sign(t, jwt.MapClaims{
-		"qid": "main", "ep": 7, "seq": 1, "iss": "dticket-wr", "aud": "dticket-api", "sub": b.cid, "jti": jti,
+		"qid": e.show.EventID, "ep": 7, "seq": 1, "iss": "dticket-wr", "aud": "dticket-api", "sub": b.cid, "jti": jti,
 		"iat": now, "nbf": now, "exp": now + 900,
 	})
 	return admittedT{buyerT: b, jti: jti, token: tok}

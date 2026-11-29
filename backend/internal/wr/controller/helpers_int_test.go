@@ -40,6 +40,8 @@ func ip(v int) *int { return &v }
 // ---------- env ----------
 
 type env struct {
+	// qid: the queue under test ("main" unless startEnvQid)
+	qid  string
 	rdb  *redis.Client
 	pool *pgxpool.Pool
 	st   *store.Store
@@ -84,6 +86,12 @@ func (l *callLog) idx(name string) int {
 // startEnv starts one Redis + one Postgres shared by the subtests of a top-level test (TS beforeAll).
 func startEnv(t *testing.T) *env {
 	t.Helper()
+	return startEnvQid(t, core.MainQid)
+}
+
+// startEnvQid is startEnv for queue qid (an event queue: its sessions, store, controller and jobs).
+func startEnvQid(t *testing.T, qid string) *env {
+	t.Helper()
 	var rurl, purl string
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -99,10 +107,10 @@ func startEnv(t *testing.T) *env {
 	pool, err := platform.NewPGPool(bg, purl, 10, 3*time.Second)
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
-	st := store.New(rdb, "main")
+	st := store.New(rdb, qid)
 	repo := pg.NewRepo(pool)
 	log := &callLog{}
-	return &env{rdb: rdb, pool: pool, st: st, k: st.K, repo: repo,
+	return &env{qid: qid, rdb: rdb, pool: pool, st: st, k: st.K, repo: repo,
 		sst: &spyStore{Store: st, log: log}, srp: &spyRepo{Repo: repo, log: log}, log: log}
 }
 
@@ -170,12 +178,16 @@ func (e *env) insertSession(t *testing.T, o sessOver) string {
 	if o.AutoBrake != nil {
 		auto = *o.AutoBrake
 	}
+	var eventID any
+	if e.qid != core.MainQid {
+		eventID = e.qid
+	}
 	_, err := e.pool.Exec(bg, `INSERT INTO waiting_room_session
        (id, queue_id, epoch, state, prequeue_at, opens_at, closes_at, rate, burst, max_active,
-        auto_brake, hard_pause, message_vi, message_en, created_by)
-     VALUES ($1,'main',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+        auto_brake, hard_pause, message_vi, message_en, created_by, event_id)
+     VALUES ($1,$15,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$16::uuid)`,
 		id, epoch, state, time.UnixMilli(pre), time.UnixMilli(opens), closes, rate, o.Burst, o.MaxActive,
-		auto, o.HardPause, o.MessageVi, o.MessageEn, uuid.NewString())
+		auto, o.HardPause, o.MessageVi, o.MessageEn, uuid.NewString(), e.qid, eventID)
 	require.NoError(t, err)
 	return id
 }
@@ -613,6 +625,9 @@ func (e *env) makeController(t *testing.T, at int64, mods ...func(*Deps)) *harne
 	d := Deps{
 		Store: e.sst, Repo: e.srp, Metrics: hn.metrics, Opening: hn.opening, Recovery: hn.recovery,
 		Clock: hn.clock.now, ID: "ctl-A", Logger: slog.New(hn.logs),
+	}
+	if e.qid != core.MainQid {
+		d.Qid = e.qid
 	}
 	for _, m := range mods {
 		m(&d)

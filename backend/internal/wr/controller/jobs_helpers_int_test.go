@@ -79,6 +79,9 @@ func (s *jobStore) SetCeiling(ctx context.Context, leaderID string, v int64) (in
 // opening builds a WrOpeningJob on the real store and repo.
 func (e *env) opening(mods ...func(*OpeningDeps)) *WrOpeningJob {
 	d := OpeningDeps{Store: e.st, Repo: e.repo, Logger: discardLogger()}
+	if e.qid != core.MainQid {
+		d.Qid = e.qid
+	}
 	for _, m := range mods {
 		m(&d)
 	}
@@ -96,6 +99,9 @@ func (e *env) jobs(mods ...func(*RecoveryDeps)) jobSet {
 	sink := &adapters.RedisEventSink{}
 	op := e.opening()
 	d := RecoveryDeps{Store: e.st, Repo: e.repo, Opening: op, Sink: sink, Logger: discardLogger()}
+	if e.qid != core.MainQid {
+		d.Qid = e.qid
+	}
 	for _, m := range mods {
 		m(&d)
 	}
@@ -340,7 +346,7 @@ func (e *env) pgCeiling(t *testing.T, sid string) int64 {
 
 func (e *env) liveSession(t *testing.T) *pg.SessionRow {
 	t.Helper()
-	s, err := e.repo.LiveSession(bg, "main")
+	s, err := e.repo.LiveSession(bg, e.qid)
 	require.NoError(t, err)
 	return s
 }

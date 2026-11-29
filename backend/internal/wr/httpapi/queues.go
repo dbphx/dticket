@@ -222,10 +222,10 @@ func statusQuery(raw string) (q, event string, err error) {
 }
 
 // resolve is Resolve(event) answered from the snapshot: the event's queue while it has a non-ENDED
-// session — live once its prequeue_at has come (pg.Repo.ResolveQueue's rule), and also while it is only
-// scheduled: the guard refuses E's orders until then (SALES_CLOSED QUEUE_NOT_OPEN, whatever main's
-// state), so the page shows E's own status (OFF with opensAt), never main's; else main while main is
-// live, else not live.
+// session (its gate is on) — live once its prequeue_at has come (pg.Repo.ResolveQueue's rule), and also
+// while it is only scheduled: the guard refuses E's orders until then (SALES_CLOSED QUEUE_NOT_OPEN), so
+// the page shows E's own status (OFF with opensAt). Else not live (the gate is off: the buyer goes
+// straight to the checkout); main is never consulted for an event.
 func (q *queueSet) resolve(ctx context.Context, event string, now int64) resolved {
 	live, ok := q.snapshot(ctx, now)
 	if !ok {
@@ -233,9 +233,6 @@ func (q *queueSet) resolve(ctx context.Context, event string, now int64) resolve
 	}
 	if _, in := live[event]; in && event != core.MainQid {
 		return resolved{qid: event, live: true, known: true}
-	}
-	if _, in := live[core.MainQid]; in {
-		return resolved{qid: core.MainQid, live: true, known: true}
 	}
 	return resolved{known: true}
 }

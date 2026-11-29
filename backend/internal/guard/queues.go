@@ -1,9 +1,11 @@
 package guard
 
 // Per-event waiting rooms: which queue an order belongs to. The guard peeks the order body for its showId,
-// maps the show to its event (cached), resolves the event's queue (the event queue while it has a live
-// session, else main, cached), and runs the checks with that queue's parts. An event whose own queue is
-// scheduled but not open yet (prequeue_at to come) is refused outright: SALES_CLOSED QUEUE_NOT_OPEN.
+// maps the show to its event (cached), resolves the event's queue (cached) and runs the checks with that
+// queue's parts. An event is gated only by its own waiting room (its gate): while E has a session that is
+// not ENDED the order is checked against E (scheduled, prequeue_at to come → SALES_CLOSED QUEUE_NOT_OPEN);
+// with none the order passes without an admission. The site-wide main queue never gates an event's order;
+// it decides only an order whose body names no known show (the handler rejects that one anyway).
 
 import (
 	"bytes"
@@ -81,10 +83,12 @@ type showEvent struct{ EventID, Slug string }
 
 // target is the queue a request is checked against, and the event it was resolved from ("" = none).
 // notOpen: the event's own queue is scheduled and not open yet; the order is refused, whatever qid says.
+// ungated: the event has no gate (no session that is not ENDED); the order passes without an admission.
 type target struct {
 	qid     string
 	ev      showEvent
 	notOpen *wrpg.EventQueueSession
+	ungated bool
 }
 
 // eventQueue is what the queue cache keeps per event: its own queue live, or scheduled (notOpen), or neither.
@@ -112,8 +116,9 @@ func newQueueResolver(pool *pgxpool.Pool, fallback string, now func() time.Time,
 		queues: newTTLCache[eventQueue](queueTTL, maxQueueCacheEntries, now)}
 }
 
-// target: no readable showId → the fallback queue (main), as before per-event queues. Errors only when PG
-// fails with nothing cached for the key (the caller answers INVENTORY_BUSY).
+// target: no readable showId, or a show that does not exist → the fallback queue (main): not an event's
+// order (the handler rejects it). Otherwise the event's own gate only. Errors only when PG fails with
+// nothing cached for the key (the caller answers INVENTORY_BUSY).
 func (q *queueResolver) target(ctx context.Context, r *http.Request) (target, error) {
 	showID, err := peekShowID(r)
 	if err != nil {
@@ -151,12 +156,11 @@ func (q *queueResolver) target(ctx context.Context, r *http.Request) (target, er
 		return target{}, err
 	}
 	if eq.notOpen != nil {
-		// E's own queue opens later: an upcoming event queue wins over main (a main admission must not buy
-		// E before E's queue opens), and nobody buys without one
-		return target{qid: q.fallback, ev: ev, notOpen: eq.notOpen}, nil
+		// E's gate is on but its queue opens later: nobody buys E before it opens
+		return target{qid: ev.EventID, ev: ev, notOpen: eq.notOpen}, nil
 	}
 	if !eq.live || !core.ValidQid(ev.EventID) {
-		return target{qid: q.fallback, ev: ev}, nil // main, live or off: main's state decides as before
+		return target{ev: ev, ungated: true}, nil // E's gate is off: main is never consulted for E
 	}
 	return target{qid: ev.EventID, ev: ev}, nil
 }

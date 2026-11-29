@@ -29,6 +29,7 @@ type Store interface {
 	WriteStatus(ctx context.Context, leaderID, json string) (bool, error)
 	PruneActive(ctx context.Context, leaderID string) (int64, error)
 	SyncCarried(ctx context.Context, leaderID string, members map[string]int64) (added, removed int64, err error)
+	ClearCarried(ctx context.Context, leaderID string) (int64, error)
 	Counters(ctx context.Context) (store.Counters, error)
 	Advance(ctx context.Context, leaderID string, step, dtMs int64, counting, skipGaps bool) (serving, activeClock int64, err error)
 	SetCeiling(ctx context.Context, leaderID string, value int64) (int64, error)

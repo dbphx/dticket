@@ -124,8 +124,9 @@ func (s *Server) getStatus(w http.ResponseWriter, r *http.Request) {
 	writeRawJSON(w, http.StatusOK, body)
 }
 
-// statusBody: `q` names the queue; `event` (never with `q`) resolves it: that queue's status while it is
-// live, else the OFF body of main. The body's qid tells the page which `q` to use. The query must be
+// statusBody: `q` names the queue; `event` (never with `q`) resolves it: E's status while E's gate is on
+// (a session that is not ENDED), else the OFF body of main, whatever main's state (the gate is off: the
+// waiting page and the event page send the buyer straight to the checkout). The body's qid tells the page which `q` to use. The query must be
 // canonical (statusQuery): the edge cache key depends on it.
 func (s *Server) statusBody(ctx context.Context, r *http.Request) ([]byte, error) {
 	q, event, err := statusQuery(r.URL.RawQuery)

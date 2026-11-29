@@ -163,7 +163,7 @@ func (e *env) admittedClaims(t *testing.T, iat time.Time, iatMs *time.Time) admi
 	require.NoError(t, e.rdb.HSet(bg, k.Entry(b.cid), "status", "ADMITTED", "jti", jti, "holdsUsed", "0", "seq", "1").Err())
 	sec := float64(iat.UnixMilli()) / 1000
 	claims := jwt.MapClaims{
-		"qid": "main", "ep": 7, "seq": 1, "iss": "dticket-wr", "aud": "dticket-api", "sub": b.cid, "jti": jti,
+		"qid": e.show.EventID, "ep": 7, "seq": 1, "iss": "dticket-wr", "aud": "dticket-api", "sub": b.cid, "jti": jti,
 		"iat": sec, "nbf": int64(sec), "exp": time.Now().Unix() + 900,
 	}
 	if iatMs != nil {

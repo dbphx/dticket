@@ -155,6 +155,25 @@ func TestStatusByEvent(t *testing.T) {
 		require.Equal(t, "main", m["qid"])
 	})
 
+	// an event is gated only by its own waiting room: with E's gate off the answer is OFF (the waiting page
+	// sends the buyer straight to the checkout), whatever main's state
+	t.Run("no session of its own: OFF even when main is live", func(t *testing.T) {
+		e.reset(t)
+		e.seedQueue(t, "main", time.Now().Add(-time.Minute))
+		require.NoError(t, e.rdb.Set(bg, e.k.Status, `{"v":1,"qid":"main","state":"ACTIVE"}`, 0).Err())
+		a := e.makeApp(t, nil)
+		r := a.do("GET", "/wr/v1/status?event="+uuid.NewString(), nil, nil)
+		require.Equal(t, 200, r.code, string(r.body))
+		require.Equal(t, StatusCacheControl, r.header.Get("Cache-Control"))
+		m := r.json(t)
+		require.Equal(t, "OFF", m["state"])
+		require.Equal(t, "main", m["qid"])
+		require.Nil(t, m["opensAt"], "no opensAt: the page goes straight to the checkout")
+		// main itself still answers its own status
+		r = a.do("GET", "/wr/v1/status", nil, nil)
+		require.Equal(t, `{"v":1,"qid":"main","state":"ACTIVE"}`, string(r.body))
+	})
+
 	t.Run("the event's live queue serves its own status", func(t *testing.T) {
 		e.reset(t)
 		ev := uuid.NewString()
@@ -199,19 +218,18 @@ func TestStatusByEvent(t *testing.T) {
 		require.Equal(t, evBody, string(r.body))
 	})
 
-	t.Run("event queue ENDED: main's status as before", func(t *testing.T) {
+	t.Run("event queue ENDED: OFF, never main's status", func(t *testing.T) {
 		e.reset(t)
 		ev := uuid.NewString()
 		sid := e.seedQueue(t, ev, time.Now().Add(time.Hour))
 		_, err := e.pool.Exec(bg, `UPDATE waiting_room_session SET state = 'ENDED' WHERE id = $1`, sid)
 		require.NoError(t, err)
 		e.seedQueue(t, "main", time.Now().Add(-time.Minute))
-		body := `{"v":1,"qid":"main","state":"ACTIVE"}`
-		require.NoError(t, e.rdb.Set(bg, e.k.Status, body, 0).Err())
+		require.NoError(t, e.rdb.Set(bg, e.k.Status, `{"v":1,"qid":"main","state":"ACTIVE"}`, 0).Err())
 		a := e.makeApp(t, nil)
 		r := a.do("GET", "/wr/v1/status?event="+ev, nil, nil)
 		require.Equal(t, 200, r.code, string(r.body))
-		require.Equal(t, body, string(r.body))
+		require.Equal(t, "OFF", r.json(t)["state"])
 	})
 
 	t.Run("resolve is cached for up to 1 s per event", func(t *testing.T) {
@@ -316,7 +334,8 @@ func TestUnknownQueueFlood(t *testing.T) {
 		require.Equal(t, "main", r.json(t)["qid"])
 		r = a.do("GET", "/wr/v1/status?event="+id, nil, nil)
 		require.Equal(t, 200, r.code, string(r.body))
-		require.Equal(t, "main", r.json(t)["qid"], "the event resolves to main")
+		require.Equal(t, "OFF", r.json(t)["state"], "an event without its own session is not gated, main live or not")
+		require.Equal(t, "main", r.json(t)["qid"])
 		r = a.do("POST", "/wr/v1/join?q="+id, map[string]any{"turnstileToken": "pass"}, authH(auth))
 		require.Equal(t, 409, r.code, string(r.body))
 		require.Equal(t, "WR_OFF", r.errCode(t))

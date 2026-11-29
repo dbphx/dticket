@@ -43,8 +43,11 @@ func TestCarriedBuyerAtGoLive(t *testing.T) {
 	require.Equal(t, 403, r.Code, r.Body.String())
 	require.Equal(t, "ADMISSION_REQUIRED", errOf(t, r).Error.Code)
 
-	// the order placed before go-live is what main counts as carried
-	rows, err := wrpg.NewRepo(e.pool).CarriedOrders(bg, core.MainQid)
+	// the order placed before go-live is what E's queue counts as carried (main counts none)
+	main, err := wrpg.NewRepo(e.pool).CarriedOrders(bg, core.MainQid)
+	require.NoError(t, err)
+	require.Empty(t, main)
+	rows, err := wrpg.NewRepo(e.pool).CarriedOrders(bg, e.show.EventID)
 	require.NoError(t, err)
 	var ids []string
 	for _, x := range rows {

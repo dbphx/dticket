@@ -3,8 +3,9 @@
 package store_test
 
 import (
-	"testing"
 	"fmt"
+	"strings"
+	"testing"
 
 	"github.com/stretchr/testify/require"
 
@@ -12,22 +13,36 @@ import (
 	"github.com/dticket/backend/internal/wr/store"
 )
 
-// Carried buyers (spec 06 §6): sync_carried.lua mirrors PG's carried orders into `active` as carry:{orderId}.
+// Carried buyers (spec 06 §6): sync_carried.lua mirrors PG's carried orders into `active` as carry:{orderId},
+// and the same members with the same scores into the companion zset `carried`.
 
 func TestSyncCarried(t *testing.T) {
 	e := controllerEnv(t)
 	s := e.s
-	members := func() map[string]float64 {
+	zset := func(key string) map[string]float64 {
 		out := map[string]float64{}
-		for _, z := range e.rdb.ZRangeWithScores(ctx, e.k.Active, 0, -1).Val() {
+		for _, z := range e.rdb.ZRangeWithScores(ctx, key, 0, -1).Val() {
 			out[z.Member.(string)] = z.Score
 		}
 		return out
+	}
+	members := func() map[string]float64 { return zset(e.k.Active) }
+	// consistent: `carried` is exactly the carry: members of `active`, same scores
+	consistent := func(t *testing.T) {
+		t.Helper()
+		want := map[string]float64{}
+		for m, sc := range members() {
+			if strings.HasPrefix(m, store.CarryPrefix) {
+				want[m] = sc
+			}
+		}
+		require.Equal(t, want, zset(e.k.Carried))
 	}
 	sync := func(t *testing.T, m map[string]int64) (int64, int64) {
 		t.Helper()
 		a, r, err := s.SyncCarried(ctx, "L", m)
 		require.NoError(t, err)
+		consistent(t)
 		return a, r
 	}
 
@@ -53,6 +68,7 @@ func TestSyncCarried(t *testing.T) {
 		now := e.redisNowMs(t)
 		require.NoError(t, e.rdb.ZAdd(ctx, e.k.Active, zm(now+60_000, "jti-1"), zm(now-1_000, "jti-old"),
 			zm(now+60_000, "carry:stale")).Err())
+		require.NoError(t, e.rdb.ZAdd(ctx, e.k.Carried, zm(now+60_000, "carry:stale")).Err())
 		a, r := sync(t, map[string]int64{"o1": now + 60_000, "o-past": now - 5_000})
 		require.Equal(t, [2]int64{1, 1}, [2]int64{a, r})
 		require.Equal(t, map[string]float64{"jti-1": float64(now + 60_000), "jti-old": float64(now - 1_000),
@@ -68,8 +84,11 @@ func TestSyncCarried(t *testing.T) {
 
 	e.run(t, "counters: activeCount counts carried buyers too, carried counts them apart (live only)", func(t *testing.T) {
 		now := e.redisNowMs(t)
-		require.NoError(t, e.rdb.ZAdd(ctx, e.k.Active, zm(now+60_000, "jti-1"), zm(now-1_000, "carry:gone")).Err())
-		sync(t, map[string]int64{"o1": now + 60_000, "o2": now + 60_000})
+		require.NoError(t, e.rdb.ZAdd(ctx, e.k.Active, zm(now+60_000, "jti-1")).Err())
+		sync(t, map[string]int64{"o1": now + 60_000, "o2": now + 60_000, "gone": now + 60_000})
+		// "gone" expires in both (scores equal), not yet pruned: counted in neither
+		require.NoError(t, e.rdb.ZAdd(ctx, e.k.Active, zm(now-1_000, "carry:gone")).Err())
+		require.NoError(t, e.rdb.ZAdd(ctx, e.k.Carried, zm(now-1_000, "carry:gone")).Err())
 		c, err := s.Counters(ctx)
 		require.NoError(t, err)
 		require.Equal(t, store.Counters{Ceiling: 500, ActiveCount: 3, Carried: 2}, c)
@@ -96,10 +115,12 @@ func TestSyncCarried(t *testing.T) {
 		sync(t, map[string]int64{"o2": now + 600_000})
 		require.Equal(t, store.RedeemReserved, e.redeem(t, "c2", 2, "j2").Kind)
 		require.Equal(t, core.ErrBusy, e.redeem(t, "c3", 3, "j3").Code)
-		// the carried member expires by its score even with no sync (PG down): pruneActive drops it
+		// the carried member expires by its score even with no sync (PG down): pruneActive drops it from both
 		require.NoError(t, e.rdb.ZAdd(ctx, e.k.Active, zm(now-1, "carry:o2")).Err())
+		require.NoError(t, e.rdb.ZAdd(ctx, e.k.Carried, zm(now-1, "carry:o2")).Err())
 		_, err := s.PruneActive(ctx, "L")
 		require.NoError(t, err)
+		require.Zero(t, e.rdb.ZCard(ctx, e.k.Carried).Val())
 		require.Equal(t, store.RedeemReserved, e.redeem(t, "c3", 3, "j3").Kind)
 	})
 
@@ -112,5 +133,54 @@ func TestSyncCarried(t *testing.T) {
 		a, _ := sync(t, m)
 		require.EqualValues(t, 20_000, a)
 		require.EqualValues(t, 20_000, e.rdb.ZCard(ctx, e.k.Active).Val())
+		require.EqualValues(t, 20_000, e.rdb.ZCard(ctx, e.k.Carried).Val())
+	})
+
+	e.run(t, "`active` lost its carry: members (carried kept): the next sync puts them back, no duplicates", func(t *testing.T) {
+		now := e.redisNowMs(t)
+		want := map[string]int64{"o1": now + 60_000, "o2": now + 60_000}
+		sync(t, want)
+		require.NoError(t, e.rdb.ZRem(ctx, e.k.Active, "carry:o1", "carry:o2").Err())
+		a, r := sync(t, want)
+		require.Equal(t, [2]int64{2, 0}, [2]int64{a, r})
+		require.Len(t, members(), 2)
+	})
+
+	e.run(t, "Redis flushed: a sync rebuilds both sets", func(t *testing.T) {
+		now := e.redisNowMs(t)
+		sync(t, map[string]int64{"o1": now + 60_000})
+		require.NoError(t, e.rdb.FlushDB(ctx).Err())
+		require.NoError(t, e.rdb.Set(ctx, e.k.Leader, "L", 0).Err())
+		a, _ := sync(t, map[string]int64{"o1": now + 60_000})
+		require.EqualValues(t, 1, a)
+		require.Len(t, zset(e.k.Carried), 1)
+	})
+
+	e.run(t, "clearCarried (session ENDED): carry: members leave `active` and `carried`, admissions stay", func(t *testing.T) {
+		now := e.redisNowMs(t)
+		require.NoError(t, e.rdb.ZAdd(ctx, e.k.Active, zm(now+60_000, "jti-1")).Err())
+		sync(t, map[string]int64{"o1": now + 60_000, "o2": now + 60_000})
+		n, err := s.ClearCarried(ctx, "L")
+		require.NoError(t, err)
+		require.EqualValues(t, 2, n)
+		require.Equal(t, map[string]float64{"jti-1": float64(now + 60_000)}, members())
+		require.Zero(t, e.rdb.Exists(ctx, e.k.Carried).Val())
+		n, err = s.ClearCarried(ctx, "L")
+		require.NoError(t, err)
+		require.Zero(t, n, "idempotent")
+		_, err = s.ClearCarried(ctx, "X")
+		require.True(t, isNotLeader(err), "%v", err)
+	})
+
+	e.run(t, "counters read `carried` with ZCOUNT, not by scanning `active`", func(t *testing.T) {
+		now := e.redisNowMs(t)
+		// a carry: member in `active` only (never synced) is not counted as carried: proof the count
+		// comes from `carried`
+		require.NoError(t, e.rdb.ZAdd(ctx, e.k.Active, zm(now+60_000, "carry:rogue"), zm(now+60_000, "jti-1")).Err())
+		require.NoError(t, e.rdb.ZAdd(ctx, e.k.Carried, zm(now+60_000, "carry:o1")).Err())
+		c, err := s.Counters(ctx)
+		require.NoError(t, err)
+		require.EqualValues(t, 2, c.ActiveCount)
+		require.EqualValues(t, 1, c.Carried)
 	})
 }

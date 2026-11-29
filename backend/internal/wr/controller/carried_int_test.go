@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dticket/backend/internal/wr/core"
@@ -21,14 +22,20 @@ import (
 
 type cShow struct{ EventID, ShowID string }
 
-func (e *env) seedCShow(t *testing.T) cShow {
+// seedCShow: a show of a new event (not the queue under test).
+func (e *env) seedCShow(t *testing.T) cShow { return e.seedCShowOf(t, uuid.NewString()) }
+
+// gatedShow: a show of the event whose queue is under test (e.qid): the only event it covers.
+func (e *env) gatedShow(t *testing.T) cShow { return e.seedCShowOf(t, e.qid) }
+
+func (e *env) seedCShowOf(t *testing.T, eventID string) cShow {
 	t.Helper()
 	var s cShow
 	var cat, venue string
 	require.NoError(t, e.pool.QueryRow(bg, `INSERT INTO category (name) VALUES ('Nhạc') RETURNING id::text`).Scan(&cat))
 	require.NoError(t, e.pool.QueryRow(bg, `INSERT INTO venue (name, province_code) VALUES ('Nhà hát', '79') RETURNING id::text`).Scan(&venue))
-	require.NoError(t, e.pool.QueryRow(bg, `INSERT INTO event (slug, title, category_id, organizer_name, status)
-      VALUES ($1, 'Đêm nhạc', $2, 'BTC', 'ON_SALE') RETURNING id::text`, "carried-"+uuid.NewString()[:8], cat).Scan(&s.EventID))
+	require.NoError(t, e.pool.QueryRow(bg, `INSERT INTO event (id, slug, title, category_id, organizer_name, status)
+      VALUES ($1, $2, 'Đêm nhạc', $3, 'BTC', 'ON_SALE') RETURNING id::text`, eventID, "carried-"+uuid.NewString()[:8], cat).Scan(&s.EventID))
 	require.NoError(t, e.pool.QueryRow(bg, `INSERT INTO show (event_id, venue_id, starts_at, ends_at)
       VALUES ($1, $2, now() + interval '30 days', now() + interval '30 days 3 hours') RETURNING id::text`,
 		s.EventID, venue).Scan(&s.ShowID))
@@ -76,20 +83,30 @@ func (e *env) runCarried(t *testing.T, name string, fn func(t *testing.T)) {
 	})
 }
 
-// carriedOf: the carry: members of a queue's `active`, sorted.
+// carriedOf: the carry: members of a queue's `active`, sorted. It also checks the companion zset
+// `carried` holds exactly the same members with the same scores.
 func (e *env) carriedOf(t *testing.T, k core.Keys) []string {
 	t.Helper()
 	var out []string
-	for _, m := range e.rdb.ZRange(bg, k.Active, 0, -1).Val() {
-		if strings.HasPrefix(m, store.CarryPrefix) {
+	inActive := map[string]float64{}
+	for _, z := range e.rdb.ZRangeWithScores(bg, k.Active, 0, -1).Val() {
+		if m := z.Member.(string); strings.HasPrefix(m, store.CarryPrefix) {
 			out = append(out, strings.TrimPrefix(m, store.CarryPrefix))
+			inActive[m] = z.Score
 		}
 	}
+	inCarried := map[string]float64{}
+	for _, z := range e.rdb.ZRangeWithScores(bg, k.Carried, 0, -1).Val() {
+		inCarried[z.Member.(string)] = z.Score
+	}
+	require.Equal(t, inActive, inCarried, "`carried` mirrors the carry: members of `active`")
 	slices.Sort(out)
 	return out
 }
 
 func sortedIDs(xs ...string) []string { slices.Sort(xs); return xs }
+
+func zmem(score float64, m string) redis.Z { return redis.Z{Score: score, Member: m} }
 
 // called puts customers c1..cn at seq 1..n with serving = issued = n, so each can redeem.
 func (e *env) calledN(t *testing.T, n int) {
@@ -115,13 +132,15 @@ func requireFull(t *testing.T, r store.RedeemOutcome) {
 	require.Equal(t, "CHECKOUT_FULL", r.Details["reason"])
 }
 
+// The queue under test is an event's (E): an event is gated only by its own queue, so only E's queue
+// counts E's carried buyers; main counts none.
 func TestCarriedBuyers(t *testing.T) {
-	e := startEnv(t)
+	e := startEnvQid(t, uuid.NewString())
 
 	// Review Focus 1
 	e.runCarried(t, "maxActive 3 with 2 carried: one redeem, then CHECKOUT_FULL; a finished carried order frees its place within one tick", func(t *testing.T) {
 		e.insertSession(t, sessOver{State: "ACTIVE", MaxActive: ip(3)})
-		sh := e.seedCShow(t)
+		sh := e.gatedShow(t)
 		o1 := e.seedCOrder(t, sh, 10*time.Minute, "")
 		o2 := e.seedCOrder(t, sh, 10*time.Minute, "")
 		e.seedCOrder(t, sh, 10*time.Minute, uuid.NewString()) // came through the queue: its admission counts, not the order
@@ -150,7 +169,7 @@ func TestCarriedBuyers(t *testing.T) {
 
 	e.runCarried(t, "more carried than maxActive: nobody is admitted until enough of them finish (none is cancelled)", func(t *testing.T) {
 		e.insertSession(t, sessOver{State: "ACTIVE", MaxActive: ip(3)})
-		sh := e.seedCShow(t)
+		sh := e.gatedShow(t)
 		var os []string
 		for range 4 {
 			os = append(os, e.seedCOrder(t, sh, 10*time.Minute, ""))
@@ -172,54 +191,80 @@ func TestCarriedBuyers(t *testing.T) {
 
 	e.runCarried(t, "synced on the first tick of a scheduled session, before it can open", func(t *testing.T) {
 		e.insertSession(t, sessOver{State: "SCHEDULED", OpensAt: i64p(t0 + 30*minute)})
-		o := e.seedCOrder(t, e.seedCShow(t), 10*time.Minute, "")
+		o := e.seedCOrder(t, e.gatedShow(t), 10*time.Minute, "")
 		hn := e.makeController(t, t0)
 		r := hn.tick(t)
 		require.Equal(t, core.StateOff, r.State)
 		require.Equal(t, []string{o}, e.carriedOf(t, e.k))
 	})
 
-	e.runCarried(t, "a draining queue ends without waiting for the carried buyers", func(t *testing.T) {
+	e.runCarried(t, "a draining queue ends without waiting for the carried buyers, and the end clears them", func(t *testing.T) {
 		sid := e.insertSession(t, sessOver{State: "DRAINING"})
-		e.seedCOrder(t, e.seedCShow(t), 10*time.Minute, "")
+		o := e.seedCOrder(t, e.gatedShow(t), 10*time.Minute, "")
 		hn := e.makeController(t, t0+10_000)
+		require.NoError(t, e.rdb.ZAdd(bg, e.k.Active, zmem(float64(time.Now().Add(time.Hour).UnixMilli()), "jti-x")).Err())
 		hn.tick(t)
-		hn.ticks(t, 1)
+		require.Equal(t, []string{o}, e.carriedOf(t, e.k))
+		require.NoError(t, e.rdb.ZRem(bg, e.k.Active, "jti-x").Err()) // the last admission finishes
+		r := hn.ticks(t, 1)
 		require.Equal(t, "ENDED", e.pgSessionState(t, sid))
+		require.EqualValues(t, 0, r.Carried)
+		require.Empty(t, e.carriedOf(t, e.k), "the ending tick removes the carried members from both sets")
+		require.Zero(t, e.rdb.Exists(bg, e.k.Carried).Val())
+		hn.ticks(t, 1)
+		require.Empty(t, e.carriedOf(t, e.k), "and they never come back once ENDED")
 	})
 
-	// Review Focus 3
-	e.runCarried(t, "E and main both live: an order on E's show counts only in E, the others only in main", func(t *testing.T) {
-		e.insertSession(t, sessOver{State: "ACTIVE", MaxActive: ip(3)})
-		ev, other := e.seedCShow(t), e.seedCShow(t)
-		onE := e.seedCOrder(t, ev, 10*time.Minute, "")
-		onOther := e.seedCOrder(t, other, 10*time.Minute, "")
-		_, err := e.pool.Exec(bg, `INSERT INTO waiting_room_session (id, queue_id, epoch, state, prequeue_at, opens_at,
-            rate, max_active, created_by, event_id) VALUES ($1, $2, 1, 'ACTIVE', $3, $4, 70, 3, $5, $6::uuid)`,
-			uuid.NewString(), ev.EventID, time.UnixMilli(t0-15*minute), time.UnixMilli(t0), uuid.NewString(), ev.EventID)
+	e.runCarried(t, "ended by admin (PG ENDED while ACTIVE): the next tick clears the carried members", func(t *testing.T) {
+		sid := e.insertSession(t, sessOver{State: "ACTIVE", MaxActive: ip(3)})
+		sh := e.gatedShow(t)
+		o1, o2 := e.seedCOrder(t, sh, 10*time.Minute, ""), e.seedCOrder(t, sh, 10*time.Minute, "")
+		e.calledN(t, 1)
+		hn := e.makeController(t, t0+10_000)
+		require.EqualValues(t, 2, hn.tick(t).Carried)
+		require.Equal(t, store.RedeemReserved, e.redeemAs(t, e.st, 1).Kind)
+		require.Equal(t, sortedIDs(o1, o2), e.carriedOf(t, e.k))
+		_, err := e.pool.Exec(bg, `UPDATE waiting_room_session SET state = 'ENDED' WHERE id = $1`, sid)
 		require.NoError(t, err)
-		eSt := store.New(e.rdb, ev.EventID)
-		require.NoError(t, e.rdb.Set(bg, eSt.K.Boot, "test-boot", 0).Err())
+		hn.ticks(t, 1)
+		require.Empty(t, e.carriedOf(t, e.k))
+		require.EqualValues(t, 1, e.rdb.ZCard(bg, e.k.Active).Val(), "the admission stays")
+	})
 
-		hm := e.makeController(t, t0+10_000)
-		he := e.makeController(t, t0+10_000, func(d *Deps) { d.Store, d.Qid, d.ID = eSt, ev.EventID, "ctl-E" })
-		require.EqualValues(t, 1, hm.tick(t).Carried)
+	// Review Focus 3 (GO-API-73): main covers no event any more
+	e.runCarried(t, "E and main both live: E counts only E's orders; main counts none, not even an ungated event's", func(t *testing.T) {
+		e.insertSession(t, sessOver{State: "ACTIVE", MaxActive: ip(3)})
+		ev, other := e.gatedShow(t), e.seedCShow(t)
+		onE := e.seedCOrder(t, ev, 10*time.Minute, "")
+		e.seedCOrder(t, other, 10*time.Minute, "")
+		_, err := e.pool.Exec(bg, `INSERT INTO waiting_room_session (id, queue_id, epoch, state, prequeue_at, opens_at,
+            rate, max_active, created_by) VALUES ($1, 'main', 1, 'ACTIVE', $2, $3, 70, 3, $4)`,
+			uuid.NewString(), time.UnixMilli(t0-15*minute), time.UnixMilli(t0), uuid.NewString())
+		require.NoError(t, err)
+		mSt := store.New(e.rdb, core.MainQid)
+		require.NoError(t, e.rdb.Set(bg, mSt.K.Boot, "test-boot", 0).Err())
+
+		he := e.makeController(t, t0+10_000)
+		hm := e.makeController(t, t0+10_000, func(d *Deps) { d.Store, d.Qid, d.ID = mSt, core.MainQid, "ctl-main" })
 		require.EqualValues(t, 1, he.tick(t).Carried)
-		require.Equal(t, []string{onOther}, e.carriedOf(t, e.k))
-		require.Equal(t, []string{onE}, e.carriedOf(t, eSt.K))
+		require.EqualValues(t, 0, hm.tick(t).Carried)
+		require.Equal(t, []string{onE}, e.carriedOf(t, e.k))
+		require.Empty(t, e.carriedOf(t, mSt.K))
 	})
 
 	// Review Focus 4
 	e.runCarried(t, "new leader after Redis lost `active`: carried members back after one tick, no duplicates, admissions untouched", func(t *testing.T) {
 		e.insertSession(t, sessOver{State: "ACTIVE", MaxActive: ip(3)})
-		sh := e.seedCShow(t)
+		sh := e.gatedShow(t)
 		o1, o2 := e.seedCOrder(t, sh, 10*time.Minute, ""), e.seedCOrder(t, sh, 10*time.Minute, "")
 		e.calledN(t, 1)
 		ha := e.makeController(t, t0+10_000)
 		ha.tick(t)
 		require.Equal(t, store.RedeemReserved, e.redeemAs(t, e.st, 1).Kind)
 
-		require.NoError(t, e.rdb.ZRem(bg, e.k.Active, store.CarryPrefix+o1, store.CarryPrefix+o2).Err()) // lost
+		// lost from both (e.g. a partial restore): the next sync puts them back in both
+		require.NoError(t, e.rdb.ZRem(bg, e.k.Active, store.CarryPrefix+o1, store.CarryPrefix+o2).Err())
+		require.NoError(t, e.rdb.Del(bg, e.k.Carried).Err())
 		require.NoError(t, e.rdb.Del(bg, e.k.Leader).Err())
 		hb := e.makeController(t, t0+11_000, func(d *Deps) { d.ID = "ctl-B" })
 		for range 3 {
@@ -233,7 +278,7 @@ func TestCarriedBuyers(t *testing.T) {
 
 	e.runCarried(t, "Redis flushed: the recovery job puts the carried members back before the queue reopens, the tick keeps them", func(t *testing.T) {
 		sid := e.insertSession(t, sessOver{State: "ACTIVE", MaxActive: ip(3)})
-		sh := e.seedCShow(t)
+		sh := e.gatedShow(t)
 		o1, o2 := e.seedCOrder(t, sh, 10*time.Minute, ""), e.seedCOrder(t, sh, 10*time.Minute, "")
 		e.seedRedis(t, sid, core.StateActive, 3)
 		e.flushAll(t)
@@ -245,12 +290,13 @@ func TestCarriedBuyers(t *testing.T) {
 		require.True(t, r.Leader)
 		require.EqualValues(t, 2, r.Carried)
 		require.EqualValues(t, 2, e.rdb.ZCard(bg, e.k.Active).Val())
+		require.Equal(t, sortedIDs(o1, o2), e.carriedOf(t, e.k))
 	})
 
 	// Review Focus 5
 	e.runCarried(t, "PG down for longer than the hold: the carried member stays meanwhile, then drops by its score", func(t *testing.T) {
 		e.insertSession(t, sessOver{State: "ACTIVE", MaxActive: ip(1)})
-		o := e.seedCOrder(t, e.seedCShow(t), 1500*time.Millisecond, "")
+		o := e.seedCOrder(t, e.gatedShow(t), 1500*time.Millisecond, "")
 		e.calledN(t, 1)
 		hn := e.makeController(t, t0+10_000)
 		require.EqualValues(t, 1, hn.tick(t).Carried)

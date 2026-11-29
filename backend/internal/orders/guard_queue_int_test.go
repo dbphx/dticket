@@ -2,8 +2,9 @@
 
 package orders
 
-// Per-event waiting rooms (GO-API-51): the admission guard checks the order's own queue: the show's event
-// queue when it has a live session, else main. An admission for one queue never buys in another.
+// Per-event waiting rooms (GO-API-51, GO-API-73): the admission guard checks the order's own queue: the
+// show's event queue while E's gate is on (a session that is not ENDED); with the gate off the order passes
+// without an admission. main never gates an event's order. An admission for one queue never buys in another.
 
 import (
 	"encoding/json"
@@ -132,34 +133,29 @@ func TestGuardRefusesOtherQueueAdmission(t *testing.T) {
 	require.Equal(t, 403, code, raw)
 	require.Equal(t, "ADMISSION_INVALID", body.Error.Code)
 
-	// an event admission on a show without a live event queue (main covers it) is refused too
-	forA := e.admittedIn(t, evA.EventID, 4)
-	code, body, raw = e.orderOf(e.show, forA)
-	require.Equal(t, 403, code, raw)
-	require.Equal(t, "ADMISSION_INVALID", body.Error.Code)
-
 	// and each admission buys in its own queue
+	forA := e.admittedIn(t, evA.EventID, 4)
 	code, _, raw = e.orderOf(evA, forA)
 	require.Equal(t, 201, code, raw)
 	code, _, raw = e.orderOf(evB, forB)
+	require.Equal(t, 201, code, raw)
+	// a show whose event has no gate: no admission is checked at all (main live or not)
+	code, _, raw = e.orderOf(e.show, e.admittedIn(t, evA.EventID, 4))
 	require.Equal(t, 201, code, raw)
 	code, _, raw = e.orderOf(e.show, forMain)
 	require.Equal(t, 201, code, raw)
 }
 
-func TestGuardMainStillWorks(t *testing.T) {
+// main live, the event's gate off: main does not gate the event's orders; it still decides an order whose
+// body names no show (the handler rejects that one).
+func TestGuardMainDoesNotGateEvents(t *testing.T) {
 	e := startEnv(t)
 	e.reset(t)
 	e.seedQueueLive(t, core.MainQid, 7)
 
-	code, body, raw := e.orderOf(e.show, admittedT{buyerT: e.buyer(t)})
-	require.Equal(t, 403, code, raw)
-	require.Equal(t, "ADMISSION_REQUIRED", body.Error.Code)
-	require.Equal(t, map[string]any{"queueUrl": eventQueueURL(e.show)}, body.Error.Details)
-
-	code, _, raw = e.orderOf(e.show, e.admittedIn(t, core.MainQid, 7))
+	code, _, raw := e.orderOf(e.show, admittedT{buyerT: e.buyer(t)})
 	require.Equal(t, 201, code, raw)
-	code, _, raw = e.orderOf(e.show, e.admittedIn(t, "", 7))
+	code, _, raw = e.orderOf(e.show, e.admittedIn(t, core.MainQid, 7))
 	require.Equal(t, 201, code, raw)
 
 	// a body the guard cannot read a showId from: main decides (today's queueUrl), the handler rejects later
@@ -171,6 +167,52 @@ func TestGuardMainStillWorks(t *testing.T) {
 	r = e.doBody("POST", "/v1/me/orders", `{"showId":`, map[string]string{"Authorization": a.auth,
 		"X-Admission-Token": a.token, "Idempotency-Key": uuid.NewString()})
 	require.Equal(t, 400, r.Code, r.Body.String())
+}
+
+// Review Focus 1: E's gate on, with main off and with main live: an order without E's admission is refused
+// either way, E's admission buys, main's admission is refused.
+func TestGuardGateOnWhateverMain(t *testing.T) {
+	e := startEnv(t)
+	for _, mainLive := range []bool{false, true} {
+		t.Run(fmt.Sprintf("main live=%v", mainLive), func(t *testing.T) {
+			e.reset(t)
+			ev := seedShow(t, e.pool, showOpts{Capacity: 1000})
+			e.seedQueueLive(t, ev.EventID, 3)
+			if mainLive {
+				e.seedQueueLive(t, core.MainQid, 3)
+			}
+			b := e.buyer(t)
+			code, body, raw := e.orderOf(ev, admittedT{buyerT: b})
+			require.Equal(t, 403, code, raw)
+			require.Equal(t, "ADMISSION_REQUIRED", body.Error.Code)
+			require.Equal(t, map[string]any{"queueUrl": eventQueueURL(ev)}, body.Error.Details)
+			require.Zero(t, e.ordersOf(t, b.cid))
+
+			m := e.admittedIn(t, core.MainQid, 3)
+			code, body, raw = e.orderOf(ev, m)
+			require.Equal(t, 403, code, raw)
+			require.Equal(t, "ADMISSION_INVALID", body.Error.Code)
+			require.Zero(t, e.ordersOf(t, m.cid))
+
+			code, _, raw = e.orderOf(ev, e.admittedIn(t, ev.EventID, 3))
+			require.Equal(t, 201, code, raw)
+		})
+	}
+}
+
+// Review Focus 1: E's gate off with main live: E's orders pass without an admission.
+func TestGuardGateOffMainLive(t *testing.T) {
+	e := startEnv(t)
+	e.reset(t)
+	ev := seedShow(t, e.pool, showOpts{Capacity: 1000})
+	e.seedQueueLive(t, core.MainQid, 3)
+	b := e.buyer(t)
+	code, _, raw := e.orderOf(ev, admittedT{buyerT: b})
+	require.Equal(t, 201, code, raw)
+	require.Equal(t, 1, e.ordersOf(t, b.cid))
+	var jti *string
+	require.NoError(t, e.pool.QueryRow(bg, `SELECT admission_jti FROM orders WHERE customer_id = $1`, b.cid).Scan(&jti))
+	require.Nil(t, jti, "no admission was checked")
 }
 
 // paddedBody is a valid order for s with > 16 KiB of whitespace inside (decodeStrict accepts it).
@@ -214,39 +256,28 @@ func TestGuardPaddedBodyStaysInItsQueue(t *testing.T) {
 }
 
 // The go-live / end window: PG already resolves the show's event to E (prequeue_at has come) while E's
-// Redis cfg still says OFF until its controller ticks. The order is then checked against main, so with main
-// live it still needs main's admission (it never slips through without one).
-func TestGuardEventQueueOffFallsBackToMain(t *testing.T) {
+// Redis cfg still says OFF until its controller ticks. E's gate is on, so the order never passes without
+// E's admission: 503 INVENTORY_BUSY retryAfterS 1, whatever main's state (main is never consulted for E).
+func TestGuardEventQueueGoLiveWindow(t *testing.T) {
 	e := startEnv(t)
-	e.reset(t)
-	ev := seedShow(t, e.pool, showOpts{Capacity: 1000})
-	e.seedQueueLive(t, ev.EventID, 5)
-	require.NoError(t, e.rdb.HSet(bg, core.NewKeys(ev.EventID).Cfg, "state", "OFF").Err())
-
-	e.seedQueueLive(t, core.MainQid, 5)
-	t.Run("main live: an order without an admission is refused", func(t *testing.T) {
-		code, body, raw := e.orderOf(ev, admittedT{buyerT: e.buyer(t)})
-		require.Equal(t, 403, code, raw)
-		require.Equal(t, "ADMISSION_REQUIRED", body.Error.Code)
-	})
-	t.Run("main live: main's admission buys", func(t *testing.T) {
-		a := e.admittedIn(t, core.MainQid, 5)
-		code, _, raw := e.orderOf(ev, a)
-		require.Equal(t, 201, code, raw)
-	})
-}
-
-func TestGuardEventQueueOffMainOff(t *testing.T) {
-	e := startEnv(t)
-	e.reset(t)
-	ev := seedShow(t, e.pool, showOpts{Capacity: 1000})
-	e.seedQueueLive(t, ev.EventID, 5)
-	require.NoError(t, e.rdb.HSet(bg, core.NewKeys(ev.EventID).Cfg, "state", "OFF").Err())
-	// main off too: no queue exists for ~1 s at go-live, so the order must not pass without one: 503, retry
-	code, body, raw := e.orderOf(ev, admittedT{buyerT: e.buyer(t)})
-	require.Equal(t, 503, code, raw)
-	require.Equal(t, "INVENTORY_BUSY", body.Error.Code)
-	require.EqualValues(t, 1, body.Error.Details["retryAfterS"])
+	for _, mainLive := range []bool{false, true} {
+		t.Run(fmt.Sprintf("main live=%v", mainLive), func(t *testing.T) {
+			e.reset(t)
+			ev := seedShow(t, e.pool, showOpts{Capacity: 1000})
+			e.seedQueueLive(t, ev.EventID, 5)
+			require.NoError(t, e.rdb.HSet(bg, core.NewKeys(ev.EventID).Cfg, "state", "OFF").Err())
+			if mainLive {
+				e.seedQueueLive(t, core.MainQid, 5)
+			}
+			for _, a := range []admittedT{{buyerT: e.buyer(t)}, e.admittedIn(t, core.MainQid, 5)} {
+				code, body, raw := e.orderOf(ev, a)
+				require.Equal(t, 503, code, raw)
+				require.Equal(t, "INVENTORY_BUSY", body.Error.Code)
+				require.EqualValues(t, 1, body.Error.Details["retryAfterS"])
+				require.Zero(t, e.ordersOf(t, a.cid))
+			}
+		})
+	}
 }
 
 // seedQueueSession inserts a PG session for queue qid in state st with prequeue_at = pre, opens_at = pre+15m
@@ -301,8 +332,8 @@ func TestGuardEventQueueNotOpen(t *testing.T) {
 		code, body, raw := e.orderOf(ev, a)
 		requireQueueNotOpen(t, code, body, raw, pre, opens)
 		require.Zero(t, e.ordersOf(t, a.cid))
-		// a show of another event (no queue of its own) still buys with main's admission
-		code, _, raw = e.orderOf(e.show, e.admittedIn(t, core.MainQid, 2))
+		// a show of another event (no gate of its own) buys without any admission
+		code, _, raw = e.orderOf(e.show, admittedT{buyerT: e.buyer(t)})
 		require.Equal(t, 201, code, raw)
 	})
 }

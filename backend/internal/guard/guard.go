@@ -47,8 +47,7 @@ type Tuning struct {
 	LocalBudgetMaxEntries int
 	// ShowCache: show → event (and slug) of the order, default 30 s (unknown shows are cached too).
 	ShowCache time.Duration
-	// QueueCache: event → its queue (the event queue while live, else main; or "scheduled, not open
-	// yet"), default 1 s.
+	// QueueCache: event → its gate (its own queue live, "scheduled, not open yet", or none), default 1 s.
 	QueueCache time.Duration
 }
 
@@ -68,8 +67,8 @@ type Deps struct {
 	Pool  *pgxpool.Pool
 	// JwksURL: the queue's GET /wr/v1/.well-known/jwks.json.
 	JwksURL string
-	// Qid: the queue of an order whose event has no live queue of its own (or whose body names no show),
-	// default "main".
+	// Qid: the queue of an order whose body names no known show (never an event's order: an event is
+	// gated only by its own queue), default "main".
 	Qid string
 	// ApiTaskCount: api tasks sharing holdRate when Redis is down (§7.9 step 6).
 	ApiTaskCount int
@@ -216,7 +215,7 @@ func (g *Guard) classify(err error) error {
 }
 
 func (g *Guard) check(ctx context.Context, r *http.Request, customerID string) (VerifiedAdmission, error) {
-	// 0. the order's queue: its show's event queue while live, else main
+	// 0. the order's queue: its show's event queue while E's gate is on; none while it is off
 	tg, err := g.queues.target(ctx, r)
 	if errors.Is(err, ErrBodyTooLarge) {
 		return VerifiedAdmission{}, err
@@ -228,6 +227,9 @@ func (g *Guard) check(ctx context.Context, r *http.Request, customerID string) (
 	if tg.notOpen != nil {
 		return VerifiedAdmission{}, queueNotOpen(tg.notOpen)
 	}
+	if tg.ungated {
+		return VerifiedAdmission{}, nil
+	}
 	p := g.partsOf(tg.qid)
 	// 1. state
 	snap, err := p.state.Snapshot(ctx)
@@ -236,18 +238,9 @@ func (g *Guard) check(ctx context.Context, r *http.Request, customerID string) (
 	}
 	if snap.State == core.StateOff && tg.qid != g.queues.fallback {
 		// the go-live / end window: PG already names E's queue (prequeue_at has come) but E's Redis cfg says
-		// OFF until its controller ticks (or E has just ended). Check against main meanwhile, so with main
-		// live the order still needs main's admission instead of passing with none.
-		tg.qid = g.queues.fallback
-		p = g.partsOf(tg.qid)
-		if snap, err = p.state.Snapshot(ctx); err != nil {
-			return VerifiedAdmission{}, err
-		}
-		if snap.State == core.StateOff {
-			// main is off too: E's queue is about to exist (or has just ended) but is not gated yet. An order
-			// now would pass with no queue at all, so ask the buyer to retry in a second.
-			return VerifiedAdmission{}, busy()
-		}
+		// OFF until its controller ticks (or E has just ended). E's gate is on, so the order must not pass
+		// without E's admission: ask the buyer to retry in a second (main is never consulted for E).
+		return VerifiedAdmission{}, busy()
 	}
 	if snap.State == core.StateOff {
 		return VerifiedAdmission{}, nil

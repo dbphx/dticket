@@ -21,6 +21,9 @@ type Keys struct {
 	Touched string
 	// TouchedCursor is a STRING "<ms>:<cid>", the reconcile's position in Touched (leader-written).
 	TouchedCursor string
+	// Carried is a ZSET, the companion of Active: the same carry:{orderId} members with the same scores
+	// (sync_carried.lua), so the carried buyers are counted and diffed without scanning Active.
+	Carried string
 }
 
 func NewKeys(qid string) Keys {
@@ -31,7 +34,7 @@ func NewKeys(qid string) Keys {
 		PreSnap: p + "pre:snap", Active: p + "active", Bucket1: p + "bucket1", Bucket2: p + "bucket2",
 		Health: p + "health", Leader: p + "leader", OpenLock: p + "openLock", OpenSeal: p + "openSeal",
 		Gap: p + "gap", Status: p + "status", FailoverEvent: p + "failoverEvent", WriterLag: p + "writerLag",
-		ApiHealth: p + "apiHealth", Touched: p + "touched", TouchedCursor: p + "touchedCursor",
+		ApiHealth: p + "apiHealth", Touched: p + "touched", TouchedCursor: p + "touchedCursor", Carried: p + "carried",
 	}
 }
 

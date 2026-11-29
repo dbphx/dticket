@@ -38,10 +38,11 @@ func TestQueueResolverNotOpen(t *testing.T) {
 		return id
 	}
 
-	// no event queue → main, nothing refused
+	// no event queue → ungated (never main), nothing refused
 	tg, err := q.target(bg, orderReq())
 	require.NoError(t, err)
-	require.Equal(t, "main", tg.qid)
+	require.True(t, tg.ungated)
+	require.Equal(t, "", tg.qid)
 	require.Nil(t, tg.notOpen)
 
 	// scheduled for later: within the 1 s cache the old answer stands, then the new one
@@ -55,7 +56,7 @@ func TestQueueResolverNotOpen(t *testing.T) {
 	require.NotNil(t, tg.notOpen)
 	require.Equal(t, pre, tg.notOpen.PrequeueAt)
 	require.Equal(t, pre.Add(15*time.Minute), tg.notOpen.OpensAt)
-	require.Equal(t, "main", tg.qid)
+	require.False(t, tg.ungated)
 
 	// PG down: the last answer is served while ≤ 30 s old, then the read fails (the guard answers INVENTORY_BUSY)
 	q.repo = wrpg.NewRepo(deadPG(t))
@@ -76,13 +77,20 @@ func TestQueueResolverNotOpen(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, eventID, tg.qid)
 	require.Nil(t, tg.notOpen)
+	require.False(t, tg.ungated)
 
-	// ENDED → main again
+	// ENDED → ungated again (never main)
 	_, err = e.pool.Exec(bg, `UPDATE waiting_room_session SET state = 'ENDED' WHERE id = $1`, sid)
 	require.NoError(t, err)
 	now = now.Add(2 * time.Second)
 	tg, err = q.target(bg, orderReq())
 	require.NoError(t, err)
-	require.Equal(t, "main", tg.qid)
+	require.True(t, tg.ungated)
 	require.Nil(t, tg.notOpen)
+
+	// a body naming no show is not an event's order: main decides (the handler rejects it)
+	tg, err = q.target(bg, httptest.NewRequest(http.MethodPost, "/v1/me/orders", strings.NewReader(`{}`)))
+	require.NoError(t, err)
+	require.Equal(t, "main", tg.qid)
+	require.False(t, tg.ungated)
 }

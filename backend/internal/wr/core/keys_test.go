@@ -20,5 +20,6 @@ func TestKeysBuildEverySection53Key(t *testing.T) {
 	require.Equal(t, "wr:main:rv:j1", k.RvJti("j1"))
 	require.Equal(t, "wr:main:rvc:c1", k.RvCid("c1"))
 	require.Equal(t, "wr:main:stats:1763640000", k.Stats(1763640000))
+	require.Equal(t, "wr:main:carried", k.Carried)
 	require.Equal(t, "wr:other:cfg", NewKeys("other").Cfg)
 }

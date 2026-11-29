@@ -122,6 +122,10 @@ func (c *Controller) TickOnce(ctx context.Context) (TickReport, error) {
 		if err := c.endIfPgEnded(ctx); err != nil {
 			return TickReport{}, err
 		}
+		// the session has ENDED (or there is none): its carried buyers no longer count anywhere
+		if err := c.clearCarried(ctx); err != nil {
+			return TickReport{}, err
+		}
 		if err := c.writeStatus(ctx, BuildOffStatus(now, c.qid)); err != nil {
 			return TickReport{}, err
 		}
@@ -214,6 +218,12 @@ func (c *Controller) TickOnce(ctx context.Context) (TickReport, error) {
 		if ok {
 			cur.State = to
 			transitioned = &[2]core.WrState{from, to}
+			if pgState == core.SessionEnded {
+				if err := c.clearCarried(ctx); err != nil {
+					return TickReport{}, err
+				}
+				cnt.ActiveCount, cnt.Carried = max(0, cnt.ActiveCount-cnt.Carried), 0
+			}
 			c.log.Info("state transition", "from", from, "to", to, "sessionId", cur.SessionID)
 			sid := cur.SessionID
 			// CAS in PG too: an admin change (e.g. `end`) wins and the next tick converges Redis to it.
@@ -319,6 +329,18 @@ func (c *Controller) syncCarried(ctx context.Context) error {
 		c.log.Warn("carried orders capped", "limit", pg.MaxCarried)
 	}
 	return syncCarriedRows(ctx, c.store, c.ID(), rows, c.log)
+}
+
+// clearCarried: the session ended; its carry: members leave `active` and `carried` (idempotent).
+func (c *Controller) clearCarried(ctx context.Context) error {
+	n, err := c.store.ClearCarried(ctx, c.ID())
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		c.log.Info("session ended: carried buyers cleared", "removed", n)
+	}
+	return nil
 }
 
 // carriedSyncer is the store side of syncCarried (the tick's and the recovery job's store).

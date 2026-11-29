@@ -104,13 +104,13 @@ func TestCarriedOrders(t *testing.T) {
 		s := seedCarriedShow(t, c.pool)
 		carried, exp := seedCarriedOrder(t, c.pool, s, carriedOrderOpts{})
 		emptyJti, _ := seedCarriedOrder(t, c.pool, s, carriedOrderOpts{EmptyJti: true})
-		seedCarriedOrder(t, c.pool, s, carriedOrderOpts{Jti: uuid.NewString()})                    // came through the queue
+		seedCarriedOrder(t, c.pool, s, carriedOrderOpts{Jti: uuid.NewString()})                        // came through the queue
 		seedCarriedOrder(t, c.pool, s, carriedOrderOpts{OrderStatus: "PAID", HoldStatus: "CONVERTED"}) // paid
 		seedCarriedOrder(t, c.pool, s, carriedOrderOpts{OrderStatus: "EXPIRED", HoldStatus: "EXPIRED"})
 		seedCarriedOrder(t, c.pool, s, carriedOrderOpts{OrderStatus: "CANCELLED", HoldStatus: "RELEASED"})
 		seedCarriedOrder(t, c.pool, s, carriedOrderOpts{HoldTTL: -time.Second}) // hold past, sweeper not run yet
 
-		rows, err := repo.CarriedOrders(ctx, core.MainQid)
+		rows, err := repo.CarriedOrders(ctx, s.EventID)
 		require.NoError(t, err)
 		require.Equal(t, sorted(carried, emptyJti), carriedIDs(rows))
 		for _, r := range rows {
@@ -118,13 +118,19 @@ func TestCarriedOrders(t *testing.T) {
 				require.Equal(t, exp, r.ExpiresAtMs)
 			}
 		}
-		// "" is main too
-		rows, err = repo.CarriedOrders(ctx, "")
-		require.NoError(t, err)
-		require.Len(t, rows, 2)
 	})
 
-	t.Run("event queue E counts only E's orders; main counts only events without their own live queue", func(t *testing.T) {
+	t.Run("longest-lasting holds first, so past the cap those are the ones kept", func(t *testing.T) {
+		reset(t)
+		s := seedCarriedShow(t, c.pool)
+		short, _ := seedCarriedOrder(t, c.pool, s, carriedOrderOpts{HoldTTL: time.Minute})
+		long, _ := seedCarriedOrder(t, c.pool, s, carriedOrderOpts{HoldTTL: 20 * time.Minute})
+		rows, err := repo.CarriedOrders(ctx, s.EventID)
+		require.NoError(t, err)
+		require.Equal(t, []string{long, short}, []string{rows[0].OrderID, rows[1].OrderID}, "ORDER BY expires_at DESC before LIMIT")
+	})
+
+	t.Run("event queue E counts only E's orders; main counts none (an event is gated only by its own queue)", func(t *testing.T) {
 		reset(t)
 		e, other := seedCarriedShow(t, c.pool), seedCarriedShow(t, c.pool)
 		onE, _ := seedCarriedOrder(t, c.pool, e, carriedOrderOpts{})
@@ -135,21 +141,22 @@ func TestCarriedOrders(t *testing.T) {
 			return carriedIDs(rows)
 		}
 
-		// no event queue: main covers both
+		// main live, no event queue: main counts nothing ("" is main too)
 		c.seedSession(t, "ACTIVE", core.MainQid)
-		require.Equal(t, sorted(onE, onOther), ids(core.MainQid))
+		require.Empty(t, ids(core.MainQid))
+		require.Empty(t, ids(""))
 		require.Equal(t, []string{onE}, ids(e.EventID))
 
-		// E gets its own queue (even scheduled): main no longer counts E's order — never both
+		// E gets its own queue (even scheduled): E counts E's order, main still none
 		eSid := c.seedSession(t, "SCHEDULED", e.EventID)
-		require.Equal(t, []string{onOther}, ids(core.MainQid))
+		require.Empty(t, ids(core.MainQid))
 		require.Equal(t, []string{onE}, ids(e.EventID))
 		require.Equal(t, []string{onOther}, ids(other.EventID))
 
-		// E's queue ended: main covers E again
+		// E's queue ended: main does not take E over
 		_, err := c.pool.Exec(ctx, `UPDATE waiting_room_session SET state = 'ENDED' WHERE id = $1`, eSid)
 		require.NoError(t, err)
-		require.Equal(t, sorted(onE, onOther), ids(core.MainQid))
+		require.Empty(t, ids(core.MainQid))
 	})
 
 	t.Run("an invalid qid is an error, not a full scan", func(t *testing.T) {
@@ -159,7 +166,7 @@ func TestCarriedOrders(t *testing.T) {
 
 	// partial indexes over the in-flight rows only (orders_pending_expiry / hold_expiry_idx) and the unique
 	// order_id / pkey lookups: no new index is needed, the query never reads paid or ended rows
-	t.Run("the query is served by existing indexes, both queue kinds", func(t *testing.T) {
+	t.Run("the query is served by existing indexes", func(t *testing.T) {
 		reset(t)
 		s := seedCarriedShow(t, c.pool)
 		for range 50 {
@@ -184,7 +191,7 @@ func TestCarriedOrders(t *testing.T) {
 			require.NoError(t, rows.Err())
 			return plan
 		}
-		for _, plan := range []string{explain(carriedEventSQL, s.EventID), explain(carriedMainSQL)} {
+		for _, plan := range []string{explain(carriedEventSQL, s.EventID)} {
 			require.NotContains(t, plan, "Seq Scan", plan)
 			require.True(t, strings.Contains(plan, "orders_pending_expiry") || strings.Contains(plan, "hold_expiry_idx"), plan)
 		}

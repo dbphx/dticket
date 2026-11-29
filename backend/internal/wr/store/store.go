@@ -784,7 +784,7 @@ func (s *Store) Transition(ctx context.Context, leaderID string, from, to core.W
 // Counters is one consistent read of the tick counters; ActiveCount = live members of `active` (Redis TIME).
 func (s *Store) Counters(ctx context.Context) (Counters, error) {
 	k := s.K
-	r, err := s.runStrings(ctx, wrCounters, []string{k.Issued, k.Serving, k.Ceiling, k.ActiveClock, k.Active})
+	r, err := s.runStrings(ctx, wrCounters, []string{k.Issued, k.Serving, k.Ceiling, k.ActiveClock, k.Active, k.Carried})
 	if err != nil {
 		return Counters{}, err
 	}
@@ -794,18 +794,19 @@ func (s *Store) Counters(ctx context.Context) (Counters, error) {
 	return Counters{toInt(r[0]), toInt(r[1]), toInt(r[2]), toInt(r[3]), toInt(r[4]), toInt(r[5])}, nil
 }
 
-// CarryPrefix marks a carried buyer in `active`: carry:{orderId} (sync_carried.lua).
+// CarryPrefix marks a carried buyer in `active` and its companion `carried`: carry:{orderId} (sync_carried.lua).
 const CarryPrefix = "carry:"
 
-// SyncCarried makes the carried members of `active` exactly `members` (orderId → hold expiry ms): adds or
-// re-scores the given ones, removes every other carry: member, never touches an admission. Leader-gated.
+// SyncCarried makes the carried members of `active` (and of its companion `carried`, same members and
+// scores) exactly `members` (orderId → hold expiry ms): adds or re-scores the given ones, removes every
+// other member of `carried` from both, never touches an admission. Leader-gated.
 func (s *Store) SyncCarried(ctx context.Context, leaderID string, members map[string]int64) (added, removed int64, err error) {
 	args := make([]any, 0, 1+2*len(members))
 	args = append(args, leaderID)
 	for _, id := range slices.Sorted(maps.Keys(members)) {
 		args = append(args, CarryPrefix+id, fmtInt(members[id]))
 	}
-	r, err := s.runOK(ctx, "syncCarried", wrSyncCarried, []string{s.K.Leader, s.K.Active}, args...)
+	r, err := s.runOK(ctx, "syncCarried", wrSyncCarried, []string{s.K.Leader, s.K.Active, s.K.Carried}, args...)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -815,9 +816,20 @@ func (s *Store) SyncCarried(ctx context.Context, leaderID string, members map[st
 	return toInt(r[1]), toInt(r[2]), nil
 }
 
-// PruneActive drops expired members of `active` (§6.1 step 6). Returns the number removed.
+// ClearCarried removes the carried buyers from `active` and drops `carried` (the session has ENDED).
+// Leader-gated; idempotent. Returns how many left `active`.
+func (s *Store) ClearCarried(ctx context.Context, leaderID string) (int64, error) {
+	r, err := s.runOK(ctx, "clearCarried", wrClearCarried, []string{s.K.Leader, s.K.Active, s.K.Carried}, leaderID)
+	if err != nil {
+		return 0, err
+	}
+	return toInt(r[1]), nil
+}
+
+// PruneActive drops expired members of `active` and of its companion `carried` (§6.1 step 6). Returns
+// the number removed from `active`.
 func (s *Store) PruneActive(ctx context.Context, leaderID string) (int64, error) {
-	r, err := s.runOK(ctx, "pruneActive", wrPruneActive, []string{s.K.Leader, s.K.Active}, leaderID)
+	r, err := s.runOK(ctx, "pruneActive", wrPruneActive, []string{s.K.Leader, s.K.Active, s.K.Carried}, leaderID)
 	if err != nil {
 		return 0, err
 	}

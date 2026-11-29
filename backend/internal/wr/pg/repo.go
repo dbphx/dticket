@@ -229,27 +229,29 @@ func (r *Repo) EventQueueSession(ctx context.Context, eventID string) (*EventQue
 	return &s, nil
 }
 
-// ResolveQueue is the one rule for which queue serves an event: the event's own queue while it has a
-// non-ENDED session whose prequeue_at has come; else "main" while main has a non-ENDED session; else
-// ("", false). eventID "" skips the event step.
+// ResolveQueue is the one rule for which queue serves an event: an event is gated only by its own queue,
+// so it is the event's own queue while it has a non-ENDED session whose prequeue_at has come, else
+// ("", false); main is never consulted for an event. eventID "" (no event) → "main" while main has a
+// non-ENDED session, else ("", false).
 func (r *Repo) ResolveQueue(ctx context.Context, eventID string) (qid string, live bool, err error) {
-	if eventID != "" && core.ValidQid(eventID) && eventID != core.MainQid {
-		var n int
-		if err = r.pool.QueryRow(ctx,
-			`SELECT count(*) FROM waiting_room_session WHERE queue_id = $1 AND state <> 'ENDED' AND prequeue_at <= now()`,
-			eventID).Scan(&n); err != nil {
+	if eventID == "" {
+		m, err := r.LiveSession(ctx, core.MainQid)
+		if err != nil || m == nil {
 			return "", false, err
 		}
-		if n > 0 {
-			return eventID, true, nil
-		}
+		return core.MainQid, true, nil
 	}
-	m, err := r.LiveSession(ctx, core.MainQid)
-	if err != nil {
+	if !core.ValidQid(eventID) || eventID == core.MainQid {
+		return "", false, nil
+	}
+	var n int
+	if err = r.pool.QueryRow(ctx,
+		`SELECT count(*) FROM waiting_room_session WHERE queue_id = $1 AND state <> 'ENDED' AND prequeue_at <= now()`,
+		eventID).Scan(&n); err != nil {
 		return "", false, err
 	}
-	if m != nil {
-		return core.MainQid, true, nil
+	if n > 0 {
+		return eventID, true, nil
 	}
 	return "", false, nil
 }
@@ -540,33 +542,27 @@ type CarriedOrder struct {
 
 // carriedSQL: served by the existing partial indexes over in-flight rows only (orders_pending_expiry or
 // hold_expiry_idx, i.e. the people in the checkout right now) plus the unique order_id / pkey lookups; it
-// never reads paid or ended rows, so no index of its own is needed. %s is the queue's coverage: event queue E → E's orders; main → orders of events with no
-// own non-ENDED session (wrs_one_live), so the two never count the same order.
-const carriedSQL = `SELECT o.id::text, floor(extract(epoch FROM h.expires_at) * 1000)::bigint
+// never reads paid or ended rows, so no index of its own is needed. An event queue E covers E's orders;
+// main covers none (an event is gated only by its own queue). Past MaxCarried the rows whose hold lasts
+// longest are kept (they would hold a place longest).
+var carriedEventSQL = fmt.Sprintf(`SELECT o.id::text, floor(extract(epoch FROM h.expires_at) * 1000)::bigint
      FROM hold h JOIN orders o ON o.id = h.order_id
      WHERE h.status = 'ACTIVE' AND h.expires_at > now()
        AND o.status = 'PENDING_PAYMENT' AND coalesce(o.admission_jti, '') = ''
-       AND %s
-     LIMIT %d`
+       AND o.event_id = $1::uuid
+     ORDER BY h.expires_at DESC
+     LIMIT %d`, MaxCarried)
 
-var (
-	carriedEventSQL = fmt.Sprintf(carriedSQL, `o.event_id = $1::uuid`, MaxCarried)
-	carriedMainSQL  = fmt.Sprintf(carriedSQL, `NOT EXISTS (SELECT 1 FROM waiting_room_session w
-         WHERE w.queue_id = o.event_id::text AND w.state <> 'ENDED')`, MaxCarried)
-)
-
-// CarriedOrders are the carried buyers queue qid covers (spec 06 §6: they count against maxActive).
+// CarriedOrders are the carried buyers queue qid covers (spec 06 §6: they count against maxActive). main
+// covers no event, so its carried set is always empty.
 func (r *Repo) CarriedOrders(ctx context.Context, qid string) ([]CarriedOrder, error) {
-	var rows pgx.Rows
-	var err error
 	switch {
 	case qid == "" || qid == core.MainQid:
-		rows, err = r.pool.Query(ctx, carriedMainSQL)
-	case core.ValidQid(qid):
-		rows, err = r.pool.Query(ctx, carriedEventSQL, qid)
-	default:
+		return nil, nil
+	case !core.ValidQid(qid):
 		return nil, fmt.Errorf("carriedOrders: invalid qid %q", qid)
 	}
+	rows, err := r.pool.Query(ctx, carriedEventSQL, qid)
 	if err != nil {
 		return nil, err
 	}

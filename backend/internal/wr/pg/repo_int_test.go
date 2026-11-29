@@ -601,11 +601,12 @@ func TestResolveQueue(t *testing.T) {
 	require.Equal(t, "", q)
 	require.False(t, live)
 
+	// main live: an event is gated only by its own queue, main is never its answer
 	seed("ACTIVE", "main", "now()")
 	q, live = resolve(ev)
-	require.Equal(t, "main", q)
-	require.True(t, live)
-	q, live = resolve("")
+	require.Equal(t, "", q)
+	require.False(t, live)
+	q, live = resolve("") // no event: main
 	require.Equal(t, "main", q)
 	require.True(t, live)
 
@@ -620,8 +621,9 @@ func TestResolveQueue(t *testing.T) {
 	reset()
 	seed("ACTIVE", "main", "now()")
 	seed("SCHEDULED", ev, "now() + interval '1 hour'")
-	q, _ = resolve(ev)
-	require.Equal(t, "main", q)
+	q, live = resolve(ev)
+	require.Equal(t, "", q, "scheduled: not live yet (the guard refuses QUEUE_NOT_OPEN), and never main")
+	require.False(t, live)
 
 	reset()
 	seed("ENDED", ev, "now() - interval '1 hour'")
@@ -629,8 +631,9 @@ func TestResolveQueue(t *testing.T) {
 	require.Equal(t, "", q)
 	require.False(t, live)
 	seed("ACTIVE", "main", "now()")
-	q, _ = resolve(ev)
-	require.Equal(t, "main", q)
+	q, live = resolve(ev)
+	require.Equal(t, "", q)
+	require.False(t, live)
 }
 
 func TestCreateSessionEventQueue(t *testing.T) {
