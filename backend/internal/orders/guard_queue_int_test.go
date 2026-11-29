@@ -242,9 +242,11 @@ func TestGuardEventQueueOffMainOff(t *testing.T) {
 	ev := seedShow(t, e.pool, showOpts{Capacity: 1000})
 	e.seedQueueLive(t, ev.EventID, 5)
 	require.NoError(t, e.rdb.HSet(bg, core.NewKeys(ev.EventID).Cfg, "state", "OFF").Err())
-	// main off too: no admission needed (as before)
-	code, _, raw := e.orderOf(ev, admittedT{buyerT: e.buyer(t)})
-	require.Equal(t, 201, code, raw)
+	// main off too: no queue exists for ~1 s at go-live, so the order must not pass without one: 503, retry
+	code, body, raw := e.orderOf(ev, admittedT{buyerT: e.buyer(t)})
+	require.Equal(t, 503, code, raw)
+	require.Equal(t, "INVENTORY_BUSY", body.Error.Code)
+	require.EqualValues(t, 1, body.Error.Details["retryAfterS"])
 }
 
 // seedQueueSession inserts a PG session for queue qid in state st with prequeue_at = pre, opens_at = pre+15m

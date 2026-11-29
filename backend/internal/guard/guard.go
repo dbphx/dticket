@@ -243,6 +243,11 @@ func (g *Guard) check(ctx context.Context, r *http.Request, customerID string) (
 		if snap, err = p.state.Snapshot(ctx); err != nil {
 			return VerifiedAdmission{}, err
 		}
+		if snap.State == core.StateOff {
+			// main is off too: E's queue is about to exist (or has just ended) but is not gated yet. An order
+			// now would pass with no queue at all, so ask the buyer to retry in a second.
+			return VerifiedAdmission{}, busy()
+		}
 	}
 	if snap.State == core.StateOff {
 		return VerifiedAdmission{}, nil

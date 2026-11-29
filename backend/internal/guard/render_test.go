@@ -18,7 +18,7 @@ func TestQueueNotOpenRenders(t *testing.T) {
 	w := httptest.NewRecorder()
 	Render(w, queueNotOpen(&wrpg.EventQueueSession{PrequeueAt: pre, OpensAt: pre.Add(15 * time.Minute)}))
 	require.Equal(t, http.StatusConflict, w.Code)
-	require.JSONEq(t, `{"error":{"code":"SALES_CLOSED","message":"Sales are closed for this show.",
+	require.JSONEq(t, `{"error":{"code":"SALES_CLOSED","message":"The waiting room for this event is not open yet.",
 		"details":{"reason":"QUEUE_NOT_OPEN","prequeueAt":"2026-12-01T12:00:00Z","opensAt":"2026-12-01T12:15:00Z"}}}`, w.Body.String())
 }
 
