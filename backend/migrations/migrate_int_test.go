@@ -122,7 +122,7 @@ func TestUpAdoptsPrismaMigratedDB(t *testing.T) {
 	url := freshDB(t, "prisma_full")
 	prismaMigrate(t, url, "00001_waiting_room.sql", "00002_admin.sql")
 	require.NoError(t, migrations.Up(context.Background(), url))
-	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}, gooseVersions(t, url))
+	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, gooseVersions(t, url))
 	require.NoError(t, migrations.Up(context.Background(), url), "second Up is a no-op")
 }
 
@@ -130,7 +130,7 @@ func TestUpAdoptsPartialPrismaDB(t *testing.T) {
 	url := freshDB(t, "prisma_partial")
 	prismaMigrate(t, url, "00001_waiting_room.sql")
 	require.NoError(t, migrations.Up(context.Background(), url))
-	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}, gooseVersions(t, url))
+	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, gooseVersions(t, url))
 	conn, err := pgx.Connect(context.Background(), url)
 	require.NoError(t, err)
 	defer conn.Close(context.Background())
@@ -347,4 +347,57 @@ func TestEmailOnePerOrderDedupes(t *testing.T) {
 	require.Equal(t, []string{first}, ids, "the earliest e-mail is kept")
 	_, err = conn.Exec(ctx, `INSERT INTO email_message (order_id, to_addr, subject, html, text) VALUES ($1,'a@b.vn','s','h','t')`, ord)
 	require.Equal(t, "email_message_order_uq", constraintOf(t, err))
+}
+
+// 00015: password login columns on customer, auth_method 'password' on session.
+func TestPasswordLoginSchema(t *testing.T) {
+	ctx := context.Background()
+	url := testkit.StartPG(t)
+	conn, err := pgx.Connect(ctx, url)
+	require.NoError(t, err)
+	defer conn.Close(ctx)
+	rows, err := conn.Query(ctx, `SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name='customer'`)
+	require.NoError(t, err)
+	cols, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	require.NoError(t, err)
+	require.Subset(t, cols, []string{"username", "password_hash", "password_set_at", "profile_completed_at"})
+
+	const phc = `$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0c2FsdA$a2V5a2V5a2V5a2V5a2V5a2V5a2V5a2V5a2V5a2U`
+	var id string
+	require.NoError(t, conn.QueryRow(ctx, `INSERT INTO customer (phone, username, password_hash) VALUES ('+84900000015', 'pw.user', $1)
+	  RETURNING id`, phc).Scan(&id))
+	_, err = conn.Exec(ctx, `INSERT INTO customer (phone, username) VALUES ('+84900000016', 'pw.user')`)
+	require.Equal(t, "customer_username_key", constraintOf(t, err), "unique")
+	_, err = conn.Exec(ctx, `INSERT INTO customer (phone, username) VALUES ('+84900000016', 'PW.User')`)
+	require.Equal(t, "customer_username_format", constraintOf(t, err), "stored lower-cased only")
+	var found string
+	require.NoError(t, conn.QueryRow(ctx, `SELECT id FROM customer WHERE username = 'PW.USER'`).Scan(&found), "citext lookup")
+	require.Equal(t, id, found)
+	_, err = conn.Exec(ctx, `INSERT INTO customer (phone, username) VALUES ('+84900000017', '1bad')`)
+	require.Equal(t, "customer_username_format", constraintOf(t, err))
+	_, err = conn.Exec(ctx, `INSERT INTO customer (phone, password_hash) VALUES ('+84900000018', 'plaintext')`)
+	require.Equal(t, "customer_password_hash_format", constraintOf(t, err))
+
+	sess := func(method string) error {
+		_, err := conn.Exec(ctx, `INSERT INTO session (subject_type, subject_id, family_id, refresh_token_hash, auth_method, expires_at, absolute_expires_at)
+		  VALUES ('customer', $1, gen_random_uuid(), gen_random_uuid()::text::bytea, $2, now() + interval '1 day', now() + interval '2 day')`, id, method)
+		return err
+	}
+	require.NoError(t, sess("password"))
+	require.NoError(t, sess("otp_sms"))
+	require.Equal(t, "session_auth_method_check", constraintOf(t, sess("magic_link")))
+
+	// Down then Up again: password sessions are dropped, the columns go and come back
+	b, err := migrations.FS.ReadFile("00015_password_login.sql")
+	require.NoError(t, err)
+	up, down, _ := strings.Cut(string(b), "-- +goose Down")
+	_, err = conn.Exec(ctx, down)
+	require.NoError(t, err)
+	var n int
+	require.NoError(t, conn.QueryRow(ctx, `SELECT count(*) FROM session WHERE subject_id = $1`, id).Scan(&n))
+	require.Equal(t, 1, n, "the otp_sms session stays")
+	require.Equal(t, "session_auth_method_check", constraintOf(t, sess("password")))
+	_, err = conn.Exec(ctx, strings.Replace(up, "-- +goose Up", "", 1))
+	require.NoError(t, err)
+	require.NoError(t, sess("password"))
 }

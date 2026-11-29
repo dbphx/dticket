@@ -161,3 +161,47 @@ func ipKey(ip string) string {
 	p, _ := a.Prefix(64)
 	return p.String()
 }
+
+// Password login limits (plan Global Constraints): failures only, sliding 15 min, per username and per IP.
+const (
+	PasswordFailWindow    = 15 * time.Minute
+	PasswordFailsPerUser  = 5
+	PasswordFailsPerIP    = 20
+	passwordUserKeyPrefix = keyPrefix + "pw:fail:user:"
+	passwordIPKeyPrefix   = keyPrefix + "pw:fail:ip:"
+)
+
+// pwAttempt is one admitted password attempt: provisionally counted as a failure in both windows (so
+// parallel attempts cannot overshoot the limit); a success takes it back.
+type pwAttempt struct {
+	userKey, ipKey, member string
+}
+
+// passwordAttempt admits one login attempt for the username hash and IP, or returns the wait until the
+// most constraining window has room again (nothing recorded). Redis down is an error (fail closed).
+func (l *limiter) passwordAttempt(ctx context.Context, now time.Time, userHash, ip string) (pwAttempt, time.Duration, error) {
+	a := pwAttempt{userKey: passwordUserKeyPrefix + userHash, member: member(now)}
+	keys := []string{a.userKey}
+	args := []any{now.UnixMilli(), a.member, PasswordFailWindow.Milliseconds(), PasswordFailsPerUser}
+	if k := ipKey(ip); k != "" {
+		a.ipKey = passwordIPKeyPrefix + k
+		keys = append(keys, a.ipKey)
+		args = append(args, PasswordFailWindow.Milliseconds(), PasswordFailsPerIP)
+	}
+	ms, err := hitScript.Run(ctx, l.rdb, keys, args...).Int64()
+	if err != nil {
+		return pwAttempt{}, 0, fmt.Errorf("password rate limit: %w", redisDown(err))
+	}
+	return a, time.Duration(ms) * time.Millisecond, nil
+}
+
+// passwordSucceeded clears the username's failures and takes the attempt back from the IP window.
+func (l *limiter) passwordSucceeded(ctx context.Context, a pwAttempt) error {
+	pipe := l.rdb.TxPipeline()
+	pipe.Del(ctx, a.userKey)
+	if a.ipKey != "" {
+		pipe.ZRem(ctx, a.ipKey, a.member)
+	}
+	_, err := pipe.Exec(ctx)
+	return redisDown(err)
+}

@@ -73,6 +73,7 @@ func New(o Options) *Module {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
+	go dummyHash() // warm: the first unknown-username login costs one verify, not a hash + a verify
 	return &Module{pool: o.Pool, rdb: o.Redis, log: o.Log, signer: o.Signer, pepper: []byte(o.Pepper),
 		dev: o.Dev, insecure: o.CookieInsecure, otpMode: o.OtpMode, tp: o.TrustProxy, now: o.Now, lim: &limiter{rdb: o.Redis}}
 }
@@ -85,6 +86,7 @@ func (m *Module) Mount(r chi.Router) {
 	// cookie-bearing POSTs: same-site JSON only (login CSRF, I3)
 	r.With(sameSiteJSON).Post("/v1/auth/otp/request", m.otpRequest)
 	r.With(sameSiteJSON).Post("/v1/auth/otp/verify", m.otpVerify)
+	r.With(sameSiteJSON).Post("/v1/auth/password/login", m.passwordLogin)
 	r.With(sameSiteJSON).Post("/v1/auth/refresh", m.refresh)
 	r.With(sameSiteJSON).Post("/v1/auth/logout", m.logout)
 	m.mountMe(r)
@@ -125,6 +127,23 @@ func (m *Module) otpVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res, err := m.VerifyOtp(r.Context(), in.ChallengeID, in.Code, m.clientIP(r), r.UserAgent())
+	if err != nil {
+		m.fail(w, r, err)
+		return
+	}
+	m.setRefreshCookie(w, res)
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (m *Module) passwordLogin(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if !decode(w, r, &in) {
+		return
+	}
+	res, err := m.PasswordLogin(r.Context(), in.Username, in.Password, m.clientIP(r), r.UserAgent())
 	if err != nil {
 		m.fail(w, r, err)
 		return

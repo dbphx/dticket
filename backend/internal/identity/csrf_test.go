@@ -31,7 +31,7 @@ func TestAuthPostsRejectCrossSiteAndNonJSON(t *testing.T) {
 		r.ServeHTTP(rec, req)
 		return rec
 	}
-	for _, p := range []string{"/v1/auth/otp/request", "/v1/auth/otp/verify", "/v1/auth/refresh", "/v1/auth/logout"} {
+	for _, p := range []string{"/v1/auth/otp/request", "/v1/auth/otp/verify", "/v1/auth/password/login", "/v1/auth/refresh", "/v1/auth/logout"} {
 		require.Equal(t, http.StatusUnsupportedMediaType, do(p, "text/plain").Code, p)
 		require.Equal(t, http.StatusUnsupportedMediaType, do(p, "").Code, p+" no content-type")
 		require.Equal(t, http.StatusUnsupportedMediaType, do(p, "application/x-www-form-urlencoded").Code, p)
