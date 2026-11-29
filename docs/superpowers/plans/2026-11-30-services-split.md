@@ -61,7 +61,7 @@ gRPC ports are never published to the host in compose. Until Task 8 the monolith
 - Schemas: `identity`, `catalog`, `commerce`, `waitingroom`, `ticketing`, `notification`. `public` holds the legacy tables until their owner is extracted, and it is empty after Task 14.
 - Roles: `svc_<schema>`, each with `USAGE, CREATE` on its own schema and DML on its own tables only. Migrations run as the owner `dticket`. The dev seed sets `LOGIN PASSWORD '<role>'`; prod provisions passwords separately. DSN per service: `DATABASE_URL=postgres://svc_commerce:...@postgres:5432/dticket?search_path=commerce` (pgx runtime param, so SQL stays unqualified).
 - The legacy goose chain stays at `backend/migrations/*.sql` (`public.goose_db_version`). Each extraction adds one legacy migration that `CREATE SCHEMA`s, `ALTER TABLE … SET SCHEMA`s, moves enum types, creates the schema's own `outbox`/`inbox`/`job`/`periodic_lease` (explicit DDL, **not** `LIKE … INCLUDING ALL`, so that each schema owns its `outbox_seq` sequence), moves pending `job` rows of the moved queues, drops the cross-schema FKs and grants. Later per-service migrations go in `backend/migrations/<schema>/` with goose table `<schema>.goose_db_version`. `cmd/migrate -service=all|<schema>` runs legacy first, then the schema dirs in the order identity, catalog, commerce, waitingroom, ticketing, notification.
-- The dev role `dticket` (e2e `psql`, tools) gets `ALTER ROLE dticket SET search_path = commerce, catalog, identity, waitingroom, ticketing, notification, public`. Tables whose names repeat across schemas (`outbox`, `inbox`, `job`, `periodic_lease`, `audit_log`) must be schema-qualified in e2e and tools.
+- The dev role `dticket` (e2e `psql`, tools) gets `ALTER ROLE dticket SET search_path = public, commerce, catalog, identity, waitingroom, ticketing, notification` (Task 4 fix round 1: **public first** while it holds the live `outbox`/`job`/`audit_log`; every service schema has empty tables of the same names). Each task that moves a service's tables out of public moves that schema in front of `public` in the same migration. Tables whose names repeat across schemas (`outbox`, `inbox`, `job`, `periodic_lease`, `audit_log`) must be schema-qualified in e2e and tools.
 - **Cross-schema SQL is forbidden** once a service's role is in use. Grants needed during the transition are listed in the "Transitional grants" table, each with the task that revokes it. `TestServiceRolesIsolated` (Task 4) asserts that every role can read only its own schema, minus that table.
 
 ### Lock order (unchanged, projection rows replace catalog rows from Task 10)
@@ -367,6 +367,8 @@ Commit ids: this plan is `GO-API-77`. Tasks are `GO-API-78` … `GO-API-94`, one
 - e2e/tools: `tools/invariants/invariants.test.mjs` passes with the new search_path
 
 **Commit:** `GO-API-81 feat(db): one schema and role per service, per-schema migrations`
+
+**Note for every task that moves tables (5, 6, 8, 12, 14):** in the same legacy migration, re-run `ALTER ROLE dticket SET search_path` with the extracted schema moved in front of `public` (Task 4 leaves `public` first), and update `TestUpAllFreshAndRepeat`'s expected path. Rolling the legacy chain back below 00018 needs `cmd/migrate -down-service=<schema>` first for any schema past `00001_init`; 00018's Down refuses while a service-schema table has a row.
 
 ### Task 5: Ticketing out (consumes order.paid) and the in-process notification consumer
 **Files:**

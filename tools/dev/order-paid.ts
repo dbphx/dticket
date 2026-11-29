@@ -1,6 +1,6 @@
 // pnpm dev:order-paid <customerId>: what spec 02 writes when an order is paid (an `order.paid` row in the
-// shared `public.outbox` table; qualified, since the dticket role's search_path lists the service schemas
-// first). The controller's OrderConsumer (§7.6) picks it up within ~1 s and frees that customer's checkout slot.
+// shared `public.outbox` table; qualified, since every service schema has an outbox of its own and the
+// dticket role's search_path changes as tables move). The controller's OrderConsumer (§7.6) picks it up within ~1 s and frees that customer's checkout slot.
 import { randomUUID } from 'node:crypto';
 import pg from 'pg';
 

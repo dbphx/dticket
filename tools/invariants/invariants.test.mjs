@@ -37,10 +37,10 @@ test('Go embeds the same file', () => {
   assert.match(go, /\/\/go:embed invariants\.sql/);
 });
 
-// The dticket role's search_path lists the service schemas first (migration 00018), and every service schema
-// has its own outbox, inbox, job, periodic_lease and audit_log: an unqualified one of those names would read
-// a service schema's (empty) table instead of public's. The invariants (run by e2e psql and the k6 analyzer
-// as dticket) and the e2e / tools SQL must name them schema-qualified.
+// Every service schema has its own outbox, inbox, job, periodic_lease and audit_log (migration 00018 and the
+// per-schema inits), and the dticket role's search_path moves each schema in front of public as its tables
+// move: an unqualified one of those names would then read another schema's table. The invariants (run by e2e
+// psql and the k6 analyzer as dticket) and the e2e / tools SQL must name them schema-qualified.
 const REPEATED = /\b(?:FROM|INTO|UPDATE|JOIN|TABLE)\s+(outbox|inbox|job|periodic_lease|audit_log)\b(?!\.)/gi;
 
 test('invariants name no table that repeats across schemas unqualified', () => {

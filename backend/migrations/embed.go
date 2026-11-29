@@ -101,20 +101,30 @@ func selectSchemas(services []string) ([]SchemaMigrations, error) {
 	return out, nil
 }
 
-func upSchema(ctx context.Context, url string, s SchemaMigrations) error {
+func schemaProvider(url string, s SchemaMigrations) (*goose.Provider, *sql.DB, error) {
 	db, err := openDB(url, s.Schema)
+	if err != nil {
+		return nil, nil, err
+	}
+	store, err := database.NewStore(database.DialectPostgres, s.Schema+".goose_db_version")
+	if err != nil {
+		db.Close()
+		return nil, nil, fmt.Errorf("goose store: %w", err)
+	}
+	p, err := goose.NewProvider("", db, s.FS, goose.WithStore(store))
+	if err != nil {
+		db.Close()
+		return nil, nil, fmt.Errorf("goose provider: %w", err)
+	}
+	return p, db, nil
+}
+
+func upSchema(ctx context.Context, url string, s SchemaMigrations) error {
+	p, db, err := schemaProvider(url, s)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
-	store, err := database.NewStore(database.DialectPostgres, s.Schema+".goose_db_version")
-	if err != nil {
-		return fmt.Errorf("goose store: %w", err)
-	}
-	p, err := goose.NewProvider("", db, s.FS, goose.WithStore(store))
-	if err != nil {
-		return fmt.Errorf("goose provider: %w", err)
-	}
 	if _, err := p.Up(ctx); err != nil {
 		return fmt.Errorf("goose up: %w", err)
 	}
@@ -244,4 +254,27 @@ func SeedRoles(ctx context.Context, url, password string) error {
 		return fmt.Errorf("seed roles: %w", err)
 	}
 	return tx.Commit()
+}
+
+// DownService rolls one service schema's chain back to version 0 (its init objects are dropped; the goose
+// table stays and records it). Run it before rolling the legacy chain below 00018 when a schema has
+// migrations past 00001_init: 00018's Down refuses while any of them is applied.
+func DownService(ctx context.Context, url, schema string) error {
+	want, err := selectSchemas([]string{schema})
+	if err != nil {
+		return err
+	}
+	if schema == "all" {
+		return fmt.Errorf("DownService takes one schema")
+	}
+	s := want[0]
+	p, db, err := schemaProvider(url, s)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	if _, err := p.DownTo(ctx, 0); err != nil {
+		return fmt.Errorf("%s: goose down: %w", s.Schema, err)
+	}
+	return nil
 }

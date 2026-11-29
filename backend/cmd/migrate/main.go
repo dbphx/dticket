@@ -2,6 +2,10 @@
 // service schemas' chains (-service=all, the default, or one schema). With -seed it then loads the
 // idempotent dev seed data, only with APP_ENV=development or test; with SVC_DB_PASSWORD also set, the seed
 // gives the svc_* roles LOGIN with that password (seed/roles-dev.sql).
+//
+// -down-service=<schema> rolls that schema's chain back to version 0 and exits (nothing is applied). Rolling
+// the legacy chain below 00018 needs it first for every schema with a migration past 00001_init: 00018's
+// Down refuses otherwise, and it also refuses while any service-schema table has a row (it never drops data).
 package main
 
 import (
@@ -18,6 +22,7 @@ import (
 func main() {
 	seed := flag.Bool("seed", false, "dev: also load migrations/seed/dev.sql (idempotent)")
 	service := flag.String("service", "all", "all, or one service schema (identity, catalog, commerce, waitingroom, ticketing, notification): legacy chain first, then that schema")
+	downService := flag.String("down-service", "", "roll one service schema's chain back to 0 and exit")
 	flag.Parse()
 	if *seed {
 		// refuse before touching the database at all
@@ -29,6 +34,14 @@ func main() {
 	url := os.Getenv("DATABASE_URL")
 	if url == "" {
 		url = "postgres://dticket:dticket@localhost:5432/dticket"
+	}
+	if *downService != "" {
+		if err := migrations.DownService(context.Background(), url, *downService); err != nil {
+			fmt.Fprintln(os.Stderr, "migrate:", err)
+			os.Exit(1)
+		}
+		fmt.Printf("schema %s rolled back to 0\n", *downService)
+		return
 	}
 	if err := migrations.UpAll(context.Background(), url, *service); err != nil {
 		fmt.Fprintln(os.Stderr, "migrate:", err)

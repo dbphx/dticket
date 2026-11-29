@@ -135,6 +135,7 @@ Trước khi bật thanh toán thật:
 ## Runbook
 
 - `ops/runbooks/waiting-room-local.md`: vận hành phòng chờ ở máy dev.
+- **Rollback schema dịch vụ (GO-API-81):** `cmd/migrate -down-service=<schema>` đưa chuỗi migration của một schema về 0. Rollback chuỗi legacy xuống dưới `00018` cần làm bước đó trước cho mọi schema đã chạy migration sau `00001_init`. `00018` Down từ chối (không đổi gì) khi bất kỳ bảng nào trong 6 schema còn dữ liệu: nó không bao giờ xoá dữ liệu. Role `dticket` có `search_path = public, commerce, …`; bảng trùng tên (`outbox`, `inbox`, `job`, `periodic_lease`, `audit_log`) nên ghi rõ schema trong psql.
 - Chưa có runbook riêng cho checkout và thanh toán. Cần viết từ [flows.md](flows.md) và bảng sự cố ở spec 07 §8.
 
 ## Reset DB dev

@@ -166,14 +166,16 @@ func TestUpAllFreshAndRepeat(t *testing.T) {
 	defer plain.Close(ctx)
 	var sp string
 	require.NoError(t, plain.QueryRow(ctx, `SHOW search_path`).Scan(&sp))
-	require.Equal(t, "commerce, catalog, identity, waitingroom, ticketing, notification, public", sp)
+	require.Equal(t, "public, commerce, catalog, identity, waitingroom, ticketing, notification", sp,
+		"public first while it holds the live outbox/job/audit_log: an unqualified name never reads an empty service copy")
 	require.NoError(t, conn.QueryRow(ctx, `SHOW search_path`).Scan(&sp))
 	require.Equal(t, "public", sp)
 }
 
-// Every svc_* role reads and writes only its own schema: SELECT on any other schema's table (public
-// included) fails with 42501, it holds no INSERT/UPDATE/DELETE there and no USAGE on another service schema,
-// except the transitional allow-list. Its own tables: full DML, but not the goose bookkeeping.
+// Every svc_* role reads and writes only its own schema: SELECT on any other schema's table or view (public
+// included) fails with 42501, it holds no INSERT/UPDATE/DELETE there, no USAGE/SELECT on another schema's
+// sequences and no USAGE on another service schema, except the transitional allow-list. Its own tables: full
+// DML, but not the goose bookkeeping; its own sequences: USAGE, SELECT.
 func TestServiceRolesIsolated(t *testing.T) {
 	ctx := context.Background()
 	base := testkit.StartPG(t)
@@ -195,11 +197,33 @@ func TestServiceRolesIsolated(t *testing.T) {
 	}
 
 	in := "('public','" + strings.Join(schemaNames(), "','") + "')"
-	rows, err := conn.Query(ctx, `SELECT schemaname || '.' || tablename FROM pg_tables WHERE schemaname IN `+in+` ORDER BY 1`)
+	// tables, partitioned tables, views and materialized views; sequences apart
+	const rels = `SELECT n.nspname || '.' || c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+	  WHERE n.nspname IN %s AND c.relkind IN (%s) ORDER BY 1`
+	rows, err := conn.Query(ctx, fmt.Sprintf(rels, in, `'r','p','v','m'`))
 	require.NoError(t, err)
 	tables, err := pgx.CollectRows(rows, pgx.RowTo[string])
 	require.NoError(t, err)
-	require.Greater(t, len(tables), 6*6, "legacy tables and the schema-local ones")
+	rows, err = conn.Query(ctx, fmt.Sprintf(rels, in, `'S'`))
+	require.NoError(t, err)
+	sequences, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	require.NoError(t, err)
+	var legacyRels int
+	require.NoError(t, conn.QueryRow(ctx, `SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+	  WHERE n.nspname = 'public' AND c.relkind IN ('r','p','v','m')`).Scan(&legacyRels))
+	initSet := []string{"audit_log", "goose_db_version", "inbox", "job", "outbox", "periodic_lease"}
+	require.Len(t, tables, legacyRels+len(initSet)*len(schemaNames()), "public plus exactly the init set per schema")
+	for _, s := range schemaNames() {
+		var got []string
+		for _, tbl := range tables {
+			if name, ok := strings.CutPrefix(tbl, s+"."); ok {
+				got = append(got, name)
+			}
+		}
+		require.Equal(t, initSet, got, "relations of %s", s)
+		require.Contains(t, sequences, s+".outbox_seq")
+		require.Contains(t, sequences, s+".job_id_seq")
+	}
 
 	for _, own := range schemaNames() {
 		role := "svc_" + own
@@ -219,6 +243,17 @@ func TestServiceRolesIsolated(t *testing.T) {
 				}
 				if !exempt {
 					require.False(t, usage, "USAGE on schema %s", other)
+				}
+			}
+
+			for _, seq := range sequences {
+				var usage, sel bool
+				require.NoError(t, conn.QueryRow(ctx, `SELECT has_sequence_privilege($1, $2, 'USAGE'), has_sequence_privilege($1, $2, 'SELECT')`,
+					role, seq).Scan(&usage, &sel))
+				if strings.HasPrefix(seq, own+".") {
+					require.True(t, usage && sel, "USAGE, SELECT on own sequence %s", seq)
+				} else {
+					require.False(t, usage || sel, "USAGE/SELECT on %s", seq)
 				}
 			}
 
@@ -303,4 +338,50 @@ func TestSchemaLocalSequences(t *testing.T) {
 		require.Contains(t, local, s+".outbox.seq -> "+s+".outbox_seq")
 		require.Contains(t, local, s+".job.id -> "+s+".job_id_seq")
 	}
+}
+
+// Rolling the legacy chain back below 00018 never drops data: with a row in any service-schema table it fails
+// and changes nothing; on an empty install it removes the schemas (init objects and goose tables included),
+// and UpAll afterwards rebuilds the same state. A later per-schema migration must be rolled back first
+// (migrations.DownService, cmd/migrate -down-service).
+func TestSchemasDown(t *testing.T) {
+	ctx := context.Background()
+	u := testkit.StartPG(t)
+	conn, err := pgx.Connect(ctx, u)
+	require.NoError(t, err)
+	defer conn.Close(ctx)
+	before := dbState(t, conn)
+	db, err := sql.Open("pgx", u)
+	require.NoError(t, err)
+	defer db.Close()
+	p, err := goose.NewProvider(goose.DialectPostgres, db, migrations.FS)
+	require.NoError(t, err)
+
+	_, err = conn.Exec(ctx, `INSERT INTO commerce.outbox (id, aggregate, key, type, payload) VALUES (gen_random_uuid(), 'order', 'o-1', 'order.paid', '{}')`)
+	require.NoError(t, err)
+	withRow := dbState(t, conn)
+	_, err = p.DownTo(ctx, 17)
+	require.Error(t, err, "a row in commerce.outbox blocks the rollback")
+	require.Contains(t, err.Error(), "commerce.outbox")
+	require.Equal(t, withRow, dbState(t, conn), "a refused rollback changes nothing")
+
+	_, err = conn.Exec(ctx, `DELETE FROM commerce.outbox`)
+	require.NoError(t, err)
+	_, err = p.DownTo(ctx, 17)
+	require.NoError(t, err, "an empty install rolls back")
+	var schemas int
+	require.NoError(t, conn.QueryRow(ctx, `SELECT count(*) FROM pg_namespace WHERE nspname IN ('`+strings.Join(schemaNames(), "','")+`')`).Scan(&schemas))
+	require.Zero(t, schemas)
+
+	require.NoError(t, migrations.UpAll(ctx, u))
+	require.Equal(t, before, dbState(t, conn), "UpAll after the rollback rebuilds the same state")
+
+	// per-schema rollback, then UpAll again
+	require.NoError(t, migrations.DownService(ctx, u, "commerce"))
+	var outbox *string
+	require.NoError(t, conn.QueryRow(ctx, `SELECT to_regclass('commerce.outbox')::text`).Scan(&outbox))
+	require.Nil(t, outbox, "commerce chain rolled back")
+	require.NoError(t, migrations.UpAll(ctx, u))
+	require.Equal(t, before, dbState(t, conn))
+	require.Error(t, migrations.DownService(ctx, u, "billing"))
 }
