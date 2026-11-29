@@ -11,7 +11,14 @@ const (
 	TopicOrder        = "dticket.commerce.order.v1"
 	TopicPayment      = "dticket.commerce.payment.v1"
 	TopicCatalogEvent = "dticket.catalog.event.v1"
+	TopicTicket       = "dticket.ticketing.ticket.v1"
 )
+
+// TicketingRoutes routes the outbox of the ticketing schema (the ticketing service, or the monolith with
+// TICKETING_MODE=inprocess).
+var TicketingRoutes = map[string]string{
+	"tickets.issued": TopicTicket,
+}
 
 // CommerceCatalogRoutes routes every outbox type the monolith (commerce + catalog) writes. "" = dropped:
 // marked published with topic NULL, never sent (hold / sold bookkeeping, and catalog.show.rescheduled,

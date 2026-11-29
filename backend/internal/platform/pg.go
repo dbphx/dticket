@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -44,4 +45,27 @@ func NewPGPool(ctx context.Context, url string, maxConns int32, connectTimeout t
 	slog.Default().Info("pg pool", "user", cfg.ConnConfig.User, "search_path", sp, "search_path_from_dsn", fromDSN,
 		"max_conns", cfg.MaxConns)
 	return pool, nil
+}
+
+// WithSearchPath returns the postgres URL raw with its search_path parameter set to searchPath (replacing
+// one already there). For a second pool of one process on another schema (the monolith's ticketing pool in
+// TICKETING_MODE=inprocess).
+func WithSearchPath(raw, searchPath string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
+		return "", fmt.Errorf("not a postgres URL")
+	}
+	q := u.Query()
+	q.Set("search_path", searchPath)
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
+// SearchPathOf is the search_path parameter of the postgres URL raw ("" when it has none or raw does not parse).
+func SearchPathOf(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return u.Query().Get("search_path")
 }

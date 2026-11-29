@@ -22,7 +22,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/redis/go-redis/v9"
+
+	eventsv1 "github.com/dticket/backend/gen/dticket/events/v1"
 
 	"github.com/dticket/backend/internal/api"
 	"github.com/dticket/backend/internal/catalog"
@@ -210,8 +213,7 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	orderWorker := orders.NewService(wpool, log)
 	orderWorker.Payments = payWorker // hold expiry step (1): query PENDING attempts first
 	orderWorker.Register(runner)     // hold.expire, inventory.sweeper, orders.cancel (show / event cancel consumer)
-	// tickets of a paid order (tickets.issue, queued by payments with PAID) and their e-mail (email.send):
-	// over SMTP when SMTP_HOST is set, else kept as LOGGED
+	// the ticket e-mail (email.send): over SMTP when SMTP_HOST is set, else kept as LOGGED
 	var sender mail.Sender = mail.LogSender{Log: log}
 	if cfg.SMTPHost != "" {
 		smtpSender, err := mail.NewSMTPSender(mail.SMTPConfig{Host: cfg.SMTPHost, Port: cfg.SMTPPort, User: cfg.SMTPUser,
@@ -224,7 +226,15 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	} else {
 		log.Warn("ticket e-mail not sent: SMTP_HOST unset, messages are kept as LOGGED")
 	}
-	tickets.NewService(wpool, log).Register(runner)
+	// ticketing (plan services-split Task 5): TICKETING_MODE=service (default) leaves it to cmd/ticketing
+	// (order.paid on Kafka); inprocess (the rollback) queues tickets.issue in the ticketing schema with PAID
+	// and runs ticketing below. Either way the legacy tickets.issue jobs of an older api are handed over.
+	ticketsInProcess := cfg.TicketingMode == "inprocess"
+	payWorker.TicketsInProcess = ticketsInProcess
+	runner.Every("tickets.adopt_legacy", 30*time.Second, func(ctx context.Context) error {
+		_, err := payments.AdoptLegacyTicketJobs(ctx, wpool, log)
+		return err
+	})
 	mail.NewService(wpool, sender, log).Register(runner)
 	// cover images (01 §1.6): media.process re-encodes uploads; without S3 settings the upload routes answer 503
 	var store media.Store
@@ -271,6 +281,42 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 		_, err := outboxrelay.Cleanup(ctx, wpool)
 		return err
 	})
+	// the ticket e-mail from tickets.issued (group notification; NOTIFICATION_MODE=kafka and inprocess alike,
+	// until the notification service takes it over): Kafka down, it waits
+	notif, err := kafkax.NewConsumer(mail.NewConsumer(wpool, log).Config(cfg.KafkaBrokers))
+	if err != nil {
+		return fmt.Errorf("notification consumer: %w", err)
+	}
+	nctx, stopNotif := context.WithCancel(context.WithoutCancel(ctx))
+	notifDone := make(chan struct{})
+	go func() { _ = notif.Run(nctx); close(notifDone) }()
+	defer func() { stopNotif(); <-notifDone }()
+	if ticketsInProcess {
+		turl, err := platform.WithSearchPath(cfg.DatabaseURL, tickets.Schema)
+		if err != nil {
+			return fmt.Errorf("DATABASE_URL: %w", err)
+		}
+		tpool, err := platform.NewPGPool(ctx, turl, 4, 0)
+		if err != nil {
+			return fmt.Errorf("postgres (ticketing): %w", err)
+		}
+		defer tpool.Close()
+		var onIssued tickets.IssuedHook
+		if cfg.NotificationMode == "inprocess" {
+			onIssued = func(ctx context.Context, tx pgx.Tx, ev *eventsv1.TicketsIssued) error {
+				return mail.ApplyIssued(ctx, tx, ev, time.Now(), log)
+			}
+		}
+		tctx, stopTicketing := context.WithCancel(context.WithoutCancel(ctx))
+		ticketingDone := make(chan struct{})
+		go func() {
+			_ = tickets.Run(tctx, tickets.RunOptions{Pool: tpool, Brokers: cfg.KafkaBrokers, Producer: producer, Log: log,
+				OnIssued: onIssued})
+			close(ticketingDone)
+		}()
+		defer func() { stopTicketing(); <-ticketingDone }()
+	}
+	log.Info("ticketing", "mode", cfg.TicketingMode, "notification", cfg.NotificationMode)
 	wctx, stopWorkers := context.WithCancel(context.WithoutCancel(ctx))
 	workersDone := make(chan struct{})
 	go func() { _ = runner.Run(wctx); close(workersDone) }()
@@ -292,6 +338,7 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 
 	paySvc := payments.NewService(pool, log, providers...)
 	paySvc.Risk = riskSvc
+	paySvc.TicketsInProcess = ticketsInProcess
 	orderSvc := orders.NewService(pool, log)
 	orderSvc.Payments = paySvc
 	admin := catalogadmin.New(catalogadmin.NewRepo(pool).WithMediaBase(cfg.MediaPublicBaseURL), staffAuth(cfg.StaffAuthMode), log).

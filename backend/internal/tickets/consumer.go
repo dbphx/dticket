@@ -1,0 +1,88 @@
+package tickets
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"strconv"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	eventsv1 "github.com/dticket/backend/gen/dticket/events/v1"
+	"github.com/dticket/backend/internal/platform/kafkax"
+)
+
+// ConsumerGroup is the consumer group (and inbox consumer) of ticketing on dticket.commerce.order.v1.
+const ConsumerGroup = "ticketing"
+
+// TopicOrder is the topic the consumer reads (key = orderId: every event of an order on one partition, in
+// commit order).
+const TopicOrder = "dticket.commerce.order.v1"
+
+// Consumer applies the order events to ticketing (plan services-split, Consumer groups "ticketing"):
+// order.paid → order_snapshot + order_state PAID + the tickets.issue job; order.refunded,
+// order.partially_refunded, order.cancelled, order.expired → order_state. One PG transaction per record
+// with the inbox row (dedupe on dt-event-id), so a redelivery changes nothing; order_state only moves
+// forward in dt-seq, so a replayed old record never undoes a later refund.
+type Consumer struct {
+	pool *pgxpool.Pool
+	log  *slog.Logger
+	now  func() time.Time
+}
+
+// NewConsumer builds the handler on pool (search_path = the ticketing schema).
+func NewConsumer(pool *pgxpool.Pool, log *slog.Logger) *Consumer {
+	if log == nil {
+		log = slog.Default()
+	}
+	return &Consumer{pool: pool, log: log, now: time.Now}
+}
+
+// Config is the kafkax consumer of the group: DLQ after MaxTries (alert P1: an order.paid in the DLQ is
+// missing tickets; replay with kafkatopics dlq-replay -group ticketing).
+func (c *Consumer) Config(brokers []string) kafkax.ConsumerConfig {
+	return kafkax.ConsumerConfig{Brokers: brokers, Group: ConsumerGroup, Topics: []string{TopicOrder}, DLQ: true,
+		Handle: c.Handle, Log: c.log}
+}
+
+// Handle applies one record (kafkax.ConsumerConfig.Handle). A payload that does not decode, or a key that is
+// not an order id, is kafkax.ErrPermanent (straight to the DLQ).
+func (c *Consumer) Handle(ctx context.Context, r kafkax.Record) error {
+	typ := r.EventType()
+	status, ok := stateOf[typ]
+	if !ok {
+		return nil // order.created, order.late_payment_refunded: nothing for ticketing
+	}
+	if _, err := uuid.Parse(r.Key); err != nil {
+		return fmt.Errorf("ticketing: %s key %q is not an order id: %w", typ, r.Key, kafkax.ErrPermanent)
+	}
+	seq, _ := strconv.ParseInt(r.Headers[kafkax.HeaderSeq], 10, 64) // absent (a record of an older relay): 0
+	var paid eventsv1.OrderPaid
+	if typ == "order.paid" {
+		if err := unmarshal.Unmarshal(r.Value, &paid); err != nil {
+			return fmt.Errorf("ticketing: decode order.paid (event %s): %v: %w", r.EventID(), err, kafkax.ErrPermanent)
+		}
+		if paid.GetSnapshot() == nil {
+			// written by an api older than the ticketing extraction: that api queued tickets.issue in its own
+			// job table, and the api's legacy adoption moves that job here with a snapshot it builds
+			c.log.Warn("ticketing: order.paid without snapshot, left to the legacy job", "orderId", r.Key, "event_id", r.EventID())
+			return nil
+		}
+		if paid.GetSnapshot().GetOrderId() != r.Key {
+			return fmt.Errorf("ticketing: order.paid snapshot of another order (event %s): %w", r.EventID(), kafkax.ErrPermanent)
+		}
+	}
+	return pgx.BeginFunc(ctx, c.pool, func(tx pgx.Tx) error {
+		fresh, err := kafkax.Inbox(ctx, tx, ConsumerGroup, r.EventID())
+		if err != nil || !fresh {
+			return err
+		}
+		if typ == "order.paid" {
+			return acceptPaid(ctx, tx, "", paid.GetSnapshot(), seq, c.now())
+		}
+		return applyState(ctx, tx, "", r.Key, status, seq)
+	})
+}

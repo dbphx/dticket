@@ -9,6 +9,7 @@ package eventsv1
 import (
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
+	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
 	reflect "reflect"
 	sync "sync"
 	unsafe "unsafe"
@@ -24,10 +25,23 @@ const (
 // TicketsIssued is tickets.issued on dticket.ticketing.ticket.v1 (key = order_id): the tickets of a paid
 // order exist.
 type TicketsIssued struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	OrderId       string                 `protobuf:"bytes,1,opt,name=order_id,json=orderId,proto3" json:"order_id,omitempty"`
-	CustomerId    string                 `protobuf:"bytes,2,opt,name=customer_id,json=customerId,proto3" json:"customer_id,omitempty"`
-	TicketIds     []string               `protobuf:"bytes,3,rep,name=ticket_ids,json=ticketIds,proto3" json:"ticket_ids,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	OrderId    string                 `protobuf:"bytes,1,opt,name=order_id,json=orderId,proto3" json:"order_id,omitempty"`
+	CustomerId string                 `protobuf:"bytes,2,opt,name=customer_id,json=customerId,proto3" json:"customer_id,omitempty"`
+	TicketIds  []string               `protobuf:"bytes,3,rep,name=ticket_ids,json=ticketIds,proto3" json:"ticket_ids,omitempty"`
+	EventId    string                 `protobuf:"bytes,4,opt,name=event_id,json=eventId,proto3" json:"event_id,omitempty"`
+	ShowId     string                 `protobuf:"bytes,5,opt,name=show_id,json=showId,proto3" json:"show_id,omitempty"`
+	// buyer_email is the address the tickets go to, as the order holds it ("" = no e-mail).
+	BuyerEmail string `protobuf:"bytes,6,opt,name=buyer_email,json=buyerEmail,proto3" json:"buyer_email,omitempty"`
+	// Render data of the ticket e-mail (from the order.paid snapshot).
+	OrderCode     string                 `protobuf:"bytes,7,opt,name=order_code,json=orderCode,proto3" json:"order_code,omitempty"`
+	EventTitle    string                 `protobuf:"bytes,8,opt,name=event_title,json=eventTitle,proto3" json:"event_title,omitempty"`
+	ShowName      string                 `protobuf:"bytes,9,opt,name=show_name,json=showName,proto3" json:"show_name,omitempty"`
+	ShowStartsAt  *timestamppb.Timestamp `protobuf:"bytes,10,opt,name=show_starts_at,json=showStartsAt,proto3" json:"show_starts_at,omitempty"`
+	VenueName     string                 `protobuf:"bytes,11,opt,name=venue_name,json=venueName,proto3" json:"venue_name,omitempty"`
+	VenueAddress  string                 `protobuf:"bytes,12,opt,name=venue_address,json=venueAddress,proto3" json:"venue_address,omitempty"`
+	Total         int64                  `protobuf:"varint,13,opt,name=total,proto3" json:"total,omitempty"`
+	Tickets       []*IssuedTicket        `protobuf:"bytes,14,rep,name=tickets,proto3" json:"tickets,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -83,17 +97,203 @@ func (x *TicketsIssued) GetTicketIds() []string {
 	return nil
 }
 
+func (x *TicketsIssued) GetEventId() string {
+	if x != nil {
+		return x.EventId
+	}
+	return ""
+}
+
+func (x *TicketsIssued) GetShowId() string {
+	if x != nil {
+		return x.ShowId
+	}
+	return ""
+}
+
+func (x *TicketsIssued) GetBuyerEmail() string {
+	if x != nil {
+		return x.BuyerEmail
+	}
+	return ""
+}
+
+func (x *TicketsIssued) GetOrderCode() string {
+	if x != nil {
+		return x.OrderCode
+	}
+	return ""
+}
+
+func (x *TicketsIssued) GetEventTitle() string {
+	if x != nil {
+		return x.EventTitle
+	}
+	return ""
+}
+
+func (x *TicketsIssued) GetShowName() string {
+	if x != nil {
+		return x.ShowName
+	}
+	return ""
+}
+
+func (x *TicketsIssued) GetShowStartsAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.ShowStartsAt
+	}
+	return nil
+}
+
+func (x *TicketsIssued) GetVenueName() string {
+	if x != nil {
+		return x.VenueName
+	}
+	return ""
+}
+
+func (x *TicketsIssued) GetVenueAddress() string {
+	if x != nil {
+		return x.VenueAddress
+	}
+	return ""
+}
+
+func (x *TicketsIssued) GetTotal() int64 {
+	if x != nil {
+		return x.Total
+	}
+	return 0
+}
+
+func (x *TicketsIssued) GetTickets() []*IssuedTicket {
+	if x != nil {
+		return x.Tickets
+	}
+	return nil
+}
+
+// IssuedTicket is one ticket of TicketsIssued.
+type IssuedTicket struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	TicketId       string                 `protobuf:"bytes,1,opt,name=ticket_id,json=ticketId,proto3" json:"ticket_id,omitempty"`
+	OrderItemId    string                 `protobuf:"bytes,2,opt,name=order_item_id,json=orderItemId,proto3" json:"order_item_id,omitempty"`
+	Code           string                 `protobuf:"bytes,3,opt,name=code,proto3" json:"code,omitempty"`
+	TicketTypeName string                 `protobuf:"bytes,4,opt,name=ticket_type_name,json=ticketTypeName,proto3" json:"ticket_type_name,omitempty"`
+	SeatLabel      string                 `protobuf:"bytes,5,opt,name=seat_label,json=seatLabel,proto3" json:"seat_label,omitempty"`
+	ZoneCode       string                 `protobuf:"bytes,6,opt,name=zone_code,json=zoneCode,proto3" json:"zone_code,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *IssuedTicket) Reset() {
+	*x = IssuedTicket{}
+	mi := &file_dticket_events_v1_ticketing_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *IssuedTicket) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*IssuedTicket) ProtoMessage() {}
+
+func (x *IssuedTicket) ProtoReflect() protoreflect.Message {
+	mi := &file_dticket_events_v1_ticketing_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use IssuedTicket.ProtoReflect.Descriptor instead.
+func (*IssuedTicket) Descriptor() ([]byte, []int) {
+	return file_dticket_events_v1_ticketing_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *IssuedTicket) GetTicketId() string {
+	if x != nil {
+		return x.TicketId
+	}
+	return ""
+}
+
+func (x *IssuedTicket) GetOrderItemId() string {
+	if x != nil {
+		return x.OrderItemId
+	}
+	return ""
+}
+
+func (x *IssuedTicket) GetCode() string {
+	if x != nil {
+		return x.Code
+	}
+	return ""
+}
+
+func (x *IssuedTicket) GetTicketTypeName() string {
+	if x != nil {
+		return x.TicketTypeName
+	}
+	return ""
+}
+
+func (x *IssuedTicket) GetSeatLabel() string {
+	if x != nil {
+		return x.SeatLabel
+	}
+	return ""
+}
+
+func (x *IssuedTicket) GetZoneCode() string {
+	if x != nil {
+		return x.ZoneCode
+	}
+	return ""
+}
+
 var File_dticket_events_v1_ticketing_proto protoreflect.FileDescriptor
 
 const file_dticket_events_v1_ticketing_proto_rawDesc = "" +
 	"\n" +
-	"!dticket/events/v1/ticketing.proto\x12\x11dticket.events.v1\"j\n" +
+	"!dticket/events/v1/ticketing.proto\x12\x11dticket.events.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xf3\x03\n" +
 	"\rTicketsIssued\x12\x19\n" +
 	"\border_id\x18\x01 \x01(\tR\aorderId\x12\x1f\n" +
 	"\vcustomer_id\x18\x02 \x01(\tR\n" +
 	"customerId\x12\x1d\n" +
 	"\n" +
-	"ticket_ids\x18\x03 \x03(\tR\tticketIdsB;Z9github.com/dticket/backend/gen/dticket/events/v1;eventsv1b\x06proto3"
+	"ticket_ids\x18\x03 \x03(\tR\tticketIds\x12\x19\n" +
+	"\bevent_id\x18\x04 \x01(\tR\aeventId\x12\x17\n" +
+	"\ashow_id\x18\x05 \x01(\tR\x06showId\x12\x1f\n" +
+	"\vbuyer_email\x18\x06 \x01(\tR\n" +
+	"buyerEmail\x12\x1d\n" +
+	"\n" +
+	"order_code\x18\a \x01(\tR\torderCode\x12\x1f\n" +
+	"\vevent_title\x18\b \x01(\tR\n" +
+	"eventTitle\x12\x1b\n" +
+	"\tshow_name\x18\t \x01(\tR\bshowName\x12@\n" +
+	"\x0eshow_starts_at\x18\n" +
+	" \x01(\v2\x1a.google.protobuf.TimestampR\fshowStartsAt\x12\x1d\n" +
+	"\n" +
+	"venue_name\x18\v \x01(\tR\tvenueName\x12#\n" +
+	"\rvenue_address\x18\f \x01(\tR\fvenueAddress\x12\x14\n" +
+	"\x05total\x18\r \x01(\x03R\x05total\x129\n" +
+	"\atickets\x18\x0e \x03(\v2\x1f.dticket.events.v1.IssuedTicketR\atickets\"\xc9\x01\n" +
+	"\fIssuedTicket\x12\x1b\n" +
+	"\tticket_id\x18\x01 \x01(\tR\bticketId\x12\"\n" +
+	"\rorder_item_id\x18\x02 \x01(\tR\vorderItemId\x12\x12\n" +
+	"\x04code\x18\x03 \x01(\tR\x04code\x12(\n" +
+	"\x10ticket_type_name\x18\x04 \x01(\tR\x0eticketTypeName\x12\x1d\n" +
+	"\n" +
+	"seat_label\x18\x05 \x01(\tR\tseatLabel\x12\x1b\n" +
+	"\tzone_code\x18\x06 \x01(\tR\bzoneCodeB;Z9github.com/dticket/backend/gen/dticket/events/v1;eventsv1b\x06proto3"
 
 var (
 	file_dticket_events_v1_ticketing_proto_rawDescOnce sync.Once
@@ -107,16 +307,20 @@ func file_dticket_events_v1_ticketing_proto_rawDescGZIP() []byte {
 	return file_dticket_events_v1_ticketing_proto_rawDescData
 }
 
-var file_dticket_events_v1_ticketing_proto_msgTypes = make([]protoimpl.MessageInfo, 1)
+var file_dticket_events_v1_ticketing_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
 var file_dticket_events_v1_ticketing_proto_goTypes = []any{
-	(*TicketsIssued)(nil), // 0: dticket.events.v1.TicketsIssued
+	(*TicketsIssued)(nil),         // 0: dticket.events.v1.TicketsIssued
+	(*IssuedTicket)(nil),          // 1: dticket.events.v1.IssuedTicket
+	(*timestamppb.Timestamp)(nil), // 2: google.protobuf.Timestamp
 }
 var file_dticket_events_v1_ticketing_proto_depIdxs = []int32{
-	0, // [0:0] is the sub-list for method output_type
-	0, // [0:0] is the sub-list for method input_type
-	0, // [0:0] is the sub-list for extension type_name
-	0, // [0:0] is the sub-list for extension extendee
-	0, // [0:0] is the sub-list for field type_name
+	2, // 0: dticket.events.v1.TicketsIssued.show_starts_at:type_name -> google.protobuf.Timestamp
+	1, // 1: dticket.events.v1.TicketsIssued.tickets:type_name -> dticket.events.v1.IssuedTicket
+	2, // [2:2] is the sub-list for method output_type
+	2, // [2:2] is the sub-list for method input_type
+	2, // [2:2] is the sub-list for extension type_name
+	2, // [2:2] is the sub-list for extension extendee
+	0, // [0:2] is the sub-list for field type_name
 }
 
 func init() { file_dticket_events_v1_ticketing_proto_init() }
@@ -130,7 +334,7 @@ func file_dticket_events_v1_ticketing_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_dticket_events_v1_ticketing_proto_rawDesc), len(file_dticket_events_v1_ticketing_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   1,
+			NumMessages:   2,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

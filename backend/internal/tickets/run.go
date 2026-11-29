@@ -1,0 +1,64 @@
+package tickets
+
+import (
+	"context"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/dticket/backend/internal/jobs"
+	"github.com/dticket/backend/internal/platform/kafkax"
+	"github.com/dticket/backend/internal/platform/outboxrelay"
+)
+
+// RunOptions configures Run.
+type RunOptions struct {
+	// Pool reaches the ticketing schema through its search_path (svc_ticketing in cmd/ticketing; the owner
+	// with search_path=ticketing in cmd/api's TICKETING_MODE=inprocess).
+	Pool     *pgxpool.Pool
+	Brokers  []string
+	Producer *kafkax.Producer // the relay's (ticketing.outbox → dticket.ticketing.ticket.v1)
+	Log      *slog.Logger
+	// OnIssued: Service.OnIssued.
+	OnIssued IssuedHook
+	// PollInterval of the job runner (0 = the runner's default).
+	PollInterval time.Duration
+	// RelayHolder names the relay in its lease row ("" = host-pid-random).
+	RelayHolder string
+}
+
+// Run is ticketing: the order consumer (group ticketing), the tickets.issue job runner, the relay of the
+// ticketing outbox and its hourly cleanup. It returns when ctx is done and all of them have stopped. Kafka
+// down: the consumer waits, jobs already queued are issued, tickets.issued rows wait in the outbox.
+func Run(ctx context.Context, o RunOptions) error {
+	if o.Log == nil {
+		o.Log = slog.Default()
+	}
+	cons, err := kafkax.NewConsumer(NewConsumer(o.Pool, o.Log).Config(o.Brokers))
+	if err != nil {
+		return err
+	}
+	runner := jobs.NewRunner(o.Pool, o.Log)
+	if o.PollInterval > 0 {
+		runner.PollInterval = o.PollInterval
+	}
+	svc := NewService(o.Pool, o.Log)
+	svc.OnIssued = o.OnIssued
+	svc.Register(runner)
+	runner.Every("outbox.cleanup", time.Hour, func(ctx context.Context) error {
+		_, err := outboxrelay.Cleanup(ctx, o.Pool)
+		return err
+	})
+	relay := outboxrelay.New(outboxrelay.Options{Pool: o.Pool, Producer: o.Producer, Routes: outboxrelay.TicketingRoutes,
+		Schema: Schema, Holder: o.RelayHolder, Log: o.Log})
+	var wg sync.WaitGroup
+	for _, f := range []func(context.Context) error{cons.Run, runner.Run, relay.Run} {
+		wg.Add(1)
+		go func() { defer wg.Done(); _ = f(ctx) }()
+	}
+	o.Log.Info("ticketing running", "group", ConsumerGroup, "topic", TopicOrder)
+	wg.Wait()
+	return nil
+}

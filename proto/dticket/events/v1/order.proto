@@ -34,6 +34,7 @@ message OrderPaid {
   // snapshot is what ticketing needs to issue the tickets without reading commerce tables (filled from the
   // ticketing extraction on; absent before).
   OrderSnapshot snapshot = 8;
+  string event_id = 9;
 }
 
 // OrderSnapshot is the paid order as ticketing sees it.
@@ -47,6 +48,17 @@ message OrderSnapshot {
   string buyer_name = 7;
   repeated OrderSnapshotItem items = 8;
   google.protobuf.Timestamp paid_at = 9;
+  // Display data of the ticket e-mail, read with the order in the tx that makes it PAID.
+  string event_title = 10;
+  // show_name is the show's optional name ("" when it has none).
+  string show_name = 11;
+  google.protobuf.Timestamp show_starts_at = 12;
+  string venue_name = 13;
+  // venue_address is the venue's address line as the e-mail shows it (today the province name: a venue has
+  // no street address yet).
+  string venue_address = 14;
+  // total is the order total after the payment fee (whole VND).
+  int64 total = 15;
 }
 
 // OrderSnapshotItem is one order_item (one ticket).
@@ -57,6 +69,8 @@ message OrderSnapshotItem {
   string show_seat_id = 4;
   string seat_label = 5;
   int64 unit_price = 6;
+  // zone_code is the ticket type's zone ("" for plain GA and seated types).
+  string zone_code = 7;
 }
 
 // OrderCancelled is order.cancelled: a PENDING_PAYMENT order was cancelled (customer, payment failures, sale

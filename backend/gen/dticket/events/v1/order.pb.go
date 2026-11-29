@@ -115,6 +115,7 @@ type OrderPaid struct {
 	// snapshot is what ticketing needs to issue the tickets without reading commerce tables (filled from the
 	// ticketing extraction on; absent before).
 	Snapshot      *OrderSnapshot `protobuf:"bytes,8,opt,name=snapshot,proto3" json:"snapshot,omitempty"`
+	EventId       string         `protobuf:"bytes,9,opt,name=event_id,json=eventId,proto3" json:"event_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -205,18 +206,36 @@ func (x *OrderPaid) GetSnapshot() *OrderSnapshot {
 	return nil
 }
 
+func (x *OrderPaid) GetEventId() string {
+	if x != nil {
+		return x.EventId
+	}
+	return ""
+}
+
 // OrderSnapshot is the paid order as ticketing sees it.
 type OrderSnapshot struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	OrderId       string                 `protobuf:"bytes,1,opt,name=order_id,json=orderId,proto3" json:"order_id,omitempty"`
-	OrderCode     string                 `protobuf:"bytes,2,opt,name=order_code,json=orderCode,proto3" json:"order_code,omitempty"`
-	CustomerId    string                 `protobuf:"bytes,3,opt,name=customer_id,json=customerId,proto3" json:"customer_id,omitempty"`
-	EventId       string                 `protobuf:"bytes,4,opt,name=event_id,json=eventId,proto3" json:"event_id,omitempty"`
-	ShowId        string                 `protobuf:"bytes,5,opt,name=show_id,json=showId,proto3" json:"show_id,omitempty"`
-	BuyerEmail    string                 `protobuf:"bytes,6,opt,name=buyer_email,json=buyerEmail,proto3" json:"buyer_email,omitempty"`
-	BuyerName     string                 `protobuf:"bytes,7,opt,name=buyer_name,json=buyerName,proto3" json:"buyer_name,omitempty"`
-	Items         []*OrderSnapshotItem   `protobuf:"bytes,8,rep,name=items,proto3" json:"items,omitempty"`
-	PaidAt        *timestamppb.Timestamp `protobuf:"bytes,9,opt,name=paid_at,json=paidAt,proto3" json:"paid_at,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	OrderId    string                 `protobuf:"bytes,1,opt,name=order_id,json=orderId,proto3" json:"order_id,omitempty"`
+	OrderCode  string                 `protobuf:"bytes,2,opt,name=order_code,json=orderCode,proto3" json:"order_code,omitempty"`
+	CustomerId string                 `protobuf:"bytes,3,opt,name=customer_id,json=customerId,proto3" json:"customer_id,omitempty"`
+	EventId    string                 `protobuf:"bytes,4,opt,name=event_id,json=eventId,proto3" json:"event_id,omitempty"`
+	ShowId     string                 `protobuf:"bytes,5,opt,name=show_id,json=showId,proto3" json:"show_id,omitempty"`
+	BuyerEmail string                 `protobuf:"bytes,6,opt,name=buyer_email,json=buyerEmail,proto3" json:"buyer_email,omitempty"`
+	BuyerName  string                 `protobuf:"bytes,7,opt,name=buyer_name,json=buyerName,proto3" json:"buyer_name,omitempty"`
+	Items      []*OrderSnapshotItem   `protobuf:"bytes,8,rep,name=items,proto3" json:"items,omitempty"`
+	PaidAt     *timestamppb.Timestamp `protobuf:"bytes,9,opt,name=paid_at,json=paidAt,proto3" json:"paid_at,omitempty"`
+	// Display data of the ticket e-mail, read with the order in the tx that makes it PAID.
+	EventTitle string `protobuf:"bytes,10,opt,name=event_title,json=eventTitle,proto3" json:"event_title,omitempty"`
+	// show_name is the show's optional name ("" when it has none).
+	ShowName     string                 `protobuf:"bytes,11,opt,name=show_name,json=showName,proto3" json:"show_name,omitempty"`
+	ShowStartsAt *timestamppb.Timestamp `protobuf:"bytes,12,opt,name=show_starts_at,json=showStartsAt,proto3" json:"show_starts_at,omitempty"`
+	VenueName    string                 `protobuf:"bytes,13,opt,name=venue_name,json=venueName,proto3" json:"venue_name,omitempty"`
+	// venue_address is the venue's address line as the e-mail shows it (today the province name: a venue has
+	// no street address yet).
+	VenueAddress string `protobuf:"bytes,14,opt,name=venue_address,json=venueAddress,proto3" json:"venue_address,omitempty"`
+	// total is the order total after the payment fee (whole VND).
+	Total         int64 `protobuf:"varint,15,opt,name=total,proto3" json:"total,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -314,6 +333,48 @@ func (x *OrderSnapshot) GetPaidAt() *timestamppb.Timestamp {
 	return nil
 }
 
+func (x *OrderSnapshot) GetEventTitle() string {
+	if x != nil {
+		return x.EventTitle
+	}
+	return ""
+}
+
+func (x *OrderSnapshot) GetShowName() string {
+	if x != nil {
+		return x.ShowName
+	}
+	return ""
+}
+
+func (x *OrderSnapshot) GetShowStartsAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.ShowStartsAt
+	}
+	return nil
+}
+
+func (x *OrderSnapshot) GetVenueName() string {
+	if x != nil {
+		return x.VenueName
+	}
+	return ""
+}
+
+func (x *OrderSnapshot) GetVenueAddress() string {
+	if x != nil {
+		return x.VenueAddress
+	}
+	return ""
+}
+
+func (x *OrderSnapshot) GetTotal() int64 {
+	if x != nil {
+		return x.Total
+	}
+	return 0
+}
+
 // OrderSnapshotItem is one order_item (one ticket).
 type OrderSnapshotItem struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
@@ -323,8 +384,10 @@ type OrderSnapshotItem struct {
 	ShowSeatId     string                 `protobuf:"bytes,4,opt,name=show_seat_id,json=showSeatId,proto3" json:"show_seat_id,omitempty"`
 	SeatLabel      string                 `protobuf:"bytes,5,opt,name=seat_label,json=seatLabel,proto3" json:"seat_label,omitempty"`
 	UnitPrice      int64                  `protobuf:"varint,6,opt,name=unit_price,json=unitPrice,proto3" json:"unit_price,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// zone_code is the ticket type's zone ("" for plain GA and seated types).
+	ZoneCode      string `protobuf:"bytes,7,opt,name=zone_code,json=zoneCode,proto3" json:"zone_code,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *OrderSnapshotItem) Reset() {
@@ -397,6 +460,13 @@ func (x *OrderSnapshotItem) GetUnitPrice() int64 {
 		return x.UnitPrice
 	}
 	return 0
+}
+
+func (x *OrderSnapshotItem) GetZoneCode() string {
+	if x != nil {
+		return x.ZoneCode
+	}
+	return ""
 }
 
 // OrderCancelled is order.cancelled: a PENDING_PAYMENT order was cancelled (customer, payment failures, sale
@@ -645,7 +715,7 @@ const file_dticket_events_v1_order_proto_rawDesc = "" +
 	"customerId\x12\x17\n" +
 	"\ashow_id\x18\x03 \x01(\tR\x06showId\x12\x18\n" +
 	"\achannel\x18\x04 \x01(\tR\achannel\x12\x14\n" +
-	"\x05total\x18\x05 \x01(\x03R\x05total\"\x95\x02\n" +
+	"\x05total\x18\x05 \x01(\x03R\x05total\"\xb0\x02\n" +
 	"\tOrderPaid\x12\x19\n" +
 	"\border_id\x18\x01 \x01(\tR\aorderId\x12\x1f\n" +
 	"\vcustomer_id\x18\x02 \x01(\tR\n" +
@@ -655,7 +725,8 @@ const file_dticket_events_v1_order_proto_rawDesc = "" +
 	"\x05total\x18\x05 \x01(\x03R\x05total\x12&\n" +
 	"\x0fpaid_attempt_id\x18\x06 \x01(\tR\rpaidAttemptId\x12\x12\n" +
 	"\x04late\x18\a \x01(\bR\x04late\x12<\n" +
-	"\bsnapshot\x18\b \x01(\v2 .dticket.events.v1.OrderSnapshotR\bsnapshot\"\xcf\x02\n" +
+	"\bsnapshot\x18\b \x01(\v2 .dticket.events.v1.OrderSnapshotR\bsnapshot\x12\x19\n" +
+	"\bevent_id\x18\t \x01(\tR\aeventId\"\xa9\x04\n" +
 	"\rOrderSnapshot\x12\x19\n" +
 	"\border_id\x18\x01 \x01(\tR\aorderId\x12\x1d\n" +
 	"\n" +
@@ -669,7 +740,16 @@ const file_dticket_events_v1_order_proto_rawDesc = "" +
 	"\n" +
 	"buyer_name\x18\a \x01(\tR\tbuyerName\x12:\n" +
 	"\x05items\x18\b \x03(\v2$.dticket.events.v1.OrderSnapshotItemR\x05items\x123\n" +
-	"\apaid_at\x18\t \x01(\v2\x1a.google.protobuf.TimestampR\x06paidAt\"\xe7\x01\n" +
+	"\apaid_at\x18\t \x01(\v2\x1a.google.protobuf.TimestampR\x06paidAt\x12\x1f\n" +
+	"\vevent_title\x18\n" +
+	" \x01(\tR\n" +
+	"eventTitle\x12\x1b\n" +
+	"\tshow_name\x18\v \x01(\tR\bshowName\x12@\n" +
+	"\x0eshow_starts_at\x18\f \x01(\v2\x1a.google.protobuf.TimestampR\fshowStartsAt\x12\x1d\n" +
+	"\n" +
+	"venue_name\x18\r \x01(\tR\tvenueName\x12#\n" +
+	"\rvenue_address\x18\x0e \x01(\tR\fvenueAddress\x12\x14\n" +
+	"\x05total\x18\x0f \x01(\x03R\x05total\"\x84\x02\n" +
 	"\x11OrderSnapshotItem\x12\"\n" +
 	"\rorder_item_id\x18\x01 \x01(\tR\vorderItemId\x12$\n" +
 	"\x0eticket_type_id\x18\x02 \x01(\tR\fticketTypeId\x12(\n" +
@@ -679,7 +759,8 @@ const file_dticket_events_v1_order_proto_rawDesc = "" +
 	"\n" +
 	"seat_label\x18\x05 \x01(\tR\tseatLabel\x12\x1d\n" +
 	"\n" +
-	"unit_price\x18\x06 \x01(\x03R\tunitPrice\"}\n" +
+	"unit_price\x18\x06 \x01(\x03R\tunitPrice\x12\x1b\n" +
+	"\tzone_code\x18\a \x01(\tR\bzoneCode\"}\n" +
 	"\x0eOrderCancelled\x12\x19\n" +
 	"\border_id\x18\x01 \x01(\tR\aorderId\x12\x1f\n" +
 	"\vcustomer_id\x18\x02 \x01(\tR\n" +
@@ -730,11 +811,12 @@ var file_dticket_events_v1_order_proto_depIdxs = []int32{
 	2, // 0: dticket.events.v1.OrderPaid.snapshot:type_name -> dticket.events.v1.OrderSnapshot
 	3, // 1: dticket.events.v1.OrderSnapshot.items:type_name -> dticket.events.v1.OrderSnapshotItem
 	7, // 2: dticket.events.v1.OrderSnapshot.paid_at:type_name -> google.protobuf.Timestamp
-	3, // [3:3] is the sub-list for method output_type
-	3, // [3:3] is the sub-list for method input_type
-	3, // [3:3] is the sub-list for extension type_name
-	3, // [3:3] is the sub-list for extension extendee
-	0, // [0:3] is the sub-list for field type_name
+	7, // 3: dticket.events.v1.OrderSnapshot.show_starts_at:type_name -> google.protobuf.Timestamp
+	4, // [4:4] is the sub-list for method output_type
+	4, // [4:4] is the sub-list for method input_type
+	4, // [4:4] is the sub-list for extension type_name
+	4, // [4:4] is the sub-list for extension extendee
+	0, // [0:4] is the sub-list for field type_name
 }
 
 func init() { file_dticket_events_v1_order_proto_init() }

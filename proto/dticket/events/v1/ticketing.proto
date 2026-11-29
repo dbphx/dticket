@@ -2,6 +2,8 @@ syntax = "proto3";
 
 package dticket.events.v1;
 
+import "google/protobuf/timestamp.proto";
+
 option go_package = "github.com/dticket/backend/gen/dticket/events/v1;eventsv1";
 
 // TicketsIssued is tickets.issued on dticket.ticketing.ticket.v1 (key = order_id): the tickets of a paid
@@ -10,4 +12,27 @@ message TicketsIssued {
   string order_id = 1;
   string customer_id = 2;
   repeated string ticket_ids = 3;
+  string event_id = 4;
+  string show_id = 5;
+  // buyer_email is the address the tickets go to, as the order holds it ("" = no e-mail).
+  string buyer_email = 6;
+  // Render data of the ticket e-mail (from the order.paid snapshot).
+  string order_code = 7;
+  string event_title = 8;
+  string show_name = 9;
+  google.protobuf.Timestamp show_starts_at = 10;
+  string venue_name = 11;
+  string venue_address = 12;
+  int64 total = 13;
+  repeated IssuedTicket tickets = 14;
+}
+
+// IssuedTicket is one ticket of TicketsIssued.
+message IssuedTicket {
+  string ticket_id = 1;
+  string order_item_id = 2;
+  string code = 3;
+  string ticket_type_name = 4;
+  string seat_label = 5;
+  string zone_code = 6;
 }

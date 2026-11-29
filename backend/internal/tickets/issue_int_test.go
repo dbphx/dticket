@@ -10,13 +10,19 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	eventsv1 "github.com/dticket/backend/gen/dticket/events/v1"
 
 	"github.com/dticket/backend/internal/jobs"
 	"github.com/dticket/backend/internal/mail"
@@ -28,31 +34,40 @@ import (
 var bg = context.Background()
 
 type env struct {
-	pool *pgxpool.Pool
-	log  *slog.Logger
-	svc  *tickets.Service
+	pool  *pgxpool.Pool // the owner, search_path public: orders, email_message, the email.send job
+	tpool *pgxpool.Pool // the owner, search_path ticketing: tickets.issue (the monolith's TICKETING_MODE=inprocess)
+	log   *slog.Logger
+	svc   *tickets.Service
 }
 
 func startEnv(t *testing.T) *env {
 	t.Helper()
-	pool, err := platform.NewPGPool(bg, testkit.StartPG(t), 10, 5*time.Second)
+	url := testkit.StartPG(t)
+	pool, err := platform.NewPGPool(bg, url, 10, 5*time.Second)
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
+	turl, err := platform.WithSearchPath(url, tickets.Schema)
+	require.NoError(t, err)
+	tpool, err := platform.NewPGPool(bg, turl, 10, 5*time.Second)
+	require.NoError(t, err)
+	t.Cleanup(tpool.Close)
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
-	return &env{pool: pool, log: log, svc: tickets.NewService(pool, log)}
+	return &env{pool: pool, tpool: tpool, log: log, svc: tickets.NewService(tpool, log)}
 }
 
 var seq atomic.Int64
 
 // paidOrder creates an event "<title>" at venue "Nhà hát Lớn" (79), a show, three ticket types (seated, zone,
 // plain GA) and an order of status with one seated item (A-1), one zone item and two GA units; total 1 500 000.
+// Ticketing gets it as payments hands it over in TICKETING_MODE=inprocess (AcceptInProcess: snapshot, state
+// PAID, the tickets.issue job); a status other than PAID is then set on order_state.
 func (e *env) paidOrder(t *testing.T, title, status string, email *string) (orderID string, items int) {
 	t.Helper()
 	n := seq.Add(1)
 	tx, err := e.pool.Begin(bg)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback(bg) }()
-	var cat, venue, ev, show, seated, zone, ga, cust string
+	var cat, venue, ev, show, seated, zone, ga, cust, code string
 	q := func(dst *string, sql string, args ...any) {
 		t.Helper()
 		require.NoError(t, tx.QueryRow(bg, sql, args...).Scan(dst), sql)
@@ -73,18 +88,37 @@ func (e *env) paidOrder(t *testing.T, title, status string, email *string) (orde
 	tt(&zone, 2, "ZONE", "Khu đứng VIP", "GA", &vip)
 	tt(&ga, 3, "GA", "Vé thường", "GA", nil)
 	q(&cust, `INSERT INTO customer (email) VALUES ($1) RETURNING id::text`, fmt.Sprintf("c%d@test.local", n))
+	code = fmt.Sprintf("DT2611%08d", n)
 	q(&orderID, `INSERT INTO orders (code, customer_id, event_id, show_id, status, subtotal_amount, total_amount, pricing_snapshot,
         buyer_email, paid_at) VALUES ($1, $2, $3, $4, $5, 1500000, 1500000, '{}', $6, now()) RETURNING id::text`,
-		fmt.Sprintf("DT2611%08d", n), cust, ev, show, status, email)
+		code, cust, ev, show, status, email)
+	snap := &eventsv1.OrderSnapshot{OrderId: orderID, OrderCode: code, CustomerId: cust, EventId: ev, ShowId: show,
+		EventTitle: title, VenueName: "Nhà hát Lớn", VenueAddress: "TP. Hồ Chí Minh", Total: 1500000,
+		ShowStartsAt: timestamppb.New(time.Date(2026, 12, 28, 13, 0, 0, 0, time.UTC))}
+	if email != nil {
+		snap.BuyerEmail = *email
+	}
 	seat := "A-1"
 	for _, it := range []struct {
-		tt   string
-		seat *string
-	}{{seated, &seat}, {zone, nil}, {ga, nil}, {ga, nil}} {
-		_, err := tx.Exec(bg, `INSERT INTO order_item (order_id, ticket_type_id, seat_label, unit_price) VALUES ($1, $2, $3, 375000)`,
+		tt, name, zone string
+		seat           *string
+	}{{seated, "Ghế ngồi", "", &seat}, {zone, "Khu đứng VIP", vip, nil}, {ga, "Vé thường", "", nil}, {ga, "Vé thường", "", nil}} {
+		var id string
+		q(&id, `INSERT INTO order_item (order_id, ticket_type_id, seat_label, unit_price) VALUES ($1, $2, $3, 375000) RETURNING id::text`,
 			orderID, it.tt, it.seat)
-		require.NoError(t, err)
+		si := &eventsv1.OrderSnapshotItem{OrderItemId: id, TicketTypeId: it.tt, TicketTypeName: it.name, ZoneCode: it.zone, UnitPrice: 375000}
+		if it.seat != nil {
+			si.SeatLabel = *it.seat
+		}
+		snap.Items = append(snap.Items, si)
 		items++
+	}
+	b, err := protojson.Marshal(snap)
+	require.NoError(t, err)
+	require.NoError(t, tickets.AcceptInProcess(bg, tx, b, n, time.Now()))
+	if status != "PAID" {
+		_, err := tx.Exec(bg, `UPDATE ticketing.order_state SET status = $2 WHERE order_id = $1`, orderID, status)
+		require.NoError(t, err)
 	}
 	require.NoError(t, tx.Commit(bg))
 	return orderID, items
@@ -103,7 +137,7 @@ func (e *env) count(t *testing.T, sql string, args ...any) int {
 
 func (e *env) codes(t *testing.T, orderID string) []string {
 	t.Helper()
-	rows, err := e.pool.Query(bg, `SELECT code FROM ticket WHERE order_id = $1 ORDER BY code`, orderID)
+	rows, err := e.pool.Query(bg, `SELECT code FROM ticketing.ticket WHERE order_id = $1 ORDER BY code`, orderID)
 	require.NoError(t, err)
 	defer rows.Close()
 	var out []string
@@ -113,6 +147,21 @@ func (e *env) codes(t *testing.T, orderID string) []string {
 		out = append(out, c)
 	}
 	return out
+}
+
+// mail delivers the order's tickets.issued outbox rows to the notification effect (mail.ApplyIssued in its
+// own tx, as the notification consumer does).
+func (e *env) mail(t *testing.T, orderID string) {
+	t.Helper()
+	rows, err := e.pool.Query(bg, `SELECT payload::text FROM ticketing.outbox WHERE type = 'tickets.issued' AND key = $1`, orderID)
+	require.NoError(t, err)
+	vals, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	require.NoError(t, err)
+	for _, v := range vals {
+		var ev eventsv1.TicketsIssued
+		require.NoError(t, protojson.Unmarshal([]byte(v), &ev))
+		require.NoError(t, pgx.BeginFunc(bg, e.pool, func(tx pgx.Tx) error { return mail.ApplyIssued(bg, tx, &ev, time.Now(), e.log) }))
+	}
 }
 
 func (e *env) messageOf(t *testing.T, orderID string) (id string) {
@@ -132,12 +181,14 @@ func TestIssue(t *testing.T) {
 	e := startEnv(t)
 	email := "buyer@example.com"
 
-	t.Run("paid order: a ticket per item and one queued e-mail; LOGGED without SMTP; a re-run adds nothing", func(t *testing.T) {
+	t.Run("paid order: a ticket per item, one tickets.issued, one queued e-mail; LOGGED without SMTP; a re-run adds nothing", func(t *testing.T) {
 		o, items := e.paidOrder(t, "Đêm nhạc Trịnh", "PAID", &email)
 		require.NoError(t, e.svc.HandleIssue(bg, payload(o)))
+		e.mail(t, o)
 		codes := e.codes(t, o)
 		require.Len(t, codes, items)
-		require.Equal(t, items, e.count(t, `SELECT count(DISTINCT order_item_id) FROM ticket WHERE order_id = $1`, o))
+		require.Equal(t, items, e.count(t, `SELECT count(DISTINCT order_item_id) FROM ticketing.ticket WHERE order_id = $1`, o))
+		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM ticketing.outbox WHERE type = 'tickets.issued' AND key = $1`, o))
 		for _, c := range codes {
 			require.Len(t, c, tickets.CodeLen)
 			require.Empty(t, strings.Trim(c, tickets.Alphabet), c)
@@ -156,9 +207,12 @@ func TestIssue(t *testing.T) {
 			require.Contains(t, text, want)
 		}
 
-		// re-delivery: same tickets, same single message, no second send job
+		// re-run, re-delivery of the event: same tickets, no second tickets.issued, same single message, no
+		// second send job
 		require.NoError(t, e.svc.HandleIssue(bg, payload(o)))
+		e.mail(t, o)
 		require.Equal(t, codes, e.codes(t, o))
+		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM ticketing.outbox WHERE type = 'tickets.issued' AND key = $1`, o))
 		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM email_message WHERE order_id = $1`, o))
 		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM job WHERE queue = 'email.send' AND payload->>'messageId' = $1`, msg))
 
@@ -175,16 +229,17 @@ func TestIssue(t *testing.T) {
 	t.Run("no buyer e-mail: tickets only", func(t *testing.T) {
 		o, items := e.paidOrder(t, "Đêm nhạc không mail", "PAID", nil)
 		require.NoError(t, e.svc.HandleIssue(bg, payload(o)))
+		e.mail(t, o)
 		require.Len(t, e.codes(t, o), items)
 		require.Equal(t, 0, e.count(t, `SELECT count(*) FROM email_message WHERE order_id = $1`, o))
 	})
 
 	t.Run("not PAID: nothing", func(t *testing.T) {
-		o, _ := e.paidOrder(t, "Đêm nhạc chưa trả", "PENDING_PAYMENT", &email)
+		o, _ := e.paidOrder(t, "Đêm nhạc đã hoàn", "REFUNDED", &email)
 		require.NoError(t, e.svc.HandleIssue(bg, payload(o)))
 		require.Empty(t, e.codes(t, o))
-		require.Equal(t, 0, e.count(t, `SELECT count(*) FROM email_message WHERE order_id = $1`, o))
-		require.NoError(t, e.svc.HandleIssue(bg, payload(uuid.NewString())), "unknown order: done")
+		require.Equal(t, 0, e.count(t, `SELECT count(*) FROM ticketing.outbox WHERE key = $1`, o))
+		require.Error(t, e.svc.HandleIssue(bg, payload(uuid.NewString())), "no state yet: retried")
 	})
 
 	t.Run("concurrent runs: still one set and one e-mail", func(t *testing.T) {
@@ -196,13 +251,16 @@ func TestIssue(t *testing.T) {
 		for range 4 {
 			require.NoError(t, <-errs)
 		}
+		e.mail(t, o)
 		require.Len(t, e.codes(t, o), items)
+		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM ticketing.outbox WHERE type = 'tickets.issued' AND key = $1`, o))
 		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM email_message WHERE order_id = $1`, o))
 	})
 
 	t.Run("SMTP down: attempts climb, retried with backoff, FAILED after 5; the order stays PAID", func(t *testing.T) {
 		o, _ := e.paidOrder(t, "Đêm nhạc lỗi mail", "PAID", &email)
 		require.NoError(t, e.svc.HandleIssue(bg, payload(o)))
+		e.mail(t, o)
 		msg := e.messageOf(t, o)
 		f := &failing{}
 		ms := mail.NewService(e.pool, f, e.log)
@@ -229,22 +287,26 @@ func TestIssue(t *testing.T) {
 		require.Len(t, e.codes(t, o), 4)
 	})
 
-	t.Run("through the job runner: tickets.issue then email.send ends LOGGED", func(t *testing.T) {
+	t.Run("through the job runners, e-mail queued in the issuing tx (NOTIFICATION_MODE=inprocess): LOGGED", func(t *testing.T) {
 		o, items := e.paidOrder(t, "Đêm nhạc qua hàng đợi", "PAID", &email)
-		tx, err := e.pool.Begin(bg)
-		require.NoError(t, err)
-		require.NoError(t, tickets.Enqueue(bg, tx, o, time.Now()))
-		require.NoError(t, tickets.Enqueue(bg, tx, o, time.Now()), "a replay is a no-op")
-		require.NoError(t, tx.Commit(bg))
-		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM job WHERE dedupe_key = $1`, "tickets.issue:"+o))
-		r := jobs.NewRunner(e.pool, e.log)
-		r.PollInterval = 50 * time.Millisecond
-		e.svc.Register(r)
-		mail.NewService(e.pool, mail.LogSender{Log: e.log}, e.log).Register(r)
+		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM ticketing.job WHERE dedupe_key = $1`, "tickets.issue:"+o))
+		tr := jobs.NewRunner(e.tpool, e.log)
+		tr.PollInterval = 50 * time.Millisecond
+		ts := tickets.NewService(e.tpool, e.log)
+		ts.OnIssued = func(ctx context.Context, tx pgx.Tx, ev *eventsv1.TicketsIssued) error {
+			return mail.ApplyIssued(ctx, tx, ev, time.Now(), e.log)
+		}
+		ts.Register(tr)
+		mr := jobs.NewRunner(e.pool, e.log)
+		mr.PollInterval = 50 * time.Millisecond
+		mail.NewService(e.pool, mail.LogSender{Log: e.log}, e.log).Register(mr)
 		ctx, cancel := context.WithCancel(bg)
-		done := make(chan struct{})
-		go func() { _ = r.Run(ctx); close(done) }()
-		defer func() { cancel(); <-done }()
+		var wg sync.WaitGroup
+		for _, r := range []*jobs.Runner{tr, mr} {
+			wg.Add(1)
+			go func() { defer wg.Done(); _ = r.Run(ctx) }()
+		}
+		defer func() { cancel(); wg.Wait() }()
 		require.Eventually(t, func() bool {
 			return e.count(t, `SELECT count(*) FROM email_message WHERE order_id = $1 AND status = 'LOGGED'`, o) == 1
 		}, 10*time.Second, 50*time.Millisecond)
@@ -274,6 +336,7 @@ func TestSendFailures(t *testing.T) {
 		t.Helper()
 		o, _ := e.paidOrder(t, title, "PAID", &email)
 		require.NoError(t, e.svc.HandleIssue(bg, payload(o)))
+		e.mail(t, o)
 		msg = e.messageOf(t, o)
 		return msg, json.RawMessage(fmt.Sprintf(`{"messageId":%q}`, msg))
 	}

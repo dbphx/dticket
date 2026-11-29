@@ -1,5 +1,7 @@
-// Package tickets issues the tickets of a paid order (job tickets.issue, queued by payments in the tx that
-// makes the order PAID) and queues the ticket e-mail.
+// Package tickets is ticketing (plan services-split Task 5): it consumes the order events of commerce
+// (order.paid with the order snapshot, refunds and cancels), issues the tickets of a paid order once (job
+// tickets.issue) in the ticketing schema and publishes tickets.issued through its own outbox and relay.
+// Run by cmd/ticketing (TICKETING_MODE=service), or inside cmd/api (TICKETING_MODE=inprocess, the rollback).
 package tickets
 
 import "crypto/rand"

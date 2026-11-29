@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Starts the load-test ("bench") stack: postgres + redis + kafka (+ kafka-init topics) + nginx (bench config) in docker, then the Go
-# services: queue-http :3000 and :3001 and one queue-controller (backend/bin/queue), and the api :4020
-# (backend/bin/api: identity, which issues the buyer tokens, catalog and orders).
+# services: queue-http :3000 and :3001 and one queue-controller (backend/bin/queue), the api :4020
+# (backend/bin/api: identity, which issues the buyer tokens, catalog and orders) and ticketing (backend/bin/ticketing,
+# health :4024: tickets from order.paid; TICKETING_DATABASE_URL from .env.example, role svc_ticketing).
 # APP_ENV=development (the queue's mock adapters need it), LOG_LEVEL=warn.
 # PIDs go to tools/loadtest/wr/.stack/pids, logs to tools/loadtest/wr/results/logs/.
 # Stop everything with tools/loadtest/wr/stop-stack.sh.
@@ -28,7 +29,7 @@ source "$WR/stack-lib.sh"
 # exits, and whatever already holds the port would serve its share of nginx's upstream
 host_ports=()
 for p in $HTTP_PORTS; do host_ports+=("$p" "$((p + 90))"); done
-ports_free "${host_ports[@]}" 4020 9020 || exit 1
+ports_free "${host_ports[@]}" 4020 9020 4024 || exit 1
 # nginx's queue_http upstream = the replicas started here (WR_HTTP_PORTS), not a fixed :3000/:3001
 upstream_conf "$WR/nginx.bench.conf" $HTTP_PORTS >"$STACK/nginx.bench.conf"
 export WR_NGINX_CONF="$STACK/nginx.bench.conf"
@@ -36,7 +37,7 @@ export WR_NGINX_CONF="$STACK/nginx.bench.conf"
 echo "== keys, build"
 pnpm -s keys:dev >/dev/null
 pnpm -s build >/dev/null              # turbo build (waiting-page dist served by nginx)
-(cd "$ROOT/backend" && go build -o bin/ ./cmd/queue ./cmd/api)   # Go queue, api → backend/bin/
+(cd "$ROOT/backend" && go build -o bin/ ./cmd/queue ./cmd/api ./cmd/ticketing)   # Go queue, api, ticketing → backend/bin/
 
 echo "== docker (postgres, redis, kafka + topics, nginx bench config)"
 "${COMPOSE[@]}" up -d --wait --force-recreate nginx postgres redis kafka
@@ -60,6 +61,7 @@ for p in $HTTP_PORTS; do
 done
 start_go queue queue-controller WR_ROLE=controller
 start_go api api API_PORT=4020
+start_go ticketing ticketing TICKETING_HTTP_ADDR=:4024
 
 wait_http() { # url, label
   for _ in $(seq 1 60); do
@@ -72,6 +74,7 @@ wait_http() { # url, label
 for p in $HTTP_PORTS; do wait_http "http://127.0.0.1:$p/wr/v1/.well-known/jwks.json" "queue-http :$p"; done
 wait_http http://127.0.0.1:8080/wr/v1/status "nginx :8080 → queue-http"
 wait_http http://127.0.0.1:4020/v1/auth/.well-known/jwks.json "api :4020"
+wait_http http://127.0.0.1:4024/readyz "ticketing :4024"
 sleep 2
 grep -q "controller.* started" "$LOGS/queue-controller.log" && echo "   up: queue-controller"
 # every process still running (one that died on a bind error leaves its port to whoever answered wait_http)

@@ -21,11 +21,15 @@ import (
 
 // Envelope headers of every event record (the outbox relay sets them; Event envelope in the plan).
 const (
-	HeaderEventID     = "dt-event-id"    // outbox id (UUIDv7): the consumers' dedupe key
-	HeaderEventType   = "dt-event-type"  // outbox type, e.g. order.paid
-	HeaderAggregate   = "dt-aggregate"   // outbox aggregate
-	HeaderSchema      = "dt-schema"      // proto full name of the value
-	HeaderOccurredAt  = "dt-occurred-at" // RFC 3339 ms
+	HeaderEventID    = "dt-event-id"    // outbox id (UUIDv7): the consumers' dedupe key
+	HeaderEventType  = "dt-event-type"  // outbox type, e.g. order.paid
+	HeaderAggregate  = "dt-aggregate"   // outbox aggregate
+	HeaderSchema     = "dt-schema"      // proto full name of the value
+	HeaderOccurredAt = "dt-occurred-at" // RFC 3339 ms
+	// HeaderSeq is the outbox seq of the record (decimal). Per key it grows in commit order (the outbox
+	// insert follows the key's row lock), so a consumer keeping state per key applies a record only when its
+	// seq is above the one it applied last: a DLQ replay or a duplicate never moves the state back.
+	HeaderSeq         = "dt-seq"
 	HeaderTraceParent = "traceparent"
 	HeaderTraceState  = "tracestate"
 )

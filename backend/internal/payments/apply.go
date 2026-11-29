@@ -20,7 +20,6 @@ import (
 	"github.com/dticket/backend/internal/orders"
 	"github.com/dticket/backend/internal/outbox"
 	"github.com/dticket/backend/internal/pgerr"
-	"github.com/dticket/backend/internal/tickets"
 )
 
 // Service owns payment attempts, results and refunds. Build one per pool (request pool for the HTTP module,
@@ -30,6 +29,10 @@ type Service struct {
 	idem      *idempotency.Store
 	log       *slog.Logger
 	providers map[Method]Provider
+	// TicketsInProcess (TICKETING_MODE=inprocess, the rollback of the ticketing extraction): markPaid also
+	// queues tickets.issue in the ticketing schema in its tx, for the monolith's in-process ticketing runner.
+	// Set before serving.
+	TicketsInProcess bool
 	// Risk evaluates PAYMENT_FANOUT after an order became PAID (async, best effort; nil = skipped). Set before
 	// serving.
 	Risk PaidHook
@@ -239,7 +242,9 @@ func (s *Service) apply(ctx context.Context, r VerifiedResult) (ApplyOutcome, st
 }
 
 // markPaid makes the order PAID by attempt a (PENDING_PAYMENT, or EXPIRED after Reacquire) and writes
-// order.paid — the only place it is written; the conditional transition succeeds once — and queues tickets.issue.
+// order.paid with the order snapshot — the only place it is written; the conditional transition succeeds
+// once. Ticketing issues the tickets from it (TICKETING_MODE=service); with TicketsInProcess the paid order
+// is also handed to the ticketing schema in this tx (tickets.issue queued at once).
 func (s *Service) markPaid(ctx context.Context, tx pgx.Tx, o orders.Order, a Attempt, late bool) error {
 	if _, err := tx.Exec(ctx, `UPDATE orders SET paid_attempt_id = $2, payment_fee_amount = $3, pricing_locked = true,
         total_amount = subtotal_amount - discount_amount + service_fee_amount + $3 WHERE id = $1`, o.ID, a.ID, a.PaymentFee); err != nil {
@@ -257,15 +262,19 @@ func (s *Service) markPaid(ctx context.Context, tx pgx.Tx, o orders.Order, a Att
 	if !ok {
 		return fmt.Errorf("payments: order %s left %s under its lock", o.ID, o.Status)
 	}
-	// the tickets and their e-mail (tickets.issue), in this tx: this transition succeeds once and the job's
-	// dedupe key makes any replay a no-op
-	if err := tickets.Enqueue(ctx, tx, o.ID, s.now()); err != nil {
+	// order.paid carries the order snapshot ticketing issues the tickets from (read here, in this tx, after the
+	// total is final): this transition succeeds once, so it is written once
+	snap, err := readSnapshot(ctx, tx, o.ID)
+	if err != nil {
 		return err
 	}
-	return outbox.Add(ctx, tx, "order", o.ID, "order.paid", map[string]any{
-		"orderId": o.ID, "customerId": o.CustomerID, "admissionJti": o.AdmissionJti, "showId": o.ShowID,
-		"total": orders.Money(a.Amount), "paidAttemptId": a.ID, "late": late,
-	})
+	id, err := outbox.AddID(ctx, tx, "order", o.ID, "order.paid", orderPaid{OrderID: o.ID, CustomerID: o.CustomerID,
+		AdmissionJti: o.AdmissionJti, ShowID: o.ShowID, EventID: o.EventID, Total: orders.Money(a.Amount), PaidAttemptID: a.ID,
+		Late: late, Snapshot: snap})
+	if err != nil || !s.TicketsInProcess {
+		return err
+	}
+	return s.ticketsInProcess(ctx, tx, id, snap)
 }
 
 // failed records a FAILED result (02 §4.1): a final attempt is a duplicate; else the attempt goes FAILED and

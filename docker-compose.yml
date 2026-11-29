@@ -230,6 +230,8 @@ services:
       # (service_healthy / service_completed_successfully) would keep it from starting. The topics come from
       # the separate `run --build --rm kafka-init` step of full:up / dev / run-stack.sh.
       KAFKA_BROKERS: kafka:9092
+      TICKETING_MODE: ${TICKETING_MODE:-service} # cmd/ticketing (service below) issues the tickets; inprocess = the rollback
+      NOTIFICATION_MODE: ${NOTIFICATION_MODE:-kafka} # the api consumes tickets.issued and queues the ticket e-mail
       WR_JWKS_URL: http://queue-http:3000/wr/v1/.well-known/jwks.json
       API_TASK_COUNT: "1"
       OTP_MODE: log
@@ -258,6 +260,23 @@ services:
     depends_on:
       <<: *after-setup
       s3-init: { condition: service_completed_successfully }
+  ticketing: # plan services-split Task 5: order.paid (Kafka) → tickets in schema ticketing → tickets.issued
+    profiles: ["full"]
+    build: { context: ., dockerfile: backend/Dockerfile, args: { BIN: ticketing } }
+    image: dticket-ticketing:local
+    environment:
+      APP_ENV: development
+      # its own role (LOGIN from the migrate seed) and schema: unqualified SQL lands in ticketing's tables only
+      TICKETING_DATABASE_URL: postgres://svc_ticketing:${SVC_DB_PASSWORD:-dticket-svc-dev}@postgres:5432/dticket?search_path=ticketing
+      KAFKA_BROKERS: kafka:9092 # no depends_on on kafka, as for the api: it waits for Kafka, healthy without it
+      TICKETING_HTTP_ADDR: ":4024" # internal only (health, metrics), never published
+    healthcheck:
+      test: ["CMD", "/app", "-healthcheck"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    depends_on:
+      migrate: { condition: service_completed_successfully }
   web: # the edge: nginx with both Vite apps baked in (apps/web/Dockerfile) and infra/compose/nginx.conf
     profiles: ["full"]
     build: { context: ., dockerfile: apps/web/Dockerfile }
@@ -274,6 +293,7 @@ services:
     depends_on:
       queue-http: { condition: service_healthy }
       api: { condition: service_healthy }
+      ticketing: { condition: service_healthy } # full:up --wait: the stack is up only with its issuer
 
 volumes:
   keys:

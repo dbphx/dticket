@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"sort"
 	"strings"
 	"testing"
 
@@ -212,7 +213,13 @@ func TestServiceRolesIsolated(t *testing.T) {
 	require.NoError(t, conn.QueryRow(ctx, `SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 	  WHERE n.nspname = 'public' AND c.relkind IN ('r','p','v','m')`).Scan(&legacyRels))
 	initSet := []string{"audit_log", "goose_db_version", "inbox", "job", "outbox", "periodic_lease"}
-	require.Len(t, tables, legacyRels+len(initSet)*len(schemaNames()), "public plus exactly the init set per schema")
+	// tables of an extracted service, beside its init set (moved from public or new)
+	extracted := map[string][]string{"ticketing": {"order_snapshot", "order_state", "ticket"}}
+	nExtracted := 0
+	for _, x := range extracted {
+		nExtracted += len(x)
+	}
+	require.Len(t, tables, legacyRels+len(initSet)*len(schemaNames())+nExtracted, "public plus exactly the init set per schema, plus the extracted tables")
 	for _, s := range schemaNames() {
 		var got []string
 		for _, tbl := range tables {
@@ -220,7 +227,9 @@ func TestServiceRolesIsolated(t *testing.T) {
 				got = append(got, name)
 			}
 		}
-		require.Equal(t, initSet, got, "relations of %s", s)
+		want := append(append([]string{}, initSet...), extracted[s]...)
+		sort.Strings(want)
+		require.Equal(t, want, got, "relations of %s", s)
 		require.Contains(t, sequences, s+".outbox_seq")
 		require.Contains(t, sequences, s+".job_id_seq")
 	}
@@ -356,6 +365,11 @@ func TestSchemasDown(t *testing.T) {
 	defer db.Close()
 	p, err := goose.NewProvider(goose.DialectPostgres, db, migrations.FS)
 	require.NoError(t, err)
+
+	// a schema chain past 00001_init is rolled back first (00018 Down refuses otherwise, naming it)
+	_, err = p.DownTo(ctx, 17)
+	require.ErrorContains(t, err, "-down-service=ticketing")
+	require.NoError(t, migrations.DownService(ctx, u, "ticketing"))
 
 	_, err = conn.Exec(ctx, `INSERT INTO commerce.outbox (id, aggregate, key, type, payload) VALUES (gen_random_uuid(), 'order', 'o-1', 'order.paid', '{}')`)
 	require.NoError(t, err)

@@ -27,6 +27,16 @@ func (e ErrRetryAt) Error() string { return "retry at " + e.At.Format(time.RFC33
 
 // Enqueue inserts a job in the caller's business tx. A repeated dedupeKey is a no-op.
 func Enqueue(ctx context.Context, tx pgx.Tx, queue, dedupeKey string, payload any, runAt time.Time) error {
+	return EnqueueIn(ctx, tx, "", queue, dedupeKey, payload, runAt)
+}
+
+// EnqueueIn is Enqueue into schema's job table ("" = the job table of the search_path). For a process that
+// enqueues into another schema's runner during a split (the monolith's TICKETING_MODE=inprocess).
+func EnqueueIn(ctx context.Context, tx pgx.Tx, schema, queue, dedupeKey string, payload any, runAt time.Time) error {
+	table := "job"
+	if schema != "" {
+		table = pgx.Identifier{schema, "job"}.Sanitize()
+	}
 	b, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("job marshal: %w", err)
@@ -35,7 +45,7 @@ func Enqueue(ctx context.Context, tx pgx.Tx, queue, dedupeKey string, payload an
 	if dedupeKey != "" {
 		key = &dedupeKey
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO job (queue, dedupe_key, payload, run_at) VALUES ($1,$2,$3,$4)
+	_, err = tx.Exec(ctx, `INSERT INTO `+table+` (queue, dedupe_key, payload, run_at) VALUES ($1,$2,$3,$4)
 		ON CONFLICT (dedupe_key) DO NOTHING`, queue, key, string(b), runAt)
 	return err
 }

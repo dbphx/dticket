@@ -21,7 +21,7 @@ func emailFor(t *testing.T, e *env, ev, status, mailStatus string, n int) (order
 		fmt.Sprintf("DTEM%07d", n), cust, ev, show, status).(string)
 	for i := 0; i < 2; i++ {
 		item := e.scalar(`INSERT INTO order_item (order_id, ticket_type_id, unit_price) VALUES ($1, $2, 100000) RETURNING id::text`, orderID, tt).(string)
-		e.exec(`INSERT INTO ticket (order_id, order_item_id, event_id, show_id, code) VALUES ($1, $2, $3, $4, $5)`,
+		e.exec(`INSERT INTO ticketing.ticket (order_id, order_item_id, event_id, show_id, code) VALUES ($1, $2, $3, $4, $5)`,
 			orderID, item, ev, show, fmt.Sprintf("C%dI%dXXXXXXXX", n, i)[:10])
 	}
 	mailID = e.scalar(`INSERT INTO email_message (order_id, to_addr, subject, html, text, status, attempts, last_error)

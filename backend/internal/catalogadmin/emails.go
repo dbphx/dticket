@@ -41,7 +41,7 @@ type EmailView struct {
 
 const emailSelect = `SELECT m.id::text, m.order_id::text, o.event_id::text, m.to_addr, m.subject, m.status, m.attempts,
     m.last_error, m.created_at, m.sent_at,
-    COALESCE((SELECT array_agg(t.code ORDER BY t.code) FROM ticket t WHERE t.order_id = m.order_id), '{}')`
+    COALESCE((SELECT array_agg(t.code ORDER BY t.code) FROM ticketing.ticket t WHERE t.order_id = m.order_id), '{}')`
 
 func scanEmail(row pgx.Row, detail bool) (EmailView, error) {
 	var v EmailView

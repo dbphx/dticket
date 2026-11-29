@@ -1,0 +1,192 @@
+package payments
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/dticket/backend/internal/mail"
+	"github.com/dticket/backend/internal/orders"
+	"github.com/dticket/backend/internal/tickets"
+)
+
+// orderPaid is the order.paid payload: the protojson of dticket.events.v1.OrderPaid (JSON names of its
+// fields; amounts as decimal strings, orders.Money).
+type orderPaid struct {
+	OrderID       string         `json:"orderId"`
+	CustomerID    string         `json:"customerId"`
+	AdmissionJti  *string        `json:"admissionJti"`
+	ShowID        string         `json:"showId"`
+	EventID       string         `json:"eventId"`
+	Total         orders.Money   `json:"total"`
+	PaidAttemptID string         `json:"paidAttemptId"`
+	Late          bool           `json:"late"`
+	Snapshot      *orderSnapshot `json:"snapshot"`
+}
+
+// orderSnapshot is dticket.events.v1.OrderSnapshot: what ticketing issues and mails the tickets from.
+type orderSnapshot struct {
+	OrderID      string         `json:"orderId"`
+	OrderCode    string         `json:"orderCode"`
+	CustomerID   string         `json:"customerId"`
+	EventID      string         `json:"eventId"`
+	ShowID       string         `json:"showId"`
+	BuyerEmail   string         `json:"buyerEmail,omitempty"`
+	BuyerName    string         `json:"buyerName,omitempty"`
+	Items        []snapshotItem `json:"items"`
+	PaidAt       *time.Time     `json:"paidAt,omitempty"`
+	EventTitle   string         `json:"eventTitle"`
+	ShowName     string         `json:"showName,omitempty"`
+	ShowStartsAt time.Time      `json:"showStartsAt"`
+	VenueName    string         `json:"venueName"`
+	VenueAddress string         `json:"venueAddress,omitempty"`
+	Total        orders.Money   `json:"total"`
+}
+
+type snapshotItem struct {
+	OrderItemID    string       `json:"orderItemId"`
+	TicketTypeID   string       `json:"ticketTypeId"`
+	TicketTypeName string       `json:"ticketTypeName"`
+	ShowSeatID     string       `json:"showSeatId,omitempty"`
+	SeatLabel      string       `json:"seatLabel,omitempty"`
+	UnitPrice      orders.Money `json:"unitPrice"`
+	ZoneCode       string       `json:"zoneCode,omitempty"`
+}
+
+// readSnapshot reads the order snapshot of orderID in tx (the order, its show, event and venue, its live
+// items with their ticket type names and zones; catalog tables are still local). In the tx that makes the
+// order PAID, after the total and paid_at are final.
+func readSnapshot(ctx context.Context, tx pgx.Tx, orderID string) (*orderSnapshot, error) {
+	s := &orderSnapshot{}
+	var email, name, showName *string
+	var province string
+	var total int64
+	if err := tx.QueryRow(ctx, `SELECT o.id::text, o.code, o.customer_id::text, o.event_id::text, o.show_id::text,
+        o.buyer_email, o.buyer_name, o.paid_at, o.total_amount, e.title, s.name, s.starts_at, v.name, v.province_code
+      FROM orders o JOIN show s ON s.id = o.show_id JOIN event e ON e.id = o.event_id JOIN venue v ON v.id = s.venue_id
+      WHERE o.id = $1`, orderID).Scan(&s.OrderID, &s.OrderCode, &s.CustomerID, &s.EventID, &s.ShowID, &email, &name,
+		&s.PaidAt, &total, &s.EventTitle, &showName, &s.ShowStartsAt, &s.VenueName, &province); err != nil {
+		return nil, fmt.Errorf("order snapshot: %w", err)
+	}
+	s.BuyerEmail, s.BuyerName, s.ShowName = deref(email), deref(name), deref(showName)
+	s.Total = orders.Money(total)
+	s.VenueAddress = mail.ProvinceName(province)
+	s.ShowStartsAt = s.ShowStartsAt.UTC()
+	if s.PaidAt != nil {
+		t := s.PaidAt.UTC()
+		s.PaidAt = &t
+	}
+	rows, err := tx.Query(ctx, `SELECT oi.id::text, oi.ticket_type_id::text, tt.name, oi.show_seat_id::text, oi.seat_label,
+        oi.unit_price, tt.zone_code
+      FROM order_item oi JOIN ticket_type tt ON tt.id = oi.ticket_type_id
+      WHERE oi.order_id = $1 AND oi.status = 'ACTIVE' ORDER BY oi.created_at, oi.id`, orderID)
+	if err != nil {
+		return nil, err
+	}
+	s.Items, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (snapshotItem, error) {
+		var it snapshotItem
+		var seatID, seat, zone *string
+		var price int64
+		err := r.Scan(&it.OrderItemID, &it.TicketTypeID, &it.TicketTypeName, &seatID, &seat, &price, &zone)
+		it.ShowSeatID, it.SeatLabel, it.ZoneCode, it.UnitPrice = deref(seatID), deref(seat), deref(zone), orders.Money(price)
+		return it, err
+	})
+	return s, err
+}
+
+func deref(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
+// ticketsInProcess hands the paid order to ticketing in tx (tickets.AcceptInProcess: snapshot, state PAID at
+// the seq of order.paid outbox row id, the tickets.issue job), so the tickets do not wait for Kafka.
+func (s *Service) ticketsInProcess(ctx context.Context, tx pgx.Tx, id string, snap *orderSnapshot) error {
+	var seq int64
+	if err := tx.QueryRow(ctx, `SELECT seq FROM outbox WHERE id = $1`, id).Scan(&seq); err != nil {
+		return err
+	}
+	b, err := json.Marshal(snap)
+	if err != nil {
+		return err
+	}
+	return tickets.AcceptInProcess(ctx, tx, b, seq, s.now())
+}
+
+// AdoptLegacyTicketJobs hands to ticketing the tickets.issue jobs that are still in the legacy job table (an
+// api older than the ticketing extraction, still running during a rolling deploy, queued them after
+// migration 00019 moved the rest) and gives a snapshot to the moved jobs whose order ticketing has none of
+// (00019 moves job rows only: snapshots are built here, from the order's rows). Each order in its own tx:
+// snapshot (ON CONFLICT DO NOTHING), order_state from the order's status (only when ticketing has none),
+// the job in ticketing.job (dedupe key kept), the legacy row done. It reads and writes both schemas as the
+// owner role: a transitional bridge of the monolith, removed with the in-process fallbacks (Task 17).
+// Idempotent; returns the orders handled.
+func AdoptLegacyTicketJobs(ctx context.Context, pool *pgxpool.Pool, log *slog.Logger) (int, error) {
+	rows, err := pool.Query(ctx, `SELECT DISTINCT payload->>'orderId' FROM (
+        SELECT payload FROM public.job WHERE queue = $1 AND done_at IS NULL
+        UNION ALL
+        SELECT j.payload FROM ticketing.job j WHERE j.queue = $1 AND j.done_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM ticketing.order_snapshot s WHERE s.order_id = (j.payload->>'orderId')::uuid)
+      ) p LIMIT 500`, tickets.QueueIssue)
+	if err != nil {
+		return 0, err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[*string])
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, id := range ids {
+		if id == nil || *id == "" {
+			continue
+		}
+		if err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error { return adoptOne(ctx, tx, *id) }); err != nil {
+			log.Error("tickets: legacy job adoption failed", "orderId", *id, "err", err)
+			continue
+		}
+		n++
+	}
+	if n > 0 {
+		log.Warn("tickets: legacy tickets.issue jobs handed to ticketing", "orders", n)
+	}
+	return n, nil
+}
+
+func adoptOne(ctx context.Context, tx pgx.Tx, orderID string) error {
+	o, err := orders.LockOrder(ctx, tx, orderID)
+	if err != nil {
+		return err
+	}
+	snap, err := readSnapshot(ctx, tx, o.ID)
+	if err != nil {
+		return err
+	}
+	b, err := json.Marshal(snap)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO ticketing.order_snapshot (order_id, payload) VALUES ($1, $2) ON CONFLICT (order_id) DO NOTHING`,
+		o.ID, string(b)); err != nil {
+		return err
+	}
+	// version_seq 0: any order event the consumer applies later is newer
+	if _, err := tx.Exec(ctx, `INSERT INTO ticketing.order_state (order_id, status, version_seq) VALUES ($1, $2, 0)
+        ON CONFLICT (order_id) DO NOTHING`, o.ID, string(o.Status)); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO ticketing.job (queue, dedupe_key, payload, run_at)
+        SELECT queue, dedupe_key, payload, now() FROM public.job WHERE queue = $1 AND done_at IS NULL AND payload->>'orderId' = $2
+        ON CONFLICT (dedupe_key) DO NOTHING`, tickets.QueueIssue, o.ID); err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE public.job SET done_at = now(), locked_until = NULL,
+        last_error = 'moved to ticketing.job' WHERE queue = $1 AND done_at IS NULL AND payload->>'orderId' = $2`, tickets.QueueIssue, o.ID)
+	return err
+}

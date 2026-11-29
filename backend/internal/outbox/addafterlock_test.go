@@ -44,6 +44,7 @@ var golden = []string{
 	"payments/refund.go:refundManual refund.failed",
 	"payments/refund.go:refundOrder <typ>",
 	"payments/refund.go:refundSucceeded refund.completed",
+	"tickets/issue.go:issue tickets.issued", // ticketing: under the order_state row lock
 	"wr/adapters/order_events.go:InsertOrderEvent <typ>",
 }
 
@@ -64,6 +65,7 @@ var (
 	orderLock   = lock{calls: map[string]bool{"LockOrder": true}}
 	orderCreate = lock{calls: orderLock.calls, insert: regexp.MustCompile(`\bINSERT INTO orders\b`)}
 	eventLock   = lock{calls: map[string]bool{"lockEvent": true, "lockShow": true}}
+	ticketsLock = lock{calls: map[string]bool{"lockOrderState": true}}
 )
 
 // lockFor is the lock an outbox row needs: by its aggregate (the key's kind: order / payment rows are keyed
@@ -78,6 +80,8 @@ func lockFor(dir, aggregate, typ string) (lock, bool) {
 		return orderLock, true
 	case aggregate == "event" || aggregate == "show" || dir == "catalogadmin":
 		return eventLock, true
+	case aggregate == "tickets": // tickets.issued, key orderId, in the ticketing schema
+		return ticketsLock, true
 	}
 	return lock{}, false
 }

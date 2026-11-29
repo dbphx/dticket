@@ -28,6 +28,16 @@ type Config struct {
 	// listener). The outbox relay publishes there (never on a request path); the api starts and serves
 	// without a reachable Kafka, and the outbox rows wait.
 	KafkaBrokers []string
+	// TicketingMode is TICKETING_MODE: "service" (default: the ticketing service issues the tickets from
+	// order.paid on Kafka; the api runs nothing of ticketing) or "inprocess" (the rollback: payments queues
+	// tickets.issue in the ticketing schema with PAID and the api runs ticketing itself).
+	TicketingMode string
+	// NotificationMode is NOTIFICATION_MODE: "kafka" (default: the api consumes tickets.issued, group
+	// notification, and queues the ticket e-mail) or "inprocess" (needs TICKETING_MODE=inprocess: the api's
+	// ticketing also queues the e-mail in the issuing transaction, no Kafka on the way; the consumer still
+	// runs, a duplicate is a no-op).
+	NotificationMode string
+
 	WrJwksURL    string // WR_JWKS_URL (admission tokens), default http://localhost:$QUEUE_HTTP_PORT/wr/v1/.well-known/jwks.json
 	ApiTaskCount int    // API_TASK_COUNT, api tasks sharing holdRate when Redis is down
 	// Pools (07 §2): requests and background workers (job queue, sweeper) never share connections.
@@ -186,6 +196,24 @@ func LoadConfig(env map[string]string) (Config, error) {
 	}
 	if c.KafkaBrokers, err = kafkax.ParseBrokers(get("KAFKA_BROKERS")); err != nil {
 		return Config{}, fmt.Errorf("KAFKA_BROKERS: %w", err)
+	}
+	switch c.TicketingMode = get("TICKETING_MODE"); c.TicketingMode {
+	case "":
+		c.TicketingMode = "service"
+	case "service", "inprocess":
+	default:
+		return Config{}, fmt.Errorf("TICKETING_MODE: %q is not service or inprocess", c.TicketingMode)
+	}
+	switch c.NotificationMode = get("NOTIFICATION_MODE"); c.NotificationMode {
+	case "":
+		c.NotificationMode = "kafka"
+	case "kafka":
+	case "inprocess":
+		if c.TicketingMode != "inprocess" {
+			return Config{}, errors.New("NOTIFICATION_MODE=inprocess needs TICKETING_MODE=inprocess (the e-mail is queued by the api's own ticketing)")
+		}
+	default:
+		return Config{}, fmt.Errorf("NOTIFICATION_MODE: %q is not kafka or inprocess", c.NotificationMode)
 	}
 	c.WrJwksURL = get("WR_JWKS_URL")
 	if c.WrJwksURL == "" {

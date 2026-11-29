@@ -312,13 +312,14 @@ func (r *Relay) metricsLoop(ctx context.Context) {
 
 type row struct {
 	id, key, typ, aggregate, payload string
+	seq                              int64
 	traceparent                      *string
 	createdAt                        time.Time
 }
 
 // readBatchSQL: the unpublished rows of a routed type in seq order, minus every row at or after a parked row
 // of its key (outbox_parked: only parked rows are indexed).
-const readBatchSQL = `SELECT o.id::text, o.key, o.type, o.aggregate, o.payload::text, o.traceparent, o.created_at
+const readBatchSQL = `SELECT o.id::text, o.seq, o.key, o.type, o.aggregate, o.payload::text, o.traceparent, o.created_at
   FROM outbox o WHERE o.published_at IS NULL AND o.type = ANY($1::text[])
    AND NOT EXISTS (SELECT 1 FROM outbox p WHERE p.parked_at IS NOT NULL AND p.published_at IS NULL
                      AND p.key = o.key AND p.seq <= o.seq)
@@ -344,7 +345,7 @@ func (r *Relay) publishBatch(ctx context.Context) (int, error) {
 	}
 	batch, err := pgx.CollectRows(rows, func(c pgx.CollectableRow) (row, error) {
 		var x row
-		return x, c.Scan(&x.id, &x.key, &x.typ, &x.aggregate, &x.payload, &x.traceparent, &x.createdAt)
+		return x, c.Scan(&x.id, &x.seq, &x.key, &x.typ, &x.aggregate, &x.payload, &x.traceparent, &x.createdAt)
 	})
 	if err != nil || len(batch) == 0 {
 		return 0, err
@@ -459,6 +460,7 @@ func message(topic string, x row) kafkax.Message {
 		kafkax.HeaderEventType:  x.typ,
 		kafkax.HeaderAggregate:  x.aggregate,
 		kafkax.HeaderOccurredAt: x.createdAt.UTC().Format("2006-01-02T15:04:05.000Z07:00"),
+		kafkax.HeaderSeq:        strconv.FormatInt(x.seq, 10),
 	}
 	if s := Schemas[x.typ]; s != "" {
 		h[kafkax.HeaderSchema] = s
