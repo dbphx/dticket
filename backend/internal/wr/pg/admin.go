@@ -76,7 +76,7 @@ type ReportRows struct {
 var sessionPatchColumns = map[string]bool{
 	"rate": true, "hold_rate": true, "hold_budget": true, "max_active": true, "burst": true,
 	"message_vi": true, "message_en": true, "auto_brake": true, "closes_at": true,
-	"turnstile_mode": true, "opens_at": true, "prequeue_at": true,
+	"turnstile_mode": true, "opens_at": true, "prequeue_at": true, "admission_ttl_s": true,
 }
 
 // ColumnValue is one `column = value` of PatchSession.

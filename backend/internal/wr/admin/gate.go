@@ -75,6 +75,15 @@ func (s *Service) Gate(ctx context.Context, id string) (GateState, error) {
 	}
 	sess := ToSession(row)
 	out := GateState{On: true, Session: &sess}
+	// the numbers are this session's only: a Redis cfg of another (the previous, ended) session or none
+	// yet (SCHEDULED before the controller's first tick) answers zeros.
+	cfg, err := s.storeFor(row.QueueID).ReadCfg(ctx)
+	if err != nil {
+		return GateState{}, err
+	}
+	if cfg == nil || cfg.SessionID != row.ID {
+		return out, nil
+	}
 	live, err := s.Live(ctx, row.ID)
 	if err != nil {
 		return GateState{}, err
@@ -109,8 +118,32 @@ func (s *Service) GateOn(ctx context.Context, id string, body map[string]any, st
 	if len(is) > 0 {
 		return Session{}, issuesErr(is)
 	}
+	// a concurrent ON that won wrs_one_live (23505) is the answer; when it has already been switched off
+	// again by the time we look, the create is retried once, after that the caller is told to retry (409).
+	for attempt := 0; ; attempt++ {
+		out, err := s.gateOnTx(ctx, ev, v, staffID)
+		if err == nil {
+			return ToSession(out), nil
+		}
+		if pgCode(err) != "23505" {
+			return Session{}, err
+		}
+		row, rerr := s.liveEventSession(ctx, ev)
+		if rerr != nil {
+			return Session{}, rerr
+		}
+		if row != nil {
+			return ToSession(row), nil
+		}
+		if attempt > 0 {
+			return Session{}, conflict(map[string]any{"reason": "GATE_SWITCHING"})
+		}
+	}
+}
+
+func (s *Service) gateOnTx(ctx context.Context, ev string, v createInput, staffID string) (*pg.SessionRow, error) {
 	var out *pg.SessionRow
-	err = s.tx(ctx, func(ctx context.Context, c pg.Querier) error {
+	err := s.tx(ctx, func(ctx context.Context, c pg.Querier) error {
 		g, err := s.repo.GateEventRow(ctx, c, ev)
 		if err != nil {
 			return err
@@ -149,18 +182,9 @@ func (s *Service) GateOn(ctx context.Context, id string, body map[string]any, st
 		}, c)
 	})
 	if err != nil {
-		if pgCode(err) == "23505" { // a concurrent ON won wrs_one_live: it is the answer
-			row, rerr := s.liveEventSession(ctx, ev)
-			if rerr != nil {
-				return Session{}, rerr
-			}
-			if row != nil {
-				return ToSession(row), nil
-			}
-		}
-		return Session{}, err
+		return nil, err
 	}
-	return ToSession(out), nil
+	return out, nil
 }
 
 func (s *Service) liveEventSession(ctx context.Context, ev string) (*pg.SessionRow, error) {
@@ -176,6 +200,16 @@ func (s *Service) GateOff(ctx context.Context, id, staffID string) (GateOffResul
 	if err != nil {
 		return GateOffResult{}, err
 	}
+	// the queue size for the audit row is read from Redis before the transaction, not while it holds the
+	// session's FOR UPDATE and the event's SHARE lock; a session that changed in between is "unknown".
+	pre, err := s.liveEventSession(ctx, ev)
+	if err != nil {
+		return GateOffResult{}, err
+	}
+	var preQ queuedSize
+	if pre != nil {
+		preQ = s.queued(ctx, pre)
+	}
 	var out *pg.SessionRow
 	err = s.tx(ctx, func(ctx context.Context, c pg.Querier) error {
 		g, err := s.repo.GateEventRow(ctx, c, ev)
@@ -189,7 +223,10 @@ func (s *Service) GateOff(ctx context.Context, id, staffID string) (GateOffResul
 		if err != nil || cur == nil {
 			return err
 		}
-		q := s.queued(ctx, cur)
+		q := preQ
+		if pre == nil || pre.ID != cur.ID {
+			q = queuedSize{Unknown: true}
+		}
 		row, err := s.repo.ApplyAdminTransition(ctx, c, pg.AdminTransition{ID: cur.ID, To: string(core.SessionEnded), At: g.Now})
 		if err != nil {
 			return err
