@@ -706,7 +706,9 @@ func TestAdmin(t *testing.T) {
 		e.setServing(t, 200)
 		require.NoError(t, e.rdb.SAdd(bg, e.k.Pre, "p1", "p2").Err())
 		in := float64(time.Now().Add(time.Minute).UnixMilli())
-		require.NoError(t, e.rdb.ZAdd(bg, e.k.Active, redis.Z{Score: in, Member: "j1"}, redis.Z{Score: in, Member: "j2"}).Err())
+		require.NoError(t, e.rdb.ZAdd(bg, e.k.Active, redis.Z{Score: in, Member: "j1"}, redis.Z{Score: in, Member: "j2"},
+			// a carried buyer (in the checkout before the queue went live) counts apart; an expired one not at all
+			redis.Z{Score: in, Member: "carry:o1"}, redis.Z{Score: float64(time.Now().Add(-time.Second).UnixMilli()), Member: "carry:o2"}).Err())
 		sec := time.Now().Unix()
 		// valve 2 counters written by packages/admission-guard
 		require.NoError(t, e.rdb.HSet(bg, e.k.Stats(sec-1), "joins", 30, "called", 50, "redeems", 20, "statusOrigin", 40,
@@ -718,7 +720,7 @@ func TestAdmin(t *testing.T) {
 		m := r.json(t)
 		for k, v := range map[string]any{
 			"live": true, "state": "ACTIVE", "gen": 3, "issued": 500, "serving": 200, "waiting": 300, "preCount": 2,
-			"activeAdmissions": 2, "maxActive": 30_000, "brakeFactor": 0.5, "effectiveRate": 50, "ceilingHeadroom": 59_500,
+			"activeAdmissions": 2, "carried": 1, "maxActive": 30_000, "brakeFactor": 0.5, "effectiveRate": 50, "ceilingHeadroom": 59_500,
 			"writerLagMs": 1200, "hardPause": false, "flagsOpen": 0,
 		} {
 			require.EqualValues(t, v, m[k], k)

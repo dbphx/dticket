@@ -54,6 +54,7 @@ const (
 	wrReleaseActive      scriptName = "wrReleaseActive"
 	wrSetTouchedCursor   scriptName = "wrSetTouchedCursor"
 	wrReleaseAdmission   scriptName = "wrReleaseAdmission"
+	wrSyncCarried        scriptName = "wrSyncCarried"
 )
 
 // scriptFiles maps each script to its file in lua/ (the KEYS count is implied by the keys slice passed to
@@ -72,7 +73,7 @@ var scriptFiles = map[scriptName]string{
 	wrCompareDel: "compare_del", wrSettleAdmission: "settle_admission",
 	wrReleaseReservation: "release_reservation", wrRevokeCustomer: "revoke_customer",
 	wrReleaseActive: "release_active", wrSetTouchedCursor: "set_touched_cursor",
-	wrReleaseAdmission: "release_admission",
+	wrReleaseAdmission: "release_admission", wrSyncCarried: "sync_carried",
 }
 
 func readLua(name string) string {

@@ -117,6 +117,7 @@ type RecoveryStore interface {
 	SetCeiling(ctx context.Context, leaderID string, value int64) (int64, error)
 	RestoreEntries(ctx context.Context, leaderID string, rows []store.RestoreTicket) (int64, error)
 	RestoreAdmissions(ctx context.Context, leaderID string, rows []store.RestoreAdmission) (int64, error)
+	SyncCarried(ctx context.Context, leaderID string, members map[string]int64) (added, removed int64, err error)
 	RestoreRevocations(ctx context.Context, leaderID string, rows []store.RestoreRevocation) error
 	SetBoot(ctx context.Context, leaderID, value string) (bool, error)
 	WriteStatus(ctx context.Context, leaderID, json string) (bool, error)
@@ -133,6 +134,7 @@ type RecoveryRepo interface {
 	MaxIssuedSeq(ctx context.Context, sessionID string) (int64, error)
 	TicketsForRestore(ctx context.Context, sessionID string) iter.Seq2[[]pg.TicketRow, error]
 	ActiveAdmissions(ctx context.Context, sessionID string, now time.Time) ([]pg.AdmissionRow, error)
+	CarriedOrders(ctx context.Context, qid string) ([]pg.CarriedOrder, error)
 	RevokedCustomers(ctx context.Context, sessionID string) (map[string]struct{}, error)
 	RevokedAdmissions(ctx context.Context, sessionID string, now time.Time) ([]pg.RevokedAdmission, error)
 	Audit(ctx context.Context, actor, action, target string, details any, c pg.Querier) error
@@ -418,6 +420,14 @@ func (j *WrRecoveryJob) recover(ctx context.Context, reason RecoveryReason, jc J
 		if _, err := j.store.RestoreAdmissions(ctx, id, rows); err != nil {
 			return err
 		}
+	}
+
+	// 2d'. carried buyers (spec 06 §6), so the queue does not admit over maxActive between ForceState below and
+	// the next tick's sync. Best effort: the tick syncs them again anyway.
+	if carried, err := j.repo.CarriedOrders(ctx, j.qid); err != nil {
+		j.log.Warn("recovery: carried orders unreadable; the next tick syncs them", "err", err)
+	} else if err := syncCarriedRows(ctx, j.store, id, carried, j.log); err != nil {
+		return err
 	}
 
 	// 2e. revocations: waiting_room_revocation and admission.revoked_at

@@ -840,7 +840,7 @@ func (s *Service) Live(ctx context.Context, id string) (any, error) {
 		JoinsPerSec: per(w10["joins"]), CalledPerSec: per(w10["called"]), RedeemsPerSec: per(w10["redeems"]),
 		Redeem429PerSec: per(w10["redeem429"]), AbandonsPerSec: per(w10["abandons"]),
 		RedeemRatio: redeemRatio, Backlog: backlog,
-		ActiveAdmissions: c.ActiveCount, MaxActive: cfg.MaxActive,
+		ActiveAdmissions: c.Admitted(), Carried: c.Carried, MaxActive: cfg.MaxActive,
 		HoldsPerSec: per(w10["holds"]), HoldBudget429PerSec: per(w10["hold429"]),
 		HoldGlobal503PerSec: per(hold503),
 		BrakeFactor:         cfg.BrakeFactor, Rate: cfg.Rate, EffectiveRate: effectiveRate,

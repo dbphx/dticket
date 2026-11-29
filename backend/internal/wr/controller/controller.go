@@ -28,6 +28,7 @@ type Store interface {
 	Transition(ctx context.Context, leaderID string, from, to core.WrState, extra store.CfgPatch) (bool, error)
 	WriteStatus(ctx context.Context, leaderID, json string) (bool, error)
 	PruneActive(ctx context.Context, leaderID string) (int64, error)
+	SyncCarried(ctx context.Context, leaderID string, members map[string]int64) (added, removed int64, err error)
 	Counters(ctx context.Context) (store.Counters, error)
 	Advance(ctx context.Context, leaderID string, step, dtMs int64, counting, skipGaps bool) (serving, activeClock int64, err error)
 	SetCeiling(ctx context.Context, leaderID string, value int64) (int64, error)
@@ -60,6 +61,7 @@ type Repo interface {
 	OpenBatch(ctx context.Context, sessionID string) (*pg.OpenBatchRow, error)
 	PersistAutoHardPause(ctx context.Context, id string, pausedAt time.Time) (bool, error)
 	UpsertTicketsSync(ctx context.Context, sessionID string, rows []pg.TicketRow) error
+	CarriedOrders(ctx context.Context, qid string) ([]pg.CarriedOrder, error)
 }
 
 // Sidecar is started/stopped with the controller (e.g. OrderConsumer, §7.6). It runs in this process and

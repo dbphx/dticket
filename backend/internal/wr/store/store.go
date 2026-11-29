@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"github.com/dticket/backend/internal/blocklist"
+	"maps"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -239,7 +241,12 @@ type StatsField string
 
 var statsFields = []StatsField{"joins", "called", "redeems", "redeem429", "abandons", "holds", "hold429"}
 
-type Counters struct{ Issued, Serving, Ceiling, ActiveClock, ActiveCount int64 }
+// Counters: ActiveCount is every live member of `active` (what redeem compares with maxActive), Carried the
+// carried buyers among them (carry:{orderId}, SyncCarried); ActiveCount − Carried = live admissions.
+type Counters struct{ Issued, Serving, Ceiling, ActiveClock, ActiveCount, Carried int64 }
+
+// Admitted is the live admissions (ActiveCount without the carried buyers).
+func (c Counters) Admitted() int64 { return max(0, c.ActiveCount-c.Carried) }
 
 // RestoreTicket is one e:{cid} rebuilt from waiting_room_ticket (§9.1).
 type RestoreTicket struct {
@@ -781,10 +788,31 @@ func (s *Store) Counters(ctx context.Context) (Counters, error) {
 	if err != nil {
 		return Counters{}, err
 	}
-	if len(r) < 5 {
+	if len(r) < 6 {
 		return Counters{}, fmt.Errorf("counters.lua: unexpected reply %q", r)
 	}
-	return Counters{toInt(r[0]), toInt(r[1]), toInt(r[2]), toInt(r[3]), toInt(r[4])}, nil
+	return Counters{toInt(r[0]), toInt(r[1]), toInt(r[2]), toInt(r[3]), toInt(r[4]), toInt(r[5])}, nil
+}
+
+// CarryPrefix marks a carried buyer in `active`: carry:{orderId} (sync_carried.lua).
+const CarryPrefix = "carry:"
+
+// SyncCarried makes the carried members of `active` exactly `members` (orderId → hold expiry ms): adds or
+// re-scores the given ones, removes every other carry: member, never touches an admission. Leader-gated.
+func (s *Store) SyncCarried(ctx context.Context, leaderID string, members map[string]int64) (added, removed int64, err error) {
+	args := make([]any, 0, 1+2*len(members))
+	args = append(args, leaderID)
+	for _, id := range slices.Sorted(maps.Keys(members)) {
+		args = append(args, CarryPrefix+id, fmtInt(members[id]))
+	}
+	r, err := s.runOK(ctx, "syncCarried", wrSyncCarried, []string{s.K.Leader, s.K.Active}, args...)
+	if err != nil {
+		return 0, 0, err
+	}
+	if len(r) < 3 {
+		return 0, 0, fmt.Errorf("sync_carried.lua: unexpected reply %q", r)
+	}
+	return toInt(r[1]), toInt(r[2]), nil
 }
 
 // PruneActive drops expired members of `active` (§6.1 step 6). Returns the number removed.

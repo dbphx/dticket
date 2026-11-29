@@ -117,7 +117,8 @@ type LiveStats struct {
 	AbandonsPerSec      float64  `json:"abandonsPerSec"`
 	RedeemRatio         float64  `json:"redeemRatio"`
 	Backlog             float64  `json:"backlog"`
-	ActiveAdmissions    int64    `json:"activeAdmissions"`
+	ActiveAdmissions    int64    `json:"activeAdmissions"` // live admissions only
+	Carried             int64    `json:"carried"`          // in the checkout before the queue went live; counts against maxActive too
 	MaxActive           int64    `json:"maxActive"`
 	HoldsPerSec         float64  `json:"holdsPerSec"`
 	HoldBudget429PerSec float64  `json:"holdBudget429PerSec"`

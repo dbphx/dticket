@@ -527,6 +527,55 @@ func (r *Repo) ActiveAdmissions(ctx context.Context, sessionID string, now time.
 	return collect(rows, scanAdmission)
 }
 
+// MaxCarried bounds CarriedOrders: far above any maxActive, it only keeps a runaway result from flooding
+// the tick (the excess is simply not counted).
+const MaxCarried = 100_000
+
+// CarriedOrder is a buyer already in the checkout without an admission: an order PENDING_PAYMENT whose hold
+// is still ACTIVE, created while the waiting room was off (no admission_jti). ExpiresAtMs is the hold's expiry.
+type CarriedOrder struct {
+	OrderID     string
+	ExpiresAtMs int64
+}
+
+// carriedSQL: served by the existing partial indexes over in-flight rows only (orders_pending_expiry or
+// hold_expiry_idx, i.e. the people in the checkout right now) plus the unique order_id / pkey lookups; it
+// never reads paid or ended rows, so no index of its own is needed. %s is the queue's coverage: event queue E → E's orders; main → orders of events with no
+// own non-ENDED session (wrs_one_live), so the two never count the same order.
+const carriedSQL = `SELECT o.id::text, floor(extract(epoch FROM h.expires_at) * 1000)::bigint
+     FROM hold h JOIN orders o ON o.id = h.order_id
+     WHERE h.status = 'ACTIVE' AND h.expires_at > now()
+       AND o.status = 'PENDING_PAYMENT' AND coalesce(o.admission_jti, '') = ''
+       AND %s
+     LIMIT %d`
+
+var (
+	carriedEventSQL = fmt.Sprintf(carriedSQL, `o.event_id = $1::uuid`, MaxCarried)
+	carriedMainSQL  = fmt.Sprintf(carriedSQL, `NOT EXISTS (SELECT 1 FROM waiting_room_session w
+         WHERE w.queue_id = o.event_id::text AND w.state <> 'ENDED')`, MaxCarried)
+)
+
+// CarriedOrders are the carried buyers queue qid covers (spec 06 §6: they count against maxActive).
+func (r *Repo) CarriedOrders(ctx context.Context, qid string) ([]CarriedOrder, error) {
+	var rows pgx.Rows
+	var err error
+	switch {
+	case qid == "" || qid == core.MainQid:
+		rows, err = r.pool.Query(ctx, carriedMainSQL)
+	case core.ValidQid(qid):
+		rows, err = r.pool.Query(ctx, carriedEventSQL, qid)
+	default:
+		return nil, fmt.Errorf("carriedOrders: invalid qid %q", qid)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return collect(rows, func(row pgx.Row) (CarriedOrder, error) {
+		var x CarriedOrder
+		return x, row.Scan(&x.OrderID, &x.ExpiresAtMs)
+	})
+}
+
 // ActiveAdmissionHolds (S4): the controller's 5 s holdsUsed sync needs only these columns (never the JWT).
 func (r *Repo) ActiveAdmissionHolds(ctx context.Context, sessionID string, now time.Time) ([]AdmissionHold, error) {
 	rows, err := r.pool.Query(ctx,

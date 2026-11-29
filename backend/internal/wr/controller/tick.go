@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"maps"
 	"math"
 	"time"
@@ -26,6 +27,8 @@ type TickReport struct {
 	OpeningTriggered bool
 	Recovering       bool
 	HardPause        bool
+	// Carried: buyers already in the checkout without an admission, counted in `active` (syncCarried)
+	Carried int64
 }
 
 // SystemActor is audit_log.actor for actions the controller takes on its own.
@@ -160,8 +163,12 @@ func (c *Controller) TickOnce(ctx context.Context) (TickReport, error) {
 	}
 	cur := *cfg
 
-	// 6. prune active, then one consistent read of the counters
+	// 6. prune active, bring the carried buyers up to date (before anything below can open admissions), then
+	// one consistent read of the counters
 	if _, err := c.store.PruneActive(ctx, c.ID()); err != nil {
+		return TickReport{}, err
+	}
+	if err := c.syncCarried(ctx); err != nil {
 		return TickReport{}, err
 	}
 	cnt, err := c.store.Counters(ctx)
@@ -191,7 +198,8 @@ func (c *Controller) TickOnce(ctx context.Context) (TickReport, error) {
 		// OPENING: backstop for a missed OPENING → ACTIVE write (reconcilePgState normally fixes it first)
 		to, pgState = core.StateDraining, core.SessionDraining
 		pgFrom = []core.SessionState{core.SessionActive, core.SessionPaused, core.SessionOpening}
-	case from == core.StateDraining && cnt.Serving >= cnt.Issued && cnt.ActiveCount == 0:
+	case from == core.StateDraining && cnt.Serving >= cnt.Issued && cnt.Admitted() == 0:
+		// (carried buyers do not keep a draining queue open: they never needed it)
 		// ACTIVE/PAUSED too: the DRAINING write may have been missed (reconcilePgState not yet run)
 		to, pgState = core.StateOff, core.SessionEnded
 		pgFrom = []core.SessionState{core.SessionDraining, core.SessionActive, core.SessionPaused, core.SessionOpening}
@@ -293,8 +301,44 @@ func (c *Controller) TickOnce(ctx context.Context) (TickReport, error) {
 	// 11. metrics: no sink yet (spec §10); the TickReport is the hook.
 	return TickReport{
 		Leader: true, State: cur.State, Step: step, Serving: serving, Issued: cnt.Issued, BrakeFactor: cur.BrakeFactor,
-		HardPause: cur.HardPause, Transitioned: transitioned, OpeningTriggered: openingTriggered,
+		HardPause: cur.HardPause, Transitioned: transitioned, OpeningTriggered: openingTriggered, Carried: cnt.Carried,
 	}, nil
+}
+
+// syncCarried (spec 06 §6): buyers who took a hold while the waiting room was off count against maxActive.
+// Every leader tick of a live session mirrors PG's carried orders for this queue into `active` (carry:{orderId},
+// score = hold expiry): paid / expired / cancelled orders leave on the next tick. PG unreadable → the members
+// already there stay and expire by their score (an outage never freezes admissions for longer than a hold).
+func (c *Controller) syncCarried(ctx context.Context) error {
+	rows, known := pgRead(c, func() ([]pg.CarriedOrder, error) { return c.repo.CarriedOrders(ctx, c.qid) })
+	if !known {
+		c.log.Warn("carried orders unreadable; keeping the carried members until they expire")
+		return nil
+	}
+	if len(rows) >= pg.MaxCarried {
+		c.log.Warn("carried orders capped", "limit", pg.MaxCarried)
+	}
+	return syncCarriedRows(ctx, c.store, c.ID(), rows, c.log)
+}
+
+// carriedSyncer is the store side of syncCarried (the tick's and the recovery job's store).
+type carriedSyncer interface {
+	SyncCarried(ctx context.Context, leaderID string, members map[string]int64) (added, removed int64, err error)
+}
+
+func syncCarriedRows(ctx context.Context, st carriedSyncer, leaderID string, rows []pg.CarriedOrder, log *slog.Logger) error {
+	members := make(map[string]int64, len(rows))
+	for _, r := range rows {
+		members[r.OrderID] = r.ExpiresAtMs
+	}
+	added, removed, err := st.SyncCarried(ctx, leaderID, members)
+	if err != nil {
+		return err
+	}
+	if added > 0 || removed > 0 {
+		log.Info("carried buyers synced", "added", added, "removed", removed, "carried", len(members))
+	}
+	return nil
 }
 
 // ---------- steps ----------
