@@ -312,6 +312,7 @@ function render(): void {
   if (!status || navigating) return;
 
   if (vm.kind === 'OFF') return go(ret); // Review#4: straight back, no login needed
+  if (vm.kind === 'SCHEDULED') return; // not open yet: wait here, polling, no login needed yet
   if (!token) return goLogin();
   if (!bootstrapped) {
     void bootstrap();

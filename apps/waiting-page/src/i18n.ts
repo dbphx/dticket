@@ -39,6 +39,8 @@ export interface Strings {
   expired: string;
   expiredDetail: string;
   off: string;
+  /** An event's queue, scheduled, not open yet. */
+  scheduled: (time: string) => string;
   dontReload: string;
   soldOut: string;
   low: string;
@@ -87,6 +89,7 @@ export const VI: Strings = {
   expired: 'Lượt của bạn đã hết hạn.',
   expiredDetail: 'Bạn có thể vào lại hàng chờ.',
   off: 'Phòng chờ đang tắt.',
+  scheduled: (time) => `Hàng chờ chưa mở. Mở lúc ${time}.`,
   dontReload: 'Đừng tải lại trang — bạn sẽ không mất lượt.',
   soldOut: 'Hết vé',
   low: 'Sắp hết',
@@ -142,6 +145,7 @@ export const EN: Strings = {
   expired: 'Your turn has expired.',
   expiredDetail: 'You can join the queue again.',
   off: 'The waiting room is off.',
+  scheduled: (time) => `The queue is not open yet. Opens at ${time}.`,
   dontReload: "Don't reload — you won't lose your place.",
   soldOut: 'Sold out',
   low: 'Few left',

@@ -2,13 +2,25 @@ package guard
 
 import (
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/dticket/backend/internal/wr/core"
+	wrpg "github.com/dticket/backend/internal/wr/pg"
 )
+
+func TestQueueNotOpenRenders(t *testing.T) {
+	pre := time.Date(2026, 12, 1, 19, 0, 0, 0, time.FixedZone("ICT", 7*3600))
+	w := httptest.NewRecorder()
+	Render(w, queueNotOpen(&wrpg.EventQueueSession{PrequeueAt: pre, OpensAt: pre.Add(15 * time.Minute)}))
+	require.Equal(t, http.StatusConflict, w.Code)
+	require.JSONEq(t, `{"error":{"code":"SALES_CLOSED","message":"Sales are closed for this show.",
+		"details":{"reason":"QUEUE_NOT_OPEN","prequeueAt":"2026-12-01T12:00:00Z","opensAt":"2026-12-01T12:15:00Z"}}}`, w.Body.String())
+}
 
 func renderOf(t *testing.T, e *core.WrError) (int, string, map[string]any) {
 	t.Helper()

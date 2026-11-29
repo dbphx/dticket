@@ -179,10 +179,32 @@ func TestStatusByEvent(t *testing.T) {
 		require.Equal(t, body, string(r.body))
 	})
 
-	t.Run("event queue before its prequeue: main's status", func(t *testing.T) {
+	// GO-API-58: the guard refuses E's orders (SALES_CLOSED QUEUE_NOT_OPEN) until E's queue opens, whatever
+	// main's state, so the waiting page must see E's own (scheduled) status, never main's: main's admission
+	// would not buy E.
+	t.Run("event queue before its prequeue: its own scheduled status, even with main live", func(t *testing.T) {
 		e.reset(t)
 		ev := uuid.NewString()
 		e.seedQueue(t, ev, time.Now().Add(time.Hour))
+		evBody := `{"v":1,"qid":"` + ev + `","state":"OFF","opensAt":"2026-12-01T19:15:00+07:00"}`
+		require.NoError(t, e.rdb.Set(bg, core.NewKeys(ev).Status, evBody, 0).Err())
+		e.seedQueue(t, "main", time.Now().Add(-time.Minute))
+		require.NoError(t, e.rdb.Set(bg, e.k.Status, `{"v":1,"qid":"main","state":"ACTIVE"}`, 0).Err())
+		a := e.makeApp(t, nil)
+		r := a.do("GET", "/wr/v1/status?event="+ev, nil, nil)
+		require.Equal(t, 200, r.code, string(r.body))
+		require.Equal(t, evBody, string(r.body))
+		// q=E answers the same
+		r = a.do("GET", "/wr/v1/status?q="+ev, nil, nil)
+		require.Equal(t, evBody, string(r.body))
+	})
+
+	t.Run("event queue ENDED: main's status as before", func(t *testing.T) {
+		e.reset(t)
+		ev := uuid.NewString()
+		sid := e.seedQueue(t, ev, time.Now().Add(time.Hour))
+		_, err := e.pool.Exec(bg, `UPDATE waiting_room_session SET state = 'ENDED' WHERE id = $1`, sid)
+		require.NoError(t, err)
 		e.seedQueue(t, "main", time.Now().Add(-time.Minute))
 		body := `{"v":1,"qid":"main","state":"ACTIVE"}`
 		require.NoError(t, e.rdb.Set(bg, e.k.Status, body, 0).Err())

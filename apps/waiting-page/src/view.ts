@@ -12,7 +12,7 @@ import type { StatusJson, TicketView } from './types.js';
 export const STALE_AFTER_MS = 15_000;
 
 export type ViewKind =
-  | 'OFF' | 'PREQUEUE' | 'OPENING' | 'JOIN' | 'WAITING' | 'CALLED' | 'ADMITTED'
+  | 'OFF' | 'SCHEDULED' | 'PREQUEUE' | 'OPENING' | 'JOIN' | 'WAITING' | 'CALLED' | 'ADMITTED'
   | 'PAUSED' | 'DRAINING' | 'RECOVERING' | 'REVOKED' | 'EXPIRED';
 
 export interface EventBadge { title: string; badge: string | null; soldOut: boolean }
@@ -48,6 +48,14 @@ export function formatCountdown(ms: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
+/** opensAt as a local date and time in Vietnam (dd/mm/yyyy hh:mm, 24 h). */
+export function formatOpensAt(iso: string, lang: 'vi' | 'en'): string {
+  return new Intl.DateTimeFormat(lang === 'en' ? 'en-GB' : 'vi-VN', {
+    timeZone: 'Asia/Ho_Chi_Minh', hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit', year: 'numeric',
+    hour12: false,
+  }).format(new Date(iso));
+}
+
 /** ETA ≈ position / advancePerSec, shown as a rounded minute range ("khoảng 3–5 phút"). */
 export function etaText(position: number, advancePerSec: number, t: Strings): string | null {
   if (!(advancePerSec > 0) || position <= 0) return null;
@@ -73,6 +81,12 @@ export function view(s: StatusJson | null, ticket: TicketView | null, clock: Ser
   const vm = (p: Partial<ViewModel>): ViewModel => ({ ...base, detail: null, ...p });
 
   if (!s) return base;
+  // an event's own queue, scheduled and not open yet (OFF with its opensAt to come): the checkout refuses
+  // orders until it opens (SALES_CLOSED QUEUE_NOT_OPEN), so stay and show when it opens. main's own
+  // schedule never holds buyers back.
+  if (s.state === 'OFF' && s.qid !== 'main' && s.opensAt && Date.parse(s.opensAt) > clock.now()) {
+    return vm({ kind: 'SCHEDULED', headline: t.scheduled(formatOpensAt(s.opensAt, t.lang)) });
+  }
   if (s.state === 'OFF') return vm({ kind: 'OFF', headline: t.off, redirect: true });
 
   // the customer's own outcome wins over the queue state

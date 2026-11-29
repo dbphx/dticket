@@ -22,6 +22,7 @@ import (
 
 	"github.com/dticket/backend/internal/api"
 	"github.com/dticket/backend/internal/wr/core"
+	wrpg "github.com/dticket/backend/internal/wr/pg"
 )
 
 // Tuning: every field is used as given (0 cache = no cache); start from DefaultTuning().
@@ -46,7 +47,8 @@ type Tuning struct {
 	LocalBudgetMaxEntries int
 	// ShowCache: show → event (and slug) of the order, default 30 s (unknown shows are cached too).
 	ShowCache time.Duration
-	// QueueCache: event → its queue (the event queue while live, else main), default 1 s.
+	// QueueCache: event → its queue (the event queue while live, else main; or "scheduled, not open
+	// yet"), default 1 s.
 	QueueCache time.Duration
 }
 
@@ -223,6 +225,9 @@ func (g *Guard) check(ctx context.Context, r *http.Request, customerID string) (
 		g.log.Warn("admission guard: cannot resolve the order's queue, answering INVENTORY_BUSY", "err", err.Error())
 		return VerifiedAdmission{}, busy()
 	}
+	if tg.notOpen != nil {
+		return VerifiedAdmission{}, queueNotOpen(tg.notOpen)
+	}
 	p := g.partsOf(tg.qid)
 	// 1. state
 	snap, err := p.state.Snapshot(ctx)
@@ -285,6 +290,13 @@ func (g *Guard) check(ctx context.Context, r *http.Request, customerID string) (
 		return VerifiedAdmission{}, err
 	}
 	return a, nil
+}
+
+// queueNotOpen: the order's event has its own waiting room, scheduled, not open yet (prequeue_at to come).
+// The sale window may already be open; nobody buys before the queue opens.
+func queueNotOpen(s *wrpg.EventQueueSession) *core.WrError {
+	return core.NewWrError(core.ErrSalesClosed, map[string]any{"reason": "QUEUE_NOT_OPEN",
+		"prequeueAt": s.PrequeueAt.UTC().Format(time.RFC3339), "opensAt": s.OpensAt.UTC().Format(time.RFC3339)})
 }
 
 type admissionKey struct{}

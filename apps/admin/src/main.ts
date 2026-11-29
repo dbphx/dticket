@@ -20,7 +20,7 @@ import { EMAIL_FILTERS, emailDetailView, emailsTable } from './emails.js';
 import { publicEventUrl } from './public-site.js';
 import { codeFromName, readiness, type EventTab } from './readiness.js';
 import {
-  WR_BASE, effectiveMaxActive, liveSession, liveTiles, loadSessions, sessionsOf, waitingRoomTab, wrStateLabel,
+  WR_BASE, earlySaleNotice, effectiveMaxActive, liveSession, liveTiles, loadSessions, sessionsOf, waitingRoomTab, wrStateLabel,
   type WrLive, type WrViewData,
 } from './waitingroom.js';
 import { drawable, sectionMap } from './sectionmap.js';
@@ -273,7 +273,7 @@ async function renderEvent(id: string): Promise<void> {
   const tab = tabOf(location.hash);
   const [ev, opts, wr] = await Promise.all([
     attempt(() => api.call<EventView>('GET', `/v1/admin/events/${id}`)), loadOptions(),
-    tab === 'overview' || tab === 'waiting' ? loadSessions(api, id) : Promise.resolve(null),
+    tab === 'overview' || tab === 'waiting' || tab === 'tickets' ? loadSessions(api, id) : Promise.resolve(null),
   ]);
   if (!ev) {
     shell(h('p', {}, h('a', { href: '#/events' }, '← Danh sách sự kiện')));
@@ -314,7 +314,7 @@ async function renderEvent(id: string): Promise<void> {
   switch (tab) {
     case 'info': body = h('div', {}, coverCard(ev, reload), infoForm(ev, opts, final, reload)); break;
     case 'schedule': body = scheduleTab(ev, opts, final, reload); break;
-    case 'tickets': body = ticketsTab(ev, final, reload); break;
+    case 'tickets': body = ticketsTab(ev, final, reload, wr); break;
     case 'seats': body = seatsTab(ev, opts, final, reload); break;
     case 'waiting': {
       const t = waitingRoomTab(api, ev, wr ?? { sessions: [], error: null }, {
@@ -494,9 +494,12 @@ function noShows(ev: EventView): HTMLElement {
 
 // ---------- tab: Loại vé & giá ----------
 
-function ticketsTab(ev: EventView, final: boolean, reload: () => void): HTMLElement {
+function ticketsTab(ev: EventView, final: boolean, reload: () => void, wr: WrViewData | null = null): HTMLElement {
   if (!ev.shows.length) return noShows(ev);
-  return h('section', { 'aria-label': 'Loại vé' }, ...ev.shows.map((s) => {
+  // informational: a ticket type on sale before the event queue opens sells only once it opens (GO-API-58)
+  const mine = wr && !wr.error ? liveSession(sessionsOf(wr.sessions, ev.id)) : null;
+  const early = earlySaleNotice(ev.shows.flatMap((s) => s.ticketTypes), mine);
+  return h('section', { 'aria-label': 'Loại vé' }, early, ...ev.shows.map((s) => {
     const editable = !final && s.status === 'SCHEDULED';
     const rows = s.ticketTypes.map((t) => ticketRow(ev, t, reload, editable));
     return h('article', { class: 'card show', 'data-show': s.id },

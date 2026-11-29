@@ -4,6 +4,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { formatDateTime } from '../src/format.js';
 
 const html = readFileSync(resolve(__dirname, '../checkout.html'), 'utf8');
 const bodyHtml = html.slice(html.indexOf('<body'), html.indexOf('</body>')).replace(/<script[\s\S]*?<\/script>/g, '');
@@ -422,6 +423,21 @@ describe('checkout: the sale stopped', () => {
     await open();
     expect(q('#show-one').textContent).toBe('Sự kiện đã hết vé.');
     expect(q<HTMLButtonElement>('#place').disabled).toBe(true);
+  });
+});
+
+describe("checkout: the event's queue is not open yet (GO-API-58)", () => {
+  it('SALES_CLOSED QUEUE_NOT_OPEN says when it opens and links to the event waiting page', async () => {
+    await open();
+    q<HTMLButtonElement>('li[data-tt="ga"] .more').click();
+    const opensAt = '2026-12-01T12:15:00Z';
+    orderAnswers = [{ status: 409, body: { error: { code: 'SALES_CLOSED', message: 'x',
+      details: { reason: 'QUEUE_NOT_OPEN', prequeueAt: '2026-12-01T12:00:00Z', opensAt } } } }];
+    submit();
+    await settle();
+    expect(q('#error').textContent).toBe(`Hàng chờ chưa mở. Mở lúc ${formatDateTime(opensAt, 'vi')}.`);
+    expect(q('#to-queue').hidden).toBe(false);
+    expect(q<HTMLAnchorElement>('#to-queue').getAttribute('href')).toBe(`/waiting?return=/checkout/dem-nhac&event=${EV}`);
   });
 });
 

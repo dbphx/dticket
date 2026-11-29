@@ -3,6 +3,7 @@
 // codes; a HOLD_BUDGET_EXCEEDED with details.retryAfterMs is only the spacing between holds (budget left), so
 // the admission is kept and the buyer may retry after the delay. retryAfterMs null = the budget is spent.
 import { ApiError } from './api.js';
+import { formatDateTime } from './format.js';
 import { errorMessage, type Strings } from './i18n.js';
 
 type D = Record<string, unknown>;
@@ -20,6 +21,28 @@ export function holdRetryMs(e: unknown): number | null {
 /** True when the refusal used the admission up: the buyer goes back through the queue. */
 export function spendsAdmission(e: unknown): boolean {
   return e instanceof ApiError && QUEUE_CODES.has(e.code) && holdRetryMs(e) === null;
+}
+
+/**
+ * SALES_CLOSED QUEUE_NOT_OPEN: the event has its own waiting room, scheduled and not open yet (the guard
+ * refuses every order until it opens, even with the sale window open). The buyer goes to the event's
+ * waiting page, which counts down to it.
+ */
+export function queueNotOpen(e: unknown): boolean {
+  return e instanceof ApiError && e.code === 'SALES_CLOSED' && e.details.reason === 'QUEUE_NOT_OPEN';
+}
+
+/** details.opensAt of QUEUE_NOT_OPEN in Vietnam time, else null (the message then names no time). */
+function opensAtText(d: D, lang: 'vi' | 'en'): string | null {
+  const v = d.opensAt;
+  return typeof v === 'string' && Number.isFinite(Date.parse(v)) ? formatDateTime(v, lang) : null;
+}
+
+/** The QUEUE_NOT_OPEN message (checkout and event page). */
+export function queueNotOpenMessage(d: D, lang: 'vi' | 'en'): string {
+  const at = opensAtText(d, lang);
+  if (lang === 'en') return at ? `The queue is not open yet. Opens at ${at}.` : 'The queue is not open yet.';
+  return at ? `Hàng chờ chưa mở. Mở lúc ${at}.` : 'Hàng chờ chưa mở.';
 }
 
 /** SEAT_UNAVAILABLE details.unavailableSeatIds (strings only). */
@@ -44,7 +67,7 @@ export const CHECKOUT_VI: Record<string, Msg> = {
     return n !== null ? `Mỗi đơn tối đa ${n} vé.` : 'Bạn đã chọn quá số vé cho phép.';
   },
   ACTIVE_ORDER_EXISTS: () => 'Bạn đang có một đơn chờ thanh toán cho suất này. Hãy thanh toán hoặc huỷ đơn đó.',
-  SALES_CLOSED: (d) => d.reason === 'STOPPED' ? 'Sự kiện đã ngừng bán.'
+  SALES_CLOSED: (d) => d.reason === 'QUEUE_NOT_OPEN' ? queueNotOpenMessage(d, 'vi') : d.reason === 'STOPPED' ? 'Sự kiện đã ngừng bán.'
     : d.reason === 'NOT_STARTED' ? 'Loại vé này chưa mở bán.' : 'Loại vé này đã ngừng bán.',
   PHONE_NOT_VERIFIED: () => 'Bạn cần xác minh số điện thoại trước khi đặt vé.',
   BOT_CHECK_FAILED: () => 'Không xác minh được bạn không phải robot. Vui lòng thử lại.',
@@ -83,7 +106,7 @@ export const CHECKOUT_EN: Record<string, Msg> = {
     return n !== null ? `At most ${n} tickets per order.` : 'Too many tickets selected.';
   },
   ACTIVE_ORDER_EXISTS: () => 'You already have an order awaiting payment for this show. Pay or cancel it first.',
-  SALES_CLOSED: (d) => d.reason === 'STOPPED' ? 'Sales for this event have stopped.'
+  SALES_CLOSED: (d) => d.reason === 'QUEUE_NOT_OPEN' ? queueNotOpenMessage(d, 'en') : d.reason === 'STOPPED' ? 'Sales for this event have stopped.'
     : d.reason === 'NOT_STARTED' ? 'This ticket type is not on sale yet.' : 'This ticket type is no longer on sale.',
   PHONE_NOT_VERIFIED: () => 'Please verify your phone number before ordering.',
   BOT_CHECK_FAILED: () => 'We could not verify you are human. Please try again.',

@@ -1,0 +1,88 @@
+//go:build int
+
+package guard
+
+// The queue resolver's "event queue scheduled, not open yet" read (GO-API-58): it lives in the same
+// event → queue cache as the live read, so it is cached, single-flight and served stale like it.
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+
+	wrpg "github.com/dticket/backend/internal/wr/pg"
+)
+
+func TestQueueResolverNotOpen(t *testing.T) {
+	e := startEnv(t)
+	e.reset(t)
+	now := time.Now()
+	clock := func() time.Time { return now }
+	q := newQueueResolver(e.pool, "main", clock, time.Minute, time.Second)
+	showID, eventID := uuid.NewString(), uuid.NewString()
+	q.shows.put(showID, showEvent{EventID: eventID, Slug: "ev"}, now)
+	orderReq := func() *http.Request {
+		return httptest.NewRequest(http.MethodPost, "/v1/me/orders", strings.NewReader(`{"showId":"`+showID+`"}`))
+	}
+	seed := func(state string, pre time.Time) string {
+		id := uuid.NewString()
+		_, err := e.pool.Exec(bg, `INSERT INTO waiting_room_session (id, queue_id, epoch, state, prequeue_at, opens_at, rate,
+			created_by, event_id) VALUES ($1, $2, 1, $3, $4, $5, 70, $6, $7::uuid)`,
+			id, eventID, state, pre, pre.Add(15*time.Minute), uuid.NewString(), eventID)
+		require.NoError(t, err)
+		return id
+	}
+
+	// no event queue → main, nothing refused
+	tg, err := q.target(bg, orderReq())
+	require.NoError(t, err)
+	require.Equal(t, "main", tg.qid)
+	require.Nil(t, tg.notOpen)
+
+	// scheduled for later: within the 1 s cache the old answer stands, then the new one
+	pre := now.Add(time.Hour).UTC().Truncate(time.Second)
+	sid := seed("SCHEDULED", pre)
+	tg, _ = q.target(bg, orderReq())
+	require.Nil(t, tg.notOpen, "cached ≤ 1 s like every Resolve read")
+	now = now.Add(1100 * time.Millisecond)
+	tg, err = q.target(bg, orderReq())
+	require.NoError(t, err)
+	require.NotNil(t, tg.notOpen)
+	require.Equal(t, pre, tg.notOpen.PrequeueAt)
+	require.Equal(t, pre.Add(15*time.Minute), tg.notOpen.OpensAt)
+	require.Equal(t, "main", tg.qid)
+
+	// PG down: the last answer is served while ≤ 30 s old, then the read fails (the guard answers INVENTORY_BUSY)
+	q.repo = wrpg.NewRepo(deadPG(t))
+	now = now.Add(2 * time.Second)
+	tg, err = q.target(bg, orderReq())
+	require.NoError(t, err)
+	require.NotNil(t, tg.notOpen, "stale QUEUE_NOT_OPEN, never a silent fallback to main")
+	now = now.Add(maxStale + time.Second)
+	_, err = q.target(bg, orderReq())
+	require.Error(t, err)
+
+	// PG back, the queue goes live (prequeue_at has come) → E's queue as before
+	q.repo = wrpg.NewRepo(e.pool)
+	_, err = e.pool.Exec(bg, `UPDATE waiting_room_session SET prequeue_at = now() - interval '1 minute' WHERE id = $1`, sid)
+	require.NoError(t, err)
+	now = now.Add(2 * time.Second)
+	tg, err = q.target(bg, orderReq())
+	require.NoError(t, err)
+	require.Equal(t, eventID, tg.qid)
+	require.Nil(t, tg.notOpen)
+
+	// ENDED → main again
+	_, err = e.pool.Exec(bg, `UPDATE waiting_room_session SET state = 'ENDED' WHERE id = $1`, sid)
+	require.NoError(t, err)
+	now = now.Add(2 * time.Second)
+	tg, err = q.target(bg, orderReq())
+	require.NoError(t, err)
+	require.Equal(t, "main", tg.qid)
+	require.Nil(t, tg.notOpen)
+}

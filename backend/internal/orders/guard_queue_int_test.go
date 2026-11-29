@@ -246,3 +246,80 @@ func TestGuardEventQueueOffMainOff(t *testing.T) {
 	code, _, raw := e.orderOf(ev, admittedT{buyerT: e.buyer(t)})
 	require.Equal(t, 201, code, raw)
 }
+
+// seedQueueSession inserts a PG session for queue qid in state st with prequeue_at = pre, opens_at = pre+15m
+// (no Redis cfg: a scheduled queue's controller has not ticked yet). Returns prequeue_at and opens_at.
+func (e *env) seedQueueSession(t *testing.T, qid, st string, ep int64, pre time.Time) (time.Time, time.Time) {
+	t.Helper()
+	var eventID any
+	if qid != core.MainQid {
+		eventID = qid
+	}
+	pre = pre.UTC().Truncate(time.Second)
+	opens := pre.Add(15 * time.Minute)
+	_, err := e.pool.Exec(bg, `INSERT INTO waiting_room_session (id, queue_id, epoch, state, prequeue_at, opens_at, rate,
+		hold_rate, hold_budget, created_by, event_id) VALUES ($1, $2, $3, $4, $5, $6, 70, 150, 6, $7, $8::uuid)`,
+		uuid.NewString(), qid, ep, st, pre, opens, uuid.NewString(), eventID)
+	require.NoError(t, err)
+	return pre, opens
+}
+
+func (e *env) ordersOf(t *testing.T, cid string) int {
+	t.Helper()
+	var n int
+	require.NoError(t, e.pool.QueryRow(bg, `SELECT count(*) FROM orders WHERE customer_id = $1`, cid).Scan(&n))
+	return n
+}
+
+func requireQueueNotOpen(t *testing.T, code int, body errBody, raw string, pre, opens time.Time) {
+	t.Helper()
+	require.Equal(t, 409, code, raw)
+	require.Equal(t, "SALES_CLOSED", body.Error.Code, raw)
+	require.Equal(t, map[string]any{"reason": "QUEUE_NOT_OPEN", "prequeueAt": pre.Format(time.RFC3339),
+		"opensAt": opens.Format(time.RFC3339)}, body.Error.Details)
+}
+
+// The event is ON_SALE and its ticket type's sale window is open, but E's own waiting room is only
+// SCHEDULED (prequeue_at in an hour): nobody may buy before E's queue opens, whatever main's state.
+func TestGuardEventQueueNotOpen(t *testing.T) {
+	e := startEnv(t)
+	e.reset(t)
+	ev := seedShow(t, e.pool, showOpts{Capacity: 1000})
+	pre, opens := e.seedQueueSession(t, ev.EventID, "SCHEDULED", 1, time.Now().Add(time.Hour))
+
+	t.Run("main off: an order with no admission is refused QUEUE_NOT_OPEN", func(t *testing.T) {
+		b := e.buyer(t)
+		code, body, raw := e.orderOf(ev, admittedT{buyerT: b})
+		requireQueueNotOpen(t, code, body, raw, pre, opens)
+		require.Zero(t, e.ordersOf(t, b.cid))
+	})
+	t.Run("main live: main's admission does not buy before E's queue opens", func(t *testing.T) {
+		e.seedQueueLive(t, core.MainQid, 2)
+		a := e.admittedIn(t, core.MainQid, 2)
+		code, body, raw := e.orderOf(ev, a)
+		requireQueueNotOpen(t, code, body, raw, pre, opens)
+		require.Zero(t, e.ordersOf(t, a.cid))
+		// a show of another event (no queue of its own) still buys with main's admission
+		code, _, raw = e.orderOf(e.show, e.admittedIn(t, core.MainQid, 2))
+		require.Equal(t, 201, code, raw)
+	})
+}
+
+func TestGuardEventQueueEndedAsBefore(t *testing.T) {
+	e := startEnv(t)
+	e.reset(t)
+	ev := seedShow(t, e.pool, showOpts{Capacity: 1000})
+	// an ENDED session, even one whose prequeue_at lies in the future, blocks nothing
+	e.seedQueueSession(t, ev.EventID, "ENDED", 1, time.Now().Add(time.Hour))
+	code, _, raw := e.orderOf(ev, admittedT{buyerT: e.buyer(t)})
+	require.Equal(t, 201, code, raw)
+}
+
+func TestGuardMainScheduledDoesNotBlock(t *testing.T) {
+	e := startEnv(t)
+	e.reset(t)
+	// main's own upcoming session is site-wide: it does not refuse orders before it opens
+	e.seedQueueSession(t, core.MainQid, "SCHEDULED", 1, time.Now().Add(time.Hour))
+	code, _, raw := e.orderOf(e.show, admittedT{buyerT: e.buyer(t)})
+	require.Equal(t, 201, code, raw)
+}

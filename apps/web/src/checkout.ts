@@ -12,7 +12,7 @@ import { ADMISSION_WARN_MS, admissionDeadline, requeueUrl, soldOut } from './adm
 import { showWithCountdown, stopCountdown as stopRetryCountdown } from './retry-countdown.js';
 import { ZoneMap, zoneOpen, zoneTypes, type MapData, type Zone } from './zonemap.js';
 import { ApiError } from './api.js';
-import { checkoutMessage, holdRetryMs, spendsAdmission, unavailableSeatIds } from './checkout-codes.js';
+import { checkoutMessage, holdRetryMs, queueNotOpen, spendsAdmission, unavailableSeatIds } from './checkout-codes.js';
 import { maxQty, MAX_PER_ORDER, orderBody, selectionTotal, validBuyerEmail, type CatalogEvent, type CatalogShow, type CatalogTicketType } from './checkout-model.js';
 import { PAYMENT_HOSTS, PAYMENT_METHODS, TURNSTILE_SITE_KEY } from './config.js';
 import { deviceHash } from './device.js';
@@ -165,7 +165,9 @@ function showError(e: unknown, opts: { retry?: () => void } = {}): void {
     doneText: t.canRetry,
     onDone: () => { if (!busy && Date.now() >= unblockAt) placeBtn.disabled = false; },
   });
-  const queue = spendsAdmission(e);
+  // QUEUE_NOT_OPEN: the event's own waiting room opens later; its page counts down (the admission, if
+  // any, stays: it is not this refusal's to spend)
+  const queue = spendsAdmission(e) || queueNotOpen(e);
   toQueue.hidden = !queue || !slug;
   if (slug) toQueue.href = queueLink(e) ?? waitingUrl(slug, event?.id);
   retryAction = opts.retry ?? null;

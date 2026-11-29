@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { ApiError } from '../src/api.js';
-import { checkoutMessage, holdRetryMs, spendsAdmission } from '../src/checkout-codes.js';
+import { checkoutMessage, holdRetryMs, queueNotOpen, spendsAdmission } from '../src/checkout-codes.js';
+import { formatDateTime } from '../src/format.js';
 import { EN, VI, errorMessage } from '../src/i18n.js';
 
 // M2: HOLD_BUDGET_EXCEEDED with details.retryAfterMs is the guard's spacing refusal (budget left): keep the
@@ -41,5 +42,17 @@ describe('SALES_CLOSED reasons', () => {
     expect(checkoutMessage(VI, e)).toBe('Sự kiện đã ngừng bán.');
     expect(checkoutMessage(EN, e)).toBe('Sales for this event have stopped.');
     expect(checkoutMessage(VI, new ApiError(409, 'SALES_CLOSED', { reason: 'NOT_ON_SALE' }))).toBe('Loại vé này đã ngừng bán.');
+  });
+  it("QUEUE_NOT_OPEN (the event's queue opens later) names the opening time, vi and en, and keeps the admission", () => {
+    const opensAt = '2026-12-01T12:15:00Z';
+    const e = new ApiError(409, 'SALES_CLOSED', { reason: 'QUEUE_NOT_OPEN', prequeueAt: '2026-12-01T12:00:00Z', opensAt });
+    expect(checkoutMessage(VI, e)).toBe(`Hàng chờ chưa mở. Mở lúc ${formatDateTime(opensAt, 'vi')}.`);
+    expect(checkoutMessage(EN, e)).toBe(`The queue is not open yet. Opens at ${formatDateTime(opensAt, 'en')}.`);
+    expect(formatDateTime(opensAt, 'vi', -420)).toBe('T3, 01/12/2026 · 19:15');
+    expect(queueNotOpen(e)).toBe(true);
+    expect(spendsAdmission(e)).toBe(false);
+    expect(queueNotOpen(new ApiError(409, 'SALES_CLOSED', { reason: 'STOPPED' }))).toBe(false);
+    // no usable opensAt: still says the queue is not open
+    expect(checkoutMessage(VI, new ApiError(409, 'SALES_CLOSED', { reason: 'QUEUE_NOT_OPEN' }))).toBe('Hàng chờ chưa mở.');
   });
 });

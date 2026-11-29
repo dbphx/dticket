@@ -1,12 +1,31 @@
 import { describe, expect, it } from 'vitest';
 import { ApiError, type AdminApi } from '../src/api.js';
 import {
-  actionsFor, createBody, effectiveMaxActive, formatEta, liveSession, loadSessions, sessionsOf, wrError, wrStateLabel, type WrSession,
+  actionsFor, createBody, earlySaleWarnings, effectiveMaxActive, formatEta, liveSession, loadSessions, sessionsOf, wrError, wrStateLabel, type WrSession,
 } from '../src/waitingroom.js';
 
 const sess = (o: Partial<WrSession>): WrSession => ({
   id: 's', epoch: 1, state: 'ENDED', prequeueAt: '', opensAt: '', closesAt: null, rate: 70, maxActive: null, burst: null,
   holdBudget: 6, admissionTtlS: 900, redeemWindowS: 600, hardPause: false, messageVi: null, eventId: null, ...o,
+});
+
+describe('waiting room: ticket types on sale before the event queue opens (GO-API-58)', () => {
+  const opensAt = '2026-12-01T13:00:00Z';
+  const types = [
+    { name: 'VIP', saleStartsAt: '2026-12-01T12:00:00Z' },
+    { name: 'Vé thường', saleStartsAt: '2026-12-01T13:00:00Z' },
+    { name: 'VIP', saleStartsAt: '2026-12-01T12:30:00Z' }, // same name in another show: one line
+  ];
+  it('warns for each type whose sale starts before opensAt, informational wording', () => {
+    expect(earlySaleWarnings(types, sess({ state: 'SCHEDULED', opensAt }))).toEqual([
+      'Vé loại VIP mở bán trước giờ mở hàng chờ — khách chỉ mua được sau khi hàng chờ mở.',
+    ]);
+  });
+  it('no session, an ENDED one, or every sale starting at/after opensAt: no warning', () => {
+    expect(earlySaleWarnings(types, null)).toEqual([]);
+    expect(earlySaleWarnings(types, sess({ state: 'ENDED', opensAt }))).toEqual([]);
+    expect(earlySaleWarnings(types, sess({ state: 'ACTIVE', opensAt: '2026-12-01T11:00:00Z' }))).toEqual([]);
+  });
 });
 
 describe('waiting room: which session belongs to the event', () => {

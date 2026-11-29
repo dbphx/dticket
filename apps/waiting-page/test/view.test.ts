@@ -19,6 +19,25 @@ function status(p: Partial<StatusJson> = {}): StatusJson {
 const clockAt = (ms: number) => new ServerClock(() => ms);
 const waiting = (seq: number): TicketView => ({ ticket: 't', seq, status: 'WAITING' });
 
+describe('view() — an event queue scheduled, not open yet (GO-API-58)', () => {
+  const ev = '0cd697ce-a6cf-4109-8730-15893c759195';
+  const later = '2026-12-01T19:15:00+07:00';
+  it('OFF for an event queue with opensAt to come → SCHEDULED, no redirect', () => {
+    const vm = view(status({ qid: ev, state: 'OFF', opensAt: later }), null, clockAt(NOW));
+    expect(vm.kind).toBe('SCHEDULED');
+    expect(vm.redirect).toBe(false);
+    expect(vm.canJoin).toBe(false);
+    expect(vm.headline).toBe('Hàng chờ chưa mở. Mở lúc 19:15 01/12/2026.');
+    const en = view(status({ qid: ev, state: 'OFF', opensAt: later }), null, clockAt(NOW), { strings: EN });
+    expect(en.headline).toBe('The queue is not open yet. Opens at 01/12/2026, 19:15.');
+  });
+  it("main's own schedule, an opensAt already passed, or no opensAt → OFF as before", () => {
+    expect(view(status({ qid: 'main', state: 'OFF', opensAt: later }), null, clockAt(NOW)).kind).toBe('OFF');
+    expect(view(status({ qid: ev, state: 'OFF', opensAt: '2026-12-01T10:00:00+07:00' }), null, clockAt(NOW)).kind).toBe('OFF');
+    expect(view(status({ qid: ev, state: 'OFF', opensAt: null }), null, clockAt(NOW)).kind).toBe('OFF');
+  });
+});
+
 describe('view()', () => {
   it('OFF → redirect immediately (Review#4)', () => {
     const vm = view(status({ state: 'OFF', gen: null, opensAt: null }), null, clockAt(NOW));

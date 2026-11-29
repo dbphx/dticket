@@ -15,6 +15,7 @@ var messages = map[core.ErrorCode]string{
 	core.ErrAdmissionExpired:   "The admission has expired.",
 	core.ErrHoldBudgetExceeded: "Too many order attempts for this admission.",
 	core.ErrInventoryBusy:      "Checkout is busy; retry shortly.",
+	core.ErrSalesClosed:        "Sales are closed for this show.",
 }
 
 // Render writes a guard error as every dticket API answers (§7.8, TS renderWrError):

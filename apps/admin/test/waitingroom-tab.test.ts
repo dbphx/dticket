@@ -73,6 +73,24 @@ describe('waiting room tab: main is live', () => {
   });
 });
 
+describe('waiting room tab: a ticket type on sale before the queue opens (GO-API-58)', () => {
+  it('shows the early-sale warning next to the scheduled session; nothing is blocked', () => {
+    const api = { call: async () => ({ live: false, state: 'OFF' }) };
+    const opensAt = new Date(Date.now() + 3_600_000).toISOString();
+    const ev = { id: EV, title: 'Đêm nhạc', saleOpensAt: null,
+      shows: [{ ticketTypes: [{ name: 'VIP', saleStartsAt: new Date(Date.now() - 60_000).toISOString() },
+        { name: 'Vé thường', saleStartsAt: opensAt }] }] };
+    const t = waitingRoomTab(api as unknown as AdminApi, ev, {
+      sessions: [sess({ id: 'e1', state: 'SCHEDULED', eventId: EV, opensAt, prequeueAt: opensAt })], error: null, mainLive: null,
+    }, { ok: () => undefined, err: () => undefined, reload: () => undefined, confirm: () => true });
+    stops.push(t.stop);
+    document.body.replaceChildren(t.el);
+    const w = document.querySelector<HTMLElement>('[data-warn="early-sale"]');
+    expect(w?.textContent).toBe('Vé loại VIP mở bán trước giờ mở hàng chờ — khách chỉ mua được sau khi hàng chờ mở.');
+    expect(document.querySelector('[data-wr-action="open-prequeue"]')).not.toBeNull();
+  });
+});
+
 describe('waiting room tab: main is not live', () => {
   it('creates at once, no warning', async () => {
     const m = mount({ sessions: [], error: null, mainLive: null });

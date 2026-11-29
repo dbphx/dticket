@@ -23,6 +23,9 @@ const (
 	ErrAdmissionExpired   ErrorCode = "ADMISSION_EXPIRED"
 	ErrHoldBudgetExceeded ErrorCode = "HOLD_BUDGET_EXCEEDED"
 	ErrInventoryBusy      ErrorCode = "INVENTORY_BUSY"
+	// ErrSalesClosed: the api's SALES_CLOSED (spec 01 §5.4); the guard answers it with reason
+	// QUEUE_NOT_OPEN while the order's event queue is scheduled and not open yet.
+	ErrSalesClosed ErrorCode = "SALES_CLOSED"
 )
 
 // HTTPStatus: spec 06 §7.8.
@@ -31,7 +34,7 @@ var HTTPStatus = map[ErrorCode]int{
 	ErrTicketStale: 409, ErrTicketExpired: 410, ErrTicketInvalid: 400, ErrQueueInvalid: 400, ErrRevoked: 403,
 	ErrBusy: 429, ErrBotCheckFailed: 403, ErrPhoneNotVerified: 403, ErrAccountBlocked: 403, ErrRateLimited: 429,
 	ErrAdmissionRequired: 403, ErrAdmissionInvalid: 403, ErrAdmissionExpired: 403,
-	ErrHoldBudgetExceeded: 429, ErrInventoryBusy: 503,
+	ErrHoldBudgetExceeded: 429, ErrInventoryBusy: 503, ErrSalesClosed: 409,
 }
 
 type WrError struct {

@@ -152,6 +152,38 @@ export const MAIN_LIVE_WARNING = 'Phòng chờ chung đang chạy. Khi hàng ch�
   + 'đã vào trang mua vé qua phòng chờ chung sẽ phải xếp hàng lại trong hàng chờ của sự kiện (đơn đang đặt dở sẽ báo lượt '
   + 'mua không còn hiệu lực).';
 
+/** A ticket type as the early-sale check needs it. */
+export interface SaleWindow { name: string; saleStartsAt: string }
+
+/** "Vé loại X mở bán trước giờ mở hàng chờ…": informational, never blocks a save (GO-API-58). */
+export function earlySaleWarning(name: string): string {
+  return `Vé loại ${name} mở bán trước giờ mở hàng chờ — khách chỉ mua được sau khi hàng chờ mở.`;
+}
+
+/**
+ * The ticket types whose sale starts before the event queue's opensAt, as warnings (one per name). The api
+ * refuses every order of the event until its own queue opens (SALES_CLOSED QUEUE_NOT_OPEN), so the sale
+ * really starts with the queue. Only a non-ENDED session counts; no session → none.
+ */
+export function earlySaleWarnings(types: SaleWindow[], session: Pick<WrSession, 'state' | 'opensAt'> | null): string[] {
+  if (!session || session.state === 'ENDED') return [];
+  const opens = Date.parse(session.opensAt);
+  if (!Number.isFinite(opens)) return [];
+  const names = new Set<string>();
+  for (const t of types) {
+    const starts = Date.parse(t.saleStartsAt);
+    if (Number.isFinite(starts) && starts < opens) names.add(t.name);
+  }
+  return [...names].map(earlySaleWarning);
+}
+
+/** The early-sale warnings as one notice (null when there are none). */
+export function earlySaleNotice(types: SaleWindow[], session: Pick<WrSession, 'state' | 'opensAt'> | null): HTMLElement | null {
+  const ws = earlySaleWarnings(types, session);
+  if (!ws.length) return null;
+  return h('div', { class: 'flash flash-warn', 'data-warn': 'early-sale' }, ...ws.map((w) => h('p', {}, w)));
+}
+
 /** One live-number tile. */
 function tile(label: string, value: string, hint: string, key: string): HTMLElement {
   return h('div', { class: 'tile', 'data-live': key }, h('span', { class: 'tile-label' }, label), h('strong', {}, value),
@@ -177,7 +209,8 @@ export function liveTiles(l: WrLive, s: WrSession): HTMLElement {
  * The tab. `stop()` ends the 2 s live poll (the page calls it when it navigates away; the poll also stops by
  * itself once the element leaves the document).
  */
-export function waitingRoomTab(api: AdminApi, ev: { id: string; title: string; saleOpensAt: string | null }, data: WrViewData,
+export function waitingRoomTab(api: AdminApi, ev: { id: string; title: string; saleOpensAt: string | null;
+  shows?: { ticketTypes: SaleWindow[] }[] }, data: WrViewData,
   hooks: WrHooks): { el: HTMLElement; stop: () => void } {
   const wrap = h('section', { 'aria-label': 'Phòng chờ' });
   let timer: ReturnType<typeof setInterval> | undefined;
@@ -195,6 +228,8 @@ export function waitingRoomTab(api: AdminApi, ev: { id: string; title: string; s
   wrap.append(intro);
 
   if (current) {
+    const early = earlySaleNotice((ev.shows ?? []).flatMap((x) => x.ticketTypes), current);
+    if (early) wrap.append(early);
     wrap.append(sessionCard(api, current, hooks, data.mainLive ?? null, (el) => {
       let shown = false;
       const poll = async () => {

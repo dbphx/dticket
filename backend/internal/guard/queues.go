@@ -2,7 +2,8 @@ package guard
 
 // Per-event waiting rooms: which queue an order belongs to. The guard peeks the order body for its showId,
 // maps the show to its event (cached), resolves the event's queue (the event queue while it has a live
-// session, else main: wrpg.ResolveQueue, cached), and runs the checks with that queue's parts.
+// session, else main, cached), and runs the checks with that queue's parts. An event whose own queue is
+// scheduled but not open yet (prequeue_at to come) is refused outright: SALES_CLOSED QUEUE_NOT_OPEN.
 
 import (
 	"bytes"
@@ -79,9 +80,17 @@ func peekShowID(r *http.Request) (string, error) {
 type showEvent struct{ EventID, Slug string }
 
 // target is the queue a request is checked against, and the event it was resolved from ("" = none).
+// notOpen: the event's own queue is scheduled and not open yet; the order is refused, whatever qid says.
 type target struct {
-	qid string
-	ev  showEvent
+	qid     string
+	ev      showEvent
+	notOpen *wrpg.EventQueueSession
+}
+
+// eventQueue is what the queue cache keeps per event: its own queue live, or scheduled (notOpen), or neither.
+type eventQueue struct {
+	live    bool
+	notOpen *wrpg.EventQueueSession
 }
 
 type queueResolver struct {
@@ -89,7 +98,7 @@ type queueResolver struct {
 	repo     *wrpg.Repo
 	fallback string
 	shows    *ttlCache[showEvent]
-	queues   *ttlCache[string]
+	queues   *ttlCache[eventQueue]
 }
 
 func newQueueResolver(pool *pgxpool.Pool, fallback string, now func() time.Time, showTTL, queueTTL time.Duration) *queueResolver {
@@ -100,7 +109,7 @@ func newQueueResolver(pool *pgxpool.Pool, fallback string, now func() time.Time,
 			}
 			return showTTL
 		}),
-		queues: newTTLCache[string](queueTTL, maxQueueCacheEntries, now)}
+		queues: newTTLCache[eventQueue](queueTTL, maxQueueCacheEntries, now)}
 }
 
 // target: no readable showId → the fallback queue (main), as before per-event queues. Errors only when PG
@@ -128,17 +137,28 @@ func (q *queueResolver) target(ctx context.Context, r *http.Request) (target, er
 	if ev.EventID == "" {
 		return target{qid: q.fallback}, nil
 	}
-	qid, err := q.queues.get(ctx, ev.EventID, func(ctx context.Context) (string, error) {
-		qid, _, err := q.repo.ResolveQueue(ctx, ev.EventID)
-		return qid, err
+	eq, err := q.queues.get(ctx, ev.EventID, func(ctx context.Context) (eventQueue, error) {
+		s, err := q.repo.EventQueueSession(ctx, ev.EventID)
+		if err != nil || s == nil {
+			return eventQueue{}, err
+		}
+		if s.Live {
+			return eventQueue{live: true}, nil
+		}
+		return eventQueue{notOpen: s}, nil
 	})
 	if err != nil {
 		return target{}, err
 	}
-	if qid != ev.EventID || !core.ValidQid(qid) {
-		qid = q.fallback // main, live or off: main's state decides as before
+	if eq.notOpen != nil {
+		// E's own queue opens later: an upcoming event queue wins over main (a main admission must not buy
+		// E before E's queue opens), and nobody buys without one
+		return target{qid: q.fallback, ev: ev, notOpen: eq.notOpen}, nil
 	}
-	return target{qid: qid, ev: ev}, nil
+	if !eq.live || !core.ValidQid(ev.EventID) {
+		return target{qid: q.fallback, ev: ev}, nil // main, live or off: main's state decides as before
+	}
+	return target{qid: ev.EventID, ev: ev}, nil
 }
 
 // ---------- bounded TTL cache ----------

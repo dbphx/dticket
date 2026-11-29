@@ -42,6 +42,13 @@ describe('event page buy bar', () => {
     expect(q('#buy').getAttribute('href')).not.toBeNull();
     expect(q('li[data-code="GA"] .badge').textContent).toBe('Còn 5 vé');
   });
+  it("ON_SALE: \"Mua vé\" goes through the event's waiting page, never straight to the checkout (GO-API-58)", async () => {
+    ev = { ...base, status: 'ON_SALE', shows: [{ id: 's1', name: null, startsAt: '2026-12-20T12:30:00Z', venueName: 'Nhà hát', ticketTypes: tts(true) }] };
+    await open();
+    const href = decodeURIComponent(q('#buy').getAttribute('href') ?? '');
+    expect(href).toContain(`/waiting?return=/checkout/dem-nhac&event=${base.id}`);
+    expect(href.startsWith('/checkout')).toBe(false);
+  });
   it('SOLD_OUT (staff stopped the sale): "Hết vé", disabled, no link, every ticket type reads "Hết vé"', async () => {
     ev = { ...base, status: 'SOLD_OUT', shows: [{ id: 's1', name: null, startsAt: '2026-12-20T12:30:00Z', venueName: 'Nhà hát', ticketTypes: tts(false) }] };
     await open();

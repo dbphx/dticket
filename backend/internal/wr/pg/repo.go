@@ -202,6 +202,33 @@ func (r *Repo) LiveQueueSessions(ctx context.Context) ([]LiveQueue, error) {
 	})
 }
 
+// EventQueueSession is an event queue's non-ENDED session as the guard needs it: Live once prequeue_at
+// has come (ResolveQueue then names the event's queue), else it is scheduled and not open yet.
+type EventQueueSession struct {
+	PrequeueAt, OpensAt time.Time
+	Live                bool
+}
+
+// EventQueueSession returns event queue eventID's non-ENDED session (at most one: wrs_one_live), nil when
+// it has none. main and invalid qids → nil.
+func (r *Repo) EventQueueSession(ctx context.Context, eventID string) (*EventQueueSession, error) {
+	if eventID == "" || !core.ValidQid(eventID) || eventID == core.MainQid {
+		return nil, nil
+	}
+	var s EventQueueSession
+	err := r.pool.QueryRow(ctx, `SELECT prequeue_at, opens_at, prequeue_at <= now() FROM waiting_room_session
+		WHERE queue_id = $1 AND state <> 'ENDED' ORDER BY prequeue_at DESC LIMIT 1`, eventID).
+		Scan(&s.PrequeueAt, &s.OpensAt, &s.Live)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	s.PrequeueAt, s.OpensAt = s.PrequeueAt.UTC(), s.OpensAt.UTC()
+	return &s, nil
+}
+
 // ResolveQueue is the one rule for which queue serves an event: the event's own queue while it has a
 // non-ENDED session whose prequeue_at has come; else "main" while main has a non-ENDED session; else
 // ("", false). eventID "" skips the event step.

@@ -77,6 +77,7 @@ Mỗi mục ghi bốn thứ: package làm gì, API chính, ai gọi nó, bảng 
 **Hàng đợi theo sự kiện (2026-11-28):**
 - Session tạo kèm `eventId` chạy trong hàng `queue_id = eventId` (uuid viết thường), nếu không thì `main`. Mỗi hàng một session sống; nhiều hàng sự kiện chạy song song với `main`.
 - **Resolve(event):** hàng của sự kiện nếu có session `state <> 'ENDED'` và `prequeue_at <= now()`; không thì `main` nếu đang sống; không thì OFF.
+- **Hàng của sự kiện chưa mở (2026-11-29, GO-API-58):** sự kiện có session riêng `state <> 'ENDED'` mà `prequeue_at > now()` → guard từ chối mọi đơn `409 SALES_CLOSED {reason:"QUEUE_NOT_OPEN", prequeueAt, opensAt}`, dù cửa sổ bán của loại vé đã mở và dù `main` đang sống hay tắt (cùng cache 1 s / cũ tối đa 30 s với Resolve). `status?event=E` khi đó trả status của chính E (OFF kèm `opensAt`), không phải của `main`; trang chờ hiện "Hàng chờ chưa mở. Mở lúc …" và không chuyển đi. Session đã lên lịch của `main` không chặn.
 - Order consumer nhả đúng admission đã thanh toán (`admissionJti` trong outbox) trong hàng của nó; fallback theo customer chỉ ở `main`. Failover Redis báo cho mọi hàng sống.
 - Ticket và admission mang `qid` thật.
 
