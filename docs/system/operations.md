@@ -30,6 +30,12 @@ Mỗi task api mở tối đa 10 + 8 + 2 = **20 kết nối PG**. Khi đặt `ma
 | `OTP_PEPPER` | dev có mặc định | bắt buộc |
 | `IDENTITY_DEV=1` | tắt | bật `/dev/token`, `/dev/login`, `/dev/otp/last`; **chỉ ở DevEnv** |
 | `COOKIE_INSECURE=1` | tắt | chỉ ở DevEnv |
+
+**Đăng nhập mật khẩu (2026-11-29):** không có biến môi trường mới; các hằng số nằm trong code (`internal/identity`). Cần Redis (limiter fail closed: Redis lỗi thì `password/login` trả 503).
+- **Giới hạn thất bại, cửa sổ trượt 15 phút:** 5 cho mỗi tên đăng nhập (khoá `identity:pw:fail:user:<HMAC(pepper,"username",tên đã chuẩn hoá)>`, dùng chung mọi IP và mọi cách viết, và dùng chung với `currentPassword` sai của `PUT /v1/me/password`), 20 cho mỗi IP (`identity:pw:fail:ip:<ip|/64>`). Chạm giới hạn → `429 RATE_LIMITED` + `Retry-After`, trước mọi việc băm. Mở khoá sớm: xoá hai khoá Redis đó; OTP vẫn đăng nhập được trong lúc bị khoá.
+- **Pool argon2id:** `2 × GOMAXPROCS` lần băm đồng thời cho cả đăng nhập, đặt và đổi mật khẩu; mỗi lần `m=19 MiB`, nên bộ nhớ đỉnh khoảng `2 × GOMAXPROCS × 19 MiB` mỗi task api. Chờ chỗ tối đa 2 giây, hết thì 503 `SERVICE_UNAVAILABLE` + `Retry-After` (log WARN khi chờ chỗ); lượt bị 503 không tính là thất bại. Nhiều 503 liên tục nghĩa là cần thêm CPU hoặc replica, không phải tăng giới hạn.
+- **Log:** thất bại đăng nhập ở INFO với `username_masked` (`a***`) và IP, không bao giờ có mật khẩu; hash lưu hỏng hoặc quá cận ở ERROR (người dùng vẫn nhận 401 chung).
+- **Giới hạn đã biết:** đổi mật khẩu thu hồi phiên khác nhưng access token cũ sống tới 15 phút. Migration 00015 và 00016 cần chạy trước khi bản api mới nhận lưu lượng.
 | `STAFF_AUTH_MODE` | `real` | `real` hiện trả 401 cho mọi request (RBAC spec 04 chưa có); `mock` (header `X-Dev-Staff`) chỉ ở DevEnv |
 
 ### api: thanh toán
@@ -137,4 +143,5 @@ Các migration đã bị sửa trực tiếp, nên volume cũ sẽ báo lỗi th
 - **Dev stack:** `docker compose --profile dev down -v`, sau đó `pnpm dev` (lệnh này đã gồm `db:seed`).
 - **Seed** (`backend/migrations/seed/dev.sql`): sự kiện mẫu đã có ảnh cover, phương thức MOCK.
 - **Sự kiện có sơ đồ ghế:** `pnpm dev:seed-seated` tạo "Hoà nhạc Mùa Đông" (`/events/hoa-nhac-mua-dong`) ở Nhà hát Hoà Bình: 272 ghế, 3 khu VIP / Thường / Ban công. Script đi qua admin API như staff làm tay, chạy lại nhiều lần được. Sơ đồ nằm ở `tools/dev/seatmaps/nha-hat-hoa-binh.json` và cũng dùng được để thử upload trong backoffice.
-- **Tài khoản người mua (dev):** `/signup` (họ tên + SĐT) hoặc `/login`. Khi `IDENTITY_DEV=1` và `OTP_MODE=log`, response của `otp/request` có `devCode` và trang hiện mã OTP kèm nút "Điền mã". Chưa đăng nhập thì nút "Mua vé" chuyển sang trang đăng nhập.
+- **Đăng nhập trên dev stack (2026-11-29):** `/login` có tab "Tên đăng nhập" và tab "Số điện thoại". Tài khoản seed không có mật khẩu, nên lần đầu phải đi tab SĐT hoặc `/signup`: SĐT → OTP (dev hiện `devCode` kèm nút "Điền mã") → form "Thông tin tài khoản" (tên đăng nhập `[a-z][a-z0-9._]{2,29}`, mật khẩu 8–72 ký tự có chữ và số, không trùng tên đăng nhập hay SĐT). Sau đó đăng xuất rồi đăng nhập bằng tên đăng nhập + mật khẩu ở tab đầu. Quên mật khẩu: tab SĐT với `reset=1` ("Quên mật khẩu?"), OTP, rồi đặt mật khẩu mới ở `/account#password` không cần mật khẩu cũ (trong 15 phút). Token `/dev/token` không đổi được mật khẩu (không có hàng session). Muốn thử lại một khoá: xoá khoá `identity:pw:fail:*` trong Redis dev.
+- **Tài khoản người mua (dev):** `/signup` (SĐT, rồi form tài khoản) hoặc `/login`. Khi `IDENTITY_DEV=1` và `OTP_MODE=log`, response của `otp/request` có `devCode` và trang hiện mã OTP kèm nút "Điền mã". Chưa đăng nhập thì nút "Mua vé" chuyển sang trang đăng nhập.

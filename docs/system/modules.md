@@ -43,9 +43,13 @@ Mỗi mục ghi bốn thứ: package làm gì, API chính, ai gọi nó, bảng 
 ## Danh tính, chặn khách, phòng chờ
 
 ### `identity`
-- **Trách nhiệm:** đăng nhập OTP qua email hoặc SMS, refresh cookie `dt_rt` (HttpOnly, SameSite=Strict), JWKS, logout. Route `/dev/token|login|otp/last` chỉ có ở dev.
+- **Trách nhiệm:** đăng nhập OTP qua email hoặc SMS, **đăng nhập tên đăng nhập + mật khẩu (2026-11-29)**, hồ sơ và tài khoản người mua, refresh cookie `dt_rt` (HttpOnly, SameSite=Strict), JWKS, logout. Route `/dev/token|login|otp/last` chỉ có ở dev.
+- **Mật khẩu (`password.go`):** `HashPassword(ctx, plain)` và `VerifyPassword` (argon2id, PHC chặt: đúng `v=19` và đúng ba tham số `m,t,p`, trong cận `m ≤ 65536, t ≤ 4, p ≤ 4`; so sánh `subtle.ConstantTimeCompare`), `CheckPasswordPolicy`, `NormalizeUsername`, `dummyHash` (tính ở `New`). Mọi lần băm hoặc kiểm đi qua `argonSem`, `2 × GOMAXPROCS` chỗ, chờ tối đa 2 giây rồi `503` (`errUnavailable`), chỗ trả lại bằng `defer`.
+- **Route (`handler.go`, `profile.go`):** `POST /v1/auth/password/login` (limiter `identity:pw:fail:user:<HMAC>` 5 và `…:ip:<ip|/64>` 20, cửa sổ 15 phút, thất bại tính trước, lỗi không phải sai mật khẩu thì hoàn lại; fail closed khi Redis lỗi), `GET/PATCH /v1/me`, `PUT /v1/me/account` (một lần, khoá hàng `customer`), `PUT /v1/me/password` (thu hồi các phiên khác, `revoke_reason = 'logout_all'`; ngoại lệ đặt lại sau OTP ≤ 15 phút, một lần cho mỗi lần đăng nhập OTP). Chi tiết lỗi và giới hạn: spec 04 §7.1–7.2.
+- **Email:** `customer.email` là định danh đăng nhập, chỉ do OTP email / Google ghi và đã xác minh. Email hồ sơ ở `customer.contact_email` (PATCH, `emailIfUnset`), không bao giờ thành đăng nhập. `orders` lấy email người mua từ `COALESCE(contact_email, email)`; `risk` vẫn hiện email đăng nhập. Dùng chung quy tắc email ở `platform.NormalizeEmail` (identity không import được `orders`). `api.SessionID(ctx)` trả claim `sid`.
+- **Giới hạn đã biết:** access token của phiên bị thu hồi vẫn sống tới 15 phút (chỉ `PUT /v1/me/password` kiểm session còn sống); `/dev/token` không có hàng session nên không đổi được mật khẩu.
 - **Dev:** `/dev/token` upsert luôn dòng `customer`, với `DevPhone` tổng hợp và `phone_verified_at` khi được yêu cầu.
-- **Bảng:** `customer`, `session`, `otp_challenge`.
+- **Bảng:** `customer` (thêm `username`, `password_hash`, `password_set_at`, `profile_completed_at` ở 00015; `contact_email` ở 00016), `session` (`auth_method` có thêm `'password'`), `otp_challenge`.
 
 ### `blocklist`
 - **Trách nhiệm:** marker chặn khách trong Redis, nạp lại từ PG mỗi 2 s, nên mất Redis không làm mở khoá cho ai.
@@ -57,6 +61,7 @@ Mỗi mục ghi bốn thứ: package làm gì, API chính, ai gọi nó, bảng 
   - Guard đọc body đơn (cùng giới hạn 1 MiB như handler, vượt thì 413), lấy `showId` → `eventId` (cache 30 s; show lạ cache 1 s), rồi Resolve(event) (cache 1 s) ra `qid`. Resolve cũ dùng được tối đa 30 s, quá thì 503.
   - State, van 2 và danh sách thu hồi tính theo từng `qid`. Admission có `qid` khác hàng đã Resolve (claim thiếu coi là `main`) thì 403 `ADMISSION_INVALID`.
   - `ADMISSION_REQUIRED` kèm `queueUrl = /waiting?return=/checkout/{slug}&event={eventId}`.
+  - **Cửa sổ go-live (2026-11-29):** PG đã chỉ hàng của sự kiện nhưng cfg Redis của hàng còn `OFF` thì guard rơi về `main`; nếu `main` cũng `OFF` thì `503 INVENTORY_BUSY {retryAfterS:1}` (không cho đơn qua không hàng). `main` đang gác thì vẫn đòi admission `main`. Cửa sổ kết thúc (Redis `OFF` trước khi PG `ENDED`) cũng ~1 giây 503. Hàng chưa mở: xem mục `wr/*` bên dưới (`QUEUE_NOT_OPEN`).
 - **API:** `Middleware`, `AdmissionJti(ctx)`, `AdmissionIssuedAt(ctx)` (ưu tiên `iatMs`).
 - **Hành vi khi Redis lỗi:** lỗi kết nối thì dùng fallback trong tiến trình; OOM thì đóng (fail closed).
 

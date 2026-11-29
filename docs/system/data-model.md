@@ -1,6 +1,6 @@
 # Mô hình dữ liệu
 
-Migration nằm trong `backend/migrations/`. Đây là migration goose; phần `-- +goose Down` chỉ là `SELECT 1` (trừ 00010). Các migration `00005`–`00007` đã bị sửa trực tiếp nhiều lần trong lúc nhánh chưa release, nên mọi DB dev đã chạy chúng phải reset (xem [operations.md](operations.md#reset-db-dev)).
+Migration nằm trong `backend/migrations/`. Đây là migration goose; phần `-- +goose Down` chỉ là `SELECT 1` (trừ 00010, 00015 và 00016, có Down thật). Các migration `00005`–`00007` đã bị sửa trực tiếp nhiều lần trong lúc nhánh chưa release, nên mọi DB dev đã chạy chúng phải reset (xem [operations.md](operations.md#reset-db-dev)).
 
 ## Danh sách migration
 
@@ -19,6 +19,8 @@ Migration nằm trong `backend/migrations/`. Đây là migration goose; phần `
 | `00011_wr_session_event.sql`, `00012_zones.sql` | phiên phòng chờ theo sự kiện (`eventId`); khu `zone` trên sơ đồ |
 | `00013_stop_sale_email.sql` | `event.sale_stopped_at`; bảng `ticket`, `email_message` (xem dưới) |
 | `00014_email_one_per_order.sql` | thay index `email_message_order_idx` bằng unique `email_message_order_uq (order_id)`: mỗi đơn một mail |
+| `00015_password_login.sql` | `customer.username` (citext UNIQUE, CHECK `customer_username_format` `^[a-z][a-z0-9._]{2,29}$`), `password_hash` (CHECK `customer_password_hash_format` `LIKE '$argon2id$%'`), `password_set_at`, `profile_completed_at`; `session_auth_method_check` thêm `'password'`. Down xoá session `password`, trả CHECK cũ và bỏ cột |
+| `00016_contact_email.sql` | `customer.contact_email` (citext, không unique, CHECK độ dài ≤ 254). Backfill: `email` chưa xác minh của hàng còn `phone` hoặc `google_sub` chuyển sang `contact_email`, `email = NULL`; hàng chỉ có email đó giữ nguyên (CHECK `customer_has_identifier`). Down chỉ bỏ cột, không trả email về `email` |
 
 Đổi kho S3 sang SeaweedFS không thêm migration. Lưu ý: ràng buộc CHECK `MEDIA_ABANDONED` được sửa trực tiếp trong `00007`, nên volume dev cũ cần `docker compose down -v`.
 

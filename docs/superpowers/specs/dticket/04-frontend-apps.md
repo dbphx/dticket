@@ -31,12 +31,13 @@ Tiếng Việt không có tiền tố, tiếng Anh có tiền tố `/en` (next-i
 /e/{eventSlug}                      Chi tiết sự kiện (chọn suất, chọn loại vé GA)
 /e/{eventSlug}/s/{showId}/seats     Chọn ghế (sự kiện có sơ đồ)
 /waiting?return=…                   Phòng chờ ảo, một hàng chung (P2, 06)
-/login?next=                        Đăng nhập OTP / Google
+/login?next=                        Đăng nhập: tên đăng nhập + mật khẩu, hoặc OTP SĐT / Google
+/signup?next=                       Đăng ký: SĐT → OTP → thông tin tài khoản (2026-11-29)
 /checkout/{orderId}                 Thanh toán (đơn PENDING_PAYMENT)
 /orders/{orderId}/result            Kết quả thanh toán (cổng redirect về đây)
 /my-tickets                         Vé của tôi
 /my-tickets/{ticketId}              Chi tiết vé, QR toàn màn hình
-/account                            Hồ sơ
+/account                            Hồ sơ, mật khẩu (`#password`); `?setup=1` thiết lập một lần; `?reset=1` đặt lại mật khẩu
 /account/sessions                   Thiết bị đang đăng nhập
 /account/privacy                    Đồng ý dữ liệu, yêu cầu xoá dữ liệu
 /policy/{terms|privacy|refund}      Trang tĩnh
@@ -150,10 +151,16 @@ UX:
 - Trước giờ mở bán: chế độ "phòng chờ trước" với đồng hồ đếm ngược đến giờ mở; ai vào trước giờ mở được xếp ngẫu nhiên lúc mở (theo 01).
 - Turnstile được kiểm tra khi vào hàng (P2).
 
-#### Đăng nhập `/login`
-- Một ô nhập "Email hoặc số điện thoại" (tự nhận dạng; số VN chuẩn hoá về E.164 `+84…`), nút "Gửi mã", và "Tiếp tục với Google".
+#### Đăng nhập `/login` và đăng ký `/signup` (cập nhật 2026-11-29)
+- **`/login` có hai tab**, tab cuối được nhớ trong `localStorage` (`dt_login_tab`, có try/catch):
+  - **"Tên đăng nhập"** (mặc định): tên đăng nhập + mật khẩu (nút hiện/ẩn), gọi `POST /v1/auth/password/login`. `INVALID_CREDENTIALS` hiện một câu chung "Tên đăng nhập hoặc mật khẩu không đúng." (không phân biệt tên lạ và sai mật khẩu). `RATE_LIMITED` hiện đếm ngược và khoá nút tới khi hết; `SERVICE_UNAVAILABLE` hiện "đang bận". "Quên mật khẩu?" chuyển sang tab SĐT, ghi `reset=1` vào URL.
+  - **"Số điện thoại"**: luồng OTP như dưới đây (dev: vẫn hiện `devCode`).
+- **`/signup`:** SĐT → mã OTP → form "Thông tin tài khoản" (tên đăng nhập, mật khẩu, họ tên, email, ngày sinh, giới tính: ba trường sau tuỳ chọn) → `PUT /v1/me/account` → `next`. Không còn bước hỏi họ tên trước OTP. SĐT đã có tài khoản hoàn tất thì báo "đã có tài khoản", coi như đã đăng nhập rồi chuyển tới `next`. Lỗi `USERNAME_TAKEN` và `VALIDATION_FAILED` hiện ngay cạnh ô; `ACCOUNT_ALREADY_SET` đi tiếp tới `next`.
+- **Luật thiết lập một lần:** sau khi đăng nhập bằng tên đăng nhập hoặc OTP, tài khoản có `profileComplete=false` được chuyển tới `/account?setup=1&next=…` (nút "Để sau" bỏ qua). Không chuyển khi `next` là `/checkout/*`, `/waiting`, `/payment-result`, khi tab đang giữ admission, hoặc có memo đơn `dt_order:`. Chỉ hỏi ngay sau một lần đăng nhập (vào lại `/login` khi cookie refresh còn sống không tính; token dev không bao giờ bị chuyển). Mọi trang còn hiện liên kết "Hoàn tất tài khoản" cho tài khoản chưa đủ.
+- **Quên mật khẩu:** đăng nhập OTP SĐT rồi vào `/account?reset=1&next=…#password`: ô mật khẩu cũ thành tuỳ chọn, ghi chú "không cần mật khẩu cũ trong 15 phút". Chỉ áp dụng sau đăng nhập OTP bằng SĐT, và bỏ qua guard checkout vì khách chủ động yêu cầu (§4.3).
+- Phần OTP (giữ nguyên): một ô nhập "Email hoặc số điện thoại" (tự nhận dạng; số VN chuẩn hoá về E.164 `+84…`), nút "Gửi mã", và "Tiếp tục với Google".
 - Màn nhập mã: 6 ô số (`inputmode="numeric"`, `autocomplete="one-time-code"` để iOS/Android tự điền SMS), đếm ngược "Gửi lại sau 60s", liên kết "Đổi email/số điện thoại".
-- Lần đầu đăng nhập: hỏi họ tên (bắt buộc), số điện thoại nếu đăng nhập bằng email/Google (bắt buộc trước checkout, xác minh OTP SMS), checkbox đồng ý điều khoản + chính sách quyền riêng tư (bắt buộc), nhận tin khuyến mãi (tuỳ chọn, mặc định **không** tick).
+- Lần đầu đăng nhập: họ tên, tên đăng nhập và mật khẩu được hỏi ở form tài khoản (xem trên), số điện thoại nếu đăng nhập bằng email/Google (bắt buộc trước checkout, xác minh OTP SMS), checkbox đồng ý điều khoản + chính sách quyền riêng tư (bắt buộc), nhận tin khuyến mãi (tuỳ chọn, mặc định **không** tick).
 
 #### Thanh toán `/checkout/{orderId}` (CSR, `noindex`)
 - Đầu trang: **đồng hồ đếm ngược** giữ chỗ. Tính từ `expiresAt` của server trừ độ lệch đồng hồ (`serverNow` lấy từ header `Date` của response gần nhất). Còn 2 phút: thanh chuyển màu cam + thông báo `aria-live`. Hết giờ: modal "Hết thời gian giữ chỗ" → "Chọn lại vé" (spec nền §5.4: client chỉ hiển thị; server quyết định).
@@ -216,6 +223,7 @@ UX:
 - Chuyển nhượng vé: nút ẩn sau feature flag cho đến giai đoạn của 03.
 
 #### Tài khoản `/account`, `/account/sessions`, `/account/privacy`
+- **Cập nhật 2026-11-29 — `/account`:** tài khoản chưa đủ (`profileComplete=false`) thấy form thiết lập (điền sẵn từ `GET /v1/me`); tài khoản đủ thấy "Thông tin cá nhân" (`PATCH /v1/me`; tên đăng nhập và SĐT chỉ đọc; trường để trống gửi `null`) và "Mật khẩu" (`PUT /v1/me/password`: sai mật khẩu cũ → lỗi ở ô; 429 → đếm ngược; 204 → báo thành công). Email ở đây là **email liên hệ** (`contactEmail`, không phải email đăng nhập) và sửa trực tiếp, không cần OTP. Thanh điều hướng có liên kết "Tài khoản". Checkout dùng lại hồ sơ: thẻ người mua (họ tên, tên đăng nhập, SĐT che, "Email nhận vé" điền sẵn từ đơn hoặc hồ sơ), liên kết "Sửa thông tin" → `/account?next=<checkout>`; hồ sơ chưa có email mà khách gõ email thì sau khi `POST` thanh toán trả 2xx, gửi `PATCH /v1/me {emailIfUnset}` (keepalive, chờ tối đa 1 giây, lỗi bỏ qua).
 - Hồ sơ: họ tên, email (đổi cần OTP email mới), số điện thoại (đổi cần OTP SMS mới), ngày sinh & giới tính (tuỳ chọn), ngôn ngữ. Liên kết/huỷ liên kết Google.
 - Phiên: danh sách thiết bị (trình duyệt, IP rút gọn, lần cuối dùng), "Đăng xuất thiết bị này", "Đăng xuất tất cả".
 - Quyền riêng tư (Nghị định 13/2023, Luật BVDLCN — spec nền §8): danh sách mục đích xử lý với trạng thái đồng ý và ngày; bật/tắt từng mục đích tuỳ chọn (marketing email/SMS, analytics, quảng cáo); xem chính sách phiên bản hiện hành; **"Yêu cầu xoá dữ liệu"**: xác nhận OTP → tạo yêu cầu → hiện trạng thái (`Đã nhận`, `Đang xử lý`, `Hoàn tất`, `Từ chối` kèm lý do — ví dụ còn vé chưa diễn ra hoặc dữ liệu hoá đơn phải lưu theo luật thuế). Có thể huỷ yêu cầu khi còn `Đã nhận`. Chi tiết xử lý ở §4.7.
@@ -347,7 +355,7 @@ Danh sách `code` là một phần của contracts (§6). Bản dịch nằm tro
 ### 4.1 Đối tượng xác thực
 | Chủ thể | Cách đăng nhập | Audience JWT | Cookie refresh |
 |---|---|---|---|
-| Người mua (`customer`) | OTP email, OTP SMS, Google | `web` | `dt_rt` — `Domain=api.dticket.vn`, `Path=/v1/auth`, `HttpOnly; Secure; SameSite=Strict` |
+| Người mua (`customer`) | OTP email, OTP SMS, tên đăng nhập + mật khẩu (2026-11-29), Google | `web` | `dt_rt` — `Domain=api.dticket.vn`, `Path=/v1/auth`, `HttpOnly; Secure; SameSite=Strict` |
 | Nhân viên (`staff_user`) | Email + mật khẩu + **TOTP bắt buộc** (§6 spec nền) | `admin` | `dt_srt` — `Path=/v1/admin/auth`, cùng cờ |
 | Thiết bị soát vé | Theo 03 (nhân viên Gate Staff đăng nhập hoặc ghép thiết bị) | `checkin` | theo 03 |
 
@@ -358,6 +366,8 @@ Tên miền giả định: `dticket.vn` (web), `admin.dticket.vn`, `api.dticket.
 - **Refresh token:** chuỗi ngẫu nhiên 256-bit, chỉ lưu **SHA-256 hash** trong `session`. **Xoay vòng mỗi lần dùng**: refresh hợp lệ → cấp token mới, đánh dấu token cũ `rotated_at`. Dùng lại token đã xoay (sau cửa sổ ân hạn 10 giây cho request song song) → coi là bị đánh cắp, **thu hồi toàn bộ `family_id`**, ghi audit.
 - Thời hạn: người mua — trượt 30 ngày, tuyệt đối 90 ngày. Nhân viên — trượt 12 giờ, tuyệt đối 7 ngày; nhạy cảm (đổi vai trò, hoàn tiền, xuất PII) đòi nhập lại TOTP nếu lần xác thực TOTP gần nhất > 15 phút (`step_up_at`).
 - Đăng xuất: thu hồi session hiện tại, xoá cookie. "Đăng xuất tất cả": thu hồi mọi session của chủ thể.
+- **Đăng nhập mật khẩu (2026-11-29):** `auth_method = 'password'`; session, cookie `dt_rt` và body trả về giống OTP verify (`isNewCustomer: false`).
+- **Đổi mật khẩu thu hồi các phiên khác:** `PUT /v1/me/password` thu hồi mọi session của khách ngoài họ (`family_id`) đang dùng, `revoke_reason = 'logout_all'`. **Giới hạn:** access token của phiên bị thu hồi vẫn dùng được tối đa 15 phút (chỉ refresh bị từ chối; chỉ `PUT /v1/me/password` kiểm session còn sống). Token dev (`/dev/token`) không có hàng session nên không đổi được mật khẩu.
 
 ### 4.3 OTP người mua (email / SMS)
 ```
@@ -380,6 +390,7 @@ client ── POST /v1/auth/otp/verify {challengeId, code} ──► so sánh ha
 
 - SMS chỉ gửi tới số **+84** (chống SMS pumping ra đầu số quốc tế). Thương hiệu SMS (brandname) đăng ký với nhà mạng.
 - Không tiết lộ destination có tồn tại hay không (cùng một response cho mọi trường hợp).
+- **Quên mật khẩu = OTP SMS rồi đặt lại (2026-11-29):** không có email đặt lại. Khách đăng nhập OTP, rồi `PUT /v1/me/password` **không cần `currentPassword`** nếu họ session (`family`) mở bằng `otp_sms` hoặc `otp_email` cách đây ≤ 15 phút (tính từ session đầu của họ, nên refresh không mở lại cửa sổ) **và** `password_set_at` NULL hoặc trước session đầu của lần đăng nhập OTP đó, tức **một lần đặt lại cho mỗi lần đăng nhập OTP**. Điều kiện được kiểm lại dưới khoá hàng `customer` nên hai lần đặt lại song song chỉ một lần qua. Ngoài cửa sổ đó phải có `currentPassword`.
 - Hợp nhất tài khoản: email và SĐT đã xác minh đều unique. Người dùng đăng nhập email rồi thêm SĐT đã thuộc tài khoản khác → `PHONE_IN_USE`, hướng dẫn đăng nhập bằng SĐT đó; không tự gộp (gộp thủ công qua Customer Support, ghi audit).
 
 ### 4.4 Google OAuth
@@ -397,8 +408,13 @@ Mọi bảng có `id uuid` (UUIDv7), `created_at`, `updated_at` (spec nền §4)
 **`customer`**
 | Cột | Kiểu | Ghi chú |
 |---|---|---|
-| `email` | `citext` NULL, unique khi không null | |
+| `email` | `citext` NULL, unique khi không null | **định danh đăng nhập**, chỉ do OTP email / Google ghi và chỉ khi đã xác minh (2026-11-29) |
 | `email_verified_at` | `timestamptz` NULL | |
+| `contact_email` | `citext` NULL, không unique, ≤ 254 | email liên hệ và nhận vé, khách tự nhập, **không bao giờ là đăng nhập** (00016) |
+| `username` | `citext` NULL, unique | `^[a-z][a-z0-9._]{2,29}$`, lưu dạng đã chuẩn hoá, CHECK `customer_username_format` (00015) |
+| `password_hash` | `text` NULL | argon2id PHC (`m=19456,t=2,p=1`), CHECK `LIKE '$argon2id$%'` |
+| `password_set_at` | `timestamptz` NULL | |
+| `profile_completed_at` | `timestamptz` NULL | đặt một lần khi `PUT /v1/me/account` thành công |
 | `phone` | `text` NULL, unique, E.164 | |
 | `phone_verified_at` | `timestamptz` NULL | |
 | `google_sub` | `text` NULL, unique | |
@@ -409,6 +425,7 @@ Mọi bảng có `id uuid` (UUIDv7), `created_at`, `updated_at` (spec nền §4)
 | `status` | `text` | `active|locked|deletion_pending|deleted` |
 | `deleted_at` | `timestamptz` NULL | sau xoá: PII thay bằng giá trị ẩn danh, giữ `id` để đơn/vé còn tham chiếu |
 CHECK: ít nhất một trong `email`, `phone`, `google_sub` không null khi `status <> 'deleted'`.
+`profileComplete` (suy ra, không là cột) = có `full_name`, `username` và `password_hash`. `GET /v1/me` trả `email` = `COALESCE(contact_email, email)`, `emailVerified` chỉ true khi giá trị hiển thị chính là email đăng nhập đã xác minh (so không phân biệt hoa thường), và `loginEmail` = `email`. Lý do tách cột: nếu hồ sơ ghi vào `email`, một người gõ email của nạn nhân vào hồ sơ mình sẽ hứng lần đăng nhập OTP email của nạn nhân. Migration 00016 chuyển `email` chưa xác minh của hàng còn định danh khác (SĐT hoặc `google_sub`) sang `contact_email`; `upsertCustomer` của OTP email làm điều tương tự lúc chạy, và hàng chỉ có email chưa xác minh được nhận và đánh dấu đã xác minh.
 
 **`staff_user`**
 | Cột | Kiểu | Ghi chú |
@@ -441,7 +458,7 @@ CHECK: ít nhất một trong `email`, `phone`, `google_sub` không null khi `st
 | `refresh_token_hash` | `bytea` unique | SHA-256 |
 | `rotated_at` | `timestamptz` NULL | token đã bị thay |
 | `parent_session_id` | `uuid` NULL | |
-| `auth_method` | `text` | `otp_email|otp_sms|google|password_totp` |
+| `auth_method` | `text` | `otp_email|otp_sms|google|password|password_totp` (`password` = người mua, 00015; `password_totp` = nhân viên) |
 | `step_up_at` | `timestamptz` NULL | staff |
 | `user_agent`, `ip` (`inet`) | | |
 | `last_used_at`, `expires_at`, `absolute_expires_at` | `timestamptz` | |
@@ -673,6 +690,7 @@ Quy ước §6 spec nền. Phân trang danh sách: `?cursor=&limit=` (mặc đ�
 |---|---|---|---|
 | POST | `/v1/auth/otp/request` | `{ channel: 'email'\|'sms', destination, purpose: 'login', captchaToken? }` | `202 { challengeId, destinationMasked, expiresAt, resendAfterSec }` |
 | POST | `/v1/auth/otp/verify` | `{ challengeId, code }` | `200 { accessToken, expiresIn, customer, isNewCustomer }` + `Set-Cookie: dt_rt` |
+| POST | `/v1/auth/password/login` | `{ username, password }` | như `otp/verify` (`isNewCustomer: false`) + `Set-Cookie: dt_rt`; cùng kiểm same-site/JSON |
 | GET | `/v1/auth/google/start` | `?next=/e/abc` | `302` tới Google |
 | GET | `/v1/auth/google/callback` | `?code&state` | `302` về web `next` + cookie |
 | POST | `/v1/auth/refresh` | cookie `dt_rt` | `200 { accessToken, expiresIn }` + cookie mới |
@@ -682,8 +700,10 @@ Quy ước §6 spec nền. Phân trang danh sách: `?cursor=&limit=` (mặc đ�
 ### 7.2 Người mua (`/v1/me`)
 | Method | Path | Request | Response |
 |---|---|---|---|
-| GET | `/v1/me` | — | `{ id, email, emailVerified, phone, phoneVerified, fullName, dateOfBirth, gender, locale, hasGoogle, status }` |
-| PATCH | `/v1/me` | `{ fullName?, dateOfBirth?, gender?, locale? }` | `Customer` |
+| GET | `/v1/me` | — | `{ id, email, emailVerified, loginEmail, phone, phoneVerified, fullName, dateOfBirth, gender, locale, hasGoogle, status, username, hasPassword, profileComplete }` (`email` = email liên hệ hoặc email đăng nhập, xem §4.6; không bao giờ trả mật khẩu) |
+| PATCH | `/v1/me` | `{ fullName?, email?, emailIfUnset?, dateOfBirth?, gender?, locale? }` | `Customer` |
+| PUT | `/v1/me/account` | `{ username, password, fullName, email?, dateOfBirth?, gender? }` | `200` hồ sơ; **một lần** cho mỗi tài khoản |
+| PUT | `/v1/me/password` | `{ currentPassword?, newPassword }` | `204` |
 | POST | `/v1/me/contact/challenge` | `{ channel, destination, purpose: 'verify_phone'\|'change_contact' }` | `{ challengeId, ... }` |
 | POST | `/v1/me/contact/confirm` | `{ challengeId, code }` | `Customer` (lỗi `PHONE_IN_USE`/`EMAIL_IN_USE`) |
 | DELETE | `/v1/me/google` | — | `204` (chặn nếu là phương thức đăng nhập duy nhất) |
@@ -694,6 +714,19 @@ Quy ước §6 spec nền. Phân trang danh sách: `?cursor=&limit=` (mặc đ�
 | POST | `/v1/me/deletion-requests` | `{ challengeId, code, reason? }` | `201 { id, status, dueAt }` |
 | GET | `/v1/me/deletion-requests/current` | — | `{ id, status, reasonRejected?, dueAt } \| 404` |
 | POST | `/v1/me/deletion-requests/{id}/cancel` | — | `200` |
+
+**`POST /v1/auth/password/login` (2026-11-29).** Lỗi: `401 INVALID_CREDENTIALS` (một thông điệp, cùng body cho tên lạ, sai định dạng, sai mật khẩu, khoá, `deletion_pending`, chưa có mật khẩu, mật khẩu rỗng; mỗi trường hợp đều chạy đúng một lần argon2id, tên lạ chạy trên dummy hash, nên thời gian không phân biệt được; mật khẩu dài hơn 256 byte bị từ chối cùng body sau limiter, trước khi băm); `429 RATE_LIMITED {retryAfter}` + `Retry-After` (xem dưới); `503 SERVICE_UNAVAILABLE` + `Retry-After` (Redis lỗi, fail closed, hoặc pool argon2 bận). Mỗi lượt đếm là thất bại ngay khi được nhận (song song không vượt giới hạn) và được hoàn lại nếu lỗi không phải sai mật khẩu (pool bận, lỗi DB); thành công xoá bộ đếm tên và bỏ lượt khỏi cửa sổ IP.
+
+**Giới hạn (Redis, cửa sổ trượt 15 phút):** 5 thất bại cho mỗi tên đăng nhập (khoá HMAC của tên đã chuẩn hoá, dùng chung mọi cách viết và mọi IP), 20 cho mỗi IP (IPv6 theo /64). Lượt thứ 6 bị 429 kể cả khi đúng mật khẩu, trước mọi việc băm. `currentPassword` sai ở `PUT /v1/me/password` dùng chung bộ đếm tên đăng nhập, nên 5 lần sai cũng chặn đăng nhập mật khẩu 15 phút (OTP vẫn dùng được).
+
+**Băm argon2id:** `m=19456 KiB (19 MiB), t=2, p=1`, salt ngẫu nhiên, khoá 32 byte, `v=19`. Khi kiểm, tham số đọc từ hash đã lưu nhưng bị chặn `m ≤ 65536, t ≤ 4, p ≤ 4`, salt 8–64 byte, khoá 16–64 byte (PHC lạ hoặc quá cỡ → coi là hỏng, ghi ERROR, trả 401 như sai mật khẩu). **Pool đồng thời:** semaphore `2 × GOMAXPROCS` chỗ cho mọi lần băm hoặc kiểm (đăng nhập, đặt/đổi mật khẩu), lấy sau limiter nên đường 429 không băm; chờ tối đa 2 giây (hoặc tới khi ctx huỷ), hết thì `503 SERVICE_UNAVAILABLE`. Dummy hash tính một lần ở `New`.
+
+**Chính sách mật khẩu:** 8–72 ký tự (rune), không NUL, UTF-8 hợp lệ, có ít nhất một chữ cái và một chữ số ASCII, không trùng tên đăng nhập (không phân biệt hoa thường), không trùng SĐT (dạng E.164 không dấu `+`, hoặc `0xxx`). Vi phạm → `400 VALIDATION_FAILED` với `details.fields.password`.
+
+**Quy tắc `/v1/me` (2026-11-29).** Đọc từng khoá của body (thiếu khác `null` khác có giá trị); khoá lạ → 400; mọi lỗi được gom và trả cùng lúc: `400 VALIDATION_FAILED` với `details.fields.<tên>`.
+- **`PATCH /v1/me`:** `fullName`, `email`, `emailIfUnset`, `dateOfBirth`, `gender`. `email` ghi vào `contact_email` (không bao giờ vào `email` đăng nhập, không đụng `email_verified_at`, không unique, không có `EMAIL_TAKEN`); `null` hoặc `""` xoá `email`, `dateOfBirth`, `gender`; `fullName` không xoá được. `emailIfUnset` chỉ đặt khi `contact_email` còn trống (`COALESCE(contact_email, $n)` trong cùng UPDATE, nên email vừa lưu ở tab khác không bị đè; email đăng nhập đơn thuần không tính là đã có); dùng chung với `email` → 400. `username` và `password` → 400 trên trường đó; thân rỗng → 400. Ngày sinh: tuổi 13–120 theo ngày ở Việt Nam (UTC+7).
+- **`PUT /v1/me/account`:** đủ trường như trên; trường tuỳ chọn `null` hoặc `""` coi như không gửi. Đã có `username` → `409 ACCOUNT_ALREADY_SET`; tên đã dùng (citext, không phân biệt hoa thường) → `409 USERNAME_TAKEN`; pool argon2 bận → 503. Băm ngoài giao dịch; trong giao dịch khoá hàng `customer` rồi kiểm lại, một UPDATE ghi `username`, `password_hash`, `password_set_at`, thông tin và `profile_completed_at = COALESCE(profile_completed_at, now())`. Hai tab cùng khách → một 200 một `ACCOUNT_ALREADY_SET`; hai khách cùng tên → một 200 một `USERNAME_TAKEN`.
+- **`PUT /v1/me/password`:** session hiện tại lấy từ claim `sid` và phải còn sống, không thì `401 UNAUTHENTICATED`. Kiểm chính sách mật khẩu mới trước. Tài khoản đã có mật khẩu phải gửi `currentPassword`, trừ ngoại lệ đặt lại sau OTP (§4.3). `currentPassword` sai → `400 VALIDATION_FAILED` trên `currentPassword` (tính một thất bại); chạm giới hạn → `429 RATE_LIMITED` + `Retry-After`; pool bận → 503 (không tính thất bại). Trong giao dịch: khoá hàng `customer`, kiểm lại session chưa bị thu hồi (không thì 401), ghi hash và `password_set_at`, thu hồi mọi session ngoài họ hiện tại (§4.2). Mật khẩu đầu tiên của tài khoản chưa có thì không cần `currentPassword`.
 
 Consent của khách chưa đăng nhập (banner cookie) chỉ lưu cookie; đăng nhập sau đó client gửi `PUT /v1/me/consents` với `source: 'cookie_banner'`.
 
