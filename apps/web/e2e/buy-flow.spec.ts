@@ -7,6 +7,7 @@ import { expect, test, type Page } from '@playwright/test';
 import {
   SEED_EVENT, action, bookOne, createSession, endLiveSessions, jwtPayload, lastOtp, openGate, signIn, waitForEdgeState, waitForState,
 } from '../../waiting-page/e2e/helpers.js';
+import { psql } from '../../../e2e/chaos/harness.js';
 
 const MIN = 60_000;
 
@@ -267,6 +268,10 @@ test('VI / EN: Vietnamese by default even in an English browser; the choice stic
 test('leaving the checkout gives the place back: maxActive 1, A leaves (confirmed) → B is let in within seconds', async ({ browser }) => {
   test.setTimeout(3 * MIN);
   await endLiveSessions();
+  // orders earlier tests left PENDING_PAYMENT (admitted by sessions that have ended) count as carried buyers in
+  // the new session and would fill its one place: let their holds lapse now (the sweeper expires them properly)
+  await psql(`UPDATE hold SET expires_at = now() - interval '1 second' WHERE status = 'ACTIVE'
+    AND order_id IN (SELECT id FROM orders WHERE event_id = '${SEED_EVENT}' AND status = 'PENDING_PAYMENT')`);
   await openGate(SEED_EVENT, { maxActive: 1 }); // the event's waiting room: one buyer at a time
   const inCheckout = (u: URL) => u.pathname === '/checkout/dem-nhac-mua-ha';
   const ctxA = await browser.newContext();

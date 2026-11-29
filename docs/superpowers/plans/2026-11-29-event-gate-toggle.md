@@ -40,3 +40,5 @@ Files: `apps/admin/src/waitingroom.ts` (+ main.ts event workspace), `apps/web` (
 
 ### Task 4: Docs
 Spec 06 §3/§7.9, spec 04 §5, `docs/system/*`, the system artifact. Commit `GO-API-76`.
+
+Notes: no transition sets an event `ENDED` today; whoever adds one must end its gate in the same tx (`EndEventSessions` / catalogadmin `endGate`), as cancel does.
