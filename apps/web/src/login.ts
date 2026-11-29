@@ -31,6 +31,8 @@ const pageLead = mode === 'signup' ? t.login.signupLead : t.login.lead;
 document.title = `${pageTitle} — DTicket`;
 
 const signin = $('signin');
+// a native submit (script failed) must never put a password or code in a query string: POST to this very page
+for (const id of ['pw-form', 'dest-form', 'code-form']) ($(id) as HTMLFormElement).action = location.pathname;
 const pwForm = $('pw-form') as HTMLFormElement;
 const destForm = $('dest-form') as HTMLFormElement;
 const codeForm = $('code-form') as HTMLFormElement;
@@ -151,7 +153,7 @@ function showAccountForm(me: Me | null): void {
 }
 
 /** Signed in (a token is stored): where to now. */
-async function afterLogin(): Promise<void> {
+async function afterLogin(byPhone: boolean): Promise<void> {
   const me = await readMe();
   if (mode === 'signup') {
     if (me?.profileComplete === false) return showAccountForm(me);
@@ -162,7 +164,7 @@ async function afterLogin(): Promise<void> {
     setTimeout(() => go.replace(next), 1500);
     return;
   }
-  go.replace(afterSignIn({ me, next, storage, now: Date.now(), reset }));
+  go.replace(afterSignIn({ me, next, storage, now: Date.now(), reset: reset && byPhone }));
 }
 
 // --- username + password -------------------------------------------------------------------------------
@@ -186,7 +188,7 @@ pwForm.addEventListener('submit', async (ev) => {
     const r = await api.call<LoginAnswer>('POST', '/v1/auth/password/login', { body: { username, password } });
     api.setToken(r.data.accessToken);
     board.textContent = 'OK';
-    await afterLogin();
+    await afterLogin(false);
     return;
   } catch (e) {
     showError(pwErr, errorMessage(t, e), userInput, passInput);
@@ -309,7 +311,7 @@ async function submitCode(): Promise<void> {
     const r = await api.call<LoginAnswer>('POST', '/v1/auth/otp/verify', { body: { challengeId, code } });
     api.setToken(r.data.accessToken);
     board.textContent = 'OK';
-    await afterLogin();
+    await afterLogin(true);
     return;
   } catch (e) {
     showOtpError(codeErr, codeInput, e);

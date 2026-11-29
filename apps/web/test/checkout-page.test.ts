@@ -6,6 +6,9 @@ import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { formatDateTime } from '../src/format.js';
 
+const nav = vi.hoisted(() => ({ to: [] as string[] }));
+vi.mock('../src/go.js', () => ({ go: { replace: (u: string) => { nav.to.push(u); }, assign: (u: string) => { nav.to.push(u); } } }));
+
 const html = readFileSync(resolve(__dirname, '../checkout.html'), 'utf8');
 const bodyHtml = html.slice(html.indexOf('<body'), html.indexOf('</body>')).replace(/<script[\s\S]*?<\/script>/g, '');
 
@@ -42,6 +45,7 @@ let takenSeats = new Set<string>();
 let sent: Sent[] = [];
 let me: Record<string, unknown> = { fullName: 'Nguyễn A', phone: '0901234567', email: null, emailVerified: false };
 let releaseAnswer: Answer = { status: 204 };
+let patchAnswer: Answer = { status: 200, body: {} };
 /** An order POST answered 'hang' waits for this (the test calls it with the real answer). */
 let answerHung: ((a: Exclude<Answer, 'network' | 'hang'>) => void) | null = null;
 
@@ -63,6 +67,8 @@ beforeEach(() => {
   }) as typeof setInterval);
   Object.defineProperty(navigator, 'language', { value: 'vi-VN', configurable: true });
   sent = [];
+  nav.to = [];
+  patchAnswer = { status: 200, body: {} };
   me = { fullName: 'Nguyễn A', phone: '0901234567', email: null, emailVerified: false };
   orderAnswers = [];
   eventBody = event;
@@ -102,6 +108,11 @@ beforeEach(() => {
     }
     if (path.startsWith('/v1/me/orders/') && path.endsWith('/cancel') && s.method === 'POST') {
       return json({ status: 200, body: { ...orderView(path.split('/')[4]!), status: 'CANCELLED' } });
+    }
+    if (path === '/v1/me' && s.method === 'PATCH') {
+      if (patchAnswer === 'network') throw new TypeError('Failed to fetch');
+      if (patchAnswer === 'hang') return new Promise<Response>(() => {});
+      return json(patchAnswer);
     }
     if (path === '/v1/me' && s.method === 'GET') return json({ status: 200, body: me });
     if (path.startsWith('/v1/me/orders/') && s.method === 'GET') return json({ status: 200, body: orderGet(path.split('/').pop()!) });
@@ -622,5 +633,126 @@ describe('leaving while "Đặt vé" is on its way', () => {
     expect(q('#leave').hidden).toBe(false);
     clickLink('#to-events');
     expect(dialog().hidden).toBe(false);
+  });
+});
+
+describe('the checkout reuses the buyer\'s profile (GO-API-68)', () => {
+  const PAY_OK = { status: 200, body: { attemptId: 'a', payUrl: '/v1/payments/mock/pay?ref=X', amount: '500000', expiresAt: '2026-12-01T00:00:00Z' } };
+  const patches = () => sent.filter((x) => x.method === 'PATCH' && x.path === '/v1/me');
+  async function toOrder(buyerEmail: string | null = null): Promise<void> {
+    await open();
+    q<HTMLButtonElement>('li[data-tt="ga"] .more').click();
+    orderAnswers = [{ status: 201, body: { ...orderView('o-p'), buyerEmail } }];
+    submit();
+    await settle();
+    expect(document.body.dataset.step).toBe('ORDER');
+  }
+  const typeEmail = (v: string) => { const i = q<HTMLInputElement>('#buyer-email'); i.value = v; i.dispatchEvent(new Event('input')); };
+  const pay = async () => { q<HTMLButtonElement>('#pay').click(); await settle(); };
+
+  it('the buyer card: name, username, masked phone and the e-mail that gets the tickets; the e-mail row follows the input', async () => {
+    me = { fullName: 'Nguyễn A', username: 'nguyen.a', phone: '+84901234567', email: 'acct@example.com' };
+    await toOrder();
+    const dts = [...document.querySelectorAll('#buyer dt')].map((x) => x.textContent);
+    const dds = [...document.querySelectorAll('#buyer dd')].map((x) => x.textContent);
+    expect(dts).toEqual(['Họ và tên', 'Tên đăng nhập', 'Số điện thoại', 'Email nhận vé']);
+    expect(dds).toEqual(['Nguyễn A', 'nguyen.a', '•••• 4567', 'acct@example.com']);
+    expect(q('#buyer-sec').hidden).toBe(false);
+    typeEmail(' other@example.com ');
+    expect(q('#buyer-email-shown').textContent).toBe('other@example.com');
+    expect(q<HTMLAnchorElement>('#edit-profile').getAttribute('href')).toBe('/account?next=%2Fcheckout%2Fdem-nhac');
+    expect(q('#edit-profile').textContent).toBe('Sửa thông tin');
+  });
+
+  it('no username: no such row; the e-mail is prefilled from the profile, the order\'s own e-mail wins', async () => {
+    me = { fullName: 'A', phone: null, email: 'acct@example.com' };
+    await toOrder();
+    expect([...document.querySelectorAll('#buyer dt')].map((x) => x.textContent)).toEqual(['Họ và tên', 'Email nhận vé']);
+    expect(q<HTMLInputElement>('#buyer-email').value).toBe('acct@example.com');
+  });
+
+  it('"Sửa thông tin" goes through the leave guard when the tab holds a place', async () => {
+    admitted();
+    await open();
+    q<HTMLButtonElement>('li[data-tt="ga"] .more').click();
+    orderAnswers = [{ status: 201, body: orderView('o-p') }];
+    submit();
+    await settle();
+    const ev = clickLink('#edit-profile');
+    expect(ev.defaultPrevented).toBe(true);
+    expect(dialog().hidden).toBe(false);
+    q<HTMLButtonElement>('#leave-stay').click();
+    await settle();
+    expect(dialog().hidden).toBe(true);
+  });
+
+  it('a profile without an e-mail: the typed one is PATCHed after the 2xx pay request, then the redirect', async () => {
+    me = { fullName: 'A', phone: '0901234567', email: null };
+    await toOrder();
+    typeEmail('new@example.com');
+    payAnswers = [PAY_OK];
+    await pay();
+    expect(patches()).toHaveLength(1);
+    expect(patches()[0]!.body).toEqual({ email: 'new@example.com' });
+    expect(patches()[0]!.headers.authorization).toBe('Bearer tok');
+    const order = sent.map((x) => x.method + ' ' + x.path);
+    expect(order.indexOf('PATCH /v1/me')).toBeGreaterThan(order.findIndex((x) => x.endsWith('/payments')));
+    expect(nav.to).toEqual(['http://localhost:8080/v1/payments/mock/pay?ref=X']);
+  });
+
+  it('a profile that has an e-mail is never overwritten, even by a different typed one', async () => {
+    me = { fullName: 'A', phone: null, email: 'acct@example.com' };
+    await toOrder();
+    typeEmail('different@example.com');
+    payAnswers = [PAY_OK];
+    await pay();
+    expect(patches()).toHaveLength(0);
+    expect(nav.to).toHaveLength(1);
+  });
+
+  it('no PATCH when the pay request fails (4xx / 5xx); a retry that succeeds then saves it', async () => {
+    me = { fullName: 'A', phone: null, email: null };
+    await toOrder();
+    typeEmail('new@example.com');
+    payAnswers = [{ status: 422, body: { error: { code: 'VALIDATION_FAILED' } } }, { status: 502, body: { error: { code: 'PAYMENT_PROVIDER_UNAVAILABLE' } } }, PAY_OK];
+    await pay();
+    await pay();
+    expect(patches()).toHaveLength(0);
+    expect(nav.to).toEqual([]);
+    await pay();
+    expect(patches()).toHaveLength(1);
+  });
+
+  it('a failed PATCH never blocks the redirect', async () => {
+    me = { fullName: 'A', phone: null, email: null };
+    for (const a of [{ status: 500, body: { error: { code: 'INTERNAL' } } }, 'network'] as Answer[]) {
+      nav.to = [];
+      patchAnswer = a;
+      document.body.outerHTML = bodyHtml;
+      sessionStorage.clear();
+      sessionStorage.setItem('dt_access', 'tok');
+      vi.resetModules();
+      await toOrder();
+      typeEmail('new@example.com');
+      payAnswers = [PAY_OK];
+      await pay();
+      expect(nav.to).toEqual(['http://localhost:8080/v1/payments/mock/pay?ref=X']);
+    }
+  });
+
+  it('a PATCH that never answers holds the redirect for at most one second, sent with keepalive', async () => {
+    me = { fullName: 'A', phone: null, email: null };
+    patchAnswer = 'hang';
+    await toOrder();
+    typeEmail('new@example.com');
+    payAnswers = [PAY_OK];
+    const t0 = Date.now();
+    await pay();
+    expect(patches()).toHaveLength(1);
+    expect(nav.to).toEqual([]); // still waiting
+    await vi.waitFor(() => expect(nav.to).toEqual(['http://localhost:8080/v1/payments/mock/pay?ref=X']), { timeout: 1500, interval: 50 });
+    expect(Date.now() - t0).toBeLessThanOrEqual(1300);
+    const call = (fetch as unknown as { mock: { calls: [string, RequestInit][] } }).mock.calls.find(([u, i]) => u === '/v1/me' && i.method === 'PATCH')!;
+    expect(call[1].keepalive).toBe(true);
   });
 });

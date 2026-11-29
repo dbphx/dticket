@@ -9,7 +9,7 @@ import {
 } from './account-form.js';
 import { go } from './go.js';
 import { loginUrl, safeNext } from './nav.js';
-import { detailProblems, detailsBody, passwordProblem, serverProblems, type Problems } from './profile-rules.js';
+import { detailProblems, detailsBody, MAX_PASSWORD, passwordProblem, serverProblems, type Problems } from './profile-rules.js';
 import { $, shell } from './shell.js';
 
 const { t, api, signedIn } = shell('account', 'Tài khoản');
@@ -145,9 +145,9 @@ function renderPassword(me: Me): void {
   who.tabIndex = -1;
   who.setAttribute('aria-hidden', 'true');
   const rows: Record<string, Row> = {
-    currentPassword: fieldRow(document, t, { id: 'pw-current', label: optional ? a.currentOptional : a.current, type: 'password', autocomplete: 'current-password' }),
-    newPassword: fieldRow(document, t, { id: 'pw-new', label: a.newPassword, hint: a.passwordHint, type: 'password', autocomplete: 'new-password', required: true }),
-    confirm: fieldRow(document, t, { id: 'pw-confirm', label: a.confirmNew, type: 'password', autocomplete: 'new-password', required: true }),
+    currentPassword: fieldRow(document, t, { id: 'pw-current', label: optional ? a.currentOptional : a.current, type: 'password', autocomplete: 'current-password', maxLength: MAX_PASSWORD }),
+    newPassword: fieldRow(document, t, { id: 'pw-new', label: a.newPassword, hint: a.passwordHint, type: 'password', autocomplete: 'new-password', required: true, maxLength: MAX_PASSWORD }),
+    confirm: fieldRow(document, t, { id: 'pw-confirm', label: a.confirmNew, type: 'password', autocomplete: 'new-password', required: true, maxLength: MAX_PASSWORD }),
   };
   if (!optional) rows.currentPassword!.input.required = true;
   const fields = new Fields(t, rows);

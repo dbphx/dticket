@@ -4,6 +4,7 @@
 // so the AdmissionGuard lets the orders through without an admission.
 //   1. GA: choose 2 → "Đặt vé" → order, countdown → MOCK → the mock pay page → "Thanh toán" → /payment-result PAID.
 //   2. Seated: two buyers pick the same two seats at once → one order, the other SEAT_UNAVAILABLE on its map.
+//   2b. Profile: an e-mail typed at checkout (profile has none) is saved to the profile and prefilled next time.
 //   3. Cancel: "Huỷ đơn" → the event page counters are back.
 //   4. Hold expiry (slow, hold_ttl_seconds = 120): the countdown runs out, the order ends EXPIRED.
 import { randomUUID } from 'node:crypto';
@@ -83,6 +84,49 @@ test('GA: choose 2 → Đặt vé → countdown → mock gateway → payment res
   expect(await page.evaluate((s) => sessionStorage.getItem(`dt_order:${s}`), ev.slug)).toBeNull();
   // the detail may sit ≤ 1 s in the browser cache (01 §2.5, Cache-Control max-age=1): poll a few seconds, no more
   await expect.poll(() => available(page, ev.slug), { timeout: 5_000 }).toBe(48);
+  expect(await invariantViolations()).toEqual([]);
+});
+
+test('profile: a buyer with no e-mail pays with one typed at checkout → it lands on the profile; the next order prefills it', async ({ page }) => {
+  const ev = await createSaleEvent({ ga: { capacity: 50, price: 250_000 } });
+  const cid = await openCheckout(page, ev.slug);
+  const buyer = await BuyerApi.create(cid);
+  const before = await buyer.call<{ email: string | null }>('GET', '/v1/me');
+  expect(before.status).toBe(200);
+  expect(before.body.email).toBeNull();
+
+  const order = async (): Promise<string> => {
+    await page.getByRole('button', { name: 'Thêm 1 Vé thường' }).click();
+    await page.getByRole('button', { name: 'Đặt vé' }).click();
+    await expect(page.locator('body')).toHaveAttribute('data-step', 'ORDER');
+    await expect(page.locator('#buyer-sec')).toBeVisible();
+    return (await page.locator('#order-id').textContent())!;
+  };
+  const payMock = async (orderId: string) => {
+    await page.getByRole('button', { name: /^Thanh toán 250\.000/ }).click();
+    await page.waitForURL((u) => u.pathname === '/v1/payments/mock/pay');
+    await page.getByRole('button', { name: 'Thanh toán', exact: true }).click();
+    await page.waitForURL((u) => u.pathname === '/payment-result' && u.searchParams.get('orderId') === orderId);
+    await expect(page.locator('body')).toHaveAttribute('data-state', 'PAID', { timeout: 30_000 });
+  };
+
+  const first = await order();
+  await expect(page.locator('#buyer-email')).toHaveValue('');
+  await expect(page.locator('#edit-profile')).toHaveAttribute('href', `/account?next=${encodeURIComponent('/checkout/' + ev.slug)}`);
+  await page.getByLabel('Email nhận vé').fill('typed-e2e@example.com');
+  await payMock(first);
+  await expect.poll(async () => (await buyer.call<{ email: string | null }>('GET', '/v1/me')).body.email, { timeout: 10_000 }).toBe('typed-e2e@example.com');
+
+  await page.goto(`/checkout/${ev.slug}`);
+  await expect(page.locator('body')).toHaveAttribute('data-step', 'PICK');
+  const second = await order();
+  expect(second).not.toBe(first);
+  await expect(page.locator('#buyer-email')).toHaveValue('typed-e2e@example.com');
+  await expect(page.locator('#buyer-email-shown')).toHaveText('typed-e2e@example.com');
+  // a different typed e-mail never overwrites the profile's
+  await page.getByLabel('Email nhận vé').fill('other-e2e@example.com');
+  await payMock(second);
+  expect((await buyer.call<{ email: string | null }>('GET', '/v1/me')).body.email).toBe('typed-e2e@example.com');
   expect(await invariantViolations()).toEqual([]);
 });
 

@@ -29,6 +29,8 @@ export interface CallOptions {
   auth?: boolean;
   body?: unknown;
   headers?: Record<string, string>;
+  /** fetch `keepalive`: the request survives the page navigating away (a best-effort write before a redirect). */
+  keepalive?: boolean;
   /**
    * Skip the browser's HTTP cache (fetch `cache: 'no-cache'`, revalidate with the server). For a re-read right
    * after the server said our copy is out of date (SEAT_UNAVAILABLE, SOLD_OUT, …): the catalog answers carry
@@ -125,6 +127,7 @@ export class Api {
         method, headers, credentials: 'same-origin',
         body: o.body === undefined ? undefined : JSON.stringify(o.body),
         ...(o.fresh ? { cache: 'no-cache' as RequestCache } : {}),
+        ...(o.keepalive ? { keepalive: true } : {}),
       });
     } catch {
       throw new ApiError(0, 'NETWORK');

@@ -229,6 +229,26 @@ describe('/login: phone, and what comes after a sign-in', () => {
     expect(localStorage.getItem('dt_login_tab')).toBeNull();
   });
 
+  it('a stale ?reset=1 only counts after a phone sign-in, not a username / password one', async () => {
+    await open('/login?next=%2Fevents&reset=1');
+    q<HTMLButtonElement>('#tab-username').click();
+    type('#username', 'annguyen');
+    type('#password', 'matkhau123');
+    submit('#pw-form');
+    await flush();
+    expect(nav.to).toEqual(['/events']);
+  });
+
+  it('every form posts to its own page, so a native submit can never put a password in the URL', async () => {
+    await open('/login?next=%2Fevents');
+    for (const id of ['#pw-form', '#dest-form', '#code-form']) {
+      const f = q<HTMLFormElement>(id);
+      expect(f.method, id).toBe('post');
+      expect(f.getAttribute('action'), id).toBe('/login');
+    }
+    expect(q<HTMLInputElement>('#password').type).toBe('password');
+  });
+
   it('already signed in (cookie): straight to next', async () => {
     routes['POST /v1/auth/refresh'] = () => ({ status: 200, body: { accessToken: 'tok-r' } });
     routes['GET /v1/me'] = () => ({ status: 200, body: ME_INCOMPLETE });
@@ -254,6 +274,10 @@ describe('/signup: phone → code → "Thông tin tài khoản"', () => {
     expect(q('#acc-dob').getAttribute('autocomplete')).toBe('bday');
     expect(q('#acc-email').getAttribute('autocomplete')).toBe('email');
     expect(q('#acc-password').getAttribute('autocomplete')).toBe('new-password');
+    expect(q<HTMLInputElement>('#acc-password').maxLength).toBe(72);
+    expect(q<HTMLInputElement>('#acc-confirm').maxLength).toBe(72);
+    expect(q<HTMLFormElement>('#account-form').method).toBe('post');
+    expect(q<HTMLFormElement>('#account-form').getAttribute('action')).toBe('/signup');
     expect(q('label[for="acc-username"]').textContent).toBe('Tên đăng nhập');
 
     // client rules first: nothing is sent while a field is wrong

@@ -27,7 +27,7 @@
       </div>
 
       <div role="tabpanel" id="panel-username" aria-labelledby="tab-username">
-        <form id="pw-form" novalidate>
+        <form id="pw-form" method="post" action="/login" novalidate>
           <div class="field">
             <label for="username" id="username-lbl">Tên đăng nhập</label>
             <input type="text" id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="64" required aria-describedby="pw-error">
@@ -46,7 +46,7 @@
       </div>
 
       <div role="tabpanel" id="panel-phone" aria-labelledby="tab-phone" hidden>
-        <form id="dest-form" novalidate>
+        <form id="dest-form" method="post" action="/login" novalidate>
           <p class="note" id="reset-note" hidden></p>
           <div class="field">
             <label for="destination" id="destination-lbl">Email hoặc số điện thoại</label>
@@ -66,7 +66,7 @@
       <button type="button" class="linkish" id="dev-otp-fill">Điền mã</button>
     </div>
 
-    <form id="code-form" novalidate hidden>
+    <form id="code-form" method="post" action="/login" novalidate hidden>
       <div class="field">
         <label for="code" id="code-lbl">Mã 6 số</label>
         <input type="text" id="code" name="code" class="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" required aria-describedby="code-error">

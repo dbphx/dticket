@@ -6,7 +6,7 @@ import { ApiError, type Api } from './api.js';
 import type { Me } from './account.js';
 import { errorMessage, type Strings } from './i18n.js';
 import {
-  accountBody, accountProblems, GENDERS, serverProblems, type AccountValues, type DetailValues, type Problems,
+  accountBody, accountProblems, GENDERS, MAX_PASSWORD, serverProblems, type AccountValues, type DetailValues, type Problems,
 } from './profile-rules.js';
 import { showWithCountdown, stopCountdown } from './retry-countdown.js';
 
@@ -220,13 +220,16 @@ export function accountForm(doc: Document, o: AccountFormOptions): AccountForm {
   const form = doc.createElement('form');
   form.id = 'account-form';
   form.noValidate = true;
+  // a native submit must never carry the password in a query string
+  form.method = 'post';
+  form.action = doc.location?.pathname ?? '/account';
   const rows: Record<string, Row> = {
     username: fieldRow(doc, t, {
       id: 'acc-username', label: a.username, hint: a.usernameHint, autocomplete: 'username', required: true, maxLength: 30,
       attrs: { autocapitalize: 'none', spellcheck: 'false', inputmode: 'text' },
     }),
-    password: fieldRow(doc, t, { id: 'acc-password', label: a.password, hint: a.passwordHint, type: 'password', autocomplete: 'new-password', required: true }),
-    confirm: fieldRow(doc, t, { id: 'acc-confirm', label: a.confirm, type: 'password', autocomplete: 'new-password', required: true }),
+    password: fieldRow(doc, t, { id: 'acc-password', label: a.password, hint: a.passwordHint, type: 'password', autocomplete: 'new-password', required: true, maxLength: MAX_PASSWORD }),
+    confirm: fieldRow(doc, t, { id: 'acc-confirm', label: a.confirm, type: 'password', autocomplete: 'new-password', required: true, maxLength: MAX_PASSWORD }),
     ...detailRows(doc, t, 'acc-', o.me),
   };
   const fields = new Fields(t, rows);

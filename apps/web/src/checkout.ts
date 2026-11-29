@@ -16,6 +16,7 @@ import { checkoutMessage, holdRetryMs, queueNotOpen, spendsAdmission, unavailabl
 import { maxQty, MAX_PER_ORDER, orderBody, selectionTotal, validBuyerEmail, type CatalogEvent, type CatalogShow, type CatalogTicketType } from './checkout-model.js';
 import { PAYMENT_HOSTS, PAYMENT_METHODS, TURNSTILE_SITE_KEY } from './config.js';
 import { deviceHash } from './device.js';
+import { go } from './go.js';
 import { countdown, formatDateTime, formatMoney, formatPrice } from './format.js';
 import { maskContact } from './account.js';
 import { discardIntent, intentKey, keepsIntent } from './intent.js';
@@ -681,20 +682,49 @@ function showOrder(v: OrderView, resumed: boolean): void {
   void renderBuyer();
 }
 
-/** Who buys (from the account): name and masked contact, read once per page. */
+/** What GET /v1/me told this page: the profile e-mail (null: none, so a typed one is saved), and whether it was read at all. */
+let profileEmail: string | null = null;
+let profileRead = false;
+const editLink = $('edit-profile') as HTMLAnchorElement;
+editLink.textContent = tc.editProfile;
+editLink.href = `/account?next=${encodeURIComponent(location.pathname + location.search)}`;
+
+/** Who buys (from the account): name, username, masked phone and the e-mail the tickets go to; read once per page. */
 async function renderBuyer(): Promise<void> {
   try {
-    const me = await api.call<{ fullName: string | null; phone: string | null; email: string | null }>('GET', '/v1/me', { auth: true });
+    const me = await api.call<{ fullName: string | null; username?: string | null; phone: string | null; email: string | null }>('GET', '/v1/me', { auth: true });
+    profileEmail = me.data.email;
+    profileRead = true;
     // the ticket mail goes to the order's e-mail, else the account's (typed text is never overwritten)
     if (!emailInput.value && me.data.email) emailInput.value = me.data.email;
-    const rows: [string, string][] = [];
+    const rows: [string, string, string?][] = [];
     if (me.data.fullName) rows.push([tc.buyerName, me.data.fullName]);
-    const contact = maskContact(me.data);
-    if (contact) rows.push([tc.buyerContact, contact]);
-    $('buyer').replaceChildren(...rows.flatMap(([k, v]) => [el('dt', { text: k }), el('dd', { text: v })]));
-    $('buyer-sec').hidden = rows.length === 0;
+    if (me.data.username) rows.push([tc.buyerUsername, me.data.username]);
+    const phone = me.data.phone ? maskContact({ phone: me.data.phone, email: null }) : null;
+    if (phone) rows.push([tc.buyerPhone, phone]);
+    rows.push([tc.buyerEmail, emailInput.value.trim(), 'buyer-email-shown']);
+    $('buyer').replaceChildren(...rows.flatMap(([k, v, id]) => [el('dt', { text: k }), el('dd', { text: v, ...(id ? { id } : {}) })]));
+    $('buyer-sec').hidden = rows.length === 1 && !emailInput.value.trim();
   } catch {
     $('buyer-sec').hidden = true; // the order goes on without it
+  }
+}
+/**
+ * An e-mail typed at checkout is kept on the profile when the profile has none: best effort, never blocks the
+ * redirect to the gateway (keepalive, and no longer than a second), never overwrites an existing one.
+ */
+async function saveProfileEmail(email: string): Promise<void> {
+  if (!profileRead || profileEmail) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      api.call('PATCH', '/v1/me', { auth: true, body: { email }, keepalive: true }),
+      new Promise<void>((r) => { timer = setTimeout(r, 1_000); }),
+    ]);
+  } catch {
+    // the order is paid for either way
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -752,7 +782,11 @@ function setEmailError(on: boolean): void {
   err.textContent = on ? tc.emailInvalid : '';
   if (on) emailInput.setAttribute('aria-invalid', 'true'); else emailInput.removeAttribute('aria-invalid');
 }
-emailInput.addEventListener('input', () => { if (!$('email-err').hidden) setEmailError(false); });
+emailInput.addEventListener('input', () => {
+  if (!$('email-err').hidden) setEmailError(false);
+  const shown = document.getElementById('buyer-email-shown');
+  if (shown) shown.textContent = emailInput.value.trim();
+});
 
 function chosenMethod(): string {
   return document.querySelector<HTMLInputElement>('input[name="method"]:checked')?.value ?? PAYMENT_METHODS[0]!;
@@ -790,7 +824,8 @@ async function pay(): Promise<void> {
       return;
     }
     say(tc.paying);
-    location.assign(to);
+    await saveProfileEmail(email);
+    go.assign(to);
     return; // leaving: the buttons stay off
   } catch (e) {
     if (!keepsIntent(e)) discardIntent(storage, scope);
@@ -922,7 +957,7 @@ const RELEASE_WAIT_MS = 3_000;
 // tab) leaves this page alone.
 body.addEventListener('click', (ev) => {
   if (leaving || !(ev.target instanceof Element)) return;
-  const link = ev.target.closest<HTMLAnchorElement>('a.logo[href], #nav a[href], #to-events[href]');
+  const link = ev.target.closest<HTMLAnchorElement>('a.logo[href], #nav a[href], #to-events[href], #edit-profile[href]');
   const logout = link ? null : ev.target.closest<HTMLButtonElement>('#logout');
   if (!link && !logout) return;
   if (link && (ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey)) return;

@@ -92,6 +92,33 @@ describe('server issues → field problems', () => {
     expect(serverProblems(new ApiError(400, 'VALIDATION_FAILED', { fields: { currentPassword: 'wrong password' } }))).toEqual({ currentPassword: 'currentWrong' });
     expect(serverProblems(new ApiError(400, 'VALIDATION_FAILED', { fields: { currentPassword: 'required' } }))).toEqual({ currentPassword: 'currentRequired' });
   });
+  it('maps every exact string the api sends (backend identity password.go / profile.go)', () => {
+    const f = (field: string, msg: string) => serverProblems(new ApiError(400, 'VALIDATION_FAILED', { fields: { [field]: msg } }));
+    const SERVER: [string, string, string][] = [
+      ['username', "username must be 3-30 characters: a letter, then letters, digits, '.' or '_'", 'usernameRule'],
+      ['username', 'This username is taken.', 'usernameTaken'],
+      ['password', 'required', 'passwordRequired'],
+      ['password', 'password must be 8-72 characters', 'passwordLength'],
+      ['password', 'password contains invalid characters', 'passwordChars'],
+      ['password', 'password must contain at least one letter and one digit', 'passwordWeak'],
+      ['password', 'password must not be your username or phone number', 'passwordIdentity'],
+      ['newPassword', 'required', 'passwordRequired'],
+      ['newPassword', 'password must be 8-72 characters', 'passwordLength'],
+      ['newPassword', 'password contains invalid characters', 'passwordChars'],
+      ['newPassword', 'password must contain at least one letter and one digit', 'passwordWeak'],
+      ['newPassword', 'password must not be your username or phone number', 'passwordIdentity'],
+      ['currentPassword', 'required', 'currentRequired'],
+      ['currentPassword', 'wrong password', 'currentWrong'],
+      ['fullName', 'required', 'nameInvalid'],
+      ['fullName', 'invalid characters', 'nameInvalid'],
+      ['fullName', 'must be 2-100 characters', 'nameInvalid'],
+      ['email', 'invalid e-mail address', 'emailInvalid'],
+      ['dateOfBirth', 'must be a date YYYY-MM-DD', 'dobInvalid'],
+      ['dateOfBirth', 'age must be 13-120 years', 'dobAge'],
+      ['gender', 'must be male, female, other or undisclosed', 'genderInvalid'],
+    ];
+    for (const [field, msg, want] of SERVER) expect(f(field, msg), `${field}: ${msg}`).toEqual({ [field]: want });
+  });
   it('USERNAME_TAKEN is the username field; other refusals are not about fields', () => {
     expect(serverProblems(new ApiError(409, 'USERNAME_TAKEN'))).toEqual({ username: 'usernameTaken' });
     expect(serverProblems(new ApiError(409, 'ACCOUNT_ALREADY_SET'))).toBeNull();

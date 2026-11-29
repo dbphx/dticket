@@ -140,6 +140,22 @@ describe('account page', () => {
     expect(q('#pw-current-lbl').textContent).toBe('Mật khẩu hiện tại');
   });
 
+  it('password inputs are capped at 72 and every form holding one posts to this page', async () => {
+    await open();
+    for (const id of ['#pw-current', '#pw-new', '#pw-confirm']) expect(q<HTMLInputElement>(id).maxLength, id).toBe(72);
+    for (const id of ['#password-form', '#details-form']) {
+      expect(q<HTMLFormElement>(id).method, id).toBe('post');
+      expect(q<HTMLFormElement>(id).getAttribute('action'), id).toBe('/account');
+    }
+    vi.resetModules();
+    document.body.outerHTML = bodyHtml;
+    routes['GET /v1/me'] = () => ({ status: 200, body: ME_INCOMPLETE });
+    await open('/account?setup=1');
+    for (const id of ['#acc-password', '#acc-confirm']) expect(q<HTMLInputElement>(id).maxLength, id).toBe(72);
+    expect(q<HTMLFormElement>('#account-form').method).toBe('post');
+    expect(q<HTMLFormElement>('#account-form').getAttribute('action')).toBe('/account');
+  });
+
   it('setup=1: the one-time form prefilled from /v1/me; "Để sau" returns to next', async () => {
     routes['GET /v1/me'] = () => ({ status: 200, body: ME_INCOMPLETE });
     await open('/account?setup=1&next=%2Fevents%2Fdem-nhac');

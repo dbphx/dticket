@@ -125,6 +125,10 @@ export interface Strings {
     buyerTitle: string;
     buyerName: string;
     buyerContact: string;
+    buyerUsername: string;
+    buyerPhone: string;
+    buyerEmail: string;
+    editProfile: string;
     email: string;
     emailHint: string;
     emailInvalid: string;
@@ -422,6 +426,10 @@ export const VI: Strings = {
     buyerTitle: 'Thông tin người mua',
     buyerName: 'Họ và tên',
     buyerContact: 'Liên hệ',
+    buyerUsername: 'Tên đăng nhập',
+    buyerPhone: 'Số điện thoại',
+    buyerEmail: 'Email nhận vé',
+    editProfile: 'Sửa thông tin',
     email: 'Email nhận vé',
     emailHint: 'Chúng tôi gửi chi tiết vé tới email này sau khi thanh toán.',
     emailInvalid: 'Vui lòng nhập một địa chỉ email hợp lệ để nhận vé.',
@@ -674,6 +682,10 @@ export const EN: Strings = {
     buyerTitle: 'Buyer',
     buyerName: 'Full name',
     buyerContact: 'Contact',
+    buyerUsername: 'Username',
+    buyerPhone: 'Phone',
+    buyerEmail: 'Ticket e-mail',
+    editProfile: 'Edit details',
     email: 'Email for your tickets',
     emailHint: 'We send your ticket details to this email after payment.',
     emailInvalid: 'Please enter a valid email address for your tickets.',
