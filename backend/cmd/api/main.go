@@ -36,6 +36,8 @@ import (
 	"github.com/dticket/backend/internal/payments"
 	"github.com/dticket/backend/internal/platform"
 	platformhealth "github.com/dticket/backend/internal/platform/health"
+	"github.com/dticket/backend/internal/platform/kafkax"
+	"github.com/dticket/backend/internal/platform/outboxrelay"
 	"github.com/dticket/backend/internal/platform/proxyaddr"
 	"github.com/dticket/backend/internal/platform/reqinfo"
 	"github.com/dticket/backend/internal/platform/tracing"
@@ -251,6 +253,24 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 		_, err := riskSvc.CleanupCheckoutEvents(ctx)
 		return err
 	})
+	// outbox → Kafka (plan services-split, "Outbox and relay"): the relay is the only producer and runs beside
+	// the request path, never on it. Kafka down: the api serves as before, rows stay pending
+	// (dticket_outbox_pending) and drain once it is back. The producer does not connect until it publishes.
+	producer, err := kafkax.NewProducer(kafkax.ProducerConfig{Brokers: cfg.KafkaBrokers, ClientID: "api-outbox-relay", Log: log})
+	if err != nil {
+		return fmt.Errorf("kafka producer: %w", err)
+	}
+	defer producer.Close()
+	relay := outboxrelay.New(outboxrelay.Options{Pool: wpool, Producer: producer, Routes: outboxrelay.CommerceCatalogRoutes,
+		Schema: "public", Log: log})
+	rctx, stopRelay := context.WithCancel(context.WithoutCancel(ctx))
+	relayDone := make(chan struct{})
+	go func() { _ = relay.Run(rctx); close(relayDone) }()
+	defer func() { stopRelay(); <-relayDone }()
+	runner.Every("outbox.cleanup", time.Hour, func(ctx context.Context) error {
+		_, err := outboxrelay.Cleanup(ctx, wpool)
+		return err
+	})
 	wctx, stopWorkers := context.WithCancel(context.WithoutCancel(ctx))
 	workersDone := make(chan struct{})
 	go func() { _ = runner.Run(wctx); close(workersDone) }()
@@ -288,8 +308,10 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	// internal listener (API_INTERNAL_ADDR; tests: a free loopback port): /healthz, /readyz, /metrics.
 	// Readiness: PG is fatal; Redis is reported (logged) but not fatal: rate limits fail open, the guard
 	// and identity have their own Redis-down rules
+	// and Kafka is reported, never fatal (the relay keeps the rows until it is back)
 	ready := platformhealth.New(platformhealth.Ping("postgres", pool.Ping),
-		platformhealth.Optional("redis", func(ctx context.Context) error { return rdb.Ping(ctx).Err() })).WithLog(log)
+		platformhealth.Optional("redis", func(ctx context.Context) error { return rdb.Ping(ctx).Err() }),
+		platformhealth.Optional("kafka", producer.Ping)).WithLog(log)
 	internalAddr := cfg.InternalAddr
 	if ln != nil {
 		internalAddr = "127.0.0.1:0"

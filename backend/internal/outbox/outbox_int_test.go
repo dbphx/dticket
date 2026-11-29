@@ -21,7 +21,7 @@ func TestOutboxAdd(t *testing.T) {
 
 	tx, err := pool.Begin(ctx)
 	require.NoError(t, err)
-	require.NoError(t, outbox.Add(ctx, tx, "order:1", "order.paid", map[string]any{"customerId": "c1", "orderId": "o1"}))
+	require.NoError(t, outbox.Add(ctx, tx, "order:1", "o1", "order.paid", map[string]any{"customerId": "c1", "orderId": "o1"}))
 	var n int
 	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM outbox`).Scan(&n))
 	require.Equal(t, 0, n, "not visible before commit")
@@ -34,10 +34,15 @@ func TestOutboxAdd(t *testing.T) {
 	require.Equal(t, "order.paid", typ)
 	require.Equal(t, "c1", cid)
 	require.Equal(t, "7", ver, "uuid v7")
+	var key string
+	var pending bool
+	require.NoError(t, pool.QueryRow(ctx, `SELECT key, published_at IS NULL FROM outbox`).Scan(&key, &pending))
+	require.Equal(t, "o1", key)
+	require.True(t, pending, "the relay publishes it later")
 
 	tx, err = pool.Begin(ctx)
 	require.NoError(t, err)
-	require.NoError(t, outbox.Add(ctx, tx, "order:2", "order.paid", map[string]any{"customerId": "c2"}))
+	require.NoError(t, outbox.Add(ctx, tx, "order:2", "o2", "order.paid", map[string]any{"customerId": "c2"}))
 	require.NoError(t, tx.Rollback(ctx))
 	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM outbox`).Scan(&n))
 	require.Equal(t, 1, n)

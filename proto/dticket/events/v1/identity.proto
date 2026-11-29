@@ -1,0 +1,18 @@
+syntax = "proto3";
+
+package dticket.events.v1;
+
+option go_package = "github.com/dticket/backend/gen/dticket/events/v1;eventsv1";
+
+// CustomerState is identity.customer.state on dticket.identity.customer-state.v1 (key = customer_id,
+// compacted): what commerce needs of a buyer (customer_proj). Applied when version is above the stored one.
+message CustomerState {
+  string customer_id = 1;
+  int64 version = 2;
+  // status is the customer_status (ACTIVE, LOCKED, …).
+  string status = 3;
+  bool phone_verified = 4;
+  string full_name = 5;
+  string email = 6;
+  string phone = 7;
+}

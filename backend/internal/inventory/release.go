@@ -82,7 +82,7 @@ func releaseHold(ctx context.Context, tx pgx.Tx, holdID, reason string) (bool, e
       WHERE show_id = $1 AND customer_id = $2`, showID, customerID, total); err != nil {
 		return false, err
 	}
-	if err := outbox.Add(ctx, tx, "hold", "inventory.hold.released", map[string]any{
+	if err := outbox.Add(ctx, tx, "hold", holdKey(orderID, holdID), "inventory.hold.released", map[string]any{
 		"holdId": holdID, "orderId": orderID, "status": status, "reason": endReason,
 	}); err != nil {
 		return false, err
@@ -153,7 +153,7 @@ func convertHoldToSold(ctx context.Context, tx pgx.Tx, holdID, orderID string) (
       WHERE show_id = $1 AND customer_id = $2`, showID, customerID, total); err != nil {
 		return false, err
 	}
-	if err := outbox.Add(ctx, tx, "hold", "inventory.hold.converted", map[string]any{
+	if err := outbox.Add(ctx, tx, "hold", holdKey(orderID, holdID), "inventory.hold.converted", map[string]any{
 		"holdId": holdID, "orderId": orderID, "showId": showID,
 	}); err != nil {
 		return false, err
@@ -277,7 +277,7 @@ func reacquire(ctx context.Context, tx pgx.Tx, showID, orderID, customerID strin
 	if _, err := tx.Exec(ctx, `RELEASE SAVEPOINT inv_reacquire`); err != nil {
 		return false, err
 	}
-	if err := outbox.Add(ctx, tx, "order", "inventory.sold.reacquired", map[string]any{"orderId": orderID, "showId": showID}); err != nil {
+	if err := outbox.Add(ctx, tx, "order", orderID, "inventory.sold.reacquired", map[string]any{"orderId": orderID, "showId": showID}); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -389,7 +389,16 @@ func releaseSold(ctx context.Context, tx pgx.Tx, orderID string, restock bool) e
       WHERE show_id = $1 AND customer_id = $2`, showID, customerID, total); err != nil {
 		return err
 	}
-	return outbox.Add(ctx, tx, "order", "inventory.sold.released", map[string]any{
+	return outbox.Add(ctx, tx, "order", orderID, "inventory.sold.released", map[string]any{
 		"orderId": orderID, "showId": showID, "restock": restock,
 	})
+}
+
+// holdKey is the outbox key of a hold event: its order, or the hold itself for an orphan hold (no order).
+// Hold events are unrouted (never published), the key only has to be non-empty.
+func holdKey(orderID, holdID string) string {
+	if orderID != "" {
+		return orderID
+	}
+	return holdID
 }

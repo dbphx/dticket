@@ -21,8 +21,8 @@ await client.connect();
 try {
   const id = randomUUID();
   const orderId = randomUUID();
-  await client.query(`INSERT INTO outbox (id, aggregate, type, payload) VALUES ($1, 'order', 'order.paid', $2)`,
-    [id, JSON.stringify({ orderId, customerId: customerId.toLowerCase() })]);
+  await client.query(`INSERT INTO outbox (id, aggregate, key, type, payload) VALUES ($1, 'order', $3, 'order.paid', $2)`,
+    [id, JSON.stringify({ orderId, customerId: customerId.toLowerCase() }), orderId]);
   console.log(JSON.stringify({ outboxId: id, type: 'order.paid', orderId, customerId }));
 } finally {
   await client.end();

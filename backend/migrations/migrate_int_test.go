@@ -4,13 +4,16 @@ package migrations_test
 
 import (
 	"context"
-	"sort"
+	"database/sql"
 	"fmt"
+	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pressly/goose/v3"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dticket/backend/internal/testkit"
@@ -26,7 +29,7 @@ var expected = map[string][]string{
 	"waiting_room_serving_log":   {"session_id", "active_clock_ms", "serving", "issued", "at"},
 	"waiting_room_open_batch":    {"session_id", "batch_no", "base_seq", "size", "seed", "status"},
 	"waiting_room_flag":          {"id", "session_id", "customer_id", "rule", "score", "details", "status", "created_at"},
-	"outbox":                     {"id", "aggregate", "type", "payload", "created_at"},
+	"outbox":                     {"id", "aggregate", "type", "payload", "created_at", "seq", "key", "traceparent", "published_at", "topic"}, // + 00017
 	"waiting_room_outbox_cursor": {"consumer", "last_id", "last_created_at"},
 	"audit_log":                  {"id", "actor", "action", "target", "details", "created_at"},
 }
@@ -122,7 +125,7 @@ func TestUpAdoptsPrismaMigratedDB(t *testing.T) {
 	url := freshDB(t, "prisma_full")
 	prismaMigrate(t, url, "00001_waiting_room.sql", "00002_admin.sql")
 	require.NoError(t, migrations.Up(context.Background(), url))
-	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, gooseVersions(t, url))
+	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17}, gooseVersions(t, url))
 	require.NoError(t, migrations.Up(context.Background(), url), "second Up is a no-op")
 }
 
@@ -130,7 +133,7 @@ func TestUpAdoptsPartialPrismaDB(t *testing.T) {
 	url := freshDB(t, "prisma_partial")
 	prismaMigrate(t, url, "00001_waiting_room.sql")
 	require.NoError(t, migrations.Up(context.Background(), url))
-	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, gooseVersions(t, url))
+	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17}, gooseVersions(t, url))
 	conn, err := pgx.Connect(context.Background(), url)
 	require.NoError(t, err)
 	defer conn.Close(context.Background())
@@ -455,4 +458,75 @@ func TestContactEmailSchema(t *testing.T) {
 	require.Equal(t, row{nil, str("google@example.com")}, get(`google_sub = 'g-sub-1'`), "another identifier: moved")
 	require.Equal(t, row{str("only@example.com"), nil}, get(`email = 'only@example.com'`), "the only identifier: kept")
 	require.Equal(t, row{nil, nil}, get(`phone = '+84900000035'`))
+}
+
+// 00017 on a database with history: existing rows get seq, key (payload orderId, else eventId, else the
+// aggregate) and published_at (never replayed); later rows are pending, a writer without key gets it from
+// the trigger, every insert notifies <schema>_outbox; NOT NULL without a validation left behind; inbox.
+func TestOutboxRelaySchema(t *testing.T) {
+	ctx := context.Background()
+	url := testkit.StartPG(t)
+	db, err := sql.Open("pgx", url)
+	require.NoError(t, err)
+	defer db.Close()
+	p, err := goose.NewProvider(goose.DialectPostgres, db, migrations.FS)
+	require.NoError(t, err)
+	_, err = p.DownTo(ctx, 16)
+	require.NoError(t, err)
+
+	conn, err := pgx.Connect(ctx, url)
+	require.NoError(t, err)
+	defer conn.Close(ctx)
+	_, err = conn.Exec(ctx, `INSERT INTO outbox (id, aggregate, type, payload) VALUES
+	  (gen_random_uuid(), 'order', 'order.paid', '{"orderId":"o-1","customerId":"c-1"}'),
+	  (gen_random_uuid(), 'event', 'catalog.event.cancelled', '{"eventId":"e-1"}'),
+	  (gen_random_uuid(), 'hold', 'inventory.hold.created', '{"holdId":"h-1"}')`)
+	require.NoError(t, err)
+	_, err = p.Up(ctx)
+	require.NoError(t, err)
+
+	rows, err := conn.Query(ctx, `SELECT key FROM outbox WHERE seq IS NOT NULL AND published_at IS NOT NULL AND topic IS NULL ORDER BY key`)
+	require.NoError(t, err)
+	keys, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	require.NoError(t, err)
+	require.Equal(t, []string{"e-1", "hold", "o-1"}, keys, "history backfilled and marked published")
+
+	var nullable []string
+	rows, err = conn.Query(ctx, `SELECT column_name FROM information_schema.columns WHERE table_name = 'outbox'
+	  AND column_name IN ('seq','key') AND is_nullable = 'YES'`)
+	require.NoError(t, err)
+	nullable, err = pgx.CollectRows(rows, pgx.RowTo[string])
+	require.NoError(t, err)
+	require.Empty(t, nullable, "seq and key are NOT NULL")
+	var leftover int
+	require.NoError(t, conn.QueryRow(ctx, `SELECT count(*) FROM pg_constraint WHERE conname IN ('outbox_seq_nn','outbox_key_nn')`).Scan(&leftover))
+	require.Zero(t, leftover)
+	var valid bool
+	require.NoError(t, conn.QueryRow(ctx, `SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+	  WHERE c.relname = 'outbox_unpublished'`).Scan(&valid))
+	require.True(t, valid, "partial index built")
+
+	lc, err := pgx.Connect(ctx, url)
+	require.NoError(t, err)
+	defer lc.Close(ctx)
+	_, err = lc.Exec(ctx, `LISTEN public_outbox`)
+	require.NoError(t, err)
+	var maxOld, seq int64
+	require.NoError(t, conn.QueryRow(ctx, `SELECT max(seq) FROM outbox`).Scan(&maxOld))
+	var key string
+	var pending bool
+	require.NoError(t, conn.QueryRow(ctx, `INSERT INTO outbox (id, aggregate, type, payload)
+	  VALUES (gen_random_uuid(), 'order', 'order.paid', '{"orderId":"o-2"}') RETURNING seq, key, published_at IS NULL`).
+		Scan(&seq, &key, &pending))
+	require.Greater(t, seq, maxOld)
+	require.Equal(t, "o-2", key, "a writer without key gets the backfill rule")
+	require.True(t, pending)
+	wctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	n, err := lc.WaitForNotification(wctx)
+	require.NoError(t, err)
+	require.Equal(t, "public_outbox", n.Channel)
+
+	_, err = conn.Exec(ctx, `INSERT INTO inbox (consumer, event_id) VALUES ('t', gen_random_uuid())`)
+	require.NoError(t, err)
 }

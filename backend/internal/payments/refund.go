@@ -213,7 +213,7 @@ func (s *Service) refundSucceeded(ctx context.Context, r refundRow, res RefundRe
 			return struct{}{}, errRefundDone
 		}
 		s.log.Info("refund succeeded", "refundId", r.ID, "orderId", r.OrderID, "amount", r.Amount, "orderStatus", to)
-		return struct{}{}, outbox.Add(ctx, tx, "payment", "refund.completed", map[string]any{"refundId": r.ID, "orderId": r.OrderID,
+		return struct{}{}, outbox.Add(ctx, tx, "payment", r.OrderID, "refund.completed", map[string]any{"refundId": r.ID, "orderId": r.OrderID,
 			"orderItemIds": []string{}, "kind": r.Kind, "amount": orders.Money(r.Amount), "completedAt": time.Now().UTC()})
 	})
 	if errors.Is(err, errRefundDone) {
@@ -269,7 +269,7 @@ func (s *Service) refundOrder(ctx context.Context, tx pgx.Tx, o orders.Order, r 
 	if !ok {
 		return "", fmt.Errorf("payments: order %s left %s under its lock", o.ID, o.Status)
 	}
-	return to, outbox.Add(ctx, tx, "order", typ, map[string]any{"orderId": o.ID, "customerId": o.CustomerID,
+	return to, outbox.Add(ctx, tx, "order", o.ID, typ, map[string]any{"orderId": o.ID, "customerId": o.CustomerID,
 		"showId": o.ShowID, "refundId": r.ID, "amount": orders.Money(r.Amount), "refundedAmount": orders.Money(refunded)})
 }
 
@@ -294,7 +294,7 @@ func (s *Service) refundManual(ctx context.Context, r refundRow, reason, code st
 			map[string]any{"refundId": r.ID, "reason": reason, "resultCode": code}); err != nil {
 			return err
 		}
-		return outbox.Add(ctx, tx, "payment", "refund.failed", map[string]any{"refundId": r.ID, "orderId": r.OrderID,
+		return outbox.Add(ctx, tx, "payment", r.OrderID, "refund.failed", map[string]any{"refundId": r.ID, "orderId": r.OrderID,
 			"reason": reason, "permanent": true})
 	})
 }

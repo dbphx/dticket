@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/dticket/backend/internal/media"
+	ob "github.com/dticket/backend/internal/outbox"
 	wrpg "github.com/dticket/backend/internal/wr/pg"
 )
 
@@ -406,14 +407,9 @@ func audit(ctx context.Context, t pgx.Tx, actor, action, target string, details 
 	return err
 }
 
-func outbox(ctx context.Context, t pgx.Tx, aggregate, typ string, payload any) error {
-	b, err := json.Marshal(payload)
-	if err != nil {
-		return err
-	}
-	_, err = t.Exec(ctx, `INSERT INTO outbox (id, aggregate, type, payload) VALUES ($1,$2,$3,$4)`,
-		uuid.NewString(), aggregate, typ, string(b))
-	return err
+// outbox writes a catalog event (key = the event id) through the shared outbox package, after lockEvent.
+func outbox(ctx context.Context, t pgx.Tx, aggregate, key, typ string, payload any) error {
+	return ob.Add(ctx, t, aggregate, key, typ, payload)
 }
 
 // endGate ends the event's waiting-room session in the transaction that cancels (or ends) the event: the same

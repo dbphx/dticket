@@ -1,0 +1,41 @@
+syntax = "proto3";
+
+package dticket.events.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/dticket/backend/gen/dticket/events/v1;eventsv1";
+
+// EventState is catalog.event.state on dticket.catalog.event-state.v1 (key = event_id, compacted): the full
+// state of one event and its shows. version grows with every change; a consumer applies a state only when
+// its version is above the one it has.
+message EventState {
+  string event_id = 1;
+  int64 version = 2;
+  // status is the event_status (DRAFT, PUBLISHED, ON_SALE, SOLD_OUT, CANCELLED, ENDED).
+  string status = 3;
+  string slug = 4;
+  string title = 5;
+  google.protobuf.Timestamp sale_stopped_at = 6;
+  repeated ShowState shows = 7;
+}
+
+// ShowState is one show of an EventState.
+message ShowState {
+  string show_id = 1;
+  // status is the show_status (SCHEDULED, CANCELLED, …).
+  string status = 2;
+  string venue_id = 3;
+  google.protobuf.Timestamp starts_at = 4;
+  google.protobuf.Timestamp ends_at = 5;
+}
+
+// CatalogFact is catalog.event.cancelled, catalog.show.cancelled, catalog.event.sale_stopped and
+// catalog.event.sale_resumed on dticket.catalog.event.v1 (key = event_id): transitions, for audit and for
+// consumers that want them; the state itself is EventState.
+message CatalogFact {
+  string event_id = 1;
+  // show_id is set on show facts.
+  string show_id = 2;
+  string reason = 3;
+}

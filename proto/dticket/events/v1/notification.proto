@@ -1,0 +1,15 @@
+syntax = "proto3";
+
+package dticket.events.v1;
+
+option go_package = "github.com/dticket/backend/gen/dticket/events/v1;eventsv1";
+
+// EmailEvent is email.sent and email.failed on dticket.notification.email.v1 (key = order_id).
+message EmailEvent {
+  string email_id = 1;
+  string order_id = 2;
+  // status is the email_message status (SENT, FAILED, LOGGED).
+  string status = 3;
+  // error is the last delivery error of email.failed (no address, no PII).
+  string error = 4;
+}

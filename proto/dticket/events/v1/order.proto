@@ -1,0 +1,91 @@
+syntax = "proto3";
+
+package dticket.events.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/dticket/backend/gen/dticket/events/v1;eventsv1";
+
+// Records of topic dticket.commerce.order.v1 (key = order_id). The record value is the protojson of the
+// message, which is also the outbox payload: field JSON names are the payload keys the commerce code writes
+// (orderId, customerId, …). Amounts are whole VND. Additive changes only inside v1.
+
+// OrderCreated is order.created: a PENDING_PAYMENT order with its hold.
+message OrderCreated {
+  string order_id = 1;
+  string customer_id = 2;
+  string show_id = 3;
+  // channel is the sales channel ("web").
+  string channel = 4;
+  int64 total = 5;
+}
+
+// OrderPaid is order.paid: the order became PAID (written once per order).
+message OrderPaid {
+  string order_id = 1;
+  string customer_id = 2;
+  // admission_jti is the waiting-room admission the order was created with ("" without a waiting room).
+  string admission_jti = 3;
+  string show_id = 4;
+  int64 total = 5;
+  string paid_attempt_id = 6;
+  // late is true when the payment arrived after the hold expired and the items were reacquired.
+  bool late = 7;
+  // snapshot is what ticketing needs to issue the tickets without reading commerce tables (filled from the
+  // ticketing extraction on; absent before).
+  OrderSnapshot snapshot = 8;
+}
+
+// OrderSnapshot is the paid order as ticketing sees it.
+message OrderSnapshot {
+  string order_id = 1;
+  string order_code = 2;
+  string customer_id = 3;
+  string event_id = 4;
+  string show_id = 5;
+  string buyer_email = 6;
+  string buyer_name = 7;
+  repeated OrderSnapshotItem items = 8;
+  google.protobuf.Timestamp paid_at = 9;
+}
+
+// OrderSnapshotItem is one order_item (one ticket).
+message OrderSnapshotItem {
+  string order_item_id = 1;
+  string ticket_type_id = 2;
+  string ticket_type_name = 3;
+  string show_seat_id = 4;
+  string seat_label = 5;
+  int64 unit_price = 6;
+}
+
+// OrderCancelled is order.cancelled: a PENDING_PAYMENT order was cancelled (customer, payment failures, sale
+// cancelled).
+message OrderCancelled {
+  string order_id = 1;
+  string customer_id = 2;
+  string show_id = 3;
+  string reason = 4;
+}
+
+// OrderExpired is order.expired: the hold of a PENDING_PAYMENT order expired.
+message OrderExpired {
+  string order_id = 1;
+  string customer_id = 2;
+  string show_id = 3;
+  string reason = 4;
+}
+
+// OrderRefunded is order.refunded, order.partially_refunded and order.late_payment_refunded (the payment of
+// an expired or cancelled order was refunded; attempt_id and amount set, the order keeps its status).
+message OrderRefunded {
+  string order_id = 1;
+  string customer_id = 2;
+  string show_id = 3;
+  string refund_id = 4;
+  // amount is this refund.
+  int64 amount = 5;
+  // refunded_amount is the order's refunded total after this refund.
+  int64 refunded_amount = 6;
+  string attempt_id = 7;
+}

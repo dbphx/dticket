@@ -1,0 +1,13 @@
+syntax = "proto3";
+
+package dticket.events.v1;
+
+option go_package = "github.com/dticket/backend/gen/dticket/events/v1;eventsv1";
+
+// TicketsIssued is tickets.issued on dticket.ticketing.ticket.v1 (key = order_id): the tickets of a paid
+// order exist.
+message TicketsIssued {
+  string order_id = 1;
+  string customer_id = 2;
+  repeated string ticket_ids = 3;
+}

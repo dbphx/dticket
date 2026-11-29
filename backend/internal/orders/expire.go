@@ -159,7 +159,7 @@ func (s *Service) OnHoldExpiring(ctx context.Context, holdID string) (string, er
 		if !ok {
 			return ResultSkipRelease, nil
 		}
-		if err := outbox.Add(ctx, tx, "order", "order.expired", map[string]any{
+		if err := outbox.Add(ctx, tx, "order", orderID, "order.expired", map[string]any{
 			"orderId": orderID, "customerId": o.CustomerID, "showId": o.ShowID, "reason": ReasonHoldExpired,
 		}); err != nil {
 			return "", err

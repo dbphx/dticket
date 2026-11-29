@@ -321,7 +321,7 @@ func (s *Service) insertOrder(ctx context.Context, tx pgx.Tx, orderID string, in
 		h.ExpiresAt.Add(holdExpireDelay)); err != nil {
 		return OrderView{}, err
 	}
-	if err := outbox.Add(ctx, tx, "order", "order.created", map[string]any{
+	if err := outbox.Add(ctx, tx, "order", orderID, "order.created", map[string]any{
 		"orderId": orderID, "customerId": in.CustomerID, "showId": in.Req.ShowID, "channel": "web", "total": Money(p.Total),
 	}); err != nil {
 		return OrderView{}, err
@@ -378,7 +378,7 @@ func (s *Service) Cancel(ctx context.Context, orderID, customerID string, e idem
 				ReasonCustomerCancel, ActorCustomer, nil); err != nil {
 				return nil, err
 			}
-			if err := outbox.Add(ctx, tx, "order", "order.cancelled", map[string]any{
+			if err := outbox.Add(ctx, tx, "order", orderID, "order.cancelled", map[string]any{
 				"orderId": orderID, "customerId": o.CustomerID, "showId": o.ShowID, "reason": ReasonCustomerCancel,
 			}); err != nil {
 				return nil, err

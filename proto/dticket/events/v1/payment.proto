@@ -1,0 +1,38 @@
+syntax = "proto3";
+
+package dticket.events.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/dticket/backend/gen/dticket/events/v1;eventsv1";
+
+// Records of topic dticket.commerce.payment.v1 (key = order_id).
+
+// RefundEvent is refund.approved, refund.completed and refund.failed.
+message RefundEvent {
+  string refund_id = 1;
+  string order_id = 2;
+  // order_item_ids are the items the refund voids (empty: the whole order or an attempt-level refund).
+  repeated string order_item_ids = 3;
+  // kind is the refund_kind (LATE_PAYMENT, DUPLICATE_PAYMENT, SALE_CANCELLED, …).
+  string kind = 4;
+  // void_reason is set on refund.approved (REFUND, SHOW_CANCELLED).
+  string void_reason = 5;
+  int64 amount = 6;
+  // completed_at is set on refund.completed.
+  google.protobuf.Timestamp completed_at = 7;
+  // reason and permanent are set on refund.failed (handed to staff).
+  string reason = 8;
+  bool permanent = 9;
+}
+
+// PaymentEvent is payment.attempt_failed and payment.incident_opened.
+message PaymentEvent {
+  string order_id = 1;
+  string attempt_id = 2;
+  // result_code is the gateway result of a failed attempt.
+  string result_code = 3;
+  // incident_id and type are set on payment.incident_opened (type: AMOUNT_MISMATCH, DUPLICATE_PAYMENT, …).
+  string incident_id = 4;
+  string type = 5;
+}

@@ -279,7 +279,7 @@ func (s *Service) cancelPending(ctx context.Context, tx pgx.Tx, o Order) error {
 	if err != nil || !ok {
 		return err
 	}
-	return outbox.Add(ctx, tx, "order", "order.cancelled", map[string]any{
+	return outbox.Add(ctx, tx, "order", o.ID, "order.cancelled", map[string]any{
 		"orderId": o.ID, "customerId": o.CustomerID, "showId": o.ShowID, "reason": ReasonSaleCancelled})
 }
 
@@ -340,7 +340,7 @@ func (s *Service) refundPaid(ctx context.Context, tx pgx.Tx, o Order) error {
 	if err := jobs.Enqueue(ctx, tx, QueueRefund, "refund:"+got, map[string]string{"refundId": got}, time.Now()); err != nil {
 		return err
 	}
-	return outbox.Add(ctx, tx, "payment", "refund.approved", map[string]any{
+	return outbox.Add(ctx, tx, "payment", o.ID, "refund.approved", map[string]any{
 		"refundId": got, "orderId": o.ID, "orderItemIds": items, "kind": ReasonSaleCancelled,
 		"voidReason": "SHOW_CANCELLED", "amount": Money(amount)})
 }

@@ -9,7 +9,10 @@ import (
 	"strconv"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/dticket/backend/internal/outbox"
 )
 
 const OrderPaid = "order.paid"
@@ -134,8 +137,9 @@ func (s *PgOutboxSource) PollPaid(ctx context.Context, cursor *OrderEventCursor,
 	return out, rows.Err()
 }
 
-// InsertOrderEvent is dev/test: what spec 02 writes when an order is paid (tools/dev/order-paid.ts).
-// An empty aggregate defaults to "order".
+// InsertOrderEvent is dev/test: what spec 02 writes when an order is paid (tools/dev/order-paid.ts), through
+// outbox.Add in its own transaction. An empty aggregate defaults to "order"; the key is payload.orderId,
+// else payload.customerId, else the row's own id.
 func InsertOrderEvent(ctx context.Context, pool *pgxpool.Pool, typ string, payload any, aggregate string) (string, error) {
 	if aggregate == "" {
 		aggregate = "order"
@@ -144,7 +148,19 @@ func InsertOrderEvent(ctx context.Context, pool *pgxpool.Pool, typ string, paylo
 	if err != nil {
 		return "", err
 	}
-	id := uuid.NewString()
-	_, err = pool.Exec(ctx, `INSERT INTO outbox (id, aggregate, type, payload) VALUES ($1, $2, $3, $4)`, id, aggregate, typ, string(b))
+	var p map[string]any
+	_ = json.Unmarshal(b, &p) // a non-object payload has no key field
+	key, _ := p["orderId"].(string)
+	if key == "" {
+		key, _ = p["customerId"].(string)
+	}
+	if key == "" {
+		key = uuid.NewString()
+	}
+	var id string
+	err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		id, err = outbox.AddID(ctx, tx, aggregate, key, typ, json.RawMessage(b))
+		return err
+	})
 	return id, err
 }

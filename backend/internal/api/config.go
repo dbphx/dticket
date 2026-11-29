@@ -25,8 +25,8 @@ type Config struct {
 	DatabaseURL  string // DATABASE_URL
 	RedisURL     string // REDIS_URL
 	// KafkaBrokers is KAFKA_BROKERS (comma list of host:port, default 127.0.0.1:19092, the compose EXTERNAL
-	// listener). Nothing in the api publishes or consumes yet: the outbox relay (plan services-split Task 3)
-	// is its first user, and the api starts and serves without a reachable Kafka.
+	// listener). The outbox relay publishes there (never on a request path); the api starts and serves
+	// without a reachable Kafka, and the outbox rows wait.
 	KafkaBrokers []string
 	WrJwksURL    string // WR_JWKS_URL (admission tokens), default http://localhost:$QUEUE_HTTP_PORT/wr/v1/.well-known/jwks.json
 	ApiTaskCount int    // API_TASK_COUNT, api tasks sharing holdRate when Redis is down

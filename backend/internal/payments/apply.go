@@ -262,7 +262,7 @@ func (s *Service) markPaid(ctx context.Context, tx pgx.Tx, o orders.Order, a Att
 	if err := tickets.Enqueue(ctx, tx, o.ID, s.now()); err != nil {
 		return err
 	}
-	return outbox.Add(ctx, tx, "order", "order.paid", map[string]any{
+	return outbox.Add(ctx, tx, "order", o.ID, "order.paid", map[string]any{
 		"orderId": o.ID, "customerId": o.CustomerID, "admissionJti": o.AdmissionJti, "showId": o.ShowID,
 		"total": orders.Money(a.Amount), "paidAttemptId": a.ID, "late": late,
 	})
@@ -290,7 +290,7 @@ func (s *Service) failed(ctx context.Context, tx pgx.Tx, o orders.Order, a Attem
 		dbSource(r.Source)); err != nil {
 		return "", err
 	}
-	if err := outbox.Add(ctx, tx, "payment", "payment.attempt_failed", map[string]any{
+	if err := outbox.Add(ctx, tx, "payment", o.ID, "payment.attempt_failed", map[string]any{
 		"orderId": o.ID, "attemptId": a.ID, "resultCode": r.ResultCode}); err != nil {
 		return "", err
 	}
@@ -316,7 +316,7 @@ func (s *Service) failed(ctx context.Context, tx pgx.Tx, o orders.Order, a Attem
 		reasonTooManyFailures); err != nil {
 		return "", err
 	}
-	return Failed, outbox.Add(ctx, tx, "order", "order.cancelled", map[string]any{
+	return Failed, outbox.Add(ctx, tx, "order", o.ID, "order.cancelled", map[string]any{
 		"orderId": o.ID, "customerId": o.CustomerID, "showId": o.ShowID, "reason": reasonTooManyFailures})
 }
 
@@ -388,7 +388,7 @@ func (s *Service) late(ctx context.Context, tx pgx.Tx, sale catalog.SaleState, o
 	if err := s.autoRefund(ctx, tx, o, a, kindLatePayment, "late payment: the tickets could not be reacquired"); err != nil {
 		return "", err
 	}
-	return Refunded, outbox.Add(ctx, tx, "order", "order.late_payment_refunded", map[string]any{
+	return Refunded, outbox.Add(ctx, tx, "order", o.ID, "order.late_payment_refunded", map[string]any{
 		"orderId": o.ID, "customerId": o.CustomerID, "attemptId": a.ID, "amount": orders.Money(a.Amount)})
 }
 
@@ -404,7 +404,7 @@ func (s *Service) saleCancelled(ctx context.Context, tx pgx.Tx, o orders.Order, 
 		reasonSaleCancelled); err != nil {
 		return "", err
 	}
-	if err := outbox.Add(ctx, tx, "order", "order.cancelled", map[string]any{
+	if err := outbox.Add(ctx, tx, "order", o.ID, "order.cancelled", map[string]any{
 		"orderId": o.ID, "customerId": o.CustomerID, "showId": o.ShowID, "reason": reasonSaleCancelled}); err != nil {
 		return "", err
 	}
@@ -447,7 +447,7 @@ func (s *Service) autoRefund(ctx context.Context, tx pgx.Tx, o orders.Order, a A
 	if err := jobs.Enqueue(ctx, tx, QueueRefund, "refund:"+id, refundJob{RefundID: id}, time.Now()); err != nil {
 		return err
 	}
-	return outbox.Add(ctx, tx, "payment", "refund.approved", map[string]any{
+	return outbox.Add(ctx, tx, "payment", o.ID, "refund.approved", map[string]any{
 		"refundId": id, "orderId": o.ID, "orderItemIds": []string{}, "kind": kind, "voidReason": "REFUND",
 		"amount": orders.Money(a.Amount)})
 }
@@ -460,7 +460,11 @@ func (s *Service) incident(ctx context.Context, tx pgx.Tx, typ string, o orders.
 		return err
 	}
 	s.log.Error("payments: incident opened", "incidentId", id, "type", typ, "orderId", o.ID, "attemptId", a.ID)
-	return outbox.Add(ctx, tx, "payment", "payment.incident_opened", map[string]any{"incidentId": id, "type": typ, "orderId": o.ID})
+	key := o.ID
+	if key == "" { // an incident without an order (never written today): keyed by itself
+		key = id
+	}
+	return outbox.Add(ctx, tx, "payment", key, "payment.incident_opened", map[string]any{"incidentId": id, "type": typ, "orderId": o.ID})
 }
 
 // moneyInvariants are 07 §7 M1–M3: every query must return no row.

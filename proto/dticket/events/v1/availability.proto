@@ -1,0 +1,22 @@
+syntax = "proto3";
+
+package dticket.events.v1;
+
+option go_package = "github.com/dticket/backend/gen/dticket/events/v1;eventsv1";
+
+// Availability is inventory.availability on dticket.commerce.availability.v1 (key = show_id, compacted): a
+// snapshot of what is left to sell in one show, written by a periodic publisher (not the outbox). as_of is
+// the snapshot time in Unix ms; a consumer keeps the newest.
+message Availability {
+  string show_id = 1;
+  string event_id = 2;
+  int64 as_of = 3;
+  repeated TicketTypeAvailability ticket_types = 4;
+}
+
+// TicketTypeAvailability is one ticket type of an Availability.
+message TicketTypeAvailability {
+  string ticket_type_id = 1;
+  int64 capacity = 2;
+  int64 available = 3;
+}

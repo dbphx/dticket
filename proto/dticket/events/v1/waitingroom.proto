@@ -1,0 +1,35 @@
+syntax = "proto3";
+
+package dticket.events.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/dticket/backend/gen/dticket/events/v1;eventsv1";
+
+// SessionState is waitingroom.session.state on dticket.waitingroom.session-state.v1 (key = queue_id,
+// compacted): the live session of one queue. Ordered by (epoch, version).
+message SessionState {
+  string queue_id = 1;
+  int64 epoch = 2;
+  int64 version = 3;
+  string session_id = 4;
+  string event_id = 5;
+  // state is the session state (PREQUEUE, OPEN, PAUSED, ENDED, …).
+  string state = 6;
+  bool require_phone_verified = 7;
+  string turnstile_mode = 8;
+  google.protobuf.Timestamp opens_at = 9;
+  google.protobuf.Timestamp closes_at = 10;
+}
+
+// Revocation is waitingroom.admission.revoked and waitingroom.customer.revoked on
+// dticket.waitingroom.revocation.v1 (key = queue_id).
+message Revocation {
+  string queue_id = 1;
+  string session_id = 2;
+  string customer_id = 3;
+  // jti is set on waitingroom.admission.revoked.
+  string jti = 4;
+  string reason = 5;
+  google.protobuf.Timestamp revoked_at = 6;
+}

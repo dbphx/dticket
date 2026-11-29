@@ -230,7 +230,7 @@ func createHold(ctx context.Context, tx pgx.Tx, r HoldRequest) (_ Hold, err erro
 	}
 
 	// Step 5 — outbox, same tx.
-	if err := outbox.Add(ctx, tx, "hold", "inventory.hold.created", map[string]any{
+	if err := outbox.Add(ctx, tx, "hold", holdKey(r.OrderID, h.ID), "inventory.hold.created", map[string]any{
 		"holdId": h.ID, "orderId": r.OrderID, "showId": r.ShowID, "customerId": r.CustomerID,
 		"expiresAt": h.ExpiresAt, "totalQty": total, "lines": lines, "seatIds": seatIDsHeld,
 	}); err != nil {

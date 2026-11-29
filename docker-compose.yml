@@ -224,7 +224,10 @@ services:
       API_PORT: "4020"
       DATABASE_URL: postgres://dticket:dticket@postgres:5432/dticket
       REDIS_URL: redis://redis:6379
-      # nothing publishes yet (outbox relay: Task 3), so no depends_on: the api runs without Kafka
+      # the outbox relay publishes here. No depends_on on kafka / kafka-init on purpose: the api must start and
+      # serve with Kafka down (rows stay pending in the outbox and drain later), and a depends_on
+      # (service_healthy / service_completed_successfully) would keep it from starting. The topics come from
+      # the separate `run --build --rm kafka-init` step of full:up / dev / run-stack.sh.
       KAFKA_BROKERS: kafka:9092
       WR_JWKS_URL: http://queue-http:3000/wr/v1/.well-known/jwks.json
       API_TASK_COUNT: "1"

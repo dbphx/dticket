@@ -562,7 +562,7 @@ func (m *Module) cancelEvent(ctx context.Context, r *http.Request, staff string,
 			if err := endGate(ctx, t, staff, id, "EVENT_CANCELLED"); err != nil {
 				return err
 			}
-			return outbox(ctx, t, "event", "catalog.event.cancelled", map[string]any{"eventId": id, "reason": *reason})
+			return outbox(ctx, t, "event", id, "catalog.event.cancelled", map[string]any{"eventId": id, "reason": *reason})
 		})
 }
 
@@ -710,7 +710,7 @@ func (m *Module) patchShow(ctx context.Context, r *http.Request, staff string, b
 		}
 		if !newStarts.Equal(oldStarts) || !newEnds.Equal(oldEnds) {
 			// ticket holders are told (spec 01 §1.3: catalog.show.rescheduled)
-			if err := outbox(ctx, t, "show", "catalog.show.rescheduled", map[string]any{"showId": id, "eventId": eventID,
+			if err := outbox(ctx, t, "show", eventID, "catalog.show.rescheduled", map[string]any{"showId": id, "eventId": eventID,
 				"fromStartsAt": oldStarts, "toStartsAt": newStarts, "fromEndsAt": oldEnds, "toEndsAt": newEnds}); err != nil {
 				return err
 			}
@@ -752,7 +752,7 @@ func (m *Module) cancelShow(ctx context.Context, r *http.Request, staff string, 
 		if err := syncEventDates(ctx, t, eventID); err != nil {
 			return err
 		}
-		if err := outbox(ctx, t, "show", "catalog.show.cancelled", map[string]any{"showId": id, "eventId": eventID, "reason": reason}); err != nil {
+		if err := outbox(ctx, t, "show", eventID, "catalog.show.cancelled", map[string]any{"showId": id, "eventId": eventID, "reason": reason}); err != nil {
 			return err
 		}
 		// spec 01 §1.3: cancelling the last remaining show cancels the event (a draft just has no show yet)
@@ -769,7 +769,7 @@ func (m *Module) cancelShow(ctx context.Context, r *http.Request, staff string, 
 			if err := endGate(ctx, t, staff, eventID, "EVENT_CANCELLED"); err != nil {
 				return err
 			}
-			if err := outbox(ctx, t, "event", "catalog.event.cancelled", map[string]any{"eventId": eventID, "reason": why}); err != nil {
+			if err := outbox(ctx, t, "event", eventID, "catalog.event.cancelled", map[string]any{"eventId": eventID, "reason": why}); err != nil {
 				return err
 			}
 			if err := audit(ctx, t, staff, "CATALOG_EVENT_CANCEL", eventID, map[string]any{"from": evStatus, "to": "CANCELLED", "reason": why}); err != nil {
