@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -23,24 +24,24 @@ const ConsumerGroup = "notification"
 // TopicTicket is the topic of tickets.issued (key = orderId).
 const TopicTicket = "dticket.ticketing.ticket.v1"
 
-// Schema holds email_message and the job table of email.send until notification is extracted (Task 6).
-// ApplyIssued writes them schema-qualified: it also runs in a transaction whose search_path is ticketing
-// (IssuedHook of TICKETING_MODE=inprocess with NOTIFICATION_MODE=inprocess).
-const Schema = "public"
+// Schema holds email_message, the job table of email.send and the inbox of the group (plan services-split
+// Task 6). ApplyIssued writes them schema-qualified: it also runs in a transaction whose search_path is
+// ticketing (IssuedHook of the api's TICKETING_MODE=inprocess with NOTIFICATION_MODE=inprocess).
+const Schema = "notification"
 
 var unmarshal = protojson.UnmarshalOptions{DiscardUnknown: true}
 
 // Consumer turns tickets.issued into the ticket e-mail (plan services-split, Consumer groups
 // "notification"): email_message once per order (ON CONFLICT (order_id) DO NOTHING) with its email.send
-// job, and the inbox row, in one transaction. Runs inside cmd/api while NOTIFICATION_MODE=kafka (until the
-// notification service exists).
+// job, and the inbox row, in one transaction. Runs in cmd/notification, or in cmd/api with
+// NOTIFICATION_MODE=inprocess (the rollback).
 type Consumer struct {
 	pool *pgxpool.Pool
 	log  *slog.Logger
 	now  func() time.Time
 }
 
-// NewConsumer builds the handler on pool (the api pool: search_path public, where inbox lives).
+// NewConsumer builds the handler on pool (search_path notification: its inbox).
 func NewConsumer(pool *pgxpool.Pool, log *slog.Logger) *Consumer {
 	if log == nil {
 		log = slog.Default()
@@ -73,7 +74,8 @@ func (c *Consumer) Handle(ctx context.Context, r kafkax.Record) error {
 }
 
 // ApplyIssued queues the ticket e-mail of ev in tx: rendered from the event alone (no read of orders,
-// catalog or ticketing), inserted once per order with its email.send job. No buyer e-mail: nothing (tickets
+// catalog or ticketing), inserted once per order with its email.send job, its event and its ticket codes
+// (sorted; the backoffice lists and filters by them). No buyer e-mail: nothing (tickets
 // only). Idempotent: a second call for the order finds the message and adds nothing.
 func ApplyIssued(ctx context.Context, tx pgx.Tx, ev *eventsv1.TicketsIssued, now time.Time, log *slog.Logger) error {
 	if ev.GetBuyerEmail() == "" {
@@ -92,17 +94,24 @@ func ApplyIssued(ctx context.Context, tx pgx.Tx, ev *eventsv1.TicketsIssued, now
 	if ev.GetShowStartsAt() != nil {
 		m.StartsAt = ev.GetShowStartsAt().AsTime()
 	}
+	codes := []string{}
 	for _, t := range ev.GetTickets() {
 		m.Tickets = append(m.Tickets, TicketLine{TypeName: t.GetTicketTypeName(), Seat: t.GetSeatLabel(), Zone: t.GetZoneCode(), Code: t.GetCode()})
+		codes = append(codes, t.GetCode())
+	}
+	sort.Strings(codes)
+	var eventID *string // "" (an older ticketing) → NULL
+	if id := ev.GetEventId(); id != "" {
+		eventID = &id
 	}
 	subject, html, text, err := Render(m)
 	if err != nil {
 		return fmt.Errorf("notification: render: %w", err)
 	}
 	var msgID string
-	err = tx.QueryRow(ctx, `INSERT INTO `+pgx.Identifier{Schema, "email_message"}.Sanitize()+` (order_id, to_addr, subject, html, text)
-        VALUES ($1, $2, $3, $4, $5) ON CONFLICT (order_id) DO NOTHING RETURNING id::text`,
-		ev.GetOrderId(), to, subject, html, text).Scan(&msgID)
+	err = tx.QueryRow(ctx, `INSERT INTO `+pgx.Identifier{Schema, "email_message"}.Sanitize()+` (order_id, event_id, ticket_codes, to_addr, subject, html, text)
+        VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (order_id) DO NOTHING RETURNING id::text`,
+		ev.GetOrderId(), eventID, codes, to, subject, html, text).Scan(&msgID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil // queued earlier (its email.send job went in with it)
 	}

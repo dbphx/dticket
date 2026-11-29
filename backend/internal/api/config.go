@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/dticket/backend/internal/platform/grpcx"
 	"github.com/dticket/backend/internal/platform/kafkax"
 	"github.com/dticket/backend/internal/platform/proxyaddr"
 )
@@ -32,11 +33,17 @@ type Config struct {
 	// order.paid on Kafka; the api runs nothing of ticketing) or "inprocess" (the rollback: payments queues
 	// tickets.issue in the ticketing schema with PAID and the api runs ticketing itself).
 	TicketingMode string
-	// NotificationMode is NOTIFICATION_MODE: "kafka" (default: the api consumes tickets.issued, group
-	// notification, and queues the ticket e-mail) or "inprocess" (needs TICKETING_MODE=inprocess: the api's
-	// ticketing also queues the e-mail in the issuing transaction, no Kafka on the way; the consumer still
-	// runs, a duplicate is a no-op).
+	// NotificationMode is NOTIFICATION_MODE: "service" (default: cmd/notification consumes tickets.issued,
+	// sends the ticket e-mail and serves /v1/admin/emails*; the api runs nothing of it) or "inprocess" (the
+	// rollback: the api runs the notification consumer, the email.send runner on the notification schema and
+	// the e-mail routes; with TICKETING_MODE=inprocess its ticketing also queues the e-mail in the issuing
+	// transaction). "kafka" (Task 5's name for the consumer-in-the-api mode) is read as "service".
 	NotificationMode string
+	// GRPCAddr is API_GRPC_ADDR (default ":9023"): the commerce gRPC server (OrderQueryService ←
+	// notification), never published. Outside DevEnv it needs GRPCTLS (mTLS, the caller is the certificate
+	// SAN); in dev it is plaintext and the caller is the x-dticket-caller header.
+	GRPCAddr string
+	GRPCTLS  grpcx.TLSFiles // GRPC_TLS_CERT, GRPC_TLS_KEY, GRPC_TLS_CA
 
 	WrJwksURL    string // WR_JWKS_URL (admission tokens), default http://localhost:$QUEUE_HTTP_PORT/wr/v1/.well-known/jwks.json
 	ApiTaskCount int    // API_TASK_COUNT, api tasks sharing holdRate when Redis is down
@@ -205,15 +212,24 @@ func LoadConfig(env map[string]string) (Config, error) {
 		return Config{}, fmt.Errorf("TICKETING_MODE: %q is not service or inprocess", c.TicketingMode)
 	}
 	switch c.NotificationMode = get("NOTIFICATION_MODE"); c.NotificationMode {
-	case "":
-		c.NotificationMode = "kafka"
-	case "kafka":
-	case "inprocess":
-		if c.TicketingMode != "inprocess" {
-			return Config{}, errors.New("NOTIFICATION_MODE=inprocess needs TICKETING_MODE=inprocess (the e-mail is queued by the api's own ticketing)")
-		}
+	case "", "kafka":
+		c.NotificationMode = "service"
+	case "service", "inprocess":
 	default:
-		return Config{}, fmt.Errorf("NOTIFICATION_MODE: %q is not kafka or inprocess", c.NotificationMode)
+		return Config{}, fmt.Errorf("NOTIFICATION_MODE: %q is not service or inprocess", c.NotificationMode)
+	}
+	c.GRPCAddr = ":9023"
+	if v := get("API_GRPC_ADDR"); v != "" {
+		c.GRPCAddr = v
+	}
+	if _, p, err := net.SplitHostPort(c.GRPCAddr); err != nil || p == "" {
+		return Config{}, fmt.Errorf("API_GRPC_ADDR: %q is not host:port or :port", c.GRPCAddr)
+	} else if _, ip, _ := net.SplitHostPort(c.InternalAddr); p == strconv.Itoa(c.Port) || p == ip {
+		return Config{}, fmt.Errorf("API_GRPC_ADDR: %q uses API_PORT or API_INTERNAL_ADDR's port", c.GRPCAddr)
+	}
+	c.GRPCTLS = grpcx.TLSFiles{Cert: get("GRPC_TLS_CERT"), Key: get("GRPC_TLS_KEY"), CA: get("GRPC_TLS_CA")}
+	if err := c.GRPCTLS.Validate(); err != nil {
+		return Config{}, err
 	}
 	c.WrJwksURL = get("WR_JWKS_URL")
 	if c.WrJwksURL == "" {
@@ -305,6 +321,9 @@ func LoadConfig(env map[string]string) (Config, error) {
 	loadMedia(&c, get)
 	if err := loadSMTP(&c, get, atoi); err != nil {
 		return Config{}, err
+	}
+	if !c.DevEnv && !c.GRPCTLS.Set() {
+		return Config{}, errors.New("GRPC_TLS_CERT, GRPC_TLS_KEY and GRPC_TLS_CA are required outside development / test (the gRPC server's mTLS)")
 	}
 	return c, nil
 }

@@ -37,6 +37,11 @@ type Deps struct {
 	Payments Module
 	// Admin is the staff catalog API (internal/catalogadmin): events, shows, ticket types.
 	Admin Module
+	// Notification is the backoffice e-mail API (internal/notification/admin): mounted by cmd/notification,
+	// and by the api only in NOTIFICATION_MODE=inprocess.
+	Notification Module
+	// Service names the process in traces ("" = "api").
+	Service string
 }
 
 // NewServer returns the buyer / backoffice api router: /healthz (liveness, unchanged), edge tracing
@@ -47,8 +52,12 @@ func NewServer(d Deps) http.Handler {
 	if log == nil {
 		log = slog.Default()
 	}
+	name := d.Service
+	if name == "" {
+		name = "api"
+	}
 	r := chi.NewRouter()
-	r.Use(tracing.HTTPMiddleware("api"), middleware.RequestID, requestLog(log), recoverer(log))
+	r.Use(tracing.HTTPMiddleware(name), middleware.RequestID, requestLog(log), recoverer(log))
 	r.NotFound(func(w http.ResponseWriter, _ *http.Request) {
 		RenderError(w, http.StatusNotFound, "NOT_FOUND", "not found", nil)
 	})
@@ -59,7 +68,7 @@ func NewServer(d Deps) http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
-	for _, m := range []Module{d.Guard, d.Identity, d.Catalog, d.Orders, d.Payments, d.Admin} {
+	for _, m := range []Module{d.Guard, d.Identity, d.Catalog, d.Orders, d.Payments, d.Admin, d.Notification} {
 		if m != nil {
 			m.Mount(r)
 		}

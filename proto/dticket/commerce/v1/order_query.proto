@@ -1,0 +1,25 @@
+syntax = "proto3";
+
+package dticket.commerce.v1;
+
+option go_package = "github.com/dticket/backend/gen/dticket/commerce/v1;commercev1";
+
+// OrderQueryService answers order reads for other services (plan services-split "Proto packages"). Callers:
+// notification (the backoffice e-mail resend checks that the order is still paid). Deadline 300 ms, retried on
+// UNAVAILABLE (an idempotent read).
+service OrderQueryService {
+  // GetOrderStatus is the order's current status. An unknown order is NOT_FOUND (reason ORDER_NOT_FOUND), an
+  // order_id that is not a uuid INVALID_ARGUMENT (reason VALIDATION_FAILED).
+  rpc GetOrderStatus(GetOrderStatusRequest) returns (GetOrderStatusResponse);
+}
+
+message GetOrderStatusRequest {
+  string order_id = 1;
+}
+
+message GetOrderStatusResponse {
+  // status is the order_status enum value (PENDING, PAID, FULFILLED, CANCELLED, EXPIRED, REFUNDED,
+  // PARTIALLY_REFUNDED, ...).
+  string status = 1;
+  string event_id = 2;
+}

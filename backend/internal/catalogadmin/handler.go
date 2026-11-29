@@ -202,10 +202,7 @@ func (m *Module) Mount(r chi.Router) {
 	r.Post("/v1/admin/media/presign", m.route(true, m.presignMedia))
 	r.Post("/v1/admin/media/{id}/complete", m.route(true, m.completeMedia))
 	r.Get("/v1/admin/media/{id}", m.route(false, m.getMedia))
-	// ticket e-mails (emails.go)
-	r.Get("/v1/admin/emails", m.route(false, m.listEmails))
-	r.Get("/v1/admin/emails/{id}", m.route(false, m.getEmail))
-	r.Post("/v1/admin/emails/{id}/resend", m.route(true, m.resendEmail))
+	// ticket e-mails: the notification service (internal/notification/admin, plan services-split Task 6)
 	// checkout risk flags (risk.go, 07 §8.1)
 	m.mountRisk(r)
 }

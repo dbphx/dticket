@@ -29,12 +29,15 @@ import (
 
 	"github.com/dticket/backend/internal/api"
 	"github.com/dticket/backend/internal/catalog"
+	"github.com/dticket/backend/internal/commerce"
 	"github.com/dticket/backend/internal/guard"
 	"github.com/dticket/backend/internal/idempotency"
 	"github.com/dticket/backend/internal/identity"
 	"github.com/dticket/backend/internal/jobs"
 	"github.com/dticket/backend/internal/mail"
 	"github.com/dticket/backend/internal/media"
+	"github.com/dticket/backend/internal/notification"
+	notifadmin "github.com/dticket/backend/internal/notification/admin"
 	"github.com/dticket/backend/internal/orders"
 	"github.com/dticket/backend/internal/payments"
 	"github.com/dticket/backend/internal/platform"
@@ -213,19 +216,6 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	orderWorker := orders.NewService(wpool, log)
 	orderWorker.Payments = payWorker // hold expiry step (1): query PENDING attempts first
 	orderWorker.Register(runner)     // hold.expire, inventory.sweeper, orders.cancel (show / event cancel consumer)
-	// the ticket e-mail (email.send): over SMTP when SMTP_HOST is set, else kept as LOGGED
-	var sender mail.Sender = mail.LogSender{Log: log}
-	if cfg.SMTPHost != "" {
-		smtpSender, err := mail.NewSMTPSender(mail.SMTPConfig{Host: cfg.SMTPHost, Port: cfg.SMTPPort, User: cfg.SMTPUser,
-			Password: cfg.SMTPPassword, From: cfg.SMTPFrom})
-		if err != nil {
-			return err
-		}
-		sender = smtpSender
-		log.Info("ticket e-mail over SMTP", "host", cfg.SMTPHost, "port", cfg.SMTPPort, "auth", cfg.SMTPUser != "")
-	} else {
-		log.Warn("ticket e-mail not sent: SMTP_HOST unset, messages are kept as LOGGED")
-	}
 	// ticketing (plan services-split Task 5): TICKETING_MODE=service (default) leaves it to cmd/ticketing
 	// (order.paid on Kafka); inprocess (the rollback) queues tickets.issue in the ticketing schema with PAID
 	// and runs ticketing below. Either way the legacy tickets.issue jobs of an older api are handed over.
@@ -235,7 +225,6 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 		_, err := payments.AdoptLegacyTicketJobs(ctx, wpool, log)
 		return err
 	})
-	mail.NewService(wpool, sender, log).Register(runner)
 	// cover images (01 §1.6): media.process re-encodes uploads; without S3 settings the upload routes answer 503
 	var store media.Store
 	if cfg.MediaEnabled {
@@ -281,16 +270,34 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 		_, err := outboxrelay.Cleanup(ctx, wpool)
 		return err
 	})
-	// the ticket e-mail from tickets.issued (group notification; NOTIFICATION_MODE=kafka and inprocess alike,
-	// until the notification service takes it over): Kafka down, it waits
-	notif, err := kafkax.NewConsumer(mail.NewConsumer(wpool, log).Config(cfg.KafkaBrokers))
-	if err != nil {
-		return fmt.Errorf("notification consumer: %w", err)
+	// notification (plan services-split Task 6): NOTIFICATION_MODE=service (default) leaves the ticket e-mail
+	// and /v1/admin/emails* to cmd/notification; inprocess (the rollback) runs them here, on the notification
+	// schema (owner pool with search_path=notification: unqualified email_message / job / inbox / audit_log
+	// are notification's), with the order status read locally (commerce.PGOrders).
+	var notifAdmin api.Module
+	if cfg.NotificationMode == "inprocess" {
+		sender, err := mailSender(cfg, log)
+		if err != nil {
+			return err
+		}
+		nurl, err := platform.WithSearchPath(cfg.DatabaseURL, notification.Schema)
+		if err != nil {
+			return fmt.Errorf("DATABASE_URL: %w", err)
+		}
+		npool, err := platform.NewPGPool(ctx, nurl, 4, 0)
+		if err != nil {
+			return fmt.Errorf("postgres (notification): %w", err)
+		}
+		defer npool.Close()
+		notifAdmin = notifadmin.New(npool, staffAuth(cfg.StaffAuthMode), commerce.PGOrders{Pool: pool}, log)
+		nctx, stopNotif := context.WithCancel(context.WithoutCancel(ctx))
+		notifDone := make(chan struct{})
+		go func() {
+			_ = notification.Run(nctx, notification.RunOptions{Pool: npool, Brokers: cfg.KafkaBrokers, Sender: sender, Log: log})
+			close(notifDone)
+		}()
+		defer func() { stopNotif(); <-notifDone }()
 	}
-	nctx, stopNotif := context.WithCancel(context.WithoutCancel(ctx))
-	notifDone := make(chan struct{})
-	go func() { _ = notif.Run(nctx); close(notifDone) }()
-	defer func() { stopNotif(); <-notifDone }()
 	if ticketsInProcess {
 		turl, err := platform.WithSearchPath(cfg.DatabaseURL, tickets.Schema)
 		if err != nil {
@@ -302,7 +309,7 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 		}
 		defer tpool.Close()
 		var onIssued tickets.IssuedHook
-		if cfg.NotificationMode == "inprocess" {
+		if cfg.NotificationMode == "inprocess" { // the e-mail in the issuing tx: no Kafka on the way
 			onIssued = func(ctx context.Context, tx pgx.Tx, ev *eventsv1.TicketsIssued) error {
 				return mail.ApplyIssued(ctx, tx, ev, time.Now(), log)
 			}
@@ -351,7 +358,8 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 		Orders:   orders.New(orderSvc, auth, g).WithHealth(health).WithAntiBot(antiBot),
 		Payments: payments.New(paySvc, auth).WithClientIP(tp.RequestIP).WithRateLimit(limiter),
 		// staff event management; mock staff auth (X-Dev-Staff) only in dev (LoadConfig), real = 401 until spec 04
-		Admin: admin})
+		Admin:        admin,
+		Notification: notifAdmin})
 	// internal listener (API_INTERNAL_ADDR; tests: a free loopback port): /healthz, /readyz, /metrics.
 	// Readiness: PG is fatal; Redis is reported (logged) but not fatal: rate limits fail open, the guard
 	// and identity have their own Redis-down rules
@@ -371,6 +379,26 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	go func() { _ = ihs.Serve(iln) }()
 	defer func() { _ = ihs.Close() }()
 	log.Info("api internal listening", "addr", iln.Addr().String())
+	// commerce gRPC (plan services-split, dticket.commerce.v1): OrderQueryService ← notification. Internal
+	// only (never published, never routed by the gateway); plaintext with the header identity in dev, mTLS
+	// outside. Its grpc.health.v1 follows the same readiness.
+	gs, err := commerce.NewGRPCServer(commerce.ServerOptions{Log: log, Dev: cfg.DevEnv, TLS: cfg.GRPCTLS,
+		Orders: commerce.PGOrders{Pool: pool}})
+	if err != nil {
+		return fmt.Errorf("grpc server: %w", err)
+	}
+	ready.GRPC(gs)
+	grpcAddr := cfg.GRPCAddr
+	if ln != nil {
+		grpcAddr = "127.0.0.1:0"
+	}
+	gln, err := net.Listen("tcp", grpcAddr)
+	if err != nil {
+		return fmt.Errorf("grpc listener: %w", err)
+	}
+	go func() { _ = gs.Serve(gln) }()
+	defer gs.Stop()
+	log.Info("api grpc listening", "addr", gln.Addr().String())
 	if ln == nil {
 		if ln, err = net.Listen("tcp", ":"+strconv.Itoa(cfg.Port)); err != nil {
 			return err
@@ -393,6 +421,21 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 		return fmt.Errorf("shutdown: %w", err)
 	}
 	return nil
+}
+
+// mailSender is the ticket e-mail's delivery: over SMTP when SMTP_HOST is set, else kept as LOGGED.
+func mailSender(cfg api.Config, log *slog.Logger) (mail.Sender, error) {
+	if cfg.SMTPHost == "" {
+		log.Warn("ticket e-mail not sent: SMTP_HOST unset, messages are kept as LOGGED")
+		return mail.LogSender{Log: log}, nil
+	}
+	s, err := mail.NewSMTPSender(mail.SMTPConfig{Host: cfg.SMTPHost, Port: cfg.SMTPPort, User: cfg.SMTPUser,
+		Password: cfg.SMTPPassword, From: cfg.SMTPFrom})
+	if err != nil {
+		return nil, err
+	}
+	log.Info("ticket e-mail over SMTP", "host", cfg.SMTPHost, "port", cfg.SMTPPort, "auth", cfg.SMTPUser != "")
+	return s, nil
 }
 
 // newSigner loads IDENTITY_PRIVATE_JWK; without it (dev / test only, LoadConfig enforces that) the key is

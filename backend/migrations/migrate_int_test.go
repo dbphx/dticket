@@ -124,7 +124,7 @@ func TestUpAdoptsPrismaMigratedDB(t *testing.T) {
 	url := freshDB(t, "prisma_full")
 	prismaMigrate(t, url, "00001_waiting_room.sql", "00002_admin.sql")
 	require.NoError(t, migrations.Up(context.Background(), url))
-	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}, gooseVersions(t, url))
+	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20}, gooseVersions(t, url))
 	require.NoError(t, migrations.Up(context.Background(), url), "second Up is a no-op")
 }
 
@@ -132,7 +132,7 @@ func TestUpAdoptsPartialPrismaDB(t *testing.T) {
 	url := freshDB(t, "prisma_partial")
 	prismaMigrate(t, url, "00001_waiting_room.sql")
 	require.NoError(t, migrations.Up(context.Background(), url))
-	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}, gooseVersions(t, url))
+	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20}, gooseVersions(t, url))
 	conn, err := pgx.Connect(context.Background(), url)
 	require.NoError(t, err)
 	defer conn.Close(context.Background())
@@ -267,8 +267,8 @@ func TestStopSaleEmailSchema(t *testing.T) {
 	require.NoError(t, err)
 	defer conn.Close(ctx)
 	cols := func(table string) []string {
-		// ticket lives in ticketing since 00019
-		rows, err := conn.Query(ctx, `SELECT column_name FROM information_schema.columns WHERE table_schema IN ('public', 'ticketing')
+		// ticket lives in ticketing since 00019, email_message in notification since 00020
+		rows, err := conn.Query(ctx, `SELECT column_name FROM information_schema.columns WHERE table_schema IN ('public', 'ticketing', 'notification')
 		  AND table_name=$1`, table)
 		require.NoError(t, err)
 		got, err := pgx.CollectRows(rows, pgx.RowTo[string])
@@ -278,22 +278,24 @@ func TestStopSaleEmailSchema(t *testing.T) {
 	}
 	require.Contains(t, cols("event"), "sale_stopped_at")
 	require.Equal(t, []string{"code", "created_at", "event_id", "id", "order_id", "order_item_id", "show_id"}, cols("ticket"))
-	require.Equal(t, []string{"attempts", "created_at", "html", "id", "last_error", "order_id", "sent_at", "status", "subject", "text", "to_addr"},
-		cols("email_message"))
-	_, err = conn.Exec(ctx, `INSERT INTO email_message (order_id, to_addr, subject, html, text, status)
+	require.Equal(t, []string{"attempts", "created_at", "event_id", "html", "id", "last_error", "order_id", "sent_at", "status", "subject",
+		"text", "ticket_codes", "to_addr"}, cols("email_message"), "+ event_id, ticket_codes (00020)")
+	_, err = conn.Exec(ctx, `INSERT INTO notification.email_message (order_id, to_addr, subject, html, text, status)
 	  VALUES (gen_random_uuid(), 'a@b.vn', 's', 'h', 't', 'BOUNCED')`)
 	var pe *pgconn.PgError
 	require.ErrorAs(t, err, &pe)
-	require.Equal(t, "23514", pe.Code, "status CHECK (checked before the order FK)")
+	require.Equal(t, "23514", pe.Code, "status CHECK")
 }
 
-// 00014: one ticket e-mail per order (email_message.order_id unique).
+// 00014: one ticket e-mail per order (email_message.order_id unique; the table is notification's since 00020).
 func TestEmailOnePerOrder(t *testing.T) {
 	ctx := context.Background()
 	url := testkit.StartPG(t)
 	conn, err := pgx.Connect(ctx, url)
 	require.NoError(t, err)
 	defer conn.Close(ctx)
+	_, err = conn.Exec(ctx, `SET search_path = public, notification`)
+	require.NoError(t, err)
 	var cust, ord string
 	require.NoError(t, conn.QueryRow(ctx, `INSERT INTO customer (email) VALUES ('one-per-order@b.vn') RETURNING id`).Scan(&cust))
 	require.NoError(t, conn.QueryRow(ctx, `WITH c AS (INSERT INTO category (name) VALUES ('c') RETURNING id),
@@ -318,6 +320,8 @@ func TestEmailOnePerOrderDedupes(t *testing.T) {
 	conn, err := pgx.Connect(ctx, url)
 	require.NoError(t, err)
 	defer conn.Close(ctx)
+	_, err = conn.Exec(ctx, `SET search_path = public, notification`) // email_message is notification's since 00020
+	require.NoError(t, err)
 	var cust string
 	require.NoError(t, conn.QueryRow(ctx, `INSERT INTO customer (email) VALUES ('dup@b.vn') RETURNING id`).Scan(&cust))
 	require.NoError(t, conn.QueryRow(ctx, `WITH c AS (INSERT INTO category (name) VALUES ('c') RETURNING id),
@@ -472,7 +476,8 @@ func TestOutboxRelaySchema(t *testing.T) {
 	defer db.Close()
 	p, err := goose.NewProvider(goose.DialectPostgres, db, migrations.FS)
 	require.NoError(t, err)
-	// a schema chain past 00001_init goes first (00018 Down refuses otherwise)
+	// a schema chain past 00001_init goes first (00020 / 00018 Down refuse otherwise)
+	require.NoError(t, migrations.DownService(ctx, url, "notification"))
 	require.NoError(t, migrations.DownService(ctx, url, "ticketing"))
 	_, err = p.DownTo(ctx, 16)
 	require.NoError(t, err)

@@ -34,8 +34,9 @@ import (
 var bg = context.Background()
 
 type env struct {
-	pool  *pgxpool.Pool // the owner, search_path public: orders, email_message, the email.send job
+	pool  *pgxpool.Pool // the owner, search_path public: orders
 	tpool *pgxpool.Pool // the owner, search_path ticketing: tickets.issue (the monolith's TICKETING_MODE=inprocess)
+	npool *pgxpool.Pool // the owner, search_path notification: email_message, the email.send job
 	log   *slog.Logger
 	svc   *tickets.Service
 }
@@ -51,8 +52,13 @@ func startEnv(t *testing.T) *env {
 	tpool, err := platform.NewPGPool(bg, turl, 10, 5*time.Second)
 	require.NoError(t, err)
 	t.Cleanup(tpool.Close)
+	nurl, err := platform.WithSearchPath(url, mail.Schema)
+	require.NoError(t, err)
+	npool, err := platform.NewPGPool(bg, nurl, 10, 5*time.Second)
+	require.NoError(t, err)
+	t.Cleanup(npool.Close)
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
-	return &env{pool: pool, tpool: tpool, log: log, svc: tickets.NewService(tpool, log)}
+	return &env{pool: pool, tpool: tpool, npool: npool, log: log, svc: tickets.NewService(tpool, log)}
 }
 
 var seq atomic.Int64
@@ -166,7 +172,7 @@ func (e *env) mail(t *testing.T, orderID string) {
 
 func (e *env) messageOf(t *testing.T, orderID string) (id string) {
 	t.Helper()
-	require.NoError(t, e.pool.QueryRow(bg, `SELECT id::text FROM email_message WHERE order_id = $1`, orderID).Scan(&id))
+	require.NoError(t, e.pool.QueryRow(bg, `SELECT id::text FROM notification.email_message WHERE order_id = $1`, orderID).Scan(&id))
 	return id
 }
 
@@ -193,11 +199,11 @@ func TestIssue(t *testing.T) {
 			require.Len(t, c, tickets.CodeLen)
 			require.Empty(t, strings.Trim(c, tickets.Alphabet), c)
 		}
-		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM email_message WHERE order_id = $1 AND status = 'QUEUED'`, o))
+		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM notification.email_message WHERE order_id = $1 AND status = 'QUEUED'`, o))
 		msg := e.messageOf(t, o)
-		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM job WHERE queue = 'email.send' AND dedupe_key = $1`, "email.send:"+msg))
+		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM notification.job WHERE queue = 'email.send' AND dedupe_key = $1`, "email.send:"+msg))
 		var to, subject, html, text string
-		require.NoError(t, e.pool.QueryRow(bg, `SELECT to_addr, subject, html, text FROM email_message WHERE id = $1`, msg).
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT to_addr, subject, html, text FROM notification.email_message WHERE id = $1`, msg).
 			Scan(&to, &subject, &html, &text))
 		require.Equal(t, email, to)
 		require.Equal(t, "Vé của bạn — Đêm nhạc Trịnh", subject)
@@ -213,17 +219,17 @@ func TestIssue(t *testing.T) {
 		e.mail(t, o)
 		require.Equal(t, codes, e.codes(t, o))
 		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM ticketing.outbox WHERE type = 'tickets.issued' AND key = $1`, o))
-		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM email_message WHERE order_id = $1`, o))
-		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM job WHERE queue = 'email.send' AND payload->>'messageId' = $1`, msg))
+		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM notification.email_message WHERE order_id = $1`, o))
+		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM notification.job WHERE queue = 'email.send' AND payload->>'messageId' = $1`, msg))
 
 		// email.send without SMTP: LOGGED, sent_at set; again: done, unchanged
-		ms := mail.NewService(e.pool, mail.LogSender{Log: e.log}, e.log)
+		ms := mail.NewService(e.npool, mail.LogSender{Log: e.log}, e.log)
 		job := json.RawMessage(fmt.Sprintf(`{"messageId":%q}`, msg))
 		require.NoError(t, ms.HandleSend(bg, job))
-		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM email_message WHERE id = $1 AND status = 'LOGGED' AND sent_at IS NOT NULL
+		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM notification.email_message WHERE id = $1 AND status = 'LOGGED' AND sent_at IS NOT NULL
             AND attempts = 0`, msg))
-		require.NoError(t, mail.NewService(e.pool, &failing{}, e.log).HandleSend(bg, job), "LOGGED is final")
-		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM email_message WHERE id = $1 AND status = 'LOGGED'`, msg))
+		require.NoError(t, mail.NewService(e.npool, &failing{}, e.log).HandleSend(bg, job), "LOGGED is final")
+		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM notification.email_message WHERE id = $1 AND status = 'LOGGED'`, msg))
 	})
 
 	t.Run("no buyer e-mail: tickets only", func(t *testing.T) {
@@ -231,7 +237,7 @@ func TestIssue(t *testing.T) {
 		require.NoError(t, e.svc.HandleIssue(bg, payload(o)))
 		e.mail(t, o)
 		require.Len(t, e.codes(t, o), items)
-		require.Equal(t, 0, e.count(t, `SELECT count(*) FROM email_message WHERE order_id = $1`, o))
+		require.Equal(t, 0, e.count(t, `SELECT count(*) FROM notification.email_message WHERE order_id = $1`, o))
 	})
 
 	t.Run("not PAID: nothing", func(t *testing.T) {
@@ -254,7 +260,7 @@ func TestIssue(t *testing.T) {
 		e.mail(t, o)
 		require.Len(t, e.codes(t, o), items)
 		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM ticketing.outbox WHERE type = 'tickets.issued' AND key = $1`, o))
-		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM email_message WHERE order_id = $1`, o))
+		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM notification.email_message WHERE order_id = $1`, o))
 	})
 
 	t.Run("SMTP down: attempts climb, retried with backoff, FAILED after 5; the order stays PAID", func(t *testing.T) {
@@ -263,19 +269,19 @@ func TestIssue(t *testing.T) {
 		e.mail(t, o)
 		msg := e.messageOf(t, o)
 		f := &failing{}
-		ms := mail.NewService(e.pool, f, e.log)
+		ms := mail.NewService(e.npool, f, e.log)
 		job := json.RawMessage(fmt.Sprintf(`{"messageId":%q}`, msg))
 		for i := 1; i < mail.MaxAttempts; i++ {
 			err := ms.HandleSend(bg, job)
 			var retry jobs.ErrRetryAt
 			require.ErrorAs(t, err, &retry, "attempt %d", i)
 			require.WithinDuration(t, time.Now().Add(mail.RetryDelay(i)), retry.At, 2*time.Second)
-			require.Equal(t, 1, e.count(t, `SELECT count(*) FROM email_message WHERE id = $1 AND status = 'QUEUED' AND attempts = $2`, msg, i))
+			require.Equal(t, 1, e.count(t, `SELECT count(*) FROM notification.email_message WHERE id = $1 AND status = 'QUEUED' AND attempts = $2`, msg, i))
 		}
 		require.NoError(t, ms.HandleSend(bg, job), "the 5th failure ends the job")
 		var status, lastErr string
 		var attempts int
-		require.NoError(t, e.pool.QueryRow(bg, `SELECT status, attempts, last_error FROM email_message WHERE id = $1`, msg).
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT status, attempts, last_error FROM notification.email_message WHERE id = $1`, msg).
 			Scan(&status, &attempts, &lastErr))
 		require.Equal(t, "FAILED", status)
 		require.Equal(t, mail.MaxAttempts, attempts)
@@ -297,9 +303,9 @@ func TestIssue(t *testing.T) {
 			return mail.ApplyIssued(ctx, tx, ev, time.Now(), e.log)
 		}
 		ts.Register(tr)
-		mr := jobs.NewRunner(e.pool, e.log)
+		mr := jobs.NewRunner(e.npool, e.log)
 		mr.PollInterval = 50 * time.Millisecond
-		mail.NewService(e.pool, mail.LogSender{Log: e.log}, e.log).Register(mr)
+		mail.NewService(e.npool, mail.LogSender{Log: e.log}, e.log).Register(mr)
 		ctx, cancel := context.WithCancel(bg)
 		var wg sync.WaitGroup
 		for _, r := range []*jobs.Runner{tr, mr} {
@@ -308,7 +314,7 @@ func TestIssue(t *testing.T) {
 		}
 		defer func() { cancel(); wg.Wait() }()
 		require.Eventually(t, func() bool {
-			return e.count(t, `SELECT count(*) FROM email_message WHERE order_id = $1 AND status = 'LOGGED'`, o) == 1
+			return e.count(t, `SELECT count(*) FROM notification.email_message WHERE order_id = $1 AND status = 'LOGGED'`, o) == 1
 		}, 10*time.Second, 50*time.Millisecond)
 		require.Len(t, e.codes(t, o), items)
 	})
@@ -342,17 +348,17 @@ func TestSendFailures(t *testing.T) {
 	}
 	row := func(t *testing.T, msg string) (status string, attempts int, lastErr string) {
 		t.Helper()
-		require.NoError(t, e.pool.QueryRow(bg, `SELECT status, attempts, coalesce(last_error, '') FROM email_message WHERE id = $1`, msg).
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT status, attempts, coalesce(last_error, '') FROM notification.email_message WHERE id = $1`, msg).
 			Scan(&status, &attempts, &lastErr))
 		return
 	}
 
 	t.Run("a title with a line break still mails", func(t *testing.T) {
 		msg, job := queued(t, "Đêm nhạc\r\nBcc: x@y.vn")
-		require.NoError(t, mail.NewService(e.pool, mail.LogSender{Log: e.log}, e.log).HandleSend(bg, job))
+		require.NoError(t, mail.NewService(e.npool, mail.LogSender{Log: e.log}, e.log).HandleSend(bg, job))
 		st, _, _ := row(t, msg)
 		require.Equal(t, "LOGGED", st)
-		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM email_message WHERE id = $1 AND subject = 'Vé của bạn — Đêm nhạc Bcc: x@y.vn'`, msg))
+		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM notification.email_message WHERE id = $1 AND subject = 'Vé của bạn — Đêm nhạc Bcc: x@y.vn'`, msg))
 	})
 
 	t.Run("permanent errors fail at once", func(t *testing.T) {
@@ -369,10 +375,10 @@ func TestSendFailures(t *testing.T) {
 		} {
 			msg, job := queued(t, "Đêm nhạc "+name)
 			if c.toAddr != "" {
-				_, err := e.pool.Exec(bg, `UPDATE email_message SET to_addr = $2 WHERE id = $1`, msg, c.toAddr)
+				_, err := e.pool.Exec(bg, `UPDATE notification.email_message SET to_addr = $2 WHERE id = $1`, msg, c.toAddr)
 				require.NoError(t, err)
 			}
-			require.NoError(t, mail.NewService(e.pool, c.sender, e.log).HandleSend(bg, job), name)
+			require.NoError(t, mail.NewService(e.npool, c.sender, e.log).HandleSend(bg, job), name)
 			st, attempts, lastErr := row(t, msg)
 			require.Equal(t, "FAILED", st, name)
 			require.Equal(t, 1, attempts, name)
@@ -382,7 +388,7 @@ func TestSendFailures(t *testing.T) {
 
 	t.Run("a send cut by the lease deadline counts as a failure; a shutdown does not", func(t *testing.T) {
 		msg, job := queued(t, "Đêm nhạc chậm")
-		ms := mail.NewService(e.pool, &stubSender{block: true}, e.log)
+		ms := mail.NewService(e.npool, &stubSender{block: true}, e.log)
 		ctx, cancel := context.WithTimeout(bg, 100*time.Millisecond)
 		err := ms.HandleSend(ctx, job)
 		cancel()

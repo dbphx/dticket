@@ -231,7 +231,8 @@ services:
       # the separate `run --build --rm kafka-init` step of full:up / dev / run-stack.sh.
       KAFKA_BROKERS: kafka:9092
       TICKETING_MODE: ${TICKETING_MODE:-service} # cmd/ticketing (service below) issues the tickets; inprocess = the rollback
-      NOTIFICATION_MODE: ${NOTIFICATION_MODE:-kafka} # the api consumes tickets.issued and queues the ticket e-mail
+      NOTIFICATION_MODE: ${NOTIFICATION_MODE:-service} # cmd/notification (service below) owns the ticket e-mail; inprocess = the rollback
+      API_GRPC_ADDR: ":9023" # commerce gRPC (OrderQueryService ← notification): internal network only, never published
       WR_JWKS_URL: http://queue-http:3000/wr/v1/.well-known/jwks.json
       API_TASK_COUNT: "1"
       OTP_MODE: log
@@ -245,7 +246,8 @@ services:
       S3_BUCKET: dticket-media-dev
       S3_UPLOAD_BUCKET: dticket-uploads-dev
       MEDIA_PUBLIC_BASE_URL: http://localhost:8090
-      # ticket e-mail: passed through from the shell / .env; SMTP_HOST empty → messages kept as LOGGED
+      # ticket e-mail (only with NOTIFICATION_MODE=inprocess): passed through from the shell / .env; SMTP_HOST
+      # empty → messages kept as LOGGED
       SMTP_HOST: ${SMTP_HOST:-}
       SMTP_PORT: ${SMTP_PORT:-587}
       SMTP_USER: ${SMTP_USER:-}
@@ -277,6 +279,32 @@ services:
       retries: 30
     depends_on:
       migrate: { condition: service_completed_successfully }
+  notification: # plan services-split Task 6: tickets.issued (Kafka) → the ticket e-mail; /v1/admin/emails* (gateway :8081)
+    profiles: ["full"]
+    build: { context: ., dockerfile: backend/Dockerfile, args: { BIN: notification } }
+    image: dticket-notification:local
+    environment:
+      APP_ENV: development
+      STAFF_AUTH_MODE: mock # the backoffice's staff auth (X-Dev-Staff); refused outside development / test
+      # its own role (LOGIN from the migrate seed) and schema: unqualified SQL lands in notification's tables only
+      NOTIFICATION_DATABASE_URL: postgres://svc_notification:${SVC_DB_PASSWORD:-dticket-svc-dev}@postgres:5432/dticket?search_path=notification
+      KAFKA_BROKERS: kafka:9092 # no depends_on on kafka, as for the api: it waits for Kafka, healthy without it
+      COMMERCE_GRPC_ADDR: api:9023 # the resend's order status (no depends_on: commerce down → 503 on resend only)
+      NOTIFICATION_HTTP_ADDR: ":4025" # the e-mail routes, reached through the gateway only (not published)
+      NOTIFICATION_INTERNAL_ADDR: ":9125" # health, metrics
+      # ticket e-mail: passed through from the shell / .env; SMTP_HOST empty → messages kept as LOGGED
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-DTicket <no-reply@dticket.local>}
+    healthcheck:
+      test: ["CMD", "/app", "-healthcheck"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    depends_on:
+      migrate: { condition: service_completed_successfully }
   web: # the edge: nginx with both Vite apps baked in (apps/web/Dockerfile) and infra/compose/nginx.conf
     profiles: ["full"]
     build: { context: ., dockerfile: apps/web/Dockerfile }
@@ -294,6 +322,9 @@ services:
       queue-http: { condition: service_healthy }
       api: { condition: service_healthy }
       ticketing: { condition: service_healthy } # full:up --wait: the stack is up only with its issuer
+      # the :8081 /v1/admin/emails* upstream. Not a hard dependency of the edge: in the rollback it is scaled
+      # to 0 (the api serves the routes, nginx's backup server), so only "started"
+      notification: { condition: service_started, required: false }
 
 volumes:
   keys:

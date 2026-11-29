@@ -140,8 +140,37 @@ func TestUpAllFreshAndRepeat(t *testing.T) {
 	_, err = conn.Exec(ctx, `INSERT INTO outbox (id, aggregate, key, type, payload)
 	  VALUES (gen_random_uuid(), 'order', 'o-1', 'order.paid', '{"orderId":"o-1"}')`)
 	require.NoError(t, err)
+	// a paid order's ticket e-mail with its two tickets and a pending email.send job (00020 and
+	// notification/00002 move and backfill them)
+	var ord, ev, msg string
+	require.NoError(t, conn.QueryRow(ctx, `WITH c AS (INSERT INTO category (name) VALUES ('c') RETURNING id),
+	  v AS (INSERT INTO venue (name, province_code) VALUES ('v','79') RETURNING id),
+	  e AS (INSERT INTO event (slug, title, category_id, organizer_name) SELECT 'ev-up','Event up',c.id,'org' FROM c RETURNING id),
+	  s AS (INSERT INTO show (event_id, venue_id, starts_at, ends_at) SELECT e.id, v.id, now()+interval '1 day', now()+interval '2 day' FROM e, v RETURNING id, event_id),
+	  cu AS (INSERT INTO customer (email) VALUES ('up@b.vn') RETURNING id),
+	  tt AS (INSERT INTO ticket_type (show_id, seq_no, code, name, price, mode, capacity, sale_starts_at, sale_ends_at)
+	    SELECT s.id, 1, 'GA', 'GA', 1, 'GA', 10, now(), now() + interval '1 day' FROM s RETURNING id),
+	  o AS (INSERT INTO orders (code, customer_id, event_id, show_id, status, subtotal_amount, total_amount, pricing_snapshot)
+	    SELECT 'DT261130UP0001', cu.id, s.event_id, s.id, 'PAID', 2, 2, '{}' FROM s, cu RETURNING id, event_id, show_id),
+	  i AS (INSERT INTO order_item (order_id, ticket_type_id, unit_price) SELECT o.id, tt.id, 1 FROM o, tt, generate_series(1, 2) RETURNING id, order_id),
+	  tk AS (INSERT INTO ticket (order_id, order_item_id, event_id, show_id, code)
+	    SELECT o.id, i.id, o.event_id, o.show_id, CASE WHEN row_number() OVER (ORDER BY i.id) = 1 THEN 'ZZZZZ00001' ELSE 'AAAAA00002' END FROM o JOIN i ON i.order_id = o.id)
+	  SELECT o.id::text, o.event_id::text FROM o`).Scan(&ord, &ev))
+	require.NoError(t, conn.QueryRow(ctx, `INSERT INTO email_message (order_id, to_addr, subject, html, text, status)
+	  VALUES ($1, 'up@b.vn', 's', 'h', 't', 'QUEUED') RETURNING id::text`, ord).Scan(&msg))
+	_, err = conn.Exec(ctx, `INSERT INTO job (queue, dedupe_key, payload, run_at, locked_until) VALUES ('email.send', 'email.send:' || $1, '{}', now(), now() + interval '1 minute')`, msg)
+	require.NoError(t, err)
 
 	require.NoError(t, migrations.UpAll(ctx, u))
+	var gotEv string
+	var codes []string
+	require.NoError(t, conn.QueryRow(ctx, `SELECT event_id::text, ticket_codes FROM notification.email_message WHERE id = $1`, msg).Scan(&gotEv, &codes))
+	require.Equal(t, ev, gotEv, "event_id backfilled from orders")
+	require.Equal(t, []string{"AAAAA00002", "ZZZZZ00001"}, codes, "ticket_codes backfilled from ticketing.ticket, sorted")
+	var jobs, legacyJobs int
+	require.NoError(t, conn.QueryRow(ctx, `SELECT count(*) FILTER (WHERE locked_until > now()) FROM notification.job WHERE dedupe_key = 'email.send:' || $1`, msg).Scan(&jobs))
+	require.NoError(t, conn.QueryRow(ctx, `SELECT count(*) FROM public.job WHERE queue = 'email.send'`).Scan(&legacyJobs))
+	require.Equal(t, []int{1, 0}, []int{jobs, legacyJobs}, "the pending send moved with its lease")
 	first := dbState(t, conn)
 	require.NoError(t, migrations.UpAll(ctx, u, "all"))
 	require.Equal(t, first, dbState(t, conn), "a second UpAll changes nothing")
@@ -214,7 +243,7 @@ func TestServiceRolesIsolated(t *testing.T) {
 	  WHERE n.nspname = 'public' AND c.relkind IN ('r','p','v','m')`).Scan(&legacyRels))
 	initSet := []string{"audit_log", "goose_db_version", "inbox", "job", "outbox", "periodic_lease"}
 	// tables of an extracted service, beside its init set (moved from public or new)
-	extracted := map[string][]string{"ticketing": {"order_snapshot", "order_state", "ticket"}}
+	extracted := map[string][]string{"ticketing": {"order_snapshot", "order_state", "ticket"}, "notification": {"email_message"}}
 	nExtracted := 0
 	for _, x := range extracted {
 		nExtracted += len(x)
@@ -366,7 +395,10 @@ func TestSchemasDown(t *testing.T) {
 	p, err := goose.NewProvider(goose.DialectPostgres, db, migrations.FS)
 	require.NoError(t, err)
 
-	// a schema chain past 00001_init is rolled back first (00018 Down refuses otherwise, naming it)
+	// a schema chain past 00001_init is rolled back first (00020 and 00018 Down refuse otherwise, naming it)
+	_, err = p.DownTo(ctx, 17)
+	require.ErrorContains(t, err, "-down-service=notification")
+	require.NoError(t, migrations.DownService(ctx, u, "notification"))
 	_, err = p.DownTo(ctx, 17)
 	require.ErrorContains(t, err, "-down-service=ticketing")
 	require.NoError(t, migrations.DownService(ctx, u, "ticketing"))
