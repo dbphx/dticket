@@ -16,7 +16,7 @@ package payments
 // source RECONCILIATION (a success on an EXPIRED attempt takes Apply's late path); (2) on one REPEATABLE READ snapshot, the
 // inventory invariants I1–I4, I6 (inventory.CheckInvariants), the money invariants M1–M3
 // (CheckMoneyInvariants), R1 (refunds stuck > 24 h) and R2 (attempts > 72 h whose gateway result was never obtained, or whose gateway still reports money debited / in flight). A violation is logged at ERROR with alert=P1 and
-// counted in ReconcileViolations (metric reconcile_violation_total{check}). The settlement-file import
+// counted in ReconcileViolations (metric dticket_reconcile_violations_total{check}). The settlement-file import
 // (02 §4.5 step 2) is out of scope.
 
 import (
@@ -58,7 +58,7 @@ var VN = func() *time.Location {
 	return time.FixedZone("ICT", 7*3600)
 }()
 
-// CounterVec is a labelled counter (the repo has no metrics package yet; export it to one when it lands).
+// CounterVec is a labelled counter, exported as dticket_reconcile_violations_total (metrics.go).
 type CounterVec struct{ m sync.Map }
 
 // Add adds n to the counter of label.
@@ -75,7 +75,15 @@ func (c *CounterVec) Get(label string) int64 {
 	return 0
 }
 
-// ReconcileViolations is reconcile_violation_total{check}: rows returned by an invariant check (daily
+// Range calls fn with every label and its counter.
+func (c *CounterVec) Range(fn func(label string, n int64)) {
+	c.m.Range(func(k, v any) bool {
+		fn(k.(string), v.(*atomic.Int64).Load())
+		return true
+	})
+}
+
+// ReconcileViolations is dticket_reconcile_violations_total{check}: rows returned by an invariant check (daily
 // reconciliation and the hourly inventory check). Should stay 0.
 var ReconcileViolations CounterVec
 

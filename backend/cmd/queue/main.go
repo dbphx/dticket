@@ -32,6 +32,8 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/dticket/backend/internal/platform"
+	"github.com/dticket/backend/internal/platform/metrics"
+	"github.com/dticket/backend/internal/platform/tracing"
 	"github.com/dticket/backend/internal/wr/adapters"
 	"github.com/dticket/backend/internal/wr/apihealth"
 	"github.com/dticket/backend/internal/wr/config"
@@ -157,6 +159,16 @@ func run(ctx context.Context, cfg config.Config, o runOptions) error {
 	if o.Lifecycle == nil {
 		o.Lifecycle = o.Log
 	}
+	// OTLP export only when OTEL_EXPORTER_OTLP_ENDPOINT is set; else traceparent propagation only
+	shutdownTracing, err := tracing.Init(ctx, "queue-"+cfg.Role)
+	if err != nil {
+		return fmt.Errorf("tracing: %w", err)
+	}
+	defer func() {
+		tctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		_ = shutdownTracing(tctx)
+	}()
 	if cfg.Role == "http" {
 		return runHTTP(ctx, cfg, o)
 	}
@@ -247,7 +259,7 @@ func runHTTP(ctx context.Context, cfg config.Config, o runOptions) error {
 		}
 	}
 	// Fastify defaults: no request timeout, keep-alive 72 s (nginx keeps upstream connections open)
-	hs := &http.Server{Handler: srv, ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 72 * time.Second}
+	hs := &http.Server{Handler: withMetrics(tracing.HTTPMiddleware("queue-http")(srv)), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 72 * time.Second}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- hs.Serve(ln) }()
 	o.Lifecycle.Info("queue http listening", "addr", ln.Addr().String())
@@ -264,6 +276,50 @@ func runHTTP(ctx context.Context, cfg config.Config, o runOptions) error {
 	}
 	o.Lifecycle.Info("queue http stopped")
 	return nil
+}
+
+// withMetrics serves GET /metrics (Prometheus text) next to h. The gateway routes only /wr/v1/ (buyer),
+// /admin/v1/waiting-room/ (backoffice) and the dev tooling port to queue-http, and denies /metrics on
+// each: internal port only.
+func withMetrics(h http.Handler) http.Handler {
+	m := metrics.Handler()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/metrics" && r.Method == http.MethodGet {
+			m.ServeHTTP(w, r)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
+// serveControllerMetrics serves /metrics and /healthz on WR_CONTROLLER_METRICS_PORT (plan port 3100) until
+// ctx is done. Unset = no listener. A listen failure is logged, never fatal: metrics are not worth
+// stopping the controller.
+func serveControllerMetrics(ctx context.Context, env map[string]string, log *slog.Logger) {
+	port := strings.TrimSpace(env["WR_CONTROLLER_METRICS_PORT"])
+	if port == "" {
+		return
+	}
+	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", metrics.Handler())
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	})
+	ln, err := net.Listen("tcp", ":"+port)
+	if err != nil {
+		log.Error("controller metrics listener", "port", port, "err", err.Error())
+		return
+	}
+	hs := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	go func() { _ = hs.Serve(ln) }()
+	go func() {
+		<-ctx.Done()
+		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer cancel()
+		_ = hs.Shutdown(sctx)
+	}()
+	log.Info("queue controller metrics listening", "addr", ln.Addr().String())
 }
 
 type httpShutdowner interface {
@@ -318,6 +374,7 @@ func runController(ctx context.Context, cfg config.Config, o runOptions) error {
 	sup := controller.NewSupervisor(controller.SupervisorOptions{
 		Redis: rdb, Pool: pool, Metrics: metrics, Events: events, Logger: log, StopTimeout: ControllerStopTimeout,
 	})
+	serveControllerMetrics(ctx, o.Env, log)
 	o.Lifecycle.Info("queue controller supervisor starting")
 	if err := sup.Run(ctx); err != nil {
 		return err

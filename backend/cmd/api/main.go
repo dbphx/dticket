@@ -35,8 +35,10 @@ import (
 	"github.com/dticket/backend/internal/orders"
 	"github.com/dticket/backend/internal/payments"
 	"github.com/dticket/backend/internal/platform"
+	platformhealth "github.com/dticket/backend/internal/platform/health"
 	"github.com/dticket/backend/internal/platform/proxyaddr"
 	"github.com/dticket/backend/internal/platform/reqinfo"
+	"github.com/dticket/backend/internal/platform/tracing"
 	"github.com/dticket/backend/internal/ratelimit"
 	"github.com/dticket/backend/internal/risk"
 	"github.com/dticket/backend/internal/tickets"
@@ -115,6 +117,17 @@ func loadEnvFiles(root string) error {
 
 // run connects PG and Redis, serves until ctx is done, then drains. ln overrides the listen address (tests).
 func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener) error {
+	// OTLP export only when OTEL_EXPORTER_OTLP_ENDPOINT is set; else traceparent propagation only
+	shutdownTracing, err := tracing.Init(ctx, "api")
+	if err != nil {
+		return fmt.Errorf("tracing: %w", err)
+	}
+	defer func() {
+		tctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = shutdownTracing(tctx)
+	}()
+	log.Info("tracing", "otlp", tracing.Enabled())
 	pool, err := platform.NewPGPool(ctx, cfg.DatabaseURL, int32(cfg.PGMaxConns), 0)
 	if err != nil {
 		return fmt.Errorf("postgres: %w", err)
@@ -271,7 +284,10 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 		Orders:   orders.New(orderSvc, auth, g).WithHealth(health).WithAntiBot(antiBot),
 		Payments: payments.New(paySvc, auth).WithClientIP(tp.RequestIP).WithRateLimit(limiter),
 		// staff event management; mock staff auth (X-Dev-Staff) only in dev (LoadConfig), real = 401 until spec 04
-		Admin: admin})
+		Admin: admin,
+		// /readyz: the request pool and the main Redis client answer (internal port only)
+		Ready: platformhealth.New(platformhealth.Ping("postgres", pool.Ping),
+			platformhealth.Ping("redis", func(ctx context.Context) error { return rdb.Ping(ctx).Err() })).Readiness()})
 	if ln == nil {
 		if ln, err = net.Listen("tcp", ":"+strconv.Itoa(cfg.Port)); err != nil {
 			return err

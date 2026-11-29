@@ -72,8 +72,7 @@ func (b *busyError) Unwrap() error        { return b.err }
 func (b *busyError) Is(target error) bool { return target == ErrBusy }
 
 // CheckViolations counts 23514 on an inventory CHECK seen on the hot path: the metric
-// inventory_check_violation_total (07 §1). The repo has no metrics package yet; export this counter to one
-// when it lands. It should never be > 0: it means a conditional UPDATE lost its guard.
+// dticket_inventory_check_violations_total (07 §1, exported by metrics.go). It should never be > 0: it means a conditional UPDATE lost its guard.
 var CheckViolations atomic.Int64
 
 // mapErr turns PostgreSQL errors of the inventory statements into the API's terms: lock/statement timeout →

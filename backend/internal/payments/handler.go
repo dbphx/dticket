@@ -30,8 +30,8 @@ import (
 	"github.com/dticket/backend/internal/ratelimit"
 )
 
-// IPNSignatureInvalid counts callbacks refused for their signature: the metric ipn_signature_invalid_total
-// (05 §6.6; alert when it keeps growing). The repo has no metrics package yet (see inventory.CheckViolations).
+// IPNSignatureInvalid counts callbacks refused for their signature: the metric
+// dticket_ipn_signature_invalid_total (05 §6.6, exported by metrics.go; alert when it keeps growing).
 var IPNSignatureInvalid atomic.Int64
 
 const (

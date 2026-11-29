@@ -23,7 +23,7 @@ import (
 )
 
 // FailOpen counts requests let through because Redis could not answer: the metric
-// ratelimit_fail_open_total (the repo has no metrics package yet; see payments.IPNSignatureInvalid).
+// dticket_ratelimit_fail_open_total (exported by metrics.go).
 var FailOpen atomic.Int64
 
 // callTimeout bounds one limiter call: past it the request passes (fail open).

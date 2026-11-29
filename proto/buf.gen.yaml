@@ -1,0 +1,10 @@
+# Local plugins only (no BSR at generate time). make -C backend tools installs the pinned versions into
+# backend/bin/tools, and the proto targets put that directory first on PATH. Run from this directory.
+version: v2
+plugins:
+  - local: protoc-gen-go
+    out: ../backend/gen
+    opt: paths=source_relative
+  - local: protoc-gen-go-grpc
+    out: ../backend/gen
+    opt: paths=source_relative

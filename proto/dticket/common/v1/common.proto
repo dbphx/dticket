@@ -1,0 +1,35 @@
+syntax = "proto3";
+
+package dticket.common.v1;
+
+option go_package = "github.com/dticket/backend/gen/dticket/common/v1;commonv1";
+
+// Money is an amount in Vietnamese dong. VND has no minor unit, so the integer is the whole amount.
+message Money {
+  int64 vnd = 1;
+}
+
+// Actor is the staff member behind an admin call. Cross-service admin calls also carry it as the gRPC
+// metadata x-dticket-actor, and the callee writes its own audit row with it.
+message Actor {
+  string staff_id = 1;
+}
+
+// ErrorDetail documents the error contract between services. On the wire a failed RPC carries
+// google.rpc.ErrorInfo{reason, domain: "dticket", metadata: {"details": <json>, "http_status": <int>}}
+// and google.rpc.RetryInfo{retry_delay}; backend/internal/platform/grpcx maps it back to the public HTTP
+// error envelope {"error":{code,message,details}}.
+//
+// reason is one of the HTTP error codes the public API uses today (the mapping table in
+// grpcx/errors.go), e.g. VALIDATION_FAILED, NOT_FOUND, SALES_CLOSED, RATE_LIMITED, INVENTORY_BUSY,
+// SERVICE_UNAVAILABLE, INTERNAL. A reason missing from that table fails TestErrorReasonsMapped.
+message ErrorDetail {
+  // reason is the public HTTP error code.
+  string reason = 1;
+  // message is the human readable message of the HTTP error body.
+  string message = 2;
+  // details_json is the JSON object of the HTTP error body's details.
+  string details_json = 3;
+  // http_status is the HTTP status the public API answers with (e.g. 400 or 422 for VALIDATION_FAILED).
+  int32 http_status = 4;
+}

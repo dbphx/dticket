@@ -38,8 +38,8 @@
 - Go 1.26 (as `go.work`), single module `github.com/dticket/backend`, `CGO_ENABLED=0` everywhere.
 - Kafka image: `apache/kafka:4.1.0` (KRaft, single broker in dev), pinned with `@sha256:` digest in `docker-compose.yml` at Task 2.
 - Kafka client: `github.com/twmb/franz-go v1.18.1` (`pkg/kgo`) + `github.com/twmb/franz-go/pkg/kadm v1.15.0` (topic bootstrap). **Why franz-go and not segmentio/kafka-go:** pure Go, actively maintained, an idempotent producer by default (acks=all, sequence numbers: no broker-side duplicates on retry), cooperative-sticky consumer groups, explicit per-record commits (`DisableAutoCommit` + `CommitRecords`), and an admin API (kadm) in the same project. kafka-go has no idempotent producer and only coarse commit control. We need both for "publish-at-least-once, never lose, commit after effect".
-- gRPC: `google.golang.org/grpc v1.71.0`, `google.golang.org/protobuf v1.36.5`, `google.golang.org/genproto/googleapis/rpc` (status details: `ErrorInfo`, `RetryInfo`), `protoc-gen-go v1.36.5`, `protoc-gen-go-grpc v1.5.1`, buf CLI `v1.50.0` (installed by `go install github.com/bufbuild/buf/cmd/buf@v1.50.0`; local plugins only, no BSR network at generate time).
-- Observability: `go.opentelemetry.io/otel v1.34.0`, `go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc v0.59.0`, `.../net/http/otelhttp v0.59.0`, OTLP exporter off unless `OTEL_EXPORTER_OTLP_ENDPOINT` is set; `github.com/prometheus/client_golang v1.21.0`.
+- gRPC (pinned at Task 1, newest stable ≥ 2 weeks old on 2026-11-29): `google.golang.org/grpc v1.85.0`, `google.golang.org/protobuf v1.36.12`, `google.golang.org/genproto/googleapis/rpc v0.0.0-20261110000943-09e21b237f2c` (status details: `ErrorInfo`, `RetryInfo`), `protoc-gen-go v1.36.12`, `protoc-gen-go-grpc v1.6.2`, buf CLI `v1.75.0` (`make -C backend tools`: `go install …@<version>` into `backend/bin/tools`, gitignored; buf needs go ≥ 1.26.7, fetched by `GOTOOLCHAIN=auto`; local plugins only, no BSR network at generate time).
+- Observability (pinned at Task 1): `go.opentelemetry.io/otel v1.47.0` (+ `sdk`, `exporters/otlp/otlptrace/otlptracegrpc v1.47.0`), `go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc v0.72.0`, `.../net/http/otelhttp v0.72.0`, OTLP exporter off unless `OTEL_EXPORTER_OTLP_ENDPOINT` is set; `github.com/prometheus/client_golang v1.25.0`.
 - Existing pins are unchanged: postgres 16-alpine, redis 7-alpine, nginx 1.27-alpine, SeaweedFS 3.97 digest, k6 `grafana/k6:0.54.0`, testcontainers-go v0.45.0.
 
 ### Ports (container port = host port unless noted; host ports bind 127.0.0.1)
@@ -159,6 +159,8 @@ The server returns `status.WithDetails(&errdetails.ErrorInfo{Reason: <HTTP code 
 | `UNAVAILABLE` | `SERVICE_UNAVAILABLE`, `INVENTORY_BUSY` (Retry-After 1), `ADMIN_BUSY_RETRY` (Retry-After 2), `MEDIA_UNAVAILABLE`, `PAYMENT_PROVIDER_UNAVAILABLE` (502) 503 |
 | `DEADLINE_EXCEEDED` | → 503 `SERVICE_UNAVAILABLE`, `Retry-After: 1` |
 | `INTERNAL`, `UNKNOWN`, `DATA_LOSS`, `UNIMPLEMENTED` | → 500 `INTERNAL` |
+
+Rows added at Task 1 (codes the handlers render that the table above did not list; found by `TestErrorReasonsMapped`): `INVALID_ARGUMENT`: `IDEMPOTENCY_KEY_REUSED` 422, `INVALID_SIGNATURE` 400, `PAYLOAD_TOO_LARGE` 413, `UNSUPPORTED_MEDIA_TYPE` 415; `PERMISSION_DENIED`: `CROSS_SITE_REQUEST` 403; `UNAVAILABLE`: `BOT_CHECK_UNAVAILABLE` 503; `UNIMPLEMENTED`: `METHOD_NOT_ALLOWED` 405. `IDEMPOTENCY_IN_PROGRESS` defaults to Retry-After 1 (as today). The exact HTTP status travels in `ErrorInfo.metadata["http_status"]` (`grpcx.ErrorStatus`), so a route's 422 `VALIDATION_FAILED` stays 422.
 
 `api.RenderGRPCError(w http.ResponseWriter, err error)` writes the envelope. A reason missing from the table is a test failure (`TestErrorReasonsMapped` scans `RenderError` literals in `internal/**`).
 

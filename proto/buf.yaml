@@ -1,0 +1,12 @@
+# buf module of the dticket gRPC / event contracts (plan 2026-11-30-services-split, "Proto packages").
+# Generated Go code is committed under backend/gen (make -C backend proto); make -C backend proto-check
+# fails on lint errors, breaking changes against main (FILE rules) and stale generated code.
+version: v2
+modules:
+  - path: .
+lint:
+  use:
+    - STANDARD
+breaking:
+  use:
+    - FILE
