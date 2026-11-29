@@ -6,17 +6,124 @@ import (
 	"database/sql"
 	"embed"
 	"fmt"
+	"io/fs"
+	"strings"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/pressly/goose/v3"
+	"github.com/pressly/goose/v3/database"
+
+	"github.com/dticket/backend/migrations/catalog"
+	"github.com/dticket/backend/migrations/commerce"
+	"github.com/dticket/backend/migrations/identity"
+	"github.com/dticket/backend/migrations/notification"
+	"github.com/dticket/backend/migrations/ticketing"
+	"github.com/dticket/backend/migrations/waitingroom"
 )
 
+// FS is the legacy chain (schema public, table public.goose_db_version).
+//
 //go:embed *.sql
 var FS embed.FS
 
-// Up applies all pending migrations using table goose_db_version.
+// SchemaMigrations is one service schema's goose chain (migrations/<schema>/, table <schema>.goose_db_version).
+type SchemaMigrations struct {
+	Schema string
+	FS     fs.FS
+}
+
+// Schemas lists the service schemas in the order UpAll applies them (plan: identity, catalog, commerce,
+// waitingroom, ticketing, notification). Each one's role is "svc_" + Schema.
+var Schemas = []SchemaMigrations{
+	{identity.Schema, identity.FS},
+	{catalog.Schema, catalog.FS},
+	{commerce.Schema, commerce.FS},
+	{waitingroom.Schema, waitingroom.FS},
+	{ticketing.Schema, ticketing.FS},
+	{notification.Schema, notification.FS},
+}
+
+// openDB opens url with search_path pinned to searchPath (a startup parameter: it wins over the role's
+// default, which for the dev owner lists the service schemas first).
+func openDB(url, searchPath string) (*sql.DB, error) {
+	cfg, err := pgx.ParseConfig(url)
+	if err != nil {
+		return nil, fmt.Errorf("parse pg url: %w", err)
+	}
+	cfg.RuntimeParams["search_path"] = searchPath
+	return stdlib.OpenDB(*cfg), nil
+}
+
+// UpAll applies the legacy chain, then the given service schemas' chains in Schemas order (none, or "all",
+// means every schema). Idempotent: a second run applies nothing.
+func UpAll(ctx context.Context, url string, services ...string) error {
+	want, err := selectSchemas(services)
+	if err != nil {
+		return err
+	}
+	if err := Up(ctx, url); err != nil {
+		return err
+	}
+	for _, s := range want {
+		if err := upSchema(ctx, url, s); err != nil {
+			return fmt.Errorf("%s: %w", s.Schema, err)
+		}
+	}
+	return nil
+}
+
+func selectSchemas(services []string) ([]SchemaMigrations, error) {
+	if len(services) == 0 {
+		return Schemas, nil
+	}
+	pick := map[string]bool{}
+	for _, name := range services {
+		name = strings.TrimSpace(name)
+		if name == "all" {
+			return Schemas, nil
+		}
+		found := false
+		for _, s := range Schemas {
+			found = found || s.Schema == name
+		}
+		if !found {
+			return nil, fmt.Errorf("unknown service schema %q (want all or one of identity, catalog, commerce, waitingroom, ticketing, notification)", name)
+		}
+		pick[name] = true
+	}
+	var out []SchemaMigrations
+	for _, s := range Schemas {
+		if pick[s.Schema] {
+			out = append(out, s)
+		}
+	}
+	return out, nil
+}
+
+func upSchema(ctx context.Context, url string, s SchemaMigrations) error {
+	db, err := openDB(url, s.Schema)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	store, err := database.NewStore(database.DialectPostgres, s.Schema+".goose_db_version")
+	if err != nil {
+		return fmt.Errorf("goose store: %w", err)
+	}
+	p, err := goose.NewProvider("", db, s.FS, goose.WithStore(store))
+	if err != nil {
+		return fmt.Errorf("goose provider: %w", err)
+	}
+	if _, err := p.Up(ctx); err != nil {
+		return fmt.Errorf("goose up: %w", err)
+	}
+	return nil
+}
+
+// Up applies the pending migrations of the legacy chain (table public.goose_db_version).
 func Up(ctx context.Context, url string) error {
-	db, err := sql.Open("pgx", url)
+	db, err := openDB(url, "public")
 	if err != nil {
 		return fmt.Errorf("open: %w", err)
 	}
@@ -100,7 +207,7 @@ var devSeedSQL string
 
 // Seed applies the dev seed data (seed/dev.sql). Idempotent; never run by Up. Needs the migrated schema.
 func Seed(ctx context.Context, url string) error {
-	db, err := sql.Open("pgx", url)
+	db, err := openDB(url, "public")
 	if err != nil {
 		return fmt.Errorf("open: %w", err)
 	}
@@ -109,4 +216,32 @@ func Seed(ctx context.Context, url string) error {
 		return fmt.Errorf("seed: %w", err)
 	}
 	return nil
+}
+
+//go:embed seed/roles-dev.sql
+var rolesDevSQL string
+
+// SeedRoles (dev, tests) gives every svc_* role LOGIN with password (seed/roles-dev.sql). The password comes
+// from the caller (env SVC_DB_PASSWORD in cmd/migrate), never from SQL. Idempotent. Needs 00018.
+func SeedRoles(ctx context.Context, url, password string) error {
+	if password == "" {
+		return fmt.Errorf("seed roles: empty password")
+	}
+	db, err := openDB(url, "public")
+	if err != nil {
+		return fmt.Errorf("open: %w", err)
+	}
+	defer db.Close()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if _, err := tx.ExecContext(ctx, `SELECT set_config('dticket.svc_password', $1, true)`, password); err != nil {
+		return fmt.Errorf("seed roles: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, rolesDevSQL); err != nil {
+		return fmt.Errorf("seed roles: %w", err)
+	}
+	return tx.Commit()
 }

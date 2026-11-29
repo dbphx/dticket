@@ -1,5 +1,7 @@
-// Command migrate applies the embedded goose migrations to DATABASE_URL; with -seed it then loads the
-// idempotent dev seed data, only with APP_ENV=development or test.
+// Command migrate applies the embedded goose migrations to DATABASE_URL: the legacy chain (public), then the
+// service schemas' chains (-service=all, the default, or one schema). With -seed it then loads the
+// idempotent dev seed data, only with APP_ENV=development or test; with SVC_DB_PASSWORD also set, the seed
+// gives the svc_* roles LOGIN with that password (seed/roles-dev.sql).
 package main
 
 import (
@@ -15,6 +17,7 @@ import (
 
 func main() {
 	seed := flag.Bool("seed", false, "dev: also load migrations/seed/dev.sql (idempotent)")
+	service := flag.String("service", "all", "all, or one service schema (identity, catalog, commerce, waitingroom, ticketing, notification): legacy chain first, then that schema")
 	flag.Parse()
 	if *seed {
 		// refuse before touching the database at all
@@ -27,17 +30,26 @@ func main() {
 	if url == "" {
 		url = "postgres://dticket:dticket@localhost:5432/dticket"
 	}
-	if err := migrations.Up(context.Background(), url); err != nil {
+	if err := migrations.UpAll(context.Background(), url, *service); err != nil {
 		fmt.Fprintln(os.Stderr, "migrate:", err)
 		os.Exit(1)
 	}
-	fmt.Println("migrations applied")
+	fmt.Printf("migrations applied (service=%s)\n", *service)
 	if *seed {
 		if err := migrations.Seed(context.Background(), url); err != nil {
 			fmt.Fprintln(os.Stderr, "migrate:", err)
 			os.Exit(1)
 		}
 		fmt.Println("seed applied")
+		if pw := os.Getenv("SVC_DB_PASSWORD"); pw != "" {
+			if err := migrations.SeedRoles(context.Background(), url, pw); err != nil {
+				fmt.Fprintln(os.Stderr, "migrate:", err)
+				os.Exit(1)
+			}
+			fmt.Println("service roles: LOGIN (password from SVC_DB_PASSWORD)")
+		} else {
+			fmt.Println("service roles: NOLOGIN (SVC_DB_PASSWORD not set)")
+		}
 	}
 }
 

@@ -36,3 +36,24 @@ test('Go embeds the same file', () => {
   const go = readFileSync(ROOT + 'backend/internal/inventory/invariants.go', 'utf8');
   assert.match(go, /\/\/go:embed invariants\.sql/);
 });
+
+// The dticket role's search_path lists the service schemas first (migration 00018), and every service schema
+// has its own outbox, inbox, job, periodic_lease and audit_log: an unqualified one of those names would read
+// a service schema's (empty) table instead of public's. The invariants (run by e2e psql and the k6 analyzer
+// as dticket) and the e2e / tools SQL must name them schema-qualified.
+const REPEATED = /\b(?:FROM|INTO|UPDATE|JOIN|TABLE)\s+(outbox|inbox|job|periodic_lease|audit_log)\b(?!\.)/gi;
+
+test('invariants name no table that repeats across schemas unqualified', () => {
+  for (const { name, sql } of loadInvariants()) {
+    assert.deepEqual([...sql.matchAll(REPEATED)].map((m) => m[0]), [], name);
+  }
+});
+
+test('e2e and tools SQL qualify the tables that repeat across schemas', () => {
+  const files = ['e2e/chaos/ch16-18.spec.ts', 'e2e/chaos/chaos.spec.ts', 'e2e/security/security.spec.ts',
+    'e2e/checkout-fixtures.ts', 'e2e/chaos/harness.ts', 'tools/dev/order-paid.ts', 'tools/loadtest/wr/analyze.mjs'];
+  for (const f of files) {
+    const hits = [...readFileSync(ROOT + f, 'utf8').matchAll(REPEATED)].map((m) => m[0]);
+    assert.deepEqual(hits, [], f);
+  }
+});

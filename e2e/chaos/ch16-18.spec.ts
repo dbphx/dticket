@@ -104,7 +104,7 @@ test('CH-17 IPN storm: 200 concurrent mock IPNs for one attempt → one PAID, on
   expect(statuses.filter((s) => s === 0 || s >= 500), JSON.stringify(counts)).toEqual([]);
 
   await expect.poll(async () => (await b.get(orderId)).body?.status, { timeout: 30_000 }).toBe('PAID');
-  expect(await sqlValue(`SELECT count(*) FROM outbox WHERE type = 'order.paid' AND payload->>'orderId' = '${orderId}'`)).toBe('1');
+  expect(await sqlValue(`SELECT count(*) FROM public.outbox WHERE type = 'order.paid' AND payload->>'orderId' = '${orderId}'`)).toBe('1');
   expect(await sqlValue(`SELECT count(*) FROM payment_attempt WHERE order_id = '${orderId}' AND status = 'SUCCEEDED'`)).toBe('1');
   expect(await sqlValue(`SELECT sold_count || '/' || held_count FROM ticket_type WHERE id = '${ev.gaId}'`)).toBe('1/0');
   expect(await sqlValue(`SELECT count(*) FROM refund WHERE order_id = '${orderId}'`)).toBe('0');

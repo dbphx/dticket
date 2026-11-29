@@ -162,6 +162,7 @@ services:
     environment:
       DATABASE_URL: postgres://dticket:dticket@postgres:5432/dticket
       APP_ENV: development
+      SVC_DB_PASSWORD: ${SVC_DB_PASSWORD:-dticket-svc-dev} # dev LOGIN password of the svc_* roles (seed/roles-dev.sql)
     depends_on:
       postgres: { condition: service_healthy }
   queue-http:

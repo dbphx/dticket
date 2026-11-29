@@ -25,7 +25,7 @@ test.afterEach(async () => {
 });
 
 async function auditCount(sid: string, act: string): Promise<number> {
-  return Number((await psql(`SELECT count(*) FROM audit_log WHERE action = '${act}' AND target = '${sid}'`))[0]?.[0] ?? 0);
+  return Number((await psql(`SELECT count(*) FROM public.audit_log WHERE action = '${act}' AND target = '${sid}'`))[0]?.[0] ?? 0);
 }
 
 async function originStatus(log: HttpLog): Promise<{ status: number; body: any }> {

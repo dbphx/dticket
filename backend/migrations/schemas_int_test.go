@@ -1,0 +1,306 @@
+//go:build int
+
+package migrations_test
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pressly/goose/v3"
+	"github.com/stretchr/testify/require"
+
+	"github.com/dticket/backend/internal/testkit"
+	"github.com/dticket/backend/migrations"
+)
+
+// transitionalGrant is one cross-schema privilege a service role may still hold during the split (plan
+// services-split, "Transitional grants"). TestServiceRolesIsolated exempts exactly these; every later task
+// that revokes one deletes its row here, and the test then proves it is gone.
+type transitionalGrant struct {
+	role, table, priv string
+	revokedIn         int // task number
+}
+
+var transitional = []transitionalGrant{
+	// order.paid poll (#25), carried orders (#26)
+	{"svc_waitingroom", "commerce.outbox", "SELECT", 13},
+	{"svc_waitingroom", "commerce.hold", "SELECT", 13},
+	{"svc_waitingroom", "commerce.orders", "SELECT", 13},
+	// status.events availability (#27)
+	{"svc_waitingroom", "catalog.event", "SELECT", 13},
+	{"svc_waitingroom", "catalog.show", "SELECT", 13},
+	{"svc_waitingroom", "catalog.ticket_type", "SELECT", 13},
+	{"svc_waitingroom", "commerce.ticket_type", "SELECT", 13},
+	{"svc_waitingroom", "commerce.ticket_type_bucket", "SELECT", 13},
+	{"svc_waitingroom", "commerce.show_seat", "SELECT", 13},
+	// guard fallbacks (#24)
+	{"svc_commerce", "waitingroom.waiting_room_session", "SELECT", 14},
+	{"svc_commerce", "waitingroom.waiting_room_revocation", "SELECT", 14},
+	{"svc_commerce", "waitingroom.waiting_room_admission", "SELECT", 14},
+	// block / unblock (#14): none after Task 8; listed so that the test proves it is gone
+	{"svc_waitingroom", "identity.customer", "UPDATE", 8},
+	{"svc_waitingroom", "identity.session", "UPDATE", 8},
+}
+
+func allowed(role, table, priv string) bool {
+	for _, g := range transitional {
+		if g.role == role && g.table == table && g.priv == priv {
+			return true
+		}
+	}
+	return false
+}
+
+func schemaNames() []string {
+	var out []string
+	for _, s := range migrations.Schemas {
+		out = append(out, s.Schema)
+	}
+	return out
+}
+
+func pgCode(err error) string {
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) {
+		return pe.Code
+	}
+	return ""
+}
+
+// withoutSearchPath drops the search_path parameter: a session then gets the role's default.
+func withoutSearchPath(t *testing.T, raw string) string {
+	t.Helper()
+	u, err := url.Parse(raw)
+	require.NoError(t, err)
+	q := u.Query()
+	q.Del("search_path")
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+// dbState is everything the migrations define, as sorted text rows (schemas, columns with defaults,
+// indexes, roles, grants, default privileges, role settings, goose versions).
+func dbState(t *testing.T, conn *pgx.Conn) []string {
+	t.Helper()
+	ctx := context.Background()
+	in := "('public','" + strings.Join(schemaNames(), "','") + "')"
+	queries := []string{
+		`SELECT 'schema ' || nspname || ' ' || coalesce(nspacl::text, '') FROM pg_namespace WHERE nspname IN ` + in,
+		`SELECT 'col ' || table_schema || '.' || table_name || '.' || column_name || ' ' || data_type || ' ' ||
+		   is_nullable || ' ' || coalesce(column_default, '') FROM information_schema.columns WHERE table_schema IN ` + in,
+		`SELECT 'index ' || schemaname || ' ' || indexdef FROM pg_indexes WHERE schemaname IN ` + in,
+		`SELECT 'role ' || rolname || ' login=' || rolcanlogin FROM pg_roles WHERE rolname LIKE 'svc\_%'`,
+		`SELECT 'grant ' || grantee || ' ' || table_schema || '.' || table_name || ' ' || privilege_type
+		   FROM information_schema.role_table_grants WHERE grantee LIKE 'svc\_%'`,
+		`SELECT 'defacl ' || n.nspname || ' ' || d.defaclobjtype::text || ' ' || d.defaclacl::text
+		   FROM pg_default_acl d JOIN pg_namespace n ON n.oid = d.defaclnamespace`,
+		`SELECT 'setting ' || r.rolname || ' ' || array_to_string(s.setconfig, ',')
+		   FROM pg_db_role_setting s JOIN pg_roles r ON r.oid = s.setrole`,
+		`SELECT 'goose public ' || version_id FROM public.goose_db_version WHERE is_applied`,
+	}
+	for _, s := range schemaNames() {
+		queries = append(queries, fmt.Sprintf(`SELECT 'goose %[1]s ' || version_id FROM %[1]s.goose_db_version WHERE is_applied`, s))
+	}
+	var out []string
+	for _, q := range queries {
+		rows, err := conn.Query(ctx, q+` ORDER BY 1`)
+		require.NoError(t, err, q)
+		got, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		require.NoError(t, err, q)
+		out = append(out, got...)
+	}
+	return out
+}
+
+// UpAll on a database at the last pre-split version with data (the live upgrade), then again: the second
+// run changes nothing; the legacy rows stay in public, the service schemas are created with their own empty
+// tables, and the owner role's default search_path lists the service schemas first. The roles already
+// exist in the cluster (StartPG created them), so the "only if absent" path runs here.
+func TestUpAllFreshAndRepeat(t *testing.T) {
+	ctx := context.Background()
+	u := freshDB(t, "upall_fresh")
+	db, err := sql.Open("pgx", u)
+	require.NoError(t, err)
+	defer db.Close()
+	p, err := goose.NewProvider(goose.DialectPostgres, db, migrations.FS)
+	require.NoError(t, err)
+	_, err = p.UpTo(ctx, 17)
+	require.NoError(t, err)
+	conn, err := pgx.Connect(ctx, u)
+	require.NoError(t, err)
+	defer conn.Close(ctx)
+	_, err = conn.Exec(ctx, `INSERT INTO outbox (id, aggregate, key, type, payload)
+	  VALUES (gen_random_uuid(), 'order', 'o-1', 'order.paid', '{"orderId":"o-1"}')`)
+	require.NoError(t, err)
+
+	require.NoError(t, migrations.UpAll(ctx, u))
+	first := dbState(t, conn)
+	require.NoError(t, migrations.UpAll(ctx, u, "all"))
+	require.Equal(t, first, dbState(t, conn), "a second UpAll changes nothing")
+	require.NoError(t, migrations.UpAll(ctx, u, "commerce"))
+	require.Equal(t, first, dbState(t, conn), "-service=commerce changes nothing either")
+	require.Error(t, migrations.UpAll(ctx, u, "billing"), "unknown schema refused")
+
+	require.Contains(t, first, "goose public 18")
+	for _, s := range schemaNames() {
+		require.Contains(t, first, "goose "+s+" 1")
+		var n int
+		require.NoError(t, conn.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s.outbox`, s)).Scan(&n))
+		require.Zero(t, n, "%s.outbox starts empty", s)
+		require.Contains(t, first, "role svc_"+s+" login=false", "NOLOGIN group")
+	}
+	var legacy int
+	require.NoError(t, conn.QueryRow(ctx, `SELECT count(*) FROM public.outbox WHERE key = 'o-1'`).Scan(&legacy))
+	require.Equal(t, 1, legacy, "no data moved")
+
+	// a session without search_path gets the role default; the URL's (the apps') wins over it
+	plain, err := pgx.Connect(ctx, withoutSearchPath(t, u))
+	require.NoError(t, err)
+	defer plain.Close(ctx)
+	var sp string
+	require.NoError(t, plain.QueryRow(ctx, `SHOW search_path`).Scan(&sp))
+	require.Equal(t, "commerce, catalog, identity, waitingroom, ticketing, notification, public", sp)
+	require.NoError(t, conn.QueryRow(ctx, `SHOW search_path`).Scan(&sp))
+	require.Equal(t, "public", sp)
+}
+
+// Every svc_* role reads and writes only its own schema: SELECT on any other schema's table (public
+// included) fails with 42501, it holds no INSERT/UPDATE/DELETE there and no USAGE on another service schema,
+// except the transitional allow-list. Its own tables: full DML, but not the goose bookkeeping.
+func TestServiceRolesIsolated(t *testing.T) {
+	ctx := context.Background()
+	base := testkit.StartPG(t)
+	conn, err := pgx.Connect(ctx, base)
+	require.NoError(t, err)
+	defer conn.Close(ctx)
+	asRole, err := pgx.Connect(ctx, base) // SET LOCAL ROLE svc_* in its transactions
+	require.NoError(t, err)
+	defer asRole.Close(ctx)
+
+	roles := map[string]bool{}
+	for _, s := range schemaNames() {
+		roles["svc_"+s] = true
+	}
+	for _, g := range transitional {
+		require.True(t, roles[g.role], "allow-list role %s", g.role)
+		require.NotEqual(t, strings.TrimPrefix(g.role, "svc_"), strings.Split(g.table, ".")[0], "allow-list names a foreign table")
+		require.Contains(t, []string{"SELECT", "INSERT", "UPDATE", "DELETE"}, g.priv)
+	}
+
+	in := "('public','" + strings.Join(schemaNames(), "','") + "')"
+	rows, err := conn.Query(ctx, `SELECT schemaname || '.' || tablename FROM pg_tables WHERE schemaname IN `+in+` ORDER BY 1`)
+	require.NoError(t, err)
+	tables, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	require.NoError(t, err)
+	require.Greater(t, len(tables), 6*6, "legacy tables and the schema-local ones")
+
+	for _, own := range schemaNames() {
+		role := "svc_" + own
+		t.Run(role, func(t *testing.T) {
+			for _, other := range schemaNames() {
+				var usage bool
+				require.NoError(t, conn.QueryRow(ctx, `SELECT has_schema_privilege($1, $2, 'USAGE')`, role, other).Scan(&usage))
+				if other == own {
+					var create bool
+					require.NoError(t, conn.QueryRow(ctx, `SELECT has_schema_privilege($1, $2, 'CREATE')`, role, other).Scan(&create))
+					require.True(t, usage && create, "USAGE, CREATE on own schema")
+					continue
+				}
+				exempt := false
+				for _, g := range transitional {
+					exempt = exempt || (g.role == role && strings.HasPrefix(g.table, other+"."))
+				}
+				if !exempt {
+					require.False(t, usage, "USAGE on schema %s", other)
+				}
+			}
+
+			tx, err := asRole.Begin(ctx)
+			require.NoError(t, err)
+			defer tx.Rollback(ctx) //nolint:errcheck
+			_, err = tx.Exec(ctx, `SET LOCAL ROLE `+role)
+			require.NoError(t, err)
+			for _, tbl := range tables {
+				schema := strings.Split(tbl, ".")[0]
+				_, err := tx.Exec(ctx, `SAVEPOINT p`)
+				require.NoError(t, err)
+				_, selErr := tx.Exec(ctx, `SELECT 1 FROM `+tbl+` LIMIT 0`)
+				_, err = tx.Exec(ctx, `ROLLBACK TO SAVEPOINT p`)
+				require.NoError(t, err)
+				var ins, upd, del bool
+				require.NoError(t, conn.QueryRow(ctx, `SELECT has_table_privilege($1, $2, 'INSERT'), has_table_privilege($1, $2, 'UPDATE'),
+				  has_table_privilege($1, $2, 'DELETE')`, role, tbl).Scan(&ins, &upd, &del))
+				if schema == own {
+					require.NoError(t, selErr, "SELECT %s", tbl)
+					writable := !strings.HasSuffix(tbl, ".goose_db_version")
+					require.Equal(t, []bool{writable, writable, writable}, []bool{ins, upd, del}, "DML on %s", tbl)
+					continue
+				}
+				if !allowed(role, tbl, "SELECT") {
+					require.Equal(t, "42501", pgCode(selErr), "SELECT %s as %s", tbl, role)
+				}
+				for priv, has := range map[string]bool{"INSERT": ins, "UPDATE": upd, "DELETE": del} {
+					if !allowed(role, tbl, priv) {
+						require.False(t, has, "%s on %s", priv, tbl)
+					}
+				}
+			}
+		})
+	}
+
+	// a service's own DSN: its role, its schema first, unqualified SQL lands in its tables
+	svc, err := pgx.Connect(ctx, testkit.ServiceURL(t, base, "commerce"))
+	require.NoError(t, err)
+	defer svc.Close(ctx)
+	var user, schema string
+	require.NoError(t, svc.QueryRow(ctx, `SELECT current_user, current_schema()`).Scan(&user, &schema))
+	require.Equal(t, []string{"svc_commerce", "commerce"}, []string{user, schema})
+	_, err = svc.Exec(ctx, `INSERT INTO outbox (id, aggregate, key, type, payload) VALUES (gen_random_uuid(), 'order', 'o-1', 'order.paid', '{}')`)
+	require.NoError(t, err)
+	var n int
+	require.NoError(t, conn.QueryRow(ctx, `SELECT count(*) FROM commerce.outbox`).Scan(&n))
+	require.Equal(t, 1, n)
+	_, err = svc.Exec(ctx, `SELECT 1 FROM public.orders LIMIT 0`)
+	require.Equal(t, "42501", pgCode(err), "legacy tables are not commerce's yet")
+	_, err = svc.Exec(ctx, `INSERT INTO goose_db_version (version_id, is_applied) VALUES (99, true)`)
+	require.Equal(t, "42501", pgCode(err), "no writes to the migration bookkeeping")
+}
+
+// No column default calls nextval on a sequence of another schema: each schema owns its outbox_seq (and
+// job_id_seq), so moving or dropping one schema never breaks another's inserts.
+func TestSchemaLocalSequences(t *testing.T) {
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, testkit.StartPG(t))
+	require.NoError(t, err)
+	defer conn.Close(ctx)
+	const q = `SELECT tn.nspname || '.' || t.relname || '.' || a.attname || ' -> ' || sn.nspname || '.' || s.relname
+	  FROM pg_attrdef d
+	  JOIN pg_class t ON t.oid = d.adrelid
+	  JOIN pg_namespace tn ON tn.oid = t.relnamespace
+	  JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum
+	  JOIN pg_depend dep ON dep.classid = 'pg_attrdef'::regclass AND dep.objid = d.oid AND dep.refclassid = 'pg_class'::regclass
+	  JOIN pg_class s ON s.oid = dep.refobjid AND s.relkind = 'S'
+	  JOIN pg_namespace sn ON sn.oid = s.relnamespace
+	  WHERE %s ORDER BY 1`
+	rows, err := conn.Query(ctx, fmt.Sprintf(q, `tn.nspname <> sn.nspname`))
+	require.NoError(t, err)
+	cross, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	require.NoError(t, err)
+	require.Empty(t, cross)
+
+	rows, err = conn.Query(ctx, fmt.Sprintf(q, `t.relname IN ('outbox', 'job') AND tn.nspname = sn.nspname`))
+	require.NoError(t, err)
+	local, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	require.NoError(t, err)
+	for _, s := range append([]string{"public"}, schemaNames()...) {
+		require.Contains(t, local, s+".outbox.seq -> "+s+".outbox_seq")
+		require.Contains(t, local, s+".job.id -> "+s+".job_id_seq")
+	}
+}
