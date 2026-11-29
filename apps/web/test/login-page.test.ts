@@ -185,31 +185,22 @@ describe('/login: phone, and what comes after a sign-in', () => {
     expect(nav.to).toEqual(['/events']);
   });
 
-  it('an incomplete account is sent once to /account?setup=1&next=', async () => {
+  it('an incomplete account also goes straight to next (no setup page)', async () => {
     routes['GET /v1/me'] = () => ({ status: 200, body: ME_INCOMPLETE });
     localStorage.setItem('dt_login_tab', 'phone');
     await open();
     await phoneSignIn();
-    expect(nav.to).toEqual(['/account?setup=1&next=%2Fevents']);
+    expect(nav.to).toEqual(['/events']);
   });
 
-  it('…but never on the way to a checkout, nor while the tab holds an admission', async () => {
+  it('...and so does a username + password sign-in of an incomplete account', async () => {
     routes['GET /v1/me'] = () => ({ status: 200, body: ME_INCOMPLETE });
-    localStorage.setItem('dt_login_tab', 'phone');
     await open('/login?next=%2Fwaiting%3Freturn%3D%2Fcheckout%2Fdem-nhac');
-    await phoneSignIn();
-    expect(nav.to).toEqual(['/waiting?return=/checkout/dem-nhac']);
-
-    vi.resetModules();
-    nav.to = [];
-    document.body.outerHTML = bodyHtml;
-    sessionStorage.setItem('dt_wr_admission', JSON.stringify({ admission: 'a.b.c', expiresAt: new Date(Date.now() + 120_000).toISOString() }));
-    await open('/login?next=%2Fevents');
     type('#username', 'annguyen');
     type('#password', 'matkhau123');
     submit('#pw-form');
     await flush();
-    expect(nav.to).toEqual(['/events']);
+    expect(nav.to).toEqual(['/waiting?return=/checkout/dem-nhac']);
   });
 
   it('"Quên mật khẩu": the phone tab with a note, then the password section of the account page', async () => {

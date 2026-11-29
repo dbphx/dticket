@@ -1,7 +1,7 @@
 // Password sign-in and the one-time account form (plan "Password login and one-time profile", Task 3) against
 // the running stack: sign up with a phone (dev code) → "Thông tin tài khoản" → signed in; sign out → sign in with
 // username + password; a wrong password; sign in by phone; "Quên mật khẩu" → a new password without the old one;
-// an account made through the phone code without a profile is sent to /account?setup=1 once.
+// an account made through the phone code without a profile lands on `next` and keeps the nav link to finish it.
 import { randomUUID } from 'node:crypto';
 import { expect, test, type Page } from '@playwright/test';
 import { clearDestinationLimits, clearOtpIpLimit, redisDelPattern } from '../../../e2e/security/sec.js';
@@ -134,19 +134,14 @@ test('"Quên mật khẩu": phone sign-in → a new password without the old one
   await signOut(page);
 });
 
-test('an account made by a phone code alone is sent to /account?setup=1 once; "Để sau" keeps a reminder', async ({ page }) => {
+test('an account made by a phone code alone lands on next; the nav keeps a "Hoàn tất tài khoản" link', async ({ page }) => {
   await page.goto('/login?next=%2Fevents');
   await page.getByRole('tab', { name: 'Số điện thoại' }).click();
   await phoneCode(page, freshPhone());
-  await page.waitForURL((u) => u.pathname === '/account' && u.searchParams.get('setup') === '1' && u.searchParams.get('next') === '/events');
-  await expect(page.getByRole('heading', { name: 'Hoàn tất tài khoản' })).toBeVisible();
-  await page.getByRole('button', { name: 'Để sau' }).click();
   await page.waitForURL((u) => u.pathname === '/events');
-  // not asked again in this sign-in: the bar shows a small link instead
-  await page.reload();
   await expect(page.locator('#finish-account')).toHaveText('Hoàn tất tài khoản');
-  expect(new URL(page.url()).pathname).toBe('/events');
-  // the checkout is never interrupted: from the checkout, the link is the only way to the form
+  await expect(page.locator('#finish-account')).toHaveAttribute('href', '/account?setup=1&next=%2Fevents');
+  // the checkout is never interrupted: from there, the link is the only way to the form
   await page.goto('/checkout/dem-nhac-mua-ha');
   await expect(page.locator('#finish-account')).toHaveAttribute('href', '/account?setup=1&next=%2Fcheckout%2Fdem-nhac-mua-ha');
   expect(new URL(page.url()).pathname).toBe('/checkout/dem-nhac-mua-ha');

@@ -61,10 +61,8 @@ test('buy flow: OTP login → events → event → Mua vé → waiting room → 
   expect(otp.code).toMatch(/^\d{6}$/);
   // pasted with a space, as SMS apps format it: non-digits are dropped, then 6 digits submit by themselves
   await code.fill(`${otp.code.slice(0, 3)} ${otp.code.slice(3)}`);
-  // a new account has no username / password yet: the one-time setup page comes before `next` ("Để sau" skips it)
-  await page.waitForURL((u) => u.pathname === '/account' && u.searchParams.get('setup') === '1');
-  await expect(page.getByRole('heading', { name: 'Hoàn tất tài khoản' })).toBeVisible();
-  await page.getByRole('button', { name: 'Để sau' }).click();
+  // a new account has no username / password yet: it still lands on `next` (the nav link finishes it later)
+  await page.waitForURL((u) => u.pathname === '/events');
 
   // 2. events on sale: the 2 seeded (plus any an earlier e2e run published on this stack)
   await page.waitForURL((u) => u.pathname === '/events');

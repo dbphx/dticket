@@ -4,8 +4,8 @@
 // the phone tab and, once signed in, lands on the account page's password section.
 // /signup: phone → code → the "Thông tin tài khoản" form (PUT /v1/me/account) → next; a phone that already has a
 // complete account is simply signed in.
-// After a sign-in, an account without username / password goes once to /account?setup=1 (setup.ts: never on the
-// way to paying). A live dt_rt cookie skips the forms.
+// A sign-in always goes straight to `next` (an incomplete account only gets the nav link "Hoàn tất tài khoản");
+// only the "Quên mật khẩu" flow lands on /account. A live dt_rt cookie skips the forms.
 import type { Me } from './account.js';
 import { accountForm, showApiError, wirePasswordToggle } from './account-form.js';
 import { ApiError, type LoginAnswer } from './api.js';
@@ -22,7 +22,7 @@ import { tablist } from './tabs.js';
 export const LOGIN_TAB_KEY = 'dt_login_tab';
 
 const mode = authMode(location.pathname);
-const { t, api, storage } = shell('login', mode === 'signup' ? 'Đăng ký' : 'Đăng nhập');
+const { t, api } = shell('login', mode === 'signup' ? 'Đăng ký' : 'Đăng nhập');
 const params = new URLSearchParams(location.search);
 const next = safeNext(params.get('next'), location.origin);
 let reset = mode === 'login' && params.get('reset') === '1';
@@ -164,7 +164,7 @@ async function afterLogin(byPhone: boolean): Promise<void> {
     setTimeout(() => go.replace(next), 1500);
     return;
   }
-  go.replace(afterSignIn({ me, next, storage, now: Date.now(), reset: reset && byPhone }));
+  go.replace(afterSignIn({ me, next, reset: reset && byPhone }));
 }
 
 // --- username + password -------------------------------------------------------------------------------
@@ -367,7 +367,7 @@ $('change').addEventListener('click', () => {
   destInput.select();
 });
 
-// Already signed in on this browser (refresh cookie): straight to `next` (not a new sign-in: no setup page);
+// Already signed in on this browser (refresh cookie): straight to `next` ;
 // /signup with an account still to complete shows its form.
 void api.refresh().then(async (ok) => {
   if (!ok) return step('signin');
