@@ -296,6 +296,9 @@ func maskUsername(u string) string {
 	return "***"
 }
 
+// maxLoginPasswordBytes bounds what PasswordLogin hashes (72 characters of up to 4 bytes, and some slack).
+const maxLoginPasswordBytes = 256
+
 // PasswordLogin signs a customer in with a username and a password and opens a session (auth_method
 // 'password'). Limits are checked before any hash work; every attempt that gets that far runs exactly one
 // argon2id verify (against a dummy hash when there is no usable credential), and every failure answers
@@ -314,6 +317,11 @@ func (m *Module) PasswordLogin(ctx context.Context, rawUsername, password, ip, u
 	if wait > 0 {
 		m.log.Info("password login rate limited", "username_masked", maskUsername(limitKey), "ip", ip)
 		return LoginResult{}, loginRateLimited(wait)
+	}
+	if len(password) > maxLoginPasswordBytes {
+		// no real password is this long (the policy caps it at 72 characters): refused before any hash work,
+		// with the one body every failure has; the length of a guess is not a secret
+		return LoginResult{}, errInvalidCredentials
 	}
 	res, err := m.passwordLoginAdmitted(ctx, now, username, uerr, limitKey, password, ip, userAgent, att)
 	if err != nil && !errors.Is(err, errInvalidCredentials) {

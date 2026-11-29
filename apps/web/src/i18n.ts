@@ -124,7 +124,6 @@ export interface Strings {
     summaryTitle: string;
     buyerTitle: string;
     buyerName: string;
-    buyerContact: string;
     buyerUsername: string;
     buyerPhone: string;
     buyerEmail: string;
@@ -425,7 +424,6 @@ export const VI: Strings = {
     summaryTitle: 'Thông tin đặt vé',
     buyerTitle: 'Thông tin người mua',
     buyerName: 'Họ và tên',
-    buyerContact: 'Liên hệ',
     buyerUsername: 'Tên đăng nhập',
     buyerPhone: 'Số điện thoại',
     buyerEmail: 'Email nhận vé',
@@ -681,7 +679,6 @@ export const EN: Strings = {
     summaryTitle: 'Your order',
     buyerTitle: 'Buyer',
     buyerName: 'Full name',
-    buyerContact: 'Contact',
     buyerUsername: 'Username',
     buyerPhone: 'Phone',
     buyerEmail: 'Ticket e-mail',

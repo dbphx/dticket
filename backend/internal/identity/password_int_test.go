@@ -41,6 +41,18 @@ func TestPasswordLogin(t *testing.T) {
 		return e.do("POST", "/v1/auth/password/login", map[string]any{"username": u, "password": p}, o)
 	}
 
+	t.Run("TestPasswordLoginTooLong", func(t *testing.T) {
+		e.reset(t)
+		mk(t, "longpw", "+84912345699", "abcdefg1", "active")
+		verifies.Store(0)
+		r := login("longpw", strings.Repeat("a1", 129), reqOpt{ip: "203.0.113.99"})
+		require.Equal(t, 401, r.code, r.raw)
+		require.Equal(t, "INVALID_CREDENTIALS", r.errCode())
+		require.Zero(t, verifies.Load(), "refused before any argon2id work")
+		wrong := login("longpw", "wrongpass1", reqOpt{ip: "203.0.113.98"})
+		require.Equal(t, wrong.raw, r.raw, "the same body as any wrong password")
+	})
+
 	t.Run("TestPasswordLoginOk", func(t *testing.T) {
 		e.reset(t)
 		id := mk(t, "alice.99", "+84912345601", "abcdefg1", "active")

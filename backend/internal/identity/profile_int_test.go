@@ -241,6 +241,39 @@ func TestAccountAndProfile(t *testing.T) {
 		}
 	})
 
+	t.Run("TestPatchEmailIfUnset", func(t *testing.T) {
+		e.reset(t)
+		v, _ := e.login(t, "+84912340017")
+		o := bearer(v)
+		r := e.do("PATCH", "/v1/me", map[string]any{"emailIfUnset": "First@Example.com"}, o)
+		require.Equal(t, 200, r.code, r.raw)
+		require.Equal(t, "First@Example.com", r.body["email"], "set while there is none")
+		// an existing contact e-mail stays, and the answer is still the profile
+		r = e.do("PATCH", "/v1/me", map[string]any{"emailIfUnset": "second@example.com"}, o)
+		require.Equal(t, 200, r.code, r.raw)
+		require.Equal(t, "First@Example.com", r.body["email"])
+		var contact *string
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT contact_email::text FROM customer WHERE phone = '+84912340017'`).Scan(&contact))
+		require.Equal(t, "First@Example.com", *contact)
+		// a login e-mail alone does not count as set: the typed contact e-mail is stored
+		lg, _ := e.login(t, "ifunset@example.com")
+		r = e.do("PATCH", "/v1/me", map[string]any{"emailIfUnset": "tickets@example.com"}, bearer(lg))
+		require.Equal(t, 200, r.code, r.raw)
+		require.Equal(t, "tickets@example.com", r.body["email"])
+		require.Equal(t, "ifunset@example.com", r.body["loginEmail"])
+		// both fields, or a bad / null value → 400
+		for _, b := range []map[string]any{
+			{"email": "a@example.com", "emailIfUnset": "b@example.com"},
+			{"email": nil, "emailIfUnset": "b@example.com"},
+			{"emailIfUnset": "nope"}, {"emailIfUnset": nil}, {"emailIfUnset": 5},
+		} {
+			r = e.do("PATCH", "/v1/me", b, o)
+			require.Equal(t, 400, r.code, b)
+			require.Contains(t, fields(t, r), "emailIfUnset", b)
+		}
+		require.Equal(t, "First@Example.com", e.do("GET", "/v1/me", nil, o).body["email"])
+	})
+
 	t.Run("TestPatchProfile", func(t *testing.T) {
 		e.reset(t)
 		v, _ := e.login(t, "+84912340007")

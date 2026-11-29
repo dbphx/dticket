@@ -717,12 +717,15 @@ async function saveProfileEmail(email: string): Promise<void> {
   if (!profileRead || profileEmail) return;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
+    // emailIfUnset: the api sets it only while the profile still has none, so an e-mail saved meanwhile (another
+    // tab) is never overwritten by this stale page.
     await Promise.race([
-      api.call('PATCH', '/v1/me', { auth: true, body: { email }, keepalive: true }),
+      api.call('PATCH', '/v1/me', { auth: true, body: { emailIfUnset: email }, keepalive: true }).then(() => { profileEmail = email; }),
       new Promise<void>((r) => { timer = setTimeout(r, 1_000); }),
     ]);
   } catch {
-    // the order is paid for either way
+    // Every failure (4xx, 5xx, network, even a 401 after the session lapsed) is swallowed on purpose: the pay
+    // request already succeeded, so the buyer is on the way to the gateway and the profile write is a courtesy.
   } finally {
     clearTimeout(timer);
   }

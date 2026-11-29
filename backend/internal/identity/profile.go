@@ -203,9 +203,13 @@ func (f Fields) unknown(issues map[string]string, fixed map[string]string, allow
 // to "" = clear.
 type edit struct {
 	fullName, email, dateOfBirth, gender *string
+	// emailIfUnset (PATCH only): the contact e-mail is set only while there is none (atomic in the UPDATE)
+	emailIfUnset *string
 }
 
 var clearValue = new(string)
+
+func fieldPresent(f Fields, key string) bool { _, ok := f[key]; return ok }
 
 // parseDetails reads fullName, email, dateOfBirth and gender. With account (PUT /v1/me/account) fullName is
 // required and a null / "" optional field means "not given"; otherwise (PATCH) a null / "" clears it.
@@ -235,6 +239,19 @@ func (m *Module) parseDetails(f Fields, issues map[string]string, account bool) 
 				} else {
 					issues["email"] = "invalid e-mail address"
 				}
+			}
+		}
+	}
+	if v, present, null := f.str("emailIfUnset", issues); present && !account {
+		if _, bad := issues["emailIfUnset"]; !bad {
+			em, ok := platform.NormalizeEmail(v)
+			switch {
+			case null || !ok:
+				issues["emailIfUnset"] = "invalid e-mail address"
+			case e.email != nil || fieldPresent(f, "email"):
+				issues["emailIfUnset"] = "cannot be combined with email"
+			default:
+				e.emailIfUnset = &em
 			}
 		}
 	}
@@ -318,6 +335,10 @@ func (e edit) setClauses(sets []string, args []any) ([]string, []any) {
 	if e.email != nil {
 		sets = append(sets, "contact_email = "+arg(orNull(e.email))+"::text::citext")
 	}
+	if e.emailIfUnset != nil {
+		// one statement decides: an e-mail set meanwhile (another tab) is never overwritten
+		sets = append(sets, "contact_email = COALESCE(contact_email, "+arg(*e.emailIfUnset)+"::text::citext)")
+	}
 	if e.dateOfBirth != nil {
 		sets = append(sets, "date_of_birth = "+arg(orNull(e.dateOfBirth))+"::text::date")
 	}
@@ -371,7 +392,7 @@ func (m *Module) EditProfile(ctx context.Context, customerID string, f Fields) (
 	f.unknown(issues, map[string]string{
 		"username": "cannot be changed",
 		"password": "use PUT /v1/me/password",
-	}, "fullName", "email", "dateOfBirth", "gender")
+	}, "fullName", "email", "emailIfUnset", "dateOfBirth", "gender")
 	e := m.parseDetails(f, issues, false)
 	if len(f) == 0 {
 		issues["fullName"] = "required"

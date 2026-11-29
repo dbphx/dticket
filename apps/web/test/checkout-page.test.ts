@@ -693,7 +693,7 @@ describe('the checkout reuses the buyer\'s profile (GO-API-68)', () => {
     payAnswers = [PAY_OK];
     await pay();
     expect(patches()).toHaveLength(1);
-    expect(patches()[0]!.body).toEqual({ email: 'new@example.com' });
+    expect(patches()[0]!.body).toEqual({ emailIfUnset: 'new@example.com' });
     expect(patches()[0]!.headers.authorization).toBe('Bearer tok');
     const order = sent.map((x) => x.method + ' ' + x.path);
     expect(order.indexOf('PATCH /v1/me')).toBeGreaterThan(order.findIndex((x) => x.endsWith('/payments')));
@@ -719,6 +719,18 @@ describe('the checkout reuses the buyer\'s profile (GO-API-68)', () => {
     await pay();
     expect(patches()).toHaveLength(0);
     expect(nav.to).toEqual([]);
+    await pay();
+    expect(patches()).toHaveLength(1);
+  });
+
+  it('after a saved e-mail a second pay on the same page does not PATCH again', async () => {
+    me = { fullName: 'A', phone: null, email: null };
+    await toOrder();
+    typeEmail('new@example.com');
+    payAnswers = [{ status: 502, body: { error: { code: 'PAYMENT_PROVIDER_UNAVAILABLE' } } }, PAY_OK, PAY_OK];
+    await pay();
+    await pay();
+    expect(patches()).toHaveLength(1);
     await pay();
     expect(patches()).toHaveLength(1);
   });
