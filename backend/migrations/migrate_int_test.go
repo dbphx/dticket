@@ -423,6 +423,28 @@ func TestContactEmailSchema(t *testing.T) {
 	up, down, _ := strings.Cut(string(b), "-- +goose Down")
 	_, err = conn.Exec(ctx, down)
 	require.NoError(t, err)
+
+	// backfill: unverified login e-mails (written by the first cut of PATCH /v1/me) move to contact_email
+	_, err = conn.Exec(ctx, `INSERT INTO customer (phone, email, email_verified_at, google_sub) VALUES
+	  ('+84900000031', 'typed@example.com', NULL, NULL),
+	  ('+84900000032', 'verified@example.com', now(), NULL),
+	  (NULL, 'google@example.com', NULL, 'g-sub-1'),
+	  (NULL, 'only@example.com', NULL, NULL),
+	  ('+84900000035', NULL, NULL, NULL)`)
+	require.NoError(t, err)
 	_, err = conn.Exec(ctx, strings.Replace(up, "-- +goose Up", "", 1))
 	require.NoError(t, err)
+	type row struct{ email, contact *string }
+	get := func(where string) row {
+		t.Helper()
+		var r row
+		require.NoError(t, conn.QueryRow(ctx, `SELECT email::text, contact_email::text FROM customer WHERE `+where).Scan(&r.email, &r.contact))
+		return r
+	}
+	str := func(s string) *string { return &s }
+	require.Equal(t, row{nil, str("typed@example.com")}, get(`phone = '+84900000031'`), "moved")
+	require.Equal(t, row{str("verified@example.com"), nil}, get(`phone = '+84900000032'`), "verified: kept")
+	require.Equal(t, row{nil, str("google@example.com")}, get(`google_sub = 'g-sub-1'`), "another identifier: moved")
+	require.Equal(t, row{str("only@example.com"), nil}, get(`email = 'only@example.com'`), "the only identifier: kept")
+	require.Equal(t, row{nil, nil}, get(`phone = '+84900000035'`))
 }

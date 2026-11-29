@@ -405,6 +405,15 @@ func upsertCustomer(ctx context.Context, tx pgx.Tx, channel, dest string, now ti
 	if channel == ChannelSMS {
 		col, verified = "phone", "phone_verified_at"
 	}
+	if channel == ChannelEmail {
+		// never adopt a row that holds this address unverified (written before contact_email existed): nobody
+		// proved it there, so it moves to that row's contact_email and the verifier gets their own account. A
+		// row whose only identifier is the address keeps it: its first verifier is its owner.
+		if _, err := tx.Exec(ctx, `UPDATE customer SET contact_email = COALESCE(contact_email, email), email = NULL, updated_at = $2
+			WHERE email = $1 AND email_verified_at IS NULL AND (phone IS NOT NULL OR google_sub IS NOT NULL)`, dest, now); err != nil {
+			return Customer{}, false, fmt.Errorf("free unverified email: %w", err)
+		}
+	}
 	q := `INSERT INTO customer (id, ` + col + `, ` + verified + `, created_at, updated_at) VALUES ($1, $2, $3, $3, $3)
 		ON CONFLICT (` + col + `) DO UPDATE SET ` + verified + ` = COALESCE(customer.` + verified + `, EXCLUDED.` + verified + `)
 		RETURNING ` + customerCols + `, (xmax = 0)`

@@ -338,6 +338,31 @@ func TestAccountAndProfile(t *testing.T) {
 		require.Equal(t, false, am.body["emailVerified"])
 	})
 
+	// Review round 2: a row that already holds an unverified login e-mail (written before contact_email existed)
+	// is never adopted by an e-mail OTP sign-in: the address leaves it and the verifier gets their own account.
+	t.Run("TestOtpNeverAdoptsUnverifiedEmail", func(t *testing.T) {
+		e.reset(t)
+		var att string
+		require.NoError(t, e.pool.QueryRow(bg, `INSERT INTO customer (phone, phone_verified_at, email, username, full_name)
+			VALUES ('+84912340020', now(), 'victim2@example.com', 'ke.xau2', 'Kẻ Xấu') RETURNING id::text`).Scan(&att))
+		v, _ := e.login(t, "Victim2@Example.com")
+		require.Equal(t, true, v.body["isNewCustomer"])
+		require.NotEqual(t, att, v.body["customer"].(map[string]any)["id"])
+		me := e.do("GET", "/v1/me", nil, bearer(v))
+		require.Equal(t, "victim2@example.com", me.body["loginEmail"])
+		require.Equal(t, true, me.body["emailVerified"])
+		var login, contact *string
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT email::text, contact_email::text FROM customer WHERE id = $1`, att).Scan(&login, &contact))
+		require.Nil(t, login, "freed from the unverified holder")
+		require.Equal(t, "victim2@example.com", *contact, "kept as its contact e-mail")
+		// a row whose only identifier is that unverified e-mail is its first real owner's: adopted, and verified
+		var only string
+		require.NoError(t, e.pool.QueryRow(bg, `INSERT INTO customer (email) VALUES ('only2@example.com') RETURNING id::text`).Scan(&only))
+		o, _ := e.login(t, "only2@example.com")
+		require.Equal(t, only, o.body["customer"].(map[string]any)["id"])
+		require.Equal(t, true, e.do("GET", "/v1/me", nil, bearer(o)).body["emailVerified"])
+	})
+
 	t.Run("TestPasswordChange", func(t *testing.T) {
 		e.reset(t)
 		const phone = "+84912340010"
