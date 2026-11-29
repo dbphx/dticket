@@ -44,7 +44,7 @@ func (f *fakeTurnstile) Check(_ context.Context, token string, action adapters.T
 // withAntiBot remounts the order routes with ab (Risk on the test pool when nil and wanted).
 func (e *env) withAntiBot(ab AntiBot) {
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
-	e.h = api.NewServer(api.Deps{Orders: New(e.svc, e.auth, e.guard).WithAntiBot(ab), Log: log})
+	e.h = api.NewServer(api.Deps{Orders: New(e.svc, e.auth, e.guard).WithAntiBot(ab).WithCustomerSource(e.customerSource()), Log: log})
 }
 
 func (e *env) riskSvc() *risk.Service {

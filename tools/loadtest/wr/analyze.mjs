@@ -169,6 +169,28 @@ function pgDuplicates() {
   };
 }
 
+// ---------- api /metrics ----------
+
+/** The api's Prometheus text (internal listener, API_METRICS_URL or :9020); null when it does not answer. */
+async function apiMetrics() {
+  const url = process.env.API_METRICS_URL ?? 'http://127.0.0.1:9020/metrics';
+  try {
+    const r = await fetch(url, { signal: AbortSignal.timeout(3000) });
+    return r.ok ? await r.text() : null;
+  } catch {
+    return null;
+  }
+}
+/** Sum of every series of `name` in Prometheus text (null when absent). */
+function promSum(text, name) {
+  let sum = null;
+  for (const l of text.split('\n')) {
+    const m = l.match(/^([a-zA-Z_:][\w:]*)(\{[^}]*\})?\s+(\S+)/);
+    if (m && m[1] === name) sum = (sum ?? 0) + Number(m[3]);
+  }
+  return sum;
+}
+
 const analyses = {
   // wr-checkout (checkout.js): every ticket sold exactly once, nothing left held, invariants empty
   async checkout() {
@@ -189,6 +211,21 @@ const analyses = {
     check('nothing left held', held === 0, { held });
     check('at most one live order per customer and show', perCustomer <= 1, { perCustomer });
     check('inventory invariants empty', Object.values(violations).every((n) => n === 0), violations);
+    // services-split Task 7: the buy path reads commerce.customer_proj; GetBuyerProfile (a projection miss, or a
+    // row older than the token's cv) must stay under 0.1 % of the holds. Both counted since the api started
+    // (its counters are per process): orders created since process_start_time_seconds.
+    const text = await apiMetrics();
+    if (text === null) {
+      check('customer projection fallback < 0.1 % of holds', false, { error: 'api /metrics did not answer (API_METRICS_URL)' });
+    } else {
+      const fallback = promSum(text, 'dticket_customer_proj_fallback_total') ?? 0;
+      const fallbackErrors = promSum(text, 'dticket_customer_proj_fallback_errors_total') ?? 0;
+      const since = promSum(text, 'process_start_time_seconds');
+      const holds = since === null ? NaN : one(`SELECT count(*) FROM orders WHERE created_at >= to_timestamp(${since})`);
+      const ratio = holds > 0 ? fallback / holds : 0;
+      result.data.customerProjection = { fallback, fallbackErrors, holds, fallbackPct: ratio * 100 };
+      check('customer projection fallback < 0.1 % of holds', holds > 0 && ratio < 0.001, { fallback, holds, fallbackPct: ratio * 100, fallbackErrors });
+    }
   },
   async steady() {
     const origin = values('wr_live_status_origin_rps');

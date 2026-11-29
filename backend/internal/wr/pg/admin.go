@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/dticket/backend/internal/identity"
 )
 
 // FlagRow is waiting_room_flag (types.ts FlagRow).
@@ -275,6 +277,19 @@ func (r *Repo) Report(ctx context.Context, sessionID string, events []string) (*
 	return &out, nil
 }
 
+// emitCustomerState writes the customer's new state (identity.customer.state, version + 1) in the block /
+// unblock transaction, after its row lock: commerce's customer projection learns the status from it. The
+// block and unblock writes are identity's (they move behind CustomerAdminService in Task 8); until then they
+// run here and use identity's emitter, so every customer write emits exactly one state event.
+func emitCustomerState(ctx context.Context, c Querier, customerID string) error {
+	tx, ok := c.(pgx.Tx)
+	if !ok {
+		return errors.New("wrpg: a customer block / unblock must run in a transaction (Repo.Tx)")
+	}
+	_, err := identity.EmitState(ctx, tx, customerID)
+	return err
+}
+
 // LockCustomer locks a customer account (customer.status = 'locked', which identity mints into the access
 // token as blocked=true and refuses at OTP login) and revokes its live identity sessions (no refresh).
 // active and deletion_pending customers can be locked; a deleted one cannot (found = false). prev is the
@@ -288,6 +303,9 @@ func (r *Repo) LockCustomer(ctx context.Context, c Querier, customerID string) (
 		return "", false, err
 	}
 	if _, err = c.Exec(ctx, `UPDATE customer SET status = 'locked', updated_at = now() WHERE id = $1`, customerID); err != nil {
+		return "", false, err
+	}
+	if err = emitCustomerState(ctx, c, customerID); err != nil {
 		return "", false, err
 	}
 	_, err = c.Exec(ctx, `UPDATE session SET revoked_at = now(), revoke_reason = 'admin', updated_at = now()
@@ -317,6 +335,9 @@ func (r *Repo) UnlockCustomer(ctx context.Context, c Querier, customerID string)
 		return "", false, err
 	}
 	if _, err = c.Exec(ctx, `UPDATE customer SET status = $2, updated_at = now() WHERE id = $1`, customerID, restore); err != nil {
+		return "", false, err
+	}
+	if err = emitCustomerState(ctx, c, customerID); err != nil {
 		return "", false, err
 	}
 	return restore, true, nil

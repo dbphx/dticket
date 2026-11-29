@@ -438,14 +438,27 @@ func (m *Module) EditProfile(ctx context.Context, customerID string, f Fields) (
 	return m.update(ctx, customerID, e)
 }
 
+// update writes the edit and the customer's new state (EmitState) in one transaction.
 func (m *Module) update(ctx context.Context, customerID string, e edit) (Profile, error) {
 	sets, args := e.setClauses([]string{"updated_at = $2"}, []any{customerID, m.now()})
-	p, err := scanProfile(m.pool.QueryRow(ctx, `UPDATE customer SET `+strings.Join(sets, ", ")+`
+	var p Profile
+	err := pgx.BeginFunc(ctx, m.pool, func(tx pgx.Tx) error {
+		var err error
+		p, err = scanProfile(tx.QueryRow(ctx, `UPDATE customer SET `+strings.Join(sets, ", ")+`
 		WHERE id = $1 AND status IN ('active', 'locked') RETURNING `+profileCols, args...))
+		if err != nil {
+			return err
+		}
+		_, err = EmitState(ctx, tx, customerID)
+		return err
+	})
 	if mapped := detailsErr(err); mapped != nil {
 		return Profile{}, mapped
 	}
-	return p, err
+	if err != nil {
+		return Profile{}, err
+	}
+	return p, nil
 }
 
 // CompleteAccount is PUT /v1/me/account: the one-time username + password + personal details. Everything is
@@ -537,6 +550,9 @@ func (m *Module) CompleteAccount(ctx context.Context, customerID string, f Field
 	}
 	if err != nil {
 		return Profile{}, fmt.Errorf("complete account: %w", err)
+	}
+	if _, err := EmitState(ctx, tx, customerID); err != nil {
+		return Profile{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		if mapped := detailsErr(err); mapped != nil {
@@ -652,6 +668,9 @@ func (m *Module) ChangePassword(ctx context.Context, customerID, sid string, f F
 			THEN $3 ELSE profile_completed_at END
 		WHERE id = $1`, customerID, newHash, now); err != nil {
 		return fmt.Errorf("set password: %w", err)
+	}
+	if _, err := EmitState(ctx, tx, customerID); err != nil {
+		return err
 	}
 	// 'logout_all': the owner ends every other session (the same reason as "sign out everywhere")
 	tag, err := tx.Exec(ctx, `UPDATE session SET revoked_at = $3, revoke_reason = 'logout_all', updated_at = $3

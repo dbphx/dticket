@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -28,9 +29,12 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 
+	identityv1 "github.com/dticket/backend/gen/dticket/identity/v1"
 	"github.com/dticket/backend/internal/api"
 	"github.com/dticket/backend/internal/guard"
+	"github.com/dticket/backend/internal/identity"
 	"github.com/dticket/backend/internal/platform"
+	"github.com/dticket/backend/internal/platform/grpcx"
 	"github.com/dticket/backend/internal/testkit"
 	"github.com/dticket/backend/internal/wr/core"
 )
@@ -93,6 +97,42 @@ type env struct {
 	blocked  sync.Map   // customer id → true: BuyerAuth answers ACCOUNT_BLOCKED
 	auth     *api.BuyerAuth
 	guard    *guard.Guard
+	// profiles is a client of identity's ProfileService, served in-process on a loopback port over e.pool
+	// (the projection's fallback); profileAddr is its address
+	profiles    identityv1.ProfileServiceClient
+	profileAddr string
+}
+
+// startProfileServer serves identity's ProfileService over pool on a loopback port (dev mode, the grpcx
+// chain and allowlist) and returns a client with caller commerce, as cmd/api wires it.
+func startProfileServer(t *testing.T, pool *pgxpool.Pool) (identityv1.ProfileServiceClient, string) {
+	t.Helper()
+	gs := grpcx.NewServer(grpcx.ServerOptions{Name: "identity", Dev: true, Authz: grpcx.Allowlist,
+		Log: slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))})
+	identity.RegisterProfileService(gs, pool)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	go func() { _ = gs.Serve(ln) }()
+	t.Cleanup(gs.Stop)
+	return dialProfiles(t, ln.Addr().String()), ln.Addr().String()
+}
+
+func dialProfiles(t *testing.T, addr string) identityv1.ProfileServiceClient {
+	t.Helper()
+	cc, err := grpcx.Dial(bg, addr, grpcx.ClientOptions{Caller: "commerce", RetryReads: grpcx.ReadMethods(identityv1.ProfileService_ServiceDesc)})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cc.Close() })
+	return identityv1.NewProfileServiceClient(cc)
+}
+
+// customerSource is the module's customer read in these tests: CUSTOMER_SOURCE=projection runs the suites
+// on the projection (every first read of a customer falls back to the in-process ProfileService); anything
+// else on the table (the default).
+func (e *env) customerSource() CustomerSource {
+	if os.Getenv("CUSTOMER_SOURCE") == "projection" {
+		return &ProjectionSource{Pool: e.pool, Profiles: e.profiles}
+	}
+	return TableSource{Pool: e.pool}
 }
 
 func startEnv(t *testing.T) *env {
@@ -119,6 +159,7 @@ func startEnv(t *testing.T) *env {
 		identity: startKeyServer(t, "/.well-known/jwks.json", "mid-1"),
 		queue:    startKeyServer(t, "/wr/v1/.well-known/jwks.json", "wra-1"),
 	}
+	e.profiles, e.profileAddr = startProfileServer(t, pool)
 	e.show = seedShow(t, pool, showOpts{Capacity: 100_000})
 	k = core.NewKeys(e.show.EventID)
 	return e
@@ -142,7 +183,7 @@ func (e *env) reset(t *testing.T) {
 	})
 	e.svc = NewService(e.pool, log)
 	e.auth, e.guard = auth, g
-	e.h = api.NewServer(api.Deps{Orders: New(e.svc, auth, g)})
+	e.h = api.NewServer(api.Deps{Orders: New(e.svc, auth, g).WithCustomerSource(e.customerSource())})
 }
 
 type cfgOpts struct {

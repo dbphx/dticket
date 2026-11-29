@@ -232,7 +232,8 @@ services:
       KAFKA_BROKERS: kafka:9092
       TICKETING_MODE: ${TICKETING_MODE:-service} # cmd/ticketing (service below) issues the tickets; inprocess = the rollback
       NOTIFICATION_MODE: ${NOTIFICATION_MODE:-service} # cmd/notification (service below) owns the ticket e-mail; inprocess = the rollback
-      API_GRPC_ADDR: ":9023" # commerce gRPC (OrderQueryService ← notification): internal network only, never published
+      API_GRPC_ADDR: ":9023" # commerce gRPC (OrderQueryService ← notification) + identity's ProfileService until Task 8: internal network only, never published
+      CUSTOMER_SOURCE: ${CUSTOMER_SOURCE:-projection} # the buy path reads commerce.customer_proj (gRPC fallback to identity); table = the rollback
       WR_JWKS_URL: http://queue-http:3000/wr/v1/.well-known/jwks.json
       API_TASK_COUNT: "1"
       OTP_MODE: log

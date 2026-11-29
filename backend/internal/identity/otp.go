@@ -255,6 +255,7 @@ type Customer struct {
 	blocked       bool
 	createdAt     time.Time
 	status        string
+	version       int64 // customer.state_version: the token's cv claim
 }
 
 // VerifyOtp checks the code (constant time) and, when right, finds or creates the customer and opens a
@@ -378,24 +379,30 @@ func (m *Module) VerifyOtp(ctx context.Context, challengeID, code, ip, userAgent
 
 func (m *Module) result(c Customer, sid string, now time.Time) (LoginResult, error) {
 	at := c.createdAt.Unix()
-	tok, err := m.signer.Mint(AccessClaims{Sub: c.ID, Sid: sid, PhoneVerified: c.phoneVerified, Blocked: c.blocked, AccountCreatedAt: &at}, now, AccessTokenTTL)
+	tok, err := m.signer.Mint(AccessClaims{Sub: c.ID, Sid: sid, PhoneVerified: c.phoneVerified, Blocked: c.blocked, AccountCreatedAt: &at,
+		CustomerVersion: c.version}, now, AccessTokenTTL)
 	if err != nil {
 		return LoginResult{}, err
 	}
 	return LoginResult{AccessToken: tok, ExpiresIn: int64(AccessTokenTTL / time.Second), Customer: c}, nil
 }
 
-const customerCols = `id::text, email::text, phone, full_name, phone_verified_at IS NOT NULL, status, created_at`
+const customerCols = `id::text, email::text, phone, full_name, phone_verified_at IS NOT NULL, status, created_at, state_version`
 
 func scanCustomer(row pgx.Row, extra ...any) (Customer, error) {
 	var c Customer
-	err := row.Scan(append([]any{&c.ID, &c.Email, &c.Phone, &c.FullName, &c.phoneVerified, &c.status, &c.createdAt}, extra...)...)
+	err := row.Scan(append([]any{&c.ID, &c.Email, &c.Phone, &c.FullName, &c.phoneVerified, &c.status, &c.createdAt, &c.version}, extra...)...)
 	c.blocked = c.status == "locked"
 	return c, err
 }
 
 // upsertCustomer finds the customer by the verified destination or creates it (UUIDv7), marking the
-// destination verified. isNew is true when the row was inserted.
+// destination verified. isNew is true when the row was inserted. A new customer, or one whose phone is
+// verified only now, changed its state: identity.customer.state goes out with it (EmitState, after the
+// upsert's row lock), and c.version is the new version. A login that changes nothing of the state (an
+// address verified before, or an e-mail verification: the ticket address stays COALESCE(contact_email,
+// email)) writes no event. Freeing an unverified address on another row (below) does not change that row's
+// ticket address either (it moves to its contact_email), so it emits nothing.
 func upsertCustomer(ctx context.Context, tx pgx.Tx, channel, dest string, now time.Time) (Customer, bool, error) {
 	id, err := uuid.NewV7()
 	if err != nil {
@@ -414,13 +421,19 @@ func upsertCustomer(ctx context.Context, tx pgx.Tx, channel, dest string, now ti
 			return Customer{}, false, fmt.Errorf("free unverified email: %w", err)
 		}
 	}
-	q := `INSERT INTO customer (id, ` + col + `, ` + verified + `, created_at, updated_at) VALUES ($1, $2, $3, $3, $3)
+	// state_version 0: EmitState makes a new customer's first state version 1
+	q := `INSERT INTO customer (id, ` + col + `, ` + verified + `, created_at, updated_at, state_version) VALUES ($1, $2, $3, $3, $3, 0)
 		ON CONFLICT (` + col + `) DO UPDATE SET ` + verified + ` = COALESCE(customer.` + verified + `, EXCLUDED.` + verified + `)
-		RETURNING ` + customerCols + `, (xmax = 0)`
-	var isNew bool
-	c, err := scanCustomer(tx.QueryRow(ctx, q, id, dest, now), &isNew)
+		RETURNING ` + customerCols + `, (xmax = 0), ` + verified + ` = $3`
+	var isNew, verifiedNow bool
+	c, err := scanCustomer(tx.QueryRow(ctx, q, id, dest, now), &isNew, &verifiedNow)
 	if err != nil {
 		return Customer{}, false, fmt.Errorf("upsert customer: %w", err)
+	}
+	if isNew || (channel == ChannelSMS && verifiedNow) {
+		if c.version, err = EmitState(ctx, tx, c.ID); err != nil {
+			return Customer{}, false, err
+		}
 	}
 	return c, isNew, nil
 }

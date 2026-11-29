@@ -65,6 +65,10 @@ type ServerOptions struct {
 	Orders OrderStatusReader
 	// Authz overrides grpcx.Allowlist (tests).
 	Authz map[string][]string
+	// Register adds more services to the same server: identity's ProfileService while identity runs in the
+	// api (identity.RegisterProfileService; Task 8 moves it to cmd/identity on its own port). The allowlist
+	// covers them (ProfileService ← commerce, catalog, notification, waiting-room).
+	Register []func(grpc.ServiceRegistrar)
 }
 
 // NewGRPCServer is the commerce gRPC server with its services registered (grpcx chain: deadline, caller,
@@ -83,5 +87,8 @@ func NewGRPCServer(o ServerOptions) (*grpc.Server, error) {
 	}
 	s := grpcx.NewServer(so)
 	commercev1.RegisterOrderQueryServiceServer(s, &OrderQueryServer{Orders: o.Orders})
+	for _, r := range o.Register {
+		r(s)
+	}
 	return s, nil
 }

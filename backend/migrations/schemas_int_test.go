@@ -243,7 +243,8 @@ func TestServiceRolesIsolated(t *testing.T) {
 	  WHERE n.nspname = 'public' AND c.relkind IN ('r','p','v','m')`).Scan(&legacyRels))
 	initSet := []string{"audit_log", "goose_db_version", "inbox", "job", "outbox", "periodic_lease"}
 	// tables of an extracted service, beside its init set (moved from public or new)
-	extracted := map[string][]string{"ticketing": {"order_snapshot", "order_state", "ticket"}, "notification": {"email_message"}}
+	extracted := map[string][]string{"ticketing": {"order_snapshot", "order_state", "ticket"}, "notification": {"email_message"},
+		"commerce": {"customer_proj"}} // customer_proj: new in 00021 (commerce's customer projection)
 	nExtracted := 0
 	for _, x := range extracted {
 		nExtracted += len(x)

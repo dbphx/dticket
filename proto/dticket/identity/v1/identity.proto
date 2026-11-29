@@ -1,0 +1,40 @@
+syntax = "proto3";
+
+package dticket.identity.v1;
+
+option go_package = "github.com/dticket/backend/gen/dticket/identity/v1;identityv1";
+
+// ProfileService answers buyer reads for other services (plan services-split "Proto packages"). Callers:
+// commerce (the customer_proj fallback of POST /v1/me/orders: a missing projection row, or one older than the
+// access token's cv claim), later catalog, notification and waiting-room. Deadline 300 ms, retried on
+// UNAVAILABLE (an idempotent read). Until identity leaves the monolith (Task 8) the api serves it on its own
+// gRPC port (API_GRPC_ADDR, :9023).
+service ProfileService {
+  // GetBuyerProfile is the buyer's current state, the same snapshot as identity.customer.state. An unknown
+  // customer (or a customer_id that is not a uuid) is NOT_FOUND (reason NOT_FOUND).
+  rpc GetBuyerProfile(GetBuyerProfileRequest) returns (GetBuyerProfileResponse);
+}
+
+message GetBuyerProfileRequest {
+  string customer_id = 1;
+}
+
+message GetBuyerProfileResponse {
+  BuyerProfile profile = 1;
+}
+
+// BuyerProfile is what commerce needs of a buyer: whether it may order, and the buyer snapshot of the order
+// (02 §1.2 buyer_*). Empty strings are absent values (no name, no e-mail, no phone).
+message BuyerProfile {
+  string customer_id = 1;
+  // status is the customer_status value (active, locked, deletion_pending, deleted).
+  string status = 2;
+  bool phone_verified = 3;
+  string full_name = 4;
+  // email is the address the ticket e-mail goes to: the profile's contact e-mail, else the login e-mail.
+  string email = 5;
+  string phone = 6;
+  // version is customer.state_version: it grows with every write of the customer (the cv claim of the
+  // buyer's access tokens, the version of identity.customer.state).
+  int64 version = 7;
+}

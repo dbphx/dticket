@@ -94,6 +94,10 @@ type AccessClaims struct {
 	PhoneVerified    bool
 	Blocked          bool
 	AccountCreatedAt *int64 // unix seconds; nil = omitted (unknown)
+	// CustomerVersion is the claim cv: customer.state_version when the token was minted (0 = omitted, as in
+	// tokens minted before the claim existed; a reader takes an absent cv as 0). Commerce reads its customer
+	// projection only when that row is at least this version (orders.ProjectionSource).
+	CustomerVersion int64
 }
 
 // Mint signs an access token valid for ttl from now.
@@ -105,6 +109,9 @@ func (s *Signer) Mint(c AccessClaims, now time.Time, ttl time.Duration) (string,
 	}
 	if c.AccountCreatedAt != nil {
 		mc["account_created_at"] = *c.AccountCreatedAt
+	}
+	if c.CustomerVersion > 0 {
+		mc["cv"] = c.CustomerVersion
 	}
 	tk := jwt.NewWithClaims(jwt.SigningMethodEdDSA, mc)
 	tk.Header["kid"] = s.Kid

@@ -221,15 +221,18 @@ func (m *Module) SetPassword(ctx context.Context, customerID, plain string) erro
 	if err != nil {
 		return err
 	}
-	tag, err := m.pool.Exec(ctx, `UPDATE customer SET password_hash = $2, password_set_at = $3, updated_at = $3 WHERE id = $1`,
-		customerID, h, m.now())
-	if err != nil {
-		return fmt.Errorf("set password: %w", err)
-	}
-	if tag.RowsAffected() == 0 {
-		return errMeNotFound
-	}
-	return nil
+	return pgx.BeginFunc(ctx, m.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE customer SET password_hash = $2, password_set_at = $3, updated_at = $3 WHERE id = $1`,
+			customerID, h, m.now())
+		if err != nil {
+			return fmt.Errorf("set password: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return errMeNotFound
+		}
+		_, err = EmitState(ctx, tx, customerID)
+		return err
+	})
 }
 
 // errInvalidCredentials is the one answer to any failed password login: unknown username, malformed

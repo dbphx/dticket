@@ -14,6 +14,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/dticket/backend/internal/api"
@@ -69,10 +70,12 @@ func (m *Module) devToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.Sid = sid.String()
-	if err := m.devUpsertCustomer(r, customerID, c.PhoneVerified); err != nil {
+	cv, err := m.devUpsertCustomer(r, customerID, c.PhoneVerified)
+	if err != nil {
 		m.fail(w, r, err)
 		return
 	}
+	c.CustomerVersion = cv
 	tok, err := m.signer.Mint(c, m.now(), AccessTokenTTL)
 	if err != nil {
 		m.fail(w, r, err)
@@ -90,19 +93,31 @@ func DevPhone(customerID string) string {
 
 // devUpsertCustomer inserts the customer row of a dev token when it does not exist yet (ON CONFLICT (id)
 // DO NOTHING: an existing customer is never changed): phone DevPhone(id), verified now() only when the
-// token says phoneVerified. Orders read phone_verified_at from this row. A non-uuid id (or no database,
-// unit tests) writes nothing.
-func (m *Module) devUpsertCustomer(r *http.Request, customerID string, phoneVerified bool) error {
+// token says phoneVerified. Orders read phone_verified_at from this row. A new row emits its first
+// identity.customer.state (version 1) in the same transaction. It returns the customer's state version (the
+// token's cv claim). A non-uuid id (or no database, unit tests) writes nothing and returns 0.
+func (m *Module) devUpsertCustomer(r *http.Request, customerID string, phoneVerified bool) (int64, error) {
 	if m.pool == nil {
-		return nil
+		return 0, nil
 	}
 	if _, err := uuid.Parse(customerID); err != nil {
-		return nil
+		return 0, nil
 	}
-	_, err := m.pool.Exec(r.Context(), `INSERT INTO customer (id, phone, phone_verified_at, full_name)
-      VALUES ($1, $2, CASE WHEN $3::bool THEN now() END, 'Dev buyer')
+	var version int64
+	err := pgx.BeginFunc(r.Context(), m.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(r.Context(), `INSERT INTO customer (id, phone, phone_verified_at, full_name, state_version)
+      VALUES ($1, $2, CASE WHEN $3::bool THEN now() END, 'Dev buyer', 0)
       ON CONFLICT (id) DO NOTHING`, customerID, DevPhone(customerID), phoneVerified)
-	return err
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 1 {
+			version, err = EmitState(r.Context(), tx, customerID)
+			return err
+		}
+		return tx.QueryRow(r.Context(), `SELECT state_version FROM customer WHERE id = $1`, customerID).Scan(&version)
+	})
+	return version, err
 }
 
 // devOtpLast answers the last code issued to ?destination= (tests): {challengeId, code, expiresAt}.

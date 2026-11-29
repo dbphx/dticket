@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -103,6 +104,31 @@ type phoneVerifiedKey struct{}
 
 type sessionKey struct{}
 
+type customerVersionKey struct{}
+
+// CustomerVersionClaim is the access token's cv claim: the customer's state version when identity minted the
+// token (0 when absent: tokens minted before the claim existed, dev tokens without a customer row). Set by
+// BuyerAuth.Middleware. Commerce trusts its customer projection only at this version or above.
+func CustomerVersionClaim(ctx context.Context) int64 {
+	v, _ := ctx.Value(customerVersionKey{}).(int64)
+	return v
+}
+
+// claimVersion reads cv: a non-negative integer (a JSON number, float64 or json.Number); anything else is 0.
+func claimVersion(v any) int64 {
+	switch x := v.(type) {
+	case float64:
+		if x >= 1 && x <= 1<<53 && x == float64(int64(x)) {
+			return int64(x)
+		}
+	case json.Number:
+		if n, err := x.Int64(); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
 // SessionID is the access token's sid claim (the buyer session it was minted for; "" when absent), set by
 // BuyerAuth.Middleware. Identity uses it to keep the current session on a password change.
 func SessionID(ctx context.Context) string {
@@ -158,6 +184,7 @@ func (a *BuyerAuth) Middleware(next http.Handler) http.Handler {
 		sid, _ := claims["sid"].(string)
 		ctx := context.WithValue(context.WithValue(r.Context(), customerKey{}, sub), phoneVerifiedKey{}, pv)
 		ctx = context.WithValue(ctx, sessionKey{}, sid)
+		ctx = context.WithValue(ctx, customerVersionKey{}, claimVersion(claims["cv"]))
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }

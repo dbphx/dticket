@@ -412,7 +412,10 @@ type FlagView struct {
 	Blocked       bool           `json:"blocked"`
 }
 
-const flagCols = `f.id::text, f.customer_id::text, c.full_name, c.email::text, c.status::text, f.show_id::text, f.order_id::text,
+// flagCols read the customer's display fields from commerce's customer projection (customer_proj c, LEFT
+// JOINed: a customer the projection has not seen yet shows without name / e-mail and status ""). Its email
+// is the ticket address (contact e-mail, else the login e-mail).
+const flagCols = `f.id::text, f.customer_id::text, c.full_name, c.email, COALESCE(c.status, ''), f.show_id::text, f.order_id::text,
   f.rule, f.score, f.details, f.status, f.created_at, f.resolved_at, f.resolved_by::text,
   (SELECT coalesce(sum(g.score), 0)::int FROM risk_flag g WHERE g.customer_id = f.customer_id AND g.show_id = f.show_id
      AND g.status = 'OPEN' AND g.created_at > now() - interval '24 hours')`
@@ -447,7 +450,7 @@ func (s *Service) List(ctx context.Context, showID, status string) ([]FlagView, 
 	if len(conds) > 0 {
 		where = "WHERE " + strings.Join(conds, " AND ")
 	}
-	rows, err := s.pool.Query(ctx, `SELECT `+flagCols+` FROM risk_flag f JOIN customer c ON c.id = f.customer_id `+where+
+	rows, err := s.pool.Query(ctx, `SELECT `+flagCols+` FROM risk_flag f LEFT JOIN commerce.customer_proj c ON c.customer_id = f.customer_id `+where+
 		fmt.Sprintf(` ORDER BY f.created_at DESC, f.id LIMIT %d`, MaxList), args...)
 	if err != nil {
 		return nil, err
@@ -465,7 +468,7 @@ func (s *Service) List(ctx context.Context, showID, status string) ([]FlagView, 
 }
 
 func (s *Service) get(ctx context.Context, q wrpg.Querier, id string) (FlagView, error) {
-	v, err := s.scanFlag(q.QueryRow(ctx, `SELECT `+flagCols+` FROM risk_flag f JOIN customer c ON c.id = f.customer_id WHERE f.id = $1`, id))
+	v, err := s.scanFlag(q.QueryRow(ctx, `SELECT `+flagCols+` FROM risk_flag f LEFT JOIN commerce.customer_proj c ON c.customer_id = f.customer_id WHERE f.id = $1`, id))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return v, ErrNotFound
 	}
@@ -551,5 +554,8 @@ func (s *Service) Action(ctx context.Context, id, staffID, reason string) (FlagV
 		}
 	}
 	s.log.Warn("customer blocked from a risk flag", "customerId", cid, "flagId", id, "staffId", staffID)
-	return s.get(ctx, s.pool, id)
+	v, err := s.get(ctx, s.pool, id)
+	// the block is committed; the projection learns it from its state event within the relay lag
+	v.CustomerState = "locked"
+	return v, err
 }

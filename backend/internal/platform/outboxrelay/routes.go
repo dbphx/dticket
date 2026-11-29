@@ -12,6 +12,7 @@ const (
 	TopicPayment      = "dticket.commerce.payment.v1"
 	TopicCatalogEvent = "dticket.catalog.event.v1"
 	TopicTicket       = "dticket.ticketing.ticket.v1"
+	TopicCustomer     = "dticket.identity.customer-state.v1"
 )
 
 // TicketingRoutes routes the outbox of the ticketing schema (the ticketing service, or the monolith with
@@ -20,7 +21,8 @@ var TicketingRoutes = map[string]string{
 	"tickets.issued": TopicTicket,
 }
 
-// CommerceCatalogRoutes routes every outbox type the monolith (commerce + catalog) writes. "" = dropped:
+// CommerceCatalogRoutes routes every outbox type the monolith (commerce + catalog, and identity until it is
+// extracted in Task 8: identity.customer.state) writes. "" = dropped:
 // marked published with topic NULL, never sent (hold / sold bookkeeping, and catalog.show.rescheduled,
 // which the topic table does not carry). A type missing here is not published and stays pending (and
 // counted in dticket_outbox_pending), so a new event type cannot be lost by forgetting its route.
@@ -44,6 +46,8 @@ var CommerceCatalogRoutes = map[string]string{
 	"catalog.event.sale_stopped": TopicCatalogEvent,
 	"catalog.event.sale_resumed": TopicCatalogEvent,
 	"catalog.show.rescheduled":   "",
+
+	"identity.customer.state": TopicCustomer,
 
 	"inventory.hold.created":    "",
 	"inventory.hold.released":   "",

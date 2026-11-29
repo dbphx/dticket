@@ -27,7 +27,7 @@ type CustomerState struct {
 	state      protoimpl.MessageState `protogen:"open.v1"`
 	CustomerId string                 `protobuf:"bytes,1,opt,name=customer_id,json=customerId,proto3" json:"customer_id,omitempty"`
 	Version    int64                  `protobuf:"varint,2,opt,name=version,proto3" json:"version,omitempty"`
-	// status is the customer_status (ACTIVE, LOCKED, …).
+	// status is the customer_status value (active, locked, deletion_pending, deleted).
 	Status        string `protobuf:"bytes,3,opt,name=status,proto3" json:"status,omitempty"`
 	PhoneVerified bool   `protobuf:"varint,4,opt,name=phone_verified,json=phoneVerified,proto3" json:"phone_verified,omitempty"`
 	FullName      string `protobuf:"bytes,5,opt,name=full_name,json=fullName,proto3" json:"full_name,omitempty"`

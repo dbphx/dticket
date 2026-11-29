@@ -28,6 +28,7 @@ import (
 	"google.golang.org/grpc"
 
 	eventsv1 "github.com/dticket/backend/gen/dticket/events/v1"
+	identityv1 "github.com/dticket/backend/gen/dticket/identity/v1"
 
 	"github.com/dticket/backend/internal/api"
 	"github.com/dticket/backend/internal/catalog"
@@ -43,6 +44,7 @@ import (
 	"github.com/dticket/backend/internal/orders"
 	"github.com/dticket/backend/internal/payments"
 	"github.com/dticket/backend/internal/platform"
+	"github.com/dticket/backend/internal/platform/grpcx"
 	platformhealth "github.com/dticket/backend/internal/platform/health"
 	"github.com/dticket/backend/internal/platform/kafkax"
 	"github.com/dticket/backend/internal/platform/outboxrelay"
@@ -344,6 +346,34 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	}
 	log.Info("checkout anti-bot", "turnstile", cfg.CheckoutTurnstile, "verifier", cfg.TurnstileMode, "riskBlockScore", cfg.RiskBlockScore)
 
+	// the gRPC listener first: the buy path's identity client (CUSTOMER_SOURCE=projection, fallback) dials this
+	// process's own server while identity runs in the api (IDENTITY_GRPC_ADDR unset)
+	grpcAddr := cfg.GRPCAddr
+	if ln != nil {
+		grpcAddr = "127.0.0.1:0"
+	}
+	gln, err := net.Listen("tcp", grpcAddr)
+	if err != nil {
+		return fmt.Errorf("grpc listener: %w", err)
+	}
+	defer func() { _ = gln.Close() }()
+	customers, closeCustomers, err := customerSource(cfg, pool, gln.Addr(), log)
+	if err != nil {
+		return err
+	}
+	defer closeCustomers()
+	// identity.customer.state → commerce.customer_proj (group commerce.customer-projection, blocking), in
+	// either CUSTOMER_SOURCE mode, so that a flip back to projection finds it current
+	proj, err := kafkax.NewConsumer((&orders.CustomerProjection{Pool: wpool, Log: log}).Config(cfg.KafkaBrokers))
+	if err != nil {
+		return fmt.Errorf("customer projection consumer: %w", err)
+	}
+	cpctx, stopProj := context.WithCancel(context.WithoutCancel(ctx))
+	projDone := make(chan struct{})
+	go func() { _ = proj.Run(cpctx); close(projDone) }()
+	defer func() { stopProj(); <-projDone }()
+	log.Info("customer source", "mode", cfg.CustomerSource, "identity_grpc", identityTarget(cfg, gln.Addr()))
+
 	paySvc := payments.NewService(pool, log, providers...)
 	paySvc.Risk = riskSvc
 	paySvc.TicketsInProcess = ticketsInProcess
@@ -356,7 +386,7 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	}
 	h := api.NewServer(api.Deps{Pool: pool, Redis: rdb, Log: log, Identity: id,
 		Catalog:  catalog.New(catalog.NewRepo(pool).WithMediaBase(cfg.MediaPublicBaseURL), log),
-		Orders:   orders.New(orderSvc, auth, g).WithHealth(health).WithAntiBot(antiBot),
+		Orders:   orders.New(orderSvc, auth, g).WithHealth(health).WithAntiBot(antiBot).WithCustomerSource(customers),
 		Payments: payments.New(paySvc, auth).WithClientIP(tp.RequestIP).WithRateLimit(limiter),
 		// staff event management; mock staff auth (X-Dev-Staff) only in dev (LoadConfig), real = 401 until spec 04
 		Admin:        admin,
@@ -380,23 +410,17 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	go func() { _ = ihs.Serve(iln) }()
 	defer func() { _ = ihs.Close() }()
 	log.Info("api internal listening", "addr", iln.Addr().String())
-	// commerce gRPC (plan services-split, dticket.commerce.v1): OrderQueryService ← notification. Internal
-	// only (never published, never routed by the gateway); plaintext with the header identity in dev, mTLS
-	// outside. Its grpc.health.v1 follows the same readiness.
+	// commerce gRPC (plan services-split, dticket.commerce.v1): OrderQueryService ← notification; and, while
+	// identity runs in the api (Task 8 moves it to cmd/identity), identity's ProfileService ← commerce, ….
+	// Internal only (never published, never routed by the gateway); plaintext with the header identity in
+	// dev, mTLS outside. Its grpc.health.v1 follows the same readiness.
 	gs, err := commerce.NewGRPCServer(commerce.ServerOptions{Log: log, Dev: cfg.DevEnv, TLS: cfg.GRPCTLS,
-		Orders: commerce.PGOrders{Pool: pool}})
+		Orders:   commerce.PGOrders{Pool: pool},
+		Register: []func(grpc.ServiceRegistrar){func(s grpc.ServiceRegistrar) { identity.RegisterProfileService(s, pool) }}})
 	if err != nil {
 		return fmt.Errorf("grpc server: %w", err)
 	}
 	ready.GRPC(gs)
-	grpcAddr := cfg.GRPCAddr
-	if ln != nil {
-		grpcAddr = "127.0.0.1:0"
-	}
-	gln, err := net.Listen("tcp", grpcAddr)
-	if err != nil {
-		return fmt.Errorf("grpc listener: %w", err)
-	}
 	go func() { _ = gs.Serve(gln) }()
 	defer stopGRPC(gs, 5*time.Second)
 	log.Info("api grpc listening", "addr", gln.Addr().String())
@@ -434,6 +458,44 @@ func stopGRPC(s *grpc.Server, d time.Duration) {
 		s.Stop()
 		<-done
 	}
+}
+
+// identityTarget is identity's gRPC address: IDENTITY_GRPC_ADDR, else this process's own gRPC listener
+// (ProfileService registered on it while identity runs in the api), dialled on loopback.
+func identityTarget(cfg api.Config, own net.Addr) string {
+	if cfg.IdentityGRPCAddr != "" {
+		return cfg.IdentityGRPCAddr
+	}
+	_, port, _ := net.SplitHostPort(own.String())
+	return net.JoinHostPort("127.0.0.1", port)
+}
+
+// customerSource is the buy path's customer read (CUSTOMER_SOURCE): the projection with identity's
+// ProfileService as its miss / stale fallback (caller commerce, ProfileTimeout, retried on UNAVAILABLE inside
+// it), or the identity table (rollback). The commerce side talks to identity only through this client.
+func customerSource(cfg api.Config, pool *pgxpool.Pool, own net.Addr, log *slog.Logger) (orders.CustomerSource, func(), error) {
+	if cfg.CustomerSource == "table" {
+		return orders.TableSource{Pool: pool}, func() {}, nil
+	}
+	o := grpcx.ClientOptions{Caller: "commerce", RetryReads: grpcx.ReadMethods(identityv1.ProfileService_ServiceDesc)}
+	if cfg.GRPCTLS.Set() {
+		// the api's own server presents the commerce certificate until identity has its own (Task 8)
+		name := "commerce"
+		if cfg.IdentityGRPCAddr != "" {
+			name = "identity"
+		}
+		tc, err := grpcx.ClientTLS(cfg.GRPCTLS, name)
+		if err != nil {
+			return nil, nil, err
+		}
+		o.TLS = tc
+	}
+	cc, err := grpcx.Dial(context.Background(), identityTarget(cfg, own), o)
+	if err != nil {
+		return nil, nil, fmt.Errorf("identity grpc: %w", err)
+	}
+	src := &orders.ProjectionSource{Pool: pool, Profiles: identityv1.NewProfileServiceClient(cc), Log: log}
+	return src, func() { _ = cc.Close() }, nil
 }
 
 // emailRoutes is the api's /v1/admin/emails*. inprocess (the rollback): the real routes on npool (search_path

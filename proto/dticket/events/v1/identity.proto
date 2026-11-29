@@ -9,7 +9,7 @@ option go_package = "github.com/dticket/backend/gen/dticket/events/v1;eventsv1";
 message CustomerState {
   string customer_id = 1;
   int64 version = 2;
-  // status is the customer_status (ACTIVE, LOCKED, …).
+  // status is the customer_status value (active, locked, deletion_pending, deleted).
   string status = 3;
   bool phone_verified = 4;
   string full_name = 5;

@@ -16,7 +16,6 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/dticket/backend/internal/api"
@@ -62,6 +61,8 @@ type Module struct {
 	guard  *guard.Guard
 	health *apihealth.Recorder
 	ab     AntiBot
+	// customers answers the authoritative customer check (TableSource unless WithCustomerSource)
+	customers CustomerSource
 }
 
 var _ api.Module = (*Module)(nil)
@@ -72,7 +73,18 @@ func New(svc *Service, auth *api.BuyerAuth, g *guard.Guard) *Module {
 	if svc == nil || auth == nil || g == nil {
 		panic("orders.New: service, buyer auth and guard are required")
 	}
-	return &Module{svc: svc, auth: auth, guard: g, ab: AntiBot{Turnstile: TurnstileOff, ClientIP: socketIP}}
+	return &Module{svc: svc, auth: auth, guard: g, ab: AntiBot{Turnstile: TurnstileOff, ClientIP: socketIP},
+		customers: TableSource{Pool: svc.pool}}
+}
+
+// WithCustomerSource sets where the create route reads its buyer (CUSTOMER_SOURCE: TableSource, the default,
+// or a ProjectionSource). nil panics: the check is never skipped.
+func (m *Module) WithCustomerSource(src CustomerSource) *Module {
+	if src == nil {
+		panic("orders.WithCustomerSource: nil source")
+	}
+	m.customers = src
+	return m
 }
 
 // WithHealth records the create route's outcomes and latency for the brake (spec 06 §6.4, apihealth).
@@ -114,11 +126,6 @@ func (m *Module) Mount(r chi.Router) {
 
 type buyerKey struct{}
 
-// buyer is the customer snapshot taken at order time (02 §1.2 buyer_*).
-type buyer struct {
-	Name, Email, Phone *string
-}
-
 func phoneNotVerified(w http.ResponseWriter) {
 	api.RenderError(w, http.StatusForbidden, "PHONE_NOT_VERIFIED", "A verified phone number is required to order.", nil)
 }
@@ -134,25 +141,20 @@ func phoneClaim(next http.Handler) http.Handler {
 	})
 }
 
-// phoneVerified answers 403 PHONE_NOT_VERIFIED unless customer.phone_verified_at is set (02 §3.1 D11: no
-// guest checkout); it keeps the buyer snapshot for the handler.
+// phoneVerified answers 403 PHONE_NOT_VERIFIED unless the customer's phone is verified (02 §3.1 D11: no
+// guest checkout); it keeps the buyer snapshot for the handler. The customer comes from m.customers (the
+// commerce projection, or identity on its miss / stale fallback); an unknown answer is 503, never a guess.
 func (m *Module) phoneVerified(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		cid := api.CustomerID(r.Context())
-		var b buyer
-		verified := false
-		status := ""
-		if _, perr := uuid.Parse(cid); perr == nil {
-			err := m.svc.pool.QueryRow(r.Context(), `SELECT status, phone_verified_at IS NOT NULL, full_name, COALESCE(contact_email, email)::text, phone
-              FROM customer WHERE id = $1`, cid).Scan(&status, &verified, &b.Name, &b.Email, &b.Phone)
-			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-				m.svc.log.Warn("orders: customer lookup failed", "err", err.Error())
-				w.Header().Set("Retry-After", "1")
-				api.RenderError(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "Temporarily unavailable, try again shortly.", nil)
-				return
-			}
+		b, st, err := m.customers.Get(r.Context(), api.CustomerID(r.Context()), api.CustomerVersionClaim(r.Context()))
+		if err != nil {
+			m.svc.log.Warn("orders: customer lookup failed", "err", err.Error())
+			w.Header().Set("Retry-After", "1")
+			api.RenderError(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "Temporarily unavailable, try again shortly.", nil)
+			return
 		}
-		// the row is the authority: a block shows here even while BuyerAuth's blocklist (1 s cache, Redis
+		status, verified := st.Status, st.PhoneVerified
+		// the customer is the authority: a block shows here even while BuyerAuth's blocklist (1 s cache, Redis
 		// marker) has not caught up or lost the marker
 		if status == "locked" {
 			api.RenderError(w, http.StatusForbidden, "ACCOUNT_BLOCKED", "This account is blocked.", nil)

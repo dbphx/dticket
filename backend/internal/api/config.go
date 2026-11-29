@@ -44,6 +44,13 @@ type Config struct {
 	// SAN); in dev it is plaintext and the caller is the x-dticket-caller header.
 	GRPCAddr string
 	GRPCTLS  grpcx.TLSFiles // GRPC_TLS_CERT, GRPC_TLS_KEY, GRPC_TLS_CA
+	// CustomerSource is CUSTOMER_SOURCE: "projection" (default: POST /v1/me/orders reads its buyer from
+	// commerce.customer_proj, with ProfileService.GetBuyerProfile on a miss or a row older than the token's
+	// cv) or "table" (the rollback: identity's customer row, read directly while it shares the database).
+	CustomerSource string
+	// IdentityGRPCAddr is IDENTITY_GRPC_ADDR: identity's gRPC (ProfileService). Empty (default, while
+	// identity runs in the api) = this api's own gRPC server, which registers ProfileService.
+	IdentityGRPCAddr string
 
 	WrJwksURL    string // WR_JWKS_URL (admission tokens), default http://localhost:$QUEUE_HTTP_PORT/wr/v1/.well-known/jwks.json
 	ApiTaskCount int    // API_TASK_COUNT, api tasks sharing holdRate when Redis is down
@@ -226,6 +233,18 @@ func LoadConfig(env map[string]string) (Config, error) {
 		return Config{}, fmt.Errorf("API_GRPC_ADDR: %q is not host:port or :port", c.GRPCAddr)
 	} else if _, ip, _ := net.SplitHostPort(c.InternalAddr); p == strconv.Itoa(c.Port) || p == ip {
 		return Config{}, fmt.Errorf("API_GRPC_ADDR: %q uses API_PORT or API_INTERNAL_ADDR's port", c.GRPCAddr)
+	}
+	switch c.CustomerSource = get("CUSTOMER_SOURCE"); c.CustomerSource {
+	case "":
+		c.CustomerSource = "projection"
+	case "projection", "table":
+	default:
+		return Config{}, fmt.Errorf("CUSTOMER_SOURCE: %q is not projection or table", c.CustomerSource)
+	}
+	if c.IdentityGRPCAddr = get("IDENTITY_GRPC_ADDR"); c.IdentityGRPCAddr != "" {
+		if _, p, err := net.SplitHostPort(c.IdentityGRPCAddr); err != nil || p == "" {
+			return Config{}, fmt.Errorf("IDENTITY_GRPC_ADDR: %q is not host:port", c.IdentityGRPCAddr)
+		}
 	}
 	c.GRPCTLS = grpcx.TLSFiles{Cert: get("GRPC_TLS_CERT"), Key: get("GRPC_TLS_KEY"), CA: get("GRPC_TLS_CA")}
 	if err := c.GRPCTLS.Validate(); err != nil {
