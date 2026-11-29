@@ -29,6 +29,8 @@ type GateLive struct {
 	ActiveAdmissions int64 `json:"activeAdmissions"`
 	Carried          int64 `json:"carried"`
 	MaxActive        int64 `json:"maxActive"`
+	// Unavailable: Redis could not be read; the numbers are zeros, the switch (PG) still works.
+	Unavailable bool `json:"unavailable,omitempty"`
 }
 
 // GateState is GET …/events/{id}.
@@ -77,16 +79,21 @@ func (s *Service) Gate(ctx context.Context, id string) (GateState, error) {
 	out := GateState{On: true, Session: &sess}
 	// the numbers are this session's only: a Redis cfg of another (the previous, ended) session or none
 	// yet (SCHEDULED before the controller's first tick) answers zeros.
+	// a Redis outage must not hide the switch: OFF only writes PG, so staff can still turn the gate off
 	cfg, err := s.storeFor(row.QueueID).ReadCfg(ctx)
 	if err != nil {
-		return GateState{}, err
+		s.log.Warn("gate: live numbers unreadable", "eventId", ev, "sessionId", row.ID, "err", err.Error())
+		out.Live.Unavailable = true
+		return out, nil
 	}
 	if cfg == nil || cfg.SessionID != row.ID {
 		return out, nil
 	}
 	live, err := s.Live(ctx, row.ID)
 	if err != nil {
-		return GateState{}, err
+		s.log.Warn("gate: live numbers unreadable", "eventId", ev, "sessionId", row.ID, "err", err.Error())
+		out.Live.Unavailable = true
+		return out, nil
 	}
 	if ls, ok := live.(LiveStats); ok {
 		out.Live = GateLive{Waiting: ls.Waiting, ActiveAdmissions: ls.ActiveAdmissions, Carried: ls.Carried, MaxActive: ls.MaxActive}

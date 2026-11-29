@@ -151,3 +151,59 @@ describe('a live gate', () => {
       .toBe('Vé loại VIP mở bán trước giờ mở hàng chờ — khách chỉ mua được sau khi hàng chờ mở.');
   });
 });
+
+describe('fix round 1', () => {
+  it('a slow GET is never overlapped: the next round starts 3 s after its answer', async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let n = 0;
+    const m = mount(ON(), async () => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      const k = ++n;
+      await new Promise((r) => setTimeout(r, 10_000)); // slower than the 3 s period
+      inFlight--;
+      return ON({ waiting: k, activeAdmissions: 0, carried: 0, maxActive: 50 });
+    });
+    await vi.advanceTimersByTimeAsync(3_000); // round 1 starts
+    await vi.advanceTimersByTimeAsync(9_000); // still waiting: no second GET yet
+    expect(m.calls.filter((c) => c.startsWith('GET'))).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1_000); // answer 1 lands
+    expect(document.querySelector('[data-live="waiting"]')!.textContent).toContain('Đang chờ: 1');
+    await vi.advanceTimersByTimeAsync(3_000 + 10_000);
+    expect(document.querySelector('[data-live="waiting"]')!.textContent).toContain('Đang chờ: 2');
+    expect(maxInFlight).toBe(1);
+  });
+
+  it('Redis unreadable: the switch is there, the numbers say they cannot be read; OFF still posts', async () => {
+    const m = mount(ON({ ...zero, unavailable: true }));
+    expect(sw().getAttribute('aria-checked')).toBe('true');
+    expect(document.querySelector('[data-live="unavailable"]')!.textContent).toBe('Không đọc được số liệu trực tiếp.');
+    expect(document.querySelector('[data-live="buying"]')).toBeNull();
+    sw().click();
+    warn()!.querySelector<HTMLButtonElement>('[data-warn-go]')!.click();
+    await flush();
+    expect(posts(m.calls)).toEqual([`POST /admin/v1/waiting-room/events/${EV}/off`]);
+  });
+
+  it('a tab that never reaches the page stops polling after a few rounds', async () => {
+    const calls: string[] = [];
+    const t = waitingRoomTab({ call: async (mm: string, p: string) => { calls.push(`${mm} ${p}`); return ON(); } } as unknown as AdminApi,
+      { id: EV }, { gate: ON(), error: null }, { ok: () => {}, err: () => {}, reload: () => {} });
+    stops.push(t.stop);
+    await vi.advanceTimersByTimeAsync(3_000 * 3);
+    expect(vi.getTimerCount()).toBe(0);
+    document.body.replaceChildren(t.el); // too late: nothing polls any more
+    await vi.advanceTimersByTimeAsync(9_000);
+    expect(calls).toEqual([]);
+  });
+
+  it('GATE_SWITCHING: the page reloads instead of offering the stale switch again', async () => {
+    const m = mount(OFF, () => { throw new ApiError(409, 'CONFLICT', { reason: 'GATE_SWITCHING' }); });
+    sw().click();
+    warn()!.querySelector<HTMLButtonElement>('[data-warn-go]')!.click();
+    await flush();
+    expect(m.msgs.reloads).toBe(1);
+    expect(sw().disabled).toBe(true);
+  });
+});

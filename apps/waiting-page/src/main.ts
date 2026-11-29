@@ -11,7 +11,7 @@ import {
 import type { StatusJson } from './types.js';
 import { TokenKeeper, refreshAccessToken } from './token-keeper.js';
 import { Ui } from './ui.js';
-import { GATE_OFF_NOTICE_MS, switchedOff, view } from './view.js';
+import { GATE_OFF_NOTICE_MS, GateOffWatch, view } from './view.js';
 
 /** The web login page on this origin (apps/web /login?next=); it stores the token under ACCESS_KEY. */
 const LOGIN_URL: string = import.meta.env.VITE_LOGIN_URL || '/login';
@@ -104,7 +104,7 @@ let full: { maxActive: number | null } | null = null;
 let queueEpoch = 0;
 let queueKnown = false;
 /** This page has seen its queue live (not OFF): an OFF from now on means the waiting room was switched off. */
-let sawQueue = false;
+const gateWatch = new GateOffWatch();
 let offTimer: ReturnType<typeof setTimeout> | undefined;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -262,6 +262,8 @@ function enterQueue(channel: BroadcastChannel): void {
     return;
   }
   queueEpoch++;
+  gateWatch.reset(); // another queue: its OFF is not this one switched off
+  if (offTimer) { clearTimeout(offTimer); offTimer = undefined; }
   bootstrapped = false;
   autoJoinTried = false;
   leftByUser = false;
@@ -303,10 +305,9 @@ function render(): void {
   const ticket = client.ticket();
   const base = view(status, ticket, clock, { strings, pollFailed });
   // called, but every checkout place is taken: say so instead of "taking you to checkout"
-  const vm = switchedOff(base.kind === 'CALLED' && full
+  const vm = gateWatch.see(base.kind === 'CALLED' && full
     ? { ...base, headline: strings.calledFull, detail: strings.calledFullDetail(full.maxActive) }
-    : base, sawQueue, strings);
-  if (status && vm.kind !== 'OFF') sawQueue = true;
+    : base, !!status, strings);
   const turn = vm.kind === 'CALLED' || vm.kind === 'ADMITTED';
   ui.render(vm, {
     error, notice: vm.kind === 'JOIN' || vm.kind === 'PREQUEUE' ? notice : null, seq: ticket?.seq ?? null,
@@ -316,7 +317,7 @@ function render(): void {
   if (!status || navigating) return;
 
   if (vm.kind === 'OFF') {
-    if (!sawQueue) return go(ret); // Review#4: straight back, no login needed
+    if (!gateWatch.sawQueue) return go(ret); // Review#4: straight back, no login needed
     // switched off while waiting: "Phòng chờ đã tắt — bạn có thể mua ngay." for a moment, then the checkout
     offTimer ??= setTimeout(() => go(ret), GATE_OFF_NOTICE_MS);
     return;

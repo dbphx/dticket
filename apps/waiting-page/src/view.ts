@@ -77,6 +77,21 @@ export function switchedOff(vm: ViewModel, sawQueue: boolean, t: Strings = VI): 
   return vm.kind === 'OFF' && sawQueue ? { ...vm, headline: t.gateOff } : vm;
 }
 
+/**
+ * Whether this page has seen its current queue live. `see()` rewrites an OFF after that into the switched-off
+ * notice; `reset()` forgets it when the page moves to another queue (a new queue's OFF is not a switch-off).
+ */
+export class GateOffWatch {
+  private saw = false;
+  get sawQueue(): boolean { return this.saw; }
+  see(vm: ViewModel, hasStatus: boolean, t: Strings = VI): ViewModel {
+    const out = switchedOff(vm, this.saw, t);
+    if (hasStatus && vm.kind !== 'OFF') this.saw = true;
+    return out;
+  }
+  reset(): void { this.saw = false; }
+}
+
 export function view(s: StatusJson | null, ticket: TicketView | null, clock: ServerClock, opts: ViewOpts = {}): ViewModel {
   const t = opts.strings ?? VI;
   const base: ViewModel = {

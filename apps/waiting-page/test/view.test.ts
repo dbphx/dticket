@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { ServerClock } from '../src/clock.js';
 import { EN, VI } from '../src/i18n.js';
 import type { StatusJson, TicketView } from '../src/types.js';
-import { GATE_OFF_NOTICE_MS, etaText, switchedOff, view } from '../src/view.js';
+import { GATE_OFF_NOTICE_MS, GateOffWatch, etaText, switchedOff, view } from '../src/view.js';
 
 const NOW = Date.parse('2026-12-01T10:12:31.000+07:00');
 
@@ -183,5 +183,26 @@ describe('switchedOff() — the event\'s waiting room switched off while waiting
     expect(switchedOff(off(), false).headline).toBe('Phòng chờ đang tắt.');
     const live = view(status({ qid: ev, state: 'ACTIVE' }), null, clockAt(NOW));
     expect(switchedOff(live, true)).toEqual(live);
+  });
+});
+
+describe('GateOffWatch — a queue switch forgets what the page saw (GO-API-75 fix round 1)', () => {
+  const ev = '0b8f1c2e-6a3d-4f5e-9c7b-1a2b3c4d5e6f';
+  const off = () => view(status({ qid: ev, state: 'OFF', opensAt: null }), null, clockAt(NOW));
+  const live = () => view(status({ qid: ev, state: 'ACTIVE' }), null, clockAt(NOW));
+  it('OFF after the queue was seen live is the switched-off notice; not before; not after reset()', () => {
+    const w = new GateOffWatch();
+    expect(w.see(off(), true).headline).toBe('Phòng chờ đang tắt.');
+    w.see(live(), true);
+    expect(w.sawQueue).toBe(true);
+    expect(w.see(off(), true).headline).toBe('Phòng chờ đã tắt — bạn có thể mua ngay.');
+    w.reset();
+    expect(w.sawQueue).toBe(false);
+    expect(w.see(off(), true).headline).toBe('Phòng chờ đang tắt.');
+  });
+  it('no status yet (reconnecting) does not count as seen', () => {
+    const w = new GateOffWatch();
+    w.see(view(null, null, clockAt(NOW)), false);
+    expect(w.sawQueue).toBe(false);
   });
 });

@@ -11,6 +11,9 @@ export const WR_BASE = '/admin/v1/waiting-room/sessions';
 export const WR_GATE = '/admin/v1/waiting-room/events';
 /** The live numbers are re-read this often while the tab is on screen. */
 export const LIVE_POLL_MS = 3_000;
+/** Rounds the poll waits for the tab to reach the page before it gives up. */
+export const DETACHED_ROUNDS = 3;
+export const LIVE_UNAVAILABLE = 'Không đọc được số liệu trực tiếp.';
 
 export interface WrSession {
   id: string; epoch: number; state: string; prequeueAt: string; opensAt: string; closesAt: string | null;
@@ -19,7 +22,11 @@ export interface WrSession {
 }
 
 /** The gate's numbers: zeros while nothing runs in the queue yet. */
-export interface GateLive { waiting: number; activeAdmissions: number; carried: number; maxActive: number }
+export interface GateLive {
+  waiting: number; activeAdmissions: number; carried: number; maxActive: number;
+  /** Redis could not be read: zeros, but the switch (PG) still works. */
+  unavailable?: boolean;
+}
 
 /** GET …/events/{id}. */
 export interface GateState { on: boolean; session: WrSession | null; live: GateLive }
@@ -149,6 +156,7 @@ export interface WrHooks {
 
 /** The live numbers box (data-live="waiting|buying|split"). */
 export function liveBox(l: GateLive, s: WrSession): HTMLElement {
+  if (l.unavailable) return h('p', { class: 'flash flash-warn', 'data-live': 'unavailable' }, LIVE_UNAVAILABLE);
   const t = liveLines(l, s);
   return h('div', { class: 'tiles' },
     h('div', { class: 'tile', 'data-live': 'waiting' }, h('strong', {}, t.waiting),
@@ -172,8 +180,9 @@ function openLine(s: WrSession): string {
 export function waitingRoomTab(api: AdminApi, ev: { id: string; status?: string; shows?: { ticketTypes: SaleWindow[] }[] },
   data: WrViewData, hooks: WrHooks): { el: HTMLElement; stop: () => void } {
   const wrap = h('section', { 'aria-label': 'Phòng chờ' });
-  let timer: ReturnType<typeof setInterval> | undefined;
-  const stop = () => { if (timer) clearInterval(timer); timer = undefined; };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const stopFns: (() => void)[] = [];
+  const stop = () => { if (timer) clearTimeout(timer); timer = undefined; stopFns.forEach((f) => f()); };
   const intro = h('p', { class: 'muted small' },
     'Khi phòng chờ bật, khách mua vé sự kiện này xếp hàng: mỗi giây chỉ một số người được vào trang mua vé, và không quá một số người đang mua cùng lúc. ',
     'Khi tắt, khách vào thẳng trang mua vé.');
@@ -196,8 +205,10 @@ export function waitingRoomTab(api: AdminApi, ev: { id: string; status?: string;
       hooks.ok(on ? 'Đã tắt phòng chờ.' : 'Đã bật phòng chờ.');
       hooks.reload();
     } catch (e) {
-      sw.disabled = false;
       hooks.err(wrError(e));
+      // switched elsewhere meanwhile: this switch shows a stale state, read it again
+      if (e instanceof ApiError && e.details.reason === 'GATE_SWITCHING') hooks.reload();
+      else sw.disabled = false;
     }
   };
   wrap.append(intro, head);
@@ -211,21 +222,28 @@ export function waitingRoomTab(api: AdminApi, ev: { id: string; status?: string;
   wrap.append(h('section', { class: 'card', 'aria-label': 'Số liệu phòng chờ' }, h('h3', {}, 'Đang diễn ra'), box));
   wrap.append(settingsForm(api, s, hooks));
 
+  // one GET at a time: the next round is armed only after the answer, so a slow answer never lands on top of a
+  // newer one; it stops once the tab has left the page (or never reached it within DETACHED_ROUNDS rounds)
   let shown = false;
+  let detached = 0;
+  let stopped = false;
+  const arm = () => { if (!stopped) timer = setTimeout(() => void poll(), LIVE_POLL_MS); };
   const poll = async () => {
-    if (box.isConnected) shown = true;
-    else if (shown) { stop(); return; } // the page moved on
-    else return; // not on the page yet
-    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    timer = undefined;
+    if (box.isConnected) { shown = true; detached = 0; } else if (shown || ++detached >= DETACHED_ROUNDS) { stop(); return; } else { arm(); return; }
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') { arm(); return; }
     try {
       const g = await api.call<GateState>('GET', `${WR_GATE}/${encodeURIComponent(ev.id)}`);
+      if (stopped) return;
       if (!g.on || !g.session || g.session.id !== s.id) { stop(); hooks.reload(); return; } // switched elsewhere
       box.replaceChildren(liveBox(g.live, s));
     } catch {
       /* next round */
     }
+    arm();
   };
-  timer = setInterval(() => void poll(), LIVE_POLL_MS);
+  stopFns.push(() => { stopped = true; });
+  arm();
   return { el: wrap, stop };
 }
 

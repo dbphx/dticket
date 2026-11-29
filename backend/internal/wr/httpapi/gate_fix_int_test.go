@@ -184,4 +184,28 @@ func TestGateFollowUps(t *testing.T) {
 		require.EqualValues(t, 40, s["burst"])
 		require.EqualValues(t, 600, s["admissionTtlS"])
 	})
+
+	t.Run("Redis down: GET still answers the switch from PG (numbers unavailable) and OFF still works", func(t *testing.T) {
+		up := e.makeApp(t, nil)
+		ev := e.seedGateEvent(t, "ON_SALE", time.Now())
+		id := up.api("POST", gateBase+"/"+ev+"/on", nil).json(t)["id"].(string)
+		e.setState(t, id, "ACTIVE") // running: OFF wants the queue size from Redis
+		dead := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", DialTimeout: 200 * time.Millisecond, MaxRetries: -1})
+		t.Cleanup(func() { _ = dead.Close() })
+		a := e.makeApp(t, func(d *Deps) { d.Redis = dead })
+		r := a.api("GET", gateBase+"/"+ev, nil)
+		require.Equal(t, 200, r.code, string(r.body))
+		m := r.json(t)
+		require.Equal(t, true, m["on"])
+		require.Equal(t, id, m["session"].(map[string]any)["id"])
+		require.Equal(t, map[string]any{"waiting": float64(0), "activeAdmissions": float64(0), "carried": float64(0),
+			"maxActive": float64(0), "unavailable": true}, m["live"])
+		off := a.api("POST", gateBase+"/"+ev+"/off", nil)
+		require.Equal(t, 200, off.code, string(off.body))
+		require.Equal(t, "ENDED", off.json(t)["session"].(map[string]any)["state"])
+		require.Equal(t, 0, e.liveCount(t, ev))
+		var details string
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT details::text FROM audit_log WHERE action = 'WR_GATE_OFF' AND target = $1`, ev).Scan(&details))
+		require.Contains(t, details, `"unknown": true`)
+	})
 }
