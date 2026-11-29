@@ -263,7 +263,7 @@ func TestConsumerRetryThenDLQ(t *testing.T) {
 	require.Equal(t, "t.dlq", d.Headers[HeaderDLQTopic])
 	require.Equal(t, "0", d.Headers[HeaderDLQPartition])
 	require.Equal(t, "0", d.Headers[HeaderDLQOffset])
-	require.Equal(t, "boom", d.Headers[HeaderDLQError])
+	require.Equal(t, "*errors.errorString: boom", d.Headers[HeaderDLQError])
 	require.Equal(t, "e-bad", d.Headers[HeaderEventID], "original headers kept")
 	require.Eventually(t, func() bool { return committed(t, adm, g, "t.dlq", 0) == 2 }, 20*time.Second, 50*time.Millisecond,
 		"offset committed past the DLQ record")
@@ -366,9 +366,11 @@ func TestInboxDedupes(t *testing.T) {
 
 	tx, err := conn.Begin(ctx)
 	require.NoError(t, err)
-	_, err = Inbox(ctx, tx, "ticketing", "not-a-uuid")
-	require.Error(t, err)
-	_ = tx.Rollback(ctx)
+	for _, bad := range []string{"", "not-a-uuid"} {
+		_, err = Inbox(ctx, tx, "ticketing", bad)
+		require.ErrorIs(t, err, ErrPermanent, "a missing or malformed dt-event-id goes straight to the DLQ")
+	}
+	require.NoError(t, tx.Commit(ctx), "the check runs before any SQL: the transaction is intact")
 }
 
 func TestEnsureTopicsIdempotent(t *testing.T) {
@@ -463,4 +465,90 @@ func TestTraceHeadersInjected(t *testing.T) {
 			t.Fatal("record not handled")
 		}
 	}
+}
+
+// Two members, records flowing while members join and leave: every record is handled, and for every key a
+// record is handled for the first time only after all earlier records of its key (no commit over a gap,
+// per-key order). Redeliveries after a rebalance are allowed (at least once).
+func TestConsumerRebalanceKeepsOrderNoLoss(t *testing.T) {
+	brokers := testkit.StartKafka(t)
+	adm := admin(t, brokers)
+	const g, topic, keys, perKey = "g-rebal", "t.rebal", 24, 150
+	createTopic(t, adm, topic, 6)
+	createTopic(t, adm, DLQTopic(g), 1)
+	p := producer(t, brokers)
+
+	var mu sync.Mutex
+	maxSeen := map[string]int{}
+	var gaps []string
+	handled, dups := 0, 0
+	handle := func(_ context.Context, r Record) error {
+		time.Sleep(time.Millisecond)
+		v, err := strconv.Atoi(string(r.Value))
+		if err != nil {
+			return err
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		m, ok := maxSeen[r.Key]
+		if !ok {
+			m = -1
+		}
+		switch {
+		case v > m+1:
+			gaps = append(gaps, fmt.Sprintf("%s: %d after %d", r.Key, v, m))
+			maxSeen[r.Key] = v
+		case v == m+1:
+			maxSeen[r.Key] = v
+			handled++
+		default:
+			dups++
+		}
+		return nil
+	}
+	member := func() (stop func()) {
+		c, err := NewConsumer(ConsumerConfig{Brokers: []string{brokers}, Group: g, Topics: []string{topic}, DLQ: true,
+			Backoff: fast, Handle: handle})
+		require.NoError(t, err)
+		return run(t, c)
+	}
+
+	produced := make(chan struct{})
+	go func() {
+		defer close(produced)
+		for i := 0; i < perKey; i++ {
+			msgs := make([]Message, keys)
+			for k := range msgs {
+				msgs[k] = Message{Topic: topic, Key: fmt.Sprintf("k%02d", k), Value: []byte(strconv.Itoa(i))}
+			}
+			if err := p.PublishSync(context.Background(), msgs); err != nil {
+				t.Errorf("publish: %v", err)
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+
+	stopA := member()
+	time.Sleep(700 * time.Millisecond)
+	stopB := member() // joins mid-stream
+	time.Sleep(1200 * time.Millisecond)
+	stopB() // leaves mid-stream
+	time.Sleep(500 * time.Millisecond)
+	stopC := member()
+	time.Sleep(700 * time.Millisecond)
+	stopA() // the first member leaves, C takes everything
+	<-produced
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return handled+len(gaps) >= keys*perKey
+	}, 60*time.Second, 50*time.Millisecond, "every record handled")
+	stopC()
+	mu.Lock()
+	defer mu.Unlock()
+	require.Empty(t, gaps, "a record was handled before an earlier record of its key")
+	require.Equal(t, keys*perKey, handled)
+	t.Logf("handled %d, redelivered %d", handled, dups)
 }

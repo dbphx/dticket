@@ -3,6 +3,7 @@ package kafkax
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -13,7 +14,7 @@ import (
 func TestParseBrokers(t *testing.T) {
 	b, err := ParseBrokers("")
 	require.NoError(t, err)
-	require.Equal(t, []string{"localhost:19092"}, b)
+	require.Equal(t, []string{"127.0.0.1:19092"}, b)
 	b, err = ParseBrokers(" kafka:9092 ,, k2:9092")
 	require.NoError(t, err)
 	require.Equal(t, []string{"kafka:9092", "k2:9092"}, b)
@@ -26,13 +27,16 @@ func TestParseBrokers(t *testing.T) {
 func TestDLQHeadersRoundTrip(t *testing.T) {
 	r := Record{Topic: "dticket.commerce.order.v1", Partition: 4, Offset: 77, Key: "o1", Value: []byte(`{}`),
 		Headers: map[string]string{HeaderEventID: "e1", HeaderTraceParent: "tp"}}
-	m := dlqMessage(DLQTopic("ticketing"), r, errors.New(strings.Repeat("x", 5000)))
+	m := dlqMessage(DLQTopic("ticketing"), r, fmt.Errorf("decode: %w", errors.New(strings.Repeat("x", 5000))))
 	require.Equal(t, "dticket.dlq.ticketing.v1", m.Topic)
 	require.Equal(t, "o1", m.Key)
 	require.Equal(t, "dticket.commerce.order.v1", m.Headers[HeaderDLQTopic])
 	require.Equal(t, "4", m.Headers[HeaderDLQPartition])
 	require.Equal(t, "77", m.Headers[HeaderDLQOffset])
 	require.Len(t, m.Headers[HeaderDLQError], maxDLQErrorLen)
+	require.True(t, strings.HasPrefix(m.Headers[HeaderDLQError], "*fmt.wrapError>*errors.errorString: decode: xxx"))
+	require.Equal(t, "*errors.errorString: bad ?? name?", dlqError(errors.New("bad \u00e9 name\n")),
+		"printable ASCII only")
 	require.Equal(t, "e1", m.Headers[HeaderEventID])
 	require.Len(t, r.Headers, 2, "the consumed record is not modified")
 

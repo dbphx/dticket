@@ -38,7 +38,7 @@ func TestLoadConfigDefaults(t *testing.T) {
 	require.Equal(t, devPepper, c.OtpPepper)
 	require.Equal(t, "dticket-identity-1", c.Kid)
 	require.Equal(t, "http://localhost:3000/wr/v1/.well-known/jwks.json", c.WrJwksURL)
-	require.Equal(t, []string{"localhost:19092"}, c.KafkaBrokers)
+	require.Equal(t, []string{"127.0.0.1:19092"}, c.KafkaBrokers)
 
 	c, err = LoadConfig(with(map[string]string{"KAFKA_BROKERS": " kafka:9092, kafka2:9092 ,"}))
 	require.NoError(t, err)

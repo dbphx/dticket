@@ -1,5 +1,5 @@
 // Command kafkatopics manages the Kafka topics of the dticket services (plan services-split, "Kafka
-// topics"). Brokers: -brokers, else KAFKA_BROKERS, else localhost:19092.
+// topics"). Brokers: -brokers, else KAFKA_BROKERS, else 127.0.0.1:19092.
 //
 //	kafkatopics ensure [-env development|production]   create / repair every topic of kafkax.Topics (idempotent;
 //	                                                   the compose one-shot kafka-init). -env defaults to APP_ENV.
@@ -42,7 +42,7 @@ func main() {
 
 func run(ctx context.Context, cmd string, args []string) error {
 	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
-	brokersFlag := fs.String("brokers", os.Getenv("KAFKA_BROKERS"), "comma list of host:port (default KAFKA_BROKERS, else localhost:19092)")
+	brokersFlag := fs.String("brokers", os.Getenv("KAFKA_BROKERS"), "comma list of host:port (default KAFKA_BROKERS, else 127.0.0.1:19092)")
 	env := fs.String("env", os.Getenv("APP_ENV"), "ensure: production gets the prod layout (partitions, RF 3, min.insync.replicas=2)")
 	group := fs.String("group", "", "dlq-replay: the consumer group")
 	offset := fs.Int64("offset", -1, "dlq-replay: first DLQ offset to replay (each partition; -1 = the start)")

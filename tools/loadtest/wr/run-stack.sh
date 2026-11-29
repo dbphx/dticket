@@ -29,7 +29,7 @@ pnpm -s build >/dev/null              # turbo build (waiting-page dist served by
 
 echo "== docker (postgres, redis, kafka + topics, nginx bench config)"
 "${COMPOSE[@]}" up -d --wait --force-recreate nginx postgres redis kafka
-"${COMPOSE[@]}" run --rm kafka-init   # topics (idempotent)
+"${COMPOSE[@]}" run --build --rm kafka-init   # topics (idempotent; --build: the topic table is compiled in)
 pnpm -s db:seed   # migrations + the dev seed (the show / ticket type the order scenarios buy)
 
 export NODE_ENV=development APP_ENV=development LOG_LEVEL=warn

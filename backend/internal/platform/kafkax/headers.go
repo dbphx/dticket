@@ -39,7 +39,7 @@ const (
 )
 
 // maxDLQErrorLen caps dt-dlq-error (a header, not a log).
-const maxDLQErrorLen = 1024
+const maxDLQErrorLen = 256
 
 // Message is one record to publish.
 type Message struct {
@@ -123,15 +123,33 @@ func dlqMessage(topic string, r Record, cause error) Message {
 	for k, v := range r.Headers {
 		h[k] = v
 	}
-	msg := cause.Error()
-	if len(msg) > maxDLQErrorLen {
-		msg = msg[:maxDLQErrorLen]
-	}
+	msg := dlqError(cause)
 	h[HeaderDLQTopic] = r.Topic
 	h[HeaderDLQPartition] = fmt.Sprint(r.Partition)
 	h[HeaderDLQOffset] = fmt.Sprint(r.Offset)
 	h[HeaderDLQError] = msg
 	return Message{Topic: topic, Key: r.Key, Value: r.Value, Headers: h}
+}
+
+// dlqError is the dt-dlq-error value: the chain of error types, then the message reduced to printable ASCII,
+// at most maxDLQErrorLen bytes in all ("*fmt.wrapError>*errors.errorString: decode: boom"). DLQ records are
+// kept 30 days and read by operators: handler errors must not carry PII (names, e-mails, phones, tokens);
+// name ids instead.
+func dlqError(err error) string {
+	var types []string
+	for e := err; e != nil && len(types) < 8; e = errors.Unwrap(e) {
+		types = append(types, fmt.Sprintf("%T", e))
+	}
+	b := []byte(strings.Join(types, ">") + ": " + err.Error())
+	for i, c := range b {
+		if c < 0x20 || c > 0x7e {
+			b[i] = '?'
+		}
+	}
+	if len(b) > maxDLQErrorLen {
+		b = b[:maxDLQErrorLen]
+	}
+	return string(b)
 }
 
 // replayMessage is the original record of a DLQ record r: back to dt-dlq-topic, without the dt-dlq-* headers.
@@ -149,11 +167,11 @@ func replayMessage(r Record) (Message, error) {
 	return Message{Topic: topic, Key: r.Key, Value: r.Value, Headers: h}, nil
 }
 
-// ParseBrokers parses a KAFKA_BROKERS comma list of host:port ("" → localhost:19092, the compose EXTERNAL
+// ParseBrokers parses a KAFKA_BROKERS comma list of host:port ("" → 127.0.0.1:19092, the compose EXTERNAL
 // listener for host processes).
 func ParseBrokers(s string) ([]string, error) {
 	if strings.TrimSpace(s) == "" {
-		return []string{"localhost:19092"}, nil
+		return []string{"127.0.0.1:19092"}, nil
 	}
 	var out []string
 	for _, b := range strings.Split(s, ",") {

@@ -24,7 +24,7 @@ type Config struct {
 	InternalAddr string
 	DatabaseURL  string // DATABASE_URL
 	RedisURL     string // REDIS_URL
-	// KafkaBrokers is KAFKA_BROKERS (comma list of host:port, default localhost:19092, the compose EXTERNAL
+	// KafkaBrokers is KAFKA_BROKERS (comma list of host:port, default 127.0.0.1:19092, the compose EXTERNAL
 	// listener). Nothing in the api publishes or consumes yet: the outbox relay (plan services-split Task 3)
 	// is its first user, and the api starts and serves without a reachable Kafka.
 	KafkaBrokers []string

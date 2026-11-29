@@ -2,7 +2,9 @@ package kafkax
 
 import (
 	"context"
+	"fmt"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -13,7 +15,13 @@ import (
 //
 // Table (the schema's own, through search_path): inbox(consumer text, event_id uuid, received_at
 // timestamptz DEFAULT now(), PRIMARY KEY (consumer, event_id)); created by the outbox v2 migration.
+//
+// An empty or malformed eventID (a record without a valid dt-event-id) is an error wrapping ErrPermanent:
+// retrying cannot fix it, so the record goes straight to the DLQ (or blocks a blocking group).
 func Inbox(ctx context.Context, tx pgx.Tx, consumer, eventID string) (fresh bool, err error) {
+	if _, err := uuid.Parse(eventID); err != nil {
+		return false, fmt.Errorf("inbox %s: %s %q is not a uuid: %w", consumer, HeaderEventID, eventID, ErrPermanent)
+	}
 	tag, err := tx.Exec(ctx,
 		`INSERT INTO inbox (consumer, event_id) VALUES ($1, $2::uuid) ON CONFLICT (consumer, event_id) DO NOTHING`,
 		consumer, eventID)

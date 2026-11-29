@@ -41,7 +41,8 @@ type ConsumerConfig struct {
 	// (a cancel, a block) is worse than stopping.
 	Blocking bool
 	// Handle applies one record. It must be idempotent (Inbox or a version guard in the effect's
-	// transaction): the offset is committed after it returns nil, so a crash in between redelivers.
+	// transaction): the offset is committed after it returns nil, so a crash in between redelivers. Its error
+	// is logged and, for a DLQ group, kept in the DLQ record's dt-dlq-error: it must not carry PII.
 	Handle func(ctx context.Context, r Record) error
 	Log    *slog.Logger
 
@@ -91,7 +92,7 @@ func registerMetrics() {
 		blockedGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "dticket_kafka_consumer_blocked",
 			Help: "1 while a partition of the blocking consumer group cannot move past a failing record (alert P1)."},
 			[]string{"group"})
-		dlqCounter = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "dticket_kafka_consumer_dlq_total",
+		dlqCounter = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "dticket_kafka_dlq_total",
 			Help: "Records the consumer group moved to its DLQ topic."}, []string{"group"})
 		retriesCounter = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "dticket_kafka_consumer_retries_total",
 			Help: "Failed handler calls that were retried."}, []string{"group"})
@@ -150,6 +151,10 @@ func (c *Consumer) Run(ctx context.Context) error {
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()), // a new group reads the topic from its start
 		kgo.Balancers(kgo.CooperativeStickyBalancer()),
 		kgo.DisableAutoCommit(),
+		// Ownership cannot change between PollFetches and AllowRebalance: every polled batch reaches the worker
+		// of the ownership it was fetched under (a revoke then cancels that worker and drops it), never a worker
+		// of a later assignment of the same partition, which starts from the committed offset.
+		kgo.BlockRebalanceOnPoll(),
 		kgo.OnPartitionsAssigned(c.assigned),
 		kgo.OnPartitionsRevoked(c.revoked),
 		kgo.OnPartitionsLost(c.revoked),
@@ -176,6 +181,7 @@ func (c *Consumer) Run(ctx context.Context) error {
 	for {
 		fetches := cl.PollFetches(ctx)
 		if ctx.Err() != nil || fetches.IsClientClosed() {
+			cl.AllowRebalance()
 			return nil
 		}
 		fetches.EachError(func(t string, p int32, err error) {
@@ -188,6 +194,7 @@ func (c *Consumer) Run(ctx context.Context) error {
 				c.dispatch(topicPartition{p.Topic, p.Partition}, p.Records)
 			}
 		})
+		cl.AllowRebalance() // dispatch never waits, so a rebalance is held back only for this loop
 	}
 }
 
@@ -359,7 +366,7 @@ func (c *Consumer) toDLQ(ctx context.Context, r Record, cause error) bool {
 		err := c.cl.ProduceSync(ctx, toKgo(m)).FirstErr()
 		if err == nil {
 			dlqCounter.WithLabelValues(c.cfg.Group).Inc()
-			c.log.Error("kafka record moved to DLQ", "dlq", m.Topic, "topic", r.Topic, "partition", r.Partition,
+			c.log.Error("kafka record moved to DLQ", "alert", "P1", "dlq", m.Topic, "topic", r.Topic, "partition", r.Partition,
 				"offset", r.Offset, "event_id", r.EventID(), "err", cause)
 			return true
 		}
