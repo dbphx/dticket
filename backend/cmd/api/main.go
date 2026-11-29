@@ -533,16 +533,12 @@ func identityTarget(cfg api.Config, own net.Addr) string {
 
 // dialIdentity is the api's one client of identity's gRPC (caller commerce): ProfileService (the
 // customer_proj fallback, a retried read) and CustomerAdminService (a risk flag's block, never retried).
-// Outside dev it is mTLS to the server named "identity" (cmd/identity's certificate), or "commerce" when it
-// dials its own server in the inprocess rollback.
+// Outside dev it is mTLS to the server named IDENTITY_GRPC_SERVER_NAME (default "identity", cmd/identity's
+// certificate; "commerce" when it dials its own server in the inprocess rollback).
 func dialIdentity(cfg api.Config, own net.Addr) (*grpc.ClientConn, error) {
 	o := grpcx.ClientOptions{Caller: "commerce", RetryReads: grpcx.ReadMethods(identityv1.ProfileService_ServiceDesc)}
 	if cfg.GRPCTLS.Set() {
-		name := "identity"
-		if cfg.IdentityGRPCAddr == "" {
-			name = "commerce"
-		}
-		tc, err := grpcx.ClientTLS(cfg.GRPCTLS, name)
+		tc, err := grpcx.ClientTLS(cfg.GRPCTLS, cfg.IdentityGRPCServerName)
 		if err != nil {
 			return nil, err
 		}

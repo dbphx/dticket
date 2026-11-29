@@ -20,7 +20,9 @@ import (
 	"google.golang.org/grpc/status"
 
 	identityv1 "github.com/dticket/backend/gen/dticket/identity/v1"
+	"github.com/dticket/backend/internal/api"
 	"github.com/dticket/backend/internal/platform/grpcx"
+	wrconfig "github.com/dticket/backend/internal/wr/config"
 )
 
 // testPKI writes a CA and one certificate per service name (DNS SAN = the name) as PEM files.
@@ -144,4 +146,69 @@ func TestIdentityGRPCCallerNamesMTLS(t *testing.T) {
 	t.Cleanup(func() { _ = cc.Close() })
 	_, err = identityv1.NewProfileServiceClient(cc).GetBuyerProfile(ctx(), &identityv1.GetBuyerProfileRequest{CustomerId: "x"})
 	require.Equal(t, codes.Unavailable, status.Code(err), err)
+}
+
+// The IDENTITY_MODE=inprocess rollback under mTLS (Task 8 fix round 1): the api serves identity's services on
+// its own gRPC port with its commerce certificate. Both identity clients, the queue's (caller waiting-room)
+// and the api's own (caller commerce, IDENTITY_GRPC=api:9023), must then expect the server name the
+// rollback configures (IDENTITY_GRPC_SERVER_NAME=commerce), or every handshake fails: the queue's locked-set
+// refresh would fail for ever and the admin block / unblock would answer 503. Real TLS 1.3 handshakes,
+// against a server presenting the commerce certificate; the client configs come from the real config loaders.
+func TestRollbackServerNameMTLS(t *testing.T) {
+	p := newTestPKI(t)
+	// the api's gRPC server in the rollback: commerce's certificate, identity's services registered on it
+	srvTLS, err := grpcx.ServerTLS(p.files(t, "commerce"))
+	require.NoError(t, err)
+	s := grpcx.NewServer(grpcx.ServerOptions{Name: "commerce", Authz: grpcx.Allowlist, TLS: srvTLS})
+	RegisterServices(s, &Admin{})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	go func() { _ = s.Serve(ln) }()
+	t.Cleanup(s.Stop)
+
+	list := func(files grpcx.TLSFiles, serverName, caller string) codes.Code {
+		cfg, err := grpcx.ClientTLS(files, serverName)
+		require.NoError(t, err)
+		cc, err := grpcx.Dial(context.Background(), ln.Addr().String(), grpcx.ClientOptions{Caller: caller, TLS: cfg})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = cc.Close() })
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, err = identityv1.NewCustomerAdminServiceClient(cc).ListLockedCustomers(ctx, &identityv1.ListLockedCustomersRequest{PageToken: "bad"})
+		return status.Code(err)
+	}
+	queueFiles, apiFiles := p.files(t, "waiting-room"), p.files(t, "commerce")
+	tlsEnv := func(f grpcx.TLSFiles, extra map[string]string) map[string]string {
+		m := map[string]string{"APP_ENV": "test", "GRPC_TLS_CERT": f.Cert, "GRPC_TLS_KEY": f.Key, "GRPC_TLS_CA": f.CA}
+		for k, v := range extra {
+			m[k] = v
+		}
+		return m
+	}
+
+	// the queue (cmd/queue: wrconfig.IdentityGRPCServerName)
+	qcfg, err := wrconfig.Load(tlsEnv(queueFiles, map[string]string{"WR_ROLE": "controller", "DATABASE_URL": "postgres://u:p@h/d",
+		"REDIS_URL": "redis://h:6379", "IDENTITY_GRPC": "api:9023", "IDENTITY_GRPC_SERVER_NAME": "commerce"}))
+	require.NoError(t, err)
+	require.Equal(t, "commerce", qcfg.IdentityGRPCServerName)
+	require.Equal(t, codes.InvalidArgument, list(queueFiles, qcfg.IdentityGRPCServerName, "waiting-room"),
+		"queue → the api's identity services: handshake and allowlist pass (BAD_REQUEST from the handler)")
+	qdef, err := wrconfig.Load(tlsEnv(queueFiles, map[string]string{"WR_ROLE": "controller", "DATABASE_URL": "postgres://u:p@h/d",
+		"REDIS_URL": "redis://h:6379"}))
+	require.NoError(t, err)
+	require.Equal(t, "identity", qdef.IdentityGRPCServerName, "default: cmd/identity's certificate")
+	require.Equal(t, codes.Unavailable, list(queueFiles, qdef.IdentityGRPCServerName, "waiting-room"),
+		"without the setting the handshake with the commerce certificate fails")
+
+	// the api itself (cmd/api: api.Config.IdentityGRPCServerName), IDENTITY_GRPC naming its own port
+	acfg, err := api.LoadConfig(tlsEnv(apiFiles, map[string]string{"IDENTITY_MODE": "inprocess", "IDENTITY_GRPC": "api:9023",
+		"IDENTITY_GRPC_SERVER_NAME": "commerce"}))
+	require.NoError(t, err)
+	require.Equal(t, codes.InvalidArgument, list(apiFiles, acfg.IdentityGRPCServerName, "commerce"))
+	aown, err := api.LoadConfig(tlsEnv(apiFiles, map[string]string{"IDENTITY_MODE": "inprocess"}))
+	require.NoError(t, err)
+	require.Equal(t, "commerce", aown.IdentityGRPCServerName, "inprocess, IDENTITY_GRPC unset: its own server, commerce")
+	aremote, err := api.LoadConfig(tlsEnv(apiFiles, nil))
+	require.NoError(t, err)
+	require.Equal(t, "identity", aremote.IdentityGRPCServerName, "remote: cmd/identity")
 }

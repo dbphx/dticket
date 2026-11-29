@@ -61,6 +61,10 @@ type Config struct {
 	// mode): identity's gRPC (ProfileService for the customer_proj fallback, CustomerAdminService for a risk
 	// flag's block). inprocess with it unset = this api's own gRPC server.
 	IdentityGRPCAddr string
+	// IdentityGRPCServerName is IDENTITY_GRPC_SERVER_NAME: the certificate name the mTLS client of identity's
+	// gRPC expects. Default: identity when IDENTITY_GRPC names a server, commerce when the api dials its own
+	// (inprocess, IDENTITY_GRPC unset). The rollback with IDENTITY_GRPC=api:9023 sets commerce.
+	IdentityGRPCServerName string
 
 	WrJwksURL    string // WR_JWKS_URL (admission tokens), default http://localhost:$QUEUE_HTTP_PORT/wr/v1/.well-known/jwks.json
 	ApiTaskCount int    // API_TASK_COUNT, api tasks sharing holdRate when Redis is down
@@ -266,6 +270,12 @@ func LoadConfig(env map[string]string) (Config, error) {
 	if c.IdentityGRPCAddr != "" {
 		if _, p, err := net.SplitHostPort(c.IdentityGRPCAddr); err != nil || p == "" {
 			return Config{}, fmt.Errorf("IDENTITY_GRPC: %q is not host:port", c.IdentityGRPCAddr)
+		}
+	}
+	if c.IdentityGRPCServerName = get("IDENTITY_GRPC_SERVER_NAME"); c.IdentityGRPCServerName == "" {
+		c.IdentityGRPCServerName = "identity"
+		if c.IdentityGRPCAddr == "" {
+			c.IdentityGRPCServerName = "commerce" // its own server, its own certificate
 		}
 	}
 	if c.IdentityJwksURL = get("IDENTITY_JWKS_URL"); c.IdentityJwksURL == "" {

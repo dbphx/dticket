@@ -190,6 +190,7 @@ services:
       IDENTITY_ISSUER: dticket-identity
       IDENTITY_AUDIENCE: web
       IDENTITY_GRPC: ${IDENTITY_GRPC:-identity:9021} # CustomerAdminService: the admin block / unblock, the blocklist's locked set (rollback: api:9023)
+      IDENTITY_GRPC_SERVER_NAME: ${IDENTITY_GRPC_SERVER_NAME:-} # mTLS server name, default identity (rollback under mTLS: commerce)
       WR_DEV_EVENTS_PATH: /etc/dticket/events.json
     volumes: ["keys:/keys:ro"]
     healthcheck:
@@ -242,6 +243,7 @@ services:
       IDENTITY_MODE: ${IDENTITY_MODE:-remote}
       IDENTITY_JWKS_URL: http://identity:4021/v1/auth/.well-known/jwks.json
       IDENTITY_GRPC: ${IDENTITY_GRPC:-identity:9021}
+      IDENTITY_GRPC_SERVER_NAME: ${IDENTITY_GRPC_SERVER_NAME:-} # mTLS server name, default identity (rollback under mTLS: commerce)
       WR_JWKS_URL: http://queue-http:3000/wr/v1/.well-known/jwks.json
       API_TASK_COUNT: "1"
       OTP_MODE: log

@@ -53,7 +53,11 @@ type Config struct {
 	// CustomerAdminService (the admin block / unblock, the locked set of the blocklist). GRPCTLS are
 	// GRPC_TLS_CERT / KEY / CA: the client's mTLS (caller waiting-room), required in production.
 	IdentityGRPCAddr string
-	GRPCTLS          grpcx.TLSFiles
+	// IdentityGRPCServerName is IDENTITY_GRPC_SERVER_NAME (default identity): the certificate name the mTLS
+	// client expects. The IDENTITY_MODE=inprocess rollback sets commerce: the api then serves identity's
+	// services with its own (commerce) certificate.
+	IdentityGRPCServerName string
+	GRPCTLS                grpcx.TLSFiles
 	// Ring and Signer are set for the http role only.
 	Ring   *core.TicketKeyring
 	Signer *keys.AdmissionSigner
@@ -147,6 +151,9 @@ func Load(rawEnv map[string]string) (Config, error) {
 	}
 	if _, p, err := net.SplitHostPort(c.IdentityGRPCAddr); err != nil || p == "" {
 		problems = append(problems, "IDENTITY_GRPC must be host:port")
+	}
+	if c.IdentityGRPCServerName = strings.TrimSpace(env["IDENTITY_GRPC_SERVER_NAME"]); c.IdentityGRPCServerName == "" {
+		c.IdentityGRPCServerName = "identity"
 	}
 	c.GRPCTLS = grpcx.TLSFilesFromEnv(env)
 	if err := c.GRPCTLS.Validate(); err != nil {
