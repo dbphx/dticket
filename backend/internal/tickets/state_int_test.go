@@ -102,7 +102,7 @@ func TestSameSourceStaleIgnoredAndCounted(t *testing.T) {
 	before := tickets.StaleEvents()
 	e.handle(t, "order.paid", s.OrderId, "public", 10, paidValue(t, s)) // another event id: the inbox lets it in
 	require.Equal(t, tickets.StatusRefunded, e.state(t, s.OrderId))
-	require.Equal(t, before+1, tickets.StaleEvents(), "the stale event is counted")
+	require.GreaterOrEqual(t, tickets.StaleEvents(), before+1, "the stale event is counted (process-wide counter: parallel tests add to it)")
 	var src string
 	var seq int64
 	require.NoError(t, e.owner.QueryRow(bg, `SELECT version_src, version_seq FROM ticketing.order_state WHERE order_id = $1`, s.OrderId).

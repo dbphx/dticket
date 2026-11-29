@@ -23,7 +23,9 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
+	"google.golang.org/grpc"
 
 	eventsv1 "github.com/dticket/backend/gen/dticket/events/v1"
 
@@ -274,7 +276,7 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	// and /v1/admin/emails* to cmd/notification; inprocess (the rollback) runs them here, on the notification
 	// schema (owner pool with search_path=notification: unqualified email_message / job / inbox / audit_log
 	// are notification's), with the order status read locally (commerce.PGOrders).
-	var notifAdmin api.Module
+	var npool *pgxpool.Pool
 	if cfg.NotificationMode == "inprocess" {
 		sender, err := mailSender(cfg, log)
 		if err != nil {
@@ -284,12 +286,10 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 		if err != nil {
 			return fmt.Errorf("DATABASE_URL: %w", err)
 		}
-		npool, err := platform.NewPGPool(ctx, nurl, 4, 0)
-		if err != nil {
+		if npool, err = platform.NewPGPool(ctx, nurl, 4, 0); err != nil {
 			return fmt.Errorf("postgres (notification): %w", err)
 		}
 		defer npool.Close()
-		notifAdmin = notifadmin.New(npool, staffAuth(cfg.StaffAuthMode), commerce.PGOrders{Pool: pool}, log)
 		nctx, stopNotif := context.WithCancel(context.WithoutCancel(ctx))
 		notifDone := make(chan struct{})
 		go func() {
@@ -298,6 +298,7 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 		}()
 		defer func() { stopNotif(); <-notifDone }()
 	}
+	notifAdmin := emailRoutes(cfg.NotificationMode, npool, staffAuth(cfg.StaffAuthMode), commerce.PGOrders{Pool: pool}, log)
 	if ticketsInProcess {
 		turl, err := platform.WithSearchPath(cfg.DatabaseURL, tickets.Schema)
 		if err != nil {
@@ -397,7 +398,7 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 		return fmt.Errorf("grpc listener: %w", err)
 	}
 	go func() { _ = gs.Serve(gln) }()
-	defer gs.Stop()
+	defer stopGRPC(gs, 5*time.Second)
 	log.Info("api grpc listening", "addr", gln.Addr().String())
 	if ln == nil {
 		if ln, err = net.Listen("tcp", ":"+strconv.Itoa(cfg.Port)); err != nil {
@@ -421,6 +422,29 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 		return fmt.Errorf("shutdown: %w", err)
 	}
 	return nil
+}
+
+// stopGRPC drains in-flight calls (GracefulStop) for at most d, then closes what is left (Stop).
+func stopGRPC(s *grpc.Server, d time.Duration) {
+	done := make(chan struct{})
+	go func() { s.GracefulStop(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(d):
+		s.Stop()
+		<-done
+	}
+}
+
+// emailRoutes is the api's /v1/admin/emails*. inprocess (the rollback): the real routes on npool (search_path
+// notification). service: the gateway's upstream notification has the api as backup server, so a request gets
+// here only while the notification service is unreachable: a stub that answers 503 SERVICE_UNAVAILABLE
+// (Retry-After 1, WARN, dticket_notification_backup_hits_total) behind the staff auth, never a silent 404.
+func emailRoutes(mode string, npool *pgxpool.Pool, staff adapters.StaffAuth, orders notifadmin.OrderSource, log *slog.Logger) api.Module {
+	if mode == "inprocess" {
+		return notifadmin.New(npool, staff, orders, log)
+	}
+	return notifadmin.NewUnavailable(staff, log)
 }
 
 // mailSender is the ticket e-mail's delivery: over SMTP when SMTP_HOST is set, else kept as LOGGED.

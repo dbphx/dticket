@@ -15,8 +15,8 @@
 --     e-mail row). One FK, one step.
 --   * SET SCHEMA: a catalog update, ACCESS EXCLUSIVE on email_message only, for an instant.
 --   * ADD COLUMN without a default / with a constant default: catalog only, no rewrite.
---   * The backfill UPDATE takes row locks on email_message only (one statement; one row version per message,
---     the TOASTed html and text are not copied). A message written meanwhile by the new code already has both
+--   * The backfill UPDATE takes row locks on email_message only, in batches of 1000 by id, one transaction
+--     each (one row version per message, the TOASTed html and text are not copied). A message written meanwhile by the new code already has both
 --     columns (event_id IS NOT NULL) and is skipped.
 --   * The event index is built CONCURRENTLY (an INVALID one left by a failed run is dropped first).
 -- An api still running the old code (rolling deploy) then fails its writes to public.email_message: its
@@ -31,8 +31,11 @@
 DO $$
 BEGIN
   SET LOCAL lock_timeout = '2s';
-  LOCK TABLE public.orders IN ACCESS EXCLUSIVE MODE;
-  ALTER TABLE IF EXISTS public.email_message DROP CONSTRAINT IF EXISTS email_message_order_id_fkey;
+  -- a re-run (the FK is gone) takes no lock on orders
+  IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'email_message_order_id_fkey' AND conrelid = to_regclass('public.email_message')) THEN
+    LOCK TABLE public.orders IN ACCESS EXCLUSIVE MODE;
+    ALTER TABLE public.email_message DROP CONSTRAINT email_message_order_id_fkey;
+  END IF;
 END $$;
 -- +goose StatementEnd
 -- +goose StatementBegin
@@ -52,11 +55,29 @@ BEGIN
 END $$;
 -- +goose StatementEnd
 
-UPDATE notification.email_message m
-SET event_id = o.event_id,
-    ticket_codes = COALESCE((SELECT array_agg(t.code ORDER BY t.code) FROM ticketing.ticket t WHERE t.order_id = m.order_id), '{}')
-FROM public.orders o
-WHERE o.id = m.order_id AND m.event_id IS NULL;
+-- In batches of 1000 by id, each its own transaction (COMMIT inside the DO: no transaction lasts longer than
+-- one batch) under lock_timeout 2 s. A message whose order is gone keeps event_id NULL and is passed over.
+-- +goose StatementBegin
+DO $$
+DECLARE
+  lo uuid := '00000000-0000-0000-0000-000000000000';
+  hi uuid;
+BEGIN
+  LOOP
+    SET LOCAL lock_timeout = '2s';
+    SELECT b.id INTO hi FROM (SELECT id FROM notification.email_message WHERE id > lo AND event_id IS NULL ORDER BY id LIMIT 1000) b
+      ORDER BY b.id DESC LIMIT 1;
+    EXIT WHEN hi IS NULL;
+    UPDATE notification.email_message m
+    SET event_id = o.event_id,
+        ticket_codes = COALESCE((SELECT array_agg(t.code ORDER BY t.code) FROM ticketing.ticket t WHERE t.order_id = m.order_id), '{}')
+    FROM public.orders o
+    WHERE o.id = m.order_id AND m.event_id IS NULL AND m.id > lo AND m.id <= hi;
+    lo := hi;
+    COMMIT;
+  END LOOP;
+END $$;
+-- +goose StatementEnd
 
 -- +goose StatementBegin
 DO $$
