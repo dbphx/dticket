@@ -485,6 +485,8 @@ Commit ids: this plan is `GO-API-77`. Tasks are `GO-API-78` … `GO-API-94`, one
 - `cmd/commerce`, `cmd/catalog`: `TestRunServesHealthAndGRPC` (ported `main_int_test.go`)
 - Full ship gate, including `pnpm test:invariants` against the moved tables
 
+**Binding (from Task 5 review):** order events carry `dt-seq` (outbox seq) and `dt-seq-src` (outbox schema). Ticketing compares seqs only within one source and orders events of different sources by their meaning (REFUNDED / CANCELLED never go back to PAID); a stale event is logged and counted (`dticket_ticketing_stale_order_event_total`). When `commerce.outbox` takes over from `public.outbox`, and only after no writer uses `public.outbox` any more, run `SELECT setval('commerce.outbox_seq', (SELECT coalesce(max(seq), 0) FROM public.outbox) + 1000000)` in the same migration (margin for rows of a late public writer), so every seq of the new source is above the old one. Test `TestCommerceOutboxSeqAbovePublic`: seeded public.outbox at seq N → after the migration the next commerce outbox row has seq > N + 1 000 000 − 1, and ticketing applies a commerce `order.refunded` after a public `order.paid` of the same order without counting it stale.
+
 **Commit:** `GO-API-89 feat(catalog): catalog service; api becomes commerce`
 
 ### Task 13: Waiting room consumes Kafka instead of polling the outbox

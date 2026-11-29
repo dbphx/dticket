@@ -115,7 +115,7 @@ func (e *env) paidOrder(t *testing.T, title, status string, email *string) (orde
 	}
 	b, err := protojson.Marshal(snap)
 	require.NoError(t, err)
-	require.NoError(t, tickets.AcceptInProcess(bg, tx, b, n, time.Now()))
+	require.NoError(t, tickets.AcceptInProcess(bg, tx, b, tickets.Version{Src: "public", Seq: n}, time.Now()))
 	if status != "PAID" {
 		_, err := tx.Exec(bg, `UPDATE ticketing.order_state SET status = $2 WHERE order_id = $1`, orderID, status)
 		require.NoError(t, err)

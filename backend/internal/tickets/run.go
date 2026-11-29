@@ -30,7 +30,7 @@ type RunOptions struct {
 }
 
 // Run is ticketing: the order consumer (group ticketing), the tickets.issue job runner, the relay of the
-// ticketing outbox and its hourly cleanup. It returns when ctx is done and all of them have stopped. Kafka
+// ticketing outbox and the hourly cleanups (outbox / inbox, order snapshots and states past Retention). It returns when ctx is done and all of them have stopped. Kafka
 // down: the consumer waits, jobs already queued are issued, tickets.issued rows wait in the outbox.
 func Run(ctx context.Context, o RunOptions) error {
 	if o.Log == nil {
@@ -49,6 +49,10 @@ func Run(ctx context.Context, o RunOptions) error {
 	svc.Register(runner)
 	runner.Every("outbox.cleanup", time.Hour, func(ctx context.Context) error {
 		_, err := outboxrelay.Cleanup(ctx, o.Pool)
+		return err
+	})
+	runner.Every("tickets.retention", time.Hour, func(ctx context.Context) error {
+		_, err := CleanupOrders(ctx, o.Pool)
 		return err
 	})
 	relay := outboxrelay.New(outboxrelay.Options{Pool: o.Pool, Producer: o.Producer, Routes: outboxrelay.TicketingRoutes,

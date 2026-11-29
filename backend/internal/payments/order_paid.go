@@ -3,6 +3,7 @@ package payments
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -37,7 +38,6 @@ type orderSnapshot struct {
 	EventID      string         `json:"eventId"`
 	ShowID       string         `json:"showId"`
 	BuyerEmail   string         `json:"buyerEmail,omitempty"`
-	BuyerName    string         `json:"buyerName,omitempty"`
 	Items        []snapshotItem `json:"items"`
 	PaidAt       *time.Time     `json:"paidAt,omitempty"`
 	EventTitle   string         `json:"eventTitle"`
@@ -63,17 +63,17 @@ type snapshotItem struct {
 // order PAID, after the total and paid_at are final.
 func readSnapshot(ctx context.Context, tx pgx.Tx, orderID string) (*orderSnapshot, error) {
 	s := &orderSnapshot{}
-	var email, name, showName *string
+	var email, showName *string
 	var province string
 	var total int64
 	if err := tx.QueryRow(ctx, `SELECT o.id::text, o.code, o.customer_id::text, o.event_id::text, o.show_id::text,
-        o.buyer_email, o.buyer_name, o.paid_at, o.total_amount, e.title, s.name, s.starts_at, v.name, v.province_code
+        o.buyer_email, o.paid_at, o.total_amount, e.title, s.name, s.starts_at, v.name, v.province_code
       FROM orders o JOIN show s ON s.id = o.show_id JOIN event e ON e.id = o.event_id JOIN venue v ON v.id = s.venue_id
-      WHERE o.id = $1`, orderID).Scan(&s.OrderID, &s.OrderCode, &s.CustomerID, &s.EventID, &s.ShowID, &email, &name,
+      WHERE o.id = $1`, orderID).Scan(&s.OrderID, &s.OrderCode, &s.CustomerID, &s.EventID, &s.ShowID, &email,
 		&s.PaidAt, &total, &s.EventTitle, &showName, &s.ShowStartsAt, &s.VenueName, &province); err != nil {
 		return nil, fmt.Errorf("order snapshot: %w", err)
 	}
-	s.BuyerEmail, s.BuyerName, s.ShowName = deref(email), deref(name), deref(showName)
+	s.BuyerEmail, s.ShowName = deref(email), deref(showName)
 	s.Total = orders.Money(total)
 	s.VenueAddress = mail.ProvinceName(province)
 	s.ShowStartsAt = s.ShowStartsAt.UTC()
@@ -117,7 +117,8 @@ func (s *Service) ticketsInProcess(ctx context.Context, tx pgx.Tx, id string, sn
 	if err != nil {
 		return err
 	}
-	return tickets.AcceptInProcess(ctx, tx, b, seq, s.now())
+	// payments' outbox is the legacy one (search_path public): the relay sends it with dt-seq-src "public"
+	return tickets.AcceptInProcess(ctx, tx, b, tickets.Version{Src: "public", Seq: seq}, s.now())
 }
 
 // AdoptLegacyTicketJobs hands to ticketing the tickets.issue jobs that are still in the legacy job table (an
@@ -149,6 +150,9 @@ func AdoptLegacyTicketJobs(ctx context.Context, pool *pgxpool.Pool, log *slog.Lo
 		}
 		if err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error { return adoptOne(ctx, tx, *id) }); err != nil {
 			log.Error("tickets: legacy job adoption failed", "orderId", *id, "err", err)
+			if ctx.Err() == nil {
+				giveUp(ctx, pool, log, *id, err)
+			}
 			continue
 		}
 		n++
@@ -157,6 +161,38 @@ func AdoptLegacyTicketJobs(ctx context.Context, pool *pgxpool.Pool, log *slog.Lo
 		log.Warn("tickets: legacy tickets.issue jobs handed to ticketing", "orders", n)
 	}
 	return n, nil
+}
+
+// adoptTries bounds the adoption of one order's legacy job: each failed try counts an attempt on its job rows
+// (both tables); at adoptTries the rows are marked done with the error, logged, and never picked again. An
+// order that does not exist (a job whose order was never committed, a typo in a hand-made row) is given up
+// at once.
+const adoptTries = 5
+
+// giveUp counts a failed adoption on the order's pending tickets.issue rows and ends them once they reached
+// adoptTries (at once when the order does not exist).
+func giveUp(ctx context.Context, pool *pgxpool.Pool, log *slog.Logger, orderID string, cause error) {
+	limit := adoptTries
+	if errors.Is(cause, orders.ErrNotFound) {
+		limit = 0
+	}
+	for t, extra := range map[string]string{"public.job": "",
+		// a moved job with a snapshot is ticketing's to run, not the adoption's
+		"ticketing.job": ` AND NOT EXISTS (SELECT 1 FROM ticketing.order_snapshot s WHERE s.order_id::text = $2)`} {
+		var ended int
+		err := pool.QueryRow(ctx, `WITH u AS (UPDATE `+t+` SET attempts = attempts + 1, last_error = left($3, 500),
+              done_at = CASE WHEN attempts + 1 >= $4 THEN now() END
+            WHERE queue = $1 AND done_at IS NULL AND payload->>'orderId' = $2`+extra+`
+            RETURNING done_at)
+          SELECT count(*) FILTER (WHERE done_at IS NOT NULL) FROM u`, tickets.QueueIssue, orderID, "adoption: "+cause.Error(), limit).Scan(&ended)
+		if err != nil {
+			log.Error("tickets: legacy job adoption: count the failure", "orderId", orderID, "err", err)
+			continue
+		}
+		if ended > 0 {
+			log.Error("tickets: legacy tickets.issue job given up", "alert", "P1", "orderId", orderID, "table", t, "err", cause)
+		}
+	}
 }
 
 func adoptOne(ctx context.Context, tx pgx.Tx, orderID string) error {

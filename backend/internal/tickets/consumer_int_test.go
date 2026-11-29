@@ -88,7 +88,7 @@ func (e *kenv) publish(t *testing.T, typ, orderID, eventID string, seq int64, va
 	t.Helper()
 	require.NoError(t, e.prod.PublishSync(bg, []kafkax.Message{{Topic: tickets.TopicOrder, Key: orderID, Value: value,
 		Headers: map[string]string{kafkax.HeaderEventID: eventID, kafkax.HeaderEventType: typ, kafkax.HeaderAggregate: "order",
-			kafkax.HeaderSeq: strconv.FormatInt(seq, 10)}}}))
+			kafkax.HeaderSeq: strconv.FormatInt(seq, 10), kafkax.HeaderSeqSrc: "public"}}}))
 }
 
 func paidValue(t *testing.T, s *eventsv1.OrderSnapshot) []byte {
@@ -275,7 +275,7 @@ func TestDualModeNoDuplicate(t *testing.T) {
 	require.NoError(t, err)
 	tx, err := e.owner.Begin(bg) // payments' transaction: search_path public, ticketing written qualified
 	require.NoError(t, err)
-	require.NoError(t, tickets.AcceptInProcess(bg, tx, b, 10, time.Now()))
+	require.NoError(t, tickets.AcceptInProcess(bg, tx, b, tickets.Version{Src: "public", Seq: 10}, time.Now()))
 	require.NoError(t, tx.Commit(bg))
 	e.publish(t, "order.paid", s.OrderId, eventID(), 10, paidValue(t, s))
 	e.consume(t, e.svc)

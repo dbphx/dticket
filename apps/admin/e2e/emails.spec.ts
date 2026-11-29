@@ -4,6 +4,7 @@ import { BuyerApi, createSaleEvent, mockIpnForm, postIpn } from '../../../e2e/ch
 // "Email đã gửi": an order paid on the live stack (MOCK gateway, SMTP unset → LOGGED) shows up in the backoffice
 // with its ticket codes; the detail shows the mail in a sandboxed iframe. Needs `pnpm full:up`.
 test('a paid order: its ticket e-mail is listed (LOGGED, with codes) and opens in a sandboxed preview', async ({ page }) => {
+  test.setTimeout(120_000); // the whole flow; the e-mail itself must show within 10 s of the payment (below)
   const ev = await createSaleEvent({ ga: { capacity: 20 }, slugPrefix: 'e2e-emails' });
   const buyer = await BuyerApi.create();
   const order = await buyer.order({ showId: ev.showId, items: [{ ticketTypeId: ev.gaId, qty: 2 }] }, `k-${Date.now()}`);
@@ -24,11 +25,12 @@ test('a paid order: its ticket e-mail is listed (LOGGED, with codes) and opens i
   await page.locator('[data-link="emails"]').click();
   await expect(page.getByRole('heading', { name: 'Email đã gửi', level: 1 })).toBeVisible();
   const row = page.locator(`tr[data-order="${orderId}"]`);
-  // tickets.issue → email.send run as jobs
+  // asynchronous since the ticketing split: order.paid → relay → Kafka → ticketing (tickets.issue) → relay →
+  // tickets.issued → the api's notification consumer → email.send. Bound: 10 s after the payment.
   await expect(async () => {
     await page.reload();
     await expect(row.locator('[data-status="LOGGED"]')).toBeVisible({ timeout: 1_000 });
-  }).toPass({ timeout: 60_000 });
+  }).toPass({ timeout: 10_000 });
   await expect(row).toContainText('khach-e2e@example.com');
   const codes = (await row.locator('td').last().textContent())!.trim().split(/\s+/);
   expect(codes).toHaveLength(2);

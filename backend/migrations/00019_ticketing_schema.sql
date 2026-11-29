@@ -14,7 +14,8 @@
 --     order_item, event or show waits. Hence one FK per step, each referenced table locked explicitly
 --     before ticket (the application's order: event → show → orders → … → ticket, so no deadlock with a
 --     tickets.issue of an old api), under lock_timeout 2 s: behind a long transaction the step gives up
---     instead of holding the hot table's queue for long. No scan, no rewrite.
+--     instead of holding the hot table's queue for long (cmd/migrate retries the run on 55P03, 5 tries with
+--     jitter). No scan, no rewrite.
 --   * ALTER TABLE … SET SCHEMA: a catalog update (its indexes and constraints move along), ACCESS EXCLUSIVE
 --     on ticket only, for that instant; ticket is written by tickets.issue and read by the backoffice e-mail
 --     list.
@@ -100,12 +101,21 @@ BEGIN
   END IF;
 END $$;
 -- +goose StatementEnd
-DROP TABLE IF EXISTS ticketing.order_snapshot, ticketing.order_state;
-ALTER TABLE IF EXISTS ticketing.ticket SET SCHEMA public;
+-- Same lock discipline as Up: each step its own short transaction under lock_timeout 2 s (the FK re-adds lock
+-- the referenced tables: SHARE ROW EXCLUSIVE, NOT VALID: no scan); cmd/migrate retries a step on 55P03.
+-- +goose StatementBegin
+DO $$
+BEGIN
+  SET LOCAL lock_timeout = '2s';
+  DROP TABLE IF EXISTS ticketing.order_snapshot, ticketing.order_state;
+  ALTER TABLE IF EXISTS ticketing.ticket SET SCHEMA public;
+END $$;
+-- +goose StatementEnd
 REVOKE ALL ON public.ticket FROM svc_ticketing;
 -- +goose StatementBegin
 DO $$
 BEGIN
+  SET LOCAL lock_timeout = '2s';
   IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'ticket_order_id_fkey') THEN
     ALTER TABLE public.ticket
       ADD CONSTRAINT ticket_order_id_fkey FOREIGN KEY (order_id) REFERENCES orders(id) ON DELETE RESTRICT NOT VALID,

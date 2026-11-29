@@ -36,14 +36,17 @@ func main() {
 		url = "postgres://dticket:dticket@localhost:5432/dticket"
 	}
 	if *downService != "" {
-		if err := migrations.DownService(context.Background(), url, *downService); err != nil {
+		if err := migrations.RetryLockTimeout(context.Background(), nil, func(f string, a ...any) { fmt.Fprintf(os.Stderr, f+"\n", a...) },
+			func() error { return migrations.DownService(context.Background(), url, *downService) }); err != nil {
 			fmt.Fprintln(os.Stderr, "migrate:", err)
 			os.Exit(1)
 		}
 		fmt.Printf("schema %s rolled back to 0\n", *downService)
 		return
 	}
-	if err := migrations.UpAll(context.Background(), url, *service); err != nil {
+	// a step that times out on a hot table's lock (lock_timeout) is retried: the run is idempotent
+	if err := migrations.RetryLockTimeout(context.Background(), nil, func(f string, a ...any) { fmt.Fprintf(os.Stderr, f+"\n", a...) },
+		func() error { return migrations.UpAll(context.Background(), url, *service) }); err != nil {
 		fmt.Fprintln(os.Stderr, "migrate:", err)
 		os.Exit(1)
 	}

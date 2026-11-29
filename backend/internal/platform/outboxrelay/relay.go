@@ -363,7 +363,7 @@ func (r *Relay) publishBatch(ctx context.Context) (int, error) {
 			ids, topics = append(ids, x.id), append(topics, "")
 			continue
 		}
-		m := message(topic, x)
+		m := message(topic, r.o.Schema, x)
 		if n := recordSize(m); n > MaxRecordBytes {
 			park = append(park, parked{x.id, x.key, fmt.Sprintf("record of %d bytes exceeds %d", n, MaxRecordBytes)})
 			stopped[x.key] = true
@@ -454,13 +454,14 @@ func (r *Relay) publishBatch(ctx context.Context) (int, error) {
 }
 
 // message is the Kafka record of x on topic (the plan's envelope).
-func message(topic string, x row) kafkax.Message {
+func message(topic, schema string, x row) kafkax.Message {
 	h := map[string]string{
 		kafkax.HeaderEventID:    x.id,
 		kafkax.HeaderEventType:  x.typ,
 		kafkax.HeaderAggregate:  x.aggregate,
 		kafkax.HeaderOccurredAt: x.createdAt.UTC().Format("2006-01-02T15:04:05.000Z07:00"),
 		kafkax.HeaderSeq:        strconv.FormatInt(x.seq, 10),
+		kafkax.HeaderSeqSrc:     schema,
 	}
 	if s := Schemas[x.typ]; s != "" {
 		h[kafkax.HeaderSchema] = s

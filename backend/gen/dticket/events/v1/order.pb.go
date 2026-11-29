@@ -222,9 +222,10 @@ type OrderSnapshot struct {
 	EventId    string                 `protobuf:"bytes,4,opt,name=event_id,json=eventId,proto3" json:"event_id,omitempty"`
 	ShowId     string                 `protobuf:"bytes,5,opt,name=show_id,json=showId,proto3" json:"show_id,omitempty"`
 	BuyerEmail string                 `protobuf:"bytes,6,opt,name=buyer_email,json=buyerEmail,proto3" json:"buyer_email,omitempty"`
-	BuyerName  string                 `protobuf:"bytes,7,opt,name=buyer_name,json=buyerName,proto3" json:"buyer_name,omitempty"`
-	Items      []*OrderSnapshotItem   `protobuf:"bytes,8,rep,name=items,proto3" json:"items,omitempty"`
-	PaidAt     *timestamppb.Timestamp `protobuf:"bytes,9,opt,name=paid_at,json=paidAt,proto3" json:"paid_at,omitempty"`
+	// buyer_name is not filled: nothing in ticketing or the ticket e-mail uses it (PII kept off the topic).
+	BuyerName string                 `protobuf:"bytes,7,opt,name=buyer_name,json=buyerName,proto3" json:"buyer_name,omitempty"`
+	Items     []*OrderSnapshotItem   `protobuf:"bytes,8,rep,name=items,proto3" json:"items,omitempty"`
+	PaidAt    *timestamppb.Timestamp `protobuf:"bytes,9,opt,name=paid_at,json=paidAt,proto3" json:"paid_at,omitempty"`
 	// Display data of the ticket e-mail, read with the order in the tx that makes it PAID.
 	EventTitle string `protobuf:"bytes,10,opt,name=event_title,json=eventTitle,proto3" json:"event_title,omitempty"`
 	// show_name is the show's optional name ("" when it has none).

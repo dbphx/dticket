@@ -26,7 +26,8 @@ const TopicOrder = "dticket.commerce.order.v1"
 // order.paid → order_snapshot + order_state PAID + the tickets.issue job; order.refunded,
 // order.partially_refunded, order.cancelled, order.expired → order_state. One PG transaction per record
 // with the inbox row (dedupe on dt-event-id), so a redelivery changes nothing; order_state only moves
-// forward in dt-seq, so a replayed old record never undoes a later refund.
+// forward (applyState: dt-seq within one dt-seq-src, by meaning across sources), so a replayed old record
+// never undoes a later refund, and an event not applied is logged and counted.
 type Consumer struct {
 	pool *pgxpool.Pool
 	log  *slog.Logger
@@ -59,7 +60,9 @@ func (c *Consumer) Handle(ctx context.Context, r kafkax.Record) error {
 	if _, err := uuid.Parse(r.Key); err != nil {
 		return fmt.Errorf("ticketing: %s key %q is not an order id: %w", typ, r.Key, kafkax.ErrPermanent)
 	}
-	seq, _ := strconv.ParseInt(r.Headers[kafkax.HeaderSeq], 10, 64) // absent (a record of an older relay): 0
+	// absent (a record of an older relay): seq 0, src "": ordered by meaning (applyState)
+	seq, _ := strconv.ParseInt(r.Headers[kafkax.HeaderSeq], 10, 64)
+	v := Version{Src: r.Headers[kafkax.HeaderSeqSrc], Seq: seq}
 	var paid eventsv1.OrderPaid
 	if typ == "order.paid" {
 		if err := unmarshal.Unmarshal(r.Value, &paid); err != nil {
@@ -81,8 +84,9 @@ func (c *Consumer) Handle(ctx context.Context, r kafkax.Record) error {
 			return err
 		}
 		if typ == "order.paid" {
-			return acceptPaid(ctx, tx, "", paid.GetSnapshot(), seq, c.now())
+			return acceptPaid(ctx, tx, "", paid.GetSnapshot(), v, c.now(), c.log)
 		}
-		return applyState(ctx, tx, "", r.Key, status, seq)
+		_, err = applyState(ctx, tx, "", r.Key, status, v, c.log)
+		return err
 	})
 }

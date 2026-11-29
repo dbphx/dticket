@@ -4,13 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/protobuf/encoding/protojson"
 
 	eventsv1 "github.com/dticket/backend/gen/dticket/events/v1"
 	"github.com/dticket/backend/internal/jobs"
+	"github.com/dticket/backend/internal/platform/metrics"
 )
 
 // Schema is the PG schema of ticketing (tables ticket, order_snapshot, order_state and its own outbox, inbox,
@@ -51,11 +56,52 @@ func table(schema, name string) string {
 	return pgx.Identifier{schema, name}.Sanitize()
 }
 
+// Version is where an order event comes from: the outbox schema of its writer (dt-seq-src) and its seq there
+// (dt-seq). Seqs compare only within one source: each schema has its own outbox_seq, so across sources (the
+// commerce outbox after Task 12, or two writers during a rollout) or without headers (an older relay) the
+// events are ordered by what they mean instead (stateWins).
+type Version struct {
+	Src string
+	Seq int64
+}
+
+// staleTotal counts order events applyState ignored (dticket_ticketing_stale_order_event_total).
+var (
+	staleTotal  atomic.Int64
+	metricsOnce sync.Once
+)
+
+func registerMetrics() {
+	metricsOnce.Do(func() {
+		metrics.CounterFunc("dticket_ticketing_stale_order_event_total",
+			"Order events ticketing did not apply to order_state: older than the one applied (same source), or a step back from a final state.",
+			func() float64 { return float64(staleTotal.Load()) })
+	})
+}
+
+// StaleEvents is the value of dticket_ticketing_stale_order_event_total (tests).
+func StaleEvents() int64 { return staleTotal.Load() }
+
+// stateWins: may an event of status next replace cur when their seqs cannot be compared? A final state
+// (REFUNDED, CANCELLED) stays; PARTIALLY_REFUNDED moves only to REFUNDED / CANCELLED; PAID / FULFILLED move
+// to a refund or cancel but never back to EXPIRED; EXPIRED moves to anything (PAID: a late payment).
+func stateWins(cur, next string) bool {
+	switch cur {
+	case StatusRefunded, StatusCancelled:
+		return false
+	case StatusPartiallyRefunded:
+		return next == StatusRefunded || next == StatusCancelled
+	case StatusPaid, StatusFulfilled:
+		return next != StatusExpired
+	}
+	return true
+}
+
 // acceptPaid records a paid order in tx: its snapshot (once: order.paid is written once per order, and
-// every copy carries the same snapshot), its order_state PAID at seq, and the tickets.issue job (dedupe
+// every copy carries the same snapshot), its order_state PAID at v, and the tickets.issue job (dedupe
 // "tickets.issue:{orderId}"). Every step is idempotent, so the consumer and the in-process path can both run
 // it for one order: one snapshot, one job, one set of tickets.
-func acceptPaid(ctx context.Context, tx pgx.Tx, schema string, snap *eventsv1.OrderSnapshot, seq int64, now time.Time) error {
+func acceptPaid(ctx context.Context, tx pgx.Tx, schema string, snap *eventsv1.OrderSnapshot, v Version, now time.Time, log *slog.Logger) error {
 	if snap.GetOrderId() == "" {
 		return errors.New("tickets: snapshot without orderId")
 	}
@@ -67,31 +113,97 @@ func acceptPaid(ctx context.Context, tx pgx.Tx, schema string, snap *eventsv1.Or
         ON CONFLICT (order_id) DO NOTHING`, snap.GetOrderId(), string(b)); err != nil {
 		return err
 	}
-	if err := applyState(ctx, tx, schema, snap.GetOrderId(), StatusPaid, seq); err != nil {
+	if _, err := applyState(ctx, tx, schema, snap.GetOrderId(), StatusPaid, v, log); err != nil {
 		return err
 	}
 	return jobs.EnqueueIn(ctx, tx, schema, QueueIssue, QueueIssue+":"+snap.GetOrderId(), issueJob{OrderID: snap.GetOrderId()}, now)
 }
 
-// applyState sets the order's status from an order event of outbox seq seq, unless a record of a higher or
-// equal seq was applied already (a duplicate or a DLQ replay never moves the state back). seq 0 (a record
-// without dt-seq) only creates the row.
-func applyState(ctx context.Context, tx pgx.Tx, schema, orderID, status string, seq int64) error {
-	_, err := tx.Exec(ctx, `INSERT INTO `+table(schema, "order_state")+` AS s (order_id, status, version_seq) VALUES ($1, $2, $3)
-        ON CONFLICT (order_id) DO UPDATE SET status = EXCLUDED.status, version_seq = EXCLUDED.version_seq, updated_at = now()
-        WHERE s.version_seq < EXCLUDED.version_seq`, orderID, status, seq)
-	return err
+// applyState sets the order's status from an order event of version v, under the row lock:
+//   - no row: created (except by order.expired: an expired order that ticketing never saw paid needs none);
+//   - same source as the stored version, both with a seq: applied only when v.Seq is higher (a duplicate or
+//     a DLQ replay never moves the state back);
+//   - another source, or a seq missing on either side: applied when stateWins (a refund or cancel after
+//     PAID always lands; REFUNDED / CANCELLED never go back to PAID), logged.
+//
+// An event not applied is logged at WARN and counted (dticket_ticketing_stale_order_event_total): the caller
+// has a fresh inbox row, so it is a real event that lost, never silently.
+func applyState(ctx context.Context, tx pgx.Tx, schema, orderID, status string, v Version, log *slog.Logger) (applied bool, err error) {
+	registerMetrics()
+	if log == nil {
+		log = slog.Default()
+	}
+	t := table(schema, "order_state")
+	if status != StatusExpired {
+		tag, err := tx.Exec(ctx, `INSERT INTO `+t+` (order_id, status, version_src, version_seq) VALUES ($1, $2, $3, $4)
+            ON CONFLICT (order_id) DO NOTHING`, orderID, status, v.Src, v.Seq)
+		if err != nil || tag.RowsAffected() == 1 {
+			return err == nil, err
+		}
+	}
+	var cur Version
+	var curStatus string
+	err = tx.QueryRow(ctx, `SELECT status, version_src, version_seq FROM `+t+` WHERE order_id = $1 FOR UPDATE`, orderID).
+		Scan(&curStatus, &cur.Src, &cur.Seq)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil // order.expired of an order ticketing does not know
+	}
+	if err != nil {
+		return false, err
+	}
+	comparable := v.Src != "" && v.Src == cur.Src && v.Seq > 0 && cur.Seq > 0
+	if comparable && v.Seq <= cur.Seq || !comparable && !stateWins(curStatus, status) {
+		staleTotal.Add(1)
+		log.Warn("ticketing: order event not applied to order_state", "orderId", orderID, "status", status,
+			"src", v.Src, "seq", v.Seq, "current", curStatus, "currentSrc", cur.Src, "currentSeq", cur.Seq,
+			"reason", map[bool]string{true: "older seq", false: "step back from a final state"}[comparable])
+		return false, nil
+	}
+	if !comparable {
+		log.Info("ticketing: order state across sources, applied by its meaning", "orderId", orderID, "status", status,
+			"from", curStatus, "src", v.Src, "currentSrc", cur.Src)
+	}
+	_, err = tx.Exec(ctx, `UPDATE `+t+` SET status = $2, version_src = $3, version_seq = $4, updated_at = now() WHERE order_id = $1`,
+		orderID, status, v.Src, v.Seq)
+	return err == nil, err
 }
 
 // AcceptInProcess is the TICKETING_MODE=inprocess path, run by payments in the transaction that makes the
 // order PAID (the owner role, so the ticketing tables are written schema-qualified): snapshot is the
-// order.paid snapshot (its JSON), seq the outbox seq of that order.paid. The tickets.issue job then runs in
-// the monolith's ticketing runner without waiting for Kafka. The ticketing consumer applies the same
-// order.paid later (a no-op).
-func AcceptInProcess(ctx context.Context, tx pgx.Tx, snapshot []byte, seq int64, now time.Time) error {
+// order.paid snapshot (its JSON), v the version of that order.paid's outbox row (its schema and seq). The
+// tickets.issue job then runs in the monolith's ticketing runner without waiting for Kafka. The ticketing
+// consumer applies the same order.paid later (a no-op).
+func AcceptInProcess(ctx context.Context, tx pgx.Tx, snapshot []byte, v Version, now time.Time) error {
 	var snap eventsv1.OrderSnapshot
 	if err := unmarshal.Unmarshal(snapshot, &snap); err != nil {
 		return fmt.Errorf("tickets: in-process snapshot: %w", err)
 	}
-	return acceptPaid(ctx, tx, Schema, &snap, seq, now)
+	return acceptPaid(ctx, tx, Schema, &snap, v, now, nil)
+}
+
+// Retention: ticketing keeps an order's snapshot and state this long after the order reached a final state
+// or got its tickets (the topic keeps records 7 days, the inbox 14: no replay can need them later).
+const Retention = 30 * 24 * time.Hour
+
+// CleanupOrders deletes the order_snapshot and order_state rows of orders that are final (REFUNDED,
+// CANCELLED, EXPIRED) or issued (a ticket exists) and unchanged for Retention, in batches. A PAID order
+// still waiting for its tickets is kept. For the hourly tickets.retention periodic task.
+func CleanupOrders(ctx context.Context, pool *pgxpool.Pool) (deleted int64, err error) {
+	for {
+		tag, err := pool.Exec(ctx, `WITH old AS (
+            SELECT s.order_id FROM order_state s
+             WHERE s.updated_at < now() - make_interval(secs => $1)
+               AND (s.status IN ('REFUNDED', 'CANCELLED', 'EXPIRED')
+                    OR EXISTS (SELECT 1 FROM ticket t WHERE t.order_id = s.order_id))
+             LIMIT 1000),
+          snap AS (DELETE FROM order_snapshot WHERE order_id IN (SELECT order_id FROM old))
+        DELETE FROM order_state WHERE order_id IN (SELECT order_id FROM old)`, Retention.Seconds())
+		if err != nil {
+			return deleted, err
+		}
+		deleted += tag.RowsAffected()
+		if tag.RowsAffected() < 1000 {
+			return deleted, nil
+		}
+	}
 }

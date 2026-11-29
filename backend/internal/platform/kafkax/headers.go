@@ -29,7 +29,10 @@ const (
 	// HeaderSeq is the outbox seq of the record (decimal). Per key it grows in commit order (the outbox
 	// insert follows the key's row lock), so a consumer keeping state per key applies a record only when its
 	// seq is above the one it applied last: a DLQ replay or a duplicate never moves the state back.
-	HeaderSeq         = "dt-seq"
+	HeaderSeq = "dt-seq"
+	// HeaderSeqSrc is the outbox schema of the record ("public", "commerce", …): dt-seq values compare only
+	// within one source (each schema has its own outbox_seq).
+	HeaderSeqSrc      = "dt-seq-src"
 	HeaderTraceParent = "traceparent"
 	HeaderTraceState  = "tracestate"
 )
