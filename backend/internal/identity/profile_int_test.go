@@ -158,6 +158,28 @@ func TestAccountAndProfile(t *testing.T) {
 		require.Equal(t, 200, e.do("PATCH", "/v1/me", map[string]any{"email": "b@example.com"}, bearer(s2)).code, "the current session still edits")
 	})
 
+	// A token with no session row (POST /dev/token only) is not a revoked one; real tokens always have a row.
+	t.Run("TestSessionRowsBehindRealTokens", func(t *testing.T) {
+		e.reset(t)
+		real, rc := e.login(t, "+84912340035")
+		rr := refresh(rc)
+		require.Equal(t, 200, rr.code, rr.raw)
+		require.Equal(t, 200, account(bearer(real), full("co.session")).code)
+		pw := pwLogin("co.session", "matkhau123")
+		for _, v := range []resp{real, rr, pw} {
+			claims := parseWithJWKS(t, e.signer.JWKS(), v.body["accessToken"].(string), "dticket-identity", "web")
+			sid, _ := claims["sid"].(string)
+			require.NotEmpty(t, sid)
+			var n int
+			require.NoError(t, e.pool.QueryRow(bg, `SELECT count(*) FROM session WHERE id::text = $1`, sid).Scan(&n))
+			require.Equal(t, 1, n, "every real token's sid has a session row")
+		}
+		dev := e.do("POST", "/dev/token", map[string]any{}, reqOpt{})
+		require.Equal(t, 200, dev.code, dev.raw)
+		r := e.do("PATCH", "/v1/me", map[string]any{"email": "dev@example.com"}, bearer(dev))
+		require.Equal(t, 200, r.code, r.raw)
+	})
+
 	t.Run("TestAccountValidation", func(t *testing.T) {
 		e.reset(t)
 		// today in Vietnam: 2027-06-15 01:00 ICT (still 2027-06-14 in UTC); later than the wall clock, so tokens stay valid
