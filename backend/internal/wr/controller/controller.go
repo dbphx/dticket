@@ -62,7 +62,7 @@ type Repo interface {
 	OpenBatch(ctx context.Context, sessionID string) (*pg.OpenBatchRow, error)
 	PersistAutoHardPause(ctx context.Context, id string, pausedAt time.Time) (bool, error)
 	UpsertTicketsSync(ctx context.Context, sessionID string, rows []pg.TicketRow) error
-	CarriedOrders(ctx context.Context, qid string) ([]pg.CarriedOrder, error)
+	CarriedOrders(ctx context.Context, qid, sessionID string) ([]pg.CarriedOrder, error)
 }
 
 // Sidecar is started/stopped with the controller (e.g. OrderConsumer, §7.6). It runs in this process and

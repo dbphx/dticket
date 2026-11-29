@@ -172,7 +172,7 @@ func (c *Controller) TickOnce(ctx context.Context) (TickReport, error) {
 	if _, err := c.store.PruneActive(ctx, c.ID()); err != nil {
 		return TickReport{}, err
 	}
-	if err := c.syncCarried(ctx); err != nil {
+	if err := c.syncCarried(ctx, cur.SessionID); err != nil {
 		return TickReport{}, err
 	}
 	cnt, err := c.store.Counters(ctx)
@@ -322,8 +322,8 @@ func (c *Controller) TickOnce(ctx context.Context) (TickReport, error) {
 // Every leader tick of a live session mirrors PG's carried orders for this queue into `active` (carry:{orderId},
 // score = hold expiry): paid / expired / cancelled orders leave on the next tick. PG unreadable → the members
 // already there stay and expire by their score (an outage never freezes admissions for longer than a hold).
-func (c *Controller) syncCarried(ctx context.Context) error {
-	rows, known := pgRead(c, func() ([]pg.CarriedOrder, error) { return c.repo.CarriedOrders(ctx, c.qid) })
+func (c *Controller) syncCarried(ctx context.Context, sessionID string) error {
+	rows, known := pgRead(c, func() ([]pg.CarriedOrder, error) { return c.repo.CarriedOrders(ctx, c.qid, sessionID) })
 	if !known {
 		c.log.Warn("carried orders unreadable; keeping the carried members until they expire")
 		return nil

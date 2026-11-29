@@ -393,11 +393,11 @@ func (s *spyRepo) ActiveAdmissionHolds(ctx context.Context, sid string, now time
 	}
 	return s.Repo.ActiveAdmissionHolds(ctx, sid, now)
 }
-func (s *spyRepo) CarriedOrders(ctx context.Context, qid string) ([]pg.CarriedOrder, error) {
+func (s *spyRepo) CarriedOrders(ctx context.Context, qid, sessionID string) ([]pg.CarriedOrder, error) {
 	if err := s.hit("CarriedOrders"); err != nil {
 		return nil, err
 	}
-	return s.Repo.CarriedOrders(ctx, qid)
+	return s.Repo.CarriedOrders(ctx, qid, sessionID)
 }
 func (s *spyRepo) MarkReleasedAndAdvance(ctx context.Context, jtis []string, consumer string, cur *pg.OutboxCursor) error {
 	if err := s.hit("MarkReleasedAndAdvance"); err != nil {

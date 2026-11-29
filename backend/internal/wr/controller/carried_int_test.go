@@ -104,6 +104,14 @@ func (e *env) carriedOf(t *testing.T, k core.Keys) []string {
 	return out
 }
 
+// seedAdmission: a live (unreleased, unrevoked, unexpired) admission row of session sid.
+func (e *env) seedAdmission(t *testing.T, sid, jti string) {
+	t.Helper()
+	_, err := e.pool.Exec(bg, `INSERT INTO waiting_room_admission (jti, session_id, customer_id, seq, kid, token, redeemed_at, expires_at)
+      VALUES ($1, $2, $3, 1, 'k', 't', now(), now() + interval '1 hour')`, jti, sid, uuid.NewString())
+	require.NoError(t, err)
+}
+
 func sortedIDs(xs ...string) []string { slices.Sort(xs); return xs }
 
 func zmem(score float64, m string) redis.Z { return redis.Z{Score: score, Member: m} }
@@ -139,11 +147,13 @@ func TestCarriedBuyers(t *testing.T) {
 
 	// Review Focus 1
 	e.runCarried(t, "maxActive 3 with 2 carried: one redeem, then CHECKOUT_FULL; a finished carried order frees its place within one tick", func(t *testing.T) {
-		e.insertSession(t, sessOver{State: "ACTIVE", MaxActive: ip(3)})
+		sid := e.insertSession(t, sessOver{State: "ACTIVE", MaxActive: ip(3)})
 		sh := e.gatedShow(t)
 		o1 := e.seedCOrder(t, sh, 10*time.Minute, "")
 		o2 := e.seedCOrder(t, sh, 10*time.Minute, "")
-		e.seedCOrder(t, sh, 10*time.Minute, uuid.NewString()) // came through the queue: its admission counts, not the order
+		live := uuid.NewString()
+		e.seedAdmission(t, sid, live)
+		e.seedCOrder(t, sh, 10*time.Minute, live) // came through this queue: its admission counts, not the order
 		e.calledN(t, 3)
 		hn := e.makeController(t, t0+10_000)
 
@@ -165,6 +175,19 @@ func TestCarriedBuyers(t *testing.T) {
 		require.EqualValues(t, 0, hn.ticks(t, 1).Carried)
 		require.Empty(t, e.carriedOf(t, e.k))
 		require.Equal(t, store.RedeemReserved, e.redeemAs(t, e.st, 3).Kind)
+	})
+
+	// switch ON -> OFF -> ON: the buyers the first session admitted still hold PENDING_PAYMENT orders under its
+	// jti while the new session's `active` starts empty; they count as carried, so 2x maxActive never buy at once
+	e.runCarried(t, "an order under an earlier session's jti counts as carried in the new session", func(t *testing.T) {
+		s1 := e.insertSession(t, sessOver{State: "ENDED"})
+		old := uuid.NewString()
+		e.seedAdmission(t, s1, old)
+		e.insertSession(t, sessOver{State: "ACTIVE", MaxActive: ip(3), Epoch: 8})
+		o := e.seedCOrder(t, e.gatedShow(t), 10*time.Minute, old)
+		hn := e.makeController(t, t0+10_000)
+		require.EqualValues(t, 1, hn.tick(t).Carried)
+		require.Equal(t, []string{o}, e.carriedOf(t, e.k))
 	})
 
 	e.runCarried(t, "more carried than maxActive: nobody is admitted until enough of them finish (none is cancelled)", func(t *testing.T) {

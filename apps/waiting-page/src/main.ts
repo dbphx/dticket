@@ -263,6 +263,7 @@ function enterQueue(channel: BroadcastChannel): void {
   }
   queueEpoch++;
   gateWatch.reset(); // another queue: its OFF is not this one switched off
+  status = null; // the old queue's status must not re-arm the switched-off notice before the new one arrives
   if (offTimer) { clearTimeout(offTimer); offTimer = undefined; }
   bootstrapped = false;
   autoJoinTried = false;

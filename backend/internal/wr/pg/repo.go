@@ -526,7 +526,7 @@ func (r *Repo) ActiveAdmissions(ctx context.Context, sessionID string, now time.
 const MaxCarried = 100_000
 
 // CarriedOrder is a buyer already in the checkout without an admission: an order PENDING_PAYMENT whose hold
-// is still ACTIVE, created while the waiting room was off (no admission_jti). ExpiresAtMs is the hold's expiry.
+// is still ACTIVE, without a live admission of the current session (taken while the room was off, or under an earlier session). ExpiresAtMs is the hold's expiry.
 type CarriedOrder struct {
 	OrderID     string
 	ExpiresAtMs int64
@@ -540,21 +540,27 @@ type CarriedOrder struct {
 var carriedEventSQL = fmt.Sprintf(`SELECT o.id::text, floor(extract(epoch FROM h.expires_at) * 1000)::bigint
      FROM hold h JOIN orders o ON o.id = h.order_id
      WHERE h.status = 'ACTIVE' AND h.expires_at > now()
-       AND o.status = 'PENDING_PAYMENT' AND coalesce(o.admission_jti, '') = ''
+       AND o.status = 'PENDING_PAYMENT'
        AND o.event_id = $1::uuid
+       -- carried unless its jti is a LIVE admission of the CURRENT session (that buyer is already in the active set
+       -- as a member under the jti; an older session's jti, or a released / expired / revoked one, is not)
+       AND (coalesce(o.admission_jti, '') = '' OR NOT EXISTS (
+         SELECT 1 FROM waiting_room_admission a
+         WHERE a.jti::text = o.admission_jti AND a.session_id = $2::uuid
+           AND a.released_at IS NULL AND a.revoked_at IS NULL AND a.expires_at > now()))
      ORDER BY h.expires_at DESC
      LIMIT %d`, MaxCarried)
 
 // CarriedOrders are the carried buyers queue qid covers (spec 06 §6: they count against maxActive). main
 // covers no event, so its carried set is always empty.
-func (r *Repo) CarriedOrders(ctx context.Context, qid string) ([]CarriedOrder, error) {
+func (r *Repo) CarriedOrders(ctx context.Context, qid, sessionID string) ([]CarriedOrder, error) {
 	switch {
 	case qid == "" || qid == core.MainQid:
 		return nil, nil
 	case !core.ValidQid(qid):
 		return nil, fmt.Errorf("carriedOrders: invalid qid %q", qid)
 	}
-	rows, err := r.pool.Query(ctx, carriedEventSQL, qid)
+	rows, err := r.pool.Query(ctx, carriedEventSQL, qid, sessionID)
 	if err != nil {
 		return nil, err
 	}

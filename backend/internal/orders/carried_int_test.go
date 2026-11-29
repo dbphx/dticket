@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dticket/backend/internal/wr/core"
@@ -44,10 +45,10 @@ func TestCarriedBuyerAtGoLive(t *testing.T) {
 	require.Equal(t, "ADMISSION_REQUIRED", errOf(t, r).Error.Code)
 
 	// the order placed before go-live is what E's queue counts as carried (main counts none)
-	main, err := wrpg.NewRepo(e.pool).CarriedOrders(bg, core.MainQid)
+	main, err := wrpg.NewRepo(e.pool).CarriedOrders(bg, core.MainQid, uuid.NewString())
 	require.NoError(t, err)
 	require.Empty(t, main)
-	rows, err := wrpg.NewRepo(e.pool).CarriedOrders(bg, e.show.EventID)
+	rows, err := wrpg.NewRepo(e.pool).CarriedOrders(bg, e.show.EventID, uuid.NewString())
 	require.NoError(t, err)
 	var ids []string
 	for _, x := range rows {

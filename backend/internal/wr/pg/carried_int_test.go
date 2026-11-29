@@ -79,6 +79,27 @@ func seedCarriedOrder(t *testing.T, pool *pgxpool.Pool, s carriedShow, o carried
 	return oid, exp.UnixMilli()
 }
 
+type admissionOpts struct{ Released, Expired, Revoked bool }
+
+func seedAdmission(t *testing.T, pool *pgxpool.Pool, sid, jti string, o admissionOpts) {
+	t.Helper()
+	now := time.Now()
+	exp := now.Add(10 * time.Minute)
+	var rel, rev any
+	if o.Expired {
+		exp = now.Add(-time.Minute)
+	}
+	if o.Released {
+		rel = now
+	}
+	if o.Revoked {
+		rev = now
+	}
+	_, err := pool.Exec(ctx, `INSERT INTO waiting_room_admission (jti, session_id, customer_id, seq, kid, token, redeemed_at, expires_at, released_at, revoked_at)
+      VALUES ($1, $2, $3, 1, 'k', 't', $4, $5, $6, $7)`, jti, sid, uuid.NewString(), now, exp, rel, rev)
+	require.NoError(t, err)
+}
+
 func carriedIDs(rows []CarriedOrder) []string {
 	out := make([]string, len(rows))
 	for i, r := range rows {
@@ -104,13 +125,16 @@ func TestCarriedOrders(t *testing.T) {
 		s := seedCarriedShow(t, c.pool)
 		carried, exp := seedCarriedOrder(t, c.pool, s, carriedOrderOpts{})
 		emptyJti, _ := seedCarriedOrder(t, c.pool, s, carriedOrderOpts{EmptyJti: true})
-		seedCarriedOrder(t, c.pool, s, carriedOrderOpts{Jti: uuid.NewString()})                        // came through the queue
+		liveSid := c.seedSession(t, "ACTIVE", s.EventID)
+		liveJti := uuid.NewString()
+		seedAdmission(t, c.pool, liveSid, liveJti, admissionOpts{})
+		seedCarriedOrder(t, c.pool, s, carriedOrderOpts{Jti: liveJti}) // came through the queue
 		seedCarriedOrder(t, c.pool, s, carriedOrderOpts{OrderStatus: "PAID", HoldStatus: "CONVERTED"}) // paid
 		seedCarriedOrder(t, c.pool, s, carriedOrderOpts{OrderStatus: "EXPIRED", HoldStatus: "EXPIRED"})
 		seedCarriedOrder(t, c.pool, s, carriedOrderOpts{OrderStatus: "CANCELLED", HoldStatus: "RELEASED"})
 		seedCarriedOrder(t, c.pool, s, carriedOrderOpts{HoldTTL: -time.Second}) // hold past, sweeper not run yet
 
-		rows, err := repo.CarriedOrders(ctx, s.EventID)
+		rows, err := repo.CarriedOrders(ctx, s.EventID, liveSid)
 		require.NoError(t, err)
 		require.Equal(t, sorted(carried, emptyJti), carriedIDs(rows))
 		for _, r := range rows {
@@ -120,12 +144,36 @@ func TestCarriedOrders(t *testing.T) {
 		}
 	})
 
+	// switch ON -> OFF -> ON: a buyer admitted in an earlier session still holds a PENDING_PAYMENT order with
+	// that session's jti while the new session's `active` is empty, so that order must count as carried
+	t.Run("carried unless its jti is a live admission of the current session", func(t *testing.T) {
+		reset(t)
+		s := seedCarriedShow(t, c.pool)
+		s1 := c.seedSession(t, "ENDED", s.EventID)
+		s2 := c.seedSession(t, "ACTIVE", s.EventID)
+		oldJti, liveJti, relJti, expJti, revJti := uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
+		seedAdmission(t, c.pool, s1, oldJti, admissionOpts{})
+		seedAdmission(t, c.pool, s2, liveJti, admissionOpts{})
+		seedAdmission(t, c.pool, s2, relJti, admissionOpts{Released: true})
+		seedAdmission(t, c.pool, s2, expJti, admissionOpts{Expired: true})
+		seedAdmission(t, c.pool, s2, revJti, admissionOpts{Revoked: true})
+		prev, _ := seedCarriedOrder(t, c.pool, s, carriedOrderOpts{Jti: oldJti})
+		seedCarriedOrder(t, c.pool, s, carriedOrderOpts{Jti: liveJti}) // already an active member under its jti
+		rel, _ := seedCarriedOrder(t, c.pool, s, carriedOrderOpts{Jti: relJti})
+		exp, _ := seedCarriedOrder(t, c.pool, s, carriedOrderOpts{Jti: expJti})
+		rev, _ := seedCarriedOrder(t, c.pool, s, carriedOrderOpts{Jti: revJti})
+
+		rows, err := repo.CarriedOrders(ctx, s.EventID, s2)
+		require.NoError(t, err)
+		require.Equal(t, sorted(prev, rel, exp, rev), carriedIDs(rows))
+	})
+
 	t.Run("longest-lasting holds first, so past the cap those are the ones kept", func(t *testing.T) {
 		reset(t)
 		s := seedCarriedShow(t, c.pool)
 		short, _ := seedCarriedOrder(t, c.pool, s, carriedOrderOpts{HoldTTL: time.Minute})
 		long, _ := seedCarriedOrder(t, c.pool, s, carriedOrderOpts{HoldTTL: 20 * time.Minute})
-		rows, err := repo.CarriedOrders(ctx, s.EventID)
+		rows, err := repo.CarriedOrders(ctx, s.EventID, uuid.NewString())
 		require.NoError(t, err)
 		require.Equal(t, []string{long, short}, []string{rows[0].OrderID, rows[1].OrderID}, "ORDER BY expires_at DESC before LIMIT")
 	})
@@ -136,7 +184,7 @@ func TestCarriedOrders(t *testing.T) {
 		onE, _ := seedCarriedOrder(t, c.pool, e, carriedOrderOpts{})
 		onOther, _ := seedCarriedOrder(t, c.pool, other, carriedOrderOpts{})
 		ids := func(qid string) []string {
-			rows, err := repo.CarriedOrders(ctx, qid)
+			rows, err := repo.CarriedOrders(ctx, qid, uuid.NewString())
 			require.NoError(t, err)
 			return carriedIDs(rows)
 		}
@@ -160,7 +208,7 @@ func TestCarriedOrders(t *testing.T) {
 	})
 
 	t.Run("an invalid qid is an error, not a full scan", func(t *testing.T) {
-		_, err := repo.CarriedOrders(ctx, "NOT-A-QID")
+		_, err := repo.CarriedOrders(ctx, "NOT-A-QID", uuid.NewString())
 		require.Error(t, err)
 	})
 
@@ -191,7 +239,7 @@ func TestCarriedOrders(t *testing.T) {
 			require.NoError(t, rows.Err())
 			return plan
 		}
-		for _, plan := range []string{explain(carriedEventSQL, s.EventID)} {
+		for _, plan := range []string{explain(carriedEventSQL, s.EventID, uuid.NewString())} {
 			require.NotContains(t, plan, "Seq Scan", plan)
 			require.True(t, strings.Contains(plan, "orders_pending_expiry") || strings.Contains(plan, "hold_expiry_idx"), plan)
 		}

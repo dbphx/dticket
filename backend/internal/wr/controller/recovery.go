@@ -134,7 +134,7 @@ type RecoveryRepo interface {
 	MaxIssuedSeq(ctx context.Context, sessionID string) (int64, error)
 	TicketsForRestore(ctx context.Context, sessionID string) iter.Seq2[[]pg.TicketRow, error]
 	ActiveAdmissions(ctx context.Context, sessionID string, now time.Time) ([]pg.AdmissionRow, error)
-	CarriedOrders(ctx context.Context, qid string) ([]pg.CarriedOrder, error)
+	CarriedOrders(ctx context.Context, qid, sessionID string) ([]pg.CarriedOrder, error)
 	RevokedCustomers(ctx context.Context, sessionID string) (map[string]struct{}, error)
 	RevokedAdmissions(ctx context.Context, sessionID string, now time.Time) ([]pg.RevokedAdmission, error)
 	Audit(ctx context.Context, actor, action, target string, details any, c pg.Querier) error
@@ -424,7 +424,7 @@ func (j *WrRecoveryJob) recover(ctx context.Context, reason RecoveryReason, jc J
 
 	// 2d'. carried buyers (spec 06 §6), so the queue does not admit over maxActive between ForceState below and
 	// the next tick's sync. Best effort: the tick syncs them again anyway.
-	if carried, err := j.repo.CarriedOrders(ctx, j.qid); err != nil {
+	if carried, err := j.repo.CarriedOrders(ctx, j.qid, sid); err != nil {
 		j.log.Warn("recovery: carried orders unreadable; the next tick syncs them", "err", err)
 	} else if err := syncCarriedRows(ctx, j.store, id, carried, j.log); err != nil {
 		return err
