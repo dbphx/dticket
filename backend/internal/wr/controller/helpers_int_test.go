@@ -491,6 +491,14 @@ func (s *spyStore) SetCeiling(ctx context.Context, leaderID string, v int64) (in
 	return s.Store.SetCeiling(ctx, leaderID, v)
 }
 
+func (s *spyStore) ClearCarried(ctx context.Context, leaderID string) (int64, error) {
+	s.log.add("store.ClearCarried")
+	if err := s.hit("ClearCarried"); err != nil {
+		return 0, err
+	}
+	return s.Store.ClearCarried(ctx, leaderID)
+}
+
 // ---------- fakes ----------
 
 type fakeOpening struct {

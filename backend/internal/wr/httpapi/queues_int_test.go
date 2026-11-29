@@ -144,15 +144,17 @@ func TestTwoQueuesIndependent(t *testing.T) {
 func TestStatusByEvent(t *testing.T) {
 	e := startEnv(t)
 
-	t.Run("no live queue: OFF body with qid main", func(t *testing.T) {
+	t.Run("no live queue: the event's own OFF body (qid = the event)", func(t *testing.T) {
 		e.reset(t)
 		a := e.makeApp(t, nil)
-		r := a.do("GET", "/wr/v1/status?event="+uuid.NewString(), nil, nil)
+		ev := uuid.NewString()
+		r := a.do("GET", "/wr/v1/status?event="+ev, nil, nil)
 		require.Equal(t, 200, r.code, string(r.body))
 		require.Equal(t, StatusCacheControl, r.header.Get("Cache-Control"))
 		m := r.json(t)
 		require.Equal(t, "OFF", m["state"])
-		require.Equal(t, "main", m["qid"])
+		require.Equal(t, ev, m["qid"], "never main's qid: the page must not enter main's queue")
+		require.Nil(t, m["opensAt"])
 	})
 
 	// an event is gated only by its own waiting room: with E's gate off the answer is OFF (the waiting page
@@ -162,13 +164,19 @@ func TestStatusByEvent(t *testing.T) {
 		e.seedQueue(t, "main", time.Now().Add(-time.Minute))
 		require.NoError(t, e.rdb.Set(bg, e.k.Status, `{"v":1,"qid":"main","state":"ACTIVE"}`, 0).Err())
 		a := e.makeApp(t, nil)
-		r := a.do("GET", "/wr/v1/status?event="+uuid.NewString(), nil, nil)
+		ev := uuid.NewString()
+		r := a.do("GET", "/wr/v1/status?event="+ev, nil, nil)
 		require.Equal(t, 200, r.code, string(r.body))
 		require.Equal(t, StatusCacheControl, r.header.Get("Cache-Control"))
 		m := r.json(t)
 		require.Equal(t, "OFF", m["state"])
-		require.Equal(t, "main", m["qid"])
+		require.Equal(t, ev, m["qid"])
 		require.Nil(t, m["opensAt"], "no opensAt: the page goes straight to the checkout")
+		// not counted in main's status-origin metric
+		sec := time.Now().Unix()
+		for _, k := range []int64{sec - 1, sec, sec + 1} {
+			require.Empty(t, e.rdb.HGet(bg, e.k.Stats(k), "statusOrigin").Val())
+		}
 		// main itself still answers its own status
 		r = a.do("GET", "/wr/v1/status", nil, nil)
 		require.Equal(t, `{"v":1,"qid":"main","state":"ACTIVE"}`, string(r.body))
@@ -335,7 +343,7 @@ func TestUnknownQueueFlood(t *testing.T) {
 		r = a.do("GET", "/wr/v1/status?event="+id, nil, nil)
 		require.Equal(t, 200, r.code, string(r.body))
 		require.Equal(t, "OFF", r.json(t)["state"], "an event without its own session is not gated, main live or not")
-		require.Equal(t, "main", r.json(t)["qid"])
+		require.Equal(t, id, r.json(t)["qid"])
 		r = a.do("POST", "/wr/v1/join?q="+id, map[string]any{"turnstileToken": "pass"}, authH(auth))
 		require.Equal(t, 409, r.code, string(r.body))
 		require.Equal(t, "WR_OFF", r.errCode(t))

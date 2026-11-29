@@ -218,12 +218,6 @@ func (c *Controller) TickOnce(ctx context.Context) (TickReport, error) {
 		if ok {
 			cur.State = to
 			transitioned = &[2]core.WrState{from, to}
-			if pgState == core.SessionEnded {
-				if err := c.clearCarried(ctx); err != nil {
-					return TickReport{}, err
-				}
-				cnt.ActiveCount, cnt.Carried = max(0, cnt.ActiveCount-cnt.Carried), 0
-			}
 			c.log.Info("state transition", "from", from, "to", to, "sessionId", cur.SessionID)
 			sid := cur.SessionID
 			// CAS in PG too: an admin change (e.g. `end`) wins and the next tick converges Redis to it.
@@ -236,6 +230,15 @@ func (c *Controller) TickOnce(ctx context.Context) (TickReport, error) {
 			})
 			if !applied {
 				c.log.Warn("PG state changed concurrently (admin); Redis follows next tick", "sessionId", sid, "to", pgState)
+			}
+			if pgState == core.SessionEnded {
+				// after the PG write, and never failing the tick: PG must reach ENDED whatever Redis does here;
+				// a failed clear is retried by every later tick with no live session
+				if err := c.clearCarried(ctx); err != nil {
+					c.log.Warn("session ended: clearing the carried buyers failed; a later tick retries", "err", err.Error())
+				} else {
+					cnt.ActiveCount, cnt.Carried = max(0, cnt.ActiveCount-cnt.Carried), 0
+				}
 			}
 		} else {
 			c.log.Warn("transition lost a race; state changed concurrently", "from", from, "to", to)

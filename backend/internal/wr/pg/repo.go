@@ -231,16 +231,8 @@ func (r *Repo) EventQueueSession(ctx context.Context, eventID string) (*EventQue
 
 // ResolveQueue is the one rule for which queue serves an event: an event is gated only by its own queue,
 // so it is the event's own queue while it has a non-ENDED session whose prequeue_at has come, else
-// ("", false); main is never consulted for an event. eventID "" (no event) → "main" while main has a
-// non-ENDED session, else ("", false).
+// ("", false); main is never consulted for an event.
 func (r *Repo) ResolveQueue(ctx context.Context, eventID string) (qid string, live bool, err error) {
-	if eventID == "" {
-		m, err := r.LiveSession(ctx, core.MainQid)
-		if err != nil || m == nil {
-			return "", false, err
-		}
-		return core.MainQid, true, nil
-	}
 	if !core.ValidQid(eventID) || eventID == core.MainQid {
 		return "", false, nil
 	}

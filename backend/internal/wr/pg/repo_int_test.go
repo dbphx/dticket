@@ -606,9 +606,9 @@ func TestResolveQueue(t *testing.T) {
 	q, live = resolve(ev)
 	require.Equal(t, "", q)
 	require.False(t, live)
-	q, live = resolve("") // no event: main
-	require.Equal(t, "main", q)
-	require.True(t, live)
+	q, live = resolve("") // no event: nothing (main is not an event's answer)
+	require.Equal(t, "", q)
+	require.False(t, live)
 
 	seed("PREQUEUE", ev, "now() - interval '1 minute'")
 	q, live = resolve(ev)

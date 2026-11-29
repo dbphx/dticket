@@ -125,7 +125,7 @@ func (s *Server) getStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 // statusBody: `q` names the queue; `event` (never with `q`) resolves it: E's status while E's gate is on
-// (a session that is not ENDED), else the OFF body of main, whatever main's state (the gate is off: the
+// (a session that is not ENDED), else E's own OFF body (qid E, no opensAt), whatever main's state (the gate is off: the
 // waiting page and the event page send the buyer straight to the checkout). The body's qid tells the page which `q` to use. The query must be
 // canonical (statusQuery): the edge cache key depends on it.
 func (s *Server) statusBody(ctx context.Context, r *http.Request) ([]byte, error) {
@@ -149,8 +149,9 @@ func (s *Server) statusBody(ctx context.Context, r *http.Request) ([]byte, error
 		return nil, recovering()
 	}
 	if !res.live {
-		s.queues.main.status.countOrigin(ctx, now)
-		return json.Marshal(controller.BuildOffStatus(now, core.MainQid))
+		// E's gate is off: E's own OFF (qid E, no opensAt), so the page stays on E's queue and goes straight
+		// to the checkout; not main's status, and not counted in main's metrics
+		return json.Marshal(controller.BuildOffStatus(now, event))
 	}
 	return s.queues.get(res.qid).status.Body(ctx)
 }

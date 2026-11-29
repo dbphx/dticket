@@ -7,6 +7,8 @@
 -- ARGV is the full desired set from PG: every carry: member it names is ZADDed to both (a score that is
 -- already past is skipped: pruneActive would drop it anyway); every member of `carried` it does not name is
 -- removed from both. Admission members (jtis) are never touched.
+-- A carry: member in `active` but not in `carried` (written before `carried` existed) is never removed
+-- here; it is bounded by its hold TTL (score) and pruneActive drops it.
 -- KEYS: 1 leader, 2 active, 3 carried; ARGV: 1 leaderId, 2.. pairs (member, scoreMs)
 -- Reply: {'NOT_LEADER'} | {'OK', added, removed}  (added: new in `active`; removed: left `carried` or `active`)
 if not is_leader(KEYS[1], ARGV[1]) then return { 'NOT_LEADER' } end

@@ -215,6 +215,23 @@ func TestCarriedBuyers(t *testing.T) {
 		require.Empty(t, e.carriedOf(t, e.k), "and they never come back once ENDED")
 	})
 
+	e.runCarried(t, "clearing the carried buyers fails at the end: PG still reaches ENDED, a later tick clears them", func(t *testing.T) {
+		sid := e.insertSession(t, sessOver{State: "DRAINING"})
+		o := e.seedCOrder(t, e.gatedShow(t), 10*time.Minute, "")
+		hn := e.makeController(t, t0+10_000)
+		require.NoError(t, e.rdb.ZAdd(bg, e.k.Active, zmem(float64(time.Now().Add(time.Hour).UnixMilli()), "jti-x")).Err())
+		hn.tick(t) // one admission left: still draining
+		require.Equal(t, []string{o}, e.carriedOf(t, e.k))
+		require.NoError(t, e.rdb.ZRem(bg, e.k.Active, "jti-x").Err())
+		e.sst.fail(1, "ClearCarried")
+		r := hn.ticks(t, 1)
+		require.Equal(t, core.StateOff, r.State)
+		require.Equal(t, "ENDED", e.pgSessionState(t, sid), "the PG write is never skipped by a failed clear")
+		require.Equal(t, []string{o}, e.carriedOf(t, e.k), "the failed clear left them")
+		hn.ticks(t, 1)
+		require.Empty(t, e.carriedOf(t, e.k), "the next tick (no live session) clears them")
+	})
+
 	e.runCarried(t, "ended by admin (PG ENDED while ACTIVE): the next tick clears the carried members", func(t *testing.T) {
 		sid := e.insertSession(t, sessOver{State: "ACTIVE", MaxActive: ip(3)})
 		sh := e.gatedShow(t)
