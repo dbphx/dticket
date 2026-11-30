@@ -534,3 +534,83 @@ func TestSaleShowVenueAddressBackfill(t *testing.T) {
 		require.Equal(t, mail.ProvinceName(code), got[code], code)
 	}
 }
+
+// 00028 (Task 13, from the Task 12 review): a ticketing.job tickets.issue without a snapshot (moved by 00019,
+// once filled by the removed payments adopter) and a pending public.job tickets.issue whose show / event / venue
+// 00026's join did not find are adopted from commerce's order (display fields empty where catalog has nothing);
+// a job whose order commerce does not have is left pending, named alert=P1 in last_error.
+func TestLegacyTicketJobsAdopted(t *testing.T) {
+	ctx := context.Background()
+	owner := connPath(t, testkit.StartPG(t), "public")
+	const (
+		paid    = "00000000-0000-4000-8000-000000000022" // full display data
+		orphan  = "00000000-0000-4000-8000-000000000023" // its show is not in catalog
+		missing = "00000000-0000-4000-8000-000000000024" // no order at all
+	)
+	_, err := owner.Exec(ctx, strings.NewReplacer("$1", "'"+paid+"'", "$2", "'"+orphan+"'", "$3", "'"+missing+"'").Replace(`
+	  INSERT INTO identity.customer (id, email) VALUES ('00000000-0000-4000-8000-0000000000c1', 'a@b.vn');
+	  INSERT INTO catalog.category (id, name) VALUES ('00000000-0000-4000-8000-000000000001', 'c');
+	  INSERT INTO catalog.venue (id, name, province_code) VALUES ('00000000-0000-4000-8000-000000000002', 'Nhà hát', '79');
+	  INSERT INTO catalog.event (id, slug, title, category_id, organizer_name, status) VALUES
+	    ('00000000-0000-4000-8000-000000000006', 'adopt-ev', 'Nhận lại', '00000000-0000-4000-8000-000000000001', 'org', 'ON_SALE');
+	  INSERT INTO catalog.show (id, event_id, venue_id, name, starts_at, ends_at) VALUES ('00000000-0000-4000-8000-000000000007',
+	    '00000000-0000-4000-8000-000000000006', '00000000-0000-4000-8000-000000000002', 'Đêm 1', now() + interval '1 day', now() + interval '2 days');
+	  INSERT INTO commerce.sale_event (id, version) VALUES ('00000000-0000-4000-8000-000000000006', 1);
+	  INSERT INTO commerce.sale_show (id, event_id) VALUES ('00000000-0000-4000-8000-000000000007', '00000000-0000-4000-8000-000000000006'),
+	    ('00000000-0000-4000-8000-000000000008', '00000000-0000-4000-8000-000000000006');
+	  INSERT INTO commerce.ticket_type (id, show_id, seq_no, code, name, price, mode, capacity, sale_starts_at, sale_ends_at) VALUES
+	    ('00000000-0000-4000-8000-000000000011', '00000000-0000-4000-8000-000000000007', 1, 'GA', 'Vé thường', 100, 'GA', 10, now(), now() + interval '1 day');
+	  INSERT INTO commerce.orders (id, code, customer_id, event_id, show_id, status, subtotal_amount, total_amount, pricing_snapshot, paid_at, buyer_email) VALUES
+	    ($1, 'DT261130AD0001', '00000000-0000-4000-8000-0000000000c1', '00000000-0000-4000-8000-000000000006',
+	     '00000000-0000-4000-8000-000000000007', 'PAID', 100, 100, '{}', now(), 'mua@b.vn'),
+	    ($2, 'DT261130AD0002', '00000000-0000-4000-8000-0000000000c1', '00000000-0000-4000-8000-000000000006',
+	     '00000000-0000-4000-8000-000000000008', 'PAID', 100, 100, '{}', now(), NULL);
+	  INSERT INTO commerce.order_item (id, order_id, ticket_type_id, unit_price) VALUES
+	    ('00000000-0000-4000-8000-000000000051', $1, '00000000-0000-4000-8000-000000000011', 100),
+	    ('00000000-0000-4000-8000-000000000052', $2, '00000000-0000-4000-8000-000000000011', 100);
+	  INSERT INTO ticketing.job (queue, dedupe_key, payload, run_at, attempts, last_error) VALUES
+	    ('tickets.issue', 'tickets.issue:' || $1, jsonb_build_object('orderId', $1::text), now() + interval '9 minutes', 7, 'no order snapshot yet'),
+	    ('tickets.issue', 'tickets.issue:' || $3, jsonb_build_object('orderId', $3::text), now(), 1, NULL);
+	  INSERT INTO public.job (queue, dedupe_key, payload, run_at) VALUES
+	    ('tickets.issue', 'tickets.issue:' || $2, jsonb_build_object('orderId', $2::text), now())`))
+	require.NoError(t, err)
+
+	b, err := migrations.FS.ReadFile("00028_ticketing_legacy_adopt.sql")
+	require.NoError(t, err)
+	up, _, _ := strings.Cut(string(b), "-- +goose Down")
+	for range 2 { // re-runnable
+		_, err = owner.Exec(ctx, up)
+		require.NoError(t, err)
+	}
+
+	snap := func(id string) *eventsv1.OrderSnapshot {
+		var raw []byte
+		require.NoError(t, owner.QueryRow(ctx, `SELECT payload FROM ticketing.order_snapshot WHERE order_id = $1`, id).Scan(&raw))
+		var s eventsv1.OrderSnapshot
+		require.NoError(t, protojson.Unmarshal(raw, &s), string(raw))
+		return &s
+	}
+	s := snap(paid)
+	require.Equal(t, []string{"DT261130AD0001", "Nhận lại", "Đêm 1", "TP. Hồ Chí Minh", "mua@b.vn"},
+		[]string{s.GetOrderCode(), s.GetEventTitle(), s.GetShowName(), s.GetVenueAddress(), s.GetBuyerEmail()})
+	require.Len(t, s.GetItems(), 1)
+	require.Equal(t, "Vé thường", s.GetItems()[0].GetTicketTypeName())
+	o := snap(orphan)
+	require.Equal(t, "DT261130AD0002", o.GetOrderCode())
+	require.Equal(t, "Nhận lại", o.GetEventTitle())
+	require.Empty(t, o.GetShowName()+o.GetVenueName(), "no catalog show: its display fields empty, still adopted")
+	require.Len(t, o.GetItems(), 1)
+
+	for q, want := range map[string]int{
+		`SELECT count(*) FROM ticketing.order_state WHERE status = 'PAID' AND order_id IN ('` + paid + `', '` + orphan + `')`: 2,
+		`SELECT count(*) FROM ticketing.job WHERE done_at IS NULL AND attempts = 0 AND run_at <= now()
+		   AND payload->>'orderId' IN ('` + paid + `', '` + orphan + `')`: 2,
+		`SELECT count(*) FROM public.job WHERE done_at IS NULL`: 0,
+		`SELECT count(*) FROM ticketing.job WHERE done_at IS NULL AND payload->>'orderId' = '` + missing + `'
+		   AND last_error LIKE 'alert=P1 %'`: 1,
+	} {
+		var n int
+		require.NoError(t, owner.QueryRow(ctx, q).Scan(&n), q)
+		require.Equal(t, want, n, q)
+	}
+}

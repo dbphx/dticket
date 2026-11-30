@@ -406,3 +406,34 @@ func TestSendFailures(t *testing.T) {
 		require.Equal(t, 1, attempts, "shutdown: not counted")
 	})
 }
+
+// A tickets.issue job without its order's snapshot or state (a legacy job 00028 could not adopt: every live
+// path writes them with the job) is a paid customer without tickets: each run logs alert=P1 and fails, so the
+// runner retries it with backoff instead of dropping it silently.
+func TestIssueWithoutSnapshotAlerts(t *testing.T) {
+	e := startEnv(t)
+	var buf strings.Builder
+	var mu sync.Mutex
+	log := slog.New(slog.NewJSONHandler(writerFunc(func(p []byte) (int, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return buf.Write(p)
+	}), nil))
+	svc := tickets.NewService(e.tpool, log)
+	noState := uuid.NewString()
+	require.Error(t, svc.HandleIssue(bg, payload(noState)))
+	noSnap := uuid.NewString()
+	_, err := e.tpool.Exec(bg, `INSERT INTO order_state (order_id, status, version_seq) VALUES ($1, 'PAID', 0)`, noSnap)
+	require.NoError(t, err)
+	require.Error(t, svc.HandleIssue(bg, payload(noSnap)))
+	mu.Lock()
+	out := buf.String()
+	mu.Unlock()
+	require.Equal(t, 2, strings.Count(out, `"alert":"P1"`), out)
+	require.Contains(t, out, noState)
+	require.Contains(t, out, noSnap)
+}
+
+type writerFunc func(p []byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }

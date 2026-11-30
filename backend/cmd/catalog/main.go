@@ -245,7 +245,7 @@ func run(ctx context.Context, cfg api.CatalogConfig, log *slog.Logger, ln net.Li
 // the inventory / report reads are (UNAVAILABLE).
 func dialCommerce(cfg api.CatalogConfig) (*grpc.ClientConn, error) {
 	o := grpcx.ClientOptions{Caller: "catalog",
-		RetryReads: grpcx.ReadMethods(commercev1.InventoryAdminService_ServiceDesc, commercev1.ReportService_ServiceDesc)}
+		RetryReads: commerceRetryReads()}
 	if cfg.GRPCTLS.Set() {
 		tc, err := grpcx.ClientTLS(cfg.GRPCTLS, cfg.CommerceGRPCServerName)
 		if err != nil {
@@ -309,4 +309,12 @@ func loadEnvFiles(root string) error {
 		}
 	}
 	return platform.LoadEnvFiles(filepath.Join(root, ".env.local"), filepath.Join(root, ".env"), filepath.Join(root, ".env.example"))
+}
+
+// commerceRetryReads are the commerce reads the client retries on UNAVAILABLE (grpcx.ReadMethods: Get*, List*,
+// …): the inventory and report reads, and SaleControlService.GetAppliedVersions (the drift check). Writes
+// (ApplyEventState, the inventory admin commands) never.
+func commerceRetryReads() []string {
+	return grpcx.ReadMethods(commercev1.InventoryAdminService_ServiceDesc, commercev1.ReportService_ServiceDesc,
+		commercev1.SaleControlService_ServiceDesc)
 }

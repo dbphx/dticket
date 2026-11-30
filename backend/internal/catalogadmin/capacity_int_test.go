@@ -354,6 +354,8 @@ func TestPauseAnsweredRefusesBucketedHold(t *testing.T) {
 type flakyControl struct {
 	next commercev1.SaleControlServiceClient
 	down atomic.Bool
+	// readDown: GetAppliedVersions fails (commerce cannot be read)
+	readDown atomic.Bool
 }
 
 func (f *flakyControl) ApplyEventState(ctx context.Context, in *commercev1.ApplyEventStateRequest, o ...grpc.CallOption) (*commercev1.ApplyEventStateResponse, error) {
@@ -364,6 +366,9 @@ func (f *flakyControl) ApplyEventState(ctx context.Context, in *commercev1.Apply
 }
 
 func (f *flakyControl) GetAppliedVersions(ctx context.Context, in *commercev1.GetAppliedVersionsRequest, o ...grpc.CallOption) (*commercev1.GetAppliedVersionsResponse, error) {
+	if f.readDown.Load() {
+		return nil, grpcx.Error("SERVICE_UNAVAILABLE", nil, 0)
+	}
 	return f.next.GetAppliedVersions(ctx, in, o...)
 }
 

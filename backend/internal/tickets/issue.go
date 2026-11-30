@@ -31,9 +31,9 @@ type issueJob struct {
 	OrderID string `json:"orderId"`
 }
 
-// errNotYet: the job ran before its order's snapshot arrived (the job came from a path that does not write
-// the snapshot with it: a legacy job moved by migration 00019 before the api's adoption filled it). The
-// runner retries it with backoff.
+// errNotYet: the job ran without its order's snapshot or state. Every live path (the order consumer, the
+// in-process hand-over) writes them in the job's transaction, and migration 00028 adopted the legacy jobs, so
+// this is a job that could not be adopted (alert P1, logged on each run). The runner retries it with backoff.
 var errNotYet = errors.New("tickets.issue: order snapshot not received yet")
 
 // IssuedHook runs in HandleIssue's transaction with the tickets.issued event, when the tickets were created
@@ -86,7 +86,8 @@ func lockOrderState(ctx context.Context, tx pgx.Tx, orderID string) (status stri
 func (s *Service) issue(ctx context.Context, tx pgx.Tx, orderID string) error {
 	status, err := lockOrderState(ctx, tx, orderID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		s.log.Warn("tickets.issue: no order state yet, retried", "orderId", orderID)
+		// every live path writes the state with the job: only a legacy job 00028 could not adopt gets here
+		s.log.Error("tickets.issue: no order state, paid order without tickets; retried", "alert", "P1", "orderId", orderID)
 		return errNotYet
 	}
 	if err != nil {
@@ -98,7 +99,7 @@ func (s *Service) issue(ctx context.Context, tx pgx.Tx, orderID string) error {
 	var raw []byte
 	err = tx.QueryRow(ctx, `SELECT payload FROM order_snapshot WHERE order_id = $1`, orderID).Scan(&raw)
 	if errors.Is(err, pgx.ErrNoRows) {
-		s.log.Warn("tickets.issue: no order snapshot yet, retried", "orderId", orderID)
+		s.log.Error("tickets.issue: no order snapshot, paid order without tickets; retried", "alert", "P1", "orderId", orderID)
 		return errNotYet
 	}
 	if err != nil {

@@ -4,7 +4,8 @@ package catalogadmin
 // each live event's state_version with the version commerce has applied (SaleControlService.GetAppliedVersions)
 // and re-pushes the committed snapshot of every event commerce is behind on (a push that answered
 // "propagation: pending" and whose Kafka copy has not landed yet, or a lost one). What is still behind after
-// that is dticket_projection_drift and an alert=P1 log. Events changed within DriftSettle are left out (their
+// that is dticket_projection_drift and an alert=P1 log; a run that cannot read commerce's versions is
+// dticket_projection_drift_check_failures_total and an alert=P1 log too (the drift is unknown). Events changed within DriftSettle are left out (their
 // push or relay may be in flight); ENDED events are left out (nothing is sold any more).
 
 import (
@@ -31,17 +32,30 @@ const (
 )
 
 var (
-	driftOnce  sync.Once
-	driftGauge prometheus.Gauge
+	driftOnce     sync.Once
+	driftGauge    prometheus.Gauge
+	driftFailures prometheus.Counter
 )
 
-func driftMetric() prometheus.Gauge {
+func registerDrift() {
 	driftOnce.Do(func() {
 		driftGauge = prometheus.NewGauge(prometheus.GaugeOpts{Name: "dticket_projection_drift",
 			Help: "Live events whose committed snapshot commerce has not applied, after the drift check's re-push (catalog.projection.drift)."})
-		metrics.Registry().MustRegister(driftGauge)
+		driftFailures = prometheus.NewCounter(prometheus.CounterOpts{Name: "dticket_projection_drift_check_failures_total",
+			Help: "Drift check runs that could not read commerce's applied versions (the drift is unknown; alert P1)."})
+		metrics.Registry().MustRegister(driftGauge, driftFailures)
 	})
+}
+
+func driftMetric() prometheus.Gauge {
+	registerDrift()
 	return driftGauge
+}
+
+// driftCheckFailures is dticket_projection_drift_check_failures_total.
+func driftCheckFailures() prometheus.Counter {
+	registerDrift()
+	return driftFailures
 }
 
 // DriftReport is one run of CheckDrift: the events commerce was behind on, and those still behind after the
@@ -97,6 +111,10 @@ func (m *Module) CheckDrift(ctx context.Context) (DriftReport, error) {
 		res, err := m.control.GetAppliedVersions(cctx, &commercev1.GetAppliedVersionsRequest{EventIds: ids})
 		cancel()
 		if err != nil {
+			// the drift is unknown: as bad as drift (a lost push would go unnoticed), so it pages too
+			driftCheckFailures().Inc()
+			m.log.Error("projection drift: commerce's applied versions unreadable, drift unknown", "alert", "P1",
+				"err", err.Error())
 			return rep, err
 		}
 		applied := map[string]int64{}

@@ -3,11 +3,14 @@
 package catalogadmin
 
 import (
+	"bytes"
 	"log/slog"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dticket/backend/internal/orders/saleproj"
@@ -66,3 +69,44 @@ func TestDriftRepushesLaggingEvent(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, rep.Behind, "no lag left")
 }
+
+// Commerce cannot be read (GetAppliedVersions fails): the drift is unknown, which is as bad as drift. The run
+// logs alert=P1 and counts dticket_projection_drift_check_failures_total (the drift gauge keeps its last value)
+// and returns the error to the runner.
+func TestDriftReadFailureAlerts(t *testing.T) {
+	e := startEnv(t)
+	ctl := &flakyControl{next: saleproj.LocalSaleControl(e.commerce)}
+	var buf syncBuffer
+	m := New(NewRepo(e.pool), adapters.MockStaffAuth{}, slog.New(slog.NewJSONHandler(&buf, nil))).
+		WithSaleState(saleproj.LocalSaleState(e.commerce, slog.New(slog.DiscardHandler))).WithSaleControl(ctl).
+		WithInventory(testInventory(t, e.commerce))
+	r := chi.NewRouter()
+	m.Mount(r)
+	e.h = r
+	ev := e.api("POST", "/v1/admin/events", map[string]any{"slug": "doc-loi", "title": "Không đọc được", "categoryId": e.categoryID,
+		"organizerName": "BTC", "saleOpensAt": iso(time.Now().Add(time.Hour))})
+	require.Equal(t, 201, ev.code, ev.raw)
+	e.exec(`UPDATE event SET updated_at = now() - interval '1 minute' WHERE id = $1`, ev.body["id"].(string))
+
+	before := testutil.ToFloat64(driftCheckFailures())
+	ctl.readDown.Store(true)
+	_, err := m.CheckDrift(bg)
+	require.Error(t, err)
+	require.Equal(t, before+1, testutil.ToFloat64(driftCheckFailures()))
+	require.Contains(t, buf.String(), `"alert":"P1"`)
+	require.Contains(t, buf.String(), "projection drift: commerce's applied versions unreadable")
+
+	ctl.readDown.Store(false)
+	_, err = m.CheckDrift(bg)
+	require.NoError(t, err)
+	require.Equal(t, before+1, testutil.ToFloat64(driftCheckFailures()), "a good run adds nothing")
+}
+
+// syncBuffer is a bytes.Buffer safe for the logger's concurrent writes.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) { s.mu.Lock(); defer s.mu.Unlock(); return s.b.Write(p) }
+func (s *syncBuffer) String() string             { s.mu.Lock(); defer s.mu.Unlock(); return s.b.String() }
