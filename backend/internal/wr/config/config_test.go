@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -241,10 +242,12 @@ func TestControllerOrderEventsAndAvailability(t *testing.T) {
 	require.Equal(t, "kafka", c.OrderEvents)
 	require.Equal(t, "projection", c.AvailabilitySource)
 	require.Equal(t, []string{"127.0.0.1:19092"}, c.KafkaBrokers)
+	require.Equal(t, 30*time.Minute, c.OrderEventsLookback)
 
 	c, err = Load(merge(ctl(t), map[string]string{"WR_ORDER_EVENTS": "outbox", "AVAILABILITY_SOURCE": "tables",
-		"KAFKA_BROKERS": "kafka:9092, k2:9092"}))
+		"KAFKA_BROKERS": "kafka:9092, k2:9092", "WR_ORDER_EVENTS_LOOKBACK": "2h"}))
 	require.NoError(t, err)
+	require.Equal(t, 2*time.Hour, c.OrderEventsLookback)
 	require.Equal(t, []string{"outbox", "tables"}, []string{c.OrderEvents, c.AvailabilitySource})
 	require.Equal(t, []string{"kafka:9092", "k2:9092"}, c.KafkaBrokers)
 
@@ -252,4 +255,8 @@ func TestControllerOrderEventsAndAvailability(t *testing.T) {
 	require.ErrorContains(t, err, "WR_ORDER_EVENTS")
 	require.ErrorContains(t, err, "AVAILABILITY_SOURCE")
 	require.ErrorContains(t, err, "KAFKA_BROKERS")
+	for _, bad := range []string{"soon", "5m"} {
+		_, err = Load(merge(ctl(t), map[string]string{"WR_ORDER_EVENTS_LOOKBACK": bad}))
+		require.ErrorContains(t, err, "WR_ORDER_EVENTS_LOOKBACK")
+	}
 }

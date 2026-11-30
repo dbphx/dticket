@@ -452,7 +452,8 @@ const carriedCleanupEvery = time.Hour
 // the returned channel closes once all of them have stopped. Every controller process runs them (Kafka spreads
 // the partitions; the effects are idempotent):
 //   - waitingroom.orders (WR_ORDER_EVENTS=kafka): order.paid frees the admission, order.* keep the carried
-//     projection (controller.OrderSink), plus the projection's hourly cleanup;
+//     projection (controller.OrderSink), plus the projection's hourly cleanup; a first start reads only the last
+//     WR_ORDER_EVENTS_LOOKBACK (30m) of the topic, committed offsets always win;
 //   - waitingroom.availability (AVAILABILITY_SOURCE=projection): status.events' projection.
 //
 // Kafka down: the consumers wait and retry; the tick goes on (carried and status.events from the last rows).
@@ -460,7 +461,7 @@ func startConsumers(ctx context.Context, cfg config.Config, pool *pgxpool.Pool, 
 	var runs []func(context.Context) error
 	if !controller.OrderEvents(cfg.OrderEvents).Outbox() {
 		sink := controller.NewOrderSink(controller.OrderSinkDeps{Stores: store.NewRegistry(rdb), Repo: pg.NewRepo(pool), Logger: log})
-		c, err := kafkax.NewConsumer((&adapters.KafkaOrderSource{Sink: sink, Log: log}).Config(cfg.KafkaBrokers))
+		c, err := kafkax.NewConsumer((&adapters.KafkaOrderSource{Sink: sink, Log: log, Lookback: cfg.OrderEventsLookback}).Config(cfg.KafkaBrokers))
 		if err != nil {
 			return nil, err
 		}

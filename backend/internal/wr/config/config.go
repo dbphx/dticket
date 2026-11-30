@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/dticket/backend/internal/platform/grpcx"
 	"github.com/dticket/backend/internal/platform/kafkax"
@@ -62,6 +63,10 @@ type Config struct {
 	// OrderEvents is WR_ORDER_EVENTS: kafka (default; the waitingroom.orders consumer and the carried projection)
 	// or outbox (the rollback: the commerce.outbox poll and commerce's tables; ops/grant-commerce-outbox-to-wr.sql).
 	OrderEvents string
+	// OrderEventsLookback is WR_ORDER_EVENTS_LOOKBACK (Go duration, default 30m, at least 15m): how far back the
+	// waitingroom.orders group reads on its first start (no committed offsets). Above the hold TTL (10 min), so the
+	// carried projection sees every live hold's order.created; committed offsets always win.
+	OrderEventsLookback time.Duration
 	// AvailabilitySource is AVAILABILITY_SOURCE for status.events: projection (default; the
 	// waitingroom.availability consumer) or tables (the rollback: catalog's and commerce's tables).
 	AvailabilitySource string
@@ -170,6 +175,18 @@ func Load(rawEnv map[string]string) (Config, error) {
 	case "kafka", "outbox":
 	default:
 		problems = append(problems, `WR_ORDER_EVENTS must be "kafka" or "outbox"`)
+	}
+	c.OrderEventsLookback = 30 * time.Minute
+	if v := strings.TrimSpace(env["WR_ORDER_EVENTS_LOOKBACK"]); v != "" {
+		d, err := time.ParseDuration(v)
+		switch {
+		case err != nil:
+			problems = append(problems, "WR_ORDER_EVENTS_LOOKBACK must be a duration (e.g. 30m)")
+		case d < 15*time.Minute:
+			problems = append(problems, "WR_ORDER_EVENTS_LOOKBACK must be at least 15m (above the 10 min hold TTL)")
+		default:
+			c.OrderEventsLookback = d
+		}
 	}
 	switch c.AvailabilitySource = strings.TrimSpace(env["AVAILABILITY_SOURCE"]); c.AvailabilitySource {
 	case "":

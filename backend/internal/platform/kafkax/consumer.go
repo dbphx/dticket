@@ -46,6 +46,12 @@ type ConsumerConfig struct {
 	Handle func(ctx context.Context, r Record) error
 	Log    *slog.Logger
 
+	// StartLookback: a group without committed offsets starts at the first record stamped at or after
+	// now − StartLookback (and an out-of-range offset resets there too); 0 = the topic's start. Committed offsets
+	// always win. For a group that only needs recent records (waitingroom.orders: replaying days of order.paid
+	// would hold live releases back behind the backlog).
+	StartLookback time.Duration
+
 	Backoff      []time.Duration // waits before tries 2..MaxTries; nil = DefaultBackoff (tests shorten it)
 	BlockedRetry time.Duration   // 0 = DefaultBlockedRetry
 }
@@ -148,7 +154,7 @@ func (c *Consumer) Run(ctx context.Context) error {
 		kgo.ClientID(c.cfg.Group),
 		kgo.ConsumerGroup(c.cfg.Group),
 		kgo.ConsumeTopics(c.cfg.Topics...),
-		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()), // a new group reads the topic from its start
+		kgo.ConsumeResetOffset(c.resetOffset()), // a new group: the topic's start, or StartLookback before now
 		kgo.Balancers(kgo.CooperativeStickyBalancer()),
 		kgo.DisableAutoCommit(),
 		// Ownership cannot change between PollFetches and AllowRebalance: every polled batch reaches the worker
@@ -196,6 +202,14 @@ func (c *Consumer) Run(ctx context.Context) error {
 		})
 		cl.AllowRebalance() // dispatch never waits, so a rebalance is held back only for this loop
 	}
+}
+
+// resetOffset is where a partition without a committed offset starts.
+func (c *Consumer) resetOffset() kgo.Offset {
+	if c.cfg.StartLookback > 0 {
+		return kgo.NewOffset().AfterMilli(time.Now().Add(-c.cfg.StartLookback).UnixMilli())
+	}
+	return kgo.NewOffset().AtStart()
 }
 
 // dispatch hands a batch to its partition's worker and pauses the partition until the worker is done with

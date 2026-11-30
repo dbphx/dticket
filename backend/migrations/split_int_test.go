@@ -573,7 +573,11 @@ func TestLegacyTicketJobsAdopted(t *testing.T) {
 	    ('tickets.issue', 'tickets.issue:' || $1, jsonb_build_object('orderId', $1::text), now() + interval '9 minutes', 7, 'no order snapshot yet'),
 	    ('tickets.issue', 'tickets.issue:' || $3, jsonb_build_object('orderId', $3::text), now(), 1, NULL);
 	  INSERT INTO public.job (queue, dedupe_key, payload, run_at) VALUES
-	    ('tickets.issue', 'tickets.issue:' || $2, jsonb_build_object('orderId', $2::text), now())`))
+	    ('tickets.issue', 'tickets.issue:' || $2, jsonb_build_object('orderId', $2::text), now()),
+	    ('tickets.issue', 'tickets.issue:legacy-bad', '{"orderId":"not-a-uuid"}', now());
+	  INSERT INTO ticketing.job (queue, dedupe_key, payload, run_at) VALUES
+	    ('tickets.issue', 'tickets.issue:bad', '{"orderId":"not-a-uuid"}', now()),
+	    ('tickets.issue', 'tickets.issue:none', '{}', now())`))
 	require.NoError(t, err)
 
 	b, err := migrations.FS.ReadFile("00028_ticketing_legacy_adopt.sql")
@@ -609,6 +613,9 @@ func TestLegacyTicketJobsAdopted(t *testing.T) {
 		`SELECT count(*) FROM public.job WHERE done_at IS NULL`: 0,
 		`SELECT count(*) FROM ticketing.job WHERE done_at IS NULL AND payload->>'orderId' = '` + missing + `'
 		   AND last_error LIKE 'alert=P1 %'`: 1,
+		// a malformed job (no uuid orderId) does not fail the migration: moved, left pending, named
+		`SELECT count(*) FROM ticketing.job WHERE done_at IS NULL AND dedupe_key IN ('tickets.issue:bad', 'tickets.issue:none',
+		   'tickets.issue:legacy-bad') AND last_error LIKE 'alert=P1 %'`: 3,
 	} {
 		var n int
 		require.NoError(t, owner.QueryRow(ctx, q).Scan(&n), q)

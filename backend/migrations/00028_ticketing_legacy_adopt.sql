@@ -36,7 +36,7 @@ BEGIN
     SELECT DISTINCT (j.payload->>'orderId')::uuid AS order_id FROM ticketing.job j
      WHERE j.queue = 'tickets.issue' AND j.done_at IS NULL
        AND j.payload->>'orderId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-       AND NOT EXISTS (SELECT 1 FROM ticketing.order_snapshot s WHERE s.order_id = (j.payload->>'orderId')::uuid);
+       AND NOT EXISTS (SELECT 1 FROM ticketing.order_snapshot s WHERE s.order_id::text = lower(j.payload->>'orderId'));
   INSERT INTO ticketing.order_snapshot (order_id, payload)
   SELECT o.id, jsonb_strip_nulls(jsonb_build_object(
       'orderId', o.id::text, 'orderCode', o.code, 'customerId', o.customer_id::text, 'eventId', o.event_id::text,
@@ -60,11 +60,12 @@ BEGIN
   -- the adopted jobs run at once, with their attempts back
   UPDATE ticketing.job j SET run_at = now(), attempts = 0, locked_until = NULL, last_error = 'adopted (00028)'
     FROM adopt a JOIN commerce.orders o ON o.id = a.order_id
-   WHERE j.queue = 'tickets.issue' AND j.done_at IS NULL AND (j.payload->>'orderId')::uuid = o.id;
-  -- not adoptable: no such order in commerce (a hand-made or never-committed job). Kept pending, named.
+   WHERE j.queue = 'tickets.issue' AND j.done_at IS NULL AND lower(j.payload->>'orderId') = o.id::text; -- text: a malformed id never casts
+  -- not adoptable: no such order in commerce (a hand-made or never-committed job), or no uuid orderId at all. Kept
+  -- pending, named. Compared as text, so a malformed payload never fails the migration.
   UPDATE ticketing.job j SET last_error = 'alert=P1 legacy tickets.issue not adoptable: order not in commerce.orders (00028)'
    WHERE j.queue = 'tickets.issue' AND j.done_at IS NULL
-     AND NOT EXISTS (SELECT 1 FROM ticketing.order_snapshot s WHERE s.order_id::text = j.payload->>'orderId');
+     AND NOT EXISTS (SELECT 1 FROM ticketing.order_snapshot s WHERE s.order_id::text = lower(j.payload->>'orderId'));
   GET DIAGNOSTICS stranded = ROW_COUNT;
   IF stranded > 0 THEN
     RAISE WARNING 'alert=P1: % pending tickets.issue job(s) in ticketing.job cannot be adopted (no order); see last_error', stranded;

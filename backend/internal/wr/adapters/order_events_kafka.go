@@ -62,12 +62,24 @@ type OrderEventSink interface {
 type KafkaOrderSource struct {
 	Sink OrderEventSink
 	Log  *slog.Logger
+	// Lookback is WR_ORDER_EVENTS_LOOKBACK: the group's first start (no committed offsets) reads the records of
+	// the last Lookback only, not the topic's 7 days (a backlog of old order.paid would hold the live releases
+	// back). It must exceed the hold TTL (10 min), so the carried projection still sees the order.created of every
+	// live hold. 0 = DefaultOrderEventsLookback; committed offsets always win.
+	Lookback time.Duration
 }
+
+// DefaultOrderEventsLookback is the default Lookback (hold TTL 10 min + margin).
+const DefaultOrderEventsLookback = 30 * time.Minute
 
 // Config is the kafkax consumer of the group.
 func (k *KafkaOrderSource) Config(brokers []string) kafkax.ConsumerConfig {
+	lb := k.Lookback
+	if lb <= 0 {
+		lb = DefaultOrderEventsLookback
+	}
 	return kafkax.ConsumerConfig{Brokers: brokers, Group: OrderEventsGroup, Topics: []string{TopicOrder}, DLQ: true,
-		Handle: k.Handle, Log: k.log()}
+		Handle: k.Handle, Log: k.log(), StartLookback: lb}
 }
 
 func (k *KafkaOrderSource) log() *slog.Logger {

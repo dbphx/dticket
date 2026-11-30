@@ -8,6 +8,7 @@ package adapters_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -47,8 +48,34 @@ type kenv struct {
 }
 
 // startKafkaEnv: PG, Redis and Kafka (topics created), commerce's relay and the waitingroom.orders consumer
-// with the controller's OrderSink, until the test ends.
+// with the controller's OrderSink (warmed up), until the test ends.
 func startKafkaEnv(t *testing.T) *kenv {
+	t.Helper()
+	e := startKafkaInfra(t)
+	e.consume(t, 0)
+	e.warmUp(t)
+	return e
+}
+
+// consume starts a waitingroom.orders consumer (Lookback lb; 0 = the default) and returns its stop.
+func (e *kenv) consume(t *testing.T, lb time.Duration) (stop func()) {
+	t.Helper()
+	sink := controller.NewOrderSink(controller.OrderSinkDeps{Stores: store.NewRegistry(e.rdb), Repo: e.repo})
+	cfg := (&adapters.KafkaOrderSource{Sink: sink, Lookback: lb}).Config([]string{e.brokers})
+	cfg.Backoff = []time.Duration{10 * time.Millisecond, 10 * time.Millisecond, 10 * time.Millisecond, 10 * time.Millisecond}
+	cons, err := kafkax.NewConsumer(cfg)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(bg)
+	done := make(chan struct{})
+	go func() { _ = cons.Run(ctx); close(done) }()
+	var once sync.Once
+	stop = func() { once.Do(func() { cancel(); <-done }) }
+	t.Cleanup(stop)
+	return stop
+}
+
+// startKafkaInfra: PG, Redis, Kafka with the topics, and commerce's relay; no consumer.
+func startKafkaInfra(t *testing.T) *kenv {
 	t.Helper()
 	t.Parallel()
 	var base, rurl, brokers string
@@ -84,13 +111,6 @@ func startKafkaEnv(t *testing.T) *kenv {
 	t.Cleanup(prod.Close)
 	e.run(t, outboxrelay.New(outboxrelay.Options{Pool: e.cpool, Producer: prod, Routes: outboxrelay.CommerceRoutes,
 		Schema: "commerce", Holder: "test-relay"}).Run)
-	sink := controller.NewOrderSink(controller.OrderSinkDeps{Stores: store.NewRegistry(e.rdb), Repo: e.repo})
-	cfg := (&adapters.KafkaOrderSource{Sink: sink}).Config([]string{brokers})
-	cfg.Backoff = []time.Duration{10 * time.Millisecond, 10 * time.Millisecond, 10 * time.Millisecond, 10 * time.Millisecond}
-	cons, err := kafkax.NewConsumer(cfg)
-	require.NoError(t, err)
-	e.run(t, cons.Run)
-	e.warmUp(t)
 	return e
 }
 
@@ -305,4 +325,59 @@ func TestKafkaCarriedProjection(t *testing.T) {
 		return outbox.Add(bg, tx, "order", oid, "order.paid", map[string]any{"orderId": oid, "customerId": uuid.NewString(), "eventId": ev})
 	}))
 	require.Eventually(t, func() bool { return status() == "PAID" }, 5*time.Second, 20*time.Millisecond)
+}
+
+// produceAt writes an order record as the relay would, stamped at ts (CreateTime; dt-occurred-at = ts).
+func (e *kenv) produceAt(t *testing.T, ts time.Time, typ, oid string, payload any) {
+	t.Helper()
+	b, err := json.Marshal(payload)
+	require.NoError(t, err)
+	cl, err := kgo.NewClient(kgo.SeedBrokers(e.brokers))
+	require.NoError(t, err)
+	defer cl.Close()
+	r := &kgo.Record{Topic: adapters.TopicOrder, Key: []byte(oid), Value: b, Timestamp: ts, Headers: []kgo.RecordHeader{
+		{Key: kafkax.HeaderEventID, Value: []byte(uuid.Must(uuid.NewV7()).String())},
+		{Key: kafkax.HeaderEventType, Value: []byte(typ)},
+		{Key: kafkax.HeaderOccurredAt, Value: []byte(ts.UTC().Format("2006-01-02T15:04:05.000Z07:00"))}}}
+	require.NoError(t, cl.ProduceSync(bg, r).FirstErr())
+}
+
+// A first start (no committed offsets) reads only the last Lookback of the topic (WR_ORDER_EVENTS_LOOKBACK):
+// an order.paid of two hours ago is skipped, the recent records are applied (an order.paid, and the
+// order.created of a hold still live, so the carried projection has it); a restart resumes from the committed
+// offsets, whatever its Lookback (a longer one does not bring the old record back).
+func TestKafkaFirstStartLookback(t *testing.T) {
+	e := startKafkaInfra(t)
+	mSid := e.session(t, core.MainQid)
+	oldBuyer, newBuyer := uuid.NewString(), uuid.NewString()
+	oj := e.admit(t, core.MainQid, mSid, oldBuyer, 3*time.Hour)
+	nj := e.admit(t, core.MainQid, mSid, newBuyer, 10*time.Minute)
+	now := time.Now()
+	oldOrder, liveOrder, newOrder, ev := uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
+	e.produceAt(t, now.Add(-2*time.Hour), "order.paid", oldOrder, map[string]any{"orderId": oldOrder, "customerId": oldBuyer})
+	e.produceAt(t, now.Add(-5*time.Minute), "order.created", liveOrder, map[string]any{"orderId": liveOrder, "customerId": uuid.NewString(),
+		"eventId": ev, "holdExpiresAt": now.Add(5 * time.Minute).UTC().Format(time.RFC3339Nano)})
+	e.produceAt(t, now.Add(-5*time.Minute), "order.paid", newOrder, map[string]any{"orderId": newOrder, "customerId": newBuyer})
+
+	stop := e.consume(t, 30*time.Minute)
+	require.Eventually(t, func() bool { return e.freed(t, core.MainQid, nj) }, 30*time.Second, 20*time.Millisecond, "recent order.paid applied")
+	require.Eventually(t, func() bool {
+		rows, err := e.repo.CarriedOrders(bg, ev, uuid.NewString())
+		return err == nil && len(rows) == 1 && rows[0].OrderID == liveOrder
+	}, 10*time.Second, 20*time.Millisecond, "the live hold's order.created is in the carried projection")
+	require.True(t, e.inActive(t, core.MainQid, oj), "the order.paid older than the lookback was not read")
+	require.False(t, e.released(t, oj))
+	var tomb int
+	require.NoError(t, e.pool.QueryRow(bg, `SELECT count(*) FROM waitingroom.carried_order WHERE order_id = $1`, oldOrder).Scan(&tomb))
+	require.Zero(t, tomb)
+	stop()
+
+	// restart with a lookback that would include the old record: committed offsets win
+	sentinel := uuid.NewString()
+	sj := e.admit(t, core.MainQid, mSid, sentinel, 10*time.Minute)
+	e.produceAt(t, time.Now(), "order.paid", uuid.NewString(), map[string]any{"orderId": uuid.NewString(), "customerId": sentinel})
+	e.consume(t, 3*time.Hour)
+	require.Eventually(t, func() bool { return e.freed(t, core.MainQid, sj) }, 30*time.Second, 20*time.Millisecond)
+	require.True(t, e.inActive(t, core.MainQid, oj), "resumed from the committed offsets: the old record stays skipped")
+	require.False(t, e.released(t, oj))
 }
