@@ -99,6 +99,12 @@ describe('loginTarget (web /login?next=, Plan 2 Task 6)', () => {
       .toBe('/login?next=%2Fwaiting%3Freturn%3D%2Fcheckout%2Fabc%26fastgen%3D1');
     expect(loginTarget('/login', '/waiting', '')).toBe('/login?next=%2Fwaiting');
   });
+
+  it('never sends the buyer to /login from /login itself (no nested next loop)', () => {
+    expect(loginTarget('/login', '/login', '?next=%2Fevents')).toBeNull();
+    expect(loginTarget('/login', '/login/', '')).toBeNull();
+    expect(loginTarget('/login', '/signup', '?next=%2Fevents')).toBeNull();
+  });
 });
 
 describe('handoffToken (#token= fragment, dev/e2e only: VITE_DEV_TOKEN_FRAGMENT=1)', () => {

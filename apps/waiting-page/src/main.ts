@@ -131,7 +131,9 @@ function goLogin(): void {
     }
     sdel(session, ACCESS_KEY);
     token = null;
-    go(loginTarget(LOGIN_URL, location.pathname, location.search));
+    const target = loginTarget(LOGIN_URL, location.pathname, location.search);
+    if (target) go(target);
+    else console.error('waiting page served at the login path; not redirecting (gateway route missing)');
   });
 }
 

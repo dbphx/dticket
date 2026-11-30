@@ -18,8 +18,15 @@ export function handoffToken(hash: string, allow: boolean): { token: string | nu
   return { token: allow ? t : null, strip: true };
 }
 
-/** The web login page (`/login?next=`), coming back to this waiting page URL (path + query, same origin). */
-export function loginTarget(loginUrl: string, pathname: string, search: string): string {
+/**
+ * The web login page (`/login?next=`), coming back to this waiting page URL (path + query, same origin).
+ * null when this page is itself being served at the login path (/login, /signup: a gateway that falls back to
+ * the waiting page for unknown paths): sending the buyer there again would nest `next` forever.
+ */
+export function loginTarget(loginUrl: string, pathname: string, search: string): string | null {
+  const loginPath = (loginUrl.split('?')[0] ?? '').replace(/\/$/, '');
+  const here = pathname.replace(/\/$/, '');
+  if (here === loginPath || here === '/login' || here === '/signup') return null;
   return `${loginUrl}?next=${encodeURIComponent(pathname + search)}`;
 }
 
