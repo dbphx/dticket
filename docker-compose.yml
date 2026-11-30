@@ -192,6 +192,13 @@ services:
       IDENTITY_GRPC: ${IDENTITY_GRPC:-identity:9021} # CustomerAdminService: the admin block / unblock, the blocklist's locked set (rollback: commerce:9023)
       IDENTITY_GRPC_SERVER_NAME: ${IDENTITY_GRPC_SERVER_NAME:-} # mTLS server name, default identity (rollback under mTLS: commerce)
       WR_DEV_EVENTS_PATH: /etc/dticket/events.json
+      # the controller's consumer groups (plan services-split Task 13): waitingroom.orders (order.paid releases, the
+      # carried projection) and waitingroom.availability (status.events). No depends_on on kafka: the controller
+      # ticks without it and its consumers wait. Rollback: WR_ORDER_EVENTS=outbox, AVAILABILITY_SOURCE=tables (+ the
+      # grant ops/grant-commerce-outbox-to-wr.sql once the queue runs as svc_waitingroom)
+      KAFKA_BROKERS: kafka:9092
+      WR_ORDER_EVENTS: ${WR_ORDER_EVENTS:-kafka}
+      AVAILABILITY_SOURCE: ${WR_AVAILABILITY_SOURCE:-projection}
     volumes: ["keys:/keys:ro"]
     healthcheck:
       test: ["CMD", "/app", "-healthcheck"]

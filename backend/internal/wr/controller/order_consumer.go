@@ -1,8 +1,13 @@
 package controller
 
 // Spec 06 §7.6: `order.paid` frees the buyer's checkout slot, so `active` keeps matching the number of
-// people who may still create orders. Runs once per process, inside the `main` controller role and only
-// while that role leads; one cursor serves every queue (each admission is released in its session's queue).
+// people who may still create orders. Two drivers (WR_ORDER_EVENTS):
+//   - kafka (the default, plan services-split Task 13): OrderSink, pushed one record at a time by
+//     adapters.KafkaOrderSource (consumer group waitingroom.orders, run by cmd/queue in every controller
+//     process; Kafka spreads the partitions). It also keeps the carried-buyer projection.
+//   - outbox (the rollback): OrderConsumer polls commerce.outbox (adapters.PgOutboxSource) with a cursor, once
+//     per process, inside the `main` controller role and only while that role leads; one cursor serves every
+//     queue (each admission is released in its session's queue).
 
 import (
 	"context"
@@ -10,6 +15,8 @@ import (
 	"log/slog"
 	"sync"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/dticket/backend/internal/wr/adapters"
 	"github.com/dticket/backend/internal/wr/core"
@@ -172,4 +179,100 @@ func (o *OrderConsumer) PollOnce(ctx context.Context) (int, error) {
 		o.log.Info("order.paid: checkout slots released", "n", len(b.Releases))
 	}
 	return b.Count, nil
+}
+
+// OrderEvents is WR_ORDER_EVENTS: where the waiting room gets commerce's order events.
+type OrderEvents string
+
+const (
+	// OrderEventsKafka (the default; the zero value): the consumer group waitingroom.orders (OrderSink).
+	OrderEventsKafka OrderEvents = "kafka"
+	// OrderEventsOutbox (the rollback): OrderConsumer polls commerce.outbox; CarriedOrders joins commerce's tables
+	// (needs ops/grant-commerce-outbox-to-wr.sql for svc_waitingroom).
+	OrderEventsOutbox OrderEvents = "outbox"
+)
+
+// Outbox reports whether e is the outbox rollback (anything else, the zero value too, is kafka).
+func (e OrderEvents) Outbox() bool { return e == OrderEventsOutbox }
+
+type orderSinkRepo interface {
+	PaidReleases(ctx context.Context, customerID, jti string, occurredAt time.Time) ([]pg.PaidRelease, error)
+	MarkReleasedAndAdvance(ctx context.Context, jtis []string, consumer string, cursor *pg.OutboxCursor) error
+	ApplyCarriedCreated(ctx context.Context, c pg.CarriedCreated) error
+	ApplyCarriedEnded(ctx context.Context, orderID, eventID, status string) error
+}
+
+// OrderSinkDeps builds an OrderSink.
+type OrderSinkDeps struct {
+	// Stores: the Store of each queue; a release goes to the queue of the admission's session.
+	Stores *store.Registry
+	Repo   orderSinkRepo
+	Logger *slog.Logger
+}
+
+// OrderSink is the adapters.OrderEventSink of WR_ORDER_EVENTS=kafka. order.paid with an admissionJti frees that
+// admission in its session's queue; without one, the customer's admission in `main` only (PgOutboxSource's
+// match, pg.PaidReleases): ZREM from `active` (the non-leader Lua, only while e:{cid}.jti is that jti), then
+// released_at in PG (no cursor: Kafka's committed offset is the cursor). Then, and for order.created /
+// cancelled / expired, the carried-buyer projection. Every step is idempotent, so a redelivered record is
+// harmless; a failure makes the consumer retry the record (5 tries, then the DLQ).
+type OrderSink struct {
+	d   OrderSinkDeps
+	log *slog.Logger
+}
+
+func NewOrderSink(d OrderSinkDeps) *OrderSink {
+	s := &OrderSink{d: d, log: d.Logger}
+	if s.log == nil {
+		s.log = slog.New(slog.DiscardHandler)
+	}
+	return s
+}
+
+func (s *OrderSink) OrderCreated(ctx context.Context, e adapters.OrderCreatedEvent) error {
+	return s.d.Repo.ApplyCarriedCreated(ctx, pg.CarriedCreated{OrderID: e.OrderID, EventID: e.EventID, Jti: e.Jti,
+		HoldExpiresAt: e.HoldExpiresAt})
+}
+
+func (s *OrderSink) OrderEnded(ctx context.Context, orderID, status string) error {
+	return s.d.Repo.ApplyCarriedEnded(ctx, orderID, "", status)
+}
+
+func (s *OrderSink) OrderPaid(ctx context.Context, e adapters.OrderPaidEvent) error {
+	if _, err := uuid.Parse(e.CustomerID); err == nil {
+		rel, err := s.d.Repo.PaidReleases(ctx, e.CustomerID, e.Jti, e.OccurredAt)
+		if err != nil {
+			return err
+		}
+		if err := s.release(ctx, rel); err != nil {
+			return err
+		}
+	}
+	return s.d.Repo.ApplyCarriedEnded(ctx, e.OrderID, e.EventID, "PAID")
+}
+
+func (s *OrderSink) release(ctx context.Context, rel []pg.PaidRelease) error {
+	if len(rel) == 0 {
+		return nil
+	}
+	byQueue := map[string][]store.CustomerJti{}
+	jtis := make([]string, 0, len(rel))
+	for _, r := range rel {
+		jtis = append(jtis, r.Jti)
+		if !core.ValidQid(r.QueueID) {
+			s.log.Error("order.paid: admission in an invalid queue; not released in Redis", "qid", r.QueueID)
+			continue
+		}
+		byQueue[r.QueueID] = append(byQueue[r.QueueID], store.CustomerJti{CustomerID: r.CustomerID, Jti: r.Jti})
+	}
+	for qid, rows := range byQueue {
+		if _, err := s.d.Stores.For(qid).ReleaseActiveMany(ctx, rows); err != nil {
+			return err
+		}
+	}
+	if err := s.d.Repo.MarkReleasedAndAdvance(ctx, jtis, OrderConsumerName, nil); err != nil {
+		return err
+	}
+	s.log.Info("order.paid: checkout slots released", "n", len(rel))
+	return nil
 }

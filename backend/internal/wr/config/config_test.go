@@ -232,3 +232,24 @@ func TestInternalAddr(t *testing.T) {
 	_, err = Load(merge(ctl(t), map[string]string{"WR_HTTP_INTERNAL_ADDR": ":3000"}))
 	require.ErrorContains(t, err, "must not use the public PORT")
 }
+
+// WR_ORDER_EVENTS (kafka | outbox, default kafka), AVAILABILITY_SOURCE (projection | tables, default projection)
+// and KAFKA_BROKERS (default the compose host listener) of the controller (plan services-split Task 13).
+func TestControllerOrderEventsAndAvailability(t *testing.T) {
+	c, err := Load(ctl(t))
+	require.NoError(t, err)
+	require.Equal(t, "kafka", c.OrderEvents)
+	require.Equal(t, "projection", c.AvailabilitySource)
+	require.Equal(t, []string{"127.0.0.1:19092"}, c.KafkaBrokers)
+
+	c, err = Load(merge(ctl(t), map[string]string{"WR_ORDER_EVENTS": "outbox", "AVAILABILITY_SOURCE": "tables",
+		"KAFKA_BROKERS": "kafka:9092, k2:9092"}))
+	require.NoError(t, err)
+	require.Equal(t, []string{"outbox", "tables"}, []string{c.OrderEvents, c.AvailabilitySource})
+	require.Equal(t, []string{"kafka:9092", "k2:9092"}, c.KafkaBrokers)
+
+	_, err = Load(merge(ctl(t), map[string]string{"WR_ORDER_EVENTS": "poll", "AVAILABILITY_SOURCE": "file", "KAFKA_BROKERS": "nohost"}))
+	require.ErrorContains(t, err, "WR_ORDER_EVENTS")
+	require.ErrorContains(t, err, "AVAILABILITY_SOURCE")
+	require.ErrorContains(t, err, "KAFKA_BROKERS")
+}

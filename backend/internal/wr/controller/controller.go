@@ -410,7 +410,11 @@ type RoleOptions struct {
 	Logger      *slog.Logger
 	// ID: leader id; "" = DefaultLeaderID().
 	ID string
-	// OrderEvents: order.paid source for the OrderConsumer (§7.6); nil = the PG outbox.
+	// OrderEventsMode is WR_ORDER_EVENTS: kafka (the zero value) = no OrderConsumer sidecar (cmd/queue runs the
+	// waitingroom.orders consumer with an OrderSink) and CarriedOrders reads the projection; outbox = the main
+	// role polls commerce.outbox (OrderEvents) and CarriedOrders joins commerce's tables.
+	OrderEventsMode OrderEvents
+	// OrderEvents: order.paid source for the outbox OrderConsumer (§7.6); nil = the PG outbox.
 	OrderEvents adapters.OrderEventSource
 	Clock       func() time.Time
 	// Stores: the per-queue stores shared by the roles of one process; nil = a private registry.
@@ -418,8 +422,8 @@ type RoleOptions struct {
 }
 
 // NewRole wires one queue's controller (WR_ROLE=controller runs one per live queue, see Supervisor):
-// store, repo and the controller. The `main` role also carries the process's one OrderConsumer sidecar
-// (all queues, one cursor), which polls only while that role leads.
+// store, repo and the controller. Under WR_ORDER_EVENTS=outbox the `main` role also carries the process's one
+// OrderConsumer sidecar (all queues, one cursor), which polls only while that role leads.
 func NewRole(o RoleOptions) (*Controller, error) {
 	if o.Redis == nil || o.Pool == nil {
 		return nil, errors.New("controller: Redis and Pool are required")
@@ -434,6 +438,9 @@ func NewRole(o RoleOptions) (*Controller, error) {
 	}
 	st := stores.For(qid)
 	repo := pg.NewRepo(o.Pool)
+	if o.OrderEventsMode.Outbox() {
+		repo.WithCommerceCarried()
+	}
 	opening := o.Opening
 	if opening == nil {
 		opening = NewOpeningJob(OpeningDeps{Store: st, Repo: repo, Qid: qid, Logger: o.Logger})
@@ -449,7 +456,7 @@ func NewRole(o RoleOptions) (*Controller, error) {
 	}
 	var ctl *Controller
 	var sidecars []Sidecar
-	if qid == core.MainQid {
+	if qid == core.MainQid && o.OrderEventsMode.Outbox() {
 		sidecars = append(sidecars, NewOrderConsumer(OrderConsumerDeps{
 			Stores: stores, Repo: repo, Source: src, Logger: o.Logger,
 			IsLeader: func() bool { return ctl != nil && ctl.IsLeader() },

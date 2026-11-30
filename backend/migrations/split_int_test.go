@@ -31,6 +31,7 @@ import (
 	"github.com/dticket/backend/internal/testkit"
 	"github.com/dticket/backend/internal/tickets"
 	"github.com/dticket/backend/migrations"
+	"github.com/dticket/backend/migrations/waitingroom"
 )
 
 // The catalog / commerce move (00026, catalog/00002, commerce/00002) tested from the state before it: the
@@ -613,4 +614,88 @@ func TestLegacyTicketJobsAdopted(t *testing.T) {
 		require.NoError(t, owner.QueryRow(ctx, q).Scan(&n), q)
 		require.Equal(t, want, n, q)
 	}
+}
+
+// Task 13 revoked svc_waitingroom's reads of commerce (waitingroom/00002); the rollback to WR_ORDER_EVENTS=outbox /
+// AVAILABILITY_SOURCE=tables runs ops/grant-commerce-outbox-to-wr.sql, which gives them back (read only). The gate
+// switch's FOR SHARE on catalog.event works throughout (UPDATE (id), kept until Task 14).
+func TestGrantCommerceOutboxToWRRollback(t *testing.T) {
+	ctx := context.Background()
+	base := testkit.StartPG(t)
+	owner := connPath(t, base, "public")
+	_, err := owner.Exec(ctx, `
+	  INSERT INTO catalog.category (id, name) VALUES ('00000000-0000-4000-8000-000000000001', 'c');
+	  INSERT INTO catalog.event (id, slug, title, category_id, organizer_name, status) VALUES
+	    ('00000000-0000-4000-8000-000000000006', 'rb-wr', 'Rollback', '00000000-0000-4000-8000-000000000001', 'org', 'ON_SALE')`)
+	require.NoError(t, err)
+	svc, err := pgxpool.New(ctx, testkit.ServiceURL(t, base, "waitingroom"))
+	require.NoError(t, err)
+	defer svc.Close()
+	reads := []string{`SELECT 1 FROM commerce.outbox LIMIT 0`, `SELECT 1 FROM commerce.hold h JOIN commerce.orders o ON o.id = h.order_id LIMIT 0`,
+		`SELECT 1 FROM commerce.ticket_type tt JOIN commerce.ticket_type_bucket b ON b.ticket_type_id = tt.id LIMIT 0`,
+		`SELECT 1 FROM commerce.show_seat LIMIT 0`}
+	gate := func() error {
+		return pgx.BeginFunc(ctx, svc, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `SELECT e.status FROM catalog.event e WHERE e.id = '00000000-0000-4000-8000-000000000006' FOR SHARE OF e`)
+			return err
+		})
+	}
+	require.NoError(t, gate(), "the gate switch's event row lock (UPDATE (id) on catalog.event)")
+	for _, q := range reads {
+		_, err := svc.Exec(ctx, q)
+		require.Equal(t, "42501", pgCode(err), "isolated: %s", q)
+	}
+	_, err = svc.Exec(ctx, `SELECT 1 FROM waitingroom.carried_order, waitingroom.event_availability LIMIT 0`)
+	require.NoError(t, err, "its own projections")
+
+	b, err := os.ReadFile("ops/grant-commerce-outbox-to-wr.sql")
+	require.NoError(t, err)
+	for range 2 { // re-runnable
+		_, err = owner.Exec(ctx, string(b))
+		require.NoError(t, err)
+	}
+	for _, q := range reads {
+		_, err := svc.Exec(ctx, q)
+		require.NoError(t, err, "the rollback grant: %s", q)
+	}
+	_, err = svc.Exec(ctx, `UPDATE commerce.orders SET status = status WHERE false`)
+	require.Equal(t, "42501", pgCode(err), "read only")
+	require.NoError(t, gate())
+}
+
+// waitingroom/00002 copies the buyers already in the checkout into the carried projection (their order.created
+// predates eventId / holdExpiresAt): the PENDING_PAYMENT orders with a live ACTIVE hold, jti kept.
+func TestCarriedProjectionBackfill(t *testing.T) {
+	ctx := context.Background()
+	u := testkit.StartPG(t)
+	owner := connPath(t, u, "public")
+	wcfg, err := pgx.ParseConfig(u)
+	require.NoError(t, err)
+	wcfg.RuntimeParams["search_path"] = "waitingroom"
+	wdb := stdlib.OpenDB(*wcfg)
+	defer wdb.Close()
+	wstore, err := database.NewStore(database.DialectPostgres, "waitingroom.goose_db_version")
+	require.NoError(t, err)
+	wp, err := goose.NewProvider("", wdb, waitingroom.FS, goose.WithStore(wstore))
+	require.NoError(t, err)
+	_, err = wp.DownTo(ctx, 1)
+	require.NoError(t, err)
+	_, err = owner.Exec(ctx, `
+	  INSERT INTO identity.customer (id, email) VALUES ('00000000-0000-4000-8000-0000000000c1', 'c@b.vn');
+	  INSERT INTO commerce.orders (id, code, customer_id, event_id, show_id, status, subtotal_amount, total_amount, pricing_snapshot, admission_jti) VALUES
+	    ('00000000-0000-4000-8000-000000000021', 'DT261130BF0001', '00000000-0000-4000-8000-0000000000c1', '00000000-0000-4000-8000-000000000006',
+	     '00000000-0000-4000-8000-000000000007', 'PENDING_PAYMENT', 1, 1, '{}', '00000000-0000-4000-8000-0000000000a9'),
+	    ('00000000-0000-4000-8000-000000000022', 'DT261130BF0002', '00000000-0000-4000-8000-0000000000c1', '00000000-0000-4000-8000-000000000006',
+	     '00000000-0000-4000-8000-000000000007', 'PAID', 1, 1, '{}', NULL);
+	  INSERT INTO commerce.hold (id, order_id, show_id, customer_id, status, expires_at, total_qty) VALUES
+	    ('00000000-0000-4000-8000-000000000031', '00000000-0000-4000-8000-000000000021', '00000000-0000-4000-8000-000000000007',
+	     '00000000-0000-4000-8000-0000000000c1', 'ACTIVE', now() + interval '5 minutes', 1)`)
+	require.NoError(t, err)
+	require.NoError(t, migrations.UpAll(ctx, u))
+	var ev, jti, st string
+	require.NoError(t, owner.QueryRow(ctx, `SELECT event_id::text, admission_jti::text, status FROM waitingroom.carried_order
+	  WHERE order_id = '00000000-0000-4000-8000-000000000021'`).Scan(&ev, &jti, &st))
+	require.Equal(t, []string{"00000000-0000-4000-8000-000000000006", "00000000-0000-4000-8000-0000000000a9", "PENDING_PAYMENT"},
+		[]string{ev, jti, st})
+	require.Equal(t, 1, countOf(t, owner, "waitingroom.carried_order"), "the paid order is not carried")
 }

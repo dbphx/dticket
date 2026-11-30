@@ -23,6 +23,9 @@ message EventState {
   int32 hold_ttl_seconds = 8;
   // max_per_customer_per_show is the event's per-customer limit (a show's max_per_customer overrides it).
   int32 max_per_customer_per_show = 9;
+  // is_listed is whether the event shows in public listings (the waiting room's status.events lists only these).
+  // Absent in snapshots written before plan services-split Task 13: a consumer reads absent as listed.
+  optional bool is_listed = 10;
 }
 
 // ShowState is one show of an EventState.

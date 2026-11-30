@@ -344,9 +344,15 @@ func (s *Service) insertOrder(ctx context.Context, tx pgx.Tx, orderID string, in
 		h.ExpiresAt.Add(holdExpireDelay)); err != nil {
 		return OrderView{}, err
 	}
-	if err := outbox.Add(ctx, tx, "order", orderID, "order.created", map[string]any{
+	// eventId, admissionJti, holdExpiresAt: the waiting room's carried-buyer projection (plan services-split Task 13)
+	created := map[string]any{
 		"orderId": orderID, "customerId": in.CustomerID, "showId": in.Req.ShowID, "channel": "web", "total": Money(p.Total),
-	}); err != nil {
+		"eventId": si.EventID, "holdExpiresAt": h.ExpiresAt.UTC().Format(time.RFC3339Nano),
+	}
+	if in.AdmissionJti != "" {
+		created["admissionJti"] = in.AdmissionJti
+	}
+	if err := outbox.Add(ctx, tx, "order", orderID, "order.created", created); err != nil {
 		return OrderView{}, err
 	}
 	return v, nil

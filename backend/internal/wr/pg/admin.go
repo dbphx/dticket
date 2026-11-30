@@ -289,7 +289,8 @@ type GateEvent struct {
 
 // GateEventRow reads the event under a share lock (a concurrent cancel, which holds the row FOR UPDATE, is
 // waited for, and a cancel after it ends the session this transaction creates). nil: no such event. catalog's
-// rows, read across the schemas (the queue's owner DSN; transitional grant svc_waitingroom until Task 13).
+// rows, read across the schemas (transitional grant svc_waitingroom SELECT + UPDATE (id) on catalog.event for the
+// row lock, until Task 14).
 func (r *Repo) GateEventRow(ctx context.Context, c Querier, eventID string) (*GateEvent, error) {
 	var g GateEvent
 	err := r.q(c).QueryRow(ctx, `SELECT e.status::text, now(),

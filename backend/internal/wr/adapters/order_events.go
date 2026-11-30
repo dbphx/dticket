@@ -47,8 +47,9 @@ const OutboxOverlapMs = 30_000
 
 const uuidPattern = `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`
 
-// PgOutboxSource reads commerce's outbox (commerce.outbox since plan services-split Task 12; transitional grant
-// svc_waitingroom SELECT, #25, until Task 13's Kafka consumer), one set-based query per batch.
+// PgOutboxSource reads commerce's outbox (commerce.outbox since plan services-split Task 12), one set-based query
+// per batch. Since Task 13 it is the WR_ORDER_EVENTS=outbox rollback only (KafkaOrderSource is the default);
+// svc_waitingroom then needs ops/grant-commerce-outbox-to-wr.sql.
 //
 // outbox.created_at is DEFAULT now(), i.e. the START of the writing transaction: a row whose transaction
 // commits late carries a created_at older than rows already consumed, so a plain keyset cursor would step

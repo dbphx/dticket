@@ -18,6 +18,13 @@ message OrderCreated {
   // channel is the sales channel ("web").
   string channel = 4;
   int64 total = 5;
+  // event_id is the show's event: the waiting room's carried-buyer projection is per event (plan services-split
+  // Task 13).
+  string event_id = 6;
+  // admission_jti is the waiting-room admission the order was created with ("" without a waiting room).
+  string admission_jti = 7;
+  // hold_expires_at is when the order's hold expires (the order expires with it).
+  google.protobuf.Timestamp hold_expires_at = 8;
 }
 
 // OrderPaid is order.paid: the order became PAID (written once per order).

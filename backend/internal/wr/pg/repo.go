@@ -29,9 +29,21 @@ type Querier interface {
 }
 
 // Repo is the waiting-room PG repository (WrRepo in TS).
-type Repo struct{ pool *pgxpool.Pool }
+type Repo struct {
+	pool *pgxpool.Pool
+	// carriedFromCommerce: CarriedOrders joins commerce's hold / orders (WR_ORDER_EVENTS=outbox, the rollback)
+	// instead of the waitingroom.carried_order projection (kafka, the default).
+	carriedFromCommerce bool
+}
 
 func NewRepo(pool *pgxpool.Pool) *Repo { return &Repo{pool: pool} }
+
+// WithCommerceCarried makes CarriedOrders read commerce's hold / orders (WR_ORDER_EVENTS=outbox: nothing feeds
+// the projection then; needs ops/grant-commerce-outbox-to-wr.sql for svc_waitingroom).
+func (r *Repo) WithCommerceCarried() *Repo {
+	r.carriedFromCommerce = true
+	return r
+}
 
 // Pool returns the underlying pool.
 func (r *Repo) Pool() *pgxpool.Pool { return r.pool }
@@ -533,7 +545,7 @@ type CarriedOrder struct {
 	ExpiresAtMs int64
 }
 
-// carriedSQL: served by the existing partial indexes over in-flight rows only (orders_pending_expiry or
+// carriedEventSQL (WR_ORDER_EVENTS=outbox only): served by the existing partial indexes over in-flight rows only (orders_pending_expiry or
 // hold_expiry_idx, i.e. the people in the checkout right now) plus the unique order_id / pkey lookups; it
 // never reads paid or ended rows, so no index of its own is needed. An event queue E covers E's orders;
 // main covers none (an event is gated only by its own queue). Past MaxCarried the rows whose hold lasts
@@ -554,7 +566,8 @@ var carriedEventSQL = fmt.Sprintf(`SELECT o.id::text, floor(extract(epoch FROM h
      LIMIT %d`, MaxCarried)
 
 // CarriedOrders are the carried buyers queue qid covers (spec 06 §6: they count against maxActive). main
-// covers no event, so its carried set is always empty.
+// covers no event, so its carried set is always empty. Read from the waitingroom.carried_order projection
+// (carriedProjSQL), or from commerce's tables under WithCommerceCarried (carriedEventSQL).
 func (r *Repo) CarriedOrders(ctx context.Context, qid, sessionID string) ([]CarriedOrder, error) {
 	switch {
 	case qid == "" || qid == core.MainQid:
@@ -562,7 +575,11 @@ func (r *Repo) CarriedOrders(ctx context.Context, qid, sessionID string) ([]Carr
 	case !core.ValidQid(qid):
 		return nil, fmt.Errorf("carriedOrders: invalid qid %q", qid)
 	}
-	rows, err := r.pool.Query(ctx, carriedEventSQL, qid, sessionID)
+	q := carriedProjSQL
+	if r.carriedFromCommerce {
+		q = carriedEventSQL
+	}
+	rows, err := r.pool.Query(ctx, q, qid, sessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -648,6 +665,46 @@ func (r *Repo) MarkReleasedAndAdvance(ctx context.Context, jtis []string, consum
 			consumer, cursor.ID, cursor.CreatedAt)
 		return err
 	})
+}
+
+// PaidRelease is one live admission an order.paid frees; QueueID is its session's queue.
+type PaidRelease struct{ Jti, CustomerID, QueueID string }
+
+// paidReleasesSQL is PgOutboxSource's match for one order.paid (WR_ORDER_EVENTS=kafka): with a jti, that
+// admission (in its own queue); without one, the customer's admissions in `main` only. Only admissions still
+// unreleased, unrevoked and unexpired in a non-ENDED session, redeemed before the payment was recorded (a
+// redelivered event never frees an admission taken after it).
+const paidReleasesSQL = `SELECT a.jti::text, a.customer_id::text, s.queue_id
+     FROM waiting_room_admission a JOIN waiting_room_session s ON s.id = a.session_id
+     WHERE a.customer_id = $1::uuid AND ($2::uuid IS NULL OR a.jti = $2::uuid)
+       AND ($2::uuid IS NOT NULL OR s.queue_id = 'main')
+       AND s.state <> 'ENDED' AND a.released_at IS NULL AND a.revoked_at IS NULL
+       AND a.expires_at > now() AND a.redeemed_at <= $3`
+
+// PaidReleases are the live admissions one order.paid frees (customerID and jti are uuids; jti "" = none;
+// occurredAt is when commerce recorded the payment).
+func (r *Repo) PaidReleases(ctx context.Context, customerID, jti string, occurredAt time.Time) ([]PaidRelease, error) {
+	var j any
+	if jti != "" {
+		j = jti
+	}
+	rows, err := r.pool.Query(ctx, paidReleasesSQL, customerID, j, occurredAt)
+	if err != nil {
+		return nil, err
+	}
+	return collect(rows, func(row pgx.Row) (PaidRelease, error) {
+		var x PaidRelease
+		return x, row.Scan(&x.Jti, &x.CustomerID, &x.QueueID)
+	})
+}
+
+// ApplyCarriedCreated / ApplyCarriedEnded on the repo's pool (the order consumer's sink).
+func (r *Repo) ApplyCarriedCreated(ctx context.Context, c CarriedCreated) error {
+	return ApplyCarriedCreated(ctx, r.pool, c)
+}
+
+func (r *Repo) ApplyCarriedEnded(ctx context.Context, orderID, eventID, status string) error {
+	return ApplyCarriedEnded(ctx, r.pool, orderID, eventID, status)
 }
 
 func (r *Repo) OutboxCursor(ctx context.Context, consumer string) (*OutboxCursor, error) {

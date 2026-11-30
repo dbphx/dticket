@@ -19,8 +19,9 @@
 --     runs).
 --   * public.audit_log: commerce's rows (risk flag dismiss / action, the block of a flag's customer).
 --   * Any other pending public.job row is refused (no owner left; see the end of the block).
---   * Transitional grant: svc_waitingroom SELECT commerce.outbox (the queue's order.paid poll, #25; revoked in
---     Task 13).
+--   * Transitional grant svc_waitingroom SELECT commerce.outbox (the queue's order.paid poll, #25): removed from
+--     this file in Task 13 (waitingroom/00002 revokes it on databases that ran the earlier version; re-running this
+--     file after -down-service=commerce must not bring it back). Rollback: ops/grant-commerce-outbox-to-wr.sql.
 -- Locks: row locks on the moved rows only. A row whose key commerce's table already holds is dropped from
 -- public with a NOTICE naming how many.
 -- +goose StatementBegin
@@ -85,7 +86,6 @@ BEGIN
   END IF;
 END $$;
 -- +goose StatementEnd
-GRANT SELECT ON commerce.outbox TO svc_waitingroom;
 
 -- +goose Down
 -- Never drops data (the rollback after Task 12 runs -down-service=commerce, then the legacy Down of 00026; the

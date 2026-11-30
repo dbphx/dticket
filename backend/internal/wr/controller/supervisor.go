@@ -1,7 +1,7 @@
 package controller
 
 // Per-event waiting rooms: WR_ROLE=controller runs one controller role per live queue. `main` always runs
-// (and carries the process's one OrderConsumer); every other queue id that has a non-ENDED session gets
+// (and, under WR_ORDER_EVENTS=outbox, carries the process's one OrderConsumer); every other queue id that has a non-ENDED session gets
 // its own role (leader key wr:{qid}:leader, its own tick, jobs and cfg sync). Once a queue is no longer
 // live its role lingers (its tick keeps writing the OFF status), then stops.
 
@@ -40,7 +40,9 @@ type SupervisorOptions struct {
 	Pool    *pgxpool.Pool
 	Metrics adapters.MetricsProvider
 	Events  adapters.EventAvailabilitySource
-	Logger  *slog.Logger
+	// OrderEvents is WR_ORDER_EVENTS (RoleOptions.OrderEventsMode).
+	OrderEvents OrderEvents
+	Logger      *slog.Logger
 	// Poll 0 = SupervisorPoll (2 s); Linger 0 = SupervisorLinger (10 min); StopTimeout 0 = 10 s.
 	Poll        time.Duration
 	Linger      time.Duration
@@ -94,7 +96,7 @@ func NewSupervisor(o SupervisorOptions) *Supervisor {
 	}
 	s.newRole = func(qid string) (role, error) {
 		return NewRole(RoleOptions{
-			Redis: o.Redis, Pool: o.Pool, Metrics: o.Metrics, Events: o.Events, Qid: qid, Stores: stores,
+			Redis: o.Redis, Pool: o.Pool, Metrics: o.Metrics, Events: o.Events, Qid: qid, Stores: stores, OrderEventsMode: o.OrderEvents,
 			Logger: s.log.With("qid", qid),
 		})
 	}

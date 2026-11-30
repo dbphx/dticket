@@ -20,7 +20,9 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protojson"
 
+	eventsv1 "github.com/dticket/backend/gen/dticket/events/v1"
 	"github.com/dticket/backend/internal/inventory"
 )
 
@@ -185,6 +187,17 @@ func TestCheckout(t *testing.T) {
             WHERE type = 'order.created' AND payload->>'orderId' = $1`, v.OrderID).Scan(&obXmin, &obCustomer))
 		require.Equal(t, orderXmin, obXmin)
 		require.Equal(t, b.cid, obCustomer)
+		// the event contract (dticket.events.v1.OrderCreated, strict: no unknown field) with what the waiting
+		// room's carried projection needs: the event, the hold's expiry (and admissionJti, "" here: no queue)
+		var created []byte
+		var holdExp time.Time
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT o.payload, h.expires_at FROM outbox o JOIN hold h ON h.id = $2
+            WHERE o.type = 'order.created' AND o.payload->>'orderId' = $1`, v.OrderID, holdID).Scan(&created, &holdExp))
+		var oc eventsv1.OrderCreated
+		require.NoError(t, protojson.Unmarshal(created, &oc), string(created))
+		require.Equal(t, s.EventID, oc.GetEventId())
+		require.Empty(t, oc.GetAdmissionJti())
+		require.True(t, holdExp.Equal(oc.GetHoldExpiresAt().AsTime()), "%v vs %v", holdExp, oc.GetHoldExpiresAt().AsTime())
 		var idXmin, idStatus string
 		var idCode int
 		require.NoError(t, e.pool.QueryRow(bg, `SELECT xmin::text, status, response_status FROM idempotency_key

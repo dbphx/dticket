@@ -14,11 +14,14 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/pressly/goose/v3"
+	"github.com/pressly/goose/v3/database"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dticket/backend/internal/testkit"
 	"github.com/dticket/backend/migrations"
+	"github.com/dticket/backend/migrations/waitingroom"
 )
 
 // transitionalGrant is one cross-schema privilege a service role may still hold during the split (plan
@@ -30,17 +33,13 @@ type transitionalGrant struct {
 }
 
 var transitional = []transitionalGrant{
-	// order.paid poll (#25), carried orders (#26)
-	{"svc_waitingroom", "commerce.outbox", "SELECT", 13},
-	{"svc_waitingroom", "commerce.hold", "SELECT", 13},
-	{"svc_waitingroom", "commerce.orders", "SELECT", 13},
-	// status.events availability (#27)
-	{"svc_waitingroom", "catalog.event", "SELECT", 13},
-	{"svc_waitingroom", "catalog.show", "SELECT", 13},
-	{"svc_waitingroom", "catalog.ticket_type", "SELECT", 13},
-	{"svc_waitingroom", "commerce.ticket_type", "SELECT", 13},
-	{"svc_waitingroom", "commerce.ticket_type_bucket", "SELECT", 13},
-	{"svc_waitingroom", "commerce.show_seat", "SELECT", 13},
+	// the order.paid poll (#25), the carried join (#26) and the availability counters on commerce (#27) were revoked
+	// in Task 13 (waitingroom/00002: the queue consumes Kafka into its own projections), so no entry: the test
+	// proves svc_waitingroom reads nothing of commerce. Kept: the gate switch's event row (wr/pg GateEventRow; its
+	// FOR SHARE also holds UPDATE (id) on catalog.event, a column grant has_table_privilege does not report)
+	{"svc_waitingroom", "catalog.event", "SELECT", 14},
+	{"svc_waitingroom", "catalog.show", "SELECT", 14},
+	{"svc_waitingroom", "catalog.ticket_type", "SELECT", 14},
 	// guard fallbacks (#24): the waiting room's tables stay in public until Task 14 moves them (and revokes these)
 	{"svc_commerce", "public.waiting_room_session", "SELECT", 14},
 	{"svc_commerce", "public.waiting_room_revocation", "SELECT", 14},
@@ -278,7 +277,8 @@ func TestServiceRolesIsolated(t *testing.T) {
 		// new in 00025 (catalog.availability); moved from public in 00026 (ticket_type was catalog_ticket_type_def)
 		"catalog": {"availability_proj", "category", "venue", "venue_section", "seat", "media_asset", "event",
 			"event_slug_history", "show", "ticket_type"},
-		"identity": {"customer", "otp_challenge", "session"}} // moved from public in 00022
+		"identity": {"customer", "otp_challenge", "session"}, // moved from public in 00022
+		"waitingroom": {"carried_order", "event_availability"}} // new in waitingroom/00002 (Task 13 projections)
 	nExtracted := 0
 	for _, x := range extracted {
 		nExtracted += len(x)
@@ -455,6 +455,20 @@ func TestSchemasDown(t *testing.T) {
 	_, err = p.DownTo(ctx, 17)
 	require.ErrorContains(t, err, "-down-service=identity")
 	require.NoError(t, migrations.DownService(ctx, u, "identity"))
+	_, err = p.DownTo(ctx, 17)
+	require.ErrorContains(t, err, "-down-service=waitingroom") // waitingroom/00002 (Task 13 projections)
+	// back to its 00001_init only (its empty init tables are what the checks below use)
+	wcfg, err := pgx.ParseConfig(u)
+	require.NoError(t, err)
+	wcfg.RuntimeParams["search_path"] = "waitingroom"
+	wdb := stdlib.OpenDB(*wcfg)
+	defer wdb.Close()
+	wstore, err := database.NewStore(database.DialectPostgres, "waitingroom.goose_db_version")
+	require.NoError(t, err)
+	wp, err := goose.NewProvider("", wdb, waitingroom.FS, goose.WithStore(wstore))
+	require.NoError(t, err)
+	_, err = wp.DownTo(ctx, 1)
+	require.NoError(t, err)
 	_, err = p.DownTo(ctx, 17)
 	require.ErrorContains(t, err, "-down-service=ticketing")
 	require.NoError(t, migrations.DownService(ctx, u, "ticketing"))

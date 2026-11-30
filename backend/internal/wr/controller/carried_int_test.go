@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/dticket/backend/internal/wr/core"
+	"github.com/dticket/backend/internal/wr/pg"
 	"github.com/dticket/backend/internal/wr/store"
 )
 
@@ -62,6 +63,9 @@ func (e *env) seedCOrder(t *testing.T, s cShow, ttl time.Duration, jti string) s
 	_, err = e.pool.Exec(bg, `INSERT INTO hold (id, order_id, show_id, customer_id, expires_at, total_qty)
       VALUES ($1, $2, $3, $4, $5, 1)`, hid, oid, s.ShowID, cid, exp)
 	require.NoError(t, err)
+	// its order.created, as the waitingroom.orders consumer applies it (WR_ORDER_EVENTS=kafka: the controller
+	// reads the projection)
+	require.NoError(t, pg.ApplyCarriedCreated(bg, e.pool, pg.CarriedCreated{OrderID: oid, EventID: s.EventID, Jti: jti, HoldExpiresAt: exp}))
 	return oid
 }
 
@@ -73,11 +77,12 @@ func (e *env) finishOrder(t *testing.T, oid, orderStatus, holdStatus string) {
 	require.NoError(t, err)
 	_, err = e.pool.Exec(bg, `UPDATE hold SET status = $2, ended_at = now() WHERE order_id = $1`, oid, holdStatus)
 	require.NoError(t, err)
+	require.NoError(t, pg.ApplyCarriedEnded(bg, e.pool, oid, "", orderStatus)) // order.paid / cancelled / expired
 }
 
 func (e *env) runCarried(t *testing.T, name string, fn func(t *testing.T)) {
 	e.run(t, name, func(t *testing.T) {
-		_, err := e.pool.Exec(bg, `TRUNCATE hold, orders, identity.customer, show, event, venue, category CASCADE`)
+		_, err := e.pool.Exec(bg, `TRUNCATE hold, orders, identity.customer, show, event, venue, category, waitingroom.carried_order CASCADE`)
 		require.NoError(t, err)
 		fn(t)
 	})

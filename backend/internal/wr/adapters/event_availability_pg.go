@@ -44,8 +44,9 @@ func AvailabilityStatus(eventStatus string, left, total int64) string {
 	}
 }
 
-// eventAvailabilitySQL reads catalog's events / shows and commerce's counters across the schemas (the queue's
-// owner DSN; transitional grants of svc_waitingroom, #27, until Task 13's projection).
+// eventAvailabilitySQL reads catalog's events / shows and commerce's counters across the schemas: the
+// AVAILABILITY_SOURCE=tables rollback since plan services-split Task 13 (ProjEventAvailability is the default);
+// svc_waitingroom then needs ops/grant-commerce-outbox-to-wr.sql.
 const eventAvailabilitySQL = `
 WITH ga AS (
   SELECT s.event_id, sum(tt.capacity)::bigint AS total,

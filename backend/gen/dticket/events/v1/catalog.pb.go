@@ -40,8 +40,11 @@ type EventState struct {
 	HoldTtlSeconds int32 `protobuf:"varint,8,opt,name=hold_ttl_seconds,json=holdTtlSeconds,proto3" json:"hold_ttl_seconds,omitempty"`
 	// max_per_customer_per_show is the event's per-customer limit (a show's max_per_customer overrides it).
 	MaxPerCustomerPerShow int32 `protobuf:"varint,9,opt,name=max_per_customer_per_show,json=maxPerCustomerPerShow,proto3" json:"max_per_customer_per_show,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	// is_listed is whether the event shows in public listings (the waiting room's status.events lists only these).
+	// Absent in snapshots written before plan services-split Task 13: a consumer reads absent as listed.
+	IsListed      *bool `protobuf:"varint,10,opt,name=is_listed,json=isListed,proto3,oneof" json:"is_listed,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *EventState) Reset() {
@@ -135,6 +138,13 @@ func (x *EventState) GetMaxPerCustomerPerShow() int32 {
 		return x.MaxPerCustomerPerShow
 	}
 	return 0
+}
+
+func (x *EventState) GetIsListed() bool {
+	if x != nil && x.IsListed != nil {
+		return *x.IsListed
+	}
+	return false
 }
 
 // ShowState is one show of an EventState.
@@ -511,7 +521,7 @@ var File_dticket_events_v1_catalog_proto protoreflect.FileDescriptor
 
 const file_dticket_events_v1_catalog_proto_rawDesc = "" +
 	"\n" +
-	"\x1fdticket/events/v1/catalog.proto\x12\x11dticket.events.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xdf\x02\n" +
+	"\x1fdticket/events/v1/catalog.proto\x12\x11dticket.events.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\x8f\x03\n" +
 	"\n" +
 	"EventState\x12\x19\n" +
 	"\bevent_id\x18\x01 \x01(\tR\aeventId\x12\x18\n" +
@@ -522,7 +532,11 @@ const file_dticket_events_v1_catalog_proto_rawDesc = "" +
 	"\x0fsale_stopped_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\rsaleStoppedAt\x122\n" +
 	"\x05shows\x18\a \x03(\v2\x1c.dticket.events.v1.ShowStateR\x05shows\x12(\n" +
 	"\x10hold_ttl_seconds\x18\b \x01(\x05R\x0eholdTtlSeconds\x128\n" +
-	"\x19max_per_customer_per_show\x18\t \x01(\x05R\x15maxPerCustomerPerShow\"\xd2\x03\n" +
+	"\x19max_per_customer_per_show\x18\t \x01(\x05R\x15maxPerCustomerPerShow\x12 \n" +
+	"\tis_listed\x18\n" +
+	" \x01(\bH\x00R\bisListed\x88\x01\x01B\f\n" +
+	"\n" +
+	"_is_listed\"\xd2\x03\n" +
 	"\tShowState\x12\x17\n" +
 	"\ashow_id\x18\x01 \x01(\tR\x06showId\x12\x16\n" +
 	"\x06status\x18\x02 \x01(\tR\x06status\x12\x19\n" +
@@ -606,6 +620,7 @@ func file_dticket_events_v1_catalog_proto_init() {
 	if File_dticket_events_v1_catalog_proto != nil {
 		return
 	}
+	file_dticket_events_v1_catalog_proto_msgTypes[0].OneofWrappers = []any{}
 	file_dticket_events_v1_catalog_proto_msgTypes[1].OneofWrappers = []any{}
 	file_dticket_events_v1_catalog_proto_msgTypes[2].OneofWrappers = []any{}
 	type x struct{}

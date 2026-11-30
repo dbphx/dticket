@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/dticket/backend/internal/platform/grpcx"
+	"github.com/dticket/backend/internal/platform/kafkax"
 	"github.com/dticket/backend/internal/wr/adapters"
 	"github.com/dticket/backend/internal/wr/core"
 	"github.com/dticket/backend/internal/wr/keys"
@@ -58,6 +59,14 @@ type Config struct {
 	// services with its own (commerce) certificate.
 	IdentityGRPCServerName string
 	GRPCTLS                grpcx.TLSFiles
+	// OrderEvents is WR_ORDER_EVENTS: kafka (default; the waitingroom.orders consumer and the carried projection)
+	// or outbox (the rollback: the commerce.outbox poll and commerce's tables; ops/grant-commerce-outbox-to-wr.sql).
+	OrderEvents string
+	// AvailabilitySource is AVAILABILITY_SOURCE for status.events: projection (default; the
+	// waitingroom.availability consumer) or tables (the rollback: catalog's and commerce's tables).
+	AvailabilitySource string
+	// KafkaBrokers is KAFKA_BROKERS (default 127.0.0.1:19092): the controller's consumers.
+	KafkaBrokers []string
 	// Ring and Signer are set for the http role only.
 	Ring   *core.TicketKeyring
 	Signer *keys.AdmissionSigner
@@ -154,6 +163,25 @@ func Load(rawEnv map[string]string) (Config, error) {
 	}
 	if c.IdentityGRPCServerName = strings.TrimSpace(env["IDENTITY_GRPC_SERVER_NAME"]); c.IdentityGRPCServerName == "" {
 		c.IdentityGRPCServerName = "identity"
+	}
+	switch c.OrderEvents = strings.TrimSpace(env["WR_ORDER_EVENTS"]); c.OrderEvents {
+	case "":
+		c.OrderEvents = "kafka"
+	case "kafka", "outbox":
+	default:
+		problems = append(problems, `WR_ORDER_EVENTS must be "kafka" or "outbox"`)
+	}
+	switch c.AvailabilitySource = strings.TrimSpace(env["AVAILABILITY_SOURCE"]); c.AvailabilitySource {
+	case "":
+		c.AvailabilitySource = "projection"
+	case "projection", "tables":
+	default:
+		problems = append(problems, `AVAILABILITY_SOURCE must be "projection" or "tables"`)
+	}
+	if b, err := kafkax.ParseBrokers(env["KAFKA_BROKERS"]); err != nil {
+		problems = append(problems, "KAFKA_BROKERS: "+err.Error())
+	} else {
+		c.KafkaBrokers = b
 	}
 	c.GRPCTLS = grpcx.TLSFilesFromEnv(env)
 	if err := c.GRPCTLS.Validate(); err != nil {

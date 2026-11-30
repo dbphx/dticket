@@ -224,7 +224,7 @@ func TestOrderConsumer(t *testing.T) {
 		xc, xj := admitted(t, sid)
 		require.NoError(t, e.rdb.Set(bg, e.k.Leader, "someone-else", 1_500*time.Millisecond).Err()) // another leader for a moment
 		ctl, err := NewRole(RoleOptions{
-			Redis: e.rdb, Pool: e.pool, Metrics: &adapters.DevMetrics{}, ID: "ctl-orders",
+			Redis: e.rdb, Pool: e.pool, Metrics: &adapters.DevMetrics{}, ID: "ctl-orders", OrderEventsMode: OrderEventsOutbox,
 			Opening: &fakeOpening{}, Recovery: &fakeRecovery{}, Logger: discardLogger(),
 		})
 		require.NoError(t, err)
@@ -304,19 +304,22 @@ func TestOrderConsumerReleasesAcrossQueues(t *testing.T) {
 	require.Equal(t, 1, consumers)
 }
 
-// TestRoleWiringPerQueue: only the main role carries the OrderConsumer; every role reads the global
+// TestRoleWiringPerQueue: under WR_ORDER_EVENTS=outbox only the main role carries the OrderConsumer; every role reads the global
 // writer lag (wr:main:writerLag) and shares the process's stores.
 func TestRoleWiringPerQueue(t *testing.T) {
 	e := startEnv(t)
 	reg := store.NewRegistry(e.rdb)
 	ev := uuid.NewString()
-	mk := func(qid string) *Controller {
+	mk := func(qid string, mode OrderEvents) *Controller {
 		c, err := NewRole(RoleOptions{Redis: e.rdb, Pool: e.pool, Metrics: &adapters.DevMetrics{}, Qid: qid, Stores: reg,
-			Logger: discardLogger()})
+			Logger: discardLogger(), OrderEventsMode: mode})
 		require.NoError(t, err)
 		return c
 	}
-	m, x := mk(core.MainQid), mk(ev)
+	// WR_ORDER_EVENTS=kafka (the default): no poller at all, cmd/queue runs the consumer group
+	require.Empty(t, mk(core.MainQid, "").sidecars)
+	require.Empty(t, mk(core.MainQid, OrderEventsKafka).sidecars)
+	m, x := mk(core.MainQid, OrderEventsOutbox), mk(ev, OrderEventsOutbox)
 	require.Len(t, m.sidecars, 1)
 	require.IsType(t, &OrderConsumer{}, m.sidecars[0])
 	require.Empty(t, x.sidecars)

@@ -76,6 +76,11 @@ func seedCarriedOrder(t *testing.T, pool *pgxpool.Pool, s carriedShow, o carried
 	_, err = pool.Exec(ctx, `INSERT INTO hold (id, order_id, show_id, customer_id, status, expires_at, total_qty, ended_at)
       VALUES ($1, $2, $3, $4, $5, $6, 1, $7)`, hid, oid, s.ShowID, cid, o.HoldStatus, exp, ended)
 	require.NoError(t, err)
+	// the same order as commerce's events build the projection: order.created, then its end if it ended
+	require.NoError(t, ApplyCarriedCreated(ctx, pool, CarriedCreated{OrderID: oid, EventID: s.EventID, Jti: o.Jti, HoldExpiresAt: exp}))
+	if o.OrderStatus != CarriedPending {
+		require.NoError(t, ApplyCarriedEnded(ctx, pool, oid, "", o.OrderStatus))
+	}
 	return oid, exp.UnixMilli()
 }
 
@@ -111,14 +116,30 @@ func carriedIDs(rows []CarriedOrder) []string {
 
 func sorted(xs ...string) []string { slices.Sort(xs); return xs }
 
+// TestCarriedOrders runs on both sources: the waitingroom.carried_order projection (WR_ORDER_EVENTS=kafka, the
+// default) and commerce's hold / orders (outbox, the rollback); same orders, same answers.
 func TestCarriedOrders(t *testing.T) {
 	c := startPgCtx(t)
-	repo := NewRepo(c.pool)
-	reset := func(t *testing.T) {
-		c.truncateAll(t)
-		_, err := c.pool.Exec(ctx, `TRUNCATE hold, orders, identity.customer, show, event, venue, category CASCADE`)
-		require.NoError(t, err)
+	for _, src := range []string{"projection", "commerce"} {
+		t.Run(src, func(t *testing.T) {
+			repo := NewRepo(c.pool)
+			if src == "commerce" {
+				repo.WithCommerceCarried()
+			}
+			testCarriedOrders(t, c, repo, src)
+		})
 	}
+}
+
+func resetCarried(t *testing.T, c *pgCtx) {
+	t.Helper()
+	c.truncateAll(t)
+	_, err := c.pool.Exec(ctx, `TRUNCATE hold, orders, identity.customer, show, event, venue, category, waitingroom.carried_order CASCADE`)
+	require.NoError(t, err)
+}
+
+func testCarriedOrders(t *testing.T, c *pgCtx, repo *Repo, src string) {
+	reset := func(t *testing.T) { resetCarried(t, c) }
 
 	t.Run("only PENDING_PAYMENT orders with a live ACTIVE hold and no admission, scored by the hold expiry", func(t *testing.T) {
 		reset(t)
@@ -220,7 +241,7 @@ func TestCarriedOrders(t *testing.T) {
 		for range 50 {
 			seedCarriedOrder(t, c.pool, s, carriedOrderOpts{})
 		}
-		_, err := c.pool.Exec(ctx, `ANALYZE hold; ANALYZE orders`)
+		_, err := c.pool.Exec(ctx, `ANALYZE hold; ANALYZE orders; ANALYZE waitingroom.carried_order`)
 		require.NoError(t, err)
 		tx, err := c.pool.Begin(ctx)
 		require.NoError(t, err)
@@ -239,9 +260,100 @@ func TestCarriedOrders(t *testing.T) {
 			require.NoError(t, rows.Err())
 			return plan
 		}
+		if src == "projection" {
+			plan := explain(carriedProjSQL, s.EventID, uuid.NewString())
+			require.NotContains(t, plan, "Seq Scan", plan)
+			require.Contains(t, plan, "carried_order_live", plan)
+			return
+		}
 		for _, plan := range []string{explain(carriedEventSQL, s.EventID, uuid.NewString())} {
 			require.NotContains(t, plan, "Seq Scan", plan)
 			require.True(t, strings.Contains(plan, "orders_pending_expiry") || strings.Contains(plan, "hold_expiry_idx"), plan)
 		}
 	})
+}
+
+// The projection's own rules: an end status is final (a replayed order.created does not revive the order, an end
+// seen before its order.created leaves a tombstone), a redelivery changes nothing, the hold's expiry filters by
+// itself, and the cleanup removes only what is past CarriedRetention.
+func TestCarriedProjection(t *testing.T) {
+	c := startPgCtx(t)
+	repo := NewRepo(c.pool)
+	resetCarried(t, c)
+	ev, sid := uuid.NewString(), uuid.NewString()
+	ids := func() []string {
+		rows, err := repo.CarriedOrders(ctx, ev, sid)
+		require.NoError(t, err)
+		return carriedIDs(rows)
+	}
+	created := func(oid string, ttl time.Duration) {
+		require.NoError(t, ApplyCarriedCreated(ctx, c.pool, CarriedCreated{OrderID: oid, EventID: ev, HoldExpiresAt: time.Now().Add(ttl)}))
+	}
+	live, paid, early, past := uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
+	created(live, 10*time.Minute)
+	created(live, 10*time.Minute) // redelivered
+	created(paid, 10*time.Minute)
+	require.NoError(t, ApplyCarriedEnded(ctx, c.pool, paid, ev, "PAID"))
+	created(paid, 10*time.Minute) // a replayed order.created after the order.paid
+	require.NoError(t, ApplyCarriedEnded(ctx, c.pool, early, "", "CANCELLED"))
+	created(early, 10*time.Minute) // its order.created arrives after (a DLQ replay)
+	created(past, -time.Second)    // hold expired, order.expired not seen yet
+	require.Equal(t, []string{live}, ids())
+	require.Error(t, ApplyCarriedEnded(ctx, c.pool, live, ev, CarriedPending))
+
+	// the paid row stays PAID even if a CANCELLED comes later (only a pending row changes)
+	require.NoError(t, ApplyCarriedEnded(ctx, c.pool, paid, ev, "CANCELLED"))
+	var st string
+	require.NoError(t, c.pool.QueryRow(ctx, `SELECT status FROM waitingroom.carried_order WHERE order_id = $1`, paid).Scan(&st))
+	require.Equal(t, "PAID", st)
+
+	_, err := c.pool.Exec(ctx, `UPDATE waitingroom.carried_order SET updated_at = now() - interval '9 days'`)
+	require.NoError(t, err)
+	n, err := CleanupCarried(ctx, c.pool)
+	require.NoError(t, err)
+	require.EqualValues(t, 3, n, "paid, early (ended) and past (pending, hold expired); live kept")
+	require.Equal(t, []string{live}, ids())
+}
+
+// Plan ruling "carried-buyers query cost": with thousands of live admissions and carried orders the per-tick
+// query stays on the index carried_order_live for the event's live rows, and the admission check (uuid = uuid,
+// no text cast) is a primary-key probe or one hashed pass, never a scan per row.
+func TestCarriedProjectionPlanAtScale(t *testing.T) {
+	c := startPgCtx(t)
+	resetCarried(t, c)
+	ev := uuid.NewString()
+	sid := c.seedSession(t, "ACTIVE", ev)
+	for _, q := range []string{
+		`INSERT INTO waiting_room_admission (jti, session_id, customer_id, seq, kid, token, redeemed_at, expires_at)
+		   SELECT gen_random_uuid(), '` + sid + `', gen_random_uuid(), g, 'k', 't', now(), now() + interval '10 minutes' FROM generate_series(1, 5000) g`,
+		`INSERT INTO waitingroom.carried_order (order_id, event_id, admission_jti, expires_at, status)
+		   SELECT gen_random_uuid(), '` + ev + `', a.jti, now() + interval '10 minutes', 'PENDING_PAYMENT' FROM waiting_room_admission a`,
+		`INSERT INTO waitingroom.carried_order (order_id, event_id, expires_at, status)
+		   SELECT gen_random_uuid(), CASE WHEN g % 2 = 0 THEN '` + ev + `'::uuid ELSE gen_random_uuid() END, now() + interval '10 minutes',
+		          CASE WHEN g % 3 = 0 THEN 'PENDING_PAYMENT' ELSE 'PAID' END FROM generate_series(1, 20000) g`,
+		`ANALYZE waiting_room_admission`, `ANALYZE waitingroom.carried_order`,
+	} {
+		_, err := c.pool.Exec(ctx, q)
+		require.NoError(t, err)
+	}
+	rows, err := NewRepo(c.pool).CarriedOrders(ctx, ev, sid)
+	require.NoError(t, err)
+	// 5000 under a live admission of this session: not carried; 20000/6 rounded pending on ev without a jti
+	require.Len(t, rows, 3333)
+
+	var plan string
+	prows, err := c.pool.Query(ctx, `EXPLAIN (ANALYZE, BUFFERS) `+carriedProjSQL, ev, sid)
+	require.NoError(t, err)
+	for prows.Next() {
+		var line string
+		require.NoError(t, prows.Scan(&line))
+		plan += line + "\n"
+	}
+	require.NoError(t, prows.Err())
+	t.Logf("carried per-tick plan (5000 admissions, 8333 live rows of the event, 25000 rows):\n%s", plan)
+	require.Contains(t, plan, "carried_order_live", plan)
+	// the admission check is either a primary-key probe per row or one hashed pass over the session's admissions,
+	// never a scan per carried row
+	require.True(t, strings.Contains(plan, "waiting_room_admission_pkey") || strings.Contains(plan, "hashed SubPlan"), plan)
+	require.NotContains(t, plan, "Seq Scan on carried_order", plan)
 }

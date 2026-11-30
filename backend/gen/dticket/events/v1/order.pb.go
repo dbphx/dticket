@@ -29,8 +29,15 @@ type OrderCreated struct {
 	CustomerId string                 `protobuf:"bytes,2,opt,name=customer_id,json=customerId,proto3" json:"customer_id,omitempty"`
 	ShowId     string                 `protobuf:"bytes,3,opt,name=show_id,json=showId,proto3" json:"show_id,omitempty"`
 	// channel is the sales channel ("web").
-	Channel       string `protobuf:"bytes,4,opt,name=channel,proto3" json:"channel,omitempty"`
-	Total         int64  `protobuf:"varint,5,opt,name=total,proto3" json:"total,omitempty"`
+	Channel string `protobuf:"bytes,4,opt,name=channel,proto3" json:"channel,omitempty"`
+	Total   int64  `protobuf:"varint,5,opt,name=total,proto3" json:"total,omitempty"`
+	// event_id is the show's event: the waiting room's carried-buyer projection is per event (plan services-split
+	// Task 13).
+	EventId string `protobuf:"bytes,6,opt,name=event_id,json=eventId,proto3" json:"event_id,omitempty"`
+	// admission_jti is the waiting-room admission the order was created with ("" without a waiting room).
+	AdmissionJti string `protobuf:"bytes,7,opt,name=admission_jti,json=admissionJti,proto3" json:"admission_jti,omitempty"`
+	// hold_expires_at is when the order's hold expires (the order expires with it).
+	HoldExpiresAt *timestamppb.Timestamp `protobuf:"bytes,8,opt,name=hold_expires_at,json=holdExpiresAt,proto3" json:"hold_expires_at,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -98,6 +105,27 @@ func (x *OrderCreated) GetTotal() int64 {
 		return x.Total
 	}
 	return 0
+}
+
+func (x *OrderCreated) GetEventId() string {
+	if x != nil {
+		return x.EventId
+	}
+	return ""
+}
+
+func (x *OrderCreated) GetAdmissionJti() string {
+	if x != nil {
+		return x.AdmissionJti
+	}
+	return ""
+}
+
+func (x *OrderCreated) GetHoldExpiresAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.HoldExpiresAt
+	}
+	return nil
 }
 
 // OrderPaid is order.paid: the order became PAID (written once per order).
@@ -709,14 +737,17 @@ var File_dticket_events_v1_order_proto protoreflect.FileDescriptor
 
 const file_dticket_events_v1_order_proto_rawDesc = "" +
 	"\n" +
-	"\x1ddticket/events/v1/order.proto\x12\x11dticket.events.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\x93\x01\n" +
+	"\x1ddticket/events/v1/order.proto\x12\x11dticket.events.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\x97\x02\n" +
 	"\fOrderCreated\x12\x19\n" +
 	"\border_id\x18\x01 \x01(\tR\aorderId\x12\x1f\n" +
 	"\vcustomer_id\x18\x02 \x01(\tR\n" +
 	"customerId\x12\x17\n" +
 	"\ashow_id\x18\x03 \x01(\tR\x06showId\x12\x18\n" +
 	"\achannel\x18\x04 \x01(\tR\achannel\x12\x14\n" +
-	"\x05total\x18\x05 \x01(\x03R\x05total\"\xb0\x02\n" +
+	"\x05total\x18\x05 \x01(\x03R\x05total\x12\x19\n" +
+	"\bevent_id\x18\x06 \x01(\tR\aeventId\x12#\n" +
+	"\radmission_jti\x18\a \x01(\tR\fadmissionJti\x12B\n" +
+	"\x0fhold_expires_at\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\rholdExpiresAt\"\xb0\x02\n" +
 	"\tOrderPaid\x12\x19\n" +
 	"\border_id\x18\x01 \x01(\tR\aorderId\x12\x1f\n" +
 	"\vcustomer_id\x18\x02 \x01(\tR\n" +
@@ -809,15 +840,16 @@ var file_dticket_events_v1_order_proto_goTypes = []any{
 	(*timestamppb.Timestamp)(nil), // 7: google.protobuf.Timestamp
 }
 var file_dticket_events_v1_order_proto_depIdxs = []int32{
-	2, // 0: dticket.events.v1.OrderPaid.snapshot:type_name -> dticket.events.v1.OrderSnapshot
-	3, // 1: dticket.events.v1.OrderSnapshot.items:type_name -> dticket.events.v1.OrderSnapshotItem
-	7, // 2: dticket.events.v1.OrderSnapshot.paid_at:type_name -> google.protobuf.Timestamp
-	7, // 3: dticket.events.v1.OrderSnapshot.show_starts_at:type_name -> google.protobuf.Timestamp
-	4, // [4:4] is the sub-list for method output_type
-	4, // [4:4] is the sub-list for method input_type
-	4, // [4:4] is the sub-list for extension type_name
-	4, // [4:4] is the sub-list for extension extendee
-	0, // [0:4] is the sub-list for field type_name
+	7, // 0: dticket.events.v1.OrderCreated.hold_expires_at:type_name -> google.protobuf.Timestamp
+	2, // 1: dticket.events.v1.OrderPaid.snapshot:type_name -> dticket.events.v1.OrderSnapshot
+	3, // 2: dticket.events.v1.OrderSnapshot.items:type_name -> dticket.events.v1.OrderSnapshotItem
+	7, // 3: dticket.events.v1.OrderSnapshot.paid_at:type_name -> google.protobuf.Timestamp
+	7, // 4: dticket.events.v1.OrderSnapshot.show_starts_at:type_name -> google.protobuf.Timestamp
+	5, // [5:5] is the sub-list for method output_type
+	5, // [5:5] is the sub-list for method input_type
+	5, // [5:5] is the sub-list for extension type_name
+	5, // [5:5] is the sub-list for extension extendee
+	0, // [0:5] is the sub-list for field type_name
 }
 
 func init() { file_dticket_events_v1_order_proto_init() }

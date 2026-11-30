@@ -33,11 +33,13 @@ type Querier interface {
 func BuildEventState(ctx context.Context, tx Querier, eventID string) (*eventsv1.EventState, error) {
 	st := &eventsv1.EventState{}
 	var stopped *time.Time
+	var listed bool
 	if err := tx.QueryRow(ctx, `SELECT id::text, state_version, status::text, slug, title, sale_stopped_at, hold_ttl_seconds,
-       max_tickets_per_customer_per_show FROM event WHERE id = $1`, eventID).Scan(&st.EventId, &st.Version, &st.Status,
-		&st.Slug, &st.Title, &stopped, &st.HoldTtlSeconds, &st.MaxPerCustomerPerShow); err != nil {
+       max_tickets_per_customer_per_show, is_listed FROM event WHERE id = $1`, eventID).Scan(&st.EventId, &st.Version, &st.Status,
+		&st.Slug, &st.Title, &stopped, &st.HoldTtlSeconds, &st.MaxPerCustomerPerShow, &listed); err != nil {
 		return nil, err
 	}
+	st.IsListed = &listed
 	if stopped != nil {
 		st.SaleStoppedAt = timestamppb.New(*stopped)
 	}
