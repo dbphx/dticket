@@ -11,7 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
-	"github.com/dticket/backend/internal/wr/core"
+	"github.com/dticket/backend/internal/contracts/wrredis"
 )
 
 // ErrRevocationUnknown: neither Redis nor PG could say whether the admission is revoked. The guard fails
@@ -24,6 +24,8 @@ const slowPgMaxAge = 5 * time.Second
 type RevocationOptions struct {
 	Redis redis.UniversalClient
 	Pool  *pgxpool.Pool
+	// Directory answers the PG list; nil = the projection on Pool (NewQueueDirectory(Pool, "")).
+	Directory QueueDirectory
 	Qid   string // default "main"
 	Now   func() time.Time
 	// Cache: per-value cache of rv:{jti} / rvc:{cid} (0 = none; the guard uses 1 s).
@@ -60,7 +62,7 @@ type cachedRv struct {
 // slow one may use an already loaded list < 5 s old, else fails closed.
 type RevocationChecker struct {
 	o       RevocationOptions
-	k       core.Keys
+	k       wrredis.Keys
 	breaker *Breaker
 	log     *slog.Logger
 
@@ -88,11 +90,14 @@ func NewRevocationChecker(o RevocationOptions) *RevocationChecker {
 	if o.MaxCached <= 0 {
 		o.MaxCached = 100_000
 	}
+	if o.Directory == nil {
+		o.Directory = projectionDirectory{pool: o.Pool}
+	}
 	b := o.Breaker
 	if b == nil {
 		b = NewBreaker(o.Now)
 	}
-	return &RevocationChecker{o: o, k: core.NewKeys(o.Qid), breaker: b, log: logOrDiscard(o.Log), cache: map[string]cachedRv{}}
+	return &RevocationChecker{o: o, k: wrredis.NewKeys(o.Qid), breaker: b, log: logOrDiscard(o.Log), cache: map[string]cachedRv{}}
 }
 
 // IsRevoked: sessionID is the live session, used for the PG list. pgAuthoritative: Redis may be up but its
@@ -225,27 +230,7 @@ func (r *RevocationChecker) queryPg(ctx context.Context, sessionID string, now t
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), pgLoadTimeout)
 	defer cancel()
-	ids := func(sql string) (map[string]bool, error) {
-		rows, err := r.o.Pool.Query(ctx, sql, sessionID)
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-		out := map[string]bool{}
-		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err != nil {
-				return nil, err
-			}
-			out[strings.ToLower(id)] = true
-		}
-		return out, rows.Err()
-	}
-	cids, err := ids(`SELECT customer_id::text FROM public.waiting_room_revocation WHERE session_id = $1`)
-	if err != nil {
-		return nil, err
-	}
-	jtis, err := ids(`SELECT jti::text FROM public.waiting_room_admission WHERE session_id = $1 AND revoked_at IS NOT NULL`)
+	cids, jtis, err := r.o.Directory.Revoked(ctx, sessionID)
 	if err != nil {
 		return nil, err
 	}

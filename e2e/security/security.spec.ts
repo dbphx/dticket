@@ -1169,7 +1169,7 @@ test('SEC-20 a blocked customer is stopped at once with no session running: orde
   await clearDestinationLimits(login.destination, ['d60s']);
   const again = await otpLogin(login.destination);
   expect(again.accessToken).toBeTruthy();
-  const audits = await psql(`SELECT action FROM public.audit_log WHERE target = '${login.customerId}' ORDER BY created_at`);
+  const audits = await psql(`SELECT action FROM identity.audit_log WHERE target = '${login.customerId}' ORDER BY created_at`);
   expect(audits.map((r) => r[0])).toEqual(['CUSTOMER_BLOCK', 'CUSTOMER_UNBLOCK']);
   await endLiveSessions();
 });

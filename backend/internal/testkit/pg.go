@@ -20,8 +20,9 @@ const ServicePassword = "svc-test"
 // TestSearchPath is the search_path of StartPG's URL: commerce's tables first (its outbox, job, audit_log and
 // its inventory ticket_type win over the same names elsewhere: the shape of commerce's DSN, which most int
 // tests exercise), then catalog's (unambiguous fixtures: event, show, venue …; catalog's own ticket_type,
-// outbox, job and audit_log need CatalogURL), then public (the waiting room's tables until Task 14).
-const TestSearchPath = "commerce,catalog,public"
+// outbox, job and audit_log need CatalogURL), then waitingroom's (unambiguous fixtures: waiting_room_session …;
+// the waiting room's own outbox and audit_log need WaitingRoomURL), then public (legacy history only).
+const TestSearchPath = "commerce,catalog,waitingroom,public"
 
 // StartPG starts postgres:16-alpine, applies every migration chain (legacy, then each service schema) and
 // returns the owner's URL with search_path TestSearchPath.
@@ -53,11 +54,22 @@ func CatalogURL(t testing.TB, baseURL string) string {
 	return withSearchPath(t, baseURL, "", "catalog,commerce,public")
 }
 
-// LegacyURL is baseURL (the owner) with search_path=public: the waiting room's DSN (the queue keeps public
-// until Task 14; it names commerce's and catalog's tables schema-qualified).
+// LegacyURL is baseURL (the owner) with search_path=public: the legacy goose chain's bookkeeping
+// (public.goose_db_version).
 func LegacyURL(t testing.TB, baseURL string) string {
 	t.Helper()
 	return withSearchPath(t, baseURL, "", "public")
+}
+
+// WaitingRoomSearchPath is WaitingRoomURL's search_path: the waiting room's tables first (its outbox, audit_log,
+// job …: the shape of the queue's DSN, search_path=waitingroom), then commerce's and catalog's for fixtures.
+const WaitingRoomSearchPath = "waitingroom,commerce,catalog,public"
+
+// WaitingRoomURL is baseURL (the owner) with WaitingRoomSearchPath: the queue's code in a test that also seeds
+// commerce's or catalog's rows unqualified. (cmd/queue's own tests run on the real svc_waitingroom DSN.)
+func WaitingRoomURL(t testing.TB, baseURL string) string {
+	t.Helper()
+	return withSearchPath(t, baseURL, "", WaitingRoomSearchPath)
 }
 
 // ServiceURL returns the URL of baseURL's database for role svc_<schema> with search_path=<schema> (the
@@ -114,4 +126,23 @@ func CatalogPool(t testing.TB, pool *pgxpool.Pool) *pgxpool.Pool {
 	}
 	t.Cleanup(p.Close)
 	return p
+}
+
+// ApplyOps runs the rollback script migrations/ops/<name> as the owner on baseURL's database (as the runbook
+// does by hand): a test of a rollback mode (WR_ORDER_EVENTS=outbox, GUARD_QUEUE_SOURCE=wrpg …) gets exactly the
+// grants and tables the script gives.
+func ApplyOps(t testing.TB, baseURL, name string) {
+	t.Helper()
+	b, err := migrations.OpsFS.ReadFile("ops/" + name)
+	if err != nil {
+		t.Fatalf("ops %s: %v", name, err)
+	}
+	conn, err := pgx.Connect(context.Background(), withSearchPath(t, baseURL, "", "public"))
+	if err != nil {
+		t.Fatalf("ops %s: %v", name, err)
+	}
+	defer conn.Close(context.Background())
+	if _, err := conn.Exec(context.Background(), string(b)); err != nil {
+		t.Fatalf("ops %s: %v", name, err)
+	}
 }

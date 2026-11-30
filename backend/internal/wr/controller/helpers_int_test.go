@@ -101,6 +101,9 @@ func startEnvQid(t *testing.T, qid string) *env {
 	if t.Failed() {
 		t.FailNow()
 	}
+	// the queue's search_path (its tables first); the outbox rollback's cursor table from its ops script
+	testkit.ApplyOps(t, purl, "grant-commerce-outbox-to-wr.sql")
+	purl = testkit.WaitingRoomURL(t, purl)
 	rdb, err := platform.NewRedis(rurl)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = rdb.Close() })
@@ -133,7 +136,7 @@ func (e *env) reset(t *testing.T) {
 	require.NoError(t, e.rdb.Set(bg, e.k.Boot, "test-boot", 0).Err())
 	_, err := e.pool.Exec(bg, `TRUNCATE waiting_room_ticket, waiting_room_admission, waiting_room_revocation,
       waiting_room_serving_log, waiting_room_open_batch, waiting_room_flag, audit_log,
-      outbox, waiting_room_outbox_cursor, waiting_room_session CASCADE`)
+      outbox, commerce.outbox, waiting_room_outbox_cursor, waiting_room_session CASCADE`)
 	require.NoError(t, err)
 }
 

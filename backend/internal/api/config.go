@@ -53,6 +53,11 @@ type Config struct {
 	// closes the orders of a cancel) or "catalog" (the rollback: they read catalog's event / show rows; the
 	// cancel job then waits until catalog's rows show the cancel too).
 	SaleStateSource string
+	// GuardQueueSource is GUARD_QUEUE_SOURCE: "projection" (default since plan services-split Task 14: the
+	// guard's PG reads of the waiting room, Resolve and the Redis-down fallbacks, go to commerce.wr_queue /
+	// wr_revocation, fed by the consumer group commerce.wr-projection) or "wrpg" (the rollback: the waiting
+	// room's own tables, with ops/grant-wr-to-commerce.sql).
+	GuardQueueSource string
 	// IdentityMode is IDENTITY_MODE: "remote" (default: cmd/identity serves /v1/auth/*, /v1/me, /dev/* and the
 	// identity gRPC; the api mounts no identity route, verifies buyer tokens against IdentityJwksURL and calls
 	// IdentityGRPCAddr) or "inprocess" (the rollback: the api runs identity on its own pool with
@@ -266,6 +271,13 @@ func LoadConfig(env map[string]string) (Config, error) {
 	case "catalog", "projection":
 	default:
 		return Config{}, fmt.Errorf("SALE_STATE_SOURCE: %q is not catalog or projection", c.SaleStateSource)
+	}
+	switch c.GuardQueueSource = get("GUARD_QUEUE_SOURCE"); c.GuardQueueSource {
+	case "":
+		c.GuardQueueSource = "projection"
+	case "projection", "wrpg":
+	default:
+		return Config{}, fmt.Errorf("GUARD_QUEUE_SOURCE: %q is not projection or wrpg", c.GuardQueueSource)
 	}
 	switch c.IdentityMode = get("IDENTITY_MODE"); c.IdentityMode {
 	case "", "mock", "real": // unset, or the queue's adapter mode from a shared env file

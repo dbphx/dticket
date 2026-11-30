@@ -28,6 +28,7 @@ import (
 	"github.com/dticket/backend/internal/mail"
 	"github.com/dticket/backend/internal/platform"
 	"github.com/dticket/backend/internal/platform/kafkax"
+	"github.com/dticket/backend/internal/guard"
 	"github.com/dticket/backend/internal/testkit"
 	"github.com/dticket/backend/internal/tickets"
 	"github.com/dticket/backend/migrations"
@@ -208,8 +209,6 @@ func TestMoveKeepsData(t *testing.T) {
 		before["commerce."+tb] = countOf(t, legacy, beforeName("commerce", tb))
 		require.Positive(t, before["commerce."+tb], "the fixture has a row in %s", tb)
 	}
-	invBefore := invariantsOf(t, legacy)
-	require.Empty(t, invBefore, "the fixture is consistent")
 
 	require.NoError(t, migrations.UpAll(ctx, u))
 	owner := connPath(t, u, "public")
@@ -224,7 +223,8 @@ func TestMoveKeepsData(t *testing.T) {
 		require.NoError(t, owner.QueryRow(ctx, `SELECT to_regclass($1)::text`, "public."+tb).Scan(&reg))
 		require.Nil(t, reg, "public.%s moved", tb)
 	}
-	require.Equal(t, invBefore, invariantsOf(t, connPath(t, u, "commerce")), "invariants on commerce's tables")
+	// the invariants name commerce.ticket_type (Task 14), so they run after the move only: the fixture is consistent
+	require.Empty(t, invariantsOf(t, connPath(t, u, "commerce")), "invariants on commerce's tables")
 
 	// the definitions are catalog's ticket_type, with catalog's own enum type; commerce keeps the inventory row
 	var defType, invType string
@@ -246,7 +246,8 @@ func TestMoveKeepsData(t *testing.T) {
 		`SELECT count(*) FROM public.periodic_lease WHERE name = 'outbox.relay'`:                                          1,
 		`SELECT count(*) FROM catalog.audit_log WHERE action = 'CATALOG_EVENT_CREATE'`:                                    1,
 		`SELECT count(*) FROM commerce.audit_log WHERE action = 'RISK_FLAG_DISMISS'`:                                      1,
-		`SELECT count(*) FROM public.audit_log WHERE action = 'WR_SESSION_CREATE'`:                                        1,
+		`SELECT count(*) FROM waitingroom.audit_log WHERE action = 'WR_SESSION_CREATE'`:                                   1,
+		`SELECT count(*) FROM public.audit_log`:                                                                           0,
 		`SELECT count(*) FROM public.audit_log WHERE action LIKE 'CATALOG%' OR action LIKE 'RISK%'`:                       0,
 		`SELECT count(*) FROM catalog.outbox WHERE id = '00000000-0000-7000-8000-000000000092' AND published_at IS NULL`:  1,
 		`SELECT count(*) FROM commerce.outbox WHERE id = '00000000-0000-7000-8000-000000000091' AND published_at IS NULL`: 1,
@@ -424,6 +425,7 @@ func TestDownRestoresRows(t *testing.T) {
 
 	require.NoError(t, migrations.DownService(ctx, u, "commerce"))
 	require.NoError(t, migrations.DownService(ctx, u, "catalog"))
+	waitingroomDownTo(t, u, 2) // its 00003 hands the waiting room's audit rows back to public (00029 Down needs it)
 	db, err := sql.Open("pgx", u)
 	require.NoError(t, err)
 	defer db.Close()
@@ -446,7 +448,7 @@ func TestDownRestoresRows(t *testing.T) {
 	require.NoError(t, after.QueryRow(ctx, `SELECT nextval('public.outbox_seq')`).Scan(&next))
 	require.Greater(t, next, newSeq, "a legacy writer continues above the restored seqs")
 	require.Zero(t, countOf(t, after, `public.job WHERE done_at IS NULL AND queue NOT IN ('media.process', 'hold.expire')`))
-	require.Equal(t, invariantsOf(t, legacy), invariantsOf(t, after))
+	// (the invariants name commerce's tables since Task 14: the restored counters are checked by the counts above)
 }
 
 // Pending legacy jobs of the services that no longer run in the monolith are handed over by 00026 (fix round 1,
@@ -640,20 +642,30 @@ func TestGrantCommerceOutboxToWRRollback(t *testing.T) {
 	defer svc.Close()
 	reads := []string{`SELECT 1 FROM commerce.outbox LIMIT 0`, `SELECT 1 FROM commerce.hold h JOIN commerce.orders o ON o.id = h.order_id LIMIT 0`,
 		`SELECT 1 FROM commerce.ticket_type tt JOIN commerce.ticket_type_bucket b ON b.ticket_type_id = tt.id LIMIT 0`,
-		`SELECT 1 FROM commerce.show_seat LIMIT 0`}
+		`SELECT 1 FROM commerce.show_seat LIMIT 0`, `SELECT 1 FROM catalog.event e JOIN catalog.show s ON s.event_id = e.id LIMIT 0`}
+	// the gate switch's lock (Task 14): its own projection of catalog's event, never catalog's row
 	gate := func() error {
 		return pgx.BeginFunc(ctx, svc, func(tx pgx.Tx) error {
-			_, err := tx.Exec(ctx, `SELECT e.status FROM catalog.event e WHERE e.id = '00000000-0000-4000-8000-000000000006' FOR SHARE OF e`)
+			_, err := tx.Exec(ctx, `SELECT status FROM event_state WHERE event_id = '00000000-0000-4000-8000-000000000006' FOR SHARE`)
 			return err
 		})
 	}
-	require.NoError(t, gate(), "the gate switch's event row lock (UPDATE (id) on catalog.event)")
+	catalogLock := func() error {
+		return pgx.BeginFunc(ctx, svc, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `SELECT 1 FROM catalog.event e WHERE e.id = '00000000-0000-4000-8000-000000000006' FOR SHARE OF e`)
+			return err
+		})
+	}
+	require.NoError(t, gate())
+	require.Equal(t, "42501", pgCode(catalogLock()), "no lock (nor read) of catalog's event row since Task 14")
 	for _, q := range reads {
 		_, err := svc.Exec(ctx, q)
 		require.Equal(t, "42501", pgCode(err), "isolated: %s", q)
 	}
-	_, err = svc.Exec(ctx, `SELECT 1 FROM waitingroom.carried_order, waitingroom.event_availability LIMIT 0`)
+	_, err = svc.Exec(ctx, `SELECT 1 FROM waitingroom.carried_order, waitingroom.event_availability, waitingroom.event_state LIMIT 0`)
 	require.NoError(t, err, "its own projections")
+	_, err = svc.Exec(ctx, `SELECT 1 FROM waiting_room_outbox_cursor LIMIT 0`)
+	require.Equal(t, "42P01", pgCode(err), "the outbox poll's cursor table is gone with kafka mode (00029)")
 
 	b, err := os.ReadFile("ops/grant-commerce-outbox-to-wr.sql")
 	require.NoError(t, err)
@@ -667,7 +679,74 @@ func TestGrantCommerceOutboxToWRRollback(t *testing.T) {
 	}
 	_, err = svc.Exec(ctx, `UPDATE commerce.orders SET status = status WHERE false`)
 	require.Equal(t, "42501", pgCode(err), "read only")
+	require.Equal(t, "42501", pgCode(catalogLock()), "read only: no row lock on catalog's event either")
 	require.NoError(t, gate())
+	// the outbox poll's cursor, recreated (seeded 30 minutes back) and writable by the queue
+	var since time.Duration
+	require.NoError(t, svc.QueryRow(ctx, `SELECT extract(epoch FROM now() - last_created_at)::int * interval '1 second'
+	  FROM waiting_room_outbox_cursor WHERE consumer = 'waiting-room'`).Scan(&since))
+	require.InDelta(t, 30*time.Minute, since, float64(time.Minute))
+	_, err = svc.Exec(ctx, `UPDATE waiting_room_outbox_cursor SET last_created_at = now() WHERE consumer = 'waiting-room'`)
+	require.NoError(t, err)
+}
+
+// GUARD_QUEUE_SOURCE=wrpg (the rollback of Task 14): with ops/grant-wr-to-commerce.sql, commerce's role reads the
+// waiting room's session, revocation and admission rows the guard's wrpg directory reads (schema-qualified), and
+// nothing else of the waiting room; without it, it reads none of them (TestServiceRolesIsolated: an empty
+// transitional list). The default projection directory needs no grant.
+func TestGrantWRToCommerceRollback(t *testing.T) {
+	ctx := context.Background()
+	base := testkit.StartPG(t)
+	owner := connPath(t, base, "public")
+	const ev, sid, cid, jti = "00000000-0000-4000-8000-0000000000e1", "00000000-0000-4000-8000-0000000000e2",
+		"00000000-0000-4000-8000-0000000000e3", "00000000-0000-4000-8000-0000000000e4"
+	_, err := owner.Exec(ctx, `
+	  INSERT INTO waitingroom.waiting_room_session (id, queue_id, epoch, state, prequeue_at, opens_at, rate, created_by, event_id)
+	    VALUES ('`+sid+`', '`+ev+`', 3, 'ACTIVE', now() - interval '1 minute', now(), 70, gen_random_uuid(), '`+ev+`');
+	  INSERT INTO waitingroom.waiting_room_revocation (session_id, customer_id, reason, by_staff) VALUES ('`+sid+`', '`+cid+`', 'bot', gen_random_uuid());
+	  INSERT INTO waitingroom.waiting_room_admission (jti, session_id, customer_id, seq, kid, token, redeemed_at, expires_at, revoked_at)
+	    VALUES ('`+jti+`', '`+sid+`', gen_random_uuid(), 1, 'k', 't', now(), now() + interval '10 minutes', now())`)
+	require.NoError(t, err)
+	svc, err := pgxpool.New(ctx, testkit.ServiceURL(t, base, "commerce"))
+	require.NoError(t, err)
+	defer svc.Close()
+	wrpg, err := guard.NewQueueDirectory(svc, guard.QueueSourceWRPG)
+	require.NoError(t, err)
+	proj, err := guard.NewQueueDirectory(svc, guard.QueueSourceProjection)
+	require.NoError(t, err)
+	read := func(d guard.QueueDirectory) error {
+		if _, err := d.EventQueueSession(ctx, ev); err != nil {
+			return err
+		}
+		if _, err := d.LiveSession(ctx, ev); err != nil {
+			return err
+		}
+		_, _, err := d.Revoked(ctx, sid)
+		return err
+	}
+	require.Equal(t, "42501", pgCode(read(wrpg)), "isolated: no read of the waiting room's tables")
+	require.NoError(t, read(proj), "the projection is commerce's own")
+
+	b, err := os.ReadFile("ops/grant-wr-to-commerce.sql")
+	require.NoError(t, err)
+	for range 2 { // re-runnable
+		_, err = owner.Exec(ctx, string(b))
+		require.NoError(t, err)
+	}
+	require.NoError(t, read(wrpg), "the rollback grant")
+	live, err := wrpg.LiveSession(ctx, ev)
+	require.NoError(t, err)
+	require.Equal(t, &guard.LiveSession{ID: sid, Epoch: 3, HoldBudget: 6, HoldRate: 150}, live)
+	cids, jtis, err := wrpg.Revoked(ctx, sid)
+	require.NoError(t, err)
+	require.Equal(t, map[string]bool{cid: true}, cids)
+	require.Equal(t, map[string]bool{jti: true}, jtis)
+	_, err = svc.Exec(ctx, `UPDATE waitingroom.waiting_room_session SET state = state WHERE false`)
+	require.Equal(t, "42501", pgCode(err), "read only")
+	for _, tbl := range []string{"waitingroom.waiting_room_ticket", "waitingroom.audit_log", "waitingroom.outbox"} {
+		_, err = svc.Exec(ctx, `SELECT 1 FROM `+tbl+` LIMIT 0`)
+		require.Equal(t, "42501", pgCode(err), "only the three tables: %s", tbl)
+	}
 }
 
 // waitingroom/00002 copies the buyers already in the checkout into the carried projection (their order.created
@@ -705,4 +784,20 @@ func TestCarriedProjectionBackfill(t *testing.T) {
 	require.Equal(t, []string{"00000000-0000-4000-8000-000000000006", "00000000-0000-4000-8000-0000000000a9", "PENDING_PAYMENT"},
 		[]string{ev, jti, st})
 	require.Equal(t, 1, countOf(t, owner, "waitingroom.carried_order"), "the paid order is not carried")
+}
+
+// waitingroomDownTo rolls the waitingroom chain back to version v (goose table waitingroom.goose_db_version).
+func waitingroomDownTo(t *testing.T, u string, v int64) {
+	t.Helper()
+	wcfg, err := pgx.ParseConfig(u)
+	require.NoError(t, err)
+	wcfg.RuntimeParams["search_path"] = "waitingroom"
+	wdb := stdlib.OpenDB(*wcfg)
+	defer wdb.Close()
+	wstore, err := database.NewStore(database.DialectPostgres, "waitingroom.goose_db_version")
+	require.NoError(t, err)
+	wp, err := goose.NewProvider("", wdb, waitingroom.FS, goose.WithStore(wstore))
+	require.NoError(t, err)
+	_, err = wp.DownTo(context.Background(), v)
+	require.NoError(t, err)
 }

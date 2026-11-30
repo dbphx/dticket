@@ -39,6 +39,7 @@ import (
 	"github.com/dticket/backend/internal/platform/grpcx"
 	"github.com/dticket/backend/internal/platform/health"
 	"github.com/dticket/backend/internal/platform/kafkax"
+	"github.com/dticket/backend/internal/platform/outboxrelay"
 	"github.com/dticket/backend/internal/platform/metrics"
 	"github.com/dticket/backend/internal/platform/tracing"
 	"github.com/dticket/backend/internal/wr/adapters"
@@ -454,9 +455,14 @@ const carriedCleanupEvery = time.Hour
 //   - waitingroom.orders (WR_ORDER_EVENTS=kafka): order.paid frees the admission, order.* keep the carried
 //     projection (controller.OrderSink), plus the projection's hourly cleanup; a first start reads only the last
 //     WR_ORDER_EVENTS_LOOKBACK (30m) of the topic, committed offsets always win;
-//   - waitingroom.availability (AVAILABILITY_SOURCE=projection): status.events' projection.
+//   - waitingroom.availability (AVAILABILITY_SOURCE=projection): status.events' projection;
+//   - waitingroom.event-state (always; plan services-split Task 14): catalog's events → waitingroom.event_state,
+//     the gate switch's view of them, and the end of an event's gate when it is CANCELLED or ENDED (blocking);
+//   - the relay of waitingroom.outbox (always): the session states and revocations commerce's guard projects
+//     (one leader per schema by the periodic_lease row outbox.relay), and its hourly retention cleanup.
 //
-// Kafka down: the consumers wait and retry; the tick goes on (carried and status.events from the last rows).
+// Kafka down: the consumers wait and retry, the outbox rows stay pending; the tick goes on (carried and
+// status.events from the last rows).
 func startConsumers(ctx context.Context, cfg config.Config, pool *pgxpool.Pool, rdb *redis.Client, log *slog.Logger) (<-chan struct{}, error) {
 	var runs []func(context.Context) error
 	if !controller.OrderEvents(cfg.OrderEvents).Outbox() {
@@ -489,13 +495,38 @@ func startConsumers(ctx context.Context, cfg config.Config, pool *pgxpool.Pool, 
 		}
 		runs = append(runs, c.Run)
 	}
+	es, err := kafkax.NewConsumer((&adapters.EventStateProjection{Repo: pg.NewRepo(pool), Actor: controller.SystemActor, Log: log}).
+		Config(cfg.KafkaBrokers))
+	if err != nil {
+		return nil, err
+	}
+	producer, err := kafkax.NewProducer(kafkax.ProducerConfig{Brokers: cfg.KafkaBrokers, ClientID: "waitingroom-outbox-relay", Log: log})
+	if err != nil {
+		return nil, err
+	}
+	relay := outboxrelay.New(outboxrelay.Options{Pool: pool, Producer: producer, Routes: outboxrelay.WaitingRoomRoutes,
+		Schema: config.Schema, Log: log})
+	runs = append(runs, es.Run, relay.Run, func(ctx context.Context) error {
+		t := time.NewTicker(time.Hour)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-t.C:
+				if _, err := outboxrelay.Cleanup(ctx, pool); err != nil && ctx.Err() == nil {
+					log.Warn("waitingroom outbox cleanup failed", "err", err.Error())
+				}
+			}
+		}
+	})
 	done := make(chan struct{})
 	var wg sync.WaitGroup
 	for _, run := range runs {
 		wg.Add(1)
 		go func() { defer wg.Done(); _ = run(ctx) }()
 	}
-	go func() { wg.Wait(); close(done) }()
+	go func() { wg.Wait(); producer.Close(); close(done) }()
 	log.Info("queue controller consumers", "orderEvents", cfg.OrderEvents, "availability", cfg.AvailabilitySource,
 		"brokers", strings.Join(cfg.KafkaBrokers, ","))
 	return done, nil

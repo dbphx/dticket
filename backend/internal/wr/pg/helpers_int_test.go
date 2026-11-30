@@ -28,7 +28,11 @@ type pgCtx struct {
 // startPgCtx starts one migrated Postgres per test function (testcontainers) and a pool on it.
 func startPgCtx(t *testing.T) *pgCtx {
 	t.Helper()
-	url := testkit.StartPG(t)
+	// the queue's search_path (its tables first); the outbox rollback's cursor table (WR_ORDER_EVENTS=outbox
+	// tests) comes from its ops script, as in a rollback
+	base := testkit.StartPG(t)
+	testkit.ApplyOps(t, base, "grant-commerce-outbox-to-wr.sql")
+	url := testkit.WaitingRoomURL(t, base)
 	pool, err := platform.NewPGPool(ctx, url, 10, 3*time.Second)
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
@@ -39,7 +43,7 @@ func (c *pgCtx) truncateAll(t *testing.T) {
 	t.Helper()
 	_, err := c.pool.Exec(ctx, `TRUNCATE waiting_room_ticket, waiting_room_admission, waiting_room_revocation,
       waiting_room_serving_log, waiting_room_open_batch, waiting_room_flag, audit_log,
-      outbox, waiting_room_outbox_cursor, waiting_room_session CASCADE`)
+      outbox, commerce.outbox, waiting_room_outbox_cursor, waiting_room_session CASCADE`)
 	require.NoError(t, err)
 }
 

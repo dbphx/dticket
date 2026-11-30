@@ -34,6 +34,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	"github.com/dticket/backend/internal/contracts/wrredis"
 	"github.com/dticket/backend/internal/wr/core"
 )
 
@@ -254,7 +255,7 @@ func NewPublisher(o PublisherOptions) *Publisher {
 	if o.Log == nil {
 		o.Log = slog.New(slog.DiscardHandler)
 	}
-	return &Publisher{o: o, key: core.NewKeys(o.Qid).ApiHealth}
+	return &Publisher{o: o, key: wrredis.NewKeys(o.Qid).ApiHealth}
 }
 
 // PublishOnce writes this pod's report and refreshes the hash TTL.
@@ -324,7 +325,7 @@ func NewReader(o ReaderOptions) *Reader {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
-	return &Reader{o: o, key: core.NewKeys(o.Qid).ApiHealth}
+	return &Reader{o: o, key: wrredis.NewKeys(o.Qid).ApiHealth}
 }
 
 // Read pools the live pods; see the package doc for the dead-api rule.

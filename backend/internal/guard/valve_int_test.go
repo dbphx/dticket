@@ -86,7 +86,7 @@ func TestValve(t *testing.T) {
 	run("one admission, 20 calls in 10 s → ≤ holdBudget successes spaced ≥ 3 s; others HOLD_BUDGET_EXCEEDED", func(t *testing.T) {
 		sid := e.seedLive(t, liveOpts{})
 		a := e.admit(t, admitOpts{sessionID: sid})
-		g := New(Deps{Redis: e.rdb, Pool: e.pool, JwksURL: e.issuer.jwksURL, ApiTaskCount: 1})
+		g := New(Deps{Redis: e.rdb, Pool: e.pool, Directory: e.dirOf(e.pool), JwksURL: e.issuer.jwksURL, ApiTaskCount: 1})
 		var okAt []time.Time
 		rejected := 0
 		for i := 0; i < 20; i++ {
@@ -302,7 +302,7 @@ func TestValve(t *testing.T) {
 		a := e.admit(t, admitOpts{sessionID: sid})
 		c := newFakeClock()
 		r, h := e.slowRedis(t, 300*time.Millisecond)
-		rc := NewRevocationChecker(RevocationOptions{Redis: r, Pool: e.pool, Now: c.Now, Cache: 0, PgRefresh: 30 * time.Second,
+		rc := NewRevocationChecker(RevocationOptions{Redis: r, Pool: e.pool, Directory: e.dirOf(e.pool), Now: c.Now, Cache: 0, PgRefresh: 30 * time.Second,
 			RedisTimeout: 100 * time.Millisecond})
 		// no PG list yet → unknown (503), even though PG is reachable: never a list up to 30 s stale
 		_, err := rc.IsRevoked(bg, a.jti, a.cid, sid, false)
@@ -325,7 +325,7 @@ func TestValve(t *testing.T) {
 		sid := e.seedLive(t, liveOpts{})
 		a := e.admit(t, admitOpts{sessionID: sid})
 		r, _ := e.slowRedis(t, 300*time.Millisecond)
-		rc := NewRevocationChecker(RevocationOptions{Redis: r, Pool: e.pool, Cache: 0, PgRefresh: 30 * time.Second,
+		rc := NewRevocationChecker(RevocationOptions{Redis: r, Pool: e.pool, Directory: e.dirOf(e.pool), Cache: 0, PgRefresh: 30 * time.Second,
 			RedisTimeout: 50 * time.Millisecond})
 		for i := 0; i < 8; i++ {
 			_, err := rc.IsRevoked(bg, a.jti, a.cid, sid, false)

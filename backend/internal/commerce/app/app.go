@@ -244,8 +244,10 @@ func Run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	// SALE_STATE_SOURCE (plan services-split Task 10): the rows holds, orders, payments and the guard's show →
 	// event lookup read: commerce's sale projection (default) or catalog's tables (the rollback)
 	sale := catalog.SaleSource(cfg.SaleStateSource)
+	// GUARD_QUEUE_SOURCE (plan services-split Task 14): the guard's PG reads of the waiting room (Resolve, the
+	// Redis-down fallbacks): commerce.wr_queue / wr_revocation (default) or the waiting room's tables (the rollback)
 	g := guard.New(guard.Deps{Redis: grdb, Pool: pool, JwksURL: cfg.WrJwksURL, ApiTaskCount: cfg.ApiTaskCount, Log: log,
-		SaleFromCatalog: !sale.Projection()})
+		SaleFromCatalog: !sale.Projection(), QueueSource: cfg.GuardQueueSource})
 	tp, err := proxyaddr.New(&cfg.TrustProxyHops, cfg.TrustProxyCIDRs)
 	if err != nil {
 		return err
@@ -356,6 +358,11 @@ func Run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	idemStore := idempotency.NewStore(wpool)
 	runner.Every("idempotency.cleanup", time.Hour, func(ctx context.Context) error {
 		_, err := idemStore.DeleteExpired(ctx)
+		return err
+	})
+	// the revocations of sessions that ended more than 8 days ago (the guard's projection, Task 14)
+	runner.Every("guard.revocation.cleanup", time.Hour, func(ctx context.Context) error {
+		_, err := guard.CleanupRevocations(ctx, wpool)
 		return err
 	})
 	// risk_checkout_event only feeds the fan-out windows (≤ 24 h)
@@ -480,6 +487,18 @@ func Run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	go func() { _ = sproj.Run(spctx); close(saleProjDone) }()
 	defer func() { stopSaleProj(); <-saleProjDone }()
 	log.Info("sale state source", "mode", cfg.SaleStateSource)
+	// the waiting room's session states and revocations → commerce.wr_queue / wr_revocation (group
+	// commerce.wr-projection, blocking: no DLQ), in either GUARD_QUEUE_SOURCE mode, so that a flip back to
+	// projection finds it current
+	wproj, err := kafkax.NewConsumer((&guard.WRProjection{Pool: wpool, Log: log}).Config(cfg.KafkaBrokers))
+	if err != nil {
+		return fmt.Errorf("waiting-room projection consumer: %w", err)
+	}
+	wpctx, stopWRProj := context.WithCancel(context.WithoutCancel(ctx))
+	wrProjDone := make(chan struct{})
+	go func() { _ = wproj.Run(wpctx); close(wrProjDone) }()
+	defer func() { stopWRProj(); <-wrProjDone }()
+	log.Info("guard queue source", "mode", cfg.GuardQueueSource)
 	if cfg.IdentityMode == "inprocess" {
 		// identity.outbox → Kafka (identity.customer.state), as cmd/identity's relay does: one leader per
 		// schema (periodic_lease in identity), so a cmd/identity left running would share the work, not double it

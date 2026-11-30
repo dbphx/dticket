@@ -122,6 +122,9 @@ type env struct {
 	rdb      *redis.Client
 	pool     *pgxpool.Pool
 	issuer   *issuer
+	// source is the GUARD_QUEUE_SOURCE the tests run (testQueueSource); projMu serializes instantProjection
+	source string
+	projMu sync.Mutex
 }
 
 func startEnv(t *testing.T) *env {
@@ -141,7 +144,7 @@ func startEnv(t *testing.T) *env {
 	pool, err := platform.NewPGPool(bg, purl, 10, 3*time.Second)
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
-	return &env{redisURL: rurl, rdb: rdb, pool: pool, issuer: startIssuer(t)}
+	return &env{redisURL: rurl, rdb: rdb, pool: pool, issuer: startIssuer(t), source: testQueueSource()}
 }
 
 // clientOf builds a guard-style client (TuneRedisOptions): fails fast once the connection is gone.
@@ -183,7 +186,7 @@ func (e *env) reset(t *testing.T) {
 	t.Helper()
 	require.NoError(t, e.rdb.FlushDB(bg).Err())
 	_, err := e.pool.Exec(bg, `TRUNCATE waiting_room_ticket, waiting_room_admission, waiting_room_revocation,
-		waiting_room_session CASCADE`)
+		waiting_room_session, waitingroom.outbox, commerce.wr_queue, commerce.wr_revocation CASCADE`)
 	require.NoError(t, err)
 }
 

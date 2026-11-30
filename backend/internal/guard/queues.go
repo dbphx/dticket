@@ -24,7 +24,6 @@ import (
 
 	"github.com/dticket/backend/internal/idempotency"
 	"github.com/dticket/backend/internal/wr/core"
-	wrpg "github.com/dticket/backend/internal/wr/pg"
 )
 
 const (
@@ -87,19 +86,19 @@ type showEvent struct{ EventID, Slug string }
 type target struct {
 	qid     string
 	ev      showEvent
-	notOpen *wrpg.EventQueueSession
+	notOpen *EventQueueSession
 	ungated bool
 }
 
 // eventQueue is what the queue cache keeps per event: its own queue live, or scheduled (notOpen), or neither.
 type eventQueue struct {
 	live    bool
-	notOpen *wrpg.EventQueueSession
+	notOpen *EventQueueSession
 }
 
 type queueResolver struct {
 	pool     *pgxpool.Pool
-	repo     *wrpg.Repo
+	dir      QueueDirectory
 	fallback string
 	shows    *ttlCache[showEvent]
 	queues   *ttlCache[eventQueue]
@@ -122,8 +121,8 @@ func (q *queueResolver) fromCatalog(on bool) *queueResolver {
 	return q
 }
 
-func newQueueResolver(pool *pgxpool.Pool, fallback string, now func() time.Time, showTTL, queueTTL time.Duration) *queueResolver {
-	return &queueResolver{pool: pool, repo: wrpg.NewRepo(pool), fallback: fallback, showSQL: showFromProjection,
+func newQueueResolver(pool *pgxpool.Pool, dir QueueDirectory, fallback string, now func() time.Time, showTTL, queueTTL time.Duration) *queueResolver {
+	return &queueResolver{pool: pool, dir: dir, fallback: fallback, showSQL: showFromProjection,
 		shows: newTTLCache[showEvent](showTTL, maxQueueCacheEntries, now).withTTL(func(s showEvent) time.Duration {
 			if s.EventID == "" {
 				return min(unknownShowCache, showTTL)
@@ -159,7 +158,7 @@ func (q *queueResolver) target(ctx context.Context, r *http.Request) (target, er
 		return target{qid: q.fallback}, nil
 	}
 	eq, err := q.queues.get(ctx, ev.EventID, func(ctx context.Context) (eventQueue, error) {
-		s, err := q.repo.EventQueueSession(ctx, ev.EventID)
+		s, err := q.dir.EventQueueSession(ctx, ev.EventID)
 		if err != nil || s == nil {
 			return eventQueue{}, err
 		}

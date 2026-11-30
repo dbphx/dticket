@@ -2,17 +2,16 @@ package guard
 
 import (
 	"context"
-	"errors"
 	"log/slog"
 	"math"
 	"strconv"
 	"sync"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/dticket/backend/internal/contracts/wrredis"
 	"github.com/dticket/backend/internal/wr/core"
 )
 
@@ -32,9 +31,10 @@ type LiveSession struct {
 	HoldRate   float64
 }
 
-// LiveSessionReader reads the live session from PG, cached in process. Get fails when PG fails.
+// LiveSessionReader reads the live session from PG (its QueueDirectory: commerce's projection, or the waiting
+// room's tables in the wrpg rollback), cached in process. Get fails when PG fails.
 type LiveSessionReader struct {
-	pool  *pgxpool.Pool
+	dir   QueueDirectory
 	qid   string
 	now   func() time.Time
 	cache time.Duration
@@ -46,8 +46,8 @@ type LiveSessionReader struct {
 	flight   *call[*LiveSession]
 }
 
-func NewLiveSessionReader(pool *pgxpool.Pool, qid string, now func() time.Time, cache time.Duration) *LiveSessionReader {
-	return &LiveSessionReader{pool: pool, qid: qid, now: now, cache: cache}
+func NewLiveSessionReader(dir QueueDirectory, qid string, now func() time.Time, cache time.Duration) *LiveSessionReader {
+	return &LiveSessionReader{dir: dir, qid: qid, now: now, cache: cache}
 }
 
 // Get returns the live session, nil when there is none.
@@ -82,19 +82,7 @@ func (r *LiveSessionReader) Get(ctx context.Context) (*LiveSession, error) {
 func (r *LiveSessionReader) load(ctx context.Context) (*LiveSession, error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), pgLoadTimeout)
 	defer cancel()
-	var s LiveSession
-	var hb, hr int
-	err := r.pool.QueryRow(ctx, `SELECT id::text, epoch, hold_budget, hold_rate FROM public.waiting_room_session
-		WHERE queue_id = $1 AND state <> 'ENDED' AND prequeue_at <= now()
-		ORDER BY prequeue_at DESC LIMIT 1`, r.qid).Scan(&s.ID, &s.Epoch, &hb, &hr)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	s.HoldBudget, s.HoldRate = float64(hb), float64(hr)
-	return &s, nil
+	return r.dir.LiveSession(ctx, r.qid)
 }
 
 // Source says where a StateSnapshot came from.
@@ -127,6 +115,8 @@ type StateSnapshot struct {
 type StateResolverOptions struct {
 	Redis redis.UniversalClient
 	Pool  *pgxpool.Pool
+	// Directory answers the PG fallback; nil = the projection on Pool (NewQueueDirectory(Pool, "")).
+	Directory QueueDirectory
 	Qid   string // default "main"
 	Now   func() time.Time
 	// Cache of the resolved state (0 = none; the guard uses 1 s).
@@ -145,7 +135,7 @@ type StateResolverOptions struct {
 // from a slow / unexpected failure is not cached, so the next request tries Redis again.
 type StateResolver struct {
 	o        StateResolverOptions
-	k        core.Keys
+	k        wrredis.Keys
 	sessions *LiveSessionReader
 	log      *slog.Logger
 
@@ -166,9 +156,13 @@ func NewStateResolver(o StateResolverOptions) *StateResolver {
 	if o.RedisTimeout <= 0 {
 		o.RedisTimeout = 250 * time.Millisecond
 	}
-	s := &StateResolver{o: o, k: core.NewKeys(o.Qid), sessions: o.Sessions, log: logOrDiscard(o.Log)}
+	s := &StateResolver{o: o, k: wrredis.NewKeys(o.Qid), sessions: o.Sessions, log: logOrDiscard(o.Log)}
 	if s.sessions == nil {
-		s.sessions = NewLiveSessionReader(o.Pool, o.Qid, o.Now, o.PgCache)
+		dir := o.Directory
+		if dir == nil {
+			dir = projectionDirectory{pool: o.Pool}
+		}
+		s.sessions = NewLiveSessionReader(dir, o.Qid, o.Now, o.PgCache)
 	}
 	return s
 }

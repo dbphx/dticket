@@ -47,7 +47,7 @@ func TestRunServesHealthAndGRPC(t *testing.T) {
 		"APP_ENV": "test", "API_GRPC_ADDR": grpcAddr, "API_INTERNAL_ADDR": internalAddr, "KAFKA_BROKERS": "127.0.0.1:1"})
 	require.NoError(t, err)
 	_, err = app.LoadConfig(map[string]string{"COMMERCE_DATABASE_URL": base, "APP_ENV": "test"})
-	require.ErrorContains(t, err, `search_path "commerce,catalog,public", want "commerce"`)
+	require.ErrorContains(t, err, `search_path "`+testkit.TestSearchPath+`", want "commerce"`)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	rctx, cancel := context.WithCancel(ctx)

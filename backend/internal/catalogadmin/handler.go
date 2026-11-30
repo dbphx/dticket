@@ -646,9 +646,6 @@ func (m *Module) cancelEvent(ctx context.Context, r *http.Request, staff string,
              updated_at = now() WHERE id = $1`, id, *reason); err != nil {
 				return err
 			}
-			if err := endGate(ctx, t, staff, id, "EVENT_CANCELLED"); err != nil {
-				return err
-			}
 			return outbox(ctx, t, "event", id, "catalog.event.cancelled", map[string]any{"eventId": id, "reason": *reason})
 		})
 }
@@ -898,9 +895,6 @@ func (m *Module) cancelShow(ctx context.Context, r *http.Request, staff string, 
 			const why = "Tất cả suất diễn đã huỷ"
 			if _, err := t.Exec(ctx, `UPDATE event SET status = 'CANCELLED', cancelled_at = now(), cancel_reason = $2,
                updated_at = now() WHERE id = $1`, eventID, why); err != nil {
-				return err
-			}
-			if err := endGate(ctx, t, staff, eventID, "EVENT_CANCELLED"); err != nil {
 				return err
 			}
 			if err := outbox(ctx, t, "event", eventID, "catalog.event.cancelled", map[string]any{"eventId": eventID, "reason": why}); err != nil {

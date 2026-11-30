@@ -20,6 +20,13 @@ message SessionState {
   string turnstile_mode = 8;
   google.protobuf.Timestamp opens_at = 9;
   google.protobuf.Timestamp closes_at = 10;
+  // prequeue_at is when the queue goes live: from then on an order of the event needs its admission; before
+  // it the event's orders are refused (QUEUE_NOT_OPEN) while the session is not ENDED.
+  google.protobuf.Timestamp prequeue_at = 11;
+  // hold_budget and hold_rate are valve 2's limits (holds per admission, holds per second), which the guard
+  // uses while the queue's Redis cfg cannot be read.
+  int32 hold_budget = 12;
+  int32 hold_rate = 13;
 }
 
 // Revocation is waitingroom.admission.revoked and waitingroom.customer.revoked on
@@ -32,4 +39,6 @@ message Revocation {
   string jti = 4;
   string reason = 5;
   google.protobuf.Timestamp revoked_at = 6;
+  // epoch is the session's epoch (the queue's session counter).
+  int64 epoch = 7;
 }

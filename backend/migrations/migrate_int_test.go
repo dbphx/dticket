@@ -43,7 +43,15 @@ func TestMigrationsMatchPrisma(t *testing.T) {
 	defer conn.Close(ctx)
 
 	for table, want := range expected {
-		rows, err := conn.Query(ctx, `SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name=$1`, table)
+		// the waiting room's tables live in schema waitingroom since 00029, which dropped the outbox cursor
+		schema := "public"
+		if strings.HasPrefix(table, "waiting_room_") {
+			schema = "waitingroom"
+		}
+		if table == "waiting_room_outbox_cursor" {
+			want = nil
+		}
+		rows, err := conn.Query(ctx, `SELECT column_name FROM information_schema.columns WHERE table_schema=$2 AND table_name=$1`, table, schema)
 		require.NoError(t, err)
 		var got []string
 		for rows.Next() {
@@ -53,8 +61,11 @@ func TestMigrationsMatchPrisma(t *testing.T) {
 		}
 		rows.Close()
 		sort.Strings(got)
-		w := append([]string(nil), want...)
-		sort.Strings(w)
+		var w []string
+		if want != nil {
+			w = append([]string(nil), want...)
+			sort.Strings(w)
+		}
 		require.Equal(t, w, got, "columns of %s", table)
 	}
 }
@@ -124,7 +135,7 @@ func TestUpAdoptsPrismaMigratedDB(t *testing.T) {
 	url := freshDB(t, "prisma_full")
 	prismaMigrate(t, url, "00001_waiting_room.sql", "00002_admin.sql")
 	require.NoError(t, migrations.Up(context.Background(), url))
-	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28}, gooseVersions(t, url))
+	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29}, gooseVersions(t, url))
 	require.NoError(t, migrations.Up(context.Background(), url), "second Up is a no-op")
 }
 
@@ -132,7 +143,7 @@ func TestUpAdoptsPartialPrismaDB(t *testing.T) {
 	url := freshDB(t, "prisma_partial")
 	prismaMigrate(t, url, "00001_waiting_room.sql")
 	require.NoError(t, migrations.Up(context.Background(), url))
-	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28}, gooseVersions(t, url))
+	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29}, gooseVersions(t, url))
 	conn, err := pgx.Connect(context.Background(), url)
 	require.NoError(t, err)
 	defer conn.Close(context.Background())
@@ -563,6 +574,9 @@ func TestSaleStateSourceMigration(t *testing.T) {
 	  WHERE c.relname = 'orders_event_status'`).Scan(&valid))
 	require.True(t, valid)
 
+	// the table as it was when 00024 ran (00029 dropped it)
+	_, err = conn.Exec(ctx, `CREATE TABLE public.waiting_room_outbox_cursor (consumer text PRIMARY KEY, last_id uuid, last_created_at timestamptz)`)
+	require.NoError(t, err)
 	_, err = conn.Exec(ctx, `INSERT INTO public.waiting_room_outbox_cursor (consumer, last_id, last_created_at) VALUES
 	    ('orders.cancel', gen_random_uuid(), now()), ('waiting-room', gen_random_uuid(), now());
 	  INSERT INTO public.job (queue, dedupe_key, payload, run_at, attempts, done_at, last_error) VALUES

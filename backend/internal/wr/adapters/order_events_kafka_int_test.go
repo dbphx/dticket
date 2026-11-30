@@ -100,7 +100,7 @@ func startKafkaInfra(t *testing.T) *kenv {
 	}
 	curl, err := platform.WithSearchPath(base, "commerce")
 	require.NoError(t, err)
-	e := &kenv{pool: newPool(base), cpool: newPool(curl), brokers: brokers}
+	e := &kenv{pool: newPool(testkit.WaitingRoomURL(t, base)), cpool: newPool(curl), brokers: brokers}
 	e.rdb, err = platform.NewRedis(rurl)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = e.rdb.Close() })
@@ -354,7 +354,10 @@ func TestKafkaFirstStartLookback(t *testing.T) {
 	nj := e.admit(t, core.MainQid, mSid, newBuyer, 10*time.Minute)
 	now := time.Now()
 	oldOrder, liveOrder, newOrder, ev := uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
-	e.produceAt(t, now.Add(-2*time.Hour), "order.paid", oldOrder, map[string]any{"orderId": oldOrder, "customerId": oldBuyer})
+	// keyed like newOrder: the same partition, so the first run commits an offset past the old record there (a
+	// partition with no record inside the lookback commits nothing, and the restart's 3 h lookback would then read
+	// it: that depended on where the random keys landed, a flake)
+	e.produceAt(t, now.Add(-2*time.Hour), "order.paid", newOrder, map[string]any{"orderId": oldOrder, "customerId": oldBuyer})
 	e.produceAt(t, now.Add(-5*time.Minute), "order.created", liveOrder, map[string]any{"orderId": liveOrder, "customerId": uuid.NewString(),
 		"eventId": ev, "holdExpiresAt": now.Add(5 * time.Minute).UTC().Format(time.RFC3339Nano)})
 	e.produceAt(t, now.Add(-5*time.Minute), "order.paid", newOrder, map[string]any{"orderId": newOrder, "customerId": newBuyer})

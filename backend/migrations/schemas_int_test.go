@@ -32,24 +32,14 @@ type transitionalGrant struct {
 	revokedIn         int // task number
 }
 
-var transitional = []transitionalGrant{
-	// the order.paid poll (#25), the carried join (#26) and the availability counters on commerce (#27) were revoked
-	// in Task 13 (waitingroom/00002: the queue consumes Kafka into its own projections), so no entry: the test
-	// proves svc_waitingroom reads nothing of commerce. Kept: the gate switch's event row (wr/pg GateEventRow; its
-	// FOR SHARE also holds UPDATE (id) on catalog.event, a column grant has_table_privilege does not report)
-	{"svc_waitingroom", "catalog.event", "SELECT", 14},
-	{"svc_waitingroom", "catalog.show", "SELECT", 14},
-	{"svc_waitingroom", "catalog.ticket_type", "SELECT", 14},
-	// guard fallbacks (#24): the waiting room's tables stay in public until Task 14 moves them (and revokes these)
-	{"svc_commerce", "public.waiting_room_session", "SELECT", 14},
-	{"svc_commerce", "public.waiting_room_revocation", "SELECT", 14},
-	{"svc_commerce", "public.waiting_room_admission", "SELECT", 14},
-	// an event / show cancel ends the event's waiting-room session in catalog's transaction (catalogadmin endGate)
-	{"svc_catalog", "public.waiting_room_session", "SELECT", 14},
-	{"svc_catalog", "public.waiting_room_session", "UPDATE", 14},
-	// block / unblock (#14): revoked in Task 8 (the queue calls identity's CustomerAdminService), so no
-	// entry: the test proves svc_waitingroom holds nothing on identity.customer / identity.session
-}
+// transitional is empty since Task 14: every grant of the plan's table is revoked. Task 13 revoked the waiting
+// room's commerce reads (#25–#27); Task 14 the rest: the gate switch's catalog.event / show / ticket_type reads
+// and its UPDATE (id) on catalog.event (wr/pg GateEventRow reads waitingroom.event_state, fed by catalog's
+// events), commerce's reads of the waiting room's session / revocation / admission rows (#24: the guard reads
+// commerce.wr_queue / wr_revocation, fed by the waiting room's events), and catalog's SELECT, UPDATE on the
+// session (an event cancel ends the gate in the waiting room's consumer, not in catalog's transaction). Task 8
+// revoked block / unblock (#14). Rollbacks re-grant by hand (migrations/ops/*.sql, each with its own test).
+var transitional = []transitionalGrant{}
 
 func allowed(role, table, priv string) bool {
 	for _, g := range transitional {
@@ -217,8 +207,8 @@ func TestUpAllFreshAndRepeat(t *testing.T) {
 	defer plain.Close(ctx)
 	var sp string
 	require.NoError(t, plain.QueryRow(ctx, `SHOW search_path`).Scan(&sp))
-	require.Equal(t, "public, commerce, catalog, identity, waitingroom, ticketing, notification", sp,
-		"public first while it holds the live outbox/job/audit_log: an unqualified name never reads an empty service copy")
+	require.Equal(t, "commerce, catalog, identity, waitingroom, ticketing, notification, public", sp,
+		"every service schema before public (Task 14: public holds no live table; e2e and tools qualify repeated names)")
 	require.NoError(t, conn.QueryRow(ctx, `SHOW search_path`).Scan(&sp))
 	require.Equal(t, "public", sp)
 }
@@ -270,7 +260,7 @@ func TestServiceRolesIsolated(t *testing.T) {
 	// tables of an extracted service, beside its init set (moved from public or new)
 	extracted := map[string][]string{"ticketing": {"order_snapshot", "order_state", "ticket"}, "notification": {"email_message"},
 		// new in 00021 (customer projection), 00023 (sale state); moved from public in 00026
-		"commerce": {"customer_proj", "sale_event", "sale_show", "ticket_type", "ticket_type_bucket", "show_seat", "show_section",
+		"commerce": {"customer_proj", "sale_event", "sale_show", "wr_queue", "wr_revocation", "ticket_type", "ticket_type_bucket", "show_seat", "show_section",
 			"hold", "hold_line", "customer_show_quota", "orders", "order_item", "order_status_history", "payment_attempt",
 			"payment_callback_log", "payment_incident", "payment_method_config", "refund_batch", "refund", "refund_item",
 			"idempotency_key", "risk_checkout_event", "risk_flag"},
@@ -278,12 +268,23 @@ func TestServiceRolesIsolated(t *testing.T) {
 		"catalog": {"availability_proj", "category", "venue", "venue_section", "seat", "media_asset", "event",
 			"event_slug_history", "show", "ticket_type"},
 		"identity": {"customer", "otp_challenge", "session"}, // moved from public in 00022
-		"waitingroom": {"carried_order", "event_availability"}} // new in waitingroom/00002 (Task 13 projections)
+		// new in waitingroom/00002 (Task 13 projections) and 00003 (event_state); moved from public in 00029
+		"waitingroom": {"carried_order", "event_availability", "event_state", "waiting_room_session", "waiting_room_ticket",
+			"waiting_room_admission", "waiting_room_revocation", "waiting_room_serving_log", "waiting_room_open_batch",
+			"waiting_room_flag"}}
 	nExtracted := 0
 	for _, x := range extracted {
 		nExtracted += len(x)
 	}
 	require.Len(t, tables, legacyRels+len(initSet)*len(schemaNames())+nExtracted, "public plus exactly the init set per schema, plus the extracted tables")
+	// public is empty of live tables since Task 14: only the legacy init set (history) and goose's bookkeeping
+	var public []string
+	for _, tbl := range tables {
+		if name, ok := strings.CutPrefix(tbl, "public."); ok {
+			public = append(public, name)
+		}
+	}
+	require.Equal(t, initSet, public, "public holds the legacy infrastructure tables only")
 	for _, s := range schemaNames() {
 		var got []string
 		for _, tbl := range tables {
@@ -342,9 +343,13 @@ func TestServiceRolesIsolated(t *testing.T) {
 				_, selErr := tx.Exec(ctx, `SELECT 1 FROM `+tbl+` LIMIT 0`)
 				_, err = tx.Exec(ctx, `ROLLBACK TO SAVEPOINT p`)
 				require.NoError(t, err)
-				var ins, upd, del bool
+				var ins, upd, del, trunc, refs, trig bool
 				require.NoError(t, conn.QueryRow(ctx, `SELECT has_table_privilege($1, $2, 'INSERT'), has_table_privilege($1, $2, 'UPDATE'),
-				  has_table_privilege($1, $2, 'DELETE')`, role, tbl).Scan(&ins, &upd, &del))
+				  has_table_privilege($1, $2, 'DELETE'), has_table_privilege($1, $2, 'TRUNCATE'), has_table_privilege($1, $2, 'REFERENCES'),
+				  has_table_privilege($1, $2, 'TRIGGER')`, role, tbl).Scan(&ins, &upd, &del, &trunc, &refs, &trig))
+				if schema != own {
+					require.False(t, trunc || refs || trig, "TRUNCATE / REFERENCES / TRIGGER on %s", tbl)
+				}
 				if schema == own {
 					require.NoError(t, selErr, "SELECT %s", tbl)
 					writable := !strings.HasSuffix(tbl, ".goose_db_version")
@@ -360,6 +365,27 @@ func TestServiceRolesIsolated(t *testing.T) {
 					}
 				}
 			}
+
+			// column grants: has_table_privilege does not see them (Task 13's UPDATE (id) on catalog.event hid
+			// there), and a column grant is enough for a row lock (FOR SHARE) or a read of that column
+			rows, err := conn.Query(ctx, `SELECT n.nspname || '.' || c.relname || '.' || a.attname || ' ' || p.priv
+			  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+			  JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+			  CROSS JOIN unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'REFERENCES']) p(priv)
+			  WHERE n.nspname IN `+in+` AND n.nspname <> $2 AND c.relkind IN ('r','p','v','m')
+			    AND has_column_privilege($1, c.oid, a.attnum, p.priv) ORDER BY 1`, role, own)
+			require.NoError(t, err)
+			cols, err := pgx.CollectRows(rows, pgx.RowTo[string])
+			require.NoError(t, err)
+			var foreign []string
+			for _, c := range cols {
+				f := strings.Fields(c)
+				parts := strings.Split(f[0], ".")
+				if !allowed(role, parts[0]+"."+parts[1], f[1]) {
+					foreign = append(foreign, c)
+				}
+			}
+			require.Empty(t, foreign, "%s holds column privileges on another schema's tables", role)
 		})
 	}
 
@@ -442,7 +468,11 @@ func TestSchemasDown(t *testing.T) {
 	p, err := goose.NewProvider(goose.DialectPostgres, db, migrations.FS)
 	require.NoError(t, err)
 
-	// a schema chain past 00001_init is rolled back first (00026, 00020 and 00018 Down refuse otherwise, naming it)
+	// a schema chain past 00001_init is rolled back first (00029, 00026, 00020 and 00018 Down refuse otherwise,
+	// naming it); waitingroom first to its 00002 (00029 Down: its 00003 holds the triggers on the moved tables)
+	_, err = p.DownTo(ctx, 17)
+	require.ErrorContains(t, err, "-down-service=waitingroom")
+	waitingroomDownTo(t, u, 2)
 	_, err = p.DownTo(ctx, 17)
 	require.ErrorContains(t, err, "-down-service=commerce")
 	require.NoError(t, migrations.DownService(ctx, u, "commerce"))

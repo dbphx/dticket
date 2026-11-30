@@ -3,7 +3,6 @@ package guard
 import (
 	"container/list"
 	"context"
-	_ "embed"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -14,17 +13,14 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	"github.com/dticket/backend/internal/contracts/wrredis"
 	"github.com/dticket/backend/internal/wr/core"
 )
 
-// hold_budget.lua is embedded unchanged from the retired TS guard and is now owned by Go; it writes
-// holdsUsed / lastHoldAt / lastHoldJti to the queue's e:{cid} hash, so a change must keep store.Entry and
-// the queue's Lua in step.
-//
-//go:embed lua/hold_budget.lua
-var holdBudgetLua string
-
-var holdBudgetScript = redis.NewScript(holdBudgetLua)
+// holdBudgetScript is hold_budget.lua from the shared Redis contract (internal/contracts/wrredis, owned by the
+// waiting room): it writes holdsUsed / lastHoldAt / lastHoldJti to the queue's e:{cid} hash, which the
+// queue's own Lua reads (TestScriptsHashStable pins its SHA on both sides).
+var holdBudgetScript = wrredis.HoldBudget
 
 // errUnexpectedReply: hold_budget.lua answered something this code does not know (script / code drift).
 // A bug, not a Redis condition: it never counts as slow or down.
@@ -76,7 +72,7 @@ type bucket struct {
 // HoldValve is valve 2 (§7.9 steps 5–6): per admission (hold_budget.lua on e:{sub}) then global (bucket2).
 type HoldValve struct {
 	o       HoldValveOptions
-	k       core.Keys
+	k       wrredis.Keys
 	breaker *Breaker
 	log     *slog.Logger
 
@@ -105,7 +101,7 @@ func NewHoldValve(o HoldValveOptions) *HoldValve {
 	if b == nil {
 		b = NewBreaker(o.Now)
 	}
-	return &HoldValve{o: o, k: core.NewKeys(o.Qid), breaker: b, log: logOrDiscard(o.Log), local: newLru(o.LocalMaxEntries)}
+	return &HoldValve{o: o, k: wrredis.NewKeys(o.Qid), breaker: b, log: logOrDiscard(o.Log), local: newLru(o.LocalMaxEntries)}
 }
 
 // Check returns nil when one hold is granted, else a *core.WrError: HOLD_BUDGET_EXCEEDED {retryAfterMs}

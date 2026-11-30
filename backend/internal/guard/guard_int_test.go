@@ -35,6 +35,9 @@ func (e *env) guardOf(over func(d *Deps)) *Guard {
 	if over != nil {
 		over(&d)
 	}
+	if d.Directory == nil {
+		d.Directory = e.dirOf(d.Pool)
+	}
 	return New(d)
 }
 

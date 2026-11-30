@@ -64,9 +64,22 @@ async function gate<T>(method: string, path: string, body?: unknown): Promise<T>
   return (text ? JSON.parse(text) : undefined) as T;
 }
 
-/** Switches the event's waiting room on (staff API; idempotent): every buyer of the event queues. */
+/**
+ * Switches the event's waiting room on (staff API; idempotent): every buyer of the event queues. The switch judges
+ * the event by the waiting room's projection of catalog's events (waitingroom.event_state, GO-API-91), which trails
+ * a catalog write by the relay and consumer lag (~1 s): an event created or published a moment ago may answer
+ * 404 EVENT_NOT_FOUND / 409 EVENT_NOT_SELLABLE until its state lands, so those are retried for 10 s.
+ */
 export async function gateOn(eventId: string, settings: { maxActive?: number; rate?: number; burst?: number; admissionTtlS?: number } = {}): Promise<Session> {
-  return gate<Session>('POST', `${eventId}/on`, settings);
+  const until = Date.now() + 10_000;
+  for (;;) {
+    try {
+      return await gate<Session>('POST', `${eventId}/on`, settings);
+    } catch (e) {
+      if (Date.now() > until || !/→ (404 .*EVENT_NOT_FOUND|409 .*EVENT_NOT_SELLABLE)/.test(String(e))) throw e;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  }
 }
 
 /** Switches the event's waiting room off: its buyers go straight to the checkout. */

@@ -27,6 +27,11 @@ import (
 //go:embed *.sql
 var FS embed.FS
 
+// OpsFS holds the hand-run rollback grants (ops/*.sql: never applied by a migration; tests and runbooks run them).
+//
+//go:embed ops/*.sql
+var OpsFS embed.FS
+
 // SchemaMigrations is one service schema's goose chain (migrations/<schema>/, table <schema>.goose_db_version).
 type SchemaMigrations struct {
 	Schema string

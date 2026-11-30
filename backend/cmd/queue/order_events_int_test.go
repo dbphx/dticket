@@ -36,8 +36,12 @@ func TestControllerOrderEventsModes(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			base, rurl := testkit.StartPG(t), testkit.StartRedis(t)
-			env := map[string]string{"WR_ROLE": "controller", "DATABASE_URL": base, "REDIS_URL": rurl, "APP_ENV": "test",
-				"WR_ORDER_EVENTS": mode, "KAFKA_BROKERS": "127.0.0.1:1"}
+			// the queue's own role and schema (Task 14); the outbox rollback runs with its ops script, as in production
+			env := map[string]string{"WR_ROLE": "controller", "DATABASE_URL": testkit.ServiceURL(t, base, "waitingroom"), "REDIS_URL": rurl,
+				"APP_ENV": "test", "WR_ORDER_EVENTS": mode, "KAFKA_BROKERS": "127.0.0.1:1"}
+			if mode == "outbox" {
+				testkit.ApplyOps(t, base, "grant-commerce-outbox-to-wr.sql")
+			}
 			if mode == "kafka" {
 				brokers := testkit.StartKafka(t)
 				env["KAFKA_BROKERS"] = brokers

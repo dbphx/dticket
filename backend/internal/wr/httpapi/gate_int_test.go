@@ -5,13 +5,19 @@ package httpapi
 // The staff switch of an event's waiting room (GO-API-74): POST /admin/v1/waiting-room/events/{id}/on|off.
 
 import (
+	"context"
 	"encoding/json"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
+
+	"github.com/dticket/backend/internal/catalog"
+	"github.com/dticket/backend/internal/wr/adapters"
+	"github.com/dticket/backend/internal/wr/pg"
 
 	"github.com/dticket/backend/internal/wr/core"
 	"github.com/dticket/backend/internal/wr/store"
@@ -37,7 +43,35 @@ func (e *env) seedGateEvent(t *testing.T, status string, saleStart time.Time) st
 			show, i+1, saleStart.Add(off))
 		require.NoError(t, err)
 	}
+	e.projectEvent(t, ev)
 	return ev
+}
+
+// projectEvent gives the waiting room catalog's current state of ev the way the consumer group
+// waitingroom.event-state does (Task 14): catalog's snapshot (catalog.BuildEventState on catalog's tables) →
+// adapters.EventStateRow → Repo.ApplyEventState (version guard; a CANCELLED / ENDED status ends the gate).
+func (e *env) projectEvent(t *testing.T, ev string) {
+	t.Helper()
+	tx, err := e.pool.Begin(bg)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback(bg) }()
+	st, err := buildState(bg, tx, ev)
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit(bg))
+	_, _, err = e.repo.ApplyEventState(bg, st, "00000000-0000-0000-0000-000000000000")
+	require.NoError(t, err)
+}
+
+// buildState is catalog's snapshot of ev (on catalog's tables, in tx) as the gate's projection row.
+func buildState(ctx context.Context, tx pgx.Tx, ev string) (pg.EventStateRow, error) {
+	if _, err := tx.Exec(ctx, `SET LOCAL search_path = catalog, commerce, public`); err != nil {
+		return pg.EventStateRow{}, err
+	}
+	st, err := catalog.BuildEventState(ctx, tx, ev)
+	if err != nil {
+		return pg.EventStateRow{}, err
+	}
+	return adapters.EventStateRow(st), nil
 }
 
 func (e *env) gateAudit(t *testing.T, action, ev string) int {

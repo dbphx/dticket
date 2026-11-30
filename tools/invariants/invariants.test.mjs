@@ -50,10 +50,16 @@ test('invariants name no table that repeats across schemas unqualified', () => {
 });
 
 // ticket_type repeats too since plan services-split Task 12 (catalog's definition, commerce's inventory row): the
-// invariants (commerce's checks) leave it unqualified (for psql it resolves to commerce.ticket_type: commerce
-// comes before catalog in the dticket role's search_path; in Go it is run on commerce's pool), the e2e / tools
-// SQL names it.
+// invariants (commerce's checks) name it commerce.ticket_type since Task 14 (they no longer rely on commerce
+// coming before catalog in the dticket role's search_path; in Go they run on commerce's pool, whose own table it
+// is), and so do the e2e / tools SQL.
 const TICKET_TYPE = /\b(?:FROM|INTO|UPDATE|JOIN|TABLE)\s+(ticket_type|catalog_ticket_type_def)\b(?!\.)/gi;
+
+test('invariants name ticket_type schema-qualified', () => {
+  for (const { name, sql } of loadInvariants()) {
+    assert.deepEqual([...sql.matchAll(TICKET_TYPE)].map((m) => m[0]), [], name);
+  }
+});
 
 test('e2e and tools SQL qualify the tables that repeat across schemas', () => {
   const files = ['e2e/chaos/ch16-18.spec.ts', 'e2e/chaos/chaos.spec.ts', 'e2e/security/security.spec.ts', 'e2e/security/sec.ts',

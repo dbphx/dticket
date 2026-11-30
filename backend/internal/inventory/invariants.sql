@@ -5,40 +5,40 @@
 -- (the offending row), ended by ";". Empty result = healthy. No other ";" inside a block.
 
 -- name: I1 GA oversold
-SELECT id::text FROM ticket_type WHERE mode = 'GA' AND held_count + sold_count > capacity;
+SELECT id::text FROM commerce.ticket_type WHERE mode = 'GA' AND held_count + sold_count > capacity;
 
 -- name: I1 bucket oversold
 SELECT ticket_type_id::text || '/' || bucket_no FROM ticket_type_bucket
   WHERE held_count + sold_count > capacity;
 
 -- name: I1 buckets ≠ ticket_type
-SELECT tt.id::text FROM ticket_type tt
+SELECT tt.id::text FROM commerce.ticket_type tt
   LEFT JOIN (SELECT ticket_type_id, count(*) n, sum(capacity) c FROM ticket_type_bucket GROUP BY 1) b ON b.ticket_type_id = tt.id
   WHERE tt.mode = 'GA' AND tt.inventory_buckets > 1
   AND (coalesce(b.n, 0) <> tt.inventory_buckets OR coalesce(b.c, 0) <> tt.capacity
   OR tt.held_count <> 0 OR tt.sold_count <> 0);
 
 -- name: I2 held_count ≠ ACTIVE holds
-SELECT tt.id::text FROM ticket_type tt
+SELECT tt.id::text FROM commerce.ticket_type tt
   LEFT JOIN (SELECT hl.ticket_type_id, sum(hl.qty) q FROM hold_line hl JOIN hold h ON h.id = hl.hold_id
   WHERE h.status = 'ACTIVE' GROUP BY 1) a ON a.ticket_type_id = tt.id
   WHERE tt.mode = 'GA' AND tt.inventory_buckets = 1 AND tt.held_count <> coalesce(a.q, 0);
 
 -- name: I2 bucket held_count ≠ ACTIVE holds
 SELECT b.ticket_type_id::text || '/' || b.bucket_no FROM ticket_type_bucket b
-  JOIN ticket_type tt ON tt.id = b.ticket_type_id
+  JOIN commerce.ticket_type tt ON tt.id = b.ticket_type_id
   LEFT JOIN (SELECT hl.ticket_type_id, hl.bucket_no, sum(hl.qty) q FROM hold_line hl JOIN hold h ON h.id = hl.hold_id
   WHERE h.status = 'ACTIVE' GROUP BY 1, 2) a ON a.ticket_type_id = b.ticket_type_id AND a.bucket_no = b.bucket_no
   WHERE tt.inventory_buckets > 1 AND b.held_count <> coalesce(a.q, 0);
 
 -- name: I2 hold line on a missing bucket
 SELECT DISTINCT hl.ticket_type_id::text || '/' || hl.bucket_no FROM hold_line hl
-  JOIN hold h ON h.id = hl.hold_id JOIN ticket_type tt ON tt.id = hl.ticket_type_id
+  JOIN hold h ON h.id = hl.hold_id JOIN commerce.ticket_type tt ON tt.id = hl.ticket_type_id
   LEFT JOIN ticket_type_bucket b ON b.ticket_type_id = hl.ticket_type_id AND b.bucket_no = hl.bucket_no
   WHERE h.status = 'ACTIVE' AND tt.mode = 'GA' AND tt.inventory_buckets > 1 AND b.ticket_type_id IS NULL;
 
 -- name: I3 sold_count ≠ paid order items
-SELECT tt.id::text FROM ticket_type tt
+SELECT tt.id::text FROM commerce.ticket_type tt
   LEFT JOIN (SELECT ticket_type_id, sum(sold_count) s FROM ticket_type_bucket GROUP BY 1) b
   ON b.ticket_type_id = tt.id AND tt.inventory_buckets > 1
   LEFT JOIN (SELECT oi.ticket_type_id, count(*) n FROM order_item oi JOIN orders o ON o.id = oi.order_id
@@ -52,7 +52,7 @@ SELECT s.id::text FROM show_seat s LEFT JOIN hold h ON h.id = s.hold_id
 
 -- name: I4 SEATED line ≠ held seats
 SELECT h.id::text FROM hold h JOIN hold_line hl ON hl.hold_id = h.id
-  JOIN ticket_type tt ON tt.id = hl.ticket_type_id
+  JOIN commerce.ticket_type tt ON tt.id = hl.ticket_type_id
   WHERE h.status = 'ACTIVE' AND tt.mode = 'SEATED'
   AND hl.qty <> (SELECT count(*) FROM show_seat WHERE hold_id = h.id AND ticket_type_id = tt.id);
 

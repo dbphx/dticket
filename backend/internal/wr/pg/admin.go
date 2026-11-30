@@ -287,16 +287,14 @@ type GateEvent struct {
 	Now time.Time
 }
 
-// GateEventRow reads the event under a share lock (a concurrent cancel, which holds the row FOR UPDATE, is
-// waited for, and a cancel after it ends the session this transaction creates). nil: no such event. catalog's
-// rows, read across the schemas (transitional grant svc_waitingroom SELECT + UPDATE (id) on catalog.event for the
-// row lock, until Task 14).
+// GateEventRow reads the event's projected state (waitingroom.event_state, from catalog.event.state; see
+// event_state.go for its staleness) under a share lock: an apply that ends the event's gate (CANCELLED / ENDED),
+// which holds the row FOR UPDATE, is waited for, and one after this transaction ends the session it creates.
+// nil: the event is not projected (unknown, or too new).
 func (r *Repo) GateEventRow(ctx context.Context, c Querier, eventID string) (*GateEvent, error) {
 	var g GateEvent
-	err := r.q(c).QueryRow(ctx, `SELECT e.status::text, now(),
-		(SELECT min(tt.sale_starts_at) FROM catalog.ticket_type tt JOIN catalog.show s ON s.id = tt.show_id
-		  WHERE s.event_id = e.id AND s.status <> 'CANCELLED')
-		FROM catalog.event e WHERE e.id = $1 FOR SHARE OF e`, eventID).Scan(&g.Status, &g.Now, &g.FirstSaleStart)
+	err := r.q(c).QueryRow(ctx, `SELECT status, now(), first_sale_start FROM event_state WHERE event_id = $1 FOR SHARE`,
+		eventID).Scan(&g.Status, &g.Now, &g.FirstSaleStart)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -319,26 +317,4 @@ func (r *Repo) LiveEventSession(ctx context.Context, c Querier, eventID string, 
 		q += ` FOR UPDATE`
 	}
 	return one(r.q(c).QueryRow(ctx, q, eventID), scanSession)
-}
-
-// EndEventSessions ends every non-ENDED session of the event's queue in c's transaction (the event became
-// CANCELLED / ENDED) and returns their ids. It is the same PG write as the admin end action: the controller
-// applies it to Redis on its next tick (endIfPgEnded). Qualified: catalog calls it under its own search_path
-// (transitional grant svc_catalog SELECT, UPDATE public.waiting_room_session until Task 14).
-func EndEventSessions(ctx context.Context, c Querier, eventID string) ([]string, error) {
-	rows, err := c.Query(ctx, `UPDATE public.waiting_room_session SET state = 'ENDED', updated_at = clock_timestamp()
-		WHERE queue_id = $1 AND state <> 'ENDED' RETURNING id::text`, eventID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
 }

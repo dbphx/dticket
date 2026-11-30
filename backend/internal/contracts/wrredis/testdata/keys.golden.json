@@ -1,0 +1,37 @@
+{
+  "qid": "main",
+  "keys": {
+    "prefix": "wr:main:",
+    "cfg": "wr:main:cfg",
+    "boot": "wr:main:boot",
+    "issued": "wr:main:issued",
+    "ceiling": "wr:main:ceiling",
+    "serving": "wr:main:serving",
+    "activeClock": "wr:main:activeClock",
+    "passed": "wr:main:passed",
+    "pre": "wr:main:pre",
+    "preSnap": "wr:main:pre:snap",
+    "active": "wr:main:active",
+    "bucket1": "wr:main:bucket1",
+    "bucket2": "wr:main:bucket2",
+    "health": "wr:main:health",
+    "leader": "wr:main:leader",
+    "openLock": "wr:main:openLock",
+    "openSeal": "wr:main:openSeal",
+    "gap": "wr:main:gap",
+    "status": "wr:main:status",
+    "failoverEvent": "wr:main:failoverEvent",
+    "writerLag": "wr:main:writerLag",
+    "apiHealth": "wr:main:apiHealth",
+    "touched": "wr:main:touched",
+    "touchedCursor": "wr:main:touchedCursor",
+    "carried": "wr:main:carried"
+  },
+  "keyFns": {
+    "entry": "wr:main:e:c1",
+    "rvJti": "wr:main:rv:j1",
+    "rvCid": "wr:main:rvc:c1",
+    "stats": "wr:main:stats:1763640000",
+    "rlJoin": "wr:main:rl:join:c1"
+  }
+}

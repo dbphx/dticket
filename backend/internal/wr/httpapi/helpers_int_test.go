@@ -123,7 +123,10 @@ func startEnv(t *testing.T) *env {
 	rdb, err := platform.NewRedis(testkit.StartRedis(t))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = rdb.Close() })
-	pool, err := platform.NewPGPool(bg, testkit.StartPG(t), 25, 3*time.Second)
+	// the queue's search_path (its tables first); the outbox rollback's cursor table from its ops script
+	purl := testkit.StartPG(t)
+	testkit.ApplyOps(t, purl, "grant-commerce-outbox-to-wr.sql")
+	pool, err := platform.NewPGPool(bg, testkit.WaitingRoomURL(t, purl), 25, 3*time.Second)
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
 	k1, k2 := make([]byte, 32), make([]byte, 32)
@@ -151,7 +154,7 @@ func (e *env) reset(t *testing.T) {
 	require.NoError(t, e.rdb.Set(bg, e.k.Boot, "test-boot", 0).Err())
 	_, err := e.pool.Exec(bg, `TRUNCATE waiting_room_ticket, waiting_room_admission, waiting_room_revocation,
       waiting_room_serving_log, waiting_room_open_batch, waiting_room_flag, audit_log,
-      outbox, waiting_room_outbox_cursor, waiting_room_session CASCADE`)
+      outbox, commerce.outbox, waiting_room_outbox_cursor, waiting_room_session CASCADE`)
 	require.NoError(t, err)
 }
 

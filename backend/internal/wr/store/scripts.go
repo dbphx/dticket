@@ -6,10 +6,13 @@ import (
 	"strings"
 
 	"github.com/redis/go-redis/v9"
+
+	"github.com/dticket/backend/internal/contracts/wrredis"
 )
 
-// The Lua files in lua/ are the store's own (Go only since the TS service was retired); hold_budget.lua in
-// internal/guard writes to the same e:{cid} hash, so keep the two in step.
+// The Lua files in lua/ are the store's own (Go only since the TS service was retired); hold_budget.lua of the
+// shared Redis contract (internal/contracts/wrredis, run by commerce's guard) writes to the same e:{cid} hash,
+// so keep the two in step.
 //
 //go:embed lua/*.lua
 var luaFS embed.FS
@@ -94,5 +97,11 @@ var scripts = func() map[scriptName]*redis.Script {
 	}
 	return m
 }()
+
+// ContractScripts are the shared scripts of the Redis contract (internal/contracts/wrredis) whose writes this
+// store's scripts read (hold_budget.lua: e:{cid}.holdsUsed / lastHoldAt / lastHoldJti, reset by redeem.lua and
+// restored by restore_entries.lua). The store and the guard take them from the one contract package, so both
+// sides run the same SHA (TestStoreLoadsContractScripts, guard TestGuardLoadsContractScripts).
+func ContractScripts() map[string]*redis.Script { return wrredis.Scripts() }
 
 func isNoScript(err error) bool { return err != nil && strings.HasPrefix(err.Error(), "NOSCRIPT") }

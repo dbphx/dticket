@@ -90,6 +90,11 @@ func TestRunGuardRedisDown(t *testing.T) {
 	_, err = pool.Exec(ctx, `INSERT INTO waiting_room_session (id, queue_id, epoch, state, prequeue_at, opens_at, rate, hold_rate, hold_budget, created_by)
 		VALUES ($1, 'main', 7, 'ACTIVE', $2, $3, 70, 150, 6, $4)`, sid, pre, pre.Add(15*time.Minute), uuid.NewString())
 	require.NoError(t, err)
+	// the guard's projection of it (GUARD_QUEUE_SOURCE=projection, the default; no Kafka in this test: what
+	// commerce.wr-projection would have applied from the session's event)
+	_, err = pool.Exec(ctx, `INSERT INTO commerce.wr_queue (queue_id, session_id, state, prequeue_at, opens_at, epoch, hold_budget, hold_rate, version)
+		VALUES ('main', $1, 'ACTIVE', $2, $3, 7, 6, 150, 1)`, sid, pre, pre.Add(15*time.Minute))
+	require.NoError(t, err)
 	require.NoError(t, rdb.Set(ctx, k.Boot, "test-boot", 0).Err())
 	require.NoError(t, rdb.HSet(ctx, k.Cfg, "state", "ACTIVE", "epoch", "7", "sessionId", sid, "holdRate", "150", "holdBudget", "6").Err())
 

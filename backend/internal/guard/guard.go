@@ -22,7 +22,6 @@ import (
 
 	"github.com/dticket/backend/internal/api"
 	"github.com/dticket/backend/internal/wr/core"
-	wrpg "github.com/dticket/backend/internal/wr/pg"
 )
 
 // Tuning: every field is used as given (0 cache = no cache); start from DefaultTuning().
@@ -78,6 +77,11 @@ type Deps struct {
 	Tuning *Tuning
 	// HTTPClient for the JWKS fetch (tests); nil = default.
 	HTTPClient *http.Client
+	// QueueSource is GUARD_QUEUE_SOURCE: where the PG reads of the waiting room go (Resolve and the Redis-down
+	// fallbacks): "projection" ("" too: commerce.wr_queue / wr_revocation) or "wrpg" (the rollback: the waiting
+	// room's tables, ops/grant-wr-to-commerce.sql). Directory, when set, wins (tests).
+	QueueSource string
+	Directory   QueueDirectory
 	// SaleFromCatalog (SALE_STATE_SOURCE=catalog, the rollback): the show → event lookup reads catalog's show /
 	// event tables. false (the default): commerce's sale projection (commerce.sale_show / sale_event).
 	SaleFromCatalog bool
@@ -134,13 +138,20 @@ func New(d Deps) *Guard {
 		d.Now = time.Now
 	}
 	log := logOrDiscard(d.Log)
+	dir := d.Directory
+	if dir == nil {
+		var err error
+		if dir, err = NewQueueDirectory(d.Pool, d.QueueSource); err != nil {
+			panic(err) // a config bug: LoadConfig validates GUARD_QUEUE_SOURCE
+		}
+	}
 	// M2: one breaker for the guard's Redis calls: a burst of connection failures anywhere means Redis is down
 	breaker := NewBreaker(d.Now)
 	newParts := func(qid string) *queueParts {
 		return &queueParts{
-			state: NewStateResolver(StateResolverOptions{Redis: d.Redis, Pool: d.Pool, Qid: qid, Now: d.Now,
+			state: NewStateResolver(StateResolverOptions{Redis: d.Redis, Pool: d.Pool, Directory: dir, Qid: qid, Now: d.Now,
 				Cache: t.StateCache, PgCache: t.PgStateCache, RedisTimeout: t.RedisTimeout, Log: log}),
-			rev: NewRevocationChecker(RevocationOptions{Redis: d.Redis, Pool: d.Pool, Qid: qid, Now: d.Now,
+			rev: NewRevocationChecker(RevocationOptions{Redis: d.Redis, Pool: d.Pool, Directory: dir, Qid: qid, Now: d.Now,
 				Cache: t.RevocationCache, PgRefresh: t.PgRevocationRefresh, RedisTimeout: t.RedisTimeout, Breaker: breaker, Log: log}),
 			valve: NewHoldValve(HoldValveOptions{Redis: d.Redis, Qid: qid, Now: d.Now, ApiTaskCount: d.ApiTaskCount,
 				Spacing: t.HoldSpacing, RedisTimeout: t.RedisTimeout, LocalMaxEntries: t.LocalBudgetMaxEntries, Breaker: breaker, Log: log}),
@@ -155,7 +166,7 @@ func New(d Deps) *Guard {
 		Valve:       main.valve,
 		Breaker:     breaker,
 		log:         log,
-		queues:      newQueueResolver(d.Pool, d.Qid, d.Now, t.ShowCache, t.QueueCache).fromCatalog(d.SaleFromCatalog),
+		queues:      newQueueResolver(d.Pool, dir, d.Qid, d.Now, t.ShowCache, t.QueueCache).fromCatalog(d.SaleFromCatalog),
 		newParts:    newParts,
 		parts:       map[string]*queueParts{d.Qid: main},
 	}
@@ -295,7 +306,7 @@ func (g *Guard) check(ctx context.Context, r *http.Request, customerID string) (
 
 // queueNotOpen: the order's event has its own waiting room, scheduled, not open yet (prequeue_at to come).
 // The sale window may already be open; nobody buys before the queue opens.
-func queueNotOpen(s *wrpg.EventQueueSession) *core.WrError {
+func queueNotOpen(s *EventQueueSession) *core.WrError {
 	return core.NewWrError(core.ErrSalesClosed, map[string]any{"reason": "QUEUE_NOT_OPEN",
 		"prequeueAt": s.PrequeueAt.UTC().Format(time.RFC3339), "opensAt": s.OpensAt.UTC().Format(time.RFC3339)})
 }

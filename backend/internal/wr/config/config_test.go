@@ -260,3 +260,20 @@ func TestControllerOrderEventsAndAvailability(t *testing.T) {
 		require.ErrorContains(t, err, "WR_ORDER_EVENTS_LOOKBACK")
 	}
 }
+
+// The queue's DSN (plan services-split Task 14): WAITINGROOM_DATABASE_URL, else DATABASE_URL, always on
+// search_path=waitingroom (added when the URL names none; another schema is refused), so its unqualified SQL
+// lands in the waiting room's tables only.
+func TestWaitingRoomDatabaseURL(t *testing.T) {
+	c, err := Load(ctl(t))
+	require.NoError(t, err)
+	require.Equal(t, "postgres://u:p@localhost:5432/d?search_path=waitingroom", c.DatabaseURL)
+	c, err = Load(merge(ctl(t), map[string]string{
+		"WAITINGROOM_DATABASE_URL": "postgres://svc_waitingroom:x@db:5432/d?search_path=waitingroom"}))
+	require.NoError(t, err)
+	require.Equal(t, "postgres://svc_waitingroom:x@db:5432/d?search_path=waitingroom", c.DatabaseURL)
+	_, err = Load(merge(ctl(t), map[string]string{"DATABASE_URL": "postgres://u:p@localhost:5432/d?search_path=public"}))
+	require.ErrorContains(t, err, `search_path "public", want "waitingroom"`)
+	_, err = Load(merge(ctl(t), map[string]string{"DATABASE_URL": ""}))
+	require.ErrorContains(t, err, "WAITINGROOM_DATABASE_URL (or DATABASE_URL) is required")
+}

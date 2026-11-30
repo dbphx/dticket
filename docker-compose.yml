@@ -177,7 +177,9 @@ services:
     environment: &queue-env
       WR_ROLE: http
       APP_ENV: development # mock adapters below are refused anywhere else
-      DATABASE_URL: postgres://dticket:dticket@postgres:5432/dticket
+      # its own role (LOGIN from the migrate seed) and schema (plan services-split Task 14): unqualified SQL lands in
+      # the waiting room's tables only
+      WAITINGROOM_DATABASE_URL: ${WAITINGROOM_DATABASE_URL:-postgres://svc_waitingroom:${SVC_DB_PASSWORD:-dticket-svc-dev}@postgres:5432/dticket?search_path=waitingroom}
       REDIS_URL: redis://redis:6379
       QUEUE_HTTP_PORT: "3000"
       INTERNAL_TOKEN: dev-internal-token-change-me
@@ -194,9 +196,12 @@ services:
       WR_DEV_EVENTS_PATH: /etc/dticket/events.json
       # the controller's consumer groups (plan services-split Task 13): waitingroom.orders (order.paid releases, the
       # carried projection; a first start reads the last WR_ORDER_EVENTS_LOOKBACK only) and waitingroom.availability
-      # (status.events). No depends_on on kafka: the controller ticks without it and its consumers wait. Rollback:
-      # WR_ORDER_EVENTS=outbox and/or AVAILABILITY_SOURCE=tables in the shell (the same AVAILABILITY_SOURCE as catalog's
-      # below: one variable, both services), + ops/grant-commerce-outbox-to-wr.sql once the queue runs as svc_waitingroom
+      # (status.events), plus (Task 14) waitingroom.event-state (catalog's events: the gate switch's view, and the end
+      # of a cancelled / ended event's gate) and the relay of waitingroom.outbox (the session states and revocations
+      # commerce's guard projects). No depends_on on kafka: the controller ticks without it and its consumers wait.
+      # Rollback: WR_ORDER_EVENTS=outbox and/or AVAILABILITY_SOURCE=tables in the shell (the same AVAILABILITY_SOURCE as
+      # catalog's below: one variable, both services), + ops/grant-commerce-outbox-to-wr.sql (the queue runs as
+      # svc_waitingroom; the script also recreates the outbox poll's cursor table)
       KAFKA_BROKERS: kafka:9092
       WR_ORDER_EVENTS: ${WR_ORDER_EVENTS:-kafka}
       WR_ORDER_EVENTS_LOOKBACK: ${WR_ORDER_EVENTS_LOOKBACK:-30m}
@@ -251,6 +256,9 @@ services:
       API_GRPC_ADDR: ":9023" # commerce gRPC (OrderQueryService ← notification; Sale*/InventoryAdmin/Report ← catalog; identity's services in the inprocess rollback): internal network only, never published
       CUSTOMER_SOURCE: ${CUSTOMER_SOURCE:-projection} # the buy path reads commerce.customer_proj (gRPC fallback to identity); table = the rollback
       SALE_STATE_SOURCE: ${SALE_STATE_SOURCE:-projection} # the buy path reads commerce.sale_event / sale_show (Task 10); catalog = the rollback
+      # the guard's PG reads of the waiting room (Resolve, the Redis-down fallbacks; Task 14): commerce.wr_queue /
+      # wr_revocation (group commerce.wr-projection); wrpg = the rollback (+ backend/migrations/ops/grant-wr-to-commerce.sql)
+      GUARD_QUEUE_SOURCE: ${GUARD_QUEUE_SOURCE:-projection}
       # identity (Task 8): remote = cmd/identity (service below) owns the identity routes; buyer tokens are
       # verified against its JWKS; inprocess = the rollback (the api runs identity; see docs/system/operations.md)
       IDENTITY_MODE: ${IDENTITY_MODE:-remote}

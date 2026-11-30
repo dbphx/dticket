@@ -25,7 +25,7 @@ func TestQueueResolverNotOpen(t *testing.T) {
 	e.reset(t)
 	now := time.Now()
 	clock := func() time.Time { return now }
-	q := newQueueResolver(e.pool, "main", clock, time.Minute, time.Second)
+	q := newQueueResolver(e.pool, e.dirOf(e.pool), "main", clock, time.Minute, time.Second)
 	showID, eventID := uuid.NewString(), uuid.NewString()
 	q.shows.put(showID, showEvent{EventID: eventID, Slug: "ev"}, now)
 	orderReq := func() *http.Request {
@@ -61,7 +61,7 @@ func TestQueueResolverNotOpen(t *testing.T) {
 	require.False(t, tg.ungated)
 
 	// PG down: the last answer is served while ≤ 30 s old, then the read fails (the guard answers INVENTORY_BUSY)
-	q.repo = wrpg.NewRepo(deadPG(t))
+	q.dir = e.dirOf(deadPG(t))
 	now = now.Add(2 * time.Second)
 	tg, err = q.target(bg, orderReq())
 	require.NoError(t, err)
@@ -71,7 +71,7 @@ func TestQueueResolverNotOpen(t *testing.T) {
 	require.Error(t, err)
 
 	// PG back, the queue goes live (prequeue_at has come) → E's queue as before
-	q.repo = wrpg.NewRepo(e.pool)
+	q.dir = e.dirOf(e.pool)
 	_, err = e.pool.Exec(bg, `UPDATE waiting_room_session SET prequeue_at = now() - interval '1 minute' WHERE id = $1`, sid)
 	require.NoError(t, err)
 	now = now.Add(2 * time.Second)
@@ -109,10 +109,13 @@ func TestQueueResolverFollowsTheGateSwitch(t *testing.T) {
 		VALUES ('gate-switch', 'Đêm nhạc', $1, 'BTC', 'ON_SALE') RETURNING id::text`, cat).Scan(&eventID))
 	require.NoError(t, e.pool.QueryRow(bg, `INSERT INTO show (event_id, venue_id, starts_at, ends_at)
 		VALUES ($1, $2, now() + interval '30 days', now() + interval '30 days 3 hours') RETURNING id::text`, eventID, venue).Scan(&showID))
+	// the gate switch reads the waiting room's projection of catalog's event (waitingroom.event_state, Task 14)
+	_, err := e.pool.Exec(bg, `INSERT INTO waitingroom.event_state (event_id, status, version) VALUES ($1, 'ON_SALE', 1)`, eventID)
+	require.NoError(t, err)
 	svc := wradmin.New(wradmin.Deps{Repo: wrpg.NewRepo(e.pool), Store: wrstore.New(e.rdb, "main")})
 
 	now := time.Now()
-	q := newQueueResolver(e.pool, "main", func() time.Time { return now }, time.Minute, time.Second)
+	q := newQueueResolver(e.pool, e.dirOf(e.pool), "main", func() time.Time { return now }, time.Minute, time.Second)
 	q.shows.put(showID, showEvent{EventID: eventID, Slug: "gate-switch"}, now)
 	target := func() target {
 		now = now.Add(1100 * time.Millisecond) // past the 1 s cache
@@ -121,7 +124,7 @@ func TestQueueResolverFollowsTheGateSwitch(t *testing.T) {
 		return tg
 	}
 	require.True(t, target().ungated, "no gate yet")
-	_, err := svc.GateOn(bg, eventID, nil, uuid.NewString())
+	_, err = svc.GateOn(bg, eventID, nil, uuid.NewString())
 	require.NoError(t, err)
 	tg := target()
 	require.False(t, tg.ungated)
@@ -155,7 +158,7 @@ func TestShowToEventFromProjection(t *testing.T) {
 		return httptest.NewRequest(http.MethodPost, "/v1/me/orders", strings.NewReader(`{"showId":"`+show+`"}`))
 	}
 
-	q := newQueueResolver(e.pool, "main", time.Now, time.Minute, time.Second)
+	q := newQueueResolver(e.pool, e.dirOf(e.pool), "main", time.Now, time.Minute, time.Second)
 	tg, err := q.target(bg, order(showID))
 	require.NoError(t, err)
 	require.Equal(t, showEvent{EventID: eventID, Slug: "dem-nhac-proj"}, tg.ev)
@@ -164,7 +167,7 @@ func TestShowToEventFromProjection(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, showEvent{EventID: phEvent, Slug: ""}, tg.ev)
 
-	c := newQueueResolver(e.pool, "main", time.Now, time.Minute, time.Second).fromCatalog(true)
+	c := newQueueResolver(e.pool, e.dirOf(e.pool), "main", time.Now, time.Minute, time.Second).fromCatalog(true)
 	tg, err = c.target(bg, order(showID))
 	require.NoError(t, err)
 	require.Equal(t, "main", tg.qid, "catalog has no such show: the fallback queue")

@@ -14,7 +14,17 @@ const (
 	TopicEventState   = "dticket.catalog.event-state.v1"
 	TopicTicket       = "dticket.ticketing.ticket.v1"
 	TopicCustomer     = "dticket.identity.customer-state.v1"
+	TopicSessionState = "dticket.waitingroom.session-state.v1"
+	TopicRevocation   = "dticket.waitingroom.revocation.v1"
 )
+
+// WaitingRoomRoutes routes the outbox of the waitingroom schema (cmd/queue's controller; rows written by the
+// session / revocation / admission triggers of migrations/waitingroom/00003).
+var WaitingRoomRoutes = map[string]string{
+	"waitingroom.session.state":     TopicSessionState,
+	"waitingroom.admission.revoked": TopicRevocation,
+	"waitingroom.customer.revoked":  TopicRevocation,
+}
 
 // TicketingRoutes routes the outbox of the ticketing schema (the ticketing service, or the monolith with
 // TICKETING_MODE=inprocess).

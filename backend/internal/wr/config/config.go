@@ -11,12 +11,16 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dticket/backend/internal/platform"
 	"github.com/dticket/backend/internal/platform/grpcx"
 	"github.com/dticket/backend/internal/platform/kafkax"
 	"github.com/dticket/backend/internal/wr/adapters"
 	"github.com/dticket/backend/internal/wr/core"
 	"github.com/dticket/backend/internal/wr/keys"
 )
+
+// Schema is the waiting room's PG schema (role svc_waitingroom): its DSN's search_path.
+const Schema = "waitingroom"
 
 const (
 	pgPoolMaxHTTP         = 25
@@ -33,6 +37,7 @@ type Config struct {
 	// InternalAddr is WR_HTTP_INTERNAL_ADDR (default ":3090"): the http role's internal listener (/healthz,
 	// /readyz, /metrics), never published or routed by the gateway.
 	InternalAddr string
+	// DatabaseURL is WAITINGROOM_DATABASE_URL (else DATABASE_URL) with search_path=waitingroom.
 	DatabaseURL  string
 	RedisURL     string
 	NodeEnv      string
@@ -125,16 +130,37 @@ func Load(rawEnv map[string]string) (Config, error) {
 		problems = append(problems, `WR_ROLE must be "http" or "controller"`)
 	}
 	c.Role = role
-	for _, k := range []string{"DATABASE_URL", "REDIS_URL"} {
-		v, ok := env[k]
-		switch {
-		case !ok:
-			problems = append(problems, k+" is required")
-		case !validURL(v):
-			problems = append(problems, k+" must be a URL")
+	// the waiting room's own DSN (plan services-split Task 14): role svc_waitingroom in deployments,
+	// search_path=waitingroom always (added when the URL names none), so unqualified SQL lands in its tables only
+	dbKey := "WAITINGROOM_DATABASE_URL"
+	c.DatabaseURL = env[dbKey]
+	if c.DatabaseURL == "" {
+		dbKey, c.DatabaseURL = "DATABASE_URL", env["DATABASE_URL"]
+	}
+	switch {
+	case c.DatabaseURL == "":
+		problems = append(problems, "WAITINGROOM_DATABASE_URL (or DATABASE_URL) is required")
+	case !validURL(c.DatabaseURL):
+		problems = append(problems, dbKey+" must be a URL")
+	default:
+		switch sp := platform.SearchPathOf(c.DatabaseURL); sp {
+		case "":
+			u, err := platform.WithSearchPath(c.DatabaseURL, Schema)
+			if err != nil {
+				problems = append(problems, dbKey+": "+err.Error())
+			}
+			c.DatabaseURL = u
+		case Schema:
+		default:
+			problems = append(problems, fmt.Sprintf("%s: search_path %q, want %q", dbKey, sp, Schema))
 		}
 	}
-	c.DatabaseURL, c.RedisURL = env["DATABASE_URL"], env["REDIS_URL"]
+	if v, ok := env["REDIS_URL"]; !ok {
+		problems = append(problems, "REDIS_URL is required")
+	} else if !validURL(v) {
+		problems = append(problems, "REDIS_URL must be a URL")
+	}
+	c.RedisURL = env["REDIS_URL"]
 
 	c.Port = 3000
 	portRaw, hasPort := env["PORT"]

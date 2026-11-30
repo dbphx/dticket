@@ -179,7 +179,8 @@ func (e *env) reset(t *testing.T) {
 	require.NoError(t, err)
 	tun := guard.DefaultTuning()
 	tun.RedisTimeout = redisTimeout
-	g := guard.New(guard.Deps{Redis: e.rdb, Pool: e.pool, JwksURL: e.queue.url, ApiTaskCount: 1, Tuning: &tun,
+	g := guard.New(guard.Deps{Redis: e.rdb, Pool: e.pool, QueueSource: guard.QueueSourceWRPG, // the order path's tests seed the waiting room's tables; the projection source is internal/guard's (both sources)
+		JwksURL: e.queue.url, ApiTaskCount: 1, Tuning: &tun,
 		Log: slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))})
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
 	auth := api.NewRemoteBuyerAuth(e.identity.url, "mock-identity", "dticket", log)

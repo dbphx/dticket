@@ -28,7 +28,7 @@ func TestState(t *testing.T) {
 		if c == nil {
 			c = newFakeClock()
 		}
-		return NewStateResolver(StateResolverOptions{Redis: rdb, Pool: pool, Now: c.Now, Cache: time.Second, PgCache: 5 * time.Second,
+		return NewStateResolver(StateResolverOptions{Redis: rdb, Pool: pool, Directory: e.dirOf(pool), Now: c.Now, Cache: time.Second, PgCache: 5 * time.Second,
 			RedisTimeout: 300 * time.Millisecond}), c
 	}
 	state := func(t *testing.T, s *StateResolver) core.WrState {
@@ -179,7 +179,7 @@ func TestState(t *testing.T) {
 		s, c := resolver(rdb, nil, nil)
 		require.Equal(t, core.StateOff, state(t, s))
 		c.AddMs(1_100)
-		g := New(Deps{Redis: rdb, Pool: e.pool, JwksURL: e.issuer.jwksURL, ApiTaskCount: 1, Tuning: noCache()})
+		g := New(Deps{Redis: rdb, Pool: e.pool, Directory: e.dirOf(e.pool), JwksURL: e.issuer.jwksURL, ApiTaskCount: 1, Tuning: noCache()})
 		start := pause(t)
 		sn := snap(t, s)
 		require.Equal(t, core.StateOff, sn.State)

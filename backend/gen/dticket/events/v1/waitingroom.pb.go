@@ -37,8 +37,15 @@ type SessionState struct {
 	TurnstileMode        string                 `protobuf:"bytes,8,opt,name=turnstile_mode,json=turnstileMode,proto3" json:"turnstile_mode,omitempty"`
 	OpensAt              *timestamppb.Timestamp `protobuf:"bytes,9,opt,name=opens_at,json=opensAt,proto3" json:"opens_at,omitempty"`
 	ClosesAt             *timestamppb.Timestamp `protobuf:"bytes,10,opt,name=closes_at,json=closesAt,proto3" json:"closes_at,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// prequeue_at is when the queue goes live: from then on an order of the event needs its admission; before
+	// it the event's orders are refused (QUEUE_NOT_OPEN) while the session is not ENDED.
+	PrequeueAt *timestamppb.Timestamp `protobuf:"bytes,11,opt,name=prequeue_at,json=prequeueAt,proto3" json:"prequeue_at,omitempty"`
+	// hold_budget and hold_rate are valve 2's limits (holds per admission, holds per second), which the guard
+	// uses while the queue's Redis cfg cannot be read.
+	HoldBudget    int32 `protobuf:"varint,12,opt,name=hold_budget,json=holdBudget,proto3" json:"hold_budget,omitempty"`
+	HoldRate      int32 `protobuf:"varint,13,opt,name=hold_rate,json=holdRate,proto3" json:"hold_rate,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SessionState) Reset() {
@@ -141,6 +148,27 @@ func (x *SessionState) GetClosesAt() *timestamppb.Timestamp {
 	return nil
 }
 
+func (x *SessionState) GetPrequeueAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.PrequeueAt
+	}
+	return nil
+}
+
+func (x *SessionState) GetHoldBudget() int32 {
+	if x != nil {
+		return x.HoldBudget
+	}
+	return 0
+}
+
+func (x *SessionState) GetHoldRate() int32 {
+	if x != nil {
+		return x.HoldRate
+	}
+	return 0
+}
+
 // Revocation is waitingroom.admission.revoked and waitingroom.customer.revoked on
 // dticket.waitingroom.revocation.v1 (key = queue_id).
 type Revocation struct {
@@ -149,9 +177,11 @@ type Revocation struct {
 	SessionId  string                 `protobuf:"bytes,2,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
 	CustomerId string                 `protobuf:"bytes,3,opt,name=customer_id,json=customerId,proto3" json:"customer_id,omitempty"`
 	// jti is set on waitingroom.admission.revoked.
-	Jti           string                 `protobuf:"bytes,4,opt,name=jti,proto3" json:"jti,omitempty"`
-	Reason        string                 `protobuf:"bytes,5,opt,name=reason,proto3" json:"reason,omitempty"`
-	RevokedAt     *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=revoked_at,json=revokedAt,proto3" json:"revoked_at,omitempty"`
+	Jti       string                 `protobuf:"bytes,4,opt,name=jti,proto3" json:"jti,omitempty"`
+	Reason    string                 `protobuf:"bytes,5,opt,name=reason,proto3" json:"reason,omitempty"`
+	RevokedAt *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=revoked_at,json=revokedAt,proto3" json:"revoked_at,omitempty"`
+	// epoch is the session's epoch (the queue's session counter).
+	Epoch         int64 `protobuf:"varint,7,opt,name=epoch,proto3" json:"epoch,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -228,11 +258,18 @@ func (x *Revocation) GetRevokedAt() *timestamppb.Timestamp {
 	return nil
 }
 
+func (x *Revocation) GetEpoch() int64 {
+	if x != nil {
+		return x.Epoch
+	}
+	return 0
+}
+
 var File_dticket_events_v1_waitingroom_proto protoreflect.FileDescriptor
 
 const file_dticket_events_v1_waitingroom_proto_rawDesc = "" +
 	"\n" +
-	"#dticket/events/v1/waitingroom.proto\x12\x11dticket.events.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xf6\x02\n" +
+	"#dticket/events/v1/waitingroom.proto\x12\x11dticket.events.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xf1\x03\n" +
 	"\fSessionState\x12\x19\n" +
 	"\bqueue_id\x18\x01 \x01(\tR\aqueueId\x12\x14\n" +
 	"\x05epoch\x18\x02 \x01(\x03R\x05epoch\x12\x18\n" +
@@ -245,7 +282,12 @@ const file_dticket_events_v1_waitingroom_proto_rawDesc = "" +
 	"\x0eturnstile_mode\x18\b \x01(\tR\rturnstileMode\x125\n" +
 	"\bopens_at\x18\t \x01(\v2\x1a.google.protobuf.TimestampR\aopensAt\x127\n" +
 	"\tcloses_at\x18\n" +
-	" \x01(\v2\x1a.google.protobuf.TimestampR\bclosesAt\"\xcc\x01\n" +
+	" \x01(\v2\x1a.google.protobuf.TimestampR\bclosesAt\x12;\n" +
+	"\vprequeue_at\x18\v \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"prequeueAt\x12\x1f\n" +
+	"\vhold_budget\x18\f \x01(\x05R\n" +
+	"holdBudget\x12\x1b\n" +
+	"\thold_rate\x18\r \x01(\x05R\bholdRate\"\xe2\x01\n" +
 	"\n" +
 	"Revocation\x12\x19\n" +
 	"\bqueue_id\x18\x01 \x01(\tR\aqueueId\x12\x1d\n" +
@@ -256,7 +298,8 @@ const file_dticket_events_v1_waitingroom_proto_rawDesc = "" +
 	"\x03jti\x18\x04 \x01(\tR\x03jti\x12\x16\n" +
 	"\x06reason\x18\x05 \x01(\tR\x06reason\x129\n" +
 	"\n" +
-	"revoked_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\trevokedAtB;Z9github.com/dticket/backend/gen/dticket/events/v1;eventsv1b\x06proto3"
+	"revoked_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\trevokedAt\x12\x14\n" +
+	"\x05epoch\x18\a \x01(\x03R\x05epochB;Z9github.com/dticket/backend/gen/dticket/events/v1;eventsv1b\x06proto3"
 
 var (
 	file_dticket_events_v1_waitingroom_proto_rawDescOnce sync.Once
@@ -279,12 +322,13 @@ var file_dticket_events_v1_waitingroom_proto_goTypes = []any{
 var file_dticket_events_v1_waitingroom_proto_depIdxs = []int32{
 	2, // 0: dticket.events.v1.SessionState.opens_at:type_name -> google.protobuf.Timestamp
 	2, // 1: dticket.events.v1.SessionState.closes_at:type_name -> google.protobuf.Timestamp
-	2, // 2: dticket.events.v1.Revocation.revoked_at:type_name -> google.protobuf.Timestamp
-	3, // [3:3] is the sub-list for method output_type
-	3, // [3:3] is the sub-list for method input_type
-	3, // [3:3] is the sub-list for extension type_name
-	3, // [3:3] is the sub-list for extension extendee
-	0, // [0:3] is the sub-list for field type_name
+	2, // 2: dticket.events.v1.SessionState.prequeue_at:type_name -> google.protobuf.Timestamp
+	2, // 3: dticket.events.v1.Revocation.revoked_at:type_name -> google.protobuf.Timestamp
+	4, // [4:4] is the sub-list for method output_type
+	4, // [4:4] is the sub-list for method input_type
+	4, // [4:4] is the sub-list for extension type_name
+	4, // [4:4] is the sub-list for extension extendee
+	0, // [0:4] is the sub-list for field type_name
 }
 
 func init() { file_dticket_events_v1_waitingroom_proto_init() }
