@@ -101,7 +101,7 @@ func (s *Service) readShow(ctx context.Context, showID string) (showInfo, error)
 		var ttlp, limit *int
 		err = s.pool.QueryRow(ctx, `SELECT s.event_id::text, e.slug, e.hold_ttl_seconds,
             coalesce(s.max_per_customer, e.max_per_customer_per_show)
-          FROM commerce.sale_show s JOIN commerce.sale_event e ON e.id = s.event_id WHERE s.id = $1`, showID).
+          FROM sale_show s JOIN sale_event e ON e.id = s.event_id WHERE s.id = $1`, showID).
 			Scan(&si.EventID, &slug, &ttlp, &limit)
 		if err == nil && (slug == nil || ttlp == nil || limit == nil) {
 			return si, catalog.ErrSalesClosed
@@ -112,7 +112,7 @@ func (s *Service) readShow(ctx context.Context, showID string) (showInfo, error)
 	} else {
 		err = s.pool.QueryRow(ctx, `SELECT s.event_id::text, e.slug, e.hold_ttl_seconds,
             coalesce(s.max_tickets_per_customer, e.max_tickets_per_customer_per_show)
-          FROM show s JOIN event e ON e.id = s.event_id WHERE s.id = $1`, showID).Scan(&si.EventID, &si.Slug, &ttl, &si.Limit)
+          FROM catalog.show s JOIN catalog.event e ON e.id = s.event_id WHERE s.id = $1`, showID).Scan(&si.EventID, &si.Slug, &ttl, &si.Limit)
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		return si, catalog.ErrSalesClosed
@@ -125,7 +125,7 @@ func (s *Service) readShow(ctx context.Context, showID string) (showInfo, error)
 	// event-state snapshot, plan services-split Task 11); the rollback reads catalog's definitions
 	names := `SELECT id::text, name FROM ticket_type WHERE show_id = $1`
 	if !s.Sale.Projection() {
-		names = `SELECT id::text, name FROM catalog_ticket_type_def WHERE show_id = $1`
+		names = `SELECT id::text, name FROM catalog.ticket_type WHERE show_id = $1`
 	}
 	rows, err := s.pool.Query(ctx, names, showID)
 	if err != nil {

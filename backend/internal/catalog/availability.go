@@ -2,7 +2,7 @@ package catalog
 
 // Availability projection (plan services-split Task 11, Consumer groups: catalog.availability): commerce's
 // periodic snapshots of what is left to sell per show (inventory.availability on
-// dticket.commerce.availability.v1, key = show id) → catalog.availability_proj, newest as_of wins. The
+// dticket.commerce.availability.v1, key = show id) → availability_proj, newest as_of wins. The
 // public event detail reads its ticket types' "available" there (AVAILABILITY_SOURCE=projection, the default;
 // tables = the rollback, commerce's counters read directly). A failing record goes to the group's DLQ after
 // 5 tries: a later snapshot of the same show replaces it anyway.
@@ -32,7 +32,7 @@ const (
 type AvailabilitySource string
 
 const (
-	// AvailabilityFromProjection (the default; the zero value): catalog.availability_proj.
+	// AvailabilityFromProjection (the default; the zero value): availability_proj.
 	AvailabilityFromProjection AvailabilitySource = "projection"
 	// AvailabilityFromTables (the rollback): commerce's ticket_type / ticket_type_bucket counters.
 	AvailabilityFromTables AvailabilitySource = "tables"
@@ -96,7 +96,7 @@ func ApplyAvailability(ctx context.Context, db execer, a *eventsv1.Availability)
 	if err != nil {
 		return false, err
 	}
-	tag, err := db.Exec(ctx, `INSERT INTO catalog.availability_proj AS p (show_id, event_id, as_of, ticket_types, seats_available, updated_at)
+	tag, err := db.Exec(ctx, `INSERT INTO availability_proj AS p (show_id, event_id, as_of, ticket_types, seats_available, updated_at)
       VALUES ($1, $2, $3, $4, $5, now())
       ON CONFLICT (show_id) DO UPDATE SET event_id = EXCLUDED.event_id, as_of = EXCLUDED.as_of, ticket_types = EXCLUDED.ticket_types,
         seats_available = EXCLUDED.seats_available, updated_at = now()

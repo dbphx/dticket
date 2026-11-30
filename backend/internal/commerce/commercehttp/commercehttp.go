@@ -101,7 +101,7 @@ var errShowNotFound = errors.New("show not found")
 // import does not change it. A show of a draft event (or one commerce has not seen) is not found.
 func ShowSeats(ctx context.Context, pool *pgxpool.Pool, showID string) (*SeatMapView, error) {
 	v := SeatMapView{Sections: []SeatSection{}, Seats: []PublicSeat{}}
-	err := pool.QueryRow(ctx, `SELECT ss.seatmap_view_box FROM commerce.sale_show ss JOIN commerce.sale_event se ON se.id = ss.event_id
+	err := pool.QueryRow(ctx, `SELECT ss.seatmap_view_box FROM sale_show ss JOIN sale_event se ON se.id = ss.event_id
     WHERE ss.id = $1 AND se.status IS NOT NULL AND se.status <> 'DRAFT'`, showID).Scan(&v.ViewBox)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, errShowNotFound

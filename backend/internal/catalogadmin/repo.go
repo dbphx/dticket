@@ -18,10 +18,19 @@ import (
 // Repo is the admin side of the catalog tables (spec 01 §1.2–§1.3, §5.3).
 type Repo struct {
 	pool      *pgxpool.Pool
-	mediaBase string // MEDIA_PUBLIC_BASE_URL: cover URLs ("" = none)
+	lockPool  *pgxpool.Pool // the sale commands' advisory locks (WithSaleLockPool; nil = pool)
+	mediaBase string        // MEDIA_PUBLIC_BASE_URL: cover URLs ("" = none)
 }
 
 func NewRepo(pool *pgxpool.Pool) *Repo { return &Repo{pool: pool} }
+
+// WithSaleLockPool sets the small pool the sale commands' per-event advisory locks are taken on (saleLock): a
+// lock is held from the check before commerce's command to the end of catalog's transaction (up to ~11 s when
+// commerce and the event lock both wait their 5 s), so it must never hold a request-pool connection.
+func (r *Repo) WithSaleLockPool(p *pgxpool.Pool) *Repo {
+	r.lockPool = p
+	return r
+}
 
 // WithMediaBase sets the public base URL of media keys (the CDN), for coverUrl.
 func (r *Repo) WithMediaBase(base string) *Repo {
@@ -35,7 +44,7 @@ type pgxQ interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-// TicketTypeView is one ticket type: catalog's definition (catalog_ticket_type_def) with commerce's stock
+// TicketTypeView is one ticket type: catalog's definition (ticket_type) with commerce's stock
 // (capacity, held, sold, available: InventoryAdminService.GetInventory, filled in after the transaction by
 // fillInventory; spec 01 §3.9).
 type TicketTypeView struct {
@@ -175,7 +184,7 @@ func scanEvent(row pgx.Row) (EventView, error) {
 	return e, err
 }
 
-// ttCols are a definition's columns (FROM catalog_ticket_type_def); the stock comes from commerce.
+// ttCols are a definition's columns (FROM ticket_type); the stock comes from commerce.
 const ttCols = `id::text, show_id::text, seq_no, code, name, description, price, mode::text, initial_capacity,
   min_per_order, max_per_order, sale_starts_at, sale_ends_at, status, zone_code`
 
@@ -238,7 +247,7 @@ func (r *Repo) Event(ctx context.Context, db pgxQ, id string) (EventView, error)
 	if err := rows.Err(); err != nil {
 		return e, err
 	}
-	trows, err := db.Query(ctx, `SELECT `+ttCols+` FROM catalog_ticket_type_def WHERE show_id IN (SELECT id FROM show WHERE event_id = $1)
+	trows, err := db.Query(ctx, `SELECT `+ttCols+` FROM ticket_type WHERE show_id IN (SELECT id FROM show WHERE event_id = $1)
      ORDER BY show_id, sort_order, seq_no`, id)
 	if err != nil {
 		return e, err

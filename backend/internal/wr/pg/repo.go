@@ -210,13 +210,14 @@ type EventQueueSession struct {
 }
 
 // EventQueueSession returns event queue eventID's non-ENDED session (at most one: wrs_one_live), nil when
-// it has none. main and invalid qids → nil.
+// it has none. main and invalid qids → nil. Qualified: the guard (commerce, search_path commerce) reads it
+// (transitional grant until Task 14).
 func (r *Repo) EventQueueSession(ctx context.Context, eventID string) (*EventQueueSession, error) {
 	if eventID == "" || !core.ValidQid(eventID) || eventID == core.MainQid {
 		return nil, nil
 	}
 	var s EventQueueSession
-	err := r.pool.QueryRow(ctx, `SELECT prequeue_at, opens_at, prequeue_at <= now() FROM waiting_room_session
+	err := r.pool.QueryRow(ctx, `SELECT prequeue_at, opens_at, prequeue_at <= now() FROM public.waiting_room_session
 		WHERE queue_id = $1 AND state <> 'ENDED' ORDER BY prequeue_at DESC LIMIT 1`, eventID).
 		Scan(&s.PrequeueAt, &s.OpensAt, &s.Live)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -536,9 +537,10 @@ type CarriedOrder struct {
 // hold_expiry_idx, i.e. the people in the checkout right now) plus the unique order_id / pkey lookups; it
 // never reads paid or ended rows, so no index of its own is needed. An event queue E covers E's orders;
 // main covers none (an event is gated only by its own queue). Past MaxCarried the rows whose hold lasts
-// longest are kept (they would hold a place longest).
+// longest are kept (they would hold a place longest). commerce's hold / orders, read across the schemas
+// (transitional, #26; Task 13 replaces it with waitingroom.carried_order).
 var carriedEventSQL = fmt.Sprintf(`SELECT o.id::text, floor(extract(epoch FROM h.expires_at) * 1000)::bigint
-     FROM hold h JOIN orders o ON o.id = h.order_id
+     FROM commerce.hold h JOIN commerce.orders o ON o.id = h.order_id
      WHERE h.status = 'ACTIVE' AND h.expires_at > now()
        AND o.status = 'PENDING_PAYMENT'
        AND o.event_id = $1::uuid

@@ -156,7 +156,10 @@ type ShowState struct {
 	// ticket_types are the show's ticket type definitions, ordered by ticket_type_id (plan services-split
 	// Task 11: catalog_ticket_type_def). Commerce copies the definition columns into its inventory row and
 	// creates that row on first sight from initial_capacity / inventory_buckets.
-	TicketTypes   []*TicketTypeState `protobuf:"bytes,10,rep,name=ticket_types,json=ticketTypes,proto3" json:"ticket_types,omitempty"`
+	TicketTypes []*TicketTypeState `protobuf:"bytes,10,rep,name=ticket_types,json=ticketTypes,proto3" json:"ticket_types,omitempty"`
+	// name is the show's own name ("Đêm 1"; empty for a single-show event): the order.paid snapshot's show_name
+	// (plan services-split Task 12, commerce.sale_show.name).
+	Name          string `protobuf:"bytes,11,opt,name=name,proto3" json:"name,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -259,6 +262,13 @@ func (x *ShowState) GetTicketTypes() []*TicketTypeState {
 		return x.TicketTypes
 	}
 	return nil
+}
+
+func (x *ShowState) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
 }
 
 // TicketTypeState is one ticket type definition of a ShowState.
@@ -512,7 +522,7 @@ const file_dticket_events_v1_catalog_proto_rawDesc = "" +
 	"\x0fsale_stopped_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\rsaleStoppedAt\x122\n" +
 	"\x05shows\x18\a \x03(\v2\x1c.dticket.events.v1.ShowStateR\x05shows\x12(\n" +
 	"\x10hold_ttl_seconds\x18\b \x01(\x05R\x0eholdTtlSeconds\x128\n" +
-	"\x19max_per_customer_per_show\x18\t \x01(\x05R\x15maxPerCustomerPerShow\"\xbe\x03\n" +
+	"\x19max_per_customer_per_show\x18\t \x01(\x05R\x15maxPerCustomerPerShow\"\xd2\x03\n" +
 	"\tShowState\x12\x17\n" +
 	"\ashow_id\x18\x01 \x01(\tR\x06showId\x12\x16\n" +
 	"\x06status\x18\x02 \x01(\tR\x06status\x12\x19\n" +
@@ -525,7 +535,8 @@ const file_dticket_events_v1_catalog_proto_rawDesc = "" +
 	"\x10max_per_customer\x18\b \x01(\x05H\x00R\x0emaxPerCustomer\x88\x01\x01\x12(\n" +
 	"\x10seatmap_view_box\x18\t \x03(\x05R\x0eseatmapViewBox\x12E\n" +
 	"\fticket_types\x18\n" +
-	" \x03(\v2\".dticket.events.v1.TicketTypeStateR\vticketTypesB\x13\n" +
+	" \x03(\v2\".dticket.events.v1.TicketTypeStateR\vticketTypes\x12\x12\n" +
+	"\x04name\x18\v \x01(\tR\x04nameB\x13\n" +
 	"\x11_max_per_customer\"\xe3\x04\n" +
 	"\x0fTicketTypeState\x12$\n" +
 	"\x0eticket_type_id\x18\x01 \x01(\tR\fticketTypeId\x12\x15\n" +

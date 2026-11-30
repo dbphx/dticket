@@ -109,9 +109,9 @@ type queueResolver struct {
 
 const (
 	// a placeholder event row (a command's, before its first snapshot) has no slug yet: ""
-	showFromProjection = `SELECT s.event_id::text, coalesce(e.slug, '') FROM commerce.sale_show s
-      JOIN commerce.sale_event e ON e.id = s.event_id WHERE s.id = $1`
-	showFromCatalog = `SELECT s.event_id::text, e.slug FROM show s JOIN event e ON e.id = s.event_id WHERE s.id = $1`
+	showFromProjection = `SELECT s.event_id::text, coalesce(e.slug, '') FROM sale_show s
+      JOIN sale_event e ON e.id = s.event_id WHERE s.id = $1`
+	showFromCatalog = `SELECT s.event_id::text, e.slug FROM catalog.show s JOIN catalog.event e ON e.id = s.event_id WHERE s.id = $1`
 )
 
 // fromCatalog makes the resolver read catalog's tables (SALE_STATE_SOURCE=catalog) instead of the projection.

@@ -217,7 +217,8 @@ var devSeedSQL string
 
 // Seed applies the dev seed data (seed/dev.sql). Idempotent; never run by Up. Needs the migrated schema.
 func Seed(ctx context.Context, url string) error {
-	db, err := openDB(url, "public")
+	// the moved tables (Task 12) by their unambiguous names; ticket_type is qualified in the file
+	db, err := openDB(url, "commerce,catalog,public")
 	if err != nil {
 		return fmt.Errorf("open: %w", err)
 	}

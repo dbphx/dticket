@@ -44,15 +44,16 @@ async function orderUntilAnswered(b: BuyerApi, body: unknown, key: string, deadl
 
 async function apiAnswers(): Promise<void> {
   await expect.poll(async () => {
-    const r = await fetch('http://localhost:8080/v1/events?status=on_sale', { signal: AbortSignal.timeout(5_000) }).catch(() => null);
+    // commerce answers (the catalog routes are another service since Task 12): unauthenticated → 401
+    const r = await fetch('http://localhost:8080/v1/me/orders/00000000-0000-4000-8000-000000000001', { signal: AbortSignal.timeout(5_000) }).catch(() => null);
     return r?.status ?? 0;
-  }, { timeout: 120_000, intervals: [1_000] }).toBe(200);
+  }, { timeout: 120_000, intervals: [1_000] }).toBe(401);
 }
 
 test('CH-16 api killed between create and response: the retry with the same key gets the same order', async () => {
   test.setTimeout(5 * 60_000);
   const ev = await createSaleEvent({ ga: { capacity: 100 }, slugPrefix: 'ch16' });
-  const [api] = await containers('api');
+  const [api] = await containers('commerce');
   expect(api, 'the api container').toBeTruthy();
   const body = { showId: ev.showId, items: [{ ticketTypeId: ev.gaId, qty: 1 }] };
   const buyers = await Promise.all(Array.from({ length: 12 }, () => BuyerApi.create()));
@@ -82,9 +83,9 @@ test('CH-16 api killed between create and response: the retry with the same key 
     expect(again.last.body.orderId).toBe(f.last.body.orderId);
   }
   // one order (and one hold) per buyer, nothing else
-  expect(Number(await sqlValue(`SELECT count(*) FROM orders WHERE show_id = '${ev.showId}'`))).toBe(buyers.length);
-  expect(Number(await sqlValue(`SELECT count(DISTINCT customer_id) FROM orders WHERE show_id = '${ev.showId}'`))).toBe(buyers.length);
-  expect(Number(await sqlValue(`SELECT held_count FROM ticket_type WHERE id = '${ev.gaId}'`))).toBe(buyers.length);
+  expect(Number(await sqlValue(`SELECT count(*) FROM commerce.orders WHERE show_id = '${ev.showId}'`))).toBe(buyers.length);
+  expect(Number(await sqlValue(`SELECT count(DISTINCT customer_id) FROM commerce.orders WHERE show_id = '${ev.showId}'`))).toBe(buyers.length);
+  expect(Number(await sqlValue(`SELECT held_count FROM commerce.ticket_type WHERE id = '${ev.gaId}'`))).toBe(buyers.length);
   expect(await invariantViolations()).toEqual([]);
 });
 
@@ -104,10 +105,10 @@ test('CH-17 IPN storm: 200 concurrent mock IPNs for one attempt → one PAID, on
   expect(statuses.filter((s) => s === 0 || s >= 500), JSON.stringify(counts)).toEqual([]);
 
   await expect.poll(async () => (await b.get(orderId)).body?.status, { timeout: 30_000 }).toBe('PAID');
-  expect(await sqlValue(`SELECT count(*) FROM public.outbox WHERE type = 'order.paid' AND payload->>'orderId' = '${orderId}'`)).toBe('1');
-  expect(await sqlValue(`SELECT count(*) FROM payment_attempt WHERE order_id = '${orderId}' AND status = 'SUCCEEDED'`)).toBe('1');
-  expect(await sqlValue(`SELECT sold_count || '/' || held_count FROM ticket_type WHERE id = '${ev.gaId}'`)).toBe('1/0');
-  expect(await sqlValue(`SELECT count(*) FROM refund WHERE order_id = '${orderId}'`)).toBe('0');
+  expect(await sqlValue(`SELECT count(*) FROM commerce.outbox WHERE type = 'order.paid' AND payload->>'orderId' = '${orderId}'`)).toBe('1');
+  expect(await sqlValue(`SELECT count(*) FROM commerce.payment_attempt WHERE order_id = '${orderId}' AND status = 'SUCCEEDED'`)).toBe('1');
+  expect(await sqlValue(`SELECT sold_count || '/' || held_count FROM commerce.ticket_type WHERE id = '${ev.gaId}'`)).toBe('1/0');
+  expect(await sqlValue(`SELECT count(*) FROM commerce.refund WHERE order_id = '${orderId}'`)).toBe('0');
   expect(await invariantViolations()).toEqual([]);
 });
 
@@ -138,8 +139,8 @@ test('CH-18 Postgres restarts during a 50-buyer burst: no oversell, invariants e
   }
   const ok = finals.filter((f) => f.last.status === 201).length;
   expect(ok).toBe(CAPACITY); // 50 buyers for 30 tickets: all 30 go, no more
-  expect(Number(await sqlValue(`SELECT count(*) FROM orders WHERE show_id = '${ev.showId}'`))).toBe(ok);
-  expect(Number(await sqlValue(`SELECT count(DISTINCT customer_id) FROM orders WHERE show_id = '${ev.showId}'`))).toBe(ok);
-  expect(await sqlValue(`SELECT held_count + sold_count FROM ticket_type WHERE id = '${ev.gaId}'`)).toBe(String(CAPACITY));
+  expect(Number(await sqlValue(`SELECT count(*) FROM commerce.orders WHERE show_id = '${ev.showId}'`))).toBe(ok);
+  expect(Number(await sqlValue(`SELECT count(DISTINCT customer_id) FROM commerce.orders WHERE show_id = '${ev.showId}'`))).toBe(ok);
+  expect(await sqlValue(`SELECT held_count + sold_count FROM commerce.ticket_type WHERE id = '${ev.gaId}'`)).toBe(String(CAPACITY));
   await expect.poll(() => invariantViolations(), { timeout: 30_000, intervals: [2_000] }).toEqual([]);
 });

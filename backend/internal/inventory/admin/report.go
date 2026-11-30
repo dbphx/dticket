@@ -147,7 +147,7 @@ func (s *Service) GetEventSales(ctx context.Context, eventIDs []string) ([]*comm
 	rows, err := s.Pool.Query(ctx, `SELECT e.id::text, coalesce(sum(tt.capacity), 0)::bigint, coalesce(sum(`+ttHeld+`), 0)::bigint,
        coalesce(sum(`+ttSold+`), 0)::bigint
      FROM unnest($1::uuid[]) AS e(id)
-     LEFT JOIN commerce.sale_show ss ON ss.event_id = e.id
+     LEFT JOIN sale_show ss ON ss.event_id = e.id
      LEFT JOIN ticket_type tt ON tt.show_id = ss.id
      GROUP BY e.id ORDER BY e.id`, ids)
 	if err != nil {

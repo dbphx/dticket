@@ -53,16 +53,24 @@ type env struct {
 	venueID    string
 	exec       func(sql string, args ...any)
 	scalar     func(sql string, args ...any) any
-	pool       *pgxpool.Pool
+	// pool is catalog's (search_path catalog first: its ticket_type definitions, outbox, audit_log); commerce
+	// is commerce's (StartPG's URL), where the in-process / loopback commerce of the tests runs.
+	pool     *pgxpool.Pool
+	commerce *pgxpool.Pool
+	poolURL  string // pool's URL
 }
 
 func startEnv(t *testing.T) *env {
-	pool, err := platform.NewPGPool(bg, testkit.StartPG(t), 12, 3*time.Second)
+	base := testkit.StartPG(t)
+	pool, err := platform.NewPGPool(bg, testkit.CatalogURL(t, base), 12, 3*time.Second)
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
+	cpool, err := platform.NewPGPool(bg, base, 12, 3*time.Second)
+	require.NoError(t, err)
+	t.Cleanup(cpool.Close)
 	r := chi.NewRouter()
-	newAdmin(t, pool, NewRepo(pool)).Mount(r)
-	e := &env{pool: pool, h: r, categoryID: uuid.NewString(), venueID: uuid.NewString()}
+	newAdmin(t, cpool, NewRepo(pool)).Mount(r)
+	e := &env{pool: pool, commerce: cpool, poolURL: testkit.CatalogURL(t, base), h: r, categoryID: uuid.NewString(), venueID: uuid.NewString()}
 	e.exec = func(sql string, args ...any) {
 		_, err := pool.Exec(bg, sql, args...)
 		require.NoError(t, err)
@@ -89,8 +97,8 @@ func testInventory(t *testing.T, pool *pgxpool.Pool) InventoryAdmin {
 		grpcx.ReadMethods(commercev1.InventoryAdminService_ServiceDesc, commercev1.ReportService_ServiceDesc)...))
 }
 
-// newAdmin is the module as cmd/api builds it: commerce's sale state commands, the snapshot push, and the
-// inventory (testInventory).
+// newAdmin is the module as cmd/catalog builds it: commerce's sale state commands, the snapshot push, and the
+// inventory (testInventory), commerce on pool (its search_path); repo on catalog's.
 func newAdmin(t *testing.T, pool *pgxpool.Pool, repo *Repo) *Module {
 	return New(repo, adapters.MockStaffAuth{}, slog.New(slog.DiscardHandler)).
 		WithSaleState(saleproj.LocalSaleState(pool, slog.New(slog.DiscardHandler))).WithSaleControl(saleproj.LocalSaleControl(pool)).
@@ -106,7 +114,7 @@ func (e *env) project(t *testing.T, eventID string) {
 	st, err := catalog.BuildEventState(bg, tx, eventID)
 	require.NoError(t, err)
 	require.NoError(t, tx.Rollback(bg))
-	_, err = saleproj.ApplyEventState(bg, e.pool, st)
+	_, err = saleproj.ApplyEventState(bg, e.commerce, st)
 	require.NoError(t, err)
 }
 
@@ -211,7 +219,7 @@ func TestAdminEventLifecycle(t *testing.T) {
 	require.Equal(t, "ON_SALE", r.body["status"])
 
 	// capacity never below held + sold (the same rule as the oversell CHECK)
-	e.exec(`UPDATE ticket_type SET held_count = 30, sold_count = 20 WHERE id = $1`, ttID)
+	e.exec(`UPDATE commerce.ticket_type SET held_count = 30, sold_count = 20 WHERE id = $1`, ttID)
 	r = e.api("PATCH", "/v1/admin/ticket-types/"+ttID, map[string]any{"capacity": 40})
 	require.Equal(t, 409, r.code, r.raw)
 	require.Equal(t, "CAPACITY_BELOW_COMMITTED", r.errCode())

@@ -180,11 +180,18 @@ var errAdminBusy = &apiErr{status: http.StatusServiceUnavailable, code: "ADMIN_B
 	msg: "The event is busy, try again in a few seconds.", retry: "2"}
 
 // saleLock serialises the sale commands (stop, resume, cancel event or show) of one event, from the check
-// before the command to the end of catalog's transaction: a session advisory lock on a connection of its own
-// (no transaction stays open during the call to commerce). Waits at most adminLockTimeout (then 503
+// before the command to the end of catalog's transaction: a session advisory lock in catalog's own database
+// session, on a connection of the sale lock pool (WithSaleLockPool; never a request's connection). No
+// transaction stays open on it: commerce's command is a separate call to another service (its own
+// transaction, under its own locks), and catalog's transaction runs on the request pool after it, so the lock
+// spans no service's transaction, only catalog's process. Waits at most adminLockTimeout (then 503
 // ADMIN_BUSY_RETRY). release unlocks; a connection whose unlock failed is closed, never pooled with the lock.
 func (r *Repo) saleLock(ctx context.Context, eventID string) (release func(), err error) {
-	conn, err := r.pool.Acquire(ctx)
+	p := r.lockPool
+	if p == nil {
+		p = r.pool
+	}
+	conn, err := p.Acquire(ctx)
 	if err != nil {
 		return nil, err
 	}

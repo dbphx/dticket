@@ -114,7 +114,7 @@ func (s *ProjectionSource) Get(ctx context.Context, customerID string, tokenVers
 	var b Buyer
 	var st CustomerStatus
 	var version int64
-	err := s.Pool.QueryRow(ctx, `SELECT status, phone_verified, full_name, email, phone, version FROM commerce.customer_proj
+	err := s.Pool.QueryRow(ctx, `SELECT status, phone_verified, full_name, email, phone, version FROM customer_proj
 		WHERE customer_id = $1`, customerID).Scan(&st.Status, &st.PhoneVerified, &b.Name, &b.Email, &b.Phone, &version)
 	switch {
 	case err == nil && version >= tokenVersion:
@@ -175,7 +175,7 @@ type Execer interface {
 func ApplyCustomerState(ctx context.Context, db Execer, st *eventsv1.CustomerState) (applied bool, err error) {
 	var n int
 	err = db.QueryRow(ctx, `WITH up AS (
-		INSERT INTO commerce.customer_proj AS p (customer_id, status, phone_verified, full_name, email, phone, version, applied_at)
+		INSERT INTO customer_proj AS p (customer_id, status, phone_verified, full_name, email, phone, version, applied_at)
 		VALUES ($1, $2, $3, NULLIF($4, ''), NULLIF($5, ''), NULLIF($6, ''), $7, now())
 		ON CONFLICT (customer_id) DO UPDATE SET status = EXCLUDED.status, phone_verified = EXCLUDED.phone_verified,
 			full_name = EXCLUDED.full_name, email = EXCLUDED.email, phone = EXCLUDED.phone, version = EXCLUDED.version,

@@ -65,7 +65,7 @@ func ApplyEventState(ctx context.Context, pool *pgxpool.Pool, st *eventsv1.Event
 		if _, err := tx.Exec(ctx, `SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $1, true)`, LockTimeout); err != nil {
 			return err
 		}
-		err := tx.QueryRow(ctx, `INSERT INTO commerce.sale_event AS se (id, status, sale_stopped, cancelled, title, slug,
+		err := tx.QueryRow(ctx, `INSERT INTO sale_event AS se (id, status, sale_stopped, cancelled, title, slug,
             hold_ttl_seconds, max_per_customer_per_show, version)
           VALUES ($1, $2, $3, $2 = 'CANCELLED', $4, $5, $6, $7, $8)
           ON CONFLICT (id) DO UPDATE SET
@@ -79,7 +79,7 @@ func ApplyEventState(ctx context.Context, pool *pgxpool.Pool, st *eventsv1.Event
 			st.GetHoldTtlSeconds(), st.GetMaxPerCustomerPerShow(), st.GetVersion()).Scan(&res.Version)
 		if errors.Is(err, pgx.ErrNoRows) { // same or older version: the conflict's WHERE kept the row
 			res.AlreadyApplied = true
-			return tx.QueryRow(ctx, `SELECT version FROM commerce.sale_event WHERE id = $1`, st.GetEventId()).Scan(&res.Version)
+			return tx.QueryRow(ctx, `SELECT version FROM sale_event WHERE id = $1`, st.GetEventId()).Scan(&res.Version)
 		}
 		if err != nil {
 			return err
@@ -97,17 +97,17 @@ func ApplyEventState(ctx context.Context, pool *pgxpool.Pool, st *eventsv1.Event
 				v := sh.GetMaxPerCustomer()
 				maxPer = &v
 			}
-			if _, err := tx.Exec(ctx, `INSERT INTO commerce.sale_show AS ss (id, event_id, status, starts_at, venue_name, venue_address,
-                max_per_customer, seatmap_view_box, venue_id)
-              VALUES ($1, $2, $3, $4, $5, nullif($6, ''), $7, $8, nullif($9, '')::uuid)
+			if _, err := tx.Exec(ctx, `INSERT INTO sale_show AS ss (id, event_id, status, starts_at, venue_name, venue_address,
+                max_per_customer, seatmap_view_box, venue_id, name)
+              VALUES ($1, $2, $3, $4, $5, nullif($6, ''), $7, $8, nullif($9, '')::uuid, nullif($10, ''))
               ON CONFLICT (id) DO UPDATE SET event_id = EXCLUDED.event_id,
                 status = CASE WHEN ss.status = 'CANCELLED' THEN 'CANCELLED' WHEN ss.status IS NULL THEN EXCLUDED.status
                               WHEN EXCLUDED.status = 'CANCELLED' THEN ss.status ELSE EXCLUDED.status END,
                 starts_at = EXCLUDED.starts_at, venue_name = EXCLUDED.venue_name, venue_address = EXCLUDED.venue_address,
                 max_per_customer = EXCLUDED.max_per_customer, seatmap_view_box = EXCLUDED.seatmap_view_box,
-                venue_id = coalesce(EXCLUDED.venue_id, ss.venue_id)`,
+                venue_id = coalesce(EXCLUDED.venue_id, ss.venue_id), name = EXCLUDED.name`,
 				sh.GetShowId(), st.GetEventId(), sh.GetStatus(), sh.GetStartsAt().AsTime(), sh.GetVenueName(), sh.GetVenueAddress(),
-				maxPer, box, sh.GetVenueId()); err != nil {
+				maxPer, box, sh.GetVenueId(), sh.GetName()); err != nil {
 				return err
 			}
 		}

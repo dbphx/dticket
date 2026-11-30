@@ -88,21 +88,30 @@ func main() {
 	}
 }
 
-// backfillEventState runs catalog.BackfillEventState on the legacy tables (search_path public: catalog's
-// event / show and the outbox the api's relay drains), applying each snapshot to commerce's projection.
+// backfillEventState runs catalog.BackfillEventState on catalog's tables (search_path catalog: catalog's event /
+// show / ticket_type and the outbox cmd/catalog relays), applying each snapshot to commerce's projection (a
+// second pool with search_path commerce). Both as the owner (the migration DSN).
 func backfillEventState(ctx context.Context, url string) (int, error) {
-	cfg, err := pgxpool.ParseConfig(url)
+	pool := func(sp string) (*pgxpool.Pool, error) {
+		cfg, err := pgxpool.ParseConfig(url)
+		if err != nil {
+			return nil, err
+		}
+		cfg.ConnConfig.RuntimeParams["search_path"] = sp
+		return pgxpool.NewWithConfig(ctx, cfg)
+	}
+	cpool, err := pool("catalog")
 	if err != nil {
 		return 0, err
 	}
-	cfg.ConnConfig.RuntimeParams["search_path"] = "public"
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	defer cpool.Close()
+	mpool, err := pool("commerce")
 	if err != nil {
 		return 0, err
 	}
-	defer pool.Close()
-	return catalog.BackfillEventState(ctx, pool, 0, func(ctx context.Context, st *eventsv1.EventState) error {
-		_, err := saleproj.ApplyEventState(ctx, pool, st)
+	defer mpool.Close()
+	return catalog.BackfillEventState(ctx, cpool, 0, func(ctx context.Context, st *eventsv1.EventState) error {
+		_, err := saleproj.ApplyEventState(ctx, mpool, st)
 		return err
 	}, slog.Default())
 }

@@ -35,11 +35,15 @@ func setupSource(t *testing.T, src AvailabilitySource) (h http.Handler, pool *pg
 	ctx := context.Background()
 	url := testkit.StartPG(t)
 	require.NoError(t, migrations.Seed(ctx, url))
-	pool, err := pgxpool.New(ctx, url)
+	// catalog's code on catalog's search_path; commerce's (the projection, the publisher) on StartPG's
+	pool, err := pgxpool.New(ctx, testkit.CatalogURL(t, url))
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
+	cpool, err := pgxpool.New(ctx, url)
+	require.NoError(t, err)
+	t.Cleanup(cpool.Close)
 	_, err = BackfillEventState(ctx, pool, 0, func(ctx context.Context, st *eventsv1.EventState) error {
-		_, err := saleproj.ApplyEventState(ctx, pool, st)
+		_, err := saleproj.ApplyEventState(ctx, cpool, st)
 		return err
 	}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
@@ -48,10 +52,10 @@ func setupSource(t *testing.T, src AvailabilitySource) (h http.Handler, pool *pg
 		if !src.Projection() {
 			return
 		}
-		shows, err := availability.ChangedShows(ctx, pool, time.Unix(0, 0))
+		shows, err := availability.ChangedShows(ctx, cpool, time.Unix(0, 0))
 		require.NoError(t, err)
 		asOf++
-		snaps, err := availability.Snapshot(ctx, pool, shows, asOf)
+		snaps, err := availability.Snapshot(ctx, cpool, shows, asOf)
 		require.NoError(t, err)
 		for _, a := range snaps {
 			_, err := ApplyAvailability(ctx, pool, a)
@@ -120,9 +124,9 @@ func testEventDetail(t *testing.T, src AvailabilitySource) {
 	h, pool, publish := setupSource(t, src)
 	ctx := context.Background()
 	// GA availability = capacity - held - sold; a PAUSED type is hidden; VIP sorts after GA
-	_, err := pool.Exec(ctx, `UPDATE ticket_type SET held_count = 100, sold_count = 50 WHERE code = 'GA' AND show_id = '01900000-0000-7000-8000-000000000022'`)
+	_, err := pool.Exec(ctx, `UPDATE commerce.ticket_type SET held_count = 100, sold_count = 50 WHERE code = 'GA' AND show_id = '01900000-0000-7000-8000-000000000022'`)
 	require.NoError(t, err)
-	_, err = pool.Exec(ctx, `UPDATE catalog_ticket_type_def SET status = 'PAUSED' WHERE code = 'VIP' AND show_id = '01900000-0000-7000-8000-000000000023'`)
+	_, err = pool.Exec(ctx, `UPDATE ticket_type SET status = 'PAUSED' WHERE code = 'VIP' AND show_id = '01900000-0000-7000-8000-000000000023'`)
 	require.NoError(t, err)
 	publish()
 
@@ -198,8 +202,8 @@ func TestEventDetailBucketedAvailability(t *testing.T) {
 func testEventDetailBucketedAvailability(t *testing.T, src AvailabilitySource) {
 	h, pool, publish := setupSource(t, src)
 	ctx := context.Background()
-	const ga = `SELECT id FROM ticket_type WHERE code = 'GA' AND show_id = '01900000-0000-7000-8000-000000000022'`
-	_, err := pool.Exec(ctx, `UPDATE ticket_type SET inventory_buckets = 4, capacity = 1000 WHERE id = (`+ga+`)`)
+	const ga = `SELECT id FROM commerce.ticket_type WHERE code = 'GA' AND show_id = '01900000-0000-7000-8000-000000000022'`
+	_, err := pool.Exec(ctx, `UPDATE commerce.ticket_type SET inventory_buckets = 4, capacity = 1000 WHERE id = (`+ga+`)`)
 	require.NoError(t, err)
 	_, err = pool.Exec(ctx, `INSERT INTO ticket_type_bucket (ticket_type_id, bucket_no, capacity, held_count, sold_count)
       SELECT (`+ga+`), g, 250, 25, 12 FROM generate_series(0, 3) g`)
@@ -236,7 +240,7 @@ func TestCoverAndMovedSlug(t *testing.T) {
 	url := testkit.StartPG(t)
 	require.NoError(t, migrations.Seed(ctx, url))
 	require.NoError(t, migrations.Seed(ctx, url), "the seed stays idempotent")
-	pool, err := pgxpool.New(ctx, url)
+	pool, err := pgxpool.New(ctx, testkit.CatalogURL(t, url))
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
 	h := api.NewServer(api.Deps{Pool: pool, Catalog: New(NewRepo(pool).WithMediaBase("http://localhost:8090/"), nil)})

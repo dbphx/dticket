@@ -78,7 +78,7 @@ func (s *Service) tx(ctx context.Context, fn func(pgx.Tx) error) error {
 // event's statement (a write queued behind another admin write waits for its tuple lock first), put back
 // right after. A show commerce has no row for is 404 SHOW_NOT_FOUND.
 func lockSale(ctx context.Context, tx pgx.Tx, showID string) (eventID, eventStatus, showStatus string, err error) {
-	err = tx.QueryRow(ctx, `SELECT event_id::text FROM commerce.sale_show WHERE id = $1`, showID).Scan(&eventID)
+	err = tx.QueryRow(ctx, `SELECT event_id::text FROM sale_show WHERE id = $1`, showID).Scan(&eventID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", "", "", errShowNotFound
 	}
@@ -94,7 +94,7 @@ func lockSale(ctx context.Context, tx pgx.Tx, showID string) (eventID, eventStat
 		return "", "", "", err
 	}
 	var cancelled bool
-	err = tx.QueryRow(ctx, `SELECT coalesce(status, ''), cancelled FROM commerce.sale_event WHERE id = $1 FOR UPDATE`, eventID).
+	err = tx.QueryRow(ctx, `SELECT coalesce(status, ''), cancelled FROM sale_event WHERE id = $1 FOR UPDATE`, eventID).
 		Scan(&eventStatus, &cancelled)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", "", "", errShowNotFound
@@ -108,7 +108,7 @@ func lockSale(ctx context.Context, tx pgx.Tx, showID string) (eventID, eventStat
 	if cancelled {
 		eventStatus = "CANCELLED"
 	}
-	err = tx.QueryRow(ctx, `SELECT coalesce(status, '') FROM commerce.sale_show WHERE id = $1 FOR UPDATE`, showID).Scan(&showStatus)
+	err = tx.QueryRow(ctx, `SELECT coalesce(status, '') FROM sale_show WHERE id = $1 FOR UPDATE`, showID).Scan(&showStatus)
 	return eventID, eventStatus, showStatus, err
 }
 

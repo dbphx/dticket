@@ -1,7 +1,7 @@
 package catalogadmin
 
 // Commerce's inventory behind the backoffice (plan services-split Task 11; INVENTORY_ADMIN). Catalog keeps the
-// definitions (catalog_ticket_type_def: code, name, price, mode, zone, status, sale window, limits) and the
+// definitions (ticket_type: code, name, price, mode, zone, status, sale window, limits) and the
 // venue seat maps; the stock is commerce's: capacity and buckets, held / sold, a show's seats and its seat map
 // snapshot. The backoffice reaches it through InventoryAdmin:
 //

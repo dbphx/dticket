@@ -197,11 +197,11 @@ const analyses = {
     const [showId, ttId, cap, buckets] = (marker('CHECKOUT_EVENT')[0] ?? '').split(' ');
     if (!ttId) throw new Error('no CHECKOUT_EVENT marker in the k6 log');
     const capacity = Number(cap);
-    const [sold, held] = psql(`SELECT coalesce((SELECT sum(sold_count) FROM ticket_type_bucket WHERE ticket_type_id = '${ttId}'), sold_count),
-        coalesce((SELECT sum(held_count) FROM ticket_type_bucket WHERE ticket_type_id = '${ttId}'), held_count)
-      FROM ticket_type WHERE id = '${ttId}'`)[0].map(Number);
-    const paidOrders = one(`SELECT count(*) FROM orders WHERE show_id = '${showId}' AND status = 'PAID'`);
-    const perCustomer = one(`SELECT coalesce(max(n), 0) FROM (SELECT count(*) n FROM orders WHERE show_id = '${showId}'
+    const [sold, held] = psql(`SELECT coalesce((SELECT sum(sold_count) FROM commerce.ticket_type_bucket WHERE ticket_type_id = '${ttId}'), sold_count),
+        coalesce((SELECT sum(held_count) FROM commerce.ticket_type_bucket WHERE ticket_type_id = '${ttId}'), held_count)
+      FROM commerce.ticket_type WHERE id = '${ttId}'`)[0].map(Number);
+    const paidOrders = one(`SELECT count(*) FROM commerce.orders WHERE show_id = '${showId}' AND status = 'PAID'`);
+    const perCustomer = one(`SELECT coalesce(max(n), 0) FROM (SELECT count(*) n FROM commerce.orders WHERE show_id = '${showId}'
       AND status IN ('PENDING_PAYMENT','PAID') GROUP BY customer_id) x`);
     // backend/internal/inventory/invariants.sql, the file the api embeds (all ten checks)
     const violations = Object.fromEntries(loadInvariants().map(({ name, sql }) => [name, psql(sql).length]));
@@ -221,7 +221,7 @@ const analyses = {
       const fallback = promSum(text, 'dticket_customer_proj_fallback_total') ?? 0;
       const fallbackErrors = promSum(text, 'dticket_customer_proj_fallback_errors_total') ?? 0;
       const since = promSum(text, 'process_start_time_seconds');
-      const holds = since === null ? NaN : one(`SELECT count(*) FROM orders WHERE created_at >= to_timestamp(${since})`);
+      const holds = since === null ? NaN : one(`SELECT count(*) FROM commerce.orders WHERE created_at >= to_timestamp(${since})`);
       const ratio = holds > 0 ? fallback / holds : 0;
       result.data.customerProjection = { fallback, fallbackErrors, holds, fallbackPct: ratio * 100 };
       check('customer projection fallback < 0.1 % of holds', holds > 0 && ratio < 0.001, { fallback, holds, fallbackPct: ratio * 100, fallbackErrors });

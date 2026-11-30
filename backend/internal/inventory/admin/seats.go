@@ -122,7 +122,7 @@ func (s *Service) Materialize(ctx context.Context, req *commercev1.MaterializeSe
 				return err
 			}
 		}
-		_, err = tx.Exec(ctx, `UPDATE commerce.sale_show SET seatmap_view_box = $2 WHERE id = $1`, showID, box)
+		_, err = tx.Exec(ctx, `UPDATE sale_show SET seatmap_view_box = $2 WHERE id = $1`, showID, box)
 		return err
 	})
 	return count, err
@@ -241,7 +241,7 @@ func (s *Service) CountCommittedSeatsByVenue(ctx context.Context, venueID string
 		return 0, 0, fail(http.StatusNotFound, "VENUE_NOT_FOUND", "Venue not found.", nil)
 	}
 	err = s.Pool.QueryRow(ctx, `SELECT count(*) FILTER (WHERE ss.status = 'held'), count(*) FILTER (WHERE ss.status = 'sold')
-      FROM show_seat ss JOIN commerce.sale_show s ON s.id = ss.show_id
+      FROM show_seat ss JOIN sale_show s ON s.id = ss.show_id
      WHERE s.venue_id = $1 AND ss.status IN ('held', 'sold')`, venueID).Scan(&held, &sold)
 	return held, sold, err
 }

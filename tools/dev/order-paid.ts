@@ -1,6 +1,6 @@
-// pnpm dev:order-paid <customerId>: what spec 02 writes when an order is paid (an `order.paid` row in the
-// shared `public.outbox` table; qualified, since every service schema has an outbox of its own and the
-// dticket role's search_path changes as tables move). The controller's OrderConsumer (§7.6) picks it up within ~1 s and frees that customer's checkout slot.
+// pnpm dev:order-paid <customerId>: what commerce writes when an order is paid (an `order.paid` row, with its
+// key, in `commerce.outbox` since plan services-split Task 12; qualified, since every service schema has an
+// outbox of its own and the dticket role's search_path keeps public first). The controller's OrderConsumer (§7.6) picks it up within ~1 s and frees that customer's checkout slot.
 import { randomUUID } from 'node:crypto';
 import pg from 'pg';
 
@@ -21,7 +21,7 @@ await client.connect();
 try {
   const id = randomUUID();
   const orderId = randomUUID();
-  await client.query(`INSERT INTO public.outbox (id, aggregate, key, type, payload) VALUES ($1, 'order', $3, 'order.paid', $2)`,
+  await client.query(`INSERT INTO commerce.outbox (id, aggregate, key, type, payload) VALUES ($1, 'order', $3, 'order.paid', $2)`,
     [id, JSON.stringify({ orderId, customerId: customerId.toLowerCase() }), orderId]);
   console.log(JSON.stringify({ outboxId: id, type: 'order.paid', orderId, customerId }));
 } finally {

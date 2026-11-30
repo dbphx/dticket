@@ -28,13 +28,10 @@ var IdentityRoutes = map[string]string{
 	"identity.customer.state": TopicCustomer,
 }
 
-// CommerceCatalogRoutes routes every outbox type the monolith (commerce + catalog) writes; it keeps
-// identity.customer.state so that rows an api wrote to public.outbox before identity moved to its own
-// schema (Task 8) still drain. "" = dropped:
-// marked published with topic NULL, never sent (hold / sold bookkeeping, and catalog.show.rescheduled,
-// which the topic table does not carry). A type missing here is not published and stays pending (and
-// counted in dticket_outbox_pending), so a new event type cannot be lost by forgetting its route.
-var CommerceCatalogRoutes = map[string]string{
+// CommerceRoutes routes the outbox of the commerce schema (cmd/commerce). "" = dropped: marked published with
+// topic NULL, never sent (hold / sold bookkeeping). A type missing here is not published and stays pending
+// (and counted in dticket_outbox_pending), so a new event type cannot be lost by forgetting its route.
+var CommerceRoutes = map[string]string{
 	"order.created":               TopicOrder,
 	"order.paid":                  TopicOrder,
 	"order.cancelled":             TopicOrder,
@@ -49,21 +46,35 @@ var CommerceCatalogRoutes = map[string]string{
 	"payment.attempt_failed":  TopicPayment,
 	"payment.incident_opened": TopicPayment,
 
-	"catalog.event.cancelled":    TopicCatalogEvent,
-	"catalog.show.cancelled":     TopicCatalogEvent,
-	"catalog.event.sale_stopped": TopicCatalogEvent,
-	"catalog.event.sale_resumed": TopicCatalogEvent,
-	"catalog.show.rescheduled":   "",
-	"catalog.event.state":        TopicEventState,
-
-	"identity.customer.state": TopicCustomer,
-
 	"inventory.hold.created":    "",
 	"inventory.hold.released":   "",
 	"inventory.hold.converted":  "",
 	"inventory.sold.reacquired": "",
 	"inventory.sold.released":   "",
 }
+
+// CatalogRoutes routes the outbox of the catalog schema (cmd/catalog); catalog.show.rescheduled is dropped
+// (the topic table does not carry it).
+var CatalogRoutes = map[string]string{
+	"catalog.event.cancelled":    TopicCatalogEvent,
+	"catalog.show.cancelled":     TopicCatalogEvent,
+	"catalog.event.sale_stopped": TopicCatalogEvent,
+	"catalog.event.sale_resumed": TopicCatalogEvent,
+	"catalog.show.rescheduled":   "",
+	"catalog.event.state":        TopicEventState,
+}
+
+// CommerceCatalogRoutes routes every type the legacy public.outbox ever held (the monolith's commerce and
+// catalog, and identity.customer.state from before Task 8): a relay of public.outbox drains old rows with it.
+var CommerceCatalogRoutes = func() map[string]string {
+	m := map[string]string{"identity.customer.state": TopicCustomer}
+	for _, r := range []map[string]string{CommerceRoutes, CatalogRoutes} {
+		for k, v := range r {
+			m[k] = v
+		}
+	}
+	return m
+}()
 
 // Schemas maps an event type to the proto message of its payload (the dt-schema header).
 var Schemas = func() map[string]string {

@@ -66,6 +66,12 @@ func (f *fixture) seedShow(t *testing.T, types int) (eventID, showID string, tts
       VALUES ($1, 'Đêm nhạc', $2, 'BTC', 'ON_SALE') RETURNING id::text`, fmt.Sprintf("risk-%d", seq.Add(1)), cat).Scan(&eventID))
 	require.NoError(t, f.pool.QueryRow(bg, `INSERT INTO show (event_id, venue_id, starts_at, ends_at)
       VALUES ($1, $2, now() + interval '30 days', now() + interval '30 days 3 hours') RETURNING id::text`, eventID, venue).Scan(&showID))
+	// commerce's projection of the show (risk flags only shows commerce knows)
+	_, err := f.pool.Exec(bg, `INSERT INTO sale_event (id, status, version) VALUES ($1, 'ON_SALE', 1)`, eventID)
+	require.NoError(t, err)
+	_, err = f.pool.Exec(bg, `INSERT INTO sale_show (id, event_id, status, starts_at) VALUES ($1, $2, 'SCHEDULED', now() + interval '30 days')`,
+		showID, eventID)
+	require.NoError(t, err)
 	for i := 1; i <= types; i++ {
 		var id string
 		require.NoError(t, f.pool.QueryRow(bg, `INSERT INTO ticket_type (show_id, seq_no, code, name, price, mode, capacity,

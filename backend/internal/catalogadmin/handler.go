@@ -533,7 +533,7 @@ func (m *Module) publish(ctx context.Context, r *http.Request, staff string, b *
 		var cover bool
 		if err := t.QueryRow(ctx, `SELECT
            (SELECT count(*) FROM show WHERE event_id = $1 AND status = 'SCHEDULED'),
-           (SELECT count(*) FROM catalog_ticket_type_def tt JOIN show s ON s.id = tt.show_id
+           (SELECT count(*) FROM ticket_type tt JOIN show s ON s.id = tt.show_id
              WHERE s.event_id = $1 AND s.status = 'SCHEDULED' AND tt.status = 'ACTIVE'),
            (SELECT sale_opens_at FROM event WHERE id = $1),
            EXISTS (SELECT 1 FROM event e JOIN media_asset m ON m.id = e.cover_media_id
@@ -716,7 +716,7 @@ func (m *Module) show(ctx context.Context, db pgxQ, id string) (ShowView, error)
 	if err != nil {
 		return s, err
 	}
-	rows, err := db.Query(ctx, `SELECT `+ttCols+` FROM catalog_ticket_type_def WHERE show_id = $1 ORDER BY sort_order, seq_no`, id)
+	rows, err := db.Query(ctx, `SELECT `+ttCols+` FROM ticket_type WHERE show_id = $1 ORDER BY sort_order, seq_no`, id)
 	if err != nil {
 		return s, err
 	}
@@ -1014,7 +1014,7 @@ func (r *Repo) showState(ctx context.Context, showID string) (eventID, eventStat
 // ttState reads a ticket type definition's show, event, mode and event status without a lock.
 func (r *Repo) ttState(ctx context.Context, id string) (showID, eventID, mode, eventStatus string, err error) {
 	err = r.pool.QueryRow(ctx, `SELECT d.show_id::text, s.event_id::text, d.mode::text, e.status::text
-      FROM catalog_ticket_type_def d JOIN show s ON s.id = d.show_id JOIN event e ON e.id = s.event_id WHERE d.id = $1`, id).
+      FROM ticket_type d JOIN show s ON s.id = d.show_id JOIN event e ON e.id = s.event_id WHERE d.id = $1`, id).
 		Scan(&showID, &eventID, &mode, &eventStatus)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", "", "", "", errTTNotFound
@@ -1059,7 +1059,7 @@ func (m *Module) createTT(ctx context.Context, r *http.Request, staff string, b 
 			return err
 		}
 		id := uuid.Must(uuid.NewV7()).String()
-		_, err = t.Exec(ctx, `INSERT INTO catalog_ticket_type_def (id, show_id, seq_no, code, name, description, price, mode, initial_capacity,
+		_, err = t.Exec(ctx, `INSERT INTO ticket_type (id, show_id, seq_no, code, name, description, price, mode, initial_capacity,
              min_per_order, max_per_order, sale_starts_at, sale_ends_at, status, sort_order, zone_code)
            VALUES ($1,$2,$3,$4,$5,coalesce($6,''),$7,coalesce($15,'GA')::inventory_mode,$8,coalesce($9,1),coalesce($10,10),$11,$12,
                    coalesce($13,'ACTIVE'),$14,$16)`,
@@ -1080,7 +1080,7 @@ func (m *Module) createTT(ctx context.Context, r *http.Request, staff string, b 
 		if err := emitState(ctx, t, eventID); err != nil {
 			return err
 		}
-		out, err = scanTT(t.QueryRow(ctx, `SELECT `+ttCols+` FROM catalog_ticket_type_def WHERE id = $1`, id))
+		out, err = scanTT(t.QueryRow(ctx, `SELECT `+ttCols+` FROM ticket_type WHERE id = $1`, id))
 		return err
 	})
 	return 201, out, err
@@ -1090,7 +1090,7 @@ func (m *Module) createTT(ctx context.Context, r *http.Request, staff string, b 
 // locked by commerce's own commands).
 func lockTT(ctx context.Context, t pgx.Tx, id string) (eventID, evStatus string, err error) {
 	var showID string
-	err = t.QueryRow(ctx, `SELECT show_id::text FROM catalog_ticket_type_def WHERE id = $1`, id).Scan(&showID)
+	err = t.QueryRow(ctx, `SELECT show_id::text FROM ticket_type WHERE id = $1`, id).Scan(&showID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", "", errTTNotFound
 	}
@@ -1100,7 +1100,7 @@ func lockTT(ctx context.Context, t pgx.Tx, id string) (eventID, evStatus string,
 	if eventID, evStatus, _, err = lockShow(ctx, t, showID); err != nil {
 		return "", "", err
 	}
-	_, err = t.Exec(ctx, `SELECT 1 FROM catalog_ticket_type_def WHERE id = $1 FOR UPDATE`, id)
+	_, err = t.Exec(ctx, `SELECT 1 FROM ticket_type WHERE id = $1 FOR UPDATE`, id)
 	return eventID, evStatus, err
 }
 
@@ -1186,7 +1186,7 @@ func (m *Module) patchTT(ctx context.Context, r *http.Request, staff string, b *
 		if err := editableEvent(evStatus); err != nil {
 			return err
 		}
-		before, err := snapshot(ctx, t, "catalog_ticket_type_def", id)
+		before, err := snapshot(ctx, t, "ticket_type", id)
 		if err != nil {
 			return err
 		}
@@ -1211,7 +1211,7 @@ func (m *Module) patchTT(ctx context.Context, r *http.Request, staff string, b *
 		add("capacity", "initial_capacity", f.capacity)
 		add("inventoryBuckets", "inventory_buckets", f.buckets)
 		if len(sets) > 0 {
-			if _, err := t.Exec(ctx, `UPDATE catalog_ticket_type_def SET `+strings.Join(sets, ", ")+`, updated_at = now() WHERE id = $1`, args...); err != nil {
+			if _, err := t.Exec(ctx, `UPDATE ticket_type SET `+strings.Join(sets, ", ")+`, updated_at = now() WHERE id = $1`, args...); err != nil {
 				if isUniqueOn(err, "catalog_ticket_type_def_show_zone_uq") {
 					return errZoneTaken
 				}
@@ -1219,7 +1219,7 @@ func (m *Module) patchTT(ctx context.Context, r *http.Request, staff string, b *
 			}
 		}
 		if len(sets) > 0 || len(inventory) > 0 {
-			after, err := snapshot(ctx, t, "catalog_ticket_type_def", id)
+			after, err := snapshot(ctx, t, "ticket_type", id)
 			if err != nil {
 				return err
 			}
@@ -1234,7 +1234,7 @@ func (m *Module) patchTT(ctx context.Context, r *http.Request, staff string, b *
 		if err := emitState(ctx, t, eventID); err != nil {
 			return err
 		}
-		out, err = scanTT(t.QueryRow(ctx, `SELECT `+ttCols+` FROM catalog_ticket_type_def WHERE id = $1`, id))
+		out, err = scanTT(t.QueryRow(ctx, `SELECT `+ttCols+` FROM ticket_type WHERE id = $1`, id))
 		return err
 	})
 	return 200, out, err
@@ -1281,7 +1281,7 @@ func (m *Module) deleteTT(ctx context.Context, r *http.Request, staff string, b 
 		if err := inUse(evStatus); err != nil {
 			return err
 		}
-		if _, err := t.Exec(ctx, `DELETE FROM catalog_ticket_type_def WHERE id = $1`, id); err != nil {
+		if _, err := t.Exec(ctx, `DELETE FROM ticket_type WHERE id = $1`, id); err != nil {
 			return err
 		}
 		if err := audit(ctx, t, staff, "CATALOG_TICKET_TYPE_DELETE", id, map[string]any{}); err != nil {

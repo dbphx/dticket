@@ -95,7 +95,7 @@ type EventDetail struct {
 }
 
 const summaryCols = `e.slug, e.title, e.summary, e.organizer_name, e.sale_opens_at, e.first_show_at, e.province_code, e.status::text,
-  (SELECT min(tt.price) FROM show s JOIN catalog_ticket_type_def tt ON tt.show_id = s.id
+  (SELECT min(tt.price) FROM show s JOIN ticket_type tt ON tt.show_id = s.id
     WHERE s.event_id = e.id AND s.status = 'SCHEDULED' AND tt.status = 'ACTIVE'),
   (SELECT m.variants FROM media_asset m WHERE m.id = e.cover_media_id AND m.status = 'READY')`
 
@@ -177,21 +177,22 @@ func (r *Repo) Get(ctx context.Context, slug string) (*EventDetail, error) {
 	if err := srows.Err(); err != nil {
 		return nil, err
 	}
-	// definitions are catalog's (catalog_ticket_type_def); what is left to sell is commerce's: its snapshots in
-	// catalog.availability_proj (AVAILABILITY_SOURCE=projection, at most ~1 s behind), or its counters (tables)
+	// definitions are catalog's (ticket_type); what is left to sell is commerce's: its snapshots in
+	// availability_proj (AVAILABILITY_SOURCE=projection, at most ~1 s behind), or its counters (tables)
 	// (a ticket type no snapshot has carried yet, a new one: its initial capacity, until the first snapshot
 	// lands ~1 s later; the hold itself decides anyway)
 	avail, from := `coalesce((SELECT greatest((ap.ticket_types -> tt.id::text ->> 'available')::int, 0)
-        FROM catalog.availability_proj ap WHERE ap.show_id = tt.show_id), tt.initial_capacity)`, ``
+        FROM availability_proj ap WHERE ap.show_id = tt.show_id), tt.initial_capacity)`, ``
 	if !r.avail.Projection() {
 		avail = `greatest(inv.capacity - inv.held_count - inv.sold_count
-        - coalesce((SELECT sum(b.held_count + b.sold_count) FROM ticket_type_bucket b WHERE b.ticket_type_id = inv.id), 0), 0)::int`
-		from = ` LEFT JOIN ticket_type inv ON inv.id = tt.id`
+        - coalesce((SELECT sum(b.held_count + b.sold_count) FROM commerce.ticket_type_bucket b WHERE b.ticket_type_id = inv.id), 0), 0)::int`
+		// the rollback reads commerce's counters across the schemas (an owner DSN; plan Task 17 removes it)
+		from = ` LEFT JOIN commerce.ticket_type inv ON inv.id = tt.id`
 	}
 	trows, err := r.pool.Query(ctx, `SELECT tt.show_id::text, tt.id::text, tt.mode::text,
       now() >= tt.sale_starts_at AND now() < tt.sale_ends_at AND e.sale_stopped_at IS NULL, tt.code, tt.name, tt.price,
       CASE WHEN tt.mode = 'GA' THEN `+avail+` END, tt.zone_code
-    FROM catalog_ticket_type_def tt JOIN show s ON s.id = tt.show_id JOIN event e ON e.id = s.event_id`+from+`
+    FROM ticket_type tt JOIN show s ON s.id = tt.show_id JOIN event e ON e.id = s.event_id`+from+`
     WHERE s.event_id = $1 AND s.status = 'SCHEDULED' AND tt.status = 'ACTIVE' ORDER BY tt.sort_order, tt.seq_no`, id)
 	if err != nil {
 		return nil, err

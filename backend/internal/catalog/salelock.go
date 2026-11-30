@@ -73,23 +73,25 @@ func (s SaleSource) LockForSale(ctx context.Context, tx pgx.Tx, showID string) (
 }
 
 // catalogTablesLocker locks catalog's event, then show FOR SHARE. An admin cancel / pause locks the same rows
-// FOR UPDATE (internal/catalogadmin: event → show → ticket_type).
+// FOR UPDATE (internal/catalogadmin: event → show → ticket_type). Since the catalog extraction (Task 12) those
+// rows are in schema catalog, read across the schemas on purpose: commerce's role needs
+// ops/grant-catalog-to-commerce.sql (SELECT, and UPDATE (id) for the row lock).
 type catalogTablesLocker struct{}
 
 func (catalogTablesLocker) LockForSale(ctx context.Context, tx pgx.Tx, showID string) (SaleState, error) {
 	var st SaleState
-	err := tx.QueryRow(ctx, `SELECT event_id::text FROM show WHERE id = $1`, showID).Scan(&st.EventID)
+	err := tx.QueryRow(ctx, `SELECT event_id::text FROM catalog.show WHERE id = $1`, showID).Scan(&st.EventID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return st, ErrSalesClosed
 	}
 	if err != nil {
 		return st, err
 	}
-	if err := tx.QueryRow(ctx, `SELECT status::text, sale_stopped_at IS NOT NULL FROM event WHERE id = $1 FOR SHARE`,
+	if err := tx.QueryRow(ctx, `SELECT status::text, sale_stopped_at IS NOT NULL FROM catalog.event WHERE id = $1 FOR SHARE`,
 		st.EventID).Scan(&st.EventStatus, &st.Stopped); err != nil {
 		return st, err
 	}
-	if err := tx.QueryRow(ctx, `SELECT status::text, starts_at <= now() FROM show WHERE id = $1 FOR SHARE`, showID).
+	if err := tx.QueryRow(ctx, `SELECT status::text, starts_at <= now() FROM catalog.show WHERE id = $1 FOR SHARE`, showID).
 		Scan(&st.ShowStatus, &st.Started); err != nil {
 		return st, err
 	}
@@ -99,7 +101,7 @@ func (catalogTablesLocker) LockForSale(ctx context.Context, tx pgx.Tx, showID st
 	return st, nil
 }
 
-// projectionLocker locks commerce.sale_event, then commerce.sale_show FOR SHARE (SaleStateService's commands
+// projectionLocker locks commerce's sale_event, then sale_show FOR SHARE (unqualified: commerce's search_path) (SaleStateService's commands
 // and ApplyEventState lock them FOR UPDATE in the same order). The show's event_id is read without a lock in
 // the event's statement (it never changes); both statements go in one batch (one round trip) and run in
 // order. A placeholder row (version 0, status NULL: a command touched an event or show before its first
@@ -109,9 +111,9 @@ type projectionLocker struct{}
 func (projectionLocker) LockForSale(ctx context.Context, tx pgx.Tx, showID string) (SaleState, error) {
 	var st SaleState
 	b := &pgx.Batch{}
-	b.Queue(`SELECT id::text, coalesce(status, ''), sale_stopped, cancelled FROM commerce.sale_event
-      WHERE id = (SELECT event_id FROM commerce.sale_show WHERE id = $1) FOR SHARE`, showID)
-	b.Queue(`SELECT coalesce(status, ''), coalesce(starts_at <= now(), false) FROM commerce.sale_show WHERE id = $1 FOR SHARE`, showID)
+	b.Queue(`SELECT id::text, coalesce(status, ''), sale_stopped, cancelled FROM sale_event
+      WHERE id = (SELECT event_id FROM sale_show WHERE id = $1) FOR SHARE`, showID)
+	b.Queue(`SELECT coalesce(status, ''), coalesce(starts_at <= now(), false) FROM sale_show WHERE id = $1 FOR SHARE`, showID)
 	br := tx.SendBatch(ctx, b)
 	var cancelled bool
 	err := br.QueryRow().Scan(&st.EventID, &st.EventStatus, &st.Stopped, &cancelled)

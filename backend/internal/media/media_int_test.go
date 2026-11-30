@@ -57,7 +57,7 @@ type harness struct {
 }
 
 func startPG(t *testing.T) *pgxpool.Pool {
-	pool, err := platform.NewPGPool(bg, testkit.StartPG(t), 6, 3*time.Second)
+	pool, err := platform.NewPGPool(bg, testkit.CatalogURL(t, testkit.StartPG(t)), 6, 3*time.Second) // media is catalog's
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
 	return pool

@@ -30,9 +30,10 @@ func (e *env) seedGateEvent(t *testing.T, status string, saleStart time.Time) st
 	require.NoError(t, e.pool.QueryRow(bg, `INSERT INTO show (event_id, venue_id, starts_at, ends_at)
       VALUES ($1, $2, now() + interval '30 days', now() + interval '30 days 3 hours') RETURNING id::text`, ev, venue).Scan(&show))
 	for i, off := range []time.Duration{0, 24 * time.Hour} { // the earliest wins
-		_, err := e.pool.Exec(bg, `INSERT INTO ticket_type (show_id, seq_no, code, name, price, mode, capacity, inventory_buckets,
+		// catalog's definitions: the gate reads the earliest sale start there (catalog.ticket_type, Task 12)
+		_, err := e.pool.Exec(bg, `INSERT INTO catalog.ticket_type (id, show_id, seq_no, code, name, price, mode, initial_capacity, inventory_buckets,
           max_per_order, sale_starts_at, sale_ends_at, status)
-        VALUES ($1, $2::int, 'T'||$2::int::text, 'Vé', 100000, 'GA', 100, 1, 10, $3::timestamptz, $3::timestamptz + interval '10 days', 'ACTIVE')`,
+        VALUES (gen_random_uuid(), $1, $2::int, 'T'||$2::int::text, 'Vé', 100000, 'GA', 100, 1, 10, $3::timestamptz, $3::timestamptz + interval '10 days', 'ACTIVE')`,
 			show, i+1, saleStart.Add(off))
 		require.NoError(t, err)
 	}

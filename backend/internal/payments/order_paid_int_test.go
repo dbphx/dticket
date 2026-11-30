@@ -25,6 +25,10 @@ func TestOrderPaidCarriesSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	_, err = e.pool.Exec(bg, `UPDATE show SET name = 'Suất tối' WHERE id = $1`, s.ShowID)
 	require.NoError(t, err)
+	// the snapshot reads commerce's projection: catalog's next snapshot carries the show's name
+	_, err = e.pool.Exec(bg, `UPDATE event SET state_version = state_version + 1 WHERE id = $1`, s.EventID)
+	require.NoError(t, err)
+	project(t, e.pool, s.EventID)
 	a := e.attempt(t, o)
 	out, err := e.svc.Apply(bg, success(a, SourceIPN))
 	require.NoError(t, err)
@@ -66,7 +70,9 @@ func TestOrderPaidCarriesSnapshot(t *testing.T) {
 	require.True(t, startsAt.Equal(sn.ShowStartsAt.AsTime()), "%v vs %v", startsAt, sn.ShowStartsAt.AsTime())
 	require.True(t, paidAt.Equal(sn.PaidAt.AsTime()))
 	require.Equal(t, venue, sn.VenueName)
-	require.Equal(t, "TP. Hồ Chí Minh", sn.VenueAddress, "province 79")
+	// the display comes from commerce's sale projection since Task 12; catalog's snapshot carries no street
+	// address (venue has none), so the address is empty (it was the province name, read from catalog's venue)
+	require.Empty(t, sn.VenueAddress)
 	require.Equal(t, total, sn.Total)
 
 	type item struct {

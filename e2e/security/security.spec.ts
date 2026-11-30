@@ -751,7 +751,7 @@ test('SEC-15a a production build of the waiting page ignores #token= (and strips
   expect(new URL(prod.url).searchParams.get('next')).toMatch(/^\/waiting\?return=/);
 });
 
-test('SEC-15b identity (and the api in the inprocess rollback) refuses to boot with dev settings under APP_ENV=production; the queue refuses mock adapters in production', async () => {
+test('SEC-15b identity (and commerce in the inprocess rollback) refuses to boot with dev settings under APP_ENV=production; the queue refuses mock adapters in production', async () => {
   test.setTimeout(180_000);
   const prodBase = { APP_ENV: 'production', OTP_PEPPER: 'x'.repeat(43), IDENTITY_PRIVATE_JWK: '{"kty":"OKP"}' };
   const api: [string, Record<string, string>, RegExp][] = [
@@ -766,7 +766,7 @@ test('SEC-15b identity (and the api in the inprocess rollback) refuses to boot w
   ];
   // identity's settings are checked by the identity service, and by the api only when it runs identity
   // (IDENTITY_MODE=inprocess, the rollback); the api in remote mode mounts no identity route
-  for (const [image, extra] of [['dticket-identity:local', {}], ['dticket-api:local', { IDENTITY_MODE: 'inprocess' }]] as const) {
+  for (const [image, extra] of [['dticket-identity:local', {}], ['dticket-commerce:local', { IDENTITY_MODE: 'inprocess' }]] as const) {
     for (const [what, env, msg] of api) {
       const r = await runImage(image, { ...env, ...extra });
       expect(r.code, `${image} ${what}: ${r.out}`).not.toBe(0);

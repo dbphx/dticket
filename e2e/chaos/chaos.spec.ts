@@ -186,7 +186,7 @@ test('CH-07 leader controller SIGKILLed: the standby takes over within 5 s, serv
 test('CH-08 rolling restart of every queue and api container, one at a time', async ({ page }) => {
   const c = await Chaos.open('CH-08');
   await c.fill(page);
-  const order = [...await containers('queue-http'), ...await containers('queue-controller'), ...await containers('api')];
+  const order = [...await containers('queue-http'), ...await containers('queue-controller'), ...await containers('commerce')];
   for (const x of order) {
     c.mark(`restart ${x.name}`);
     await docker(['restart', '-t', '10', x.id], { timeoutMs: 60_000 });
@@ -204,15 +204,15 @@ test('CH-09 api (checkout) stopped: the brake stops serving from advancing; rest
   const c = await Chaos.open('CH-09');
   await c.fill(page);
   c.mark('api stop');
-  await compose(['stop', 'api']);
+  await compose(['stop', 'commerce']);
   await sleep(20_000); // the brake is evaluated every 5 s
   const a = (await c.live()).serving!;
   await sleep(15_000);
   const b = await c.live();
   c.mark(`api down: serving ${a} → ${b.serving}, brakeFactor ${b.brakeFactor}`);
   expect(b.serving, 'serving frozen while checkout is down').toBe(a);
-  await compose(['start', 'api']);
-  await waitHealthy((await containers('api'))[0]!);
+  await compose(['start', 'commerce']);
+  await waitHealthy((await containers('commerce'))[0]!);
   await c.finish();
 });
 
@@ -230,7 +230,7 @@ test('CH-09b api stopped, health fed by the test as the metrics pipeline: brake 
   })();
   try {
     c.mark('api stop');
-    await compose(['stop', 'api']);
+    await compose(['stop', 'commerce']);
     await expect.poll(async () => (await c.live()).brakeFactor, { timeout: 45_000, intervals: [1_000] }).toBe(0);
     const a = (await c.live()).serving!;
     await sleep(15_000);
@@ -239,8 +239,8 @@ test('CH-09b api stopped, health fed by the test as the metrics pipeline: brake 
     expect(b.serving, 'serving frozen while the brake is 0').toBe(a);
     await c.expectBuyerSeq();
     c.mark('api start');
-    await compose(['start', 'api']);
-    await waitHealthy((await containers('api'))[0]!);
+    await compose(['start', 'commerce']);
+    await waitHealthy((await containers('commerce'))[0]!);
     // §6.4: 60 s of api5xx < 1 % → 0.2, then +0.1 every 30 s
     await expect.poll(async () => (await c.live()).brakeFactor, { timeout: 3 * MIN, intervals: [2_000] }).toBeGreaterThan(0);
     c.mark(`brake released: ${(await c.live()).brakeFactor}`);

@@ -180,12 +180,14 @@ func (s *Service) Record(ctx context.Context, customerID, showID string, orderID
 			tag, err := tx.Exec(ctx, `INSERT INTO risk_flag (customer_id, show_id, order_id, rule, score, details)
               SELECT $1, $2, $3, $4, $5, $6
                WHERE NOT EXISTS (SELECT 1 FROM risk_flag WHERE customer_id = $1 AND show_id = $2 AND status = 'OPEN'
-                                   AND created_at > now() - $7::interval AND rule = $4)`,
+                                   AND created_at > now() - $7::interval AND rule = $4)
+                 -- an unknown show is skipped (no FK to catalog's show since Task 12: commerce's projection of it)
+                 AND EXISTS (SELECT 1 FROM sale_show WHERE id = $2::uuid)`,
 				customerID, showID, orderID, string(h.Rule), h.Score, details, fmt.Sprintf("%d seconds", int(ScoreWindow.Seconds())))
 			written = err == nil && tag.RowsAffected() == 1
 			return err
 		})
-		if pgerr.Code(err) == "23503" { // an unknown show / customer (e.g. a bogus showId with a failed token)
+		if pgerr.Code(err) == "23503" { // an unknown order (e.g. a bogus orderId); an unknown show writes nothing
 			continue
 		}
 		if err != nil {
@@ -489,7 +491,7 @@ func (s *Service) List(ctx context.Context, showID, status string) ([]FlagView, 
 	if len(conds) > 0 {
 		where = "WHERE " + strings.Join(conds, " AND ")
 	}
-	rows, err := s.pool.Query(ctx, `SELECT `+flagCols+` FROM risk_flag f LEFT JOIN commerce.customer_proj c ON c.customer_id = f.customer_id `+where+
+	rows, err := s.pool.Query(ctx, `SELECT `+flagCols+` FROM risk_flag f LEFT JOIN customer_proj c ON c.customer_id = f.customer_id `+where+
 		fmt.Sprintf(` ORDER BY f.created_at DESC, f.id LIMIT %d`, MaxList), args...)
 	if err != nil {
 		return nil, err
@@ -507,7 +509,7 @@ func (s *Service) List(ctx context.Context, showID, status string) ([]FlagView, 
 }
 
 func (s *Service) get(ctx context.Context, q wrpg.Querier, id string) (FlagView, error) {
-	v, err := s.scanFlag(q.QueryRow(ctx, `SELECT `+flagCols+` FROM risk_flag f LEFT JOIN commerce.customer_proj c ON c.customer_id = f.customer_id WHERE f.id = $1`, id))
+	v, err := s.scanFlag(q.QueryRow(ctx, `SELECT `+flagCols+` FROM risk_flag f LEFT JOIN customer_proj c ON c.customer_id = f.customer_id WHERE f.id = $1`, id))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return v, ErrNotFound
 	}

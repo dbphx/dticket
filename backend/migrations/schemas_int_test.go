@@ -41,10 +41,13 @@ var transitional = []transitionalGrant{
 	{"svc_waitingroom", "commerce.ticket_type", "SELECT", 13},
 	{"svc_waitingroom", "commerce.ticket_type_bucket", "SELECT", 13},
 	{"svc_waitingroom", "commerce.show_seat", "SELECT", 13},
-	// guard fallbacks (#24)
-	{"svc_commerce", "waitingroom.waiting_room_session", "SELECT", 14},
-	{"svc_commerce", "waitingroom.waiting_room_revocation", "SELECT", 14},
-	{"svc_commerce", "waitingroom.waiting_room_admission", "SELECT", 14},
+	// guard fallbacks (#24): the waiting room's tables stay in public until Task 14 moves them (and revokes these)
+	{"svc_commerce", "public.waiting_room_session", "SELECT", 14},
+	{"svc_commerce", "public.waiting_room_revocation", "SELECT", 14},
+	{"svc_commerce", "public.waiting_room_admission", "SELECT", 14},
+	// an event / show cancel ends the event's waiting-room session in catalog's transaction (catalogadmin endGate)
+	{"svc_catalog", "public.waiting_room_session", "SELECT", 14},
+	{"svc_catalog", "public.waiting_room_session", "UPDATE", 14},
 	// block / unblock (#14): revoked in Task 8 (the queue calls identity's CustomerAdminService), so no
 	// entry: the test proves svc_waitingroom holds nothing on identity.customer / identity.session
 }
@@ -185,6 +188,10 @@ func TestUpAllFreshAndRepeat(t *testing.T) {
 		if s == "identity" { // identity/00002: one state event per existing customer (the customer_proj backfill)
 			continue
 		}
+		if s == "commerce" { // commerce/00002: the unpublished public row moved (below)
+			require.Equal(t, 1, n)
+			continue
+		}
 		require.Zero(t, n, "%s.outbox starts empty", s)
 		require.Contains(t, first, "role svc_"+s+" login=false", "NOLOGIN group")
 	}
@@ -201,7 +208,9 @@ func TestUpAllFreshAndRepeat(t *testing.T) {
 	require.Contains(t, first, "goose identity 2")
 	var legacy int
 	require.NoError(t, conn.QueryRow(ctx, `SELECT count(*) FROM public.outbox WHERE key = 'o-1'`).Scan(&legacy))
-	require.Equal(t, 1, legacy, "no data moved")
+	require.Zero(t, legacy, "the unpublished order.paid moved to commerce.outbox (commerce/00002)")
+	require.NoError(t, conn.QueryRow(ctx, `SELECT count(*) FROM commerce.outbox WHERE key = 'o-1' AND published_at IS NULL`).Scan(&legacy))
+	require.Equal(t, 1, legacy)
 
 	// a session without search_path gets the role default; the URL's (the apps') wins over it
 	plain, err := pgx.Connect(ctx, withoutSearchPath(t, u))
@@ -237,6 +246,10 @@ func TestServiceRolesIsolated(t *testing.T) {
 		require.True(t, roles[g.role], "allow-list role %s", g.role)
 		require.NotEqual(t, strings.TrimPrefix(g.role, "svc_"), strings.Split(g.table, ".")[0], "allow-list names a foreign table")
 		require.Contains(t, []string{"SELECT", "INSERT", "UPDATE", "DELETE"}, g.priv)
+		// each transitional grant is in place until the task that revokes it (that task deletes its row here)
+		var has bool
+		require.NoError(t, conn.QueryRow(ctx, `SELECT has_table_privilege($1, $2, $3)`, g.role, g.table, g.priv).Scan(&has))
+		require.True(t, has, "transitional %s %s on %s", g.role, g.priv, g.table)
 	}
 
 	in := "('public','" + strings.Join(schemaNames(), "','") + "')"
@@ -257,9 +270,15 @@ func TestServiceRolesIsolated(t *testing.T) {
 	initSet := []string{"audit_log", "goose_db_version", "inbox", "job", "outbox", "periodic_lease"}
 	// tables of an extracted service, beside its init set (moved from public or new)
 	extracted := map[string][]string{"ticketing": {"order_snapshot", "order_state", "ticket"}, "notification": {"email_message"},
-		"commerce": {"customer_proj", "sale_event", "sale_show"}, // new in 00021 (customer projection), 00023 (sale state)
-		"catalog":  {"availability_proj"},                        // new in 00025 (catalog.availability)
-		"identity": {"customer", "otp_challenge", "session"}}     // moved from public in 00022
+		// new in 00021 (customer projection), 00023 (sale state); moved from public in 00026
+		"commerce": {"customer_proj", "sale_event", "sale_show", "ticket_type", "ticket_type_bucket", "show_seat", "show_section",
+			"hold", "hold_line", "customer_show_quota", "orders", "order_item", "order_status_history", "payment_attempt",
+			"payment_callback_log", "payment_incident", "payment_method_config", "refund_batch", "refund", "refund_item",
+			"idempotency_key", "risk_checkout_event", "risk_flag"},
+		// new in 00025 (catalog.availability); moved from public in 00026 (ticket_type was catalog_ticket_type_def)
+		"catalog": {"availability_proj", "category", "venue", "venue_section", "seat", "media_asset", "event",
+			"event_slug_history", "show", "ticket_type"},
+		"identity": {"customer", "otp_challenge", "session"}} // moved from public in 00022
 	nExtracted := 0
 	for _, x := range extracted {
 		nExtracted += len(x)
@@ -356,8 +375,20 @@ func TestServiceRolesIsolated(t *testing.T) {
 	var n int
 	require.NoError(t, conn.QueryRow(ctx, `SELECT count(*) FROM commerce.outbox`).Scan(&n))
 	require.Equal(t, 1, n)
-	_, err = svc.Exec(ctx, `SELECT 1 FROM public.orders LIMIT 0`)
-	require.Equal(t, "42501", pgCode(err), "legacy tables are not commerce's yet")
+	_, err = svc.Exec(ctx, `SELECT 1 FROM orders LIMIT 0`)
+	require.NoError(t, err, "commerce's moved tables resolve unqualified")
+	_, err = svc.Exec(ctx, `SELECT 1 FROM catalog.event LIMIT 0`)
+	require.Equal(t, "42501", pgCode(err), "catalog's tables are not commerce's")
+	_, err = svc.Exec(ctx, `SELECT 1 FROM public.audit_log LIMIT 0`)
+	require.Equal(t, "42501", pgCode(err), "nor the legacy ones")
+	cat, err := pgx.Connect(ctx, testkit.ServiceURL(t, base, "catalog"))
+	require.NoError(t, err)
+	defer cat.Close(ctx)
+	var def string
+	require.NoError(t, cat.QueryRow(ctx, `SELECT to_regclass('ticket_type')::text`).Scan(&def))
+	require.Equal(t, "ticket_type", def, "catalog's unqualified ticket_type is its definition table")
+	_, err = cat.Exec(ctx, `SELECT 1 FROM commerce.ticket_type LIMIT 0`)
+	require.Equal(t, "42501", pgCode(err), "commerce's inventory is not catalog's")
 	_, err = svc.Exec(ctx, `INSERT INTO goose_db_version (version_id, is_applied) VALUES (99, true)`)
 	require.Equal(t, "42501", pgCode(err), "no writes to the migration bookkeeping")
 }
@@ -400,7 +431,7 @@ func TestSchemaLocalSequences(t *testing.T) {
 // (migrations.DownService, cmd/migrate -down-service).
 func TestSchemasDown(t *testing.T) {
 	ctx := context.Background()
-	u := testkit.StartPG(t)
+	u := testkit.LegacyURL(t, testkit.StartPG(t)) // goose's goose_db_version: the legacy chain's, public
 	conn, err := pgx.Connect(ctx, u)
 	require.NoError(t, err)
 	defer conn.Close(ctx)
@@ -411,7 +442,13 @@ func TestSchemasDown(t *testing.T) {
 	p, err := goose.NewProvider(goose.DialectPostgres, db, migrations.FS)
 	require.NoError(t, err)
 
-	// a schema chain past 00001_init is rolled back first (00020 and 00018 Down refuse otherwise, naming it)
+	// a schema chain past 00001_init is rolled back first (00026, 00020 and 00018 Down refuse otherwise, naming it)
+	_, err = p.DownTo(ctx, 17)
+	require.ErrorContains(t, err, "-down-service=commerce")
+	require.NoError(t, migrations.DownService(ctx, u, "commerce"))
+	_, err = p.DownTo(ctx, 17)
+	require.ErrorContains(t, err, "-down-service=catalog")
+	require.NoError(t, migrations.DownService(ctx, u, "catalog"))
 	_, err = p.DownTo(ctx, 17)
 	require.ErrorContains(t, err, "-down-service=notification")
 	require.NoError(t, migrations.DownService(ctx, u, "notification"))
@@ -422,15 +459,15 @@ func TestSchemasDown(t *testing.T) {
 	require.ErrorContains(t, err, "-down-service=ticketing")
 	require.NoError(t, migrations.DownService(ctx, u, "ticketing"))
 
-	_, err = conn.Exec(ctx, `INSERT INTO commerce.outbox (id, aggregate, key, type, payload) VALUES (gen_random_uuid(), 'order', 'o-1', 'order.paid', '{}')`)
+	_, err = conn.Exec(ctx, `INSERT INTO waitingroom.outbox (id, aggregate, key, type, payload) VALUES (gen_random_uuid(), 'order', 'o-1', 'order.paid', '{}')`)
 	require.NoError(t, err)
 	withRow := dbState(t, conn)
 	_, err = p.DownTo(ctx, 17)
-	require.Error(t, err, "a row in commerce.outbox blocks the rollback")
-	require.Contains(t, err.Error(), "commerce.outbox")
+	require.Error(t, err, "a row in waitingroom.outbox blocks the rollback")
+	require.Contains(t, err.Error(), "waitingroom.outbox")
 	require.Equal(t, withRow, dbState(t, conn), "a refused rollback changes nothing")
 
-	_, err = conn.Exec(ctx, `DELETE FROM commerce.outbox`)
+	_, err = conn.Exec(ctx, `DELETE FROM waitingroom.outbox`)
 	require.NoError(t, err)
 	_, err = p.DownTo(ctx, 17)
 	require.NoError(t, err, "an empty install rolls back")

@@ -11,7 +11,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/dticket/backend/internal/mail"
 	"github.com/dticket/backend/internal/orders"
 	"github.com/dticket/backend/internal/tickets"
 )
@@ -58,24 +57,31 @@ type snapshotItem struct {
 	ZoneCode       string       `json:"zoneCode,omitempty"`
 }
 
-// readSnapshot reads the order snapshot of orderID in tx (the order, its show, event and venue, its live
-// items with their ticket type names and zones; catalog tables are still local). In the tx that makes the
-// order PAID, after the total and paid_at are final.
+// readSnapshot reads the order snapshot of orderID in tx: the order, the display of its event and show from
+// commerce's sale projection (sale_event / sale_show: catalog's event-state snapshots; catalog's own tables
+// are another service's since plan services-split Task 12), its live items with their ticket type names and
+// zones (commerce's inventory rows carry catalog's definition columns). In the tx that makes the order PAID,
+// after the total and paid_at are final. venue_address is the projection's (empty: catalog has no street
+// address yet).
 func readSnapshot(ctx context.Context, tx pgx.Tx, orderID string) (*orderSnapshot, error) {
 	s := &orderSnapshot{}
-	var email, showName *string
-	var province string
+	var email, showName, title, venue, address *string
+	var starts *time.Time
 	var total int64
 	if err := tx.QueryRow(ctx, `SELECT o.id::text, o.code, o.customer_id::text, o.event_id::text, o.show_id::text,
-        o.buyer_email, o.paid_at, o.total_amount, e.title, s.name, s.starts_at, v.name, v.province_code
-      FROM orders o JOIN show s ON s.id = o.show_id JOIN event e ON e.id = o.event_id JOIN venue v ON v.id = s.venue_id
+        o.buyer_email, o.paid_at, o.total_amount, e.title, s.name, s.starts_at, s.venue_name, s.venue_address
+      FROM orders o LEFT JOIN sale_show s ON s.id = o.show_id LEFT JOIN sale_event e ON e.id = o.event_id
       WHERE o.id = $1`, orderID).Scan(&s.OrderID, &s.OrderCode, &s.CustomerID, &s.EventID, &s.ShowID, &email,
-		&s.PaidAt, &total, &s.EventTitle, &showName, &s.ShowStartsAt, &s.VenueName, &province); err != nil {
+		&s.PaidAt, &total, &title, &showName, &starts, &venue, &address); err != nil {
 		return nil, fmt.Errorf("order snapshot: %w", err)
 	}
+	if title == nil || starts == nil || venue == nil {
+		// a placeholder row (a command's, before the event's first snapshot): the projection has no display yet
+		return nil, fmt.Errorf("order snapshot: no sale projection of show %s / event %s yet", s.ShowID, s.EventID)
+	}
 	s.BuyerEmail, s.ShowName = deref(email), deref(showName)
+	s.EventTitle, s.ShowStartsAt, s.VenueName, s.VenueAddress = *title, *starts, *venue, deref(address)
 	s.Total = orders.Money(total)
-	s.VenueAddress = mail.ProvinceName(province)
 	s.ShowStartsAt = s.ShowStartsAt.UTC()
 	if s.PaidAt != nil {
 		t := s.PaidAt.UTC()
@@ -117,8 +123,8 @@ func (s *Service) ticketsInProcess(ctx context.Context, tx pgx.Tx, id string, sn
 	if err != nil {
 		return err
 	}
-	// payments' outbox is the legacy one (search_path public): the relay sends it with dt-seq-src "public"
-	return tickets.AcceptInProcess(ctx, tx, b, tickets.Version{Src: "public", Seq: seq}, s.now())
+	// payments' outbox is commerce's (search_path commerce): the relay sends it with dt-seq-src "commerce"
+	return tickets.AcceptInProcess(ctx, tx, b, tickets.Version{Src: "commerce", Seq: seq}, s.now())
 }
 
 // AdoptLegacyTicketJobs hands to ticketing the tickets.issue jobs that are still in the legacy job table (an

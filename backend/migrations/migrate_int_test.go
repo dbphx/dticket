@@ -70,7 +70,7 @@ func TestExpectedColumnsCountMatchesSQL(t *testing.T) {
 func freshDB(t *testing.T, name string) string {
 	t.Helper()
 	ctx := context.Background()
-	base := testkit.StartPG(t)
+	base := testkit.LegacyURL(t, testkit.StartPG(t)) // the legacy chain's goose table is public's
 	conn, err := pgx.Connect(ctx, base)
 	require.NoError(t, err)
 	defer conn.Close(ctx)
@@ -124,7 +124,7 @@ func TestUpAdoptsPrismaMigratedDB(t *testing.T) {
 	url := freshDB(t, "prisma_full")
 	prismaMigrate(t, url, "00001_waiting_room.sql", "00002_admin.sql")
 	require.NoError(t, migrations.Up(context.Background(), url))
-	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25}, gooseVersions(t, url))
+	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26}, gooseVersions(t, url))
 	require.NoError(t, migrations.Up(context.Background(), url), "second Up is a no-op")
 }
 
@@ -132,7 +132,7 @@ func TestUpAdoptsPartialPrismaDB(t *testing.T) {
 	url := freshDB(t, "prisma_partial")
 	prismaMigrate(t, url, "00001_waiting_room.sql")
 	require.NoError(t, migrations.Up(context.Background(), url))
-	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25}, gooseVersions(t, url))
+	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26}, gooseVersions(t, url))
 	conn, err := pgx.Connect(context.Background(), url)
 	require.NoError(t, err)
 	defer conn.Close(context.Background())
@@ -147,8 +147,8 @@ func TestMigrationsCreateIdentityCatalog(t *testing.T) {
 	conn, err := pgx.Connect(ctx, url)
 	require.NoError(t, err)
 	defer conn.Close(ctx)
-	for _, tbl := range []string{"identity.customer", "identity.session", "identity.otp_challenge", "public.category", "public.venue",
-		"public.event", "public.show", "public.ticket_type"} { // identity's tables moved to its schema in 00022
+	for _, tbl := range []string{"identity.customer", "identity.session", "identity.otp_challenge", "catalog.category", "catalog.venue",
+		"catalog.event", "catalog.show", "catalog.ticket_type", "commerce.ticket_type"} { // identity's moved in 00022, catalog's and commerce's in 00026
 		schema, name, _ := strings.Cut(tbl, ".")
 		var n int
 		require.NoError(t, conn.QueryRow(ctx, `SELECT count(*) FROM information_schema.tables WHERE table_schema=$1 AND table_name=$2`, schema, name).Scan(&n))
@@ -269,8 +269,8 @@ func TestStopSaleEmailSchema(t *testing.T) {
 	require.NoError(t, err)
 	defer conn.Close(ctx)
 	cols := func(table string) []string {
-		// ticket lives in ticketing since 00019, email_message in notification since 00020
-		rows, err := conn.Query(ctx, `SELECT column_name FROM information_schema.columns WHERE table_schema IN ('public', 'ticketing', 'notification')
+		// ticket lives in ticketing since 00019, email_message in notification since 00020, event in catalog since 00026
+		rows, err := conn.Query(ctx, `SELECT column_name FROM information_schema.columns WHERE table_schema IN ('catalog', 'ticketing', 'notification')
 		  AND table_name=$1`, table)
 		require.NoError(t, err)
 		got, err := pgx.CollectRows(rows, pgx.RowTo[string])
@@ -296,7 +296,7 @@ func TestEmailOnePerOrder(t *testing.T) {
 	conn, err := pgx.Connect(ctx, url)
 	require.NoError(t, err)
 	defer conn.Close(ctx)
-	_, err = conn.Exec(ctx, `SET search_path = public, notification`)
+	_, err = conn.Exec(ctx, `SET search_path = commerce, catalog, public, notification`)
 	require.NoError(t, err)
 	var cust, ord string
 	require.NoError(t, conn.QueryRow(ctx, `INSERT INTO identity.customer (email) VALUES ('one-per-order@b.vn') RETURNING id`).Scan(&cust))
@@ -322,7 +322,7 @@ func TestEmailOnePerOrderDedupes(t *testing.T) {
 	conn, err := pgx.Connect(ctx, url)
 	require.NoError(t, err)
 	defer conn.Close(ctx)
-	_, err = conn.Exec(ctx, `SET search_path = public, notification`) // email_message is notification's since 00020
+	_, err = conn.Exec(ctx, `SET search_path = commerce, catalog, public, notification`) // email_message is notification's since 00020
 	require.NoError(t, err)
 	var cust string
 	require.NoError(t, conn.QueryRow(ctx, `INSERT INTO identity.customer (email) VALUES ('dup@b.vn') RETURNING id`).Scan(&cust))
@@ -476,13 +476,15 @@ func TestContactEmailSchema(t *testing.T) {
 // the trigger; no NOTIFY trigger; parked columns; NOT NULL without a validation left behind; inbox.
 func TestOutboxRelaySchema(t *testing.T) {
 	ctx := context.Background()
-	url := testkit.StartPG(t)
+	url := testkit.LegacyURL(t, testkit.StartPG(t)) // goose's goose_db_version: the legacy chain's, public
 	db, err := sql.Open("pgx", url)
 	require.NoError(t, err)
 	defer db.Close()
 	p, err := goose.NewProvider(goose.DialectPostgres, db, migrations.FS)
 	require.NoError(t, err)
-	// a schema chain past 00001_init goes first (00020 / 00018 Down refuse otherwise)
+	// a schema chain past 00001_init goes first (00026 / 00020 / 00018 Down refuse otherwise)
+	require.NoError(t, migrations.DownService(ctx, url, "commerce"))
+	require.NoError(t, migrations.DownService(ctx, url, "catalog"))
 	require.NoError(t, migrations.DownService(ctx, url, "notification"))
 	require.NoError(t, migrations.DownService(ctx, url, "ticketing"))
 	require.NoError(t, migrations.DownService(ctx, url, "identity"))
@@ -601,20 +603,15 @@ func TestInventorySplitMigration(t *testing.T) {
 	require.NoError(t, err)
 	defer conn.Close(ctx)
 	var tts, defs, diff int
-	require.NoError(t, conn.QueryRow(ctx, `SELECT (SELECT count(*) FROM public.ticket_type), (SELECT count(*) FROM public.catalog_ticket_type_def),
-	    (SELECT count(*) FROM public.ticket_type t JOIN public.catalog_ticket_type_def d ON d.id = t.id
-	      WHERE (d.show_id, d.code, d.name, d.price, d.mode, d.status, d.initial_capacity, d.sale_starts_at)
-	        IS DISTINCT FROM (t.show_id, t.code, t.name, t.price, t.mode, t.status, t.capacity, t.sale_starts_at))`).Scan(&tts, &defs, &diff))
+	// (the tables are commerce.ticket_type and catalog.ticket_type since 00026; 00025's backfill step names the
+	// public ones, so it is no longer re-run here)
+	require.NoError(t, conn.QueryRow(ctx, `SELECT (SELECT count(*) FROM commerce.ticket_type), (SELECT count(*) FROM catalog.ticket_type),
+	    (SELECT count(*) FROM commerce.ticket_type t JOIN catalog.ticket_type d ON d.id = t.id
+	      WHERE (d.show_id, d.code, d.name, d.price, d.mode::text, d.status, d.initial_capacity, d.sale_starts_at)
+	        IS DISTINCT FROM (t.show_id, t.code, t.name, t.price, t.mode::text, t.status, t.capacity, t.sale_starts_at))`).Scan(&tts, &defs, &diff))
 	require.Positive(t, tts)
 	require.Equal(t, tts, defs, "every ticket type has its definition")
 	require.Zero(t, diff)
-	b, err := migrations.FS.ReadFile("00025_inventory_split.sql")
-	require.NoError(t, err)
-	up, _, _ := strings.Cut(string(b), "-- +goose Down")
-	blocks := strings.Split(up, "-- +goose StatementBegin")
-	backfill, _, _ := strings.Cut(blocks[1], "-- +goose StatementEnd")
-	_, err = conn.Exec(ctx, backfill)
-	require.NoError(t, err, "the backfill is re-runnable")
 	var fk bool
 	require.NoError(t, conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'show_seat_seat_id_fkey')`).Scan(&fk))
 	require.False(t, fk)

@@ -47,11 +47,11 @@ func (s TableSource) IsLocked(ctx context.Context, cid string) (bool, error) {
 type ProjectionSource struct{ Pool *pgxpool.Pool }
 
 func (s ProjectionSource) Locked(ctx context.Context) (map[string]struct{}, error) {
-	return collectIDs(ctx, s.Pool, `SELECT customer_id::text FROM commerce.customer_proj WHERE status = 'locked'`)
+	return collectIDs(ctx, s.Pool, `SELECT customer_id::text FROM customer_proj WHERE status = 'locked'`)
 }
 
 func (s ProjectionSource) IsLocked(ctx context.Context, cid string) (bool, error) {
-	return oneStatus(ctx, s.Pool, `SELECT status = 'locked' FROM commerce.customer_proj WHERE customer_id = $1`, cid)
+	return oneStatus(ctx, s.Pool, `SELECT status = 'locked' FROM customer_proj WHERE customer_id = $1`, cid)
 }
 
 // GRPCPageSize is the page of GRPCSource (the RPC's maximum).

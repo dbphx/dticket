@@ -120,15 +120,15 @@ type PaymentView struct {
 }
 
 // LoadView reads the view of orderID owned by customerID ("" = any owner). ErrNotFound when absent. The event
-// slug comes from src's rows (commerce.sale_event, or catalog's event in the rollback); an event commerce
+// slug comes from src's rows (commerce's sale_event, or catalog.event in the rollback); an event commerce
 // has no slug for yet gives "".
 func LoadView(ctx context.Context, q querier, src catalog.SaleSource, orderID, customerID string) (OrderView, error) {
 	var v OrderView
 	var st string
 	var sub, pay, disc, total int64
-	events := "event"
+	events := "catalog.event" // the rollback: ops/grant-catalog-to-commerce.sql
 	if src.Projection() {
-		events = "commerce.sale_event"
+		events = "sale_event"
 	}
 	err := q.QueryRow(ctx, `SELECT o.id::text, o.status::text, o.show_id::text, coalesce(e.slug, ''), o.subtotal_amount,
         o.payment_fee_amount, o.discount_amount, o.total_amount, o.expires_at, nullif(o.buyer_email, '')

@@ -47,7 +47,8 @@ const OutboxOverlapMs = 30_000
 
 const uuidPattern = `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`
 
-// PgOutboxSource reads the shared outbox table, one set-based query per batch.
+// PgOutboxSource reads commerce's outbox (commerce.outbox since plan services-split Task 12; transitional grant
+// svc_waitingroom SELECT, #25, until Task 13's Kafka consumer), one set-based query per batch.
 //
 // outbox.created_at is DEFAULT now(), i.e. the START of the writing transaction: a row whose transaction
 // commits late carries a created_at older than rows already consumed, so a plain keyset cursor would step
@@ -72,13 +73,13 @@ func NewPgOutboxSource(pool *pgxpool.Pool) *PgOutboxSource {
 }
 
 const pollPaidSQL = `WITH batch AS (
-         SELECT id, created_at, payload->>'customerId' AS cid, payload->>'admissionJti' AS jti FROM outbox
+         SELECT id, created_at, payload->>'customerId' AS cid, payload->>'admissionJti' AS jti FROM commerce.outbox
          WHERE type = $6
            AND ($1::timestamptz IS NULL OR (created_at, id) > ($1::timestamptz, $2::uuid))
            AND created_at < now() - make_interval(secs => $4::double precision / 1000)
          ORDER BY created_at, id LIMIT $3
        ), overlap AS (
-         SELECT id, created_at, payload->>'customerId' AS cid, payload->>'admissionJti' AS jti FROM outbox
+         SELECT id, created_at, payload->>'customerId' AS cid, payload->>'admissionJti' AS jti FROM commerce.outbox
          WHERE type = $6 AND $1::timestamptz IS NOT NULL
            AND created_at >= $1::timestamptz - make_interval(secs => $5::double precision / 1000)
            AND (created_at, id) <= ($1::timestamptz, $2::uuid)
@@ -137,9 +138,10 @@ func (s *PgOutboxSource) PollPaid(ctx context.Context, cursor *OrderEventCursor,
 	return out, rows.Err()
 }
 
-// InsertOrderEvent is dev/test: what spec 02 writes when an order is paid (tools/dev/order-paid.ts), through
-// outbox.Add in its own transaction. An empty aggregate defaults to "order"; the key is payload.orderId,
-// else payload.customerId, else the row's own id.
+// InsertOrderEvent is dev/test: what commerce writes when an order is paid (tools/dev/order-paid.ts), a row of
+// commerce.outbox through outbox.Add in its own transaction (search_path commerce for that transaction: the
+// queue's own is public). An empty aggregate defaults to "order"; the key is payload.orderId, else
+// payload.customerId, else the row's own id.
 func InsertOrderEvent(ctx context.Context, pool *pgxpool.Pool, typ string, payload any, aggregate string) (string, error) {
 	if aggregate == "" {
 		aggregate = "order"
@@ -159,6 +161,9 @@ func InsertOrderEvent(ctx context.Context, pool *pgxpool.Pool, typ string, paylo
 	}
 	var id string
 	err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SET LOCAL search_path = commerce`); err != nil {
+			return err
+		}
 		id, err = outbox.AddID(ctx, tx, aggregate, key, typ, json.RawMessage(b))
 		return err
 	})

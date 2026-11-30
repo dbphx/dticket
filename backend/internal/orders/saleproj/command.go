@@ -68,7 +68,7 @@ func (c *Commands) setStopped(ctx context.Context, eventID string, stop bool) (b
 			return nil
 		}
 		changed = true
-		_, err = tx.Exec(ctx, `UPDATE commerce.sale_event SET sale_stopped = $2 WHERE id = $1`, eventID, stop)
+		_, err = tx.Exec(ctx, `UPDATE sale_event SET sale_stopped = $2 WHERE id = $1`, eventID, stop)
 		return err
 	})
 	if err == nil && changed {
@@ -110,13 +110,13 @@ func (c *Commands) cancel(ctx context.Context, eventID, showID string, showIDs [
 		ids := append([]string(nil), showIDs...)
 		sort.Strings(ids)
 		for _, id := range ids {
-			if _, err := tx.Exec(ctx, `INSERT INTO commerce.sale_show (id, event_id) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING`,
+			if _, err := tx.Exec(ctx, `INSERT INTO sale_show (id, event_id) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING`,
 				id, eventID); err != nil {
 				return err
 			}
 		}
 		// an event cancel affects every show commerce has of the event
-		rows, err := tx.Query(ctx, `SELECT id::text, status FROM commerce.sale_show
+		rows, err := tx.Query(ctx, `SELECT id::text, status FROM sale_show
           WHERE ($3::boolean AND event_id = $1::uuid) OR id = ANY($2::uuid[]) ORDER BY id FOR UPDATE`, eventID, ids, cancelEvent)
 		if err != nil {
 			return err
@@ -134,14 +134,14 @@ func (c *Commands) cancel(ctx context.Context, eventID, showID string, showIDs [
 		}
 		if cancelEvent && !cancelled {
 			changed = true
-			if _, err := tx.Exec(ctx, `UPDATE commerce.sale_event SET cancelled = true, status = 'CANCELLED' WHERE id = $1`, eventID); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE sale_event SET cancelled = true, status = 'CANCELLED' WHERE id = $1`, eventID); err != nil {
 				return err
 			}
 		}
 		for _, s := range shows {
 			if s.id == showID && (s.status == nil || *s.status != "CANCELLED") {
 				changed = true
-				if _, err := tx.Exec(ctx, `UPDATE commerce.sale_show SET status = 'CANCELLED' WHERE id = $1`, s.id); err != nil {
+				if _, err := tx.Exec(ctx, `UPDATE sale_show SET status = 'CANCELLED' WHERE id = $1`, s.id); err != nil {
 					return err
 				}
 			}
@@ -165,10 +165,10 @@ func (c *Commands) cancel(ctx context.Context, eventID, showID string, showIDs [
 // seen the event yet) and returns its sale state. The insert never waits: ON CONFLICT DO NOTHING does not
 // lock the existing row; the SELECT … FOR UPDATE waits for holds in flight (lock_timeout).
 func lockSaleEvent(ctx context.Context, tx pgx.Tx, eventID string) (stopped, cancelled bool, err error) {
-	if _, err = tx.Exec(ctx, `INSERT INTO commerce.sale_event (id, version) VALUES ($1, 0) ON CONFLICT (id) DO NOTHING`, eventID); err != nil {
+	if _, err = tx.Exec(ctx, `INSERT INTO sale_event (id, version) VALUES ($1, 0) ON CONFLICT (id) DO NOTHING`, eventID); err != nil {
 		return false, false, err
 	}
-	err = tx.QueryRow(ctx, `SELECT sale_stopped, cancelled FROM commerce.sale_event WHERE id = $1 FOR UPDATE`, eventID).
+	err = tx.QueryRow(ctx, `SELECT sale_stopped, cancelled FROM sale_event WHERE id = $1 FOR UPDATE`, eventID).
 		Scan(&stopped, &cancelled)
 	return stopped, cancelled, err
 }

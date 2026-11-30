@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/testcontainers/testcontainers-go"
 	tcpg "github.com/testcontainers/testcontainers-go/modules/postgres"
 
@@ -15,9 +17,14 @@ import (
 // ServicePassword is the LOGIN password ServiceURL gives the svc_* roles of a test database.
 const ServicePassword = "svc-test"
 
+// TestSearchPath is the search_path of StartPG's URL: commerce's tables first (its outbox, job, audit_log and
+// its inventory ticket_type win over the same names elsewhere: the shape of commerce's DSN, which most int
+// tests exercise), then catalog's (unambiguous fixtures: event, show, venue …; catalog's own ticket_type,
+// outbox, job and audit_log need CatalogURL), then public (the waiting room's tables until Task 14).
+const TestSearchPath = "commerce,catalog,public"
+
 // StartPG starts postgres:16-alpine, applies every migration chain (legacy, then each service schema) and
-// returns the owner's URL with search_path=public: the DSN of the processes that still use the legacy tables
-// (the owner role's own default lists the service schemas first).
+// returns the owner's URL with search_path TestSearchPath.
 func StartPG(t testing.TB) string {
 	t.Helper()
 	ctx := context.Background()
@@ -35,7 +42,22 @@ func StartPG(t testing.TB) string {
 	if err := migrations.UpAll(ctx, base); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	return withSearchPath(t, base, "", "public")
+	return withSearchPath(t, base, "", TestSearchPath)
+}
+
+// CatalogURL is baseURL (the owner) with catalog's tables first (its ticket_type definitions, outbox, job,
+// audit_log), then commerce's and public's for fixtures: catalog's code in a test that also runs commerce's on
+// StartPG's URL. (cmd/catalog's own test runs on the real svc_catalog DSN, search_path catalog only.)
+func CatalogURL(t testing.TB, baseURL string) string {
+	t.Helper()
+	return withSearchPath(t, baseURL, "", "catalog,commerce,public")
+}
+
+// LegacyURL is baseURL (the owner) with search_path=public: the waiting room's DSN (the queue keeps public
+// until Task 14; it names commerce's and catalog's tables schema-qualified).
+func LegacyURL(t testing.TB, baseURL string) string {
+	t.Helper()
+	return withSearchPath(t, baseURL, "", "public")
 }
 
 // ServiceURL returns the URL of baseURL's database for role svc_<schema> with search_path=<schema> (the
@@ -69,4 +91,27 @@ func withSearchPath(t testing.TB, raw, user, searchPath string) string {
 	q.Set("search_path", searchPath)
 	u.RawQuery = q.Encode()
 	return u.String()
+}
+
+// OnCatalogPath points tx at catalog's tables first (SET LOCAL search_path, the shape of CatalogURL): a test
+// on StartPG's URL (commerce's tables first) that runs catalog's code in tx, e.g. catalog.BuildEventState.
+func OnCatalogPath(t testing.TB, tx pgx.Tx) {
+	t.Helper()
+	if _, err := tx.Exec(context.Background(), `SET LOCAL search_path = catalog, commerce, public`); err != nil {
+		t.Fatalf("catalog search_path: %v", err)
+	}
+}
+
+// CatalogPool is a second pool on pool's database with CatalogURL's search_path (catalog's code beside
+// commerce's in one test), closed at the end of the test.
+func CatalogPool(t testing.TB, pool *pgxpool.Pool) *pgxpool.Pool {
+	t.Helper()
+	cfg := pool.Config()
+	cfg.ConnConfig.RuntimeParams["search_path"] = "catalog,commerce,public"
+	p, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("catalog pool: %v", err)
+	}
+	t.Cleanup(p.Close)
+	return p
 }

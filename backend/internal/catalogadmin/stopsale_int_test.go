@@ -97,7 +97,7 @@ func TestResumeSaleKeepsInventorySoldOut(t *testing.T) {
 	id := gaEvent(t, e, "het-ve-that")
 	require.Equal(t, 200, e.api("POST", "/v1/admin/events/"+id+"/start-sale", nil).code)
 	require.Equal(t, 200, e.api("POST", "/v1/admin/events/"+id+"/stop-sale", nil).code)
-	e.exec(`UPDATE ticket_type SET sold_count = capacity WHERE show_id IN (SELECT id FROM show WHERE event_id = $1)`, id)
+	e.exec(`UPDATE commerce.ticket_type SET sold_count = capacity WHERE show_id IN (SELECT id FROM show WHERE event_id = $1)`, id)
 	r := e.api("POST", "/v1/admin/events/"+id+"/resume-sale", nil)
 	require.Equal(t, 200, r.code, r.raw)
 	rec := e.public("het-ve-that")

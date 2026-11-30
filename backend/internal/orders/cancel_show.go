@@ -78,8 +78,8 @@ func (s *Service) HandleCancelShow(ctx context.Context, payload json.RawMessage)
 	var eventID string
 	var eventCancelled bool
 	var showStatus *string
-	err := s.pool.QueryRow(ctx, `SELECT se.id::text, se.cancelled, ss.status FROM commerce.sale_show ss
-      JOIN commerce.sale_event se ON se.id = ss.event_id WHERE ss.id = $1`, p.ShowID).Scan(&eventID, &eventCancelled, &showStatus)
+	err := s.pool.QueryRow(ctx, `SELECT se.id::text, se.cancelled, ss.status FROM sale_show ss
+      JOIN sale_event se ON se.id = ss.event_id WHERE ss.id = $1`, p.ShowID).Scan(&eventID, &eventCancelled, &showStatus)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// no sale_show row (commerce never saw the show): the event's own cancelled flag settles an event
 		// cancel; anything else waits (P1) for the row instead of finishing with the cancel unapplied
@@ -134,7 +134,7 @@ func (s *Service) eventCancelled(ctx context.Context, eventID string) (string, b
 		return "", false, nil
 	}
 	var cancelled bool
-	err := s.pool.QueryRow(ctx, `SELECT cancelled FROM commerce.sale_event WHERE id = $1`, eventID).Scan(&cancelled)
+	err := s.pool.QueryRow(ctx, `SELECT cancelled FROM sale_event WHERE id = $1`, eventID).Scan(&cancelled)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return eventID, false, nil
 	}
@@ -237,7 +237,7 @@ func (s *Service) cancelForSale(ctx context.Context, orderID, showID, eventScope
 		}
 		if !sale.Closed() && sale.EventID == "" && eventScope != "" && s.Sale.Projection() {
 			var cancelled bool
-			err := tx.QueryRow(ctx, `SELECT cancelled FROM commerce.sale_event WHERE id = $1 FOR SHARE`, eventScope).Scan(&cancelled)
+			err := tx.QueryRow(ctx, `SELECT cancelled FROM sale_event WHERE id = $1 FOR SHARE`, eventScope).Scan(&cancelled)
 			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 				return struct{}{}, err
 			}

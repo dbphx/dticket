@@ -1,6 +1,6 @@
 # dticket
 
-Ticketing with a virtual waiting room. Backend in Go (`backend/`: `cmd/queue`, `cmd/api`, `cmd/migrate`,
+Ticketing with a virtual waiting room. Backend in Go (`backend/`: `cmd/queue`, `cmd/identity`, `cmd/catalog`, `cmd/commerce`, `cmd/ticketing`, `cmd/notification`, `cmd/migrate`,
 `cmd/keys`), buyer web and waiting page in Vite (`apps/web`, `apps/waiting-page`). Local operations:
 `ops/runbooks/waiting-room-local.md`.
 

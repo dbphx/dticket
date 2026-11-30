@@ -44,12 +44,6 @@ type Config struct {
 	// SAN); in dev it is plaintext and the caller is the x-dticket-caller header.
 	GRPCAddr string
 	GRPCTLS  grpcx.TLSFiles // GRPC_TLS_CERT, GRPC_TLS_KEY, GRPC_TLS_CA
-	// CatalogGRPCTLS is the client certificate the backoffice (catalog in this binary until plan
-	// services-split Task 12) presents to commerce's InventoryAdminService / ReportService under mTLS:
-	// CATALOG_GRPC_TLS_CERT, CATALOG_GRPC_TLS_KEY (SAN catalog; the CA is GRPC_TLS_CA). The allowlist lets only
-	// catalog call them, so the api's own commerce certificate would be refused. Required with GRPC_TLS_* and
-	// INVENTORY_ADMIN=grpc.
-	CatalogGRPCTLS grpcx.TLSFiles
 	// CustomerSource is CUSTOMER_SOURCE: "projection" (default: POST /v1/me/orders reads its buyer from
 	// commerce.customer_proj, with ProfileService.GetBuyerProfile on a miss or a row older than the token's
 	// cv) or "table" (the rollback: identity's customer row, read directly while it shares the database).
@@ -59,15 +53,6 @@ type Config struct {
 	// closes the orders of a cancel) or "catalog" (the rollback: they read catalog's event / show rows; the
 	// cancel job then waits until catalog's rows show the cancel too).
 	SaleStateSource string
-	// InventoryAdmin is INVENTORY_ADMIN: how catalog's backoffice reaches commerce's inventory (capacity,
-	// seats, the admin pages' stock; plan services-split Task 11): "grpc" (default: commerce's
-	// InventoryAdminService / ReportService over gRPC, in this binary its own API_GRPC_ADDR on loopback) or
-	// "inprocess" (the rollback: the same server called in-process).
-	InventoryAdmin string
-	// AvailabilitySource is AVAILABILITY_SOURCE: where the public catalog reads a ticket type's "available":
-	// "projection" (default since Task 11: catalog.availability_proj, from commerce's availability snapshots)
-	// or "tables" (the rollback: commerce's ticket_type / ticket_type_bucket counters).
-	AvailabilitySource string
 	// IdentityMode is IDENTITY_MODE: "remote" (default: cmd/identity serves /v1/auth/*, /v1/me, /dev/* and the
 	// identity gRPC; the api mounts no identity route, verifies buyer tokens against IdentityJwksURL and calls
 	// IdentityGRPCAddr) or "inprocess" (the rollback: the api runs identity on its own pool with
@@ -282,20 +267,6 @@ func LoadConfig(env map[string]string) (Config, error) {
 	default:
 		return Config{}, fmt.Errorf("SALE_STATE_SOURCE: %q is not catalog or projection", c.SaleStateSource)
 	}
-	switch c.InventoryAdmin = get("INVENTORY_ADMIN"); c.InventoryAdmin {
-	case "":
-		c.InventoryAdmin = "grpc"
-	case "grpc", "inprocess":
-	default:
-		return Config{}, fmt.Errorf("INVENTORY_ADMIN: %q is not grpc or inprocess", c.InventoryAdmin)
-	}
-	switch c.AvailabilitySource = get("AVAILABILITY_SOURCE"); c.AvailabilitySource {
-	case "":
-		c.AvailabilitySource = "projection"
-	case "projection", "tables":
-	default:
-		return Config{}, fmt.Errorf("AVAILABILITY_SOURCE: %q is not projection or tables", c.AvailabilitySource)
-	}
 	switch c.IdentityMode = get("IDENTITY_MODE"); c.IdentityMode {
 	case "", "mock", "real": // unset, or the queue's adapter mode from a shared env file
 		c.IdentityMode = "remote"
@@ -368,13 +339,6 @@ func LoadConfig(env map[string]string) (Config, error) {
 	}
 	if !c.DevEnv && !c.GRPCTLS.Set() {
 		return Config{}, errors.New("GRPC_TLS_CERT, GRPC_TLS_KEY and GRPC_TLS_CA are required outside development / test (the gRPC server's mTLS)")
-	}
-	if c.GRPCTLS.Set() && c.InventoryAdmin == "grpc" {
-		c.CatalogGRPCTLS = grpcx.TLSFiles{Cert: get("CATALOG_GRPC_TLS_CERT"), Key: get("CATALOG_GRPC_TLS_KEY"), CA: c.GRPCTLS.CA}
-		if c.CatalogGRPCTLS.Cert == "" || c.CatalogGRPCTLS.Key == "" {
-			return Config{}, errors.New("INVENTORY_ADMIN=grpc under mTLS needs CATALOG_GRPC_TLS_CERT and CATALOG_GRPC_TLS_KEY " +
-				"(the backoffice's certificate, SAN catalog), or INVENTORY_ADMIN=inprocess")
-		}
 	}
 	return c, nil
 }

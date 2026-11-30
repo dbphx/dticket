@@ -151,7 +151,7 @@ func Snapshot(ctx context.Context, pool *pgxpool.Pool, showIDs []string, asOf in
 	byShow := map[string]*eventsv1.Availability{}
 	rows, err := pool.Query(ctx, `SELECT ss.id::text, ss.event_id::text,
        (SELECT count(*) FROM show_seat x WHERE x.show_id = ss.id AND x.status = 'available')
-     FROM commerce.sale_show ss WHERE ss.id = ANY($1::uuid[]) ORDER BY ss.id`, showIDs)
+     FROM sale_show ss WHERE ss.id = ANY($1::uuid[]) ORDER BY ss.id`, showIDs)
 	if err != nil {
 		return nil, err
 	}

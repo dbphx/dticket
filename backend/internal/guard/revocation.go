@@ -241,11 +241,11 @@ func (r *RevocationChecker) queryPg(ctx context.Context, sessionID string, now t
 		}
 		return out, rows.Err()
 	}
-	cids, err := ids(`SELECT customer_id::text FROM waiting_room_revocation WHERE session_id = $1`)
+	cids, err := ids(`SELECT customer_id::text FROM public.waiting_room_revocation WHERE session_id = $1`)
 	if err != nil {
 		return nil, err
 	}
-	jtis, err := ids(`SELECT jti::text FROM waiting_room_admission WHERE session_id = $1 AND revoked_at IS NOT NULL`)
+	jtis, err := ids(`SELECT jti::text FROM public.waiting_room_admission WHERE session_id = $1 AND revoked_at IS NOT NULL`)
 	if err != nil {
 		return nil, err
 	}

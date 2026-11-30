@@ -328,7 +328,7 @@ export function me(token: string, headers: Record<string, string> = {}): Promise
 /** The first on-sale GA ticket type of a scheduled show (the dev seed: Đêm nhạc Mùa Hạ, "Vé thường"), cached. */
 let saleTarget: Promise<{ showId: string; ticketTypeId: string; eventId: string }> | undefined;
 export function orderTarget(): Promise<{ showId: string; ticketTypeId: string; eventId: string }> {
-  saleTarget ??= psql(`SELECT tt.show_id, tt.id, e.id FROM ticket_type tt JOIN show s ON s.id = tt.show_id JOIN event e ON e.id = s.event_id
+  saleTarget ??= psql(`SELECT tt.show_id, tt.id, e.id FROM commerce.ticket_type tt JOIN catalog.show s ON s.id = tt.show_id JOIN catalog.event e ON e.id = s.event_id
       WHERE e.status IN ('ON_SALE','SOLD_OUT') AND s.status = 'SCHEDULED' AND tt.mode = 'GA' AND tt.status = 'ACTIVE'
         AND now() >= tt.sale_starts_at AND now() < tt.sale_ends_at AND tt.capacity > 0
       ORDER BY e.slug, s.starts_at, tt.seq_no LIMIT 1`).then((rows) => {

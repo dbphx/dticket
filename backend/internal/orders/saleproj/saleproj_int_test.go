@@ -26,16 +26,21 @@ import (
 var bg = context.Background()
 
 type env struct {
-	pool *pgxpool.Pool
-	cmd  *Commands
-	t    *testing.T
+	pool    *pgxpool.Pool // commerce's search_path (StartPG)
+	catalog *pgxpool.Pool // catalog's (its code: the backfill)
+	cmd     *Commands
+	t       *testing.T
 }
 
 func startEnv(t *testing.T) *env {
-	pool, err := platform.NewPGPool(bg, testkit.StartPG(t), 8, 3*time.Second)
+	base := testkit.StartPG(t)
+	pool, err := platform.NewPGPool(bg, base, 8, 3*time.Second)
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
-	return &env{pool: pool, cmd: &Commands{Pool: pool, Log: slog.New(slog.DiscardHandler)}, t: t}
+	cpool, err := platform.NewPGPool(bg, testkit.CatalogURL(t, base), 4, 3*time.Second)
+	require.NoError(t, err)
+	t.Cleanup(cpool.Close)
+	return &env{pool: pool, catalog: cpool, cmd: &Commands{Pool: pool, Log: slog.New(slog.DiscardHandler)}, t: t}
 }
 
 func (e *env) exec(sql string, args ...any) {
@@ -249,7 +254,7 @@ func TestCancelEnqueuesJobOnce(t *testing.T) {
 	changed, err = e.cmd.CancelShow(bg, ev, a, false)
 	require.NoError(t, err)
 	require.False(t, changed, "repeat: no-op")
-	require.EqualValues(t, 1, e.scalar(`SELECT count(*) FROM public.job WHERE queue = $1 AND dedupe_key = 'cancel:'||$2::text`, QueueCancelShow, a))
+	require.EqualValues(t, 1, e.scalar(`SELECT count(*) FROM commerce.job WHERE queue = $1 AND dedupe_key = 'cancel:'||$2::text`, QueueCancelShow, a))
 
 	// the event's cancel queues every show once (the cancelled one is not queued again); a show catalog knows
 	// that commerce has not seen yet is included
@@ -261,9 +266,9 @@ func TestCancelEnqueuesJobOnce(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, changed)
 	for _, s := range []string{a, b, c} {
-		require.EqualValues(t, 1, e.scalar(`SELECT count(*) FROM public.job WHERE queue = $1 AND dedupe_key = 'cancel:'||$2::text`, QueueCancelShow, s), s)
+		require.EqualValues(t, 1, e.scalar(`SELECT count(*) FROM commerce.job WHERE queue = $1 AND dedupe_key = 'cancel:'||$2::text`, QueueCancelShow, s), s)
 	}
-	require.EqualValues(t, 3, e.scalar(`SELECT count(*) FROM public.job WHERE queue = $1`, QueueCancelShow))
+	require.EqualValues(t, 3, e.scalar(`SELECT count(*) FROM commerce.job WHERE queue = $1`, QueueCancelShow))
 	require.EqualValues(t, ev, e.scalar(`SELECT event_id::text FROM commerce.sale_show WHERE id = $1`, c))
 
 	// the stop / resume repeats are no-ops too
@@ -367,13 +372,13 @@ func TestDriftZeroAfterBackfill(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 2, d[DriftMissing], "nothing projected yet")
 
-	n, err := catalog.BackfillEventState(bg, e.pool, 1, func(ctx context.Context, st *eventsv1.EventState) error {
+	n, err := catalog.BackfillEventState(bg, e.catalog, 1, func(ctx context.Context, st *eventsv1.EventState) error {
 		_, err := ApplyEventState(ctx, e.pool, st)
 		return err
 	}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
 	require.Equal(t, 2, n)
-	require.EqualValues(t, 2, e.scalar(`SELECT count(*) FROM public.outbox WHERE type = 'catalog.event.state'`))
+	require.EqualValues(t, 2, e.scalar(`SELECT count(*) FROM catalog.outbox WHERE type = 'catalog.event.state'`))
 	d, err = Drift(bg, e.pool)
 	require.NoError(t, err)
 	require.Equal(t, map[string]int{DriftMissing: 0, DriftVersion: 0, DriftDescriptive: 0, DriftSaleState: 0}, d)
@@ -515,7 +520,7 @@ func TestProjectionLockForSale(t *testing.T) {
 	require.Equal(t, "CANCELLED", s.EventStatus)
 }
 
-// Task 11: the snapshot carries the ticket type definitions (catalog_ticket_type_def). Commerce creates its
+// Task 11: the snapshot carries the ticket type definitions (catalog.ticket_type). Commerce creates its
 // inventory row of a ticket type on first sight (initial capacity, inventory buckets and their bucket rows)
 // and afterwards copies only the definition columns: the capacity, the buckets and the counters are its own
 // (InventoryAdminService). A zone moving between two ticket types in one snapshot is applied, and an older
@@ -524,9 +529,9 @@ func TestApplyTicketTypeDefinitions(t *testing.T) {
 	e := startEnv(t)
 	ev, shows := e.catalogEvent(t)
 	def := func(id, show, code, name string, price int64, zone *string, capacity int64, buckets int32) {
-		e.exec(`INSERT INTO catalog_ticket_type_def (id, show_id, seq_no, code, name, price, mode, zone_code, initial_capacity,
+		e.exec(`INSERT INTO catalog.ticket_type (id, show_id, seq_no, code, name, price, mode, zone_code, initial_capacity,
             inventory_buckets, sale_starts_at, sale_ends_at)
-          VALUES ($1, $2, (SELECT coalesce(max(seq_no), 0) + 1 FROM catalog_ticket_type_def WHERE show_id = $2), $3, $4, $5, 'GA', $6, $7, $8,
+          VALUES ($1, $2, (SELECT coalesce(max(seq_no), 0) + 1 FROM catalog.ticket_type WHERE show_id = $2), $3, $4, $5, 'GA', $6, $7, $8,
                   now() - interval '1 hour', now() + interval '1 day')`, id, show, code, name, price, zone, capacity, buckets)
 	}
 	snapshot := func() *eventsv1.EventState {
@@ -534,6 +539,7 @@ func TestApplyTicketTypeDefinitions(t *testing.T) {
 		tx, err := e.pool.Begin(bg)
 		require.NoError(t, err)
 		defer func() { _ = tx.Rollback(bg) }()
+		testkit.OnCatalogPath(t, tx)
 		st, err := catalog.BuildEventState(bg, tx, ev)
 		require.NoError(t, err)
 		return st
@@ -561,8 +567,8 @@ func TestApplyTicketTypeDefinitions(t *testing.T) {
 
 	// commerce's own columns move (capacity, a hold); catalog edits the definition and moves the zone to A
 	e.exec(`UPDATE ticket_type SET capacity = 55, held_count = 3 WHERE id = $1`, a)
-	e.exec(`UPDATE catalog_ticket_type_def SET zone_code = NULL WHERE id = $1`, b)
-	e.exec(`UPDATE catalog_ticket_type_def SET name = 'Khu A mới', price = 120000, status = 'PAUSED', zone_code = 'Z',
+	e.exec(`UPDATE catalog.ticket_type SET zone_code = NULL WHERE id = $1`, b)
+	e.exec(`UPDATE catalog.ticket_type SET name = 'Khu A mới', price = 120000, status = 'PAUSED', zone_code = 'Z',
         initial_capacity = 999 WHERE id = $1`, a)
 	v2 := snapshot()
 	_, err = ApplyEventState(bg, e.pool, v2)
@@ -586,7 +592,7 @@ func TestApplyTicketTypeDefinitions(t *testing.T) {
 	// by its id; one with tickets is left as it is
 	e.exec(`UPDATE ticket_type SET held_count = 0 WHERE id = $1`, a)
 	e.exec(`UPDATE ticket_type_bucket SET held_count = 1 WHERE ticket_type_id = $1 AND bucket_no = 0`, b)
-	e.exec(`DELETE FROM catalog_ticket_type_def WHERE id IN ($1, $2)`, a, b)
+	e.exec(`DELETE FROM catalog.ticket_type WHERE id IN ($1, $2)`, a, b)
 	_, err = ApplyEventState(bg, e.pool, snapshot())
 	require.NoError(t, err)
 	require.Equal(t, "HIDDEN", e.scalar(`SELECT status FROM ticket_type WHERE id = $1`, a), "orphan, never sold: hidden")

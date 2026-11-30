@@ -44,6 +44,9 @@ message ShowState {
   // Task 11: catalog_ticket_type_def). Commerce copies the definition columns into its inventory row and
   // creates that row on first sight from initial_capacity / inventory_buckets.
   repeated TicketTypeState ticket_types = 10;
+  // name is the show's own name ("Đêm 1"; empty for a single-show event): the order.paid snapshot's show_name
+  // (plan services-split Task 12, commerce.sale_show.name).
+  string name = 11;
 }
 
 // TicketTypeState is one ticket type definition of a ShowState.

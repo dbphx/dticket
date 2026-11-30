@@ -21,12 +21,9 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 
-	"github.com/dticket/backend/internal/api"
-	"github.com/dticket/backend/internal/catalog"
-	"github.com/dticket/backend/internal/orders/saleproj"
+	"github.com/dticket/backend/internal/commerce/app"
 	"github.com/dticket/backend/internal/platform"
 	"github.com/dticket/backend/internal/testkit"
 	"github.com/dticket/backend/internal/wr/core"
@@ -96,8 +93,8 @@ func TestRunGuardRedisDown(t *testing.T) {
 	require.NoError(t, rdb.Set(ctx, k.Boot, "test-boot", 0).Err())
 	require.NoError(t, rdb.HSet(ctx, k.Cfg, "state", "ACTIVE", "epoch", "7", "sessionId", sid, "holdRate", "150", "holdBudget", "6").Err())
 
-	cfg, err := api.LoadConfig(map[string]string{
-		"DATABASE_URL": purl, "REDIS_URL": rurl, "WR_JWKS_URL": queue.url, "APP_ENV": "test", "IDENTITY_DEV": "1",
+	cfg, err := app.LoadConfig(map[string]string{
+		"COMMERCE_DATABASE_URL": commerceOwnerURL(t, purl), "REDIS_URL": rurl, "WR_JWKS_URL": queue.url, "APP_ENV": "test", "IDENTITY_DEV": "1",
 		// the rollback wiring (plan services-split Task 8): identity in the api, on its own schema; the
 		// customer_proj fallback and a block reach it over this api's own gRPC
 		"IDENTITY_MODE": "inprocess",
@@ -107,7 +104,7 @@ func TestRunGuardRedisDown(t *testing.T) {
 	require.NoError(t, err)
 	rctx, cancel := context.WithCancel(ctx)
 	done := make(chan error, 1)
-	go func() { done <- run(rctx, cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), ln) }()
+	go func() { done <- app.Run(rctx, cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), ln) }()
 	t.Cleanup(func() {
 		cancel()
 		require.NoError(t, <-done)
@@ -144,24 +141,7 @@ func TestRunGuardRedisDown(t *testing.T) {
       RETURNING show_id::text, id::text`).Scan(&showID, &ttID))
 	// commerce's sale projection of the event (SALE_STATE_SOURCE=projection): what the admin route's push or
 	// the deploy backfill writes
-	require.NoError(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-		var eventID string
-		if err := tx.QueryRow(ctx, `SELECT event_id::text FROM show WHERE id = $1`, showID).Scan(&eventID); err != nil {
-			return err
-		}
-		// the definition catalog's admin API would have written (catalog_ticket_type_def, Task 11)
-		if _, err := tx.Exec(ctx, `INSERT INTO catalog_ticket_type_def (id, show_id, seq_no, code, name, price, mode, initial_capacity,
-            sale_starts_at, sale_ends_at) SELECT id, show_id, seq_no, code, name, price, mode, capacity, sale_starts_at, sale_ends_at
-            FROM ticket_type WHERE id = $1`, ttID); err != nil {
-			return err
-		}
-		st, err := catalog.BuildEventState(ctx, tx, eventID)
-		if err != nil {
-			return err
-		}
-		_, err = saleproj.ApplyEventState(ctx, pool, st)
-		return err
-	}))
+	project(t, purl, pool, showID, ttID)
 	orderBody := `{"showId":"` + showID + `","items":[{"ticketTypeId":"` + ttID + `","qty":1}]}`
 
 	type buyer struct{ auth, token string }

@@ -51,7 +51,7 @@ INSERT INTO show (id, event_id, venue_id, name, starts_at, ends_at, ticket_type_
    now() + interval '90 days', now() + interval '90 days' + interval '4 hours', 2)
 ON CONFLICT DO NOTHING;
 
-INSERT INTO ticket_type (id, show_id, seq_no, code, name, price, mode, capacity, color, sale_starts_at, sale_ends_at, sort_order)
+INSERT INTO commerce.ticket_type (id, show_id, seq_no, code, name, price, mode, capacity, color, sale_starts_at, sale_ends_at, sort_order)
 SELECT t.id::uuid, s.id::uuid, t.seq_no, t.code, t.name, t.price, 'GA', t.capacity, t.color,
        now() - interval '1 day', now() + interval '120 days', t.seq_no
 FROM (VALUES
@@ -69,13 +69,13 @@ CROSS JOIN LATERAL (SELECT
   t0.seq_no, t0.code, t0.name, t0.price, t0.capacity, t0.color) AS t
 ON CONFLICT DO NOTHING;
 
--- catalog's definitions of the same ticket types (catalog_ticket_type_def, plan services-split Task 11): the
--- catalog reads names and prices there, the inventory row above keeps the counters.
-INSERT INTO catalog_ticket_type_def (id, show_id, seq_no, code, name, description, price, mode, zone_code, status,
+-- catalog's definitions of the same ticket types (catalog.ticket_type, plan services-split Tasks 11–12): the
+-- catalog reads names and prices there, the inventory row above (commerce.ticket_type) keeps the counters.
+INSERT INTO catalog.ticket_type (id, show_id, seq_no, code, name, description, price, mode, zone_code, status,
     sale_starts_at, sale_ends_at, sort_order, min_per_order, max_per_order, initial_capacity, inventory_buckets)
-SELECT id, show_id, seq_no, code, name, description, price, mode, zone_code, status, sale_starts_at, sale_ends_at, sort_order,
-       min_per_order, max_per_order, capacity, inventory_buckets
-FROM ticket_type
+SELECT id, show_id, seq_no, code, name, description, price, mode::text::catalog.inventory_mode, zone_code, status, sale_starts_at,
+       sale_ends_at, sort_order, min_per_order, max_per_order, capacity, inventory_buckets
+FROM commerce.ticket_type
 WHERE show_id IN ('01900000-0000-7000-8000-000000000021', '01900000-0000-7000-8000-000000000022',
                   '01900000-0000-7000-8000-000000000023', '01900000-0000-7000-8000-000000000024')
 ON CONFLICT DO NOTHING;

@@ -79,12 +79,13 @@ func (e *env) seed(t *testing.T, eventStatus string, capacity, buckets int) (eve
 		eventID, "ev-"+eventID[:8], cat, eventStatus)
 	e.exec(t, `INSERT INTO show (id, event_id, venue_id, starts_at, ends_at) VALUES ($1, $2, $3, now() + interval '30 days', now() + interval '30 days 3 hours')`,
 		showID, eventID, venue)
-	e.exec(t, `INSERT INTO catalog_ticket_type_def (id, show_id, seq_no, code, name, price, mode, initial_capacity, inventory_buckets,
+	e.exec(t, `INSERT INTO catalog.ticket_type (id, show_id, seq_no, code, name, price, mode, initial_capacity, inventory_buckets,
         max_per_order, sale_starts_at, sale_ends_at)
       VALUES ($1, $2, 1, 'GA', 'Vé thường', 100000, 'GA', $3, $4, 10, now() - interval '1 hour', now() + interval '1 day')`,
 		ttID, showID, capacity, buckets)
 	tx, err := e.pool.Begin(bg)
 	require.NoError(t, err)
+	testkit.OnCatalogPath(t, tx)
 	st, err := catalog.BuildEventState(bg, tx, eventID)
 	require.NoError(t, err)
 	require.NoError(t, tx.Rollback(bg))

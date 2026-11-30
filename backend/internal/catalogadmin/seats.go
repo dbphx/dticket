@@ -371,7 +371,7 @@ func (r *Repo) layout(ctx context.Context, showID string) (showLayout, error) {
 	}
 	// a zone a ticket type sells must still be in the venue's map (the snapshot is redrawn from it)
 	var lost []string
-	if err := r.pool.QueryRow(ctx, `SELECT coalesce(array_agg(tt.zone_code ORDER BY tt.zone_code), '{}') FROM catalog_ticket_type_def tt
+	if err := r.pool.QueryRow(ctx, `SELECT coalesce(array_agg(tt.zone_code ORDER BY tt.zone_code), '{}') FROM ticket_type tt
        WHERE tt.show_id = $1 AND tt.zone_code IS NOT NULL
          AND NOT EXISTS (SELECT 1 FROM venue_section vs WHERE vs.venue_id = $2 AND vs.is_zone AND vs.code = tt.zone_code)`,
 		showID, venueID).Scan(&lost); err != nil {
@@ -483,7 +483,7 @@ func stringList(b *in, key string, ok func(string) bool) []string {
 // blocked has a ticket type). The seats are commerce's (GetInventory); commerce unreachable: 503.
 func (m *Module) seatPublishGaps(ctx context.Context, eventID string) ([]string, error) {
 	rows, err := m.repo.pool.Query(ctx, `SELECT s.id::text,
-         EXISTS (SELECT 1 FROM catalog_ticket_type_def tt WHERE tt.show_id = s.id AND tt.mode = 'SEATED' AND tt.status = 'ACTIVE')
+         EXISTS (SELECT 1 FROM ticket_type tt WHERE tt.show_id = s.id AND tt.mode = 'SEATED' AND tt.status = 'ACTIVE')
        FROM show s WHERE s.event_id = $1 AND s.status = 'SCHEDULED' ORDER BY s.id`, eventID)
 	if err != nil {
 		return nil, err

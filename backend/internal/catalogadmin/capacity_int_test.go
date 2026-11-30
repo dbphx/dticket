@@ -36,13 +36,13 @@ func (e *env) seedGA(t *testing.T, capacity, buckets int) (showID, ttID string) 
 		evID, "ev-"+evID[:8], e.categoryID)
 	e.exec(`INSERT INTO show (id, event_id, venue_id, starts_at, ends_at) VALUES ($1,$2,$3, now() + interval '30 days', now() + interval '30 days 3 hours')`,
 		showID, evID, e.venueID)
-	e.exec(`INSERT INTO ticket_type (id, show_id, seq_no, code, name, price, mode, capacity, inventory_buckets, max_per_order, sale_starts_at, sale_ends_at, status)
+	e.exec(`INSERT INTO commerce.ticket_type (id, show_id, seq_no, code, name, price, mode, capacity, inventory_buckets, max_per_order, sale_starts_at, sale_ends_at, status)
       VALUES ($1,$2,1,'GA','Vé thường',100000,'GA',$3,$4,10, now() - interval '1 hour', now() + interval '1 day','ACTIVE')`,
 		ttID, showID, capacity, buckets)
-	e.exec(`INSERT INTO catalog_ticket_type_def (id, show_id, seq_no, code, name, price, mode, initial_capacity, inventory_buckets,
+	e.exec(`INSERT INTO ticket_type (id, show_id, seq_no, code, name, price, mode, initial_capacity, inventory_buckets,
         max_per_order, sale_starts_at, sale_ends_at, status)
-      SELECT id, show_id, seq_no, code, name, price, mode, capacity, inventory_buckets, max_per_order, sale_starts_at, sale_ends_at, status
-        FROM ticket_type WHERE id = $1`, ttID)
+      SELECT id, show_id, seq_no, code, name, price, mode::text::catalog.inventory_mode, capacity, inventory_buckets, max_per_order,
+        sale_starts_at, sale_ends_at, status FROM commerce.ticket_type WHERE id = $1`, ttID)
 	if buckets > 1 {
 		e.exec(`INSERT INTO ticket_type_bucket (ticket_type_id, bucket_no, capacity)
           SELECT $1, g, $2::int / $3::int + CASE WHEN g < $2::int % $3::int THEN 1 ELSE 0 END FROM generate_series(0, $3::int - 1) g`,
@@ -77,7 +77,7 @@ func TestCapacityBucketsRedistribute(t *testing.T) {
 	require.Equal(t, []int{3, 0, 5, 1}, committed)
 	// free = 20 − 9 = 11 → shares 3,3,3,2 (remainder to the lowest bucket_no)
 	require.Equal(t, []int{6, 3, 8, 3}, caps)
-	require.EqualValues(t, 20, e.scalar(`SELECT capacity FROM ticket_type WHERE id = $1`, tt))
+	require.EqualValues(t, 20, e.scalar(`SELECT capacity FROM commerce.ticket_type WHERE id = $1`, tt))
 	require.EqualValues(t, 20, e.scalar(`SELECT sum(capacity) FROM ticket_type_bucket WHERE ticket_type_id = $1`, tt))
 
 	// growing, and shrinking exactly to the committed total
@@ -97,7 +97,7 @@ func TestCapacityBelowCommitted(t *testing.T) {
 	require.Equal(t, 409, r.code, r.raw)
 	require.Equal(t, "CAPACITY_BELOW_COMMITTED", r.errCode())
 	require.EqualValues(t, 9, r.body["error"].(map[string]any)["details"].(map[string]any)["committed"])
-	require.EqualValues(t, 40, e.scalar(`SELECT capacity FROM ticket_type WHERE id = $1`, tt), "nothing changed")
+	require.EqualValues(t, 40, e.scalar(`SELECT capacity FROM commerce.ticket_type WHERE id = $1`, tt), "nothing changed")
 	require.EqualValues(t, 40, e.scalar(`SELECT sum(capacity) FROM ticket_type_bucket WHERE ticket_type_id = $1`, tt))
 }
 
@@ -121,9 +121,9 @@ func TestBucketsCountChangeNeedsEmpty(t *testing.T) {
 	require.Equal(t, []int{3, 3, 2, 2, 2}, caps)
 	require.Equal(t, 200, e.api("PATCH", "/v1/admin/ticket-types/"+tt, map[string]any{"inventoryBuckets": 1}).code)
 	require.EqualValues(t, 0, e.scalar(`SELECT count(*) FROM ticket_type_bucket WHERE ticket_type_id = $1`, tt))
-	require.EqualValues(t, 12, e.scalar(`SELECT capacity FROM ticket_type WHERE id = $1`, tt))
+	require.EqualValues(t, 12, e.scalar(`SELECT capacity FROM commerce.ticket_type WHERE id = $1`, tt))
 	// back to one bucket count: capacity then goes through the plain path; below held + sold is refused there too
-	e.exec(`UPDATE ticket_type SET held_count = 5 WHERE id = $1`, tt)
+	e.exec(`UPDATE commerce.ticket_type SET held_count = 5 WHERE id = $1`, tt)
 	require.Equal(t, 409, e.api("PATCH", "/v1/admin/ticket-types/"+tt, map[string]any{"inventoryBuckets": 2}).code)
 	require.Equal(t, "CAPACITY_BELOW_COMMITTED", e.api("PATCH", "/v1/admin/ticket-types/"+tt, map[string]any{"capacity": 4}).errCode())
 	require.Equal(t, 400, e.api("PATCH", "/v1/admin/ticket-types/"+tt, map[string]any{"inventoryBuckets": 0}).code)
@@ -181,10 +181,10 @@ func TestCapacityWhileHolding(t *testing.T) {
 	require.Greater(t, holds.Load(), int64(0))
 	require.Greater(t, changes, 0)
 
-	v, err := inventory.CheckInvariants(bg, e.pool)
+	v, err := inventory.CheckInvariants(bg, e.commerce)
 	require.NoError(t, err)
 	require.Empty(t, v, fmt.Sprint(v))
-	require.EqualValues(t, e.scalar(`SELECT capacity FROM ticket_type WHERE id = $1`, tt), e.scalar(`SELECT sum(capacity) FROM ticket_type_bucket WHERE ticket_type_id = $1`, tt))
+	require.EqualValues(t, e.scalar(`SELECT capacity FROM commerce.ticket_type WHERE id = $1`, tt), e.scalar(`SELECT sum(capacity) FROM ticket_type_bucket WHERE ticket_type_id = $1`, tt))
 	require.EqualValues(t, holds.Load(), e.scalar(`SELECT sum(held_count) FROM ticket_type_bucket WHERE ticket_type_id = $1`, tt))
 }
 
@@ -271,15 +271,15 @@ func TestAdminLockTimeoutBusy(t *testing.T) {
 	}
 	require.Equal(t, "SCHEDULED", e.scalar(`SELECT status::text FROM show WHERE id = $1`, showID))
 	require.Equal(t, "SCHEDULED", e.scalar(`SELECT status FROM commerce.sale_show WHERE id = $1`, showID))
-	require.EqualValues(t, 40, e.scalar(`SELECT capacity FROM ticket_type WHERE id = $1`, tt), "capacity unchanged")
-	require.Equal(t, "PAUSED", e.scalar(`SELECT status FROM catalog_ticket_type_def WHERE id = $1`, tt))
-	require.Equal(t, "ACTIVE", e.scalar(`SELECT status FROM ticket_type WHERE id = $1`, tt), "the pause is not applied yet")
+	require.EqualValues(t, 40, e.scalar(`SELECT capacity FROM commerce.ticket_type WHERE id = $1`, tt), "capacity unchanged")
+	require.Equal(t, "PAUSED", e.scalar(`SELECT status FROM ticket_type WHERE id = $1`, tt))
+	require.Equal(t, "ACTIVE", e.scalar(`SELECT status FROM commerce.ticket_type WHERE id = $1`, tt), "the pause is not applied yet")
 
 	// the buyer's tx ends: the same writes go through, and the next push carries the pause
 	require.NoError(t, share.Rollback(bg))
 	require.Equal(t, 200, e.api("PATCH", "/v1/admin/ticket-types/"+tt, map[string]any{"capacity": 50}).code)
-	require.EqualValues(t, 50, e.scalar(`SELECT capacity FROM ticket_type WHERE id = $1`, tt))
-	require.Equal(t, "PAUSED", e.scalar(`SELECT status FROM ticket_type WHERE id = $1`, tt))
+	require.EqualValues(t, 50, e.scalar(`SELECT capacity FROM commerce.ticket_type WHERE id = $1`, tt))
+	require.Equal(t, "PAUSED", e.scalar(`SELECT status FROM commerce.ticket_type WHERE id = $1`, tt))
 	require.Equal(t, 200, e.api("POST", "/v1/admin/shows/"+showID+"/cancel", map[string]any{"reason": "mưa bão"}).code)
 }
 
@@ -388,15 +388,15 @@ func TestCapacitySurvivesRecreate(t *testing.T) {
 	_, tt, _ := e.draftGA(t, "tao-lai", 100)
 	r := e.api("PATCH", "/v1/admin/ticket-types/"+tt, map[string]any{"capacity": 500, "inventoryBuckets": 2})
 	require.Equal(t, 200, r.code, r.raw)
-	require.EqualValues(t, 500, e.scalar(`SELECT initial_capacity FROM catalog_ticket_type_def WHERE id = $1`, tt))
-	require.EqualValues(t, 2, e.scalar(`SELECT inventory_buckets FROM catalog_ticket_type_def WHERE id = $1`, tt))
+	require.EqualValues(t, 500, e.scalar(`SELECT initial_capacity FROM ticket_type WHERE id = $1`, tt))
+	require.EqualValues(t, 2, e.scalar(`SELECT inventory_buckets FROM ticket_type WHERE id = $1`, tt))
 	// commerce loses the row (as DeleteTicketType does), catalog keeps the definition
 	e.exec(`DELETE FROM ticket_type_bucket WHERE ticket_type_id = $1`, tt)
-	e.exec(`DELETE FROM ticket_type WHERE id = $1`, tt)
+	e.exec(`DELETE FROM commerce.ticket_type WHERE id = $1`, tt)
 	r = e.api("PATCH", "/v1/admin/ticket-types/"+tt, map[string]any{"name": "Vé thường mới"}) // any write: the push
 	require.Equal(t, 200, r.code, r.raw)
-	require.EqualValues(t, 500, e.scalar(`SELECT capacity FROM ticket_type WHERE id = $1`, tt), "recreated with the applied capacity")
-	require.EqualValues(t, 2, e.scalar(`SELECT inventory_buckets FROM ticket_type WHERE id = $1`, tt))
+	require.EqualValues(t, 500, e.scalar(`SELECT capacity FROM commerce.ticket_type WHERE id = $1`, tt), "recreated with the applied capacity")
+	require.EqualValues(t, 2, e.scalar(`SELECT inventory_buckets FROM commerce.ticket_type WHERE id = $1`, tt))
 	require.EqualValues(t, 500, e.scalar(`SELECT sum(capacity) FROM ticket_type_bucket WHERE ticket_type_id = $1`, tt))
 	require.EqualValues(t, 500, r.body["capacity"])
 }
@@ -405,9 +405,9 @@ func TestCapacitySurvivesRecreate(t *testing.T) {
 // the snapshot itself and then applies the capacity, instead of 404 TICKET_TYPE_NOT_FOUND.
 func TestCapacityAfterPendingCreate(t *testing.T) {
 	e := startEnv(t)
-	ctl := &flakyControl{next: saleproj.LocalSaleControl(e.pool)}
+	ctl := &flakyControl{next: saleproj.LocalSaleControl(e.commerce)}
 	r := chi.NewRouter()
-	newAdmin(t, e.pool, NewRepo(e.pool)).WithSaleControl(ctl).Mount(r)
+	newAdmin(t, e.commerce, NewRepo(e.pool)).WithSaleControl(ctl).Mount(r)
 	e.h = r
 	now := time.Now()
 	ev := e.api("POST", "/v1/admin/events", map[string]any{"slug": "cho-day", "title": "Sự kiện chờ", "categoryId": e.categoryID,
@@ -422,10 +422,10 @@ func TestCapacityAfterPendingCreate(t *testing.T) {
 	require.Equal(t, 201, c.code, c.raw)
 	require.Equal(t, "pending", c.body["details"].(map[string]any)["propagation"])
 	tt := c.body["id"].(string)
-	require.EqualValues(t, 0, e.scalar(`SELECT count(*) FROM ticket_type WHERE id = $1`, tt), "commerce has no row yet")
+	require.EqualValues(t, 0, e.scalar(`SELECT count(*) FROM commerce.ticket_type WHERE id = $1`, tt), "commerce has no row yet")
 	ctl.down.Store(false)
 	p := e.api("PATCH", "/v1/admin/ticket-types/"+tt, map[string]any{"capacity": 250})
 	require.Equal(t, 200, p.code, p.raw)
-	require.EqualValues(t, 250, e.scalar(`SELECT capacity FROM ticket_type WHERE id = $1`, tt))
+	require.EqualValues(t, 250, e.scalar(`SELECT capacity FROM commerce.ticket_type WHERE id = $1`, tt))
 	require.EqualValues(t, 250, p.body["capacity"])
 }

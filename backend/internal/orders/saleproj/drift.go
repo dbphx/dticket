@@ -2,18 +2,12 @@ package saleproj
 
 import (
 	"context"
-	"log/slog"
-	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/prometheus/client_golang/prometheus"
-
-	"github.com/dticket/backend/internal/jobs"
-	"github.com/dticket/backend/internal/platform/metrics"
 )
 
-// Drift kinds (dticket_projection_drift{kind}).
+// Drift kinds (commerce -check-projection).
 const (
 	// DriftMissing: a catalog event commerce has no row for.
 	DriftMissing = "missing"
@@ -27,22 +21,20 @@ const (
 	DriftSaleState = "sale_state"
 )
 
-// DriftPeriod is how often catalog.projection.drift runs; DriftSettle is how long a catalog change may be
-// in flight (relay lag, or the gap between commerce's command and catalog's transaction) before it counts.
-const (
-	DriftPeriod = 60 * time.Second
-	DriftSettle = 30 * time.Second
-)
+// DriftSettle is how long a catalog change may be in flight (relay lag, or the gap between commerce's command
+// and catalog's transaction) before it counts.
+const DriftSettle = 30 * time.Second
 
-// Drift compares commerce's sale projection with the catalog tables, while both are in the same database
-// (until catalog moves to its own schema and role): the number of events (or shows, for the show columns)
-// per kind. Events changed within DriftSettle are left out.
+// Drift compares commerce's sale projection with the catalog tables: the number of events (or shows, for the
+// show columns) per kind. Events changed within DriftSettle are left out. It reads both schemas, so since the
+// catalog extraction (plan services-split Task 12) neither service's role can run it: it is the audit
+// `commerce -check-projection` (an owner DSN), no longer a periodic task of commerce.
 func Drift(ctx context.Context, pool *pgxpool.Pool) (map[string]int, error) {
 	var missing, version, descEvent, saleEvent, descShow, saleShow int
 	err := pool.QueryRow(ctx, `WITH e AS (
          SELECT e.id, e.state_version, e.status::text AS status, e.sale_stopped_at IS NOT NULL AS stopped, e.title, e.slug,
                 e.hold_ttl_seconds, e.max_tickets_per_customer_per_show AS max_per
-           FROM event e WHERE e.updated_at < now() - make_interval(secs => $1::double precision)
+           FROM catalog.event e WHERE e.updated_at < now() - make_interval(secs => $1::double precision)
        ), j AS (
          SELECT e.*, se.id AS sid, se.version, se.status AS sstatus, se.sale_stopped, se.cancelled, se.title AS stitle,
                 se.slug AS sslug, se.hold_ttl_seconds AS sttl, se.max_per_customer_per_show AS smax
@@ -63,7 +55,7 @@ func Drift(ctx context.Context, pool *pgxpool.Pool) (map[string]int, error) {
 	err = pool.QueryRow(ctx, `WITH s AS (
          SELECT s.id, s.status::text AS status, s.starts_at, v.name AS venue_name, s.max_tickets_per_customer AS max_per,
                 CASE WHEN s.seatmap_view_box IS NULL THEN NULL ELSE to_jsonb(s.seatmap_view_box) END AS box
-           FROM show s JOIN venue v ON v.id = s.venue_id JOIN event e ON e.id = s.event_id
+           FROM catalog.show s JOIN catalog.venue v ON v.id = s.venue_id JOIN catalog.event e ON e.id = s.event_id
            JOIN commerce.sale_event se ON se.id = e.id AND se.version >= e.state_version
           WHERE e.updated_at < now() - make_interval(secs => $1::double precision)
        )
@@ -78,44 +70,4 @@ func Drift(ctx context.Context, pool *pgxpool.Pool) (map[string]int, error) {
 	}
 	return map[string]int{DriftMissing: missing, DriftVersion: version, DriftDescriptive: descEvent + descShow,
 		DriftSaleState: saleEvent + saleShow}, nil
-}
-
-var (
-	driftOnce  sync.Once
-	driftGauge *prometheus.GaugeVec
-)
-
-func gauge() *prometheus.GaugeVec {
-	driftOnce.Do(func() {
-		driftGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "dticket_projection_drift",
-			Help: "Catalog events (or shows) whose commerce sale projection differs from catalog, by kind (catalog.projection.drift)."},
-			[]string{"kind"})
-		metrics.Registry().MustRegister(driftGauge)
-	})
-	return driftGauge
-}
-
-// RegisterDrift runs Drift every DriftPeriod (periodic task catalog.projection.drift) and exports it as
-// dticket_projection_drift{kind}. A non-zero value is logged at WARN (alert when it stays up).
-func RegisterDrift(r *jobs.Runner, pool *pgxpool.Pool, log *slog.Logger) {
-	if log == nil {
-		log = slog.Default()
-	}
-	g := gauge()
-	r.Every("catalog.projection.drift", DriftPeriod, func(ctx context.Context) error {
-		d, err := Drift(ctx, pool)
-		if err != nil {
-			return err
-		}
-		total := 0
-		for kind, n := range d {
-			g.WithLabelValues(kind).Set(float64(n))
-			total += n
-		}
-		if total > 0 {
-			log.Warn("catalog projection drift", "missing", d[DriftMissing], "version", d[DriftVersion],
-				"descriptive", d[DriftDescriptive], "saleState", d[DriftSaleState])
-		}
-		return nil
-	})
 }

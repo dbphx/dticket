@@ -6,7 +6,7 @@
 #              (own project name: own containers and volumes, so `down -v` never touches the dev data).
 #              Same host ports as `pnpm dev` (:8080, :5432, :6379, :3000, :4020, :9000, :8090): never both at once.
 #              :4020 is the gateway's api facade (nginx, plan services-split Task 8): identity routes to the
-#              identity service, the rest to the api (:4023 inside the network).
+#              identity service, the catalog routes to catalog (:4022, Task 12), the rest to commerce (:4023).
 # Both run the media store (s3, s3-init) and its fake CDN (cdn): cover images, 01 §1.6.
 # Both run Kafka (kafka, single KRaft node) and its topic bootstrap (kafka-init): plan services-split Task 2.
 services:
@@ -189,7 +189,7 @@ services:
       IDENTITY_JWKS_URL: http://identity:4021/v1/auth/.well-known/jwks.json
       IDENTITY_ISSUER: dticket-identity
       IDENTITY_AUDIENCE: web
-      IDENTITY_GRPC: ${IDENTITY_GRPC:-identity:9021} # CustomerAdminService: the admin block / unblock, the blocklist's locked set (rollback: api:9023)
+      IDENTITY_GRPC: ${IDENTITY_GRPC:-identity:9021} # CustomerAdminService: the admin block / unblock, the blocklist's locked set (rollback: commerce:9023)
       IDENTITY_GRPC_SERVER_NAME: ${IDENTITY_GRPC_SERVER_NAME:-} # mTLS server name, default identity (rollback under mTLS: commerce)
       WR_DEV_EVENTS_PATH: /etc/dticket/events.json
     volumes: ["keys:/keys:ro"]
@@ -215,10 +215,10 @@ services:
       - "keys:/keys:ro"
       - ./tools/dev/events.json:/etc/dticket/events.json:ro
     depends_on: *after-setup
-  api:
+  commerce: # plan services-split Task 12 (the former api): orders, payments, inventory, the guard, risk; gRPC :9023
     profiles: ["full"]
-    build: { context: ., dockerfile: backend/Dockerfile, args: { BIN: api } }
-    image: dticket-api:local
+    build: { context: ., dockerfile: backend/Dockerfile, args: { BIN: commerce } }
+    image: dticket-commerce:local
     command: ["-envfile", "-root", "/keys"]
     # no host port since plan services-split Task 8: the e2e helpers and tools reach it through web's :4020 facade
     environment:
@@ -227,7 +227,10 @@ services:
       PAYMENT_METHODS: MOCK # mock gateway (Pay / Fail page); refused outside development / test
       PAYMENT_PUBLIC_BASE_URL: http://localhost:8080 # the buyer edge
       API_PORT: "4023"
-      DATABASE_URL: postgres://dticket:dticket@postgres:5432/dticket
+      # its own role (LOGIN from the migrate seed) and schema: unqualified SQL lands in commerce's tables only.
+      # The rollbacks that run another service in commerce (IDENTITY_MODE / TICKETING_MODE / NOTIFICATION_MODE=
+      # inprocess) need the owner here: COMMERCE_DATABASE_URL=postgres://dticket:dticket@postgres:5432/dticket?search_path=commerce
+      COMMERCE_DATABASE_URL: ${COMMERCE_DATABASE_URL:-postgres://svc_commerce:${SVC_DB_PASSWORD:-dticket-svc-dev}@postgres:5432/dticket?search_path=commerce}
       REDIS_URL: redis://redis:6379
       # the outbox relay publishes here. No depends_on on kafka / kafka-init on purpose: the api must start and
       # serve with Kafka down (rows stay pending in the outbox and drain later), and a depends_on
@@ -236,14 +239,9 @@ services:
       KAFKA_BROKERS: kafka:9092
       TICKETING_MODE: ${TICKETING_MODE:-service} # cmd/ticketing (service below) issues the tickets; inprocess = the rollback
       NOTIFICATION_MODE: ${NOTIFICATION_MODE:-service} # cmd/notification (service below) owns the ticket e-mail; inprocess = the rollback
-      API_GRPC_ADDR: ":9023" # commerce gRPC (OrderQueryService ← notification; identity's services in the inprocess rollback): internal network only, never published
+      API_GRPC_ADDR: ":9023" # commerce gRPC (OrderQueryService ← notification; Sale*/InventoryAdmin/Report ← catalog; identity's services in the inprocess rollback): internal network only, never published
       CUSTOMER_SOURCE: ${CUSTOMER_SOURCE:-projection} # the buy path reads commerce.customer_proj (gRPC fallback to identity); table = the rollback
       SALE_STATE_SOURCE: ${SALE_STATE_SOURCE:-projection} # the buy path reads commerce.sale_event / sale_show (Task 10); catalog = the rollback
-      # Task 11: the backoffice reaches commerce's inventory over gRPC (in this binary: loopback to its own :9023,
-      # caller catalog); inprocess = the rollback. The public catalog reads "available" from
-      # catalog.availability_proj (commerce's availability snapshots via Kafka); tables = the rollback
-      INVENTORY_ADMIN: ${INVENTORY_ADMIN:-grpc}
-      AVAILABILITY_SOURCE: ${AVAILABILITY_SOURCE:-projection}
       # identity (Task 8): remote = cmd/identity (service below) owns the identity routes; buyer tokens are
       # verified against its JWKS; inprocess = the rollback (the api runs identity; see docs/system/operations.md)
       IDENTITY_MODE: ${IDENTITY_MODE:-remote}
@@ -255,14 +253,6 @@ services:
       OTP_MODE: log
       TRUST_PROXY_HOPS: "1" # behind the web nginx
       CHECKOUT_TURNSTILE: "off" # 07 §8.1: refused outside development / test; enforce once the web checkout sends a token
-      # media (01 §1.6): the api talks to s3:8333; the browser PUTs to localhost:9000; covers on the fake CDN
-      S3_ENDPOINT: s3:8333
-      S3_PUBLIC_ENDPOINT: http://localhost:9000
-      S3_ACCESS_KEY: dticket
-      S3_SECRET_KEY: dticket-dev-secret
-      S3_BUCKET: dticket-media-dev
-      S3_UPLOAD_BUCKET: dticket-uploads-dev
-      MEDIA_PUBLIC_BASE_URL: http://localhost:8090
       # ticket e-mail (only with NOTIFICATION_MODE=inprocess): passed through from the shell / .env; SMTP_HOST
       # empty → messages kept as LOGGED
       SMTP_HOST: ${SMTP_HOST:-}
@@ -276,8 +266,39 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
+    depends_on: *after-setup
+  catalog: # plan services-split Task 12: the public catalog, the backoffice catalog API, cover images; relays catalog.outbox
+    profiles: ["full"]
+    build: { context: ., dockerfile: backend/Dockerfile, args: { BIN: catalog } }
+    image: dticket-catalog:local
+    environment:
+      APP_ENV: development
+      STAFF_AUTH_MODE: mock # the backoffice's staff auth (X-Dev-Staff); refused outside development / test
+      # its own role (LOGIN from the migrate seed) and schema: unqualified SQL lands in catalog's tables only
+      CATALOG_DATABASE_URL: postgres://svc_catalog:${SVC_DB_PASSWORD:-dticket-svc-dev}@postgres:5432/dticket?search_path=catalog
+      KAFKA_BROKERS: kafka:9092 # no depends_on on kafka, as for commerce: the relay waits, catalog serves without it
+      CATALOG_HTTP_ADDR: ":4022" # the routes, reached through the gateway only (not published)
+      CATALOG_GRPC_ADDR: ":9022" # grpc.health.v1: internal network only, never published
+      CATALOG_INTERNAL_ADDR: ":9122" # health, metrics
+      # stop / resume / cancel, the snapshot push, capacity / seats / stock: commerce's gRPC as caller catalog (no
+      # depends_on: commerce down → those admin commands answer 503, the rest of the backoffice works)
+      COMMERCE_GRPC_ADDR: commerce:9023
+      AVAILABILITY_SOURCE: ${AVAILABILITY_SOURCE:-projection} # catalog.availability_proj (commerce's snapshots via Kafka)
+      # media (01 §1.6): catalog talks to s3:8333; the browser PUTs to localhost:9000; covers on the fake CDN
+      S3_ENDPOINT: s3:8333
+      S3_PUBLIC_ENDPOINT: http://localhost:9000
+      S3_ACCESS_KEY: dticket
+      S3_SECRET_KEY: dticket-dev-secret
+      S3_BUCKET: dticket-media-dev
+      S3_UPLOAD_BUCKET: dticket-uploads-dev
+      MEDIA_PUBLIC_BASE_URL: http://localhost:8090
+    healthcheck:
+      test: ["CMD", "/app", "-healthcheck"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
     depends_on:
-      <<: *after-setup
+      migrate: { condition: service_completed_successfully }
       s3-init: { condition: service_completed_successfully }
   identity: # plan services-split Task 8: login, sessions, the JWKS, /v1/me*, /dev/* (gateway); its gRPC :9021; relays identity.outbox
     profiles: ["full"]
@@ -290,7 +311,7 @@ services:
       # its own role (LOGIN from the migrate seed) and schema: unqualified SQL lands in identity's tables only
       IDENTITY_DATABASE_URL: postgres://svc_identity:${SVC_DB_PASSWORD:-dticket-svc-dev}@postgres:5432/dticket?search_path=identity
       REDIS_URL: redis://redis:6379
-      KAFKA_BROKERS: kafka:9092 # no depends_on on kafka, as for the api: the relay waits, identity serves without it
+      KAFKA_BROKERS: kafka:9092 # no depends_on on kafka, as for commerce: the relay waits, identity serves without it
       IDENTITY_HTTP_ADDR: ":4021" # the routes, reached through the gateway (:80, :4020 facade); not published
       IDENTITY_GRPC_ADDR: ":9021" # ProfileService, CustomerAdminService: internal network only, never published
       IDENTITY_INTERNAL_ADDR: ":9121" # health, metrics
@@ -330,7 +351,7 @@ services:
       # its own role (LOGIN from the migrate seed) and schema: unqualified SQL lands in notification's tables only
       NOTIFICATION_DATABASE_URL: postgres://svc_notification:${SVC_DB_PASSWORD:-dticket-svc-dev}@postgres:5432/dticket?search_path=notification
       KAFKA_BROKERS: kafka:9092 # no depends_on on kafka, as for the api: it waits for Kafka, healthy without it
-      COMMERCE_GRPC_ADDR: api:9023 # the resend's order status (no depends_on: commerce down → 503 on resend only)
+      COMMERCE_GRPC_ADDR: commerce:9023 # the resend's order status (no depends_on: commerce down → 503 on resend only)
       NOTIFICATION_HTTP_ADDR: ":4025" # the e-mail routes, reached through the gateway only (not published)
       NOTIFICATION_INTERNAL_ADDR: ":9125" # health, metrics
       # ticket e-mail: passed through from the shell / .env; SMTP_HOST empty → messages kept as LOGGED
@@ -362,7 +383,8 @@ services:
       retries: 30
     depends_on:
       queue-http: { condition: service_healthy }
-      api: { condition: service_healthy }
+      commerce: { condition: service_healthy }
+      catalog: { condition: service_healthy } # /v1/events*, the backoffice catalog API
       identity: { condition: service_healthy } # /v1/auth/*, /v1/me*, /dev/* and the :4020 facade's identity routes
       ticketing: { condition: service_healthy } # full:up --wait: the stack is up only with its issuer
       # the :8081 /v1/admin/emails* upstream. Not a hard dependency of the edge: in the rollback it is scaled

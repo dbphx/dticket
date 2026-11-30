@@ -51,5 +51,5 @@ test('upstream_conf: the queue_http upstream lists exactly the given replica por
   const up = r.stdout.match(/upstream queue_http \{([\s\S]*?)\}/)[1];
   assert.deepEqual([...up.matchAll(/server host\.docker\.internal:(\d+)/g)].map((m) => m[1]), ['3000', '3002']);
   assert.match(up, /keepalive 256;/);
-  assert.match(r.stdout, /upstream api_stub \{\s*server host\.docker\.internal:4023;/);
+  assert.match(r.stdout, /upstream commerce \{\s*server host\.docker\.internal:4023;/);
 });

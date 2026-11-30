@@ -82,7 +82,7 @@ func seed(t *testing.T, pool *pgxpool.Pool, slug string, capacity, buckets int) 
 			[]any{eventID, slug, cat}},
 		{`INSERT INTO show (id, event_id, venue_id, starts_at, ends_at) VALUES ($1, $2, $3, now() + interval '30 days', now() + interval '30 days 3 hours')`,
 			[]any{showID, eventID, venue}},
-		{`INSERT INTO catalog_ticket_type_def (id, show_id, seq_no, code, name, price, mode, initial_capacity, inventory_buckets,
+		{`INSERT INTO catalog.ticket_type (id, show_id, seq_no, code, name, price, mode, initial_capacity, inventory_buckets,
             max_per_order, sale_starts_at, sale_ends_at)
           VALUES ($1, $2, 1, 'GA', 'Vé thường', 100000, 'GA', $3, $4, 10, now() - interval '1 hour', now() + interval '1 day')`,
 			[]any{ttID, showID, capacity, buckets}},
@@ -92,6 +92,7 @@ func seed(t *testing.T, pool *pgxpool.Pool, slug string, capacity, buckets int) 
 	}
 	tx, err := pool.Begin(bg)
 	require.NoError(t, err)
+	testkit.OnCatalogPath(t, tx)
 	st, err := catalog.BuildEventState(bg, tx, eventID)
 	require.NoError(t, err)
 	require.NoError(t, tx.Rollback(bg))
@@ -233,7 +234,10 @@ func TestCatalogAvailabilityWithin2s(t *testing.T) {
 	go func() { _ = c.Run(ctx); close(done) }()
 	t.Cleanup(func() { cancel(); <-done })
 
-	repo := catalog.NewRepo(pool) // AVAILABILITY_SOURCE=projection (the zero value)
+	cpool, err := platform.NewPGPool(bg, testkit.CatalogURL(t, url), 2, 3*time.Second)
+	require.NoError(t, err)
+	t.Cleanup(cpool.Close)
+	repo := catalog.NewRepo(cpool) // AVAILABILITY_SOURCE=projection (the zero value), on catalog's search_path
 	avail := func() *int {
 		d, err := repo.Get(bg, "dem-nhac")
 		require.NoError(t, err)
@@ -260,7 +264,7 @@ func TestCatalogAvailabilityWithin2s(t *testing.T) {
 	require.EqualValues(t, 47, *avail())
 
 	// AVAILABILITY_SOURCE=tables reads commerce's counters directly (the rollback): the same number
-	d, err := catalog.NewRepo(pool).WithAvailability(catalog.AvailabilityFromTables).Get(bg, "dem-nhac")
+	d, err := catalog.NewRepo(cpool).WithAvailability(catalog.AvailabilityFromTables).Get(bg, "dem-nhac")
 	require.NoError(t, err)
 	require.EqualValues(t, 47, *d.Shows[0].TicketTypes[0].Available)
 }

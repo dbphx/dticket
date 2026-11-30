@@ -39,7 +39,7 @@ func (e *env) stateVersion(t *testing.T, id string) int64 {
 func (e *env) lastState(t *testing.T, id string) *eventsv1.EventState {
 	t.Helper()
 	var raw string
-	require.NoError(t, e.pool.QueryRow(bg, `SELECT payload::text FROM public.outbox WHERE type = 'catalog.event.state' AND key = $1
+	require.NoError(t, e.pool.QueryRow(bg, `SELECT payload::text FROM outbox WHERE type = 'catalog.event.state' AND key = $1
       ORDER BY seq DESC LIMIT 1`, id).Scan(&raw))
 	st := &eventsv1.EventState{}
 	require.NoError(t, protojson.Unmarshal([]byte(raw), st))
@@ -133,7 +133,7 @@ func TestEveryAdminWriteEmitsState(t *testing.T) {
 	for _, s := range steps {
 		facts := int64(0)
 		if id != "" && s.fact != "" {
-			facts = e.scalar(`SELECT count(*) FROM public.outbox WHERE key = $1 AND type = $2`, id, s.fact).(int64)
+			facts = e.scalar(`SELECT count(*) FROM outbox WHERE key = $1 AND type = $2`, id, s.fact).(int64)
 		}
 		r := s.do()
 		require.Equal(t, s.code, r.code, "%s: %s", s.name, r.raw)
@@ -148,10 +148,10 @@ func TestEveryAdminWriteEmitsState(t *testing.T) {
 		got := e.lastState(t, id)
 		require.Equal(t, v, got.GetVersion(), s.name)
 		require.True(t, proto.Equal(e.built(t, id), got), "%s: snapshot = BuildEventState\n got %v\nwant %v", s.name, got, e.built(t, id))
-		require.EqualValues(t, v, e.scalar(`SELECT count(*) FROM public.outbox WHERE type = 'catalog.event.state' AND key = $1`, id),
+		require.EqualValues(t, v, e.scalar(`SELECT count(*) FROM outbox WHERE type = 'catalog.event.state' AND key = $1`, id),
 			"%s: one snapshot per write", s.name)
 		if s.fact != "" {
-			require.EqualValues(t, facts+1, e.scalar(`SELECT count(*) FROM public.outbox WHERE key = $1 AND type = $2`, id, s.fact), s.name)
+			require.EqualValues(t, facts+1, e.scalar(`SELECT count(*) FROM outbox WHERE key = $1 AND type = $2`, id, s.fact), s.name)
 		}
 		// pushed before the answer: commerce's projection is at this version already, nothing pending
 		require.Equal(t, v, e.scalar(`SELECT version FROM commerce.sale_event WHERE id = $1`, id), s.name)
@@ -169,7 +169,7 @@ func TestEveryAdminWriteEmitsState(t *testing.T) {
 	require.Equal(t, true, e.scalar(`SELECT cancelled FROM commerce.sale_event WHERE id = $1`, id))
 	require.Equal(t, false, e.scalar(`SELECT sale_stopped FROM commerce.sale_event WHERE id = $1`, id))
 	require.EqualValues(t, "CANCELLED", e.scalar(`SELECT status FROM commerce.sale_show WHERE id = $1`, showA))
-	require.EqualValues(t, 2, e.scalar(`SELECT count(*) FROM public.job WHERE queue = 'orders.cancel_show' AND dedupe_key IN ('cancel:'||$1::text, 'cancel:'||$2::text)`,
+	require.EqualValues(t, 2, e.scalar(`SELECT count(*) FROM commerce.job WHERE queue = 'orders.cancel_show' AND dedupe_key IN ('cancel:'||$1::text, 'cancel:'||$2::text)`,
 		showA, showB))
 
 	// materialize (the show's seat map view box is in the snapshot)
@@ -206,7 +206,7 @@ func TestPushFailureStill200Pending(t *testing.T) {
 	stub := &controlStub{err: grpcx.Error("SERVICE_UNAVAILABLE", nil, 0)}
 	rt := chi.NewRouter()
 	New(NewRepo(e.pool), adapters.MockStaffAuth{}, slog.New(slog.DiscardHandler)).
-		WithSaleState(saleproj.LocalSaleState(e.pool, slog.New(slog.DiscardHandler))).WithSaleControl(stub).Mount(rt)
+		WithSaleState(saleproj.LocalSaleState(e.commerce, slog.New(slog.DiscardHandler))).WithSaleControl(stub).Mount(rt)
 	call := func(method, path, body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
 		if body != "" {
@@ -236,9 +236,9 @@ func TestPushFailureStill200Pending(t *testing.T) {
 	// Kafka later: the consumer gets the newest snapshot of the outbox (as the relay publishes it), the
 	// projection catches up
 	var raw string
-	require.NoError(t, e.pool.QueryRow(bg, `SELECT payload::text FROM public.outbox WHERE type = 'catalog.event.state' AND key = $1
+	require.NoError(t, e.pool.QueryRow(bg, `SELECT payload::text FROM outbox WHERE type = 'catalog.event.state' AND key = $1
       ORDER BY seq DESC LIMIT 1`, id).Scan(&raw))
-	require.NoError(t, (&saleproj.Projection{Pool: e.pool}).Handle(bg, kafkax.Record{Key: id, Value: []byte(raw),
+	require.NoError(t, (&saleproj.Projection{Pool: e.commerce}).Handle(bg, kafkax.Record{Key: id, Value: []byte(raw),
 		Headers: map[string]string{kafkax.HeaderEventType: catalog.StateEventType}}))
 	require.Equal(t, e.stateVersion(t, id), e.scalar(`SELECT version FROM commerce.sale_event WHERE id = $1`, id))
 	require.EqualValues(t, "Đêm chậm", e.scalar(`SELECT title FROM commerce.sale_event WHERE id = $1`, id))
@@ -268,7 +268,7 @@ func TestSaleCommandFailureLeavesCatalogUnchanged(t *testing.T) {
 	require.Equal(t, 200, e.api("POST", "/v1/admin/events/"+id+"/start-sale", nil).code)
 	showID := e.scalar(`SELECT id::text FROM show WHERE event_id = $1`, id).(string)
 	v := e.stateVersion(t, id)
-	outboxRows := e.scalar(`SELECT count(*) FROM public.outbox WHERE key = $1`, id)
+	outboxRows := e.scalar(`SELECT count(*) FROM outbox WHERE key = $1`, id)
 
 	for _, c := range []struct {
 		err    error
@@ -307,7 +307,7 @@ func TestSaleCommandFailureLeavesCatalogUnchanged(t *testing.T) {
 	require.EqualValues(t, "ON_SALE", e.scalar(`SELECT status::text FROM event WHERE id = $1`, id))
 	require.EqualValues(t, "SCHEDULED", e.scalar(`SELECT status::text FROM show WHERE id = $1`, showID))
 	require.Equal(t, v, e.stateVersion(t, id))
-	require.Equal(t, outboxRows, e.scalar(`SELECT count(*) FROM public.outbox WHERE key = $1`, id))
+	require.Equal(t, outboxRows, e.scalar(`SELECT count(*) FROM outbox WHERE key = $1`, id))
 }
 
 // A crash between commerce's command and catalog's transaction: commerce has the new state, catalog not. The
@@ -316,7 +316,7 @@ func TestSaleCommandRepeatAfterCrash(t *testing.T) {
 	e := startSeatEnv(t)
 	id := gaEvent(t, e, "lap-lai")
 	require.Equal(t, 200, e.api("POST", "/v1/admin/events/"+id+"/start-sale", nil).code)
-	cmd := &saleproj.Commands{Pool: e.pool}
+	cmd := &saleproj.Commands{Pool: e.commerce}
 	changed, err := cmd.StopSale(bg, id) // commerce committed, then catalog's process died
 	require.NoError(t, err)
 	require.True(t, changed)

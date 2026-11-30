@@ -7,7 +7,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "dev": "pnpm keys:dev && pnpm pages:build && docker compose --profile dev up -d --wait --scale kafka-init=0 && docker compose --profile dev run --build --rm kafka-init && pnpm db:seed && pnpm go:build && concurrently -k -n http,ctl,api,idn,tkt,ntf -c green,magenta,yellow,red,cyan,blue \"WR_ROLE=http ./backend/bin/queue -envfile\" \"WR_ROLE=controller ./backend/bin/queue -envfile\" \"./backend/bin/api -envfile\" \"./backend/bin/identity -envfile\" \"./backend/bin/ticketing -envfile\" \"./backend/bin/notification -envfile\"",
+    "dev": "pnpm keys:dev && pnpm pages:build && docker compose --profile dev up -d --wait --scale kafka-init=0 && docker compose --profile dev run --build --rm kafka-init && pnpm db:seed && pnpm go:build && concurrently -k -n http,ctl,cat,com,idn,tkt,ntf -c green,magenta,white,yellow,red,cyan,blue \"WR_ROLE=http ./backend/bin/queue -envfile\" \"WR_ROLE=controller ./backend/bin/queue -envfile\" \"./backend/bin/catalog -envfile\" \"./backend/bin/commerce -envfile\" \"./backend/bin/identity -envfile\" \"./backend/bin/ticketing -envfile\" \"./backend/bin/notification -envfile\"",
     "full:up": "docker compose -p dticket-full --profile full up -d --build --wait --scale kafka-init=0 && docker compose -p dticket-full --profile full run --build --rm kafka-init",
     "full:down": "docker compose -p dticket-full --profile full down",
     "build": "turbo run build",

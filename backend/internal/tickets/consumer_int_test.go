@@ -324,8 +324,8 @@ func TestSnapshotHasNoCrossSchemaRead(t *testing.T) {
 	var user, path string
 	require.NoError(t, e.svc.QueryRow(bg, `SELECT current_user, current_setting('search_path')`).Scan(&user, &path))
 	require.Equal(t, []string{"svc_ticketing", "ticketing"}, []string{user, path})
-	for _, q := range []string{`SELECT 1 FROM public.orders LIMIT 0`, `SELECT 1 FROM public.order_item LIMIT 0`,
-		`SELECT 1 FROM public.ticket_type LIMIT 0`, `SELECT 1 FROM public.show LIMIT 0`} {
+	for _, q := range []string{`SELECT 1 FROM commerce.orders LIMIT 0`, `SELECT 1 FROM commerce.order_item LIMIT 0`,
+		`SELECT 1 FROM commerce.ticket_type LIMIT 0`, `SELECT 1 FROM catalog.show LIMIT 0`, `SELECT 1 FROM public.outbox LIMIT 0`} {
 		_, err := e.svc.Exec(bg, q)
 		var pe *pgconn.PgError
 		require.ErrorAs(t, err, &pe, q)

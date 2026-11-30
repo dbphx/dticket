@@ -28,14 +28,18 @@ const testCDN = "http://cdn.test"
 // startSeatEnv is startEnv with the public routes mounted too (commerce's GET /v1/shows/{id}/seats, catalog's
 // GET /v1/events/{slug}, availability read from commerce's counters) and cover URLs on testCDN.
 func startSeatEnv(t *testing.T) *env {
-	pool, err := platform.NewPGPool(bg, testkit.StartPG(t), 4, 3*time.Second)
+	base := testkit.StartPG(t)
+	pool, err := platform.NewPGPool(bg, testkit.CatalogURL(t, base), 4, 3*time.Second)
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
+	cpool, err := platform.NewPGPool(bg, base, 4, 3*time.Second)
+	require.NoError(t, err)
+	t.Cleanup(cpool.Close)
 	r := chi.NewRouter()
-	newAdmin(t, pool, NewRepo(pool).WithMediaBase(testCDN)).Mount(r)
+	newAdmin(t, cpool, NewRepo(pool).WithMediaBase(testCDN)).Mount(r)
 	catalog.New(catalog.NewRepo(pool).WithMediaBase(testCDN).WithAvailability(catalog.AvailabilityFromTables), slog.New(slog.DiscardHandler)).Mount(r)
-	commercehttp.New(pool, adapters.MockStaffAuth{}, slog.New(slog.DiscardHandler)).Mount(r) // GET /v1/shows/{id}/seats
-	e := &env{h: r, pool: pool, categoryID: uuid.NewString(), venueID: uuid.NewString()}
+	commercehttp.New(cpool, adapters.MockStaffAuth{}, slog.New(slog.DiscardHandler)).Mount(r) // GET /v1/shows/{id}/seats
+	e := &env{h: r, pool: pool, commerce: cpool, poolURL: testkit.CatalogURL(t, base), categoryID: uuid.NewString(), venueID: uuid.NewString()}
 	e.exec = func(sql string, args ...any) {
 		_, err := pool.Exec(bg, sql, args...)
 		require.NoError(t, err)

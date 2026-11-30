@@ -84,7 +84,7 @@ func (r *LiveSessionReader) load(ctx context.Context) (*LiveSession, error) {
 	defer cancel()
 	var s LiveSession
 	var hb, hr int
-	err := r.pool.QueryRow(ctx, `SELECT id::text, epoch, hold_budget, hold_rate FROM waiting_room_session
+	err := r.pool.QueryRow(ctx, `SELECT id::text, epoch, hold_budget, hold_rate FROM public.waiting_room_session
 		WHERE queue_id = $1 AND state <> 'ENDED' AND prequeue_at <= now()
 		ORDER BY prequeue_at DESC LIMIT 1`, r.qid).Scan(&s.ID, &s.Epoch, &hb, &hr)
 	if errors.Is(err, pgx.ErrNoRows) {

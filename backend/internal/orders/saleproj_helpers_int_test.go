@@ -11,14 +11,15 @@ import (
 
 	"github.com/dticket/backend/internal/catalog"
 	"github.com/dticket/backend/internal/orders/saleproj"
+	"github.com/dticket/backend/internal/testkit"
 )
 
 // syncDefinitions gives the event's ticket types seeded straight into ticket_type their catalog definition
-// (catalog_ticket_type_def, Task 11), as the admin API would have written it: a snapshot carries only defined
+// (catalog.ticket_type, Task 11), as the admin API would have written it: a snapshot carries only defined
 // ticket types, and commerce hides an undefined one.
-const syncDefinitions = `INSERT INTO catalog_ticket_type_def (id, show_id, seq_no, code, name, description, price, mode, zone_code, status,
+const syncDefinitions = `INSERT INTO catalog.ticket_type (id, show_id, seq_no, code, name, description, price, mode, zone_code, status,
       sale_starts_at, sale_ends_at, sort_order, min_per_order, max_per_order, initial_capacity, inventory_buckets)
-    SELECT t.id, t.show_id, t.seq_no, t.code, t.name, t.description, t.price, t.mode, t.zone_code, t.status, t.sale_starts_at,
+    SELECT t.id, t.show_id, t.seq_no, t.code, t.name, t.description, t.price, t.mode::text::catalog.inventory_mode, t.zone_code, t.status, t.sale_starts_at,
            t.sale_ends_at, t.sort_order, t.min_per_order, t.max_per_order, t.capacity, t.inventory_buckets
       FROM ticket_type t JOIN show s ON s.id = t.show_id WHERE s.event_id = $1
     ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, description = EXCLUDED.description, price = EXCLUDED.price,
@@ -36,6 +37,7 @@ func project(t *testing.T, pool *pgxpool.Pool, eventID string) {
 	require.NoError(t, err)
 	require.NoError(t, pgx.BeginTxFunc(bg, pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly},
 		func(tx pgx.Tx) error {
+			testkit.OnCatalogPath(t, tx)
 			st, err := catalog.BuildEventState(bg, tx, eventID)
 			if err != nil {
 				return err

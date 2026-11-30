@@ -44,22 +44,24 @@ func AvailabilityStatus(eventStatus string, left, total int64) string {
 	}
 }
 
+// eventAvailabilitySQL reads catalog's events / shows and commerce's counters across the schemas (the queue's
+// owner DSN; transitional grants of svc_waitingroom, #27, until Task 13's projection).
 const eventAvailabilitySQL = `
 WITH ga AS (
   SELECT s.event_id, sum(tt.capacity)::bigint AS total,
          sum(greatest(tt.capacity - tt.held_count - tt.sold_count
-           - coalesce((SELECT sum(b.held_count + b.sold_count) FROM ticket_type_bucket b WHERE b.ticket_type_id = tt.id), 0), 0))::bigint AS left_
-    FROM ticket_type tt JOIN show s ON s.id = tt.show_id
+           - coalesce((SELECT sum(b.held_count + b.sold_count) FROM commerce.ticket_type_bucket b WHERE b.ticket_type_id = tt.id), 0), 0))::bigint AS left_
+    FROM commerce.ticket_type tt JOIN catalog.show s ON s.id = tt.show_id
    WHERE tt.mode = 'GA' AND tt.status = 'ACTIVE' AND s.status = 'SCHEDULED'
    GROUP BY s.event_id),
 seated AS (
   SELECT s.event_id, count(*)::bigint AS total, count(*) FILTER (WHERE ss.status = 'available')::bigint AS left_
-    FROM show_seat ss JOIN show s ON s.id = ss.show_id
+    FROM commerce.show_seat ss JOIN catalog.show s ON s.id = ss.show_id
    WHERE ss.ticket_type_id IS NOT NULL AND s.status = 'SCHEDULED'
    GROUP BY s.event_id)
 SELECT e.id::text, e.slug, e.title, e.status::text,
        coalesce(ga.left_, 0) + coalesce(seated.left_, 0), coalesce(ga.total, 0) + coalesce(seated.total, 0)
-  FROM event e LEFT JOIN ga ON ga.event_id = e.id LEFT JOIN seated ON seated.event_id = e.id
+  FROM catalog.event e LEFT JOIN ga ON ga.event_id = e.id LEFT JOIN seated ON seated.event_id = e.id
  WHERE e.status IN ('ON_SALE', 'SOLD_OUT') AND e.is_listed
  ORDER BY e.first_show_at NULLS LAST, e.id
  LIMIT 20`

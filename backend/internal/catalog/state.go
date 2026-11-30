@@ -41,7 +41,7 @@ func BuildEventState(ctx context.Context, tx Querier, eventID string) (*eventsv1
 		st.SaleStoppedAt = timestamppb.New(*stopped)
 	}
 	rows, err := tx.Query(ctx, `SELECT s.id::text, s.status::text, s.venue_id::text, s.starts_at, s.ends_at, v.name,
-       s.max_tickets_per_customer, coalesce(s.seatmap_view_box, '{}')
+       s.max_tickets_per_customer, coalesce(s.seatmap_view_box, '{}'), coalesce(s.name, '')
      FROM show s JOIN venue v ON v.id = s.venue_id WHERE s.event_id = $1 ORDER BY s.id`, eventID)
 	if err != nil {
 		return nil, err
@@ -51,7 +51,7 @@ func BuildEventState(ctx context.Context, tx Querier, eventID string) (*eventsv1
 		sh := &eventsv1.ShowState{}
 		var starts, ends time.Time
 		var maxPer *int32
-		if err := rows.Scan(&sh.ShowId, &sh.Status, &sh.VenueId, &starts, &ends, &sh.VenueName, &maxPer, &sh.SeatmapViewBox); err != nil {
+		if err := rows.Scan(&sh.ShowId, &sh.Status, &sh.VenueId, &starts, &ends, &sh.VenueName, &maxPer, &sh.SeatmapViewBox, &sh.Name); err != nil {
 			return nil, err
 		}
 		sh.StartsAt, sh.EndsAt, sh.MaxPerCustomer = timestamppb.New(starts), timestamppb.New(ends), maxPer
@@ -67,7 +67,7 @@ func BuildEventState(ctx context.Context, tx Querier, eventID string) (*eventsv1
 	return st, addTicketTypes(ctx, tx, st)
 }
 
-// addTicketTypes adds each show's ticket type definitions (catalog_ticket_type_def, ↑ id) to st.
+// addTicketTypes adds each show's ticket type definitions (catalog's ticket_type, ↑ id) to st.
 func addTicketTypes(ctx context.Context, tx Querier, st *eventsv1.EventState) error {
 	byShow := make(map[string]*eventsv1.ShowState, len(st.Shows))
 	for _, sh := range st.Shows {
@@ -76,7 +76,7 @@ func addTicketTypes(ctx context.Context, tx Querier, st *eventsv1.EventState) er
 	rows, err := tx.Query(ctx, `SELECT d.show_id::text, d.id::text, d.seq_no, d.code, d.name, d.description, d.price, d.mode::text,
        d.zone_code, d.status, d.sale_starts_at, d.sale_ends_at, d.sort_order, d.min_per_order, d.max_per_order,
        d.initial_capacity, d.inventory_buckets
-     FROM catalog_ticket_type_def d JOIN show s ON s.id = d.show_id WHERE s.event_id = $1 ORDER BY d.id`, st.GetEventId())
+     FROM ticket_type d JOIN show s ON s.id = d.show_id WHERE s.event_id = $1 ORDER BY d.id`, st.GetEventId())
 	if err != nil {
 		return err
 	}

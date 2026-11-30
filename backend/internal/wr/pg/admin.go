@@ -288,13 +288,14 @@ type GateEvent struct {
 }
 
 // GateEventRow reads the event under a share lock (a concurrent cancel, which holds the row FOR UPDATE, is
-// waited for, and a cancel after it ends the session this transaction creates). nil: no such event.
+// waited for, and a cancel after it ends the session this transaction creates). nil: no such event. catalog's
+// rows, read across the schemas (the queue's owner DSN; transitional grant svc_waitingroom until Task 13).
 func (r *Repo) GateEventRow(ctx context.Context, c Querier, eventID string) (*GateEvent, error) {
 	var g GateEvent
 	err := r.q(c).QueryRow(ctx, `SELECT e.status::text, now(),
-		(SELECT min(tt.sale_starts_at) FROM ticket_type tt JOIN show s ON s.id = tt.show_id
+		(SELECT min(tt.sale_starts_at) FROM catalog.ticket_type tt JOIN catalog.show s ON s.id = tt.show_id
 		  WHERE s.event_id = e.id AND s.status <> 'CANCELLED')
-		FROM event e WHERE e.id = $1 FOR SHARE OF e`, eventID).Scan(&g.Status, &g.Now, &g.FirstSaleStart)
+		FROM catalog.event e WHERE e.id = $1 FOR SHARE OF e`, eventID).Scan(&g.Status, &g.Now, &g.FirstSaleStart)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -321,9 +322,10 @@ func (r *Repo) LiveEventSession(ctx context.Context, c Querier, eventID string, 
 
 // EndEventSessions ends every non-ENDED session of the event's queue in c's transaction (the event became
 // CANCELLED / ENDED) and returns their ids. It is the same PG write as the admin end action: the controller
-// applies it to Redis on its next tick (endIfPgEnded).
+// applies it to Redis on its next tick (endIfPgEnded). Qualified: catalog calls it under its own search_path
+// (transitional grant svc_catalog SELECT, UPDATE public.waiting_room_session until Task 14).
 func EndEventSessions(ctx context.Context, c Querier, eventID string) ([]string, error) {
-	rows, err := c.Query(ctx, `UPDATE waiting_room_session SET state = 'ENDED', updated_at = clock_timestamp()
+	rows, err := c.Query(ctx, `UPDATE public.waiting_room_session SET state = 'ENDED', updated_at = clock_timestamp()
 		WHERE queue_id = $1 AND state <> 'ENDED' RETURNING id::text`, eventID)
 	if err != nil {
 		return nil, err

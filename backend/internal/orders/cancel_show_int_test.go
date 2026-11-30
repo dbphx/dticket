@@ -31,16 +31,17 @@ import (
 	"github.com/dticket/backend/internal/inventory"
 	"github.com/dticket/backend/internal/jobs"
 	"github.com/dticket/backend/internal/orders/saleproj"
+	"github.com/dticket/backend/internal/testkit"
 	"github.com/dticket/backend/internal/wr/adapters"
 )
 
 var saleSources = []catalog.SaleSource{catalog.SaleFromProjection, catalog.SaleFromCatalog}
 
-// adminRouter is catalog's admin routes with commerce's sale services in-process, as cmd/api wires them.
-func (e *env) adminRouter() http.Handler {
+// adminRouter is catalog's admin routes (on catalog's search_path) with commerce's sale services in-process.
+func (e *env) adminRouter(t *testing.T) http.Handler {
 	r := chi.NewRouter()
 	log := slog.New(slog.DiscardHandler)
-	catalogadmin.New(catalogadmin.NewRepo(e.pool), adapters.MockStaffAuth{}, log).
+	catalogadmin.New(catalogadmin.NewRepo(testkit.CatalogPool(t, e.pool)), adapters.MockStaffAuth{}, log).
 		WithSaleState(saleproj.LocalSaleState(e.pool, log)).WithSaleControl(saleproj.LocalSaleControl(e.pool)).Mount(r)
 	return r
 }
@@ -145,7 +146,7 @@ func TestCancelShowJob(t *testing.T) {
 	e := startEnv(t)
 	e.reset(t)
 	e.seedCfg(t, cfgOpts{state: "OFF"})
-	admin := e.adminRouter()
+	admin := e.adminRouter(t)
 	cmd := &saleproj.Commands{Pool: e.pool, Log: slog.New(slog.DiscardHandler)}
 	t.Cleanup(func() { e.svc.Sale = "" })
 

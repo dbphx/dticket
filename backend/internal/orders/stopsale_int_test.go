@@ -22,7 +22,7 @@ func TestStopSaleRefusesAfterApply(t *testing.T) {
 	e := startEnv(t)
 	e.reset(t)
 	e.seedCfg(t, cfgOpts{state: "OFF"})
-	r := e.adminRouter()
+	r := e.adminRouter(t)
 	admin := func(path string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, path, nil)
 		req.Header.Set("X-Dev-Staff", "00000000-0000-4000-8000-0000000000aa")
