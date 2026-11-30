@@ -124,7 +124,7 @@ func TestUpAdoptsPrismaMigratedDB(t *testing.T) {
 	url := freshDB(t, "prisma_full")
 	prismaMigrate(t, url, "00001_waiting_room.sql", "00002_admin.sql")
 	require.NoError(t, migrations.Up(context.Background(), url))
-	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24}, gooseVersions(t, url))
+	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25}, gooseVersions(t, url))
 	require.NoError(t, migrations.Up(context.Background(), url), "second Up is a no-op")
 }
 
@@ -132,7 +132,7 @@ func TestUpAdoptsPartialPrismaDB(t *testing.T) {
 	url := freshDB(t, "prisma_partial")
 	prismaMigrate(t, url, "00001_waiting_room.sql")
 	require.NoError(t, migrations.Up(context.Background(), url))
-	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24}, gooseVersions(t, url))
+	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25}, gooseVersions(t, url))
 	conn, err := pgx.Connect(context.Background(), url)
 	require.NoError(t, err)
 	defer conn.Close(context.Background())
@@ -587,4 +587,47 @@ func TestSaleStateSourceMigration(t *testing.T) {
 	require.Equal(t, 2, pending, "the shadow no-ops run again")
 	require.NoError(t, conn.QueryRow(ctx, `SELECT count(*) FROM public.job WHERE queue = 'hold.expire' AND done_at IS NOT NULL`).Scan(&holdDone))
 	require.Equal(t, 1, holdDone, "other queues untouched")
+}
+
+// 00025 (plan services-split Task 11): the definitions are backfilled from ticket_type (re-runnable: ON
+// CONFLICT DO NOTHING), sale_show gets its venue, show_seat no longer references seat (a venue's seats can be
+// replaced under a materialized show), the publisher's indexes are valid, and catalog's projection exists
+// with its role's grant.
+func TestInventorySplitMigration(t *testing.T) {
+	ctx := context.Background()
+	url := testkit.StartPG(t)
+	require.NoError(t, migrations.Seed(ctx, url))
+	conn, err := pgx.Connect(ctx, url)
+	require.NoError(t, err)
+	defer conn.Close(ctx)
+	var tts, defs, diff int
+	require.NoError(t, conn.QueryRow(ctx, `SELECT (SELECT count(*) FROM public.ticket_type), (SELECT count(*) FROM public.catalog_ticket_type_def),
+	    (SELECT count(*) FROM public.ticket_type t JOIN public.catalog_ticket_type_def d ON d.id = t.id
+	      WHERE (d.show_id, d.code, d.name, d.price, d.mode, d.status, d.initial_capacity, d.sale_starts_at)
+	        IS DISTINCT FROM (t.show_id, t.code, t.name, t.price, t.mode, t.status, t.capacity, t.sale_starts_at))`).Scan(&tts, &defs, &diff))
+	require.Positive(t, tts)
+	require.Equal(t, tts, defs, "every ticket type has its definition")
+	require.Zero(t, diff)
+	b, err := migrations.FS.ReadFile("00025_inventory_split.sql")
+	require.NoError(t, err)
+	up, _, _ := strings.Cut(string(b), "-- +goose Down")
+	blocks := strings.Split(up, "-- +goose StatementBegin")
+	backfill, _, _ := strings.Cut(blocks[1], "-- +goose StatementEnd")
+	_, err = conn.Exec(ctx, backfill)
+	require.NoError(t, err, "the backfill is re-runnable")
+	var fk bool
+	require.NoError(t, conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'show_seat_seat_id_fkey')`).Scan(&fk))
+	require.False(t, fk)
+	for _, idx := range []string{"ticket_type_bucket_updated_idx", "show_seat_updated_idx"} {
+		var valid bool
+		require.NoError(t, conn.QueryRow(ctx, `SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+		  WHERE c.relname = $1`, idx).Scan(&valid), idx)
+		require.True(t, valid, idx)
+	}
+	var grant bool
+	require.NoError(t, conn.QueryRow(ctx, `SELECT has_table_privilege('svc_catalog', 'catalog.availability_proj', 'INSERT')`).Scan(&grant))
+	require.True(t, grant)
+	require.NoError(t, conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM information_schema.columns
+	  WHERE table_schema = 'commerce' AND table_name = 'sale_show' AND column_name = 'venue_id')`).Scan(&grant))
+	require.True(t, grant)
 }

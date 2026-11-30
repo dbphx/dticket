@@ -21,7 +21,8 @@ import (
 )
 
 // seedGA creates an ON_SALE event, one show and a GA ticket type with the given capacity and bucket count
-// (bucket rows split evenly), by SQL.
+// (bucket rows split evenly), by SQL: catalog's rows (with the definition) and commerce's (inventory row,
+// buckets, the sale projection).
 func (e *env) seedGA(t *testing.T, capacity, buckets int) (showID, ttID string) {
 	t.Helper()
 	evID, showID, ttID := uuid.NewString(), uuid.NewString(), uuid.NewString()
@@ -32,11 +33,16 @@ func (e *env) seedGA(t *testing.T, capacity, buckets int) (showID, ttID string) 
 	e.exec(`INSERT INTO ticket_type (id, show_id, seq_no, code, name, price, mode, capacity, inventory_buckets, max_per_order, sale_starts_at, sale_ends_at, status)
       VALUES ($1,$2,1,'GA','Vé thường',100000,'GA',$3,$4,10, now() - interval '1 hour', now() + interval '1 day','ACTIVE')`,
 		ttID, showID, capacity, buckets)
+	e.exec(`INSERT INTO catalog_ticket_type_def (id, show_id, seq_no, code, name, price, mode, initial_capacity, inventory_buckets,
+        max_per_order, sale_starts_at, sale_ends_at, status)
+      SELECT id, show_id, seq_no, code, name, price, mode, capacity, inventory_buckets, max_per_order, sale_starts_at, sale_ends_at, status
+        FROM ticket_type WHERE id = $1`, ttID)
 	if buckets > 1 {
 		e.exec(`INSERT INTO ticket_type_bucket (ticket_type_id, bucket_no, capacity)
           SELECT $1, g, $2::int / $3::int + CASE WHEN g < $2::int % $3::int THEN 1 ELSE 0 END FROM generate_series(0, $3::int - 1) g`,
 			ttID, capacity, buckets)
 	}
+	e.project(t, evID) // commerce's sale rows and inventory row, as the admin routes' push makes them
 	return showID, ttID
 }
 
@@ -206,25 +212,29 @@ func TestBucketedCountersInViews(t *testing.T) {
 	require.Equal(t, 204, e.api("DELETE", "/v1/admin/ticket-types/"+tt, nil).code)
 }
 
-// M-6: an admin write waiting on the event / show lock behind buyers (FOR SHARE, catalog.LockForSale) gives up
-// after lock_timeout 5 s → 503 ADMIN_BUSY_RETRY, Retry-After: 2; it does not queue (and block new buyers) for
-// ever. Cancel, pause and capacity all take the event → show FOR UPDATE path.
+// M-6: an admin write waiting behind buyers gives up after lock_timeout 5 s → 503 ADMIN_BUSY_RETRY,
+// Retry-After: 2; it does not queue (and block new buyers) for ever. Buyers hold commerce's sale rows FOR SHARE
+// (SALE_STATE_SOURCE=projection, the default), so the writes that go to commerce first wait there: the cancel
+// (SaleStateService) and the capacity (InventoryAdminService.SetCapacity); catalog is left unchanged. A pause
+// is a definition change: catalog commits it, and its push to commerce (ApplyEventState, the same lock) times
+// out, so it answers 200 with details.propagation "pending" and commerce applies it with the next snapshot.
 func TestAdminLockTimeoutBusy(t *testing.T) {
 	e := startEnv(t)
 	showID, tt := e.seedGA(t, 40, 1)
 	share, err := e.pool.Begin(bg)
 	require.NoError(t, err)
 	defer func() { _ = share.Rollback(bg) }()
-	_, err = catalog.SaleFromCatalog.LockForSale(bg, share, showID) // a buyer's hot tx holds event, show FOR SHARE
+	_, err = catalog.SaleFromProjection.LockForSale(bg, share, showID) // a buyer's hot tx holds sale_event, sale_show FOR SHARE
 	require.NoError(t, err)
 
 	calls := []struct {
 		method, path string
 		body         any
+		busy         bool // 503 ADMIN_BUSY_RETRY; else 200 with propagation pending
 	}{
-		{"POST", "/v1/admin/shows/" + showID + "/cancel", map[string]any{"reason": "mưa bão"}},
-		{"PATCH", "/v1/admin/ticket-types/" + tt, map[string]any{"status": "PAUSED"}},
-		{"PATCH", "/v1/admin/ticket-types/" + tt, map[string]any{"capacity": 50}},
+		{"POST", "/v1/admin/shows/" + showID + "/cancel", map[string]any{"reason": "mưa bão"}, true},
+		{"PATCH", "/v1/admin/ticket-types/" + tt, map[string]any{"status": "PAUSED"}, false},
+		{"PATCH", "/v1/admin/ticket-types/" + tt, map[string]any{"capacity": 50}, true},
 	}
 	out := make([]resp, len(calls))
 	took := make([]time.Duration, len(calls))
@@ -240,18 +250,28 @@ func TestAdminLockTimeoutBusy(t *testing.T) {
 	}
 	wg.Wait()
 	for i, r := range out {
-		require.Equal(t, 503, r.code, "%s %s: %s", calls[i].method, calls[i].path, r.raw)
-		require.Equal(t, "ADMIN_BUSY_RETRY", r.errCode())
-		require.Equal(t, "2", r.hdr.Get("Retry-After"))
+		if calls[i].busy {
+			require.Equal(t, 503, r.code, "%s %s: %s", calls[i].method, calls[i].path, r.raw)
+			require.Equal(t, "ADMIN_BUSY_RETRY", r.errCode())
+			require.Equal(t, "2", r.hdr.Get("Retry-After"))
+		} else {
+			require.Equal(t, 200, r.code, r.raw)
+			require.Equal(t, "pending", r.body["details"].(map[string]any)["propagation"], r.raw)
+		}
 		require.GreaterOrEqual(t, took[i], 4500*time.Millisecond, "waited for the lock_timeout")
 		require.Less(t, took[i], 8*time.Second)
 	}
 	require.Equal(t, "SCHEDULED", e.scalar(`SELECT status::text FROM show WHERE id = $1`, showID))
+	require.Equal(t, "SCHEDULED", e.scalar(`SELECT status FROM commerce.sale_show WHERE id = $1`, showID))
+	require.EqualValues(t, 40, e.scalar(`SELECT capacity FROM ticket_type WHERE id = $1`, tt), "capacity unchanged")
+	require.Equal(t, "PAUSED", e.scalar(`SELECT status FROM catalog_ticket_type_def WHERE id = $1`, tt))
+	require.Equal(t, "ACTIVE", e.scalar(`SELECT status FROM ticket_type WHERE id = $1`, tt), "the pause is not applied yet")
 
-	// the buyer's tx ends: the same writes go through
+	// the buyer's tx ends: the same writes go through, and the next push carries the pause
 	require.NoError(t, share.Rollback(bg))
 	require.Equal(t, 200, e.api("PATCH", "/v1/admin/ticket-types/"+tt, map[string]any{"capacity": 50}).code)
-	require.Equal(t, 200, e.api("PATCH", "/v1/admin/ticket-types/"+tt, map[string]any{"status": "PAUSED"}).code)
+	require.EqualValues(t, 50, e.scalar(`SELECT capacity FROM ticket_type WHERE id = $1`, tt))
+	require.Equal(t, "PAUSED", e.scalar(`SELECT status FROM ticket_type WHERE id = $1`, tt))
 	require.Equal(t, 200, e.api("POST", "/v1/admin/shows/"+showID+"/cancel", map[string]any{"reason": "mưa bão"}).code)
 }
 
@@ -290,4 +310,34 @@ func TestAdminLockWaitBoundedBehindAdmin(t *testing.T) {
 	require.Less(t, tookB, 6500*time.Millisecond, "B waited %s", tookB)
 	require.NoError(t, share.Rollback(bg))
 	require.Equal(t, 200, e.api("PATCH", "/v1/admin/ticket-types/"+tt, map[string]any{"capacity": 50}).code, "the event lock is free again")
+}
+
+// A pause that has answered is seen by every later hold, also of a bucketed type (whose bucket SQL does not
+// re-check the status: the pause reaches commerce's ticket_type through the push, under sale_event FOR
+// UPDATE, after the holds in flight; Task 10 review). SALE_STATE_SOURCE=projection, the default.
+func TestPauseAnsweredRefusesBucketedHold(t *testing.T) {
+	e := startEnv(t)
+	show, tt := e.seedGA(t, 40, 4)
+	hold := func() error {
+		_, err := pgerr.TxRetry(bg, e.pool, true, func(tx pgx.Tx) (inventory.Hold, error) {
+			if _, err := catalog.SaleFromProjection.LockForSale(bg, tx, show); err != nil {
+				return inventory.Hold{}, err
+			}
+			return inventory.CreateHold(bg, tx, inventory.HoldRequest{OrderID: uuid.NewString(), ShowID: show,
+				CustomerID: uuid.NewString(), Items: []inventory.Item{{TicketTypeID: tt, Qty: 1}}, TTL: 10 * time.Minute, Limit: 10})
+		})
+		return err
+	}
+	require.NoError(t, hold(), "on sale")
+	r := e.api("PATCH", "/v1/admin/ticket-types/"+tt, map[string]any{"status": "PAUSED"})
+	require.Equal(t, 200, r.code, r.raw)
+	require.NotContains(t, r.raw, "propagation", "the pause reached commerce before the answer")
+	var ie *inventory.Error
+	err := hold()
+	require.True(t, errors.As(err, &ie), "%v", err)
+	require.Equal(t, "SALES_CLOSED", ie.Code)
+	require.EqualValues(t, 1, e.scalar(`SELECT sum(held_count) FROM ticket_type_bucket WHERE ticket_type_id = $1`, tt))
+
+	require.Equal(t, 200, e.api("PATCH", "/v1/admin/ticket-types/"+tt, map[string]any{"status": "ACTIVE"}).code)
+	require.NoError(t, hold(), "resumed")
 }

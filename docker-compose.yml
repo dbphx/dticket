@@ -239,6 +239,11 @@ services:
       API_GRPC_ADDR: ":9023" # commerce gRPC (OrderQueryService ← notification; identity's services in the inprocess rollback): internal network only, never published
       CUSTOMER_SOURCE: ${CUSTOMER_SOURCE:-projection} # the buy path reads commerce.customer_proj (gRPC fallback to identity); table = the rollback
       SALE_STATE_SOURCE: ${SALE_STATE_SOURCE:-projection} # the buy path reads commerce.sale_event / sale_show (Task 10); catalog = the rollback
+      # Task 11: the backoffice reaches commerce's inventory over gRPC (in this binary: loopback to its own :9023,
+      # caller catalog); inprocess = the rollback. The public catalog reads "available" from
+      # catalog.availability_proj (commerce's availability snapshots via Kafka); tables = the rollback
+      INVENTORY_ADMIN: ${INVENTORY_ADMIN:-grpc}
+      AVAILABILITY_SOURCE: ${AVAILABILITY_SOURCE:-projection}
       # identity (Task 8): remote = cmd/identity (service below) owns the identity routes; buyer tokens are
       # verified against its JWKS; inprocess = the rollback (the api runs identity; see docs/system/operations.md)
       IDENTITY_MODE: ${IDENTITY_MODE:-remote}

@@ -55,6 +55,9 @@ func (p *Projection) Handle(ctx context.Context, r kafkax.Record) error {
 			return fmt.Errorf("catalog projection: show of key %q is malformed (event %s): %w", r.Key, r.EventID(), kafkax.ErrPermanent)
 		}
 	}
+	if badTicketTypes(&st) {
+		return fmt.Errorf("catalog projection: ticket type of key %q is malformed (event %s): %w", r.Key, r.EventID(), kafkax.ErrPermanent)
+	}
 	_, err := ApplyEventState(ctx, p.Pool, &st)
 	return err
 }

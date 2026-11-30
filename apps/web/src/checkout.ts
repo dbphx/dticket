@@ -354,10 +354,13 @@ function focusZoneStepper(): void {
 
 /** Zone counts move while the buyer chooses: re-read them (GET /v1/events/{slug}) and repaint in place. */
 const ZONE_REFRESH_MS = 5_000;
+/** The catalog's counts are commerce's availability snapshots, up to ~1 s behind a hold or a release: after an
+ *  order ends the counts are read once more when they have settled. */
+const COUNTS_SETTLE_MS = 1_500;
 let zoneRefreshing = false;
-async function refreshZones(): Promise<void> {
+async function refreshZones(zonesOnly = true): Promise<void> {
   const s = show;
-  if (!s || !zoneMap || !slug || busy || zoneRefreshing || document.hidden || body.dataset.step !== 'PICK') return;
+  if (!s || (zonesOnly && !zoneMap) || !slug || busy || zoneRefreshing || document.hidden || body.dataset.step !== 'PICK') return;
   zoneRefreshing = true;
   try {
     const fresh = await loadEvent(true);
@@ -374,7 +377,7 @@ async function refreshZones(): Promise<void> {
         else qty.set(id, m);
       }
     }
-    zoneMap.update(s.ticketTypes);
+    zoneMap?.update(s.ticketTypes);
     renderGa();
     updateSum();
   } catch {
@@ -895,6 +898,7 @@ async function backToPick(message = ''): Promise<void> {
   $('title').textContent = tc.title;
   await reloadEvent(true); // the order just ended (cancelled, expired …): the counts changed since our last read
   setStep('PICK');
+  setTimeout(() => void refreshZones(false), COUNTS_SETTLE_MS); // and once more when they have settled
   paintAdmission(); // the admission is still this tab's: its time to buy shows again
   say(message);
 }

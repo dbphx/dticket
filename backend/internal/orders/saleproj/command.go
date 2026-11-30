@@ -176,7 +176,7 @@ func lockSaleEvent(ctx context.Context, tx pgx.Tx, eventID string) (stopped, can
 // tx runs fn in one transaction with lock_timeout LockTimeout.
 func (c *Commands) tx(ctx context.Context, fn func(pgx.Tx) error) error {
 	return pgx.BeginFunc(ctx, c.Pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `SELECT set_config('lock_timeout', $1, true)`, LockTimeout); err != nil {
+		if _, err := tx.Exec(ctx, `SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $1, true)`, LockTimeout); err != nil {
 			return err
 		}
 		return fn(tx)

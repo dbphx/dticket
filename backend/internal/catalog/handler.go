@@ -33,35 +33,7 @@ func New(repo *Repo, log *slog.Logger) *Module {
 func (m *Module) Mount(r chi.Router) {
 	r.Get("/v1/events", m.list)
 	r.Get("/v1/events/{slug}", m.get)
-	r.Get("/v1/shows/{id}/seats", m.seats)
-}
-
-var uuidRe = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-
-// seats is the public seat map of a show: geometry and seat state together, cached 2 s at the edge (the hold
-// itself decides; a seat just taken answers SEAT_UNAVAILABLE and the client reloads, 01 §2.5).
-func (m *Module) seats(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
-	if !uuidRe.MatchString(id) {
-		showNotFound(w)
-		return
-	}
-	v, err := m.repo.ShowSeats(r.Context(), id)
-	if errors.Is(err, ErrShowNotFound) {
-		showNotFound(w)
-		return
-	}
-	if err != nil {
-		m.internal(w, err)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "public, max-age=2")
-	_ = json.NewEncoder(w).Encode(v)
-}
-
-func showNotFound(w http.ResponseWriter) {
-	api.RenderError(w, http.StatusNotFound, "SHOW_NOT_FOUND", "Show not found.", nil)
+	// GET /v1/shows/{id}/seats is commerce's (internal/commerce/commercehttp, plan services-split Task 11)
 }
 
 func (m *Module) list(w http.ResponseWriter, r *http.Request) {

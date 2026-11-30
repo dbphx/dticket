@@ -335,7 +335,7 @@ func TestApplyWaitsForHoldsInFlight(t *testing.T) {
 	_, err = e.cmd.StopSale(bg, ev)
 	var pe *pgconn.PgError
 	require.ErrorAs(t, err, &pe)
-	require.Equal(t, "55P03", pe.Code)
+	require.Contains(t, []string{"55P03", "57014"}, pe.Code, "lock_timeout or statement_timeout (both 5 s): ADMIN_BUSY_RETRY")
 	require.Less(t, time.Since(start), 7*time.Second)
 }
 
@@ -513,4 +513,76 @@ func TestProjectionLockForSale(t *testing.T) {
 	require.ErrorIs(t, err, catalog.ErrSalesClosed)
 	require.True(t, s.Closed())
 	require.Equal(t, "CANCELLED", s.EventStatus)
+}
+
+// Task 11: the snapshot carries the ticket type definitions (catalog_ticket_type_def). Commerce creates its
+// inventory row of a ticket type on first sight (initial capacity, inventory buckets and their bucket rows)
+// and afterwards copies only the definition columns: the capacity, the buckets and the counters are its own
+// (InventoryAdminService). A zone moving between two ticket types in one snapshot is applied, and an older
+// snapshot changes nothing.
+func TestApplyTicketTypeDefinitions(t *testing.T) {
+	e := startEnv(t)
+	ev, shows := e.catalogEvent(t)
+	def := func(id, show, code, name string, price int64, zone *string, capacity int64, buckets int32) {
+		e.exec(`INSERT INTO catalog_ticket_type_def (id, show_id, seq_no, code, name, price, mode, zone_code, initial_capacity,
+            inventory_buckets, sale_starts_at, sale_ends_at)
+          VALUES ($1, $2, (SELECT coalesce(max(seq_no), 0) + 1 FROM catalog_ticket_type_def WHERE show_id = $2), $3, $4, $5, 'GA', $6, $7, $8,
+                  now() - interval '1 hour', now() + interval '1 day')`, id, show, code, name, price, zone, capacity, buckets)
+	}
+	snapshot := func() *eventsv1.EventState {
+		e.exec(`UPDATE event SET state_version = state_version + 1 WHERE id = $1`, ev)
+		tx, err := e.pool.Begin(bg)
+		require.NoError(t, err)
+		defer func() { _ = tx.Rollback(bg) }()
+		st, err := catalog.BuildEventState(bg, tx, ev)
+		require.NoError(t, err)
+		return st
+	}
+	zone := func(s string) *string { return &s }
+	a, b := "01900000-0000-7000-8000-00000000aaa1", "01900000-0000-7000-8000-00000000aaa2" // a < b
+	def(a, shows[0], "A", "Khu A", 100_000, nil, 40, 1)
+	def(b, shows[0], "B", "Khu B", 200_000, zone("Z"), 100, 4)
+	ttsOf := func(st *eventsv1.EventState) []*eventsv1.TicketTypeState {
+		for _, sh := range st.GetShows() {
+			if sh.GetShowId() == shows[0] {
+				return sh.GetTicketTypes()
+			}
+		}
+		return nil
+	}
+	v1 := snapshot()
+	require.Len(t, ttsOf(v1), 2)
+	_, err := ApplyEventState(bg, e.pool, v1)
+	require.NoError(t, err)
+	require.EqualValues(t, 40, e.scalar(`SELECT capacity FROM ticket_type WHERE id = $1`, a))
+	require.EqualValues(t, 4, e.scalar(`SELECT inventory_buckets FROM ticket_type WHERE id = $1`, b))
+	require.EqualValues(t, "25,25,25,25", e.scalar(`SELECT string_agg(capacity::text, ',' ORDER BY bucket_no) FROM ticket_type_bucket WHERE ticket_type_id = $1`, b))
+	require.Equal(t, "Z", e.scalar(`SELECT zone_code FROM ticket_type WHERE id = $1`, b))
+
+	// commerce's own columns move (capacity, a hold); catalog edits the definition and moves the zone to A
+	e.exec(`UPDATE ticket_type SET capacity = 55, held_count = 3 WHERE id = $1`, a)
+	e.exec(`UPDATE catalog_ticket_type_def SET zone_code = NULL WHERE id = $1`, b)
+	e.exec(`UPDATE catalog_ticket_type_def SET name = 'Khu A mới', price = 120000, status = 'PAUSED', zone_code = 'Z',
+        initial_capacity = 999 WHERE id = $1`, a)
+	v2 := snapshot()
+	_, err = ApplyEventState(bg, e.pool, v2)
+	require.NoError(t, err, "the zone moves from b to a in one snapshot")
+	require.Equal(t, "Khu A mới", e.scalar(`SELECT name FROM ticket_type WHERE id = $1`, a))
+	require.EqualValues(t, 120000, e.scalar(`SELECT price FROM ticket_type WHERE id = $1`, a))
+	require.Equal(t, "PAUSED", e.scalar(`SELECT status FROM ticket_type WHERE id = $1`, a))
+	require.Equal(t, "Z", e.scalar(`SELECT zone_code FROM ticket_type WHERE id = $1`, a))
+	require.Nil(t, e.scalar(`SELECT zone_code FROM ticket_type WHERE id = $1`, b))
+	require.EqualValues(t, 55, e.scalar(`SELECT capacity FROM ticket_type WHERE id = $1`, a), "capacity is commerce's")
+	require.EqualValues(t, 3, e.scalar(`SELECT held_count FROM ticket_type WHERE id = $1`, a))
+
+	// an older snapshot (Kafka redelivery) changes nothing
+	r, err := ApplyEventState(bg, e.pool, v1)
+	require.NoError(t, err)
+	require.True(t, r.AlreadyApplied)
+	require.Equal(t, "PAUSED", e.scalar(`SELECT status FROM ticket_type WHERE id = $1`, a))
+
+	// a malformed ticket type is refused before anything is written (the consumer blocks on it)
+	bad := snapshot()
+	ttsOf(bad)[0].InitialCapacity = nil
+	require.True(t, badTicketTypes(bad))
 }

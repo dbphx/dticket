@@ -27,15 +27,19 @@ import (
 	"github.com/redis/go-redis/v9"
 	"google.golang.org/grpc"
 
+	commercev1 "github.com/dticket/backend/gen/dticket/commerce/v1"
 	eventsv1 "github.com/dticket/backend/gen/dticket/events/v1"
 	identityv1 "github.com/dticket/backend/gen/dticket/identity/v1"
 
 	"github.com/dticket/backend/internal/api"
 	"github.com/dticket/backend/internal/catalog"
 	"github.com/dticket/backend/internal/commerce"
+	"github.com/dticket/backend/internal/commerce/commercehttp"
 	"github.com/dticket/backend/internal/guard"
 	"github.com/dticket/backend/internal/idempotency"
 	"github.com/dticket/backend/internal/identity"
+	invadmin "github.com/dticket/backend/internal/inventory/admin"
+	"github.com/dticket/backend/internal/inventory/availability"
 	"github.com/dticket/backend/internal/jobs"
 	"github.com/dticket/backend/internal/mail"
 	"github.com/dticket/backend/internal/media"
@@ -321,6 +325,10 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	defer producer.Close()
 	relay := outboxrelay.New(outboxrelay.Options{Pool: wpool, Producer: producer, Routes: outboxrelay.CommerceCatalogRoutes,
 		Schema: "public", Log: log})
+	// inventory.availability (plan services-split Task 11): every 500 ms, the shows whose counters or seats
+	// changed → dticket.commerce.availability.v1 (one run at a time across instances: the runner's lease)
+	pub := &availability.Publisher{Pool: wpool, Producer: producer, Log: log}
+	runner.EveryMax(availability.LeaseName, availability.Period, availability.MaxRun, pub.Run)
 	rctx, stopRelay := context.WithCancel(context.WithoutCancel(ctx))
 	relayDone := make(chan struct{})
 	go func() { _ = relay.Run(rctx); close(relayDone) }()
@@ -423,6 +431,17 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	go func() { _ = sproj.Run(spctx); close(saleProjDone) }()
 	defer func() { stopSaleProj(); <-saleProjDone }()
 	log.Info("sale state source", "mode", cfg.SaleStateSource)
+	// commerce.availability → catalog.availability_proj (group catalog.availability, DLQ), in either
+	// AVAILABILITY_SOURCE mode, so that a flip back to projection finds it current
+	aproj, err := kafkax.NewConsumer((&catalog.AvailabilityProjection{Pool: wpool, Log: log}).Config(cfg.KafkaBrokers))
+	if err != nil {
+		return fmt.Errorf("availability projection consumer: %w", err)
+	}
+	apctx, stopAvailProj := context.WithCancel(context.WithoutCancel(ctx))
+	availProjDone := make(chan struct{})
+	go func() { _ = aproj.Run(apctx); close(availProjDone) }()
+	defer func() { stopAvailProj(); <-availProjDone }()
+	log.Info("availability source", "mode", cfg.AvailabilitySource)
 	if cfg.IdentityMode == "inprocess" {
 		// identity.outbox → Kafka (identity.customer.state), as cmd/identity's relay does: one leader per
 		// schema (periodic_lease in identity), so a cmd/identity left running would share the work, not double it
@@ -458,8 +477,17 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	// stop / resume / cancel call commerce's SaleStateService before catalog's own transaction, and every admin
 	// write pushes its committed snapshot to SaleControlService before answering: in-process while catalog and
 	// commerce share this binary (gRPC clients from Task 12)
+	// INVENTORY_ADMIN (Task 11): capacity, seats and the admin pages' stock are commerce's, reached over gRPC
+	// (default: this binary's own commerce server on loopback, caller catalog) or in-process (the rollback)
+	invSvc := &invadmin.Service{Pool: pool, Log: log}
+	inv, closeInv, err := inventoryAdmin(cfg, invSvc, gln.Addr())
+	if err != nil {
+		return err
+	}
+	defer closeInv()
+	log.Info("inventory admin", "mode", cfg.InventoryAdmin)
 	admin := catalogadmin.New(catalogadmin.NewRepo(pool).WithMediaBase(cfg.MediaPublicBaseURL), staffAuth(cfg.StaffAuthMode), log).
-		WithRisk(riskSvc).WithSaleState(saleproj.LocalSaleState(pool, log)).WithSaleControl(saleproj.LocalSaleControl(pool))
+		WithSaleState(saleproj.LocalSaleState(pool, log)).WithSaleControl(saleproj.LocalSaleControl(pool)).WithInventory(inv)
 	if store != nil {
 		admin.WithMedia(media.NewService(pool, store, cfg.MediaPublicBaseURL, log))
 	}
@@ -468,12 +496,15 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 		idModule = id
 	}
 	h := api.NewServer(api.Deps{Pool: pool, Redis: rdb, Log: log, Identity: idModule,
-		Catalog:  catalog.New(catalog.NewRepo(pool).WithMediaBase(cfg.MediaPublicBaseURL), log),
+		Catalog: catalog.New(catalog.NewRepo(pool).WithMediaBase(cfg.MediaPublicBaseURL).
+			WithAvailability(catalog.AvailabilitySource(cfg.AvailabilitySource)), log),
 		Orders:   orders.New(orderSvc, auth, g).WithHealth(health).WithAntiBot(antiBot).WithCustomerSource(customers),
 		Payments: payments.New(paySvc, auth).WithClientIP(tp.RequestIP).WithRateLimit(limiter),
 		// staff event management; mock staff auth (X-Dev-Staff) only in dev (LoadConfig), real = 401 until spec 04
 		Admin:        admin,
-		Notification: notifAdmin})
+		Notification: notifAdmin,
+		// GET /v1/shows/{id}/seats and /v1/admin/risk-flags* are commerce's (Task 11)
+		Commerce: commercehttp.New(pool, staffAuth(cfg.StaffAuthMode), log).WithRisk(riskSvc)})
 	// internal listener (API_INTERNAL_ADDR; tests: a free loopback port): /healthz, /readyz, /metrics.
 	// Readiness: PG is fatal; Redis is reported (logged) but not fatal: rate limits fail open, the guard
 	// and identity have their own Redis-down rules
@@ -498,7 +529,11 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	// IDENTITY_GRPC then names this port). Internal only (never published, never routed by the gateway);
 	// plaintext with the header identity in dev, mTLS outside. Its grpc.health.v1 follows the same readiness.
 	// SaleStateService and SaleControlService ← catalog (unused while catalog runs in this binary)
-	register := []func(grpc.ServiceRegistrar){func(s grpc.ServiceRegistrar) { saleproj.Register(s, pool, log) }}
+	register := []func(grpc.ServiceRegistrar){
+		func(s grpc.ServiceRegistrar) { saleproj.Register(s, pool, log) },
+		// InventoryAdminService and ReportService ← catalog (this binary's backoffice with INVENTORY_ADMIN=grpc)
+		func(s grpc.ServiceRegistrar) { invadmin.Register(s, invSvc) },
+	}
 	if ipool != nil {
 		admin := &identity.Admin{Pool: ipool, Redis: irdb, Log: log}
 		register = append(register, func(s grpc.ServiceRegistrar) { identity.RegisterServices(s, admin) })
@@ -546,6 +581,30 @@ func stopGRPC(s *grpc.Server, d time.Duration) {
 		s.Stop()
 		<-done
 	}
+}
+
+// inventoryAdmin is the backoffice's InventoryAdmin (INVENTORY_ADMIN): grpc dials this process's own commerce
+// gRPC listener on loopback as caller catalog (mTLS outside dev: catalog's certificate CATALOG_GRPC_TLS_*,
+// server name commerce); inprocess calls the server in-process. close releases the connection.
+func inventoryAdmin(cfg api.Config, svc *invadmin.Service, own net.Addr) (catalogadmin.InventoryAdmin, func(), error) {
+	if cfg.InventoryAdmin == "inprocess" {
+		return invadmin.NewLocal(svc), func() {}, nil
+	}
+	o := grpcx.ClientOptions{Caller: "catalog",
+		RetryReads: grpcx.ReadMethods(commercev1.InventoryAdminService_ServiceDesc, commercev1.ReportService_ServiceDesc)}
+	if cfg.GRPCTLS.Set() {
+		tc, err := grpcx.ClientTLS(cfg.CatalogGRPCTLS, "commerce")
+		if err != nil {
+			return nil, nil, err
+		}
+		o.TLS = tc
+	}
+	_, port, _ := net.SplitHostPort(own.String())
+	cc, err := grpcx.Dial(context.Background(), net.JoinHostPort("127.0.0.1", port), o)
+	if err != nil {
+		return nil, nil, fmt.Errorf("commerce grpc (inventory admin): %w", err)
+	}
+	return catalogadmin.GRPCInventory(cc), func() { _ = cc.Close() }, nil
 }
 
 // identityTarget is identity's gRPC address: IDENTITY_GRPC, else (the inprocess rollback) this process's own

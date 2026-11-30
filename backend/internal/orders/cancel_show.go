@@ -66,11 +66,12 @@ func (s *Service) HandleCancelShow(ctx context.Context, payload json.RawMessage)
 		EventID string `json:"eventId"`
 	}
 	if err := json.Unmarshal(payload, &p); err != nil {
-		s.log.Error("orders.cancel_show: bad payload", "err", err.Error())
+		// a payload no run can read: nothing to retry, but a cancel may go unclosed (selling a cancelled show)
+		s.log.Error("orders.cancel_show: bad payload, nothing closed", "alert", "P1", "err", err.Error())
 		return nil
 	}
 	if _, err := uuid.Parse(p.ShowID); err != nil {
-		s.log.Error("orders.cancel_show: bad show id", "showId", p.ShowID)
+		s.log.Error("orders.cancel_show: bad show id, nothing closed", "alert", "P1", "showId", p.ShowID, "eventId", p.EventID)
 		return nil
 	}
 	// (a) what is cancelled, from commerce's rows (the command wrote them before it queued this job)
@@ -80,8 +81,12 @@ func (s *Service) HandleCancelShow(ctx context.Context, payload json.RawMessage)
 	err := s.pool.QueryRow(ctx, `SELECT se.id::text, se.cancelled, ss.status FROM commerce.sale_show ss
       JOIN commerce.sale_event se ON se.id = ss.event_id WHERE ss.id = $1`, p.ShowID).Scan(&eventID, &eventCancelled, &showStatus)
 	if errors.Is(err, pgx.ErrNoRows) {
-		s.log.Error("orders.cancel_show: show unknown to commerce, nothing closed", "showId", p.ShowID, "eventId", p.EventID)
-		return nil
+		// no sale_show row (commerce never saw the show): the event's own cancelled flag settles an event
+		// cancel; anything else waits (P1) for the row instead of finishing with the cancel unapplied
+		eventID, eventCancelled, err = s.eventCancelled(ctx, p.EventID)
+		if err == nil && !eventCancelled {
+			err = fmt.Errorf("show %s is unknown to commerce and event %q is not cancelled", p.ShowID, p.EventID)
+		}
 	}
 	if err != nil {
 		return s.blocked(ctx, "show:"+p.ShowID, p.ShowID, err)
@@ -93,8 +98,8 @@ func (s *Service) HandleCancelShow(ctx context.Context, payload json.RawMessage)
 	case showStatus != nil && *showStatus == "CANCELLED":
 		scopeShow = p.ShowID
 	default:
-		s.log.Error("orders.cancel_show: neither the show nor its event is cancelled, nothing closed", "showId", p.ShowID,
-			"eventId", eventID)
+		s.log.Error("orders.cancel_show: neither the show nor its event is cancelled, nothing closed", "alert", "P1",
+			"showId", p.ShowID, "eventId", eventID)
 		return nil
 	}
 	// (d) the rollback: wait until the rows holds lock (catalog's) show the cancel too
@@ -121,6 +126,19 @@ func (s *Service) HandleCancelShow(ctx context.Context, payload json.RawMessage)
 	}
 	s.cancelFails.Delete("show:" + p.ShowID)
 	return nil
+}
+
+// eventCancelled reads commerce's cancelled flag of the event (no row, or an id that is not a uuid: false).
+func (s *Service) eventCancelled(ctx context.Context, eventID string) (string, bool, error) {
+	if _, err := uuid.Parse(eventID); err != nil {
+		return "", false, nil
+	}
+	var cancelled bool
+	err := s.pool.QueryRow(ctx, `SELECT cancelled FROM commerce.sale_event WHERE id = $1`, eventID).Scan(&cancelled)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return eventID, false, nil
+	}
+	return eventID, cancelled, err
 }
 
 // blocked logs a failed run (alert=P1, with its consecutive count) and reschedules the job with backoff
@@ -186,7 +204,7 @@ func (s *Service) cancelOrders(ctx context.Context, jobShow, eventID, showID str
 			return err
 		}
 		for _, o := range list {
-			if err := s.cancelForSale(ctx, o.order, o.show); err != nil {
+			if err := s.cancelForSale(ctx, o.order, o.show, eventID); err != nil {
 				n := s.cancelFailed("order:" + o.order)
 				s.log.Error("orders.cancel_show: order not closed", "alert", "P1", "jobShowId", jobShow, "orderId", o.order,
 					"consecutiveFailures", n, "err", err.Error())
@@ -208,12 +226,24 @@ func (s *Service) cancelOrders(ctx context.Context, jobShow, eventID, showID str
 
 // cancelForSale closes one order of a cancelled show, in one tx under sale_event → sale_show (FOR SHARE) →
 // orders FOR UPDATE → (inventory) → refund. A sale that is not cancelled under the lock is never closed on:
-// the order is left alone and reported (errNotCancelled).
-func (s *Service) cancelForSale(ctx context.Context, orderID, showID string) error {
+// the order is left alone and reported (errNotCancelled). eventScope (an event cancel) decides for an order
+// whose show commerce has no sale_show row (the projection locker finds no row): the event's cancelled flag,
+// read under sale_event FOR SHARE.
+func (s *Service) cancelForSale(ctx context.Context, orderID, showID, eventScope string) error {
 	_, err := pgerr.TxRetry(ctx, s.pool, true, func(tx pgx.Tx) (struct{}, error) {
 		sale, err := s.Sale.LockForSale(ctx, tx, showID)
 		if err != nil && !errors.Is(err, catalog.ErrSalesClosed) {
 			return struct{}{}, err
+		}
+		if !sale.Closed() && sale.EventID == "" && eventScope != "" && s.Sale.Projection() {
+			var cancelled bool
+			err := tx.QueryRow(ctx, `SELECT cancelled FROM commerce.sale_event WHERE id = $1 FOR SHARE`, eventScope).Scan(&cancelled)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return struct{}{}, err
+			}
+			if cancelled {
+				sale.EventStatus = "CANCELLED"
+			}
 		}
 		if !sale.Closed() {
 			return struct{}{}, fmt.Errorf("%w (show %s: event %q, show %q)", errNotCancelled, showID, sale.EventStatus, sale.ShowStatus)

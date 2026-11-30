@@ -1,0 +1,30 @@
+syntax = "proto3";
+
+package dticket.commerce.v1;
+
+option go_package = "github.com/dticket/backend/gen/dticket/commerce/v1;commercev1";
+
+// ReportService answers the sales figures of the catalog backoffice (plan services-split Task 11): the event
+// list's sold / capacity. Caller: catalog. Deadline 2 s, retried on UNAVAILABLE (an idempotent read); on a
+// failure the backoffice still answers, marked degraded.
+service ReportService {
+  // GetEventSales sums the ticket types of each event's shows (events commerce does not know answer zeros).
+  rpc GetEventSales(GetEventSalesRequest) returns (GetEventSalesResponse);
+}
+
+message GetEventSalesRequest {
+  // event_ids are at most 200 events.
+  repeated string event_ids = 1;
+}
+
+message GetEventSalesResponse {
+  repeated EventSales events = 1;
+}
+
+// EventSales is one event's totals: capacity of its GA ticket types, held and sold over every ticket type.
+message EventSales {
+  string event_id = 1;
+  int64 capacity = 2;
+  int64 held = 3;
+  int64 sold = 4;
+}

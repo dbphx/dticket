@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sort"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -28,8 +29,11 @@ import (
 	eventsv1 "github.com/dticket/backend/gen/dticket/events/v1"
 )
 
-// LockTimeout bounds every lock wait of a sale state write (buyers' holds keep the rows FOR SHARE). A
-// timeout is 55P03: catalog's admin route answers 503 ADMIN_BUSY_RETRY.
+// LockTimeout bounds every lock wait of a sale state write (buyers' holds keep the rows FOR SHARE), and every
+// statement of its transaction: lock_timeout is per lock wait, so a write queued behind another writer of the
+// row would wait for that one's tuple lock first and then again for the buyers (2 × 5 s); statement_timeout
+// keeps the whole wait at 5 s. A timeout is 55P03 / 57014: catalog's admin route answers 503 ADMIN_BUSY_RETRY
+// (a push: details.propagation "pending").
 const LockTimeout = "5s"
 
 // ApplyResult is the outcome of ApplyEventState: the projection's version after the call, and whether the
@@ -41,7 +45,8 @@ type ApplyResult struct {
 
 // ApplyEventState stores st in commerce's sale projection when its version is above the row's (one
 // transaction, lock_timeout 5 s): the sale_event upsert takes the event row lock (FOR UPDATE, it waits for
-// holds), then the shows are upserted ↑ id. Ticket types join in Task 11 (definition columns).
+// holds), then the shows are upserted ↑ id, then the ticket types ↑ id (applyTicketTypes: definition columns, and
+// the inventory row of a ticket type commerce has not seen).
 //
 // The sale state rule (controller ruling, Task 9 fix round 1): a snapshot may set a commerce-owned column
 // (sale_event.sale_stopped / cancelled, sale_show.status CANCELLED) only
@@ -57,7 +62,7 @@ type ApplyResult struct {
 func ApplyEventState(ctx context.Context, pool *pgxpool.Pool, st *eventsv1.EventState) (ApplyResult, error) {
 	var res ApplyResult
 	err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `SELECT set_config('lock_timeout', $1, true)`, LockTimeout); err != nil {
+		if _, err := tx.Exec(ctx, `SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $1, true)`, LockTimeout); err != nil {
 			return err
 		}
 		err := tx.QueryRow(ctx, `INSERT INTO commerce.sale_event AS se (id, status, sale_stopped, cancelled, title, slug,
@@ -93,19 +98,94 @@ func ApplyEventState(ctx context.Context, pool *pgxpool.Pool, st *eventsv1.Event
 				maxPer = &v
 			}
 			if _, err := tx.Exec(ctx, `INSERT INTO commerce.sale_show AS ss (id, event_id, status, starts_at, venue_name, venue_address,
-                max_per_customer, seatmap_view_box)
-              VALUES ($1, $2, $3, $4, $5, nullif($6, ''), $7, $8)
+                max_per_customer, seatmap_view_box, venue_id)
+              VALUES ($1, $2, $3, $4, $5, nullif($6, ''), $7, $8, nullif($9, '')::uuid)
               ON CONFLICT (id) DO UPDATE SET event_id = EXCLUDED.event_id,
                 status = CASE WHEN ss.status = 'CANCELLED' THEN 'CANCELLED' WHEN ss.status IS NULL THEN EXCLUDED.status
                               WHEN EXCLUDED.status = 'CANCELLED' THEN ss.status ELSE EXCLUDED.status END,
                 starts_at = EXCLUDED.starts_at, venue_name = EXCLUDED.venue_name, venue_address = EXCLUDED.venue_address,
-                max_per_customer = EXCLUDED.max_per_customer, seatmap_view_box = EXCLUDED.seatmap_view_box`,
+                max_per_customer = EXCLUDED.max_per_customer, seatmap_view_box = EXCLUDED.seatmap_view_box,
+                venue_id = coalesce(EXCLUDED.venue_id, ss.venue_id)`,
 				sh.GetShowId(), st.GetEventId(), sh.GetStatus(), sh.GetStartsAt().AsTime(), sh.GetVenueName(), sh.GetVenueAddress(),
-				maxPer, box); err != nil {
+				maxPer, box, sh.GetVenueId()); err != nil {
 				return err
 			}
 		}
-		return nil
+		return applyTicketTypes(ctx, tx, st)
 	})
 	return res, err
+}
+
+// badTicketTypes reports a ticket type of st that ApplyEventState cannot store: an id that is not a uuid, an
+// unknown mode, a missing sale window, or a GA type without its initial capacity.
+func badTicketTypes(st *eventsv1.EventState) bool {
+	for _, sh := range st.GetShows() {
+		for _, tt := range sh.GetTicketTypes() {
+			if validIDs(tt.GetTicketTypeId()) != nil || (tt.GetMode() != "GA" && tt.GetMode() != "SEATED") ||
+				tt.GetSaleStartsAt() == nil || tt.GetSaleEndsAt() == nil || (tt.GetMode() == "GA" && tt.InitialCapacity == nil) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type showTicketType struct {
+	showID string
+	tt     *eventsv1.TicketTypeState
+}
+
+// applyTicketTypes copies the snapshot's ticket type definitions into commerce's inventory rows (ticket_type),
+// ↑ id (the lock order; the caller holds sale_event and the shows FOR UPDATE). A ticket type commerce has not
+// seen gets its inventory row: capacity initial_capacity, inventory_buckets (and its bucket rows, the capacity
+// split evenly, the remainder to the lowest bucket_no). For a known one only the definition columns change:
+// the capacity, the buckets and the counters are commerce's (InventoryAdminService). A ticket type missing
+// from the snapshot is left alone: catalog deletes a definition only after DeleteTicketType removed the row.
+//
+// A zone moves between two ticket types of a show in one snapshot (ticket_type_show_zone_uq): every zone that
+// changes is cleared first, then the rows are written.
+func applyTicketTypes(ctx context.Context, tx pgx.Tx, st *eventsv1.EventState) error {
+	var all []showTicketType
+	for _, sh := range st.GetShows() {
+		for _, tt := range sh.GetTicketTypes() {
+			all = append(all, showTicketType{sh.GetShowId(), tt})
+		}
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].tt.GetTicketTypeId() < all[j].tt.GetTicketTypeId() })
+	for _, x := range all {
+		if _, err := tx.Exec(ctx, `UPDATE ticket_type SET zone_code = NULL, updated_at = now()
+            WHERE id = $1 AND zone_code IS NOT NULL AND zone_code IS DISTINCT FROM $2`, x.tt.GetTicketTypeId(), x.tt.ZoneCode); err != nil {
+			return err
+		}
+	}
+	for _, x := range all {
+		tt := x.tt
+		buckets := max(tt.GetInventoryBuckets(), 1)
+		var capacity *int64
+		if tt.GetMode() == "GA" {
+			c := tt.GetInitialCapacity()
+			capacity = &c
+		}
+		var inserted bool
+		if err := tx.QueryRow(ctx, `INSERT INTO ticket_type AS t (id, show_id, seq_no, code, name, description, price, mode, capacity,
+              inventory_buckets, min_per_order, max_per_order, sale_starts_at, sale_ends_at, status, sort_order, zone_code)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8::inventory_mode, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+            ON CONFLICT (id) DO UPDATE SET seq_no = EXCLUDED.seq_no, code = EXCLUDED.code, name = EXCLUDED.name,
+              description = EXCLUDED.description, price = EXCLUDED.price, min_per_order = EXCLUDED.min_per_order,
+              max_per_order = EXCLUDED.max_per_order, sale_starts_at = EXCLUDED.sale_starts_at, sale_ends_at = EXCLUDED.sale_ends_at,
+              status = EXCLUDED.status, sort_order = EXCLUDED.sort_order, zone_code = EXCLUDED.zone_code, updated_at = now()
+            RETURNING (xmax = 0)`, tt.GetTicketTypeId(), x.showID, tt.GetSeqNo(), tt.GetCode(), tt.GetName(), tt.GetDescription(),
+			tt.GetPrice(), tt.GetMode(), capacity, buckets, tt.GetMinPerOrder(), tt.GetMaxPerOrder(), tt.GetSaleStartsAt().AsTime(),
+			tt.GetSaleEndsAt().AsTime(), tt.GetStatus(), tt.GetSortOrder(), tt.ZoneCode).Scan(&inserted); err != nil {
+			return err
+		}
+		if inserted && buckets > 1 && capacity != nil {
+			if _, err := tx.Exec(ctx, `INSERT INTO ticket_type_bucket (ticket_type_id, bucket_no, capacity)
+                SELECT $1, g, $2::int / $3::int + CASE WHEN g < $2::int % $3::int THEN 1 ELSE 0 END
+                  FROM generate_series(0, $3::int - 1) g`, tt.GetTicketTypeId(), *capacity, buckets); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

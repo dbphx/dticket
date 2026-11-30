@@ -12,11 +12,14 @@ message Availability {
   string event_id = 2;
   int64 as_of = 3;
   repeated TicketTypeAvailability ticket_types = 4;
+  // seats_available is the number of the show's seats that are available (0 without seats).
+  int64 seats_available = 5;
 }
 
 // TicketTypeAvailability is one ticket type of an Availability.
 message TicketTypeAvailability {
   string ticket_type_id = 1;
   int64 capacity = 2;
+  // available is what is left to sell: capacity − held − sold for GA, the available seats for SEATED.
   int64 available = 3;
 }

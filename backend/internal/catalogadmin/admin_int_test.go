@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -17,9 +18,14 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 
+	commercev1 "github.com/dticket/backend/gen/dticket/commerce/v1"
+	"github.com/dticket/backend/internal/catalog"
+	invadmin "github.com/dticket/backend/internal/inventory/admin"
 	"github.com/dticket/backend/internal/orders/saleproj"
 	"github.com/dticket/backend/internal/platform"
+	"github.com/dticket/backend/internal/platform/grpcx"
 	"github.com/dticket/backend/internal/testkit"
 	"github.com/dticket/backend/internal/wr/adapters"
 )
@@ -55,8 +61,7 @@ func startEnv(t *testing.T) *env {
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
 	r := chi.NewRouter()
-	New(NewRepo(pool), adapters.MockStaffAuth{}, slog.New(slog.DiscardHandler)).
-		WithSaleState(saleproj.LocalSaleState(pool, slog.New(slog.DiscardHandler))).WithSaleControl(saleproj.LocalSaleControl(pool)).Mount(r)
+	newAdmin(t, pool, NewRepo(pool)).Mount(r)
 	e := &env{pool: pool, h: r, categoryID: uuid.NewString(), venueID: uuid.NewString()}
 	e.exec = func(sql string, args ...any) {
 		_, err := pool.Exec(bg, sql, args...)
@@ -70,6 +75,39 @@ func startEnv(t *testing.T) *env {
 	e.exec(`INSERT INTO category (id, name) VALUES ($1, 'Âm nhạc')`, e.categoryID)
 	e.exec(`INSERT INTO venue (id, name, province_code) VALUES ($1, 'Nhà thi đấu', '79')`, e.venueID)
 	return e
+}
+
+// testInventory is commerce's inventory as the tests reach it: INVENTORY_ADMIN=inprocess calls the server
+// in-process, anything else (the default, grpc) goes through a real commerce gRPC server on loopback
+// (testkit.StartCommerceGRPC: the grpcx chain and allowlist, caller catalog).
+func testInventory(t *testing.T, pool *pgxpool.Pool) InventoryAdmin {
+	svc := &invadmin.Service{Pool: pool, Log: slog.New(slog.DiscardHandler)}
+	if os.Getenv("INVENTORY_ADMIN") == "inprocess" {
+		return invadmin.NewLocal(svc)
+	}
+	return GRPCInventory(testkit.StartCommerceGRPC(t, func(s grpc.ServiceRegistrar) { invadmin.Register(s, svc) },
+		grpcx.ReadMethods(commercev1.InventoryAdminService_ServiceDesc, commercev1.ReportService_ServiceDesc)...))
+}
+
+// newAdmin is the module as cmd/api builds it: commerce's sale state commands, the snapshot push, and the
+// inventory (testInventory).
+func newAdmin(t *testing.T, pool *pgxpool.Pool, repo *Repo) *Module {
+	return New(repo, adapters.MockStaffAuth{}, slog.New(slog.DiscardHandler)).
+		WithSaleState(saleproj.LocalSaleState(pool, slog.New(slog.DiscardHandler))).WithSaleControl(saleproj.LocalSaleControl(pool)).
+		WithInventory(testInventory(t, pool))
+}
+
+// project applies the event's current snapshot to commerce's sale projection (what the admin routes' push does),
+// for events seeded by SQL.
+func (e *env) project(t *testing.T, eventID string) {
+	t.Helper()
+	tx, err := e.pool.Begin(bg)
+	require.NoError(t, err)
+	st, err := catalog.BuildEventState(bg, tx, eventID)
+	require.NoError(t, err)
+	require.NoError(t, tx.Rollback(bg))
+	_, err = saleproj.ApplyEventState(bg, e.pool, st)
+	require.NoError(t, err)
 }
 
 // call sends JSON (body any) or a raw string with content type ct; staff "" = no X-Dev-Staff.

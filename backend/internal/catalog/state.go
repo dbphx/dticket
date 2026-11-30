@@ -60,7 +60,44 @@ func BuildEventState(ctx context.Context, tx Querier, eventID string) (*eventsv1
 		}
 		st.Shows = append(st.Shows, sh)
 	}
-	return st, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	return st, addTicketTypes(ctx, tx, st)
+}
+
+// addTicketTypes adds each show's ticket type definitions (catalog_ticket_type_def, ↑ id) to st.
+func addTicketTypes(ctx context.Context, tx Querier, st *eventsv1.EventState) error {
+	byShow := make(map[string]*eventsv1.ShowState, len(st.Shows))
+	for _, sh := range st.Shows {
+		byShow[sh.ShowId] = sh
+	}
+	rows, err := tx.Query(ctx, `SELECT d.show_id::text, d.id::text, d.seq_no, d.code, d.name, d.description, d.price, d.mode::text,
+       d.zone_code, d.status, d.sale_starts_at, d.sale_ends_at, d.sort_order, d.min_per_order, d.max_per_order,
+       d.initial_capacity, d.inventory_buckets
+     FROM catalog_ticket_type_def d JOIN show s ON s.id = d.show_id WHERE s.event_id = $1 ORDER BY d.id`, st.GetEventId())
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		tt := &eventsv1.TicketTypeState{}
+		var showID string
+		var seq, minPer, maxPer, buckets int16
+		var starts, ends time.Time
+		var initial *int64
+		if err := rows.Scan(&showID, &tt.TicketTypeId, &seq, &tt.Code, &tt.Name, &tt.Description, &tt.Price, &tt.Mode, &tt.ZoneCode,
+			&tt.Status, &starts, &ends, &tt.SortOrder, &minPer, &maxPer, &initial, &buckets); err != nil {
+			return err
+		}
+		tt.SeqNo, tt.MinPerOrder, tt.MaxPerOrder, tt.InventoryBuckets = int32(seq), int32(minPer), int32(maxPer), int32(buckets)
+		tt.SaleStartsAt, tt.SaleEndsAt, tt.InitialCapacity = timestamppb.New(starts), timestamppb.New(ends), initial
+		if sh, ok := byShow[showID]; ok {
+			sh.TicketTypes = append(sh.TicketTypes, tt)
+		}
+	}
+	return rows.Err()
 }
 
 // EmitEventState is the end of every catalog admin write of an event, its shows or its ticket types: in the

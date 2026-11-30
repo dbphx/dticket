@@ -167,7 +167,7 @@ func adjustLine(ctx context.Context, tx pgx.Tx, l line, held, sold int) error {
 	var tag pgconn.CommandTag
 	var err error
 	if l.Buckets > 1 {
-		tag, err = tx.Exec(ctx, `UPDATE ticket_type_bucket SET held_count = held_count + $3, sold_count = sold_count + $4
+		tag, err = tx.Exec(ctx, `UPDATE ticket_type_bucket SET held_count = held_count + $3, sold_count = sold_count + $4, updated_at = now()
           WHERE ticket_type_id = $1 AND bucket_no = $2`, l.TicketTypeID, l.BucketNo, held, sold)
 	} else {
 		tag, err = tx.Exec(ctx, `UPDATE ticket_type SET held_count = held_count + $2, sold_count = sold_count + $3, updated_at = now()

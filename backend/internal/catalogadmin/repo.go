@@ -35,7 +35,9 @@ type pgxQ interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-// TicketTypeView is one ticket type with its stock (GA counters; spec 01 §3.9).
+// TicketTypeView is one ticket type: catalog's definition (catalog_ticket_type_def) with commerce's stock
+// (capacity, held, sold, available: InventoryAdminService.GetInventory, filled in after the transaction by
+// fillInventory; spec 01 §3.9).
 type TicketTypeView struct {
 	ID           string    `json:"id"`
 	ShowID       string    `json:"showId"`
@@ -55,6 +57,8 @@ type TicketTypeView struct {
 	SaleEndsAt   time.Time `json:"saleEndsAt"`
 	Status       string    `json:"status"`
 	ZoneCode     *string   `json:"zoneCode"` // GA sold as a zone of the show's map (buyers pick the area)
+	// Degraded: commerce's stock could not be read (the counters are the definition's initial capacity, 0, 0)
+	Degraded bool `json:"degraded,omitempty"`
 }
 
 type ShowView struct {
@@ -69,9 +73,12 @@ type ShowView struct {
 	MaxTicketsPerCustomer *int             `json:"maxTicketsPerCustomer"`
 	RescheduledFrom       *time.Time       `json:"rescheduledFrom"`
 	TicketTypes           []TicketTypeView `json:"ticketTypes"`
-	// Sections: the show's seat map snapshot (empty until "Tạo ghế cho suất" / materialize)
+	// Sections: the show's seat map snapshot (empty until "Tạo ghế cho suất" / materialize; commerce's
+	// show_section, filled in with the stock)
 	Sections       []ShowSectionView `json:"sections"`
 	SeatmapViewBox []int32           `json:"seatmapViewBox"`
+	// Degraded: commerce's stock could not be read
+	Degraded bool `json:"degraded,omitempty"`
 }
 
 type EventView struct {
@@ -104,6 +111,8 @@ type EventView struct {
 	CreatedAt                    time.Time  `json:"createdAt"`
 	UpdatedAt                    time.Time  `json:"updatedAt"`
 	Shows                        []ShowView `json:"shows"`
+	// Degraded: commerce's stock could not be read (counters and sections are missing or zero)
+	Degraded bool `json:"degraded,omitempty"`
 }
 
 type EventListItem struct {
@@ -115,9 +124,10 @@ type EventListItem struct {
 	FirstShowAt *time.Time `json:"firstShowAt"`
 	ShowCount   int        `json:"showCount"`
 	CoverURL    *string    `json:"coverUrl"` // the smallest variant (list thumbnail)
-	Capacity    int64      `json:"capacity"`
-	Sold        int64      `json:"sold"`
-	UpdatedAt   time.Time  `json:"updatedAt"`
+	// Capacity, Sold: commerce's figures (ReportService.GetEventSales, fillInventory)
+	Capacity  int64     `json:"capacity"`
+	Sold      int64     `json:"sold"`
+	UpdatedAt time.Time `json:"updatedAt"`
 }
 
 type Option struct {
@@ -130,14 +140,14 @@ type Option struct {
 	Zones    *int `json:"zones,omitempty"` // zone sections (areas sold by quantity)
 }
 
-// ShowSectionView is one section of a show's seat snapshot (show_section) with its seats and the ticket types
-// they are priced as (empty = not assigned yet, the seats are blocked).
+// ShowSectionView is one section of a show's seat snapshot (commerce's show_section) with its seats and the
+// ticket types they are priced as (empty = not assigned yet, the seats are blocked).
 type ShowSectionView struct {
 	Code        string   `json:"code"`
 	Name        string   `json:"name"`
 	Color       *string  `json:"color"`
 	Geometry    *string  `json:"geometry"` // SVG path data (validated on import), in the show's seatmapViewBox
-	Zone        bool     `json:"zone"` // an area sold by quantity (no seats); TicketTypes = the type selling it
+	Zone        bool     `json:"zone"`     // an area sold by quantity (no seats); TicketTypes = the type selling it
 	Seats       int      `json:"seats"`
 	Assigned    int      `json:"assigned"`
 	TicketTypes []string `json:"ticketTypes"`
@@ -165,25 +175,21 @@ func scanEvent(row pgx.Row) (EventView, error) {
 	return e, err
 }
 
-// A ticket type keeps its counters either in ticket_type (1 bucket) or in ticket_type_bucket (inventory_buckets > 1,
-// the ticket_type columns then stay 0), so the true count is the sum of both. Valid in a query "FROM ticket_type".
-const (
-	ttHeld = `(held_count + coalesce((SELECT sum(b.held_count) FROM ticket_type_bucket b WHERE b.ticket_type_id = ticket_type.id), 0))::int`
-	ttSold = `(sold_count + coalesce((SELECT sum(b.sold_count) FROM ticket_type_bucket b WHERE b.ticket_type_id = ticket_type.id), 0))::int`
-)
-
-const ttCols = `id::text, show_id::text, seq_no, code, name, description, price, mode::text, capacity, ` + ttHeld + `, ` + ttSold + `,
+// ttCols are a definition's columns (FROM catalog_ticket_type_def); the stock comes from commerce.
+const ttCols = `id::text, show_id::text, seq_no, code, name, description, price, mode::text, initial_capacity,
   min_per_order, max_per_order, sale_starts_at, sale_ends_at, status, zone_code`
 
+// scanTT reads a definition; its stock starts as the initial capacity with nothing held or sold (what a
+// ticket type commerce has not created its inventory row for yet has), until fillInventory.
 func scanTT(row pgx.Row) (TicketTypeView, error) {
 	var t TicketTypeView
 	err := row.Scan(&t.ID, &t.ShowID, &t.SeqNo, &t.Code, &t.Name, &t.Description, &t.Price, &t.Mode, &t.Capacity,
-		&t.Held, &t.Sold, &t.MinPerOrder, &t.MaxPerOrder, &t.SaleStartsAt, &t.SaleEndsAt, &t.Status, &t.ZoneCode)
+		&t.MinPerOrder, &t.MaxPerOrder, &t.SaleStartsAt, &t.SaleEndsAt, &t.Status, &t.ZoneCode)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return t, errNotFound
 	}
 	if t.Capacity != nil {
-		a := *t.Capacity - t.Held - t.Sold
+		a := *t.Capacity
 		t.Available = &a
 	}
 	return t, err
@@ -204,7 +210,8 @@ func scanShow(row pgx.Row) (ShowView, error) {
 	return s, err
 }
 
-// Event reads one event with its shows and ticket types.
+// Event reads one event with its shows and ticket type definitions (the stock and the seat map sections are
+// commerce's: fillInventory, after the transaction).
 func (r *Repo) Event(ctx context.Context, db pgxQ, id string) (EventView, error) {
 	e, err := scanEvent(db.QueryRow(ctx, `SELECT `+eventCols+` FROM event WHERE id = $1`, id))
 	if err != nil {
@@ -231,7 +238,7 @@ func (r *Repo) Event(ctx context.Context, db pgxQ, id string) (EventView, error)
 	if err := rows.Err(); err != nil {
 		return e, err
 	}
-	trows, err := db.Query(ctx, `SELECT `+ttCols+` FROM ticket_type WHERE show_id IN (SELECT id FROM show WHERE event_id = $1)
+	trows, err := db.Query(ctx, `SELECT `+ttCols+` FROM catalog_ticket_type_def WHERE show_id IN (SELECT id FROM show WHERE event_id = $1)
      ORDER BY show_id, sort_order, seq_no`, id)
 	if err != nil {
 		return e, err
@@ -247,44 +254,12 @@ func (r *Repo) Event(ctx context.Context, db pgxQ, id string) (EventView, error)
 		}
 	}
 	trows.Close()
-	if err := trows.Err(); err != nil {
-		return e, err
-	}
-	srows, err := db.Query(ctx, `SELECT ss.show_id::text, coalesce(ss.code, ''), ss.name, ss.color, ss.geometry, ss.is_zone,
-       count(sh.id)::int, count(sh.ticket_type_id)::int,
-       CASE WHEN ss.is_zone
-         THEN coalesce((SELECT array_agg(z.code ORDER BY z.code) FROM ticket_type z WHERE z.show_id = ss.show_id AND z.zone_code = ss.code), '{}')
-         ELSE coalesce(array_agg(DISTINCT tt.code ORDER BY tt.code) FILTER (WHERE tt.code IS NOT NULL), '{}') END
-     FROM show_section ss
-     JOIN show s ON s.id = ss.show_id
-     LEFT JOIN show_seat sh ON sh.show_id = ss.show_id AND sh.section_id = ss.section_id
-     LEFT JOIN ticket_type tt ON tt.id = sh.ticket_type_id
-     WHERE s.event_id = $1
-     GROUP BY ss.show_id, ss.section_id, ss.code, ss.name, ss.color, ss.geometry, ss.is_zone, ss.sort_order
-     ORDER BY ss.show_id, ss.sort_order, ss.code`, id)
-	if err != nil {
-		return e, err
-	}
-	defer srows.Close()
-	for srows.Next() {
-		var showID string
-		var sec ShowSectionView
-		if err := srows.Scan(&showID, &sec.Code, &sec.Name, &sec.Color, &sec.Geometry, &sec.Zone, &sec.Seats, &sec.Assigned, &sec.TicketTypes); err != nil {
-			return e, err
-		}
-		if i, ok := idx[showID]; ok {
-			e.Shows[i].Sections = append(e.Shows[i].Sections, sec)
-		}
-	}
-	return e, srows.Err()
+	return e, trows.Err()
 }
 
 func (r *Repo) List(ctx context.Context, status *string) ([]EventListItem, error) {
 	rows, err := r.pool.Query(ctx, `SELECT e.id::text, e.slug, e.title, e.status::text, e.sale_opens_at, e.first_show_at,
-       (SELECT count(*) FROM show s WHERE s.event_id = e.id)::int,
-       coalesce((SELECT sum(tt.capacity) FROM ticket_type tt JOIN show s ON s.id = tt.show_id WHERE s.event_id = e.id), 0)::bigint,
-       coalesce((SELECT sum(tt.sold_count + coalesce((SELECT sum(b.sold_count) FROM ticket_type_bucket b WHERE b.ticket_type_id = tt.id), 0)) FROM ticket_type tt JOIN show s ON s.id = tt.show_id WHERE s.event_id = e.id), 0)::bigint,
-       e.updated_at, (SELECT m.variants FROM media_asset m WHERE m.id = e.cover_media_id AND m.status = 'READY')
+       (SELECT count(*) FROM show s WHERE s.event_id = e.id)::int, e.updated_at, (SELECT m.variants FROM media_asset m WHERE m.id = e.cover_media_id AND m.status = 'READY')
      FROM event e WHERE ($1::text IS NULL OR e.status::text = $1) ORDER BY e.updated_at DESC LIMIT 500`, status)
 	if err != nil {
 		return nil, err
@@ -294,8 +269,8 @@ func (r *Repo) List(ctx context.Context, status *string) ([]EventListItem, error
 	for rows.Next() {
 		var x EventListItem
 		var variants []byte
-		if err := rows.Scan(&x.ID, &x.Slug, &x.Title, &x.Status, &x.SaleOpensAt, &x.FirstShowAt, &x.ShowCount, &x.Capacity,
-			&x.Sold, &x.UpdatedAt, &variants); err != nil {
+		if err := rows.Scan(&x.ID, &x.Slug, &x.Title, &x.Status, &x.SaleOpensAt, &x.FirstShowAt, &x.ShowCount,
+			&x.UpdatedAt, &variants); err != nil {
 			return nil, err
 		}
 		x.CoverURL = media.ThumbURL(r.mediaBase, media.ParseVariants(variants))

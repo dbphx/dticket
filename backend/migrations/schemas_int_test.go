@@ -258,6 +258,7 @@ func TestServiceRolesIsolated(t *testing.T) {
 	// tables of an extracted service, beside its init set (moved from public or new)
 	extracted := map[string][]string{"ticketing": {"order_snapshot", "order_state", "ticket"}, "notification": {"email_message"},
 		"commerce": {"customer_proj", "sale_event", "sale_show"}, // new in 00021 (customer projection), 00023 (sale state)
+		"catalog":  {"availability_proj"},                        // new in 00025 (catalog.availability)
 		"identity": {"customer", "otp_challenge", "session"}}     // moved from public in 00022
 	nExtracted := 0
 	for _, x := range extracted {

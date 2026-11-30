@@ -40,6 +40,9 @@ type Deps struct {
 	// Notification is the backoffice e-mail API (internal/notification/admin): mounted by cmd/notification,
 	// and by the api only in NOTIFICATION_MODE=inprocess.
 	Notification Module
+	// Commerce is the commerce router's own routes (internal/commerce/commercehttp): the public seat map of a
+	// show and the risk-flag backoffice (plan services-split Task 11).
+	Commerce Module
 	// Service names the process in traces ("" = "api").
 	Service string
 }
@@ -68,7 +71,7 @@ func NewServer(d Deps) http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
-	for _, m := range []Module{d.Guard, d.Identity, d.Catalog, d.Orders, d.Payments, d.Admin, d.Notification} {
+	for _, m := range []Module{d.Guard, d.Identity, d.Catalog, d.Orders, d.Payments, d.Admin, d.Notification, d.Commerce} {
 		if m != nil {
 			m.Mount(r)
 		}

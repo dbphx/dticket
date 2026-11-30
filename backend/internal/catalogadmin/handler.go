@@ -5,8 +5,9 @@
 //
 // Every write: staff auth (adapters.StaffAuth: mock X-Dev-Staff only in dev, real = 401 until spec 04),
 // application/json only (415), input that Postgres can store (400), one transaction that locks the event
-// row first, an audit_log row with the staff id. Capacity changes keep held + sold ≤ capacity (the
-// ticket_type_no_oversell CHECK; spec 07 §1). Cover images: media.go (01 §1.6); slugs and their history:
+// row first, an audit_log row with the staff id. The stock (capacity, buckets, held / sold, a show's seats) is
+// commerce's, behind InventoryAdmin (inventory.go): capacity changes keep held + sold ≤ capacity on commerce's
+// side (spec 07 §1). Cover images: media.go (01 §1.6); slugs and their history:
 // slug.go (01 §1.5).
 package catalogadmin
 
@@ -31,7 +32,6 @@ import (
 	commonv1 "github.com/dticket/backend/gen/dticket/common/v1"
 	"github.com/dticket/backend/internal/api"
 	"github.com/dticket/backend/internal/media"
-	"github.com/dticket/backend/internal/risk"
 	"github.com/dticket/backend/internal/wr/adapters"
 )
 
@@ -40,7 +40,8 @@ type Module struct {
 	staff adapters.StaffAuth
 	log   *slog.Logger
 	media *media.Service // nil: the /v1/admin/media routes answer 503 MEDIA_UNAVAILABLE
-	risk  *risk.Service  // nil: no /v1/admin/risk-flags routes (risk.go)
+	// inv: commerce's inventory (inventory.go, INVENTORY_ADMIN); nil: stock writes answer 503, pages degraded
+	inv InventoryAdmin
 	// sale: commerce's SaleStateService (salestate.go); nil: stop / resume / cancel answer 503
 	sale commercev1.SaleStateServiceClient
 	// control: commerce's SaleControlService, pushed each snapshot after the commit (salestate.go); nil: the
@@ -120,8 +121,10 @@ func (m *Module) route(write bool, h handler) http.HandlerFunc {
 			m.render(w, err)
 			return
 		}
-		// committed: commerce gets the new snapshots now (Kafka is the backstop)
-		if m.push(ctx, pushes.ids) && status != http.StatusNoContent {
+		// committed: commerce gets the new snapshots now (Kafka is the backstop), then the stock is read
+		pending := m.push(ctx, pushes.ids)
+		v = m.fillInventory(ctx, v)
+		if pending && status != http.StatusNoContent {
 			v = withPending(v)
 		}
 		w.Header().Set("Cache-Control", "no-store")
@@ -218,9 +221,8 @@ func (m *Module) Mount(r chi.Router) {
 	r.Post("/v1/admin/media/presign", m.route(true, m.presignMedia))
 	r.Post("/v1/admin/media/{id}/complete", m.route(true, m.completeMedia))
 	r.Get("/v1/admin/media/{id}", m.route(false, m.getMedia))
-	// ticket e-mails: the notification service (internal/notification/admin, plan services-split Task 6)
-	// checkout risk flags (risk.go, 07 §8.1)
-	m.mountRisk(r)
+	// ticket e-mails: the notification service (internal/notification/admin, plan services-split Task 6);
+	// checkout risk flags: commerce (internal/commerce/commercehttp, Task 11)
 }
 
 func pathID(r *http.Request, notFound *apiErr) (string, error) {
@@ -253,7 +255,7 @@ func (m *Module) list(ctx context.Context, r *http.Request, _ string, _ *in) (in
 		status = &s
 	}
 	items, err := m.repo.List(ctx, status)
-	return 200, map[string]any{"items": items}, err
+	return 200, eventList{Items: items}, err
 }
 
 func (m *Module) getEvent(ctx context.Context, r *http.Request, _ string, _ *in) (int, any, error) {
@@ -516,13 +518,22 @@ func (m *Module) transition(ctx context.Context, r *http.Request, staff, to, act
 
 func (m *Module) publish(ctx context.Context, r *http.Request, staff string, b *in) (int, any, error) {
 	b.only()
+	id, err := pathID(r, errEventNotFound)
+	if err != nil {
+		return 0, nil, err
+	}
+	// the seats of the event's shows are commerce's: read before the transaction (only staff change them)
+	gaps, err := m.seatPublishGaps(ctx, id)
+	if err != nil {
+		return 0, nil, err
+	}
 	return m.transition(ctx, r, staff, "PUBLISHED", "CATALOG_EVENT_PUBLISH", []string{"DRAFT"}, nil, func(t pgx.Tx, id string) error {
 		var shows, tts int
 		var opens *time.Time
 		var cover bool
 		if err := t.QueryRow(ctx, `SELECT
            (SELECT count(*) FROM show WHERE event_id = $1 AND status = 'SCHEDULED'),
-           (SELECT count(*) FROM ticket_type tt JOIN show s ON s.id = tt.show_id
+           (SELECT count(*) FROM catalog_ticket_type_def tt JOIN show s ON s.id = tt.show_id
              WHERE s.event_id = $1 AND s.status = 'SCHEDULED' AND tt.status = 'ACTIVE'),
            (SELECT sale_opens_at FROM event WHERE id = $1),
            EXISTS (SELECT 1 FROM event e JOIN media_asset m ON m.id = e.cover_media_id
@@ -542,15 +553,11 @@ func (m *Module) publish(ctx context.Context, r *http.Request, staff string, b *
 		if !cover {
 			missing = append(missing, "COVER")
 		}
-		gaps, err := seatPublishGaps(ctx, t, id)
-		if err != nil {
-			return err
-		}
 		missing = append(missing, gaps...)
 		if len(missing) > 0 {
 			return fail(409, "PUBLISH_PRECONDITION", "The event is not ready to publish.", map[string]any{"missing": missing})
 		}
-		_, err = t.Exec(ctx, `UPDATE event SET status = 'PUBLISHED', published_at = now(), updated_at = now() WHERE id = $1`, id)
+		_, err := t.Exec(ctx, `UPDATE event SET status = 'PUBLISHED', published_at = now(), updated_at = now() WHERE id = $1`, id)
 		return err
 	})
 }
@@ -709,7 +716,7 @@ func (m *Module) show(ctx context.Context, db pgxQ, id string) (ShowView, error)
 	if err != nil {
 		return s, err
 	}
-	rows, err := db.Query(ctx, `SELECT `+ttCols+` FROM ticket_type WHERE show_id = $1 ORDER BY sort_order, seq_no`, id)
+	rows, err := db.Query(ctx, `SELECT `+ttCols+` FROM catalog_ticket_type_def WHERE show_id = $1 ORDER BY sort_order, seq_no`, id)
 	if err != nil {
 		return s, err
 	}
@@ -993,22 +1000,30 @@ var (
 	errZoneTaken    = fail(409, "ZONE_TAKEN", "Another ticket type of the show already sells this zone.", nil)
 )
 
-// checkZone: the zone is a zone section of the show's snapshot (show_section, made by materialize).
-func checkZone(ctx context.Context, t pgx.Tx, showID string, zone *string) error {
-	if zone == nil {
-		return nil
+// showState reads a show's event and statuses without a lock (the checks before a call to commerce; the
+// transaction checks again under lockShow).
+func (r *Repo) showState(ctx context.Context, showID string) (eventID, eventStatus, showStatus string, err error) {
+	err = r.pool.QueryRow(ctx, `SELECT s.event_id::text, e.status::text, s.status::text FROM show s JOIN event e ON e.id = s.event_id
+      WHERE s.id = $1`, showID).Scan(&eventID, &eventStatus, &showStatus)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", "", errShowNotFound
 	}
-	var ok bool
-	if err := t.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM show_section WHERE show_id = $1 AND code = $2 AND is_zone)`,
-		showID, *zone).Scan(&ok); err != nil {
-		return err
-	}
-	if !ok {
-		return errZoneNotFound
-	}
-	return nil
+	return eventID, eventStatus, showStatus, err
 }
 
+// ttState reads a ticket type definition's show, event, mode and event status without a lock.
+func (r *Repo) ttState(ctx context.Context, id string) (showID, eventID, mode, eventStatus string, err error) {
+	err = r.pool.QueryRow(ctx, `SELECT d.show_id::text, s.event_id::text, d.mode::text, e.status::text
+      FROM catalog_ticket_type_def d JOIN show s ON s.id = d.show_id JOIN event e ON e.id = s.event_id WHERE d.id = $1`, id).
+		Scan(&showID, &eventID, &mode, &eventStatus)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", "", "", errTTNotFound
+	}
+	return showID, eventID, mode, eventStatus, err
+}
+
+// createTT adds a ticket type definition. Commerce creates its inventory row (initial capacity, one bucket)
+// when it applies the event's snapshot, which the route pushes after the commit.
 func (m *Module) createTT(ctx context.Context, r *http.Request, staff string, b *in) (int, any, error) {
 	showID, err := pathID(r, errShowNotFound)
 	if err != nil {
@@ -1017,6 +1032,14 @@ func (m *Module) createTT(ctx context.Context, r *http.Request, staff string, b 
 	f := readTT(b, true)
 	if len(b.issues) > 0 {
 		return 0, nil, nil
+	}
+	if f.zone != nil { // the zone is in the show's seat map snapshot (commerce's), checked before the transaction
+		if _, _, _, err := m.repo.showState(ctx, showID); err != nil {
+			return 0, nil, err
+		}
+		if err := m.zoneInSnapshot(ctx, showID, f.zone); err != nil {
+			return 0, nil, err
+		}
 	}
 	var out TicketTypeView
 	err = m.repo.tx(ctx, func(t pgx.Tx) error {
@@ -1030,25 +1053,22 @@ func (m *Module) createTT(ctx context.Context, r *http.Request, staff string, b 
 		if status != "SCHEDULED" {
 			return fail(409, "SHOW_NOT_EDITABLE", "Ticket types can only be added to a scheduled show.", map[string]any{"status": status})
 		}
-		if err := checkZone(ctx, t, showID, f.zone); err != nil {
-			return err
-		}
 		var seq int16
 		if err := t.QueryRow(ctx, `UPDATE show SET ticket_type_seq = ticket_type_seq + 1 WHERE id = $1 RETURNING ticket_type_seq`,
 			showID).Scan(&seq); err != nil {
 			return err
 		}
 		id := uuid.Must(uuid.NewV7()).String()
-		_, err = t.Exec(ctx, `INSERT INTO ticket_type (id, show_id, seq_no, code, name, description, price, mode, capacity,
+		_, err = t.Exec(ctx, `INSERT INTO catalog_ticket_type_def (id, show_id, seq_no, code, name, description, price, mode, initial_capacity,
              min_per_order, max_per_order, sale_starts_at, sale_ends_at, status, sort_order, zone_code)
            VALUES ($1,$2,$3,$4,$5,coalesce($6,''),$7,coalesce($15,'GA')::inventory_mode,$8,coalesce($9,1),coalesce($10,10),$11,$12,
                    coalesce($13,'ACTIVE'),$14,$16)`,
 			id, showID, seq, f.code, f.name, f.desc, f.price, f.capacity, f.minPer, f.maxPer, f.saleStartsAt, f.saleEndsAt, f.status,
 			int(seq), f.mode, f.zone)
-		if isUniqueOn(err, "ticket_type_show_id_code_key") {
+		if isUniqueOn(err, "catalog_ticket_type_def_show_id_code_key") {
 			return fail(409, "CODE_TAKEN", "This code is already used in the show.", map[string]any{"code": *f.code})
 		}
-		if isUniqueOn(err, "ticket_type_show_zone_uq") {
+		if isUniqueOn(err, "catalog_ticket_type_def_show_zone_uq") {
 			return errZoneTaken
 		}
 		if err != nil {
@@ -1060,16 +1080,17 @@ func (m *Module) createTT(ctx context.Context, r *http.Request, staff string, b 
 		if err := emitState(ctx, t, eventID); err != nil {
 			return err
 		}
-		out, err = scanTT(t.QueryRow(ctx, `SELECT `+ttCols+` FROM ticket_type WHERE id = $1`, id))
+		out, err = scanTT(t.QueryRow(ctx, `SELECT `+ttCols+` FROM catalog_ticket_type_def WHERE id = $1`, id))
 		return err
 	})
 	return 201, out, err
 }
 
-// lockTT locks event, show, then the ticket type (the inventory path locks ticket_type alone: no cycle).
+// lockTT locks event, show, then the ticket type definition (catalog's rows only: commerce's inventory row is
+// locked by commerce's own commands).
 func lockTT(ctx context.Context, t pgx.Tx, id string) (eventID, evStatus string, err error) {
 	var showID string
-	err = t.QueryRow(ctx, `SELECT show_id::text FROM ticket_type WHERE id = $1`, id).Scan(&showID)
+	err = t.QueryRow(ctx, `SELECT show_id::text FROM catalog_ticket_type_def WHERE id = $1`, id).Scan(&showID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", "", errTTNotFound
 	}
@@ -1079,10 +1100,18 @@ func lockTT(ctx context.Context, t pgx.Tx, id string) (eventID, evStatus string,
 	if eventID, evStatus, _, err = lockShow(ctx, t, showID); err != nil {
 		return "", "", err
 	}
-	_, err = t.Exec(ctx, `SELECT 1 FROM ticket_type WHERE id = $1 FOR UPDATE`, id)
+	_, err = t.Exec(ctx, `SELECT 1 FROM catalog_ticket_type_def WHERE id = $1 FOR UPDATE`, id)
 	return eventID, evStatus, err
 }
 
+// patchTT edits a ticket type. Capacity and inventory buckets are commerce's: SetCapacity runs first (after the
+// same editable check outside a transaction), and only then catalog's transaction, which writes the
+// definition's columns and the snapshot. SetCapacity validates against held + sold under commerce's locks
+// (409 CAPACITY_BELOW_COMMITTED / BUCKETS_CHANGE_NEEDS_EMPTY pass through; commerce refuses an ended or
+// cancelled event itself) and a repeat is a no-op success, so after a failure of catalog's transaction the
+// admin repeats the PATCH. No saleLock (the sale commands' serialisation): a cancel that lands in between
+// makes catalog's transaction answer 409 EVENT_NOT_EDITABLE, and the capacity commerce set on a cancelled
+// event sells nothing; waiting for the lock would only add up to 5 s to the 5 s commerce may wait for buyers.
 func (m *Module) patchTT(ctx context.Context, r *http.Request, staff string, b *in) (int, any, error) {
 	id, err := pathID(r, errTTNotFound)
 	if err != nil {
@@ -1091,6 +1120,44 @@ func (m *Module) patchTT(ctx context.Context, r *http.Request, staff string, b *
 	f := readTT(b, false)
 	if len(b.issues) > 0 {
 		return 0, nil, nil
+	}
+	if f.zoneSet && f.zone != nil {
+		showID, _, mode, _, err := m.repo.ttState(ctx, id)
+		if err != nil {
+			return 0, nil, err
+		}
+		if mode != "GA" {
+			return 0, nil, fail(400, "VALIDATION_FAILED", "Invalid request.", map[string]any{"issues": []string{"zoneCode: only a GA ticket type sells a zone"}})
+		}
+		if err := m.zoneInSnapshot(ctx, showID, f.zone); err != nil {
+			return 0, nil, err
+		}
+	}
+	inventory := map[string]any{}
+	if f.capacity != nil || f.buckets != nil {
+		_, _, _, status, err := m.repo.ttState(ctx, id)
+		if err != nil {
+			return 0, nil, err
+		}
+		if err := editableEvent(status); err != nil {
+			return 0, nil, err
+		}
+		req := &commercev1.SetCapacityRequest{TicketTypeId: id, Capacity: f.capacity}
+		if f.capacity != nil {
+			inventory["capacity"] = *f.capacity
+		}
+		if f.buckets != nil {
+			n := int32(*f.buckets)
+			req.InventoryBuckets = &n
+			inventory["inventoryBuckets"] = n
+		}
+		if err := m.invWrite(ctx, staff, func(ctx context.Context, actor *commonv1.Actor) error {
+			req.Actor = actor
+			_, err := m.inv.SetCapacity(ctx, req)
+			return err
+		}); err != nil {
+			return 0, nil, err
+		}
 	}
 	var out TicketTypeView
 	err = m.repo.tx(ctx, func(t pgx.Tx) error {
@@ -1101,24 +1168,7 @@ func (m *Module) patchTT(ctx context.Context, r *http.Request, staff string, b *
 		if err := editableEvent(evStatus); err != nil {
 			return err
 		}
-		if f.zoneSet && f.zone != nil {
-			var showID, mode string
-			if err := t.QueryRow(ctx, `SELECT show_id::text, mode::text FROM ticket_type WHERE id = $1`, id).Scan(&showID, &mode); err != nil {
-				return err
-			}
-			if mode != "GA" {
-				return fail(400, "VALIDATION_FAILED", "Invalid request.", map[string]any{"issues": []string{"zoneCode: only a GA ticket type sells a zone"}})
-			}
-			if err := checkZone(ctx, t, showID, f.zone); err != nil {
-				return err
-			}
-		}
-		// capacity never below held + sold, decided on the locked rows; with buckets they are redistributed
-		// (spec 07 §5.2, capacity.go)
-		if err := applyCapacity(ctx, t, id, f.capacity, f.buckets); err != nil {
-			return err
-		}
-		before, err := snapshot(ctx, t, "ticket_type", id)
+		before, err := snapshot(ctx, t, "catalog_ticket_type_def", id)
 		if err != nil {
 			return err
 		}
@@ -1132,8 +1182,6 @@ func (m *Module) patchTT(ctx context.Context, r *http.Request, staff string, b *
 		add("name", "name", f.name)
 		add("description", "description", f.desc)
 		add("price", "price", f.price)
-		add("capacity", "capacity", f.capacity)
-		add("inventoryBuckets", "inventory_buckets", f.buckets)
 		add("minPerOrder", "min_per_order", f.minPer)
 		add("maxPerOrder", "max_per_order", f.maxPer)
 		add("saleStartsAt", "sale_starts_at", f.saleStartsAt)
@@ -1141,63 +1189,78 @@ func (m *Module) patchTT(ctx context.Context, r *http.Request, staff string, b *
 		add("status", "status", f.status)
 		add("zoneCode", "zone_code", f.zone)
 		if len(sets) > 0 {
-			if _, err := t.Exec(ctx, `UPDATE ticket_type SET `+strings.Join(sets, ", ")+`, updated_at = now() WHERE id = $1`, args...); err != nil {
-				if isUniqueOn(err, "ticket_type_show_zone_uq") {
+			if _, err := t.Exec(ctx, `UPDATE catalog_ticket_type_def SET `+strings.Join(sets, ", ")+`, updated_at = now() WHERE id = $1`, args...); err != nil {
+				if isUniqueOn(err, "catalog_ticket_type_def_show_zone_uq") {
 					return errZoneTaken
 				}
 				return err
 			}
-			if err := auditChange(ctx, t, staff, "CATALOG_TICKET_TYPE_UPDATE", "ticket_type", id, before); err != nil {
+		}
+		if len(sets) > 0 || len(inventory) > 0 {
+			after, err := snapshot(ctx, t, "catalog_ticket_type_def", id)
+			if err != nil {
+				return err
+			}
+			details := map[string]any{"changes": diff(before, after)}
+			if len(inventory) > 0 {
+				details["inventory"] = inventory // applied by commerce (SetCapacity) before this transaction
+			}
+			if err := audit(ctx, t, staff, "CATALOG_TICKET_TYPE_UPDATE", id, details); err != nil {
 				return err
 			}
 		}
 		if err := emitState(ctx, t, eventID); err != nil {
 			return err
 		}
-		out, err = scanTT(t.QueryRow(ctx, `SELECT `+ttCols+` FROM ticket_type WHERE id = $1`, id))
+		out, err = scanTT(t.QueryRow(ctx, `SELECT `+ttCols+` FROM catalog_ticket_type_def WHERE id = $1`, id))
 		return err
 	})
 	return 200, out, err
 }
 
-// deleteTT: only a ticket type nothing was ever held or sold from, before the sale opened.
+// deleteTT: only a ticket type nothing was ever held or sold from, before the sale opened. Commerce deletes its
+// inventory row first (DeleteTicketType: 409 TICKET_TYPE_IN_USE while held / sold, or while seats or orders
+// refer to it), after the same status check outside a transaction; then catalog deletes the definition. If
+// catalog's transaction then refuses (the sale opened in between), the definition stays and the next snapshot
+// makes commerce create the (empty) inventory row again: nothing was ever sold from it.
 func (m *Module) deleteTT(ctx context.Context, r *http.Request, staff string, b *in) (int, any, error) {
 	id, err := pathID(r, errTTNotFound)
 	if err != nil {
 		return 0, nil, err
 	}
 	b.only()
+	if len(b.issues) > 0 {
+		return 0, nil, nil
+	}
+	inUse := func(status string) error {
+		if status != "DRAFT" && status != "PUBLISHED" {
+			return fail(409, "TICKET_TYPE_IN_USE", "Pause the ticket type instead: the sale has opened.", map[string]any{"eventStatus": status})
+		}
+		return nil
+	}
+	_, _, _, status, err := m.repo.ttState(ctx, id)
+	if err != nil {
+		return 0, nil, err
+	}
+	if err := inUse(status); err != nil {
+		return 0, nil, err
+	}
+	if err := m.invWrite(ctx, staff, func(ctx context.Context, actor *commonv1.Actor) error {
+		_, err := m.inv.DeleteTicketType(ctx, &commercev1.DeleteTicketTypeRequest{TicketTypeId: id, Actor: actor})
+		return err
+	}); err != nil {
+		return 0, nil, err
+	}
 	err = m.repo.tx(ctx, func(t pgx.Tx) error {
 		eventID, evStatus, err := lockTT(ctx, t, id)
 		if err != nil {
 			return err
 		}
-		if evStatus != "DRAFT" && evStatus != "PUBLISHED" {
-			return fail(409, "TICKET_TYPE_IN_USE", "Pause the ticket type instead: the sale has opened.", map[string]any{"eventStatus": evStatus})
-		}
-		// the counters of a bucketed type live in its buckets (lockTT holds the ticket_type row; bucket rows are
-		// locked ↑ bucket_no before the check, spec 07 §5)
-		var inUse bool
-		if err := t.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM ticket_type WHERE id = $1 AND held_count + sold_count > 0)
-            OR EXISTS (SELECT 1 FROM (SELECT held_count, sold_count FROM ticket_type_bucket WHERE ticket_type_id = $1
-                 ORDER BY bucket_no FOR UPDATE) b WHERE held_count + sold_count > 0)`, id).Scan(&inUse); err != nil {
+		if err := inUse(evStatus); err != nil {
 			return err
 		}
-		if inUse {
-			return fail(409, "TICKET_TYPE_IN_USE", "Tickets of this type are held or sold.", nil)
-		}
-		if _, err := t.Exec(ctx, `DELETE FROM ticket_type_bucket WHERE ticket_type_id = $1`, id); err != nil {
+		if _, err := t.Exec(ctx, `DELETE FROM catalog_ticket_type_def WHERE id = $1`, id); err != nil {
 			return err
-		}
-		tag, err := t.Exec(ctx, `DELETE FROM ticket_type WHERE id = $1 AND held_count = 0 AND sold_count = 0`, id)
-		if isFK(err) { // seats of the show are assigned to it (show_seat), or orders refer to it
-			return fail(409, "TICKET_TYPE_IN_USE", "Seats or orders refer to this ticket type.", nil)
-		}
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() == 0 {
-			return fail(409, "TICKET_TYPE_IN_USE", "Tickets of this type are held or sold.", nil)
 		}
 		if err := audit(ctx, t, staff, "CATALOG_TICKET_TYPE_DELETE", id, map[string]any{}); err != nil {
 			return err

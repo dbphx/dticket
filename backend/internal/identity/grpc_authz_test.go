@@ -200,15 +200,31 @@ func TestRollbackServerNameMTLS(t *testing.T) {
 	require.Equal(t, codes.Unavailable, list(queueFiles, qdef.IdentityGRPCServerName, "waiting-room"),
 		"without the setting the handshake with the commerce certificate fails")
 
-	// the api itself (cmd/api: api.Config.IdentityGRPCServerName), IDENTITY_GRPC naming its own port
-	acfg, err := api.LoadConfig(tlsEnv(apiFiles, map[string]string{"IDENTITY_MODE": "inprocess", "IDENTITY_GRPC": "api:9023",
+	// the api itself (cmd/api: api.Config.IdentityGRPCServerName), IDENTITY_GRPC naming its own port; under
+	// mTLS its backoffice also needs catalog's client certificate (INVENTORY_ADMIN=grpc, plan Task 11)
+	catalogFiles := p.files(t, "catalog")
+	apiEnv := func(extra map[string]string) map[string]string {
+		m := map[string]string{"CATALOG_GRPC_TLS_CERT": catalogFiles.Cert, "CATALOG_GRPC_TLS_KEY": catalogFiles.Key}
+		for k, v := range extra {
+			m[k] = v
+		}
+		return tlsEnv(apiFiles, m)
+	}
+	acfg, err := api.LoadConfig(apiEnv(map[string]string{"IDENTITY_MODE": "inprocess", "IDENTITY_GRPC": "api:9023",
 		"IDENTITY_GRPC_SERVER_NAME": "commerce"}))
 	require.NoError(t, err)
 	require.Equal(t, codes.InvalidArgument, list(apiFiles, acfg.IdentityGRPCServerName, "commerce"))
-	aown, err := api.LoadConfig(tlsEnv(apiFiles, map[string]string{"IDENTITY_MODE": "inprocess"}))
+	aown, err := api.LoadConfig(apiEnv(map[string]string{"IDENTITY_MODE": "inprocess"}))
 	require.NoError(t, err)
 	require.Equal(t, "commerce", aown.IdentityGRPCServerName, "inprocess, IDENTITY_GRPC unset: its own server, commerce")
-	aremote, err := api.LoadConfig(tlsEnv(apiFiles, nil))
+	aremote, err := api.LoadConfig(apiEnv(nil))
 	require.NoError(t, err)
 	require.Equal(t, "identity", aremote.IdentityGRPCServerName, "remote: cmd/identity")
+	_, err = api.LoadConfig(tlsEnv(apiFiles, nil))
+	require.ErrorContains(t, err, "CATALOG_GRPC_TLS_CERT", "INVENTORY_ADMIN=grpc under mTLS without catalog's certificate")
+	inproc, err := api.LoadConfig(tlsEnv(apiFiles, map[string]string{"INVENTORY_ADMIN": "inprocess"}))
+	require.NoError(t, err, "the rollback needs no certificate")
+	require.False(t, inproc.CatalogGRPCTLS.Set())
+	require.Equal(t, catalogFiles.Cert, aremote.CatalogGRPCTLS.Cert)
+	require.Equal(t, apiFiles.CA, aremote.CatalogGRPCTLS.CA)
 }

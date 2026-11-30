@@ -153,8 +153,12 @@ type ShowState struct {
 	MaxPerCustomer *int32 `protobuf:"varint,8,opt,name=max_per_customer,json=maxPerCustomer,proto3,oneof" json:"max_per_customer,omitempty"`
 	// seatmap_view_box is the show's seat map view box (x, y, width, height); empty before materialize.
 	SeatmapViewBox []int32 `protobuf:"varint,9,rep,packed,name=seatmap_view_box,json=seatmapViewBox,proto3" json:"seatmap_view_box,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// ticket_types are the show's ticket type definitions, ordered by ticket_type_id (plan services-split
+	// Task 11: catalog_ticket_type_def). Commerce copies the definition columns into its inventory row and
+	// creates that row on first sight from initial_capacity / inventory_buckets.
+	TicketTypes   []*TicketTypeState `protobuf:"bytes,10,rep,name=ticket_types,json=ticketTypes,proto3" json:"ticket_types,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ShowState) Reset() {
@@ -250,6 +254,185 @@ func (x *ShowState) GetSeatmapViewBox() []int32 {
 	return nil
 }
 
+func (x *ShowState) GetTicketTypes() []*TicketTypeState {
+	if x != nil {
+		return x.TicketTypes
+	}
+	return nil
+}
+
+// TicketTypeState is one ticket type definition of a ShowState.
+type TicketTypeState struct {
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	TicketTypeId string                 `protobuf:"bytes,1,opt,name=ticket_type_id,json=ticketTypeId,proto3" json:"ticket_type_id,omitempty"`
+	SeqNo        int32                  `protobuf:"varint,2,opt,name=seq_no,json=seqNo,proto3" json:"seq_no,omitempty"`
+	Code         string                 `protobuf:"bytes,3,opt,name=code,proto3" json:"code,omitempty"`
+	Name         string                 `protobuf:"bytes,4,opt,name=name,proto3" json:"name,omitempty"`
+	Description  string                 `protobuf:"bytes,5,opt,name=description,proto3" json:"description,omitempty"`
+	// price is in VND.
+	Price int64 `protobuf:"varint,6,opt,name=price,proto3" json:"price,omitempty"`
+	// mode is GA or SEATED.
+	Mode string `protobuf:"bytes,7,opt,name=mode,proto3" json:"mode,omitempty"`
+	// zone_code is the zone of the show's map a GA type sells (absent = none).
+	ZoneCode *string `protobuf:"bytes,8,opt,name=zone_code,json=zoneCode,proto3,oneof" json:"zone_code,omitempty"`
+	// status is ACTIVE, PAUSED or HIDDEN.
+	Status       string                 `protobuf:"bytes,9,opt,name=status,proto3" json:"status,omitempty"`
+	SaleStartsAt *timestamppb.Timestamp `protobuf:"bytes,10,opt,name=sale_starts_at,json=saleStartsAt,proto3" json:"sale_starts_at,omitempty"`
+	SaleEndsAt   *timestamppb.Timestamp `protobuf:"bytes,11,opt,name=sale_ends_at,json=saleEndsAt,proto3" json:"sale_ends_at,omitempty"`
+	SortOrder    int32                  `protobuf:"varint,12,opt,name=sort_order,json=sortOrder,proto3" json:"sort_order,omitempty"`
+	MinPerOrder  int32                  `protobuf:"varint,13,opt,name=min_per_order,json=minPerOrder,proto3" json:"min_per_order,omitempty"`
+	MaxPerOrder  int32                  `protobuf:"varint,14,opt,name=max_per_order,json=maxPerOrder,proto3" json:"max_per_order,omitempty"`
+	// initial_capacity is the capacity the inventory row starts with (absent for SEATED). Afterwards the
+	// capacity is commerce's (InventoryAdminService.SetCapacity): a later snapshot never changes it.
+	InitialCapacity *int64 `protobuf:"varint,15,opt,name=initial_capacity,json=initialCapacity,proto3,oneof" json:"initial_capacity,omitempty"`
+	// inventory_buckets is the bucket count the inventory row starts with (later: SetCapacity).
+	InventoryBuckets int32 `protobuf:"varint,16,opt,name=inventory_buckets,json=inventoryBuckets,proto3" json:"inventory_buckets,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *TicketTypeState) Reset() {
+	*x = TicketTypeState{}
+	mi := &file_dticket_events_v1_catalog_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TicketTypeState) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TicketTypeState) ProtoMessage() {}
+
+func (x *TicketTypeState) ProtoReflect() protoreflect.Message {
+	mi := &file_dticket_events_v1_catalog_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TicketTypeState.ProtoReflect.Descriptor instead.
+func (*TicketTypeState) Descriptor() ([]byte, []int) {
+	return file_dticket_events_v1_catalog_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *TicketTypeState) GetTicketTypeId() string {
+	if x != nil {
+		return x.TicketTypeId
+	}
+	return ""
+}
+
+func (x *TicketTypeState) GetSeqNo() int32 {
+	if x != nil {
+		return x.SeqNo
+	}
+	return 0
+}
+
+func (x *TicketTypeState) GetCode() string {
+	if x != nil {
+		return x.Code
+	}
+	return ""
+}
+
+func (x *TicketTypeState) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *TicketTypeState) GetDescription() string {
+	if x != nil {
+		return x.Description
+	}
+	return ""
+}
+
+func (x *TicketTypeState) GetPrice() int64 {
+	if x != nil {
+		return x.Price
+	}
+	return 0
+}
+
+func (x *TicketTypeState) GetMode() string {
+	if x != nil {
+		return x.Mode
+	}
+	return ""
+}
+
+func (x *TicketTypeState) GetZoneCode() string {
+	if x != nil && x.ZoneCode != nil {
+		return *x.ZoneCode
+	}
+	return ""
+}
+
+func (x *TicketTypeState) GetStatus() string {
+	if x != nil {
+		return x.Status
+	}
+	return ""
+}
+
+func (x *TicketTypeState) GetSaleStartsAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.SaleStartsAt
+	}
+	return nil
+}
+
+func (x *TicketTypeState) GetSaleEndsAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.SaleEndsAt
+	}
+	return nil
+}
+
+func (x *TicketTypeState) GetSortOrder() int32 {
+	if x != nil {
+		return x.SortOrder
+	}
+	return 0
+}
+
+func (x *TicketTypeState) GetMinPerOrder() int32 {
+	if x != nil {
+		return x.MinPerOrder
+	}
+	return 0
+}
+
+func (x *TicketTypeState) GetMaxPerOrder() int32 {
+	if x != nil {
+		return x.MaxPerOrder
+	}
+	return 0
+}
+
+func (x *TicketTypeState) GetInitialCapacity() int64 {
+	if x != nil && x.InitialCapacity != nil {
+		return *x.InitialCapacity
+	}
+	return 0
+}
+
+func (x *TicketTypeState) GetInventoryBuckets() int32 {
+	if x != nil {
+		return x.InventoryBuckets
+	}
+	return 0
+}
+
 // CatalogFact is catalog.event.cancelled, catalog.show.cancelled, catalog.event.sale_stopped and
 // catalog.event.sale_resumed on dticket.catalog.event.v1 (key = event_id): transitions, for audit and for
 // consumers that want them; the state itself is EventState.
@@ -265,7 +448,7 @@ type CatalogFact struct {
 
 func (x *CatalogFact) Reset() {
 	*x = CatalogFact{}
-	mi := &file_dticket_events_v1_catalog_proto_msgTypes[2]
+	mi := &file_dticket_events_v1_catalog_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -277,7 +460,7 @@ func (x *CatalogFact) String() string {
 func (*CatalogFact) ProtoMessage() {}
 
 func (x *CatalogFact) ProtoReflect() protoreflect.Message {
-	mi := &file_dticket_events_v1_catalog_proto_msgTypes[2]
+	mi := &file_dticket_events_v1_catalog_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -290,7 +473,7 @@ func (x *CatalogFact) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CatalogFact.ProtoReflect.Descriptor instead.
 func (*CatalogFact) Descriptor() ([]byte, []int) {
-	return file_dticket_events_v1_catalog_proto_rawDescGZIP(), []int{2}
+	return file_dticket_events_v1_catalog_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *CatalogFact) GetEventId() string {
@@ -329,7 +512,7 @@ const file_dticket_events_v1_catalog_proto_rawDesc = "" +
 	"\x0fsale_stopped_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\rsaleStoppedAt\x122\n" +
 	"\x05shows\x18\a \x03(\v2\x1c.dticket.events.v1.ShowStateR\x05shows\x12(\n" +
 	"\x10hold_ttl_seconds\x18\b \x01(\x05R\x0eholdTtlSeconds\x128\n" +
-	"\x19max_per_customer_per_show\x18\t \x01(\x05R\x15maxPerCustomerPerShow\"\xf7\x02\n" +
+	"\x19max_per_customer_per_show\x18\t \x01(\x05R\x15maxPerCustomerPerShow\"\xbe\x03\n" +
 	"\tShowState\x12\x17\n" +
 	"\ashow_id\x18\x01 \x01(\tR\x06showId\x12\x16\n" +
 	"\x06status\x18\x02 \x01(\tR\x06status\x12\x19\n" +
@@ -340,8 +523,33 @@ const file_dticket_events_v1_catalog_proto_rawDesc = "" +
 	"venue_name\x18\x06 \x01(\tR\tvenueName\x12#\n" +
 	"\rvenue_address\x18\a \x01(\tR\fvenueAddress\x12-\n" +
 	"\x10max_per_customer\x18\b \x01(\x05H\x00R\x0emaxPerCustomer\x88\x01\x01\x12(\n" +
-	"\x10seatmap_view_box\x18\t \x03(\x05R\x0eseatmapViewBoxB\x13\n" +
-	"\x11_max_per_customer\"Y\n" +
+	"\x10seatmap_view_box\x18\t \x03(\x05R\x0eseatmapViewBox\x12E\n" +
+	"\fticket_types\x18\n" +
+	" \x03(\v2\".dticket.events.v1.TicketTypeStateR\vticketTypesB\x13\n" +
+	"\x11_max_per_customer\"\xe3\x04\n" +
+	"\x0fTicketTypeState\x12$\n" +
+	"\x0eticket_type_id\x18\x01 \x01(\tR\fticketTypeId\x12\x15\n" +
+	"\x06seq_no\x18\x02 \x01(\x05R\x05seqNo\x12\x12\n" +
+	"\x04code\x18\x03 \x01(\tR\x04code\x12\x12\n" +
+	"\x04name\x18\x04 \x01(\tR\x04name\x12 \n" +
+	"\vdescription\x18\x05 \x01(\tR\vdescription\x12\x14\n" +
+	"\x05price\x18\x06 \x01(\x03R\x05price\x12\x12\n" +
+	"\x04mode\x18\a \x01(\tR\x04mode\x12 \n" +
+	"\tzone_code\x18\b \x01(\tH\x00R\bzoneCode\x88\x01\x01\x12\x16\n" +
+	"\x06status\x18\t \x01(\tR\x06status\x12@\n" +
+	"\x0esale_starts_at\x18\n" +
+	" \x01(\v2\x1a.google.protobuf.TimestampR\fsaleStartsAt\x12<\n" +
+	"\fsale_ends_at\x18\v \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"saleEndsAt\x12\x1d\n" +
+	"\n" +
+	"sort_order\x18\f \x01(\x05R\tsortOrder\x12\"\n" +
+	"\rmin_per_order\x18\r \x01(\x05R\vminPerOrder\x12\"\n" +
+	"\rmax_per_order\x18\x0e \x01(\x05R\vmaxPerOrder\x12.\n" +
+	"\x10initial_capacity\x18\x0f \x01(\x03H\x01R\x0finitialCapacity\x88\x01\x01\x12+\n" +
+	"\x11inventory_buckets\x18\x10 \x01(\x05R\x10inventoryBucketsB\f\n" +
+	"\n" +
+	"_zone_codeB\x13\n" +
+	"\x11_initial_capacity\"Y\n" +
 	"\vCatalogFact\x12\x19\n" +
 	"\bevent_id\x18\x01 \x01(\tR\aeventId\x12\x17\n" +
 	"\ashow_id\x18\x02 \x01(\tR\x06showId\x12\x16\n" +
@@ -359,23 +567,27 @@ func file_dticket_events_v1_catalog_proto_rawDescGZIP() []byte {
 	return file_dticket_events_v1_catalog_proto_rawDescData
 }
 
-var file_dticket_events_v1_catalog_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
+var file_dticket_events_v1_catalog_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
 var file_dticket_events_v1_catalog_proto_goTypes = []any{
 	(*EventState)(nil),            // 0: dticket.events.v1.EventState
 	(*ShowState)(nil),             // 1: dticket.events.v1.ShowState
-	(*CatalogFact)(nil),           // 2: dticket.events.v1.CatalogFact
-	(*timestamppb.Timestamp)(nil), // 3: google.protobuf.Timestamp
+	(*TicketTypeState)(nil),       // 2: dticket.events.v1.TicketTypeState
+	(*CatalogFact)(nil),           // 3: dticket.events.v1.CatalogFact
+	(*timestamppb.Timestamp)(nil), // 4: google.protobuf.Timestamp
 }
 var file_dticket_events_v1_catalog_proto_depIdxs = []int32{
-	3, // 0: dticket.events.v1.EventState.sale_stopped_at:type_name -> google.protobuf.Timestamp
+	4, // 0: dticket.events.v1.EventState.sale_stopped_at:type_name -> google.protobuf.Timestamp
 	1, // 1: dticket.events.v1.EventState.shows:type_name -> dticket.events.v1.ShowState
-	3, // 2: dticket.events.v1.ShowState.starts_at:type_name -> google.protobuf.Timestamp
-	3, // 3: dticket.events.v1.ShowState.ends_at:type_name -> google.protobuf.Timestamp
-	4, // [4:4] is the sub-list for method output_type
-	4, // [4:4] is the sub-list for method input_type
-	4, // [4:4] is the sub-list for extension type_name
-	4, // [4:4] is the sub-list for extension extendee
-	0, // [0:4] is the sub-list for field type_name
+	4, // 2: dticket.events.v1.ShowState.starts_at:type_name -> google.protobuf.Timestamp
+	4, // 3: dticket.events.v1.ShowState.ends_at:type_name -> google.protobuf.Timestamp
+	2, // 4: dticket.events.v1.ShowState.ticket_types:type_name -> dticket.events.v1.TicketTypeState
+	4, // 5: dticket.events.v1.TicketTypeState.sale_starts_at:type_name -> google.protobuf.Timestamp
+	4, // 6: dticket.events.v1.TicketTypeState.sale_ends_at:type_name -> google.protobuf.Timestamp
+	7, // [7:7] is the sub-list for method output_type
+	7, // [7:7] is the sub-list for method input_type
+	7, // [7:7] is the sub-list for extension type_name
+	7, // [7:7] is the sub-list for extension extendee
+	0, // [0:7] is the sub-list for field type_name
 }
 
 func init() { file_dticket_events_v1_catalog_proto_init() }
@@ -384,13 +596,14 @@ func file_dticket_events_v1_catalog_proto_init() {
 		return
 	}
 	file_dticket_events_v1_catalog_proto_msgTypes[1].OneofWrappers = []any{}
+	file_dticket_events_v1_catalog_proto_msgTypes[2].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_dticket_events_v1_catalog_proto_rawDesc), len(file_dticket_events_v1_catalog_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   3,
+			NumMessages:   4,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

@@ -25,13 +25,15 @@ const (
 // snapshot of what is left to sell in one show, written by a periodic publisher (not the outbox). as_of is
 // the snapshot time in Unix ms; a consumer keeps the newest.
 type Availability struct {
-	state         protoimpl.MessageState    `protogen:"open.v1"`
-	ShowId        string                    `protobuf:"bytes,1,opt,name=show_id,json=showId,proto3" json:"show_id,omitempty"`
-	EventId       string                    `protobuf:"bytes,2,opt,name=event_id,json=eventId,proto3" json:"event_id,omitempty"`
-	AsOf          int64                     `protobuf:"varint,3,opt,name=as_of,json=asOf,proto3" json:"as_of,omitempty"`
-	TicketTypes   []*TicketTypeAvailability `protobuf:"bytes,4,rep,name=ticket_types,json=ticketTypes,proto3" json:"ticket_types,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state       protoimpl.MessageState    `protogen:"open.v1"`
+	ShowId      string                    `protobuf:"bytes,1,opt,name=show_id,json=showId,proto3" json:"show_id,omitempty"`
+	EventId     string                    `protobuf:"bytes,2,opt,name=event_id,json=eventId,proto3" json:"event_id,omitempty"`
+	AsOf        int64                     `protobuf:"varint,3,opt,name=as_of,json=asOf,proto3" json:"as_of,omitempty"`
+	TicketTypes []*TicketTypeAvailability `protobuf:"bytes,4,rep,name=ticket_types,json=ticketTypes,proto3" json:"ticket_types,omitempty"`
+	// seats_available is the number of the show's seats that are available (0 without seats).
+	SeatsAvailable int64 `protobuf:"varint,5,opt,name=seats_available,json=seatsAvailable,proto3" json:"seats_available,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *Availability) Reset() {
@@ -92,12 +94,20 @@ func (x *Availability) GetTicketTypes() []*TicketTypeAvailability {
 	return nil
 }
 
+func (x *Availability) GetSeatsAvailable() int64 {
+	if x != nil {
+		return x.SeatsAvailable
+	}
+	return 0
+}
+
 // TicketTypeAvailability is one ticket type of an Availability.
 type TicketTypeAvailability struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	TicketTypeId  string                 `protobuf:"bytes,1,opt,name=ticket_type_id,json=ticketTypeId,proto3" json:"ticket_type_id,omitempty"`
-	Capacity      int64                  `protobuf:"varint,2,opt,name=capacity,proto3" json:"capacity,omitempty"`
-	Available     int64                  `protobuf:"varint,3,opt,name=available,proto3" json:"available,omitempty"`
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	TicketTypeId string                 `protobuf:"bytes,1,opt,name=ticket_type_id,json=ticketTypeId,proto3" json:"ticket_type_id,omitempty"`
+	Capacity     int64                  `protobuf:"varint,2,opt,name=capacity,proto3" json:"capacity,omitempty"`
+	// available is what is left to sell: capacity − held − sold for GA, the available seats for SEATED.
+	Available     int64 `protobuf:"varint,3,opt,name=available,proto3" json:"available,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -157,12 +167,13 @@ var File_dticket_events_v1_availability_proto protoreflect.FileDescriptor
 
 const file_dticket_events_v1_availability_proto_rawDesc = "" +
 	"\n" +
-	"$dticket/events/v1/availability.proto\x12\x11dticket.events.v1\"\xa5\x01\n" +
+	"$dticket/events/v1/availability.proto\x12\x11dticket.events.v1\"\xce\x01\n" +
 	"\fAvailability\x12\x17\n" +
 	"\ashow_id\x18\x01 \x01(\tR\x06showId\x12\x19\n" +
 	"\bevent_id\x18\x02 \x01(\tR\aeventId\x12\x13\n" +
 	"\x05as_of\x18\x03 \x01(\x03R\x04asOf\x12L\n" +
-	"\fticket_types\x18\x04 \x03(\v2).dticket.events.v1.TicketTypeAvailabilityR\vticketTypes\"x\n" +
+	"\fticket_types\x18\x04 \x03(\v2).dticket.events.v1.TicketTypeAvailabilityR\vticketTypes\x12'\n" +
+	"\x0fseats_available\x18\x05 \x01(\x03R\x0eseatsAvailable\"x\n" +
 	"\x16TicketTypeAvailability\x12$\n" +
 	"\x0eticket_type_id\x18\x01 \x01(\tR\fticketTypeId\x12\x1a\n" +
 	"\bcapacity\x18\x02 \x01(\x03R\bcapacity\x12\x1c\n" +

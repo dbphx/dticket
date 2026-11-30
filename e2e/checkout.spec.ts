@@ -213,7 +213,8 @@ test('seated, live: a seat another buyer takes turns grey on an open map; a chos
 test('cancel: "Huỷ đơn" gives the tickets back (event page counters)', async ({ page, context }) => {
   const ev = await createSaleEvent({ ga: { capacity: 20 } });
   const info = await context.newPage();
-  expect(await available(info, ev.slug)).toBe(20);
+  // the counts are commerce's availability snapshots (≤ ~1 s behind): poll right after a change
+  await expect.poll(() => available(info, ev.slug), { timeout: 3_000 }).toBe(20);
   await openCheckout(page, ev.slug);
   const more = page.getByRole('button', { name: 'Thêm 1 Vé thường' });
   for (let i = 0; i < 3; i++) await more.click();

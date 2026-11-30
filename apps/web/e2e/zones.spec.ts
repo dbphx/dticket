@@ -7,6 +7,7 @@ import { endLiveSessions, signIn, waitForEdgeState } from '../../waiting-page/e2
 
 const SLUG = 'fan-meeting-zones';
 const ADMIN = process.env.E2E_ADMIN_URL ?? 'http://localhost:8081';
+const WEB = process.env.E2E_BASE_URL ?? 'http://localhost:8080';
 const STAFF = { 'x-dev-staff': '00000000-0000-4000-8000-0000000000e2' };
 
 interface AdminTT { id: string; code: string; capacity: number | null; zoneCode?: string | null }
@@ -17,6 +18,13 @@ async function zoneTypes(): Promise<AdminTT[]> {
   if (!ev) throw new Error(`${SLUG} missing: run pnpm dev:seed-seated`);
   const full = await (await fetch(`${ADMIN}/v1/admin/events/${ev.id}`, { headers: STAFF })).json() as { shows: { ticketTypes: AdminTT[] }[] };
   return full.shows[0]!.ticketTypes;
+}
+
+/** The public "available" of a zone's ticket type (commerce's availability snapshot, ≤ ~1 s behind). */
+async function publicAvailable(id: string): Promise<number | null> {
+  const ev = await (await fetch(`${WEB}/v1/events/${SLUG}`, { headers: { 'cache-control': 'no-cache' } })).json() as
+    { shows: { ticketTypes: { id: string; available: number | null }[] }[] };
+  return ev.shows.flatMap((s) => s.ticketTypes).find((t) => t.id === id)?.available ?? null;
 }
 
 async function setCapacity(id: string, capacity: number): Promise<void> {
@@ -39,6 +47,7 @@ test('zones: click "Zone A1", pick 2, Đặt vé → one order of 2 A1 tickets; 
   const a1 = types.find((t) => t.zoneCode === 'A1')!;
   await setCapacity(b4.id, 0); // B4: nothing left
   try {
+    await expect.poll(() => publicAvailable(b4.id), { timeout: 3_000 }).toBe(0);
     await signIn(page, randomUUID());
     const orders: { status: number; body: unknown }[] = [];
     page.on('response', async (r) => {

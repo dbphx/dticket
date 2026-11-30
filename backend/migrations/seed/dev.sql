@@ -69,6 +69,17 @@ CROSS JOIN LATERAL (SELECT
   t0.seq_no, t0.code, t0.name, t0.price, t0.capacity, t0.color) AS t
 ON CONFLICT DO NOTHING;
 
+-- catalog's definitions of the same ticket types (catalog_ticket_type_def, plan services-split Task 11): the
+-- catalog reads names and prices there, the inventory row above keeps the counters.
+INSERT INTO catalog_ticket_type_def (id, show_id, seq_no, code, name, description, price, mode, zone_code, status,
+    sale_starts_at, sale_ends_at, sort_order, min_per_order, max_per_order, initial_capacity, inventory_buckets)
+SELECT id, show_id, seq_no, code, name, description, price, mode, zone_code, status, sale_starts_at, sale_ends_at, sort_order,
+       min_per_order, max_per_order, capacity, inventory_buckets
+FROM ticket_type
+WHERE show_id IN ('01900000-0000-7000-8000-000000000021', '01900000-0000-7000-8000-000000000022',
+                  '01900000-0000-7000-8000-000000000023', '01900000-0000-7000-8000-000000000024')
+ON CONFLICT DO NOTHING;
+
 -- Payment method MOCK (02 §1.5): the dev gateway, refused by the api outside development / test. VNPAY / MOMO
 -- rows come with migration 00005.
 INSERT INTO payment_method_config (method, provider, enabled, fee_bps, fee_fixed, label, sort_order) VALUES

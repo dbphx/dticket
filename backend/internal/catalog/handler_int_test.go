@@ -5,19 +5,32 @@ package catalog
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 
+	eventsv1 "github.com/dticket/backend/gen/dticket/events/v1"
 	"github.com/dticket/backend/internal/api"
+	"github.com/dticket/backend/internal/inventory/availability"
+	"github.com/dticket/backend/internal/orders/saleproj"
 	"github.com/dticket/backend/internal/testkit"
 	"github.com/dticket/backend/migrations"
 )
 
 func setup(t *testing.T) (http.Handler, *pgxpool.Pool) {
+	h, pool, _ := setupSource(t, AvailabilityFromProjection)
+	return h, pool
+}
+
+// setupSource is the seeded catalog with AVAILABILITY_SOURCE src. publish brings catalog.availability_proj up
+// to date the way commerce's publisher and the catalog.availability consumer do (a snapshot of every show,
+// applied with a newer as_of); with tables it does nothing.
+func setupSource(t *testing.T, src AvailabilitySource) (h http.Handler, pool *pgxpool.Pool, publish func()) {
 	t.Helper()
 	ctx := context.Background()
 	url := testkit.StartPG(t)
@@ -25,7 +38,28 @@ func setup(t *testing.T) (http.Handler, *pgxpool.Pool) {
 	pool, err := pgxpool.New(ctx, url)
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
-	return api.NewServer(api.Deps{Pool: pool, Catalog: New(NewRepo(pool), nil)}), pool
+	_, err = BackfillEventState(ctx, pool, 0, func(ctx context.Context, st *eventsv1.EventState) error {
+		_, err := saleproj.ApplyEventState(ctx, pool, st)
+		return err
+	}, slog.New(slog.DiscardHandler))
+	require.NoError(t, err)
+	asOf := time.Now().UnixMilli()
+	publish = func() {
+		if !src.Projection() {
+			return
+		}
+		shows, err := availability.ChangedShows(ctx, pool, time.Unix(0, 0))
+		require.NoError(t, err)
+		asOf++
+		snaps, err := availability.Snapshot(ctx, pool, shows, asOf)
+		require.NoError(t, err)
+		for _, a := range snaps {
+			_, err := ApplyAvailability(ctx, pool, a)
+			require.NoError(t, err)
+		}
+	}
+	publish()
+	return api.NewServer(api.Deps{Pool: pool, Catalog: New(NewRepo(pool).WithAvailability(src), nil)}), pool, publish
 }
 
 func get(h http.Handler, path string) *httptest.ResponseRecorder {
@@ -73,14 +107,24 @@ func TestListExcludesUnlisted(t *testing.T) {
 	require.Equal(t, "lien-hoan-am-nhac-thanh-pho", b.Items[0]["slug"])
 }
 
+// TestEventDetail runs under both AVAILABILITY_SOURCE values: the definitions (names, prices, status) are
+// catalog's own; "available" is commerce's, through its availability snapshots (projection) or read from its
+// counters (tables, the rollback).
 func TestEventDetail(t *testing.T) {
-	h, pool := setup(t)
+	for _, src := range []AvailabilitySource{AvailabilityFromProjection, AvailabilityFromTables} {
+		t.Run(string(src), func(t *testing.T) { testEventDetail(t, src) })
+	}
+}
+
+func testEventDetail(t *testing.T, src AvailabilitySource) {
+	h, pool, publish := setupSource(t, src)
 	ctx := context.Background()
 	// GA availability = capacity - held - sold; a PAUSED type is hidden; VIP sorts after GA
 	_, err := pool.Exec(ctx, `UPDATE ticket_type SET held_count = 100, sold_count = 50 WHERE code = 'GA' AND show_id = '01900000-0000-7000-8000-000000000022'`)
 	require.NoError(t, err)
-	_, err = pool.Exec(ctx, `UPDATE ticket_type SET status = 'PAUSED' WHERE code = 'VIP' AND show_id = '01900000-0000-7000-8000-000000000023'`)
+	_, err = pool.Exec(ctx, `UPDATE catalog_ticket_type_def SET status = 'PAUSED' WHERE code = 'VIP' AND show_id = '01900000-0000-7000-8000-000000000023'`)
 	require.NoError(t, err)
+	publish()
 
 	rec := get(h, "/v1/events/lien-hoan-am-nhac-thanh-pho")
 	require.Equal(t, 200, rec.Code)
@@ -146,7 +190,13 @@ func TestEventDetailServesSanitisedDescription(t *testing.T) {
 // A bucketed GA type keeps its counters in ticket_type_bucket (ticket_type.held/sold stay 0): availability must
 // still subtract them, and a sold-out bucketed type reads 0.
 func TestEventDetailBucketedAvailability(t *testing.T) {
-	h, pool := setup(t)
+	for _, src := range []AvailabilitySource{AvailabilityFromProjection, AvailabilityFromTables} {
+		t.Run(string(src), func(t *testing.T) { testEventDetailBucketedAvailability(t, src) })
+	}
+}
+
+func testEventDetailBucketedAvailability(t *testing.T, src AvailabilitySource) {
+	h, pool, publish := setupSource(t, src)
 	ctx := context.Background()
 	const ga = `SELECT id FROM ticket_type WHERE code = 'GA' AND show_id = '01900000-0000-7000-8000-000000000022'`
 	_, err := pool.Exec(ctx, `UPDATE ticket_type SET inventory_buckets = 4, capacity = 1000 WHERE id = (`+ga+`)`)
@@ -155,6 +205,7 @@ func TestEventDetailBucketedAvailability(t *testing.T) {
       SELECT (`+ga+`), g, 250, 25, 12 FROM generate_series(0, 3) g`)
 	require.NoError(t, err)
 	avail := func() int {
+		publish()
 		var d struct {
 			Shows []struct {
 				TicketTypes []struct {

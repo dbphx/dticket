@@ -40,6 +40,37 @@ message ShowState {
   optional int32 max_per_customer = 8;
   // seatmap_view_box is the show's seat map view box (x, y, width, height); empty before materialize.
   repeated int32 seatmap_view_box = 9;
+  // ticket_types are the show's ticket type definitions, ordered by ticket_type_id (plan services-split
+  // Task 11: catalog_ticket_type_def). Commerce copies the definition columns into its inventory row and
+  // creates that row on first sight from initial_capacity / inventory_buckets.
+  repeated TicketTypeState ticket_types = 10;
+}
+
+// TicketTypeState is one ticket type definition of a ShowState.
+message TicketTypeState {
+  string ticket_type_id = 1;
+  int32 seq_no = 2;
+  string code = 3;
+  string name = 4;
+  string description = 5;
+  // price is in VND.
+  int64 price = 6;
+  // mode is GA or SEATED.
+  string mode = 7;
+  // zone_code is the zone of the show's map a GA type sells (absent = none).
+  optional string zone_code = 8;
+  // status is ACTIVE, PAUSED or HIDDEN.
+  string status = 9;
+  google.protobuf.Timestamp sale_starts_at = 10;
+  google.protobuf.Timestamp sale_ends_at = 11;
+  int32 sort_order = 12;
+  int32 min_per_order = 13;
+  int32 max_per_order = 14;
+  // initial_capacity is the capacity the inventory row starts with (absent for SEATED). Afterwards the
+  // capacity is commerce's (InventoryAdminService.SetCapacity): a later snapshot never changes it.
+  optional int64 initial_capacity = 15;
+  // inventory_buckets is the bucket count the inventory row starts with (later: SetCapacity).
+  int32 inventory_buckets = 16;
 }
 
 // CatalogFact is catalog.event.cancelled, catalog.show.cancelled, catalog.event.sale_stopped and

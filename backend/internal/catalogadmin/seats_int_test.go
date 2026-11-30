@@ -16,7 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/dticket/backend/internal/catalog"
-	"github.com/dticket/backend/internal/orders/saleproj"
+	"github.com/dticket/backend/internal/commerce/commercehttp"
 	"github.com/dticket/backend/internal/platform"
 	"github.com/dticket/backend/internal/testkit"
 	"github.com/dticket/backend/internal/wr/adapters"
@@ -25,16 +25,16 @@ import (
 // testCDN is MEDIA_PUBLIC_BASE_URL in the tests.
 const testCDN = "http://cdn.test"
 
-// startSeatEnv is startEnv with the public catalog routes mounted too (GET /v1/shows/{id}/seats,
-// GET /v1/events/{slug}) and cover URLs on testCDN.
+// startSeatEnv is startEnv with the public routes mounted too (commerce's GET /v1/shows/{id}/seats, catalog's
+// GET /v1/events/{slug}, availability read from commerce's counters) and cover URLs on testCDN.
 func startSeatEnv(t *testing.T) *env {
 	pool, err := platform.NewPGPool(bg, testkit.StartPG(t), 4, 3*time.Second)
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
 	r := chi.NewRouter()
-	New(NewRepo(pool).WithMediaBase(testCDN), adapters.MockStaffAuth{}, slog.New(slog.DiscardHandler)).
-		WithSaleState(saleproj.LocalSaleState(pool, slog.New(slog.DiscardHandler))).WithSaleControl(saleproj.LocalSaleControl(pool)).Mount(r)
-	catalog.New(catalog.NewRepo(pool).WithMediaBase(testCDN), slog.New(slog.DiscardHandler)).Mount(r)
+	newAdmin(t, pool, NewRepo(pool).WithMediaBase(testCDN)).Mount(r)
+	catalog.New(catalog.NewRepo(pool).WithMediaBase(testCDN).WithAvailability(catalog.AvailabilityFromTables), slog.New(slog.DiscardHandler)).Mount(r)
+	commercehttp.New(pool, adapters.MockStaffAuth{}, slog.New(slog.DiscardHandler)).Mount(r) // GET /v1/shows/{id}/seats
 	e := &env{h: r, pool: pool, categoryID: uuid.NewString(), venueID: uuid.NewString()}
 	e.exec = func(sql string, args ...any) {
 		_, err := pool.Exec(bg, sql, args...)
@@ -282,26 +282,36 @@ func TestSeatMapReplaceRefusedWhenSold(t *testing.T) {
 	require.Equal(t, 200, e.api("POST", "/v1/admin/shows/"+showID+"/seats/assign", map[string]any{"ticketTypeId": ttID,
 		"sectionCodes": []any{"A", "B"}}).code)
 
-	// replace while only materialized: allowed. Section A is reused (same code), B dropped, C new; the show keeps
-	// its snapshot (soft-deleted seats stay referenced).
+	// replace while only materialized: allowed. Section A is reused (same code, same id), B dropped, C new. The
+	// show keeps its own copy (commerce's show_seat / show_section, plan services-split Task 11: show_seat no
+	// longer references the venue's seats), so the venue's old seats are deleted outright.
+	publicMap := func() string {
+		rec := httptest.NewRecorder()
+		e.h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/shows/"+showID+"/seats", nil))
+		return rec.Body.String()
+	}
+	e.exec(`UPDATE event SET status = 'PUBLISHED' WHERE id = (SELECT event_id FROM show WHERE id = $1)`, showID)
+	e.project(t, e.scalar(`SELECT event_id::text FROM show WHERE id = $1`, showID).(string))
+	before := publicMap()
+	sectionA := e.scalar(`SELECT id::text FROM venue_section WHERE venue_id = $1 AND code = 'A'`, e.venueID)
 	next := gridMap(1, 4, "A", "C")
 	r := e.call("PUT", path, mustJSON(next), staff, "application/json")
 	require.Equal(t, 200, r.code, r.raw)
 	require.EqualValues(t, 2, r.body["version"])
-	require.EqualValues(t, 8, e.scalar(`SELECT count(*) FROM seat WHERE venue_id = $1 AND NOT is_deleted`, e.venueID))
-	require.EqualValues(t, 20, e.scalar(`SELECT count(*) FROM seat WHERE venue_id = $1 AND is_deleted`, e.venueID))
+	require.EqualValues(t, 8, e.scalar(`SELECT count(*) FROM seat WHERE venue_id = $1`, e.venueID), "the new seats only")
 	require.EqualValues(t, 20, e.scalar(`SELECT count(*) FROM show_seat WHERE show_id = $1`, showID))
-	require.EqualValues(t, 1, e.scalar(`SELECT count(*) FROM venue_section WHERE venue_id = $1 AND code = 'A'`, e.venueID))
-	require.EqualValues(t, 3, e.scalar(`SELECT count(*) FROM venue_section WHERE venue_id = $1`, e.venueID), "B kept: show_seat refers to it")
+	require.Equal(t, sectionA, e.scalar(`SELECT id::text FROM venue_section WHERE venue_id = $1 AND code = 'A'`, e.venueID), "A reused")
+	require.EqualValues(t, 2, e.scalar(`SELECT count(*) FROM venue_section WHERE venue_id = $1`, e.venueID), "A and C; B dropped")
+	require.Equal(t, before, publicMap(), "the materialized show keeps its own seat map")
 	got, issues := ParseSeatMap([]byte(e.api("GET", path, nil).raw))
 	require.Empty(t, issues)
 	want, _ := ParseSeatMap([]byte(mustJSON(next)))
 	require.Equal(t, want, got, "the export is the new map only")
 
-	// a third import with no show referencing the C seats: unreferenced seats and sections are deleted outright
+	// a third import: C goes too
 	require.Equal(t, 200, e.call("PUT", path, mustJSON(gridMap(1, 2, "A")), staff, "application/json").code)
 	require.EqualValues(t, 0, e.scalar(`SELECT count(*) FROM venue_section WHERE venue_id = $1 AND code = 'C'`, e.venueID))
-	require.EqualValues(t, 22, e.scalar(`SELECT count(*) FROM seat WHERE venue_id = $1`, e.venueID), "20 referenced + 2 live")
+	require.EqualValues(t, 2, e.scalar(`SELECT count(*) FROM seat WHERE venue_id = $1`, e.venueID))
 
 	// a sold seat at a show of this venue: replacing is refused
 	e.exec(`UPDATE show_seat SET status = 'sold', order_id = $2 WHERE id = (SELECT id FROM show_seat WHERE show_id = $1 ORDER BY idx LIMIT 1)`,

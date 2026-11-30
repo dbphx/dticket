@@ -336,6 +336,60 @@ func TestCancelShowJob(t *testing.T) {
 				checkInvariants(t, e.pool)
 			})
 
+			t.Run("TestCancelShowJobEventScopeShowWithoutSaleRow", func(t *testing.T) {
+				// Task 10 review: an event cancel's order on a show commerce has no sale_show row for (the
+				// projection locker finds nothing) is decided by the event's cancelled flag, not left blocked
+				if src != catalog.SaleFromProjection {
+					t.Skip("the catalog locker always finds catalog's show")
+				}
+				s := seedShow(t, e.pool, showOpts{Capacity: 10})
+				var venue, show2, tt2 string
+				require.NoError(t, e.pool.QueryRow(bg, `SELECT venue_id::text FROM show WHERE id = $1`, s.ShowID).Scan(&venue))
+				require.NoError(t, e.pool.QueryRow(bg, `INSERT INTO show (event_id, venue_id, starts_at, ends_at)
+                  VALUES ($1, $2, now() + interval '40 days', now() + interval '40 days 3 hours') RETURNING id::text`,
+					s.EventID, venue).Scan(&show2))
+				require.NoError(t, e.pool.QueryRow(bg, `INSERT INTO ticket_type (show_id, seq_no, code, name, price, mode, capacity,
+                    max_per_order, sale_starts_at, sale_ends_at)
+                  VALUES ($1, 1, 'GA', 'Vé thường', 500000, 'GA', 10, 10, now() - interval '1 hour', now() + interval '1 day')
+                  RETURNING id::text`, show2).Scan(&tt2))
+				bumpAndProject(t, e.pool, s.EventID)
+				_, first, _ := e.newOrder(t, s, 1)
+				_, second, _ := e.newOrder(t, seededShow{EventID: s.EventID, ShowID: show2, TTID: tt2}, 1)
+				_, err := e.pool.Exec(bg, `DELETE FROM commerce.sale_show WHERE id = $1`, show2) // commerce never saw it
+				require.NoError(t, err)
+
+				_, err = cmd.CancelEvent(bg, s.EventID, []string{s.ShowID})
+				require.NoError(t, err)
+				require.Equal(t, 1, e.runCancelJobs(t), "not blocked")
+				require.Equal(t, "CANCELLED", e.orderStatus(t, first))
+				require.Equal(t, "CANCELLED", e.orderStatus(t, second), "decided by the event's cancelled flag")
+				checkInvariants(t, e.pool)
+			})
+
+			t.Run("TestCancelShowJobUnknownShow", func(t *testing.T) {
+				// a job of a show commerce has no row for: the event's cancelled flag settles it; otherwise
+				// the job is rescheduled (alert P1), never finished with the cancel unapplied
+				if src != catalog.SaleFromProjection {
+					t.Skip("projection rows only")
+				}
+				s := seedShow(t, e.pool, showOpts{Capacity: 10})
+				_, live, _ := e.newOrder(t, s, 1)
+				ghost := uuid.NewString()
+				err := e.svc.HandleCancelShow(bg, cancelPayload(s.EventID, ghost))
+				require.True(t, blockedJob(err), "event not cancelled: blocked, got %v", err)
+				require.Equal(t, "PENDING_PAYMENT", e.orderStatus(t, live))
+				require.True(t, blockedJob(e.svc.HandleCancelShow(bg, cancelPayload("not-a-uuid", ghost))), "no event to decide: blocked")
+
+				_, err = cmd.CancelEvent(bg, s.EventID, []string{s.ShowID})
+				require.NoError(t, err)
+				require.NoError(t, e.svc.HandleCancelShow(bg, cancelPayload(s.EventID, ghost)))
+				require.Equal(t, "CANCELLED", e.orderStatus(t, live), "the event's orders are closed")
+				require.NoError(t, e.svc.HandleCancelShow(bg, json.RawMessage(`{`)), "an unreadable payload: logged P1, finished")
+				_, err = e.pool.Exec(bg, `UPDATE job SET done_at = now() WHERE queue = $1 AND done_at IS NULL`, saleproj.QueueCancelShow)
+				require.NoError(t, err)
+				checkInvariants(t, e.pool)
+			})
+
 			t.Run("TestCancelShowJobWaitsForCatalog", func(t *testing.T) {
 				// commerce's command has committed, catalog has not recorded the cancel yet (its transaction runs
 				// after the command). Projection: holds lock commerce's rows, so a hold is refused at once and the

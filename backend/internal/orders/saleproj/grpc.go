@@ -79,6 +79,9 @@ func (s *SaleControlServer) ApplyEventState(ctx context.Context, req *commercev1
 			return nil, grpcx.Error("VALIDATION_FAILED", map[string]any{"issues": []string{"state.shows: show_id and starts_at are required"}}, 0)
 		}
 	}
+	if badTicketTypes(st) {
+		return nil, grpcx.Error("VALIDATION_FAILED", map[string]any{"issues": []string{"state.shows.ticket_types: id, mode, sale window and a GA initial capacity are required"}}, 0)
+	}
 	r, err := ApplyEventState(ctx, s.Pool, st)
 	if err != nil {
 		return nil, commandErr(err)

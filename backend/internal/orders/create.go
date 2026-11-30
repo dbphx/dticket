@@ -121,7 +121,13 @@ func (s *Service) readShow(ctx context.Context, showID string) (showInfo, error)
 		return si, err
 	}
 	si.TTL = time.Duration(ttl) * time.Second
-	rows, err := s.pool.Query(ctx, `SELECT id::text, name FROM ticket_type WHERE show_id = $1`, showID)
+	// ticket type names: commerce's inventory rows carry catalog's definition columns (projected from the
+	// event-state snapshot, plan services-split Task 11); the rollback reads catalog's definitions
+	names := `SELECT id::text, name FROM ticket_type WHERE show_id = $1`
+	if !s.Sale.Projection() {
+		names = `SELECT id::text, name FROM catalog_ticket_type_def WHERE show_id = $1`
+	}
+	rows, err := s.pool.Query(ctx, names, showID)
 	if err != nil {
 		return si, err
 	}
