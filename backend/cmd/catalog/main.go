@@ -161,10 +161,6 @@ func run(ctx context.Context, cfg api.CatalogConfig, log *slog.Logger, ln net.Li
 	if store != nil {
 		media.NewService(wpool, store, cfg.MediaPublicBaseURL, log).Register(runner)
 	}
-	wctx, stopWorkers := context.WithCancel(context.WithoutCancel(ctx))
-	workersDone := make(chan struct{})
-	go func() { _ = runner.Run(wctx); close(workersDone) }()
-	defer func() { stopWorkers(); <-workersDone }()
 
 	// commerce.availability → availability_proj (group catalog.availability, DLQ), in either AVAILABILITY_SOURCE
 	// mode, so that the projection is current whichever the public catalog reads
@@ -185,6 +181,13 @@ func run(ctx context.Context, cfg api.CatalogConfig, log *slog.Logger, ln net.Li
 	if store != nil {
 		admin.WithMedia(media.NewService(pool, store, cfg.MediaPublicBaseURL, log))
 	}
+	// catalog.projection.drift (60 s, leased): events commerce has not applied are re-pushed; what stays behind
+	// is dticket_projection_drift and an alert=P1 log
+	admin.RegisterDrift(runner)
+	wctx, stopWorkers := context.WithCancel(context.WithoutCancel(ctx))
+	workersDone := make(chan struct{})
+	go func() { _ = runner.Run(wctx); close(workersDone) }()
+	defer func() { stopWorkers(); <-workersDone }()
 	h := api.NewServer(api.Deps{Pool: pool, Log: log, Service: "catalog", Admin: admin,
 		Catalog: catalog.New(catalog.NewRepo(pool).WithMediaBase(cfg.MediaPublicBaseURL).
 			WithAvailability(catalog.AvailabilitySource(cfg.AvailabilitySource)), log)})

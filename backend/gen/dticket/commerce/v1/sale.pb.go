@@ -23,6 +23,147 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+type GetAppliedVersionsRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// at most 200 ids
+	EventIds      []string `protobuf:"bytes,1,rep,name=event_ids,json=eventIds,proto3" json:"event_ids,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetAppliedVersionsRequest) Reset() {
+	*x = GetAppliedVersionsRequest{}
+	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[0]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetAppliedVersionsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetAppliedVersionsRequest) ProtoMessage() {}
+
+func (x *GetAppliedVersionsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[0]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetAppliedVersionsRequest.ProtoReflect.Descriptor instead.
+func (*GetAppliedVersionsRequest) Descriptor() ([]byte, []int) {
+	return file_dticket_commerce_v1_sale_proto_rawDescGZIP(), []int{0}
+}
+
+func (x *GetAppliedVersionsRequest) GetEventIds() []string {
+	if x != nil {
+		return x.EventIds
+	}
+	return nil
+}
+
+type GetAppliedVersionsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Versions      []*AppliedVersion      `protobuf:"bytes,1,rep,name=versions,proto3" json:"versions,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetAppliedVersionsResponse) Reset() {
+	*x = GetAppliedVersionsResponse{}
+	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetAppliedVersionsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetAppliedVersionsResponse) ProtoMessage() {}
+
+func (x *GetAppliedVersionsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetAppliedVersionsResponse.ProtoReflect.Descriptor instead.
+func (*GetAppliedVersionsResponse) Descriptor() ([]byte, []int) {
+	return file_dticket_commerce_v1_sale_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *GetAppliedVersionsResponse) GetVersions() []*AppliedVersion {
+	if x != nil {
+		return x.Versions
+	}
+	return nil
+}
+
+type AppliedVersion struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	EventId       string                 `protobuf:"bytes,1,opt,name=event_id,json=eventId,proto3" json:"event_id,omitempty"`
+	Version       int64                  `protobuf:"varint,2,opt,name=version,proto3" json:"version,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AppliedVersion) Reset() {
+	*x = AppliedVersion{}
+	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AppliedVersion) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AppliedVersion) ProtoMessage() {}
+
+func (x *AppliedVersion) ProtoReflect() protoreflect.Message {
+	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AppliedVersion.ProtoReflect.Descriptor instead.
+func (*AppliedVersion) Descriptor() ([]byte, []int) {
+	return file_dticket_commerce_v1_sale_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *AppliedVersion) GetEventId() string {
+	if x != nil {
+		return x.EventId
+	}
+	return ""
+}
+
+func (x *AppliedVersion) GetVersion() int64 {
+	if x != nil {
+		return x.Version
+	}
+	return 0
+}
+
 type ApplyEventStateRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	State         *v1.EventState         `protobuf:"bytes,1,opt,name=state,proto3" json:"state,omitempty"`
@@ -32,7 +173,7 @@ type ApplyEventStateRequest struct {
 
 func (x *ApplyEventStateRequest) Reset() {
 	*x = ApplyEventStateRequest{}
-	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[0]
+	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -44,7 +185,7 @@ func (x *ApplyEventStateRequest) String() string {
 func (*ApplyEventStateRequest) ProtoMessage() {}
 
 func (x *ApplyEventStateRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[0]
+	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -57,7 +198,7 @@ func (x *ApplyEventStateRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplyEventStateRequest.ProtoReflect.Descriptor instead.
 func (*ApplyEventStateRequest) Descriptor() ([]byte, []int) {
-	return file_dticket_commerce_v1_sale_proto_rawDescGZIP(), []int{0}
+	return file_dticket_commerce_v1_sale_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *ApplyEventStateRequest) GetState() *v1.EventState {
@@ -77,7 +218,7 @@ type ApplyEventStateResponse struct {
 
 func (x *ApplyEventStateResponse) Reset() {
 	*x = ApplyEventStateResponse{}
-	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[1]
+	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -89,7 +230,7 @@ func (x *ApplyEventStateResponse) String() string {
 func (*ApplyEventStateResponse) ProtoMessage() {}
 
 func (x *ApplyEventStateResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[1]
+	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -102,7 +243,7 @@ func (x *ApplyEventStateResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplyEventStateResponse.ProtoReflect.Descriptor instead.
 func (*ApplyEventStateResponse) Descriptor() ([]byte, []int) {
-	return file_dticket_commerce_v1_sale_proto_rawDescGZIP(), []int{1}
+	return file_dticket_commerce_v1_sale_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *ApplyEventStateResponse) GetAppliedVersion() int64 {
@@ -129,7 +270,7 @@ type StopSaleRequest struct {
 
 func (x *StopSaleRequest) Reset() {
 	*x = StopSaleRequest{}
-	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[2]
+	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -141,7 +282,7 @@ func (x *StopSaleRequest) String() string {
 func (*StopSaleRequest) ProtoMessage() {}
 
 func (x *StopSaleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[2]
+	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -154,7 +295,7 @@ func (x *StopSaleRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StopSaleRequest.ProtoReflect.Descriptor instead.
 func (*StopSaleRequest) Descriptor() ([]byte, []int) {
-	return file_dticket_commerce_v1_sale_proto_rawDescGZIP(), []int{2}
+	return file_dticket_commerce_v1_sale_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *StopSaleRequest) GetEventId() string {
@@ -181,7 +322,7 @@ type StopSaleResponse struct {
 
 func (x *StopSaleResponse) Reset() {
 	*x = StopSaleResponse{}
-	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[3]
+	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -193,7 +334,7 @@ func (x *StopSaleResponse) String() string {
 func (*StopSaleResponse) ProtoMessage() {}
 
 func (x *StopSaleResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[3]
+	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -206,7 +347,7 @@ func (x *StopSaleResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StopSaleResponse.ProtoReflect.Descriptor instead.
 func (*StopSaleResponse) Descriptor() ([]byte, []int) {
-	return file_dticket_commerce_v1_sale_proto_rawDescGZIP(), []int{3}
+	return file_dticket_commerce_v1_sale_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *StopSaleResponse) GetChanged() bool {
@@ -226,7 +367,7 @@ type ResumeSaleRequest struct {
 
 func (x *ResumeSaleRequest) Reset() {
 	*x = ResumeSaleRequest{}
-	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[4]
+	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -238,7 +379,7 @@ func (x *ResumeSaleRequest) String() string {
 func (*ResumeSaleRequest) ProtoMessage() {}
 
 func (x *ResumeSaleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[4]
+	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -251,7 +392,7 @@ func (x *ResumeSaleRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResumeSaleRequest.ProtoReflect.Descriptor instead.
 func (*ResumeSaleRequest) Descriptor() ([]byte, []int) {
-	return file_dticket_commerce_v1_sale_proto_rawDescGZIP(), []int{4}
+	return file_dticket_commerce_v1_sale_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *ResumeSaleRequest) GetEventId() string {
@@ -278,7 +419,7 @@ type ResumeSaleResponse struct {
 
 func (x *ResumeSaleResponse) Reset() {
 	*x = ResumeSaleResponse{}
-	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[5]
+	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -290,7 +431,7 @@ func (x *ResumeSaleResponse) String() string {
 func (*ResumeSaleResponse) ProtoMessage() {}
 
 func (x *ResumeSaleResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[5]
+	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -303,7 +444,7 @@ func (x *ResumeSaleResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResumeSaleResponse.ProtoReflect.Descriptor instead.
 func (*ResumeSaleResponse) Descriptor() ([]byte, []int) {
-	return file_dticket_commerce_v1_sale_proto_rawDescGZIP(), []int{5}
+	return file_dticket_commerce_v1_sale_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *ResumeSaleResponse) GetChanged() bool {
@@ -326,7 +467,7 @@ type CancelEventRequest struct {
 
 func (x *CancelEventRequest) Reset() {
 	*x = CancelEventRequest{}
-	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[6]
+	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -338,7 +479,7 @@ func (x *CancelEventRequest) String() string {
 func (*CancelEventRequest) ProtoMessage() {}
 
 func (x *CancelEventRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[6]
+	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -351,7 +492,7 @@ func (x *CancelEventRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CancelEventRequest.ProtoReflect.Descriptor instead.
 func (*CancelEventRequest) Descriptor() ([]byte, []int) {
-	return file_dticket_commerce_v1_sale_proto_rawDescGZIP(), []int{6}
+	return file_dticket_commerce_v1_sale_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *CancelEventRequest) GetEventId() string {
@@ -392,7 +533,7 @@ type CancelEventResponse struct {
 
 func (x *CancelEventResponse) Reset() {
 	*x = CancelEventResponse{}
-	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[7]
+	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -404,7 +545,7 @@ func (x *CancelEventResponse) String() string {
 func (*CancelEventResponse) ProtoMessage() {}
 
 func (x *CancelEventResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[7]
+	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -417,7 +558,7 @@ func (x *CancelEventResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CancelEventResponse.ProtoReflect.Descriptor instead.
 func (*CancelEventResponse) Descriptor() ([]byte, []int) {
-	return file_dticket_commerce_v1_sale_proto_rawDescGZIP(), []int{7}
+	return file_dticket_commerce_v1_sale_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *CancelEventResponse) GetChanged() bool {
@@ -441,7 +582,7 @@ type CancelShowRequest struct {
 
 func (x *CancelShowRequest) Reset() {
 	*x = CancelShowRequest{}
-	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[8]
+	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -453,7 +594,7 @@ func (x *CancelShowRequest) String() string {
 func (*CancelShowRequest) ProtoMessage() {}
 
 func (x *CancelShowRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[8]
+	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -466,7 +607,7 @@ func (x *CancelShowRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CancelShowRequest.ProtoReflect.Descriptor instead.
 func (*CancelShowRequest) Descriptor() ([]byte, []int) {
-	return file_dticket_commerce_v1_sale_proto_rawDescGZIP(), []int{8}
+	return file_dticket_commerce_v1_sale_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *CancelShowRequest) GetEventId() string {
@@ -514,7 +655,7 @@ type CancelShowResponse struct {
 
 func (x *CancelShowResponse) Reset() {
 	*x = CancelShowResponse{}
-	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[9]
+	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -526,7 +667,7 @@ func (x *CancelShowResponse) String() string {
 func (*CancelShowResponse) ProtoMessage() {}
 
 func (x *CancelShowResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[9]
+	mi := &file_dticket_commerce_v1_sale_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -539,7 +680,7 @@ func (x *CancelShowResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CancelShowResponse.ProtoReflect.Descriptor instead.
 func (*CancelShowResponse) Descriptor() ([]byte, []int) {
-	return file_dticket_commerce_v1_sale_proto_rawDescGZIP(), []int{9}
+	return file_dticket_commerce_v1_sale_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *CancelShowResponse) GetChanged() bool {
@@ -553,7 +694,14 @@ var File_dticket_commerce_v1_sale_proto protoreflect.FileDescriptor
 
 const file_dticket_commerce_v1_sale_proto_rawDesc = "" +
 	"\n" +
-	"\x1edticket/commerce/v1/sale.proto\x12\x13dticket.commerce.v1\x1a\x1edticket/common/v1/common.proto\x1a\x1fdticket/events/v1/catalog.proto\"M\n" +
+	"\x1edticket/commerce/v1/sale.proto\x12\x13dticket.commerce.v1\x1a\x1edticket/common/v1/common.proto\x1a\x1fdticket/events/v1/catalog.proto\"8\n" +
+	"\x19GetAppliedVersionsRequest\x12\x1b\n" +
+	"\tevent_ids\x18\x01 \x03(\tR\beventIds\"]\n" +
+	"\x1aGetAppliedVersionsResponse\x12?\n" +
+	"\bversions\x18\x01 \x03(\v2#.dticket.commerce.v1.AppliedVersionR\bversions\"E\n" +
+	"\x0eAppliedVersion\x12\x19\n" +
+	"\bevent_id\x18\x01 \x01(\tR\aeventId\x12\x18\n" +
+	"\aversion\x18\x02 \x01(\x03R\aversion\"M\n" +
 	"\x16ApplyEventStateRequest\x123\n" +
 	"\x05state\x18\x01 \x01(\v2\x1d.dticket.events.v1.EventStateR\x05state\"k\n" +
 	"\x17ApplyEventStateResponse\x12'\n" +
@@ -583,9 +731,10 @@ const file_dticket_commerce_v1_sale_proto_rawDesc = "" +
 	"\x06reason\x18\x04 \x01(\tR\x06reason\x12.\n" +
 	"\x05actor\x18\x05 \x01(\v2\x18.dticket.common.v1.ActorR\x05actor\".\n" +
 	"\x12CancelShowResponse\x12\x18\n" +
-	"\achanged\x18\x01 \x01(\bR\achanged2\x82\x01\n" +
+	"\achanged\x18\x01 \x01(\bR\achanged2\xf9\x01\n" +
 	"\x12SaleControlService\x12l\n" +
-	"\x0fApplyEventState\x12+.dticket.commerce.v1.ApplyEventStateRequest\x1a,.dticket.commerce.v1.ApplyEventStateResponse2\x8b\x03\n" +
+	"\x0fApplyEventState\x12+.dticket.commerce.v1.ApplyEventStateRequest\x1a,.dticket.commerce.v1.ApplyEventStateResponse\x12u\n" +
+	"\x12GetAppliedVersions\x12..dticket.commerce.v1.GetAppliedVersionsRequest\x1a/.dticket.commerce.v1.GetAppliedVersionsResponse2\x8b\x03\n" +
 	"\x10SaleStateService\x12W\n" +
 	"\bStopSale\x12$.dticket.commerce.v1.StopSaleRequest\x1a%.dticket.commerce.v1.StopSaleResponse\x12]\n" +
 	"\n" +
@@ -606,42 +755,48 @@ func file_dticket_commerce_v1_sale_proto_rawDescGZIP() []byte {
 	return file_dticket_commerce_v1_sale_proto_rawDescData
 }
 
-var file_dticket_commerce_v1_sale_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
+var file_dticket_commerce_v1_sale_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
 var file_dticket_commerce_v1_sale_proto_goTypes = []any{
-	(*ApplyEventStateRequest)(nil),  // 0: dticket.commerce.v1.ApplyEventStateRequest
-	(*ApplyEventStateResponse)(nil), // 1: dticket.commerce.v1.ApplyEventStateResponse
-	(*StopSaleRequest)(nil),         // 2: dticket.commerce.v1.StopSaleRequest
-	(*StopSaleResponse)(nil),        // 3: dticket.commerce.v1.StopSaleResponse
-	(*ResumeSaleRequest)(nil),       // 4: dticket.commerce.v1.ResumeSaleRequest
-	(*ResumeSaleResponse)(nil),      // 5: dticket.commerce.v1.ResumeSaleResponse
-	(*CancelEventRequest)(nil),      // 6: dticket.commerce.v1.CancelEventRequest
-	(*CancelEventResponse)(nil),     // 7: dticket.commerce.v1.CancelEventResponse
-	(*CancelShowRequest)(nil),       // 8: dticket.commerce.v1.CancelShowRequest
-	(*CancelShowResponse)(nil),      // 9: dticket.commerce.v1.CancelShowResponse
-	(*v1.EventState)(nil),           // 10: dticket.events.v1.EventState
-	(*v11.Actor)(nil),               // 11: dticket.common.v1.Actor
+	(*GetAppliedVersionsRequest)(nil),  // 0: dticket.commerce.v1.GetAppliedVersionsRequest
+	(*GetAppliedVersionsResponse)(nil), // 1: dticket.commerce.v1.GetAppliedVersionsResponse
+	(*AppliedVersion)(nil),             // 2: dticket.commerce.v1.AppliedVersion
+	(*ApplyEventStateRequest)(nil),     // 3: dticket.commerce.v1.ApplyEventStateRequest
+	(*ApplyEventStateResponse)(nil),    // 4: dticket.commerce.v1.ApplyEventStateResponse
+	(*StopSaleRequest)(nil),            // 5: dticket.commerce.v1.StopSaleRequest
+	(*StopSaleResponse)(nil),           // 6: dticket.commerce.v1.StopSaleResponse
+	(*ResumeSaleRequest)(nil),          // 7: dticket.commerce.v1.ResumeSaleRequest
+	(*ResumeSaleResponse)(nil),         // 8: dticket.commerce.v1.ResumeSaleResponse
+	(*CancelEventRequest)(nil),         // 9: dticket.commerce.v1.CancelEventRequest
+	(*CancelEventResponse)(nil),        // 10: dticket.commerce.v1.CancelEventResponse
+	(*CancelShowRequest)(nil),          // 11: dticket.commerce.v1.CancelShowRequest
+	(*CancelShowResponse)(nil),         // 12: dticket.commerce.v1.CancelShowResponse
+	(*v1.EventState)(nil),              // 13: dticket.events.v1.EventState
+	(*v11.Actor)(nil),                  // 14: dticket.common.v1.Actor
 }
 var file_dticket_commerce_v1_sale_proto_depIdxs = []int32{
-	10, // 0: dticket.commerce.v1.ApplyEventStateRequest.state:type_name -> dticket.events.v1.EventState
-	11, // 1: dticket.commerce.v1.StopSaleRequest.actor:type_name -> dticket.common.v1.Actor
-	11, // 2: dticket.commerce.v1.ResumeSaleRequest.actor:type_name -> dticket.common.v1.Actor
-	11, // 3: dticket.commerce.v1.CancelEventRequest.actor:type_name -> dticket.common.v1.Actor
-	11, // 4: dticket.commerce.v1.CancelShowRequest.actor:type_name -> dticket.common.v1.Actor
-	0,  // 5: dticket.commerce.v1.SaleControlService.ApplyEventState:input_type -> dticket.commerce.v1.ApplyEventStateRequest
-	2,  // 6: dticket.commerce.v1.SaleStateService.StopSale:input_type -> dticket.commerce.v1.StopSaleRequest
-	4,  // 7: dticket.commerce.v1.SaleStateService.ResumeSale:input_type -> dticket.commerce.v1.ResumeSaleRequest
-	6,  // 8: dticket.commerce.v1.SaleStateService.CancelEvent:input_type -> dticket.commerce.v1.CancelEventRequest
-	8,  // 9: dticket.commerce.v1.SaleStateService.CancelShow:input_type -> dticket.commerce.v1.CancelShowRequest
-	1,  // 10: dticket.commerce.v1.SaleControlService.ApplyEventState:output_type -> dticket.commerce.v1.ApplyEventStateResponse
-	3,  // 11: dticket.commerce.v1.SaleStateService.StopSale:output_type -> dticket.commerce.v1.StopSaleResponse
-	5,  // 12: dticket.commerce.v1.SaleStateService.ResumeSale:output_type -> dticket.commerce.v1.ResumeSaleResponse
-	7,  // 13: dticket.commerce.v1.SaleStateService.CancelEvent:output_type -> dticket.commerce.v1.CancelEventResponse
-	9,  // 14: dticket.commerce.v1.SaleStateService.CancelShow:output_type -> dticket.commerce.v1.CancelShowResponse
-	10, // [10:15] is the sub-list for method output_type
-	5,  // [5:10] is the sub-list for method input_type
-	5,  // [5:5] is the sub-list for extension type_name
-	5,  // [5:5] is the sub-list for extension extendee
-	0,  // [0:5] is the sub-list for field type_name
+	2,  // 0: dticket.commerce.v1.GetAppliedVersionsResponse.versions:type_name -> dticket.commerce.v1.AppliedVersion
+	13, // 1: dticket.commerce.v1.ApplyEventStateRequest.state:type_name -> dticket.events.v1.EventState
+	14, // 2: dticket.commerce.v1.StopSaleRequest.actor:type_name -> dticket.common.v1.Actor
+	14, // 3: dticket.commerce.v1.ResumeSaleRequest.actor:type_name -> dticket.common.v1.Actor
+	14, // 4: dticket.commerce.v1.CancelEventRequest.actor:type_name -> dticket.common.v1.Actor
+	14, // 5: dticket.commerce.v1.CancelShowRequest.actor:type_name -> dticket.common.v1.Actor
+	3,  // 6: dticket.commerce.v1.SaleControlService.ApplyEventState:input_type -> dticket.commerce.v1.ApplyEventStateRequest
+	0,  // 7: dticket.commerce.v1.SaleControlService.GetAppliedVersions:input_type -> dticket.commerce.v1.GetAppliedVersionsRequest
+	5,  // 8: dticket.commerce.v1.SaleStateService.StopSale:input_type -> dticket.commerce.v1.StopSaleRequest
+	7,  // 9: dticket.commerce.v1.SaleStateService.ResumeSale:input_type -> dticket.commerce.v1.ResumeSaleRequest
+	9,  // 10: dticket.commerce.v1.SaleStateService.CancelEvent:input_type -> dticket.commerce.v1.CancelEventRequest
+	11, // 11: dticket.commerce.v1.SaleStateService.CancelShow:input_type -> dticket.commerce.v1.CancelShowRequest
+	4,  // 12: dticket.commerce.v1.SaleControlService.ApplyEventState:output_type -> dticket.commerce.v1.ApplyEventStateResponse
+	1,  // 13: dticket.commerce.v1.SaleControlService.GetAppliedVersions:output_type -> dticket.commerce.v1.GetAppliedVersionsResponse
+	6,  // 14: dticket.commerce.v1.SaleStateService.StopSale:output_type -> dticket.commerce.v1.StopSaleResponse
+	8,  // 15: dticket.commerce.v1.SaleStateService.ResumeSale:output_type -> dticket.commerce.v1.ResumeSaleResponse
+	10, // 16: dticket.commerce.v1.SaleStateService.CancelEvent:output_type -> dticket.commerce.v1.CancelEventResponse
+	12, // 17: dticket.commerce.v1.SaleStateService.CancelShow:output_type -> dticket.commerce.v1.CancelShowResponse
+	12, // [12:18] is the sub-list for method output_type
+	6,  // [6:12] is the sub-list for method input_type
+	6,  // [6:6] is the sub-list for extension type_name
+	6,  // [6:6] is the sub-list for extension extendee
+	0,  // [0:6] is the sub-list for field type_name
 }
 
 func init() { file_dticket_commerce_v1_sale_proto_init() }
@@ -655,7 +810,7 @@ func file_dticket_commerce_v1_sale_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_dticket_commerce_v1_sale_proto_rawDesc), len(file_dticket_commerce_v1_sale_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   10,
+			NumMessages:   13,
 			NumExtensions: 0,
 			NumServices:   2,
 		},

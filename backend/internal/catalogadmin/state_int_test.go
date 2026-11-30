@@ -184,8 +184,9 @@ func TestEveryAdminWriteEmitsState(t *testing.T) {
 
 // controlStub is a SaleControlService that fails every call with err.
 type controlStub struct {
-	err   error
-	calls int
+	commercev1.SaleControlServiceClient // GetAppliedVersions: not used by these tests
+	err                                 error
+	calls                               int
 }
 
 func (s *controlStub) ApplyEventState(context.Context, *commercev1.ApplyEventStateRequest, ...grpc.CallOption) (*commercev1.ApplyEventStateResponse, error) {

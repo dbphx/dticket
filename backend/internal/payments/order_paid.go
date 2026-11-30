@@ -6,12 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/dticket/backend/internal/orders"
+	"github.com/dticket/backend/internal/platform/metrics"
 	"github.com/dticket/backend/internal/tickets"
 )
 
@@ -76,11 +79,18 @@ func readSnapshot(ctx context.Context, tx pgx.Tx, orderID string) (*orderSnapsho
 		return nil, fmt.Errorf("order snapshot: %w", err)
 	}
 	if title == nil || starts == nil || venue == nil {
-		// a placeholder row (a command's, before the event's first snapshot): the projection has no display yet
-		return nil, fmt.Errorf("order snapshot: no sale projection of show %s / event %s yet", s.ShowID, s.EventID)
+		// a placeholder row (a command's, before the event's first snapshot), or none: the projection has no
+		// display yet. The payment goes on (failing it would loop the IPN); the ticket shows what is known.
+		registerSnapshotMetrics()
+		incompleteSnapshots.Add(1)
+		slog.Default().Warn("order.paid snapshot without the event's display (no sale projection yet), sent with empty fields",
+			"orderId", s.OrderID, "showId", s.ShowID, "eventId", s.EventID)
 	}
 	s.BuyerEmail, s.ShowName = deref(email), deref(showName)
-	s.EventTitle, s.ShowStartsAt, s.VenueName, s.VenueAddress = *title, *starts, *venue, deref(address)
+	s.EventTitle, s.VenueName, s.VenueAddress = deref(title), deref(venue), deref(address)
+	if starts != nil {
+		s.ShowStartsAt = *starts
+	}
 	s.Total = orders.Money(total)
 	s.ShowStartsAt = s.ShowStartsAt.UTC()
 	if s.PaidAt != nil {
@@ -104,6 +114,24 @@ func readSnapshot(ctx context.Context, tx pgx.Tx, orderID string) (*orderSnapsho
 	})
 	return s, err
 }
+
+// incompleteSnapshots counts order.paid snapshots sent without the event's display
+// (dticket_order_snapshot_incomplete_total).
+var (
+	incompleteSnapshots atomic.Int64
+	snapshotMetricsOnce sync.Once
+)
+
+func registerSnapshotMetrics() {
+	snapshotMetricsOnce.Do(func() {
+		metrics.CounterFunc("dticket_order_snapshot_incomplete_total",
+			"order.paid snapshots sent without the event / show display: commerce's sale projection had none yet.",
+			func() float64 { return float64(incompleteSnapshots.Load()) })
+	})
+}
+
+// IncompleteSnapshots is the value of dticket_order_snapshot_incomplete_total (tests).
+func IncompleteSnapshots() int64 { return incompleteSnapshots.Load() }
 
 func deref(s *string) string {
 	if s == nil {

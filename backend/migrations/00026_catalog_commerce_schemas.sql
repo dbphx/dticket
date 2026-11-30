@@ -14,8 +14,13 @@
 -- after this one.
 --
 -- Deploy: stop the old api first (compose does: one-shot migrate, then commerce and catalog). The old api's
--- unqualified statements fail once its tables have moved (rollback: docs/system/operations.md, previous images
--- + backend/migrations/ops/grant-catalog-to-commerce.sql; the move itself is metadata only and stays).
+-- unqualified statements fail once its tables have moved: images before this task cannot run on this schema.
+-- Rollback (docs/system/operations.md): stop catalog and commerce, `cmd/migrate -down-service=commerce`, then
+-- `-down-service=catalog` (their 00002 Down moves every row of their outbox, job, periodic_lease, audit_log and
+-- inbox back to the legacy tables, published history and seqs included), then the legacy Down of 00027 and
+-- this file (goose down-to 25: the tables, types and FKs go back to public), then start the previous images.
+-- Lost: commerce.sale_show.name (a projected copy, refilled by the next snapshot). Kept where they went: the
+-- legacy tickets.issue / email.send jobs this file handed to ticketing / notification (those services run them).
 --
 -- Lock cost. The file runs WITHOUT a transaction; each step is its own short transaction under lock_timeout
 -- 2 s and is idempotent (cmd/migrate re-runs the migration on 55P03).
@@ -31,6 +36,63 @@
 -- table still resolves for it (commerce comes before catalog, so an unqualified ticket_type is commerce's
 -- inventory row); e2e and tools qualify the names that repeat (ticket_type, outbox, job, audit_log, …).
 -- The services set search_path to their own schema in their DSN.
+
+-- The legacy hand-over of the ticket and e-mail jobs (fix round 1, I6). commerce no longer runs
+-- tickets.adopt_legacy (it read public.job and wrote ticketing's tables), so a pending public.job row of
+-- tickets.issue or email.send (an api older than the ticketing / notification extraction, still running during
+-- that rollout) would be stranded: a paid order without tickets or e-mail. Here, while the orders are still in
+-- public, each such tickets.issue gets what payments.AdoptLegacyTicketJobs gave it (the order.paid snapshot
+-- built from the order, its show, event, venue and live items; order_state from the order's status, seq 0; the
+-- job in ticketing.job, dedupe key kept) and each email.send moves to notification.job with its lease. The
+-- legacy rows end as done. Any other pending legacy job is refused in commerce/00002 (no owner left).
+-- Locks: row locks on the jobs; reads of the orders.
+-- +goose StatementBegin
+DO $$
+BEGIN
+  SET LOCAL lock_timeout = '2s';
+  IF to_regclass('public.orders') IS NULL OR to_regclass('ticketing.job') IS NULL OR to_regclass('public.job') IS NULL THEN
+    RETURN;
+  END IF;
+  CREATE TEMP TABLE legacy_issue ON COMMIT DROP AS
+    SELECT DISTINCT (payload->>'orderId')::uuid AS order_id FROM public.job
+     WHERE queue = 'tickets.issue' AND done_at IS NULL
+       AND payload->>'orderId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$';
+  INSERT INTO ticketing.order_snapshot (order_id, payload)
+  SELECT o.id, jsonb_strip_nulls(jsonb_build_object(
+      'orderId', o.id::text, 'orderCode', o.code, 'customerId', o.customer_id::text, 'eventId', o.event_id::text,
+      'showId', o.show_id::text, 'buyerEmail', nullif(o.buyer_email, ''),
+      'paidAt', to_char(o.paid_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'), 'eventTitle', e.title, 'showName', nullif(s.name, ''),
+      'showStartsAt', to_char(s.starts_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'), 'venueName', v.name,
+      'venueAddress', CASE v.province_code WHEN '01' THEN 'Hà Nội' WHEN '79' THEN 'TP. Hồ Chí Minh' WHEN '48' THEN 'Đà Nẵng' WHEN '31' THEN 'Hải Phòng' WHEN '92' THEN 'Cần Thơ' WHEN '46' THEN 'Huế' WHEN '56' THEN 'Khánh Hòa' WHEN '75' THEN 'Đồng Nai' WHEN '74' THEN 'Bình Dương' WHEN '77' THEN 'Bà Rịa - Vũng Tàu' WHEN '68' THEN 'Lâm Đồng' WHEN '22' THEN 'Quảng Ninh' END, 'total', o.total_amount::text,
+      'items', coalesce((SELECT jsonb_agg(jsonb_strip_nulls(jsonb_build_object(
+          'orderItemId', oi.id::text, 'ticketTypeId', oi.ticket_type_id::text, 'ticketTypeName', tt.name,
+          'showSeatId', oi.show_seat_id::text, 'seatLabel', nullif(oi.seat_label, ''), 'unitPrice', oi.unit_price::text,
+          'zoneCode', nullif(tt.zone_code, ''))) ORDER BY oi.created_at, oi.id)
+        FROM public.order_item oi JOIN public.ticket_type tt ON tt.id = oi.ticket_type_id
+        WHERE oi.order_id = o.id AND oi.status = 'ACTIVE'), '[]'::jsonb)))
+    FROM legacy_issue l JOIN public.orders o ON o.id = l.order_id
+    JOIN public.show s ON s.id = o.show_id JOIN public.event e ON e.id = o.event_id JOIN public.venue v ON v.id = s.venue_id
+  ON CONFLICT (order_id) DO NOTHING;
+  INSERT INTO ticketing.order_state (order_id, status, version_seq)
+  SELECT o.id, o.status::text, 0 FROM legacy_issue l JOIN public.orders o ON o.id = l.order_id
+  ON CONFLICT (order_id) DO NOTHING;
+  INSERT INTO ticketing.job (queue, dedupe_key, payload, run_at)
+  SELECT j.queue, j.dedupe_key, j.payload, now() FROM public.job j JOIN legacy_issue l ON (j.payload->>'orderId')::uuid = l.order_id
+   WHERE j.queue = 'tickets.issue' AND j.done_at IS NULL
+  ON CONFLICT (dedupe_key) DO NOTHING;
+  UPDATE public.job SET done_at = now(), locked_until = NULL, last_error = 'moved to ticketing.job (00026)'
+   WHERE queue = 'tickets.issue' AND done_at IS NULL AND (payload->>'orderId') IN (SELECT order_id::text FROM legacy_issue);
+  IF to_regclass('notification.job') IS NOT NULL THEN
+    WITH moved AS (
+      DELETE FROM public.job WHERE queue = 'email.send' AND done_at IS NULL
+      RETURNING queue, dedupe_key, payload, run_at, attempts, max_attempts, last_error, locked_until
+    )
+    INSERT INTO notification.job (queue, dedupe_key, payload, run_at, attempts, max_attempts, last_error, locked_until)
+    SELECT queue, dedupe_key, payload, run_at, attempts, max_attempts, last_error, locked_until FROM moved
+    ON CONFLICT (dedupe_key) DO NOTHING;
+  END IF;
+END $$;
+-- +goose StatementEnd
 
 -- +goose StatementBegin
 DO $$

@@ -18,6 +18,7 @@
 --     the legacy adoption (tickets.adopt_legacy) stay behind (public's relay lease, a task commerce no longer
 --     runs).
 --   * public.audit_log: commerce's rows (risk flag dismiss / action, the block of a flag's customer).
+--   * Any other pending public.job row is refused (no owner left; see the end of the block).
 --   * Transitional grant: svc_waitingroom SELECT commerce.outbox (the queue's order.paid poll, #25; revoked in
 --     Task 13).
 -- Locks: row locks on the moved rows only. A row whose key commerce's table already holds is dropped from
@@ -27,6 +28,7 @@ DO $$
 DECLARE
   n_moved int;
   n_kept  int;
+  stray   text;
 BEGIN
   PERFORM setval('commerce.outbox_seq', greatest(
     (SELECT coalesce(max(seq), 0) FROM public.outbox) + 1000000,
@@ -71,33 +73,56 @@ BEGIN
   INSERT INTO commerce.audit_log (id, actor, action, target, details, created_at)
   SELECT id, actor, action, target, details, created_at FROM moved
   ON CONFLICT (id) DO NOTHING;
+
+  -- every pending legacy job now has a home (00026: tickets.issue → ticketing, email.send → notification, and on
+  -- a fresh install the ticketing / notification chains' 00002, which run after this one; this file: commerce's
+  -- queues; catalog/00002: media.*). Anything else has no owner since Task 12: refuse, so it is decided by hand
+  -- instead of being stranded.
+  SELECT string_agg(DISTINCT queue, ', ') INTO stray FROM public.job
+   WHERE done_at IS NULL AND queue NOT LIKE 'media.%' AND queue NOT IN ('tickets.issue', 'email.send');
+  IF stray IS NOT NULL THEN
+    RAISE EXCEPTION 'public.job has pending jobs of queue(s) % that no service runs since the catalog / commerce split: finish or delete them (or move them to their service''s job table), then migrate again', stray;
+  END IF;
 END $$;
 -- +goose StatementEnd
 GRANT SELECT ON commerce.outbox TO svc_waitingroom;
 
 -- +goose Down
--- Never drops data: the pending jobs of commerce's queues, the leases, commerce's audit rows and the
--- unpublished commerce outbox rows go back to the legacy tables (outbox rows get public seqs, in commerce seq
--- order). commerce.outbox_seq is not lowered (its seqs stay above public's).
+-- Never drops data (the rollback after Task 12 runs -down-service=commerce, then the legacy Down of 00026; the
+-- schema's 00001_init Down then drops its emptied tables): every row of commerce's outbox (published history
+-- included, seq, published_at and topic kept; public.outbox_seq is raised above them, so a legacy writer's next
+-- seq is higher), job (done ones too; the dedupe key kept, a key public.job already holds is dropped with a
+-- NOTICE), periodic_lease, audit_log and inbox goes to the legacy table of the same name. That includes the rows
+-- written after the split.
 REVOKE ALL ON commerce.outbox FROM svc_waitingroom;
 -- +goose StatementBegin
 DO $$
+DECLARE
+  n_moved int;
+  n_kept  int;
 BEGIN
   WITH moved AS (
-    DELETE FROM commerce.outbox WHERE published_at IS NULL
-    RETURNING id, aggregate, key, type, payload, traceparent, created_at, parked_at, parked_reason, seq
+    DELETE FROM commerce.outbox
+    RETURNING id, aggregate, key, type, payload, traceparent, created_at, parked_at, parked_reason, seq, published_at, topic
   )
-  INSERT INTO public.outbox (id, aggregate, key, type, payload, traceparent, created_at, parked_at, parked_reason)
-  SELECT id, aggregate, key, type, payload, traceparent, created_at, parked_at, parked_reason FROM moved ORDER BY seq
+  INSERT INTO public.outbox (id, aggregate, key, type, payload, traceparent, created_at, parked_at, parked_reason, seq, published_at, topic)
+  SELECT id, aggregate, key, type, payload, traceparent, created_at, parked_at, parked_reason, seq, published_at, topic FROM moved
   ON CONFLICT (id) DO NOTHING;
+  PERFORM setval('public.outbox_seq', greatest((SELECT coalesce(max(seq), 1) FROM public.outbox), (SELECT last_value FROM public.outbox_seq)));
 
   WITH moved AS (
-    DELETE FROM commerce.job WHERE done_at IS NULL
-    RETURNING queue, dedupe_key, payload, run_at, attempts, max_attempts, last_error, locked_until
+    DELETE FROM commerce.job
+    RETURNING queue, dedupe_key, payload, run_at, attempts, max_attempts, last_error, locked_until, done_at
+  ), ins AS (
+    INSERT INTO public.job (queue, dedupe_key, payload, run_at, attempts, max_attempts, last_error, locked_until, done_at)
+    SELECT queue, dedupe_key, payload, run_at, attempts, max_attempts, last_error, locked_until, done_at FROM moved
+    ON CONFLICT (dedupe_key) DO NOTHING
+    RETURNING 1
   )
-  INSERT INTO public.job (queue, dedupe_key, payload, run_at, attempts, max_attempts, last_error, locked_until)
-  SELECT queue, dedupe_key, payload, run_at, attempts, max_attempts, last_error, locked_until FROM moved
-  ON CONFLICT (dedupe_key) DO NOTHING;
+  SELECT (SELECT count(*) FROM moved), (SELECT count(*) FROM ins) INTO n_moved, n_kept;
+  IF n_moved > n_kept THEN
+    RAISE NOTICE 'commerce.job: % row(s) dropped, public.job already holds their dedupe key', n_moved - n_kept;
+  END IF;
 
   WITH moved AS (DELETE FROM commerce.periodic_lease RETURNING name, holder, until)
   INSERT INTO public.periodic_lease (name, holder, until) SELECT name, holder, until FROM moved ON CONFLICT (name) DO NOTHING;
@@ -105,5 +130,9 @@ BEGIN
   WITH moved AS (DELETE FROM commerce.audit_log RETURNING id, actor, action, target, details, created_at)
   INSERT INTO public.audit_log (id, actor, action, target, details, created_at)
   SELECT id, actor, action, target, details, created_at FROM moved ON CONFLICT (id) DO NOTHING;
+
+  WITH moved AS (DELETE FROM commerce.inbox RETURNING consumer, event_id, received_at)
+  INSERT INTO public.inbox (consumer, event_id, received_at) SELECT consumer, event_id, received_at FROM moved
+  ON CONFLICT (consumer, event_id) DO NOTHING;
 END $$;
 -- +goose StatementEnd

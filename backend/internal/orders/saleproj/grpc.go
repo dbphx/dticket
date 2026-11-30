@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc"
@@ -89,6 +90,32 @@ func (s *SaleControlServer) ApplyEventState(ctx context.Context, req *commercev1
 	return &commercev1.ApplyEventStateResponse{AppliedVersion: r.Version, AlreadyApplied: r.AlreadyApplied}, nil
 }
 
+// MaxAppliedVersions bounds one GetAppliedVersions request.
+const MaxAppliedVersions = 200
+
+// GetAppliedVersions implements commercev1.SaleControlServiceServer: sale_event.version per known event.
+func (s *SaleControlServer) GetAppliedVersions(ctx context.Context, req *commercev1.GetAppliedVersionsRequest) (*commercev1.GetAppliedVersionsResponse, error) {
+	ids := req.GetEventIds()
+	if len(ids) > MaxAppliedVersions || validIDs(ids...) != nil {
+		return nil, grpcx.Error("VALIDATION_FAILED", map[string]any{"issues": []string{"event_ids: at most 200 uuids"}}, 0)
+	}
+	out := &commercev1.GetAppliedVersionsResponse{}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	rows, err := s.Pool.Query(ctx, `SELECT id::text, version FROM sale_event WHERE id = ANY($1::uuid[]) ORDER BY id`, ids)
+	if err != nil {
+		return nil, err
+	}
+	var id string
+	var v int64
+	_, err = pgx.ForEachRow(rows, []any{&id, &v}, func() error {
+		out.Versions = append(out.Versions, &commercev1.AppliedVersion{EventId: id, Version: v})
+		return nil
+	})
+	return out, err
+}
+
 // Register adds SaleStateService and SaleControlService to a commerce gRPC server (allowlist: catalog).
 func Register(s grpc.ServiceRegistrar, pool *pgxpool.Pool, log *slog.Logger) {
 	commercev1.RegisterSaleStateServiceServer(s, &SaleStateServer{Commands: &Commands{Pool: pool, Log: log}})
@@ -127,6 +154,10 @@ func LocalSaleControl(pool *pgxpool.Pool) commercev1.SaleControlServiceClient {
 }
 
 type localSaleControl struct{ s *SaleControlServer }
+
+func (l localSaleControl) GetAppliedVersions(ctx context.Context, in *commercev1.GetAppliedVersionsRequest, _ ...grpc.CallOption) (*commercev1.GetAppliedVersionsResponse, error) {
+	return l.s.GetAppliedVersions(ctx, in)
+}
 
 func (l localSaleControl) ApplyEventState(ctx context.Context, in *commercev1.ApplyEventStateRequest, _ ...grpc.CallOption) (*commercev1.ApplyEventStateResponse, error) {
 	return l.s.ApplyEventState(ctx, in)

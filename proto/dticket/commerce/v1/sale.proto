@@ -15,6 +15,24 @@ service SaleControlService {
   // ApplyEventState stores the state when its version is above the projection's (else already_applied).
   // It updates descriptive columns only: the sale state (stopped, cancelled) is SaleStateService's.
   rpc ApplyEventState(ApplyEventStateRequest) returns (ApplyEventStateResponse);
+  // GetAppliedVersions answers the snapshot version commerce has applied for each event (an event commerce
+  // has no row of is left out): catalog's drift check (catalog.projection.drift) compares it with
+  // event.state_version and re-pushes a lagging event. A read: retried on UNAVAILABLE.
+  rpc GetAppliedVersions(GetAppliedVersionsRequest) returns (GetAppliedVersionsResponse);
+}
+
+message GetAppliedVersionsRequest {
+  // at most 200 ids
+  repeated string event_ids = 1;
+}
+
+message GetAppliedVersionsResponse {
+  repeated AppliedVersion versions = 1;
+}
+
+message AppliedVersion {
+  string event_id = 1;
+  int64 version = 2;
 }
 
 message ApplyEventStateRequest {

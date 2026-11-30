@@ -19,7 +19,8 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	SaleControlService_ApplyEventState_FullMethodName = "/dticket.commerce.v1.SaleControlService/ApplyEventState"
+	SaleControlService_ApplyEventState_FullMethodName    = "/dticket.commerce.v1.SaleControlService/ApplyEventState"
+	SaleControlService_GetAppliedVersions_FullMethodName = "/dticket.commerce.v1.SaleControlService/GetAppliedVersions"
 )
 
 // SaleControlServiceClient is the client API for SaleControlService service.
@@ -34,6 +35,10 @@ type SaleControlServiceClient interface {
 	// ApplyEventState stores the state when its version is above the projection's (else already_applied).
 	// It updates descriptive columns only: the sale state (stopped, cancelled) is SaleStateService's.
 	ApplyEventState(ctx context.Context, in *ApplyEventStateRequest, opts ...grpc.CallOption) (*ApplyEventStateResponse, error)
+	// GetAppliedVersions answers the snapshot version commerce has applied for each event (an event commerce
+	// has no row of is left out): catalog's drift check (catalog.projection.drift) compares it with
+	// event.state_version and re-pushes a lagging event. A read: retried on UNAVAILABLE.
+	GetAppliedVersions(ctx context.Context, in *GetAppliedVersionsRequest, opts ...grpc.CallOption) (*GetAppliedVersionsResponse, error)
 }
 
 type saleControlServiceClient struct {
@@ -54,6 +59,16 @@ func (c *saleControlServiceClient) ApplyEventState(ctx context.Context, in *Appl
 	return out, nil
 }
 
+func (c *saleControlServiceClient) GetAppliedVersions(ctx context.Context, in *GetAppliedVersionsRequest, opts ...grpc.CallOption) (*GetAppliedVersionsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetAppliedVersionsResponse)
+	err := c.cc.Invoke(ctx, SaleControlService_GetAppliedVersions_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // SaleControlServiceServer is the server API for SaleControlService service.
 // All implementations must embed UnimplementedSaleControlServiceServer
 // for forward compatibility.
@@ -66,6 +81,10 @@ type SaleControlServiceServer interface {
 	// ApplyEventState stores the state when its version is above the projection's (else already_applied).
 	// It updates descriptive columns only: the sale state (stopped, cancelled) is SaleStateService's.
 	ApplyEventState(context.Context, *ApplyEventStateRequest) (*ApplyEventStateResponse, error)
+	// GetAppliedVersions answers the snapshot version commerce has applied for each event (an event commerce
+	// has no row of is left out): catalog's drift check (catalog.projection.drift) compares it with
+	// event.state_version and re-pushes a lagging event. A read: retried on UNAVAILABLE.
+	GetAppliedVersions(context.Context, *GetAppliedVersionsRequest) (*GetAppliedVersionsResponse, error)
 	mustEmbedUnimplementedSaleControlServiceServer()
 }
 
@@ -78,6 +97,9 @@ type UnimplementedSaleControlServiceServer struct{}
 
 func (UnimplementedSaleControlServiceServer) ApplyEventState(context.Context, *ApplyEventStateRequest) (*ApplyEventStateResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ApplyEventState not implemented")
+}
+func (UnimplementedSaleControlServiceServer) GetAppliedVersions(context.Context, *GetAppliedVersionsRequest) (*GetAppliedVersionsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetAppliedVersions not implemented")
 }
 func (UnimplementedSaleControlServiceServer) mustEmbedUnimplementedSaleControlServiceServer() {}
 func (UnimplementedSaleControlServiceServer) testEmbeddedByValue()                            {}
@@ -118,6 +140,24 @@ func _SaleControlService_ApplyEventState_Handler(srv interface{}, ctx context.Co
 	return interceptor(ctx, in, info, handler)
 }
 
+func _SaleControlService_GetAppliedVersions_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetAppliedVersionsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SaleControlServiceServer).GetAppliedVersions(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SaleControlService_GetAppliedVersions_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SaleControlServiceServer).GetAppliedVersions(ctx, req.(*GetAppliedVersionsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // SaleControlService_ServiceDesc is the grpc.ServiceDesc for SaleControlService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -128,6 +168,10 @@ var SaleControlService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ApplyEventState",
 			Handler:    _SaleControlService_ApplyEventState_Handler,
+		},
+		{
+			MethodName: "GetAppliedVersions",
+			Handler:    _SaleControlService_GetAppliedVersions_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

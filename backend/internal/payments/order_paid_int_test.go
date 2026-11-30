@@ -70,9 +70,8 @@ func TestOrderPaidCarriesSnapshot(t *testing.T) {
 	require.True(t, startsAt.Equal(sn.ShowStartsAt.AsTime()), "%v vs %v", startsAt, sn.ShowStartsAt.AsTime())
 	require.True(t, paidAt.Equal(sn.PaidAt.AsTime()))
 	require.Equal(t, venue, sn.VenueName)
-	// the display comes from commerce's sale projection since Task 12; catalog's snapshot carries no street
-	// address (venue has none), so the address is empty (it was the province name, read from catalog's venue)
-	require.Empty(t, sn.VenueAddress)
+	// from commerce's sale projection since Task 12: catalog's snapshot carries the venue's province
+	require.Equal(t, "TP. Hồ Chí Minh", sn.VenueAddress, "province 79")
 	require.Equal(t, total, sn.Total)
 
 	type item struct {
@@ -112,4 +111,34 @@ func TestOrderPaidCarriesSnapshot(t *testing.T) {
 	require.Equal(t, 0, e.count(t, `SELECT count(*) FROM public.job WHERE queue = 'tickets.issue'`))
 	require.Equal(t, 0, e.count(t, `SELECT count(*) FROM ticketing.job WHERE payload->>'orderId' = $1`, o.id))
 	require.Equal(t, 0, e.count(t, `SELECT count(*) FROM ticketing.order_snapshot WHERE order_id = $1`, o.id))
+}
+
+// A sale projection without the event's display (a placeholder row: a command touched the event before its
+// first snapshot) does not fail the payment: the order becomes PAID, order.paid carries empty display fields,
+// and that is counted (dticket_order_snapshot_incomplete_total).
+func TestOrderPaidWithoutProjectionDisplay(t *testing.T) {
+	e := startEnv(t)
+	t.Cleanup(func() { e.healthy(t) })
+	s := seedShow(t, e.pool, 100)
+	o := e.newOrder(t, s, 1)
+	_, err := e.pool.Exec(bg, `UPDATE sale_event SET title = NULL WHERE id = $1`, s.EventID)
+	require.NoError(t, err)
+	_, err = e.pool.Exec(bg, `UPDATE sale_show SET venue_name = NULL, starts_at = NULL WHERE id = $1`, s.ShowID)
+	require.NoError(t, err)
+	before := IncompleteSnapshots()
+	a := e.attempt(t, o)
+	out, err := e.svc.Apply(bg, success(a, SourceIPN))
+	require.NoError(t, err)
+	require.Equal(t, Applied, out)
+	var st string
+	require.NoError(t, e.pool.QueryRow(bg, `SELECT status::text FROM orders WHERE id = $1`, o.id).Scan(&st))
+	require.Equal(t, "PAID", st)
+	var raw []byte
+	require.NoError(t, e.pool.QueryRow(bg, `SELECT payload FROM outbox WHERE type = 'order.paid' AND key = $1`, o.id).Scan(&raw))
+	var ev eventsv1.OrderPaid
+	require.NoError(t, protojson.Unmarshal(raw, &ev), string(raw))
+	require.Empty(t, ev.Snapshot.EventTitle)
+	require.Empty(t, ev.Snapshot.VenueName)
+	require.Len(t, ev.Snapshot.Items, 1, "the order's own data is complete")
+	require.GreaterOrEqual(t, IncompleteSnapshots(), before+1)
 }

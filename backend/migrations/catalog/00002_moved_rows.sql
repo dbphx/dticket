@@ -57,34 +57,50 @@ END $$;
 -- +goose StatementEnd
 
 -- +goose Down
--- Never drops data: the pending media jobs, the catalog leases, the CATALOG_* audit rows and the unpublished
--- catalog outbox rows go back to the legacy tables (outbox rows get public seqs, in catalog seq order).
+-- Never drops data (the rollback after Task 12 runs -down-service=catalog, then the legacy Down of 00026; the
+-- schema's 00001_init Down then drops its emptied tables): every row of catalog's outbox (published history
+-- included, seq, published_at and topic kept; public.outbox_seq is raised above them, so a legacy writer's next
+-- seq is higher), job (done ones too; the dedupe key kept, a key public.job already holds is dropped with a
+-- NOTICE), periodic_lease, audit_log and inbox goes to the legacy table of the same name. That includes the rows
+-- written after the split.
 -- +goose StatementBegin
 DO $$
+DECLARE
+  n_moved int;
+  n_kept  int;
 BEGIN
   WITH moved AS (
-    DELETE FROM catalog.job WHERE queue LIKE 'media.%' AND done_at IS NULL
-    RETURNING queue, dedupe_key, payload, run_at, attempts, max_attempts, last_error, locked_until
+    DELETE FROM catalog.outbox
+    RETURNING id, aggregate, key, type, payload, traceparent, created_at, parked_at, parked_reason, seq, published_at, topic
   )
-  INSERT INTO public.job (queue, dedupe_key, payload, run_at, attempts, max_attempts, last_error, locked_until)
-  SELECT queue, dedupe_key, payload, run_at, attempts, max_attempts, last_error, locked_until FROM moved
-  ON CONFLICT (dedupe_key) DO NOTHING;
-
-  WITH moved AS (DELETE FROM catalog.periodic_lease WHERE name LIKE 'media.%' RETURNING name, holder, until)
-  INSERT INTO public.periodic_lease (name, holder, until) SELECT name, holder, until FROM moved ON CONFLICT (name) DO NOTHING;
+  INSERT INTO public.outbox (id, aggregate, key, type, payload, traceparent, created_at, parked_at, parked_reason, seq, published_at, topic)
+  SELECT id, aggregate, key, type, payload, traceparent, created_at, parked_at, parked_reason, seq, published_at, topic FROM moved
+  ON CONFLICT (id) DO NOTHING;
+  PERFORM setval('public.outbox_seq', greatest((SELECT coalesce(max(seq), 1) FROM public.outbox), (SELECT last_value FROM public.outbox_seq)));
 
   WITH moved AS (
-    DELETE FROM catalog.audit_log WHERE action LIKE 'CATALOG\_%' RETURNING id, actor, action, target, details, created_at
+    DELETE FROM catalog.job
+    RETURNING queue, dedupe_key, payload, run_at, attempts, max_attempts, last_error, locked_until, done_at
+  ), ins AS (
+    INSERT INTO public.job (queue, dedupe_key, payload, run_at, attempts, max_attempts, last_error, locked_until, done_at)
+    SELECT queue, dedupe_key, payload, run_at, attempts, max_attempts, last_error, locked_until, done_at FROM moved
+    ON CONFLICT (dedupe_key) DO NOTHING
+    RETURNING 1
   )
+  SELECT (SELECT count(*) FROM moved), (SELECT count(*) FROM ins) INTO n_moved, n_kept;
+  IF n_moved > n_kept THEN
+    RAISE NOTICE 'catalog.job: % row(s) dropped, public.job already holds their dedupe key', n_moved - n_kept;
+  END IF;
+
+  WITH moved AS (DELETE FROM catalog.periodic_lease RETURNING name, holder, until)
+  INSERT INTO public.periodic_lease (name, holder, until) SELECT name, holder, until FROM moved ON CONFLICT (name) DO NOTHING;
+
+  WITH moved AS (DELETE FROM catalog.audit_log RETURNING id, actor, action, target, details, created_at)
   INSERT INTO public.audit_log (id, actor, action, target, details, created_at)
   SELECT id, actor, action, target, details, created_at FROM moved ON CONFLICT (id) DO NOTHING;
 
-  WITH moved AS (
-    DELETE FROM catalog.outbox WHERE published_at IS NULL
-    RETURNING id, aggregate, key, type, payload, traceparent, created_at, parked_at, parked_reason, seq
-  )
-  INSERT INTO public.outbox (id, aggregate, key, type, payload, traceparent, created_at, parked_at, parked_reason)
-  SELECT id, aggregate, key, type, payload, traceparent, created_at, parked_at, parked_reason FROM moved ORDER BY seq
-  ON CONFLICT (id) DO NOTHING;
+  WITH moved AS (DELETE FROM catalog.inbox RETURNING consumer, event_id, received_at)
+  INSERT INTO public.inbox (consumer, event_id, received_at) SELECT consumer, event_id, received_at FROM moved
+  ON CONFLICT (consumer, event_id) DO NOTHING;
 END $$;
 -- +goose StatementEnd

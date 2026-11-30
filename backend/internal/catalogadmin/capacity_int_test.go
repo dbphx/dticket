@@ -363,6 +363,10 @@ func (f *flakyControl) ApplyEventState(ctx context.Context, in *commercev1.Apply
 	return f.next.ApplyEventState(ctx, in, o...)
 }
 
+func (f *flakyControl) GetAppliedVersions(ctx context.Context, in *commercev1.GetAppliedVersionsRequest, o ...grpc.CallOption) (*commercev1.GetAppliedVersionsResponse, error) {
+	return f.next.GetAppliedVersions(ctx, in, o...)
+}
+
 // draftGA creates a draft event, a show and a GA ticket type (capacity) through the admin API.
 func (e *env) draftGA(t *testing.T, slug string, capacity int) (eventID, ttID string, created resp) {
 	t.Helper()

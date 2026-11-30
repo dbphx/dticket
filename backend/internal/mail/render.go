@@ -118,5 +118,14 @@ var provinces = map[string]string{
 	"68": "Lâm Đồng", "22": "Quảng Ninh",
 }
 
+// ProvinceCodes lists the province codes ProvinceName knows (migration 00027 carries the same names in SQL).
+func ProvinceCodes() []string {
+	out := make([]string, 0, len(provinces))
+	for c := range provinces {
+		out = append(out, c)
+	}
+	return out
+}
+
 // ProvinceName is the name of a province code, "" when unknown.
 func ProvinceName(code string) string { return provinces[code] }

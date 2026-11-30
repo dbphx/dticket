@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	eventsv1 "github.com/dticket/backend/gen/dticket/events/v1"
 	"github.com/dticket/backend/internal/catalog"
 	"github.com/dticket/backend/internal/inventory"
+	"github.com/dticket/backend/internal/mail"
 	"github.com/dticket/backend/internal/platform"
 	"github.com/dticket/backend/internal/platform/kafkax"
 	"github.com/dticket/backend/internal/testkit"
@@ -381,4 +383,154 @@ func TestGrantCatalogToCommerceRollback(t *testing.T) {
 	require.NoError(t, lock(), "the rollback grant: FOR SHARE on catalog.event / catalog.show")
 	var names int
 	require.NoError(t, svc.QueryRow(ctx, `SELECT count(*) FROM catalog.ticket_type`).Scan(&names), "the definitions' names (readShow)")
+}
+
+// The rollback after Task 12 (docs/system/operations.md): -down-service=commerce, -down-service=catalog, then
+// the legacy Down of 00027 / 00026. Nothing is lost: the moved tables are back in public with their rows, and
+// every row of the two schemas' shared tables (the ones moved by their 00002 and those written after the split,
+// published outbox history included, seq and published_at kept) is back in the legacy table.
+func TestDownRestoresRows(t *testing.T) {
+	ctx := context.Background()
+	u := freshDB(t, "split_down")
+	upBeforeSplit(t, u)
+	legacy := connPath(t, u, "public")
+	_, err := legacy.Exec(ctx, splitFixture)
+	require.NoError(t, err)
+	shared := []string{"public.outbox", "public.job", "public.audit_log", "public.periodic_lease", "public.inbox"}
+	before := map[string]int{}
+	for _, tb := range catalogMoved {
+		before[beforeName("catalog", tb)] = countOf(t, legacy, beforeName("catalog", tb))
+	}
+	for _, tb := range commerceMoved {
+		before[beforeName("commerce", tb)] = countOf(t, legacy, beforeName("commerce", tb))
+	}
+	for _, tb := range shared {
+		before[tb] = countOf(t, legacy, tb)
+	}
+
+	require.NoError(t, migrations.UpAll(ctx, u))
+	owner := connPath(t, u, "public")
+	// written after the split: a published commerce event, a finished commerce job, a catalog audit row, a
+	// commerce inbox row
+	var newSeq int64
+	require.NoError(t, owner.QueryRow(ctx, `INSERT INTO commerce.outbox (id, aggregate, key, type, payload, published_at, topic)
+	  VALUES ('00000000-0000-7000-8000-0000000000a1', 'order', 'o-new', 'order.paid', '{}', now(), 'dticket.commerce.order.v1')
+	  RETURNING seq`).Scan(&newSeq))
+	_, err = owner.Exec(ctx, `INSERT INTO commerce.job (queue, dedupe_key, payload, run_at, done_at) VALUES ('hold.expire', 'hold:new', '{}', now(), now());
+	  INSERT INTO catalog.audit_log (id, actor, action, target, details) VALUES (gen_random_uuid(), gen_random_uuid(), 'CATALOG_EVENT_UPDATE', 'x', '{}');
+	  INSERT INTO commerce.inbox (consumer, event_id) VALUES ('commerce.customer-projection', gen_random_uuid())`)
+	require.NoError(t, err)
+
+	require.NoError(t, migrations.DownService(ctx, u, "commerce"))
+	require.NoError(t, migrations.DownService(ctx, u, "catalog"))
+	db, err := sql.Open("pgx", u)
+	require.NoError(t, err)
+	defer db.Close()
+	p, err := goose.NewProvider(goose.DialectPostgres, db, migrations.FS)
+	require.NoError(t, err)
+	_, err = p.DownTo(ctx, 25)
+	require.NoError(t, err)
+
+	after := connPath(t, u, "public")
+	added := map[string]int{"public.outbox": 1, "public.job": 1, "public.audit_log": 1, "public.inbox": 1}
+	for name, n := range before {
+		require.Equal(t, n+added[name], countOf(t, after, name), name)
+	}
+	var seq int64
+	var published bool
+	require.NoError(t, after.QueryRow(ctx, `SELECT seq, published_at IS NOT NULL FROM public.outbox WHERE id = '00000000-0000-7000-8000-0000000000a1'`).
+		Scan(&seq, &published))
+	require.Equal(t, []any{newSeq, true}, []any{seq, published}, "the published history comes back as it was")
+	var next int64
+	require.NoError(t, after.QueryRow(ctx, `SELECT nextval('public.outbox_seq')`).Scan(&next))
+	require.Greater(t, next, newSeq, "a legacy writer continues above the restored seqs")
+	require.Zero(t, countOf(t, after, `public.job WHERE done_at IS NULL AND queue NOT IN ('media.process', 'hold.expire')`))
+	require.Equal(t, invariantsOf(t, legacy), invariantsOf(t, after))
+}
+
+// Pending legacy jobs of the services that no longer run in the monolith are handed over by 00026 (fix round 1,
+// I6): tickets.issue gets ticketing's snapshot (the order.paid snapshot, built from the order) and order_state,
+// its job moves to ticketing.job; email.send moves to notification.job. A pending job of a queue nobody runs
+// any more stops the migration with its name.
+func TestLegacyJobsHandedOver(t *testing.T) {
+	ctx := context.Background()
+	u := freshDB(t, "split_jobs")
+	upBeforeSplit(t, u)
+	legacy := connPath(t, u, "public")
+	_, err := legacy.Exec(ctx, splitFixture+`
+	  INSERT INTO job (queue, dedupe_key, payload, run_at) VALUES
+	    ('tickets.issue', 'tickets.issue:00000000-0000-4000-8000-000000000022', '{"orderId":"00000000-0000-4000-8000-000000000022"}', now()),
+	    ('email.send', 'email.send:legacy', '{"messageId":"00000000-0000-4000-8000-0000000000e1"}', now());
+	  UPDATE orders SET paid_at = now(), buyer_email = 'mua@b.vn' WHERE id = '00000000-0000-4000-8000-000000000022'`)
+	require.NoError(t, err)
+	require.NoError(t, migrations.UpAll(ctx, u))
+
+	owner := connPath(t, u, "public")
+	var raw []byte
+	require.NoError(t, owner.QueryRow(ctx, `SELECT payload FROM ticketing.order_snapshot WHERE order_id = '00000000-0000-4000-8000-000000000022'`).Scan(&raw))
+	var snap eventsv1.OrderSnapshot
+	require.NoError(t, protojson.Unmarshal(raw, &snap), string(raw))
+	require.Equal(t, "DT261130SP0002", snap.GetOrderCode())
+	require.Equal(t, "Split", snap.GetEventTitle())
+	require.Equal(t, "Đêm 1", snap.GetShowName())
+	require.Equal(t, "TP. Hồ Chí Minh", snap.GetVenueAddress())
+	require.Equal(t, "mua@b.vn", snap.GetBuyerEmail())
+	require.Equal(t, int64(100), snap.GetTotal())
+	require.Len(t, snap.GetItems(), 1)
+	require.Equal(t, "GA", snap.GetItems()[0].GetTicketTypeName())
+	for q, want := range map[string]int{
+		`SELECT count(*) FROM ticketing.order_state WHERE order_id = '00000000-0000-4000-8000-000000000022' AND status = 'PAID'`:         1,
+		`SELECT count(*) FROM ticketing.job WHERE dedupe_key = 'tickets.issue:00000000-0000-4000-8000-000000000022' AND done_at IS NULL`: 1,
+		`SELECT count(*) FROM notification.job WHERE dedupe_key = 'email.send:legacy' AND done_at IS NULL`:                               1,
+		`SELECT count(*) FROM public.job WHERE done_at IS NULL`:                                                                          0,
+	} {
+		var n int
+		require.NoError(t, owner.QueryRow(ctx, q).Scan(&n), q)
+		require.Equal(t, want, n, q)
+	}
+
+	// a queue nobody owns any more: refused, named
+	u2 := freshDB(t, "split_stray")
+	upBeforeSplit(t, u2)
+	_, err = connPath(t, u2, "public").Exec(ctx, `INSERT INTO job (queue, dedupe_key, payload, run_at) VALUES ('mystery.queue', 'm:1', '{}', now())`)
+	require.NoError(t, err)
+	err = migrations.UpAll(ctx, u2)
+	require.ErrorContains(t, err, "mystery.queue")
+}
+
+// 00027 fills sale_show.venue_address with the province name of the show's venue, the same names as
+// mail.ProvinceName (what catalog's snapshot carries from now on).
+func TestSaleShowVenueAddressBackfill(t *testing.T) {
+	ctx := context.Background()
+	owner := connPath(t, testkit.StartPG(t), "public")
+	_, err := owner.Exec(ctx, `INSERT INTO catalog.category (id, name) VALUES ('00000000-0000-4000-8000-000000000001', 'c');
+	  INSERT INTO catalog.event (id, slug, title, category_id, organizer_name) VALUES
+	    ('00000000-0000-4000-8000-000000000006', 'addr-ev', 'Địa chỉ', '00000000-0000-4000-8000-000000000001', 'org');
+	  INSERT INTO commerce.sale_event (id, version) VALUES ('00000000-0000-4000-8000-000000000006', 1)`)
+	require.NoError(t, err)
+	codes := append(mail.ProvinceCodes(), "00")
+	for _, code := range codes {
+		var venue, show string
+		require.NoError(t, owner.QueryRow(ctx, `INSERT INTO catalog.venue (name, province_code) VALUES ('v', $1) RETURNING id::text`, code).Scan(&venue))
+		require.NoError(t, owner.QueryRow(ctx, `INSERT INTO catalog.show (event_id, venue_id, starts_at, ends_at) VALUES
+		  ('00000000-0000-4000-8000-000000000006', $1, now() + interval '1 day', now() + interval '2 days') RETURNING id::text`, venue).Scan(&show))
+		_, err = owner.Exec(ctx, `INSERT INTO commerce.sale_show (id, event_id) VALUES ($1, '00000000-0000-4000-8000-000000000006')`, show)
+		require.NoError(t, err)
+	}
+	b, err := migrations.FS.ReadFile("00027_sale_show_venue_address.sql")
+	require.NoError(t, err)
+	up, _, _ := strings.Cut(string(b), "-- +goose Down")
+	_, err = owner.Exec(ctx, up)
+	require.NoError(t, err)
+	rows, err := owner.Query(ctx, `SELECT v.province_code, coalesce(ss.venue_address, '') FROM commerce.sale_show ss
+	  JOIN catalog.show s ON s.id = ss.id JOIN catalog.venue v ON v.id = s.venue_id`)
+	require.NoError(t, err)
+	got := map[string]string{}
+	var c, a string
+	_, err = pgx.ForEachRow(rows, []any{&c, &a}, func() error { got[c] = a; return nil })
+	require.NoError(t, err)
+	require.Len(t, got, len(codes))
+	for _, code := range codes {
+		require.Equal(t, mail.ProvinceName(code), got[code], code)
+	}
 }
