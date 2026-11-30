@@ -288,7 +288,8 @@ func insertBuckets(ctx context.Context, t pgx.Tx, id string, capacity int64, n i
 }
 
 // DeleteTicketType deletes the inventory row of a ticket type nothing was ever held or sold from, with its
-// buckets (locked ↑ bucket_no before the check). Seats or orders that still refer to it: 409
+// buckets (locked ↑ bucket_no before the check), only while the event (commerce's locked sale_event) is a
+// draft or published, not yet on sale (409 TICKET_TYPE_IN_USE otherwise). Seats or orders that still refer to it: 409
 // TICKET_TYPE_IN_USE. Commerce has no row for it: nothing to do (deleted = false), so the admin's repeat after
 // a failure on catalog's side succeeds.
 func (s *Service) DeleteTicketType(ctx context.Context, id string) (deleted bool, err error) {
@@ -296,9 +297,14 @@ func (s *Service) DeleteTicketType(ctx context.Context, id string) (deleted bool
 		return false, errTTNotFound
 	}
 	err = s.tx(ctx, func(tx pgx.Tx) error {
-		_, ok, err := lockTicketType(ctx, tx, id)
+		evStatus, ok, err := lockTicketType(ctx, tx, id)
 		if err != nil || !ok {
 			return err
+		}
+		// command-first: commerce checks the precondition under its own lock (catalog's check ran before)
+		if evStatus != "DRAFT" && evStatus != "PUBLISHED" {
+			return fail(http.StatusConflict, "TICKET_TYPE_IN_USE", "Pause the ticket type instead: the sale has opened.",
+				map[string]any{"eventStatus": evStatus})
 		}
 		var inUse bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM ticket_type WHERE id = $1 AND held_count + sold_count > 0)

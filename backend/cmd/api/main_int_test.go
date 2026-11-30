@@ -149,6 +149,12 @@ func TestRunGuardRedisDown(t *testing.T) {
 		if err := tx.QueryRow(ctx, `SELECT event_id::text FROM show WHERE id = $1`, showID).Scan(&eventID); err != nil {
 			return err
 		}
+		// the definition catalog's admin API would have written (catalog_ticket_type_def, Task 11)
+		if _, err := tx.Exec(ctx, `INSERT INTO catalog_ticket_type_def (id, show_id, seq_no, code, name, price, mode, initial_capacity,
+            sale_starts_at, sale_ends_at) SELECT id, show_id, seq_no, code, name, price, mode, capacity, sale_starts_at, sale_ends_at
+            FROM ticket_type WHERE id = $1`, ttID); err != nil {
+			return err
+		}
 		st, err := catalog.BuildEventState(ctx, tx, eventID)
 		if err != nil {
 			return err

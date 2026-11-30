@@ -581,7 +581,19 @@ func TestApplyTicketTypeDefinitions(t *testing.T) {
 	require.True(t, r.AlreadyApplied)
 	require.Equal(t, "PAUSED", e.scalar(`SELECT status FROM ticket_type WHERE id = $1`, a))
 
+	// fix round 1: a row the snapshot no longer carries (the definition is gone, e.g. a row recreated between
+	// commerce's delete and catalog's) is HIDDEN when nothing was held or sold from it, so it cannot be held
+	// by its id; one with tickets is left as it is
+	e.exec(`UPDATE ticket_type SET held_count = 0 WHERE id = $1`, a)
+	e.exec(`UPDATE ticket_type_bucket SET held_count = 1 WHERE ticket_type_id = $1 AND bucket_no = 0`, b)
+	e.exec(`DELETE FROM catalog_ticket_type_def WHERE id IN ($1, $2)`, a, b)
+	_, err = ApplyEventState(bg, e.pool, snapshot())
+	require.NoError(t, err)
+	require.Equal(t, "HIDDEN", e.scalar(`SELECT status FROM ticket_type WHERE id = $1`, a), "orphan, never sold: hidden")
+	require.Equal(t, "ACTIVE", e.scalar(`SELECT status FROM ticket_type WHERE id = $1`, b), "tickets held from it: untouched")
+
 	// a malformed ticket type is refused before anything is written (the consumer blocks on it)
+	def(uuid.NewString(), shows[0], "C", "Khu C", 1, nil, 1, 1)
 	bad := snapshot()
 	ttsOf(bad)[0].InitialCapacity = nil
 	require.True(t, badTicketTypes(bad))

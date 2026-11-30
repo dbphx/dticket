@@ -11,9 +11,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+
+	commercev1 "github.com/dticket/backend/gen/dticket/commerce/v1"
+	"github.com/dticket/backend/internal/orders/saleproj"
+	"github.com/dticket/backend/internal/platform/grpcx"
 
 	"github.com/dticket/backend/internal/catalog"
 	"github.com/dticket/backend/internal/inventory"
@@ -202,7 +208,9 @@ func TestBucketedCountersInViews(t *testing.T) {
 	}
 	require.EqualValues(t, 6, sold)
 	// delete refused: held / sold live in the buckets; event is ON_SALE so also refused by status, use DRAFT
-	e.exec(`UPDATE event SET status = 'DRAFT' WHERE id = $1`, evID)
+	// (commerce checks the status itself, under its lock: the change reaches it as a snapshot)
+	e.exec(`UPDATE event SET status = 'DRAFT', state_version = state_version + 1 WHERE id = $1`, evID)
+	e.project(t, evID)
 	r = e.api("DELETE", "/v1/admin/ticket-types/"+tt, nil)
 	require.Equal(t, 409, r.code, r.raw)
 	require.Equal(t, "TICKET_TYPE_IN_USE", r.errCode())
@@ -340,4 +348,84 @@ func TestPauseAnsweredRefusesBucketedHold(t *testing.T) {
 
 	require.Equal(t, 200, e.api("PATCH", "/v1/admin/ticket-types/"+tt, map[string]any{"status": "ACTIVE"}).code)
 	require.NoError(t, hold(), "resumed")
+}
+
+// flakyControl is SaleControlService that fails while down (the push answers "pending").
+type flakyControl struct {
+	next commercev1.SaleControlServiceClient
+	down atomic.Bool
+}
+
+func (f *flakyControl) ApplyEventState(ctx context.Context, in *commercev1.ApplyEventStateRequest, o ...grpc.CallOption) (*commercev1.ApplyEventStateResponse, error) {
+	if f.down.Load() {
+		return nil, grpcx.Error("SERVICE_UNAVAILABLE", nil, 0)
+	}
+	return f.next.ApplyEventState(ctx, in, o...)
+}
+
+// draftGA creates a draft event, a show and a GA ticket type (capacity) through the admin API.
+func (e *env) draftGA(t *testing.T, slug string, capacity int) (eventID, ttID string, created resp) {
+	t.Helper()
+	now := time.Now()
+	r := e.api("POST", "/v1/admin/events", map[string]any{"slug": slug, "title": "Sự kiện " + slug, "categoryId": e.categoryID,
+		"organizerName": "BTC", "saleOpensAt": iso(now.Add(time.Hour))})
+	require.Equal(t, 201, r.code, r.raw)
+	eventID = r.body["id"].(string)
+	r = e.api("POST", "/v1/admin/events/"+eventID+"/shows", map[string]any{"venueId": e.venueID,
+		"startsAt": iso(now.Add(72 * time.Hour)), "endsAt": iso(now.Add(75 * time.Hour))})
+	require.Equal(t, 201, r.code, r.raw)
+	created = e.api("POST", "/v1/admin/shows/"+r.body["id"].(string)+"/ticket-types", map[string]any{"code": "GA", "name": "Vé thường",
+		"price": 100_000, "capacity": capacity, "saleStartsAt": iso(now), "saleEndsAt": iso(now.Add(70 * time.Hour))})
+	require.Equal(t, 201, created.code, created.raw)
+	return eventID, created.body["id"].(string), created
+}
+
+// Task 11 fix round 1: the definition tracks the capacity and buckets commerce applied, so an inventory row
+// commerce recreates from a later snapshot (it lost the row: a delete whose catalog side then failed) starts
+// with them, not with the creation values.
+func TestCapacitySurvivesRecreate(t *testing.T) {
+	e := startEnv(t)
+	_, tt, _ := e.draftGA(t, "tao-lai", 100)
+	r := e.api("PATCH", "/v1/admin/ticket-types/"+tt, map[string]any{"capacity": 500, "inventoryBuckets": 2})
+	require.Equal(t, 200, r.code, r.raw)
+	require.EqualValues(t, 500, e.scalar(`SELECT initial_capacity FROM catalog_ticket_type_def WHERE id = $1`, tt))
+	require.EqualValues(t, 2, e.scalar(`SELECT inventory_buckets FROM catalog_ticket_type_def WHERE id = $1`, tt))
+	// commerce loses the row (as DeleteTicketType does), catalog keeps the definition
+	e.exec(`DELETE FROM ticket_type_bucket WHERE ticket_type_id = $1`, tt)
+	e.exec(`DELETE FROM ticket_type WHERE id = $1`, tt)
+	r = e.api("PATCH", "/v1/admin/ticket-types/"+tt, map[string]any{"name": "Vé thường mới"}) // any write: the push
+	require.Equal(t, 200, r.code, r.raw)
+	require.EqualValues(t, 500, e.scalar(`SELECT capacity FROM ticket_type WHERE id = $1`, tt), "recreated with the applied capacity")
+	require.EqualValues(t, 2, e.scalar(`SELECT inventory_buckets FROM ticket_type WHERE id = $1`, tt))
+	require.EqualValues(t, 500, e.scalar(`SELECT sum(capacity) FROM ticket_type_bucket WHERE ticket_type_id = $1`, tt))
+	require.EqualValues(t, 500, r.body["capacity"])
+}
+
+// A capacity PATCH of a type whose create's push answered "pending" (commerce has no inventory row yet) pushes
+// the snapshot itself and then applies the capacity, instead of 404 TICKET_TYPE_NOT_FOUND.
+func TestCapacityAfterPendingCreate(t *testing.T) {
+	e := startEnv(t)
+	ctl := &flakyControl{next: saleproj.LocalSaleControl(e.pool)}
+	r := chi.NewRouter()
+	newAdmin(t, e.pool, NewRepo(e.pool)).WithSaleControl(ctl).Mount(r)
+	e.h = r
+	now := time.Now()
+	ev := e.api("POST", "/v1/admin/events", map[string]any{"slug": "cho-day", "title": "Sự kiện chờ", "categoryId": e.categoryID,
+		"organizerName": "BTC", "saleOpensAt": iso(now.Add(time.Hour))})
+	require.Equal(t, 201, ev.code, ev.raw)
+	sh := e.api("POST", "/v1/admin/events/"+ev.body["id"].(string)+"/shows", map[string]any{"venueId": e.venueID,
+		"startsAt": iso(now.Add(72 * time.Hour)), "endsAt": iso(now.Add(75 * time.Hour))})
+	require.Equal(t, 201, sh.code, sh.raw)
+	ctl.down.Store(true)
+	c := e.api("POST", "/v1/admin/shows/"+sh.body["id"].(string)+"/ticket-types", map[string]any{"code": "GA", "name": "Vé thường",
+		"price": 100_000, "capacity": 100, "saleStartsAt": iso(now), "saleEndsAt": iso(now.Add(70 * time.Hour))})
+	require.Equal(t, 201, c.code, c.raw)
+	require.Equal(t, "pending", c.body["details"].(map[string]any)["propagation"])
+	tt := c.body["id"].(string)
+	require.EqualValues(t, 0, e.scalar(`SELECT count(*) FROM ticket_type WHERE id = $1`, tt), "commerce has no row yet")
+	ctl.down.Store(false)
+	p := e.api("PATCH", "/v1/admin/ticket-types/"+tt, map[string]any{"capacity": 250})
+	require.Equal(t, 200, p.code, p.raw)
+	require.EqualValues(t, 250, e.scalar(`SELECT capacity FROM ticket_type WHERE id = $1`, tt))
+	require.EqualValues(t, 250, p.body["capacity"])
 }

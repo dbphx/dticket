@@ -1151,11 +1151,29 @@ func (m *Module) patchTT(ctx context.Context, r *http.Request, staff string, b *
 			req.InventoryBuckets = &n
 			inventory["inventoryBuckets"] = n
 		}
-		if err := m.invWrite(ctx, staff, func(ctx context.Context, actor *commonv1.Actor) error {
-			req.Actor = actor
-			_, err := m.inv.SetCapacity(ctx, req)
-			return err
-		}); err != nil {
+		setCapacity := func() error {
+			return m.invWrite(ctx, staff, func(ctx context.Context, actor *commonv1.Actor) error {
+				req.Actor = actor
+				_, err := m.inv.SetCapacity(ctx, req)
+				return err
+			})
+		}
+		err = setCapacity()
+		var ae *apiErr
+		if errors.As(err, &ae) && ae.code == "TICKET_TYPE_NOT_FOUND" && m.control != nil {
+			// catalog has the type, commerce not yet (its create's push answered "pending"): push the event's
+			// committed snapshot now (commerce creates the inventory row on first sight), then once more
+			_, eventID, _, _, serr := m.repo.ttState(ctx, id)
+			if serr != nil {
+				return 0, nil, serr
+			}
+			if perr := m.pushOne(context.WithoutCancel(ctx), eventID); perr != nil {
+				m.log.Warn("catalog admin: snapshot push before SetCapacity failed", "eventId", eventID, "err", perr.Error())
+				return 0, nil, errInventoryUnavailable
+			}
+			err = setCapacity()
+		}
+		if err != nil {
 			return 0, nil, err
 		}
 	}
@@ -1188,6 +1206,10 @@ func (m *Module) patchTT(ctx context.Context, r *http.Request, staff string, b *
 		add("saleEndsAt", "sale_ends_at", f.saleEndsAt)
 		add("status", "status", f.status)
 		add("zoneCode", "zone_code", f.zone)
+		// the capacity / buckets commerce applied (SetCapacity above): what an inventory row recreated from the
+		// snapshot starts with (initial_capacity, inventory_buckets), so a recreate is faithful
+		add("capacity", "initial_capacity", f.capacity)
+		add("inventoryBuckets", "inventory_buckets", f.buckets)
 		if len(sets) > 0 {
 			if _, err := t.Exec(ctx, `UPDATE catalog_ticket_type_def SET `+strings.Join(sets, ", ")+`, updated_at = now() WHERE id = $1`, args...); err != nil {
 				if isUniqueOn(err, "catalog_ticket_type_def_show_zone_uq") {

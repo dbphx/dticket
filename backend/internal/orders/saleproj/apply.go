@@ -130,6 +130,42 @@ func badTicketTypes(st *eventsv1.EventState) bool {
 	return false
 }
 
+// hideAbsent sets HIDDEN on the inventory rows of the snapshot's shows that the snapshot no longer carries
+// (catalog deleted the definition, or a snapshot built between commerce's DeleteTicketType and catalog's
+// delete recreated the row) and that nothing was ever held or sold from: such an orphan must not be held by
+// its id. A row with tickets is left as it is (catalog never deletes the definition of one). ↑ id.
+func hideAbsent(ctx context.Context, tx pgx.Tx, st *eventsv1.EventState, all []showTicketType) error {
+	shows := make([]string, 0, len(st.GetShows()))
+	for _, sh := range st.GetShows() {
+		shows = append(shows, sh.GetShowId())
+	}
+	keep := make([]string, 0, len(all))
+	for _, x := range all {
+		keep = append(keep, x.tt.GetTicketTypeId())
+	}
+	if len(shows) == 0 {
+		return nil
+	}
+	rows, err := tx.Query(ctx, `SELECT id::text FROM ticket_type WHERE show_id = ANY($1::uuid[]) AND NOT (id = ANY($2::uuid[]))
+        AND status <> 'HIDDEN' ORDER BY id`, shows, keep)
+	if err != nil {
+		return err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if _, err := tx.Exec(ctx, `UPDATE ticket_type t SET status = 'HIDDEN', updated_at = now()
+            WHERE t.id = $1 AND t.held_count = 0 AND t.sold_count = 0
+              AND NOT EXISTS (SELECT 1 FROM ticket_type_bucket b WHERE b.ticket_type_id = t.id AND b.held_count + b.sold_count > 0)`,
+			id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 type showTicketType struct {
 	showID string
 	tt     *eventsv1.TicketTypeState
@@ -140,7 +176,8 @@ type showTicketType struct {
 // seen gets its inventory row: capacity initial_capacity, inventory_buckets (and its bucket rows, the capacity
 // split evenly, the remainder to the lowest bucket_no). For a known one only the definition columns change:
 // the capacity, the buckets and the counters are commerce's (InventoryAdminService). A ticket type missing
-// from the snapshot is left alone: catalog deletes a definition only after DeleteTicketType removed the row.
+// from the snapshot with nothing held or sold becomes HIDDEN (hideAbsent): catalog deletes a definition only
+// after DeleteTicketType removed the row, so such a row is an orphan.
 //
 // A zone moves between two ticket types of a show in one snapshot (ticket_type_show_zone_uq): every zone that
 // changes is cleared first, then the rows are written.
@@ -152,6 +189,9 @@ func applyTicketTypes(ctx context.Context, tx pgx.Tx, st *eventsv1.EventState) e
 		}
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].tt.GetTicketTypeId() < all[j].tt.GetTicketTypeId() })
+	if err := hideAbsent(ctx, tx, st, all); err != nil {
+		return err
+	}
 	for _, x := range all {
 		if _, err := tx.Exec(ctx, `UPDATE ticket_type SET zone_code = NULL, updated_at = now()
             WHERE id = $1 AND zone_code IS NOT NULL AND zone_code IS DISTINCT FROM $2`, x.tt.GetTicketTypeId(), x.tt.ZoneCode); err != nil {

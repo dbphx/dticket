@@ -404,3 +404,31 @@ func TestInventoryAdminCallerMTLS(t *testing.T) {
 		require.Equal(t, codes.PermissionDenied, rep, "GetEventSales ← %s", name)
 	}
 }
+
+// Fix round 1: DeleteTicketType checks the sale has not opened under commerce's own lock (command-first:
+// catalog's check ran outside a transaction): on an ON_SALE event it is 409 TICKET_TYPE_IN_USE and the
+// inventory row stays; on a draft it deletes, and a repeat is a no-op success.
+func TestDeleteTicketTypeOnlyBeforeSale(t *testing.T) {
+	e := start(t)
+	del := func(tt string) (*commercev1.DeleteTicketTypeResponse, error) {
+		ctx, cancel := ctx6()
+		defer cancel()
+		return e.inv.DeleteTicketType(ctx, &commercev1.DeleteTicketTypeRequest{TicketTypeId: tt})
+	}
+	_, _, onSale := e.seed(t, "ON_SALE", 10, 1)
+	_, err := del(onSale)
+	code, reason, details, _ := render(err)
+	require.Equal(t, 409, code)
+	require.Equal(t, "TICKET_TYPE_IN_USE", reason)
+	require.Equal(t, "ON_SALE", details["eventStatus"])
+	require.EqualValues(t, 1, e.scalar(t, `SELECT count(*) FROM ticket_type WHERE id = $1`, onSale), "the row stays")
+
+	_, _, draft := e.seed(t, "DRAFT", 10, 2)
+	r, err := del(draft)
+	require.NoError(t, err)
+	require.True(t, r.GetDeleted())
+	require.EqualValues(t, 0, e.scalar(t, `SELECT count(*) FROM ticket_type_bucket WHERE ticket_type_id = $1`, draft))
+	r, err = del(draft)
+	require.NoError(t, err)
+	require.False(t, r.GetDeleted(), "repeat: nothing to do")
+}
