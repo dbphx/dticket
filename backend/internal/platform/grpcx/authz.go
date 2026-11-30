@@ -8,6 +8,7 @@ import "strings"
 // services are always allowed. Services pass it as ServerOptions.Authz.
 var Allowlist = map[string][]string{
 	"/dticket.commerce.v1.SaleControlService/*":    {"catalog"},
+	"/dticket.commerce.v1.SaleStateService/*":      {"catalog"},
 	"/dticket.commerce.v1.InventoryAdminService/*": {"catalog"},
 	"/dticket.commerce.v1.ReportService/*":         {"catalog"},
 	"/dticket.commerce.v1.OrderQueryService/*":     {"notification"},

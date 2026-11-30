@@ -23,6 +23,7 @@ const outboxImport = "github.com/dticket/backend/internal/outbox"
 // is "<expr>"). A new call site fails the test until it is added here, after checking that it follows the
 // aggregate's row lock (TestOutboxAddAfterLock checks that mechanically).
 var golden = []string{
+	"catalog/state.go:addState catalog.event.state",      // EmitEventState's UPDATE of the event row / the backfill's FOR SHARE
 	"catalogadmin/repo.go:outbox <typ>",                  // the catalog helper: its callers hold lockEvent
 	"identity/state.go:addState identity.customer.state", // EmitState's UPDATE of the row / the backfill's FOR SHARE
 	"inventory/hold.go:createHold inventory.hold.created",
@@ -70,6 +71,9 @@ var (
 	// customerId keys: the customer row, locked by EmitState's UPDATE (the write's own UPDATE before it holds
 	// it already) or by the backfill's SELECT … FOR SHARE of its batch
 	customerLock = lock{insert: regexp.MustCompile(`(?s)\bUPDATE customer SET state_version\b|\bFROM customer\b.*\bFOR SHARE\b`)}
+	// catalog.event.state (key eventId) in package catalog: EmitEventState's UPDATE of the event row (its
+	// callers hold lockEvent already) or the backfill's SELECT … FOR SHARE of its batch
+	eventStateLock = lock{insert: regexp.MustCompile(`(?s)\bUPDATE event SET state_version\b|\bFROM event\b.*\bFOR SHARE\b`)}
 )
 
 // lockFor is the lock an outbox row needs: by its aggregate (the key's kind: order / payment rows are keyed
@@ -82,6 +86,8 @@ func lockFor(dir, aggregate, typ string) (lock, bool) {
 			return orderCreate, true
 		}
 		return orderLock, true
+	case dir == "catalog" && aggregate == "event":
+		return eventStateLock, true
 	case aggregate == "event" || aggregate == "show" || dir == "catalogadmin":
 		return eventLock, true
 	case aggregate == "tickets": // tickets.issued, key orderId, in the ticketing schema

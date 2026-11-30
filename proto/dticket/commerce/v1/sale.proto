@@ -1,0 +1,93 @@
+syntax = "proto3";
+
+package dticket.commerce.v1;
+
+import "dticket/common/v1/common.proto";
+import "dticket/events/v1/catalog.proto";
+
+option go_package = "github.com/dticket/backend/gen/dticket/commerce/v1;commercev1";
+
+// SaleControlService applies catalog's event state to commerce's sale projection (commerce.sale_event,
+// commerce.sale_show): the same apply as the Kafka consumer group commerce.catalog-projection. Caller:
+// catalog. Deadline 6 s (lock_timeout 5 s on the projection rows), never retried automatically (the
+// Kafka record is the backstop).
+service SaleControlService {
+  // ApplyEventState stores the state when its version is above the projection's (else already_applied).
+  // It updates descriptive columns only: the sale state (stopped, cancelled) is SaleStateService's.
+  rpc ApplyEventState(ApplyEventStateRequest) returns (ApplyEventStateResponse);
+}
+
+message ApplyEventStateRequest {
+  dticket.events.v1.EventState state = 1;
+}
+
+message ApplyEventStateResponse {
+  int64 applied_version = 1;
+  bool already_applied = 2;
+}
+
+// SaleStateService owns the sale state of an event: stopped, cancelled, and a show's CANCELLED (plan
+// services-split "Controller rulings": commerce owns sale state). Catalog calls it before it changes its
+// own rows; commerce applies the command under the lock order (sale_event, then sale_show ↑ id, FOR UPDATE,
+// lock_timeout 5 s: it waits for holds in flight), commits, then answers. Repeating a command is a no-op
+// success (changed = false), so catalog can retry after a failure between the two transactions. Errors:
+// ADMIN_BUSY_RETRY (buyers hold the rows), INVALID_STATE_TRANSITION (stop / resume of a cancelled event),
+// VALIDATION_FAILED (an id is not a uuid). Caller: catalog. Deadline 6 s, never retried automatically.
+service SaleStateService {
+  // StopSale stops new holds of the event.
+  rpc StopSale(StopSaleRequest) returns (StopSaleResponse);
+  // ResumeSale lifts a stop.
+  rpc ResumeSale(ResumeSaleRequest) returns (ResumeSaleResponse);
+  // CancelEvent cancels the event (final) and queues orders.cancel_show for each of its shows.
+  rpc CancelEvent(CancelEventRequest) returns (CancelEventResponse);
+  // CancelShow cancels one show (final) and queues orders.cancel_show for it; with cancel_event (the event's
+  // last scheduled show) it cancels the event too.
+  rpc CancelShow(CancelShowRequest) returns (CancelShowResponse);
+}
+
+message StopSaleRequest {
+  string event_id = 1;
+  dticket.common.v1.Actor actor = 2;
+}
+
+message StopSaleResponse {
+  // changed is false when the sale was already stopped.
+  bool changed = 1;
+}
+
+message ResumeSaleRequest {
+  string event_id = 1;
+  dticket.common.v1.Actor actor = 2;
+}
+
+message ResumeSaleResponse {
+  // changed is false when the sale was not stopped.
+  bool changed = 1;
+}
+
+message CancelEventRequest {
+  string event_id = 1;
+  // show_ids are the event's shows as catalog knows them; commerce adds the shows it has.
+  repeated string show_ids = 2;
+  string reason = 3;
+  dticket.common.v1.Actor actor = 4;
+}
+
+message CancelEventResponse {
+  // changed is false when the event was already cancelled.
+  bool changed = 1;
+}
+
+message CancelShowRequest {
+  string event_id = 1;
+  string show_id = 2;
+  // cancel_event: the show is the event's last scheduled one, the event is cancelled with it.
+  bool cancel_event = 3;
+  string reason = 4;
+  dticket.common.v1.Actor actor = 5;
+}
+
+message CancelShowResponse {
+  // changed is false when the show (and, with cancel_event, the event) was already cancelled.
+  bool changed = 1;
+}

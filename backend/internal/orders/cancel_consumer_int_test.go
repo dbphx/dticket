@@ -25,6 +25,7 @@ import (
 	"github.com/dticket/backend/internal/catalog"
 	"github.com/dticket/backend/internal/catalogadmin"
 	"github.com/dticket/backend/internal/inventory"
+	"github.com/dticket/backend/internal/orders/saleproj"
 	"github.com/dticket/backend/internal/wr/adapters"
 )
 
@@ -81,7 +82,8 @@ func TestCancelConsumer(t *testing.T) {
 	e.reset(t)
 	e.seedCfg(t, cfgOpts{state: "OFF"})
 	r := chi.NewRouter()
-	catalogadmin.New(catalogadmin.NewRepo(e.pool), adapters.MockStaffAuth{}, slog.New(slog.DiscardHandler)).Mount(r)
+	catalogadmin.New(catalogadmin.NewRepo(e.pool), adapters.MockStaffAuth{}, slog.New(slog.DiscardHandler)).
+		WithSaleState(saleproj.LocalSaleState(e.pool, slog.New(slog.DiscardHandler))).Mount(r)
 	admin := http.Handler(r)
 
 	t.Run("TestCancelConsumerRefundsPaidAndReleasesPending", func(t *testing.T) {

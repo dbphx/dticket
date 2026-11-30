@@ -27,6 +27,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	commercev1 "github.com/dticket/backend/gen/dticket/commerce/v1"
+	commonv1 "github.com/dticket/backend/gen/dticket/common/v1"
 	"github.com/dticket/backend/internal/api"
 	"github.com/dticket/backend/internal/media"
 	"github.com/dticket/backend/internal/risk"
@@ -39,6 +41,8 @@ type Module struct {
 	log   *slog.Logger
 	media *media.Service // nil: the /v1/admin/media routes answer 503 MEDIA_UNAVAILABLE
 	risk  *risk.Service  // nil: no /v1/admin/risk-flags routes (risk.go)
+	// sale: commerce's SaleStateService (salestate.go); nil: stop / resume / cancel answer 503
+	sale commercev1.SaleStateServiceClient
 }
 
 var _ api.Module = (*Module)(nil)
@@ -62,6 +66,7 @@ type apiErr struct {
 	code    string
 	msg     string
 	details any
+	retry   string // Retry-After seconds ("" = none)
 }
 
 func (e *apiErr) Error() string { return e.code }
@@ -148,6 +153,9 @@ func readBody(r *http.Request) (map[string]any, *apiErr) {
 func (m *Module) render(w http.ResponseWriter, err error) {
 	var ae *apiErr
 	if errors.As(err, &ae) {
+		if ae.retry != "" {
+			w.Header().Set("Retry-After", ae.retry)
+		}
 		api.RenderError(w, ae.status, ae.code, ae.msg, ae.details)
 		return
 	}
@@ -318,8 +326,9 @@ func (m *Module) createEvent(ctx context.Context, _ *http.Request, staff string,
 			}
 		}
 		_, err := t.Exec(ctx, `INSERT INTO event (id, slug, title, title_en, summary, description_html, category_id, tags,
-         organizer_name, age_min, is_listed, sale_opens_at, hold_ttl_seconds, max_tickets_per_customer_per_show, cover_media_id)
-       VALUES ($1,$2,$3,$4,coalesce($5,''),coalesce($6,''),$7,$8,$9,$10,coalesce($11,true),$12,coalesce($13,600),coalesce($14,10),$15)`,
+         organizer_name, age_min, is_listed, sale_opens_at, hold_ttl_seconds, max_tickets_per_customer_per_show, cover_media_id,
+         state_version)
+       VALUES ($1,$2,$3,$4,coalesce($5,''),coalesce($6,''),$7,$8,$9,$10,coalesce($11,true),$12,coalesce($13,600),coalesce($14,10),$15,0)`,
 			id, f.slug, f.title, f.titleEn, f.summary, f.desc, f.category, tags, f.organizer, f.ageMin, f.isListed,
 			f.saleOpensAt, f.holdTTL, f.maxPerShow, f.cover)
 		if isUniqueOn(err, "") {
@@ -329,6 +338,9 @@ func (m *Module) createEvent(ctx context.Context, _ *http.Request, staff string,
 			return err
 		}
 		if err := audit(ctx, t, staff, "CATALOG_EVENT_CREATE", id, map[string]any{"slug": *f.slug}); err != nil {
+			return err
+		}
+		if err := emitState(ctx, t, id); err != nil { // the first snapshot: version 1
 			return err
 		}
 		out, err = m.repo.Event(ctx, t, id)
@@ -423,18 +435,49 @@ func (m *Module) patchEvent(ctx context.Context, r *http.Request, staff string, 
 				return err
 			}
 		}
+		if err := emitState(ctx, t, id); err != nil {
+			return err
+		}
 		out, err = m.repo.Event(ctx, t, id)
 		return err
 	})
 	return 200, out, err
 }
 
-// transition moves an event between lifecycle states (spec 01 §1.3) after check(t, status) passes.
+// transition moves an event between lifecycle states (spec 01 §1.3) after extra(t, id) passes. command
+// (stop / resume / cancel; nil for the others) is commerce's sale state command: it runs first, under the
+// event's saleLock and after the same status check outside the transaction, and catalog's transaction runs
+// only once it succeeded (salestate.go).
 func (m *Module) transition(ctx context.Context, r *http.Request, staff, to, action string, from []string,
-	extra func(t pgx.Tx, id string) error) (int, any, error) {
+	command func(ctx context.Context, id string) error, extra func(t pgx.Tx, id string) error) (int, any, error) {
 	id, err := pathID(r, errEventNotFound)
 	if err != nil {
 		return 0, nil, err
+	}
+	allowed := func(status string) bool {
+		for _, s := range from {
+			if s == status {
+				return true
+			}
+		}
+		return false
+	}
+	if command != nil {
+		release, err := m.repo.saleLock(ctx, id)
+		if err != nil {
+			return 0, nil, err
+		}
+		defer release()
+		status, _, err := m.repo.eventStatus(ctx, id)
+		if err != nil {
+			return 0, nil, err
+		}
+		if !allowed(status) {
+			return 0, nil, badTransition(status, to)
+		}
+		if err := command(ctx, id); err != nil {
+			return 0, nil, err
+		}
 	}
 	var out EventView
 	err = m.repo.tx(ctx, func(t pgx.Tx) error {
@@ -445,17 +488,16 @@ func (m *Module) transition(ctx context.Context, r *http.Request, staff, to, act
 		if err != nil {
 			return err
 		}
-		allowed := false
-		for _, s := range from {
-			allowed = allowed || s == status
-		}
-		if !allowed {
+		if !allowed(status) {
 			return badTransition(status, to)
 		}
 		if err := extra(t, id); err != nil {
 			return err
 		}
 		if err := audit(ctx, t, staff, action, id, map[string]any{"from": status, "to": to}); err != nil {
+			return err
+		}
+		if err := emitState(ctx, t, id); err != nil {
 			return err
 		}
 		out, err = m.repo.Event(ctx, t, id)
@@ -466,7 +508,7 @@ func (m *Module) transition(ctx context.Context, r *http.Request, staff, to, act
 
 func (m *Module) publish(ctx context.Context, r *http.Request, staff string, b *in) (int, any, error) {
 	b.only()
-	return m.transition(ctx, r, staff, "PUBLISHED", "CATALOG_EVENT_PUBLISH", []string{"DRAFT"}, func(t pgx.Tx, id string) error {
+	return m.transition(ctx, r, staff, "PUBLISHED", "CATALOG_EVENT_PUBLISH", []string{"DRAFT"}, nil, func(t pgx.Tx, id string) error {
 		var shows, tts int
 		var opens *time.Time
 		var cover bool
@@ -508,7 +550,7 @@ func (m *Module) publish(ctx context.Context, r *http.Request, staff string, b *
 // startSale opens the sale now ("mở bán ngay"; the scheduled opening at sale_opens_at is a later cron).
 func (m *Module) startSale(ctx context.Context, r *http.Request, staff string, b *in) (int, any, error) {
 	b.only()
-	return m.transition(ctx, r, staff, "ON_SALE", "CATALOG_EVENT_START_SALE", []string{"PUBLISHED"}, func(t pgx.Tx, id string) error {
+	return m.transition(ctx, r, staff, "ON_SALE", "CATALOG_EVENT_START_SALE", []string{"PUBLISHED"}, nil, func(t pgx.Tx, id string) error {
 		_, err := t.Exec(ctx, `UPDATE event SET status = 'ON_SALE', sale_opens_at = least(coalesce(sale_opens_at, now()), now()),
          updated_at = now() WHERE id = $1`, id)
 		return err
@@ -516,34 +558,57 @@ func (m *Module) startSale(ctx context.Context, r *http.Request, staff string, b
 }
 
 // stopSale stops the sale ("Ngừng bán / Hết vé"): ON_SALE → SOLD_OUT with sale_stopped_at, so every show
-// refuses new holds (catalog.LockForSale, SALES_CLOSED reason STOPPED). The event lock (FOR UPDATE, bounded by
-// ADMIN_BUSY_RETRY) waits for holds in flight; holds and PENDING_PAYMENT orders already made still pay or expire.
+// refuses new holds (catalog.LockForSale, SALES_CLOSED reason STOPPED). Commerce's StopSale runs first
+// (salestate.go); then the event lock (FOR UPDATE, bounded by ADMIN_BUSY_RETRY) waits for holds in flight;
+// holds and PENDING_PAYMENT orders already made still pay or expire.
 func (m *Module) stopSale(ctx context.Context, r *http.Request, staff string, b *in) (int, any, error) {
 	b.only()
-	return m.transition(ctx, r, staff, "SOLD_OUT", "CATALOG_EVENT_STOP_SALE", []string{"ON_SALE"}, func(t pgx.Tx, id string) error {
-		_, err := t.Exec(ctx, `UPDATE event SET status = 'SOLD_OUT', sale_stopped_at = now(), updated_at = now() WHERE id = $1`, id)
-		return err
-	})
+	return m.transition(ctx, r, staff, "SOLD_OUT", "CATALOG_EVENT_STOP_SALE", []string{"ON_SALE"},
+		func(ctx context.Context, id string) error {
+			return m.saleCall(ctx, staff, func(ctx context.Context, actor *commonv1.Actor) error {
+				_, err := m.sale.StopSale(ctx, &commercev1.StopSaleRequest{EventId: id, Actor: actor})
+				return err
+			})
+		},
+		func(t pgx.Tx, id string) error {
+			if _, err := t.Exec(ctx, `UPDATE event SET status = 'SOLD_OUT', sale_stopped_at = now(), updated_at = now() WHERE id = $1`, id); err != nil {
+				return err
+			}
+			return outbox(ctx, t, "event", id, "catalog.event.sale_stopped", map[string]any{"eventId": id})
+		})
 }
 
-// resumeSale reopens a sale stopped by stopSale: SOLD_OUT (with sale_stopped_at) → ON_SALE. A show whose
-// inventory is exhausted stays sold out by its counters, not by the flag.
+// resumeSale reopens a sale stopped by stopSale: SOLD_OUT (with sale_stopped_at) → ON_SALE, after commerce's
+// ResumeSale. A show whose inventory is exhausted stays sold out by its counters, not by the flag.
 func (m *Module) resumeSale(ctx context.Context, r *http.Request, staff string, b *in) (int, any, error) {
 	b.only()
-	return m.transition(ctx, r, staff, "ON_SALE", "CATALOG_EVENT_RESUME_SALE", []string{"SOLD_OUT"}, func(t pgx.Tx, id string) error {
-		tag, err := t.Exec(ctx, `UPDATE event SET status = 'ON_SALE', sale_stopped_at = NULL, updated_at = now()
+	return m.transition(ctx, r, staff, "ON_SALE", "CATALOG_EVENT_RESUME_SALE", []string{"SOLD_OUT"},
+		func(ctx context.Context, id string) error {
+			if _, stopped, err := m.repo.eventStatus(ctx, id); err != nil {
+				return err
+			} else if !stopped { // SOLD_OUT not set by a stop: nothing to resume
+				return badTransition("SOLD_OUT", "ON_SALE")
+			}
+			return m.saleCall(ctx, staff, func(ctx context.Context, actor *commonv1.Actor) error {
+				_, err := m.sale.ResumeSale(ctx, &commercev1.ResumeSaleRequest{EventId: id, Actor: actor})
+				return err
+			})
+		},
+		func(t pgx.Tx, id string) error {
+			tag, err := t.Exec(ctx, `UPDATE event SET status = 'ON_SALE', sale_stopped_at = NULL, updated_at = now()
          WHERE id = $1 AND sale_stopped_at IS NOT NULL`, id)
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() == 0 { // SOLD_OUT not set by a stop: nothing to resume
-			return badTransition("SOLD_OUT", "ON_SALE")
-		}
-		return nil
-	})
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() == 0 { // SOLD_OUT not set by a stop: nothing to resume
+				return badTransition("SOLD_OUT", "ON_SALE")
+			}
+			return outbox(ctx, t, "event", id, "catalog.event.sale_resumed", map[string]any{"eventId": id})
+		})
 }
 
-// cancelEvent is final; outbox catalog.event.cancelled is for orders (refunds) and tickets (void), spec 02/03.
+// cancelEvent is final: commerce's CancelEvent first (it queues orders.cancel_show for every show), then
+// catalog's row and the outbox catalog.event.cancelled, for orders (refunds) and tickets (void), spec 02/03.
 func (m *Module) cancelEvent(ctx context.Context, r *http.Request, staff string, b *in) (int, any, error) {
 	b.only("reason")
 	reason, _ := b.str("reason", true, false, 1, 500)
@@ -551,6 +616,16 @@ func (m *Module) cancelEvent(ctx context.Context, r *http.Request, staff string,
 		return 0, nil, nil
 	}
 	return m.transition(ctx, r, staff, "CANCELLED", "CATALOG_EVENT_CANCEL", []string{"DRAFT", "PUBLISHED", "ON_SALE", "SOLD_OUT"},
+		func(ctx context.Context, id string) error {
+			shows, err := m.repo.showIDs(ctx, id)
+			if err != nil {
+				return err
+			}
+			return m.saleCall(ctx, staff, func(ctx context.Context, actor *commonv1.Actor) error {
+				_, err := m.sale.CancelEvent(ctx, &commercev1.CancelEventRequest{EventId: id, ShowIds: shows, Reason: *reason, Actor: actor})
+				return err
+			})
+		},
 		func(t pgx.Tx, id string) error {
 			if _, err := t.Exec(ctx, `UPDATE event SET status = 'CANCELLED', cancelled_at = now(), cancel_reason = $2,
              updated_at = now() WHERE id = $1`, id, *reason); err != nil {
@@ -610,6 +685,9 @@ func (m *Module) createShow(ctx context.Context, r *http.Request, staff string, 
 			return err
 		}
 		if err := audit(ctx, t, staff, "CATALOG_SHOW_CREATE", id, map[string]any{"eventId": eventID}); err != nil {
+			return err
+		}
+		if err := emitState(ctx, t, eventID); err != nil {
 			return err
 		}
 		out, err = m.show(ctx, t, id)
@@ -715,12 +793,18 @@ func (m *Module) patchShow(ctx context.Context, r *http.Request, staff string, b
 		if err := auditChange(ctx, t, staff, "CATALOG_SHOW_UPDATE", "show", id, before); err != nil {
 			return err
 		}
+		if err := emitState(ctx, t, eventID); err != nil {
+			return err
+		}
 		out, err = m.show(ctx, t, id)
 		return err
 	})
 	return 200, out, err
 }
 
+// cancelShow cancels a scheduled show; the event's last scheduled show cancels the event too (spec 01 §1.3;
+// a draft just has no show yet). Commerce's CancelShow runs first (with cancel_event for the last show), under
+// the event's saleLock and after the same checks outside the transaction; then catalog's transaction.
 func (m *Module) cancelShow(ctx context.Context, r *http.Request, staff string, b *in) (int, any, error) {
 	id, err := pathID(r, errShowNotFound)
 	if err != nil {
@@ -730,6 +814,39 @@ func (m *Module) cancelShow(ctx context.Context, r *http.Request, staff string, 
 	reason, _ := b.str("reason", false, false, 1, 500)
 	if len(b.issues) > 0 {
 		return 0, nil, nil
+	}
+	var eventID string
+	if err := m.repo.pool.QueryRow(ctx, `SELECT event_id::text FROM show WHERE id = $1`, id).Scan(&eventID); errors.Is(err, pgx.ErrNoRows) {
+		return 0, nil, errShowNotFound
+	} else if err != nil {
+		return 0, nil, err
+	}
+	release, err := m.repo.saleLock(ctx, eventID)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer release()
+	// the checks of the transaction below, before the command: commerce never cancels what catalog refuses
+	var evStatus, status string
+	var left int
+	if err := m.repo.pool.QueryRow(ctx, `SELECT e.status::text, s.status::text,
+         (SELECT count(*) FROM show o WHERE o.event_id = e.id AND o.status = 'SCHEDULED' AND o.id <> s.id)
+       FROM show s JOIN event e ON e.id = s.event_id WHERE s.id = $1`, id).Scan(&evStatus, &status, &left); err != nil {
+		return 0, nil, err
+	}
+	if err := editableEvent(evStatus); err != nil {
+		return 0, nil, err
+	}
+	if status != "SCHEDULED" {
+		return 0, nil, fail(409, "SHOW_NOT_EDITABLE", "Only a scheduled show can be cancelled.", map[string]any{"status": status})
+	}
+	cancelEvent := left == 0 && evStatus != "DRAFT"
+	if err := m.saleCall(ctx, staff, func(ctx context.Context, actor *commonv1.Actor) error {
+		_, err := m.sale.CancelShow(ctx, &commercev1.CancelShowRequest{EventId: eventID, ShowId: id, CancelEvent: cancelEvent,
+			Reason: deref(reason), Actor: actor})
+		return err
+	}); err != nil {
+		return 0, nil, err
 	}
 	var out ShowView
 	err = m.repo.tx(ctx, func(t pgx.Tx) error {
@@ -752,12 +869,17 @@ func (m *Module) cancelShow(ctx context.Context, r *http.Request, staff string, 
 		if err := outbox(ctx, t, "show", eventID, "catalog.show.cancelled", map[string]any{"showId": id, "eventId": eventID, "reason": reason}); err != nil {
 			return err
 		}
-		// spec 01 §1.3: cancelling the last remaining show cancels the event (a draft just has no show yet)
 		var left int
 		if err := t.QueryRow(ctx, `SELECT count(*) FROM show WHERE event_id = $1 AND status = 'SCHEDULED'`, eventID).Scan(&left); err != nil {
 			return err
 		}
-		if left == 0 && evStatus != "DRAFT" {
+		if left == 0 && evStatus != "DRAFT" && !cancelEvent {
+			// the event changed since the check (published meanwhile): commerce was not told to cancel the event;
+			// nothing is written here, the admin repeats (the show's cancel is a no-op in commerce then)
+			return errAdminBusy
+		}
+		// commerce decided: the event is cancelled with its last show (even if a show was added meanwhile)
+		if cancelEvent {
 			const why = "Tất cả suất diễn đã huỷ"
 			if _, err := t.Exec(ctx, `UPDATE event SET status = 'CANCELLED', cancelled_at = now(), cancel_reason = $2,
                updated_at = now() WHERE id = $1`, eventID, why); err != nil {
@@ -776,10 +898,20 @@ func (m *Module) cancelShow(ctx context.Context, r *http.Request, staff string, 
 		if err := audit(ctx, t, staff, "CATALOG_SHOW_CANCEL", id, map[string]any{"reason": reason}); err != nil {
 			return err
 		}
+		if err := emitState(ctx, t, eventID); err != nil {
+			return err
+		}
 		out, err = m.show(ctx, t, id)
 		return err
 	})
 	return 200, out, err
+}
+
+func deref(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
 }
 
 // ---------- ticket types (GA with a capacity; SEATED sell the seats assigned to them, seats.go) ----------
@@ -880,7 +1012,7 @@ func (m *Module) createTT(ctx context.Context, r *http.Request, staff string, b 
 	}
 	var out TicketTypeView
 	err = m.repo.tx(ctx, func(t pgx.Tx) error {
-		_, evStatus, status, err := lockShow(ctx, t, showID)
+		eventID, evStatus, status, err := lockShow(ctx, t, showID)
 		if err != nil {
 			return err
 		}
@@ -917,6 +1049,9 @@ func (m *Module) createTT(ctx context.Context, r *http.Request, staff string, b 
 		if err := audit(ctx, t, staff, "CATALOG_TICKET_TYPE_CREATE", id, map[string]any{"showId": showID, "code": *f.code, "zoneCode": f.zone}); err != nil {
 			return err
 		}
+		if err := emitState(ctx, t, eventID); err != nil {
+			return err
+		}
 		out, err = scanTT(t.QueryRow(ctx, `SELECT `+ttCols+` FROM ticket_type WHERE id = $1`, id))
 		return err
 	})
@@ -924,20 +1059,20 @@ func (m *Module) createTT(ctx context.Context, r *http.Request, staff string, b 
 }
 
 // lockTT locks event, show, then the ticket type (the inventory path locks ticket_type alone: no cycle).
-func lockTT(ctx context.Context, t pgx.Tx, id string) (evStatus string, err error) {
+func lockTT(ctx context.Context, t pgx.Tx, id string) (eventID, evStatus string, err error) {
 	var showID string
 	err = t.QueryRow(ctx, `SELECT show_id::text FROM ticket_type WHERE id = $1`, id).Scan(&showID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", errTTNotFound
+		return "", "", errTTNotFound
 	}
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	if _, evStatus, _, err = lockShow(ctx, t, showID); err != nil {
-		return "", err
+	if eventID, evStatus, _, err = lockShow(ctx, t, showID); err != nil {
+		return "", "", err
 	}
 	_, err = t.Exec(ctx, `SELECT 1 FROM ticket_type WHERE id = $1 FOR UPDATE`, id)
-	return evStatus, err
+	return eventID, evStatus, err
 }
 
 func (m *Module) patchTT(ctx context.Context, r *http.Request, staff string, b *in) (int, any, error) {
@@ -951,7 +1086,7 @@ func (m *Module) patchTT(ctx context.Context, r *http.Request, staff string, b *
 	}
 	var out TicketTypeView
 	err = m.repo.tx(ctx, func(t pgx.Tx) error {
-		evStatus, err := lockTT(ctx, t, id)
+		eventID, evStatus, err := lockTT(ctx, t, id)
 		if err != nil {
 			return err
 		}
@@ -1008,6 +1143,9 @@ func (m *Module) patchTT(ctx context.Context, r *http.Request, staff string, b *
 				return err
 			}
 		}
+		if err := emitState(ctx, t, eventID); err != nil {
+			return err
+		}
 		out, err = scanTT(t.QueryRow(ctx, `SELECT `+ttCols+` FROM ticket_type WHERE id = $1`, id))
 		return err
 	})
@@ -1022,7 +1160,7 @@ func (m *Module) deleteTT(ctx context.Context, r *http.Request, staff string, b 
 	}
 	b.only()
 	err = m.repo.tx(ctx, func(t pgx.Tx) error {
-		evStatus, err := lockTT(ctx, t, id)
+		eventID, evStatus, err := lockTT(ctx, t, id)
 		if err != nil {
 			return err
 		}
@@ -1053,7 +1191,10 @@ func (m *Module) deleteTT(ctx context.Context, r *http.Request, staff string, b 
 		if tag.RowsAffected() == 0 {
 			return fail(409, "TICKET_TYPE_IN_USE", "Tickets of this type are held or sold.", nil)
 		}
-		return audit(ctx, t, staff, "CATALOG_TICKET_TYPE_DELETE", id, map[string]any{})
+		if err := audit(ctx, t, staff, "CATALOG_TICKET_TYPE_DELETE", id, map[string]any{}); err != nil {
+			return err
+		}
+		return emitState(ctx, t, eventID)
 	})
 	return http.StatusNoContent, nil, err
 }

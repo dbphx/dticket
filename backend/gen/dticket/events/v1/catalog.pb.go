@@ -34,9 +34,14 @@ type EventState struct {
 	Slug          string                 `protobuf:"bytes,4,opt,name=slug,proto3" json:"slug,omitempty"`
 	Title         string                 `protobuf:"bytes,5,opt,name=title,proto3" json:"title,omitempty"`
 	SaleStoppedAt *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=sale_stopped_at,json=saleStoppedAt,proto3" json:"sale_stopped_at,omitempty"`
-	Shows         []*ShowState           `protobuf:"bytes,7,rep,name=shows,proto3" json:"shows,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// shows are every show of the event, ordered by show_id.
+	Shows []*ShowState `protobuf:"bytes,7,rep,name=shows,proto3" json:"shows,omitempty"`
+	// hold_ttl_seconds is how long a hold of the event lives.
+	HoldTtlSeconds int32 `protobuf:"varint,8,opt,name=hold_ttl_seconds,json=holdTtlSeconds,proto3" json:"hold_ttl_seconds,omitempty"`
+	// max_per_customer_per_show is the event's per-customer limit (a show's max_per_customer overrides it).
+	MaxPerCustomerPerShow int32 `protobuf:"varint,9,opt,name=max_per_customer_per_show,json=maxPerCustomerPerShow,proto3" json:"max_per_customer_per_show,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *EventState) Reset() {
@@ -118,17 +123,38 @@ func (x *EventState) GetShows() []*ShowState {
 	return nil
 }
 
+func (x *EventState) GetHoldTtlSeconds() int32 {
+	if x != nil {
+		return x.HoldTtlSeconds
+	}
+	return 0
+}
+
+func (x *EventState) GetMaxPerCustomerPerShow() int32 {
+	if x != nil {
+		return x.MaxPerCustomerPerShow
+	}
+	return 0
+}
+
 // ShowState is one show of an EventState.
 type ShowState struct {
 	state  protoimpl.MessageState `protogen:"open.v1"`
 	ShowId string                 `protobuf:"bytes,1,opt,name=show_id,json=showId,proto3" json:"show_id,omitempty"`
 	// status is the show_status (SCHEDULED, CANCELLED, …).
-	Status        string                 `protobuf:"bytes,2,opt,name=status,proto3" json:"status,omitempty"`
-	VenueId       string                 `protobuf:"bytes,3,opt,name=venue_id,json=venueId,proto3" json:"venue_id,omitempty"`
-	StartsAt      *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=starts_at,json=startsAt,proto3" json:"starts_at,omitempty"`
-	EndsAt        *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=ends_at,json=endsAt,proto3" json:"ends_at,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Status    string                 `protobuf:"bytes,2,opt,name=status,proto3" json:"status,omitempty"`
+	VenueId   string                 `protobuf:"bytes,3,opt,name=venue_id,json=venueId,proto3" json:"venue_id,omitempty"`
+	StartsAt  *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=starts_at,json=startsAt,proto3" json:"starts_at,omitempty"`
+	EndsAt    *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=ends_at,json=endsAt,proto3" json:"ends_at,omitempty"`
+	VenueName string                 `protobuf:"bytes,6,opt,name=venue_name,json=venueName,proto3" json:"venue_name,omitempty"`
+	// venue_address is empty: catalog has no venue address yet.
+	VenueAddress string `protobuf:"bytes,7,opt,name=venue_address,json=venueAddress,proto3" json:"venue_address,omitempty"`
+	// max_per_customer is the show's own per-customer limit; absent = the event's max_per_customer_per_show.
+	MaxPerCustomer *int32 `protobuf:"varint,8,opt,name=max_per_customer,json=maxPerCustomer,proto3,oneof" json:"max_per_customer,omitempty"`
+	// seatmap_view_box is the show's seat map view box (x, y, width, height); empty before materialize.
+	SeatmapViewBox []int32 `protobuf:"varint,9,rep,packed,name=seatmap_view_box,json=seatmapViewBox,proto3" json:"seatmap_view_box,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *ShowState) Reset() {
@@ -192,6 +218,34 @@ func (x *ShowState) GetStartsAt() *timestamppb.Timestamp {
 func (x *ShowState) GetEndsAt() *timestamppb.Timestamp {
 	if x != nil {
 		return x.EndsAt
+	}
+	return nil
+}
+
+func (x *ShowState) GetVenueName() string {
+	if x != nil {
+		return x.VenueName
+	}
+	return ""
+}
+
+func (x *ShowState) GetVenueAddress() string {
+	if x != nil {
+		return x.VenueAddress
+	}
+	return ""
+}
+
+func (x *ShowState) GetMaxPerCustomer() int32 {
+	if x != nil && x.MaxPerCustomer != nil {
+		return *x.MaxPerCustomer
+	}
+	return 0
+}
+
+func (x *ShowState) GetSeatmapViewBox() []int32 {
+	if x != nil {
+		return x.SeatmapViewBox
 	}
 	return nil
 }
@@ -264,7 +318,7 @@ var File_dticket_events_v1_catalog_proto protoreflect.FileDescriptor
 
 const file_dticket_events_v1_catalog_proto_rawDesc = "" +
 	"\n" +
-	"\x1fdticket/events/v1/catalog.proto\x12\x11dticket.events.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xfb\x01\n" +
+	"\x1fdticket/events/v1/catalog.proto\x12\x11dticket.events.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xdf\x02\n" +
 	"\n" +
 	"EventState\x12\x19\n" +
 	"\bevent_id\x18\x01 \x01(\tR\aeventId\x12\x18\n" +
@@ -273,13 +327,21 @@ const file_dticket_events_v1_catalog_proto_rawDesc = "" +
 	"\x04slug\x18\x04 \x01(\tR\x04slug\x12\x14\n" +
 	"\x05title\x18\x05 \x01(\tR\x05title\x12B\n" +
 	"\x0fsale_stopped_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\rsaleStoppedAt\x122\n" +
-	"\x05shows\x18\a \x03(\v2\x1c.dticket.events.v1.ShowStateR\x05shows\"\xc5\x01\n" +
+	"\x05shows\x18\a \x03(\v2\x1c.dticket.events.v1.ShowStateR\x05shows\x12(\n" +
+	"\x10hold_ttl_seconds\x18\b \x01(\x05R\x0eholdTtlSeconds\x128\n" +
+	"\x19max_per_customer_per_show\x18\t \x01(\x05R\x15maxPerCustomerPerShow\"\xf7\x02\n" +
 	"\tShowState\x12\x17\n" +
 	"\ashow_id\x18\x01 \x01(\tR\x06showId\x12\x16\n" +
 	"\x06status\x18\x02 \x01(\tR\x06status\x12\x19\n" +
 	"\bvenue_id\x18\x03 \x01(\tR\avenueId\x127\n" +
 	"\tstarts_at\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\bstartsAt\x123\n" +
-	"\aends_at\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\x06endsAt\"Y\n" +
+	"\aends_at\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\x06endsAt\x12\x1d\n" +
+	"\n" +
+	"venue_name\x18\x06 \x01(\tR\tvenueName\x12#\n" +
+	"\rvenue_address\x18\a \x01(\tR\fvenueAddress\x12-\n" +
+	"\x10max_per_customer\x18\b \x01(\x05H\x00R\x0emaxPerCustomer\x88\x01\x01\x12(\n" +
+	"\x10seatmap_view_box\x18\t \x03(\x05R\x0eseatmapViewBoxB\x13\n" +
+	"\x11_max_per_customer\"Y\n" +
 	"\vCatalogFact\x12\x19\n" +
 	"\bevent_id\x18\x01 \x01(\tR\aeventId\x12\x17\n" +
 	"\ashow_id\x18\x02 \x01(\tR\x06showId\x12\x16\n" +
@@ -321,6 +383,7 @@ func file_dticket_events_v1_catalog_proto_init() {
 	if File_dticket_events_v1_catalog_proto != nil {
 		return
 	}
+	file_dticket_events_v1_catalog_proto_msgTypes[1].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

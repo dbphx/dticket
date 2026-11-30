@@ -28,6 +28,7 @@ func TestLoadConfigDefaults(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 4023, c.Port, "the gateway's facade owns 4020 (plan services-split Task 8)")
 	require.Equal(t, "remote", c.IdentityMode)
+	require.Equal(t, "catalog", c.SaleStateSource, "shadow projection (plan services-split Task 9)")
 	require.Equal(t, "localhost:9021", c.IdentityGRPCAddr)
 	require.Equal(t, "http://localhost:4021/v1/auth/.well-known/jwks.json", c.IdentityJwksURL)
 	require.Equal(t, 1, c.ApiTaskCount)
@@ -88,6 +89,8 @@ func TestLoadConfigRejects(t *testing.T) {
 		"worker conns":  with(map[string]string{"WORKER_PG_MAX_CONNS": "1"}),
 		"kafka brokers": with(map[string]string{"KAFKA_BROKERS": "kafka"}),
 		"identity mode": with(map[string]string{"IDENTITY_MODE": "bogus"}),
+		"sale state":    with(map[string]string{"SALE_STATE_SOURCE": "bogus"}),
+		"sale proj":     with(map[string]string{"SALE_STATE_SOURCE": "projection"}),
 		"identity grpc": with(map[string]string{"IDENTITY_GRPC": "identity"}),
 		"jwks url":      with(map[string]string{"IDENTITY_JWKS_URL": "identity:4021"}),
 	} {

@@ -3,6 +3,10 @@
 // idempotent dev seed data, only with APP_ENV=development or test; with SVC_DB_PASSWORD also set, the seed
 // gives the svc_* roles LOGIN with that password (seed/roles-dev.sql).
 //
+// -backfill-event-state (after the migrations and the seed) writes the current catalog.event.state snapshot of
+// every event to the outbox (no version bump; the relay publishes them to the compacted topic) and applies
+// each one to commerce's sale projection at once (plan services-split Task 9). Idempotent: run it on deploy.
+//
 // -down-service=<schema> rolls that schema's chain back to version 0 and exits (nothing is applied). Rolling
 // the legacy chain below 00018 needs it first for every schema with a migration past 00001_init: 00018's
 // Down refuses otherwise, and it also refuses while any service-schema table has a row (it never drops data).
@@ -13,9 +17,15 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log/slog"
 	"os"
 	"strings"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	eventsv1 "github.com/dticket/backend/gen/dticket/events/v1"
+	"github.com/dticket/backend/internal/catalog"
+	"github.com/dticket/backend/internal/orders/saleproj"
 	"github.com/dticket/backend/migrations"
 )
 
@@ -23,6 +33,7 @@ func main() {
 	seed := flag.Bool("seed", false, "dev: also load migrations/seed/dev.sql (idempotent)")
 	service := flag.String("service", "all", "all, or one service schema (identity, catalog, commerce, waitingroom, ticketing, notification): legacy chain first, then that schema")
 	downService := flag.String("down-service", "", "roll one service schema's chain back to 0 and exit")
+	backfill := flag.Bool("backfill-event-state", false, "then write every event's catalog.event.state snapshot and apply it to commerce's sale projection")
 	flag.Parse()
 	if *seed {
 		// refuse before touching the database at all
@@ -67,6 +78,33 @@ func main() {
 			fmt.Println("service roles: NOLOGIN (SVC_DB_PASSWORD not set)")
 		}
 	}
+	if *backfill {
+		n, err := backfillEventState(context.Background(), url)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "migrate: event state backfill:", err)
+			os.Exit(1)
+		}
+		fmt.Printf("event state backfill: %d events\n", n)
+	}
+}
+
+// backfillEventState runs catalog.BackfillEventState on the legacy tables (search_path public: catalog's
+// event / show and the outbox the api's relay drains), applying each snapshot to commerce's projection.
+func backfillEventState(ctx context.Context, url string) (int, error) {
+	cfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		return 0, err
+	}
+	cfg.ConnConfig.RuntimeParams["search_path"] = "public"
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return 0, err
+	}
+	defer pool.Close()
+	return catalog.BackfillEventState(ctx, pool, 0, func(ctx context.Context, st *eventsv1.EventState) error {
+		_, err := saleproj.ApplyEventState(ctx, pool, st)
+		return err
+	}, slog.Default())
 }
 
 // seedAllowed: the dev seed only runs with APP_ENV=development or test (never with NODE_ENV=production).

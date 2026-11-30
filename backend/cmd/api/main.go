@@ -42,6 +42,7 @@ import (
 	"github.com/dticket/backend/internal/notification"
 	notifadmin "github.com/dticket/backend/internal/notification/admin"
 	"github.com/dticket/backend/internal/orders"
+	"github.com/dticket/backend/internal/orders/saleproj"
 	"github.com/dticket/backend/internal/payments"
 	"github.com/dticket/backend/internal/platform"
 	"github.com/dticket/backend/internal/platform/grpcx"
@@ -264,6 +265,11 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	orderWorker := orders.NewService(wpool, log)
 	orderWorker.Payments = payWorker // hold expiry step (1): query PENDING attempts first
 	orderWorker.Register(runner)     // hold.expire, inventory.sweeper, orders.cancel (show / event cancel consumer)
+	// commerce's sale state (plan services-split Task 9, shadow: SALE_STATE_SOURCE=catalog): orders.cancel_show
+	// (a logged no-op until Task 10, the orders.cancel consumer above still closes the orders) and the drift
+	// comparison of commerce.sale_* with the catalog tables (dticket_projection_drift{kind}, every 60 s)
+	saleproj.RegisterJobs(runner, log)
+	saleproj.RegisterDrift(runner, wpool, log)
 	// ticketing (plan services-split Task 5): TICKETING_MODE=service (default) leaves it to cmd/ticketing
 	// (order.paid on Kafka); inprocess (the rollback) queues tickets.issue in the ticketing schema with PAID
 	// and runs ticketing below. Either way the legacy tickets.issue jobs of an older api are handed over.
@@ -402,6 +408,16 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	go func() { _ = proj.Run(cpctx); close(projDone) }()
 	defer func() { stopProj(); <-projDone }()
 	log.Info("customer source", "mode", cfg.CustomerSource, "identity_grpc", identityTarget(cfg, gln.Addr()))
+	// catalog.event.state → commerce.sale_event / sale_show (group commerce.catalog-projection, blocking: no DLQ)
+	sproj, err := kafkax.NewConsumer((&saleproj.Projection{Pool: wpool, Log: log}).Config(cfg.KafkaBrokers))
+	if err != nil {
+		return fmt.Errorf("catalog projection consumer: %w", err)
+	}
+	spctx, stopSaleProj := context.WithCancel(context.WithoutCancel(ctx))
+	saleProjDone := make(chan struct{})
+	go func() { _ = sproj.Run(spctx); close(saleProjDone) }()
+	defer func() { stopSaleProj(); <-saleProjDone }()
+	log.Info("sale state source", "mode", cfg.SaleStateSource)
 	if cfg.IdentityMode == "inprocess" {
 		// identity.outbox → Kafka (identity.customer.state), as cmd/identity's relay does: one leader per
 		// schema (periodic_lease in identity), so a cmd/identity left running would share the work, not double it
@@ -432,8 +448,10 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	paySvc.TicketsInProcess = ticketsInProcess
 	orderSvc := orders.NewService(pool, log)
 	orderSvc.Payments = paySvc
+	// stop / resume / cancel call commerce's SaleStateService before catalog's own transaction: in-process
+	// while catalog and commerce share this binary (a gRPC client from Task 12)
 	admin := catalogadmin.New(catalogadmin.NewRepo(pool).WithMediaBase(cfg.MediaPublicBaseURL), staffAuth(cfg.StaffAuthMode), log).
-		WithRisk(riskSvc)
+		WithRisk(riskSvc).WithSaleState(saleproj.LocalSaleState(pool, log))
 	if store != nil {
 		admin.WithMedia(media.NewService(pool, store, cfg.MediaPublicBaseURL, log))
 	}
@@ -471,7 +489,8 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	// IDENTITY_MODE=inprocess rollback also identity's ProfileService and CustomerAdminService (the queue's
 	// IDENTITY_GRPC then names this port). Internal only (never published, never routed by the gateway);
 	// plaintext with the header identity in dev, mTLS outside. Its grpc.health.v1 follows the same readiness.
-	var register []func(grpc.ServiceRegistrar)
+	// SaleStateService and SaleControlService ← catalog (unused while catalog runs in this binary)
+	register := []func(grpc.ServiceRegistrar){func(s grpc.ServiceRegistrar) { saleproj.Register(s, pool, log) }}
 	if ipool != nil {
 		admin := &identity.Admin{Pool: ipool, Redis: irdb, Log: log}
 		register = append(register, func(s grpc.ServiceRegistrar) { identity.RegisterServices(s, admin) })

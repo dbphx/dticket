@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 
+	"github.com/dticket/backend/internal/orders/saleproj"
 	"github.com/dticket/backend/internal/platform"
 	"github.com/dticket/backend/internal/testkit"
 	"github.com/dticket/backend/internal/wr/adapters"
@@ -54,7 +55,8 @@ func startEnv(t *testing.T) *env {
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
 	r := chi.NewRouter()
-	New(NewRepo(pool), adapters.MockStaffAuth{}, slog.New(slog.DiscardHandler)).Mount(r)
+	New(NewRepo(pool), adapters.MockStaffAuth{}, slog.New(slog.DiscardHandler)).
+		WithSaleState(saleproj.LocalSaleState(pool, slog.New(slog.DiscardHandler))).Mount(r)
 	e := &env{pool: pool, h: r, categoryID: uuid.NewString(), venueID: uuid.NewString()}
 	e.exec = func(sql string, args ...any) {
 		_, err := pool.Exec(bg, sql, args...)

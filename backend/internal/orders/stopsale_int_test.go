@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/dticket/backend/internal/catalogadmin"
+	"github.com/dticket/backend/internal/orders/saleproj"
 	"github.com/dticket/backend/internal/wr/adapters"
 )
 
@@ -24,7 +25,8 @@ func TestStopSaleRefusesNewOrders(t *testing.T) {
 	e.reset(t)
 	e.seedCfg(t, cfgOpts{state: "OFF"})
 	r := chi.NewRouter()
-	catalogadmin.New(catalogadmin.NewRepo(e.pool), adapters.MockStaffAuth{}, slog.New(slog.DiscardHandler)).Mount(r)
+	catalogadmin.New(catalogadmin.NewRepo(e.pool), adapters.MockStaffAuth{}, slog.New(slog.DiscardHandler)).
+		WithSaleState(saleproj.LocalSaleState(e.pool, slog.New(slog.DiscardHandler))).Mount(r)
 	admin := func(path string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, path, nil)
 		req.Header.Set("X-Dev-Staff", "00000000-0000-4000-8000-0000000000aa")

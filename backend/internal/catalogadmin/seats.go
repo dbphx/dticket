@@ -224,7 +224,7 @@ func (m *Module) materialize(ctx context.Context, r *http.Request, staff string,
 	}
 	var out map[string]any
 	err = m.repo.tx(ctx, func(t pgx.Tx) error {
-		_, evStatus, status, err := lockShow(ctx, t, showID)
+		eventID, evStatus, status, err := lockShow(ctx, t, showID)
 		if err != nil {
 			return err
 		}
@@ -298,7 +298,10 @@ func (m *Module) materialize(ctx context.Context, r *http.Request, staff string,
 			return err
 		}
 		out = map[string]any{"seats": tag.RowsAffected(), "zones": zones, "seatmapVersion": version}
-		return audit(ctx, t, staff, "CATALOG_SEATS_MATERIALIZE", showID, out)
+		if err := audit(ctx, t, staff, "CATALOG_SEATS_MATERIALIZE", showID, out); err != nil {
+			return err
+		}
+		return emitState(ctx, t, eventID) // the show's seatmap_view_box is part of the snapshot
 	})
 	return 200, out, err
 }

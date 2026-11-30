@@ -1,0 +1,366 @@
+//go:build int
+
+package saleproj
+
+import (
+	"context"
+	"log/slog"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	eventsv1 "github.com/dticket/backend/gen/dticket/events/v1"
+	"github.com/dticket/backend/internal/catalog"
+	"github.com/dticket/backend/internal/platform"
+	"github.com/dticket/backend/internal/platform/kafkax"
+	"github.com/dticket/backend/internal/testkit"
+)
+
+var bg = context.Background()
+
+type env struct {
+	pool *pgxpool.Pool
+	cmd  *Commands
+	t    *testing.T
+}
+
+func startEnv(t *testing.T) *env {
+	pool, err := platform.NewPGPool(bg, testkit.StartPG(t), 8, 3*time.Second)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	return &env{pool: pool, cmd: &Commands{Pool: pool, Log: slog.New(slog.DiscardHandler)}, t: t}
+}
+
+func (e *env) exec(sql string, args ...any) {
+	e.t.Helper()
+	_, err := e.pool.Exec(bg, sql, args...)
+	require.NoError(e.t, err)
+}
+
+func (e *env) scalar(sql string, args ...any) any {
+	e.t.Helper()
+	var v any
+	require.NoError(e.t, e.pool.QueryRow(bg, sql, args...).Scan(&v))
+	return v
+}
+
+// state is a snapshot of event ev at version v with the given shows (all SCHEDULED).
+func state(ev string, v int64, status string, shows ...string) *eventsv1.EventState {
+	st := &eventsv1.EventState{EventId: ev, Version: v, Status: status, Slug: "dem-nhac", Title: "Đêm nhạc",
+		HoldTtlSeconds: 600, MaxPerCustomerPerShow: 10}
+	for i, s := range shows {
+		st.Shows = append(st.Shows, &eventsv1.ShowState{ShowId: s, Status: "SCHEDULED", VenueId: uuid.NewString(),
+			StartsAt: timestamppb.New(time.Date(2027, 1, 1+i, 19, 0, 0, 0, time.UTC)), EndsAt: timestamppb.New(time.Date(2027, 1, 1+i, 22, 0, 0, 0, time.UTC)),
+			VenueName: "Nhà hát", SeatmapViewBox: []int32{0, 0, 100, 50}})
+	}
+	return st
+}
+
+func TestApplyIdempotentAndVersionGuarded(t *testing.T) {
+	e := startEnv(t)
+	ev, sh := uuid.NewString(), uuid.NewString()
+
+	v5 := state(ev, 5, "ON_SALE", sh)
+	v5.Title = "Phiên bản 5"
+	r, err := ApplyEventState(bg, e.pool, v5)
+	require.NoError(t, err)
+	require.Equal(t, ApplyResult{Version: 5}, r)
+	require.EqualValues(t, "Phiên bản 5", e.scalar(`SELECT title FROM commerce.sale_event WHERE id = $1`, ev))
+	require.EqualValues(t, 1, e.scalar(`SELECT count(*) FROM commerce.sale_show WHERE event_id = $1`, ev))
+	require.EqualValues(t, "Nhà hát", e.scalar(`SELECT venue_name FROM commerce.sale_show WHERE id = $1`, sh))
+
+	// v5 again: already applied
+	r, err = ApplyEventState(bg, e.pool, v5)
+	require.NoError(t, err)
+	require.Equal(t, ApplyResult{Version: 5, AlreadyApplied: true}, r)
+
+	// v4 after v5: older, ignored (the row stays v5, shows untouched)
+	v4 := state(ev, 4, "PUBLISHED", sh)
+	v4.Title = "Phiên bản 4"
+	v4.Shows[0].VenueName = "Cũ"
+	r, err = ApplyEventState(bg, e.pool, v4)
+	require.NoError(t, err)
+	require.Equal(t, ApplyResult{Version: 5, AlreadyApplied: true}, r)
+	require.EqualValues(t, 5, e.scalar(`SELECT version FROM commerce.sale_event WHERE id = $1`, ev))
+	require.EqualValues(t, "Phiên bản 5", e.scalar(`SELECT title FROM commerce.sale_event WHERE id = $1`, ev))
+	require.EqualValues(t, "Nhà hát", e.scalar(`SELECT venue_name FROM commerce.sale_show WHERE id = $1`, sh))
+
+	// v6: applied, a new show appears
+	sh2 := uuid.NewString()
+	r, err = ApplyEventState(bg, e.pool, state(ev, 6, "ON_SALE", sh, sh2))
+	require.NoError(t, err)
+	require.Equal(t, ApplyResult{Version: 6}, r)
+	require.EqualValues(t, 2, e.scalar(`SELECT count(*) FROM commerce.sale_show WHERE event_id = $1`, ev))
+	require.EqualValues(t, "[0, 0, 100, 50]", e.scalar(`SELECT seatmap_view_box::text FROM commerce.sale_show WHERE id = $1`, sh2))
+}
+
+// The sale state is commerce's: a snapshot never un-cancels or un-stops a row a command set, and never sets it.
+func TestSnapshotNeverUncancelsOrUnstops(t *testing.T) {
+	e := startEnv(t)
+	ev, sh, sh2 := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	_, err := ApplyEventState(bg, e.pool, state(ev, 1, "ON_SALE", sh, sh2))
+	require.NoError(t, err)
+
+	changed, err := e.cmd.StopSale(bg, ev)
+	require.NoError(t, err)
+	require.True(t, changed)
+	changed, err = e.cmd.CancelShow(bg, ev, sh, false)
+	require.NoError(t, err)
+	require.True(t, changed)
+
+	// a later snapshot that still says "not stopped, show scheduled" (catalog lagging or replayed)
+	_, err = ApplyEventState(bg, e.pool, state(ev, 2, "ON_SALE", sh, sh2))
+	require.NoError(t, err)
+	require.Equal(t, true, e.scalar(`SELECT sale_stopped FROM commerce.sale_event WHERE id = $1`, ev))
+	require.EqualValues(t, "CANCELLED", e.scalar(`SELECT status FROM commerce.sale_show WHERE id = $1`, sh))
+
+	// a snapshot never cancels on its own either (an existing row)
+	v3 := state(ev, 3, "CANCELLED", sh, sh2)
+	v3.Shows[1].Status = "CANCELLED"
+	v3.SaleStoppedAt = nil
+	_, err = ApplyEventState(bg, e.pool, v3)
+	require.NoError(t, err)
+	require.Equal(t, false, e.scalar(`SELECT cancelled FROM commerce.sale_event WHERE id = $1`, ev))
+	require.Equal(t, true, e.scalar(`SELECT sale_stopped FROM commerce.sale_event WHERE id = $1`, ev))
+	require.EqualValues(t, "ON_SALE", e.scalar(`SELECT status FROM commerce.sale_event WHERE id = $1`, ev))
+	require.EqualValues(t, "SCHEDULED", e.scalar(`SELECT status FROM commerce.sale_show WHERE id = $1`, sh2))
+
+	// after the command, the event stays CANCELLED whatever the snapshots say
+	changed, err = e.cmd.CancelEvent(bg, ev, nil)
+	require.NoError(t, err)
+	require.True(t, changed)
+	_, err = ApplyEventState(bg, e.pool, state(ev, 4, "ON_SALE", sh, sh2))
+	require.NoError(t, err)
+	require.Equal(t, true, e.scalar(`SELECT cancelled FROM commerce.sale_event WHERE id = $1`, ev))
+	require.EqualValues(t, "CANCELLED", e.scalar(`SELECT status FROM commerce.sale_event WHERE id = $1`, ev))
+	require.EqualValues(t, 4, e.scalar(`SELECT version FROM commerce.sale_event WHERE id = $1`, ev))
+
+	// stop / resume of a cancelled event: refused (final)
+	_, err = e.cmd.ResumeSale(bg, ev)
+	require.ErrorIs(t, err, ErrEventCancelled)
+}
+
+// A command for an event the projection has not seen yet (the consumer lags) inserts the row with the sale
+// state and version 0; the next snapshot fills the descriptive columns and keeps the sale state.
+func TestCommandBeforeFirstSnapshot(t *testing.T) {
+	e := startEnv(t)
+	ev, sh := uuid.NewString(), uuid.NewString()
+	changed, err := e.cmd.CancelShow(bg, ev, sh, true)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.EqualValues(t, 0, e.scalar(`SELECT version FROM commerce.sale_event WHERE id = $1`, ev))
+	require.Equal(t, true, e.scalar(`SELECT cancelled FROM commerce.sale_event WHERE id = $1`, ev))
+	require.Nil(t, e.scalar(`SELECT title FROM commerce.sale_event WHERE id = $1`, ev))
+
+	_, err = ApplyEventState(bg, e.pool, state(ev, 1, "ON_SALE", sh))
+	require.NoError(t, err)
+	require.EqualValues(t, "Đêm nhạc", e.scalar(`SELECT title FROM commerce.sale_event WHERE id = $1`, ev))
+	require.EqualValues(t, "CANCELLED", e.scalar(`SELECT status FROM commerce.sale_event WHERE id = $1`, ev))
+	require.EqualValues(t, "CANCELLED", e.scalar(`SELECT status FROM commerce.sale_show WHERE id = $1`, sh))
+	require.EqualValues(t, "Nhà hát", e.scalar(`SELECT venue_name FROM commerce.sale_show WHERE id = $1`, sh))
+
+	// a first snapshot of a never-commanded event takes its sale state (events stopped before this task)
+	ev2 := uuid.NewString()
+	st := state(ev2, 1, "SOLD_OUT", uuid.NewString())
+	st.SaleStoppedAt = timestamppb.Now()
+	_, err = ApplyEventState(bg, e.pool, st)
+	require.NoError(t, err)
+	require.Equal(t, true, e.scalar(`SELECT sale_stopped FROM commerce.sale_event WHERE id = $1`, ev2))
+}
+
+// A repeat of a command is a no-op success, and the cancel job of a show is queued once.
+func TestCancelEnqueuesJobOnce(t *testing.T) {
+	e := startEnv(t)
+	ev, a, b := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	_, err := ApplyEventState(bg, e.pool, state(ev, 1, "ON_SALE", a, b))
+	require.NoError(t, err)
+
+	changed, err := e.cmd.CancelShow(bg, ev, a, false)
+	require.NoError(t, err)
+	require.True(t, changed)
+	changed, err = e.cmd.CancelShow(bg, ev, a, false)
+	require.NoError(t, err)
+	require.False(t, changed, "repeat: no-op")
+	require.EqualValues(t, 1, e.scalar(`SELECT count(*) FROM public.job WHERE queue = $1 AND dedupe_key = 'cancel:'||$2::text`, QueueCancelShow, a))
+
+	// the event's cancel queues every show once (the cancelled one is not queued again); a show catalog knows
+	// that commerce has not seen yet is included
+	c := uuid.NewString()
+	changed, err = e.cmd.CancelEvent(bg, ev, []string{a, c})
+	require.NoError(t, err)
+	require.True(t, changed)
+	changed, err = e.cmd.CancelEvent(bg, ev, []string{a, c})
+	require.NoError(t, err)
+	require.False(t, changed)
+	for _, s := range []string{a, b, c} {
+		require.EqualValues(t, 1, e.scalar(`SELECT count(*) FROM public.job WHERE queue = $1 AND dedupe_key = 'cancel:'||$2::text`, QueueCancelShow, s), s)
+	}
+	require.EqualValues(t, 3, e.scalar(`SELECT count(*) FROM public.job WHERE queue = $1`, QueueCancelShow))
+	require.EqualValues(t, ev, e.scalar(`SELECT event_id::text FROM commerce.sale_show WHERE id = $1`, c))
+
+	// the stop / resume repeats are no-ops too
+	ev2 := uuid.NewString()
+	for _, want := range []bool{true, false} {
+		changed, err = e.cmd.StopSale(bg, ev2)
+		require.NoError(t, err)
+		require.Equal(t, want, changed)
+	}
+	for _, want := range []bool{true, false} {
+		changed, err = e.cmd.ResumeSale(bg, ev2)
+		require.NoError(t, err)
+		require.Equal(t, want, changed)
+	}
+
+	// the shadow job handler runs and changes nothing
+	require.NoError(t, cancelShowJob(slog.New(slog.DiscardHandler))(bg, []byte(`{"showId":"`+a+`","eventId":"`+ev+`"}`)))
+}
+
+// A hold transaction holds sale_event FOR SHARE: a cancel waits for it, and commits after it.
+func TestApplyWaitsForHoldsInFlight(t *testing.T) {
+	e := startEnv(t)
+	ev, sh := uuid.NewString(), uuid.NewString()
+	_, err := ApplyEventState(bg, e.pool, state(ev, 1, "ON_SALE", sh))
+	require.NoError(t, err)
+
+	hold, err := e.pool.Begin(bg)
+	require.NoError(t, err)
+	defer func() { _ = hold.Rollback(bg) }()
+	_, err = hold.Exec(bg, `SELECT 1 FROM commerce.sale_event WHERE id = $1 FOR SHARE`, ev)
+	require.NoError(t, err)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := e.cmd.CancelEvent(bg, ev, []string{sh})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("cancel did not wait for the hold: %v", err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	require.Equal(t, false, e.scalar(`SELECT cancelled FROM commerce.sale_event WHERE id = $1`, ev))
+	// the snapshot apply waits the same way
+	applied := make(chan error, 1)
+	go func() {
+		_, err := ApplyEventState(bg, e.pool, state(ev, 2, "ON_SALE", sh))
+		applied <- err
+	}()
+	require.NoError(t, hold.Commit(bg))
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancel still blocked after the hold committed")
+	}
+	select {
+	case err := <-applied:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("apply still blocked after the hold committed")
+	}
+	require.Equal(t, true, e.scalar(`SELECT cancelled FROM commerce.sale_event WHERE id = $1`, ev))
+
+	// a hold that outlasts lock_timeout: the command fails with the busy error (catalog answers 503)
+	hold2, err := e.pool.Begin(bg)
+	require.NoError(t, err)
+	defer func() { _ = hold2.Rollback(bg) }()
+	_, err = hold2.Exec(bg, `SELECT 1 FROM commerce.sale_event WHERE id = $1 FOR SHARE`, ev)
+	require.NoError(t, err)
+	start := time.Now()
+	_, err = e.cmd.StopSale(bg, ev)
+	var pe *pgconn.PgError
+	require.ErrorAs(t, err, &pe)
+	require.Equal(t, "55P03", pe.Code)
+	require.Less(t, time.Since(start), 7*time.Second)
+}
+
+// catalog rows for the drift test
+func (e *env) catalogEvent(t *testing.T) (string, []string) {
+	t.Helper()
+	cat, venue, ev := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	e.exec(`INSERT INTO category (id, name) VALUES ($1, 'Nhạc')`, cat)
+	e.exec(`INSERT INTO venue (id, name, province_code) VALUES ($1, 'Nhà hát lớn', '01')`, venue)
+	e.exec(`INSERT INTO event (id, slug, title, category_id, organizer_name, status, updated_at)
+	  VALUES ($1, $3, 'Đêm nhạc', $2, 'dticket', 'ON_SALE', now() - interval '1 hour')`, ev, cat, "ev-"+ev[:8])
+	var shows []string
+	for i := 0; i < 2; i++ {
+		sh := uuid.NewString()
+		e.exec(`INSERT INTO show (id, event_id, venue_id, starts_at, ends_at, max_tickets_per_customer)
+		  VALUES ($1, $2, $3, now() + interval '10 days', now() + interval '10 days 3 hours', $4)`, sh, ev, venue, []any{nil, 4}[i])
+		shows = append(shows, sh)
+	}
+	return ev, shows
+}
+
+func TestDriftZeroAfterBackfill(t *testing.T) {
+	e := startEnv(t)
+	ev, shows := e.catalogEvent(t)
+	ev2, _ := e.catalogEvent(t)
+	e.exec(`UPDATE event SET status = 'SOLD_OUT', sale_stopped_at = now() WHERE id = $1`, ev2)
+
+	d, err := Drift(bg, e.pool)
+	require.NoError(t, err)
+	require.Equal(t, 2, d[DriftMissing], "nothing projected yet")
+
+	n, err := catalog.BackfillEventState(bg, e.pool, 1, func(ctx context.Context, st *eventsv1.EventState) error {
+		_, err := ApplyEventState(ctx, e.pool, st)
+		return err
+	}, slog.New(slog.DiscardHandler))
+	require.NoError(t, err)
+	require.Equal(t, 2, n)
+	require.EqualValues(t, 2, e.scalar(`SELECT count(*) FROM public.outbox WHERE type = 'catalog.event.state'`))
+	d, err = Drift(bg, e.pool)
+	require.NoError(t, err)
+	require.Equal(t, map[string]int{DriftMissing: 0, DriftVersion: 0, DriftDescriptive: 0, DriftSaleState: 0}, d)
+	require.Equal(t, true, e.scalar(`SELECT sale_stopped FROM commerce.sale_event WHERE id = $1`, ev2))
+
+	// a catalog change not applied (an old enough version gap) is version drift
+	e.exec(`UPDATE event SET state_version = state_version + 1, title = 'Đổi tên', updated_at = now() - interval '1 minute' WHERE id = $1`, ev)
+	d, err = Drift(bg, e.pool)
+	require.NoError(t, err)
+	require.Equal(t, 1, d[DriftVersion])
+	// a sale state that disagrees (catalog stopped without the command)
+	e.exec(`UPDATE event SET sale_stopped_at = now(), updated_at = now() - interval '1 minute' WHERE id = $1`, ev)
+	e.exec(`UPDATE commerce.sale_show SET venue_name = 'khác' WHERE id = $1`, shows[1])
+	e.exec(`UPDATE commerce.sale_event SET version = (SELECT state_version FROM event WHERE id = $1) WHERE id = $1`, ev)
+	d, err = Drift(bg, e.pool)
+	require.NoError(t, err)
+	require.Equal(t, 0, d[DriftVersion])
+	require.Equal(t, 1, d[DriftSaleState])
+	require.Equal(t, 2, d[DriftDescriptive], "the event's title and a show's venue")
+	// a change younger than the settle window is not drift yet
+	e.exec(`UPDATE event SET updated_at = now() WHERE id = $1`, ev)
+	d, err = Drift(bg, e.pool)
+	require.NoError(t, err)
+	require.Equal(t, map[string]int{DriftMissing: 0, DriftVersion: 0, DriftDescriptive: 0, DriftSaleState: 0}, d)
+}
+
+// The consumer: a record applies; a malformed one is permanent (the blocking group stops on it).
+func TestProjectionHandle(t *testing.T) {
+	e := startEnv(t)
+	p := &Projection{Pool: e.pool, Log: slog.New(slog.DiscardHandler)}
+	ev := uuid.NewString()
+	b, err := protojson.Marshal(state(ev, 3, "ON_SALE", uuid.NewString()))
+	require.NoError(t, err)
+	rec := kafkax.Record{Key: ev, Value: b, Headers: map[string]string{kafkax.HeaderEventType: catalog.StateEventType}}
+	require.NoError(t, p.Handle(bg, rec))
+	require.NoError(t, p.Handle(bg, rec), "redelivery")
+	require.EqualValues(t, 3, e.scalar(`SELECT version FROM commerce.sale_event WHERE id = $1`, ev))
+
+	bad := rec
+	bad.Key = uuid.NewString()
+	require.ErrorIs(t, p.Handle(bg, bad), kafkax.ErrPermanent, "state of another key")
+	bad = rec
+	bad.Value = []byte(`{"eventId":`)
+	require.ErrorIs(t, p.Handle(bg, bad), kafkax.ErrPermanent)
+	other := rec
+	other.Headers = map[string]string{kafkax.HeaderEventType: "something.else"}
+	other.Value = []byte(`x`)
+	require.NoError(t, p.Handle(bg, other), "other types are skipped")
+}

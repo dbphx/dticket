@@ -1,0 +1,39 @@
+syntax = "proto3";
+
+package dticket.catalog.v1;
+
+import "dticket/events/v1/catalog.proto";
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/dticket/backend/gen/dticket/catalog/v1;catalogv1";
+
+// CatalogQueryService answers catalog state reads for other services (plan services-split "Proto packages"):
+// the same snapshot as catalog.event.state, for a projection rebuild or a missed record. Deadline 2 s,
+// retried on UNAVAILABLE (idempotent reads).
+service CatalogQueryService {
+  // GetEventState is the event's current state. An unknown event is NOT_FOUND (reason EVENT_NOT_FOUND).
+  rpc GetEventState(GetEventStateRequest) returns (GetEventStateResponse);
+  // ListEventStates pages through every event's state (projection rebuild), oldest change first.
+  rpc ListEventStates(ListEventStatesRequest) returns (ListEventStatesResponse);
+}
+
+message GetEventStateRequest {
+  string event_id = 1;
+}
+
+message GetEventStateResponse {
+  dticket.events.v1.EventState state = 1;
+}
+
+message ListEventStatesRequest {
+  string page_token = 1;
+  // page_size is at most 200.
+  int32 page_size = 2;
+  // updated_since limits the page to events changed at or after it (absent = every event).
+  google.protobuf.Timestamp updated_since = 3;
+}
+
+message ListEventStatesResponse {
+  repeated dticket.events.v1.EventState states = 1;
+  string next_page_token = 2;
+}

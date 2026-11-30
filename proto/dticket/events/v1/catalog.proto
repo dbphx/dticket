@@ -17,7 +17,12 @@ message EventState {
   string slug = 4;
   string title = 5;
   google.protobuf.Timestamp sale_stopped_at = 6;
+  // shows are every show of the event, ordered by show_id.
   repeated ShowState shows = 7;
+  // hold_ttl_seconds is how long a hold of the event lives.
+  int32 hold_ttl_seconds = 8;
+  // max_per_customer_per_show is the event's per-customer limit (a show's max_per_customer overrides it).
+  int32 max_per_customer_per_show = 9;
 }
 
 // ShowState is one show of an EventState.
@@ -28,6 +33,13 @@ message ShowState {
   string venue_id = 3;
   google.protobuf.Timestamp starts_at = 4;
   google.protobuf.Timestamp ends_at = 5;
+  string venue_name = 6;
+  // venue_address is empty: catalog has no venue address yet.
+  string venue_address = 7;
+  // max_per_customer is the show's own per-customer limit; absent = the event's max_per_customer_per_show.
+  optional int32 max_per_customer = 8;
+  // seatmap_view_box is the show's seat map view box (x, y, width, height); empty before materialize.
+  repeated int32 seatmap_view_box = 9;
 }
 
 // CatalogFact is catalog.event.cancelled, catalog.show.cancelled, catalog.event.sale_stopped and

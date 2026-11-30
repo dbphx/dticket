@@ -11,6 +11,7 @@ const (
 	TopicOrder        = "dticket.commerce.order.v1"
 	TopicPayment      = "dticket.commerce.payment.v1"
 	TopicCatalogEvent = "dticket.catalog.event.v1"
+	TopicEventState   = "dticket.catalog.event-state.v1"
 	TopicTicket       = "dticket.ticketing.ticket.v1"
 	TopicCustomer     = "dticket.identity.customer-state.v1"
 )
@@ -53,6 +54,7 @@ var CommerceCatalogRoutes = map[string]string{
 	"catalog.event.sale_stopped": TopicCatalogEvent,
 	"catalog.event.sale_resumed": TopicCatalogEvent,
 	"catalog.show.rescheduled":   "",
+	"catalog.event.state":        TopicEventState,
 
 	"identity.customer.state": TopicCustomer,
 

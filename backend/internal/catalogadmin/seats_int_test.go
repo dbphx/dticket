@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/dticket/backend/internal/catalog"
+	"github.com/dticket/backend/internal/orders/saleproj"
 	"github.com/dticket/backend/internal/platform"
 	"github.com/dticket/backend/internal/testkit"
 	"github.com/dticket/backend/internal/wr/adapters"
@@ -31,7 +32,8 @@ func startSeatEnv(t *testing.T) *env {
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
 	r := chi.NewRouter()
-	New(NewRepo(pool).WithMediaBase(testCDN), adapters.MockStaffAuth{}, slog.New(slog.DiscardHandler)).Mount(r)
+	New(NewRepo(pool).WithMediaBase(testCDN), adapters.MockStaffAuth{}, slog.New(slog.DiscardHandler)).
+		WithSaleState(saleproj.LocalSaleState(pool, slog.New(slog.DiscardHandler))).Mount(r)
 	catalog.New(catalog.NewRepo(pool).WithMediaBase(testCDN), slog.New(slog.DiscardHandler)).Mount(r)
 	e := &env{h: r, pool: pool, categoryID: uuid.NewString(), venueID: uuid.NewString()}
 	e.exec = func(sql string, args ...any) {
