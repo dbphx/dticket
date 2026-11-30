@@ -81,6 +81,7 @@ func seedShow(t *testing.T, pool *pgxpool.Pool, o showOpts) seededShow {
 		require.NoError(t, err)
 	}
 	require.NoError(t, tx.Commit(bg))
+	project(t, pool, s.EventID)
 	return s
 }
 
@@ -292,8 +293,7 @@ func TestCheckout(t *testing.T) {
 
 	t.Run("TestCreateOrderSalesClosed", func(t *testing.T) {
 		s := seedShow(t, e.pool, showOpts{})
-		_, err := e.pool.Exec(bg, `UPDATE show SET status = 'CANCELLED' WHERE id = $1`, s.ShowID)
-		require.NoError(t, err)
+		cancelShowRows(t, e.pool, s.ShowID)
 		b := e.buyer(t)
 		r := e.create(b, "k", gaBody(s, 1))
 		require.Equal(t, 409, r.Code, r.Body.String())
@@ -440,8 +440,7 @@ func TestCheckout(t *testing.T) {
 		b := e.buyer(t)
 		r := e.create(b, "k", gaBody(s, 1))
 		require.Equal(t, 201, r.Code, r.Body.String())
-		_, err := e.pool.Exec(bg, `UPDATE show SET status = 'CANCELLED' WHERE id = $1`, s.ShowID)
-		require.NoError(t, err)
+		cancelShowRows(t, e.pool, s.ShowID)
 		c := e.cancel(b, viewOf(t, r).OrderID, "c")
 		require.Equal(t, 200, c.Code, c.Body.String())
 		require.Equal(t, "CANCELLED", viewOf(t, c).Status)

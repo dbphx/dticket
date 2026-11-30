@@ -94,9 +94,26 @@ type showInfo struct {
 func (s *Service) readShow(ctx context.Context, showID string) (showInfo, error) {
 	var si showInfo
 	var ttl int
-	err := s.pool.QueryRow(ctx, `SELECT s.event_id::text, e.slug, e.hold_ttl_seconds,
-        coalesce(s.max_tickets_per_customer, e.max_tickets_per_customer_per_show)
-      FROM show s JOIN event e ON e.id = s.event_id WHERE s.id = $1`, showID).Scan(&si.EventID, &si.Slug, &ttl, &si.Limit)
+	var err error
+	if s.Sale.Projection() {
+		// a placeholder (a command's row before its first snapshot) has no slug / TTL yet: not on sale
+		var slug *string
+		var ttlp, limit *int
+		err = s.pool.QueryRow(ctx, `SELECT s.event_id::text, e.slug, e.hold_ttl_seconds,
+            coalesce(s.max_per_customer, e.max_per_customer_per_show)
+          FROM commerce.sale_show s JOIN commerce.sale_event e ON e.id = s.event_id WHERE s.id = $1`, showID).
+			Scan(&si.EventID, &slug, &ttlp, &limit)
+		if err == nil && (slug == nil || ttlp == nil || limit == nil) {
+			return si, catalog.ErrSalesClosed
+		}
+		if err == nil {
+			si.Slug, ttl, si.Limit = *slug, *ttlp, *limit
+		}
+	} else {
+		err = s.pool.QueryRow(ctx, `SELECT s.event_id::text, e.slug, e.hold_ttl_seconds,
+            coalesce(s.max_tickets_per_customer, e.max_tickets_per_customer_per_show)
+          FROM show s JOIN event e ON e.id = s.event_id WHERE s.id = $1`, showID).Scan(&si.EventID, &si.Slug, &ttl, &si.Limit)
+	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		return si, catalog.ErrSalesClosed
 	}
@@ -166,7 +183,7 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (int, []byte, erro
 		items[i] = inventory.Item{TicketTypeID: it.TicketTypeID, Qty: it.Qty}
 	}
 	body, err := pgerr.TxRetry(ctx, s.pool, true, func(tx pgx.Tx) ([]byte, error) {
-		st, err := catalog.LockForSale(ctx, tx, in.Req.ShowID)
+		st, err := s.Sale.LockForSale(ctx, tx, in.Req.ShowID)
 		if err != nil {
 			return nil, salesClosedOr(err, closedReason(st))
 		}
@@ -209,7 +226,7 @@ func ownOrderExists(err error, orderID string) bool {
 // customer id) and records that answer for the key.
 func (s *Service) recoverOrder(ctx context.Context, in CreateInput, orderID string) (int, []byte, error) {
 	body, err := pgerr.TxRetry(ctx, s.pool, false, func(tx pgx.Tx) ([]byte, error) {
-		v, err := LoadView(ctx, tx, orderID, in.CustomerID)
+		v, err := LoadView(ctx, tx, s.Sale, orderID, in.CustomerID)
 		if errors.Is(err, ErrNotFound) {
 			// a hold carries our order id but no order row exists: should never happen (they commit together)
 			s.log.Error("orders: hold without its order", "orderId", orderID, "customerId", in.CustomerID)
@@ -359,7 +376,7 @@ func (s *Service) Cancel(ctx context.Context, orderID, customerID string, e idem
 			return nil, err
 		}
 		// lock order event → show → orders; a closed sale does not stop a cancel
-		if _, err := catalog.LockForSale(ctx, tx, show); err != nil && !errors.Is(err, catalog.ErrSalesClosed) {
+		if _, err := s.Sale.LockForSale(ctx, tx, show); err != nil && !errors.Is(err, catalog.ErrSalesClosed) {
 			return nil, err
 		}
 		o, err := LockOrder(ctx, tx, orderID)
@@ -387,7 +404,7 @@ func (s *Service) Cancel(ctx context.Context, orderID, customerID string, e idem
 			return nil, &apiError{Status: http.StatusConflict, Code: "ORDER_NOT_PENDING",
 				Message: "This order is no longer waiting for payment.", Details: map[string]any{"status": o.Status}}
 		}
-		v, err := LoadView(ctx, tx, orderID, customerID)
+		v, err := LoadView(ctx, tx, s.Sale, orderID, customerID)
 		if err != nil {
 			return nil, err
 		}

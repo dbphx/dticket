@@ -192,7 +192,7 @@ func (s *Service) refundSucceeded(ctx context.Context, r refundRow, res RefundRe
 	_, err := pgerr.TxRetry(ctx, s.pool, false, func(tx pgx.Tx) (struct{}, error) {
 		var to orders.Status
 		if showID != "" {
-			if _, err := catalog.LockForSale(ctx, tx, showID); err != nil && !errors.Is(err, catalog.ErrSalesClosed) {
+			if _, err := s.Sale.LockForSale(ctx, tx, showID); err != nil && !errors.Is(err, catalog.ErrSalesClosed) {
 				return struct{}{}, err
 			}
 		}

@@ -43,6 +43,9 @@ type Module struct {
 	risk  *risk.Service  // nil: no /v1/admin/risk-flags routes (risk.go)
 	// sale: commerce's SaleStateService (salestate.go); nil: stop / resume / cancel answer 503
 	sale commercev1.SaleStateServiceClient
+	// control: commerce's SaleControlService, pushed each snapshot after the commit (salestate.go); nil: the
+	// snapshots reach commerce through Kafka only
+	control commercev1.SaleControlServiceClient
 }
 
 var _ api.Module = (*Module)(nil)
@@ -108,13 +111,18 @@ func (m *Module) route(write bool, h handler) http.HandlerFunc {
 				body = newIn(b)
 			}
 		}
-		status, v, err := h(r.Context(), r, staff, body)
+		ctx, pushes := withPushes(r.Context())
+		status, v, err := h(ctx, r, staff, body)
 		if err == nil && len(body.issues) > 0 {
 			err = fail(400, "VALIDATION_FAILED", "Invalid request.", map[string]any{"issues": body.issues})
 		}
 		if err != nil {
 			m.render(w, err)
 			return
+		}
+		// committed: commerce gets the new snapshots now (Kafka is the backstop)
+		if m.push(ctx, pushes.ids) && status != http.StatusNoContent {
+			v = withPending(v)
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		if status == http.StatusNoContent {

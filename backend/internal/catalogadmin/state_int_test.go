@@ -4,10 +4,12 @@ package catalogadmin
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -23,6 +25,7 @@ import (
 	"github.com/dticket/backend/internal/catalog"
 	"github.com/dticket/backend/internal/orders/saleproj"
 	"github.com/dticket/backend/internal/platform/grpcx"
+	"github.com/dticket/backend/internal/platform/kafkax"
 	"github.com/dticket/backend/internal/wr/adapters"
 )
 
@@ -150,6 +153,9 @@ func TestEveryAdminWriteEmitsState(t *testing.T) {
 		if s.fact != "" {
 			require.EqualValues(t, facts+1, e.scalar(`SELECT count(*) FROM public.outbox WHERE key = $1 AND type = $2`, id, s.fact), s.name)
 		}
+		// pushed before the answer: commerce's projection is at this version already, nothing pending
+		require.Equal(t, v, e.scalar(`SELECT version FROM commerce.sale_event WHERE id = $1`, id), s.name)
+		require.NotContains(t, r.raw, "propagation", s.name)
 	}
 	last := e.lastState(t, id)
 	require.Equal(t, "CANCELLED", last.GetStatus())
@@ -174,6 +180,68 @@ func TestEveryAdminWriteEmitsState(t *testing.T) {
 	require.Equal(t, 200, r.code, r.raw)
 	require.Equal(t, v+1, e.stateVersion(t, ev2))
 	require.Equal(t, []int32{0, 0, 2000, 1500}, e.lastState(t, ev2).GetShows()[0].GetSeatmapViewBox())
+}
+
+// controlStub is a SaleControlService that fails every call with err.
+type controlStub struct {
+	err   error
+	calls int
+}
+
+func (s *controlStub) ApplyEventState(context.Context, *commercev1.ApplyEventStateRequest, ...grpc.CallOption) (*commercev1.ApplyEventStateResponse, error) {
+	s.calls++
+	return nil, s.err
+}
+
+// The push after the commit fails (commerce UNAVAILABLE): catalog has committed and is the source of truth,
+// so the route still answers 200, with details.propagation = "pending"; commerce's projection is behind until
+// the Kafka consumer applies the snapshot from the outbox. A route whose body is not an object (204) keeps it.
+func TestPushFailureStill200Pending(t *testing.T) {
+	e := startSeatEnv(t)
+	id := gaEvent(t, e, "day-cham")
+	require.Equal(t, 200, e.api("POST", "/v1/admin/events/"+id+"/start-sale", nil).code)
+	before := e.scalar(`SELECT version FROM commerce.sale_event WHERE id = $1`, id)
+	require.Equal(t, e.stateVersion(t, id), before, "the working push applied start-sale")
+
+	stub := &controlStub{err: grpcx.Error("SERVICE_UNAVAILABLE", nil, 0)}
+	rt := chi.NewRouter()
+	New(NewRepo(e.pool), adapters.MockStaffAuth{}, slog.New(slog.DiscardHandler)).
+		WithSaleState(saleproj.LocalSaleState(e.pool, slog.New(slog.DiscardHandler))).WithSaleControl(stub).Mount(rt)
+	call := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("X-Dev-Staff", staff)
+		rec := httptest.NewRecorder()
+		rt.ServeHTTP(rec, req)
+		return rec
+	}
+	rec := call("PATCH", "/v1/admin/events/"+id, `{"title":"Đêm chậm"}`)
+	require.Equal(t, 200, rec.Code, rec.Body.String())
+	var body map[string]any
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	require.Equal(t, map[string]any{"propagation": "pending"}, body["details"])
+	require.Equal(t, "Đêm chậm", body["title"], "the event view is still the answer")
+	require.Equal(t, 1, stub.calls)
+	require.EqualValues(t, "Đêm chậm", e.scalar(`SELECT title FROM event WHERE id = $1`, id), "catalog committed")
+	require.Equal(t, before, e.scalar(`SELECT version FROM commerce.sale_event WHERE id = $1`, id), "commerce is behind")
+
+	// a sale command still goes first (its own service is up), the snapshot push after it fails the same way
+	rec = call("POST", "/v1/admin/events/"+id+"/stop-sale", "")
+	require.Equal(t, 200, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), `"propagation":"pending"`)
+	require.Equal(t, true, e.scalar(`SELECT sale_stopped FROM commerce.sale_event WHERE id = $1`, id), "the command applied")
+
+	// Kafka later: the consumer gets the newest snapshot of the outbox (as the relay publishes it), the
+	// projection catches up
+	var raw string
+	require.NoError(t, e.pool.QueryRow(bg, `SELECT payload::text FROM public.outbox WHERE type = 'catalog.event.state' AND key = $1
+      ORDER BY seq DESC LIMIT 1`, id).Scan(&raw))
+	require.NoError(t, (&saleproj.Projection{Pool: e.pool}).Handle(bg, kafkax.Record{Key: id, Value: []byte(raw),
+		Headers: map[string]string{kafkax.HeaderEventType: catalog.StateEventType}}))
+	require.Equal(t, e.stateVersion(t, id), e.scalar(`SELECT version FROM commerce.sale_event WHERE id = $1`, id))
+	require.EqualValues(t, "Đêm chậm", e.scalar(`SELECT title FROM commerce.sale_event WHERE id = $1`, id))
 }
 
 // saleStub is a SaleStateService that fails every call with err.

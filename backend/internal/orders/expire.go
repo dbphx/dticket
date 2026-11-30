@@ -13,6 +13,7 @@ import (
 	"github.com/dticket/backend/internal/catalog"
 	"github.com/dticket/backend/internal/inventory"
 	"github.com/dticket/backend/internal/jobs"
+	"github.com/dticket/backend/internal/orders/saleproj"
 	"github.com/dticket/backend/internal/outbox"
 	"github.com/dticket/backend/internal/pgerr"
 )
@@ -40,18 +41,15 @@ type holdJob struct {
 	OrderID string `json:"orderId,omitempty"`
 }
 
-// Register adds the hold.expire handler, the inventory sweeper (07 §6) and the sale-cancellation consumer
-// (07 §5.1, cancel_consumer.go) to a job runner.
+// Register adds the hold.expire handler, the inventory sweeper (07 §6) and the orders.cancel_show job of a
+// sale cancellation (07 §5.1, cancel_show.go) to a job runner.
 func (s *Service) Register(r *jobs.Runner) {
 	r.Handle(QueueHoldExpire, s.HandleHoldExpire, 30*time.Second, 8)
 	r.Every("inventory.sweeper", SweepPeriod, func(ctx context.Context) error {
 		_, err := s.Sweep(ctx)
 		return err
 	})
-	r.Every(CancelConsumerName, CancelConsumerPeriod, func(ctx context.Context) error {
-		_, err := s.ConsumeCancellations(ctx)
-		return err
-	})
+	r.Handle(saleproj.QueueCancelShow, s.HandleCancelShow, 5*time.Minute, 4)
 }
 
 // HandleHoldExpire is the hold.expire job handler: the processor of 07 §6. Idempotent and safe to run
@@ -125,7 +123,7 @@ func (s *Service) OnHoldExpiring(ctx context.Context, holdID string) (string, er
 
 	// (2)
 	return pgerr.TxRetry(ctx, s.pool, true, func(tx pgx.Tx) (string, error) {
-		if _, err := catalog.LockForSale(ctx, tx, showID); err != nil && !errors.Is(err, catalog.ErrSalesClosed) {
+		if _, err := s.Sale.LockForSale(ctx, tx, showID); err != nil && !errors.Is(err, catalog.ErrSalesClosed) {
 			return "", err
 		}
 		o, err := LockOrder(ctx, tx, orderID)
@@ -178,7 +176,7 @@ func (s *Service) releaseOrphan(ctx context.Context, holdID string) (string, err
 			}
 			return "", err
 		}
-		if _, err := catalog.LockForSale(ctx, tx, showID); err != nil && !errors.Is(err, catalog.ErrSalesClosed) {
+		if _, err := s.Sale.LockForSale(ctx, tx, showID); err != nil && !errors.Is(err, catalog.ErrSalesClosed) {
 			return "", err
 		}
 		ok, err := inventory.ReleaseHold(ctx, tx, holdID, "")

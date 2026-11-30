@@ -36,6 +36,9 @@ type Service struct {
 	// Risk evaluates PAYMENT_FANOUT after an order became PAID (async, best effort; nil = skipped). Set before
 	// serving.
 	Risk PaidHook
+	// Sale is SALE_STATE_SOURCE: the rows the payment transactions lock first (zero value: commerce's sale
+	// projection). Set before serving.
+	Sale catalog.SaleSource
 	now  func() time.Time
 }
 
@@ -139,7 +142,7 @@ func nonEmpty(s string) *string {
 }
 
 // Apply records one verified payment result exactly once (02 §4.1, 07 §3.3). It runs in one hot
-// transaction taking event → show (FOR SHARE, catalog.LockForSale) → orders → payment_attempt (FOR
+// transaction taking event → show (FOR SHARE, Sale.LockForSale) → orders → payment_attempt (FOR
 // UPDATE) → inventory → refund, retried on deadlock / lock timeout. The order lock serializes IPN, query,
 // return, reconciliation, expiry and cancel of the same order; a SUCCEEDED attempt is final; order.paid is
 // written only by the conditional transition to PAID. Paid money that cannot become a ticket always gets
@@ -165,7 +168,7 @@ func (s *Service) apply(ctx context.Context, r VerifiedResult) (ApplyOutcome, st
 		return "", "", err
 	}
 	out, err := pgerr.TxRetry(ctx, s.pool, true, func(tx pgx.Tx) (ApplyOutcome, error) {
-		sale, err := catalog.LockForSale(ctx, tx, showID) // 0. event, show FOR SHARE
+		sale, err := s.Sale.LockForSale(ctx, tx, showID) // 0. event, show FOR SHARE
 		if err != nil && !errors.Is(err, catalog.ErrSalesClosed) {
 			return "", err
 		}
@@ -356,11 +359,7 @@ func (s *Service) amountMismatch(ctx context.Context, tx pgx.Tx, o orders.Order,
 // order's items are reacquired (all or nothing, capacity still checked) and the order goes PAID; otherwise
 // it keeps its status and the money is refunded automatically (LATE_PAYMENT).
 func (s *Service) late(ctx context.Context, tx pgx.Tx, sale catalog.SaleState, o orders.Order, a Attempt) (ApplyOutcome, error) {
-	var started bool
-	if err := tx.QueryRow(ctx, `SELECT starts_at <= now() FROM show WHERE id = $1`, o.ShowID).Scan(&started); err != nil {
-		return "", err
-	}
-	if !sale.Closed() && !started {
+	if !sale.Closed() && !sale.Started { // starts_at read under the sale lock (SaleSource)
 		rows, err := tx.Query(ctx, `SELECT ticket_type_id::text, show_seat_id::text FROM order_item WHERE order_id = $1 ORDER BY id`, o.ID)
 		if err != nil {
 			return "", err
@@ -391,7 +390,7 @@ func (s *Service) late(ctx context.Context, tx pgx.Tx, sale catalog.SaleState, o
 		}
 	}
 	if err := s.incident(ctx, tx, "LATE_PAYMENT_NO_INVENTORY", o, a, map[string]any{
-		"orderStatus": o.Status, "showStarted": started, "saleClosed": sale.Closed()}); err != nil {
+		"orderStatus": o.Status, "showStarted": sale.Started, "saleClosed": sale.Closed()}); err != nil {
 		return "", err
 	}
 	if err := s.autoRefund(ctx, tx, o, a, kindLatePayment, "late payment: the tickets could not be reacquired"); err != nil {

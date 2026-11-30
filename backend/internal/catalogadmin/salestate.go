@@ -18,6 +18,7 @@ package catalogadmin
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"time"
@@ -26,6 +27,7 @@ import (
 
 	commercev1 "github.com/dticket/backend/gen/dticket/commerce/v1"
 	commonv1 "github.com/dticket/backend/gen/dticket/common/v1"
+	eventsv1 "github.com/dticket/backend/gen/dticket/events/v1"
 	"github.com/dticket/backend/internal/catalog"
 	"github.com/dticket/backend/internal/platform/grpcx"
 )
@@ -38,10 +40,104 @@ func (m *Module) WithSaleState(c commercev1.SaleStateServiceClient) *Module {
 }
 
 // emitState ends an admin write: state_version + 1 and the catalog.event.state snapshot (in t, under the
-// event lock the caller took).
+// event lock the caller took). The route pushes the event's snapshot to commerce after the commit.
 func emitState(ctx context.Context, t pgx.Tx, eventID string) error {
-	_, err := catalog.EmitEventState(ctx, t, eventID)
+	if _, err := catalog.EmitEventState(ctx, t, eventID); err != nil {
+		return err
+	}
+	if p, ok := ctx.Value(pushesKey{}).(*pushes); ok {
+		p.add(eventID)
+	}
+	return nil
+}
+
+// WithSaleControl sets commerce's SaleControlService: after an admin write commits, the route pushes the
+// event's snapshot (ApplyEventState) before it answers, so commerce's sale projection (titles, slugs, limits,
+// show times, the non-cancelled statuses) is current when staff see 200. Without it the snapshots reach
+// commerce through Kafka only.
+func (m *Module) WithSaleControl(c commercev1.SaleControlServiceClient) *Module {
+	m.control = c
+	return m
+}
+
+type pushesKey struct{}
+
+// pushes collects the events whose snapshot a request wrote (emitState), in order, once each.
+type pushes struct{ ids []string }
+
+func (p *pushes) add(id string) {
+	for _, x := range p.ids {
+		if x == id {
+			return
+		}
+	}
+	p.ids = append(p.ids, id)
+}
+
+func withPushes(ctx context.Context) (context.Context, *pushes) {
+	p := &pushes{}
+	return context.WithValue(ctx, pushesKey{}, p), p
+}
+
+// pushTimeout bounds one ApplyEventState push (commerce's lock_timeout 5 s + margin, as saleCommandTimeout).
+const pushTimeout = 6 * time.Second
+
+// push sends the committed snapshot of each event to commerce (SaleControlService.ApplyEventState). The
+// snapshot is read again after the commit (a REPEATABLE READ read-only tx), never the one built in the write
+// transaction: that one may belong to a rolled-back try. It reports whether a push failed: catalog has
+// committed and stays the source of truth, the route still answers 2xx with details.propagation = "pending",
+// and the Kafka consumer applies the same snapshot once commerce is reachable (drift alerts if it does not).
+func (m *Module) push(ctx context.Context, ids []string) (pending bool) {
+	if m.control == nil {
+		return false
+	}
+	ctx = context.WithoutCancel(ctx) // the write is committed: push it even if the caller went away
+	for _, id := range ids {
+		if err := m.pushOne(ctx, id); err != nil {
+			m.log.Warn("catalog admin: snapshot push failed, propagation pending (Kafka applies it later)",
+				"eventId", id, "err", err.Error())
+			pending = true
+		}
+	}
+	return pending
+}
+
+func (m *Module) pushOne(ctx context.Context, eventID string) error {
+	var st *eventsv1.EventState
+	err := pgx.BeginTxFunc(ctx, m.repo.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly},
+		func(tx pgx.Tx) error {
+			var err error
+			st, err = catalog.BuildEventState(ctx, tx, eventID)
+			return err
+		})
+	if err != nil {
+		return err
+	}
+	cctx, cancel := context.WithTimeout(ctx, pushTimeout)
+	defer cancel()
+	_, err = m.control.ApplyEventState(cctx, &commercev1.ApplyEventStateRequest{State: st})
 	return err
+}
+
+// withPending adds details.propagation = "pending" to a JSON object body (a body that is not an object is
+// returned as it is).
+func withPending(v any) any {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return v
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(b, &obj) != nil || obj == nil {
+		return v
+	}
+	details := map[string]any{}
+	if raw, ok := obj["details"]; ok {
+		_ = json.Unmarshal(raw, &details)
+	}
+	details["propagation"] = "pending"
+	d, _ := json.Marshal(details)
+	obj["details"] = d
+	return obj
 }
 
 // saleCommandTimeout bounds one SaleStateService call (the plan's 6 s: commerce's lock_timeout 5 s + margin).

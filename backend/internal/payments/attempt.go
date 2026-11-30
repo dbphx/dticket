@@ -122,7 +122,7 @@ func providerUnavailable() *apiError {
 // prepareAttempt is the first tx of CreateAttempt: it returns the attempt to answer with (an existing one,
 // or the one it inserted with status CREATED).
 func (s *Service) prepareAttempt(ctx context.Context, tx pgx.Tx, in AttemptInput, m Method, showID, attemptID string) (Attempt, error) {
-	sale, err := catalog.LockForSale(ctx, tx, showID)
+	sale, err := s.Sale.LockForSale(ctx, tx, showID)
 	if err != nil && !errors.Is(err, catalog.ErrSalesClosed) {
 		return Attempt{}, err
 	}

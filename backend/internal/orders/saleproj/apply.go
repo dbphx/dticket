@@ -11,10 +11,10 @@
 //     statuses) and never the sale state of an existing row.
 //
 // Lock order (plan "Lock order"): sale_event → sale_show (↑ id), FOR UPDATE under lock_timeout 5 s; holds
-// will lock them FOR SHARE (Task 10), so both writers wait for holds in flight.
-//
-// Shadow mode (SALE_STATE_SOURCE=catalog, this task): nothing on the buy path reads these rows yet; the drift
-// job (drift.go) compares them with the catalog tables.
+// lock them FOR SHARE (catalog.SaleSource, SALE_STATE_SOURCE=projection, the default since Task 10), so both
+// writers wait for holds in flight. Catalog's admin routes push each snapshot after their commit
+// (SaleControlService.ApplyEventState); the Kafka consumer applies the same snapshot later (already_applied).
+// The drift job (drift.go) compares these rows with the catalog tables.
 package saleproj
 
 import (

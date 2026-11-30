@@ -166,14 +166,14 @@ Hết số lần thử thì mở `payment_incident` loại `REFUND_STALLED`. K�
 
 ## 8. Admin huỷ suất hoặc sự kiện
 
-Consumer `orders.cancel` chạy 5 s một lần (`orders/cancel_consumer.go`):
+Lệnh huỷ của commerce (`SaleStateService`, chạy trước tx của catalog) xếp job `orders.cancel_show` (dedupe `cancel:<showId>`) trong cùng tx; job (`orders/cancel_show.go`):
 
-- **Đọc:** outbox `catalog.show.cancelled` và `catalog.event.cancelled` theo cursor `waiting_room_outbox_cursor` (consumer `orders.cancel`), có cửa sổ chồng lấn.
-- **Với mọi đơn của suất, tại thời điểm chạy:**
+- **Quyết định theo `commerce.sale_event` / `sale_show` lúc chạy:** sự kiện huỷ → mọi đơn của sự kiện (`orders.event_id`, kể cả suất tạo trong lúc huỷ); suất huỷ → đơn của suất. `SALE_STATE_SOURCE=catalog` (rollback): đợi (lùi lịch) tới khi bảng catalog cũng thấy lệnh huỷ.
+- **Với mọi đơn còn sống, tại thời điểm chạy:**
   - PENDING_PAYMENT → nhả hold, CANCELLED.
   - PAID hoặc PARTIALLY_REFUNDED → refund `SALE_CANCELLED` = total − refunded_amount − các refund không phải của hệ thống còn đang xử lý (REQUESTED, APPROVED, PROCESSING, FAILED) → `refund.execute`.
-- **Lỗi một đơn:** chặn cả cursor, không bỏ qua; ghi log ERROR `alert=P1` kèm số lần lỗi liên tiếp.
-- **Vì sao không sót đơn:** lệnh huỷ của admin giữ FOR UPDATE nên phải chờ mọi tx giữ chỗ đang chạy. Không đơn nào tạo được sau khi lệnh huỷ commit.
+- **Lỗi một đơn:** job bị chặn (lùi lịch theo backoff, không bao giờ bỏ); ghi log ERROR `alert=P1` kèm số lần lỗi liên tiếp. Chạy lại vô hại (chọn đơn theo trạng thái, transition có điều kiện, một refund `SALE_CANCELLED` mỗi lượt trả).
+- **Vì sao không sót đơn:** lệnh huỷ giữ `sale_event` → `sale_show` FOR UPDATE nên phải chờ mọi tx giữ chỗ đang chạy (chúng giữ FOR SHARE). Không đơn nào tạo được sau khi lệnh huỷ commit.
 
 ## 9. Đối soát và bất biến
 

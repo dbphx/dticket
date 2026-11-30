@@ -90,10 +90,8 @@ func TestReconcile(t *testing.T) {
 		require.Equal(t, Applied, out)
 		require.Equal(t, 2, e.count(t, `SELECT sold_count FROM ticket_type WHERE id = $1`, s.TTID))
 
-		// admin cancels the show; the orders consumer refunds the paid order
-		_, err = e.pool.Exec(bg, `UPDATE show SET status = 'CANCELLED' WHERE id = $1`, s.ShowID)
-		require.NoError(t, err)
-		require.NoError(t, e.osvc.CancelOrdersOfShows(bg, []string{s.ShowID}))
+		// admin cancels the show; the orders.cancel_show job refunds the paid order
+		e.cancelShow(t, s)
 		require.Equal(t, "PAID", e.orderStatus(t, o.id))
 		refundID := e.str(t, `SELECT id::text FROM refund WHERE order_id = $1 AND kind = 'SALE_CANCELLED'`, o.id)
 		var payload []byte
@@ -120,8 +118,8 @@ func TestReconcile(t *testing.T) {
 		require.Equal(t, 8, e.count(t, `SELECT capacity FROM ticket_type WHERE id = $1`, s.TTID))
 		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM outbox WHERE type = 'refund.completed' AND payload->>'refundId' = $1`, refundID))
 		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM order_status_history WHERE order_id = $1 AND to_status = 'REFUNDED'`, o.id))
-		// the consumer again: no second refund
-		require.NoError(t, e.osvc.CancelOrdersOfShows(bg, []string{s.ShowID}))
+		// the job again: no second refund
+		e.runCancelJob(t, s)
 		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM refund WHERE order_id = $1`, o.id))
 		e.healthy(t)
 	})

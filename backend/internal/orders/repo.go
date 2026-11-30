@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/dticket/backend/internal/catalog"
 )
 
 // ErrNotFound: no such order (for this customer).
@@ -42,13 +44,13 @@ func scanOrder(row pgx.Row) (Order, error) {
 }
 
 // LockOrder reads the order FOR UPDATE (lock order: event → show → orders → payment_attempt → …; take
-// catalog.LockForSale first). ErrNotFound when it does not exist.
+// Service.Sale.LockForSale first). ErrNotFound when it does not exist.
 func LockOrder(ctx context.Context, tx pgx.Tx, orderID string) (Order, error) {
 	return scanOrder(tx.QueryRow(ctx, `SELECT `+orderCols+` FROM orders WHERE id = $1 FOR UPDATE`, orderID))
 }
 
 // ShowOfOrder reads (without a lock) the show of the order, scoped to customerID when it is not "": the
-// first read of a path that then takes catalog.LockForSale(show) and LockOrder.
+// first read of a path that then takes Service.Sale.LockForSale(show) and LockOrder.
 func ShowOfOrder(ctx context.Context, q querier, orderID, customerID string) (string, error) {
 	var show string
 	err := q.QueryRow(ctx, `SELECT show_id::text FROM orders WHERE id = $1 AND ($2 = '' OR customer_id::text = $2)`,
@@ -117,14 +119,20 @@ type PaymentView struct {
 	PayURL    *string `json:"payUrl,omitempty"`
 }
 
-// LoadView reads the view of orderID owned by customerID ("" = any owner). ErrNotFound when absent.
-func LoadView(ctx context.Context, q querier, orderID, customerID string) (OrderView, error) {
+// LoadView reads the view of orderID owned by customerID ("" = any owner). ErrNotFound when absent. The event
+// slug comes from src's rows (commerce.sale_event, or catalog's event in the rollback); an event commerce
+// has no slug for yet gives "".
+func LoadView(ctx context.Context, q querier, src catalog.SaleSource, orderID, customerID string) (OrderView, error) {
 	var v OrderView
 	var st string
 	var sub, pay, disc, total int64
-	err := q.QueryRow(ctx, `SELECT o.id::text, o.status::text, o.show_id::text, e.slug, o.subtotal_amount,
+	events := "event"
+	if src.Projection() {
+		events = "commerce.sale_event"
+	}
+	err := q.QueryRow(ctx, `SELECT o.id::text, o.status::text, o.show_id::text, coalesce(e.slug, ''), o.subtotal_amount,
         o.payment_fee_amount, o.discount_amount, o.total_amount, o.expires_at, nullif(o.buyer_email, '')
-      FROM orders o JOIN event e ON e.id = o.event_id
+      FROM orders o LEFT JOIN `+events+` e ON e.id = o.event_id
      WHERE o.id = $1 AND ($2 = '' OR o.customer_id::text = $2)`, orderID, customerID).
 		Scan(&v.OrderID, &st, &v.ShowID, &v.EventSlug, &sub, &pay, &disc, &total, &v.ExpiresAt, &v.BuyerEmail)
 	if errors.Is(err, pgx.ErrNoRows) {

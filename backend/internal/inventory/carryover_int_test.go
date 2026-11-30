@@ -60,7 +60,7 @@ func TestActiveOrderExistsFallback(t *testing.T) {
 	txA, err := pool.Begin(ctx)
 	require.NoError(t, err)
 	defer func() { _ = txA.Rollback(ctx) }()
-	_, err = catalog.LockForSale(ctx, txA, s.ShowID)
+	_, err = catalog.SaleFromCatalog.LockForSale(ctx, txA, s.ShowID)
 	require.NoError(t, err)
 	_, err = CreateHold(ctx, txA, a)
 	require.NoError(t, err)
@@ -74,7 +74,7 @@ func TestActiveOrderExistsFallback(t *testing.T) {
 				return err
 			}
 			close(ready)
-			if _, err := catalog.LockForSale(ctx, tx, s.ShowID); err != nil {
+			if _, err := catalog.SaleFromCatalog.LockForSale(ctx, tx, s.ShowID); err != nil {
 				return err
 			}
 			_, err := CreateHold(ctx, tx, holdReq(s, cust, 1, 10))

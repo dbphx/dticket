@@ -33,7 +33,7 @@ func startSeatEnv(t *testing.T) *env {
 	t.Cleanup(pool.Close)
 	r := chi.NewRouter()
 	New(NewRepo(pool).WithMediaBase(testCDN), adapters.MockStaffAuth{}, slog.New(slog.DiscardHandler)).
-		WithSaleState(saleproj.LocalSaleState(pool, slog.New(slog.DiscardHandler))).Mount(r)
+		WithSaleState(saleproj.LocalSaleState(pool, slog.New(slog.DiscardHandler))).WithSaleControl(saleproj.LocalSaleControl(pool)).Mount(r)
 	catalog.New(catalog.NewRepo(pool).WithMediaBase(testCDN), slog.New(slog.DiscardHandler)).Mount(r)
 	e := &env{h: r, pool: pool, categoryID: uuid.NewString(), venueID: uuid.NewString()}
 	e.exec = func(sql string, args ...any) {

@@ -2,7 +2,6 @@ package saleproj
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -16,7 +15,8 @@ import (
 	"github.com/dticket/backend/internal/jobs"
 )
 
-// QueueCancelShow is the job of a cancelled show (dedupe key "cancel:"+showId): closing its live orders.
+// QueueCancelShow is the job of a cancelled show (dedupe key "cancel:"+showId): closing its live orders, or
+// those of the whole event when the event is cancelled (handled by orders.Service.HandleCancelShow).
 const QueueCancelShow = "orders.cancel_show"
 
 // ErrEventCancelled: stop or resume of a cancelled event (a cancellation is final).
@@ -190,34 +190,4 @@ func validIDs(ids ...string) error {
 		}
 	}
 	return nil
-}
-
-// RegisterJobs registers the orders.cancel_show handler.
-//
-// Shadow mode (SALE_STATE_SOURCE=catalog): the job is a logged no-op. The orders of a cancelled show are
-// closed by the existing consumer of catalog's cancel facts (orders.ConsumeCancellations), which still
-// reads the catalog outbox; closing them here too could not even work yet: an order is closed under
-// catalog.LockForSale, which reads the catalog rows, and catalog records the cancel only after this
-// command committed. Task 10 moves the per-order close here (the projection's lock) and retires the
-// consumer, so an order is never closed twice.
-func RegisterJobs(r *jobs.Runner, log *slog.Logger) {
-	r.Handle(QueueCancelShow, cancelShowJob(log), time.Minute, 10)
-}
-
-func cancelShowJob(log *slog.Logger) jobs.Handler {
-	if log == nil {
-		log = slog.Default()
-	}
-	return func(ctx context.Context, payload json.RawMessage) error {
-		var p struct {
-			ShowID  string `json:"showId"`
-			EventID string `json:"eventId"`
-		}
-		if err := json.Unmarshal(payload, &p); err != nil {
-			log.Error("orders.cancel_show: bad payload", "err", err.Error())
-			return nil
-		}
-		log.Info("orders.cancel_show (shadow): orders are closed by the catalog cancel consumer", "showId", p.ShowID, "eventId", p.EventID)
-		return nil
-	}
 }

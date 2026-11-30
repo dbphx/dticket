@@ -103,10 +103,27 @@ type queueResolver struct {
 	fallback string
 	shows    *ttlCache[showEvent]
 	queues   *ttlCache[eventQueue]
+	// showSQL is the show → (event id, slug) read: commerce's sale projection, or catalog's tables
+	showSQL string
+}
+
+const (
+	// a placeholder event row (a command's, before its first snapshot) has no slug yet: ""
+	showFromProjection = `SELECT s.event_id::text, coalesce(e.slug, '') FROM commerce.sale_show s
+      JOIN commerce.sale_event e ON e.id = s.event_id WHERE s.id = $1`
+	showFromCatalog = `SELECT s.event_id::text, e.slug FROM show s JOIN event e ON e.id = s.event_id WHERE s.id = $1`
+)
+
+// fromCatalog makes the resolver read catalog's tables (SALE_STATE_SOURCE=catalog) instead of the projection.
+func (q *queueResolver) fromCatalog(on bool) *queueResolver {
+	if on {
+		q.showSQL = showFromCatalog
+	}
+	return q
 }
 
 func newQueueResolver(pool *pgxpool.Pool, fallback string, now func() time.Time, showTTL, queueTTL time.Duration) *queueResolver {
-	return &queueResolver{pool: pool, repo: wrpg.NewRepo(pool), fallback: fallback,
+	return &queueResolver{pool: pool, repo: wrpg.NewRepo(pool), fallback: fallback, showSQL: showFromProjection,
 		shows: newTTLCache[showEvent](showTTL, maxQueueCacheEntries, now).withTTL(func(s showEvent) time.Duration {
 			if s.EventID == "" {
 				return min(unknownShowCache, showTTL)
@@ -129,8 +146,7 @@ func (q *queueResolver) target(ctx context.Context, r *http.Request) (target, er
 	}
 	ev, err := q.shows.get(ctx, showID, func(ctx context.Context) (showEvent, error) {
 		var s showEvent
-		err := q.pool.QueryRow(ctx, `SELECT s.event_id::text, e.slug FROM show s JOIN event e ON e.id = s.event_id
-			WHERE s.id = $1`, showID).Scan(&s.EventID, &s.Slug)
+		err := q.pool.QueryRow(ctx, q.showSQL, showID).Scan(&s.EventID, &s.Slug)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return showEvent{}, nil // cached too (unknownShowCache): a burst of unknown shows costs one read each
 		}

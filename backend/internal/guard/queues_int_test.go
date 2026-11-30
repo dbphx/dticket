@@ -135,3 +135,38 @@ func TestQueueResolverFollowsTheGateSwitch(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, eventID, target().qid)
 }
+
+// The show → event lookup reads commerce's sale projection (SALE_STATE_SOURCE=projection, plan services-split
+// Task 10): a show only commerce knows resolves to its event and slug; a placeholder event (a command's row
+// before its first snapshot) resolves with an empty slug. The rollback (catalog) reads catalog's tables and
+// does not know commerce-only rows.
+func TestShowToEventFromProjection(t *testing.T) {
+	e := startEnv(t)
+	e.reset(t)
+	eventID, showID, phEvent, phShow := uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
+	_, err := e.pool.Exec(bg, `INSERT INTO commerce.sale_event (id, status, title, slug, hold_ttl_seconds,
+		max_per_customer_per_show, version) VALUES ($1, 'ON_SALE', 'Đêm nhạc', 'dem-nhac-proj', 600, 10, 1), ($2, NULL, NULL, NULL, NULL, NULL, 0)`,
+		eventID, phEvent)
+	require.NoError(t, err)
+	_, err = e.pool.Exec(bg, `INSERT INTO commerce.sale_show (id, event_id, status, starts_at)
+		VALUES ($1, $2, 'SCHEDULED', now() + interval '30 days'), ($3, $4, NULL, NULL)`, showID, eventID, phShow, phEvent)
+	require.NoError(t, err)
+	order := func(show string) *http.Request {
+		return httptest.NewRequest(http.MethodPost, "/v1/me/orders", strings.NewReader(`{"showId":"`+show+`"}`))
+	}
+
+	q := newQueueResolver(e.pool, "main", time.Now, time.Minute, time.Second)
+	tg, err := q.target(bg, order(showID))
+	require.NoError(t, err)
+	require.Equal(t, showEvent{EventID: eventID, Slug: "dem-nhac-proj"}, tg.ev)
+	require.True(t, tg.ungated, "no queue for the event: never main")
+	tg, err = q.target(bg, order(phShow))
+	require.NoError(t, err)
+	require.Equal(t, showEvent{EventID: phEvent, Slug: ""}, tg.ev)
+
+	c := newQueueResolver(e.pool, "main", time.Now, time.Minute, time.Second).fromCatalog(true)
+	tg, err = c.target(bg, order(showID))
+	require.NoError(t, err)
+	require.Equal(t, "main", tg.qid, "catalog has no such show: the fallback queue")
+	require.Equal(t, showEvent{}, tg.ev)
+}

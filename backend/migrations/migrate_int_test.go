@@ -124,7 +124,7 @@ func TestUpAdoptsPrismaMigratedDB(t *testing.T) {
 	url := freshDB(t, "prisma_full")
 	prismaMigrate(t, url, "00001_waiting_room.sql", "00002_admin.sql")
 	require.NoError(t, migrations.Up(context.Background(), url))
-	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23}, gooseVersions(t, url))
+	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24}, gooseVersions(t, url))
 	require.NoError(t, migrations.Up(context.Background(), url), "second Up is a no-op")
 }
 
@@ -132,7 +132,7 @@ func TestUpAdoptsPartialPrismaDB(t *testing.T) {
 	url := freshDB(t, "prisma_partial")
 	prismaMigrate(t, url, "00001_waiting_room.sql")
 	require.NoError(t, migrations.Up(context.Background(), url))
-	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23}, gooseVersions(t, url))
+	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24}, gooseVersions(t, url))
 	conn, err := pgx.Connect(context.Background(), url)
 	require.NoError(t, err)
 	defer conn.Close(context.Background())
@@ -544,4 +544,47 @@ func TestOutboxRelaySchema(t *testing.T) {
 
 	_, err = conn.Exec(ctx, `INSERT INTO inbox (consumer, event_id) VALUES ('t', gen_random_uuid())`)
 	require.NoError(t, err)
+}
+
+// 00024: the orders.cancel consumer is gone. Its cursor row is deleted (the waiting room's own row stays), the
+// orders.cancel_show jobs Task 9's shadow handler finished are queued again, and orders_event_status exists.
+// The step is re-runnable.
+func TestSaleStateSourceMigration(t *testing.T) {
+	ctx := context.Background()
+	url := testkit.StartPG(t)
+	conn, err := pgx.Connect(ctx, url)
+	require.NoError(t, err)
+	defer conn.Close(ctx)
+	var valid bool
+	require.NoError(t, conn.QueryRow(ctx, `SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+	  WHERE c.relname = 'orders_event_status'`).Scan(&valid))
+	require.True(t, valid)
+
+	_, err = conn.Exec(ctx, `INSERT INTO public.waiting_room_outbox_cursor (consumer, last_id, last_created_at) VALUES
+	    ('orders.cancel', gen_random_uuid(), now()), ('waiting-room', gen_random_uuid(), now());
+	  INSERT INTO public.job (queue, dedupe_key, payload, run_at, attempts, done_at, last_error) VALUES
+	    ('orders.cancel_show', 'cancel:a', '{}', now() - interval '1 day', 1, now() - interval '1 day', NULL),
+	    ('orders.cancel_show', 'cancel:b', '{}', now(), 0, NULL, NULL),
+	    ('hold.expire', 'hold:x', '{}', now() - interval '1 day', 1, now() - interval '1 day', NULL)`)
+	require.NoError(t, err)
+	b, err := migrations.FS.ReadFile("00024_sale_state_source.sql")
+	require.NoError(t, err)
+	up, _, _ := strings.Cut(string(b), "-- +goose Down")
+	blocks := strings.Split(up, "-- +goose StatementBegin")
+	step, _, _ := strings.Cut(blocks[len(blocks)-1], "-- +goose StatementEnd")
+	for range 2 { // re-runnable
+		_, err = conn.Exec(ctx, step)
+		require.NoError(t, err)
+	}
+	rows, err := conn.Query(ctx, `SELECT consumer FROM public.waiting_room_outbox_cursor ORDER BY consumer`)
+	require.NoError(t, err)
+	consumers, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	require.NoError(t, err)
+	require.Equal(t, []string{"waiting-room"}, consumers)
+	var pending, holdDone int
+	require.NoError(t, conn.QueryRow(ctx, `SELECT count(*) FROM public.job WHERE queue = 'orders.cancel_show' AND done_at IS NULL
+	  AND attempts = 0 AND run_at <= now()`).Scan(&pending))
+	require.Equal(t, 2, pending, "the shadow no-ops run again")
+	require.NoError(t, conn.QueryRow(ctx, `SELECT count(*) FROM public.job WHERE queue = 'hold.expire' AND done_at IS NOT NULL`).Scan(&holdDone))
+	require.Equal(t, 1, holdDone, "other queues untouched")
 }

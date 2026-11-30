@@ -56,7 +56,7 @@ func startEnv(t *testing.T) *env {
 	t.Cleanup(pool.Close)
 	r := chi.NewRouter()
 	New(NewRepo(pool), adapters.MockStaffAuth{}, slog.New(slog.DiscardHandler)).
-		WithSaleState(saleproj.LocalSaleState(pool, slog.New(slog.DiscardHandler))).Mount(r)
+		WithSaleState(saleproj.LocalSaleState(pool, slog.New(slog.DiscardHandler))).WithSaleControl(saleproj.LocalSaleControl(pool)).Mount(r)
 	e := &env{pool: pool, h: r, categoryID: uuid.NewString(), venueID: uuid.NewString()}
 	e.exec = func(sql string, args ...any) {
 		_, err := pool.Exec(bg, sql, args...)

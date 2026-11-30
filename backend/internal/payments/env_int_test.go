@@ -170,6 +170,7 @@ func seedShow(t *testing.T, pool *pgxpool.Pool, capacity int) seededShow {
       VALUES ($1, 1, 'GA', 'Vé thường', 500000, 'GA', $2, 10, now() - interval '1 hour', now() + interval '1 day')
       RETURNING id::text`, s.ShowID, capacity).Scan(&s.TTID))
 	require.NoError(t, tx.Commit(bg))
+	project(t, pool, s.EventID)
 	return s
 }
 

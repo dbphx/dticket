@@ -164,7 +164,11 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 		return fmt.Errorf("guard redis: %w", err)
 	}
 	defer grdb.Close()
-	g := guard.New(guard.Deps{Redis: grdb, Pool: pool, JwksURL: cfg.WrJwksURL, ApiTaskCount: cfg.ApiTaskCount, Log: log})
+	// SALE_STATE_SOURCE (plan services-split Task 10): the rows holds, orders, payments and the guard's show →
+	// event lookup read: commerce's sale projection (default) or catalog's tables (the rollback)
+	sale := catalog.SaleSource(cfg.SaleStateSource)
+	g := guard.New(guard.Deps{Redis: grdb, Pool: pool, JwksURL: cfg.WrJwksURL, ApiTaskCount: cfg.ApiTaskCount, Log: log,
+		SaleFromCatalog: !sale.Projection()})
 	tp, err := proxyaddr.New(&cfg.TrustProxyHops, cfg.TrustProxyCIDRs)
 	if err != nil {
 		return err
@@ -248,6 +252,7 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	providers := paymentProviders(cfg)
 	runner := jobs.NewRunner(wpool, log)
 	payWorker := payments.NewService(wpool, log, providers...)
+	payWorker.Sale = sale
 	// checkout anti-bot (07 §8.1): flags and score (risk). The score read and the backoffice use the request
 	// pool; evaluations (async after commit, drained at shutdown) get their own small pool, capped in flight
 	// at its size, so they never compete with hold expiry / payment queries on the worker pool
@@ -263,12 +268,12 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	// payment.query, refund.execute, payments.reconcile (daily after 03:00 ICT), inventory.invariants (hourly)
 	payWorker.Register(runner)
 	orderWorker := orders.NewService(wpool, log)
+	orderWorker.Sale = sale
 	orderWorker.Payments = payWorker // hold expiry step (1): query PENDING attempts first
-	orderWorker.Register(runner)     // hold.expire, inventory.sweeper, orders.cancel (show / event cancel consumer)
-	// commerce's sale state (plan services-split Task 9, shadow: SALE_STATE_SOURCE=catalog): orders.cancel_show
-	// (a logged no-op until Task 10, the orders.cancel consumer above still closes the orders) and the drift
-	// comparison of commerce.sale_* with the catalog tables (dticket_projection_drift{kind}, every 60 s)
-	saleproj.RegisterJobs(runner, log)
+	// hold.expire, inventory.sweeper, orders.cancel_show (closing the orders of a show / event cancel, queued by
+	// commerce's SaleStateService)
+	orderWorker.Register(runner)
+	// the drift comparison of commerce.sale_* with the catalog tables (dticket_projection_drift{kind}, every 60 s)
 	saleproj.RegisterDrift(runner, wpool, log)
 	// ticketing (plan services-split Task 5): TICKETING_MODE=service (default) leaves it to cmd/ticketing
 	// (order.paid on Kafka); inprocess (the rollback) queues tickets.issue in the ticketing schema with PAID
@@ -444,14 +449,17 @@ func run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	}
 
 	paySvc := payments.NewService(pool, log, providers...)
+	paySvc.Sale = sale
 	paySvc.Risk = riskSvc
 	paySvc.TicketsInProcess = ticketsInProcess
 	orderSvc := orders.NewService(pool, log)
+	orderSvc.Sale = sale
 	orderSvc.Payments = paySvc
-	// stop / resume / cancel call commerce's SaleStateService before catalog's own transaction: in-process
-	// while catalog and commerce share this binary (a gRPC client from Task 12)
+	// stop / resume / cancel call commerce's SaleStateService before catalog's own transaction, and every admin
+	// write pushes its committed snapshot to SaleControlService before answering: in-process while catalog and
+	// commerce share this binary (gRPC clients from Task 12)
 	admin := catalogadmin.New(catalogadmin.NewRepo(pool).WithMediaBase(cfg.MediaPublicBaseURL), staffAuth(cfg.StaffAuthMode), log).
-		WithRisk(riskSvc).WithSaleState(saleproj.LocalSaleState(pool, log))
+		WithRisk(riskSvc).WithSaleState(saleproj.LocalSaleState(pool, log)).WithSaleControl(saleproj.LocalSaleControl(pool))
 	if store != nil {
 		admin.WithMedia(media.NewService(pool, store, cfg.MediaPublicBaseURL, log))
 	}

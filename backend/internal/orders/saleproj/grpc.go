@@ -116,3 +116,15 @@ func (l localSaleState) CancelEvent(ctx context.Context, in *commercev1.CancelEv
 func (l localSaleState) CancelShow(ctx context.Context, in *commercev1.CancelShowRequest, _ ...grpc.CallOption) (*commercev1.CancelShowResponse, error) {
 	return l.s.CancelShow(ctx, in)
 }
+
+// LocalSaleControl is a SaleControlService client that calls the server in-process (catalog's push of a
+// snapshot after its commit; Task 12 swaps in commercev1.NewSaleControlServiceClient).
+func LocalSaleControl(pool *pgxpool.Pool) commercev1.SaleControlServiceClient {
+	return localSaleControl{&SaleControlServer{Pool: pool}}
+}
+
+type localSaleControl struct{ s *SaleControlServer }
+
+func (l localSaleControl) ApplyEventState(ctx context.Context, in *commercev1.ApplyEventStateRequest, _ ...grpc.CallOption) (*commercev1.ApplyEventStateResponse, error) {
+	return l.s.ApplyEventState(ctx, in)
+}

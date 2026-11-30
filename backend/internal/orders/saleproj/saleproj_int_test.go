@@ -278,9 +278,6 @@ func TestCancelEnqueuesJobOnce(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, want, changed)
 	}
-
-	// the shadow job handler runs and changes nothing
-	require.NoError(t, cancelShowJob(slog.New(slog.DiscardHandler))(bg, []byte(`{"showId":"`+a+`","eventId":"`+ev+`"}`)))
 }
 
 // A hold transaction holds sale_event FOR SHARE: a cancel waits for it, and commits after it.
@@ -425,4 +422,95 @@ func TestProjectionHandle(t *testing.T) {
 	other.Headers = map[string]string{kafkax.HeaderEventType: "something.else"}
 	other.Value = []byte(`x`)
 	require.NoError(t, p.Handle(bg, other), "other types are skipped")
+}
+
+// lockForSale runs catalog.SaleFromProjection.LockForSale in its own transaction (rolled back).
+func (e *env) lockForSale(show string) (catalog.SaleState, error) {
+	e.t.Helper()
+	tx, err := e.pool.Begin(bg)
+	require.NoError(e.t, err)
+	defer func() { _ = tx.Rollback(bg) }()
+	return catalog.SaleFromProjection.LockForSale(bg, tx, show)
+}
+
+// The hold path's lock on the projection (SALE_STATE_SOURCE=projection, Task 10): sale_event, then sale_show
+// FOR SHARE; on sale only with the event ON_SALE / SOLD_OUT, the show SCHEDULED and the sale not stopped. A
+// placeholder (a command's row before its first snapshot), a missing show and a cancel are not on sale; a
+// stop is not Closed (holds made before still pay), a cancel is. A command waits for a hold in flight and
+// every hold after it sees the change.
+func TestProjectionLockForSale(t *testing.T) {
+	e := startEnv(t)
+	ev, sh, later := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	st := state(ev, 1, "ON_SALE", sh, later)
+	st.Shows[1].StartsAt = timestamppb.New(time.Now().Add(-time.Minute))
+	_, err := ApplyEventState(bg, e.pool, st)
+	require.NoError(t, err)
+
+	s, err := e.lockForSale(sh)
+	require.NoError(t, err)
+	require.Equal(t, catalog.SaleState{EventID: ev, EventStatus: "ON_SALE", ShowStatus: "SCHEDULED"}, s)
+	s, err = e.lockForSale(later)
+	require.NoError(t, err)
+	require.True(t, s.Started, "starts_at has passed")
+
+	_, err = e.lockForSale(uuid.NewString())
+	require.ErrorIs(t, err, catalog.ErrSalesClosed, "unknown show")
+
+	// placeholders: an event StopSale saw first, a show CancelEvent named first
+	phEv, phShow := uuid.NewString(), uuid.NewString()
+	e.exec(`INSERT INTO commerce.sale_event (id, version) VALUES ($1, 0)`, phEv)
+	e.exec(`INSERT INTO commerce.sale_show (id, event_id) VALUES ($1, $2)`, phShow, phEv)
+	s, err = e.lockForSale(phShow)
+	require.ErrorIs(t, err, catalog.ErrSalesClosed, "a placeholder is not on sale")
+	require.False(t, s.Closed())
+
+	// a hold in flight holds sale_event FOR SHARE: StopSale waits for it; after it, holds are refused (STOPPED)
+	hold, err := e.pool.Begin(bg)
+	require.NoError(t, err)
+	_, err = catalog.SaleFromProjection.LockForSale(bg, hold, sh)
+	require.NoError(t, err)
+	done := make(chan error, 1)
+	go func() { _, err := e.cmd.StopSale(bg, ev); done <- err }()
+	select {
+	case err := <-done:
+		t.Fatalf("StopSale did not wait for the hold in flight (err=%v)", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	require.NoError(t, hold.Commit(bg))
+	require.NoError(t, <-done)
+	s, err = e.lockForSale(sh)
+	require.ErrorIs(t, err, catalog.ErrSalesClosed)
+	require.True(t, s.Stopped)
+	require.False(t, s.Closed(), "a stop is not a cancel: holds made before still pay")
+	_, err = e.cmd.ResumeSale(bg, ev)
+	require.NoError(t, err)
+	_, err = e.lockForSale(sh)
+	require.NoError(t, err)
+
+	// a hold in flight holds sale_show FOR SHARE too: CancelShow waits for it; then Closed
+	hold, err = e.pool.Begin(bg)
+	require.NoError(t, err)
+	_, err = catalog.SaleFromProjection.LockForSale(bg, hold, sh)
+	require.NoError(t, err)
+	go func() { _, err := e.cmd.CancelShow(bg, ev, sh, false); done <- err }()
+	select {
+	case err := <-done:
+		t.Fatalf("CancelShow did not wait for the hold in flight (err=%v)", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	require.NoError(t, hold.Commit(bg))
+	require.NoError(t, <-done)
+	s, err = e.lockForSale(sh)
+	require.ErrorIs(t, err, catalog.ErrSalesClosed)
+	require.True(t, s.Closed())
+	s, err = e.lockForSale(later)
+	require.NoError(t, err, "the other show is still on sale")
+
+	// an event cancel closes every show, also one whose row still says SCHEDULED
+	_, err = e.cmd.CancelEvent(bg, ev, nil)
+	require.NoError(t, err)
+	s, err = e.lockForSale(later)
+	require.ErrorIs(t, err, catalog.ErrSalesClosed)
+	require.True(t, s.Closed())
+	require.Equal(t, "CANCELLED", s.EventStatus)
 }

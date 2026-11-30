@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/dticket/backend/internal/api"
+	"github.com/dticket/backend/internal/catalog"
 	"github.com/dticket/backend/internal/guard"
 	"github.com/dticket/backend/internal/idempotency"
 	"github.com/dticket/backend/internal/ratelimit"
@@ -41,7 +42,10 @@ type Service struct {
 	Payments PaymentQuerier
 	// Fees prices new orders (zero: no fee until payment_method_config / event fee policy exist).
 	Fees FeeConfig
-	// cancelFails counts consecutive failures of the cancel consumer per event / order (key → *atomic.Int64).
+	// Sale is SALE_STATE_SOURCE: the rows the hold, cancel and expiry transactions lock and the show / order
+	// reads use (zero value: commerce's sale projection). Set before serving.
+	Sale catalog.SaleSource
+	// cancelFails counts consecutive failures of the orders.cancel_show job per show / order (key → *atomic.Int64).
 	cancelFails sync.Map
 }
 
@@ -177,7 +181,7 @@ func (m *Module) get(w http.ResponseWriter, r *http.Request) {
 		notFound(w)
 		return
 	}
-	v, err := LoadView(r.Context(), m.svc.pool, id, api.CustomerID(r.Context()))
+	v, err := LoadView(r.Context(), m.svc.pool, m.svc.Sale, id, api.CustomerID(r.Context()))
 	if errors.Is(err, ErrNotFound) {
 		notFound(w)
 		return

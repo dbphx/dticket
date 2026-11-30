@@ -120,7 +120,7 @@ func holdReq(s seeded, customer string, qty, limit int) HoldRequest {
 // hold runs CreateHold in its own hot tx after catalog.LockForSale, the lock order orders will use.
 func hold(ctx context.Context, pool *pgxpool.Pool, r HoldRequest) (Hold, error) {
 	return pgerr.TxRetry(ctx, pool, true, func(tx pgx.Tx) (Hold, error) {
-		if _, err := catalog.LockForSale(ctx, tx, r.ShowID); err != nil {
+		if _, err := catalog.SaleFromCatalog.LockForSale(ctx, tx, r.ShowID); err != nil {
 			return Hold{}, err
 		}
 		return CreateHold(ctx, tx, r)

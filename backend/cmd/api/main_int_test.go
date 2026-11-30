@@ -21,9 +21,12 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dticket/backend/internal/api"
+	"github.com/dticket/backend/internal/catalog"
+	"github.com/dticket/backend/internal/orders/saleproj"
 	"github.com/dticket/backend/internal/platform"
 	"github.com/dticket/backend/internal/testkit"
 	"github.com/dticket/backend/internal/wr/core"
@@ -139,6 +142,20 @@ func TestRunGuardRedisDown(t *testing.T) {
       INSERT INTO ticket_type (show_id, seq_no, code, name, price, mode, capacity, sale_starts_at, sale_ends_at)
       SELECT s.id, 1, 'GA', 'Vé thường', 500000, 'GA', 100, now() - interval '1 hour', now() + interval '1 day' FROM s
       RETURNING show_id::text, id::text`).Scan(&showID, &ttID))
+	// commerce's sale projection of the event (SALE_STATE_SOURCE=projection): what the admin route's push or
+	// the deploy backfill writes
+	require.NoError(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		var eventID string
+		if err := tx.QueryRow(ctx, `SELECT event_id::text FROM show WHERE id = $1`, showID).Scan(&eventID); err != nil {
+			return err
+		}
+		st, err := catalog.BuildEventState(ctx, tx, eventID)
+		if err != nil {
+			return err
+		}
+		_, err = saleproj.ApplyEventState(ctx, pool, st)
+		return err
+	}))
 	orderBody := `{"showId":"` + showID + `","items":[{"ticketTypeId":"` + ttID + `","qty":1}]}`
 
 	type buyer struct{ auth, token string }

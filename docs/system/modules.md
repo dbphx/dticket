@@ -32,7 +32,7 @@ Mỗi mục ghi bốn thứ: package làm gì, API chính, ai gọi nó, bảng 
 - **Bảng:** `outbox`.
 - **Bên đọc:**
   - controller phòng chờ đọc `order.paid`;
-  - consumer `orders.cancel` đọc `catalog.show.cancelled` và `catalog.event.cancelled`.
+  - (`catalog.show.cancelled` / `catalog.event.cancelled` là fact cho dịch vụ khác; huỷ đơn do job `orders.cancel_show`.)
 
 ### `api`
 - **Trách nhiệm:** `Config`/`LoadConfig` (`config.go`, xem [operations.md](operations.md)), router, `RenderError`, `BuyerAuth` (verify JWT identity, kiểm block marker, claim `phone_verified`).
@@ -182,7 +182,7 @@ Spec: `06-waiting-room.md`.
   - `POST /v1/me/orders/{id}/cancel`, khi đơn không ở trạng thái chờ thì `ORDER_NOT_PENDING`.
 - **Id tất định:** `OrderID(customerId, key)`, `AttemptID`, `ProviderRef` là UUIDv5.
 - **Hàm khác:** `PriceOrder` (hàm thuần, có property test), `Transition`/`TransitionBy` (`UPDATE … WHERE status = ANY($from)` cộng history; **người gọi phải giữ orders FOR UPDATE**), `LockOrder`, `ShowOfOrder`, `LoadView`, `OnHoldExpiring`.
-- **Job và tác vụ:** `hold.expire`, `inventory.sweeper`, consumer `orders.cancel`.
+- **Job và tác vụ:** `hold.expire`, `inventory.sweeper`, `orders.cancel_show` (huỷ đơn khi commerce huỷ suất / sự kiện).
 - **Bảng:** `orders`, `order_item`, `order_status_history`.
 
 ### `payments`

@@ -78,6 +78,9 @@ type Deps struct {
 	Tuning *Tuning
 	// HTTPClient for the JWKS fetch (tests); nil = default.
 	HTTPClient *http.Client
+	// SaleFromCatalog (SALE_STATE_SOURCE=catalog, the rollback): the show → event lookup reads catalog's show /
+	// event tables. false (the default): commerce's sale projection (commerce.sale_show / sale_event).
+	SaleFromCatalog bool
 }
 
 // TuneRedisOptions fits a go-redis client to the guard's down / slow split (B1). go-redis defaults retry a
@@ -152,7 +155,7 @@ func New(d Deps) *Guard {
 		Valve:       main.valve,
 		Breaker:     breaker,
 		log:         log,
-		queues:      newQueueResolver(d.Pool, d.Qid, d.Now, t.ShowCache, t.QueueCache),
+		queues:      newQueueResolver(d.Pool, d.Qid, d.Now, t.ShowCache, t.QueueCache).fromCatalog(d.SaleFromCatalog),
 		newParts:    newParts,
 		parts:       map[string]*queueParts{d.Qid: main},
 	}

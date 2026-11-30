@@ -48,10 +48,10 @@ type Config struct {
 	// commerce.customer_proj, with ProfileService.GetBuyerProfile on a miss or a row older than the token's
 	// cv) or "table" (the rollback: identity's customer row, read directly while it shares the database).
 	CustomerSource string
-	// SaleStateSource is SALE_STATE_SOURCE: "catalog" (default until Task 10: holds, orders, payments and the
-	// guard read the catalog event / show rows; commerce's sale projection runs in shadow, compared by the
-	// drift job). "projection" (the buy path reads commerce.sale_event / sale_show) arrives with Task 10 and is
-	// refused until then.
+	// SaleStateSource is SALE_STATE_SOURCE: "projection" (default since plan services-split Task 10: holds,
+	// orders, payments and the guard lock / read commerce.sale_event / sale_show, the orders.cancel_show job
+	// closes the orders of a cancel) or "catalog" (the rollback: they read catalog's event / show rows; the
+	// cancel job then waits until catalog's rows show the cancel too).
 	SaleStateSource string
 	// IdentityMode is IDENTITY_MODE: "remote" (default: cmd/identity serves /v1/auth/*, /v1/me, /dev/* and the
 	// identity gRPC; the api mounts no identity route, verifies buyer tokens against IdentityJwksURL and calls
@@ -262,10 +262,8 @@ func LoadConfig(env map[string]string) (Config, error) {
 	}
 	switch c.SaleStateSource = get("SALE_STATE_SOURCE"); c.SaleStateSource {
 	case "":
-		c.SaleStateSource = "catalog"
-	case "catalog":
-	case "projection":
-		return Config{}, errors.New("SALE_STATE_SOURCE: projection is not available yet (the buy path still reads catalog; use catalog)")
+		c.SaleStateSource = "projection"
+	case "catalog", "projection":
 	default:
 		return Config{}, fmt.Errorf("SALE_STATE_SOURCE: %q is not catalog or projection", c.SaleStateSource)
 	}

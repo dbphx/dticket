@@ -24,7 +24,7 @@ func TestLockForSaleSerialisesWithAdminCancel(t *testing.T) {
 
 	hold, err := pool.Begin(ctx)
 	require.NoError(t, err)
-	st, err := LockForSale(ctx, hold, showID)
+	st, err := SaleFromCatalog.LockForSale(ctx, hold, showID)
 	require.NoError(t, err)
 	require.Equal(t, "ON_SALE", st.EventStatus)
 	require.Equal(t, "SCHEDULED", st.ShowStatus)
@@ -58,7 +58,7 @@ func TestLockForSaleSerialisesWithAdminCancel(t *testing.T) {
 	late, err := pool.Begin(ctx)
 	require.NoError(t, err)
 	defer func() { _ = late.Rollback(ctx) }()
-	_, err = LockForSale(ctx, late, showID)
+	_, err = SaleFromCatalog.LockForSale(ctx, late, showID)
 	require.True(t, errors.Is(err, ErrSalesClosed), "a hold after the cancel is refused, got %v", err)
 }
 
@@ -76,7 +76,7 @@ func TestLockForSaleStopped(t *testing.T) {
 	tx, err := pool.Begin(ctx)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback(ctx) }()
-	st, err := LockForSale(ctx, tx, showID)
+	st, err := SaleFromCatalog.LockForSale(ctx, tx, showID)
 	require.True(t, errors.Is(err, ErrSalesClosed), "got %v", err)
 	require.True(t, st.Stopped)
 	require.False(t, st.Closed(), "a stop does not cancel: existing holds still pay")

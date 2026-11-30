@@ -131,7 +131,7 @@ func TestCapacityWhileHolding(t *testing.T) {
 			defer wg.Done()
 			for ctx.Err() == nil {
 				_, err := pgerr.TxRetry(bg, e.pool, true, func(tx pgx.Tx) (inventory.Hold, error) {
-					if _, err := catalog.LockForSale(bg, tx, show); err != nil {
+					if _, err := catalog.SaleFromCatalog.LockForSale(bg, tx, show); err != nil {
 						return inventory.Hold{}, err
 					}
 					return inventory.CreateHold(bg, tx, inventory.HoldRequest{OrderID: uuid.NewString(), ShowID: show,
@@ -215,7 +215,7 @@ func TestAdminLockTimeoutBusy(t *testing.T) {
 	share, err := e.pool.Begin(bg)
 	require.NoError(t, err)
 	defer func() { _ = share.Rollback(bg) }()
-	_, err = catalog.LockForSale(bg, share, showID) // a buyer's hot tx holds event, show FOR SHARE
+	_, err = catalog.SaleFromCatalog.LockForSale(bg, share, showID) // a buyer's hot tx holds event, show FOR SHARE
 	require.NoError(t, err)
 
 	calls := []struct {
@@ -264,7 +264,7 @@ func TestAdminLockWaitBoundedBehindAdmin(t *testing.T) {
 	share, err := e.pool.Begin(bg)
 	require.NoError(t, err)
 	defer func() { _ = share.Rollback(bg) }()
-	_, err = catalog.LockForSale(bg, share, showID)
+	_, err = catalog.SaleFromCatalog.LockForSale(bg, share, showID)
 	require.NoError(t, err)
 
 	var a, b resp
