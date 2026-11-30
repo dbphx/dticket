@@ -24,9 +24,13 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/redis/go-redis/v9"
 	"google.golang.org/protobuf/encoding/protojson"
 
 	eventsv1 "github.com/dticket/backend/gen/dticket/events/v1"
+	"github.com/dticket/backend/internal/contracts/wrredis"
+	"github.com/dticket/backend/internal/platform/metrics"
 	"github.com/dticket/backend/internal/platform/kafkax"
 	"github.com/dticket/backend/internal/wr/core"
 )
@@ -55,11 +59,34 @@ type QueueDirectory interface {
 	Revoked(ctx context.Context, sessionID string) (cids, jtis map[string]bool, err error)
 }
 
+// DirectoryOption configures NewQueueDirectory.
+type DirectoryOption func(*projectionDirectory)
+
+// WithGateCfg gives the projection directory the event queues' Redis cfg (the shared Redis contract, wrredis)
+// as a second witness of a gate: a projection that has no live session for an event (none, or its session
+// ENDED) is behind or stalled when the event queue's cfg runs a session the projection has not seen ended, and
+// the event is then gated (fix round 1, I1: the guard never fails open for a gate switched on while the relay,
+// the queue controller or commerce.wr-projection is down). timeout bounds the read (0 = 250 ms); a failed read
+// leaves the projection's answer (Redis down: the projection is the only witness left). The wrpg rollback reads
+// the waiting room's own rows and needs no witness.
+func WithGateCfg(rdb redis.UniversalClient, timeout time.Duration, log *slog.Logger) DirectoryOption {
+	return func(d *projectionDirectory) {
+		if timeout <= 0 {
+			timeout = 250 * time.Millisecond
+		}
+		d.rdb, d.timeout, d.log = rdb, timeout, logOrDiscard(log)
+	}
+}
+
 // NewQueueDirectory returns source's directory on pool ("" = projection).
-func NewQueueDirectory(pool *pgxpool.Pool, source string) (QueueDirectory, error) {
+func NewQueueDirectory(pool *pgxpool.Pool, source string, opts ...DirectoryOption) (QueueDirectory, error) {
 	switch source {
 	case "", QueueSourceProjection:
-		return projectionDirectory{pool: pool}, nil
+		d := projectionDirectory{pool: pool}
+		for _, o := range opts {
+			o(&d)
+		}
+		return d, nil
 	case QueueSourceWRPG:
 		return wrpgDirectory{pool: pool}, nil
 	}
@@ -145,14 +172,55 @@ func (d wrpgDirectory) Revoked(ctx context.Context, sessionID string) (map[strin
 
 // ---------- projection: commerce.wr_queue / wr_revocation (the default) ----------
 
-type projectionDirectory struct{ pool *pgxpool.Pool }
+type projectionDirectory struct {
+	pool *pgxpool.Pool
+	// rdb: the event queues' Redis cfg, the gate's second witness (WithGateCfg); nil = the projection only
+	rdb     redis.UniversalClient
+	timeout time.Duration
+	log     *slog.Logger
+}
 
+// EventQueueSession: the projected non-ENDED session. With no such row (none, or the projected session ENDED)
+// the event queue's Redis cfg is read too: a cfg that runs a session (state not OFF) other than the one the
+// projection holds ENDED means the projection is behind a gate switched on (or a new session): the event is
+// gated (Live; the state step then reads that cfg as for any live queue: ADMISSION_REQUIRED, the go-live 503 …).
+// The read happens only on a miss of the guard's 1 s event → queue cache, for an event without a projected live
+// gate: at most one HMGET per such event per second per process, never per request.
 func (d projectionDirectory) EventQueueSession(ctx context.Context, eventID string) (*EventQueueSession, error) {
 	if !isEventQueue(eventID) {
 		return nil, nil
 	}
-	return scanEventQueueSession(d.pool.QueryRow(ctx, `SELECT prequeue_at, opens_at, prequeue_at <= now() FROM wr_queue
-		WHERE queue_id = $1 AND state <> 'ENDED'`, eventID))
+	var s EventQueueSession
+	var sessionID, state string
+	err := d.pool.QueryRow(ctx, `SELECT session_id::text, state, prequeue_at, opens_at, prequeue_at <= now() FROM wr_queue
+		WHERE queue_id = $1`, eventID).Scan(&sessionID, &state, &s.PrequeueAt, &s.OpensAt, &s.Live)
+	found := err == nil
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return nil, err
+	}
+	if found && state != "ENDED" {
+		s.PrequeueAt, s.OpensAt = s.PrequeueAt.UTC(), s.OpensAt.UTC()
+		return &s, nil
+	}
+	if d.rdb == nil {
+		return nil, nil
+	}
+	cfg, err := withTimeout(ctx, d.timeout, "gate cfg read", func(ctx context.Context) ([]any, error) {
+		return d.rdb.HMGet(ctx, wrredis.NewKeys(eventID).Cfg, "state", "sessionId").Result()
+	})
+	if err != nil {
+		d.log.Warn("admission guard: event queue cfg unreadable, gate from the projection only", "eventId", eventID, "err", err.Error())
+		return nil, nil
+	}
+	cfgState, _ := cfg[0].(string)
+	cfgSession, _ := cfg[1].(string)
+	if cfgState == "" || cfgState == string(core.StateOff) || (found && strings.EqualFold(cfgSession, sessionID)) {
+		return nil, nil
+	}
+	d.log.Warn("admission guard: the event queue runs a session the projection does not show: gated (projection behind)",
+		"eventId", eventID, "cfgState", cfgState, "cfgSessionId", cfgSession, "projectedSessionId", sessionID)
+	gateFromCfg.Inc()
+	return &EventQueueSession{Live: true}, nil
 }
 
 func (d projectionDirectory) LiveSession(ctx context.Context, qid string) (*LiveSession, error) {
@@ -180,6 +248,15 @@ func (d projectionDirectory) Revoked(ctx context.Context, sessionID string) (map
 	}
 	return cids, jtis, rows.Err()
 }
+
+// gateFromCfg counts the gates the projection did not show and the event queue's Redis cfg did (the projection
+// behind: relay, queue controller or commerce.wr-projection late or down). > 0 → check their lag.
+var gateFromCfg = func() prometheus.Counter {
+	c := prometheus.NewCounter(prometheus.CounterOpts{Name: "dticket_guard_gate_from_cfg_total",
+		Help: "Event gates the guard took from the event queue's Redis cfg because commerce.wr_queue did not show them."})
+	metrics.Registry().MustRegister(c)
+	return c
+}()
 
 // ---------- the projection's consumer (commerce.wr-projection) ----------
 

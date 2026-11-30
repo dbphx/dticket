@@ -35,6 +35,7 @@ var messages = map[string]string{
 	"WR_OFF":                 "The waiting room is not open.",
 	"WR_CLOSED":              "The waiting room no longer accepts new customers.",
 	"WR_RECOVERING":          "The waiting room is temporarily unavailable; retry shortly.",
+	"EVENT_STATE_PENDING":    "The event was just changed and the waiting room has not seen it yet; retry in a few seconds.",
 	"WR_PAUSED":              "Admissions are paused.",
 	"WR_NOT_YET":             "Your number has not been called yet.",
 	"WR_TICKET_STALE":        "This ticket is out of date; use the ticket in details.",
@@ -192,7 +193,7 @@ func render(err error, log *slog.Logger) rendered {
 	}
 	var adm *admin.Error
 	if errors.As(err, &adm) {
-		return rendered{status: adm.Status, code: adm.Code, message: MessageFor(adm.Code), details: adm.Details}
+		return rendered{status: adm.Status, code: adm.Code, message: MessageFor(adm.Code), details: adm.Details, retryAfterS: adm.RetryAfterS}
 	}
 	var we *core.WrError
 	if errors.As(err, &we) {

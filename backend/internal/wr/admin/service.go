@@ -60,6 +60,8 @@ type Error struct {
 	Code    string
 	Status  int
 	Details any
+	// RetryAfterS sets Retry-After (seconds) when not nil.
+	RetryAfterS *int
 }
 
 func (e *Error) Error() string { return e.Code }

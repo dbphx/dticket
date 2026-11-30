@@ -141,7 +141,7 @@ func New(d Deps) *Guard {
 	dir := d.Directory
 	if dir == nil {
 		var err error
-		if dir, err = NewQueueDirectory(d.Pool, d.QueueSource); err != nil {
+		if dir, err = NewQueueDirectory(d.Pool, d.QueueSource, WithGateCfg(d.Redis, t.RedisTimeout, log)); err != nil {
 			panic(err) // a config bug: LoadConfig validates GUARD_QUEUE_SOURCE
 		}
 	}

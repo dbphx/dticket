@@ -36,7 +36,7 @@ func (e *env) guardOf(over func(d *Deps)) *Guard {
 		over(&d)
 	}
 	if d.Directory == nil {
-		d.Directory = e.dirOf(d.Pool)
+		d.Directory = e.dirWith(d.Pool, d.Redis)
 	}
 	return New(d)
 }

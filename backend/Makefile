@@ -16,8 +16,11 @@ BUF         := PATH="$(TOOLS_DIR):$$PATH" $(TOOLS_DIR)/buf
 test:
 	go test ./...
 
+# the guard's int suite runs under both GUARD_QUEUE_SOURCE values: projection (the default, in ./...) and wrpg (the
+# rollback; plan services-split Task 14 ruling 4)
 test-int:
 	go test -tags int ./...
+	GUARD_TEST_QUEUE_SOURCE=wrpg go test -tags int -count=1 ./internal/guard
 
 build:
 	go build -o bin/ ./cmd/...

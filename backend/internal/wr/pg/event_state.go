@@ -10,7 +10,8 @@ package pg
 // status: ON for an event just cancelled may still create a session (409 EVENT_NOT_SELLABLE otherwise); the
 // cancel's state then ends it as soon as it arrives (both lock the event_state row: the apply's FOR UPDATE waits
 // for a switch's FOR SHARE and vice versa, so a session the switch creates is never missed by the apply that
-// follows it). An event too new to have been projected answers 404 EVENT_NOT_FOUND until its first state lands.
+// follows it). An event too new to have been projected answers 503 EVENT_STATE_PENDING (Retry-After: 1) until its
+// first state lands (it may well exist: never a 404).
 
 import (
 	"context"

@@ -33,6 +33,7 @@ export interface GateState { on: boolean; session: WrSession | null; live: GateL
 
 export const GATE_ON_CONFIRM = 'Bật phòng chờ? Mọi khách mua vé sự kiện này phải xếp hàng.';
 export const GATE_OFF_CONFIRM = 'Tắt phòng chờ? Khách vào thẳng trang mua vé; người đang xếp hàng được vào mua ngay.';
+export const EVENT_STATE_PENDING = 'Sự kiện vừa cập nhật, thử lại sau vài giây.';
 export const NOT_SELLABLE = 'Sự kiện phải được xuất bản hoặc đang bán để bật phòng chờ.';
 
 export function gateLabel(on: boolean): string {
@@ -90,6 +91,8 @@ export function wrError(e: unknown): string {
   if (e instanceof ApiError) {
     if (e.code === 'EVENT_NOT_SELLABLE') return NOT_SELLABLE;
     if (e.code === 'EVENT_NOT_FOUND') return 'Không tìm thấy sự kiện.';
+    // the waiting room has not seen the event's latest state yet (just created / published; 503, Retry-After: 1)
+    if (e.code === 'EVENT_STATE_PENDING') return EVENT_STATE_PENDING;
     const r = typeof e.details.reason === 'string' ? e.details.reason : '';
     switch (r) {
       case 'GATE_SWITCHING': return 'Phòng chờ vừa được bật / tắt ở nơi khác. Tải lại trang rồi thử lại.';

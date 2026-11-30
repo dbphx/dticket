@@ -185,7 +185,12 @@ func TestGateOnOff(t *testing.T) {
 		}
 		ev := e.seedGateEvent(t, "SOLD_OUT", time.Now())
 		require.Equal(t, 200, a.api("POST", gateBase+"/"+ev+"/on", nil).code)
-		require.Equal(t, 404, a.api("POST", gateBase+"/"+uuid.NewString()+"/on", nil).code)
+		// an event the waiting room has no state of yet (just created / published, or unknown): 503
+		// EVENT_STATE_PENDING with Retry-After: 1, never a 404 (fix round 1, I2); not an event id at all: 404
+		r := a.api("POST", gateBase+"/"+uuid.NewString()+"/on", nil)
+		require.Equal(t, 503, r.code, string(r.body))
+		require.Equal(t, "EVENT_STATE_PENDING", r.json(t)["error"].(map[string]any)["code"])
+		require.Equal(t, "1", r.header.Get("Retry-After"))
 		require.Equal(t, 404, a.api("POST", gateBase+"/nope/on", nil).code)
 	})
 
@@ -221,7 +226,7 @@ func TestGateOnOff(t *testing.T) {
 		never := e.seedGateEvent(t, "ON_SALE", time.Now())
 		require.Equal(t, 200, a.api("POST", gateBase+"/"+never+"/off", nil).code)
 		require.Equal(t, 0, e.gateAudit(t, "WR_GATE_OFF", never))
-		require.Equal(t, 404, a.api("POST", gateBase+"/"+uuid.NewString()+"/off", nil).code)
+		require.Equal(t, 503, a.api("POST", gateBase+"/"+uuid.NewString()+"/off", nil).code, "EVENT_STATE_PENDING")
 	})
 
 	t.Run("GET: off → on:false; on → the session and the live numbers", func(t *testing.T) {
@@ -238,7 +243,8 @@ func TestGateOnOff(t *testing.T) {
 		require.Contains(t, m["live"], "activeAdmissions")
 		require.Contains(t, m["live"], "carried")
 		require.Contains(t, m["live"], "maxActive")
-		require.Equal(t, 404, a.api("GET", gateBase+"/"+uuid.NewString(), nil).code)
+		// GET shows the event queue's own session and needs no projected event state: an unprojected event is off
+		require.Equal(t, false, a.api("GET", gateBase+"/"+uuid.NewString(), nil).json(t)["on"])
 		// live numbers of a running session
 		e.setState(t, on["id"].(string), "ACTIVE")
 		k := core.NewKeys(ev)

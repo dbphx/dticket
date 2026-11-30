@@ -13,9 +13,11 @@ import (
 	"context"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
 
 	"github.com/dticket/backend/internal/platform/kafkax"
 )
@@ -28,8 +30,11 @@ func testQueueSource() string {
 }
 
 // dirOf is the env's QueueDirectory on pool (pool may be a dead one: its reads fail as PG down).
-func (e *env) dirOf(pool *pgxpool.Pool) QueueDirectory {
-	d, err := NewQueueDirectory(pool, e.source)
+func (e *env) dirOf(pool *pgxpool.Pool) QueueDirectory { return e.dirWith(pool, e.rdb) }
+
+// dirWith is dirOf whose projection reads the event queues' cfg through rdb (the guard's own client).
+func (e *env) dirWith(pool *pgxpool.Pool, rdb redis.UniversalClient) QueueDirectory {
+	d, err := NewQueueDirectory(pool, e.source, WithGateCfg(rdb, 300*time.Millisecond, nil))
 	if err != nil {
 		panic(err) // GUARD_TEST_QUEUE_SOURCE is neither projection nor wrpg
 	}

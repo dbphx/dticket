@@ -7,14 +7,17 @@ package guard
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -226,4 +229,88 @@ func TestProjectionLagBound(t *testing.T) {
 		require.LessOrEqual(t, lag, time.Second, "projection lag")
 		require.LessOrEqual(t, seen, time.Second+DefaultTuning().QueueCache+100*time.Millisecond, "lag + the 1 s cache")
 	}
+}
+
+// cfgReadCounter counts the gate witness's reads (HMGET <cfg> state sessionId) of one key.
+type cfgReadCounter struct {
+	key string
+	n   atomic.Int64
+}
+
+func (h *cfgReadCounter) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (h *cfgReadCounter) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if a := cmd.Args(); len(a) == 4 && strings.EqualFold(fmt.Sprint(a[0]), "hmget") && a[1] == h.key {
+			h.n.Add(1)
+		}
+		return next(ctx, cmd)
+	}
+}
+func (h *cfgReadCounter) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook { return next }
+
+// Fix round 1 (I1): the projection stalled (relay, queue controller or commerce.wr-projection down: nothing
+// reaches commerce.wr_queue) while staff switch an event's gate on. The guard must not fail open: the event
+// queue's Redis cfg runs the new session, so the order without an admission is refused, exactly as the wrpg
+// source decides; switched off (the controller ends the cfg), it passes again. A projected ENDED session whose
+// cfg has not caught up yet is not a gate. The witness reads Redis once per 1 s event → queue cache refill only.
+func TestGateWhileProjectionStalled(t *testing.T) {
+	e := startEnv(t)
+	e.reset(t)
+	ev := uuid.NewString()
+	show := seedSaleShow(t, e.pool, ev, "proj-stalled")
+	ek := core.NewKeys(ev)
+	hook := &cfgReadCounter{key: ek.Cfg}
+	rdb := redis.NewClient(e.rdb.Options())
+	t.Cleanup(func() { _ = rdb.Close() })
+	rdb.AddHook(hook)
+	stalled, err := NewQueueDirectory(e.pool, QueueSourceProjection, WithGateCfg(rdb, 0, nil)) // nothing projects
+	require.NoError(t, err)
+	tun := DefaultTuning()
+	g := New(Deps{Redis: rdb, Pool: e.pool, Directory: stalled, JwksURL: e.issuer.jwksURL, ApiTaskCount: 1, Tuning: &tun})
+	check := func() error { return g.Check(bg, orderFor(show), uuid.NewString()) }
+	waitCache := func() { time.Sleep(1100 * time.Millisecond) }
+
+	require.NoError(t, check(), "no gate anywhere: passes")
+
+	// ON: the waiting room's session (its event sits in waitingroom.outbox, unrelayed) and the controller's cfg
+	sid := seedEventSession(t, e.pool, ev, "ACTIVE", time.Now().Add(-time.Minute), 1)
+	require.NoError(t, e.rdb.Set(bg, ek.Boot, "b", 0).Err())
+	require.NoError(t, e.rdb.HSet(bg, ek.Cfg, "state", "ACTIVE", "epoch", "1", "sessionId", sid, "holdRate", "150", "holdBudget", "6").Err())
+	waitCache()
+	var rows int
+	require.NoError(t, e.pool.QueryRow(bg, `SELECT count(*) FROM commerce.wr_queue WHERE queue_id = $1`, ev).Scan(&rows))
+	require.Zero(t, rows, "the projection is stalled")
+	before := hook.n.Load()
+	for range 50 {
+		rejects(t, check(), core.ErrAdmissionRequired)
+	}
+	require.LessOrEqual(t, hook.n.Load()-before, int64(1), "the witness read is cached with the event's gate (1 s), never per request")
+
+	// the projection catches up with an ENDED of that very session while Redis still runs it: not a gate
+	_, err = e.pool.Exec(bg, `INSERT INTO commerce.wr_queue (queue_id, session_id, event_id, state, prequeue_at, opens_at, epoch, hold_budget, hold_rate, version)
+		VALUES ($1, $2, $3, 'ENDED', now() - interval '1 minute', now(), 1, 6, 150, 9)`, ev, sid, ev)
+	require.NoError(t, err)
+	waitCache()
+	require.NoError(t, check(), "the projection's ENDED of the cfg's own session wins")
+
+	// a new gate (another session) while the projection still holds the old one ENDED: gated again
+	sid2 := uuid.NewString()
+	require.NoError(t, e.rdb.HSet(bg, ek.Cfg, "state", "PREQUEUE", "epoch", "2", "sessionId", sid2).Err())
+	waitCache()
+	rejects(t, check(), core.ErrAdmissionRequired)
+
+	// OFF: the controller ends the cfg (state OFF), or the cfg is gone: passes
+	require.NoError(t, e.rdb.HSet(bg, ek.Cfg, "state", "OFF").Err())
+	waitCache()
+	require.NoError(t, check())
+	require.NoError(t, e.rdb.Del(bg, ek.Cfg).Err())
+	waitCache()
+	require.NoError(t, check())
+
+	// Redis down: the projection is the only witness left (no gate there → passes; the state step is not reached)
+	dead, err := NewQueueDirectory(e.pool, QueueSourceProjection, WithGateCfg(deadRedis(t), 0, nil))
+	require.NoError(t, err)
+	s, err := dead.EventQueueSession(bg, ev)
+	require.NoError(t, err)
+	require.Nil(t, s)
 }

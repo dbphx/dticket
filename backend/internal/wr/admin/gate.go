@@ -19,6 +19,15 @@ var gateOnKeys = []string{"maxActive", "rate", "burst", "admissionTtlS"}
 // ReasonAdminOff is the end reason in WR_GATE_OFF's audit details.
 const ReasonAdminOff = "ADMIN_OFF"
 
+// eventStatePending: the waiting room has no projected state of the event yet (waitingroom.event_state, fed by
+// catalog.event.state through the consumer group waitingroom.event-state: an event created or published a
+// moment ago, normally < 1 s; longer while Kafka or the queue controller is behind). Not a 404: the event may
+// well exist. 503 + Retry-After: 1, and the backoffice says "try again in a few seconds" (fix round 1, I2).
+func eventStatePending() *Error {
+	one := 1
+	return &Error{Code: "EVENT_STATE_PENDING", Status: 503, RetryAfterS: &one}
+}
+
 func notSellable(status string) *Error {
 	return &Error{Code: "EVENT_NOT_SELLABLE", Status: 409, Details: map[string]any{"status": status}}
 }
@@ -61,13 +70,7 @@ func (s *Service) Gate(ctx context.Context, id string) (GateState, error) {
 	}
 	pctx, cancel := s.pgCtx(ctx)
 	defer cancel()
-	g, err := s.repo.GateEventRow(pctx, nil, ev)
-	if err != nil {
-		return GateState{}, err
-	}
-	if g == nil {
-		return GateState{}, &Error{Code: "EVENT_NOT_FOUND", Status: 404}
-	}
+	// the switch's state is the event queue's own session; the event's projected state is not needed to show it
 	row, err := s.repo.LiveEventSession(pctx, nil, ev, false)
 	if err != nil {
 		return GateState{}, err
@@ -156,7 +159,7 @@ func (s *Service) gateOnTx(ctx context.Context, ev string, v createInput, staffI
 			return err
 		}
 		if g == nil {
-			return &Error{Code: "EVENT_NOT_FOUND", Status: 404}
+			return eventStatePending()
 		}
 		switch g.Status {
 		case "PUBLISHED", "ON_SALE", "SOLD_OUT":
@@ -224,7 +227,7 @@ func (s *Service) GateOff(ctx context.Context, id, staffID string) (GateOffResul
 			return err
 		}
 		if g == nil {
-			return &Error{Code: "EVENT_NOT_FOUND", Status: 404}
+			return eventStatePending()
 		}
 		cur, err := s.repo.LiveEventSession(ctx, c, ev, true)
 		if err != nil || cur == nil {

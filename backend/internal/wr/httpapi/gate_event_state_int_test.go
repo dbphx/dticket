@@ -126,4 +126,17 @@ func TestEventStateEndsTheGate(t *testing.T) {
 		require.NoError(t, <-applied)
 		require.Equal(t, "ENDED", state(row.ID), "the cancel after the switch ended the session it created")
 	})
+
+	t.Run("ON right after the event was created: 503 EVENT_STATE_PENDING until its state lands, then 200", func(t *testing.T) {
+		var cat, ev string
+		require.NoError(t, e.pool.QueryRow(bg, `INSERT INTO category (name) VALUES ('Nhạc '||gen_random_uuid()::text) RETURNING id::text`).Scan(&cat))
+		require.NoError(t, e.pool.QueryRow(bg, `INSERT INTO event (slug, title, category_id, organizer_name, status)
+			VALUES ('pending-'||left(gen_random_uuid()::text, 8), 'Mới', $1, 'BTC', 'ON_SALE') RETURNING id::text`, cat).Scan(&ev))
+		r := a.api("POST", gateBase+"/"+ev+"/on", nil)
+		require.Equal(t, 503, r.code, string(r.body))
+		require.Equal(t, "EVENT_STATE_PENDING", r.json(t)["error"].(map[string]any)["code"])
+		require.Equal(t, "1", r.header.Get("Retry-After"))
+		e.projectEvent(t, ev)
+		gateOn(ev)
+	})
 }

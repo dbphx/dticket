@@ -38,9 +38,9 @@ type Config struct {
 	// /readyz, /metrics), never published or routed by the gateway.
 	InternalAddr string
 	// DatabaseURL is WAITINGROOM_DATABASE_URL (else DATABASE_URL) with search_path=waitingroom.
-	DatabaseURL  string
-	RedisURL     string
-	NodeEnv      string
+	DatabaseURL string
+	RedisURL    string
+	NodeEnv     string
 	// InternalToken guards POST /internal/redis-events; empty = the route always answers 401.
 	InternalToken string
 	Qid           string

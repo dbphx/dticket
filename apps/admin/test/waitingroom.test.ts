@@ -65,6 +65,7 @@ describe('waiting room: errors and loading', () => {
   it('explains the switch errors', () => {
     expect(wrError(new ApiError(409, 'EVENT_NOT_SELLABLE', { status: 'DRAFT' }))).toBe('Sự kiện phải được xuất bản hoặc đang bán để bật phòng chờ.');
     expect(wrError(new ApiError(409, 'CONFLICT', { reason: 'GATE_SWITCHING' }))).toContain('Tải lại trang');
+    expect(wrError(new ApiError(503, 'EVENT_STATE_PENDING', {}))).toBe('Sự kiện vừa cập nhật, thử lại sau vài giây.');
   });
   it("reads this event's gate", async () => {
     const calls: string[] = [];
