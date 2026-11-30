@@ -5,6 +5,7 @@ package saleproj
 import (
 	"context"
 	"log/slog"
+	"sort"
 	"testing"
 	"time"
 
@@ -172,6 +173,67 @@ func TestCommandBeforeFirstSnapshot(t *testing.T) {
 	_, err = ApplyEventState(bg, e.pool, st)
 	require.NoError(t, err)
 	require.Equal(t, true, e.scalar(`SELECT sale_stopped FROM commerce.sale_event WHERE id = $1`, ev2))
+}
+
+// sorted orders a snapshot's shows by id, as catalog.BuildEventState sends them.
+func sorted(st *eventsv1.EventState) *eventsv1.EventState {
+	sort.Slice(st.Shows, func(i, j int) bool { return st.Shows[i].GetShowId() < st.Shows[j].GetShowId() })
+	return st
+}
+
+// A placeholder (a row a command inserted at version 0, status NULL) takes the snapshot's CANCELLED: the
+// snapshot fills a NULL placeholder, never a value a command wrote (fix round 1 ruling). Without it a show
+// cancelled before commerce saw it would stay NULL, and drift would report sale_state forever.
+func TestSnapshotFillsPlaceholderSaleState(t *testing.T) {
+	e := startEnv(t)
+	// an event cancel names a show commerce has not seen (catalog cancelled it before this task): placeholder
+	ev, sh, other := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	_, err := ApplyEventState(bg, e.pool, state(ev, 1, "ON_SALE", other))
+	require.NoError(t, err)
+	_, err = e.cmd.CancelEvent(bg, ev, []string{sh, other})
+	require.NoError(t, err)
+	require.Nil(t, e.scalar(`SELECT status FROM commerce.sale_show WHERE id = $1`, sh))
+	st := sorted(state(ev, 2, "ON_SALE", sh, other))
+	for _, x := range st.Shows {
+		if x.GetShowId() == sh {
+			x.Status = "CANCELLED"
+		}
+	}
+	_, err = ApplyEventState(bg, e.pool, st)
+	require.NoError(t, err)
+	require.EqualValues(t, "CANCELLED", e.scalar(`SELECT status FROM commerce.sale_show WHERE id = $1`, sh), "placeholder filled")
+	require.EqualValues(t, "SCHEDULED", e.scalar(`SELECT status FROM commerce.sale_show WHERE id = $1`, other), "a real status is kept")
+
+	// an event placeholder (CancelShow of one show of an event commerce has not seen) takes the event's CANCELLED
+	ev2, a, b := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	_, err = e.cmd.CancelShow(bg, ev2, a, false)
+	require.NoError(t, err)
+	require.Nil(t, e.scalar(`SELECT status FROM commerce.sale_event WHERE id = $1`, ev2))
+	st2 := sorted(state(ev2, 1, "CANCELLED", a, b))
+	_, err = ApplyEventState(bg, e.pool, st2)
+	require.NoError(t, err)
+	require.Equal(t, true, e.scalar(`SELECT cancelled FROM commerce.sale_event WHERE id = $1`, ev2))
+	require.EqualValues(t, "CANCELLED", e.scalar(`SELECT status FROM commerce.sale_event WHERE id = $1`, ev2))
+	require.EqualValues(t, "CANCELLED", e.scalar(`SELECT status FROM commerce.sale_show WHERE id = $1`, a), "the command's CANCELLED stays")
+	// sticky: a later snapshot never un-cancels the filled row
+	_, err = ApplyEventState(bg, e.pool, state(ev2, 2, "ON_SALE", a, b))
+	require.NoError(t, err)
+	require.Equal(t, true, e.scalar(`SELECT cancelled FROM commerce.sale_event WHERE id = $1`, ev2))
+
+	// sale_stopped of a placeholder is a value a command wrote (StopSale / ResumeSale created the row): kept
+	ev3, ev4 := uuid.NewString(), uuid.NewString()
+	_, err = e.cmd.StopSale(bg, ev3)
+	require.NoError(t, err)
+	_, err = ApplyEventState(bg, e.pool, state(ev3, 1, "ON_SALE", uuid.NewString()))
+	require.NoError(t, err)
+	require.Equal(t, true, e.scalar(`SELECT sale_stopped FROM commerce.sale_event WHERE id = $1`, ev3))
+	_, err = e.cmd.ResumeSale(bg, ev4)
+	require.NoError(t, err)
+	stopped := state(ev4, 1, "SOLD_OUT", uuid.NewString())
+	stopped.SaleStoppedAt = timestamppb.Now()
+	_, err = ApplyEventState(bg, e.pool, stopped)
+	require.NoError(t, err)
+	require.Equal(t, false, e.scalar(`SELECT sale_stopped FROM commerce.sale_event WHERE id = $1`, ev4))
 }
 
 // A repeat of a command is a no-op success, and the cancel job of a show is queued once.

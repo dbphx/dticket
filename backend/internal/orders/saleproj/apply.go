@@ -41,10 +41,19 @@ type ApplyResult struct {
 
 // ApplyEventState stores st in commerce's sale projection when its version is above the row's (one
 // transaction, lock_timeout 5 s): the sale_event upsert takes the event row lock (FOR UPDATE, it waits for
-// holds), then the shows are upserted ↑ id. An existing row keeps its sale state: a snapshot never sets or
-// clears sale_stopped / cancelled, and never moves a status to or from CANCELLED. A row seen for the first
-// time (no command ever touched it: an event stopped or cancelled before the sale state moved to commerce)
-// takes its sale state from the snapshot. Ticket types join in Task 11 (definition columns).
+// holds), then the shows are upserted ↑ id. Ticket types join in Task 11 (definition columns).
+//
+// The sale state rule (controller ruling, Task 9 fix round 1): a snapshot may set a commerce-owned column
+// (sale_event.sale_stopped / cancelled, sale_show.status CANCELLED) only
+//   - when it inserts the row (no command ever touched it: an event stopped or cancelled before the sale
+//     state moved to commerce), or
+//   - when the column is still a NULL placeholder: a row a command inserted at version 0 with status NULL
+//     (a show named by CancelEvent, an event of CancelShow commerce had not seen) takes the snapshot's
+//     status, CANCELLED included (and an event's CANCELLED sets cancelled).
+//
+// It never overwrites a value a command wrote, and CANCELLED is sticky (never cleared). A placeholder's
+// sale_stopped is not filled: it may be what StopSale / ResumeSale wrote when they created the row, and the
+// two cannot be told apart.
 func ApplyEventState(ctx context.Context, pool *pgxpool.Pool, st *eventsv1.EventState) (ApplyResult, error) {
 	var res ApplyResult
 	err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
@@ -55,7 +64,9 @@ func ApplyEventState(ctx context.Context, pool *pgxpool.Pool, st *eventsv1.Event
             hold_ttl_seconds, max_per_customer_per_show, version)
           VALUES ($1, $2, $3, $2 = 'CANCELLED', $4, $5, $6, $7, $8)
           ON CONFLICT (id) DO UPDATE SET
-            status = CASE WHEN se.cancelled THEN 'CANCELLED' WHEN EXCLUDED.status = 'CANCELLED' THEN se.status ELSE EXCLUDED.status END,
+            status = CASE WHEN se.cancelled THEN 'CANCELLED' WHEN se.status IS NULL THEN EXCLUDED.status
+                          WHEN EXCLUDED.status = 'CANCELLED' THEN se.status ELSE EXCLUDED.status END,
+            cancelled = se.cancelled OR (se.status IS NULL AND EXCLUDED.status = 'CANCELLED'),
             title = EXCLUDED.title, slug = EXCLUDED.slug, hold_ttl_seconds = EXCLUDED.hold_ttl_seconds,
             max_per_customer_per_show = EXCLUDED.max_per_customer_per_show, version = EXCLUDED.version
           WHERE se.version < EXCLUDED.version
@@ -85,8 +96,8 @@ func ApplyEventState(ctx context.Context, pool *pgxpool.Pool, st *eventsv1.Event
                 max_per_customer, seatmap_view_box)
               VALUES ($1, $2, $3, $4, $5, nullif($6, ''), $7, $8)
               ON CONFLICT (id) DO UPDATE SET event_id = EXCLUDED.event_id,
-                status = CASE WHEN ss.status = 'CANCELLED' THEN 'CANCELLED' WHEN EXCLUDED.status = 'CANCELLED' THEN ss.status
-                              ELSE EXCLUDED.status END,
+                status = CASE WHEN ss.status = 'CANCELLED' THEN 'CANCELLED' WHEN ss.status IS NULL THEN EXCLUDED.status
+                              WHEN EXCLUDED.status = 'CANCELLED' THEN ss.status ELSE EXCLUDED.status END,
                 starts_at = EXCLUDED.starts_at, venue_name = EXCLUDED.venue_name, venue_address = EXCLUDED.venue_address,
                 max_per_customer = EXCLUDED.max_per_customer, seatmap_view_box = EXCLUDED.seatmap_view_box`,
 				sh.GetShowId(), st.GetEventId(), sh.GetStatus(), sh.GetStartsAt().AsTime(), sh.GetVenueName(), sh.GetVenueAddress(),
