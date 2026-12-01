@@ -321,7 +321,7 @@ Những điểm người vận hành phải biết (từ các minor để lại 
 - **Thứ tự deploy** (mục [Deploy](#deploy)) là bắt buộc, không có kiểm tự động: chạy commerce cũ song song bản mới, hay queue-controller mới trước commerce mới, làm sai carried / job huỷ.
 - **Bật cổng khi queue-controller chết:** dấu `armed` giữ cổng đóng (503) tới khi controller sống lại. Tắt cổng mà xoá dấu lỗi (chỉ WARN) → sự kiện còn bị gác tới khi projection thấy ENDED. Redis chết **và** projection chậm cùng lúc → guard chỉ còn projection (lỗi kép, mở được).
 - **Lượt thu hồi khách cũ hơn 7 ngày** của một phiên còn sống không dựng lại được từ topic (`revocation` giữ 7 ngày).
-- **Chaos CH-15** (mở bán lớn, Lua `assign_open` quá 3 s) vẫn `fixme`: cần ~10^5 người trong prequeue. Chưa có một lần `pnpm e2e:chaos` xanh trọn vẹn sau khi sửa CH-10.
+- **Chaos CH-15** (mở bán lớn, Lua `assign_open` quá 3 s) vẫn `fixme`: cần ~10^5 người trong prequeue. Lần `pnpm e2e:chaos` trọn vẹn ở GO-API-94: 20 pass, CH-15 skip.
 - **Dev:** `identity.DevPhone` (`+849` + 8 chữ số từ id) đụng nhau khi có ~10 000 khách dev (CH-10 từng 500 `customer_phone_key`); chỉ ở dev, reset DB khi gặp.
 - `API_TASK_COUNT` phải bằng số replica commerce (compose 2, k8s README); không tự đồng bộ.
 - k8s base: tag image `latest`, `resources` là giá trị giữ chỗ, Secret `dticket-migrate` có thể cần `SVC_DB_PASSWORD`.
