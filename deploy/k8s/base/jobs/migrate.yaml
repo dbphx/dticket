@@ -1,5 +1,6 @@
 # One-shot before each rollout (backend/Dockerfile BIN=migrate): the legacy goose chain, then every service schema
-# (identity, catalog, commerce, waitingroom, ticketing, notification) as the owner role. DATABASE_URL (owner) comes
+# (identity, catalog, commerce, waitingroom, ticketing, notification) as the owner role, then
+# -backfill-event-state (idempotent; docs/system/operations.md Deploy step 3). DATABASE_URL (owner) comes
 # from the Secret dticket-migrate. A Job's pod template is immutable: the CD tool deletes or renames it per release
 # (e.g. a pre-sync hook); see deploy/k8s/README.md.
 apiVersion: batch/v1
@@ -27,7 +28,7 @@ spec:
       containers:
         - name: migrate
           image: dticket/migrate
-          args: ["-service=all"]
+          args: ["-service=all", "-backfill-event-state"]
           envFrom:
             - configMapRef:
                 name: dticket-common

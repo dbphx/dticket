@@ -20,7 +20,7 @@ There is no CI configuration in this repository yet; the CI job runs `pnpm k8s:v
 | `kustomization.yaml` | namespace `dticket`, label `app.kubernetes.io/part-of: dticket`, the image list (one image per binary) |
 | `common/` | ConfigMap `dticket-common` (APP_ENV, LOG_LEVEL, KAFKA_BROKERS, issuer, audience, staff auth) |
 | `<svc>/` | `deployment.yaml`, `service.yaml`, `pdb.yaml`, `configmap.yaml` for identity, catalog, commerce, ticketing, notification, queue-http, queue-controller |
-| `jobs/` | `migrate` (`-service=all`) and `kafkatopics` (`ensure -env production`), run before each rollout |
+| `jobs/` | `migrate` (`-service=all -backfill-event-state`) and `kafkatopics` (`ensure -env production`), run before each rollout |
 
 Images: `backend/Dockerfile` with `--build-arg BIN=<identity|catalog|commerce|ticketing|notification|queue|migrate|keys|kafkatopics>`
 (distroless static, user `nonroot` 65532). queue-http and queue-controller run the same `dticket/queue` image with

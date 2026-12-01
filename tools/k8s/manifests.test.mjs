@@ -25,6 +25,9 @@ test('one Deployment, Service, PodDisruptionBudget and ConfigMap per service', (
   for (const s of SERVICES) assert.ok(of('ConfigMap').some((d) => d.name === `dticket-${s}`), `ConfigMap dticket-${s}`);
   assert.ok(of('ConfigMap').some((d) => d.name === 'dticket-common'));
   assert.deepEqual(of('Job').map((d) => d.name).sort(), ['kafkatopics', 'migrate']);
+  // Deploy step 3 (operations.md): the migrations, then the event state backfill (as compose's migrate does)
+  const migrate = of('Job').find((d) => d.name === 'migrate').text;
+  assert.match(migrate, /args:\n\s+- -service=all\n\s+- -backfill-event-state\n/, 'migrate Job args');
   for (const d of docs.filter((x) => x.kind !== 'Namespace')) assert.match(d.text, /^  namespace: dticket$/m, `${d.kind}/${d.name} namespace`);
 });
 
