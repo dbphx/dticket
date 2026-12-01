@@ -13,6 +13,14 @@ export function swRoute(url: URL, method: string, origin: string, mode: RequestM
   return 'pass';
 }
 
+/**
+ * The page shell's network answer (null: the fetch threw, no network) → serve the cached shell instead? Yes when
+ * there is no answer or the edge answers 5xx (a gateway down at the venue must not hide the tickets).
+ */
+export function useCachedShell(status: number | null): boolean {
+  return status === null || status >= 500;
+}
+
 /** The cache of one build (its version: a hash of the page and its assets). */
 export function cacheName(version: string): string {
   return CACHE_PREFIX + version;

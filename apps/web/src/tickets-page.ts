@@ -9,8 +9,9 @@ import { formatDateTime, vnParts } from './format.js';
 import { go } from './go.js';
 import { loginUrl } from './nav.js';
 import { qrSvg } from './qr-render.js';
-import { $, el, MY_TICKETS_KEY, shell } from './shell.js';
-import { localStore, sdel, sget, sset } from './storage.js';
+import { forgetMine, readMine, saveMine, tokenSubject } from './my-tickets-store.js';
+import { $, el, shell } from './shell.js';
+import { localStore } from './storage.js';
 import { tablist } from './tabs.js';
 
 interface MyTicket {
@@ -51,18 +52,6 @@ function isMine(x: unknown): x is Mine {
   return !!x && typeof x === 'object' && Array.isArray((x as Mine).shows);
 }
 
-/** The saved copy, or null (nothing, unreadable, or storage blocked: sget never throws). */
-function readSaved(): { data: Mine; savedAt: string } | null {
-  const raw = sget(local, MY_TICKETS_KEY);
-  if (!raw) return null;
-  try {
-    const v = JSON.parse(raw) as { data?: unknown; savedAt?: unknown };
-    if (isMine(v.data) && typeof v.savedAt === 'string' && !Number.isNaN(Date.parse(v.savedAt))) return { data: v.data, savedAt: v.savedAt };
-  } catch {
-    // a damaged copy: as if none
-  }
-  return null;
-}
 
 function seatText(k: MyTicket): string {
   if (k.seatLabel) return tt.seat(k.seatLabel);
@@ -155,7 +144,7 @@ async function fetchMine(which: Which): Promise<Mine> {
 
 function signedOut(e: unknown): boolean {
   if (!(e instanceof ApiError) || e.status !== 401) return false;
-  sdel(local, MY_TICKETS_KEY); // the session is gone: so is the copy of its QR codes
+  forgetMine(local); // the session is gone: so is the copy of its QR codes
   go.replace(loginUrl(location.pathname + location.search));
   return true;
 }
@@ -164,13 +153,15 @@ async function loadUpcoming(): Promise<void> {
   try {
     const data = await fetchMine('upcoming');
     render('upcoming', data);
-    sset(local, MY_TICKETS_KEY, JSON.stringify({ data, savedAt: new Date().toISOString() }));
+    saveMine(local, tokenSubject(api.token()), data); // bound to the account it was fetched with
     offline.hidden = true;
     body.dataset.state = 'READY';
   } catch (e) {
     if (signedOut(e)) return;
     // no network (or the api is down): the copy of the last answer, saying how old it is
-    const saved = readSaved();
+    // only this account's copy (another one's is deleted); no token in this tab: the owner cannot be checked,
+    // the copy is the last signed-in buyer's (every sign-in and sign-out drops it)
+    const saved = readMine(local, tokenSubject(api.token()), isMine);
     if (saved) {
       render('upcoming', saved.data);
       offline.textContent = tt.updatedAt(hhmm(saved.savedAt));

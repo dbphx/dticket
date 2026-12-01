@@ -16,6 +16,7 @@ import { authMode, loginUrl, safeNext, signupUrl } from './nav.js';
 import { afterSignIn } from './setup.js';
 import { $, shell } from './shell.js';
 import { showWithCountdown, stopCountdown } from './retry-countdown.js';
+import { forgetMine } from './my-tickets-store.js';
 import { localStore } from './storage.js';
 import { tablist } from './tabs.js';
 
@@ -187,6 +188,7 @@ pwForm.addEventListener('submit', async (ev) => {
   try {
     const r = await api.call<LoginAnswer>('POST', '/v1/auth/password/login', { body: { username, password } });
     api.setToken(r.data.accessToken);
+    forgetMine(localStore()); // a new sign-in: no offline tickets of whoever used this browser before
     board.textContent = 'OK';
     await afterLogin(false);
     return;
@@ -310,6 +312,7 @@ async function submitCode(): Promise<void> {
   try {
     const r = await api.call<LoginAnswer>('POST', '/v1/auth/otp/verify', { body: { challengeId, code } });
     api.setToken(r.data.accessToken);
+    forgetMine(localStore()); // a new sign-in: no offline tickets of whoever used this browser before
     board.textContent = 'OK';
     await afterLogin(true);
     return;

@@ -43,6 +43,10 @@ const PAST = {
   }],
 };
 
+/** An access token shaped like identity's (a JWT; only its `sub` is read by the page). */
+const jwt = (sub: string) => `h.${btoa(JSON.stringify({ sub })).replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_')}.s`;
+const saved = (owner: string, data: unknown = UPCOMING) => JSON.stringify({ owner, data, savedAt: '2026-12-01T03:04:00Z' });
+
 type Answer = { status: number; body?: unknown } | 'network';
 let routes: Record<string, () => Answer> = {};
 let sent: string[] = [];
@@ -54,7 +58,7 @@ beforeEach(() => {
   sent = [];
   sessionStorage.clear();
   localStorage.clear();
-  sessionStorage.setItem('dt_access', 'tok');
+  sessionStorage.setItem('dt_access', jwt('c1'));
   document.body.outerHTML = bodyHtml;
   routes = {
     'GET /v1/me/tickets?upcoming=true': () => ({ status: 200, body: UPCOMING }),
@@ -140,16 +144,17 @@ describe('Vé của tôi', () => {
     expect(c.querySelector('.status')!.textContent).toBe('Đã vào cổng lúc 19:05');
   });
 
-  it('saves the answer for offline use: dt_my_tickets_v1 = {data, savedAt}', async () => {
+  it('saves the answer for offline use: dt_my_tickets_v1 = {owner (the token sub), data, savedAt}', async () => {
     await open();
-    const saved = JSON.parse(localStorage.getItem('dt_my_tickets_v1')!) as { data: unknown; savedAt: string };
-    expect(saved.data).toEqual(UPCOMING);
-    expect(Date.parse(saved.savedAt)).toBeGreaterThan(Date.now() - 60_000);
+    const copy = JSON.parse(localStorage.getItem('dt_my_tickets_v1')!) as { owner: string; data: unknown; savedAt: string };
+    expect(copy.owner).toBe('c1');
+    expect(copy.data).toEqual(UPCOMING);
+    expect(Date.parse(copy.savedAt)).toBeGreaterThan(Date.now() - 60_000);
     expect(q('#offline').hidden).toBe(true);
   });
 
   it('fetch fails → the saved copy with "Cập nhật lúc hh:mm"', async () => {
-    localStorage.setItem('dt_my_tickets_v1', JSON.stringify({ data: UPCOMING, savedAt: '2026-12-01T03:04:00Z' }));
+    localStorage.setItem('dt_my_tickets_v1', saved('c1'));
     routes['GET /v1/me/tickets?upcoming=true'] = () => 'network';
     await open();
     expect(document.body.dataset.state).toBe('CACHED');
@@ -161,13 +166,39 @@ describe('Vé của tôi', () => {
 
   it('offline in a new tab (no token, the refresh cannot reach the api) → the saved copy', async () => {
     sessionStorage.clear();
-    localStorage.setItem('dt_my_tickets_v1', JSON.stringify({ data: UPCOMING, savedAt: '2026-12-01T03:04:00Z' }));
+    localStorage.setItem('dt_my_tickets_v1', saved('c1'));
     routes['POST /v1/auth/refresh'] = () => 'network';
     routes['GET /v1/me/tickets?upcoming=true'] = () => 'network';
     await open();
     expect(nav.to).toEqual([]);
     expect(q('#offline').textContent).toBe('Cập nhật lúc 10:04');
     expect(qa('#panel-upcoming .show')).toHaveLength(2);
+  });
+
+  it('another account signed in on this browser: its copy is never shown, it is deleted', async () => {
+    localStorage.setItem('dt_my_tickets_v1', saved('c-previous'));
+    routes['GET /v1/me/tickets?upcoming=true'] = () => 'network';
+    await open();
+    expect(document.body.dataset.state).toBe('ERROR');
+    expect(qa('.my-ticket')).toHaveLength(0);
+    expect(document.querySelector('svg.qr')).toBeNull();
+    expect(localStorage.getItem('dt_my_tickets_v1')).toBeNull();
+  });
+
+  it('a copy without an owner (older format) is dropped, not shown', async () => {
+    localStorage.setItem('dt_my_tickets_v1', JSON.stringify({ data: UPCOMING, savedAt: '2026-12-01T03:04:00Z' }));
+    routes['GET /v1/me/tickets?upcoming=true'] = () => ({ status: 503, body: { error: { code: 'SERVICE_UNAVAILABLE' } } });
+    await open();
+    expect(document.body.dataset.state).toBe('ERROR');
+    expect(localStorage.getItem('dt_my_tickets_v1')).toBeNull();
+  });
+
+  it('a token without a sub: the answer is shown but not saved', async () => {
+    sessionStorage.setItem('dt_access', 'opaque-token');
+    localStorage.setItem('dt_my_tickets_v1', saved('c1'));
+    await open();
+    expect(document.body.dataset.state).toBe('READY');
+    expect(localStorage.getItem('dt_my_tickets_v1')).toBeNull();
   });
 
   it('fetch fails, nothing saved → an error, no crash; storage that throws is not fatal', async () => {
@@ -186,7 +217,7 @@ describe('Vé của tôi', () => {
 
   it('signed out (the refresh says 401) → login, the saved copy is dropped', async () => {
     sessionStorage.clear();
-    localStorage.setItem('dt_my_tickets_v1', JSON.stringify({ data: UPCOMING, savedAt: '2026-12-01T03:04:00Z' }));
+    localStorage.setItem('dt_my_tickets_v1', saved('c1'));
     await open();
     expect(nav.to).toEqual(['/login?next=%2Ftickets']);
     expect(localStorage.getItem('dt_my_tickets_v1')).toBeNull();

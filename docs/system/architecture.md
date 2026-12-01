@@ -169,7 +169,7 @@ Bảng route cuối (GO-API-92), được `tools/gateway/routes.test.mjs` (`pnpm
   - `/v1/events` → `catalog`.
   - `^~ /v1/me/tickets` → `ticketing`.
   - `^~ /v1/admin/` và mọi `/v1/` khác → **404**. `/dev/*` không có ở đây.
-  - Các trang `/`, `/login`, `/signup`, `/account`, `/events`, `/events/{slug}`, `/checkout/{slug}`, `/payment-result`, `/tickets` ("Vé của tôi", QR vẽ ở client, bản sao offline trong localStorage `dt_my_tickets_v1`; service worker `/tickets-sw.js` scope `/tickets`, `Cache-Control: no-cache`), `/waiting` phục vụ file tĩnh; đường dẫn lạ → 404 (không bao giờ là trang chờ).
+  - Các trang `/`, `/login`, `/signup`, `/account`, `/events`, `/events/{slug}`, `/checkout/{slug}`, `/payment-result`, `/tickets` ("Vé của tôi", QR vẽ ở client, bản sao offline trong localStorage `dt_my_tickets_v1` gắn với chủ (sub của access token), xoá khi đăng nhập / đăng xuất; service worker `/tickets-sw.js` scope `/tickets`, `Cache-Control: no-cache`), `/waiting` phục vụ file tĩnh; đường dẫn lạ → 404 (không bao giờ là trang chờ).
 - **`:8081`, backoffice, chỉ bind 127.0.0.1**
   - `/backoffice/` phục vụ SPA staff. Có CSP.
   - `/v1/admin/emails` → `notification` (commerce là server `backup`), `/v1/admin/risk-flags` → `commerce`, `/v1/admin/` còn lại → `catalog` (body tối đa 3 MB cho `PUT /v1/admin/venues/{id}/seatmap`).

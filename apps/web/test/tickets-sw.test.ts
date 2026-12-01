@@ -2,7 +2,7 @@
 // assets only; the api (JSON lives in localStorage, never in the SW cache), other origins and writes go to the
 // network untouched. The cache name carries the build's version, so a deploy installs a new one.
 import { describe, expect, it } from 'vitest';
-import { CACHE_PREFIX, cacheName, staleCaches, swRoute } from '../src/sw-policy.js';
+import { CACHE_PREFIX, cacheName, staleCaches, swRoute, useCachedShell } from '../src/sw-policy.js';
 
 const O = 'http://localhost:8080';
 const r = (path: string, o: { method?: string; mode?: RequestMode; origin?: string } = {}) =>
@@ -26,6 +26,11 @@ describe('tickets service worker policy', () => {
     expect(r('/events', { mode: 'navigate' })).toBe('pass');
     expect(r('/_web/x.js', { origin: 'https://cdn.example' })).toBe('pass');
     expect(r('/_web/x.js', { method: 'POST' })).toBe('pass');
+  });
+  it('the shell falls back to the cache with no network and on a 5xx, never on 2xx/3xx/4xx', () => {
+    expect(useCachedShell(null)).toBe(true);
+    for (const s of [500, 502, 503, 504]) expect(useCachedShell(s), String(s)).toBe(true);
+    for (const s of [200, 304, 404, 429]) expect(useCachedShell(s), String(s)).toBe(false);
   });
   it('one cache per version; older ones are stale, foreign caches are left alone', () => {
     expect(cacheName('abc123')).toBe(`${CACHE_PREFIX}abc123`);

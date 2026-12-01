@@ -3,7 +3,7 @@
 // and the version are written into this file at build time (vite.config.ts ticketsServiceWorker), so every
 // deploy is a new worker with a new cache, and the old cache goes on activate. The page is network-first (a
 // fresh shell when online), assets cache-first. API responses are never cached here (sw-policy.ts).
-import { cacheName, staleCaches, swRoute } from './sw-policy.js';
+import { cacheName, staleCaches, swRoute, useCachedShell } from './sw-policy.js';
 
 // replaced by the build (vite.config.ts) with {"version": "...", "files": ["/tickets", "/_web/..."]}
 declare const __DT_TICKETS_SW__: { version: string; files: string[] };
@@ -44,13 +44,18 @@ sw.addEventListener('fetch', (e) => {
   if (route === 'pass') return; // the browser's own fetch: the api, other pages, other origins
   if (route === 'shell') {
     e.respondWith((async () => {
+      let res: Response | null = null;
       try {
-        return await fetch(req);
+        res = await fetch(req);
       } catch {
-        const hit = await caches.match('/tickets', { cacheName: CACHE, ignoreSearch: true });
-        if (hit) return hit;
-        throw new TypeError('offline and no cached page');
+        res = null;
       }
+      if (res && !useCachedShell(res.status)) return res;
+      // no network, or a 5xx from the edge: the cached shell (it then shows the saved copy of the tickets)
+      const hit = await caches.match('/tickets', { cacheName: CACHE, ignoreSearch: true });
+      if (hit) return hit;
+      if (res) return res;
+      throw new TypeError('offline and no cached page');
     })());
     return;
   }

@@ -4,7 +4,8 @@ import { Api } from './api.js';
 import { pickStrings, type Strings } from './i18n.js';
 import { chosenLang, langSwitch } from './lang.js';
 import { loginUrl, signupUrl, TICKETS_URL } from './nav.js';
-import { localStore, sdel, tabStorage } from './storage.js';
+import { forgetMine } from './my-tickets-store.js';
+import { localStore, tabStorage } from './storage.js';
 import { accountChip, type Me } from './account.js';
 import { setupUrl } from './setup.js';
 
@@ -29,9 +30,6 @@ export function el<K extends keyof HTMLElementTagNameMap>(tag: K, props: Partial
 }
 
 export type Page = 'login' | 'events' | 'event' | 'checkout' | 'payment-result' | 'account' | 'tickets';
-
-/** "Vé của tôi"'s offline copy in localStorage (tickets-page.ts): {data, savedAt}; dropped at sign-out. */
-export const MY_TICKETS_KEY = 'dt_my_tickets_v1';
 
 export function shell(page: Page, title: string): Shell {
   const lang = chosenLang();
@@ -60,7 +58,7 @@ export function shell(page: Page, title: string): Shell {
         out.setAttribute('disabled', '');
         await api.logout();
         clearBuyerState(storage);
-        sdel(localStore(), MY_TICKETS_KEY); // the QR codes stay with their owner, not on a shared browser
+        forgetMine(localStore()); // the QR codes stay with their owner, not on a shared browser
         location.assign('/events');
       });
       // "Tài khoản": the account page (profile, password)

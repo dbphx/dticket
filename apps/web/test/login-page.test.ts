@@ -107,6 +107,7 @@ describe('/login: two tabs', () => {
 
 describe('/login: username + password', () => {
   it('posts {username, password}, stores the token, goes to next (complete account)', async () => {
+    localStorage.setItem('dt_my_tickets_v1', JSON.stringify({ owner: 'someone-else', data: { shows: [] }, savedAt: '2026-12-01T03:04:00Z' }));
     await open();
     type('#username', ' AnNguyen ');
     type('#password', 'matkhau123');
@@ -114,6 +115,7 @@ describe('/login: username + password', () => {
     await flush();
     expect(sent.find((s) => s.path === '/v1/auth/password/login')?.body).toEqual({ username: 'AnNguyen', password: 'matkhau123' });
     expect(sessionStorage.getItem('dt_access')).toBe('tok-1');
+    expect(localStorage.getItem('dt_my_tickets_v1')).toBeNull(); // a new sign-in drops the offline tickets copy
     expect(nav.to).toEqual(['/events']);
   });
 
@@ -179,8 +181,10 @@ async function phoneSignIn(phone = '0912345678'): Promise<void> {
 describe('/login: phone, and what comes after a sign-in', () => {
   it('a complete account goes to next', async () => {
     localStorage.setItem('dt_login_tab', 'phone');
+    localStorage.setItem('dt_my_tickets_v1', JSON.stringify({ owner: 'someone-else', data: { shows: [] }, savedAt: '2026-12-01T03:04:00Z' }));
     await open();
     await phoneSignIn();
+    expect(localStorage.getItem('dt_my_tickets_v1')).toBeNull(); // OTP sign-in / sign-up too
     expect(sent.find((s) => s.path === '/v1/auth/otp/verify')?.body).toEqual({ challengeId: 'ch1', code: '123456' });
     expect(nav.to).toEqual(['/events']);
   });

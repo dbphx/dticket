@@ -3,11 +3,11 @@
 //   buy 1 GA ticket (mock pay) → "Xem vé" → /tickets shows it; the QR drawn on the page decodes (jsqr) to the
 //   ticket's signed text, which @dticket/qr verifies with the stack's public key (ticketing.ticket_signing_key);
 //   offline (context.setOffline) + reload → the page (service worker) and the ticket (localStorage) are still
-//   there with "Cập nhật lúc hh:mm"; staff cancel the show → refund → ticket void → "Vé đã huỷ", no QR.
+//   there with "Cập nhật lúc hh:mm"; another account on the same browser never sees that copy; staff cancel the show → refund → ticket void → "Vé đã huỷ", no QR.
 import { randomUUID } from 'node:crypto';
 import { expect, test, type Page } from '@playwright/test';
 import jsQR from 'jsqr';
-import { endLiveSessions, signIn, waitForEdgeState } from '../../apps/waiting-page/e2e/helpers.js';
+import { endLiveSessions, signIn, token, waitForEdgeState } from '../../apps/waiting-page/e2e/helpers.js';
 import { verify } from '../../packages/qr/src/index.js';
 import { psql } from '../chaos/harness.js';
 import { admin, createSaleEvent, sqlValue } from '../checkout-fixtures.js';
@@ -121,6 +121,20 @@ test('my tickets: buy → /tickets with a QR that verifies; offline reload keeps
   } finally {
     await context.setOffline(false);
   }
+
+  // another account signs in on this browser (no sign-out before): offline, the first one's copy is never shown
+  const mine = await page.evaluate(() => sessionStorage.getItem('dt_access'));
+  await page.evaluate((v) => sessionStorage.setItem('dt_access', v), await token(randomUUID()));
+  await context.setOffline(true);
+  try {
+    await page.reload();
+    await expect(page.locator('body')).toHaveAttribute('data-state', 'ERROR');
+    await expect(page.locator('.my-ticket')).toHaveCount(0);
+    expect(await page.evaluate(() => localStorage.getItem('dt_my_tickets_v1'))).toBeNull();
+  } finally {
+    await context.setOffline(false);
+  }
+  await page.evaluate((v) => sessionStorage.setItem('dt_access', v!), mine);
 
   // staff cancel the show → orders.cancel_show → refund → ticket VOID (SHOW_CANCELLED)
   await admin('POST', `/v1/admin/shows/${ev.showId}/cancel`, { reason: 'e2e my tickets' });
