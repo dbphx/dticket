@@ -16,6 +16,8 @@ const FORMAT_V1 = 0x01;
 const FLAG_SEATED = 0x01;
 const HEADER_LEN = 44;
 const SIG_LEN = 64;
+/** The longest valid text (a 24-byte seat: 132 bytes → 198 base45 chars, plus PREFIX); longer is refused before decoding. */
+export const MAX_TEXT_LEN = PREFIX.length + ((HEADER_LEN + MAX_SEAT_LEN + SIG_LEN) / 2) * 3;
 
 export interface Payload {
   kid: number;
@@ -48,7 +50,7 @@ function uuidOf(b: Uint8Array): string {
 
 /** Decodes the QR text without checking the signature. signed = DOMAIN_PREFIX ‖ bytes before sig. */
 export function parse(text: string): ParseResult {
-  if (typeof text !== 'string' || !text.startsWith(PREFIX)) return MALFORMED;
+  if (typeof text !== 'string' || text.length > MAX_TEXT_LEN || !text.startsWith(PREFIX)) return MALFORMED;
   const b = decodeBase45(text.slice(PREFIX.length));
   if (!b || b.length < HEADER_LEN + SIG_LEN) return MALFORMED;
   const seatLen = b[43]!;
@@ -93,7 +95,8 @@ export const webCryptoVerifier: SigVerifier = async (publicKey, message, sig) =>
 /** Pure-JS fallback (@noble/ed25519; its async API hashes with WebCrypto SHA-512). */
 export const nobleVerifier: SigVerifier = async (publicKey, message, sig) => {
   try {
-    return await noble.verifyAsync(sig, message, publicKey);
+    // zip215: false = RFC 8032 strict (canonical encodings), the same rule as Go's crypto/ed25519 and WebCrypto
+    return await noble.verifyAsync(sig, message, publicKey, { zip215: false });
   } catch {
     return false;
   }

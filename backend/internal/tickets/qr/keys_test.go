@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -82,6 +83,33 @@ func TestLoadSignerRejects(t *testing.T) {
 			t.Errorf("%s: err = %v, want a config error", name, err)
 		} else if strings.Contains(err.Error(), base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{1}, 32))) {
 			t.Errorf("%s: error leaks key material: %v", name, err)
+		}
+	}
+}
+
+// A Signer printed by mistake (%v, %+v, %#v, %x, a log attribute) never shows key material.
+func TestSignerNeverPrintsKeys(t *testing.T) {
+	s, err := LoadSigner(envOf(map[string]string{"TICKET_SIGNING_KEYS": "[" + jwkEntry(1, 1) + "," + jwkEntry(2, 2) + "]",
+		"TICKET_SIGNING_ACTIVE_KID": "2"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var secrets []string
+	for kid := range s.priv {
+		for _, b := range [][]byte{s.priv[kid].Seed(), s.priv[kid], s.pub[kid]} {
+			secrets = append(secrets, hex.EncodeToString(b), base64.RawURLEncoding.EncodeToString(b),
+				strings.Trim(fmt.Sprint(b[:8]), "[]"), fmt.Sprintf("%#v", b[:8])[len("[]byte{"):])
+		}
+	}
+	for _, out := range []string{s.String(), s.GoString(), fmt.Sprint(s), fmt.Sprintf("%v|%+v|%#v|%s|%x|%q", s, s, s, s, s, s),
+		fmt.Sprintf("%v|%+v|%#v|%x", *s, *s, *s, *s)} {
+		if !strings.Contains(out, "active kid 2") {
+			t.Errorf("%q: want the kids", out)
+		}
+		for _, sec := range secrets {
+			if strings.Contains(out, sec) {
+				t.Fatalf("%q leaks key material (%s)", out, sec)
+			}
 		}
 	}
 }

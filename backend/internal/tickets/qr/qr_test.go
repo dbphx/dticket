@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
@@ -129,6 +130,10 @@ func buildVectors(t *testing.T) vectorFile {
 		{"unknown-kid", mut(func(b []byte) []byte { b[3] = 9; return b }), "UNKNOWN_KID"},
 		{"ticket-id-bit-flip", mut(func(b []byte) []byte { b[4] ^= 0x01; return b }), "BAD_SIGNATURE"},
 		{"sig-bit-flip", mut(func(b []byte) []byte { b[len(b)-1] ^= 0x01; return b }), "BAD_SIGNATURE"},
+		// S + L: the same scalar mod L, so a verifier that does not insist on S < L (malleable) accepts it
+		{"sig-s-not-canonical", mut(func(b []byte) []byte { return nonCanonicalS(b) }), "BAD_SIGNATURE"},
+		// over MaxTextLen: refused before the base45 decode (the content would be a valid GA payload's prefix)
+		{"too-long", ga.Text + strings.Repeat("0", MaxTextLen-len(ga.Text)+1), "MALFORMED"},
 	}
 	return vf
 }
@@ -349,4 +354,32 @@ func FuzzParse(f *testing.F) {
 	f.Fuzz(func(t *testing.T, s string) {
 		_, _, _, _ = Parse(s) // never panics
 	})
+}
+
+// nonCanonicalS replaces the S half of the signature at the end of b (little-endian) by S + L.
+func nonCanonicalS(b []byte) []byte {
+	l, _ := new(big.Int).SetString("7237005577332262213973186563042994240857116359379907606001950938285454250989", 10)
+	sb := b[len(b)-32:]
+	be := make([]byte, 32)
+	for i := range 32 {
+		be[i] = sb[31-i]
+	}
+	s := new(big.Int).Add(new(big.Int).SetBytes(be), l)
+	out := s.FillBytes(make([]byte, 32))
+	for i := range 32 {
+		sb[i] = out[31-i]
+	}
+	return b
+}
+
+func TestMaxTextLenIsTheLongestValidText(t *testing.T) {
+	_, key := testKey(t)
+	text, err := Sign(Payload{Kid: 1, TicketID: uuid.New(), ShowID: uuid.New(), Version: 1, IssuedAt: time.Unix(1, 0),
+		Seat: strings.Repeat("x", MaxSeatLen)}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(text) != MaxTextLen {
+		t.Fatalf("longest text %d, MaxTextLen %d", len(text), MaxTextLen)
+	}
 }

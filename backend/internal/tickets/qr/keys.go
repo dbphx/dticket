@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -28,6 +30,18 @@ func (s *Signer) Sign(p Payload) (string, error) {
 }
 
 func (s *Signer) ActiveKid() uint16 { return s.active }
+
+// String names the kids only: a Signer printed or logged by mistake never shows key material.
+func (s Signer) String() string {
+	kids := slices.Sorted(maps.Keys(s.pub))
+	return fmt.Sprintf("qr.Signer{active kid %d, kids %v}", s.active, kids)
+}
+
+// GoString is String (%#v).
+func (s Signer) GoString() string { return s.String() }
+
+// Format is String for every verb (%x, %q, %+v … never reach the key maps).
+func (s Signer) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, s.String()) }
 
 // PublicKeys returns a copy of kid -> public key for every configured key.
 func (s *Signer) PublicKeys() map[uint16]ed25519.PublicKey { return maps.Clone(s.pub) }

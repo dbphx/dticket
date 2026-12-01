@@ -26,6 +26,9 @@ const (
 	DomainPrefix = "dticket/qr/v1"
 	// MaxSeatLen is the seat_label limit in bytes.
 	MaxSeatLen = 24
+	// MaxTextLen is the longest valid text (a 24-byte seat: 132 bytes → 198 base45 characters, plus Prefix).
+	// Parse refuses anything longer before decoding it (a scanner can hand over arbitrary input).
+	MaxTextLen = len(Prefix) + (headerLen+MaxSeatLen+ed25519.SignatureSize)/2*3
 
 	formatV1   = 0x01
 	flagSeated = 0x01
@@ -95,6 +98,9 @@ func Sign(p Payload, key ed25519.PrivateKey) (string, error) {
 // Parse decodes s without checking the signature. signed is DomainPrefix ‖ the bytes before sig, i.e. exactly
 // the message sig must verify over. Every structural problem is ErrMalformed.
 func Parse(s string) (p Payload, signed, sig []byte, err error) {
+	if len(s) > MaxTextLen {
+		return Payload{}, nil, nil, ErrMalformed
+	}
 	rest, ok := strings.CutPrefix(s, Prefix)
 	if !ok {
 		return Payload{}, nil, nil, ErrMalformed

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import vectors from '../../../backend/internal/tickets/qr/testdata/vectors.json';
 import {
+  MAX_TEXT_LEN,
   decodeBase45,
   encodeBase45,
   nobleVerifier,
@@ -87,6 +88,13 @@ describe('shared vectors', () => {
 });
 
 describe('parse', () => {
+  it('caps the text length before decoding (MAX_TEXT_LEN = the longest valid text)', () => {
+    const longest = Math.max(...vectors.vectors.map((v) => v.text.length));
+    expect(MAX_TEXT_LEN).toBe(202);
+    expect(longest).toBe(MAX_TEXT_LEN);
+    expect(parse(PREFIX + '0'.repeat(MAX_TEXT_LEN))).toEqual({ ok: false, code: 'MALFORMED' });
+    expect(parse(PREFIX + '0'.repeat(1_000_000))).toEqual({ ok: false, code: 'MALFORMED' });
+  });
   it('refuses garbage without throwing', () => {
     for (const s of ['', 'DT1:', 'DT1:abc', 'dt1:' + vectors.vectors[0]!.text.slice(4), 'hello']) {
       expect(parse(s)).toEqual({ ok: false, code: 'MALFORMED' });
