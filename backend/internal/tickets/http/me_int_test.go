@@ -28,6 +28,7 @@ import (
 	"github.com/dticket/backend/internal/tickets"
 	tickethttp "github.com/dticket/backend/internal/tickets/http"
 	"github.com/dticket/backend/internal/tickets/qr"
+	"github.com/dticket/backend/internal/wr/adapters"
 )
 
 var bg = context.Background()
@@ -60,7 +61,7 @@ func start(t *testing.T) *env {
 	signer := testkit.TicketSigner(t)
 	svc := tickets.NewService(pool, nil)
 	svc.Signer = signer
-	return &env{pool: pool, c: tickets.NewConsumer(pool, nil), svc: svc, h: tickethttp.NewRouter(pool, auth, nil), priv: priv,
+	return &env{pool: pool, c: tickets.NewConsumer(pool, nil), svc: svc, h: tickethttp.NewRouter(pool, auth, adapters.MockStaffAuth{}, nil), priv: priv,
 		keys: signer.PublicKeys()}
 }
 

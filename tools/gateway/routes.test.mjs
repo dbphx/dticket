@@ -81,7 +81,7 @@ function loadConf(rel) {
       return loc;
     }),
   }));
-  return { rel, upstreams, servers, server: (port) => servers.find((s) => s.ports.includes(String(port))) };
+  return { rel, http, upstreams, servers, server: (port) => servers.find((s) => s.ports.includes(String(port))) };
 }
 
 export function match(server, path) {
@@ -202,6 +202,23 @@ for (const { rel, ports } of confs) {
     }
   });
 
+  test(`${rel}: POST /v1/checkin/enroll is rate-limited per IP (10 r/min, burst 5) wherever it is routed`, () => {
+    const zone = conf.http.children.find((d) => d.name === 'limit_req_zone' && d.args.includes('zone=checkin_enroll:1m'));
+    assert.ok(zone, 'limit_req_zone checkin_enroll');
+    assert.deepEqual(zone.args, ['$binary_remote_addr', 'zone=checkin_enroll:1m', 'rate=10r/m']);
+    for (const port of ports.filter((p) => p !== 3000)) {
+      const l = match(conf.server(port), '/v1/checkin/enroll');
+      if (!l.proxies.length) continue; // not routed on this listener
+      assert.equal(l.mod, '=', `:${port}`);
+      const lr = l.children.find((d) => d.name === 'limit_req');
+      assert.deepEqual(lr?.args, ['zone=checkin_enroll', 'burst=5', 'nodelay'], `:${port} limit_req`);
+      assert.deepEqual(l.children.find((d) => d.name === 'limit_req_status')?.args, ['429'], `:${port} 429`);
+      const named = conf.server(port).locations.find((x) => x.path === '@checkin_rate_limited');
+      assert.ok(named?.ret?.[0] === '429' && named.ret[1].includes('"RATE_LIMITED"'), `:${port} JSON 429`);
+      assert.notEqual(match(conf.server(port), '/v1/checkin/heartbeat'), l, `:${port} other device routes are not limited`);
+    }
+  });
+
   if (ports.includes(80)) {
     const edge = conf.server(80);
     test(`${rel} :80: the final table`, () => {
@@ -216,6 +233,11 @@ for (const { rel, ports } of confs) {
         ['/v1/me/orders/a1/payments', 'commerce'],
         ['/v1/me/tickets', 'ticketing'],
         ['/v1/me/tickets/a1', 'ticketing'],
+        ['/v1/checkin/enroll', 'ticketing'],
+        ['/v1/checkin/heartbeat', 'ticketing'],
+        ['/v1/checkin/sync', 'ticketing'],
+        ['/v1/admin/shows/a1/checkin/gates', null], // the check-in staff routes: backoffice only
+        ['/v1/admin/checkin/devices/a1/revoke', null],
         ['/v1/payments/vnpay/ipn', 'commerce'],
         ['/v1/shows/a1/seats', 'commerce'],
         ['/v1/events', 'catalog'],
@@ -263,6 +285,15 @@ for (const { rel, ports } of confs) {
         ['/v1/admin/risk-flags/a1/dismiss', 'commerce'],
         ['/v1/admin/events', 'catalog'],
         ['/v1/admin/venues/a1/seatmap', 'catalog'],
+        ['/v1/admin/shows/a1', 'catalog'],
+        ['/v1/admin/shows/a1/cancel', 'catalog'],
+        ['/v1/admin/shows/a1/checkin/gates', 'ticketing'],
+        ['/v1/admin/shows/a1/checkin/devices', 'ticketing'],
+        ['/v1/admin/shows/a1/attendees.csv', 'ticketing'],
+        ['/v1/admin/checkin/devices/a1', 'ticketing'],
+        ['/v1/admin/checkin/devices/a1/revoke', 'ticketing'],
+        ['/v1/admin/checkinx', 'catalog'], // only /v1/admin/checkin/… is ticketing's
+        ['/v1/checkin/enroll', null], // the device routes: buyer edge only
         ['/admin/v1/waiting-room/sessions', 'queue_http'],
         ['/dev/token', null],
         ['/v1/me/orders', null],
@@ -294,6 +325,11 @@ for (const { rel, ports } of confs) {
         ['/v1/admin/events', 'catalog'],
         ['/v1/admin/emails', 'notification'],
         ['/v1/admin/risk-flags', 'commerce'],
+        ['/v1/admin/shows/a1/cancel', 'catalog'],
+        ['/v1/admin/shows/a1/checkin/gates', 'ticketing'],
+        ['/v1/admin/checkin/devices/a1/revoke', 'ticketing'],
+        ['/v1/checkin/enroll', 'ticketing'],
+        ['/v1/checkin/heartbeat', 'ticketing'],
         ['/admin/v1/waiting-room/sessions', 'queue_http'],
         ['/v1/unknown', null],
       ];

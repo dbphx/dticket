@@ -360,12 +360,13 @@ services:
       # its own role (LOGIN from the migrate seed) and schema: unqualified SQL lands in ticketing's tables only
       TICKETING_DATABASE_URL: postgres://svc_ticketing:${SVC_DB_PASSWORD:-dticket-svc-dev}@postgres:5432/dticket?search_path=ticketing
       KAFKA_BROKERS: kafka:9092 # no depends_on on kafka, as for the api: it waits for Kafka, healthy without it
-      TICKETING_HTTP_ADDR: ":4024" # the routes (/v1/me/tickets*), reached through the gateway (:80, :4020 facade); not published
+      TICKETING_HTTP_ADDR: ":4024" # the routes (/v1/me/tickets*, /v1/checkin/*, check-in admin), reached through the gateway (:80, :4020 facade); not published
       TICKETING_INTERNAL_ADDR: ":9124" # health, metrics
       # buyer tokens: verified locally against identity's JWKS (cached); no blocklist (a blocked customer still reads own tickets)
       IDENTITY_JWKS_URL: http://identity:4021/v1/auth/.well-known/jwks.json
       IDENTITY_ISSUER: dticket-identity
       IDENTITY_AUDIENCE: web
+      STAFF_AUTH_MODE: mock # the check-in backoffice routes (X-Dev-Staff); refused outside development / test
     volumes: ["keys:/keys:ro"]
     healthcheck:
       test: ["CMD", "/app", "-healthcheck"]

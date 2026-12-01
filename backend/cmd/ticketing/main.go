@@ -3,7 +3,7 @@
 // and publishes tickets.issued through the ticketing outbox and its relay.
 //
 // Listeners: TICKETING_HTTP_ADDR (default :4024): the public routes (internal/tickets/http: the buyer's
-// GET /v1/me/tickets*, routed by the gateway) and /healthz; TICKETING_INTERNAL_ADDR (default :9124, never
+// GET /v1/me/tickets*, the check-in devices' /v1/checkin/* and the check-in backoffice API, routed by the gateway) and /healthz; TICKETING_INTERNAL_ADDR (default :9124, never
 // published or routed): /healthz, /readyz, /metrics.
 //
 // Configuration is the process environment; with -envfile (dev only) the repo's .env.example, .env and
@@ -15,6 +15,9 @@
 //   - IDENTITY_JWKS_URL (default http://localhost:4021/v1/auth/.well-known/jwks.json), IDENTITY_ISSUER (default
 //     dticket-identity), IDENTITY_AUDIENCE (default web): the buyer tokens (verified locally, cached JWKS). No
 //     blocklist: a blocked customer may still read the tickets they hold.
+//   - STAFF_AUTH_MODE (real | mock; default real): the staff auth of the check-in backoffice routes
+//     (/v1/admin/shows/{id}/checkin/*, /v1/admin/checkin/*). mock (X-Dev-Staff) only in development / test;
+//     real answers 401 until spec 04's staff auth exists.
 //   - TICKET_SIGNING_KEYS, TICKET_SIGNING_ACTIVE_KID: the Ed25519 keys of the ticket QR (pnpm keys:dev / cmd/keys
 //     in dev). Required outside APP_ENV=development / test (no start without them); in development their absence
 //     is a WARN and paid orders wait for tickets (tickets.issue retries). The public keys are recorded in
@@ -49,6 +52,7 @@ import (
 	"github.com/dticket/backend/internal/tickets"
 	tickethttp "github.com/dticket/backend/internal/tickets/http"
 	"github.com/dticket/backend/internal/tickets/qr"
+	"github.com/dticket/backend/internal/wr/adapters"
 )
 
 type config struct {
@@ -62,6 +66,7 @@ type config struct {
 	audience    string
 	maxConns    int
 	logLevel    string
+	staffMock   bool
 }
 
 func loadConfig(env map[string]string) (config, error) {
@@ -118,7 +123,25 @@ func loadConfig(env map[string]string) (config, error) {
 		}
 	}
 	c.dev = platform.IsDevelopment(env)
+	switch m := strings.TrimSpace(env["STAFF_AUTH_MODE"]); m {
+	case "", "real":
+	case "mock":
+		if !c.dev {
+			return c, errors.New("STAFF_AUTH_MODE=mock is only accepted with APP_ENV=development or test")
+		}
+		c.staffMock = true
+	default:
+		return c, fmt.Errorf("STAFF_AUTH_MODE: unknown %q (mock | real)", m)
+	}
 	return c, nil
+}
+
+// staffAuth is the check-in backoffice routes' staff authenticator (STAFF_AUTH_MODE).
+func (c config) staffAuth() adapters.StaffAuth {
+	if c.staffMock {
+		return adapters.MockStaffAuth{}
+	}
+	return adapters.RealStaffAuth{}
 }
 
 func main() {
@@ -205,7 +228,7 @@ func run(ctx context.Context, cfg config, signer *qr.Signer, log *slog.Logger) e
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", cfg.addr, err)
 	}
-	hs := &http.Server{Handler: tickethttp.NewRouter(pool, auth, log), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 72 * time.Second}
+	hs := &http.Server{Handler: tickethttp.NewRouter(pool, auth, cfg.staffAuth(), log), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 72 * time.Second}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- hs.Serve(ln) }()
 	log.Info("ticketing listening", "addr", ln.Addr().String(), "internal", iln.Addr().String(), "jwks", cfg.jwksURL)

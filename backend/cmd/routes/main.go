@@ -94,8 +94,8 @@ func All() ([]Route, error) {
 	notificationH := api.NewServer(api.Deps{Log: log, Service: "notification",
 		Notification: notifadmin.New(nil, staff, nil, log)})
 
-	// ticketing (cmd/ticketing): the buyer's tickets
-	ticketingH := tickethttp.NewRouter(nil, auth, log)
+	// ticketing (cmd/ticketing): the buyer's tickets, the check-in devices and the check-in backoffice API
+	ticketingH := tickethttp.NewRouter(nil, auth, staff, log)
 
 	var out []Route
 	for _, s := range []struct {

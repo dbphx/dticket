@@ -91,8 +91,9 @@ routes by `tools/gateway/routes.test.mjs`):
 | buyer edge | `/v1/auth/`, `= /v1/me`, `/v1/me/account`, `/v1/me/password` | identity |
 | buyer edge | `^~ /v1/me/orders`, `/v1/payments/`, `~ ^/v1/shows/[^/]+/seats$` | commerce |
 | buyer edge | `/v1/events` | catalog |
-| buyer edge | `^~ /v1/me/tickets` | ticketing |
+| buyer edge | `^~ /v1/me/tickets`, `^~ /v1/checkin/` (`= /v1/checkin/enroll`: 10 r/min per IP, burst 5, JSON 429) | ticketing |
 | buyer edge | `^~ /v1/admin/`, any other `/v1/` | 404 |
+| backoffice | `~ ^/v1/admin/(shows/[^/]+/(checkin\|attendees)\|checkin/)` | ticketing |
 | backoffice | `/v1/admin/emails` | notification (commerce as backup) |
 | backoffice | `/v1/admin/risk-flags` | commerce |
 | backoffice | `/v1/admin/` (rest; seat map upload ≤ 3 MB) | catalog |
