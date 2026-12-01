@@ -176,3 +176,44 @@ func TestDriftConvergesSaleState(t *testing.T) {
 	require.Equal(t, false, e.scalar(`SELECT cancelled FROM commerce.sale_event WHERE id = $1`, other), "commerce untouched")
 	require.Contains(t, buf.String(), "sale state not converged")
 }
+
+// Final review I6: a venue's name and province are in the snapshot of every event with a show there, and
+// commerce's sale_show copies them (order.paid, the tickets and the e-mail read them there). PATCH
+// /v1/admin/venues/{id} re-emits the state of each such event that is not ENDED and pushes it: commerce has the
+// new venue name and province at once. An ENDED event is left alone; an unchanged PATCH emits nothing.
+func TestVenueRenameReachesSaleShow(t *testing.T) {
+	e := startSeatEnv(t)
+	id := gaEvent(t, e, "doi-ten")
+	ended := gaEvent(t, e, "da-xong")
+	e.exec(`UPDATE event SET status = 'ENDED' WHERE id = $1`, ended)
+	show := e.scalar(`SELECT id::text FROM show WHERE event_id = $1`, id).(string)
+	endedShow := e.scalar(`SELECT id::text FROM show WHERE event_id = $1`, ended).(string)
+	require.EqualValues(t, "Nhà hát lớn", e.scalar(`SELECT venue_name FROM commerce.sale_show WHERE id = $1`, show))
+	require.EqualValues(t, "Hà Nội", e.scalar(`SELECT venue_address FROM commerce.sale_show WHERE id = $1`, show))
+	v, vEnded := e.stateVersion(t, id), e.stateVersion(t, ended)
+
+	r := e.api("PATCH", "/v1/admin/venues/"+e.venueID, map[string]any{"name": "Nhà hát Hoà Bình", "provinceCode": "79"})
+	require.Equal(t, 200, r.code, r.raw)
+	require.Equal(t, "Nhà hát Hoà Bình", r.body["name"])
+	require.NotContains(t, r.raw, "propagation")
+	require.Equal(t, v+1, e.stateVersion(t, id))
+	require.Equal(t, vEnded, e.stateVersion(t, ended), "an ENDED event is not re-emitted")
+	last := e.lastState(t, id)
+	require.Equal(t, "Nhà hát Hoà Bình", last.GetShows()[0].GetVenueName())
+	require.EqualValues(t, "Nhà hát Hoà Bình", e.scalar(`SELECT venue_name FROM commerce.sale_show WHERE id = $1`, show), "pushed: order.paid reads it")
+	require.NotEqual(t, "Hà Nội", e.scalar(`SELECT venue_address FROM commerce.sale_show WHERE id = $1`, show), "the new province")
+	require.EqualValues(t, "TP. Hồ Chí Minh", e.scalar(`SELECT venue_address FROM commerce.sale_show WHERE id = $1`, show))
+	require.EqualValues(t, "79", e.scalar(`SELECT province_code FROM event WHERE id = $1`, id), "the public filter's province")
+	require.EqualValues(t, "Nhà hát lớn", e.scalar(`SELECT venue_name FROM commerce.sale_show WHERE id = $1`, endedShow))
+	require.EqualValues(t, 1, e.scalar(`SELECT count(*) FROM audit_log WHERE action = 'CATALOG_VENUE_UPDATE' AND target = $1`, e.venueID))
+
+	r = e.api("PATCH", "/v1/admin/venues/"+e.venueID, map[string]any{"name": "Nhà hát Hoà Bình"})
+	require.Equal(t, 200, r.code, r.raw)
+	require.Equal(t, v+1, e.stateVersion(t, id), "nothing changed: no snapshot")
+
+	require.Equal(t, 400, e.api("PATCH", "/v1/admin/venues/"+e.venueID, map[string]any{"provinceCode": "7"}).code)
+	require.Equal(t, 400, e.api("PATCH", "/v1/admin/venues/"+e.venueID, map[string]any{"name": "  "}).code)
+	require.Equal(t, 404, e.api("PATCH", "/v1/admin/venues/"+uuidNil, map[string]any{"name": "x"}).code)
+}
+
+const uuidNil = "00000000-0000-0000-0000-000000000000"

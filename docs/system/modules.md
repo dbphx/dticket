@@ -165,6 +165,7 @@ Spec: `06-waiting-room.md`.
   - `ADMISSION_EXPIRED` từ server khi bấm "Đặt vé" được xử lý giống hệt.
 - **Chọn sơ đồ cho sự kiện** (`venues.go`): sơ đồ ghế đi theo địa điểm, nên chọn địa điểm khi thêm suất diễn là chọn sơ đồ.
   - `POST /v1/admin/venues {name, provinceCode}` tạo địa điểm mới, chưa có sơ đồ.
+  - `PATCH /v1/admin/venues/{id} {name?, provinceCode?}` đổi tên / tỉnh. Tên và tỉnh nằm trong snapshot của mọi sự kiện có suất ở đó (commerce chép vào `sale_show`, `order.paid` / vé / e-mail đọc ở đó), nên cùng tx khoá các sự kiện chưa ENDED ↑ id, rồi venue `FOR UPDATE`, rồi phát lại state của từng sự kiện (version + 1, outbox sau khoá) và đẩy sau commit. Đừng sửa `venue` bằng SQL: snapshot sẽ giữ giá trị cũ.
   - `GET /v1/admin/catalog/options` trả kèm `seats` và `sections` (số ghế và số khu còn hiệu lực) cho từng địa điểm.
   - `GET /v1/admin/events/{id}` trả cho mỗi suất `sections[]` (`code`, `name`, `color`, `seats`, `assigned`, `ticketTypes`), lấy từ `show_section`.
   - Backoffice: dropdown địa điểm ghi rõ "sơ đồ N ghế, K khu" hoặc "không sơ đồ (vé đứng)", có xem trước sơ đồ, và tự tạo ghế khi thêm suất. Gán loại vé bằng cách tick các khu.

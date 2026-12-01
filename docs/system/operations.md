@@ -327,7 +327,7 @@ Những điểm người vận hành phải biết (từ các minor để lại 
 - k8s base: tag image `latest`, `resources` là giá trị giữ chỗ, Secret `dticket-migrate` có thể cần `SVC_DB_PASSWORD`.
 - Log gRPC INFO mỗi lần gọi (`ListLockedCustomers` mỗi 2 s mỗi replica queue) gây ồn log.
 - `cancelFails` của job huỷ đếm theo tiến trình và không giới hạn; `risk.Action` giữ khoá `risk_flag` trong lúc gọi gRPC (≤ 6 s).
-- Đổi tên / tỉnh của venue không tăng `state_version` của sự kiện, nên snapshot (và e-mail vé) giữ giá trị cũ tới lần ghi admin kế tiếp.
+- Đổi tên / tỉnh của venue chỉ qua `PATCH /v1/admin/venues/{id}` (phát lại state của các sự kiện chưa ENDED có suất ở đó). Sửa `catalog.venue` bằng SQL thì snapshot (và vé / e-mail) giữ giá trị cũ tới lần ghi admin kế tiếp.
 
 ## Điều kiện go-live
 
