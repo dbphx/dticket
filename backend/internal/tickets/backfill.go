@@ -128,7 +128,8 @@ func (s *Service) signOne(ctx context.Context, tx pgx.Tx, t unsignedTicket) (boo
 	}
 	_, err = tx.Exec(ctx, `UPDATE ticket SET qr_payload = $2, signing_kid = $3, ticket_type_no = $4,
         owner_customer_id = nullif($5, '')::uuid, ticket_type_id = nullif($6, '')::uuid, ticket_type_name = nullif($7, ''),
-        show_seat_id = nullif($8, '')::uuid, seat_label = nullif($9, ''), zone_code = nullif($10, '')
+        show_seat_id = nullif($8, '')::uuid, seat_label = nullif($9, ''), zone_code = nullif($10, ''),
+        change_seq = nextval('ticketing.ticket_change_seq')
       WHERE id = $1`, t.id, text, int16(s.Signer.ActiveKid()), int16(typeNo), owner, ttID, ttName, seatID, seat, zone)
 	return err == nil, err
 }

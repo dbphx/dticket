@@ -52,8 +52,9 @@ func (c *Consumer) Config(brokers []string) kafkax.ConsumerConfig {
 		Handle: c.Handle, Log: c.log}
 }
 
-// Handle applies one record (kafkax.ConsumerConfig.Handle). A payload that does not decode, or a key that is
-// not an order id, is kafkax.ErrPermanent (straight to the DLQ).
+// Handle applies one record (kafkax.ConsumerConfig.Handle). A key that is not an order id, or an order.paid
+// payload that does not decode, is kafkax.ErrPermanent (straight to the DLQ). A refund whose payload does not
+// decode or names a non-uuid item still moves order_state; only its void is skipped (logged alert=P1).
 func (c *Consumer) Handle(ctx context.Context, r kafkax.Record) error {
 	typ := r.EventType()
 	status, ok := stateOf[typ]
@@ -70,21 +71,28 @@ func (c *Consumer) Handle(ctx context.Context, r kafkax.Record) error {
 	var refunded eventsv1.OrderRefunded
 	var voidItems []uuid.UUID // nil = every ticket of the order
 	refund := status == StatusRefunded || status == StatusPartiallyRefunded
+	skipVoid := "" // why the tickets of this refund are not voided ("" = they are)
 	if refund {
 		if err := unmarshal.Unmarshal(r.Value, &refunded); err != nil {
-			return fmt.Errorf("ticketing: decode %s (event %s): %v: %w", typ, r.EventID(), err, kafkax.ErrPermanent)
+			// the refund happened (the event type says so): order_state still moves, so no issue follows;
+			// which tickets to void is unknown, so none is (alert: void by hand)
+			skipVoid = "payload does not decode: " + err.Error()
 		}
-		if len(refunded.GetOrderItemIds()) > 0 || status == StatusPartiallyRefunded {
+		if skipVoid == "" && (len(refunded.GetOrderItemIds()) > 0 || status == StatusPartiallyRefunded) {
 			voidItems = make([]uuid.UUID, 0, len(refunded.GetOrderItemIds()))
 			for _, s := range refunded.GetOrderItemIds() {
 				id, err := uuid.Parse(s)
 				if err != nil {
-					return fmt.Errorf("ticketing: %s item id %q (event %s): %w", typ, s, r.EventID(), kafkax.ErrPermanent)
+					skipVoid = fmt.Sprintf("item id %q is not a uuid", s)
+					break
 				}
 				voidItems = append(voidItems, id)
 			}
 		}
-		if status == StatusPartiallyRefunded && len(voidItems) == 0 {
+		if skipVoid != "" {
+			c.log.Error("ticketing: refund applied to order_state but its tickets not voided; void them by hand", "alert", "P1",
+				"type", typ, "orderId", r.Key, "event_id", r.EventID(), "reason", skipVoid)
+		} else if status == StatusPartiallyRefunded && len(voidItems) == 0 {
 			// an older commerce: the event does not say which items were refunded, so no ticket is voided
 			c.log.Warn("ticketing: order.partially_refunded without item ids, no ticket voided", "orderId", r.Key, "event_id", r.EventID())
 		}
@@ -111,7 +119,7 @@ func (c *Consumer) Handle(ctx context.Context, r kafkax.Record) error {
 		if typ == "order.paid" {
 			return acceptPaid(ctx, tx, "", paid.GetSnapshot(), v, c.now(), c.log)
 		}
-		if _, err = applyState(ctx, tx, "", r.Key, status, v, c.log); err != nil || !refund {
+		if _, err = applyState(ctx, tx, "", r.Key, status, v, c.log); err != nil || !refund || skipVoid != "" {
 			return err
 		}
 		// a refund always voids its tickets, whether or not it moved order_state (a refund is never undone;

@@ -150,9 +150,12 @@ func TestPartialRefundVoidsOnlyItsItems(t *testing.T) {
 	e := startVoidEnv(t)
 	s := e.issued(t)
 	ga, seat := s.Items[0].OrderItemId, s.Items[1].OrderItemId
+	before := e.ticket(t, ga).ChangeSeq
 	e.deliver(t, "order.partially_refunded", s.OrderId, eventID(), 11, refundOf(t, s, "CUSTOMER", ga))
 	require.Equal(t, tickets.StatusPartiallyRefunded, e.state(t, s.OrderId))
-	require.Equal(t, ticketRow{"VOID", tickets.VoidRefund, e.ticket(t, ga).ChangeSeq}, e.ticket(t, ga))
+	got := e.ticket(t, ga)
+	require.Equal(t, []string{"VOID", tickets.VoidRefund}, []string{got.Status, got.Reason})
+	require.Greater(t, got.ChangeSeq, before, "the void takes a new change_seq")
 	require.Equal(t, "VALID", e.ticket(t, seat).Status)
 	require.Equal(t, 1, e.count(t, `SELECT count(*) FROM ticketing.outbox WHERE type = 'ticket.voided' AND key = $1`, s.OrderId))
 
@@ -204,6 +207,25 @@ func p1Lines(log, item string) string {
 		}
 	}
 	return out.String()
+}
+
+// A refund whose payload does not decode, or names an item id that is not a uuid, still moves order_state
+// (the refund happened: no issue may follow); only the void is skipped, with an alert P1 to void by hand.
+func TestUndecodableRefundStillAppliesState(t *testing.T) {
+	e := startVoidEnv(t)
+	for name, value := range map[string]func(s *eventsv1.OrderSnapshot) []byte{
+		"bad json":    func(*eventsv1.OrderSnapshot) []byte { return []byte(`{"orderId":`) },
+		"bad item id": func(s *eventsv1.OrderSnapshot) []byte { return refundOf(t, s, "CUSTOMER", "not-a-uuid") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := e.issued(t)
+			e.deliver(t, "order.refunded", s.OrderId, eventID(), 11, value(s))
+			require.Equal(t, tickets.StatusRefunded, e.state(t, s.OrderId))
+			require.Equal(t, 2, e.count(t, `SELECT count(*) FROM ticketing.ticket WHERE order_id = $1 AND status = 'VALID'`, s.OrderId),
+				"no ticket voided from a payload that cannot say which")
+			require.Contains(t, p1Lines(e.buf.String(), s.OrderId), "tickets not voided")
+		})
+	}
 }
 
 // The refund lands before the job runs: the job finds REFUNDED and issues nothing; nothing to void.

@@ -38,6 +38,11 @@ func TestBackfillSignsLegacyTickets(t *testing.T) {
 	orphanOrder, orphanItem, orphanShow := uuid.NewString(), uuid.NewString(), uuid.NewString()
 	legacy(orphanOrder, orphanItem, orphanShow)
 
+	seqBefore := map[string]int64{}
+	for _, it := range s.Items {
+		seqBefore[it.OrderItemId] = e.ticket(t, it.OrderItemId).ChangeSeq
+	}
+
 	unsigned := tickets.NewService(e.stateEnv.svc, nil)
 	_, err := unsigned.SignMissing(bg)
 	require.Error(t, err, "no signer: nothing signed")
@@ -72,6 +77,9 @@ func TestBackfillSignsLegacyTickets(t *testing.T) {
 		check(it.OrderItemId, s.ShowId, s.CustomerId, it.TicketTypeId, it.TicketTypeName, it.SeatLabel, it.ZoneCode, int(it.TicketTypeNo))
 	}
 	check(orphanItem, orphanShow, "", "", "", "", "", 0)
+	for item, before := range seqBefore {
+		require.Greater(t, e.ticket(t, item).ChangeSeq, before, "signing rewrites synced columns: a new change_seq")
+	}
 
 	n, err = e.svc.SignMissing(bg)
 	require.NoError(t, err)
