@@ -72,8 +72,10 @@ type Config struct {
 	// waitingroom.orders group reads on its first start (no committed offsets). Above the hold TTL (10 min), so the
 	// carried projection sees every live hold's order.created; committed offsets always win.
 	OrderEventsLookback time.Duration
-	// AvailabilitySource is AVAILABILITY_SOURCE for status.events: projection (default; the
-	// waitingroom.availability consumer) or tables (the rollback: catalog's and commerce's tables).
+	// AvailabilitySource is WR_AVAILABILITY_SOURCE for status.events: projection (default; the
+	// waitingroom.availability consumer) or tables (the rollback: catalog's and commerce's tables, with
+	// ops/grant-commerce-outbox-to-wr.sql). The queue's own variable, so its rollback never reaches catalog
+	// (final review I5); AVAILABILITY_SOURCE is still read when WR_AVAILABILITY_SOURCE is unset (older configs).
 	AvailabilitySource string
 	// KafkaBrokers is KAFKA_BROKERS (default 127.0.0.1:19092): the controller's consumers.
 	KafkaBrokers []string
@@ -214,12 +216,16 @@ func Load(rawEnv map[string]string) (Config, error) {
 			c.OrderEventsLookback = d
 		}
 	}
-	switch c.AvailabilitySource = strings.TrimSpace(env["AVAILABILITY_SOURCE"]); c.AvailabilitySource {
+	c.AvailabilitySource = strings.TrimSpace(env["WR_AVAILABILITY_SOURCE"])
+	if c.AvailabilitySource == "" {
+		c.AvailabilitySource = strings.TrimSpace(env["AVAILABILITY_SOURCE"])
+	}
+	switch c.AvailabilitySource {
 	case "":
 		c.AvailabilitySource = "projection"
 	case "projection", "tables":
 	default:
-		problems = append(problems, `AVAILABILITY_SOURCE must be "projection" or "tables"`)
+		problems = append(problems, `WR_AVAILABILITY_SOURCE must be "projection" or "tables"`)
 	}
 	if b, err := kafkax.ParseBrokers(env["KAFKA_BROKERS"]); err != nil {
 		problems = append(problems, "KAFKA_BROKERS: "+err.Error())

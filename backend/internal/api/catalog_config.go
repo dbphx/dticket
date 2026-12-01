@@ -41,8 +41,10 @@ type CatalogConfig struct {
 	// connection per command in flight, held across commerce's call and catalog's transaction, never a
 	// request's connection).
 	PGMaxConns, WorkerPGMaxConns, SaleLockPGMaxConns int
-	// AvailabilitySource is AVAILABILITY_SOURCE: projection (default) or tables (the Task 11 rollback; it
-	// reads commerce's counters across the schemas, so only with an owner DSN since the tables moved).
+	// AvailabilitySource is AVAILABILITY_SOURCE: projection, the only value accepted. tables (the Task 11
+	// rollback: commerce's counters read across the schemas) is refused since Task 12: svc_catalog cannot read
+	// commerce's tables (42501), so it would break /v1/events on the next restart (final review I5). The
+	// waiting room's rollback has its own variable, WR_AVAILABILITY_SOURCE.
 	AvailabilitySource string
 	StaffAuthMode      string // STAFF_AUTH_MODE, as LoadConfig
 	// Media: the S3 / CDN settings of LoadConfig (MediaEnabled false: the upload routes answer 503).
@@ -145,9 +147,13 @@ func LoadCatalogConfig(env map[string]string) (CatalogConfig, error) {
 	switch c.AvailabilitySource = get("AVAILABILITY_SOURCE"); c.AvailabilitySource {
 	case "":
 		c.AvailabilitySource = "projection"
-	case "projection", "tables":
+	case "projection":
+	case "tables":
+		return c, errors.New("AVAILABILITY_SOURCE=tables: catalog reads commerce's counters only through availability_proj since " +
+			"plan services-split Task 12 (svc_catalog cannot read commerce's tables); the waiting room's rollback is " +
+			"WR_AVAILABILITY_SOURCE=tables (docs/system/operations.md)")
 	default:
-		return c, fmt.Errorf("AVAILABILITY_SOURCE: %q is not projection or tables", c.AvailabilitySource)
+		return c, fmt.Errorf("AVAILABILITY_SOURCE: %q is not projection", c.AvailabilitySource)
 	}
 	switch c.StaffAuthMode = get("STAFF_AUTH_MODE"); c.StaffAuthMode {
 	case "", "real":

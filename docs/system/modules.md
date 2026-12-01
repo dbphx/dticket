@@ -128,7 +128,7 @@ Spec: `06-waiting-room.md`.
   - `GET /v1/events`.
   - `GET /v1/events/{slug}`: slug cũ trả `301` với `Location` và body `{code:"EVENT_MOVED", slug}`.
   - `GET /v1/shows/{id}/seats` **thuộc commerce** từ GO-API-88 (`commerce/commercehttp`, đọc `commerce.show_seat` / `show_section` và view box).
-- **Số vé còn lại:** `AVAILABILITY_SOURCE=projection` (mặc định) đọc `catalog.availability_proj` (consumer `catalog.availability`, trễ ≤ ~1 s); `tables` (rollback) cộng bộ đếm của commerce.
+- **Số vé còn lại:** `AVAILABILITY_SOURCE=projection` (giá trị duy nhất từ Task 12) đọc `catalog.availability_proj` (consumer `catalog.availability`, trễ ≤ ~1 s); `tables` bị từ chối khi khởi động (`svc_catalog` không đọc được bộ đếm của commerce).
 - **`LockForSale(ctx, tx, showID) (SaleState, error)`** (package `catalog`, chạy trong commerce): khoá dòng bán rồi dòng suất `FOR SHARE` qua `SaleSource` (`projection`: `commerce.sale_event` → `sale_show`; `catalog`: bảng catalog, rollback trước Task 12). Là bước đầu của mọi tx giữ chỗ, thanh toán, huỷ, hết hạn. `SaleState.Closed()` cho biết suất hoặc sự kiện đã huỷ; `SaleState.Stopped` cho biết đã ngừng bán (lệnh `SaleStateService`). Stopped làm `LockForSale` trả `ErrSalesClosed` (đơn mới bị `409 SALES_CLOSED {reason:"STOPPED"}`), nhưng `Closed()` vẫn false nên thanh toán, huỷ và hoàn tiền của đơn có sẵn không bị chặn. Dòng giữ chỗ (version 0 / trạng thái NULL) coi là không bán.
 - **Bảng (schema `catalog`):** `category`, `venue`, `venue_section`, `seat`, `event`, `event_slug_history`, `show`, `ticket_type` (định nghĩa), `media_asset`, `availability_proj`, cùng `outbox`, `inbox`, `job`, `periodic_lease`, `audit_log`.
 
@@ -152,7 +152,7 @@ Spec: `06-waiting-room.md`.
 - **Phòng chờ, khi trang mua vé đủ người:** redeem trả `WR_BUSY` kèm `details.reason`.
   - `CHECKOUT_FULL` (kèm `maxActive`, thử lại sau ít nhất 2 giây): trang chờ hiện "Sắp tới lượt bạn: trang mua vé đang đủ N người" thay vì "Đến lượt bạn".
   - `RATE`: van giới hạn số người vào mỗi giây.
-- **Danh sách sự kiện ở phòng chờ** (`status.events`) đọc projection `waitingroom.event_availability` (từ GO-API-90; rollback `AVAILABILITY_SOURCE=tables` đọc bảng catalog + commerce qua `PgEventAvailability`): các sự kiện đang bán hoặc vừa hết vé, gắn nhãn AVAILABLE / LOW (còn ≤ 10%) / SOLD_OUT. File `tools/dev/events.json` chỉ còn dùng trong test.
+- **Danh sách sự kiện ở phòng chờ** (`status.events`) đọc projection `waitingroom.event_availability` (từ GO-API-90; rollback `WR_AVAILABILITY_SOURCE=tables` đọc bảng catalog + commerce qua `PgEventAvailability`): các sự kiện đang bán hoặc vừa hết vé, gắn nhãn AVAILABLE / LOW (còn ≤ 10%) / SOLD_OUT. File `tools/dev/events.json` chỉ còn dùng trong test.
 - **Trang quản lý theo sự kiện** (backoffice `#/events/{id}?tab=…`): gồm 8 tab Tổng quan, Thông tin, Thời gian & suất diễn, Loại vé & giá, Sơ đồ ghế, Phòng chờ, Giới hạn mua, Chống bot.
   - Tab Phòng chờ gọi `/admin/v1/waiting-room/*` của queue-http, qua proxy trên :8081.
   - Phiên phòng chờ có `eventId` (migration 00011). Từ 2026-11-28 mỗi sự kiện có hàng riêng (`queue_id = eventId`), chạy song song với `main`.

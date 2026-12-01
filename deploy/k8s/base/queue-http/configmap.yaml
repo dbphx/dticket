@@ -14,7 +14,7 @@ data:
   IDENTITY_GRPC: "identity:9021"
   TRUST_PROXY_HOPS: "1"
   WR_ORDER_EVENTS: "kafka"
-  AVAILABILITY_SOURCE: "projection"
+  WR_AVAILABILITY_SOURCE: "projection"
   GRPC_TLS_CERT: "/etc/dticket/grpc-tls/tls.crt"
   GRPC_TLS_KEY: "/etc/dticket/grpc-tls/tls.key"
   GRPC_TLS_CA: "/etc/dticket/grpc-tls/ca.crt"

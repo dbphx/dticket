@@ -200,13 +200,13 @@ services:
       # (status.events), plus (Task 14) waitingroom.event-state (catalog's events: the gate switch's view, and the end
       # of a cancelled / ended event's gate) and the relay of waitingroom.outbox (the session states and revocations
       # commerce's guard projects). No depends_on on kafka: the controller ticks without it and its consumers wait.
-      # Rollback: WR_ORDER_EVENTS=outbox and/or AVAILABILITY_SOURCE=tables in the shell (the same AVAILABILITY_SOURCE as
-      # catalog's below: one variable, both services), + ops/grant-commerce-outbox-to-wr.sql (the queue runs as
-      # svc_waitingroom; the script also recreates the outbox poll's cursor table)
+      # Rollback: WR_ORDER_EVENTS=outbox and/or WR_AVAILABILITY_SOURCE=tables in the shell (the queue's own variable:
+      # catalog never gets it, its AVAILABILITY_SOURCE is fixed below), + ops/grant-commerce-outbox-to-wr.sql (the
+      # queue runs as svc_waitingroom; the script also recreates the outbox poll's cursor table)
       KAFKA_BROKERS: kafka:9092
       WR_ORDER_EVENTS: ${WR_ORDER_EVENTS:-kafka}
       WR_ORDER_EVENTS_LOOKBACK: ${WR_ORDER_EVENTS_LOOKBACK:-30m}
-      AVAILABILITY_SOURCE: ${AVAILABILITY_SOURCE:-projection}
+      WR_AVAILABILITY_SOURCE: ${WR_AVAILABILITY_SOURCE:-projection}
     volumes: ["keys:/keys:ro"]
     healthcheck:
       test: ["CMD", "/app", "-healthcheck"]
@@ -307,7 +307,8 @@ services:
       # stop / resume / cancel, the snapshot push, capacity / seats / stock: commerce's gRPC as caller catalog (no
       # depends_on: commerce down → those admin commands answer 503, the rest of the backoffice works)
       COMMERCE_GRPC_ADDR: commerce:9023
-      AVAILABILITY_SOURCE: ${AVAILABILITY_SOURCE:-projection} # catalog.availability_proj (commerce's snapshots via Kafka)
+      # catalog.availability_proj (commerce's snapshots via Kafka); the only value catalog accepts since Task 12
+      AVAILABILITY_SOURCE: projection
       # media (01 §1.6): catalog talks to s3:8333; the browser PUTs to localhost:9000; covers on the fake CDN
       S3_ENDPOINT: s3:8333
       S3_PUBLIC_ENDPOINT: http://localhost:9000

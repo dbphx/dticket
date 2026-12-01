@@ -1,4 +1,4 @@
--- Rollback grant for WR_ORDER_EVENTS=outbox and the queue's AVAILABILITY_SOURCE=tables (plan services-split,
+-- Rollback grant for WR_ORDER_EVENTS=outbox and the queue's WR_AVAILABILITY_SOURCE=tables (plan services-split,
 -- "Risks and rollback", Task 13): the waiting room reads commerce's tables again instead of its projections —
 -- the order.paid poll on commerce.outbox (adapters.PgOutboxSource, #25), the carried buyers' join of
 -- commerce.hold and commerce.orders (wr/pg CarriedOrders, #26) and status.events from commerce's counters

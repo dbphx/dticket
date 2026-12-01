@@ -234,7 +234,8 @@ func TestInternalAddr(t *testing.T) {
 	require.ErrorContains(t, err, "must not use the public PORT")
 }
 
-// WR_ORDER_EVENTS (kafka | outbox, default kafka), AVAILABILITY_SOURCE (projection | tables, default projection)
+// WR_ORDER_EVENTS (kafka | outbox, default kafka), WR_AVAILABILITY_SOURCE (projection | tables, default projection;
+// AVAILABILITY_SOURCE when unset)
 // and KAFKA_BROKERS (default the compose host listener) of the controller (plan services-split Task 13).
 func TestControllerOrderEventsAndAvailability(t *testing.T) {
 	c, err := Load(ctl(t))
@@ -244,16 +245,24 @@ func TestControllerOrderEventsAndAvailability(t *testing.T) {
 	require.Equal(t, []string{"127.0.0.1:19092"}, c.KafkaBrokers)
 	require.Equal(t, 30*time.Minute, c.OrderEventsLookback)
 
-	c, err = Load(merge(ctl(t), map[string]string{"WR_ORDER_EVENTS": "outbox", "AVAILABILITY_SOURCE": "tables",
+	c, err = Load(merge(ctl(t), map[string]string{"WR_ORDER_EVENTS": "outbox", "WR_AVAILABILITY_SOURCE": "tables",
 		"KAFKA_BROKERS": "kafka:9092, k2:9092", "WR_ORDER_EVENTS_LOOKBACK": "2h"}))
 	require.NoError(t, err)
 	require.Equal(t, 2*time.Hour, c.OrderEventsLookback)
 	require.Equal(t, []string{"outbox", "tables"}, []string{c.OrderEvents, c.AvailabilitySource})
 	require.Equal(t, []string{"kafka:9092", "k2:9092"}, c.KafkaBrokers)
 
-	_, err = Load(merge(ctl(t), map[string]string{"WR_ORDER_EVENTS": "poll", "AVAILABILITY_SOURCE": "file", "KAFKA_BROKERS": "nohost"}))
+	// the older shared name still works when the queue's own is unset; the queue's own wins
+	c, err = Load(merge(ctl(t), map[string]string{"AVAILABILITY_SOURCE": "tables"}))
+	require.NoError(t, err)
+	require.Equal(t, "tables", c.AvailabilitySource)
+	c, err = Load(merge(ctl(t), map[string]string{"AVAILABILITY_SOURCE": "tables", "WR_AVAILABILITY_SOURCE": "projection"}))
+	require.NoError(t, err)
+	require.Equal(t, "projection", c.AvailabilitySource)
+
+	_, err = Load(merge(ctl(t), map[string]string{"WR_ORDER_EVENTS": "poll", "WR_AVAILABILITY_SOURCE": "file", "KAFKA_BROKERS": "nohost"}))
 	require.ErrorContains(t, err, "WR_ORDER_EVENTS")
-	require.ErrorContains(t, err, "AVAILABILITY_SOURCE")
+	require.ErrorContains(t, err, "WR_AVAILABILITY_SOURCE")
 	require.ErrorContains(t, err, "KAFKA_BROKERS")
 	for _, bad := range []string{"soon", "5m"} {
 		_, err = Load(merge(ctl(t), map[string]string{"WR_ORDER_EVENTS_LOOKBACK": bad}))

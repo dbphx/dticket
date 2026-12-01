@@ -11,7 +11,7 @@ Cảnh báo: `dticket_kafka_consumer_blocked{group} == 1` (P1), `dticket_project
 | `commerce.wr_queue`, `commerce.wr_revocation` | `commerce.wr-projection` (chặn) | `dticket.waitingroom.session-state.v1` (compact), `dticket.waitingroom.revocation.v1` (7 ngày) | guard: cổng vừa bật / vừa tắt, fallback khi Redis chết | guard đọc cfg Redis + dấu `armed` (fail closed); `GUARD_QUEUE_SOURCE=wrpg` + `backend/migrations/ops/grant-wr-to-commerce.sql` |
 | `waitingroom.event_state` | `waitingroom.event-state` (chặn) | `dticket.catalog.event-state.v1` | bật / tắt cổng trả `503 EVENT_STATE_PENDING` hoặc `409 EVENT_NOT_SELLABLE`; huỷ sự kiện không tự tắt cổng | tắt cổng tay |
 | `waitingroom.carried_order` | `waitingroom.orders` (DLQ) | `dticket.commerce.order.v1` (7 ngày) | đếm `maxActive` thiếu người đang checkout | `WR_ORDER_EVENTS=outbox` + `backend/migrations/ops/grant-commerce-outbox-to-wr.sql` |
-| `waitingroom.event_availability` | `waitingroom.availability` (DLQ) | `dticket.commerce.availability.v1` (compact) + event-state | nhãn AVAILABLE / LOW / SOLD_OUT | `AVAILABILITY_SOURCE=tables` (queue) + cùng grant |
+| `waitingroom.event_availability` | `waitingroom.availability` (DLQ) | `dticket.commerce.availability.v1` (compact) + event-state | nhãn AVAILABLE / LOW / SOLD_OUT | `WR_AVAILABILITY_SOURCE=tables` (queue) + cùng grant |
 | `catalog.availability_proj` | `catalog.availability` (DLQ) | `dticket.commerce.availability.v1` | số vé còn lại trên trang sự kiện | không có cho `svc_catalog` (xem [operations.md](../../docs/system/operations.md#khoảng-trống-đã-biết)) |
 | `ticketing.order_snapshot`, `ticketing.order_state` | `ticketing` (DLQ) | `dticket.commerce.order.v1` | vé | [dlq-replay.md](dlq-replay.md) |
 
