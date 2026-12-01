@@ -74,18 +74,6 @@ var CatalogRoutes = map[string]string{
 	"catalog.event.state":        TopicEventState,
 }
 
-// CommerceCatalogRoutes routes every type the legacy public.outbox ever held (the monolith's commerce and
-// catalog, and identity.customer.state from before Task 8): a relay of public.outbox drains old rows with it.
-var CommerceCatalogRoutes = func() map[string]string {
-	m := map[string]string{"identity.customer.state": TopicCustomer}
-	for _, r := range []map[string]string{CommerceRoutes, CatalogRoutes} {
-		for k, v := range r {
-			m[k] = v
-		}
-	}
-	return m
-}()
-
 // Schemas maps an event type to the proto message of its payload (the dt-schema header).
 var Schemas = func() map[string]string {
 	name := func(m proto.Message) string { return string(m.ProtoReflect().Descriptor().FullName()) }

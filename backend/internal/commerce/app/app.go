@@ -351,8 +351,7 @@ func Run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	orderWorker.Register(runner)
 	// ticketing (plan services-split Task 5): TICKETING_MODE=service (default) leaves it to cmd/ticketing
 	// (order.paid on Kafka); inprocess (the rollback) queues tickets.issue in the ticketing schema with PAID
-	// and runs ticketing below. (The hand-over of an older api's legacy tickets.issue jobs, a cross-schema bridge,
-	// is gone with the move to svc_commerce: payments.AdoptLegacyTicketJobs, an owner-role tool, stays for Task 17.)
+	// and runs ticketing below.
 	ticketsInProcess := cfg.TicketingMode == "inprocess"
 	payWorker.TicketsInProcess = ticketsInProcess
 	idemStore := idempotency.NewStore(wpool)

@@ -183,7 +183,7 @@ func TestOutboxAddAfterLock(t *testing.T) {
 					if _, ok := unlocked[site]; ok {
 						return true
 					}
-					if topic, routed := outboxrelay.CommerceCatalogRoutes[typ]; routed && topic == "" {
+					if dropped(typ) {
 						return true // dropped by the relay, never published: no order to keep
 					}
 					aggregate := ""
@@ -340,4 +340,15 @@ func calleeName(c *ast.CallExpr) string {
 		return f.Sel.Name
 	}
 	return ""
+}
+
+// dropped reports whether the relay of the type's schema drops it (routed to ""): never published, so no
+// per-key order to keep.
+func dropped(typ string) bool {
+	for _, r := range []map[string]string{outboxrelay.CommerceRoutes, outboxrelay.CatalogRoutes} {
+		if topic, routed := r[typ]; routed && topic == "" {
+			return true
+		}
+	}
+	return false
 }

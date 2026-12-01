@@ -61,7 +61,7 @@ func (e env) relay(t *testing.T, holder string, setup func(*outboxrelay.Relay)) 
 	t.Helper()
 	p, err := kafkax.NewProducer(kafkax.ProducerConfig{Brokers: []string{e.brokers}, ClientID: holder})
 	require.NoError(t, err)
-	r := outboxrelay.New(outboxrelay.Options{Pool: e.pool, Producer: p, Routes: outboxrelay.CommerceCatalogRoutes,
+	r := outboxrelay.New(outboxrelay.Options{Pool: e.pool, Producer: p, Routes: outboxrelay.CommerceRoutes,
 		Schema: "public", Holder: holder})
 	if setup != nil {
 		setup(r)
