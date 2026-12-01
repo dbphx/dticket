@@ -171,7 +171,7 @@ func (e *env) mail(t *testing.T, orderID string) {
 	for _, v := range vals {
 		var ev eventsv1.TicketsIssued
 		require.NoError(t, protojson.Unmarshal([]byte(v), &ev))
-		require.NoError(t, pgx.BeginFunc(bg, e.pool, func(tx pgx.Tx) error { return mail.ApplyIssued(bg, tx, &ev, time.Now(), e.log) }))
+		require.NoError(t, pgx.BeginFunc(bg, e.pool, func(tx pgx.Tx) error { return mail.ApplyIssued(bg, tx, &ev, time.Now(), e.log, "") }))
 	}
 }
 
@@ -306,7 +306,7 @@ func TestIssue(t *testing.T) {
 		ts := tickets.NewService(e.tpool, e.log)
 		ts.Signer = testkit.TicketSigner(t)
 		ts.OnIssued = func(ctx context.Context, tx pgx.Tx, ev *eventsv1.TicketsIssued) error {
-			return mail.ApplyIssued(ctx, tx, ev, time.Now(), e.log)
+			return mail.ApplyIssued(ctx, tx, ev, time.Now(), e.log, "")
 		}
 		ts.Register(tr)
 		mr := jobs.NewRunner(e.npool, e.log)

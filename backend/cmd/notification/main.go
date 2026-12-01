@@ -60,6 +60,7 @@ type config struct {
 	tls          grpcx.TLSFiles
 	staffMock    bool
 	smtp         mail.SMTPConfig
+	webBaseURL   string
 	maxConns     int
 	logLevel     string
 }
@@ -120,6 +121,9 @@ func loadConfig(env map[string]string) (config, error) {
 		c.staffMock = true
 	default:
 		return c, fmt.Errorf("STAFF_AUTH_MODE: unknown %q (mock | real)", m)
+	}
+	if c.webBaseURL, err = mail.ParseWebBaseURL(env["WEB_BASE_URL"], dev); err != nil {
+		return c, err
 	}
 	c.smtp = mail.SMTPConfig{Host: env["SMTP_HOST"], User: env["SMTP_USER"], Password: env["SMTP_PASSWORD"], From: env["SMTP_FROM"], Port: 587}
 	if v := strings.TrimSpace(env["SMTP_PORT"]); v != "" {
@@ -237,7 +241,8 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 	bctx, stopBackground := context.WithCancel(context.WithoutCancel(ctx))
 	bgDone := make(chan struct{})
 	go func() {
-		_ = notification.Run(bctx, notification.RunOptions{Pool: pool, Brokers: cfg.brokers, Sender: sender, Log: log})
+		_ = notification.Run(bctx, notification.RunOptions{Pool: pool, Brokers: cfg.brokers, Sender: sender, Log: log,
+			WebBaseURL: cfg.webBaseURL})
 		close(bgDone)
 	}()
 	defer func() { stopBackground(); <-bgDone }()

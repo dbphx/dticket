@@ -394,6 +394,7 @@ services:
       SMTP_USER: ${SMTP_USER:-}
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
       SMTP_FROM: ${SMTP_FROM:-DTicket <no-reply@dticket.local>}
+      WEB_BASE_URL: http://localhost:8080 # the mail's "Xem vé và mã QR" link → {WEB_BASE_URL}/tickets (the buyer edge)
     healthcheck:
       test: ["CMD", "/app", "-healthcheck"]
       interval: 2s

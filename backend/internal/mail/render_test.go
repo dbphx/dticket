@@ -74,3 +74,49 @@ func TestRenderFlattensLineBreaks(t *testing.T) {
 	require.NotContains(t, text, "\x1b")
 	require.Equal(t, "a b c", OneLine(" a\r\n\tb \u0007c "))
 }
+
+// The e-mail links to "Vé của tôi" ({WEB_BASE_URL}/tickets, the QR lives there); the codes stay.
+func TestRenderTicketsLink(t *testing.T) {
+	m := sample()
+	m.WebBaseURL = "https://dticket.example.vn/"
+	_, html, text, err := Render(m)
+	require.NoError(t, err)
+	require.Contains(t, html, `href="https://dticket.example.vn/tickets"`)
+	require.Contains(t, html, "Xem vé và mã QR")
+	require.Contains(t, text, "Xem vé và mã QR: https://dticket.example.vn/tickets\n")
+	for _, code := range []string{"7K3M9QX2TB", "0123456789", "ABCDEFGHJK"} {
+		require.Contains(t, html, code)
+		require.Contains(t, text, code)
+	}
+	// no base URL: no link (never a relative one)
+	_, html, text, err = Render(sample())
+	require.NoError(t, err)
+	require.NotContains(t, html, "/tickets")
+	require.NotContains(t, text, "/tickets")
+}
+
+func TestParseWebBaseURL(t *testing.T) {
+	for _, c := range []struct {
+		raw  string
+		dev  bool
+		want string
+		bad  bool
+	}{
+		{raw: "", dev: true, want: "http://localhost:8080"},
+		{raw: "http://localhost:8080/", dev: true, want: "http://localhost:8080"},
+		{raw: "https://dticket.vn", want: "https://dticket.vn"},
+		{raw: "", bad: true},
+		{raw: "http://dticket.vn", bad: true},
+		{raw: "https://dticket.vn/x", bad: true},
+		{raw: "ftp://dticket.vn", dev: true, bad: true},
+		{raw: "https://dticket.vn?x=1", bad: true},
+	} {
+		got, err := ParseWebBaseURL(c.raw, c.dev)
+		if c.bad {
+			require.Error(t, err, c.raw)
+			continue
+		}
+		require.NoError(t, err, c.raw)
+		require.Equal(t, c.want, got)
+	}
+}

@@ -396,3 +396,37 @@ select[aria-invalid="true"] { border-color: var(--danger); }
 .account-page .account-section { display: flex; flex-direction: column; gap: 14px; margin-top: 26px; padding-top: 22px; border-top: 1px solid var(--line); }
 .account-page #setup { margin-top: 18px; }
 .account-page #back-row { margin-top: 22px; }
+
+/* "Vé của tôi" (tickets-page.ts): one section per show; each ticket with its QR, always black on white (scanners
+   need the contrast in dark mode too); "Phóng to QR" covers the screen with a white QR */
+.tickets-page #hint { margin: 0 0 14px; }
+.tickets-page .offline-banner { margin: 0 0 14px; padding: 8px 12px; border-radius: 10px; background: color-mix(in srgb, var(--warn) 14%, var(--card)); color: var(--fg); font-weight: 600; }
+.tickets-page .show { padding: 18px 0; border-top: 1px solid var(--line); }
+.tickets-page .show:first-child { border-top: 0; padding-top: 4px; }
+.tickets-page .show h2 { margin: 0 0 4px; font-size: 1.15rem; }
+.tickets-page .show p { margin: 2px 0; }
+.tickets-page .when { font-weight: 600; }
+.tickets-page .where, .tickets-page .show-name { color: var(--muted); }
+.my-tickets { list-style: none; margin: 12px 0 0; padding: 0; display: flex; flex-direction: column; gap: 14px; }
+.my-ticket { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px 16px; align-items: center; padding: 14px; border: 1px solid var(--line); border-radius: 14px; }
+.my-ticket .ticket-info p { margin: 2px 0; }
+.my-ticket .type { font-weight: 700; }
+.my-ticket .lbl { color: var(--muted); font-size: .85rem; }
+.my-ticket .status { font-weight: 600; color: var(--accent); }
+.my-ticket .status.void { color: var(--danger); }
+.my-ticket[data-status="VOID"] { opacity: .75; }
+.my-ticket .qr-box { grid-row: span 2; width: min(46vw, 180px); background: #ffffff; border-radius: 8px; line-height: 0; }
+.my-ticket svg.qr { width: 100%; height: auto; display: block; }
+.my-ticket .zoom { justify-self: start; }
+@media (max-width: 420px) {
+  .my-ticket { grid-template-columns: 1fr; }
+  .my-ticket .qr-box { grid-row: auto; width: 100%; max-width: 280px; justify-self: center; }
+}
+.qr-full { position: fixed; inset: 0; z-index: 100; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px;
+  padding: 16px; background: #ffffff; color: #000000; overflow: auto; }
+.qr-full[hidden] { display: none; }
+.qr-full svg.qr { width: min(92vw, 78vh); height: auto; }
+.qr-full .code { font-family: var(--mono); font-size: 1.4rem; font-weight: 700; letter-spacing: .08em; margin: 0; }
+.qr-full .full-meta { margin: 0; color: #333333; }
+.qr-full .close { position: absolute; top: 12px; right: 12px; background: #f0f0f0; color: #000000; }
+body.qr-open { overflow: hidden; }

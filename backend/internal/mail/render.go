@@ -5,7 +5,10 @@ package mail
 import (
 	"bytes"
 	"embed"
+	"errors"
+	"fmt"
 	htmltemplate "html/template"
+	"net/url"
 	"strconv"
 	"strings"
 	texttemplate "text/template"
@@ -43,11 +46,39 @@ type TicketMail struct {
 	OrderID       string
 	Total         int64 // VND
 	Tickets       []TicketLine
+	// WebBaseURL is the buyer web's origin (WEB_BASE_URL, ParseWebBaseURL): the mail links to
+	// {WebBaseURL}/tickets ("Vé của tôi", the QR codes). Empty: no link.
+	WebBaseURL string
 }
 
 type view struct {
 	TicketMail
 	When, Total string
+	TicketsURL  string
+}
+
+// DevWebBaseURL is WEB_BASE_URL's default with APP_ENV=development|test (the buyer edge of the local stack).
+const DevWebBaseURL = "http://localhost:8080"
+
+// ParseWebBaseURL checks WEB_BASE_URL: an http(s) origin (no path, query or fragment; a trailing "/" is
+// dropped), https outside development / test, required there; dev defaults to DevWebBaseURL.
+func ParseWebBaseURL(raw string, dev bool) (string, error) {
+	base := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if base == "" {
+		if dev {
+			return DevWebBaseURL, nil
+		}
+		return "", errors.New("WEB_BASE_URL is required outside development / test (the ticket e-mail links to {WEB_BASE_URL}/tickets)")
+	}
+	u, err := url.Parse(base)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Path != "" || u.RawQuery != "" ||
+		u.Fragment != "" || u.User != nil || strings.ContainsAny(base, "?#") {
+		return "", fmt.Errorf("WEB_BASE_URL: %q is not an http(s) origin", base)
+	}
+	if u.Scheme != "https" && !dev {
+		return "", errors.New("WEB_BASE_URL must be https outside development / test")
+	}
+	return base, nil
 }
 
 // Subject is the e-mail subject: "Vé của bạn — {event title}", on one line (OneLine): a title may hold a line
@@ -77,6 +108,9 @@ func oneLine(m TicketMail) TicketMail {
 func Render(m TicketMail) (subject, html, text string, err error) {
 	m = oneLine(m)
 	v := view{TicketMail: m, When: FormatWhen(m.StartsAt), Total: FormatVND(m.Total)}
+	if b := strings.TrimRight(OneLine(m.WebBaseURL), "/"); b != "" {
+		v.TicketsURL = b + "/tickets"
+	}
 	var hb, tb bytes.Buffer
 	if err := htmlTmpl.Execute(&hb, v); err != nil {
 		return "", "", "", err

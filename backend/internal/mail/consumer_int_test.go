@@ -52,6 +52,7 @@ func TestTicketsIssuedCreatesOneEmail(t *testing.T) {
 		return n
 	}
 	c := mail.NewConsumer(pool, nil)
+	c.WebBaseURL = "http://localhost:8080"
 
 	o := order()
 	v := issued(o, "  Buyer@Example.com ")
@@ -68,6 +69,8 @@ func TestTicketsIssuedCreatesOneEmail(t *testing.T) {
 	require.Equal(t, []string{"ABCDE12345", "FGHJK67890"}, codes, "sorted")
 	require.Equal(t, "Buyer@Example.com", to)
 	require.Equal(t, "Vé của bạn — Đêm nhạc Trịnh", subject)
+	require.Contains(t, html, `href="http://localhost:8080/tickets"`, "the link to Vé của tôi (WEB_BASE_URL)")
+	require.Contains(t, text, "Xem vé và mã QR: http://localhost:8080/tickets")
 	for _, want := range []string{"Đêm nhạc Trịnh", "20:00, 28/12/2026", "Nhà hát Lớn", "TP. Hồ Chí Minh", "Ghế A-1", "Khu VIP-A",
 		"750.000 ₫", "DT26110042", "ABCDE12345", "FGHJK67890"} {
 		require.Contains(t, html, want)

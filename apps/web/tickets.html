@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f1513">
+  <meta name="robots" content="noindex">
+  <title>Vé của tôi — DTicket</title>
+  <link rel="stylesheet" href="/src/style.css">
+</head>
+<body data-state="LOADING">
+<div class="wrap">
+  <header class="top"><a class="logo" href="/events">D<b>Ticket</b></a><nav class="nav" id="nav" aria-label="DTicket"></nav></header>
+  <main class="card tickets-page" aria-labelledby="title">
+    <h1 id="title">Vé của tôi</h1>
+    <p class="note" id="hint">Tăng độ sáng màn hình khi quét vé</p>
+    <p class="offline-banner" id="offline" role="status" hidden></p>
+    <div class="tabs" role="tablist" id="tabs" aria-label="Suất diễn">
+      <button type="button" role="tab" id="tab-upcoming" data-tab="upcoming" aria-controls="panel-upcoming" aria-selected="true">Sắp tới</button>
+      <button type="button" role="tab" id="tab-past" data-tab="past" aria-controls="panel-past" aria-selected="false" tabindex="-1">Đã qua</button>
+    </div>
+    <p class="muted" id="checking">Đang tải…</p>
+    <p class="error" id="load-error" role="alert" hidden></p>
+    <div role="tabpanel" id="panel-upcoming" aria-labelledby="tab-upcoming"></div>
+    <div role="tabpanel" id="panel-past" aria-labelledby="tab-past" hidden></div>
+  </main>
+</div>
+<div class="qr-full" id="qr-full" role="dialog" aria-modal="true" aria-label="QR" hidden></div>
+<script type="module" src="/src/tickets-page.ts"></script>
+</body>
+</html>

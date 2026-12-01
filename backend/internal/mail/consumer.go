@@ -39,6 +39,8 @@ type Consumer struct {
 	pool *pgxpool.Pool
 	log  *slog.Logger
 	now  func() time.Time
+	// WebBaseURL is the buyer web's origin, for the mail's {WebBaseURL}/tickets link (TicketMail.WebBaseURL).
+	WebBaseURL string
 }
 
 // NewConsumer builds the handler on pool (search_path notification: its inbox).
@@ -69,15 +71,16 @@ func (c *Consumer) Handle(ctx context.Context, r kafkax.Record) error {
 		if err != nil || !fresh {
 			return err
 		}
-		return ApplyIssued(ctx, tx, &ev, c.now(), c.log)
+		return ApplyIssued(ctx, tx, &ev, c.now(), c.log, c.WebBaseURL)
 	})
 }
 
 // ApplyIssued queues the ticket e-mail of ev in tx: rendered from the event alone (no read of orders,
 // catalog or ticketing), inserted once per order with its email.send job, its event and its ticket codes
 // (sorted; the backoffice lists and filters by them). No buyer e-mail: nothing (tickets
-// only). Idempotent: a second call for the order finds the message and adds nothing.
-func ApplyIssued(ctx context.Context, tx pgx.Tx, ev *eventsv1.TicketsIssued, now time.Time, log *slog.Logger) error {
+// only). Idempotent: a second call for the order finds the message and adds nothing. webBase is the buyer
+// web's origin (WEB_BASE_URL): the mail links to {webBase}/tickets.
+func ApplyIssued(ctx context.Context, tx pgx.Tx, ev *eventsv1.TicketsIssued, now time.Time, log *slog.Logger, webBase string) error {
 	if ev.GetBuyerEmail() == "" {
 		return nil
 	}
@@ -90,7 +93,8 @@ func ApplyIssued(ctx context.Context, tx pgx.Tx, ev *eventsv1.TicketsIssued, now
 		return nil
 	}
 	m := TicketMail{EventTitle: ev.GetEventTitle(), ShowName: ev.GetShowName(), VenueName: ev.GetVenueName(),
-		VenueProvince: ev.GetVenueAddress(), OrderCode: ev.GetOrderCode(), OrderID: ev.GetOrderId(), Total: ev.GetTotal()}
+		VenueProvince: ev.GetVenueAddress(), OrderCode: ev.GetOrderCode(), OrderID: ev.GetOrderId(), Total: ev.GetTotal(),
+		WebBaseURL: webBase}
 	if ev.GetShowStartsAt() != nil {
 		m.StartsAt = ev.GetShowStartsAt().AsTime()
 	}

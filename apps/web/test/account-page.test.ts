@@ -198,5 +198,9 @@ describe('nav on other pages: "Hoàn tất tài khoản" for an incomplete accou
     expect(a.textContent).toBe('Hoàn tất tài khoản');
     expect(a.getAttribute('href')).toBe('/account?setup=1&next=%2Fcheckout%2Fdem-nhac');
     expect(q('#account-link').getAttribute('href')).toBe('/account');
+    // signed in: "Vé của tôi" on every page
+    expect(q('#tickets-link').getAttribute('href')).toBe('/tickets');
+    expect(q('#tickets-link').textContent).toBe('Vé của tôi');
+    expect(q('#tickets-link').hasAttribute('aria-current')).toBe(false);
   });
 });

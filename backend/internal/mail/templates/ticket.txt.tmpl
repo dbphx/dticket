@@ -9,6 +9,8 @@ Vé:
 {{end}}
 Mã đơn hàng: {{.OrderCode}} ({{.OrderID}})
 Tổng tiền: {{.Total}}
-
+{{if .TicketsURL}}
+Xem vé và mã QR: {{.TicketsURL}}
+{{end}}
 Xuất trình mã vé tại cổng soát vé.
 Show the ticket code at the gate.

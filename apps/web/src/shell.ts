@@ -3,8 +3,8 @@ import { clearBuyerState } from './admission.js';
 import { Api } from './api.js';
 import { pickStrings, type Strings } from './i18n.js';
 import { chosenLang, langSwitch } from './lang.js';
-import { loginUrl, signupUrl } from './nav.js';
-import { tabStorage } from './storage.js';
+import { loginUrl, signupUrl, TICKETS_URL } from './nav.js';
+import { localStore, sdel, tabStorage } from './storage.js';
 import { accountChip, type Me } from './account.js';
 import { setupUrl } from './setup.js';
 
@@ -28,7 +28,10 @@ export function el<K extends keyof HTMLElementTagNameMap>(tag: K, props: Partial
   return e;
 }
 
-export type Page = 'login' | 'events' | 'event' | 'checkout' | 'payment-result' | 'account';
+export type Page = 'login' | 'events' | 'event' | 'checkout' | 'payment-result' | 'account' | 'tickets';
+
+/** "Vé của tôi"'s offline copy in localStorage (tickets-page.ts): {data, savedAt}; dropped at sign-out. */
+export const MY_TICKETS_KEY = 'dt_my_tickets_v1';
 
 export function shell(page: Page, title: string): Shell {
   const lang = chosenLang();
@@ -57,6 +60,7 @@ export function shell(page: Page, title: string): Shell {
         out.setAttribute('disabled', '');
         await api.logout();
         clearBuyerState(storage);
+        sdel(localStore(), MY_TICKETS_KEY); // the QR codes stay with their owner, not on a shared browser
         location.assign('/events');
       });
       // "Tài khoản": the account page (profile, password)
@@ -65,7 +69,10 @@ export function shell(page: Page, title: string): Shell {
       // an account still without username / password: a quiet reminder (the setup page is never forced on a
       // buyer who is paying, setup.ts)
       const finish = el('span', { class: 'finish-slot' });
-      nav.append(finish, slot, acct, out);
+      // "Vé của tôi": the tickets with their QR (also offline, tickets-page.ts)
+      const mine = el('a', { href: TICKETS_URL, id: 'tickets-link', text: t.nav.myTickets });
+      if (page === 'tickets') mine.setAttribute('aria-current', 'page');
+      nav.append(finish, mine, slot, acct, out);
       void loadMe().then((m) => {
         if (slot.isConnected) slot.replaceChildren(accountChip(document, m, t.nav.account, t.nav.signedInAs));
         if (finish.isConnected && m?.profileComplete === false && page !== 'account') {

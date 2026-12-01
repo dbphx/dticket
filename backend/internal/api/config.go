@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	ticketmail "github.com/dticket/backend/internal/mail"
 	"github.com/dticket/backend/internal/platform/grpcx"
 	"github.com/dticket/backend/internal/platform/kafkax"
 	"github.com/dticket/backend/internal/platform/proxyaddr"
@@ -46,6 +47,9 @@ type Config struct {
 	// the e-mail routes; with TICKETING_MODE=inprocess its ticketing also queues the e-mail in the issuing
 	// transaction). "kafka" (Task 5's name for the consumer-in-the-api mode) is read as "service".
 	NotificationMode string
+	// WebBaseURL is WEB_BASE_URL (mail.ParseWebBaseURL), read with NotificationMode inprocess only: the ticket
+	// e-mail links to {WebBaseURL}/tickets.
+	WebBaseURL string
 	// GRPCAddr is API_GRPC_ADDR (default ":9023"): the commerce gRPC server (OrderQueryService ←
 	// notification), never published. Outside DevEnv it needs GRPCTLS (mTLS, the caller is the certificate
 	// SAN); in dev it is plaintext and the caller is the x-dticket-caller header.
@@ -255,6 +259,11 @@ func LoadConfig(env map[string]string) (Config, error) {
 	case "service", "inprocess":
 	default:
 		return Config{}, fmt.Errorf("NOTIFICATION_MODE: %q is not service or inprocess", c.NotificationMode)
+	}
+	if c.NotificationMode == "inprocess" {
+		if c.WebBaseURL, err = ticketmail.ParseWebBaseURL(get("WEB_BASE_URL"), platform.IsDevelopment(env)); err != nil {
+			return Config{}, err
+		}
 	}
 	c.GRPCAddr = ":9023"
 	if v := get("API_GRPC_ADDR"); v != "" {

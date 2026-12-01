@@ -5,7 +5,7 @@
 import { ApiError } from './api.js';
 import { clearAdmission, clearOrder } from './admission.js';
 import { checkoutMessage } from './checkout-codes.js';
-import { isSlug, loginUrl } from './nav.js';
+import { isSlug, loginUrl, TICKETS_URL } from './nav.js';
 import { pollOrder, type ResultOrder, type ResultState } from './result-state.js';
 import { $, shell } from './shell.js';
 
@@ -17,6 +17,7 @@ const detail = $('detail');
 const refund = $('refund');
 const payAgain = $('pay-again') as HTMLAnchorElement;
 const toEvent = $('to-event') as HTMLAnchorElement;
+const toTickets = $('to-tickets') as HTMLAnchorElement;
 document.title = `${tr.title} — DTicket`;
 $('title').textContent = tr.title;
 result.textContent = tr.checking;
@@ -24,6 +25,8 @@ $('order-lbl').textContent = t.checkout.orderLabel;
 $('status-lbl').textContent = t.checkout.statusLabel;
 payAgain.textContent = tr.payAgain;
 toEvent.textContent = tr.toEvent;
+toTickets.textContent = tr.toTickets;
+toTickets.href = TICKETS_URL;
 $('to-events').textContent = t.checkout.backToEvents;
 
 const orderId = new URLSearchParams(location.search).get('orderId');
@@ -58,6 +61,7 @@ function render(s: ResultState, o: ResultOrder): void {
   // the slug comes from the api: used in a path only when it is a slug
   const slug = isSlug(o.eventSlug) ? o.eventSlug : null;
   payAgain.hidden = s.kind !== 'failed' || !slug;
+  toTickets.hidden = s.kind !== 'paid'; // "Xem vé": Vé của tôi (the tickets appear there once issued)
   payAgain.href = slug ? `/checkout/${slug}` : '/events';
   toEvent.hidden = !slug || s.kind === 'failed';
   toEvent.href = slug ? `/events/${slug}` : '/events';

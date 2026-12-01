@@ -16,6 +16,9 @@
 </table>
 <p style="margin:16px 0 4px;font-size:14px"><strong>Mã đơn hàng:</strong> {{.OrderCode}}</p>
 <p style="margin:0 0 16px;font-size:14px"><strong>Tổng tiền:</strong> {{.Total}}</p>
+{{- if .TicketsURL}}
+<p style="margin:0 0 16px"><a href="{{.TicketsURL}}" style="display:inline-block;padding:10px 18px;background:#0f766e;color:#ffffff;text-decoration:none;border-radius:6px;font-size:15px;font-weight:bold">Xem vé và mã QR</a></p>
+{{- end}}
 <p style="margin:0 0 4px;font-size:15px"><strong>Xuất trình mã vé tại cổng soát vé.</strong></p>
 <p style="margin:0;font-size:13px;color:#666">Show the ticket code at the gate.</p>
 </td></tr>

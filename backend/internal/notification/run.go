@@ -29,6 +29,9 @@ type RunOptions struct {
 	// Sender delivers email.send (SMTP, or mail.LogSender: kept as LOGGED).
 	Sender mail.Sender
 	Log    *slog.Logger
+	// WebBaseURL is the buyer web's origin (WEB_BASE_URL, mail.ParseWebBaseURL): the ticket e-mail links to
+	// {WebBaseURL}/tickets.
+	WebBaseURL string
 	// PollInterval of the job runner (0 = the runner's default).
 	PollInterval time.Duration
 }
@@ -40,7 +43,9 @@ func Run(ctx context.Context, o RunOptions) error {
 	if o.Log == nil {
 		o.Log = slog.Default()
 	}
-	cons, err := kafkax.NewConsumer(mail.NewConsumer(o.Pool, o.Log).Config(o.Brokers))
+	mc := mail.NewConsumer(o.Pool, o.Log)
+	mc.WebBaseURL = o.WebBaseURL
+	cons, err := kafkax.NewConsumer(mc.Config(o.Brokers))
 	if err != nil {
 		return err
 	}

@@ -40,6 +40,10 @@ describe('payment result page', () => {
     expect(q('#order-status').textContent).toBe('ĐÃ THANH TOÁN'); // translated, never the raw status
     expect(sessionStorage.getItem('dt_order:dem-nhac')).toBeNull();
     expect(q('#pay-again').hidden).toBe(true);
+    // the tickets: "Xem vé" → Vé của tôi
+    expect(q('#to-tickets').hidden).toBe(false);
+    expect(q('#to-tickets').getAttribute('href')).toBe('/tickets');
+    expect(q('#to-tickets').textContent).toBe('Xem vé');
   });
   it('PAID with a buyer e-mail says where the tickets go; without one, that they are in the order', async () => {
     view = { ...base, status: 'PAID', buyerEmail: 'buyer@example.com' };
@@ -68,6 +72,7 @@ describe('payment result page', () => {
     expect(document.body.dataset.state).toBe('CANCELLED');
     expect(sessionStorage.getItem('dt_wr_admission')).toContain('adm.jwt'); // not paid: it may order again
     expect(q('#refund').hidden).toBe(true);
+    expect(q('#to-tickets').hidden).toBe(true);
   });
   it('a failed attempt while pending → "pay again" back to the checkout', async () => {
     view = { ...base, status: 'PENDING_PAYMENT', payments: [{ attemptId: 'a', method: 'MOCK', status: 'FAILED' }] };

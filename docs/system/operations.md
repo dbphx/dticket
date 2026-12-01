@@ -98,6 +98,7 @@ Phí giao dịch nằm trong bảng `payment_method_config`, không lấy từ e
 | `SMTP_PORT` | 587 | 1–65535; STARTTLS nếu server hỗ trợ |
 | `SMTP_USER`, `SMTP_PASSWORD` | trống | PLAIN auth chỉ khi có `SMTP_USER` |
 | `SMTP_FROM` | `DTicket <no-reply@dticket.local>` | phải parse được, không có CR/LF |
+| `WEB_BASE_URL` | `http://localhost:8080` (dev/test) | origin web người mua; mail vé có link `{WEB_BASE_URL}/tickets` ("Xem vé và mã QR"); bắt buộc https ngoài dev/test (notification; api khi `NOTIFICATION_MODE=inprocess`) |
 
 Compose truyền `${SMTP_*:-}` vào notification (và commerce cho rollback); không có container mail.
 

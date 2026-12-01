@@ -20,6 +20,9 @@ importers:
       jose:
         specifier: ^5.10.0
         version: 5.10.0
+      jsqr:
+        specifier: 1.4.0
+        version: 1.4.0
       pg:
         specifier: ^8.13.0
         version: 8.23.1
@@ -73,6 +76,10 @@ importers:
         version: 3.2.7(@types/node@24.19.2)(jiti@2.7.0)(jsdom@31.0.1)(tsx@4.23.15)(yaml@2.9.1)
 
   apps/web:
+    dependencies:
+      qrcode-generator:
+        specifier: 1.4.4
+        version: 1.4.4
     devDependencies:
       '@dticket/config':
         specifier: workspace:*
@@ -654,6 +661,9 @@ packages:
       '@napi-rs/canvas':
         optional: true
 
+  jsqr@1.4.0:
+    resolution: {integrity: sha512-dxLob7q65Xg2DvstYkRpkYtmKm2sPJ9oFhrhmudT1dZvNFFTlroai3AWSpLey/w5vMcLBXRgOJsbXpdN9HzU/A==}
+
   loupe@3.2.1:
     resolution: {integrity: sha512-CdzqowRJCeLU72bHvWqwRBBlLcMEtIvGrlvef74kMnV2AolS9Y8xUv1I0U/MNAWMhBlKIoyuEgoJ0t/bbwHbLQ==}
 
@@ -759,6 +769,9 @@ packages:
   punycode@2.3.1:
     resolution: {integrity: sha512-vYt7UD1U9Wg6138shLtLOvdAu+8DsC/ilFtEVHcH+wydcSpNE20AfSOduf6MkRFahL5FY7X1oU7nKVZFtfq8Fg==}
     engines: {node: '>=6'}
+
+  qrcode-generator@1.4.4:
+    resolution: {integrity: sha512-HM7yY8O2ilqhmULxGMpcHSF1EhJJ9yBj8gvDEuZ6M+KGJ0YY2hKpnXvRD+hZPLrDVck3ExIGhmPtSdcjC+guuw==}
 
   rollup@4.68.3:
     resolution: {integrity: sha512-wd2gavj7CEQv52rdcVqfUupO/KPIKcoJKxyFWl4cOqYZGMQEOSijJRkliz0dRa7gpkj/h4TRqyWa+dJJi6T0OA==}
@@ -1408,6 +1421,8 @@ snapshots:
     transitivePeerDependencies:
       - '@noble/hashes'
 
+  jsqr@1.4.0: {}
+
   loupe@3.2.1: {}
 
   lru-cache@11.5.3: {}
@@ -1496,6 +1511,8 @@ snapshots:
       xtend: 4.0.2
 
   punycode@2.3.1: {}
+
+  qrcode-generator@1.4.4: {}
 
   rollup@4.68.3:
     dependencies:

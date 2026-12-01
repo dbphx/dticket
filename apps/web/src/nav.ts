@@ -1,6 +1,8 @@
 // Same-origin navigation targets (no open redirect) and the app's URL shapes.
 
 export const DEFAULT_NEXT = '/events';
+/** "Vé của tôi" (tickets.html; the ticket e-mail links here too). */
+export const TICKETS_URL = '/tickets';
 const SLUG_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 
 /** True for an event slug (lower-case words joined by '-'): safe to put in a path. */

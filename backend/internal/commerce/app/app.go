@@ -413,7 +413,8 @@ func Run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 		nctx, stopNotif := context.WithCancel(context.WithoutCancel(ctx))
 		notifDone := make(chan struct{})
 		go func() {
-			_ = notification.Run(nctx, notification.RunOptions{Pool: npool, Brokers: cfg.KafkaBrokers, Sender: sender, Log: log})
+			_ = notification.Run(nctx, notification.RunOptions{Pool: npool, Brokers: cfg.KafkaBrokers, Sender: sender, Log: log,
+				WebBaseURL: cfg.WebBaseURL})
 			close(notifDone)
 		}()
 		defer func() { stopNotif(); <-notifDone }()
@@ -432,7 +433,7 @@ func Run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 		var onIssued tickets.IssuedHook
 		if cfg.NotificationMode == "inprocess" { // the e-mail in the issuing tx: no Kafka on the way
 			onIssued = func(ctx context.Context, tx pgx.Tx, ev *eventsv1.TicketsIssued) error {
-				return mail.ApplyIssued(ctx, tx, ev, time.Now(), log)
+				return mail.ApplyIssued(ctx, tx, ev, time.Now(), log, cfg.WebBaseURL)
 			}
 		}
 		tctx, stopTicketing := context.WithCancel(context.WithoutCancel(ctx))

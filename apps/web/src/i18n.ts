@@ -5,7 +5,7 @@ type D = Record<string, unknown>;
 
 export interface Strings {
   lang: 'vi' | 'en';
-  nav: { events: string; login: string; signup: string; logout: string; account: string; finishAccount: string; signedInAs: (name: string) => string };
+  nav: { events: string; login: string; signup: string; logout: string; account: string; myTickets: string; finishAccount: string; signedInAs: (name: string) => string };
   login: {
     title: string;
     lead: string;
@@ -175,6 +175,28 @@ export interface Strings {
     noOrder: string;
     noAnswer: string;
     led: Record<'paid' | 'pending' | 'failed' | 'slow' | 'expired' | 'cancelled' | 'refunded', string>;
+    toTickets: string;
+  };
+  /** "Vé của tôi" (/tickets, tickets-page.ts). */
+  tickets: {
+    title: string;
+    tabsLabel: string;
+    upcoming: string;
+    past: string;
+    hint: string;
+    zoom: string;
+    close: string;
+    voided: string;
+    checkedIn: (hhmm: string) => string;
+    updatedAt: (hhmm: string) => string;
+    emptyUpcoming: string;
+    emptyPast: string;
+    loadFailed: string;
+    codeLabel: string;
+    seat: (label: string) => string;
+    zone: (code: string) => string;
+    freeSeating: string;
+    qrLabel: (code: string) => string;
   };
   loading: string;
   errors: Record<string, (d: D, retryAfterS: number | null) => string>;
@@ -250,7 +272,7 @@ const queueEn = () => 'This event is busy: please go through the waiting room.';
 
 export const VI: Strings = {
   lang: 'vi',
-  nav: { events: 'Sự kiện', login: 'Đăng nhập', signup: 'Đăng ký', logout: 'Đăng xuất', account: 'Tài khoản', finishAccount: 'Hoàn tất tài khoản', signedInAs: (n) => `Đã đăng nhập: ${n}` },
+  nav: { events: 'Sự kiện', login: 'Đăng nhập', signup: 'Đăng ký', logout: 'Đăng xuất', account: 'Tài khoản', myTickets: 'Vé của tôi', finishAccount: 'Hoàn tất tài khoản', signedInAs: (n) => `Đã đăng nhập: ${n}` },
   login: {
     title: 'Đăng nhập',
     lead: 'Đăng nhập bằng tên đăng nhập và mật khẩu, hoặc bằng mã gửi tới số điện thoại.',
@@ -474,6 +496,27 @@ export const VI: Strings = {
     noOrder: 'Thiếu mã đơn hàng.',
     noAnswer: 'Chưa kiểm tra được kết quả do mất kết nối. Nếu bạn đã thanh toán, bạn sẽ nhận email khi có kết quả; không cần thanh toán lại. Hãy tải lại trang sau ít phút.',
     led: { paid: 'ĐÃ THANH TOÁN', pending: 'CHỜ XÁC NHẬN', failed: 'THẤT BẠI', slow: 'CHỜ XÁC NHẬN', expired: 'HẾT HẠN', cancelled: 'ĐÃ HUỶ', refunded: 'ĐÃ HOÀN TIỀN' },
+    toTickets: 'Xem vé',
+  },
+  tickets: {
+    title: 'Vé của tôi',
+    tabsLabel: 'Suất diễn',
+    upcoming: 'Sắp tới',
+    past: 'Đã qua',
+    hint: 'Tăng độ sáng màn hình khi quét vé',
+    zoom: 'Phóng to QR',
+    close: 'Đóng',
+    voided: 'Vé đã huỷ',
+    checkedIn: (t) => `Đã vào cổng lúc ${t}`,
+    updatedAt: (t) => `Cập nhật lúc ${t}`,
+    emptyUpcoming: 'Bạn chưa có vé cho suất diễn sắp tới.',
+    emptyPast: 'Chưa có suất diễn nào đã qua.',
+    loadFailed: 'Chưa tải được vé. Kiểm tra kết nối rồi tải lại trang.',
+    codeLabel: 'Mã vé',
+    seat: (l) => `Ghế ${l}`,
+    zone: (z) => `Khu ${z}`,
+    freeSeating: 'Tự do',
+    qrLabel: (c) => `Mã QR của vé ${c}`,
   },
   loading: 'Đang tải…',
   errors: {
@@ -505,7 +548,7 @@ export const VI: Strings = {
 
 export const EN: Strings = {
   lang: 'en',
-  nav: { events: 'Events', login: 'Sign in', signup: 'Sign up', logout: 'Sign out', account: 'Account', finishAccount: 'Finish your account', signedInAs: (n) => `Signed in as ${n}` },
+  nav: { events: 'Events', login: 'Sign in', signup: 'Sign up', logout: 'Sign out', account: 'Account', myTickets: 'My tickets', finishAccount: 'Finish your account', signedInAs: (n) => `Signed in as ${n}` },
   login: {
     title: 'Sign in',
     lead: 'Sign in with your username and password, or with a code sent to your phone.',
@@ -729,6 +772,27 @@ export const EN: Strings = {
     noOrder: 'The order id is missing.',
     noAnswer: 'We could not check the result: the connection is down. If you paid, you will get an email with the result; do not pay again. Reload this page in a few minutes.',
     led: { paid: 'PAID', pending: 'CONFIRMING', failed: 'FAILED', slow: 'CONFIRMING', expired: 'EXPIRED', cancelled: 'CANCELLED', refunded: 'REFUNDED' },
+    toTickets: 'View tickets',
+  },
+  tickets: {
+    title: 'My tickets',
+    tabsLabel: 'Shows',
+    upcoming: 'Upcoming',
+    past: 'Past',
+    hint: 'Turn up the screen brightness when your ticket is scanned',
+    zoom: 'Enlarge QR',
+    close: 'Close',
+    voided: 'Ticket cancelled',
+    checkedIn: (t) => `Checked in at ${t}`,
+    updatedAt: (t) => `Updated at ${t}`,
+    emptyUpcoming: 'You have no tickets for upcoming shows.',
+    emptyPast: 'No past shows yet.',
+    loadFailed: 'Could not load your tickets. Check your connection and reload the page.',
+    codeLabel: 'Ticket code',
+    seat: (l) => `Seat ${l}`,
+    zone: (z) => `Zone ${z}`,
+    freeSeating: 'Free seating',
+    qrLabel: (c) => `QR code of ticket ${c}`,
   },
   loading: 'Loading…',
   errors: {

@@ -8,6 +8,7 @@ data:
   NOTIFICATION_HTTP_ADDR: ":4025"
   NOTIFICATION_INTERNAL_ADDR: ":9125"
   COMMERCE_GRPC_ADDR: "commerce:9023"
+  WEB_BASE_URL: "https://dticket.example.invalid" # the ticket e-mail's link to {WEB_BASE_URL}/tickets
   GRPC_TLS_CERT: "/etc/dticket/grpc-tls/tls.crt"
   GRPC_TLS_KEY: "/etc/dticket/grpc-tls/tls.key"
   GRPC_TLS_CA: "/etc/dticket/grpc-tls/ca.crt"
