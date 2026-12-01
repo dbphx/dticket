@@ -18,12 +18,12 @@ func TestAllListsEveryService(t *testing.T) {
 		upstream[r.Service] = r.Upstream
 	}
 	require.Equal(t, map[string]string{"identity": "identity", "catalog": "catalog", "commerce": "commerce",
-		"notification": "notification", "queue-http": "queue_http"}, upstream)
+		"notification": "notification", "queue-http": "queue_http", "ticketing": "ticketing"}, upstream)
 	for _, k := range []string{
 		"identity POST /dev/token", "identity GET /v1/me", "catalog GET /v1/events", "catalog PUT /v1/admin/venues/{id}/seatmap",
 		"commerce POST /v1/me/orders", "commerce GET /v1/shows/{id}/seats", "commerce GET /v1/admin/risk-flags",
 		"commerce GET /v1/payments/{provider}/return", "notification GET /v1/admin/emails", "queue-http POST /wr/v1/join",
-		"queue-http POST /admin/v1/waiting-room/events/{id}/on",
+		"queue-http POST /admin/v1/waiting-room/events/{id}/on", "ticketing GET /v1/me/tickets", "ticketing GET /v1/me/tickets/{id}",
 	} {
 		require.True(t, has[k], k)
 	}

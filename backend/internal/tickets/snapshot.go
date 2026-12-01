@@ -200,25 +200,43 @@ func AcceptInProcess(ctx context.Context, tx pgx.Tx, snapshot []byte, v Version,
 // a final state or got its tickets (topic 7 d, inbox 14 d, DLQ 30 d).
 const Retention = 30 * 24 * time.Hour
 
-// CleanupOrders deletes, in batches, the order_snapshot rows of orders that are final (REFUNDED, CANCELLED,
-// EXPIRED, PARTIALLY_REFUNDED) or issued (a ticket exists), received and unchanged for Retention. A PAID
-// order still waiting for its tickets keeps its snapshot. order_state rows are never deleted: they are the
+// CleanupOrders drops, in batches, the PII of order snapshots received and unchanged for Retention: the rows
+// of orders without tickets that are final (REFUNDED, CANCELLED, EXPIRED, PARTIALLY_REFUNDED) are deleted;
+// the rows of issued orders (a ticket exists, VOID ones too) lose buyerEmail / buyerName but stay, since they
+// hold the show's display fields "Vé của tôi" lists (event title, show name and start, venue). A PAID order
+// still waiting for its tickets keeps its snapshot. order_state rows are never deleted: they are the
 // tombstones that stop a late replay (the DLQ keeps records 30 days, a replay may come later still) from
-// reviving a refunded or cancelled order. For the hourly tickets.retention periodic task.
-func CleanupOrders(ctx context.Context, pool *pgxpool.Pool) (deleted int64, err error) {
+// reviving a refunded or cancelled order. For the hourly tickets.retention periodic task. n counts the rows
+// deleted or scrubbed.
+func CleanupOrders(ctx context.Context, pool *pgxpool.Pool) (n int64, err error) {
 	for {
 		tag, err := pool.Exec(ctx, `DELETE FROM order_snapshot WHERE order_id IN (
             SELECT p.order_id FROM order_snapshot p JOIN order_state s ON s.order_id = p.order_id
              WHERE p.received_at < now() - make_interval(secs => $1) AND s.updated_at < now() - make_interval(secs => $1)
-               AND (s.status IN ('REFUNDED', 'CANCELLED', 'EXPIRED', 'PARTIALLY_REFUNDED')
-                    OR EXISTS (SELECT 1 FROM ticket t WHERE t.order_id = p.order_id))
+               AND s.status IN ('REFUNDED', 'CANCELLED', 'EXPIRED', 'PARTIALLY_REFUNDED')
+               AND NOT EXISTS (SELECT 1 FROM ticket t WHERE t.order_id = p.order_id)
              LIMIT 1000)`, Retention.Seconds())
 		if err != nil {
-			return deleted, err
+			return n, err
 		}
-		deleted += tag.RowsAffected()
+		n += tag.RowsAffected()
 		if tag.RowsAffected() < 1000 {
-			return deleted, nil
+			break
+		}
+	}
+	for {
+		tag, err := pool.Exec(ctx, `UPDATE order_snapshot SET payload = payload - 'buyerEmail' - 'buyerName' WHERE order_id IN (
+            SELECT p.order_id FROM order_snapshot p JOIN order_state s ON s.order_id = p.order_id
+             WHERE p.received_at < now() - make_interval(secs => $1) AND s.updated_at < now() - make_interval(secs => $1)
+               AND (p.payload ? 'buyerEmail' OR p.payload ? 'buyerName')
+               AND EXISTS (SELECT 1 FROM ticket t WHERE t.order_id = p.order_id)
+             LIMIT 1000)`, Retention.Seconds())
+		if err != nil {
+			return n, err
+		}
+		n += tag.RowsAffected()
+		if tag.RowsAffected() < 1000 {
+			return n, nil
 		}
 	}
 }

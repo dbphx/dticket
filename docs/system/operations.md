@@ -85,7 +85,7 @@ Thiếu hoặc sai cấu hình S3 không làm catalog dừng: media bị tắt, 
 Phí giao dịch nằm trong bảng `payment_method_config`, không lấy từ env.
 
 ### ticketing (`cmd/ticketing`)
-`TICKETING_HTTP_ADDR` (`:4024`, chỉ health / metrics), `TICKETING_DATABASE_URL` (`svc_ticketing`, `search_path=ticketing`), `TICKETING_PG_MAX_CONNS` (8, tối thiểu 2), `KAFKA_BROKERS`.
+`TICKETING_HTTP_ADDR` (`:4024`, route `/v1/me/tickets*`), `TICKETING_INTERNAL_ADDR` (`:9124`, health / metrics), `IDENTITY_JWKS_URL` / `IDENTITY_ISSUER` / `IDENTITY_AUDIENCE` (token người mua, không có blocklist), `TICKETING_DATABASE_URL` (`svc_ticketing`, `search_path=ticketing`), `TICKETING_PG_MAX_CONNS` (8, tối thiểu 2), `KAFKA_BROKERS`.
 
 ### notification (`cmd/notification`)
 | Biến | Mặc định | Ghi chú |

@@ -13,6 +13,7 @@ flowchart LR
   GW -->|/v1/events*, /v1/admin/*| CAT[catalog]
   GW -->|/v1/me/orders*, /v1/payments/*, /v1/shows/:id/seats, /v1/admin/risk-flags*| COM[commerce ×2]
   GW -->|/v1/admin/emails*| NOT[notification]
+  GW -->|/v1/me/tickets*| TIK[ticketing]
   CAT -->|gRPC: SaleState, SaleControl, InventoryAdmin, Report| COM
   NOT -->|gRPC: OrderQuery| COM
   COM -->|gRPC: GetBuyerProfile khi projection thiếu/cũ| ID
@@ -40,7 +41,7 @@ flowchart LR
 | catalog | `cmd/catalog` | `catalog`, `catalogadmin` (trừ e-mail, risk), `media`, `htmlsafe` | `catalog` / `svc_catalog` | `/v1/events*`, `/v1/admin/*` (trừ e-mail, risk-flags) | chỉ `grpc.health.v1` (`CatalogQueryService` có proto, chưa phục vụ: chưa ai gọi) | event-state, catalog.event | `catalog.availability` |
 | commerce | `cmd/commerce` (`cmd/api` là alias, log WARN, bỏ ở Task 17) | `commerce/app`, `orders`, `orders/saleproj`, `inventory`, `inventory/admin`, `inventory/availability`, `payments`, `guard`, `risk`, `idempotency`, `ratelimit`, `commerce/commercehttp`, `wr/apihealth` (bên ghi) | `commerce` / `svc_commerce` | `/v1/me/orders*`, `/v1/payments/*`, `~ ^/v1/shows/[^/]+/seats$`, `/v1/admin/risk-flags*` (:8081) | `SaleStateService`, `SaleControlService`, `InventoryAdminService`, `ReportService`, `OrderQueryService` | commerce.order, commerce.payment, commerce.availability | `commerce.catalog-projection`, `commerce.customer-projection`, `commerce.wr-projection` |
 | waiting-room | `cmd/queue` (`WR_ROLE=http` \| `controller`) | `wr/*` | `waitingroom` / `svc_waitingroom` | `/wr/v1/*`, `/admin/v1/waiting-room/*` (:8081), `/internal/*` | – | session-state, revocation (relay ở controller) | `waitingroom.orders`, `waitingroom.availability`, `waitingroom.event-state` (controller) |
-| ticketing | `cmd/ticketing` | `tickets` | `ticketing` / `svc_ticketing` | – (chỉ health, metrics) | – (9024 dành sẵn) | ticketing.ticket | `ticketing` |
+| ticketing | `cmd/ticketing` | `tickets` | `ticketing` / `svc_ticketing` | `^~ /v1/me/tickets` (Vé của tôi) | – (9024 dành sẵn) | ticketing.ticket | `ticketing` |
 | notification | `cmd/notification` | `notification`, `notification/admin`, `mail` | `notification` / `svc_notification` | `/v1/admin/emails*` (:8081; commerce là backup) | – (9025 dành sẵn) | notification.email (khai báo, chưa ghi) | `notification` |
 
 Mọi dịch vụ đọc JWT người mua bằng JWKS của identity (`platform/jwks`: cache 5 phút, kid lạ refetch tối đa 1 lần/30 s, identity chết vẫn dùng khoá đã cache thêm 1 giờ); không gọi identity theo từng request.
@@ -52,7 +53,7 @@ Mọi dịch vụ đọc JWT người mua bằng JWKS của identity (`platform/
 | identity | 4021 (`IDENTITY_HTTP_ADDR`) | 9021 (`IDENTITY_GRPC_ADDR`) | 9121 (`IDENTITY_INTERNAL_ADDR`) |
 | catalog | 4022 (`CATALOG_HTTP_ADDR`) | 9022 (`CATALOG_GRPC_ADDR`) | 9122 (`CATALOG_INTERNAL_ADDR`) |
 | commerce | 4023 (`API_PORT`) | 9023 (`API_GRPC_ADDR`) | 9020 (`API_INTERNAL_ADDR`) |
-| ticketing | – | – (9024 dành sẵn) | 4024 (`TICKETING_HTTP_ADDR`) |
+| ticketing | 4024 (`TICKETING_HTTP_ADDR`) | – (9024 dành sẵn) | 9124 (`TICKETING_INTERNAL_ADDR`) |
 | notification | 4025 (`NOTIFICATION_HTTP_ADDR`) | – (9025 dành sẵn) | 9125 (`NOTIFICATION_INTERNAL_ADDR`) |
 | queue-http | 3000 (`QUEUE_HTTP_PORT`) | – | 3090 (`WR_HTTP_INTERNAL_ADDR`) |
 | queue-controller | – | – | 3100 (`WR_CONTROLLER_METRICS_PORT`) |
@@ -166,6 +167,7 @@ Bảng route cuối (GO-API-92), được `tools/gateway/routes.test.mjs` (`pnpm
   - `/v1/auth/`, `= /v1/me`, `/v1/me/account`, `/v1/me/password` → `identity`.
   - `^~ /v1/me/orders`, `/v1/payments/`, `~ ^/v1/shows/[^/]+/seats$` → `commerce`.
   - `/v1/events` → `catalog`.
+  - `^~ /v1/me/tickets` → `ticketing`.
   - `^~ /v1/admin/` và mọi `/v1/` khác → **404**. `/dev/*` không có ở đây.
   - Các trang `/`, `/login`, `/signup`, `/account`, `/events`, `/events/{slug}`, `/checkout/{slug}`, `/payment-result`, `/waiting` phục vụ file tĩnh; đường dẫn lạ → 404 (không bao giờ là trang chờ).
 - **`:8081`, backoffice, chỉ bind 127.0.0.1**

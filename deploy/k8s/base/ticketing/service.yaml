@@ -1,4 +1,5 @@
-# ticketing: internal port only (metrics scraping); no public HTTP, gRPC 9024 reserved.
+# ticketing: http = the routes the edge (ingress / gateway) sends here (/v1/me/tickets*, final gateway table,
+# deploy/k8s/README.md); internal = probes and metrics, never routed by the edge. gRPC 9024 reserved.
 apiVersion: v1
 kind: Service
 metadata:
@@ -10,7 +11,11 @@ spec:
   selector:
     app.kubernetes.io/name: ticketing
   ports:
-    - name: internal
+    - name: http
       port: 4024
+      targetPort: http
+      protocol: TCP
+    - name: internal
+      port: 9124
       targetPort: internal
       protocol: TCP

@@ -1,4 +1,4 @@
-# ticketing: order.paid (Kafka) → tickets in schema ticketing → tickets.issued; no public HTTP.
+# ticketing: order.paid (Kafka) → tickets in schema ticketing → tickets.issued; http = the buyer's /v1/me/tickets*.
 # Image: backend/Dockerfile with BIN=ticketing (distroless static, user nonroot 65532); the tag is set by the overlay
 # (kustomize `images:`). Probes hit the internal listener (internal), never routed by the gateway.
 apiVersion: apps/v1
@@ -47,8 +47,11 @@ spec:
           image: dticket/ticketing
           imagePullPolicy: IfNotPresent
           ports:
-            - name: internal
+            - name: http
               containerPort: 4024
+              protocol: TCP
+            - name: internal
+              containerPort: 9124
               protocol: TCP
           envFrom:
             - configMapRef:

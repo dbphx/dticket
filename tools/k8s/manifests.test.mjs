@@ -17,6 +17,8 @@ const of = (kind) => docs.filter((d) => d.kind === kind);
 
 const SERVICES = ['identity', 'catalog', 'commerce', 'ticketing', 'notification', 'queue-http', 'queue-controller'];
 const GRPC = ['identity', 'catalog', 'commerce'];
+// the services with public routes (the edge sends them traffic on their port named http): every one but the controller
+const HTTP = { identity: 4021, catalog: 4022, commerce: 4023, ticketing: 4024, notification: 4025, 'queue-http': 3000 };
 
 test('one Deployment, Service, PodDisruptionBudget and ConfigMap per service', () => {
   for (const kind of ['Deployment', 'Service', 'PodDisruptionBudget']) {
@@ -64,6 +66,18 @@ for (const d of of('Service')) {
     else assert.doesNotMatch(d.text, /name: grpc$/m);
   });
 }
+
+test('the services with public routes expose their http port, apart from the internal one', () => {
+  for (const [name, port] of Object.entries(HTTP)) {
+    const svc = of('Service').find((d) => d.name === name).text;
+    const dep = of('Deployment').find((d) => d.name === name).text;
+    assert.match(svc, new RegExp(`- name: http\\n\\s+port: ${port}\\n`), `Service ${name} http ${port}`);
+    assert.match(dep, new RegExp(`- containerPort: ${port}\\n\\s+name: http\\n`), `Deployment ${name} http ${port}`);
+    const internal = /- containerPort: (\d+)\n\s+name: internal/.exec(dep)?.[1];
+    assert.notEqual(Number(internal), port, `${name}: probes and metrics off the routed port`);
+  }
+  assert.match(of('ConfigMap').find((d) => d.name === 'dticket-ticketing').text, /TICKETING_INTERNAL_ADDR: :9124$/m);
+});
 
 test('the gRPC servers and clients mount their mTLS secret', () => {
   for (const d of of('Deployment').filter((x) => x.name !== 'ticketing')) {

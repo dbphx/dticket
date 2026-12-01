@@ -134,7 +134,7 @@ const primary = routes.filter((r) => !r.backup);
 
 test('cmd/routes lists every service with a public router', () => {
   const services = new Set(routes.map((r) => r.service));
-  assert.deepEqual([...services].sort(), ['catalog', 'commerce', 'identity', 'notification', 'queue-http']);
+  assert.deepEqual([...services].sort(), ['catalog', 'commerce', 'identity', 'notification', 'queue-http', 'ticketing']);
 });
 
 test('no route (method + pattern) is served by two services, but /healthz and backups', () => {
@@ -214,6 +214,8 @@ for (const { rel, ports } of confs) {
         ['/v1/me/password', 'identity'],
         ['/v1/me/orders', 'commerce'],
         ['/v1/me/orders/a1/payments', 'commerce'],
+        ['/v1/me/tickets', 'ticketing'],
+        ['/v1/me/tickets/a1', 'ticketing'],
         ['/v1/payments/vnpay/ipn', 'commerce'],
         ['/v1/shows/a1/seats', 'commerce'],
         ['/v1/events', 'catalog'],

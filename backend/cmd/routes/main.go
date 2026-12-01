@@ -6,8 +6,7 @@
 //	go run ./backend/cmd/routes -json
 //
 // Not listed: each process's internal listener (/healthz, /readyz, /metrics on *_INTERNAL_ADDR: an
-// http.ServeMux, never routed by the gateway), ticketing (no public HTTP) and the queue controller (metrics
-// only). Routes are those of a dev process (identity's /dev/* on, queue-http's admin and dev routes on, the
+// http.ServeMux, never routed by the gateway) and the queue controller (metrics only). Routes are those of a dev process (identity's /dev/* on, queue-http's admin and dev routes on, the
 // mock payment page on), so the listing is the widest table the gateway can see.
 package main
 
@@ -33,6 +32,7 @@ import (
 	"github.com/dticket/backend/internal/orders"
 	"github.com/dticket/backend/internal/payments"
 	"github.com/dticket/backend/internal/risk"
+	tickethttp "github.com/dticket/backend/internal/tickets/http"
 	"github.com/dticket/backend/internal/wr/adapters"
 	"github.com/dticket/backend/internal/wr/httpapi"
 )
@@ -94,6 +94,9 @@ func All() ([]Route, error) {
 	notificationH := api.NewServer(api.Deps{Log: log, Service: "notification",
 		Notification: notifadmin.New(nil, staff, nil, log)})
 
+	// ticketing (cmd/ticketing): the buyer's tickets
+	ticketingH := tickethttp.NewRouter(nil, auth, log)
+
 	var out []Route
 	for _, s := range []struct {
 		service, upstream string
@@ -103,6 +106,7 @@ func All() ([]Route, error) {
 		{"catalog", "catalog", catalogH},
 		{"commerce", "commerce", commerceH},
 		{"notification", "notification", notificationH},
+		{"ticketing", "ticketing", ticketingH},
 		{"queue-http", "queue_http", httpapi.RouteTable()},
 	} {
 		rt, ok := s.h.(chi.Routes)

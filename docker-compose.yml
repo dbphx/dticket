@@ -349,7 +349,7 @@ services:
       timeout: 3s
       retries: 30
     depends_on: *after-setup
-  ticketing: # plan services-split Task 5: order.paid (Kafka) → tickets in schema ticketing → tickets.issued
+  ticketing: # plan services-split Task 5: order.paid (Kafka) → tickets in schema ticketing → tickets.issued; GET /v1/me/tickets*
     profiles: ["full"]
     build: { context: ., dockerfile: backend/Dockerfile, args: { BIN: ticketing } }
     image: dticket-ticketing:local
@@ -360,7 +360,12 @@ services:
       # its own role (LOGIN from the migrate seed) and schema: unqualified SQL lands in ticketing's tables only
       TICKETING_DATABASE_URL: postgres://svc_ticketing:${SVC_DB_PASSWORD:-dticket-svc-dev}@postgres:5432/dticket?search_path=ticketing
       KAFKA_BROKERS: kafka:9092 # no depends_on on kafka, as for the api: it waits for Kafka, healthy without it
-      TICKETING_HTTP_ADDR: ":4024" # internal only (health, metrics), never published
+      TICKETING_HTTP_ADDR: ":4024" # the routes (/v1/me/tickets*), reached through the gateway (:80, :4020 facade); not published
+      TICKETING_INTERNAL_ADDR: ":9124" # health, metrics
+      # buyer tokens: verified locally against identity's JWKS (cached); no blocklist (a blocked customer still reads own tickets)
+      IDENTITY_JWKS_URL: http://identity:4021/v1/auth/.well-known/jwks.json
+      IDENTITY_ISSUER: dticket-identity
+      IDENTITY_AUDIENCE: web
     volumes: ["keys:/keys:ro"]
     healthcheck:
       test: ["CMD", "/app", "-healthcheck"]
@@ -415,7 +420,7 @@ services:
       commerce: { condition: service_healthy }
       catalog: { condition: service_healthy } # /v1/events*, the backoffice catalog API
       identity: { condition: service_healthy } # /v1/auth/*, /v1/me*, /dev/* and the :4020 facade's identity routes
-      ticketing: { condition: service_healthy } # full:up --wait: the stack is up only with its issuer
+      ticketing: { condition: service_healthy } # /v1/me/tickets*; full:up --wait: the stack is up only with its issuer
       # the :8081 /v1/admin/emails* upstream. Not a hard dependency of the edge: in the rollback it is scaled
       # to 0 (the api serves the routes, nginx's backup server), so only "started"
       notification: { condition: service_started, required: false }

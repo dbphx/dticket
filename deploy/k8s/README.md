@@ -33,7 +33,7 @@ Images: `backend/Dockerfile` with `--build-arg BIN=<identity|catalog|commerce|ti
 | identity | 4021 | 9021 | 9121 |
 | catalog | 4022 | 9022 | 9122 |
 | commerce | 4023 | 9023 | 9020 |
-| ticketing | – | – (9024 reserved) | 4024 |
+| ticketing | 4024 | – (9024 reserved) | 9124 |
 | notification | 4025 | – | 9125 |
 | queue-http | 3000 | – | 3090 |
 | queue-controller | – | – | 3100 (`WR_CONTROLLER_METRICS_PORT`) |
@@ -63,7 +63,7 @@ name: `identity`, `catalog`, `commerce`, `notification`, and **`waiting-room` fo
 | `dticket-identity` | `IDENTITY_DATABASE_URL` (`svc_identity`, `search_path=identity`), `REDIS_URL`, `IDENTITY_PRIVATE_JWK`, `OTP_PEPPER` |
 | `dticket-catalog` | `CATALOG_DATABASE_URL`, `S3_*` credentials and buckets |
 | `dticket-commerce` | `COMMERCE_DATABASE_URL`, `REDIS_URL`, payment provider keys (`VNPAY_*`, `MOMO_*`), `PAYMENT_METHODS`, `TURNSTILE_SECRET` |
-| `dticket-ticketing` | `TICKETING_DATABASE_URL` |
+| `dticket-ticketing` | `TICKETING_DATABASE_URL`, `TICKET_SIGNING_KEYS`, `TICKET_SIGNING_ACTIVE_KID` (the ticket QR keys) |
 | `dticket-notification` | `NOTIFICATION_DATABASE_URL`, `SMTP_*` |
 | `dticket-queue-http`, `dticket-queue-controller` | `WAITINGROOM_DATABASE_URL`, `REDIS_URL`, `INTERNAL_TOKEN`, `WR_TICKET_KEYS`, `WR_ADMISSION_KEYS` (the waiting room signing keys), `TURNSTILE_SECRET` |
 | `dticket-migrate` | `DATABASE_URL` (the owner role `dticket`) |
@@ -91,6 +91,7 @@ routes by `tools/gateway/routes.test.mjs`):
 | buyer edge | `/v1/auth/`, `= /v1/me`, `/v1/me/account`, `/v1/me/password` | identity |
 | buyer edge | `^~ /v1/me/orders`, `/v1/payments/`, `~ ^/v1/shows/[^/]+/seats$` | commerce |
 | buyer edge | `/v1/events` | catalog |
+| buyer edge | `^~ /v1/me/tickets` | ticketing |
 | buyer edge | `^~ /v1/admin/`, any other `/v1/` | 404 |
 | backoffice | `/v1/admin/emails` | notification (commerce as backup) |
 | backoffice | `/v1/admin/risk-flags` | commerce |

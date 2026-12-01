@@ -6,3 +6,5 @@ metadata:
   name: dticket-ticketing
 data:
   TICKETING_HTTP_ADDR: ":4024"
+  TICKETING_INTERNAL_ADDR: ":9124"
+  IDENTITY_JWKS_URL: "http://identity:4021/v1/auth/.well-known/jwks.json"

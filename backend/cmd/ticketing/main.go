@@ -1,7 +1,10 @@
 // Command ticketing is the ticketing service (plan services-split Task 5): it consumes the commerce order
 // events (group ticketing), issues the tickets of a paid order in the ticketing schema (job tickets.issue)
-// and publishes tickets.issued through the ticketing outbox and its relay. Its only HTTP listener is the
-// internal one (TICKETING_HTTP_ADDR, default :4024): /healthz, /readyz, /metrics.
+// and publishes tickets.issued through the ticketing outbox and its relay.
+//
+// Listeners: TICKETING_HTTP_ADDR (default :4024): the public routes (internal/tickets/http: the buyer's
+// GET /v1/me/tickets*, routed by the gateway) and /healthz; TICKETING_INTERNAL_ADDR (default :9124, never
+// published or routed): /healthz, /readyz, /metrics.
 //
 // Configuration is the process environment; with -envfile (dev only) the repo's .env.example, .env and
 // .env.local are loaded first (process env wins), as for cmd/api.
@@ -9,6 +12,9 @@
 //     postgres://svc_ticketing:…@postgres:5432/dticket?search_path=ticketing. Without a search_path it is set to
 //     ticketing; any other search_path is refused (unqualified SQL must land in the ticketing tables).
 //   - KAFKA_BROKERS (default 127.0.0.1:19092), TICKETING_PG_MAX_CONNS (default 8), LOG_LEVEL.
+//   - IDENTITY_JWKS_URL (default http://localhost:4021/v1/auth/.well-known/jwks.json), IDENTITY_ISSUER (default
+//     dticket-identity), IDENTITY_AUDIENCE (default web): the buyer tokens (verified locally, cached JWKS). No
+//     blocklist: a blocked customer may still read the tickets they hold.
 //   - TICKET_SIGNING_KEYS, TICKET_SIGNING_ACTIVE_KID: the Ed25519 keys of the ticket QR (pnpm keys:dev / cmd/keys
 //     in dev). Required outside APP_ENV=development / test (no start without them); in development their absence
 //     is a WARN and paid orders wait for tickets (tickets.issue retries). The public keys are recorded in
@@ -26,6 +32,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -34,11 +41,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/dticket/backend/internal/api"
 	"github.com/dticket/backend/internal/platform"
 	platformhealth "github.com/dticket/backend/internal/platform/health"
 	"github.com/dticket/backend/internal/platform/kafkax"
 	"github.com/dticket/backend/internal/platform/tracing"
 	"github.com/dticket/backend/internal/tickets"
+	tickethttp "github.com/dticket/backend/internal/tickets/http"
 	"github.com/dticket/backend/internal/tickets/qr"
 )
 
@@ -47,12 +56,18 @@ type config struct {
 	databaseURL string
 	brokers     []string
 	addr        string
+	internal    string
+	jwksURL     string
+	issuer      string
+	audience    string
 	maxConns    int
 	logLevel    string
 }
 
 func loadConfig(env map[string]string) (config, error) {
-	c := config{databaseURL: env["TICKETING_DATABASE_URL"], addr: env["TICKETING_HTTP_ADDR"], logLevel: env["LOG_LEVEL"], maxConns: 8}
+	c := config{databaseURL: env["TICKETING_DATABASE_URL"], addr: env["TICKETING_HTTP_ADDR"], internal: env["TICKETING_INTERNAL_ADDR"],
+		jwksURL: env["IDENTITY_JWKS_URL"], issuer: env["IDENTITY_ISSUER"], audience: env["IDENTITY_AUDIENCE"],
+		logLevel: env["LOG_LEVEL"], maxConns: 8}
 	if c.databaseURL == "" {
 		c.databaseURL = env["DATABASE_URL"]
 	}
@@ -77,8 +92,25 @@ func loadConfig(env map[string]string) (config, error) {
 	if c.addr == "" {
 		c.addr = ":4024"
 	}
-	if _, p, err := net.SplitHostPort(c.addr); err != nil || p == "" {
-		return c, fmt.Errorf("TICKETING_HTTP_ADDR: %q is not host:port or :port", c.addr)
+	if c.internal == "" {
+		c.internal = ":9124"
+	}
+	for name, a := range map[string]string{"TICKETING_HTTP_ADDR": c.addr, "TICKETING_INTERNAL_ADDR": c.internal} {
+		if _, p, err := net.SplitHostPort(a); err != nil || p == "" {
+			return c, fmt.Errorf("%s: %q is not host:port or :port", name, a)
+		}
+	}
+	if c.jwksURL == "" {
+		c.jwksURL = "http://localhost:4021/v1/auth/.well-known/jwks.json"
+	}
+	if u, err := url.Parse(c.jwksURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return c, fmt.Errorf("IDENTITY_JWKS_URL: %q is not an http(s) URL", c.jwksURL)
+	}
+	if c.issuer == "" {
+		c.issuer = "dticket-identity"
+	}
+	if c.audience == "" {
+		c.audience = "web"
 	}
 	if v := strings.TrimSpace(env["TICKETING_PG_MAX_CONNS"]); v != "" {
 		if c.maxConns, err = strconv.Atoi(v); err != nil || c.maxConns < 2 {
@@ -92,7 +124,7 @@ func loadConfig(env map[string]string) (config, error) {
 func main() {
 	envfile := flag.Bool("envfile", false, "dev: load <root>/.env.example, .env, .env.local (process env wins)")
 	root := flag.String("root", "", "repo root for -envfile (default: nearest ancestor of the cwd with .env.example)")
-	healthcheck := flag.Bool("healthcheck", false, "GET this host's TICKETING_HTTP_ADDR /healthz; exit 0 on 2xx (container HEALTHCHECK)")
+	healthcheck := flag.Bool("healthcheck", false, "GET this host's TICKETING_INTERNAL_ADDR /healthz; exit 0 on 2xx (container HEALTHCHECK)")
 	flag.Parse()
 	if *envfile {
 		if err := loadEnvFiles(*root); err != nil {
@@ -103,9 +135,9 @@ func main() {
 	env := environ()
 	cfg, err := loadConfig(env)
 	if *healthcheck {
-		port := 4024
+		port := 9124
 		if err == nil {
-			_, p, _ := net.SplitHostPort(cfg.addr)
+			_, p, _ := net.SplitHostPort(cfg.internal)
 			port, _ = strconv.Atoi(p)
 		}
 		if err := platform.Healthcheck("http://127.0.0.1:"+strconv.Itoa(port)+"/healthz", 2*time.Second); err != nil {
@@ -160,17 +192,46 @@ func run(ctx context.Context, cfg config, signer *qr.Signer, log *slog.Logger) e
 	// readiness: PG is fatal; Kafka is reported, never fatal (the consumer waits, the outbox keeps the rows)
 	ready := platformhealth.New(platformhealth.Ping("postgres", pool.Ping),
 		platformhealth.Optional("kafka", producer.Ping)).WithLog(log)
+	iln, err := net.Listen("tcp", cfg.internal)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", cfg.internal, err)
+	}
+	ihs := &http.Server{Handler: platformhealth.InternalHandler(ready), ReadHeaderTimeout: 10 * time.Second}
+	go func() { _ = ihs.Serve(iln) }()
+	defer func() { _ = ihs.Close() }()
+
+	auth := api.NewRemoteBuyerAuth(cfg.jwksURL, cfg.issuer, cfg.audience, log)
 	ln, err := net.Listen("tcp", cfg.addr)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", cfg.addr, err)
 	}
-	hs := &http.Server{Handler: platformhealth.InternalHandler(ready), ReadHeaderTimeout: 10 * time.Second}
-	go func() { _ = hs.Serve(ln) }()
-	defer func() { _ = hs.Close() }()
-	log.Info("ticketing listening", "addr", ln.Addr().String())
+	hs := &http.Server{Handler: tickethttp.NewRouter(pool, auth, log), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 72 * time.Second}
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- hs.Serve(ln) }()
+	log.Info("ticketing listening", "addr", ln.Addr().String(), "internal", iln.Addr().String(), "jwks", cfg.jwksURL)
 
-	err = tickets.Run(ctx, tickets.RunOptions{Pool: pool, Brokers: cfg.brokers, Producer: producer, Log: log,
-		Signer: signer, Dev: cfg.dev})
+	bctx, stopBackground := context.WithCancel(context.WithoutCancel(ctx))
+	bgDone := make(chan error, 1)
+	go func() {
+		bgDone <- tickets.Run(bctx, tickets.RunOptions{Pool: pool, Brokers: cfg.brokers, Producer: producer, Log: log,
+			Signer: signer, Dev: cfg.dev})
+	}()
+
+	select {
+	case <-ctx.Done():
+	case err = <-serveErr:
+		err = fmt.Errorf("http server: %w", err)
+	case err = <-bgDone:
+		bgDone <- err // read again below
+	}
+	log.Info("ticketing shutting down")
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	_ = hs.Shutdown(sctx)
+	stopBackground()
+	if berr := <-bgDone; err == nil {
+		err = berr
+	}
 	log.Info("ticketing stopped")
 	return err
 }
