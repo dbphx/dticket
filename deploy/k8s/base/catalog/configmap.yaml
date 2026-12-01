@@ -1,0 +1,16 @@
+# Non-secret settings of catalog (env, as in docker-compose.yml's `full` profile minus the dev-only mocks). Secrets
+# (DSNs, keys, tokens, provider credentials) come from the Secret dticket-catalog (deploy/k8s/README.md).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dticket-catalog
+data:
+  CATALOG_HTTP_ADDR: ":4022"
+  CATALOG_GRPC_ADDR: ":9022"
+  CATALOG_INTERNAL_ADDR: ":9122"
+  COMMERCE_GRPC_ADDR: "commerce:9023"
+  AVAILABILITY_SOURCE: "projection"
+  MEDIA_PUBLIC_BASE_URL: "https://media.example.invalid"
+  GRPC_TLS_CERT: "/etc/dticket/grpc-tls/tls.crt"
+  GRPC_TLS_KEY: "/etc/dticket/grpc-tls/tls.key"
+  GRPC_TLS_CA: "/etc/dticket/grpc-tls/ca.crt"

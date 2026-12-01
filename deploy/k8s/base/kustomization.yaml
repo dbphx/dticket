@@ -1,0 +1,42 @@
+# dticket base manifests (plan services-split Task 15): one Deployment + Service + PodDisruptionBudget + ConfigMap per
+# Go service, the one-shot Jobs (migrate, kafkatopics) and the shared ConfigMap. Not a cluster setup: Postgres,
+# Redis, Kafka, the edge (ingress) and the Secrets are the platform's (deploy/k8s/README.md).
+# Validated without a cluster: `kubectl kustomize deploy/k8s/base` (pnpm k8s:validate).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: dticket
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: dticket
+    includeSelectors: false
+    includeTemplates: true
+resources:
+  - namespace.yaml
+  - common
+  - identity
+  - catalog
+  - commerce
+  - ticketing
+  - notification
+  - queue-http
+  - queue-controller
+  - jobs
+# the overlay pins each image to a release tag or digest (one image per binary, backend/Dockerfile BIN=<name>;
+# queue-http and queue-controller share dticket/queue)
+images:
+  - name: dticket/identity
+    newTag: latest
+  - name: dticket/catalog
+    newTag: latest
+  - name: dticket/commerce
+    newTag: latest
+  - name: dticket/ticketing
+    newTag: latest
+  - name: dticket/notification
+    newTag: latest
+  - name: dticket/queue
+    newTag: latest
+  - name: dticket/migrate
+    newTag: latest
+  - name: dticket/kafkatopics
+    newTag: latest

@@ -1,0 +1,16 @@
+# ticketing: internal port only (metrics scraping); no public HTTP, gRPC 9024 reserved.
+apiVersion: v1
+kind: Service
+metadata:
+  name: ticketing
+  labels:
+    app.kubernetes.io/name: ticketing
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: ticketing
+  ports:
+    - name: internal
+      port: 4024
+      targetPort: internal
+      protocol: TCP

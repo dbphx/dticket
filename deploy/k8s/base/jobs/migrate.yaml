@@ -1,0 +1,43 @@
+# One-shot before each rollout (backend/Dockerfile BIN=migrate): the legacy goose chain, then every service schema
+# (identity, catalog, commerce, waitingroom, ticketing, notification) as the owner role. DATABASE_URL (owner) comes
+# from the Secret dticket-migrate. A Job's pod template is immutable: the CD tool deletes or renames it per release
+# (e.g. a pre-sync hook); see deploy/k8s/README.md.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: migrate
+  labels:
+    app.kubernetes.io/name: migrate
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: migrate
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: migrate
+          image: dticket/migrate
+          args: ["-service=all"]
+          envFrom:
+            - configMapRef:
+                name: dticket-common
+            - secretRef:
+                name: dticket-migrate
+          resources: # placeholders
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { cpu: 500m, memory: 128Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

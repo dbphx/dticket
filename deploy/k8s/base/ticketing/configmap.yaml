@@ -1,0 +1,8 @@
+# Non-secret settings of ticketing (env, as in docker-compose.yml's `full` profile minus the dev-only mocks). Secrets
+# (DSNs, keys, tokens, provider credentials) come from the Secret dticket-ticketing (deploy/k8s/README.md).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dticket-ticketing
+data:
+  TICKETING_HTTP_ADDR: ":4024"

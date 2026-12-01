@@ -1,0 +1,16 @@
+# queue-controller: the metrics port only (scraping): no traffic is routed to the controller.
+apiVersion: v1
+kind: Service
+metadata:
+  name: queue-controller
+  labels:
+    app.kubernetes.io/name: queue-controller
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: queue-controller
+  ports:
+    - name: internal
+      port: 3100
+      targetPort: internal
+      protocol: TCP

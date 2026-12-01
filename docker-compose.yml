@@ -5,8 +5,9 @@
 #              scripts start everything else with `--scale kafka-init=0` and run the topic bootstrap after it)
 #              (own project name: own containers and volumes, so `down -v` never touches the dev data).
 #              Same host ports as `pnpm dev` (:8080, :5432, :6379, :3000, :4020, :9000, :8090): never both at once.
-#              :4020 is the gateway's api facade (nginx, plan services-split Task 8): identity routes to the
-#              identity service, the catalog routes to catalog (:4022, Task 12), the rest to commerce (:4023).
+#              :4020 is the gateway's api facade (nginx, dev / compose only): /dev/* (identity) and the :80 + :8081
+#              API tables merged (infra/compose/nginx.conf; the final table of plan services-split Task 15).
+#              One service per Go binary (backend/Dockerfile, build arg BIN); k8s manifests: deploy/k8s.
 # Both run the media store (s3, s3-init) and its fake CDN (cdn): cover images, 01 §1.6.
 # Both run Kafka (kafka, single KRaft node) and its topic bootstrap (kafka-init): plan services-split Task 2.
 services:
@@ -234,7 +235,13 @@ services:
     build: { context: ., dockerfile: backend/Dockerfile, args: { BIN: commerce } }
     image: dticket-commerce:local
     command: ["-envfile", "-root", "/keys"]
-    # no host port since plan services-split Task 8: the e2e helpers and tools reach it through web's :4020 facade
+    # two replicas (Task 15): the gateway balances over both (the service name resolves to both). What must run once
+    # is leased in commerce.periodic_lease: the outbox relay (outbox.relay), the periodic jobs (jobs.Runner.Every:
+    # sweeper, availability, reconcile, cleanups); queued jobs are claimed FOR UPDATE SKIP LOCKED; the Kafka
+    # consumers share their groups. Proved by chaos CH-16 (one replica killed) and CH-20 (relay leader killed).
+    # Hence no container_name and no host port (both would pin one container): the e2e helpers and tools reach it
+    # through web's :4020 facade.
+    deploy: { replicas: 2 }
     environment:
       APP_ENV: development
       STAFF_AUTH_MODE: mock # admin event management (X-Dev-Staff); refused outside development / test
@@ -266,7 +273,7 @@ services:
       IDENTITY_GRPC: ${IDENTITY_GRPC:-identity:9021}
       IDENTITY_GRPC_SERVER_NAME: ${IDENTITY_GRPC_SERVER_NAME:-} # mTLS server name, default identity (rollback under mTLS: commerce)
       WR_JWKS_URL: http://queue-http:3000/wr/v1/.well-known/jwks.json
-      API_TASK_COUNT: "1"
+      API_TASK_COUNT: "2" # = deploy.replicas: each replica's share of the hold rate when Redis is down (guard valve 2)
       OTP_MODE: log
       TRUST_PROXY_HOPS: "1" # behind the web nginx
       CHECKOUT_TURNSTILE: "off" # 07 §8.1: refused outside development / test; enforce once the web checkout sends a token
@@ -392,7 +399,7 @@ services:
       - "127.0.0.1:8080:80" # buyer edge; loopback only (mock staff auth, dev identity in this stack)
       - "127.0.0.1:8081:8081" # backoffice (/backoffice/, /v1/admin/*), never on the buyer edge
       - "127.0.0.1:3000:3000" # queue-http (admin API) for dev tooling, like `pnpm dev`'s :3000
-      - "127.0.0.1:4020:4020" # the api facade (Task 8): /dev/*, /v1/*, /v1/admin/* for the e2e helpers, tools and k6
+      - "127.0.0.1:4020:4020" # the api facade: /dev/* + the :80 and :8081 API tables, for the e2e helpers, tools and k6
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/waiting"]
       interval: 2s

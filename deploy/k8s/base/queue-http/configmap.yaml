@@ -1,0 +1,20 @@
+# Non-secret settings of queue-http (env, as in docker-compose.yml's `full` profile minus the dev-only mocks). Secrets
+# (DSNs, keys, tokens, provider credentials) come from the Secret dticket-queue-http (deploy/k8s/README.md).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dticket-queue-http
+data:
+  WR_ROLE: "http"
+  QUEUE_HTTP_PORT: "3000"
+  WR_HTTP_INTERNAL_ADDR: ":3090"
+  ADMIN_ENABLED: "true"
+  NODE_ENV: "production"
+  IDENTITY_JWKS_URL: "http://identity:4021/v1/auth/.well-known/jwks.json"
+  IDENTITY_GRPC: "identity:9021"
+  TRUST_PROXY_HOPS: "1"
+  WR_ORDER_EVENTS: "kafka"
+  AVAILABILITY_SOURCE: "projection"
+  GRPC_TLS_CERT: "/etc/dticket/grpc-tls/tls.crt"
+  GRPC_TLS_KEY: "/etc/dticket/grpc-tls/tls.key"
+  GRPC_TLS_CA: "/etc/dticket/grpc-tls/ca.crt"

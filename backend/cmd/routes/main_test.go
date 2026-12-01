@@ -1,0 +1,30 @@
+package main
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+// Every service with a public router is listed, with its upstream, and the routes the gateway table names are
+// there (tools/gateway/routes.test.mjs checks them against the nginx configs).
+func TestAllListsEveryService(t *testing.T) {
+	routes, err := All()
+	require.NoError(t, err)
+	has := map[string]bool{}
+	upstream := map[string]string{}
+	for _, r := range routes {
+		has[r.Service+" "+r.Method+" "+r.Pattern] = true
+		upstream[r.Service] = r.Upstream
+	}
+	require.Equal(t, map[string]string{"identity": "identity", "catalog": "catalog", "commerce": "commerce",
+		"notification": "notification", "queue-http": "queue_http"}, upstream)
+	for _, k := range []string{
+		"identity POST /dev/token", "identity GET /v1/me", "catalog GET /v1/events", "catalog PUT /v1/admin/venues/{id}/seatmap",
+		"commerce POST /v1/me/orders", "commerce GET /v1/shows/{id}/seats", "commerce GET /v1/admin/risk-flags",
+		"commerce GET /v1/payments/{provider}/return", "notification GET /v1/admin/emails", "queue-http POST /wr/v1/join",
+		"queue-http POST /admin/v1/waiting-room/events/{id}/on",
+	} {
+		require.True(t, has[k], k)
+	}
+}

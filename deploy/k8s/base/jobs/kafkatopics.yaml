@@ -1,0 +1,40 @@
+# One-shot topic bootstrap (backend/Dockerfile BIN=kafkatopics; compose `kafka-init`): creates the missing topics of
+# backend/internal/platform/kafkax and repairs partitions / configs, idempotent. -env production: prod partition
+# counts and RF 3. Same immutability note as jobs/migrate.yaml.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: kafkatopics
+  labels:
+    app.kubernetes.io/name: kafkatopics
+spec:
+  backoffLimit: 4
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kafkatopics
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: kafkatopics
+          image: dticket/kafkatopics
+          args: ["ensure", "-env", "production"]
+          envFrom:
+            - configMapRef:
+                name: dticket-common
+          resources: # placeholders
+            requests: { cpu: 50m, memory: 32Mi }
+            limits: { cpu: 200m, memory: 64Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

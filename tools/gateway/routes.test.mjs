@@ -1,0 +1,330 @@
+// Gateway route table (plan services-split Task 15, "Final gateway table"). Parses the three nginx configs and
+// checks, for every route of every service's chi router (`go run ./backend/cmd/routes -json`), that each
+// listener exposing it sends it to exactly one upstream, the one of the service that serves it, and that a
+// listener which must not expose it does not proxy it anywhere.
+//
+//   node --test tools/gateway/routes.test.mjs
+//
+// The location matcher follows nginx: `=` exact first, then the longest prefix; a `^~` longest prefix stops
+// there, else the first matching regex (`~`, `~*`) in file order wins, else the longest prefix.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+
+// ---------- nginx config parser (directives and blocks; enough for our configs) ----------
+
+export function parseNginx(text) {
+  const tokens = [];
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === '#') {
+      while (i < text.length && text[i] !== '\n') i++;
+    } else if (/\s/.test(c)) {
+      i++;
+    } else if (c === '{' || c === '}' || c === ';') {
+      tokens.push(c);
+      i++;
+    } else if (c === '"' || c === "'") {
+      let j = i + 1;
+      while (j < text.length && text[j] !== c) j += text[j] === '\\' ? 2 : 1;
+      tokens.push(text.slice(i + 1, j));
+      i = j + 1;
+    } else {
+      let j = i;
+      while (j < text.length && !/[\s{};]/.test(text[j])) j++;
+      tokens.push(text.slice(i, j));
+      i = j;
+    }
+  }
+  let p = 0;
+  const block = () => {
+    const out = [];
+    while (p < tokens.length && tokens[p] !== '}') {
+      const words = [];
+      while (tokens[p] !== ';' && tokens[p] !== '{') words.push(tokens[p++]);
+      const d = { name: words[0], args: words.slice(1), children: null };
+      if (tokens[p++] === '{') {
+        d.children = block();
+        p++; // }
+      }
+      out.push(d);
+    }
+    return out;
+  };
+  return block();
+}
+
+function loadConf(rel) {
+  const tree = parseNginx(readFileSync(join(root, rel), 'utf8'));
+  const http = tree.find((d) => d.name === 'http');
+  const upstreams = new Map();
+  for (const d of http.children.filter((d) => d.name === 'upstream')) {
+    upstreams.set(d.args[0], d.children.filter((s) => s.name === 'server').map((s) => s.args));
+  }
+  const servers = http.children.filter((d) => d.name === 'server').map((s) => ({
+    ports: s.children.filter((d) => d.name === 'listen').map((d) => d.args[0].split(':').pop()),
+    directives: s.children.filter((d) => d.name !== 'location'),
+    locations: s.children.filter((d) => d.name === 'location').map((l) => {
+      const [a, b] = l.args;
+      const loc = b === undefined ? { mod: '', path: a } : { mod: a, path: b };
+      const pass = l.children.filter((d) => d.name === 'proxy_pass');
+      loc.proxies = pass.map((d) => new URL(d.args[0]).host);
+      loc.ret = l.children.find((d) => d.name === 'return')?.args ?? null;
+      loc.children = l.children;
+      loc.text = `location ${l.args.join(' ')}`;
+      return loc;
+    }),
+  }));
+  return { rel, upstreams, servers, server: (port) => servers.find((s) => s.ports.includes(String(port))) };
+}
+
+export function match(server, path) {
+  const locs = server.locations;
+  const exact = locs.find((l) => l.mod === '=' && l.path === path);
+  if (exact) return exact;
+  let best = null;
+  for (const l of locs) {
+    if ((l.mod === '' || l.mod === '^~') && path.startsWith(l.path) && (!best || l.path.length > best.path.length)) best = l;
+  }
+  if (best?.mod === '^~') return best;
+  for (const l of locs) {
+    if (l.mod === '~' && new RegExp(l.path).test(path)) return l;
+    if (l.mod === '~*' && new RegExp(l.path, 'i').test(path)) return l;
+  }
+  return best;
+}
+
+/** The single upstream a path is proxied to on server, null when it is not proxied (404, static, redirect). */
+function upstreamOf(server, path) {
+  const l = match(server, path);
+  if (!l) return { loc: null, upstream: null };
+  assert.ok(l.proxies.length <= 1, `${l.text}: more than one proxy_pass`);
+  return { loc: l, upstream: l.proxies[0] ?? null };
+}
+
+// ---------- the services' routes ----------
+
+const routes = JSON.parse(
+  execFileSync('go', ['run', './backend/cmd/routes', '-json'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] }),
+);
+
+/** A concrete path for a chi pattern: {param} → a sample segment. */
+const samplePath = (pattern) => pattern.replace(/\{[^}]+\}/g, 'a1b2c3').replace(/\*$/, 'x');
+
+const isAdminApi = (p) => p.startsWith('/v1/admin/');
+const isWrAdmin = (p) => p.startsWith('/admin/v1/waiting-room/');
+const isBuyerApi = (p) => (p.startsWith('/v1/') && !isAdminApi(p)) || p.startsWith('/wr/v1/');
+const isDev = (p) => p.startsWith('/dev/');
+
+// Which routes each listener exposes (the final table): null = must not be proxied there.
+const exposure = {
+  80: (p) => isBuyerApi(p),
+  8081: (p) => isAdminApi(p) || isWrAdmin(p),
+  3000: () => true, // queue-http's whole table (dev tooling port); only queue-http routes are checked there
+  4020: (p) => isDev(p) || isBuyerApi(p) || isAdminApi(p) || isWrAdmin(p) || p === '/healthz',
+};
+
+const primary = routes.filter((r) => !r.backup);
+
+test('cmd/routes lists every service with a public router', () => {
+  const services = new Set(routes.map((r) => r.service));
+  assert.deepEqual([...services].sort(), ['catalog', 'commerce', 'identity', 'notification', 'queue-http']);
+});
+
+test('no route (method + pattern) is served by two services, but /healthz and backups', () => {
+  const seen = new Map();
+  for (const r of primary) {
+    if (r.pattern === '/healthz') continue;
+    const k = `${r.method} ${r.pattern}`;
+    assert.ok(!seen.has(k), `${k}: served by ${seen.get(k)} and ${r.service}`);
+    seen.set(k, r.service);
+  }
+  for (const r of routes.filter((r) => r.backup)) {
+    assert.ok(seen.has(`${r.method} ${r.pattern}`), `backup ${r.service} ${r.method} ${r.pattern} backs no primary route`);
+  }
+});
+
+const confs = [
+  { rel: 'infra/compose/nginx.conf', ports: [80, 8081, 3000, 4020] },
+  { rel: 'infra/local/nginx.conf', ports: [80, 8081, 4020] },
+  // the bench stack serves the buyer edge only (k6 and the browsable web pages on :8080)
+  { rel: 'tools/loadtest/wr/nginx.bench.conf', ports: [80] },
+];
+
+for (const { rel, ports } of confs) {
+  const conf = loadConf(rel);
+
+  test(`${rel}: listeners ${ports.join(', ')}`, () => {
+    for (const port of ports) assert.ok(conf.server(port), `no server listens on ${port}`);
+  });
+
+  test(`${rel}: every proxy_pass names a declared upstream`, () => {
+    for (const s of conf.servers) {
+      for (const l of s.locations) {
+        for (const u of l.proxies) assert.ok(conf.upstreams.has(u), `${l.text}: unknown upstream ${u}`);
+      }
+    }
+  });
+
+  for (const port of ports) {
+    const server = conf.server(port);
+    test(`${rel} :${port}: each route reaches exactly the upstream of its service, or none`, () => {
+      const errors = [];
+      for (const r of primary) {
+        if (port === 3000 && r.service !== 'queue-http') continue;
+        const path = samplePath(r.pattern);
+        const { loc, upstream } = upstreamOf(server, path);
+        const want = exposure[port](r.pattern) ? r.upstream : null;
+        if (r.pattern === '/healthz' && want) {
+          // every Go service answers /healthz on its router: any one of them is fine on the facade
+          if (!upstream) errors.push(`${r.method} ${path}: not proxied`);
+          continue;
+        }
+        if (upstream !== want) {
+          errors.push(`${r.service} ${r.method} ${r.pattern} → ${loc?.text ?? 'no location'} → ${upstream ?? 'not proxied'}, want ${want ?? 'not proxied'}`);
+        }
+      }
+      assert.deepEqual(errors, []);
+    });
+  }
+
+  test(`${rel}: /readyz and /metrics are never routed`, () => {
+    for (const port of ports) {
+      for (const p of ['/readyz', '/metrics']) {
+        assert.equal(upstreamOf(conf.server(port), p).upstream, null, `:${port} ${p}`);
+      }
+    }
+  });
+
+  if (ports.includes(80)) {
+    const edge = conf.server(80);
+    test(`${rel} :80: the final table`, () => {
+      const table = [
+        ['/wr/v1/status', 'queue_http'],
+        ['/wr/v1/join', 'queue_http'],
+        ['/v1/auth/otp/request', 'identity'],
+        ['/v1/me', 'identity'],
+        ['/v1/me/account', 'identity'],
+        ['/v1/me/password', 'identity'],
+        ['/v1/me/orders', 'commerce'],
+        ['/v1/me/orders/a1/payments', 'commerce'],
+        ['/v1/payments/vnpay/ipn', 'commerce'],
+        ['/v1/shows/a1/seats', 'commerce'],
+        ['/v1/events', 'catalog'],
+        ['/v1/events/some-slug', 'catalog'],
+        ['/v1/admin/events', null],
+        ['/v1/admin/emails', null],
+        ['/v1/admin/risk-flags', null],
+        ['/dev/token', null],
+        ['/dev/login', null],
+        ['/admin/v1/waiting-room/sessions', null],
+        ['/internal/redis-events', null],
+        ['/v1/shows/a1', null], // only the seat map is a /v1/shows route
+        ['/v1/unknown', null], // no catch-all: an unknown /v1/ path is a 404, never a guess at a service
+      ];
+      for (const [path, want] of table) assert.equal(upstreamOf(edge, path).upstream, want, path);
+      assert.deepEqual(match(edge, '/v1/admin/events').ret?.[0], '404');
+      assert.ok(match(edge, '/v1/unknown').ret?.[0] === '404', '/v1/unknown answers 404');
+    });
+
+    test(`${rel} :80: /wr/v1/status is cached`, () => {
+      const l = match(edge, '/wr/v1/status');
+      assert.equal(l.mod, '=');
+      assert.ok(l.children.some((d) => d.name === 'proxy_cache'), 'proxy_cache on /wr/v1/status');
+    });
+
+    test(`${rel} :80: the waiting page is served at /waiting only, never for /login, /signup or an unknown path`, () => {
+      for (const p of ['/login', '/signup']) {
+        const l = match(edge, p);
+        assert.equal(l.mod, '=', p);
+        assert.ok(l.children.some((d) => d.name === 'try_files' && d.args.includes('/login.html')), `${p} serves login.html`);
+      }
+      const fallback = match(edge, '/no-such-page');
+      const tf = fallback.children.find((d) => d.name === 'try_files');
+      assert.ok(tf && tf.args.at(-1) === '=404' && !tf.args.some((a) => a.includes('index.html')), 'unknown path → 404');
+    });
+  }
+
+  if (ports.includes(8081)) {
+    const bo = conf.server(8081);
+    test(`${rel} :8081: the final table`, () => {
+      const table = [
+        ['/v1/admin/emails', 'notification'],
+        ['/v1/admin/emails/a1/resend', 'notification'],
+        ['/v1/admin/risk-flags', 'commerce'],
+        ['/v1/admin/risk-flags/a1/dismiss', 'commerce'],
+        ['/v1/admin/events', 'catalog'],
+        ['/v1/admin/venues/a1/seatmap', 'catalog'],
+        ['/admin/v1/waiting-room/sessions', 'queue_http'],
+        ['/dev/token', null],
+        ['/v1/me/orders', null],
+        ['/wr/v1/join', null],
+      ];
+      for (const [path, want] of table) assert.equal(upstreamOf(bo, path).upstream, want, path);
+      const seatmap = match(bo, '/v1/admin/venues/a1/seatmap');
+      assert.ok(seatmap.children.some((d) => d.name === 'client_max_body_size' && d.args[0] === '3m'), 'seat map upload 3 MB');
+    });
+    test(`${rel}: notification's upstream falls back to commerce`, () => {
+      const servers = conf.upstreams.get('notification');
+      assert.ok(servers.some((a) => a.includes('backup')), 'a backup server');
+    });
+  }
+
+  if (ports.includes(4020)) {
+    const facade = conf.server(4020);
+    test(`${rel} :4020: /dev/ and the :80 + :8081 tables`, () => {
+      const table = [
+        ['/dev/token', 'identity'],
+        ['/dev/customers/a1/status', 'identity'],
+        ['/healthz', 'identity'],
+        ['/wr/v1/join', 'queue_http'],
+        ['/v1/me', 'identity'],
+        ['/v1/me/orders', 'commerce'],
+        ['/v1/payments/mock/pay', 'commerce'],
+        ['/v1/shows/a1/seats', 'commerce'],
+        ['/v1/events', 'catalog'],
+        ['/v1/admin/events', 'catalog'],
+        ['/v1/admin/emails', 'notification'],
+        ['/v1/admin/risk-flags', 'commerce'],
+        ['/admin/v1/waiting-room/sessions', 'queue_http'],
+        ['/v1/unknown', null],
+      ];
+      for (const [path, want] of table) assert.equal(upstreamOf(facade, path).upstream, want, path);
+    });
+    test(`${rel} :4020: bound to loopback by the stack (dev / compose only)`, () => {
+      const text = readFileSync(join(root, rel), 'utf8');
+      assert.match(text, /dev \/ compose only/);
+    });
+  }
+
+  if (ports.includes(3000)) {
+    test(`${rel} :3000: queue-http only`, () => {
+      assert.equal(upstreamOf(conf.server(3000), '/admin/v1/waiting-room/sessions').upstream, 'queue_http');
+      assert.equal(upstreamOf(conf.server(3000), '/v1/me/orders').upstream, 'queue_http');
+    });
+  }
+}
+
+test('the matcher follows nginx precedence', () => {
+  const s = {
+    locations: [
+      { mod: '', path: '/v1/', proxies: ['a'] },
+      { mod: '^~', path: '/v1/me/orders', proxies: ['b'] },
+      { mod: '~', path: '^/v1/me/orders/x$', proxies: ['c'] },
+      { mod: '~', path: '^/v1/shows/[^/]+/seats$', proxies: ['d'] },
+      { mod: '=', path: '/v1/me', proxies: ['e'] },
+      { mod: '', path: '/v1/me', proxies: ['f'] },
+    ],
+  };
+  assert.equal(match(s, '/v1/me/orders/x').proxies[0], 'b'); // ^~ beats the regex
+  assert.equal(match(s, '/v1/shows/1/seats').proxies[0], 'd'); // regex beats a plain prefix
+  assert.equal(match(s, '/v1/me').proxies[0], 'e'); // = first
+  assert.equal(match(s, '/v1/mex').proxies[0], 'f'); // longest prefix
+  assert.equal(match(s, '/v1/other').proxies[0], 'a');
+});

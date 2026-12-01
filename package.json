@@ -28,6 +28,8 @@
     "dev:seed-demo": "tsx tools/dev/seed-demo.ts",
     "e2e": "pnpm pages:build && playwright test",
     "test:invariants": "node --test tools/invariants/invariants.test.mjs",
+    "test:gateway": "node --test tools/gateway/routes.test.mjs",
+    "k8s:validate": "kubectl kustomize deploy/k8s/base >/dev/null && node --test tools/k8s/manifests.test.mjs",
     "e2e:checkout": "E2E_CHECKOUT=1 E2E_COMPOSE_PROJECT=dticket-full playwright test --project checkout",
     "e2e:chaos": "E2E_CHAOS=1 E2E_COMPOSE_PROJECT=dticket-full playwright test --project chaos",
     "e2e:security": "E2E_SECURITY=1 E2E_COMPOSE_PROJECT=dticket-full playwright test --project security",

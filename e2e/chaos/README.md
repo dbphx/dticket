@@ -3,8 +3,9 @@
 End-to-end failure tests for the waiting room (spec 06 §7, §9) against the whole stack in containers.
 
 ```sh
-pnpm full:up            # compose project dticket-full, profile full (postgres, redis, queue-http ×2,
-                        # queue-controller ×2, api, web on :8080; admin :3000; api facade :4020 → identity / api)
+pnpm full:up            # compose project dticket-full, profile full (postgres, redis, kafka, queue-http ×2,
+                        # queue-controller ×2, commerce ×2, identity, catalog, ticketing, notification, web on :8080;
+                        # admin :3000; api facade :4020)
 pnpm e2e:chaos          # E2E_CHAOS=1 E2E_COMPOSE_PROJECT=dticket-full playwright test --project chaos
 pnpm e2e:chaos -g CH-07 # one case
 ```
@@ -46,7 +47,8 @@ pnpm e2e:chaos -g CH-07 # one case
 
 ## Cases
 
-CH-01…CH-15: the waiting room (`chaos.spec.ts`, invariants 1–6 above). CH-16…CH-18: the checkout (`ch16-18.spec.ts`, its own
+CH-01…CH-15: the waiting room (`chaos.spec.ts`, invariants 1–6 above). CH-19, CH-20: events and the relay (`ch19-20.spec.ts`,
+same per-case event and inventory invariants as CH-16…CH-18). CH-16…CH-18: the checkout (`ch16-18.spec.ts`, its own
 ON_SALE event per case through the backoffice API, `e2e/checkout-fixtures.ts`; the waiting room OFF; the inventory
 invariants of `backend/internal/inventory/invariants.sql` — the file the api embeds — instead of 1–6).
 
@@ -64,12 +66,14 @@ invariants of `backend/internal/inventory/invariants.sql` — the file the api e
 | CH-09b | Checkout down, brake fed by the test | `compose stop api`; the test posts `/internal/dev/health` from an api probe | brakeFactor → 0, serving frozen 15 s; after restart the brake releases (> 0) | pass |
 | CH-10 | Browser offline while waiting | `context.setOffline(true)` 30 s | page shows "Đang kết nối lại…", same seq, back to WAITING online | pass |
 | CH-11 | Browser offline while called | offline, rate → 40 until serving ≥ seq, +20 s | stays on /waiting offline; online → checkout | pass |
-| CH-12 | Two tabs, one account | second tab logs in with the same customer | one tab on checkout (201), the other shows "Mở ở tab này", one order | pass |
+| CH-12 | Two tabs, one account | second tab logs in with the same customer | one tab on checkout (201), the other shows "Mở ở tab này", one order | **fails since GO-API-73** (dc72ed0: an event is gated only by its own waiting room; the harness opens a `main` session, so the browser buyer of `dem-nhac-mua-ha` is sent straight to the checkout). The CH-01…CH-15 browser buyer needs the event's own gate |
 | CH-13 | Redis out of memory | `CONFIG SET maxmemory <used − 256 KiB>` 15 s | only 503 (never 500) in the window; recovery after reset | pass (was bug B1: Redis OOM → 500 INTERNAL) |
 | CH-14 | Double failure | SIGKILL queue-http-1 mid join burst (200), wait 2 reconcile periods (10 s), then `FLUSHALL` | invariant 1 | pass (the leader reconciles Redis → PG every 5 s; a Redis loss within one period of the kill can still lose the newest rows) |
-| CH-16 | Checkout api dies mid-order (GO-API-31, `ch16-18.spec.ts`) | 12 `POST /v1/me/orders` in flight, `docker kill -s KILL` api | every buyer retries with the same Idempotency-Key until answered: 201 with the same orderId as a first 201 (or the one committed without an answer), a further replay is the same order; one order + one hold per buyer; inventory invariants (01 §8.3) empty | pass expected (not yet run) |
+| CH-16 | A commerce replica dies mid-order (GO-API-31; GO-API-92: two replicas) | 12 `POST /v1/me/orders` in flight, `docker kill -s KILL` one of the two commerce replicas | while the killed replica is still down, every buyer's retry with the same Idempotency-Key is answered 201 by the other one (the edge fails over), with the same orderId as a first 201 (or the one committed without an answer); after the restart a replay is the same order; one order + one hold per buyer; inventory invariants (01 §8.3) empty | pass |
 | CH-17 | IPN storm | 200 concurrent signed mock IPNs (success) for one attempt | no 5xx; order PAID; one `order.paid` outbox row; one SUCCEEDED attempt; sold 1 / held 0; no refund; invariants empty | pass expected (not yet run) |
 | CH-18 | Postgres restart in a buying burst | 50 buyers on 30 GA tickets, `compose restart postgres` 0.4 s in | every buyer ends 201 or SOLD_OUT (retrying 5xx / no answer / IN_PROGRESS / 429 with its key); exactly 30 orders, one per buyer; held + sold = 30; invariants empty after recovery | pass expected (not yet run) |
+| CH-19 | Kafka down during checkout (GO-API-92) | 4 buyers admitted through the event's gate, `compose stop kafka` for 60 s while they order and pay | orders 201 and PAID with Kafka down; `order.paid` pending in `commerce.outbox`, no ticket, no admission released meanwhile; after `start`: one ticket per order, notification saw each `tickets.issued` once, every admission `released_at` set and the gate's active count back to 0 | pass |
+| CH-20 | Relay leader killed mid-batch (GO-API-92) | Kafka paused under the leader's batch of 12 paid orders, `docker kill -s KILL` the commerce replica holding `outbox.relay`, unpause | the other replica holds the lease; the checkout goes on through it; every order's events published, exactly one ticket per order (republished records deduped), invariants empty | pass |
 | CH-15 | Large opening | `assign_open` Lua past the 3 s client read timeout | — | **fixme** (needs a ~10^5 pre-queue) |
 
 Bugs B1–B3 and the CH-14 gap (evidence in `.superpowers/sdd/2026-11-18-go-api-web/chaos-report.md`) are

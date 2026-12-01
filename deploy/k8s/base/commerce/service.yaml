@@ -1,0 +1,25 @@
+# commerce: http = the routes the edge (ingress / gateway) sends here (final gateway table, deploy/k8s/README.md); grpc = internal callers only; internal = probes and metrics, never routed by the edge.
+apiVersion: v1
+kind: Service
+metadata:
+  name: commerce
+  labels:
+    app.kubernetes.io/name: commerce
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: commerce
+  ports:
+    - name: http
+      port: 4023
+      targetPort: http
+      protocol: TCP
+    - name: grpc
+      port: 9023
+      targetPort: grpc
+      protocol: TCP
+      appProtocol: grpc
+    - name: internal
+      port: 9020
+      targetPort: internal
+      protocol: TCP

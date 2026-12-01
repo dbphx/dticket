@@ -1,0 +1,25 @@
+# Non-secret settings of commerce (env, as in docker-compose.yml's `full` profile minus the dev-only mocks). Secrets
+# (DSNs, keys, tokens, provider credentials) come from the Secret dticket-commerce (deploy/k8s/README.md).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dticket-commerce
+data:
+  API_PORT: "4023"
+  API_GRPC_ADDR: ":9023"
+  API_INTERNAL_ADDR: ":9020"
+  API_TASK_COUNT: "2"
+  IDENTITY_MODE: "remote"
+  IDENTITY_JWKS_URL: "http://identity:4021/v1/auth/.well-known/jwks.json"
+  IDENTITY_GRPC: "identity:9021"
+  WR_JWKS_URL: "http://queue-http:3000/wr/v1/.well-known/jwks.json"
+  TICKETING_MODE: "service"
+  NOTIFICATION_MODE: "service"
+  CUSTOMER_SOURCE: "projection"
+  SALE_STATE_SOURCE: "projection"
+  GUARD_QUEUE_SOURCE: "projection"
+  PAYMENT_PUBLIC_BASE_URL: "https://dticket.example.invalid"
+  TRUST_PROXY_HOPS: "1"
+  GRPC_TLS_CERT: "/etc/dticket/grpc-tls/tls.crt"
+  GRPC_TLS_KEY: "/etc/dticket/grpc-tls/tls.key"
+  GRPC_TLS_CA: "/etc/dticket/grpc-tls/ca.crt"

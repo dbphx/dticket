@@ -1,0 +1,109 @@
+# queue-http: the waiting room edge API (/wr/v1/*) and its staff admin API (/admin/v1/waiting-room/*).
+# Image: backend/Dockerfile with BIN=queue (distroless static, user nonroot 65532); the tag is set by the overlay
+# (kustomize `images:`). Probes hit the internal listener (internal), never routed by the gateway.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: queue-http
+  labels:
+    app.kubernetes.io/name: queue-http
+    app.kubernetes.io/component: queue-http
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: queue-http
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: queue-http
+        app.kubernetes.io/component: queue-http
+    spec:
+      terminationGracePeriodSeconds: 30
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: queue-http
+      containers:
+        - name: queue-http
+          image: dticket/queue
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 3000
+              protocol: TCP
+            - name: internal
+              containerPort: 3090
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: dticket-common
+            - configMapRef:
+                name: dticket-queue-http
+            - secretRef:
+                name: dticket-queue-http
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: internal
+            periodSeconds: 2
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: internal
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: internal
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2
+          # placeholders, to be sized from load tests (k6) and production metrics
+          resources:
+            requests:
+              cpu: 250m
+              memory: 128Mi
+            limits:
+              cpu: "2"
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            privileged: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: grpc-tls
+              mountPath: /etc/dticket/grpc-tls
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: grpc-tls
+          secret:
+            secretName: dticket-queue-http-grpc-tls # tls.crt, tls.key (SAN = queue), ca.crt

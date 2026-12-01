@@ -336,7 +336,7 @@ func runHTTP(ctx context.Context, cfg config.Config, o runOptions) error {
 	return nil
 }
 
-// serveControllerMetrics serves /metrics and /healthz on WR_CONTROLLER_METRICS_PORT (plan port 3100) until
+// serveControllerMetrics serves /metrics, /healthz and /readyz on WR_CONTROLLER_METRICS_PORT (plan port 3100) until
 // ctx is done. Unset = no listener. A listen failure is logged, never fatal: metrics are not worth
 // stopping the controller.
 func serveControllerMetrics(ctx context.Context, env map[string]string, log *slog.Logger) {
@@ -346,10 +346,14 @@ func serveControllerMetrics(ctx context.Context, env map[string]string, log *slo
 	}
 	mux := http.NewServeMux()
 	mux.Handle("GET /metrics", metrics.Handler())
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+	ok := func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
-	})
+	}
+	mux.HandleFunc("GET /healthz", ok)
+	// /readyz = /healthz: the controller serves no traffic (no k8s Service routes to it), and leadership is a
+	// Redis lock, not readiness; the probe only tells that the process answers (deploy/k8s queue-controller)
+	mux.HandleFunc("GET /readyz", ok)
 	ln, err := net.Listen("tcp", ":"+port)
 	if err != nil {
 		log.Error("controller metrics listener", "port", port, "err", err.Error())

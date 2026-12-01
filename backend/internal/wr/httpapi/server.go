@@ -102,6 +102,14 @@ func newAdmin(d Deps) (*admin.Service, error) {
 		Customers: d.Customers}), nil
 }
 
+// RouteTable is the queue-http router as a dev / non-production process mounts it (admin routes on), built
+// without dependencies or background work, for route listings only (cmd/routes): its handlers must never be
+// called.
+func RouteTable() chi.Router {
+	s := &Server{d: Deps{NodeEnv: "development", Log: slog.Default()}, log: slog.Default(), admin: new(admin.Service)}
+	return s.routes()
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.router.ServeHTTP(w, r) }
 
 // Flags is the flag recorder (tests settle and flush it).

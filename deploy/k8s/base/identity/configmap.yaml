@@ -1,0 +1,14 @@
+# Non-secret settings of identity (env, as in docker-compose.yml's `full` profile minus the dev-only mocks). Secrets
+# (DSNs, keys, tokens, provider credentials) come from the Secret dticket-identity (deploy/k8s/README.md).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dticket-identity
+data:
+  IDENTITY_HTTP_ADDR: ":4021"
+  IDENTITY_GRPC_ADDR: ":9021"
+  IDENTITY_INTERNAL_ADDR: ":9121"
+  TRUST_PROXY_HOPS: "1"
+  GRPC_TLS_CERT: "/etc/dticket/grpc-tls/tls.crt"
+  GRPC_TLS_KEY: "/etc/dticket/grpc-tls/tls.key"
+  GRPC_TLS_CA: "/etc/dticket/grpc-tls/ca.crt"

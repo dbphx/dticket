@@ -1,0 +1,20 @@
+# queue-http: http = the routes the edge sends here (final gateway table, deploy/k8s/README.md); internal = probes and metrics, never routed by the edge.
+apiVersion: v1
+kind: Service
+metadata:
+  name: queue-http
+  labels:
+    app.kubernetes.io/name: queue-http
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: queue-http
+  ports:
+    - name: http
+      port: 3000
+      targetPort: http
+      protocol: TCP
+    - name: internal
+      port: 3090
+      targetPort: internal
+      protocol: TCP

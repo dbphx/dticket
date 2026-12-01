@@ -1,0 +1,12 @@
+# Settings every service reads (env). Per-service settings: <svc>/configmap.yaml; secrets: the Secret dticket-<svc>.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dticket-common
+data:
+  APP_ENV: "production" # mocks (staff auth, payments, OTP log, dev identity routes) are refused outside development / test
+  LOG_LEVEL: "info"
+  KAFKA_BROKERS: "kafka-0.kafka:9092,kafka-1.kafka:9092,kafka-2.kafka:9092" # placeholder: the cluster's brokers (RF 3, min.insync 2)
+  IDENTITY_ISSUER: "dticket-identity"
+  IDENTITY_AUDIENCE: "web"
+  STAFF_AUTH_MODE: "real"

@@ -1,0 +1,18 @@
+# Non-secret settings of queue-controller (env, as in docker-compose.yml's `full` profile minus the dev-only mocks). Secrets
+# (DSNs, keys, tokens, provider credentials) come from the Secret dticket-queue-controller (deploy/k8s/README.md).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dticket-queue-controller
+data:
+  WR_ROLE: "controller"
+  WR_CONTROLLER_METRICS_PORT: "3100"
+  NODE_ENV: "production"
+  IDENTITY_JWKS_URL: "http://identity:4021/v1/auth/.well-known/jwks.json"
+  IDENTITY_GRPC: "identity:9021"
+  WR_ORDER_EVENTS: "kafka"
+  WR_ORDER_EVENTS_LOOKBACK: "30m"
+  AVAILABILITY_SOURCE: "projection"
+  GRPC_TLS_CERT: "/etc/dticket/grpc-tls/tls.crt"
+  GRPC_TLS_KEY: "/etc/dticket/grpc-tls/tls.key"
+  GRPC_TLS_CA: "/etc/dticket/grpc-tls/ca.crt"

@@ -1,0 +1,20 @@
+# notification: http = the routes the edge sends here (final gateway table, deploy/k8s/README.md); internal = probes and metrics, never routed by the edge.
+apiVersion: v1
+kind: Service
+metadata:
+  name: notification
+  labels:
+    app.kubernetes.io/name: notification
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: notification
+  ports:
+    - name: http
+      port: 4025
+      targetPort: http
+      protocol: TCP
+    - name: internal
+      port: 9125
+      targetPort: internal
+      protocol: TCP

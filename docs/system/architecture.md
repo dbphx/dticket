@@ -38,23 +38,33 @@ Có một bản vẽ trực quan hơn ở artifact "dticket Runtime Map": https:
 | `migrate` | `full` | `dticket-migrate:local` | – | migration và seed (`-seed`) |
 | `queue-http` | `full` | `dticket-queue:local`, `WR_ROLE=http` | – | 2 replica |
 | `queue-controller` | `full` | `dticket-queue:local`, `WR_ROLE=controller` | – | 2 replica, một con giữ leader lock |
-| `api` | `full` | `dticket-api:local` | 127.0.0.1:4020 (route dev) | HTTP và job runner |
-| `web` | `full` | `dticket-web:local` (nginx có sẵn 3 app Vite) | 127.0.0.1:8080, :8081, :3000 | edge |
+| `kafka`, `kafka-init` | luôn chạy | `apache/kafka:4.4.0@sha256:833b…`, `dticket-kafkatopics:local` | 127.0.0.1:19092 | sự kiện giữa các dịch vụ; `kafka-init` tạo topic |
+| `identity` | `full` | `dticket-identity:local` | – | đăng nhập, `/v1/me*`, JWKS, `/dev/*` (dev) |
+| `catalog` | `full` | `dticket-catalog:local` | – | catalog công khai, API backoffice catalog |
+| `commerce` | `full` | `dticket-commerce:local` | – | 2 replica: đơn, thanh toán, tồn kho, guard; relay outbox và job định kỳ có lease |
+| `ticketing` | `full` | `dticket-ticketing:local` | – | phát vé từ `order.paid` |
+| `notification` | `full` | `dticket-notification:local` | – | e-mail vé, `/v1/admin/emails*` |
+| `web` | `full` | `dticket-web:local` (nginx có sẵn 3 app Vite) | 127.0.0.1:8080, :8081, :3000, :4020 | edge; :4020 là facade dev |
 
 Nguồn: `docker-compose.yml`. CDN dev proxy tới `s3:8333/dticket-media-dev`.
 
 ## Listener của edge (`infra/compose/nginx.conf`, `infra/local/nginx.conf`)
 
+Bảng route cuối (GO-API-92), được `tools/gateway/routes.test.mjs` kiểm với router của mọi dịch vụ:
+
 - **`:80` (host :8080), buyer edge**
-  - `/wr/v1/*` → `queue_http`.
-  - `/v1/*` → `api_stub` (tên upstream cũ, thực chất là api).
-  - `/v1/admin/*` → **404**.
-  - Các trang `/`, `/events`, `/events/{slug}`, `/checkout/{slug}`, `/payment-result`, `/waiting` phục vụ file tĩnh.
+  - `/wr/v1/*` → `queue_http` (`/wr/v1/status` cache 1 s).
+  - `/v1/auth/`, `= /v1/me`, `/v1/me/account`, `/v1/me/password` → `identity`.
+  - `^~ /v1/me/orders`, `/v1/payments/`, `~ ^/v1/shows/[^/]+/seats$` → `commerce`.
+  - `/v1/events` → `catalog`.
+  - `^~ /v1/admin/` và mọi `/v1/` khác → **404**. `/dev/*` không có ở đây.
+  - Các trang `/`, `/login`, `/signup`, `/account`, `/events`, `/events/{slug}`, `/checkout/{slug}`, `/payment-result`, `/waiting` phục vụ file tĩnh; đường dẫn lạ → 404 (không bao giờ là trang chờ).
 - **`:8081`, backoffice, chỉ bind 127.0.0.1**
-  - `/backoffice/` phục vụ SPA staff.
-  - `/v1/admin/*` → api. Body tối đa 3 MB riêng cho `PUT /v1/admin/venues/{id}/seatmap`.
-  - Có CSP.
+  - `/backoffice/` phục vụ SPA staff. Có CSP.
+  - `/v1/admin/emails` → `notification` (commerce là backup), `/v1/admin/risk-flags` → `commerce`, `/v1/admin/` còn lại → `catalog` (body tối đa 3 MB cho `PUT /v1/admin/venues/{id}/seatmap`).
+  - `/admin/v1/waiting-room/` → `queue_http`.
 - **`:3000`**: queue-http, dùng cho admin API phòng chờ và công cụ dev.
+- **`:4020`** (chỉ dev/compose, loopback): `/dev/` → `identity`, rồi bảng :80 và :8081 gộp lại; đường dẫn khác → 404.
 
 Admin chỉ mở trên loopback từ commit 812f46d. Buyer edge không đặt CSP; Turnstile cần `challenges.cloudflare.com` nếu sau này thêm CSP.
 

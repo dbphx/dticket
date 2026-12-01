@@ -1,8 +1,10 @@
 // Checkout chaos (GO-API-31), part of the opt-in `chaos` project (`pnpm e2e:chaos -g CH-1[678]`, against
 // `pnpm full:up`; e2e/chaos/README.md). Each case has its own ON_SALE event (e2e/checkout-fixtures.ts), the
 // waiting room OFF, and ends with the inventory invariants (01 §8.3: I1–I4, I6) empty.
-//   CH-16 the api is SIGKILLed while order POSTs are in flight → the retry with the same Idempotency-Key gets
-//         the same order (never a second one), one order per buyer.
+//   CH-16 one of the two commerce replicas is SIGKILLed while order POSTs are in flight → every buyer's retry with
+//         the same Idempotency-Key is answered by the surviving replica while the killed one is still down (the
+//         edge fails over), with the same order as a first 201 (never a second one), one order per buyer; after the
+//         killed replica is back, a replay is still the same order.
 //   CH-17 an IPN storm: 200 concurrent signed mock IPNs for one attempt → PAID once, one `order.paid`, sold 1.
 //   CH-18 Postgres restarts during a 50-buyer burst on 30 tickets → no oversell, one order per buyer at most,
 //         invariants empty after recovery.
@@ -50,34 +52,41 @@ async function apiAnswers(): Promise<void> {
   }, { timeout: 120_000, intervals: [1_000] }).toBe(401);
 }
 
-test('CH-16 api killed between create and response: the retry with the same key gets the same order', async () => {
+test('CH-16 a commerce replica killed between create and response: the other answers, same key → same order', async () => {
   test.setTimeout(5 * 60_000);
   const ev = await createSaleEvent({ ga: { capacity: 100 }, slugPrefix: 'ch16' });
-  const [api] = await containers('commerce');
-  expect(api, 'the api container').toBeTruthy();
+  const replicas = (await containers('commerce')).filter((c) => c.status === 'running');
+  expect(replicas, 'commerce runs two replicas (compose deploy.replicas: 2)').toHaveLength(2);
+  const killed = replicas[0]!;
   const body = { showId: ev.showId, items: [{ ticketTypeId: ev.gaId, qty: 1 }] };
   const buyers = await Promise.all(Array.from({ length: 12 }, () => BuyerApi.create()));
   const keys = buyers.map(() => randomUUID());
 
-  // all POSTs in flight, staggered over ~120 ms, and the api SIGKILLed in the middle of them: some are not
-  // started, some are mid-transaction (rolled back), some committed but never answered
+  // all POSTs in flight, staggered over ~120 ms, and one replica SIGKILLed in the middle of them: on it, some are
+  // mid-transaction (rolled back), some committed but never answered; the rest went to the other replica
   const first = buyers.map((b, i) => sleep(i * 10).then(() => b.order(body, keys[i]!)));
   await sleep(60);
-  await killContainer(api!);
+  await killContainer(killed);
   const firstAnswers = await Promise.all(first);
-  await startContainer(api!);
-  await waitHealthy(api!);
-  await apiAnswers();
 
+  // the surviving replica answers every retry while the killed one is still down
   const deadline = Date.now() + 120_000;
   const finals = await Promise.all(buyers.map((b, i) => orderUntilAnswered(b, body, keys[i]!, deadline)));
+  expect((await containers('commerce')).find((c) => c.id === killed.id)?.status, 'the killed replica is still down').not.toBe('running');
   test.info().annotations.push({ type: 'first answers', description: JSON.stringify(firstAnswers.map((a) => a.status)) });
   for (const [i, f] of finals.entries()) {
     expect(f.last.status, `buyer ${i}: ${JSON.stringify(f.last.body)}`).toBe(201);
     if (firstAnswers[i]!.status === 201) expect(f.last.body.orderId).toBe(firstAnswers[i]!.body.orderId);
-    // the same key again replays the same order. The retries above (409 IDEMPOTENCY_IN_PROGRESS for up to the
-    // 30 s lease of the killed request's key) may have spent this customer's order bucket (07 §8.1, 10/min,
-    // checked before the idempotency lookup): only a 429 RATE_LIMITED is waited out (Retry-After), like the client does; a 5xx, network error or IN_PROGRESS on the replay fails the test
+  }
+
+  await startContainer(killed);
+  await waitHealthy(killed);
+  await apiAnswers();
+  for (const [i, f] of finals.entries()) {
+    // the same key again replays the same order, whichever replica answers. The retries above (409
+    // IDEMPOTENCY_IN_PROGRESS for up to the 30 s lease of the killed request's key) may have spent this customer's
+    // order bucket (07 §8.1, 10/min, checked before the idempotency lookup): only a 429 RATE_LIMITED is waited out
+    // (Retry-After), like the client does; a 5xx, network error or IN_PROGRESS on the replay fails the test
     const again = await orderUntilAnswered(buyers[i]!, body, keys[i]!, Date.now() + 90_000, rateLimited);
     expect(again.last.status, `buyer ${i} replay: ${JSON.stringify(again.last.body)}`).toBe(201);
     expect(again.last.body.orderId).toBe(f.last.body.orderId);
