@@ -92,6 +92,22 @@ importers:
 
   packages/config: {}
 
+  packages/qr:
+    dependencies:
+      '@noble/ed25519':
+        specifier: 2.1.0
+        version: 2.1.0
+    devDependencies:
+      '@dticket/config':
+        specifier: workspace:*
+        version: link:../config
+      typescript:
+        specifier: ^5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: ^3.2.7
+        version: 3.2.7(@types/node@24.19.2)(jiti@2.7.0)(jsdom@31.0.1)(tsx@4.23.15)(yaml@2.9.1)
+
 packages:
 
   '@esbuild/aix-ppc64@0.28.2':
@@ -261,6 +277,9 @@ packages:
 
   '@jridgewell/sourcemap-codec@1.6.0':
     resolution: {integrity: sha512-T7jf+5zgsZHwNJ4lvQ7/aezbyk0nNX+zJVWpmHA7VYsEx7a7qr5Rg5IbtJFqkgze5Y2sruq1RUY8Q837Od7iFw==}
+
+  '@noble/ed25519@2.1.0':
+    resolution: {integrity: sha512-KM4qTyXPinyCgMzeYJH/UudpdL+paJXtY3CHtHYZQtBkS8MZoPr4rOikZllIutJe0d06QDQKisyn02gxZ8TcQA==}
 
   '@playwright/test@1.58.2':
     resolution: {integrity: sha512-akea+6bHYBBfA9uQqSYmlJXn61cTa+jbO87xVLCWbTqbWadRVmhxlXATaOjOgcBaWU4ePo0wB41KMFv3o35IXA==}
@@ -1063,6 +1082,8 @@ snapshots:
   '@exodus/bytes@1.16.0': {}
 
   '@jridgewell/sourcemap-codec@1.6.0': {}
+
+  '@noble/ed25519@2.1.0': {}
 
   '@playwright/test@1.58.2':
     dependencies:

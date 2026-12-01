@@ -3,8 +3,9 @@
 // read with the binaries' -envfile -root <dir> (it is named .env.local), so the process env set by compose
 // still wins over it.
 //
-// An existing file is kept (keys survive `docker compose up` again) unless -force. Refused with
-// APP_ENV=production or NODE_ENV=production.
+// An existing file keeps every line it has (keys survive `docker compose up` again); names it lacks (a key
+// added after it was written, e.g. TICKET_SIGNING_KEYS) are appended, as keys-dev.ts does. -force rewrites
+// the whole file. Refused with APP_ENV=production or NODE_ENV=production.
 package main
 
 import (
@@ -17,6 +18,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -37,17 +39,38 @@ func run(path string, force bool, env map[string]string) (string, error) {
 	if strings.TrimSpace(env["APP_ENV"]) == "production" || strings.TrimSpace(env["NODE_ENV"]) == "production" {
 		return "", errors.New("refuses to run with NODE_ENV=production or APP_ENV=production")
 	}
-	if _, err := os.Stat(path); err == nil && !force {
-		return "kept existing " + path + " (use -force to rotate)", nil
-	}
 	lines, err := generate()
 	if err != nil {
+		return "", err
+	}
+	var prefix string
+	if old, err := os.ReadFile(path); err == nil && !force {
+		present := map[string]bool{}
+		for _, l := range strings.Split(string(old), "\n") {
+			if m := envKey.FindStringSubmatch(l); m != nil {
+				present[m[1]] = true
+			}
+		}
+		missing := lines[:0:0]
+		for _, l := range lines {
+			if !present[l[0]] {
+				missing = append(missing, l)
+			}
+		}
+		if len(missing) == 0 {
+			return "kept existing " + path + " (use -force to rotate)", nil
+		}
+		lines, prefix = missing, string(old)
+		if prefix != "" && !strings.HasSuffix(prefix, "\n") {
+			prefix += "\n"
+		}
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return "", err
 	}
-	if err := writeFile(path, lines); err != nil {
+	if err := writeFile(path, prefix, lines); err != nil {
 		return "", err
 	}
 	names := make([]string, len(lines))
@@ -101,6 +124,14 @@ func generate() ([][2]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	qrKey, err := ed25519JWK()
+	if err != nil {
+		return nil, err
+	}
+	ticketKeys, err := json.Marshal([]map[string]json.RawMessage{{"kid": json.RawMessage(`1`), "privateJwk": json.RawMessage(qrKey)}})
+	if err != nil {
+		return nil, err
+	}
 	return [][2]string{
 		{"WR_TICKET_KEYS", string(ticket)},
 		{"WR_TICKET_ACTIVE_KID", "wrt-dev-1"},
@@ -116,12 +147,20 @@ func generate() ([][2]string, error) {
 		{"IDENTITY_JWKS_URL", "http://localhost:4021/v1/auth/.well-known/jwks.json"},
 		{"IDENTITY_ISSUER", "dticket-identity"},
 		{"IDENTITY_AUDIENCE", "web"},
+		// ticket QR signing (backend/internal/tickets/qr): kid is an integer (uint16 in the QR)
+		{"TICKET_SIGNING_KEYS", string(ticketKeys)},
+		{"TICKET_SIGNING_ACTIVE_KID", "1"},
 	}, nil
 }
 
-// writeFile writes KEY='value' lines (the keys-dev.ts format) with mode 0600, atomically.
-func writeFile(path string, lines [][2]string) error {
+// envKey matches a KEY= line the way keys-dev.ts does.
+var envKey = regexp.MustCompile(`^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=`)
+
+// writeFile writes prefix (an existing file's content, kept verbatim) then KEY='value' lines (the keys-dev.ts
+// format) with mode 0600, atomically.
+func writeFile(path, prefix string, lines [][2]string) error {
 	var b strings.Builder
+	b.WriteString(prefix)
 	for _, l := range lines {
 		if strings.ContainsAny(l[1], "'\n") {
 			return fmt.Errorf("%s: value not representable in single quotes", l[0])

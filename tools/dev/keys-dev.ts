@@ -27,6 +27,9 @@ const generated: Record<string, string> = {
   IDENTITY_JWKS_URL: 'http://localhost:4021/v1/auth/.well-known/jwks.json',
   IDENTITY_ISSUER: 'dticket-identity',
   IDENTITY_AUDIENCE: 'web',
+  // ticket QR signing (backend/internal/tickets/qr, spec 03 §3.2): kid is an integer (uint16 in the QR)
+  TICKET_SIGNING_KEYS: JSON.stringify([{ kid: 1, privateJwk: await ed25519() }]),
+  TICKET_SIGNING_ACTIVE_KID: '1',
 };
 
 const force = process.argv.includes('--force');

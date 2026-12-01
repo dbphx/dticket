@@ -1,0 +1,23 @@
+{
+  "name": "@dticket/qr",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "pnpm run test:unit",
+    "test:unit": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "lint": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@noble/ed25519": "2.1.0"
+  },
+  "devDependencies": {
+    "@dticket/config": "workspace:*",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.7"
+  }
+}
