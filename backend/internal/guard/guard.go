@@ -138,15 +138,16 @@ func New(d Deps) *Guard {
 		d.Now = time.Now
 	}
 	log := logOrDiscard(d.Log)
+	// M2: one breaker for the guard's Redis calls: a burst of connection failures anywhere means Redis is down
+	// (the gate witness read of the directory too)
+	breaker := NewBreaker(d.Now)
 	dir := d.Directory
 	if dir == nil {
 		var err error
-		if dir, err = NewQueueDirectory(d.Pool, d.QueueSource, WithGateCfg(d.Redis, t.RedisTimeout, log)); err != nil {
+		if dir, err = NewQueueDirectory(d.Pool, d.QueueSource, WithGateCfg(d.Redis, t.RedisTimeout, log), WithBreaker(breaker)); err != nil {
 			panic(err) // a config bug: LoadConfig validates GUARD_QUEUE_SOURCE
 		}
 	}
-	// M2: one breaker for the guard's Redis calls: a burst of connection failures anywhere means Redis is down
-	breaker := NewBreaker(d.Now)
 	newParts := func(qid string) *queueParts {
 		return &queueParts{
 			state: NewStateResolver(StateResolverOptions{Redis: d.Redis, Pool: d.Pool, Directory: dir, Qid: qid, Now: d.Now,

@@ -79,6 +79,13 @@ func WithGateCfg(rdb redis.UniversalClient, timeout time.Duration, log *slog.Log
 	}
 }
 
+// WithBreaker routes the gate witness read through the guard's shared Redis breaker (M2): while it is open the
+// read is skipped (the projection is the only witness, as on a read error), so a Redis that is down costs no
+// RedisTimeout per event per second; a down error counts toward it, a success closes it.
+func WithBreaker(b *Breaker) DirectoryOption {
+	return func(d *projectionDirectory) { d.breaker = b }
+}
+
 // NewQueueDirectory returns source's directory on pool ("" = projection).
 func NewQueueDirectory(pool *pgxpool.Pool, source string, opts ...DirectoryOption) (QueueDirectory, error) {
 	switch source {
@@ -179,6 +186,7 @@ type projectionDirectory struct {
 	rdb     redis.UniversalClient
 	timeout time.Duration
 	log     *slog.Logger
+	breaker *Breaker // WithBreaker; nil = none
 }
 
 // EventQueueSession: the projected non-ENDED session. With no such row (none, or the projected session ENDED)
@@ -207,6 +215,9 @@ func (d projectionDirectory) EventQueueSession(ctx context.Context, eventID stri
 	if d.rdb == nil {
 		return nil, nil
 	}
+	if d.breaker != nil && d.breaker.IsOpen() {
+		return nil, nil // Redis down (M2): the projection is the only witness, as on a read error below
+	}
 	// one round trip: the queue's cfg and the gate's armed marker (written by gate ON right after its commit, so
 	// a gate switched on while the controller is down, before any cfg exists, is seen too)
 	k := wrredis.NewKeys(eventID)
@@ -224,8 +235,14 @@ func (d projectionDirectory) EventQueueSession(ctx context.Context, eventID stri
 		return witness{cfg: hm.Val(), armed: ar.Val()}, nil
 	})
 	if err != nil {
+		if down, _ := classify(err); down && d.breaker != nil {
+			d.breaker.Failure()
+		}
 		d.log.Warn("admission guard: event queue cfg unreadable, gate from the projection only", "eventId", eventID, "err", err.Error())
 		return nil, nil
+	}
+	if d.breaker != nil {
+		d.breaker.Success()
 	}
 	// a session the projection already holds (its ENDED row, of this epoch or a later one) is no witness
 	seen := func(ep int64, sid string) bool {

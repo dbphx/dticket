@@ -386,3 +386,40 @@ func TestGateArmedWhileControllerDown(t *testing.T) {
 	require.Equal(t, wrredis.ArmedValue(int64(again.Epoch), again.ID), e.rdb.Get(bg, ek.Armed).Val())
 	require.True(t, gated())
 }
+
+// countPipelines counts the pipelines a client sends (redis.Hook).
+type countPipelines struct{ n atomic.Int32 }
+
+func (c *countPipelines) DialHook(next redis.DialHook) redis.DialHook          { return next }
+func (c *countPipelines) ProcessHook(next redis.ProcessHook) redis.ProcessHook { return next }
+func (c *countPipelines) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error { c.n.Add(1); return next(ctx, cmds) }
+}
+
+// Final review M5: the gate witness read goes through the guard's shared breaker. Redis down: each failed read
+// counts; once the breaker opens, the read is skipped (the projection is the only witness), so a dead Redis
+// costs no RedisTimeout per event per second. The answer is the same either way (no projected gate: nil).
+func TestGateWitnessUsesBreaker(t *testing.T) {
+	e := startEnv(t)
+	e.reset(t)
+	ev := uuid.NewString()
+	rdb := deadRedis(t)
+	hook := &countPipelines{}
+	rdb.AddHook(hook)
+	b := NewBreaker(nil)
+	dir, err := NewQueueDirectory(e.pool, QueueSourceProjection, WithGateCfg(rdb, 0, nil), WithBreaker(b))
+	require.NoError(t, err)
+	for i := 0; i < 5; i++ {
+		s, err := dir.EventQueueSession(bg, ev)
+		require.NoError(t, err)
+		require.Nil(t, s)
+	}
+	require.EqualValues(t, 5, hook.n.Load(), "each read tried Redis")
+	require.True(t, b.IsOpen(), "five down errors open the breaker")
+	for i := 0; i < 3; i++ {
+		s, err := dir.EventQueueSession(bg, ev)
+		require.NoError(t, err)
+		require.Nil(t, s)
+	}
+	require.EqualValues(t, 5, hook.n.Load(), "breaker open: Redis not tried")
+}
