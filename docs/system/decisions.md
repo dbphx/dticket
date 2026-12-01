@@ -43,3 +43,32 @@ Các điểm này đã ghi ở đầu spec 07:
 - **Kho dev là SeaweedFS, CDN dev là nginx.** Prod dùng S3 và CloudFront.
 - **Phương thức thanh toán và site key Turnstile của web nhận lúc build** (`VITE_*`). Chưa có endpoint `GET …/payment-methods` theo 02 §9.1.
 - **Tiền tệ:** mọi số tiền là VND kiểu `int64`, ra JSON dưới dạng chuỗi số nguyên (`Money`).
+
+## Tách dịch vụ (30/11/2026 – 01/12/2026)
+
+Plan `docs/superpowers/plans/2026-11-30-services-split.md`, GO-API-77…93. Quyết định tổng: [ADR](adr/2026-11-30-services-split.md). Nguồn các dòng dưới đây là các dòng `Ruling:` trong `.superpowers/sdd/2026-11-30-services-split/progress.md`.
+
+| Quyết định | Lý do | Cái giá nếu sai |
+|---|---|---|
+| **Commerce sở hữu trạng thái bán** (ngừng bán, mở lại, huỷ là lệnh `SaleStateService` chạy trước tx của catalog); snapshot của catalog chỉ mang dữ liệu mô tả | giữ nguyên "huỷ chờ mọi hold, mọi hold sau thấy trạng thái mới"; thiết kế push + projection để lại cửa sổ | ngừng bán / huỷ phụ thuộc commerce sống |
+| Snapshot được điền cột trạng thái bán khi tạo dòng hoặc cột còn NULL, không ghi đè lệnh; `CANCELLED` không quay lại (Task 9) | sự kiện ngừng / huỷ trước khi tách không có nguồn khác | snapshot cũ có thể ngừng bán một sự kiện chưa ai ra lệnh; drift sẽ hiện ra |
+| Ngừng bán / huỷ không còn cửa sổ (Task 10): `TestStopSaleRefusedRightAfterCommand`; push đồng bộ + `propagation: "pending"` chỉ cho dữ liệu mô tả | lệnh đi trước tx catalog | – |
+| Job `orders.cancel_show` thay consumer `orders.cancel`: quyết định theo `sale_*` lúc chạy, lấy mọi suất của sự kiện huỷ, idempotent quá 7 ngày dedupe | không sót đơn của suất tạo trong lúc huỷ | – |
+| Drift thay bằng job catalog 60 s + RPC `GetAppliedVersions`, gauge `dticket_projection_drift`, đẩy lại sự kiện trễ (Task 12) | comparator cũ đọc hai schema, không còn được | thêm một RPC |
+| Rollback sau Task 12 = chuỗi Down (dịch vụ rồi 00026) + image trước; Down 00002 trả lại cả lịch sử outbox; không view tương thích (Task 12) | image cũ không chạy được trên schema mới | rollback chậm hơn plan hứa |
+| `search_path` của role `dticket`: schema dịch vụ đứng **sau** `public` tới Task 14, rồi 00029 đặt tất cả lên trước (Task 8) | mọi schema có `outbox`/`job`/… cùng tên; bảng sống còn ở `public` | công cụ dev phân giải tên không ghi schema sai chỗ |
+| Số migration đổi so với plan: 00025 (inventory), 00026 (catalog / commerce), 00027, 00028, 00029 (waiting room) | các số plan định đã bị dùng | – |
+| Relay không dùng `NOTIFY`, poll 200 ms (Task 3) | `NOTIFY` tuần tự hoá commit của mọi tx ghi outbox trên đường mua | thêm tối đa ~0,2 s trễ sự kiện |
+| 5 lần thử tổng rồi DLQ / chặn (Task 2) | test của brief | – |
+| `TICKETING_MODE` có giá trị `service` (plan ghi `kafka`) | tên cờ theo nghĩa | – |
+| `dt-seq-src` đi kèm `dt-seq`, chỉ so seq trong cùng nguồn; `commerce.outbox_seq` đặt trên seq của `public` (Task 5, 12) | ticketing bỏ sự kiện có seq lùi | ticketing bỏ nhầm sự kiện khi đổi nguồn |
+| Token cấp trước khi khoá giữ `cv` cũ; lệnh khoá giữ bởi marker Redis + tập locked trong < 1 s; identity không cấp token mới cho khách bị khoá (Task 7) | không ép fallback gRPC cho mọi token | – |
+| `venueAddress` của e-mail giữ tên tỉnh/thành qua snapshot; 00027 điền dòng cũ (Task 12) | giữ hành vi trước khi tách | thêm một trường projection |
+| `readSnapshot` lỗi không làm hỏng tx thanh toán (WARN + `dticket_order_snapshot_incomplete_total`); job cũ trong `public.job` được giao hoặc migration dừng (Task 12) | cả hai làm mất kết quả của khách nếu sai | – |
+| `CatalogQueryService` chưa phục vụ (chưa client nào gọi); `BatchGetCustomers` chưa làm | không xây thứ không ai dùng | làm khi có người gọi |
+| Lần chạy đầu của `waitingroom.orders` đọc từ `now − WR_ORDER_EVENTS_LOOKBACK` (30 phút), không đọc lại 7 ngày (Task 13) | đọc lại backlog làm nhả chỗ trễ tới khi admission hết hạn | `order.paid` cũ hơn 30 phút của admission còn sống không được Kafka nhả (admission tự hết ≤ 900 s) |
+| Catalog không còn tắt cổng trực tiếp: phòng chờ đọc `catalog.event.state` vào `waitingroom.event_state`, tự kết thúc phiên khi huỷ / kết thúc; bật / tắt khi chưa có trạng thái → `503 EVENT_STATE_PENDING` (Task 14) | allow-list chéo schema phải rỗng | bật / tắt cổng thấy trạng thái sự kiện trễ vài giây |
+| Guard không mở cửa vì projection chậm: đọc cfg Redis khi projection không có phiên sống; thêm dấu `armed` để chặn cả khi controller chết lúc bật (Task 14) | projection chậm từng làm guard fail open (hồi quy bảo mật) | ≤ 1 lần đọc Redis mỗi giây mỗi sự kiện |
+| Gate hold p95 50 ms: chấp nhận bằng so A/B với base trên cùng máy (Task 9, 10, 12, 14), đo lại trên staging ở Task 17 | laptop dev nhiễu (base cũng vượt 50 ms; tải host 14–265) | hồi quy vài ms trên hold lọt qua tới Task 17 |
+| Chaos harness gác bằng cổng của chính sự kiện seed (Task 15); `account.spec` lỗi do khoá dev đọc pepper của compose | `main` không còn gác sự kiện từ GO-API-73 | – |
+| Redis dùng chung guard ↔ phòng chờ giữ lại, hợp đồng ở `contracts/wrredis` | thêm hop gRPC vào đường mua | thay khoá phải đổi hai phía cùng lúc |

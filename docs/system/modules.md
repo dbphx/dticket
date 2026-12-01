@@ -2,6 +2,22 @@
 
 Mỗi mục ghi bốn thứ: package làm gì, API chính, ai gọi nó, bảng nó sở hữu và bất biến nó giữ. Chi tiết luồng ở [flows.md](flows.md).
 
+## Package theo dịch vụ (từ plan services-split)
+
+Một module Go (`github.com/dticket/backend`), mỗi dịch vụ một binary. Một package chỉ được dùng bảng của schema dịch vụ chạy nó (role PG chặn phần còn lại). Bảng dịch vụ đầy đủ: [architecture.md](architecture.md#bản-đồ-dịch-vụ).
+
+| Dịch vụ (binary) | Package | Schema |
+|---|---|---|
+| identity (`cmd/identity`) | `identity`, `blocklist` (marker Redis, bên ghi) | `identity` |
+| catalog (`cmd/catalog`) | `catalog`, `catalogadmin` (trừ e-mail và risk), `media`, `htmlsafe` | `catalog` |
+| commerce (`cmd/commerce`, alias `cmd/api`; khởi tạo ở `commerce/app`) | `orders`, `orders/saleproj`, `inventory`, `inventory/admin`, `inventory/availability`, `payments`, `guard`, `risk`, `idempotency`, `ratelimit`, `commerce/commercehttp`, `wr/apihealth` (bên ghi) | `commerce` |
+| waiting-room (`cmd/queue`) | `wr/*` | `waitingroom` |
+| ticketing (`cmd/ticketing`) | `tickets` | `ticketing` |
+| notification (`cmd/notification`) | `notification`, `notification/admin`, `mail` | `notification` |
+| dùng chung | `platform/*`, `pgerr`, `jobs`, `outbox`, `api` (config, router, `RenderError`, `BuyerAuth`), `contracts/wrredis`, `testkit` | – |
+
+Các rollback `*_MODE=inprocess` cho commerce chạy luôn package của dịch vụ khác (`tickets`, `mail`, `identity`) trên pool `search_path` của schema đó, nên cần DSN owner ([operations.md](operations.md#cờ-khởi-động-và-rollback)).
+
 ## Nền tảng
 
 ### `platform`
@@ -28,14 +44,25 @@ Mỗi mục ghi bốn thứ: package làm gì, API chính, ai gọi nó, bảng 
 - **Bảng:** `job`, `periodic_lease`.
 
 ### `outbox`
-- **API:** `Add(ctx, tx, aggregate, type, payload)`, id là UUIDv7.
-- **Bảng:** `outbox`.
-- **Bên đọc:**
-  - controller phòng chờ đọc `order.paid`;
-  - (`catalog.show.cancelled` / `catalog.event.cancelled` là fact cho dịch vụ khác; huỷ đơn do job `orders.cancel_show`.)
+- **API:** `Add(ctx, tx, aggregate, key, type, payload)`, id là UUIDv7, `seq` từ sequence của schema. Gọi **sau** khi đã khoá dòng aggregate của `key` (static test kiểm).
+- **Bảng:** `outbox` của schema đang chạy (`id`, `seq`, `aggregate`, `key`, `type`, `payload`, `traceparent`, `created_at`, `published_at`, `topic`, `parked_at`, `parked_reason`; index `outbox_unpublished (seq) WHERE published_at IS NULL`).
+- **Bên đọc:** chỉ relay của dịch vụ đó ([flows.md](flows.md#161-outbox-và-relay)). Rollback `WR_ORDER_EVENTS=outbox` cho phòng chờ poll `commerce.outbox` (`order.paid`).
+
+### `platform/kafkax`, `platform/outboxrelay`
+- **`kafkax`:** producer idempotent đồng bộ, consumer group (commit sau hiệu ứng, thử 5 lần, DLQ hoặc chặn, `StartLookback`), bảng topic và `EnsureTopics`, `ReplayDLQ`, helper `inbox`. Metric `dticket_kafka_consumer_blocked{group}`, `dticket_kafka_dlq_total{group}`, `dticket_kafka_consumer_retries_total{group}`.
+- **`outboxrelay`:** relay một leader mỗi schema, bảng route theo schema (`routes.go`), park, `Cleanup`. Metric `dticket_outbox_pending`, `_oldest_pending_seconds`, `_unrouted`, `_parked` (`{schema}`, chỉ leader xuất), `dticket_relay_published_total{topic}`.
+
+### `platform/grpcx`, `platform/jwks`, `platform/health`, `platform/metrics`, `platform/tracing`
+- **`grpcx`:** server (chuỗi interceptor, deadline bắt buộc ngoài dev, allowlist `authz.go`, mTLS `GRPC_TLS_*`), client `Dial` (retry đọc), lỗi `Error` / `HTTPError` mang envelope HTTP qua hop. `TestErrorReasonsMapped` bắt mọi mã `RenderError` phải có trong bảng ánh xạ.
+- **`jwks`:** cache JWKS Ed25519 (5 phút, kid lạ refetch tối đa 1 lần/30 s, stale-if-error 1 giờ). Dùng cho token người mua (JWKS identity) và admission (JWKS queue).
+- **`health`:** `/healthz`, `/readyz` (chỉ PG là phụ thuộc chết; Redis, Kafka chỉ báo), `/metrics`, trên cổng nội bộ của mỗi dịch vụ.
+- **`metrics`:** registry Prometheus dùng chung. **`tracing`:** OpenTelemetry, chỉ xuất khi đặt `OTEL_EXPORTER_OTLP_ENDPOINT`.
+
+### `contracts/wrredis`
+- **Trách nhiệm:** hợp đồng khoá Redis và Lua dùng chung giữa phòng chờ (chủ) và guard của commerce (`cfg`, `boot`, `e:{cid}`, `rv`, `rvc`, `bucket2`, `stats`, `armed`, `hold_budget.lua`, sức khoẻ route). Golden test ở cả hai phía.
 
 ### `api`
-- **Trách nhiệm:** `Config`/`LoadConfig` (`config.go`, xem [operations.md](operations.md)), router, `RenderError`, `BuyerAuth` (verify JWT identity, kiểm block marker, claim `phone_verified`).
+- **Trách nhiệm:** `Config`/`LoadConfig` của commerce (`config.go`), `CatalogConfig` (`catalog_config.go`), `LoadIdentityConfig`, xem [operations.md](operations.md); router, `RenderError`, `RenderGRPCError`, `BuyerAuth` (verify JWT qua JWKS của identity, kiểm block marker và tập locked, claim `phone_verified`, `cv`).
 
 ### `htmlsafe`
 - **Trách nhiệm:** allowlist HTML cho `description_html` của sự kiện, dùng cả khi ghi lẫn khi đọc công khai.
@@ -52,8 +79,8 @@ Mỗi mục ghi bốn thứ: package làm gì, API chính, ai gọi nó, bảng 
 - **Bảng:** `customer` (thêm `username`, `password_hash`, `password_set_at`, `profile_completed_at` ở 00015; `contact_email` ở 00016), `session` (`auth_method` có thêm `'password'`), `otp_challenge`.
 
 ### `blocklist`
-- **Trách nhiệm:** marker chặn khách trong Redis, nạp lại từ PG mỗi 2 s, nên mất Redis không làm mở khoá cho ai.
-- **Ai dùng:** BuyerAuth, queue (join, redeem), nút "chặn khách" của risk.
+- **Trách nhiệm:** marker chặn khách trong Redis (`id:blocked:{cid}`, identity đặt khi khoá) và tập khách bị khoá nạp lại mỗi 2 s qua `LockedSource`, nên mất Redis không làm mở khoá cho ai. Commerce: `commerce.customer_proj`; queue: `CustomerAdminService/ListLockedCustomers` (lỗi giữ tập cũ).
+- **Ai dùng:** BuyerAuth (commerce), queue (join, redeem). Nút "chặn khách" của risk và trang phòng chờ gọi `CustomerAdminService.BlockCustomer` của identity.
 
 ### `guard`
 - **Trách nhiệm:** AdmissionGuard của `POST /v1/me/orders` (06 §7.9): chọn hàng → state → token → verify → revocation → van 2 cho mỗi admission → van 2 toàn cục (Lua atomic).
@@ -65,6 +92,8 @@ Mỗi mục ghi bốn thứ: package làm gì, API chính, ai gọi nó, bảng 
   - **Cửa sổ go-live (2026-11-29):** PG đã chỉ hàng của sự kiện nhưng cfg Redis của hàng còn `OFF` thì `503 INVENTORY_BUSY {retryAfterS:1}` bất kể `main` (không rơi về `main`, không cho qua không hàng). Cửa sổ kết thúc (Redis `OFF` trước khi PG `ENDED`) cũng ~1 giây 503. Hàng chưa mở: xem mục `wr/*` bên dưới (`QUEUE_NOT_OPEN`).
 - **API:** `Middleware`, `AdmissionJti(ctx)`, `AdmissionIssuedAt(ctx)` (ưu tiên `iatMs`).
 - **Hành vi khi Redis lỗi:** lỗi kết nối thì dùng fallback trong tiến trình; OOM thì đóng (fail closed).
+- **Nguồn PG (GO-API-91, `queueproj.go`):** `GUARD_QUEUE_SOURCE=projection` đọc `commerce.wr_queue` / `wr_revocation` (consumer `commerce.wr-projection`); `wrpg` (rollback) đọc thẳng `waitingroom.waiting_room_*`. Show → event đọc `commerce.sale_show`. Khi projection không có phiên sống: đọc cfg Redis + dấu `armed` để không mở cửa ([flows.md](flows.md#165-phòng-chờ--commerce)). Job `guard.revocation.cleanup` mỗi giờ.
+- **Bảng:** `wr_queue`, `wr_revocation`.
 
 ### `wr/*` (phòng chờ, binary `cmd/queue`)
 | Package | Việc |
@@ -73,9 +102,9 @@ Mỗi mục ghi bốn thứ: package làm gì, API chính, ai gọi nó, bảng 
 | `store` | khoá Redis và các script Lua |
 | `pg` | ghi bền `waiting_room_*` |
 | `httpapi` | route `/wr/v1/*` (join có Turnstile, redeem, status, me, release: rời trang mua vé trả suất ngay, spec 06 §7.5a), admin, internal. Mọi route nhận `q` (mặc định `main`; sai thì 400 `WR_QUEUE_INVALID`); `status?event=<uuid>` trả trạng thái hàng đang phục vụ sự kiện (`q` và `event` cùng lúc thì 400). Chỉ `main` và hàng sống có bundle (snapshot 1 s), hàng lạ thì OFF / 409 `WR_OFF`. Cache nginx của status khoá theo `q` và `event`; status chỉ nhận query đúng dạng chuẩn (khác thì 400) |
-| `controller` | supervisor dò hàng sống mỗi 2 s và chạy một role (leader, tick, opening, reconcile 5 s, cờ bot, recovery) cho mỗi hàng cộng `main`; role của hàng đã kết thúc còn chạy thêm 10 phút. Order consumer chạy một lần (role main, một cursor). Sức khoẻ api và độ trễ writer chỉ theo `main` |
+| `controller` | supervisor dò hàng sống mỗi 2 s và chạy một role (leader, tick, opening, reconcile 5 s, cờ bot, recovery) cho mỗi hàng cộng `main`; role của hàng đã kết thúc còn chạy thêm 10 phút. Sức khoẻ api và độ trễ writer chỉ theo `main`. Ngoài tick (mọi tiến trình controller, GO-API-90/91): consumer `waitingroom.orders`, `waitingroom.availability`, `waitingroom.event-state`, relay `waitingroom.outbox`, dọn carried mỗi giờ. `WR_ORDER_EVENTS=outbox` (rollback): order consumer cũ poll `commerce.outbox` (một cursor, role main) |
 | `keys` | ký admission JWT và ticket |
-| `adapters` | Turnstile, access-token verifier, staff auth, metrics |
+| `adapters` | Turnstile, access-token verifier, staff auth, metrics; projection Kafka: `order_events_kafka.go` (`waitingroom.orders` → nhả admission, `carried_order`), `event_availability_proj.go`, `event_state_proj.go`; bản đọc bảng cho rollback (`PgOutboxSource`, `PgEventAvailability`) |
 | `apihealth` | api ghi sức khoẻ route đặt vé để controller phanh |
 | `admin` | API admin phiên: registry store theo hàng, thao tác trên hàng của chính session; danh sách session qua mọi hàng (`?eventId=`); chặn khách thu hồi ở mọi hàng sống |
 | `config` | env của queue |
@@ -84,9 +113,10 @@ Mỗi mục ghi bốn thứ: package làm gì, API chính, ai gọi nó, bảng 
 - Session tạo kèm `eventId` chạy trong hàng `queue_id = eventId` (uuid viết thường), nếu không thì `main`. Mỗi hàng một session sống; nhiều hàng sự kiện chạy song song với `main`.
 - **Resolve(event) (2026-11-29):** hàng của sự kiện nếu có session `state <> 'ENDED'`; không thì ungated (guard cho qua, `status?event=E` trả OFF với `qid = E`, `opensAt` null). Không bao giờ rơi về `main`; `pg.ResolveQueue` chỉ trả `main` khi `eventID` rỗng.
 - **Hàng của sự kiện chưa mở (2026-11-29, GO-API-58):** sự kiện có session riêng `state <> 'ENDED'` mà `prequeue_at > now()` → guard từ chối mọi đơn `409 SALES_CLOSED {reason:"QUEUE_NOT_OPEN", prequeueAt, opensAt}`, dù cửa sổ bán của loại vé đã mở và dù `main` đang sống hay tắt (cùng cache 1 s / cũ tối đa 30 s với Resolve). `status?event=E` khi đó trả status của chính E (OFF kèm `opensAt`), không phải của `main`; trang chờ hiện "Hàng chờ chưa mở. Mở lúc …" và không chuyển đi. Session đã lên lịch của `main` không chặn.
-- **Công tắc phòng chờ (2026-11-29, GO-API-74):** `wr/admin/gate.go` (`Gate`, `GateOn`, `GateOff`), `wr/pg/admin.go` (`GateEventRow` share-lock event, `LiveEventSession`, `EndEventSessions`), `catalogadmin` `endGate` (huỷ sự kiện/suất cuối tắt cổng cùng tx). Route trên queue-http: `GET /admin/v1/waiting-room/events/{id}` (`{on, session, live:{waiting, activeAdmissions, carried, maxActive, unavailable?}}`; Redis lỗi thì `200` từ PG, `unavailable:true`), `POST …/on` (body tuỳ chọn `maxActive|rate|burst|admissionTtlS`), `POST …/off`. Mã lỗi: `404 EVENT_NOT_FOUND`, `409 EVENT_NOT_SELLABLE {status}`, `409 CONFLICT {reason:"GATE_SWITCHING"}`.
+- **Công tắc phòng chờ (2026-11-29, GO-API-74; sửa GO-API-91):** `wr/admin/gate.go` (`Gate`, `GateOn`, `GateOff`, dấu `armed`), `wr/pg/admin.go` (`GateEventRow` share-lock `waitingroom.event_state`, `LiveEventSession`, `EndEventSessions`). Huỷ / kết thúc sự kiện tắt cổng qua consumer `waitingroom.event-state` (catalog không còn `endGate`). Route trên queue-http: `GET /admin/v1/waiting-room/events/{id}` (`{on, session, live:{waiting, activeAdmissions, carried, maxActive, unavailable?}}`; Redis lỗi thì `200` từ PG, `unavailable:true`), `POST …/on` (body tuỳ chọn `maxActive|rate|burst|admissionTtlS`), `POST …/off`. Mã lỗi: `404 EVENT_NOT_FOUND`, `409 EVENT_NOT_SELLABLE {status}`, `409 CONFLICT {reason:"GATE_SWITCHING"}`.
 - **Người đã có đơn (carried, GO-API-71/73):** `pg.CarriedOrders(qid, sessionID)` (đơn `PENDING_PAYMENT`, hold ACTIVE chưa hết hạn, `o.event_id = E`, và carried trừ khi `admission_jti` là admission còn sống của session hiện tại: jti rỗng, của session cũ hoặc đã nhả/hết hạn/thu hồi vẫn là carried, nên bật→tắt→bật không cho mua gấp đôi `maxActive`; `ORDER BY expires_at DESC`, tối đa 100.000; `main` trả rỗng). Controller `syncCarried` mỗi nhịp sau `PruneActive` và trước chuyển trạng thái; Lua `sync_carried` ghi `carry:{orderId}` vào `active` và tập đôi `wr:{qid}:carried` (cùng score), `counters.lua` đếm bằng hai ZCOUNT, `prune_active` dọn cả hai, `clear_carried` xoá khi DRAINING → OFF/ENDED hoặc nhịp không còn session sống. Recovery cũng đồng bộ carried. `maxActive` tính cả carried; DRAINING → OFF chỉ chờ người được admit. PG lỗi: member giữ, hết hạn theo score.
-- Order consumer nhả đúng admission đã thanh toán (`admissionJti` trong outbox) trong hàng của nó; fallback theo customer chỉ ở `main`. Failover Redis báo cho mọi hàng sống.
+- Order consumer nhả đúng admission đã thanh toán (`admissionJti` trong `order.paid`) trong hàng của nó; fallback theo customer chỉ ở `main`. Failover Redis báo cho mọi hàng sống.
+- **Bảng (schema `waitingroom`):** `waiting_room_*`, `carried_order`, `event_availability`, `event_state`, cùng `outbox`, `inbox`, `job`, `periodic_lease`, `audit_log` của schema.
 - Ticket và admission mang `qid` thật.
 
 Spec: `06-waiting-room.md`.
@@ -97,13 +127,22 @@ Spec: `06-waiting-room.md`.
 - **Route công khai:**
   - `GET /v1/events`.
   - `GET /v1/events/{slug}`: slug cũ trả `301` với `Location` và body `{code:"EVENT_MOVED", slug}`.
-  - `GET /v1/shows/{id}/seats`: đọc bản chụp `show_section` và `show.seatmap_view_box`.
-- **Số vé còn lại:** cộng số ở `ticket_type` với số ở các bucket.
-- **`LockForSale(ctx, tx, showID) (SaleState, error)`:** khoá event rồi show `FOR SHARE`. Là bước đầu của mọi tx giữ chỗ, thanh toán, huỷ, hết hạn. `SaleState.Closed()` cho biết suất hoặc sự kiện đã huỷ; `SaleState.Stopped` (từ `event.sale_stopped_at`) cho biết admin đã ngừng bán. Stopped làm `LockForSale` trả `ErrSalesClosed` (đơn mới bị `409 SALES_CLOSED {reason:"STOPPED"}`), nhưng `Closed()` vẫn false nên thanh toán, huỷ và hoàn tiền của đơn có sẵn không bị chặn.
+  - `GET /v1/shows/{id}/seats` **thuộc commerce** từ GO-API-88 (`commerce/commercehttp`, đọc `commerce.show_seat` / `show_section` và view box).
+- **Số vé còn lại:** `AVAILABILITY_SOURCE=projection` (mặc định) đọc `catalog.availability_proj` (consumer `catalog.availability`, trễ ≤ ~1 s); `tables` (rollback) cộng bộ đếm của commerce.
+- **`LockForSale(ctx, tx, showID) (SaleState, error)`** (package `catalog`, chạy trong commerce): khoá dòng bán rồi dòng suất `FOR SHARE` qua `SaleSource` (`projection`: `commerce.sale_event` → `sale_show`; `catalog`: bảng catalog, rollback trước Task 12). Là bước đầu của mọi tx giữ chỗ, thanh toán, huỷ, hết hạn. `SaleState.Closed()` cho biết suất hoặc sự kiện đã huỷ; `SaleState.Stopped` cho biết đã ngừng bán (lệnh `SaleStateService`). Stopped làm `LockForSale` trả `ErrSalesClosed` (đơn mới bị `409 SALES_CLOSED {reason:"STOPPED"}`), nhưng `Closed()` vẫn false nên thanh toán, huỷ và hoàn tiền của đơn có sẵn không bị chặn. Dòng giữ chỗ (version 0 / trạng thái NULL) coi là không bán.
+- **Bảng (schema `catalog`):** `category`, `venue`, `venue_section`, `seat`, `event`, `event_slug_history`, `show`, `ticket_type` (định nghĩa), `media_asset`, `availability_proj`, cùng `outbox`, `inbox`, `job`, `periodic_lease`, `audit_log`.
 
-### `catalogadmin` (chỉ trên listener :8081)
-- **Phạm vi:** CRUD sự kiện, suất, loại vé; vòng đời publish, start-sale, cancel; audit trước và sau.
-- **Sức chứa có bucket** (`capacity.go`, 07 §5.2): khoá mọi bucket, chia lại, không cho xuống dưới số đã giữ cộng đã bán (`CAPACITY_BELOW_COMMITTED`). Đổi số bucket chỉ khi chưa ai giữ hay mua (`BUCKETS_CHANGE_NEEDS_EMPTY`).
+### `orders/saleproj` (commerce)
+- **Trách nhiệm:** trạng thái bán của sự kiện trong commerce: `commerce.sale_event`, `sale_show` (+ cột định nghĩa của `commerce.ticket_type`). `SaleStateService` (lệnh ngừng bán / mở lại / huỷ, chỉ nó ghi cột trạng thái bán; xếp `orders.cancel_show`), `SaleControlService` (`ApplyEventState`: cột mô tả, version guard; `GetAppliedVersions`), consumer `commerce.catalog-projection`, `Drift` (cho `commerce -check-projection`).
+- **Bất biến:** `ApplyEventState` không ghi đè giá trị trạng thái bán do lệnh ghi; chỉ điền khi tạo dòng hoặc cột còn NULL; `CANCELLED` không quay lại. Ngân sách khoá: `lock_timeout` + `statement_timeout` 5 s → `ADMIN_BUSY_RETRY`.
+
+### `inventory/admin`, `inventory/availability` (commerce)
+- **`admin`:** `InventoryAdminService` (`SetCapacity`, `MaterializeSeats`, `AssignSeats`, `DeleteTicketType`, `CountCommittedSeatsByVenue`, `GetInventory`) và `ReportService.GetEventSales`, gọi từ catalog. Khoá `sale_event` → `sale_show` FOR UPDATE như admin cũ.
+- **`availability`:** publisher `inventory.availability` mỗi 500 ms (lease, chỉ suất đổi), topic compact; không qua outbox.
+
+### `catalogadmin` (catalog, chỉ trên listener :8081)
+- **Phạm vi:** CRUD sự kiện, suất, loại vé (định nghĩa); vòng đời publish, start-sale, cancel; audit trước và sau. Mỗi ghi tăng `event.state_version`, ghi snapshot `catalog.event.state` và đẩy sang commerce sau commit ([flows.md](flows.md#164-sự-kiện-catalog--commerce)). Ngừng bán / mở lại / huỷ gọi `SaleStateService` trước tx của mình (advisory lock theo sự kiện trên pool `CATALOG_SALE_LOCK_PG_MAX_CONNS`). Job `catalog.projection.drift` (`drift.go`).
+- **Sức chứa có bucket** (07 §5.2): từ GO-API-88 chạy ở commerce (`InventoryAdminService.SetCapacity`, trước tx catalog): khoá mọi bucket, chia lại, không cho xuống dưới số đã giữ cộng đã bán (`CAPACITY_BELOW_COMMITTED`). Đổi số bucket chỉ khi chưa ai giữ hay mua (`BUCKETS_CHANGE_NEEDS_EMPTY`). Ghế (`MaterializeSeats`, `AssignSeats`) và kiểm `SEATMAP_IN_USE` (`CountCommittedSeatsByVenue`) cũng ở commerce; bảng ghế của venue vẫn ở catalog (`show_seat` là bản sao, không còn FK tới `seat`, nhập lại sơ đồ xoá hẳn ghế cũ).
 - **Sơ đồ ghế** (`seatmap.go`, `seats.go`): `ParseSeatMap` định dạng `seatmap/v1`. Import `PUT /v1/admin/venues/{id}/seatmap` (có `?dryRun`), export `GET`, `POST /v1/admin/shows/{id}/seats/materialize` (chỉ khi sự kiện DRAFT), `.../assign`.
 - **Vé theo khu (zone):** trong sơ đồ, một khu có `"zone": true` chỉ có hình dạng, không có ghế (migration 00012).
   - Loại vé GA có `zoneCode` để bán khu đó theo số lượng. Kho vé vẫn là GA.
@@ -113,7 +152,7 @@ Spec: `06-waiting-room.md`.
 - **Phòng chờ, khi trang mua vé đủ người:** redeem trả `WR_BUSY` kèm `details.reason`.
   - `CHECKOUT_FULL` (kèm `maxActive`, thử lại sau ít nhất 2 giây): trang chờ hiện "Sắp tới lượt bạn: trang mua vé đang đủ N người" thay vì "Đến lượt bạn".
   - `RATE`: van giới hạn số người vào mỗi giây.
-- **Danh sách sự kiện ở phòng chờ** (`status.events`) đọc từ catalog (`PgEventAvailability`): các sự kiện đang bán hoặc vừa hết vé, gắn nhãn AVAILABLE / LOW (còn ≤ 10%) / SOLD_OUT. File `tools/dev/events.json` chỉ còn dùng trong test.
+- **Danh sách sự kiện ở phòng chờ** (`status.events`) đọc projection `waitingroom.event_availability` (từ GO-API-90; rollback `AVAILABILITY_SOURCE=tables` đọc bảng catalog + commerce qua `PgEventAvailability`): các sự kiện đang bán hoặc vừa hết vé, gắn nhãn AVAILABLE / LOW (còn ≤ 10%) / SOLD_OUT. File `tools/dev/events.json` chỉ còn dùng trong test.
 - **Trang quản lý theo sự kiện** (backoffice `#/events/{id}?tab=…`): gồm 8 tab Tổng quan, Thông tin, Thời gian & suất diễn, Loại vé & giá, Sơ đồ ghế, Phòng chờ, Giới hạn mua, Chống bot.
   - Tab Phòng chờ gọi `/admin/v1/waiting-room/*` của queue-http, qua proxy trên :8081.
   - Phiên phòng chờ có `eventId` (migration 00011). Từ 2026-11-28 mỗi sự kiện có hàng riêng (`queue_id = eventId`), chạy song song với `main`.
@@ -131,10 +170,10 @@ Spec: `06-waiting-room.md`.
   - Backoffice: dropdown địa điểm ghi rõ "sơ đồ N ghế, K khu" hoặc "không sơ đồ (vé đứng)", có xem trước sơ đồ, và tự tạo ghế khi thêm suất. Gán loại vé bằng cách tick các khu.
 - **Slug** (`slug.go`): đổi được trừ khi CANCELLED hoặc ENDED. Slug cũ vào `event_slug_history`. Có advisory xact lock theo hashtext, xếp theo giá trị hash. Trùng thì `SLUG_TAKEN`.
 - **Cover:** route media `presign`, `complete`, `get`. Publish bắt buộc có cover READY (`COVER_REQUIRED`).
-- **Ngừng bán:** `POST /v1/admin/events/{id}/stop-sale` (`ON_SALE → SOLD_OUT` cộng `sale_stopped_at`) và `/resume-sale` (ngược lại; `SOLD_OUT` không có cờ thì `409 INVALID_STATE_TRANSITION`). Audit `CATALOG_EVENT_STOP_SALE` / `CATALOG_EVENT_RESUME_SALE`. Public: `SOLD_OUT`, `onSale=false`.
-- **Email vé** (`emails.go`): `GET /v1/admin/emails` (lọc `orderId`, `eventId`, `status`; chỉ có `limit` ≤ 200, không phân trang), `GET /v1/admin/emails/{id}` (kèm html, text), `POST /v1/admin/emails/{id}/resend` (đơn phải `PAID` hoặc `FULFILLED`, nếu không `409 ORDER_NOT_PAID`; mail đang `QUEUED` thì `409 EMAIL_QUEUED`; gọi `mail.EnqueueResend` với dedupe key mới). Route nằm trong `catalogadmin`, không có package `admin` riêng.
-- **Cờ bot:** `GET /v1/admin/risk-flags`, `POST …/{id}/dismiss|action`.
-- **Khoá:** đường admin khoá event, show FOR UPDATE với `lock_timeout 5s`; quá hạn thì `503 ADMIN_BUSY_RETRY` kèm `Retry-After: 2`.
+- **Ngừng bán:** `POST /v1/admin/events/{id}/stop-sale` (`ON_SALE → SOLD_OUT` cộng `sale_stopped_at`) và `/resume-sale` (ngược lại; `SOLD_OUT` không có cờ thì `409 INVALID_STATE_TRANSITION`). Lệnh `SaleStateService.StopSale` / `ResumeSale` chạy ở commerce trước. Audit `CATALOG_EVENT_STOP_SALE` / `CATALOG_EVENT_RESUME_SALE`. Public: `SOLD_OUT`, `onSale=false`.
+- **Email vé:** route `GET /v1/admin/emails` (lọc `orderId`, `eventId`, `status`; chỉ có `limit` ≤ 200, không phân trang), `GET /v1/admin/emails/{id}` (kèm html, text), `POST /v1/admin/emails/{id}/resend` (đơn phải `PAID` hoặc `FULFILLED`, nếu không `409 ORDER_NOT_PAID`; mail đang `QUEUED` thì `409 EMAIL_QUEUED`; gọi `mail.EnqueueResend` với dedupe key mới) chuyển sang `notification/admin` từ GO-API-83; trạng thái đơn hỏi `commerce.OrderQueryService/GetOrderStatus` (commerce không trả lời → 503 chỉ ở resend).
+- **Cờ bot:** `GET /v1/admin/risk-flags`, `POST …/{id}/dismiss|action` chuyển sang commerce (`commerce/commercehttp`) từ GO-API-88.
+- **Khoá:** đường admin của catalog chỉ khoá bảng của catalog; mọi khoá tồn kho / trạng thái bán nằm ở commerce (`sale_event`, `sale_show` FOR UPDATE, `lock_timeout 5s`; quá hạn `503 ADMIN_BUSY_RETRY`, `Retry-After: 2`).
 
 ### `media`
 - **Luồng:** presign → trình duyệt PUT → complete → job `media.process` → READY hoặc FAILED. Store dùng S3 API (`minio-go`): SeaweedFS ở dev, AWS S3 ở prod. Hai bucket: bucket upload (private, nhận PUT presigned vào `uploads/{id}`) và bucket media (chỉ chứa ảnh đã xử lý, CDN đọc).
@@ -183,7 +222,8 @@ Spec: `06-waiting-room.md`.
 - **Id tất định:** `OrderID(customerId, key)`, `AttemptID`, `ProviderRef` là UUIDv5.
 - **Hàm khác:** `PriceOrder` (hàm thuần, có property test), `Transition`/`TransitionBy` (`UPDATE … WHERE status = ANY($from)` cộng history; **người gọi phải giữ orders FOR UPDATE**), `LockOrder`, `ShowOfOrder`, `LoadView`, `OnHoldExpiring`.
 - **Job và tác vụ:** `hold.expire`, `inventory.sweeper`, `orders.cancel_show` (huỷ đơn khi commerce huỷ suất / sự kiện).
-- **Bảng:** `orders`, `order_item`, `order_status_history`.
+- **Khách (GO-API-84, `customerproj.go`):** đọc `commerce.customer_proj`, fallback `GetBuyerProfile` ([flows.md](flows.md#1-tạo-đơn-giữ-chỗ) bước 8); consumer `commerce.customer-projection`.
+- **Bảng:** `orders`, `order_item`, `order_status_history`, `customer_proj`.
 
 ### `payments`
 - **Provider:** `Provider` (VNPay HMAC-SHA512, MoMo HMAC-SHA256, Mock HMAC chỉ ở dev).
@@ -200,20 +240,23 @@ Spec: `06-waiting-room.md`.
   - Lượt thanh toán EXPIRED vẫn được hỏi lại cổng.
 - **Bảng:** `payment_attempt`, `payment_callback_log`, `payment_incident`, `payment_method_config`, `refund`, `refund_item`, `refund_batch`.
 
-### `tickets`
-- **Job:** `tickets.issue` (lease 60 s, batch 4), enqueue bởi `payments.markPaid` trong cùng tx với `PAID` (dedupe `tickets.issue:{orderId}`).
-- **`HandleIssue`:** một tx; `LockOrder`, đơn không `PAID` thì không làm gì. Chèn một `ticket` cho mỗi `order_item` ACTIVE (`ON CONFLICT DO NOTHING`); mã trùng thì thử lại tối đa 8 lần. Nếu đơn có `buyer_email` hợp lệ (kiểm lại bằng `orders.NormalizeBuyerEmail`): render mail, chèn `email_message` `ON CONFLICT (order_id) DO NOTHING`, và chỉ khi chèn được mới enqueue `email.send`. Chạy lại hay chạy song song vẫn một bộ vé và một mail.
+### `tickets` (ticketing)
+- **Consumer `ticketing`** (`consumer.go`, topic `dticket.commerce.order.v1`, DLQ): `order.paid` → `order_snapshot` (từ `OrderSnapshot` của sự kiện) + `inbox` + job `tickets.issue` (dedupe `tickets.issue:{orderId}`) trong một tx; sự kiện hoàn / huỷ → `order_state` (so `dt-seq` trong cùng `dt-seq-src`; bản cũ → WARN + `dticket_ticketing_stale_order_event_total`). Khi `TICKETING_MODE=inprocess` (rollback) commerce ghi snapshot + job vào schema ticketing ngay trong tx thanh toán.
+- **Job:** `tickets.issue` (lease 60 s, batch 4).
+- **`HandleIssue`:** một tx; khoá `order_state`, đơn không `PAID` thì không làm gì. Chèn một `ticket` cho mỗi item ACTIVE (`ON CONFLICT (order_item_id) DO NOTHING`); mã trùng thì thử lại tối đa 8 lần; ghi outbox `tickets.issued` (mang mã vé, e-mail, nội dung hiển thị). Chạy lại hay chạy song song vẫn một bộ vé. Mail do notification làm từ `tickets.issued` (mục `mail`).
+- **Dọn:** `tickets.retention` mỗi giờ xoá snapshot cũ, giữ `order_state` cuối làm bia mộ (phát lại DLQ không phát vé cho đơn đã hoàn). Migration 00028 giao nốt job `tickets.issue` cũ; job không có đơn → chờ, `last_error` ghi `alert=P1`, ticketing log `alert=P1` mỗi lần chạy.
 - **`NewCode`:** 10 ký tự Crockford base32 từ `crypto/rand`, không thiên lệch.
 - **Chưa có:** QR, PDF, chuyển đơn sang `FULFILLED`, thu hồi vé khi hoàn tiền. Soát vé sau này phải kiểm tra đơn còn `PAID`/`FULFILLED`.
-- **Bảng:** `ticket`.
+- **Bảng (schema `ticketing`):** `ticket`, `order_snapshot`, `order_state`.
 
-### `mail`
+### `mail`, `notification` (notification)
+- **Consumer `notification`** (`mail/consumer.go`, topic `dticket.ticketing.ticket.v1`, DLQ): `tickets.issued` có e-mail hợp lệ → render, chèn `email_message` (`event_id`, `ticket_codes`) `ON CONFLICT (order_id) DO NOTHING` + `inbox`, chỉ khi chèn được mới enqueue `email.send`.
 - **Job:** `email.send` (lease 60 s, batch 4).
 - **`Sender`:** `LogSender` (khi không đặt `SMTP_HOST`: trạng thái `LOGGED`, log có to, subject, message id, **không** có thân thư) và `SMTPSender` (`net/smtp`: dial 10 s, I/O 30 s hoặc deadline của ctx nếu sớm hơn; STARTTLS nếu server có; PLAIN auth chỉ khi có `SMTP_USER`; thư multipart text + html base64, subject mã hoá Q).
 - **`HandleSend`:** dòng không còn `QUEUED` thì xong. Thành công → `SENT`/`LOGGED` + `sent_at`. Lỗi tạm thời (dial, SMTP 4xx, quá deadline lease) → `attempts+1`, `last_error` (cắt 500 byte), `ErrRetryAt` với `mail.RetryDelay` (1 phút, 5 phút, 15 phút, 1 giờ; riêng email.send, không dùng `jobs.Backoff`); lần thứ 5 → `FAILED`. Lỗi vĩnh viễn (`mail.Permanent`: SMTP 5xx, địa chỉ nhận không parse được, CR/LF trong header) → `FAILED` ngay, không thử lại. Chỉ `context.Canceled` (tắt runner) để nguyên dòng. Đơn không bị đụng tới khi mail lỗi.
 - **Giao ít nhất một lần:** không giữ khoá dòng trong lúc gửi; nếu tiến trình chết sau khi SMTP nhận thư mà trước khi ghi `SENT` thì mail có thể gửi hai lần.
 - **Nội dung:** tiếng Việt, kèm tên sự kiện, suất, giờ (ICT), địa điểm, từng vé (loại, ghế/khu, mã), mã đơn, tổng tiền. `OneLine` gộp mọi xuống dòng trong tiêu đề và các trường một dòng.
-- **Bảng:** `email_message`.
+- **Bảng (schema `notification`):** `email_message`.
 
 ### `risk`
 - **Trách nhiệm:** luật gắn cờ bot ở checkout (`rules.go`: các hàm thuần và bảng điểm), lưu cờ, tính điểm, chặn.

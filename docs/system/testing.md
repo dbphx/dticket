@@ -5,11 +5,14 @@
 | Tầng | Lệnh | Gồm gì |
 |---|---|---|
 | Go unit | `cd backend && make test` | hàm thuần: pricing (property test), luật risk, ký và verify VNPay/MoMo, parse sơ đồ ghế, xử lý ảnh, backoff, hash idempotency |
-| Go integration | `cd backend && make test-int` (tag `int`) | Postgres 16 và Redis 7 thật qua testcontainers (`internal/testkit`); kho S3 là SeaweedFS 3.97 thật (`StartS3`). Mỗi test tạo container riêng. Lần chạy đầy đủ gần nhất: 33/33 package pass sau GO-API-29 |
+| Go integration | `cd backend && make test-int` (tag `int`) | Postgres 16, Redis 7 và Kafka (`apache/kafka:4.4.0`, `testkit.KafkaImage`) thật qua testcontainers (`internal/testkit`); kho S3 là SeaweedFS 3.97 thật (`StartS3`). Mỗi test tạo container riêng. Bộ của guard chạy hai lần: `GUARD_QUEUE_SOURCE` projection và `wrpg` (`GUARD_TEST_QUEUE_SOURCE=wrpg`) |
 | Invariants | `pnpm test:invariants` | kiểm `invariants.sql` có đủ 10 khối và không consumer nào giữ bản sao riêng |
 | Web, admin | `pnpm --filter web test` (117 test), `pnpm --filter admin test` (23 test) | vitest + jsdom, gồm test cả trang checkout và trang kết quả thanh toán |
 | e2e | `pnpm e2e` | Playwright. Project `waiting` (`apps/waiting-page/e2e`), `web` (`apps/web/e2e/buy-flow`), `admin` (`apps/admin/e2e`: backoffice, media-cdn) |
-| e2e bật thêm | `pnpm e2e:checkout`, `pnpm e2e:security`, `pnpm e2e:chaos` | `e2e/checkout.spec.ts`; `e2e/security` (SEC-01…20); `e2e/chaos` (CH-01…15, CH-16 kill api, CH-17 bão IPN, CH-18 restart PG). Chạy trên stack `dticket-full` |
+| e2e bật thêm | `pnpm e2e:checkout`, `pnpm e2e:security`, `pnpm e2e:chaos` | `e2e/checkout.spec.ts`; `e2e/security` (SEC-01…20); `e2e/chaos` (CH-01…15 phòng chờ, CH-16 giết một trong hai replica commerce, CH-17 bão IPN, CH-18 restart PG, CH-19 dừng Kafka 60 s giữa lúc mua, CH-20 giết leader relay giữa lô). Chạy trên stack `dticket-full` |
+| Gateway | `pnpm test:gateway` | `tools/gateway/routes.test.mjs`: mỗi route của mọi dịch vụ (`go run ./backend/cmd/routes -json`) tới đúng một upstream trên từng listener của ba file nginx; `/dev/` chỉ ở :4020 |
+| k8s | `pnpm k8s:validate` | `kubectl kustomize deploy/k8s/base` + `tools/k8s/manifests.test.mjs` (probe, non-root, root fs chỉ đọc, PDB, `envFrom`); cần `kubectl`, không cần cluster |
+| Proto | `cd backend && make proto-check` | `buf lint`, `buf breaking` theo `main`, code sinh khớp `backend/gen/` |
 | Tải | `pnpm load wr-checkout`, `tools/loadtest/wr/*.js` | k6. `checkout.js` gồm 100 VU, 1 000 vé GA, 8 bucket; `analyze.mjs` kiểm bất biến sau khi chạy |
 
 ## Các test quan trọng nhất
@@ -18,11 +21,11 @@
 |---|---|---|
 | `TestConcurrentGA` | `inventory` | 2 000 request đồng thời cho 100 vé (1 bucket và 8 bucket): đúng 100 người giữ được, bất biến sạch |
 | `TestConcurrentOverlappingSeats` | `inventory` | 50 khách × 20 lượt chọn chồng ghế: không deadlock, không ghế nào thuộc hai hold |
-| `TestCapacityWhileHolding` | `catalogadmin` | đổi sức chứa liên tục trong lúc giữ chỗ: bất biến sạch |
+| `TestCapacityWhileHolding` | `inventory/admin` (commerce), `catalogadmin` | đổi sức chứa liên tục trong lúc giữ chỗ: bất biến sạch |
 | `TestParallelSameKey` | `idempotency` | 50 request cùng một key: handler chạy đúng 1 lần |
 | `TestApplyStorm`, cancel đua với IPN | `payments` | 5 IPN, 3 query và 1 return chạy cùng lúc cho ra đúng 1 PAID; huỷ đua với IPN thì kết thúc ở PAID, hoặc CANCELLED kèm refund |
 | `TestExpiredAttemptQueriedLate`, `TestReconcileR2PendingCodes` | `payments` | thanh toán muộn sau khi hết hạn được phát hiện và xử lý; R2 không bỏ sót tiền đã bị trừ |
-| `TestCancelConsumer*`, `HoldVsAdminCancelRace` | `orders` | admin huỷ suất: nhả đơn chờ, hoàn đơn đã trả, chạy lại không gây trùng |
+| `TestCancelShowJob`, `HoldVsAdminCancelRace` | `orders` | admin huỷ suất / sự kiện (job `orders.cancel_show`): nhả đơn chờ, hoàn đơn đã trả, chạy lại không gây trùng |
 
 ## Test chập chờn đã chẩn đoán
 
@@ -59,3 +62,24 @@ Lần chạy này lộ 4 lỗi thật, đều đã sửa kèm test hồi quy:
 Tám kỳ vọng test lỗi thời cũng được sửa (không nới lỏng): ví dụ SEC-03 và SEC-19a tính tới giới hạn 10 đơn/phút và dòng customer do `/dev/token` tạo, CH-16 chờ hết giới hạn đơn như client thật, và 3 lỗi của backoffice.spec.
 
 Còn chưa có: widget Turnstile thật (chưa có site key cho môi trường test).
+
+## Tách dịch vụ (GO-API-78…93)
+
+Ship gate của mọi task trong plan: `make lint && make test && make test-int && make proto-check`, `pnpm test:invariants`, `pnpm e2e` trên `pnpm dev`, `pnpm e2e:checkout` + `pnpm e2e:security` trên `full`, k6 `CAPACITY=200 pnpm load wr-checkout` (bán đúng sức chứa, bất biến sạch, hold p95 ≤ 50 ms).
+
+| Test | Ở đâu | Chứng minh gì |
+|---|---|---|
+| `TestServiceRolesIsolated` | `backend/migrations/schemas_int_test.go` | mỗi role `svc_*` chỉ dùng được schema của mình (bảng, cột, sequence, view); allow-list chuyển tiếp rỗng |
+| `split_int_test.go` | `backend/migrations` | Up / Down của 00026, 00029 và chuỗi theo schema giữ dữ liệu; job cũ được giao |
+| `TestErrorReasonsMapped` | `platform/grpcx` | mọi mã `RenderError` có trong bảng ánh xạ gRPC ↔ HTTP |
+| `TestStopSaleRefusedRightAfterCommand` | `orders` | ngay khi lệnh ngừng bán trả lời, hold kế tiếp bị từ chối (không cửa sổ) |
+| `TestProjectionLagBound`, `queueproj_int_test.go` | `guard` | projection `wr_queue` theo kịp trong ≤ 1 s; projection bị dừng thì guard vẫn gác nhờ cfg Redis / dấu `armed` |
+| kafkax, outboxrelay int | `platform/kafkax`, `platform/outboxrelay` | commit sau hiệu ứng, DLQ / chặn sau 5 lần, rebalance, park, gửi lại sau khi chết giữa lô, lookback lần đầu |
+| CH-19, CH-20 | `e2e/chaos/ch19-20.spec.ts` | Kafka chết: đơn vẫn PAID, sau đó mỗi đơn đúng một bộ vé, admission được nhả; leader relay bị giết giữa lô: replica kia lấy lease, không vé trùng |
+| CH-16 | `e2e/chaos/ch16-18.spec.ts` | giết một replica commerce giữa lúc mua: replica kia phục vụ retry cùng Idempotency-Key, một đơn một hold mỗi khách |
+
+**k6 hold p95 (gate 50 ms):** chỉ đo trên laptop dev, nhiễu lớn (base cũng 50–587 ms khi máy bận). Các task 9, 10, 12, 14 được chấp nhận bằng ruling so A/B với base trên cùng máy (ví dụ Task 14: 3 cặp hợp lệ +5,08 ms ở tải ~45; Task 12: HEAD tắt catalog 43 ms so với base 65 ms). Đo lại trên host staging ở Task 17 với mục tiêu tuyệt đối. Kết quả gần nhất ghi trong báo cáo từng task (`.superpowers/sdd/2026-11-30-services-split/`).
+
+**Chaos sau Task 15:** lần chạy đủ cuối: 19 pass, CH-15 skip (`fixme`: mở bán lớn cần ~10^5 người prequeue), CH-10 lỗi vì `DevPhone` dev đụng nhau (pass khi chạy riêng sau khi sửa harness). Chưa có một lần chạy đủ xanh trọn vẹn: chạy lại ở kiểm tra cuối.
+
+**Chập chờn còn mở (chưa sửa):** `kafkax TestEnsureTopicsIdempotent` (lỗi cả khi chạy riêng, 2/2 ở Task 12), `guard TestValveConnectionDownFallsBack` (Redis dial refused dưới `-p 4`), `orders` W14, `jobs`, `outboxrelay`, `tickets`, `W16b` trong lần chạy Playwright gộp. Chaos CH-04 (chờ resume 2 phút) và CH-19 (chờ 3 phút sau CH-18) đã nới để chịu phanh còn đang hồi.

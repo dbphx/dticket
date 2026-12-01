@@ -1,6 +1,25 @@
 # Mô hình dữ liệu
 
-Migration nằm trong `backend/migrations/`. Đây là migration goose; phần `-- +goose Down` chỉ là `SELECT 1` (trừ 00010, 00015 và 00016, có Down thật). Các migration `00005`–`00007` đã bị sửa trực tiếp nhiều lần trong lúc nhánh chưa release, nên mọi DB dev đã chạy chúng phải reset (xem [operations.md](operations.md#reset-db-dev)).
+Migration nằm trong `backend/migrations/`. Đây là migration goose. Trong chuỗi cũ 00001–00016 phần `-- +goose Down` chỉ là `SELECT 1` (trừ 00010, 00015 và 00016, có Down thật); từ 00017 (plan services-split) mọi migration đổi cấu trúc có Down thật: Down chuyển bảng và dòng về chỗ cũ, Down của bảng projection xoá bảng (dựng lại được từ nguồn), 00018 từ chối thay vì xoá dữ liệu; 00027, 00028 và `identity/00002` chỉ ghi dữ liệu, Down là `SELECT 1`. Các migration `00005`–`00007` đã bị sửa trực tiếp nhiều lần trong lúc nhánh chưa release, nên mọi DB dev đã chạy chúng phải reset (xem [operations.md](operations.md#reset-db-dev)). Ngoại lệ có chủ ý duy nhất sau khi phát hành: `commerce/00002` được sửa tại chỗ ở GO-API-90 (thêm grant); `waitingroom/00002` thu hồi lại grant đó.
+
+## Schema và role (từ GO-API-81)
+
+Một Postgres, mỗi dịch vụ một schema và một role `svc_<schema>` (`USAGE, CREATE` trên schema của mình, DML trên bảng của mình, không gì khác). Migration chạy bằng owner `dticket`. Dev seed (`migrations/seed/roles-dev.sql`) đặt `LOGIN PASSWORD` (`SVC_DB_PASSWORD`, mặc định `dticket-svc-dev`); prod cấp mật khẩu riêng. DSN dịch vụ mang `search_path=<schema>` (tham số runtime của pgx), nên SQL không cần ghi schema.
+
+| Schema | Bảng nghiệp vụ | Bảng hạ tầng (mọi schema) |
+|---|---|---|
+| `identity` | `customer`, `session`, `otp_challenge` (+ extension `citext`) | `outbox` (sequence `outbox_seq` riêng), `inbox`, `job`, `periodic_lease`, `audit_log`, `goose_db_version` |
+| `catalog` | `category`, `venue`, `venue_section`, `seat`, `event`, `event_slug_history`, `show`, `ticket_type` (định nghĩa; trước 00026 là `catalog_ticket_type_def`), `media_asset`, `availability_proj` | như trên |
+| `commerce` | `ticket_type` (dòng tồn kho, cùng id với định nghĩa), `ticket_type_bucket`, `show_seat`, `show_section`, `hold`, `hold_line`, `customer_show_quota`, `orders`, `order_item`, `order_status_history`, `payment_*`, `refund*`, `idempotency_key`, `risk_flag`, `risk_checkout_event`; projection `sale_event`, `sale_show`, `customer_proj`, `wr_queue`, `wr_revocation` | như trên |
+| `waitingroom` | `waiting_room_session`, `_ticket`, `_admission`, `_revocation`, `_serving_log`, `_open_batch`, `_flag`; projection `carried_order`, `event_availability`, `event_state` | như trên |
+| `ticketing` | `ticket`, `order_snapshot`, `order_state` | như trên |
+| `notification` | `email_message` (+ `event_id`, `ticket_codes`) | như trên |
+| `public` | không còn bảng sống từ 00029: chỉ lịch sử (`outbox`, `inbox`, `job`, `periodic_lease`, `audit_log` cũ) và `goose_db_version` của chuỗi legacy | |
+
+- Mọi FK chéo schema đã bỏ (ví dụ `orders.customer_id`, `risk_flag.customer_id`, `ticket.*`, `email_message.order_id`, `show_seat.seat_id → seat`). Id được chép qua sự kiện.
+- `TestServiceRolesIsolated` kiểm mỗi role chỉ đọc / ghi được schema của mình (kể cả quyền theo cột, sequence, view); allow-list chuyển tiếp đã rỗng từ GO-API-91.
+- Role `dticket` (dev, e2e `psql`, công cụ) có `search_path = commerce, catalog, identity, waitingroom, ticketing, notification, public` từ 00029 (trước đó `public` đứng đầu vì còn giữ `outbox`/`job` sống). Bảng trùng tên (`outbox`, `inbox`, `job`, `periodic_lease`, `audit_log`, `ticket_type`) phải ghi rõ schema.
+- Grant tạm cho rollback (không migration nào chạy, chạy tay bằng owner, chạy lại được): `backend/migrations/ops/grant-*.sql` ([operations.md](operations.md#cờ-khởi-động-và-rollback)).
 
 ## Danh sách migration
 
@@ -22,7 +41,46 @@ Migration nằm trong `backend/migrations/`. Đây là migration goose; phần `
 | `00015_password_login.sql` | `customer.username` (citext UNIQUE, CHECK `customer_username_format` `^[a-z][a-z0-9._]{2,29}$`), `password_hash` (CHECK `customer_password_hash_format` `LIKE '$argon2id$%'`), `password_set_at`, `profile_completed_at`; `session_auth_method_check` thêm `'password'`. Down xoá session `password`, trả CHECK cũ và bỏ cột |
 | `00016_contact_email.sql` | `customer.contact_email` (citext, không unique, CHECK độ dài ≤ 254). Backfill: `email` chưa xác minh của hàng còn `phone` hoặc `google_sub` chuyển sang `contact_email`, `email = NULL`; hàng chỉ có email đó giữ nguyên (CHECK `customer_has_identifier`). Down chỉ bỏ cột, không trả email về `email` |
 
+| `00017_outbox_relay.sql` | outbox v2: `seq` (sequence), `key`, `traceparent`, `published_at`, `topic`, `parked_at`, `parked_reason`; index `outbox_unpublished`, `outbox_parked`, `outbox_published` (CONCURRENTLY); bảng `inbox (consumer, event_id)` |
+| `00018_schemas_roles.sql` | sáu schema, sáu role, default privileges; chưa chuyển bảng. Down từ chối khi bất kỳ bảng nào trong 6 schema còn dữ liệu |
+| `00019_ticketing_schema.sql` | `ticket` → `ticketing`; `ticketing.order_snapshot`, `order_state`; bỏ FK chéo |
+| `00020_notification_schema.sql` | `email_message` → `notification`, thêm `event_id`, `ticket_codes` (backfill theo lô, `lock_timeout`); bỏ FK tới `orders` |
+| `00021_customer_state.sql` | `customer.state_version`; `commerce.customer_proj` |
+| `00022_identity_schema.sql` | `customer`, `session`, `otp_challenge`, `citext` → `identity`; bỏ `orders_customer_id_fkey`, `risk_flag_customer_id_fkey` |
+| `00023_event_state.sql` | `event.state_version`; `commerce.sale_event`, `commerce.sale_show` |
+| `00024_sale_state_source.sql` | bỏ cursor `orders.cancel`, xếp lại các job `orders.cancel_show` đã xong (no-op của GO-API-86), index `orders_event_status` (CONCURRENTLY, không `lock_timeout`) |
+| `00025_inventory_split.sql` | `catalog_ticket_type_def` (backfill từ `ticket_type`), `catalog.availability_proj`, bỏ FK `show_seat.seat_id → seat`, thêm `sale_show.venue_id` |
+| `00026_catalog_commerce_schemas.sql` | bảng catalog → `catalog` (định nghĩa thành `catalog.ticket_type`), bảng commerce → `commerce`, kiểu enum đi theo, bỏ FK giữa hai schema; giao job cũ trong `public.job`: `tickets.issue` → `ticketing.job` (kèm snapshot + `order_state` dựng từ đơn), `email.send` → `notification.job`; job của queue không còn ai chạy → migration dừng, báo tên queue |
+| `00027_sale_show_venue_address.sql` | điền `commerce.sale_show.venue_address` = tên tỉnh/thành của venue cho các dòng cũ |
+| `00028_ticketing_legacy_adopt.sql` | giao nốt `tickets.issue` cũ thiếu snapshot / bị 00026 bỏ sót; job không có đơn → để chờ, `last_error` ghi `alert=P1` |
+| `00029_waitingroom_schema.sql` | `waiting_room_*` → `waitingroom`; bỏ `waiting_room_outbox_cursor`; `search_path` của role `dticket` đặt các schema dịch vụ trước `public`. Down đưa bảng về `public` và trả lại grant chuyển tiếp của GO-API-90 |
+
+**Chuỗi theo schema** (`backend/migrations/<schema>/`, bảng `<schema>.goose_db_version`, chạy sau chuỗi legacy theo thứ tự identity, catalog, commerce, waitingroom, ticketing, notification):
+
+| Schema | File |
+|---|---|
+| mọi schema | `00001_init.sql`: `outbox`, `inbox`, `job`, `periodic_lease`, `audit_log` của schema (DDL viết rõ, không `LIKE … INCLUDING ALL`, để mỗi schema có `outbox_seq` riêng) |
+| `identity` | `00002_customer_state_backfill.sql`: chép lịch sử khoá khách từ `public.audit_log`; một `identity.customer.state` cho mỗi khách (lô 1000, không tăng version) |
+| `catalog` | `00002_moved_rows.sql`: job `media.*`, lease, audit, dòng outbox chưa gửi của catalog từ `public` |
+| `commerce` | `00002_moved_rows.sql`: job, lease, audit, outbox (giữ `parked_*`) của commerce; `commerce.outbox_seq` đặt trên `max(public.outbox.seq) + 1 000 000` (ticketing so `dt-seq` chỉ tiến). `00003_wr_projection.sql`: `wr_queue`, `wr_revocation`, điền từ bảng phòng chờ lúc deploy |
+| `waitingroom` | `00002_projections.sql`: `carried_order` (chép đơn đang chờ thanh toán từ bảng commerce), `event_availability`; thu hồi quyền đọc commerce của `svc_waitingroom`. `00003_events.sql`: `event_state` (điền từ `catalog.event`), trigger ghi `session.state` / `*.revoked` vào `waitingroom.outbox`, một `session.state` cho mỗi phiên sống, chuyển audit phòng chờ còn lại từ `public.audit_log` |
+| `ticketing` | `00002_issue_jobs.sql`: job `tickets.issue` đang chờ (giữ lease). `00003_order_state_src.sql`: `order_state.version_src` (nguồn của `dt-seq`) |
+| `notification` | `00002_send_jobs.sql`: job `email.send` đang chờ (giữ lease, không gửi đôi) |
+
 Đổi kho S3 sang SeaweedFS không thêm migration. Lưu ý: ràng buộc CHECK `MEDIA_ABANDONED` được sửa trực tiếp trong `00007`, nên volume dev cũ cần `docker compose down -v`.
+
+## Projection (bản sao trạng thái của dịch vụ khác)
+
+| Bảng | Nguồn (topic, group) | Khoá áp | Ghi chú |
+|---|---|---|---|
+| `commerce.sale_event`, `sale_show` | `catalog.event-state` (`commerce.catalog-projection`) + lệnh `SaleStateService` + push `ApplyEventState` | `version` | là hai dòng đầu của thứ tự khoá; cột trạng thái bán chỉ lệnh ghi; version 0 / NULL = dòng giữ chỗ, không bán |
+| `commerce.customer_proj` | `identity.customer-state` (`commerce.customer-projection`) + fallback gRPC | `version` | |
+| `commerce.wr_queue`, `wr_revocation` | `waitingroom.session-state`, `.revocation` (`commerce.wr-projection`) | `(epoch, version)`; revocation như inbox | `wr_revocation` dọn sau 8 ngày khi phiên không còn sống |
+| `catalog.availability_proj` | `commerce.availability` (`catalog.availability`) | `as_of` | |
+| `waitingroom.carried_order` | `commerce.order` (`waitingroom.orders`) | trạng thái cuối là bia mộ | dọn sau 8 ngày |
+| `waitingroom.event_availability` | `commerce.availability` + `catalog.event-state` (`waitingroom.availability`) | `as_of` / `version` | |
+| `waitingroom.event_state` | `catalog.event-state` (`waitingroom.event-state`) | `version` | trạng thái, giờ mở bán sớm nhất của các suất chưa huỷ |
+| `ticketing.order_snapshot`, `order_state` | `commerce.order` (`ticketing`) | `dt-seq` cùng `dt-seq-src` (`version_seq`, `version_src`) | `order_state` cuối giữ làm bia mộ |
 
 ## `00005_checkout.sql` theo nhóm
 
@@ -87,4 +145,6 @@ Nếu lớp 2 có bug thì câu lệnh gặp lỗi `23514`, được ánh xạ t
 
 ## Redis của phòng chờ (2026-11-29)
 
-`wr:{qid}:active` (ZSET) chứa `jti` của admission và `carry:{orderId}` của người đã có đơn (score = hạn). `wr:{qid}:carried` (ZSET, key mới ở `core.Keys.Carried`) là bản sao riêng của các `carry:` để đếm bằng ZCOUNT mà không quét `active`; luôn ghi cùng lúc với `active` bởi `sync_carried.lua`, dọn bởi `prune_active.lua`, xoá bởi `clear_carried.lua`. Mất Redis thì dựng lại từ PG (đơn `PENDING_PAYMENT` + hold ACTIVE) ở nhịp kế tiếp hoặc job recovery; carried không có bản bền riêng.
+`wr:{qid}:active` (ZSET) chứa `jti` của admission và `carry:{orderId}` của người đã có đơn (score = hạn). `wr:{qid}:carried` (ZSET, key mới ở `core.Keys.Carried`) là bản sao riêng của các `carry:` để đếm bằng ZCOUNT mà không quét `active`; luôn ghi cùng lúc với `active` bởi `sync_carried.lua`, dọn bởi `prune_active.lua`, xoá bởi `clear_carried.lua`. Mất Redis thì dựng lại ở nhịp kế tiếp hoặc job recovery từ `waitingroom.carried_order` (từ GO-API-90; rollback `WR_ORDER_EVENTS=outbox` đọc đơn `PENDING_PAYMENT` + hold ACTIVE của commerce).
+
+Khoá thêm từ GO-API-91: `wr:{eventId}:armed` = `<epoch>:<sessionId>` (queue-http ghi khi bật cổng, xoá khi tắt / khi controller kết thúc phiên). Hợp đồng khoá dùng chung với guard: `internal/contracts/wrredis`.

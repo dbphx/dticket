@@ -278,11 +278,27 @@ event → show → orders → payment_attempt → customer_show_quota → hold �
 
 Tạo đơn không có `orders` để khoá trước (dòng chưa tồn tại) nên sau `show` đi thẳng tới `customer_show_quota`. Hiện thực hoá: `catalog.LockForSale` (đã có, `internal/catalog/salelock.go`, có test tuần tự hoá với admin huỷ); `internal/catalogadmin` khoá event → show → ticket_type `FOR UPDATE`.
 
+**Sau khi tách dịch vụ (plan 2026-11-30-services-split, GO-API-86…89; [ADR](../../../system/adr/2026-11-30-services-split.md)):** catalog và commerce là hai dịch vụ, hai schema. Hai dòng đầu của thứ tự khoá là **dòng projection của commerce**, không còn là bảng của catalog:
+
+```
+commerce.sale_event → commerce.sale_show → orders → payment_attempt → customer_show_quota → hold
+                    → ticket_type / ticket_type_bucket (↑ id, bucket_no) → show_seat (↑ id) → refund
+```
+
+| Đường (trong commerce) | `sale_event`, `sale_show` | còn lại |
+|---|---|---|
+| Tạo đơn, `Apply`, hết hạn, khách huỷ, job `orders.cancel_show` | `FOR SHARE` (`catalog.SaleSource` "projection", `SALE_STATE_SOURCE=projection`) | như bảng trên |
+| Lệnh `SaleStateService` (ngừng bán, mở lại, huỷ sự kiện, huỷ suất) | `FOR UPDATE`, `lock_timeout 5s` | xếp `orders.cancel_show` trong cùng tx |
+| `SaleControlService/ApplyEventState` (snapshot của catalog: tên, giá, giờ, trạng thái loại vé) | `FOR UPDATE`, `lock_timeout` + `statement_timeout 5s` | ticket_type ↑ id |
+| `InventoryAdminService` (sức chứa, xoá loại vé, tạo / gán ghế) | `FOR UPDATE`, 5 s → `503 ADMIN_BUSY_RETRY` | ticket_type → bucket ↑ / show_seat ↑ |
+
+`catalog.event` / `catalog.show` không còn nằm trong tx nào của commerce. Lệnh bán chạy ở commerce **trước** tx của catalog (catalog giữ một advisory lock theo sự kiện, pool riêng, để hai lệnh của cùng sự kiện không chồng nhau); commerce không với tới → admin nhận 503 và không gì đổi. Vì vậy §5.1 vẫn đúng nguyên văn với `sale_event` / `sale_show` thay cho `event` / `show`: lệnh huỷ chờ mọi hold đang chạy, và mọi hold sau đó thấy trạng thái mới. Chỉ dữ liệu mô tả mới yếu đi: catalog commit trước rồi đẩy snapshot (6 s), Kafka `commerce.catalog-projection` áp lại sau; giữa hai lúc đó hold dùng giá trị cũ (`details.propagation = "pending"` khi đẩy lỗi). Chi tiết: `docs/system/flows.md` §0, §16. Rollback `SALE_STATE_SOURCE=catalog` (đọc lại bảng catalog qua `ops/grant-catalog-to-commerce.sql`) chỉ dùng được trên schema trước Task 12.
+
 ### 5.1 Huỷ / tạm dừng trong lúc đang bán (C1)
 
 - `FOR SHARE` giữa các hold không tranh chấp nhau; admin huỷ (`FOR UPDATE`) chờ mọi tx giữ chỗ/thanh toán đang chạy commit, rồi đổi trạng thái. Mọi tx **sau** đó thấy trạng thái mới dưới khoá của chính nó ⇒ không hold mới, và `Apply` không chuyển `PAID` cho đơn của suất/sự kiện đã huỷ (nhánh `sale.Closed()` → nhả hold, `CANCELLED`, hoàn tiền tự động `SALE_CANCELLED`).
 - Tạm dừng loại vé: `UPDATE ticket_type SET status='PAUSED'` khoá dòng loại vé; câu giữ chỗ GA (`… AND status='ACTIVE'`) và kiểm loại vé của ghế đánh giá lại trên phiên bản mới (EvalPlanQual) ⇒ không hold mới sau commit tạm dừng.
-- Consumer `catalog.show.cancelled` / `catalog.event.cancelled` (02 hoàn tiền, 03 VOID vé) chọn **mọi** đơn của suất ở `PENDING_PAYMENT`/`PAID`/`FULFILLED` tại lúc chạy (không chỉ đơn tạo trước mốc huỷ) và chạy lại được: không có cửa sổ "đơn tạo sau khi consumer đã chạy" vì không đơn nào tạo được sau commit huỷ.
+- (Từ GO-API-87 consumer này là job `orders.cancel_show`, do lệnh huỷ của commerce xếp trong cùng tx; quyết định theo `commerce.sale_*` lúc chạy, sự kiện huỷ → mọi đơn theo `orders.event_id`.) Consumer `catalog.show.cancelled` / `catalog.event.cancelled` (02 hoàn tiền, 03 VOID vé) chọn **mọi** đơn của suất ở `PENDING_PAYMENT`/`PAID`/`FULFILLED` tại lúc chạy (không chỉ đơn tạo trước mốc huỷ) và chạy lại được: không có cửa sổ "đơn tạo sau khi consumer đã chạy" vì không đơn nào tạo được sau commit huỷ.
 
 ### 5.2 Đổi sức chứa khi bật bucket (C2)
 
@@ -370,6 +386,9 @@ Giữ nguyên 02 §4.2–§4.5, với các điểm hiện thực:
 | IPN thành công cho đơn `PENDING_PAYMENT` của suất đã huỷ (C1) | `Apply` thấy `sale.Closed()` dưới khoá: không `PAID`, nhả hold, đơn `CANCELLED`, hoàn tiền tự động; M3 = 0 |
 | Admin tạm dừng loại vé giữa hai lần giữ chỗ | hold sau commit tạm dừng nhận `SALES_CLOSED`; hold đã có vẫn thanh toán được |
 | Admin giảm sức chứa khi bật bucket (C2) | mọi bucket bị khoá, `capacity_i ≥ held_i + sold_i`, `Σ capacity_i = capacity`; giảm dưới tổng đã giữ + bán → `409 CAPACITY_BELOW_COMMITTED`; I1 = 0 |
+| Kafka chết giữa lúc mua (tách dịch vụ, CH-19) | đơn 201 và `PAID` bình thường; `order.paid` nằm trong `commerce.outbox`; khi Kafka sống lại: mỗi đơn đúng một bộ vé, admission được nhả; I1 = 0 |
+| Leader relay outbox bị giết giữa lô (CH-20) | replica khác lấy lease; lô được gửi lại, consumer chống trùng: mỗi đơn đúng một bộ vé |
+| Commerce không với tới từ catalog khi admin ngừng bán / huỷ | admin nhận 503, catalog và commerce không đổi; lặp lại lệnh là no-op |
 
 Kiểm thử bắt buộc trong CI (`make test-int`): bảng trên + property test `PriceOrder` (02 §11.2) + test bất biến I1–I6, M1–M3 sau mỗi kịch bản đồng thời. Chaos e2e: thêm `CH-16` (kill api giữa tạo đơn), `CH-17` (IPN storm), `CH-18` (PG failover lúc mở bán) vào `e2e/chaos`.
 

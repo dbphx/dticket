@@ -356,6 +356,12 @@ Mọi thao tác admin ghi `audit_log`. Dữ liệu `waiting_room_ticket` và `wa
 10. Phát metric (§10).
 ```
 
+**Sau khi tách dịch vụ (GO-API-90, GO-API-91; `docs/system/adr/2026-11-30-services-split.md`):** phòng chờ là dịch vụ riêng (schema `waitingroom`, role `svc_waitingroom`), không đọc bảng của commerce hay catalog. Ngoài vòng tick, queue-controller còn chạy:
+- **Các consumer Kafka** (mọi tiến trình controller, cùng group; không phụ thuộc leader của tick): `waitingroom.orders` (topic `dticket.commerce.order.v1`, DLQ sau 5 lần; §7.6), `waitingroom.availability` (availability + event-state → `waitingroom.event_availability`, nguồn của `status.events`, DLQ), `waitingroom.event-state` (event-state → `waitingroom.event_state`, **chặn** khi lỗi, `alert=P1`; §7.7).
+- **Người đã có đơn (bước 4)** đọc projection `waitingroom.carried_order` (do `waitingroom.orders` ghi từ `order.created/paid/cancelled/expired`; trạng thái cuối là bia mộ, dọn sau 8 ngày), không còn `JOIN` bảng `hold` / `orders` của commerce. Lần chạy đầu của group chỉ đọc `WR_ORDER_EVENTS_LOOKBACK` (mặc định 30 phút, tối thiểu 15) gần nhất.
+- **Relay `waitingroom.outbox`** (leader theo lease `outbox.relay`): trigger của `waitingroom/00003` ghi `waitingroom.session.state` mỗi lần ghi phiên làm đổi thứ guard đọc, và `waitingroom.customer.revoked` / `admission.revoked` mỗi lượt thu hồi, ngay trong tx ghi đó. Commerce dựng `commerce.wr_queue` / `wr_revocation` từ đó (§7.9).
+- Rollback: `WR_ORDER_EVENTS=outbox` (poll `commerce.outbox`, carried đọc bảng commerce) và `AVAILABILITY_SOURCE=tables`, cần `ops/grant-commerce-outbox-to-wr.sql`.
+
 ### 6.2 Mở cửa: xáo trộn công bằng nhóm vào trước
 
 Chạy như **job riêng** giữ `openLock` (PX 10 s, gia hạn mỗi 2 s), tách khỏi nhịp. Mọi bước chạy lại được nếu crash:
@@ -496,6 +502,8 @@ Khách rời trang mua vé (bấm "Rời khỏi trang mua vé" hoặc link của
 
 ### 7.6 Suất checkout
 
+**Từ GO-API-90:** `queue` đọc `order.paid` từ Kafka (group `waitingroom.orders`, topic `dticket.commerce.order.v1`, key orderId), không poll outbox. `order.paid` có `admissionJti` → nhả đúng admission đó trong hàng của phiên nó (Lua `ZREM active` + PG `released_at`); không có jti → admission của khách trong `main`. Lỗi lặp lại 5 lần → DLQ `dticket.dlq.waitingroom.orders.v1` (phát lại: `ops/runbooks/dlq-replay.md`); consumer chết hoặc Kafka chết → chỗ chỉ được trả khi admission hết hạn (≤ 900 s). Nhả sau khi trả tiền đo được 0,4–1,7 s.
+
 `queue` tiêu thụ outbox `order.paid` của `02` → `ZREM active jti` (khách đã mua xong). `order.expired`/`order.cancelled` **không** giải phóng suất, vì khách vẫn đang dùng quyền mua (huỷ đơn xong vẫn chọn lại được trong hold budget). Suất được giải phóng khi khách mua xong, khi khách rời trang mua vé (§7.5a) hoặc khi token hết hạn. Nhờ vậy `active` luôn khớp số người còn quyền tạo đơn.
 
 ### 7.7 Admin (`/v1/admin/waiting-room/*` trên `api`, quyền `waiting_room.control`, step-up 2FA cho thao tác ghi)
@@ -521,6 +529,8 @@ Khách rời trang mua vé (bấm "Rời khỏi trang mua vé" hoặc link của
 Lỗi: `404 EVENT_NOT_FOUND`, `409 EVENT_NOT_SELLABLE {details.status}` (sự kiện không `PUBLISHED`/`ON_SALE`/`SOLD_OUT`), `409 CONFLICT {reason:"GATE_SWITCHING"}` (đang bị bật/tắt ở nơi khác), `400` sai tham số. Các route `/sessions` ở trên vẫn dùng được (tab admin chỉ gọi PATCH để sửa cài đặt).
 
 `api` ghi PG trước rồi tăng `version`. Controller áp dụng trong vòng 1 giây.
+
+**Từ GO-API-91 (tách dịch vụ):** công tắc đọc trạng thái sự kiện ở `waitingroom.event_state` (FOR SHARE; consumer `waitingroom.event-state` nạp từ snapshot `catalog.event.state`), không đọc `catalog.event`. Phòng chờ chưa có trạng thái của sự kiện (vừa tạo / vừa publish, trễ ~1 s) → `503 EVENT_STATE_PENDING` (`Retry-After: 1`); vừa đổi trạng thái → có thể `409 EVENT_NOT_SELLABLE` theo trạng thái cũ. Sự kiện thành `CANCELLED` / `ENDED` → consumer tự kết thúc phiên sống của nó (audit `WR_GATE_OFF`, lý do `EVENT_CANCELLED` / `EVENT_ENDED`, actor hệ thống); catalog không còn ghi bảng phòng chờ. Bật cổng: sau khi commit phiên, queue-http ghi dấu `wr:{eventId}:armed` = `<epoch>:<sessionId>` để guard chặn ngay cả khi controller chưa ghi cfg; ghi dấu lỗi → `503 WR_RECOVERING` (`details.reason = GATE_NOT_ARMED`), bật lại (idempotent) để ghi lại. Tắt cổng và controller (khi kết thúc phiên trong Redis) xoá dấu.
 
 ### 7.8 Mã lỗi
 
@@ -550,6 +560,8 @@ Phía `api`: `ADMISSION_REQUIRED`, `ADMISSION_INVALID`, `ADMISSION_EXPIRED` (403
 6. **Van 2 chung:** bucket `bucket2` (`holdRate`/s). Hết → `503 INVENTORY_BUSY`, `Retry-After: 1`. Redis lỗi → limiter trong process, mỗi task được `holdRate / số task api`.
 
 Câu "fail closed" (D5) nghĩa là: khi có sự cố, **không ai mới vào được checkout**, còn người đã có admission hợp lệ vẫn mua tiếp được, trong giới hạn của van 2.
+
+**Sau khi tách dịch vụ (GO-API-91):** guard chạy trong commerce và không đọc bảng `waiting_room_*`. Mọi chỗ "đọc PG" ở trên (Resolve của bước 0, trạng thái của bước 1 khi chưa từng đọc được Redis, danh sách thu hồi của bước 4) đọc projection `commerce.wr_queue` (mỗi hàng một dòng, áp khi `(epoch, version)` lớn hơn) và `commerce.wr_revocation`, do consumer `commerce.wr-projection` (**chặn** khi lỗi, `alert=P1`) nạp từ `waitingroom.session.state` / `*.revoked`. Trễ đo được ≤ 1 s cộng cache 1 s (`TestProjectionLagBound`). Để không mở cửa vì projection chậm: khi `wr_queue` không có phiên sống của sự kiện, guard đọc thêm cfg Redis `wr:{eventId}:cfg` và dấu `wr:{eventId}:armed` (một round trip, chỉ khi làm mới cache 1 s của sự kiện); cfg hoặc dấu chỉ một phiên mà projection chưa thấy kết thúc → sự kiện bị gác như khi đọc bảng (log WARN, `dticket_guard_gate_from_cfg_total`). Dấu cũ bị bỏ qua khi projection đã có epoch đó ở `ENDED`. Redis chết **và** projection chậm cùng lúc thì guard chỉ còn projection (lỗi kép, chấp nhận). Khoá Redis và Lua dùng chung giữa guard và phòng chờ nằm ở `internal/contracts/wrredis`. Rollback: `GUARD_QUEUE_SOURCE=wrpg` (đọc thẳng `waitingroom.waiting_room_*`, cần `ops/grant-wr-to-commerce.sql`).
 
 ---
 

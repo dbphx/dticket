@@ -1,56 +1,165 @@
 # Kiến trúc và tiến trình
 
+Từ plan services-split (GO-API-77…93, 30/11–01/12/2026) backend là sáu dịch vụ Go sau một gateway nginx. Lý do và cái giá: [ADR](adr/2026-11-30-services-split.md). Bản vẽ trực quan: artifact "dticket" (private) https://claude.ai/artifact/JReMQG8MBUSEpMLqqbrgM3 (mục kiến trúc đã vẽ lại theo bản tách).
+
 ## Sơ đồ
 
 ```mermaid
 flowchart LR
-  B[Người mua<br/>apps/web · waiting-page] -->|HTTPS :8080| E[nginx edge<br/>service web]
-  S[Staff<br/>apps/admin] -->|:8081 loopback| E
-  E -->|/wr/v1/*| QH[queue-http ×2]
-  E -->|/v1/*| API[api]
-  E -->|/v1/admin/* chỉ :8081| API
-  QC[queue-controller ×2<br/>1 leader] --- R
-  QH --> R[(Redis 7)]
-  QH -->|batch 1 s| PG[(Postgres 16)]
-  QC --> PG
-  API -->|tx, khoá dòng| PG
-  API -->|guard, rate limit, blocklist| R
-  API -->|presign, xử lý ảnh| S3[(Kho S3<br/>dev: SeaweedFS, prod: S3)]
-  B -->|GET /media/…| CDN[nginx CDN :8090] --> S3
-  S -.->|PUT presigned| S3
-  API <-->|tạo GD, query, hoàn ≤10 s / IPN| GW[VNPay · MoMo · Mock]
-  B -.->|redirect payUrl| GW
-  API -->|siteverify ≤2 s| TS[Cloudflare Turnstile]
+  B[Người mua<br/>apps/web · waiting-page] -->|HTTPS :8080| GW[gateway nginx<br/>service web]
+  S[Staff<br/>apps/admin] -->|:8081 loopback| GW
+  GW -->|/wr/v1/*, /admin/v1/waiting-room/*| QH[queue-http]
+  GW -->|/v1/auth/*, /v1/me, /v1/me/account, /v1/me/password| ID[identity]
+  GW -->|/v1/events*, /v1/admin/*| CAT[catalog]
+  GW -->|/v1/me/orders*, /v1/payments/*, /v1/shows/:id/seats, /v1/admin/risk-flags*| COM[commerce ×2]
+  GW -->|/v1/admin/emails*| NOT[notification]
+  CAT -->|gRPC: SaleState, SaleControl, InventoryAdmin, Report| COM
+  NOT -->|gRPC: OrderQuery| COM
+  COM -->|gRPC: GetBuyerProfile khi projection thiếu/cũ| ID
+  QH -->|gRPC: CustomerAdmin| ID
+  QC[queue-controller] -->|gRPC: ListLockedCustomers| ID
+  COM <-->|guard, van 2, rate limit| R[(Redis 7)]
+  QH --- R
+  QC --- R
+  ID & CAT & COM & QC & TKT[ticketing] -->|relay outbox| K[(Kafka)]
+  K -->|consumer group| COM & CAT & QC & TKT & NOT
+  ID & CAT & COM & QH & QC & TKT & NOT -->|schema riêng, role riêng| PG[(Postgres 16)]
+  CAT -->|presign, xử lý ảnh| S3[(Kho S3)]
+  B -->|GET /media/…| CDN[CDN] --> S3
+  COM <-->|tạo GD, query, hoàn / IPN| PAY[VNPay · MoMo · Mock]
+  COM -->|siteverify checkout| TS[Turnstile]
+  QH -->|siteverify join| TS
 ```
 
-Có một bản vẽ trực quan hơn ở artifact "dticket Runtime Map": https://claude.ai/artifact/7A6XUjfeEu8uknJDyCBPfd (private). Lưu ý, artifact ghi `media` phục vụ `GET /media` qua api; thực tế ảnh đi thẳng kho S3 → CDN, api không có route `/media`.
+## Bản đồ dịch vụ
+
+| Dịch vụ | Binary | Package chính | Schema / role | HTTP qua gateway | gRPC phục vụ | Sản xuất (topic) | Tiêu thụ (group) |
+|---|---|---|---|---|---|---|---|
+| gateway | image `web` (nginx + 3 app Vite) | – | – | :80 buyer, :8081 backoffice, :3000 queue admin, :4020 facade dev | – | – | – |
+| identity | `cmd/identity` | `identity`, `blocklist` (bên ghi) | `identity` / `svc_identity` | `/v1/auth/*`, `= /v1/me`, `/v1/me/account`, `/v1/me/password`, `/dev/*` (chỉ :4020) | `ProfileService.GetBuyerProfile`, `CustomerAdminService.{Block,Unblock}Customer`, `ListLockedCustomers` | customer-state | – |
+| catalog | `cmd/catalog` | `catalog`, `catalogadmin` (trừ e-mail, risk), `media`, `htmlsafe` | `catalog` / `svc_catalog` | `/v1/events*`, `/v1/admin/*` (trừ e-mail, risk-flags) | chỉ `grpc.health.v1` (`CatalogQueryService` có proto, chưa phục vụ: chưa ai gọi) | event-state, catalog.event | `catalog.availability` |
+| commerce | `cmd/commerce` (`cmd/api` là alias, log WARN, bỏ ở Task 17) | `commerce/app`, `orders`, `orders/saleproj`, `inventory`, `inventory/admin`, `inventory/availability`, `payments`, `guard`, `risk`, `idempotency`, `ratelimit`, `commerce/commercehttp`, `wr/apihealth` (bên ghi) | `commerce` / `svc_commerce` | `/v1/me/orders*`, `/v1/payments/*`, `~ ^/v1/shows/[^/]+/seats$`, `/v1/admin/risk-flags*` (:8081) | `SaleStateService`, `SaleControlService`, `InventoryAdminService`, `ReportService`, `OrderQueryService` | commerce.order, commerce.payment, commerce.availability | `commerce.catalog-projection`, `commerce.customer-projection`, `commerce.wr-projection` |
+| waiting-room | `cmd/queue` (`WR_ROLE=http` \| `controller`) | `wr/*` | `waitingroom` / `svc_waitingroom` | `/wr/v1/*`, `/admin/v1/waiting-room/*` (:8081), `/internal/*` | – | session-state, revocation (relay ở controller) | `waitingroom.orders`, `waitingroom.availability`, `waitingroom.event-state` (controller) |
+| ticketing | `cmd/ticketing` | `tickets` | `ticketing` / `svc_ticketing` | – (chỉ health, metrics) | – (9024 dành sẵn) | ticketing.ticket | `ticketing` |
+| notification | `cmd/notification` | `notification`, `notification/admin`, `mail` | `notification` / `svc_notification` | `/v1/admin/emails*` (:8081; commerce là backup) | – (9025 dành sẵn) | notification.email (khai báo, chưa ghi) | `notification` |
+
+Mọi dịch vụ đọc JWT người mua bằng JWKS của identity (`platform/jwks`: cache 5 phút, kid lạ refetch tối đa 1 lần/30 s, identity chết vẫn dùng khoá đã cache thêm 1 giờ); không gọi identity theo từng request.
+
+### Cổng
+
+| Tiến trình | HTTP (route) | gRPC | Nội bộ (`/healthz`, `/readyz`, `/metrics`) |
+|---|---|---|---|
+| identity | 4021 (`IDENTITY_HTTP_ADDR`) | 9021 (`IDENTITY_GRPC_ADDR`) | 9121 (`IDENTITY_INTERNAL_ADDR`) |
+| catalog | 4022 (`CATALOG_HTTP_ADDR`) | 9022 (`CATALOG_GRPC_ADDR`) | 9122 (`CATALOG_INTERNAL_ADDR`) |
+| commerce | 4023 (`API_PORT`) | 9023 (`API_GRPC_ADDR`) | 9020 (`API_INTERNAL_ADDR`) |
+| ticketing | – | – (9024 dành sẵn) | 4024 (`TICKETING_HTTP_ADDR`) |
+| notification | 4025 (`NOTIFICATION_HTTP_ADDR`) | – (9025 dành sẵn) | 9125 (`NOTIFICATION_INTERNAL_ADDR`) |
+| queue-http | 3000 (`QUEUE_HTTP_PORT`) | – | 3090 (`WR_HTTP_INTERNAL_ADDR`) |
+| queue-controller | – | – | 3100 (`WR_CONTROLLER_METRICS_PORT`) |
+| kafka | `kafka:9092` trong mạng compose, host `127.0.0.1:19092` (listener EXTERNAL cho công cụ), controller 9093 (nội bộ) | | |
+
+Compose không publish cổng gRPC và cổng nội bộ ra host. Cổng nội bộ không bao giờ đi qua gateway. k8s: `deploy/k8s/README.md`.
+
+## Gọi đồng bộ (gRPC)
+
+Lớp chung: `platform/grpcx`. Interceptor: recovery → otel → kiểm deadline → caller → allowlist → log → ánh xạ lỗi. Lỗi mang `ErrorInfo{Reason = mã HTTP cũ, metadata http_status, details}` + `RetryInfo`, nên envelope `{"error":{code,message,details}}` và mã HTTP qua hop không đổi (`grpcx.HTTPError`, `api.RenderGRPCError`).
+
+| Caller → dịch vụ | RPC | Deadline | Retry |
+|---|---|---|---|
+| catalog → commerce | `SaleStateService.{StopSale,ResumeSale,CancelEvent,CancelShow}` (trước tx của catalog) | 6 s | không (admin bấm lại; lệnh idempotent) |
+| catalog → commerce | `SaleControlService.ApplyEventState` (sau commit của catalog), `GetAppliedVersions` (job drift) | 6 s / 2 s | ghi: không (Kafka là lưới) |
+| catalog → commerce | `InventoryAdminService.*` (sức chứa, ghế, xoá loại vé, đếm ghế đã giữ/bán theo venue, `GetInventory`), `ReportService.GetEventSales` | ghi 6 s, đọc 2 s | chỉ đọc |
+| notification → commerce | `OrderQueryService.GetOrderStatus` (gửi lại e-mail) | 300 ms | có (UNAVAILABLE) |
+| commerce → identity | `ProfileService.GetBuyerProfile` (chỉ khi `customer_proj` thiếu hoặc cũ hơn claim `cv`), `CustomerAdminService.BlockCustomer` (nút "Chặn khách" của risk) | 300 ms / 6 s | đọc có, ghi không |
+| queue → identity | `CustomerAdminService.{Block,Unblock}Customer` (admin), `ListLockedCustomers` (mỗi 2 s, lỗi giữ tập cũ) | 6 s / 1 s | chỉ đọc |
+
+Retry chỉ cho đọc idempotent: tối đa 3 lần, 50→200 ms, chỉ `UNAVAILABLE`. Server từ chối request thiếu deadline ngoài dev. Xác thực: dev/compose plaintext trong mạng nội bộ, header `x-dticket-caller` (dev chỉ log khi lệch allowlist); prod mTLS (`GRPC_TLS_CERT/KEY/CA`, SAN = tên dịch vụ, sai thì `PERMISSION_DENIED`). Allowlist: `backend/internal/platform/grpcx/authz.go`. `x-dticket-actor` mang nhân viên của thao tác admin; bên nhận tự ghi audit của mình.
+
+**Không có gRPC trên đường mua.** `POST /v1/me/orders`, thanh toán, IPN chỉ dùng Redis, PG của commerce và Turnstile, như trước khi tách. Hop có điều kiện duy nhất là fallback `GetBuyerProfile`.
+
+## Bất đồng bộ (Kafka)
+
+Mỗi dịch vụ ghi sự kiện vào `outbox` của schema mình trong cùng tx với thay đổi; relay của dịch vụ đó (một leader mỗi schema) gửi lên Kafka. Chi tiết luồng, envelope và quy tắc consumer: [flows.md](flows.md#16-sự-kiện-giữa-các-dịch-vụ).
+
+### Topic
+
+Tạo bởi `cmd/kafkatopics ensure` (idempotent; compose one-shot `kafka-init`, k8s Job `kafkatopics`), `auto.create.topics.enable=false`. Nguồn: `backend/internal/platform/kafkax/topics.go`, route của relay ở `backend/internal/platform/outboxrelay/routes.go`.
+
+| Topic | Key | Sự kiện | Partition dev / prod | Giữ | Sản xuất |
+|---|---|---|---|---|---|
+| `dticket.commerce.order.v1` | orderId | `order.created`, `order.paid`, `order.cancelled`, `order.expired`, `order.late_payment_refunded`, `order.refunded`, `order.partially_refunded` | 6 / 12 | 7 ngày | commerce |
+| `dticket.commerce.payment.v1` | orderId | `refund.approved`, `refund.completed`, `refund.failed`, `payment.attempt_failed`, `payment.incident_opened` | 3 / 6 | 7 ngày | commerce (chưa ai đọc) |
+| `dticket.commerce.availability.v1` | showId | `inventory.availability` (snapshot, `asOf` ms) | 3 / 6 | compact | commerce, publisher định kỳ 500 ms (không qua outbox) |
+| `dticket.catalog.event-state.v1` | eventId | `catalog.event.state` (snapshot đầy đủ, `version`) | 3 / 6 | compact, `min.compaction.lag.ms` 1 h | catalog |
+| `dticket.catalog.event.v1` | eventId | `catalog.event.cancelled`, `catalog.show.cancelled`, `catalog.event.sale_stopped`, `catalog.event.sale_resumed` (fact) | 3 / 6 | 7 ngày | catalog (chưa ai đọc) |
+| `dticket.identity.customer-state.v1` | customerId | `identity.customer.state` (snapshot, `version`) | 3 / 6 | compact | identity |
+| `dticket.ticketing.ticket.v1` | orderId | `tickets.issued` | 3 / 6 | 7 ngày | ticketing |
+| `dticket.notification.email.v1` | orderId | `email.sent`, `email.failed` | 3 / 6 | 7 ngày | notification (khai báo, chưa ghi) |
+| `dticket.waitingroom.session-state.v1` | queueId | `waitingroom.session.state` (snapshot, `epoch` + `version`) | 3 / 6 | compact | waiting-room |
+| `dticket.waitingroom.revocation.v1` | queueId | `waitingroom.admission.revoked`, `waitingroom.customer.revoked` | 3 / 6 | 7 ngày | waiting-room |
+| `dticket.dlq.<group>.v1` | key gốc | bản ghi gốc + `dt-dlq-topic/partition/offset/error` | 1 / 3 | 30 ngày | consumer (group có DLQ) |
+
+Không gửi: `inventory.hold.*`, `inventory.sold.*`, `catalog.show.rescheduled` (route rỗng: đánh dấu `published_at`, `topic = NULL`). Dev RF 1; prod RF 3, `min.insync.replicas=2`.
+
+### Consumer group
+
+| Group | Dịch vụ | Topic | Hiệu ứng (một tx PG, rồi commit offset) | Lỗi lặp lại |
+|---|---|---|---|---|
+| `ticketing` | ticketing | commerce.order | `order.paid` → `ticketing.order_snapshot` + `inbox` + job `tickets.issue`; hoàn / huỷ → `ticketing.order_state` | DLQ sau 5 lần, `alert=P1` |
+| `notification` | notification | ticketing.ticket | `tickets.issued` → `email_message` (`ON CONFLICT (order_id) DO NOTHING`) + job `email.send` | DLQ sau 5 lần, `alert=P1` |
+| `commerce.catalog-projection` | commerce | catalog.event-state | `ApplyEventState` (version guard; chỉ cột mô tả) | **chặn**, `alert=P1` |
+| `commerce.customer-projection` | commerce | identity.customer-state | upsert `customer_proj` khi `version` mới hơn | **chặn**, `alert=P1` |
+| `commerce.wr-projection` | commerce | waitingroom.session-state, waitingroom.revocation | `wr_queue` (guard `(epoch, version)`), `wr_revocation` | **chặn**, `alert=P1` |
+| `waitingroom.orders` | queue-controller | commerce.order | `order.paid` → nhả admission (Lua `ZREM` + `released_at`); `order.*` → `waitingroom.carried_order` | DLQ sau 5 lần (xấu nhất: chờ admission hết hạn ≤ 900 s) |
+| `waitingroom.availability` | queue-controller | commerce.availability, catalog.event-state | `waitingroom.event_availability` (guard `asOf` / version) | DLQ sau 5 lần |
+| `waitingroom.event-state` | queue-controller | catalog.event-state | `waitingroom.event_state`; CANCELLED / ENDED → kết thúc phiên sống | **chặn**, `alert=P1` |
+| `catalog.availability` | catalog | commerce.availability | `catalog.availability_proj` (guard `asOf`) | DLQ sau 5 lần |
+
+Group chặn không có DLQ vì bỏ qua một bản ghi là sai nghiệp vụ (bỏ một lệnh huỷ = bán suất đã huỷ, bỏ một lệnh khoá = khách bị khoá vẫn mua). Runbook: `ops/runbooks/projection-rebuild.md`, `dlq-replay.md`.
+
+## Nhất quán: ngừng bán và huỷ
+
+**Trước khi tách:** admin huỷ / tạm dừng / ngừng bán khoá `event` (rồi `show`) `FOR UPDATE`, hold khoá `FOR SHARE`. Lệnh admin chờ mọi tx giữ chỗ đang chạy, và mọi hold bắt đầu sau commit thấy trạng thái mới.
+
+**Sau khi tách (ruling "commerce sở hữu trạng thái bán"):**
+1. Ngừng bán, mở lại, huỷ sự kiện, huỷ suất là **lệnh** catalog gửi tới `commerce.SaleStateService` **trước** khi đổi bảng của mình. Commerce khoá `sale_event` → `sale_show` FOR UPDATE (`lock_timeout 5s`), ghi cờ, xếp `orders.cancel_show` cho suất bị huỷ trong cùng tx, commit rồi mới trả lời. Catalog sau đó ghi trạng thái của mình và phát sự kiện. Hai lệnh của cùng sự kiện bị tuần tự hoá bằng advisory lock trong catalog (pool riêng `CATALOG_SALE_LOCK_PG_MAX_CONNS`).
+2. Commerce không với tới hoặc bận → admin nhận 503 (`SERVICE_UNAVAILABLE` / `ADMIN_BUSY_RETRY`), không gì đổi. Lặp lại lệnh là no-op.
+3. Đảm bảo giữ nguyên so với trước, đối với commerce: lệnh chờ hold đang chạy, hold sau đó bị từ chối (`409 SALES_CLOSED`), không cửa sổ. Tồn kho không bao giờ rời commerce nên không bán vượt.
+
+**Chỗ yếu đi (ghi rõ):**
+- **Dữ liệu mô tả** (tên, giá, giờ, giới hạn, trạng thái tạm dừng của loại vé, loại vé mới) do catalog commit trước rồi mới đẩy snapshot sang commerce (`ApplyEventState`, 6 s), Kafka áp lại sau. Giữa hai lúc đó (thường vài ms; tới 6 s; không giới hạn nếu catalog không gọi được commerce mà người mua vẫn tới được commerce) hold dùng giá trị cũ. Trước khi tách, tạm dừng loại vé và đổi giá là nguyên tử với khoá sự kiện; nay không.
+- Đẩy lỗi → catalog đã commit và vẫn trả 2xx kèm `details.propagation = "pending"` (log WARN). Kafka áp khi commerce sống lại; job drift của catalog đẩy lại mỗi 60 s và xuất `dticket_projection_drift`.
+- **Lệnh commerce xong mà tx của catalog lỗi** → commerce đã ngừng bán / huỷ mà catalog chưa ghi: drift loại `sale_state`. Admin lặp lại thao tác.
+- **Catalog phụ thuộc commerce:** commerce chết → ngừng bán / huỷ / sức chứa / ghế trả 503.
 
 ## Service trong `docker-compose.yml`
 
 | Service | Profile | Image | Cổng host | Vai trò |
 |---|---|---|---|---|
-| `postgres` | luôn chạy | `postgres:16-alpine` | 5432 | dữ liệu chính |
-| `redis` | luôn chạy | `redis:7-alpine`, `noeviction` | 6379 | hàng chờ, van 2, rate limit, blocklist |
-| `s3`, `s3-init` | luôn chạy | `${S3_IMAGE}`, mặc định `chrislusf/seaweedfs:3.97@sha256:bb05…` | 127.0.0.1:9000 (S3 API) | kho ảnh S3 dev (`weed server -s3`, không preallocate). `s3-init` tạo hai bucket (`dticket-uploads-dev` private + CORS, `dticket-media-dev` đọc ẩn danh) và 9 ảnh seed |
-| `cdn` | luôn chạy | `nginx:1.27-alpine` + `infra/cdn/nginx.conf` | 127.0.0.1:8090 | CDN giả: chỉ `GET/HEAD /media/YYYY/MM/<uuid>(.jpg\|.png\|_wN.jpg)`, cache 365 ngày |
-| `nginx` | `dev` | `nginx:1.27-alpine` + `infra/local/nginx.conf` | 127.0.0.1:8080, :8081 | edge cho `pnpm dev`; upstream là tiến trình chạy trên máy |
+| `postgres` | luôn chạy | `postgres:16-alpine` | 5432 | dữ liệu chính, một schema mỗi dịch vụ |
+| `redis` | luôn chạy | `redis:7-alpine`, `noeviction` | 6379 | hàng chờ, van 2, rate limit, marker chặn khách |
+| `kafka`, `kafka-init` | luôn chạy | `apache/kafka:4.4.0@sha256:833b…` (KRaft, 1 broker), `dticket-kafkatopics:local` | 127.0.0.1:19092 | sự kiện giữa dịch vụ; `kafka-init` chạy `kafkatopics ensure` (`pnpm dev` / `full:up` chạy nó riêng sau `up --wait`) |
+| `s3`, `s3-init` | luôn chạy | `${S3_IMAGE}`, mặc định `chrislusf/seaweedfs:3.97@sha256:bb05…` | 127.0.0.1:9000 | kho ảnh S3 dev; `s3-init` tạo hai bucket (`dticket-uploads-dev` private + CORS, `dticket-media-dev` đọc ẩn danh) và 9 ảnh seed |
+| `cdn` | luôn chạy | `nginx:1.27-alpine` + `infra/cdn/nginx.conf` | 127.0.0.1:8090 | CDN giả: chỉ `GET/HEAD /media/YYYY/MM/<uuid>(.jpg\|.png\|_wN.jpg)`, cache 365 ngày, proxy tới `s3:8333/dticket-media-dev` |
+| `nginx` | `dev` | `nginx:1.27-alpine` + `infra/local/nginx.conf` | 127.0.0.1:8080, :8081, :4020 | gateway cho `pnpm dev`; upstream là tiến trình trên máy |
 | `keys` | `full` | `dticket-keys:local` | – | sinh `.env.local` (khoá JWT, ticket key) |
-| `migrate` | `full` | `dticket-migrate:local` | – | migration và seed (`-seed`) |
+| `migrate` | `full` | `dticket-migrate:local` | – | migration mọi schema, seed (`-seed`), `-backfill-event-state` |
 | `queue-http` | `full` | `dticket-queue:local`, `WR_ROLE=http` | – | 2 replica |
-| `queue-controller` | `full` | `dticket-queue:local`, `WR_ROLE=controller` | – | 2 replica, một con giữ leader lock |
-| `kafka`, `kafka-init` | luôn chạy | `apache/kafka:4.4.0@sha256:833b…`, `dticket-kafkatopics:local` | 127.0.0.1:19092 | sự kiện giữa các dịch vụ; `kafka-init` tạo topic |
-| `identity` | `full` | `dticket-identity:local` | – | đăng nhập, `/v1/me*`, JWKS, `/dev/*` (dev) |
-| `catalog` | `full` | `dticket-catalog:local` | – | catalog công khai, API backoffice catalog |
-| `commerce` | `full` | `dticket-commerce:local` | – | 2 replica: đơn, thanh toán, tồn kho, guard; relay outbox và job định kỳ có lease |
-| `ticketing` | `full` | `dticket-ticketing:local` | – | phát vé từ `order.paid` |
-| `notification` | `full` | `dticket-notification:local` | – | e-mail vé, `/v1/admin/emails*` |
-| `web` | `full` | `dticket-web:local` (nginx có sẵn 3 app Vite) | 127.0.0.1:8080, :8081, :3000, :4020 | edge; :4020 là facade dev |
+| `queue-controller` | `full` | `dticket-queue:local`, `WR_ROLE=controller` | – | 2 replica, một leader lock (tick); consumer và relay chạy ở cả hai (group / lease) |
+| `identity` | `full` | `dticket-identity:local` | – | |
+| `catalog` | `full` | `dticket-catalog:local` | – | |
+| `commerce` | `full` | `dticket-commerce:local` | – | 2 replica (`deploy.replicas: 2`, `API_TASK_COUNT=2`) |
+| `ticketing` | `full` | `dticket-ticketing:local` | – | |
+| `notification` | `full` | `dticket-notification:local` | – | |
+| `web` | `full` | `dticket-web:local` | 127.0.0.1:8080, :8081, :3000, :4020 | gateway; :4020 là facade dev |
 
-Nguồn: `docker-compose.yml`. CDN dev proxy tới `s3:8333/dticket-media-dev`.
+Không dịch vụ nào có `depends_on` lên Kafka: Kafka chết thì dịch vụ vẫn khởi động và phục vụ, sự kiện nằm trong outbox. Mỗi dịch vụ nối PG bằng role của mình (`<SVC>_DATABASE_URL=postgres://svc_<schema>:…?search_path=<schema>`, mật khẩu dev `SVC_DB_PASSWORD`, mặc định `dticket-svc-dev`).
 
-## Listener của edge (`infra/compose/nginx.conf`, `infra/local/nginx.conf`)
+`pnpm dev` chạy 7 tiến trình trên máy (`concurrently`: queue http, queue controller, catalog, commerce, identity, ticketing, notification, đều `-envfile`) sau gateway `nginx` profile `dev`.
 
-Bảng route cuối (GO-API-92), được `tools/gateway/routes.test.mjs` kiểm với router của mọi dịch vụ:
+## Gateway (`infra/compose/nginx.conf`, `infra/local/nginx.conf`, bench `tools/loadtest/wr/nginx.bench.conf`)
+
+Bảng route cuối (GO-API-92), được `tools/gateway/routes.test.mjs` (`pnpm test:gateway`) kiểm với router của mọi dịch vụ (`go run ./backend/cmd/routes -json`) trên từng listener của cả ba file:
 
 - **`:80` (host :8080), buyer edge**
   - `/wr/v1/*` → `queue_http` (`/wr/v1/status` cache 1 s).
@@ -61,44 +170,39 @@ Bảng route cuối (GO-API-92), được `tools/gateway/routes.test.mjs` kiểm
   - Các trang `/`, `/login`, `/signup`, `/account`, `/events`, `/events/{slug}`, `/checkout/{slug}`, `/payment-result`, `/waiting` phục vụ file tĩnh; đường dẫn lạ → 404 (không bao giờ là trang chờ).
 - **`:8081`, backoffice, chỉ bind 127.0.0.1**
   - `/backoffice/` phục vụ SPA staff. Có CSP.
-  - `/v1/admin/emails` → `notification` (commerce là backup), `/v1/admin/risk-flags` → `commerce`, `/v1/admin/` còn lại → `catalog` (body tối đa 3 MB cho `PUT /v1/admin/venues/{id}/seatmap`).
+  - `/v1/admin/emails` → `notification` (commerce là server `backup`), `/v1/admin/risk-flags` → `commerce`, `/v1/admin/` còn lại → `catalog` (body tối đa 3 MB cho `PUT /v1/admin/venues/{id}/seatmap`).
   - `/admin/v1/waiting-room/` → `queue_http`.
 - **`:3000`**: queue-http, dùng cho admin API phòng chờ và công cụ dev.
-- **`:4020`** (chỉ dev/compose, loopback): `/dev/` → `identity`, rồi bảng :80 và :8081 gộp lại; đường dẫn khác → 404.
+- **`:4020`** (chỉ dev/compose, loopback): `/dev/` → `identity`, rồi bảng :80 và :8081 gộp lại; đường dẫn khác → 404. e2e, tools và k6 (`API`) gọi qua đây.
 
-Admin chỉ mở trên loopback từ commit 812f46d. Buyer edge không đặt CSP; Turnstile cần `challenges.cloudflare.com` nếu sau này thêm CSP.
+Upstream không giữ keepalive (kết nối cache tới replica bị SIGKILL không nhận RST); `proxy_next_upstream error timeout`, 2 lần thử. Admin chỉ mở trên loopback từ commit 812f46d. Buyer edge không đặt CSP; Turnstile cần `challenges.cloudflare.com` nếu sau này thêm CSP.
 
-## Binary
+## Binary khác
 
-| Binary | File | Nội dung |
-|---|---|---|
-| `cmd/api` | `backend/cmd/api/main.go` | Đọc config (`internal/api/config.go`). Mở 3 pool PG: request (`PG_MAX_CONNS`, 10), worker (`WORKER_PG_MAX_CONNS`, 8), risk (`RISK_PG_MAX_CONNS`, 2). Mở các Redis client (guard, identity, rate limit). Mount module HTTP: identity, catalog, catalogadmin (backoffice), orders, payments, guard, wr/admin hook. Đăng ký job `tickets.issue` và `email.send` (module `tickets`, `mail`). Chạy `jobs.Runner` cùng tiến trình (xem [operations.md](operations.md#job-và-tác-vụ-định-kỳ)). |
-| `cmd/queue` | `backend/cmd/queue/main.go` | `WR_ROLE=http`: API công khai `/wr/v1` (join, redeem, status, me, JWKS), route admin và internal, cấp admission JWT (Ed25519, có claim `iatMs`). `WR_ROLE=controller`: vòng tick do leader điều khiển (`wr/controller`). |
-| `cmd/migrate` | `backend/cmd/migrate` | goose up (`backend/migrations`); `-seed` chạy `migrations/seed/*.sql` (chỉ dev). |
-| `cmd/keys` | `backend/cmd/keys` | sinh khoá dev ra `-out`. |
+| Binary | Nội dung |
+|---|---|
+| `cmd/migrate` | `-service=all\|<schema>`: chuỗi legacy (`backend/migrations/*.sql`, bảng `public.goose_db_version`) trước, rồi chuỗi từng schema theo thứ tự identity, catalog, commerce, waitingroom, ticketing, notification (bảng `<schema>.goose_db_version`). `-seed` (chỉ dev), `-backfill-event-state`, `-down-service=<schema>` |
+| `cmd/kafkatopics` | `ensure [-env]`, `list`, `dlq-replay -group <g> [-offset N]` |
+| `cmd/routes` | in bảng route của mọi router dịch vụ (`-json`), cho `routes.test.mjs` |
+| `cmd/keys` | sinh khoá dev ra `-out` |
 
-Các việc của queue-controller (`backend/internal/wr/controller/`):
+Việc của queue-controller (`backend/internal/wr/controller/`): leader lock; tick gọi số và tự phanh theo sức khoẻ route đặt vé (`wr/apihealth`, commerce ghi); mở bán; đối chiếu Redis → `waiting_room_ticket` mỗi 5 s; luật gắn cờ bot; khôi phục sau sự cố; đồng bộ carried từ `waitingroom.carried_order`; ba consumer Kafka và relay `waitingroom.outbox`.
 
-- leader lock (`leader.go`);
-- tick gọi số và tự phanh theo sức khoẻ api (`tick.go`, `wr/apihealth`);
-- mở bán (`opening.go`);
-- đối chiếu Redis → `waiting_room_ticket` mỗi 5 s (`reconcile.go`);
-- đọc outbox `order.paid` để nhả chỗ checkout (`order_consumer.go`, đọc `payload->>'customerId'`);
-- luật gắn cờ bot của phòng chờ (`flags.go`);
-- khôi phục sau sự cố (`recovery.go`).
-
-## Kho dữ liệu và việc của từng kho
+## Kho dữ liệu
 
 | Kho | Giữ gì | Không giữ gì |
 |---|---|---|
-| Postgres | tồn kho (`ticket_type`, `ticket_type_bucket`, `show_seat`, `hold`, `customer_show_quota`), đơn, lượt thanh toán, hoàn tiền, idempotency, `job`, `outbox`, `periodic_lease`, catalog, identity, phòng chờ (bản bền), risk, media | – |
-| Redis | trạng thái hàng chờ, van 2 (`holdBudget`, `holdRate`), token bucket rate limit, cache marker chặn khách, rate limit OTP | **không giữ số vé** (spec 07 D1). Mất Redis không làm sai tồn kho. |
-| Kho S3 (dev: SeaweedFS; prod: S3), hai bucket: upload thô và media | ảnh gốc đã encode lại và các cỡ w480/w960/w1600 | dữ liệu nghiệp vụ |
+| Postgres | một schema mỗi dịch vụ (bảng chi tiết ở [data-model.md](data-model.md)); mỗi schema có `outbox`, `inbox`, `job`, `periodic_lease`, `audit_log` riêng. `public` chỉ còn bảng lịch sử rỗng và `goose_db_version` | không SQL chéo schema (role chặn) |
+| Redis | trạng thái hàng chờ, van 2 (`holdBudget`, `holdRate`), token bucket rate limit, marker chặn khách, rate limit OTP / mật khẩu, cfg và dấu `armed` của cổng | **không giữ số vé** (spec 07 D1). Mất Redis không làm sai tồn kho |
+| Kafka | sự kiện và snapshot trạng thái giữa dịch vụ | không là nguồn đúng: mọi sự kiện còn trong outbox ≥ 7 ngày sau khi gửi |
+| Kho S3 (dev SeaweedFS, prod S3), hai bucket | ảnh gốc đã encode lại và các cỡ w480/w960/w1600 | dữ liệu nghiệp vụ |
+
+**Redis dùng chung (ngoại lệ có chủ ý):** guard của commerce chạy Lua của phòng chờ và đọc khoá theo hàng (`cfg`, `boot`, `e:{cid}`, `rv`, `rvc`, `bucket2`, `stats`, `armed`); commerce ghi sức khoẻ route cho phanh của controller. Hợp đồng: `internal/contracts/wrredis` (phòng chờ sở hữu), golden test hai phía.
 
 ## Dịch vụ ngoài
 
-- **VNPay, MoMo:** tạo giao dịch, querydr/query, hoàn tiền. IPN và return đi vào buyer edge ở `/v1/payments/{provider}/ipn|return`. Mỗi lần gọi cổng có timeout tối đa 10 s.
+- **VNPay, MoMo** (commerce): tạo giao dịch, querydr/query, hoàn tiền. IPN và return vào buyer edge ở `/v1/payments/{provider}/ipn|return`. Mỗi lần gọi cổng có timeout tối đa 10 s.
 - **Mock:** cổng giả, chỉ bật ở dev/test (`PAYMENT_METHODS` chứa `MOCK`). Có trang `/v1/payments/mock/pay`.
-- **Cloudflare Turnstile:** kiểm tra khi vào hàng chờ (queue-http) và khi tạo đơn (api, action `checkout`). siteverify có timeout 2 s.
-- **SMTP:** mail vé (`email.send`) đi qua `SMTP_HOST`; chưa đặt thì chỉ ghi log (`LOGGED`). Chưa chọn nhà cung cấp, chưa có bounce hay complaint.
-- **SMS/email OTP:** `OTP_MODE=log` ở dev. Adapter thật chưa xác minh trong tài liệu này.
+- **Cloudflare Turnstile:** khi vào hàng chờ (queue-http) và khi tạo đơn (commerce, action `checkout`). siteverify có timeout 2 s.
+- **SMTP** (notification): mail vé (`email.send`) qua `SMTP_HOST`; chưa đặt thì chỉ ghi log (`LOGGED`). Chưa chọn nhà cung cấp, chưa có bounce hay complaint.
+- **SMS/email OTP** (identity): `OTP_MODE=log` là chế độ duy nhất; chưa có provider thật.
