@@ -24,7 +24,10 @@ const TopicOrder = "dticket.commerce.order.v1"
 
 // Consumer applies the order events to ticketing (plan services-split, Consumer groups "ticketing"):
 // order.paid → order_snapshot + order_state PAID + the tickets.issue job; order.refunded,
-// order.partially_refunded, order.cancelled, order.expired → order_state. One PG transaction per record
+// order.partially_refunded, order.cancelled, order.expired → order_state; order.refunded and
+// order.partially_refunded also void the tickets of their orderItemIds (none on order.refunded = all), as
+// SHOW_CANCELLED for refund kind SALE_CANCELLED, else REFUND (VoidOrderTickets, same tx, after the
+// order_state lock). One PG transaction per record
 // with the inbox row (dedupe on dt-event-id), so a redelivery changes nothing; order_state only moves
 // forward (applyState: dt-seq within one dt-seq-src, by meaning across sources), so a replayed old record
 // never undoes a later refund, and an event not applied is logged and counted.
@@ -64,6 +67,28 @@ func (c *Consumer) Handle(ctx context.Context, r kafkax.Record) error {
 	seq, _ := strconv.ParseInt(r.Headers[kafkax.HeaderSeq], 10, 64)
 	v := Version{Src: r.Headers[kafkax.HeaderSeqSrc], Seq: seq}
 	var paid eventsv1.OrderPaid
+	var refunded eventsv1.OrderRefunded
+	var voidItems []uuid.UUID // nil = every ticket of the order
+	refund := status == StatusRefunded || status == StatusPartiallyRefunded
+	if refund {
+		if err := unmarshal.Unmarshal(r.Value, &refunded); err != nil {
+			return fmt.Errorf("ticketing: decode %s (event %s): %v: %w", typ, r.EventID(), err, kafkax.ErrPermanent)
+		}
+		if len(refunded.GetOrderItemIds()) > 0 || status == StatusPartiallyRefunded {
+			voidItems = make([]uuid.UUID, 0, len(refunded.GetOrderItemIds()))
+			for _, s := range refunded.GetOrderItemIds() {
+				id, err := uuid.Parse(s)
+				if err != nil {
+					return fmt.Errorf("ticketing: %s item id %q (event %s): %w", typ, s, r.EventID(), kafkax.ErrPermanent)
+				}
+				voidItems = append(voidItems, id)
+			}
+		}
+		if status == StatusPartiallyRefunded && len(voidItems) == 0 {
+			// an older commerce: the event does not say which items were refunded, so no ticket is voided
+			c.log.Warn("ticketing: order.partially_refunded without item ids, no ticket voided", "orderId", r.Key, "event_id", r.EventID())
+		}
+	}
 	if typ == "order.paid" {
 		if err := unmarshal.Unmarshal(r.Value, &paid); err != nil {
 			return fmt.Errorf("ticketing: decode order.paid (event %s): %v: %w", r.EventID(), err, kafkax.ErrPermanent)
@@ -86,7 +111,12 @@ func (c *Consumer) Handle(ctx context.Context, r kafkax.Record) error {
 		if typ == "order.paid" {
 			return acceptPaid(ctx, tx, "", paid.GetSnapshot(), v, c.now(), c.log)
 		}
-		_, err = applyState(ctx, tx, "", r.Key, status, v, c.log)
+		if _, err = applyState(ctx, tx, "", r.Key, status, v, c.log); err != nil || !refund {
+			return err
+		}
+		// a refund always voids its tickets, whether or not it moved order_state (a refund is never undone;
+		// the inbox row above makes a redelivery a no-op, and a replay finds them VOID)
+		_, err = voidTickets(ctx, tx, c.log, uuid.MustParse(r.Key), voidItems, voidReasonOf(refunded.GetRefundKind()))
 		return err
 	})
 }

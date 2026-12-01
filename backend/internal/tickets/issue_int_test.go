@@ -29,6 +29,7 @@ import (
 	"github.com/dticket/backend/internal/platform"
 	"github.com/dticket/backend/internal/testkit"
 	"github.com/dticket/backend/internal/tickets"
+	"github.com/dticket/backend/internal/tickets/qr"
 )
 
 var bg = context.Background()
@@ -58,7 +59,9 @@ func startEnv(t *testing.T) *env {
 	require.NoError(t, err)
 	t.Cleanup(npool.Close)
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
-	return &env{pool: pool, tpool: tpool, npool: npool, log: log, svc: tickets.NewService(tpool, log)}
+	svc := tickets.NewService(tpool, log)
+	svc.Signer = testkit.TicketSigner(t)
+	return &env{pool: pool, tpool: tpool, npool: npool, log: log, svc: svc}
 }
 
 var seq atomic.Int64
@@ -108,11 +111,13 @@ func (e *env) paidOrder(t *testing.T, title, status string, email *string) (orde
 	for _, it := range []struct {
 		tt, name, zone string
 		seat           *string
-	}{{seated, "Ghế ngồi", "", &seat}, {zone, "Khu đứng VIP", vip, nil}, {ga, "Vé thường", "", nil}, {ga, "Vé thường", "", nil}} {
+		no             int32
+	}{{seated, "Ghế ngồi", "", &seat, 1}, {zone, "Khu đứng VIP", vip, nil, 2}, {ga, "Vé thường", "", nil, 3}, {ga, "Vé thường", "", nil, 3}} {
 		var id string
 		q(&id, `INSERT INTO order_item (order_id, ticket_type_id, seat_label, unit_price) VALUES ($1, $2, $3, 375000) RETURNING id::text`,
 			orderID, it.tt, it.seat)
-		si := &eventsv1.OrderSnapshotItem{OrderItemId: id, TicketTypeId: it.tt, TicketTypeName: it.name, ZoneCode: it.zone, UnitPrice: 375000}
+		si := &eventsv1.OrderSnapshotItem{OrderItemId: id, TicketTypeId: it.tt, TicketTypeName: it.name, ZoneCode: it.zone, UnitPrice: 375000,
+			TicketTypeNo: it.no}
 		if it.seat != nil {
 			si.SeatLabel = *it.seat
 		}
@@ -299,6 +304,7 @@ func TestIssue(t *testing.T) {
 		tr := jobs.NewRunner(e.tpool, e.log)
 		tr.PollInterval = 50 * time.Millisecond
 		ts := tickets.NewService(e.tpool, e.log)
+		ts.Signer = testkit.TicketSigner(t)
 		ts.OnIssued = func(ctx context.Context, tx pgx.Tx, ev *eventsv1.TicketsIssued) error {
 			return mail.ApplyIssued(ctx, tx, ev, time.Now(), e.log)
 		}
@@ -437,3 +443,64 @@ func TestIssueWithoutSnapshotAlerts(t *testing.T) {
 type writerFunc func(p []byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// Every ticket is issued with its signed QR (spec 03 §2.3 step 5): the payload verifies with the signer's
+// public keys and carries the snapshot's show, ticket type number and seat; the row is VALID, owned by the
+// buyer, signed by the active kid. Without a signer the job fails (retried) and no ticket exists: never an
+// unsigned ticket.
+func TestIssueWritesSignedQR(t *testing.T) {
+	e := startEnv(t)
+	o, items := e.paidOrder(t, "Đêm nhạc có QR", "PAID", nil)
+
+	unsigned := tickets.NewService(e.tpool, e.log)
+	require.Error(t, unsigned.HandleIssue(bg, payload(o)), "no signer: retried")
+	require.Empty(t, e.codes(t, o), "no unsigned ticket")
+
+	require.NoError(t, e.svc.HandleIssue(bg, payload(o)))
+	var raw []byte
+	require.NoError(t, e.pool.QueryRow(bg, `SELECT payload FROM ticketing.order_snapshot WHERE order_id = $1`, o).Scan(&raw))
+	var snap eventsv1.OrderSnapshot
+	require.NoError(t, protojson.Unmarshal(raw, &snap))
+	byItem := map[string]*eventsv1.OrderSnapshotItem{}
+	for _, it := range snap.Items {
+		byItem[it.OrderItemId] = it
+	}
+	keys := testkit.TicketSigner(t).PublicKeys()
+	rows, err := e.pool.Query(bg, `SELECT id, order_item_id::text, status, version, owner_customer_id::text, ticket_type_id::text,
+        ticket_type_no, ticket_type_name, coalesce(seat_label, ''), coalesce(zone_code, ''), signing_kid, qr_payload, issued_at, change_seq
+      FROM ticketing.ticket WHERE order_id = $1`, o)
+	require.NoError(t, err)
+	n := 0
+	for rows.Next() {
+		var id uuid.UUID
+		var item, status, owner, ttID, ttName, seat, zone, text string
+		var version, typeNo, kid int16
+		var issuedAt time.Time
+		var changeSeq int64
+		require.NoError(t, rows.Scan(&id, &item, &status, &version, &owner, &ttID, &typeNo, &ttName, &seat, &zone, &kid, &text, &issuedAt, &changeSeq))
+		it := byItem[item]
+		require.NotNil(t, it, item)
+		require.Equal(t, "VALID", status)
+		require.EqualValues(t, 1, version)
+		require.Equal(t, snap.CustomerId, owner)
+		require.Equal(t, it.TicketTypeId, ttID)
+		require.EqualValues(t, it.TicketTypeNo, typeNo)
+		require.Equal(t, it.TicketTypeName, ttName)
+		require.Equal(t, it.SeatLabel, seat)
+		require.Equal(t, it.ZoneCode, zone)
+		require.EqualValues(t, 1, kid)
+		require.Positive(t, changeSeq)
+		p, err := qr.Verify(text, keys)
+		require.NoError(t, err, text)
+		require.Equal(t, id, p.TicketID)
+		require.Equal(t, snap.ShowId, p.ShowID.String())
+		require.EqualValues(t, it.TicketTypeNo, p.TypeNo)
+		require.Equal(t, it.SeatLabel, p.Seat)
+		require.EqualValues(t, 1, p.Version)
+		require.True(t, issuedAt.Equal(p.IssuedAt), "%v vs %v", issuedAt, p.IssuedAt)
+		require.EqualValues(t, 7, id.Version(), "uuid v7")
+		n++
+	}
+	require.NoError(t, rows.Err())
+	require.Equal(t, items, n)
+}

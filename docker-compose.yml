@@ -353,18 +353,22 @@ services:
     profiles: ["full"]
     build: { context: ., dockerfile: backend/Dockerfile, args: { BIN: ticketing } }
     image: dticket-ticketing:local
+    # the ticket QR signing keys from the volume (TICKET_SIGNING_KEYS, TICKET_SIGNING_ACTIVE_KID); the environment wins
+    command: ["-envfile", "-root", "/keys"]
     environment:
       APP_ENV: development
       # its own role (LOGIN from the migrate seed) and schema: unqualified SQL lands in ticketing's tables only
       TICKETING_DATABASE_URL: postgres://svc_ticketing:${SVC_DB_PASSWORD:-dticket-svc-dev}@postgres:5432/dticket?search_path=ticketing
       KAFKA_BROKERS: kafka:9092 # no depends_on on kafka, as for the api: it waits for Kafka, healthy without it
       TICKETING_HTTP_ADDR: ":4024" # internal only (health, metrics), never published
+    volumes: ["keys:/keys:ro"]
     healthcheck:
       test: ["CMD", "/app", "-healthcheck"]
       interval: 2s
       timeout: 3s
       retries: 30
     depends_on:
+      keys: { condition: service_completed_successfully }
       migrate: { condition: service_completed_successfully }
   notification: # plan services-split Task 6: tickets.issued (Kafka) → the ticket e-mail; /v1/admin/emails* (gateway :8081)
     profiles: ["full"]

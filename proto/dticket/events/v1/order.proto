@@ -79,6 +79,9 @@ message OrderSnapshotItem {
   int64 unit_price = 6;
   // zone_code is the ticket type's zone ("" for plain GA and seated types).
   string zone_code = 7;
+  // ticket_type_no is the ticket type's short number in its show (commerce ticket_type.seq_no), carried in
+  // the ticket QR (spec 03 §3.1). 0 = not known (a snapshot written before this field).
+  int32 ticket_type_no = 8;
 }
 
 // OrderCancelled is order.cancelled: a PENDING_PAYMENT order was cancelled (customer, payment failures, sale
@@ -110,4 +113,10 @@ message OrderRefunded {
   // refunded_amount is the order's refunded total after this refund.
   int64 refunded_amount = 6;
   string attempt_id = 7;
+  // order_item_ids are the items this refund made REFUNDED (order.refunded / order.partially_refunded):
+  // ticketing voids their tickets. Empty on order.refunded = every item of the order.
+  repeated string order_item_ids = 8;
+  // refund_kind is the refund's kind (SALE_CANCELLED: the show or event was cancelled → tickets voided with
+  // SHOW_CANCELLED; any other kind → REFUND).
+  string refund_kind = 9;
 }

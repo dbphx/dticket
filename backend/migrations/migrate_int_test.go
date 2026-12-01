@@ -290,7 +290,8 @@ func TestStopSaleEmailSchema(t *testing.T) {
 		return got
 	}
 	require.Contains(t, cols("event"), "sale_stopped_at")
-	require.Equal(t, []string{"code", "created_at", "event_id", "id", "order_id", "order_item_id", "show_id"}, cols("ticket"))
+	require.Subset(t, cols("ticket"), []string{"code", "created_at", "event_id", "id", "order_id", "order_item_id", "show_id"},
+		"+ the ticket model of ticketing/00004")
 	require.Equal(t, []string{"attempts", "created_at", "event_id", "html", "id", "last_error", "order_id", "sent_at", "status", "subject",
 		"text", "ticket_codes", "to_addr"}, cols("email_message"), "+ event_id, ticket_codes (00020)")
 	_, err = conn.Exec(ctx, `INSERT INTO notification.email_message (order_id, to_addr, subject, html, text, status)

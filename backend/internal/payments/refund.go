@@ -251,10 +251,19 @@ func (s *Service) refundOrder(ctx context.Context, tx pgx.Tx, o orders.Order, r 
 	if err := inventory.ReleaseSold(ctx, tx, o.ID, false); err != nil {
 		return "", err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE order_item SET status = 'REFUNDED',
+	// the items this refund makes REFUNDED: ticketing voids their tickets (order.refunded orderItemIds)
+	rows, err := tx.Query(ctx, `UPDATE order_item SET status = 'REFUNDED',
         refunded_amount = unit_price - discount_amount + service_fee_amount, updated_at = now()
-      WHERE order_id = $1 AND status <> 'REFUNDED'`, o.ID); err != nil {
+      WHERE order_id = $1 AND status <> 'REFUNDED' RETURNING id::text`, o.ID)
+	if err != nil {
 		return "", err
+	}
+	itemIDs, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return "", err
+	}
+	if itemIDs == nil {
+		itemIDs = []string{}
 	}
 	var refunded, total int64
 	if err := tx.QueryRow(ctx, `UPDATE orders SET refunded_amount = least(total_amount, refunded_amount + $2)
@@ -274,7 +283,8 @@ func (s *Service) refundOrder(ctx context.Context, tx pgx.Tx, o orders.Order, r 
 		return "", fmt.Errorf("payments: order %s left %s under its lock", o.ID, o.Status)
 	}
 	return to, outbox.Add(ctx, tx, "order", o.ID, typ, map[string]any{"orderId": o.ID, "customerId": o.CustomerID,
-		"showId": o.ShowID, "refundId": r.ID, "amount": orders.Money(r.Amount), "refundedAmount": orders.Money(refunded)})
+		"showId": o.ShowID, "refundId": r.ID, "amount": orders.Money(r.Amount), "refundedAmount": orders.Money(refunded),
+		"orderItemIds": itemIDs, "refundKind": r.Kind})
 }
 
 // refundProcessing keeps the refund PROCESSING and checks it again later.

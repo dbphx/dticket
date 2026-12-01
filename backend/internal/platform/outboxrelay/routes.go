@@ -30,6 +30,7 @@ var WaitingRoomRoutes = map[string]string{
 // TICKETING_MODE=inprocess).
 var TicketingRoutes = map[string]string{
 	"tickets.issued": TopicTicket,
+	"ticket.voided":  TopicTicket,
 }
 
 // IdentityRoutes routes the outbox of the identity schema (cmd/identity, or the api in the IDENTITY_MODE=
@@ -97,6 +98,7 @@ var Schemas = func() map[string]string {
 		"catalog.event.state":           name(&eventsv1.EventState{}),
 		"identity.customer.state":       name(&eventsv1.CustomerState{}),
 		"tickets.issued":                name(&eventsv1.TicketsIssued{}),
+		"ticket.voided":                 name(&eventsv1.TicketVoided{}),
 		"email.sent":                    name(&eventsv1.EmailEvent{}),
 		"email.failed":                  name(&eventsv1.EmailEvent{}),
 		"waitingroom.session.state":     name(&eventsv1.SessionState{}),

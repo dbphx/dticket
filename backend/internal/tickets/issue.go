@@ -9,12 +9,14 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	eventsv1 "github.com/dticket/backend/gen/dticket/events/v1"
 	"github.com/dticket/backend/internal/jobs"
 	"github.com/dticket/backend/internal/outbox"
+	"github.com/dticket/backend/internal/tickets/qr"
 )
 
 // QueueIssue is the job that issues the tickets of a paid order.
@@ -41,6 +43,11 @@ var errNotYet = errors.New("tickets.issue: order snapshot not received yet")
 // without waiting for Kafka). It must be idempotent: the Kafka consumer of the event may run it again.
 type IssuedHook func(ctx context.Context, tx pgx.Tx, ev *eventsv1.TicketsIssued) error
 
+// errNoSigner: tickets.issue / tickets.sign_missing ran without signing keys (TICKET_SIGNING_*: dev only, the
+// service refuses to start without them elsewhere). The job fails and is retried: a ticket is never stored
+// without its signed QR.
+var errNoSigner = errors.New("tickets: no ticket signing keys (TICKET_SIGNING_KEYS, TICKET_SIGNING_ACTIVE_KID): not issued, retried")
+
 // Service runs tickets.issue on a pool whose search_path is the ticketing schema.
 type Service struct {
 	pool *pgxpool.Pool
@@ -48,6 +55,9 @@ type Service struct {
 	now  func() time.Time
 	// OnIssued, when set, runs with each new tickets.issued (IssuedHook). Set before Register.
 	OnIssued IssuedHook
+	// Signer signs each ticket's QR in the issuing tx (spec 03 §2.3 step 5). nil: tickets.issue and
+	// tickets.sign_missing fail and are retried (never an unsigned ticket). Set before Register.
+	Signer *qr.Signer
 }
 
 func NewService(pool *pgxpool.Pool, log *slog.Logger) *Service {
@@ -57,8 +67,18 @@ func NewService(pool *pgxpool.Pool, log *slog.Logger) *Service {
 	return &Service{pool: pool, log: log, now: time.Now}
 }
 
-// Register adds the tickets.issue handler.
-func (s *Service) Register(r *jobs.Runner) { r.Handle(QueueIssue, s.HandleIssue, time.Minute, 4) }
+// Register adds the tickets.issue handler and the periodic tickets.sign_missing (every 60 s, leased: one
+// instance at a time).
+func (s *Service) Register(r *jobs.Runner) {
+	r.Handle(QueueIssue, s.HandleIssue, time.Minute, 4)
+	r.Every(QueueSignMissing, time.Minute, func(ctx context.Context) error {
+		if s.Signer == nil {
+			return nil // logged by HandleIssue's retries and at start; nothing can be signed
+		}
+		_, err := s.SignMissing(ctx)
+		return err
+	})
+}
 
 // HandleIssue, in one tx under the order_state row lock, reading only ticketing's own tables (order_state,
 // order_snapshot, ticket; no join, nothing of commerce): an order whose state is not PAID / FULFILLED is
@@ -110,9 +130,13 @@ func (s *Service) issue(ctx context.Context, tx pgx.Tx, orderID string) error {
 		s.log.Error("tickets.issue: undecodable snapshot", "orderId", orderID, "err", err)
 		return nil // never retried: it cannot succeed
 	}
+	if s.Signer == nil {
+		s.log.Warn("tickets.issue: no ticket signing keys, paid order without tickets; retried", "orderId", orderID)
+		return errNoSigner
+	}
 	created := 0
 	for _, it := range snap.GetItems() {
-		ok, err := s.issueOne(ctx, tx, &snap, it.GetOrderItemId())
+		ok, err := s.issueOne(ctx, tx, &snap, it)
 		if err != nil {
 			return err
 		}
@@ -145,24 +169,54 @@ func (s *Service) issue(ctx context.Context, tx pgx.Tx, orderID string) error {
 	return s.OnIssued(ctx, tx, &pe)
 }
 
-// issueOne creates the ticket of an order item unless it exists (true when this call created it); a code
-// collision (the insert did nothing and no ticket of the item exists) retries with a new code.
-func (s *Service) issueOne(ctx context.Context, tx pgx.Tx, snap *eventsv1.OrderSnapshot, itemID string) (bool, error) {
+// issueOne creates the ticket of an order item unless it has a live one (true when this call created it):
+// VALID, version 1, owned by the buyer, with the snapshot's ticket type, seat and zone, and its QR signed with
+// the active kid in this tx (a signing error fails the job: retried, never an unsigned ticket). A code
+// collision (the insert did nothing and the item has no ticket) retries with a new code.
+func (s *Service) issueOne(ctx context.Context, tx pgx.Tx, snap *eventsv1.OrderSnapshot, it *eventsv1.OrderSnapshotItem) (bool, error) {
+	itemID := it.GetOrderItemId()
+	var exists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM ticket WHERE order_item_id = $1)`, itemID).Scan(&exists); err != nil {
+		return false, err
+	}
+	if exists {
+		return false, nil
+	}
+	id, err := uuid.NewV7()
+	if err != nil {
+		return false, err
+	}
+	showID, err := uuid.Parse(snap.GetShowId())
+	if err != nil {
+		return false, fmt.Errorf("tickets.issue: order %s: show id %q: %w", snap.GetOrderId(), snap.GetShowId(), err)
+	}
+	typeNo := ticketTypeNo(it.GetTicketTypeNo())
+	issuedAt := s.now().UTC().Truncate(time.Second)
+	text, err := s.Signer.Sign(qr.Payload{TicketID: id, ShowID: showID, TypeNo: typeNo, Version: 1, IssuedAt: issuedAt, Seat: it.GetSeatLabel()})
+	if err != nil {
+		s.log.Error("tickets.issue: QR not signed, paid order without tickets; retried", "alert", "P1", "orderId", snap.GetOrderId(),
+			"orderItemId", itemID, "err", err)
+		return false, fmt.Errorf("tickets.issue: sign ticket of item %s: %w", itemID, err)
+	}
 	for range codeTries {
 		code, err := NewCode()
 		if err != nil {
 			return false, err
 		}
-		// a conflict on order_item_id (issued) or on code (a collision): told apart below
-		tag, err := tx.Exec(ctx, `INSERT INTO ticket (order_id, order_item_id, event_id, show_id, code) VALUES ($1, $2, $3, $4, $5)
-            ON CONFLICT DO NOTHING`, snap.GetOrderId(), itemID, snap.GetEventId(), snap.GetShowId(), code)
+		// a conflict on the live order_item_id (issued meanwhile) or on code (a collision): told apart below
+		tag, err := tx.Exec(ctx, `INSERT INTO ticket (id, order_id, order_item_id, event_id, show_id, code, owner_customer_id,
+            ticket_type_id, ticket_type_no, ticket_type_name, show_seat_id, seat_label, zone_code, signing_kid, qr_payload, issued_at)
+          VALUES ($1, $2, $3, $4, $5, $6, nullif($7, '')::uuid, nullif($8, '')::uuid, $9, nullif($10, ''), nullif($11, '')::uuid,
+            nullif($12, ''), nullif($13, ''), $14, $15, $16)
+          ON CONFLICT DO NOTHING`, id, snap.GetOrderId(), itemID, snap.GetEventId(), snap.GetShowId(), code, snap.GetCustomerId(),
+			it.GetTicketTypeId(), int16(typeNo), it.GetTicketTypeName(), it.GetShowSeatId(), it.GetSeatLabel(), it.GetZoneCode(),
+			int16(s.Signer.ActiveKid()), text, issuedAt)
 		if err != nil {
 			return false, err
 		}
 		if tag.RowsAffected() == 1 {
 			return true, nil
 		}
-		var exists bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM ticket WHERE order_item_id = $1)`, itemID).Scan(&exists); err != nil {
 			return false, err
 		}
@@ -171,6 +225,15 @@ func (s *Service) issueOne(ctx context.Context, tx pgx.Tx, snap *eventsv1.OrderS
 		}
 	}
 	return false, fmt.Errorf("tickets.issue: no free ticket code after %d tries", codeTries)
+}
+
+// ticketTypeNo is the QR's ticket_type_no of a snapshot item: commerce's seq_no (smallint); 0 when unknown (a
+// snapshot written before the field) or out of range.
+func ticketTypeNo(n int32) uint16 {
+	if n < 0 || n > 32767 {
+		return 0
+	}
+	return uint16(n)
 }
 
 // issuedPayload is the tickets.issued payload (the protojson of dticket.events.v1.TicketsIssued: field names
@@ -211,7 +274,8 @@ func (s *Service) issued(ctx context.Context, tx pgx.Tx, snap *eventsv1.OrderSna
 		t := snap.GetShowStartsAt().AsTime().UTC()
 		ev.ShowStartsAt = &t
 	}
-	rows, err := tx.Query(ctx, `SELECT id::text, order_item_id::text, code FROM ticket WHERE order_id = $1`, snap.GetOrderId())
+	rows, err := tx.Query(ctx, `SELECT id::text, order_item_id::text, code FROM ticket WHERE order_id = $1
+        AND status IN ('VALID', 'CHECKED_IN')`, snap.GetOrderId())
 	if err != nil {
 		return ev, err
 	}

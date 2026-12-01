@@ -46,7 +46,8 @@ var golden = []string{
 	"payments/refund.go:refundManual refund.failed",
 	"payments/refund.go:refundOrder <typ>",
 	"payments/refund.go:refundSucceeded refund.completed",
-	"tickets/issue.go:issue tickets.issued", // ticketing: under the order_state row lock
+	"tickets/issue.go:issue tickets.issued",     // ticketing: under the order_state row lock
+	"tickets/void.go:voidTickets ticket.voided", // ticketing: lockOrderState, then the ticket rows by id
 	"wr/adapters/order_events.go:InsertOrderEvent <typ>",
 }
 
@@ -90,7 +91,7 @@ func lockFor(dir, aggregate, typ string) (lock, bool) {
 		return eventStateLock, true
 	case aggregate == "event" || aggregate == "show" || dir == "catalogadmin":
 		return eventLock, true
-	case aggregate == "tickets": // tickets.issued, key orderId, in the ticketing schema
+	case aggregate == "tickets": // tickets.issued, ticket.voided: key orderId, in the ticketing schema
 		return ticketsLock, true
 	case aggregate == "customer": // identity.customer.state, key customerId
 		return customerLock, true

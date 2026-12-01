@@ -9,6 +9,10 @@
 //     postgres://svc_ticketing:…@postgres:5432/dticket?search_path=ticketing. Without a search_path it is set to
 //     ticketing; any other search_path is refused (unqualified SQL must land in the ticketing tables).
 //   - KAFKA_BROKERS (default 127.0.0.1:19092), TICKETING_PG_MAX_CONNS (default 8), LOG_LEVEL.
+//   - TICKET_SIGNING_KEYS, TICKET_SIGNING_ACTIVE_KID: the Ed25519 keys of the ticket QR (pnpm keys:dev / cmd/keys
+//     in dev). Required outside APP_ENV=development / test (no start without them); in development their absence
+//     is a WARN and paid orders wait for tickets (tickets.issue retries). The public keys are recorded in
+//     ticket_signing_key at start.
 //
 // Run it only with TICKETING_MODE=service in the api (the default): with the api in inprocess both issue,
 // which is safe (one set of tickets, one tickets.issued) but needless.
@@ -35,9 +39,11 @@ import (
 	"github.com/dticket/backend/internal/platform/kafkax"
 	"github.com/dticket/backend/internal/platform/tracing"
 	"github.com/dticket/backend/internal/tickets"
+	"github.com/dticket/backend/internal/tickets/qr"
 )
 
 type config struct {
+	dev         bool
 	databaseURL string
 	brokers     []string
 	addr        string
@@ -79,6 +85,7 @@ func loadConfig(env map[string]string) (config, error) {
 			return c, fmt.Errorf("TICKETING_PG_MAX_CONNS: %q is not an integer >= 2", v)
 		}
 	}
+	c.dev = platform.IsDevelopment(env)
 	return c, nil
 }
 
@@ -115,13 +122,21 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
-	if err := run(ctx, cfg, log); err != nil {
+	signer, err := tickets.LoadSigner(func(k string) string { return env[k] }, cfg.dev, log)
+	if err != nil {
+		log.Error("invalid configuration", "err", err.Error())
+		os.Exit(1)
+	}
+	if signer != nil {
+		log.Info("ticket signing keys loaded", "signer", signer.String())
+	}
+	if err := run(ctx, cfg, signer, log); err != nil {
 		log.Error("ticketing failed", "err", err.Error())
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, cfg config, log *slog.Logger) error {
+func run(ctx context.Context, cfg config, signer *qr.Signer, log *slog.Logger) error {
 	shutdownTracing, err := tracing.Init(ctx, "ticketing")
 	if err != nil {
 		return fmt.Errorf("tracing: %w", err)
@@ -154,7 +169,8 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 	defer func() { _ = hs.Close() }()
 	log.Info("ticketing listening", "addr", ln.Addr().String())
 
-	err = tickets.Run(ctx, tickets.RunOptions{Pool: pool, Brokers: cfg.brokers, Producer: producer, Log: log})
+	err = tickets.Run(ctx, tickets.RunOptions{Pool: pool, Brokers: cfg.brokers, Producer: producer, Log: log,
+		Signer: signer, Dev: cfg.dev})
 	log.Info("ticketing stopped")
 	return err
 }

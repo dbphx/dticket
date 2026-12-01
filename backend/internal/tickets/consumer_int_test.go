@@ -121,7 +121,9 @@ func (e *kenv) runner(t *testing.T, pool *pgxpool.Pool) {
 	t.Helper()
 	r := jobs.NewRunner(pool, nil)
 	r.PollInterval = 50 * time.Millisecond
-	tickets.NewService(pool, nil).Register(r)
+	svc := tickets.NewService(pool, nil)
+	svc.Signer = testkit.TicketSigner(t)
+	svc.Register(r)
 	ctx, cancel := context.WithCancel(bg)
 	done := make(chan struct{})
 	go func() { _ = r.Run(ctx); close(done) }()
@@ -203,7 +205,8 @@ func TestOrderPaidIssuesTicketsOnce(t *testing.T) {
 	ctx, cancel := context.WithCancel(bg)
 	done := make(chan struct{})
 	go func() {
-		_ = tickets.Run(ctx, tickets.RunOptions{Pool: e.svc, Brokers: []string{e.brokers}, Producer: e.prod, PollInterval: 50 * time.Millisecond})
+		_ = tickets.Run(ctx, tickets.RunOptions{Pool: e.svc, Brokers: []string{e.brokers}, Producer: e.prod, PollInterval: 50 * time.Millisecond,
+			Signer: testkit.TicketSigner(t)})
 		close(done)
 	}()
 	t.Cleanup(func() { cancel(); <-done })
@@ -293,6 +296,7 @@ func TestDualModeNoDuplicate(t *testing.T) {
 	require.Equal(t, 1, e.n(t, `SELECT count(*) FROM ticketing.job WHERE dedupe_key = $1`, "tickets.issue:"+s.OrderId))
 
 	inproc, svc := tickets.NewService(e.inproc, nil), tickets.NewService(e.svc, nil)
+	inproc.Signer, svc.Signer = testkit.TicketSigner(t), testkit.TicketSigner(t)
 	job := json.RawMessage(fmt.Sprintf(`{"orderId":%q}`, s.OrderId))
 	errs := make(chan error, 8)
 	for i := range 8 {
@@ -337,7 +341,8 @@ func TestSnapshotHasNoCrossSchemaRead(t *testing.T) {
 	ctx, cancel := context.WithCancel(bg)
 	done := make(chan struct{})
 	go func() {
-		_ = tickets.Run(ctx, tickets.RunOptions{Pool: e.svc, Brokers: []string{e.brokers}, Producer: e.prod, PollInterval: 50 * time.Millisecond})
+		_ = tickets.Run(ctx, tickets.RunOptions{Pool: e.svc, Brokers: []string{e.brokers}, Producer: e.prod, PollInterval: 50 * time.Millisecond,
+			Signer: testkit.TicketSigner(t)})
 		close(done)
 	}()
 	t.Cleanup(func() { cancel(); <-done })

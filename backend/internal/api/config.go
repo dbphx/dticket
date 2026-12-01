@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/dticket/backend/internal/platform"
+	"log/slog"
 	"net"
 	"net/mail"
 	"net/url"
@@ -15,6 +16,8 @@ import (
 	"github.com/dticket/backend/internal/platform/grpcx"
 	"github.com/dticket/backend/internal/platform/kafkax"
 	"github.com/dticket/backend/internal/platform/proxyaddr"
+	"github.com/dticket/backend/internal/tickets"
+	"github.com/dticket/backend/internal/tickets/qr"
 )
 
 // Config is the api process configuration, read from the environment by LoadConfig.
@@ -33,6 +36,10 @@ type Config struct {
 	// order.paid on Kafka; the api runs nothing of ticketing) or "inprocess" (the rollback: payments queues
 	// tickets.issue in the ticketing schema with PAID and the api runs ticketing itself).
 	TicketingMode string
+	// TicketSigner signs the ticket QRs when TicketingMode is inprocess (TICKET_SIGNING_KEYS,
+	// TICKET_SIGNING_ACTIVE_KID; required then outside development / test; nil in development without them:
+	// tickets.issue retries). nil with TicketingMode service (cmd/ticketing signs).
+	TicketSigner *qr.Signer
 	// NotificationMode is NOTIFICATION_MODE: "service" (default: cmd/notification consumes tickets.issued,
 	// sends the ticket e-mail and serves /v1/admin/emails*; the api runs nothing of it) or "inprocess" (the
 	// rollback: the api runs the notification consumer, the email.send runner on the notification schema and
@@ -322,6 +329,11 @@ func LoadConfig(env map[string]string) (Config, error) {
 	}
 	c.AppEnv = get("APP_ENV")
 	c.DevEnv = platform.IsDevelopment(env) // one switch for api and queue (round 5 M2)
+	if c.TicketingMode == "inprocess" {
+		if c.TicketSigner, err = tickets.LoadSigner(func(k string) string { return env[k] }, c.DevEnv, slog.Default()); err != nil {
+			return Config{}, fmt.Errorf("TICKETING_MODE=inprocess: %w", err)
+		}
+	}
 	switch c.StaffAuthMode = get("STAFF_AUTH_MODE"); c.StaffAuthMode {
 	case "", "real":
 		c.StaffAuthMode = "real"

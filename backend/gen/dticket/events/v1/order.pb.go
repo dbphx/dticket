@@ -414,7 +414,10 @@ type OrderSnapshotItem struct {
 	SeatLabel      string                 `protobuf:"bytes,5,opt,name=seat_label,json=seatLabel,proto3" json:"seat_label,omitempty"`
 	UnitPrice      int64                  `protobuf:"varint,6,opt,name=unit_price,json=unitPrice,proto3" json:"unit_price,omitempty"`
 	// zone_code is the ticket type's zone ("" for plain GA and seated types).
-	ZoneCode      string `protobuf:"bytes,7,opt,name=zone_code,json=zoneCode,proto3" json:"zone_code,omitempty"`
+	ZoneCode string `protobuf:"bytes,7,opt,name=zone_code,json=zoneCode,proto3" json:"zone_code,omitempty"`
+	// ticket_type_no is the ticket type's short number in its show (commerce ticket_type.seq_no), carried in
+	// the ticket QR (spec 03 §3.1). 0 = not known (a snapshot written before this field).
+	TicketTypeNo  int32 `protobuf:"varint,8,opt,name=ticket_type_no,json=ticketTypeNo,proto3" json:"ticket_type_no,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -496,6 +499,13 @@ func (x *OrderSnapshotItem) GetZoneCode() string {
 		return x.ZoneCode
 	}
 	return ""
+}
+
+func (x *OrderSnapshotItem) GetTicketTypeNo() int32 {
+	if x != nil {
+		return x.TicketTypeNo
+	}
+	return 0
 }
 
 // OrderCancelled is order.cancelled: a PENDING_PAYMENT order was cancelled (customer, payment failures, sale
@@ -650,8 +660,14 @@ type OrderRefunded struct {
 	// refunded_amount is the order's refunded total after this refund.
 	RefundedAmount int64  `protobuf:"varint,6,opt,name=refunded_amount,json=refundedAmount,proto3" json:"refunded_amount,omitempty"`
 	AttemptId      string `protobuf:"bytes,7,opt,name=attempt_id,json=attemptId,proto3" json:"attempt_id,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// order_item_ids are the items this refund made REFUNDED (order.refunded / order.partially_refunded):
+	// ticketing voids their tickets. Empty on order.refunded = every item of the order.
+	OrderItemIds []string `protobuf:"bytes,8,rep,name=order_item_ids,json=orderItemIds,proto3" json:"order_item_ids,omitempty"`
+	// refund_kind is the refund's kind (SALE_CANCELLED: the show or event was cancelled → tickets voided with
+	// SHOW_CANCELLED; any other kind → REFUND).
+	RefundKind    string `protobuf:"bytes,9,opt,name=refund_kind,json=refundKind,proto3" json:"refund_kind,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *OrderRefunded) Reset() {
@@ -733,6 +749,20 @@ func (x *OrderRefunded) GetAttemptId() string {
 	return ""
 }
 
+func (x *OrderRefunded) GetOrderItemIds() []string {
+	if x != nil {
+		return x.OrderItemIds
+	}
+	return nil
+}
+
+func (x *OrderRefunded) GetRefundKind() string {
+	if x != nil {
+		return x.RefundKind
+	}
+	return ""
+}
+
 var File_dticket_events_v1_order_proto protoreflect.FileDescriptor
 
 const file_dticket_events_v1_order_proto_rawDesc = "" +
@@ -781,7 +811,7 @@ const file_dticket_events_v1_order_proto_rawDesc = "" +
 	"\n" +
 	"venue_name\x18\r \x01(\tR\tvenueName\x12#\n" +
 	"\rvenue_address\x18\x0e \x01(\tR\fvenueAddress\x12\x14\n" +
-	"\x05total\x18\x0f \x01(\x03R\x05total\"\x84\x02\n" +
+	"\x05total\x18\x0f \x01(\x03R\x05total\"\xaa\x02\n" +
 	"\x11OrderSnapshotItem\x12\"\n" +
 	"\rorder_item_id\x18\x01 \x01(\tR\vorderItemId\x12$\n" +
 	"\x0eticket_type_id\x18\x02 \x01(\tR\fticketTypeId\x12(\n" +
@@ -792,7 +822,8 @@ const file_dticket_events_v1_order_proto_rawDesc = "" +
 	"seat_label\x18\x05 \x01(\tR\tseatLabel\x12\x1d\n" +
 	"\n" +
 	"unit_price\x18\x06 \x01(\x03R\tunitPrice\x12\x1b\n" +
-	"\tzone_code\x18\a \x01(\tR\bzoneCode\"}\n" +
+	"\tzone_code\x18\a \x01(\tR\bzoneCode\x12$\n" +
+	"\x0eticket_type_no\x18\b \x01(\x05R\fticketTypeNo\"}\n" +
 	"\x0eOrderCancelled\x12\x19\n" +
 	"\border_id\x18\x01 \x01(\tR\aorderId\x12\x1f\n" +
 	"\vcustomer_id\x18\x02 \x01(\tR\n" +
@@ -804,7 +835,7 @@ const file_dticket_events_v1_order_proto_rawDesc = "" +
 	"\vcustomer_id\x18\x02 \x01(\tR\n" +
 	"customerId\x12\x17\n" +
 	"\ashow_id\x18\x03 \x01(\tR\x06showId\x12\x16\n" +
-	"\x06reason\x18\x04 \x01(\tR\x06reason\"\xe1\x01\n" +
+	"\x06reason\x18\x04 \x01(\tR\x06reason\"\xa8\x02\n" +
 	"\rOrderRefunded\x12\x19\n" +
 	"\border_id\x18\x01 \x01(\tR\aorderId\x12\x1f\n" +
 	"\vcustomer_id\x18\x02 \x01(\tR\n" +
@@ -814,7 +845,10 @@ const file_dticket_events_v1_order_proto_rawDesc = "" +
 	"\x06amount\x18\x05 \x01(\x03R\x06amount\x12'\n" +
 	"\x0frefunded_amount\x18\x06 \x01(\x03R\x0erefundedAmount\x12\x1d\n" +
 	"\n" +
-	"attempt_id\x18\a \x01(\tR\tattemptIdB;Z9github.com/dticket/backend/gen/dticket/events/v1;eventsv1b\x06proto3"
+	"attempt_id\x18\a \x01(\tR\tattemptId\x12$\n" +
+	"\x0eorder_item_ids\x18\b \x03(\tR\forderItemIds\x12\x1f\n" +
+	"\vrefund_kind\x18\t \x01(\tR\n" +
+	"refundKindB;Z9github.com/dticket/backend/gen/dticket/events/v1;eventsv1b\x06proto3"
 
 var (
 	file_dticket_events_v1_order_proto_rawDescOnce sync.Once

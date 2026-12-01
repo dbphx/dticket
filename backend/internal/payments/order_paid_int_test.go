@@ -78,14 +78,15 @@ func TestOrderPaidCarriesSnapshot(t *testing.T) {
 		ID, TT, TTName    string
 		Seat, Zone, Seat2 *string
 		Price             int64
+		SeqNo             int32
 	}
 	rows, err := e.pool.Query(bg, `SELECT oi.id::text, oi.ticket_type_id::text, tt.name, oi.seat_label, tt.zone_code,
-        oi.show_seat_id::text, oi.unit_price
+        oi.show_seat_id::text, oi.unit_price, tt.seq_no
       FROM order_item oi JOIN ticket_type tt ON tt.id = oi.ticket_type_id WHERE oi.order_id = $1 ORDER BY oi.created_at, oi.id`, o.id)
 	require.NoError(t, err)
 	items, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (item, error) {
 		var it item
-		return it, r.Scan(&it.ID, &it.TT, &it.TTName, &it.Seat, &it.Zone, &it.Seat2, &it.Price)
+		return it, r.Scan(&it.ID, &it.TT, &it.TTName, &it.Seat, &it.Zone, &it.Seat2, &it.Price, &it.SeqNo)
 	})
 	require.NoError(t, err)
 	require.Len(t, items, 2)
@@ -105,6 +106,8 @@ func TestOrderPaidCarriesSnapshot(t *testing.T) {
 		require.Equal(t, str(it.Zone), got.ZoneCode)
 		require.Equal(t, str(it.Seat2), got.ShowSeatId)
 		require.Equal(t, it.Price, got.UnitPrice)
+		require.NotZero(t, it.SeqNo)
+		require.Equal(t, it.SeqNo, got.TicketTypeNo, "ticket_type.seq_no: the QR's ticket type number")
 	}
 
 	// TICKETING_MODE=service: ticketing takes the order from Kafka; nothing of it in payments' tx

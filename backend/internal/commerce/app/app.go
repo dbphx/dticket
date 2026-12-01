@@ -438,8 +438,10 @@ func Run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 		tctx, stopTicketing := context.WithCancel(context.WithoutCancel(ctx))
 		ticketingDone := make(chan struct{})
 		go func() {
-			_ = tickets.Run(tctx, tickets.RunOptions{Pool: tpool, Brokers: cfg.KafkaBrokers, Producer: producer, Log: log,
-				OnIssued: onIssued})
+			if err := tickets.Run(tctx, tickets.RunOptions{Pool: tpool, Brokers: cfg.KafkaBrokers, Producer: producer, Log: log,
+				OnIssued: onIssued, Signer: cfg.TicketSigner, Dev: cfg.DevEnv}); err != nil {
+				log.Error("ticketing (inprocess) stopped: no tickets are issued", "alert", "P1", "err", err.Error())
+			}
 			close(ticketingDone)
 		}()
 		defer func() { stopTicketing(); <-ticketingDone }()

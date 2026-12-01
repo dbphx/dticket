@@ -11,6 +11,9 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protojson"
+
+	eventsv1 "github.com/dticket/backend/gen/dticket/events/v1"
 
 	"github.com/dticket/backend/internal/inventory"
 )
@@ -106,6 +109,16 @@ func TestReconcile(t *testing.T) {
 		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM order_status_history WHERE order_id = $1
             AND from_status = 'PAID' AND to_status = 'REFUNDED' AND reason = 'SALE_CANCELLED'`, o.id))
 		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM outbox WHERE type = 'order.refunded' AND payload->>'orderId' = $1`, o.id))
+		// ticketing voids the tickets of the items this refund made REFUNDED, as SHOW_CANCELLED
+		var refunded eventsv1.OrderRefunded
+		var rawRefunded []byte
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT payload FROM outbox WHERE type = 'order.refunded' AND payload->>'orderId' = $1`, o.id).
+			Scan(&rawRefunded))
+		require.NoError(t, protojson.Unmarshal(rawRefunded, &refunded), string(rawRefunded))
+		require.Equal(t, "SALE_CANCELLED", refunded.RefundKind)
+		var itemIDs []string
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT array_agg(id::text ORDER BY id) FROM order_item WHERE order_id = $1`, o.id).Scan(&itemIDs))
+		require.ElementsMatch(t, itemIDs, refunded.OrderItemIds)
 		// sold tickets leave the show without being restocked (it is cancelled)
 		require.Equal(t, 0, e.count(t, `SELECT sold_count FROM ticket_type WHERE id = $1`, s.TTID))
 		require.Equal(t, 8, e.count(t, `SELECT capacity FROM ticket_type WHERE id = $1`, s.TTID))

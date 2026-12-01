@@ -56,6 +56,8 @@ type snapshotItem struct {
 	SeatLabel      string       `json:"seatLabel,omitempty"`
 	UnitPrice      orders.Money `json:"unitPrice"`
 	ZoneCode       string       `json:"zoneCode,omitempty"`
+	// TicketTypeNo is ticket_type.seq_no: the ticket type's short number in its show, carried in the QR.
+	TicketTypeNo int32 `json:"ticketTypeNo"`
 }
 
 // readSnapshot reads the order snapshot of orderID in tx: the order, the display of its event and show from
@@ -96,7 +98,7 @@ func readSnapshot(ctx context.Context, tx pgx.Tx, orderID string) (*orderSnapsho
 		s.PaidAt = &t
 	}
 	rows, err := tx.Query(ctx, `SELECT oi.id::text, oi.ticket_type_id::text, tt.name, oi.show_seat_id::text, oi.seat_label,
-        oi.unit_price, tt.zone_code
+        oi.unit_price, tt.zone_code, tt.seq_no
       FROM order_item oi JOIN ticket_type tt ON tt.id = oi.ticket_type_id
       WHERE oi.order_id = $1 AND oi.status = 'ACTIVE' ORDER BY oi.created_at, oi.id`, orderID)
 	if err != nil {
@@ -106,7 +108,7 @@ func readSnapshot(ctx context.Context, tx pgx.Tx, orderID string) (*orderSnapsho
 		var it snapshotItem
 		var seatID, seat, zone *string
 		var price int64
-		err := r.Scan(&it.OrderItemID, &it.TicketTypeID, &it.TicketTypeName, &seatID, &seat, &price, &zone)
+		err := r.Scan(&it.OrderItemID, &it.TicketTypeID, &it.TicketTypeName, &seatID, &seat, &price, &zone, &it.TicketTypeNo)
 		it.ShowSeatID, it.SeatLabel, it.ZoneCode, it.UnitPrice = deref(seatID), deref(seat), deref(zone), orders.Money(price)
 		return it, err
 	})

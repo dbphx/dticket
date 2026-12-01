@@ -2,6 +2,7 @@ package tickets
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"sync"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/dticket/backend/internal/jobs"
 	"github.com/dticket/backend/internal/platform/kafkax"
 	"github.com/dticket/backend/internal/platform/outboxrelay"
+	"github.com/dticket/backend/internal/tickets/qr"
 )
 
 // RunOptions configures Run.
@@ -27,14 +29,25 @@ type RunOptions struct {
 	PollInterval time.Duration
 	// RelayHolder names the relay in its lease row ("" = host-pid-random).
 	RelayHolder string
+	// Signer signs the ticket QRs (LoadSigner); nil only in development: tickets.issue then fails and retries.
+	// Run records its public keys in ticket_signing_key first (SyncSigningKeys).
+	Signer *qr.Signer
+	// Dev: development / test (SyncSigningKeys accepts a kid whose dev key was regenerated).
+	Dev bool
 }
 
-// Run is ticketing: the order consumer (group ticketing), the tickets.issue job runner, the relay of the
+// Run is ticketing: the order consumer (group ticketing), the tickets.issue job runner (with the periodic
+// tickets.sign_missing), the relay of the
 // ticketing outbox and the hourly cleanups (outbox / inbox; order snapshots past Retention, order states kept). It returns when ctx is done and all of them have stopped. Kafka
 // down: the consumer waits, jobs already queued are issued, tickets.issued rows wait in the outbox.
 func Run(ctx context.Context, o RunOptions) error {
 	if o.Log == nil {
 		o.Log = slog.Default()
+	}
+	if o.Signer != nil {
+		if err := SyncSigningKeys(ctx, o.Pool, o.Signer, o.Dev, o.Log); err != nil {
+			return fmt.Errorf("ticket signing keys: %w", err)
+		}
 	}
 	cons, err := kafkax.NewConsumer(NewConsumer(o.Pool, o.Log).Config(o.Brokers))
 	if err != nil {
@@ -46,6 +59,7 @@ func Run(ctx context.Context, o RunOptions) error {
 	}
 	svc := NewService(o.Pool, o.Log)
 	svc.OnIssued = o.OnIssued
+	svc.Signer = o.Signer
 	svc.Register(runner)
 	runner.Every("outbox.cleanup", time.Hour, func(ctx context.Context) error {
 		_, err := outboxrelay.Cleanup(ctx, o.Pool)

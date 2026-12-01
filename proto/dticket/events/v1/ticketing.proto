@@ -36,3 +36,13 @@ message IssuedTicket {
   string seat_label = 5;
   string zone_code = 6;
 }
+
+// TicketVoided is ticket.voided on dticket.ticketing.ticket.v1 (key = order_id): a ticket became VOID.
+message TicketVoided {
+  string ticket_id = 1;
+  string order_id = 2;
+  string order_item_id = 3;
+  string show_id = 4;
+  // reason: REFUND | SHOW_CANCELLED | ADMIN.
+  string reason = 5;
+}
