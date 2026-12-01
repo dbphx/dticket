@@ -36,8 +36,10 @@ type SaleControlServiceClient interface {
 	// It updates descriptive columns only: the sale state (stopped, cancelled) is SaleStateService's.
 	ApplyEventState(ctx context.Context, in *ApplyEventStateRequest, opts ...grpc.CallOption) (*ApplyEventStateResponse, error)
 	// GetAppliedVersions answers the snapshot version commerce has applied for each event (an event commerce
-	// has no row of is left out): catalog's drift check (catalog.projection.drift) compares it with
-	// event.state_version and re-pushes a lagging event. A read: retried on UNAVAILABLE.
+	// has no row of is left out) and commerce's sale state of it: catalog's drift check
+	// (catalog.projection.drift) compares the version with event.state_version and re-pushes a lagging event,
+	// and compares the sale state with catalog's rows (a stop / resume / cancel commerce committed but catalog
+	// never recorded: commerce is the authority, catalog converges). A read: retried on UNAVAILABLE.
 	GetAppliedVersions(ctx context.Context, in *GetAppliedVersionsRequest, opts ...grpc.CallOption) (*GetAppliedVersionsResponse, error)
 }
 
@@ -82,8 +84,10 @@ type SaleControlServiceServer interface {
 	// It updates descriptive columns only: the sale state (stopped, cancelled) is SaleStateService's.
 	ApplyEventState(context.Context, *ApplyEventStateRequest) (*ApplyEventStateResponse, error)
 	// GetAppliedVersions answers the snapshot version commerce has applied for each event (an event commerce
-	// has no row of is left out): catalog's drift check (catalog.projection.drift) compares it with
-	// event.state_version and re-pushes a lagging event. A read: retried on UNAVAILABLE.
+	// has no row of is left out) and commerce's sale state of it: catalog's drift check
+	// (catalog.projection.drift) compares the version with event.state_version and re-pushes a lagging event,
+	// and compares the sale state with catalog's rows (a stop / resume / cancel commerce committed but catalog
+	// never recorded: commerce is the authority, catalog converges). A read: retried on UNAVAILABLE.
 	GetAppliedVersions(context.Context, *GetAppliedVersionsRequest) (*GetAppliedVersionsResponse, error)
 	mustEmbedUnimplementedSaleControlServiceServer()
 }

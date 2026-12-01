@@ -93,7 +93,8 @@ func (s *SaleControlServer) ApplyEventState(ctx context.Context, req *commercev1
 // MaxAppliedVersions bounds one GetAppliedVersions request.
 const MaxAppliedVersions = 200
 
-// GetAppliedVersions implements commercev1.SaleControlServiceServer: sale_event.version per known event.
+// GetAppliedVersions implements commercev1.SaleControlServiceServer: sale_event.version per known event, with
+// commerce's sale state of it (stopped, cancelled, cancelled shows) for catalog's drift check.
 func (s *SaleControlServer) GetAppliedVersions(ctx context.Context, req *commercev1.GetAppliedVersionsRequest) (*commercev1.GetAppliedVersionsResponse, error) {
 	ids := req.GetEventIds()
 	if len(ids) > MaxAppliedVersions || validIDs(ids...) != nil {
@@ -103,14 +104,20 @@ func (s *SaleControlServer) GetAppliedVersions(ctx context.Context, req *commerc
 	if len(ids) == 0 {
 		return out, nil
 	}
-	rows, err := s.Pool.Query(ctx, `SELECT id::text, version FROM sale_event WHERE id = ANY($1::uuid[]) ORDER BY id`, ids)
+	rows, err := s.Pool.Query(ctx, `SELECT e.id::text, e.version, e.sale_stopped, e.cancelled,
+         coalesce((SELECT array_agg(sh.id::text ORDER BY sh.id) FROM sale_show sh
+           WHERE sh.event_id = e.id AND sh.status = 'CANCELLED'), '{}')
+       FROM sale_event e WHERE e.id = ANY($1::uuid[]) ORDER BY e.id`, ids)
 	if err != nil {
 		return nil, err
 	}
 	var id string
 	var v int64
-	_, err = pgx.ForEachRow(rows, []any{&id, &v}, func() error {
-		out.Versions = append(out.Versions, &commercev1.AppliedVersion{EventId: id, Version: v})
+	var stopped, cancelled bool
+	var shows []string
+	_, err = pgx.ForEachRow(rows, []any{&id, &v, &stopped, &cancelled, &shows}, func() error {
+		out.Versions = append(out.Versions, &commercev1.AppliedVersion{EventId: id, Version: v, SaleStopped: stopped,
+			Cancelled: cancelled, CancelledShowIds: append([]string(nil), shows...)})
 		return nil
 	})
 	return out, err

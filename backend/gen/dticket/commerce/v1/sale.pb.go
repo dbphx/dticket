@@ -113,11 +113,16 @@ func (x *GetAppliedVersionsResponse) GetVersions() []*AppliedVersion {
 }
 
 type AppliedVersion struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	EventId       string                 `protobuf:"bytes,1,opt,name=event_id,json=eventId,proto3" json:"event_id,omitempty"`
-	Version       int64                  `protobuf:"varint,2,opt,name=version,proto3" json:"version,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	EventId string                 `protobuf:"bytes,1,opt,name=event_id,json=eventId,proto3" json:"event_id,omitempty"`
+	Version int64                  `protobuf:"varint,2,opt,name=version,proto3" json:"version,omitempty"`
+	// commerce's sale state (sale_event.sale_stopped, sale_event.cancelled, sale_show rows with status
+	// CANCELLED), owned by SaleStateService
+	SaleStopped      bool     `protobuf:"varint,3,opt,name=sale_stopped,json=saleStopped,proto3" json:"sale_stopped,omitempty"`
+	Cancelled        bool     `protobuf:"varint,4,opt,name=cancelled,proto3" json:"cancelled,omitempty"`
+	CancelledShowIds []string `protobuf:"bytes,5,rep,name=cancelled_show_ids,json=cancelledShowIds,proto3" json:"cancelled_show_ids,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *AppliedVersion) Reset() {
@@ -162,6 +167,27 @@ func (x *AppliedVersion) GetVersion() int64 {
 		return x.Version
 	}
 	return 0
+}
+
+func (x *AppliedVersion) GetSaleStopped() bool {
+	if x != nil {
+		return x.SaleStopped
+	}
+	return false
+}
+
+func (x *AppliedVersion) GetCancelled() bool {
+	if x != nil {
+		return x.Cancelled
+	}
+	return false
+}
+
+func (x *AppliedVersion) GetCancelledShowIds() []string {
+	if x != nil {
+		return x.CancelledShowIds
+	}
+	return nil
 }
 
 type ApplyEventStateRequest struct {
@@ -698,10 +724,13 @@ const file_dticket_commerce_v1_sale_proto_rawDesc = "" +
 	"\x19GetAppliedVersionsRequest\x12\x1b\n" +
 	"\tevent_ids\x18\x01 \x03(\tR\beventIds\"]\n" +
 	"\x1aGetAppliedVersionsResponse\x12?\n" +
-	"\bversions\x18\x01 \x03(\v2#.dticket.commerce.v1.AppliedVersionR\bversions\"E\n" +
+	"\bversions\x18\x01 \x03(\v2#.dticket.commerce.v1.AppliedVersionR\bversions\"\xb4\x01\n" +
 	"\x0eAppliedVersion\x12\x19\n" +
 	"\bevent_id\x18\x01 \x01(\tR\aeventId\x12\x18\n" +
-	"\aversion\x18\x02 \x01(\x03R\aversion\"M\n" +
+	"\aversion\x18\x02 \x01(\x03R\aversion\x12!\n" +
+	"\fsale_stopped\x18\x03 \x01(\bR\vsaleStopped\x12\x1c\n" +
+	"\tcancelled\x18\x04 \x01(\bR\tcancelled\x12,\n" +
+	"\x12cancelled_show_ids\x18\x05 \x03(\tR\x10cancelledShowIds\"M\n" +
 	"\x16ApplyEventStateRequest\x123\n" +
 	"\x05state\x18\x01 \x01(\v2\x1d.dticket.events.v1.EventStateR\x05state\"k\n" +
 	"\x17ApplyEventStateResponse\x12'\n" +

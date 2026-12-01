@@ -457,9 +457,12 @@ func (m *Module) patchEvent(ctx context.Context, r *http.Request, staff string, 
 // transition moves an event between lifecycle states (spec 01 §1.3) after extra(t, id) passes. command
 // (stop / resume / cancel; nil for the others) is commerce's sale state command: it runs first, under the
 // event's saleLock and after the same status check outside the transaction, and catalog's transaction runs
-// only once it succeeded (salestate.go).
+// only once it succeeded (salestate.go). Once the command committed, catalog's transaction runs detached from
+// the request (afterCommand): a client that goes away in between must not leave commerce stopped / cancelled
+// while catalog still sells (the drift check is the backstop for what still fails). extra gets the
+// transaction's context.
 func (m *Module) transition(ctx context.Context, r *http.Request, staff, to, action string, from []string,
-	command func(ctx context.Context, id string) error, extra func(t pgx.Tx, id string) error) (int, any, error) {
+	command func(ctx context.Context, id string) error, extra func(ctx context.Context, t pgx.Tx, id string) error) (int, any, error) {
 	id, err := pathID(r, errEventNotFound)
 	if err != nil {
 		return 0, nil, err
@@ -488,6 +491,9 @@ func (m *Module) transition(ctx context.Context, r *http.Request, staff, to, act
 		if err := command(ctx, id); err != nil {
 			return 0, nil, err
 		}
+		var cancel context.CancelFunc
+		ctx, cancel = afterCommand(ctx)
+		defer cancel()
 	}
 	var out EventView
 	err = m.repo.tx(ctx, func(t pgx.Tx) error {
@@ -501,7 +507,7 @@ func (m *Module) transition(ctx context.Context, r *http.Request, staff, to, act
 		if !allowed(status) {
 			return badTransition(status, to)
 		}
-		if err := extra(t, id); err != nil {
+		if err := extra(ctx, t, id); err != nil {
 			return err
 		}
 		if err := audit(ctx, t, staff, action, id, map[string]any{"from": status, "to": to}); err != nil {
@@ -527,7 +533,7 @@ func (m *Module) publish(ctx context.Context, r *http.Request, staff string, b *
 	if err != nil {
 		return 0, nil, err
 	}
-	return m.transition(ctx, r, staff, "PUBLISHED", "CATALOG_EVENT_PUBLISH", []string{"DRAFT"}, nil, func(t pgx.Tx, id string) error {
+	return m.transition(ctx, r, staff, "PUBLISHED", "CATALOG_EVENT_PUBLISH", []string{"DRAFT"}, nil, func(ctx context.Context, t pgx.Tx, id string) error {
 		var shows, tts int
 		var opens *time.Time
 		var cover bool
@@ -565,7 +571,7 @@ func (m *Module) publish(ctx context.Context, r *http.Request, staff string, b *
 // startSale opens the sale now ("mở bán ngay"; the scheduled opening at sale_opens_at is a later cron).
 func (m *Module) startSale(ctx context.Context, r *http.Request, staff string, b *in) (int, any, error) {
 	b.only()
-	return m.transition(ctx, r, staff, "ON_SALE", "CATALOG_EVENT_START_SALE", []string{"PUBLISHED"}, nil, func(t pgx.Tx, id string) error {
+	return m.transition(ctx, r, staff, "ON_SALE", "CATALOG_EVENT_START_SALE", []string{"PUBLISHED"}, nil, func(ctx context.Context, t pgx.Tx, id string) error {
 		_, err := t.Exec(ctx, `UPDATE event SET status = 'ON_SALE', sale_opens_at = least(coalesce(sale_opens_at, now()), now()),
          updated_at = now() WHERE id = $1`, id)
 		return err
@@ -585,7 +591,7 @@ func (m *Module) stopSale(ctx context.Context, r *http.Request, staff string, b 
 				return err
 			})
 		},
-		func(t pgx.Tx, id string) error {
+		func(ctx context.Context, t pgx.Tx, id string) error {
 			if _, err := t.Exec(ctx, `UPDATE event SET status = 'SOLD_OUT', sale_stopped_at = now(), updated_at = now() WHERE id = $1`, id); err != nil {
 				return err
 			}
@@ -609,7 +615,7 @@ func (m *Module) resumeSale(ctx context.Context, r *http.Request, staff string, 
 				return err
 			})
 		},
-		func(t pgx.Tx, id string) error {
+		func(ctx context.Context, t pgx.Tx, id string) error {
 			tag, err := t.Exec(ctx, `UPDATE event SET status = 'ON_SALE', sale_stopped_at = NULL, updated_at = now()
          WHERE id = $1 AND sale_stopped_at IS NOT NULL`, id)
 			if err != nil {
@@ -641,7 +647,7 @@ func (m *Module) cancelEvent(ctx context.Context, r *http.Request, staff string,
 				return err
 			})
 		},
-		func(t pgx.Tx, id string) error {
+		func(ctx context.Context, t pgx.Tx, id string) error {
 			if _, err := t.Exec(ctx, `UPDATE event SET status = 'CANCELLED', cancelled_at = now(), cancel_reason = $2,
              updated_at = now() WHERE id = $1`, id, *reason); err != nil {
 				return err
@@ -860,6 +866,8 @@ func (m *Module) cancelShow(ctx context.Context, r *http.Request, staff string, 
 	}); err != nil {
 		return 0, nil, err
 	}
+	ctx, cancel := afterCommand(ctx) // commerce committed: catalog records it even if the caller went away
+	defer cancel()
 	var out ShowView
 	err = m.repo.tx(ctx, func(t pgx.Tx) error {
 		eventID, evStatus, status, err := lockShow(ctx, t, id)

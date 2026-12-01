@@ -258,6 +258,7 @@ Mỗi dịch vụ phục vụ `/metrics` (Prometheus), `/healthz`, `/readyz` tr�
 | `dticket_kafka_consumer_retries_total` | `group` | consumer | lần gọi handler lỗi được thử lại |
 | `dticket_projection_drift` | – | catalog | sự kiện commerce vẫn chưa áp version đã commit sau khi đẩy lại |
 | `dticket_projection_drift_check_failures_total` | – | catalog | lần job drift không đọc được commerce |
+| `dticket_projection_sale_state_drift` | – | catalog | sự kiện có trạng thái bán (ngừng, huỷ, suất huỷ) khác giữa commerce và catalog sau khi hội tụ (catalog đi trước commerce: không tự sửa) |
 | `dticket_customer_proj_fallback_total` | `reason` (`miss`, `stale`) | commerce | đơn phải hỏi identity |
 | `dticket_customer_proj_fallback_errors_total` | – | commerce | fallback lỗi → 503 cho người mua |
 | `dticket_guard_gate_from_cfg_total` | – | commerce | guard lấy cổng từ cfg Redis / dấu armed vì projection chưa thấy |
@@ -279,6 +280,7 @@ Lag của consumer group không có metric phía ứng dụng: lấy từ export
 | `increase(dticket_kafka_dlq_total[5m]) > 0` | P2 (nên P1 cho `ticketing`, `notification`) | `ops/runbooks/dlq-replay.md` |
 | `dticket_projection_drift > 0` trong 5 phút | P1 | projection-rebuild |
 | `increase(dticket_projection_drift_check_failures_total[10m]) > 0` | P1 | projection-rebuild |
+| `dticket_projection_sale_state_drift > 0` (và log `sale state differs between commerce and catalog`, kể cả khi đã hội tụ) | P1 | projection-rebuild |
 | lag group (broker) > 0 quá 30 s cho `commerce.wr-projection`, `commerce.catalog-projection`, `waitingroom.event-state` | P1 | projection-rebuild |
 | `sum(rate(dticket_customer_proj_fallback_total[5m]))` vượt 0,1 % số đơn (k6 mục tiêu < 0,1 % số hold) | P3 | lag `commerce.customer-projection`, relay `identity` |
 | `increase(dticket_customer_proj_fallback_errors_total[5m]) > 0` | P2 | identity / gRPC |

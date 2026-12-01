@@ -12,7 +12,9 @@ package catalogadmin
 // which records the same change in catalog's rows and writes the snapshot and the fact event
 // (catalog.event.sale_stopped / sale_resumed / catalog.event.cancelled / catalog.show.cancelled). If the
 // command fails the route answers 503 and catalog is left unchanged. A repeated command is a no-op success,
-// so after a failure between the two transactions the admin repeats the action and both sides agree. The
+// so after a failure between the two transactions the admin repeats the action and both sides agree. Once the
+// command committed, catalog's transaction runs detached from the request (afterCommand); if it still never
+// commits (catalog dies), the drift check finds the sale state mismatch and converges catalog (drift.go). The
 // sale commands of one event run one at a time (saleLock), so their checks before the command still hold
 // when catalog's transaction runs.
 
@@ -138,6 +140,14 @@ func withPending(v any) any {
 	d, _ := json.Marshal(details)
 	obj["details"] = d
 	return obj
+}
+
+// afterCommand is the context of catalog's transaction once commerce committed a sale command: detached from
+// the request (a client disconnect or the request deadline must not cut it, or commerce stays stopped /
+// cancelled while catalog still sells) and bounded by saleCommandTimeout (catalog's lock_timeout 5 s + margin).
+// Values (the pushes collector) carry over.
+func afterCommand(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), saleCommandTimeout)
 }
 
 // saleCommandTimeout bounds one SaleStateService call (the plan's 6 s: commerce's lock_timeout 5 s + margin).

@@ -16,8 +16,10 @@ service SaleControlService {
   // It updates descriptive columns only: the sale state (stopped, cancelled) is SaleStateService's.
   rpc ApplyEventState(ApplyEventStateRequest) returns (ApplyEventStateResponse);
   // GetAppliedVersions answers the snapshot version commerce has applied for each event (an event commerce
-  // has no row of is left out): catalog's drift check (catalog.projection.drift) compares it with
-  // event.state_version and re-pushes a lagging event. A read: retried on UNAVAILABLE.
+  // has no row of is left out) and commerce's sale state of it: catalog's drift check
+  // (catalog.projection.drift) compares the version with event.state_version and re-pushes a lagging event,
+  // and compares the sale state with catalog's rows (a stop / resume / cancel commerce committed but catalog
+  // never recorded: commerce is the authority, catalog converges). A read: retried on UNAVAILABLE.
   rpc GetAppliedVersions(GetAppliedVersionsRequest) returns (GetAppliedVersionsResponse);
 }
 
@@ -33,6 +35,11 @@ message GetAppliedVersionsResponse {
 message AppliedVersion {
   string event_id = 1;
   int64 version = 2;
+  // commerce's sale state (sale_event.sale_stopped, sale_event.cancelled, sale_show rows with status
+  // CANCELLED), owned by SaleStateService
+  bool sale_stopped = 3;
+  bool cancelled = 4;
+  repeated string cancelled_show_ids = 5;
 }
 
 message ApplyEventStateRequest {
