@@ -1,12 +1,12 @@
 // Waiting-room chaos suite (e2e/chaos/README.md lists every case). Runs against `pnpm full:up` with
-// `pnpm e2e:chaos`. Each case: a fresh ACTIVE session, N HTTP bots joined ahead of one real browser buyer,
+// `pnpm e2e:chaos`. Each case: a fresh ACTIVE session (the seed event's own gate, queue QID), N HTTP bots joined ahead of one real browser buyer,
 // one injected fault while the buyer waits, then Chaos.finish(): the buyer must reach checkout with the
 // seq it joined with, probes must get through, and the invariants (PG ↔ Redis ↔ clients, no duplicates,
 // no HTTP 500) must hold. Every case's teardown restores the stack, also after a failure.
 import { expect, test } from '@playwright/test';
 import { bookOne, loginVia, patchSession } from '../../apps/waiting-page/e2e/helpers.js';
 import {
-  CHECKOUT_PATH, Chaos, EDGE_URL, HttpLog, MIN, QUEUE_URL, IDENTITY_URL, call, compose, containers, docker, killContainer, leaderContainer, psql,
+  CHECKOUT_PATH, Chaos, EDGE_URL, HttpLog, MIN, QID, QUEUE_URL, call, compose, containers, docker, killContainer, leaderContainer, psql,
   redisCli, restoreStack, sleep, startContainer, stopCases, waitHealthy, watchContext,
 } from './harness.js';
 
@@ -29,7 +29,7 @@ async function auditCount(sid: string, act: string): Promise<number> {
 }
 
 async function originStatus(log: HttpLog): Promise<{ status: number; body: any }> {
-  return call(log, 'probe', 'status-origin', 'GET', `${QUEUE_URL}/wr/v1/status`, { timeoutMs: 15_000 });
+  return call(log, 'probe', 'status-origin', 'GET', `${QUEUE_URL}/wr/v1/status?q=${QID}`, { timeoutMs: 15_000 });
 }
 
 test('CH-01 Redis FLUSHALL while users wait → RECOVERING → restored from PG', async ({ page }) => {
@@ -171,7 +171,7 @@ test('CH-07 leader controller SIGKILLed: the standby takes over within 5 s, serv
   const killed = Date.now();
   let next = '';
   await expect.poll(async () => {
-    next = (await redisCli(['GET', 'wr:main:leader'])).trim();
+    next = (await redisCli(['GET', `wr:${QID}:leader`])).trim();
     return next !== '' && next !== value;
   }, { timeout: 15_000, intervals: [100] }).toBe(true);
   const takeoverMs = Date.now() - killed;
@@ -223,7 +223,10 @@ test('CH-09b api stopped, health fed by the test as the metrics pipeline: brake 
   let feeding = true;
   const feeder = (async () => {
     while (feeding) {
-      const up = await fetch(`${IDENTITY_URL}/healthz`, { signal: AbortSignal.timeout(2_000) }).then((r) => r.ok, () => false);
+      // commerce (the checkout) answers: an unauthenticated order read is its 401. Not :4020/healthz, which is
+      // identity's since GO-API-85 and stayed up while commerce was stopped (the brake never moved)
+      const up = await fetch(`${EDGE_URL}/v1/me/orders/00000000-0000-4000-8000-000000000001`, { signal: AbortSignal.timeout(2_000) })
+        .then((r) => r.status === 401, () => false);
       await call(c.log, 'probe', 'dev-health', 'POST', `${QUEUE_URL}/internal/dev/health`, { body: { holdP95Ms: 0, pgCpu: 0, api5xxPct: up ? 0 : 100 } });
       await sleep(2_000);
     }
@@ -285,7 +288,7 @@ test('CH-12 two tabs for one user: exactly one goes to checkout, the other offer
   const c = await Chaos.open('CH-12');
   await c.fill(page);
   const tabB = await context.newPage();
-  await tabB.goto(`/waiting?return=${encodeURIComponent(CHECKOUT_PATH)}`);
+  await tabB.goto(`/waiting?return=${encodeURIComponent(CHECKOUT_PATH)}&event=${QID}`);
   await loginVia(tabB, c.buyer.cid); // the access token is per tab (sessionStorage)
   await expect(tabB.locator('body')).toHaveAttribute('data-seq', String(c.buyer.seq), { timeout: 30_000 });
   await expect(tabB.locator('#join')).toBeHidden();
@@ -323,7 +326,7 @@ test('CH-13 Redis maxmemory exhausted: 503, never 500; recovery after the limit 
   await redisCli(['CONFIG', 'SET', 'maxmemory', String(limit)]);
   const t0 = Date.now();
   for (const b of probes) {
-    const r = await call(c.log, 'bot', 'join', 'POST', `${EDGE_URL}/wr/v1/join`, { bearer: b.token, body: { turnstileToken: 'pass' } });
+    const r = await call(c.log, 'bot', 'join', 'POST', `${EDGE_URL}/wr/v1/join?q=${QID}`, { bearer: b.token, body: { turnstileToken: 'pass' } });
     c.mark(`join under OOM → ${r.status} ${r.body?.error?.code ?? ''}`);
   }
   await sleep(15_000);
@@ -340,7 +343,7 @@ test('CH-13 Redis maxmemory exhausted: 503, never 500; recovery after the limit 
 test('CH-14 double failure: queue-http SIGKILL right after a join burst, then FLUSHALL one reconcile period later', async ({ page }) => {
   // waiting_room_ticket is written by each queue-http's TicketWriter every 1 s from memory; rows still in
   // the buffer of a SIGKILLed instance are gone. Redis still has those entries, and the leader controller
-  // reconciles Redis → PG from the change feed (wr:main:touched) every 5 s
+  // reconciles Redis → PG from the change feed (wr:<qid>:touched) every 5 s
   // (backend/internal/wr/controller/reconcile.go), so PG catches up within one period. The realistic
   // double failure is Redis lost after that. REMAINING WINDOW: a Redis loss within one reconcile period
   // (~5 s) of the kill can still lose the killed instance's newest rows (spec 06 §9.1).

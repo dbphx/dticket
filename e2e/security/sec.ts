@@ -3,10 +3,12 @@
 // helpers (admin API, /dev/token, /dev/otp/last). Every HTTP answer is recorded so a case can assert that
 // nothing it sent produced a 500.
 import { createHmac, generateKeyPairSync, randomInt, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join as joinPath } from 'node:path';
 import { expect } from '@playwright/test';
 import { SignJWT, base64url, importJWK, type JWK } from 'jose';
 import {
-  EDGE_URL, IDENTITY_URL, QUEUE_URL, action, createSession, endLiveSessions as endAllSessions, waitForState, type Session,
+  EDGE_URL, IDENTITY_URL, QUEUE_URL, REPO_ROOT, action, createSession, endLiveSessions as endAllSessions, waitForState, type Session,
 } from '../../apps/waiting-page/e2e/helpers.js';
 import { docker, compose, redisCli, psql, sleep } from '../chaos/harness.js';
 
@@ -139,10 +141,18 @@ export async function otpLogin(destination: string): Promise<Login> {
 
 let keysCache: Record<string, string> | null = null;
 
-/** The stack's dev keys (`/keys/.env.local` in the keys volume, written by the `keys` one-shot). Test-side only. */
+/**
+ * The keys of the stack under test. Test-side only. The compose stack (`E2E_COMPOSE_PROJECT` set): `/keys/.env.local`
+ * in its keys volume, written by the `keys` one-shot. `pnpm dev` (unset): the repo root's `.env.local`, which the host
+ * processes load (`-envfile`, written by `pnpm keys:dev`). Reading the `dticket-full` volume there gave another
+ * stack's OTP_PEPPER, so clearDestinationLimits deleted keys that did not exist and a phone reused within 60 s got
+ * 429 RATE_LIMITED (web account.spec "sign in by phone").
+ */
 export async function devKeys(): Promise<Record<string, string>> {
   if (keysCache) return keysCache;
-  const out = (await docker(['run', '--rm', '-v', `${PROJECT}_keys:/keys:ro`, '--entrypoint', 'cat', 'redis:7-alpine', '/keys/.env.local'])).stdout;
+  const out = process.env.E2E_COMPOSE_PROJECT
+    ? (await docker(['run', '--rm', '-v', `${PROJECT}_keys:/keys:ro`, '--entrypoint', 'cat', 'redis:7-alpine', '/keys/.env.local'])).stdout
+    : readFileSync(joinPath(REPO_ROOT, '.env.local'), 'utf8');
   const m: Record<string, string> = {};
   for (const line of out.split('\n')) {
     const x = line.match(/^([A-Z0-9_]+)=(.*)$/);

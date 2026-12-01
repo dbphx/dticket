@@ -7,13 +7,23 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { expect, test, type BrowserContext, type Page } from '@playwright/test';
 import {
-  EDGE_URL, IDENTITY_URL, QUEUE_URL, REPO_ROOT, action, bookOne, composeArgs, createSession, dockerEnv, endLiveSessions, jwtPayload, liveStats,
-  loginVia, patchSession, token, waitForEdgeState, waitForState, type LiveStats,
+  EDGE_URL, IDENTITY_URL, QUEUE_URL, REPO_ROOT, SEED_EVENT, action, bookOne, composeArgs, dockerEnv, endLiveSessions, jwtPayload, liveStats,
+  loginVia, openGate, patchSession, token, waitForEdgeState, type LiveStats,
 } from '../../apps/waiting-page/e2e/helpers.js';
 
 export const MIN = 60_000;
 export const BOTS = Number(process.env.CHAOS_BOTS ?? 300);
 export const EVENT_SLUG = 'dem-nhac-mua-ha';
+/**
+ * The queue every case runs in: the seed event's own waiting room (queue id = its event id). Since GO-API-73 an
+ * event is gated only by its own room, so the browser buyer of `EVENT_SLUG` queues only when that gate is on; a
+ * `main` session gates no event. Bots, the buyer and the invariants all use this queue.
+ */
+export const QID = SEED_EVENT;
+/** `?q=<QID>`: the queue of every /wr/v1 call the bots make. */
+const Q = `?q=${QID}`;
+/** The waiting page's localStorage key of the case queue's ticket. */
+const TICKET_KEY = `dt_wr_ticket:${QID}`;
 export const CHECKOUT_PATH = `/checkout/${EVENT_SLUG}`;
 export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const jitter = (ms: number, frac = 0.3) => Math.round(ms * (1 - frac + 2 * frac * Math.random()));
@@ -86,9 +96,9 @@ export async function psql(sql: string): Promise<string[][]> {
   return out.split('\n').filter((l) => l.length > 0).map((l) => l.split('|'));
 }
 
-/** The controller container holding `wr:main:leader` (its value is `${hostname}-${pid}-${hex}`). */
+/** The controller container leading the case's queue (`wr:<QID>:leader` = `${hostname}-${pid}-${hex}`). */
 export async function leaderContainer(): Promise<{ value: string; container: ContainerInfo | null }> {
-  const value = (await redisCli(['GET', 'wr:main:leader'])).trim();
+  const value = (await redisCli(['GET', `wr:${QID}:leader`])).trim();
   const host = value.split('-')[0] ?? '';
   const container = (await containers('queue-controller')).find((c) => host && c.hostname === host) ?? null;
   return { value, container };
@@ -236,8 +246,10 @@ export class Swarm {
   async mint(n: number, manual = false): Promise<Bot[]> {
     const out: Bot[] = [];
     await pool(Array.from({ length: n }, (_, i) => i), 8, async () => {
-      const cid = randomUUID();
       for (let attempt = 0; ; attempt++) {
+        // a fresh id per attempt: /dev/token derives a synthetic phone from the id (identity DevPhone, 10^8 values), so
+        // after ~10^4 dev customers a new id can collide on customer_phone_key and that id answers 500 every time
+        const cid = randomUUID();
         try {
           out.push({ cid, token: await token(cid), ticket: null, seq: null, firstSeq: null, status: 'NEW', manual, admission: null,
             seqChanges: [], lost: false, notBefore: 0, resyncAt: null, busy: false });
@@ -265,7 +277,7 @@ export class Swarm {
     for (let attempt = 0; Date.now() < deadline; attempt++) {
       const body: Record<string, string> = { turnstileToken: 'pass' };
       if (existingTicket && b.ticket) body.existingTicket = b.ticket;
-      const r = await call(this.log, 'bot', 'join', 'POST', `${EDGE_URL}/wr/v1/join`, { bearer: b.token, body });
+      const r = await call(this.log, 'bot', 'join', 'POST', `${EDGE_URL}/wr/v1/join${Q}`, { bearer: b.token, body });
       if (r.status === 200) {
         this.take(b, r.body);
         return true;
@@ -304,7 +316,7 @@ export class Swarm {
   private async loop(): Promise<void> {
     while (this.running) {
       const t0 = Date.now();
-      const r = await call(this.log, 'bot', 'status', 'GET', `${EDGE_URL}/wr/v1/status`, { timeoutMs: 10_000 });
+      const r = await call(this.log, 'bot', 'status', 'GET', `${EDGE_URL}/wr/v1/status${Q}`, { timeoutMs: 10_000 });
       if (r.status === 200 && r.body && typeof r.body.state === 'string') {
         const s = r.body as StatusJson;
         if (s.gen !== null && this.gen !== null && s.gen !== this.gen && s.state !== 'RECOVERING') {
@@ -346,7 +358,7 @@ export class Swarm {
 
   async me(b: Bot): Promise<void> {
     b.resyncAt = null;
-    const r = await call(this.log, 'bot', 'me', 'GET', `${EDGE_URL}/wr/v1/me`, { bearer: b.token, headers: b.ticket ? { 'x-queue-ticket': b.ticket } : {} });
+    const r = await call(this.log, 'bot', 'me', 'GET', `${EDGE_URL}/wr/v1/me${Q}`, { bearer: b.token, headers: b.ticket ? { 'x-queue-ticket': b.ticket } : {} });
     if (r.status === 200) return this.take(b, r.body);
     // 404 WR_TICKET_EXPIRED {reason: NO_ENTRY}: neither Redis nor PG knows this customer (the page checks code + reason)
     if (errCode(r.body) === 'WR_TICKET_EXPIRED' && r.body?.error?.details?.reason === 'NO_ENTRY') {
@@ -360,7 +372,7 @@ export class Swarm {
   }
 
   async redeem(b: Bot): Promise<CallResult> {
-    const r = await call(this.log, 'bot', 'redeem', 'POST', `${EDGE_URL}/wr/v1/redeem`, { bearer: b.token, body: { ticket: b.ticket, turnstileToken: 'pass' } });
+    const r = await call(this.log, 'bot', 'redeem', 'POST', `${EDGE_URL}/wr/v1/redeem${Q}`, { bearer: b.token, body: { ticket: b.ticket, turnstileToken: 'pass' } });
     const code = errCode(r.body);
     if (r.status === 200) {
       b.admission = r.body.admission;
@@ -409,8 +421,14 @@ export class Buyer {
     const buy = page.getByRole('link', { name: 'Mua vé' });
     await expect(buy).toBeVisible({ timeout: 30_000 });
     await buy.click();
+    // the event's gate is on: "Mua vé" leads to the waiting page of the event's own queue, never straight to checkout
+    await page.waitForURL((u) => u.pathname === '/waiting' || u.pathname === '/login', { timeout: 30_000 });
     await loginVia(page, this.cid);
     await this.joinHere(page);
+    expect(new URL(page.url()).pathname, 'the buyer queues (the waiting page), not straight to checkout').toBe('/waiting');
+    // the waiting page keeps an event queue's ticket under dt_wr_ticket:<qid> (apps/waiting-page queue-client.ts)
+    const held = await page.evaluate((k) => localStorage.getItem(k) !== null, TICKET_KEY);
+    expect(held, `the buyer holds a ticket of the event's own queue (${TICKET_KEY})`).toBe(true);
     this.seq = await this.seqOf(page);
     return this.seq;
   }
@@ -429,12 +447,12 @@ export class Buyer {
 
   /** The number shown and the one in localStorage (shared ticket). */
   async shownSeq(page: Page = this.page): Promise<{ shown: number | null; stored: number | null }> {
-    return page.evaluate(() => {
+    return page.evaluate((key) => {
       const shown = document.body.dataset.seq;
       let stored: number | null = null;
-      try { stored = (JSON.parse(localStorage.getItem('dt_wr_ticket') ?? 'null') as { seq: number | null } | null)?.seq ?? null; } catch { /* none */ }
+      try { stored = (JSON.parse(localStorage.getItem(key) ?? 'null') as { seq: number | null } | null)?.seq ?? null; } catch { /* none */ }
       return { shown: shown === undefined ? null : Number(shown), stored };
-    });
+    }, TICKET_KEY);
   }
 
   async view(page: Page = this.page): Promise<string | null> {
@@ -525,16 +543,11 @@ export class Chaos {
   static async open(name: string, opts: CaseOpts = {}): Promise<Chaos> {
     const c = new Chaos(name, opts);
     await endLiveSessions();
-    const now = Date.now();
-    const s = await createSession({ prequeueAt: now + 5 * MIN, opensAt: now + 10 * MIN, rate: c.rate });
+    // the seed event's own gate (on sale, so the controller makes it ACTIVE at once); retries 503 EVENT_STATE_PENDING
+    const s = await openGate(QID, { rate: c.rate, maxActive: 10_000 });
     c.sessionId = s.id;
     c.epoch = s.epoch;
-    await action(s.id, 'open-prequeue');
-    await waitForState(s.id, 'PREQUEUE');
-    await action(s.id, 'open');
-    await waitForState(s.id, 'ACTIVE');
-    await waitForEdgeState('ACTIVE', s.epoch, 30_000);
-    c.mark(`session ${s.id} epoch ${s.epoch} ACTIVE rate ${c.rate}`);
+    c.mark(`gate of ${EVENT_SLUG}: session ${s.id} epoch ${s.epoch} ACTIVE rate ${c.rate} (queue ${QID})`);
     return c;
   }
 
@@ -600,7 +613,15 @@ export class Chaos {
     if (live.hardPause) {
       // operator step (runbook): an automatic hard pause (PG down > 30 s) is never cleared by itself
       this.mark('hardPause is on: admin resume');
-      await action(this.sessionId, 'resume');
+      // the operator resumes once the cause is gone: resume answers 409 CAUSE_PERSISTS while the ticket writers' lag
+      // is still over its limit (catching up after the outage); retried like the operator would, for up to 2 min
+      await expect.poll(async () => {
+        try { await action(this.sessionId, 'resume'); return 'resumed'; } catch (e) {
+          const m = String(e);
+          if (!m.includes('CAUSE_PERSISTS')) throw e;
+          return m.slice(0, 160);
+        }
+      }, { timeout: 2 * MIN, intervals: [3_000] }).toBe('resumed');
     }
     await patchSession(this.sessionId, { rate: this.opts.fastRate ?? 40, confirm: true });
     this.mark(`rate → ${this.opts.fastRate ?? 40}`);
@@ -662,7 +683,7 @@ export class Chaos {
 
     // inv 1b: after recovery Redis agrees with PG
     const present = people.filter((p) => pgRows.has(p.cid));
-    const out = await redisCli(['--no-raw'], { input: present.map((p) => `HGET wr:main:e:${p.cid} seq`).join('\n') + '\n', timeoutMs: 60_000 });
+    const out = await redisCli(['--no-raw'], { input: present.map((p) => `HGET wr:${QID}:e:${p.cid} seq`).join('\n') + '\n', timeoutMs: 60_000 });
     const vals = out.split('\n').filter((l) => l.length > 0).map((l) => l.replace(/^"|"$/g, ''));
     const disagree = present.map((p, i) => ({ p, v: vals[i] })).filter(({ p, v }) => String(pgRows.get(p.cid)!.seq) !== v)
       .map(({ p, v }) => `${p.cid.slice(0, 8)} pg ${pgRows.get(p.cid)!.seq} redis ${v ?? '?'}`);

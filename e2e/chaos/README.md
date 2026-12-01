@@ -20,13 +20,16 @@ pnpm e2e:chaos -g CH-07 # one case
 
 ## Harness (`harness.ts`)
 
-- **Bots** (`Swarm`): N buyers minted with `POST /dev/token`, joined through the edge (`POST /wr/v1/join`), one
-  shared `/wr/v1/status` poll per second, `GET /wr/v1/me` after a `gen` change (random 0–5 s delay),
+- **Queue**: every case runs in the seed event's own waiting room (`QID` = the id of `dem-nhac-mua-ha`; the gate is
+  switched on with `POST /admin/v1/waiting-room/events/{id}/on`, 503 `EVENT_STATE_PENDING` retried). Since GO-API-73 an
+  event is gated only by its own room: a `main` session would send the browser buyer straight to the checkout.
+- **Bots** (`Swarm`): N buyers minted with `POST /dev/token`, joined through the edge (`POST /wr/v1/join?q=<QID>`), one
+  shared `/wr/v1/status?q=<QID>` poll per second, `GET /wr/v1/me` after a `gen` change (random 0–5 s delay),
   redeem once called (429 → `retryAfterMs`, `WR_TICKET_STALE` → the server's ticket, 503 → back-off),
   like `tools/loadtest/wr/common.js` `waitAndRedeem`. A bot whose entry is gone (`410 NO_ENTRY`) is
   marked lost and joins again, at the back.
 - **Browser buyer** (`Buyer`): event page → "Mua vé" → `/login?next=` → `/dev/token` hand-off (`loginVia`) →
-  "Vào hàng chờ" → waits → auto-redeem → `/checkout/dem-nhac-mua-ha` → `POST /v1/me/orders`.
+  "Vào hàng chờ" (asserted: it is on `/waiting` holding a ticket of the event's queue, never sent straight to checkout) → waits → auto-redeem → `/checkout/dem-nhac-mua-ha` → `POST /v1/me/orders`.
 - **Faults**: `docker compose -p dticket-full …` (`stop`/`start`/`pause`/`unpause`), `docker kill -s KILL` /
   `docker restart` on one replica (compose has no per-replica index), `redis-cli` (`FLUSHALL`,
   `CONFIG SET maxmemory`), `context.setOffline`.
@@ -38,7 +41,7 @@ pnpm e2e:chaos -g CH-07 # one case
 
 | # | Invariant | How |
 |---|---|---|
-| 1 | No lost place | every customer that got a seq has its `waiting_room_ticket` row with that seq (polled up to 45 s for the 1 s writer); then `HGET wr:main:e:{cid} seq` equals PG |
+| 1 | No lost place | every customer that got a seq has its `waiting_room_ticket` row with that seq (polled up to 45 s for the 1 s writer); then `HGET wr:<QID>:e:{cid} seq` equals PG |
 | 2 | No duplicates | no seq twice in `waiting_room_ticket`, no customer twice in `waiting_room_admission` (session-scoped) |
 | 3 | No HTTP 500 | every answer the bots and the browser saw; 503 and 429 are allowed, 502/504 only where the case says so |
 | 4 | Same seq | the buyer's stored and shown seq do not change across the fault, and its admission JWT carries that seq |
@@ -60,13 +63,13 @@ invariants of `backend/internal/inventory/invariants.sql` — the file the api e
 | CH-04 | Postgres down | `compose stop postgres` 30 s | 10 joins succeed during the outage; redeem answers 503; every ticket in PG afterwards; an automatic hard pause is resumed by the test as the operator would | pass |
 | CH-05 | One queue-http dies | `docker kill -s KILL` queue-http-1 | 20 joins after the kill succeed; serving advances; 502 allowed only for requests in flight (≤ 5 s after the kill); no request left unanswered (20 s client timeout) after that | pass (was bug B3; edge: 1 s connect timeout, next upstream, DNS re-resolve) |
 | CH-06 | Every queue-http dies | SIGKILL both, ~25 s, `start` | page shows "Đang kết nối lại…" (`RECOVERING`) and keeps its seq; leaves RECOVERING after restart; 502 allowed | pass |
-| CH-07 | Leader controller dies | SIGKILL the container named by `wr:main:leader` | another id holds `wr:main:leader` within 5 s; serving advances within 20 s | pass |
+| CH-07 | Leader controller dies | SIGKILL the container named by `wr:<QID>:leader` | another id holds `wr:<QID>:leader` within 5 s; serving advances within 20 s | pass |
 | CH-08 | Rolling restart | `docker restart -t 10` queue-http ×2, controller ×2, api, one at a time | invariants only | pass |
 | CH-09 | Checkout (api) down | `compose stop api` | serving frozen while the api is down | pass (was gap B2; the api publishes its health, a silent api for 10 s brakes to 0) |
 | CH-09b | Checkout down, brake fed by the test | `compose stop api`; the test posts `/internal/dev/health` from an api probe | brakeFactor → 0, serving frozen 15 s; after restart the brake releases (> 0) | pass |
 | CH-10 | Browser offline while waiting | `context.setOffline(true)` 30 s | page shows "Đang kết nối lại…", same seq, back to WAITING online | pass |
 | CH-11 | Browser offline while called | offline, rate → 40 until serving ≥ seq, +20 s | stays on /waiting offline; online → checkout | pass |
-| CH-12 | Two tabs, one account | second tab logs in with the same customer | one tab on checkout (201), the other shows "Mở ở tab này", one order | **fails since GO-API-73** (dc72ed0: an event is gated only by its own waiting room; the harness opens a `main` session, so the browser buyer of `dem-nhac-mua-ha` is sent straight to the checkout). The CH-01…CH-15 browser buyer needs the event's own gate |
+| CH-12 | Two tabs, one account | second tab logs in with the same customer | one tab on checkout (201), the other shows "Mở ở tab này", one order | pass |
 | CH-13 | Redis out of memory | `CONFIG SET maxmemory <used − 256 KiB>` 15 s | only 503 (never 500) in the window; recovery after reset | pass (was bug B1: Redis OOM → 500 INTERNAL) |
 | CH-14 | Double failure | SIGKILL queue-http-1 mid join burst (200), wait 2 reconcile periods (10 s), then `FLUSHALL` | invariant 1 | pass (the leader reconciles Redis → PG every 5 s; a Redis loss within one period of the kill can still lose the newest rows) |
 | CH-16 | A commerce replica dies mid-order (GO-API-31; GO-API-92: two replicas) | 12 `POST /v1/me/orders` in flight, `docker kill -s KILL` one of the two commerce replicas | while the killed replica is still down, every buyer's retry with the same Idempotency-Key is answered 201 by the other one (the edge fails over), with the same orderId as a first 201 (or the one committed without an answer); after the restart a replay is the same order; one order + one hold per buyer; inventory invariants (01 §8.3) empty | pass |

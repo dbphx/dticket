@@ -29,7 +29,8 @@ async function admitted(b: BuyerApi, eventId: string): Promise<string> {
   const j = await b.call<{ ticket: unknown }>('POST', `/wr/v1/join?q=${eventId}`, { turnstileToken: 'pass' });
   expect(j.status, `join ${JSON.stringify(j.body)}`).toBe(200);
   let ticket = j.body.ticket;
-  const until = Date.now() + 60_000;
+  // up to 3 min: a fault of an earlier case can leave the brake at 0 for its 60 s recovery window (global api health)
+  const until = Date.now() + 3 * 60_000;
   for (;;) {
     const r = await b.call<{ admission?: string; error?: { details?: { ticket?: unknown; retryAfterMs?: number } } }>(
       'POST', `/wr/v1/redeem?q=${eventId}`, { ticket, turnstileToken: 'pass' });
