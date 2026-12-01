@@ -50,7 +50,7 @@ Nguồn: `backend/internal/api/config.go` (commerce), `backend/internal/api/cata
 | `CATALOG_PG_MAX_CONNS` / `CATALOG_WORKER_PG_MAX_CONNS` / `CATALOG_SALE_LOCK_PG_MAX_CONNS` | 10 / 4 / 4 | pool request / job / advisory lock lệnh bán (không giữ kết nối của request) |
 | `COMMERCE_GRPC_ADDR` | `localhost:9023` | lệnh bán, đẩy snapshot, tồn kho, số liệu |
 | `COMMERCE_GRPC_SERVER_NAME` | `commerce` | tên chứng chỉ mTLS chờ |
-| `AVAILABILITY_SOURCE` | `projection` | `tables` = rollback (xem [Khoảng trống](#khoảng-trống-đã-biết)) |
+| `AVAILABILITY_SOURCE` | `projection` | giá trị duy nhất được nhận; `tables` bị `LoadCatalogConfig` từ chối (`svc_catalog` không đọc được bộ đếm commerce, `42501`) |
 | `INVENTORY_ADMIN` | `grpc` | `inprocess` bị từ chối khởi động từ Task 12 |
 | `S3_ENDPOINT`, `S3_PUBLIC_ENDPOINT`, `S3_REGION`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_USE_SSL`, `S3_BUCKET` | | `S3_BUCKET` là bucket media |
 | `S3_UPLOAD_BUCKET` | | bucket private nhận upload thô (key `uploads/{id}`). Bắt buộc và phải khác `S3_BUCKET`; thiếu hoặc trùng thì media bị tắt kèm lý do trong log. Dev: `dticket-uploads-dev` (SeaweedFS, f325cd3) |
@@ -104,7 +104,7 @@ Compose truyền `${SMTP_*:-}` vào notification (và commerce cho rollback); kh
 **Đọc mail ở dev (`LOGGED`):** không có hộp thư. Xem trong backoffice mục "Email đã gửi" (`#/emails`, kèm nội dung html và text), hoặc `SELECT to_addr, subject, status, attempts, last_error FROM notification.email_message ORDER BY created_at DESC;` hoặc `GET /v1/admin/emails/{id}` (header `X-Dev-Staff` khi `STAFF_AUTH_MODE=mock`). Log chỉ có to (che phần trước `@`, dạng `n***@example.com`), subject và message id; `last_error` cũng che địa chỉ. Mail `FAILED` gửi lại bằng nút "Gửi lại" (đơn `PAID` hoặc `FULFILLED`, mail không đang `QUEUED`; nếu không thì `409 ORDER_NOT_PAID` / `EMAIL_QUEUED`). Người mua tạo bằng `/dev/token` không có e-mail nên không có `email_message`.
 
 ### queue (`cmd/queue`)
-`QUEUE_HTTP_PORT` (3000), `WR_ROLE`, `WR_HTTP_INTERNAL_ADDR` (`:3090`), `WR_CONTROLLER_METRICS_PORT` (3100), `WAITINGROOM_DATABASE_URL` (`svc_waitingroom`, `search_path=waitingroom`; thiếu thì lấy `DATABASE_URL` và ép `search_path`), `INTERNAL_TOKEN`, `WR_TICKET_KEYS`, `WR_TICKET_ACTIVE_KID`, `WR_TICKET_COMPROMISED_KIDS`, `WR_ADMISSION_KEYS`, `WR_ADMISSION_ACTIVE_KID`, `IDENTITY_JWKS_URL/ISSUER/AUDIENCE`, `IDENTITY_GRPC` (`CustomerAdminService`), `IDENTITY_GRPC_SERVER_NAME`, `IDENTITY_MODE` (`mock|real`: adapter verify token của queue, **khác nghĩa** với `IDENTITY_MODE` của commerce; commerce đọc `mock`/`real` là `remote`), `TURNSTILE_MODE`, `METRICS_MODE`, `PG_POOL_MAX` (25 cho http, 10 cho controller), `PG_CONNECT_TIMEOUT_MS`, `TRUST_*`, `KAFKA_BROKERS`, `WR_ORDER_EVENTS`, `WR_ORDER_EVENTS_LOOKBACK` (`30m`, tối thiểu `15m`), `AVAILABILITY_SOURCE`. Chi tiết trong `.env.example` và spec 06.
+`QUEUE_HTTP_PORT` (3000), `WR_ROLE`, `WR_HTTP_INTERNAL_ADDR` (`:3090`), `WR_CONTROLLER_METRICS_PORT` (3100), `WAITINGROOM_DATABASE_URL` (`svc_waitingroom`, `search_path=waitingroom`; thiếu thì lấy `DATABASE_URL` và ép `search_path`), `INTERNAL_TOKEN`, `WR_TICKET_KEYS`, `WR_TICKET_ACTIVE_KID`, `WR_TICKET_COMPROMISED_KIDS`, `WR_ADMISSION_KEYS`, `WR_ADMISSION_ACTIVE_KID`, `IDENTITY_JWKS_URL/ISSUER/AUDIENCE`, `IDENTITY_GRPC` (`CustomerAdminService`), `IDENTITY_GRPC_SERVER_NAME`, `IDENTITY_MODE` (`mock|real`: adapter verify token của queue, **khác nghĩa** với `IDENTITY_MODE` của commerce; commerce đọc `mock`/`real` là `remote`), `TURNSTILE_MODE`, `METRICS_MODE`, `PG_POOL_MAX` (25 cho http, 10 cho controller), `PG_CONNECT_TIMEOUT_MS`, `TRUST_*`, `KAFKA_BROKERS`, `WR_ORDER_EVENTS`, `WR_ORDER_EVENTS_LOOKBACK` (`30m`, tối thiểu `15m`), `WR_AVAILABILITY_SOURCE` (biến riêng của queue; trống thì đọc `AVAILABILITY_SOURCE` cũ). Chi tiết trong `.env.example` và spec 06.
 
 ### web (đọc lúc build)
 - `VITE_TURNSTILE_SITE_KEY`: không đặt thì không hiện widget Turnstile.
@@ -124,10 +124,10 @@ Mỗi replica commerce mở tối đa 10 + 8 + 2 = **20 kết nối**; catalog 1
 | `NOTIFICATION_MODE` | commerce | `service` (`kafka` = cùng nghĩa) | `inprocess`: consumer `notification`, job `email.send` trên `notification.job`, route `/v1/admin/emails*` | DSN owner, `SMTP_*`; scale notification về 0 |
 | `CUSTOMER_SOURCE` | commerce | `projection` | `table`: đọc thẳng `identity.customer` | `backend/migrations/ops/grant-identity-to-commerce.sql` |
 | `IDENTITY_MODE` | commerce | `remote` | `inprocess`: commerce chạy identity (route, gRPC trên :9023, relay `identity.outbox`) | DSN owner, gateway, `IDENTITY_GRPC_SERVER_NAME` |
-| `SALE_STATE_SOURCE` | commerce | `projection` | `catalog`: đọc / khoá bảng catalog. **Chỉ dùng được trước Task 12** (schema hiện tại: xem [Rollback schema](#rollback-schema)) | `backend/migrations/ops/grant-catalog-to-commerce.sql` |
+| `SALE_STATE_SOURCE` | commerce | `projection` | `catalog`: hold / đơn / thanh toán / guard đọc và khoá `catalog.event` / `catalog.show` (qualify schema) thay cho `sale_event` / `sale_show`. Dùng được ở HEAD (role `svc_commerce` + grant bên phải, không cần DSN owner); lệnh bán vẫn do commerce ghi trước, catalog ghi theo, job huỷ chờ dòng catalog thấy huỷ | `backend/migrations/ops/grant-catalog-to-commerce.sql` |
 | `GUARD_QUEUE_SOURCE` | commerce | `projection` | `wrpg`: đọc thẳng `waitingroom.waiting_room_session/_revocation/_admission` | `backend/migrations/ops/grant-wr-to-commerce.sql` |
 | `INVENTORY_ADMIN` | catalog | `grpc` | không còn (`inprocess` bị từ chối từ Task 12) | – |
-| `AVAILABILITY_SOURCE` | catalog **và** queue (cùng tên biến; compose truyền cùng giá trị cho cả hai) | `projection` | `tables`: đọc bộ đếm commerce | queue: `backend/migrations/ops/grant-commerce-outbox-to-wr.sql`; catalog: không có grant ([Khoảng trống](#khoảng-trống-đã-biết)) |
+| `WR_AVAILABILITY_SOURCE` | queue-controller (biến riêng; compose chỉ truyền cho queue, catalog cố định `AVAILABILITY_SOURCE=projection` và từ chối `tables`) | `projection` | `tables`: `status.events` đọc bảng catalog + bộ đếm commerce | `backend/migrations/ops/grant-commerce-outbox-to-wr.sql` |
 | `WR_ORDER_EVENTS` | queue-controller | `kafka` | `outbox`: poll `commerce.outbox`, carried đọc bảng commerce | `backend/migrations/ops/grant-commerce-outbox-to-wr.sql` (tạo lại cursor lùi 30 phút) |
 
 Script `backend/migrations/ops/` không do migration nào chạy; chạy tay bằng owner (`psql -f backend/migrations/ops/<file>.sql`), chạy lại vô hại, mỗi file ghi câu `REVOKE` để thu hồi. `grant-all-dev.sql` trả lại quyền kiểu monolith cho dev. Consumer projection vẫn chạy trong lúc rollback, nên quay về giá trị mặc định không cần nạp lại.
@@ -158,9 +158,9 @@ Compose: project `dticket-full`, profile `full`; service `commerce` (không còn
 4. Kiểm: `/dev/token` qua :4020, `GET /v1/me` qua :8080, chặn khách từ trang phòng chờ rồi đơn của khách đó bị 403. Token vẫn hợp lệ qua cả hai chiều vì cùng `IDENTITY_PRIVATE_JWK`.
 5. Quay lại: `up -d identity`, `up -d --no-deps --force-recreate web`, `up -d --no-deps commerce queue-http queue-controller` không đặt các biến trên (kể cả `IDENTITY_GRPC_SERVER_NAME`), thu hồi grant của `CUSTOMER_SOURCE=table`.
 
-**Trạng thái bán, tồn kho, catalog (GO-API-86…89).** `SALE_STATE_SOURCE=catalog` và `INVENTORY_ADMIN=inprocess` chỉ là rollback của Task 10 / 11, trước khi bảng chuyển schema. Sau Task 12 image cũ không chạy được trên schema mới: rollback là [Rollback schema](#rollback-schema). Trong lúc chạy, lỗi ở đây xử lý bằng runbook, không bằng cờ: drift → `ops/runbooks/projection-rebuild.md`; lệnh commerce xong mà tx catalog lỗi → admin lặp lại thao tác.
+**Trạng thái bán, tồn kho, catalog (GO-API-86…89).** `SALE_STATE_SOURCE=catalog` vẫn dùng được ở HEAD: `psql -f backend/migrations/ops/grant-catalog-to-commerce.sql`, rồi `SALE_STATE_SOURCE=catalog` cho commerce (`up -d --no-deps commerce`); quay lại: bỏ biến, chạy các câu `REVOKE` ghi đầu script. `INVENTORY_ADMIN=inprocess` thì bị từ chối từ Task 12; sau Task 12 image cũ không chạy được trên schema mới: rollback là [Rollback schema](#rollback-schema). Trong lúc chạy, lỗi ở đây xử lý bằng runbook, không bằng cờ: drift → `ops/runbooks/projection-rebuild.md`; lệnh commerce xong mà tx catalog lỗi → admin lặp lại thao tác.
 
-**Phòng chờ: `WR_ORDER_EVENTS=outbox`, `AVAILABILITY_SOURCE=tables` (GO-API-90).** `psql -f backend/migrations/ops/grant-commerce-outbox-to-wr.sql` (quyền đọc `commerce.outbox`, `hold`, `orders`, bộ đếm tồn kho, `catalog.event/show`; tạo lại `waitingroom.waiting_room_outbox_cursor` với cursor lùi 30 phút), rồi đặt biến trong shell và `docker compose -p dticket-full --profile full up -d --no-deps queue-controller` (`AVAILABILITY_SOURCE` là cùng một biến với catalog; `docker compose config` cho thấy giá trị tới cả hai). Kiểm khi quay lại: lag `waitingroom.orders` về 0, DLQ `dticket.dlq.waitingroom.orders.v1` rỗng, `pnpm dev:order-paid <customerId> [jti]` nhả chỗ trong ~1 s.
+**Phòng chờ: `WR_ORDER_EVENTS=outbox`, `WR_AVAILABILITY_SOURCE=tables` (GO-API-90).** `psql -f backend/migrations/ops/grant-commerce-outbox-to-wr.sql` (quyền đọc `commerce.outbox`, `hold`, `orders`, bộ đếm tồn kho, `catalog.event/show`; tạo lại `waitingroom.waiting_room_outbox_cursor` với cursor lùi 30 phút), rồi đặt biến trong shell và `docker compose -p dticket-full --profile full up -d --no-deps queue-controller` (`WR_AVAILABILITY_SOURCE` chỉ tới queue; catalog không bị ảnh hưởng khi được tạo lại). Kiểm khi quay lại: lag `waitingroom.orders` về 0, DLQ `dticket.dlq.waitingroom.orders.v1` rỗng, `pnpm dev:order-paid <customerId> [jti]` nhả chỗ trong ~1 s.
 
 **Guard: `GUARD_QUEUE_SOURCE=wrpg` (GO-API-91).** `psql -f backend/migrations/ops/grant-wr-to-commerce.sql`, rồi `GUARD_QUEUE_SOURCE=wrpg` cho commerce (chỉ đọc). Kiểm khi quay lại: `SELECT queue_id, state, version FROM commerce.wr_queue` khớp phiên sống, lag `commerce.wr-projection` và `waitingroom.event-state` về 0, `dticket_kafka_consumer_blocked` = 0.
 
@@ -178,12 +178,19 @@ Lệnh (`cmd/migrate`, DSN owner trong `DATABASE_URL`; mỗi bước in phiên b
 
 Cách chạy: dev `DATABASE_URL=postgres://dticket:dticket@localhost:5432/dticket go run ./backend/cmd/migrate <cờ>`; compose `docker compose -p dticket-full --profile full run --rm migrate <cờ>` (service `migrate` đã có DSN owner; cờ thay cho `-seed -backfill-event-state` mặc định); k8s: Job dùng image `migrate` với `args` là các cờ.
 
+Chạy image của một commit cũ (compose): worktree của commit đó, cùng project `dticket-full` (cùng volume, cùng mạng, nên tên `postgres`, `kafka`, `identity`… vẫn trỏ đúng), chỉ dựng các service được nêu, không kéo phụ thuộc (`--no-deps`: không chạy lại `migrate` của bản cũ):
+```sh
+git worktree add ../dticket-<commit> <commit>
+docker compose -f ../dticket-<commit>/docker-compose.yml --project-directory ../dticket-<commit> -p dticket-full --profile full up -d --no-deps --build <service…>
+```
+Image có tag `:local` giống HEAD nên bị ghi đè; quay lại HEAD: ở gốc repo HEAD `docker compose -p dticket-full --profile full up -d --build --remove-orphans` (chạy `migrate` Up lại, dựng lại mọi image), rồi `git worktree remove ../dticket-<commit>`. k8s: deploy tag image của commit đó cho đúng các Deployment được nêu.
+
 **Về trước GO-API-91 (Task 14, schema `waitingroom`):**
-1. Dừng queue-http, queue-controller và commerce (`docker compose -p dticket-full --profile full stop queue-http queue-controller commerce`; k8s `replicas: 0`).
+1. Dừng queue-http, queue-controller, commerce **và catalog** (`docker compose -p dticket-full --profile full stop queue-http queue-controller commerce catalog`; k8s `replicas: 0`). Catalog ở HEAD không còn tự kết thúc cổng khi huỷ sự kiện (việc đó là của consumer `waitingroom.event-state` của queue HEAD, mà queue `c4f8cad` không có), nên catalog phải về cùng bản với queue.
 2. `migrate -service=waitingroom -down-to=2`: bỏ trigger `session.state` / `*.revoked`, bảng `waitingroom.event_state`; trả các dòng audit của phòng chờ về `public.audit_log`. Mất: `event_state` (projection, Up dựng lại). Dòng outbox trigger đã ghi còn trong `waitingroom.outbox`.
 3. `migrate -service=commerce -down-to=2`: bỏ `commerce.wr_queue`, `commerce.wr_revocation`. Mất: hai projection đó (Up dựng lại từ bảng phòng chờ).
 4. `migrate -down-to=28`: Down 00029, bảng `waiting_room_*` về `public` kèm dữ liệu, `waiting_room_outbox_cursor` tạo lại rỗng, grant chuyển tiếp của GO-API-90 trở lại, `public` đứng đầu `search_path` của `dticket`.
-5. Chạy image trước GO-API-91 (`c4f8cad`) cho queue và commerce.
+5. Chạy image trước GO-API-91 (`c4f8cad`) cho queue, commerce **và catalog** (cách chạy ở trên; service `queue-http queue-controller commerce catalog`). Catalog `c4f8cad` kết thúc phiên phòng chờ ngay trong tx huỷ (`endGate`: `UPDATE public.waiting_room_session`, quyền `SELECT, UPDATE` của `svc_catalog` mà Down 00029 ở bước 4 trả lại). Kiểm: huỷ một sự kiện có cổng bật → phiên của nó kết thúc.
 
 **Về trước GO-API-89 (Task 12, schema `catalog` / `commerce`; ruling: chuỗi Down, không view tương thích):**
 1. Dừng queue-http, queue-controller, commerce, catalog.
@@ -191,7 +198,11 @@ Cách chạy: dev `DATABASE_URL=postgres://dticket:dticket@localhost:5432/dticke
 3. `migrate -down-service=commerce` (= `-service=commerce -down-to=0`): Down 00003 (projection phòng chờ), Down 00002 chuyển mọi dòng outbox (kể cả lịch sử đã publish, giữ `seq` / `published_at`), job, `periodic_lease`, `audit_log`, `inbox` về bảng `public`, nâng `public.outbox_seq` lên trên các seq đó; Down 00001 bỏ bảng hạ tầng (đã rỗng) của schema.
 4. `migrate -down-service=catalog`: như trên cho catalog.
 5. `migrate -down-to=25`: Down 00029 (nếu còn), 00028 (chỉ dữ liệu, no-op), 00027 (no-op), 00026 (bảng, kiểu enum, FK về `public`; `catalog.ticket_type` thành `public.catalog_ticket_type_def`).
-6. Chạy image trước GO-API-89 (`bce9f89`, `cmd/api` + `cmd/queue`).
+6. Chạy image trước GO-API-89 (`bce9f89`, `cmd/api` + `cmd/queue`): `api queue-http queue-controller` (cách chạy ở trên). Compose HEAD không có service `api`; compose của `bce9f89` có (`API_PORT=4023`, gRPC :9023, DSN owner), nên lệnh trên dựng nó. Xoá container `catalog`, `commerce` của HEAD đã dừng: `docker compose -p dticket-full rm -f catalog commerce`.
+7. **Gateway:** nginx HEAD gửi `/v1/events*`, `/v1/admin/*` tới upstream `catalog` và đơn / thanh toán / ghế tới upstream `commerce`; cả hai không còn (502). Chọn một:
+   - sửa tại chỗ `web` HEAD (mất khi `web` được tạo lại): `docker compose -p dticket-full exec web sh -c "sed -i -e 's/server catalog:4022 resolve/server api:4023 resolve/' -e 's/server commerce:4023 resolve/server api:4023 resolve/g' /etc/nginx/nginx.conf && nginx -t && nginx -s reload"` (đổi cả server `backup` của upstream `notification`);
+   - hoặc image `web` của `bce9f89` (nginx của nó trỏ `api:4023` sẵn): thêm `web` vào lệnh của bước 6.
+   Notification HEAD gọi `commerce:9023` (cố định trong compose) cho trạng thái đơn khi gửi lại e-mail: tới khi quay lại HEAD, nút "Gửi lại" trả 503; e-mail vé tự động không bị ảnh hưởng. Kiểm: `GET /v1/events` qua :8080 và `/v1/admin/events` qua :8081 trả 200, một đơn MOCK đi hết tới vé.
 
 Mất: `commerce.sale_show.name` (bản sao, snapshot sau điền lại). Không quay lại: các job `tickets.issue` / `email.send` mà 00026 / 00028 đã giao cho ticketing / notification (hai dịch vụ đó vẫn chạy chúng). Seq của catalog trả về có thể trùng seq public (vô hại, có version guard).
 
@@ -310,7 +321,6 @@ Những điểm người vận hành phải biết (từ các minor để lại 
 - **Thứ tự deploy** (mục [Deploy](#deploy)) là bắt buộc, không có kiểm tự động: chạy commerce cũ song song bản mới, hay queue-controller mới trước commerce mới, làm sai carried / job huỷ.
 - **Bật cổng khi queue-controller chết:** dấu `armed` giữ cổng đóng (503) tới khi controller sống lại. Tắt cổng mà xoá dấu lỗi (chỉ WARN) → sự kiện còn bị gác tới khi projection thấy ENDED. Redis chết **và** projection chậm cùng lúc → guard chỉ còn projection (lỗi kép, mở được).
 - **Lượt thu hồi khách cũ hơn 7 ngày** của một phiên còn sống không dựng lại được từ topic (`revocation` giữ 7 ngày).
-- **`AVAILABILITY_SOURCE=tables` cho catalog** được `LoadCatalogConfig` nhận nhưng lỗi `42501` dưới `svc_catalog` (không có grant đọc bộ đếm của commerce); dùng DSN owner nếu thật sự cần.
 - **Chaos CH-15** (mở bán lớn, Lua `assign_open` quá 3 s) vẫn `fixme`: cần ~10^5 người trong prequeue. Chưa có một lần `pnpm e2e:chaos` xanh trọn vẹn sau khi sửa CH-10.
 - **Dev:** `identity.DevPhone` (`+849` + 8 chữ số từ id) đụng nhau khi có ~10 000 khách dev (CH-10 từng 500 `customer_phone_key`); chỉ ở dev, reset DB khi gặp.
 - `API_TASK_COUNT` phải bằng số replica commerce (compose 2, k8s README); không tự đồng bộ.
