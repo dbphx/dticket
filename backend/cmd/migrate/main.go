@@ -10,6 +10,11 @@
 // -down-service=<schema> rolls that schema's chain back to version 0 and exits (nothing is applied). Rolling
 // the legacy chain below 00018 needs it first for every schema with a migration past 00001_init: 00018's
 // Down refuses otherwise, and it also refuses while any service-schema table has a row (it never drops data).
+//
+// -down-to=N rolls one chain back to version N, newest first, printing each step, and exits: the legacy chain
+// without -service (or -service=public), one service chain with -service=<schema>. It refuses N above the
+// chain's current version. The order across chains is the operator's (docs/system/operations.md, "Rollback
+// schema"): roll a service chain back before the legacy migration its tables depend on.
 package main
 
 import (
@@ -34,7 +39,14 @@ func main() {
 	service := flag.String("service", "all", "all, or one service schema (identity, catalog, commerce, waitingroom, ticketing, notification): legacy chain first, then that schema")
 	downService := flag.String("down-service", "", "roll one service schema's chain back to 0 and exit")
 	backfill := flag.Bool("backfill-event-state", false, "then write every event's catalog.event.state snapshot and apply it to commerce's sale projection")
+	downTo := flag.Int64("down-to", -1, "roll one chain back to this version and exit: the legacy chain (no -service), or -service=<schema>")
 	flag.Parse()
+	serviceSet := false
+	flag.Visit(func(f *flag.Flag) { serviceSet = serviceSet || f.Name == "service" })
+	if *downTo >= 0 && (*downService != "" || *seed || *backfill) {
+		fmt.Fprintln(os.Stderr, "migrate: -down-to cannot be combined with -down-service, -seed or -backfill-event-state")
+		os.Exit(2)
+	}
 	if *seed {
 		// refuse before touching the database at all
 		if err := seedAllowed(map[string]string{"APP_ENV": os.Getenv("APP_ENV"), "NODE_ENV": os.Getenv("NODE_ENV")}); err != nil {
@@ -45,6 +57,23 @@ func main() {
 	url := os.Getenv("DATABASE_URL")
 	if url == "" {
 		url = "postgres://dticket:dticket@localhost:5432/dticket"
+	}
+	if *downTo >= 0 {
+		schema := ""
+		if serviceSet && *service != "all" {
+			schema = *service
+		} else if serviceSet {
+			fmt.Fprintln(os.Stderr, "migrate: -down-to takes no -service (legacy chain) or -service=<one schema>, not all")
+			os.Exit(2)
+		}
+		if err := migrations.RetryLockTimeout(context.Background(), nil, func(f string, a ...any) { fmt.Fprintf(os.Stderr, f+"\n", a...) },
+			func() error {
+				return migrations.DownTo(context.Background(), url, schema, *downTo, func(line string) { fmt.Println(line) })
+			}); err != nil {
+			fmt.Fprintln(os.Stderr, "migrate:", err)
+			os.Exit(1)
+		}
+		return
 	}
 	if *downService != "" {
 		if err := migrations.RetryLockTimeout(context.Background(), nil, func(f string, a ...any) { fmt.Fprintf(os.Stderr, f+"\n", a...) },

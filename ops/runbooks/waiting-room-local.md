@@ -5,20 +5,20 @@
 
 ## 1. Dựng hệ thống
 
-Có hai cách dựng chạy binary trên máy (bảng dưới), cả hai dùng `docker-compose.yml` (postgres:16, redis:7, nginx giả CDN ở `:8080`, service `nginx` nằm trong profile `dev`). Cách thứ ba chạy toàn bộ trong container: mục 1.1 "compose".
+Có hai cách dựng chạy binary trên máy (bảng dưới), cả hai dùng `docker-compose.yml` (postgres:16, redis:7, kafka, nginx gateway ở `:8080`/`:8081`/`:4020`, service `nginx` nằm trong profile `dev`). Từ plan services-split backend là 7 tiến trình: queue (http, controller), identity, catalog, commerce, ticketing, notification ([docs/system/architecture.md](../../docs/system/architecture.md)). Cách thứ ba chạy toàn bộ trong container: mục 1.1 "compose".
 
 | | `pnpm dev` (phát triển) | Bench stack (load test) |
 |---|---|---|
 | Lệnh | `pnpm dev` | `pnpm load:stack` (= `tools/loadtest/wr/run-stack.sh`) |
 | Queue (Go) | `pnpm go:build` (→ `backend/bin/queue`) rồi `WR_ROLE=http\|controller backend/bin/queue -envfile`; build lại sau khi sửa code Go (không watch) | `go build` → `backend/bin/queue -envfile -root <repo>`, `LOG_LEVEL=warn` |
-| api (Go: identity, catalog, orders) | `pnpm go:build` (→ `backend/bin/api`) rồi `backend/bin/api -envfile` | `go build` → `backend/bin/api -envfile -root <repo>`, `LOG_LEVEL=warn` |
+| Dịch vụ khác (Go) | `pnpm go:build` (→ `backend/bin/{identity,catalog,commerce,ticketing,notification}`), `pnpm dev` chạy mỗi cái với `-envfile` | `go build` → cùng các binary, `-envfile -root <repo>`, `LOG_LEVEL=warn` |
 | queue-http | 1 process `:3000` | 2 process `:3000`, `:3001`, nginx cân bằng tải |
 | nginx | `infra/local/nginx.conf` | `tools/loadtest/wr/nginx.bench.conf` (keepalive upstream, 40k connection, stale khi origin 5xx) |
 | Dừng | Ctrl-C, `docker compose --profile dev down` (thiếu `--profile dev` thì nginx còn chạy) | `pnpm load:stop` |
 
-Cả hai chạy `APP_ENV=development`. Queue và api dùng chung một công tắc production: `APP_ENV=production` hoặc `NODE_ENV=production`. Adapter mock của queue (identity, Turnstile, metrics, staff auth; mặc định khi không đặt `*_MODE`) chỉ được nhận khi `APP_ENV` là `development` hoặc `test`; mọi giá trị khác, kể cả không đặt, làm queue từ chối khởi động.
+Cả hai chạy `APP_ENV=development`. Mọi dịch vụ dùng chung một công tắc production: `APP_ENV=production` hoặc `NODE_ENV=production`. Adapter mock của queue (identity, Turnstile, metrics, staff auth; mặc định khi không đặt `*_MODE`) chỉ được nhận khi `APP_ENV` là `development` hoặc `test`; mọi giá trị khác, kể cả không đặt, làm queue từ chối khởi động.
 
-Trước lần đầu: `pnpm install`, Go ≥ 1.26, rồi `pnpm keys:dev` (tạo khoá ký ticket/admission, khoá ký access token + `OTP_PEPPER` của identity trong api Go, `APP_ENV=development`, `IDENTITY_DEV=1` vào `.env.local`; cả hai lệnh dựng đều tự gọi).
+Trước lần đầu: `pnpm install`, Go ≥ 1.26, rồi `pnpm keys:dev` (tạo khoá ký ticket/admission, khoá ký access token + `OTP_PEPPER` của identity, `APP_ENV=development`, `IDENTITY_DEV=1` vào `.env.local`; cả hai lệnh dựng đều tự gọi).
 
 Queue chạy từ binary Go (`backend/cmd/queue`; backend TypeScript cũ đã bị xoá):
 
@@ -37,7 +37,7 @@ curl -s localhost:3000/wr/v1/.well-known/jwks.json | jq '.keys[0].kid'
 curl -s -XPOST localhost:4020/dev/token -H 'content-type: application/json' -d '{}' | jq -r .customerId
 ```
 
-Cổng: queue-http `:3000` (bench: thêm `:3001`), api Go `:4020` (identity + catalog + orders + admin catalog), nginx `127.0.0.1:8080` (edge người mua) và `127.0.0.1:8081` (backoffice), PG `:5432`, Redis `:6379`. Log của bench stack nằm ở `tools/loadtest/wr/results/logs/`.
+Cổng: queue-http `:3000` (bench: thêm `:3001`), identity `:4021`, catalog `:4022`, commerce `:4023`, notification `:4025`, facade nginx `:4020` (bảng route cũ của api: `/dev/*`, `/v1/*`, `/v1/admin/*`), Kafka `:19092`, nginx `127.0.0.1:8080` (edge người mua) và `127.0.0.1:8081` (backoffice), PG `:5432`, Redis `:6379`. Log của bench stack nằm ở `tools/loadtest/wr/results/logs/`.
 
 Docker: các script dùng OrbStack. Nếu docker context mặc định không phải OrbStack, đặt `DOCKER_HOST=unix://$HOME/.orbstack/run/docker.sock` trước `pnpm dev` (bench script tự đặt).
 
@@ -49,18 +49,18 @@ Docker: các script dùng OrbStack. Nếu docker context mặc định không ph
 - Cùng cổng host với `pnpm dev` (`:8080`, `:5432`, `:6379`, `:3000`, `:4020`): không chạy song song. Trước khi dựng: dừng `pnpm dev` (Ctrl-C) hoặc `pnpm load:stop`, rồi `docker compose --profile dev stop`.
 - Service:
   - `keys` (one-shot): `backend/cmd/keys`, bản Go của `pnpm keys:dev` (cùng tên biến), ghi `/keys/.env.local` vào volume `keys`; lần sau giữ nguyên khoá (`-force` để xoay). Không cần Node.
-  - `migrate` (one-shot): goose `Up` rồi `-seed` (`APP_ENV=development`).
-  - `queue-http` ×2, `queue-controller` ×2, `api`: đọc khoá bằng `-envfile -root /keys`, phần còn lại từ `environment` trong compose (thắng file khoá). `TRUST_PROXY_HOPS=1` (sau nginx). Controller đọc `tools/dev/events.json` (mount, `WR_DEV_EVENTS_PATH`).
-  - `web`: nginx với hai bản build Vite (`apps/web`, `apps/waiting-page`) và `infra/compose/nginx.conf` (cùng route với `infra/local/nginx.conf`, upstream là tên service). `127.0.0.1:8080` là edge người mua (không phục vụ `/backoffice/` hay `/v1/admin/*`: 404); `127.0.0.1:8081` là listener backoffice (SPA `/backoffice/` + `/v1/admin/*`, CSP chặt); `127.0.0.1:3000` chuyển thẳng tới queue-http (admin API, `/internal/dev/*`) cho e2e và curl như `pnpm dev`. api công bố `127.0.0.1:4020` (`/dev/token`, `/dev/otp/last`).
-- Image: `backend/Dockerfile` (`golang:1.26` → `gcr.io/distroless/static-debian12:nonroot`, `CGO_ENABLED=0`, `-trimpath -ldflags="-s -w"`, `ARG BIN=queue|api|migrate|keys`; Lua và migration nhúng sẵn): queue 16.3 MB, api 15.5 MB, migrate 11.8 MB, keys 4.3 MB. `apps/web/Dockerfile`: node 24 + pnpm (corepack) build bằng `pnpm pages:build`, rồi `nginx:1.27-alpine` (49.8 MB).
-- **Chỉ dùng local:** image web build với `VITE_DEV_TOKEN_FRAGMENT=1` (nhận `#token=` dev), api chạy `APP_ENV=development`, `IDENTITY_DEV=1`, `OTP_MODE=log` (mã OTP in ra log: `docker compose -p dticket-full --profile full logs api | grep "otp issued"`).
-- Healthcheck: distroless không có shell/curl, nên `queue -healthcheck` (GET `127.0.0.1:$QUEUE_HTTP_PORT/wr/v1/.well-known/jwks.json`) và `api -healthcheck` (GET `/healthz`) thoát 0/1. Controller không có cổng HTTP, không có healthcheck.
+  - `migrate` (one-shot): goose `Up` mọi chuỗi rồi `-seed -backfill-event-state` (`APP_ENV=development`). `kafka-init` (one-shot): `kafkatopics ensure`.
+  - `queue-http` ×2, `queue-controller` ×2, `identity`, `catalog`, `commerce` ×2, `ticketing`, `notification`: đọc khoá bằng `-envfile -root /keys`, phần còn lại từ `environment` trong compose (thắng file khoá). `TRUST_PROXY_HOPS=1` (sau nginx). Controller đọc `tools/dev/events.json` (mount, `WR_DEV_EVENTS_PATH`).
+  - `web`: nginx với hai bản build Vite (`apps/web`, `apps/waiting-page`) và `infra/compose/nginx.conf` (cùng route với `infra/local/nginx.conf`, upstream là tên service). `127.0.0.1:8080` là edge người mua (không phục vụ `/backoffice/` hay `/v1/admin/*`: 404); `127.0.0.1:8081` là listener backoffice (SPA `/backoffice/` + `/v1/admin/*`, CSP chặt); `127.0.0.1:3000` chuyển thẳng tới queue-http (admin API, `/internal/dev/*`) cho e2e và curl như `pnpm dev`. `web` công bố facade `127.0.0.1:4020` (`/dev/token`, `/dev/otp/last` tới identity).
+- Image: `backend/Dockerfile` (`golang:1.26` → `gcr.io/distroless/static-debian12:nonroot`, `CGO_ENABLED=0`, `-trimpath -ldflags="-s -w"`, `ARG BIN=queue|identity|catalog|commerce|ticketing|notification|migrate|keys|kafkatopics`; Lua và migration nhúng sẵn; cỡ đo trước khi tách: queue 16.3 MB, api 15.5 MB, migrate 11.8 MB, keys 4.3 MB). `apps/web/Dockerfile`: node 24 + pnpm (corepack) build bằng `pnpm pages:build`, rồi `nginx:1.27-alpine` (49.8 MB).
+- **Chỉ dùng local:** image web build với `VITE_DEV_TOKEN_FRAGMENT=1` (nhận `#token=` dev), các dịch vụ chạy `APP_ENV=development`, identity `IDENTITY_DEV=1`, `OTP_MODE=log` (mã OTP in ra log: `docker compose -p dticket-full --profile full logs identity | grep "otp issued"`).
+- Healthcheck: distroless không có shell/curl, nên `queue -healthcheck` (GET `127.0.0.1:$QUEUE_HTTP_PORT/wr/v1/.well-known/jwks.json`) và `<dịch vụ> -healthcheck` (GET `/healthz`) thoát 0/1. Controller không có cổng HTTP, không có healthcheck.
 - Bầu leader: `docker compose -p dticket-full --profile full logs queue-controller | grep "became leader"` ra đúng một dòng; `docker stop dticket-full-queue-controller-1` (nếu nó là leader) thì vài giây sau replica kia in `became leader`.
 - Kiểm tra: `curl -s 'localhost:8080/v1/events?status=on_sale' | jq '.items | length'` → 2; e2e mua vé: `pnpm exec playwright test --project=web apps/web/e2e/buy-flow.spec.ts`. Bộ e2e `waiting` (W16b) dùng `docker compose exec redis` của project mặc định và tìm pid controller bằng `lsof`: chỉ chạy được với `pnpm dev`.
 
 ## 2. Tạo và điều khiển session
 
-Admin API tạm nằm trên queue-http (chưa chuyển sang `api`), gọi **thẳng `:3000`** (nginx không proxy `/admin`), header `X-Dev-Staff: <uuid bất kỳ>`.
+Admin API thuộc dịch vụ phòng chờ (queue-http), gọi **thẳng `:3000`** (backoffice đi qua `:8081` `/admin/v1/waiting-room/`), header `X-Dev-Staff: <uuid bất kỳ>`.
 
 ```bash
 A=http://localhost:3000/admin/v1/waiting-room/sessions
@@ -107,7 +107,7 @@ Backoffice quản lý sự kiện (`apps/admin`): `http://localhost:8081/backoff
 Web người mua (`apps/web`) và trang chờ cùng origin `:8080`:
 
 - `http://localhost:8080/` → `/events` (sự kiện đang bán) → `/events/{slug}` → "Mua vé" → `/waiting?return=/checkout/{slug}` → `/checkout/{slug}` tạo đơn (`POST /v1/me/orders` kèm admission).
-- Đăng nhập ở `/login?next=` bằng OTP. Với `OTP_MODE=log`, mã in trong log api (`"msg":"otp issued"`) hoặc lấy qua `curl -s 'localhost:4020/dev/otp/last?destination=0912345678' | jq .code`. Trang chờ chưa đăng nhập tự chuyển sang `/login?next=/waiting?...`.
+- Đăng nhập ở `/login?next=` bằng OTP. Với `OTP_MODE=log`, mã in trong log identity (`"msg":"otp issued"`) hoặc lấy qua `curl -s 'localhost:4020/dev/otp/last?destination=0912345678' | jq .code`. Trang chờ chưa đăng nhập tự chuyển sang `/login?next=/waiting?...`.
 - `pnpm dev` chạy `pnpm db:seed` (migrate + dữ liệu mẫu: 2 sự kiện ON_SALE, 1 PUBLISHED) và `pnpm pages:build` (build `apps/waiting-page` + `apps/web`, nginx mount `dist/`). Sửa giao diện thì chạy lại `pnpm pages:build`.
 - `pages:build` đặt `VITE_DEV_TOKEN_FRAGMENT=1`: chỉ bản dev/e2e của trang chờ nhận token qua `/waiting#token=<jwt>` (e2e dùng với `POST /dev/token`). Bản build production (`pnpm build`) bỏ qua fragment này (chống gắn phiên của người khác) nhưng vẫn xoá nó khỏi URL. `localhost:4020/dev/login` vẫn còn nhưng không còn là đường đăng nhập của trang chờ.
 

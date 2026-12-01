@@ -79,6 +79,6 @@ Docker chạy bằng OrbStack. Makefile của backend tự đặt `DOCKER_HOST=u
 
 Còn treo:
 
-- **Task 17** (xoá fallback, `cmd/api`, grant `ops/`): chỉ sau 14 ngày xanh ở staging với mọi cờ ở giá trị mới. Kèm đo lại hold p95 trên staging và một lần `pnpm e2e:chaos` xanh trọn vẹn.
+- **Task 17** (xoá fallback, `cmd/api`, grant `backend/migrations/ops/`): chỉ sau 14 ngày xanh ở staging với mọi cờ ở giá trị mới. Kèm đo lại hold p95 trên staging và một lần `pnpm e2e:chaos` xanh trọn vẹn.
 - **Khoảng trống đã biết:** [operations.md](operations.md#khoảng-trống-đã-biết).
 - **Điều kiện trước khi bật thanh toán thật:** [operations.md](operations.md#điều-kiện-go-live).

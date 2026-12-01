@@ -52,6 +52,6 @@ Ràng buộc cứng:
 
 ## Còn mở
 
-- **Task 17** (xoá fallback, `cmd/api`, các grant `ops/`): chỉ sau 14 ngày xanh ở staging với mọi cờ ở giá trị mới, không cảnh báo drift hay consumer chặn.
+- **Task 17** (xoá fallback, `cmd/api`, các grant `backend/migrations/ops/`): chỉ sau 14 ngày xanh ở staging với mọi cờ ở giá trị mới, không cảnh báo drift hay consumer chặn.
 - **Hold p95** chỉ đo trên laptop (gate 50 ms được chấp nhận bằng ruling ở Task 9, 10, 12, 14 vì nhiễu máy); đo lại trên staging ở Task 17.
 - Các khoảng trống đã biết: [operations.md](../operations.md#khoảng-trống-đã-biết).

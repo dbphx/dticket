@@ -801,3 +801,54 @@ func waitingroomDownTo(t *testing.T, u string, v int64) {
 	_, err = wp.DownTo(context.Background(), v)
 	require.NoError(t, err)
 }
+
+// cmd/migrate -down-to (Task 16 fix round 1): one chain rolled back to a target version, newest first, every
+// step reported; later migrations' objects gone, earlier ones intact; a target above the current version and
+// "all" are refused without touching anything. Same order as the operations runbook (Task 14 rollback):
+// waitingroom → 2, commerce → 2, then legacy → 28.
+func TestDownToTarget(t *testing.T) {
+	ctx := context.Background()
+	u := freshDB(t, "down_to")
+	require.NoError(t, migrations.UpAll(ctx, u))
+	owner := connPath(t, u, "public")
+	version := func(table string) int64 {
+		var v int64
+		require.NoError(t, owner.QueryRow(ctx, `SELECT max(version_id) FROM `+table+` WHERE is_applied`).Scan(&v))
+		return v
+	}
+	exists := func(rel string) bool {
+		var ok bool
+		require.NoError(t, owner.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, rel).Scan(&ok))
+		return ok
+	}
+	var steps []string
+	report := func(s string) { steps = append(steps, s) }
+
+	require.ErrorContains(t, migrations.DownTo(ctx, u, "waitingroom", 9, report), "above the current version")
+	require.ErrorContains(t, migrations.DownTo(ctx, u, "all", 1, report), "not all")
+	require.Error(t, migrations.DownTo(ctx, u, "", -1, report))
+	require.Equal(t, int64(3), version("waitingroom.goose_db_version"), "refusals change nothing")
+
+	require.NoError(t, migrations.DownTo(ctx, u, "waitingroom", 2, report))
+	require.Equal(t, int64(2), version("waitingroom.goose_db_version"))
+	require.False(t, exists("waitingroom.event_state"), "00003's table is gone")
+	require.True(t, exists("waitingroom.carried_order"), "00002's table stays")
+	require.True(t, exists("waitingroom.outbox"), "00001's table stays")
+	require.Contains(t, strings.Join(steps, "\n"), "waitingroom: down 00003")
+	require.NoError(t, migrations.DownTo(ctx, u, "waitingroom", 2, report), "at the target: no-op")
+
+	require.NoError(t, migrations.DownTo(ctx, u, "commerce", 2, report))
+	require.Equal(t, int64(2), version("commerce.goose_db_version"))
+	require.False(t, exists("commerce.wr_queue"))
+	require.True(t, exists("commerce.outbox"))
+
+	steps = nil
+	require.ErrorContains(t, migrations.DownTo(ctx, u, "", 30, report), "above the current version")
+	require.NoError(t, migrations.DownTo(ctx, u, "", 28, report))
+	require.Equal(t, int64(28), version("public.goose_db_version"))
+	require.True(t, exists("public.waiting_room_session"), "00029 Down moved the waiting room back to public")
+	require.False(t, exists("waitingroom.waiting_room_session"))
+	require.True(t, exists("commerce.sale_event"), "earlier legacy migrations stay")
+	require.Equal(t, []string{"legacy: version 29 → 28"}, steps[:1])
+	require.Contains(t, steps[1], "legacy: down 00029")
+}

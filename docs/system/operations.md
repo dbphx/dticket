@@ -112,7 +112,7 @@ Compose truyền `${SMTP_*:-}` vào notification (và commerce cho rollback); kh
 - `VITE_PAYMENT_HOSTS`: danh sách host được phép redirect thanh toán. Mặc định là `sandbox.vnpayment.vn`, `pay.vnpay.vn`, `test-payment.momo.vn`, `payment.momo.vn`.
 
 ### Kết nối Postgres
-Mỗi replica commerce mở tối đa 10 + 8 + 2 = **20 kết nối**; catalog 10 + 4 + 4 = 18; identity 10; ticketing 8; notification 8; queue `PG_POOL_MAX` 25 (http) / 10 (controller). Nhân với số replica khi đặt `max_connections` hoặc PgBouncer. Công thức trong `.env.example` (khoảng dòng 97–112) tính cho api cũ: cộng thêm các dịch vụ mới.
+Mỗi replica commerce mở tối đa 10 + 8 + 2 = **20 kết nối**; catalog 10 + 4 + 4 = 18; identity 10; ticketing 8; notification 8; queue `PG_POOL_MAX` 25 (http) / 10 (controller). Nhân với số replica khi đặt `max_connections` hoặc PgBouncer (một pool cho mỗi role `svc_*`). Công thức và ví dụ (2 replica mỗi dịch vụ: 198 + dự phòng) trong `.env.example`, mục pool của commerce.
 
 ## Cờ khởi động và rollback
 
@@ -122,15 +122,15 @@ Mỗi replica commerce mở tối đa 10 + 8 + 2 = **20 kết nối**; catalog 1
 |---|---|---|---|---|
 | `TICKETING_MODE` | commerce | `service` | `inprocess`: commerce chạy consumer `ticketing`, job `tickets.issue` trên `ticketing.job`, relay `ticketing.outbox`; ghi snapshot + job ngay trong tx thanh toán | DSN owner; scale ticketing về 0 |
 | `NOTIFICATION_MODE` | commerce | `service` (`kafka` = cùng nghĩa) | `inprocess`: consumer `notification`, job `email.send` trên `notification.job`, route `/v1/admin/emails*` | DSN owner, `SMTP_*`; scale notification về 0 |
-| `CUSTOMER_SOURCE` | commerce | `projection` | `table`: đọc thẳng `identity.customer` | `ops/grant-identity-to-commerce.sql` |
+| `CUSTOMER_SOURCE` | commerce | `projection` | `table`: đọc thẳng `identity.customer` | `backend/migrations/ops/grant-identity-to-commerce.sql` |
 | `IDENTITY_MODE` | commerce | `remote` | `inprocess`: commerce chạy identity (route, gRPC trên :9023, relay `identity.outbox`) | DSN owner, gateway, `IDENTITY_GRPC_SERVER_NAME` |
-| `SALE_STATE_SOURCE` | commerce | `projection` | `catalog`: đọc / khoá bảng catalog. **Chỉ dùng được trước Task 12** (schema hiện tại: xem [Rollback schema](#rollback-schema)) | `ops/grant-catalog-to-commerce.sql` |
-| `GUARD_QUEUE_SOURCE` | commerce | `projection` | `wrpg`: đọc thẳng `waitingroom.waiting_room_session/_revocation/_admission` | `ops/grant-wr-to-commerce.sql` |
+| `SALE_STATE_SOURCE` | commerce | `projection` | `catalog`: đọc / khoá bảng catalog. **Chỉ dùng được trước Task 12** (schema hiện tại: xem [Rollback schema](#rollback-schema)) | `backend/migrations/ops/grant-catalog-to-commerce.sql` |
+| `GUARD_QUEUE_SOURCE` | commerce | `projection` | `wrpg`: đọc thẳng `waitingroom.waiting_room_session/_revocation/_admission` | `backend/migrations/ops/grant-wr-to-commerce.sql` |
 | `INVENTORY_ADMIN` | catalog | `grpc` | không còn (`inprocess` bị từ chối từ Task 12) | – |
-| `AVAILABILITY_SOURCE` | catalog **và** queue (cùng tên biến; compose truyền cùng giá trị cho cả hai) | `projection` | `tables`: đọc bộ đếm commerce | queue: `ops/grant-commerce-outbox-to-wr.sql`; catalog: không có grant ([Khoảng trống](#khoảng-trống-đã-biết)) |
-| `WR_ORDER_EVENTS` | queue-controller | `kafka` | `outbox`: poll `commerce.outbox`, carried đọc bảng commerce | `ops/grant-commerce-outbox-to-wr.sql` (tạo lại cursor lùi 30 phút) |
+| `AVAILABILITY_SOURCE` | catalog **và** queue (cùng tên biến; compose truyền cùng giá trị cho cả hai) | `projection` | `tables`: đọc bộ đếm commerce | queue: `backend/migrations/ops/grant-commerce-outbox-to-wr.sql`; catalog: không có grant ([Khoảng trống](#khoảng-trống-đã-biết)) |
+| `WR_ORDER_EVENTS` | queue-controller | `kafka` | `outbox`: poll `commerce.outbox`, carried đọc bảng commerce | `backend/migrations/ops/grant-commerce-outbox-to-wr.sql` (tạo lại cursor lùi 30 phút) |
 
-Script `ops/` không do migration nào chạy; chạy tay bằng owner (`psql -f backend/migrations/ops/<file>.sql`), chạy lại vô hại, mỗi file ghi câu `REVOKE` để thu hồi. `grant-all-dev.sql` trả lại quyền kiểu monolith cho dev. Consumer projection vẫn chạy trong lúc rollback, nên quay về giá trị mặc định không cần nạp lại.
+Script `backend/migrations/ops/` không do migration nào chạy; chạy tay bằng owner (`psql -f backend/migrations/ops/<file>.sql`), chạy lại vô hại, mỗi file ghi câu `REVOKE` để thu hồi. `grant-all-dev.sql` trả lại quyền kiểu monolith cho dev. Consumer projection vẫn chạy trong lúc rollback, nên quay về giá trị mặc định không cần nạp lại.
 
 ## Rollback theo dịch vụ
 
@@ -166,16 +166,36 @@ Compose: project `dticket-full`, profile `full`; service `commerce` (không còn
 
 ### Rollback schema
 
-`cmd/migrate -down-service=<schema>` đưa chuỗi của một schema về 0 rồi thoát. Rollback chuỗi legacy xuống dưới `00018` cần làm bước đó trước cho mọi schema đã chạy migration sau `00001_init`. `00018` Down từ chối (không đổi gì) khi bất kỳ bảng nào trong 6 schema còn dữ liệu: nó không bao giờ xoá dữ liệu.
+Lệnh (`cmd/migrate`, DSN owner trong `DATABASE_URL`; mỗi bước in phiên bản `cũ → đích` và từng migration được Down, rồi thoát):
 
-**Sau Task 14 về trước Task 14 (waiting room, GO-API-91):** dừng queue (http, controller) và commerce; `cmd/migrate -down-service=waitingroom` về 00002 (goose down-to 2: trả audit về `public`, bỏ trigger và `event_state`), commerce về 00002 (bỏ `wr_queue` / `wr_revocation`), Down legacy 00029 (bảng về `public`, grant chuyển tiếp của GO-API-90 trở lại, `public` đứng đầu `search_path`); chạy image trước GO-API-91.
+| Lệnh | Làm gì |
+|---|---|
+| `migrate -down-to=N` | chuỗi legacy (`public.goose_db_version`) về phiên bản N |
+| `migrate -service=<schema> -down-to=N` | chuỗi của một schema (`<schema>.goose_db_version`) về N |
+| `migrate -down-service=<schema>` | chuỗi của một schema về 0 (xoá cả bảng của `00001_init`: `outbox`, `inbox`, `job`, `periodic_lease`, `audit_log` của schema đó) |
 
-**Sau Task 12 về trước Task 12 (catalog / commerce, GO-API-89; ruling: Down chain, không view tương thích):**
-1. dừng catalog và commerce;
-2. `cmd/migrate -down-service=commerce` rồi `-down-service=catalog` (Down 00002 chuyển mọi dòng outbox, kể cả lịch sử đã publish (giữ `seq` / `published_at`), job, `periodic_lease`, `audit_log`, `inbox` về bảng `public`; `public.outbox_seq` được nâng lên trên các seq đó);
-3. goose Down chuỗi legacy về 25 (00027, rồi 00026: bảng, kiểu enum, FK về lại `public`);
-4. chạy image trước (api).
-Mất: `commerce.sale_show.name` (bản sao, snapshot sau điền lại). Không quay lại: các job `tickets.issue` / `email.send` 00026 đã giao cho ticketing / notification (hai dịch vụ đó vẫn chạy chúng). Seq của catalog trả về có thể trùng seq public (vô hại, có version guard).
+`-down-to` từ chối N lớn hơn phiên bản hiện tại (không bao giờ chạy Up), từ chối `-service=all`; N bằng phiên bản hiện tại là no-op. Thứ tự giữa các chuỗi do người vận hành giữ: Down của một migration legacy từ chối khi chuỗi schema còn giữ đối tượng phụ thuộc nó (00029 khi `waitingroom` còn ở 3; 00018 khi bất kỳ schema nào còn migration sau `00001_init` hoặc còn dữ liệu: 00018 không bao giờ xoá dữ liệu).
+
+Cách chạy: dev `DATABASE_URL=postgres://dticket:dticket@localhost:5432/dticket go run ./backend/cmd/migrate <cờ>`; compose `docker compose -p dticket-full --profile full run --rm migrate <cờ>` (service `migrate` đã có DSN owner; cờ thay cho `-seed -backfill-event-state` mặc định); k8s: Job dùng image `migrate` với `args` là các cờ.
+
+**Về trước GO-API-91 (Task 14, schema `waitingroom`):**
+1. Dừng queue-http, queue-controller và commerce (`docker compose -p dticket-full --profile full stop queue-http queue-controller commerce`; k8s `replicas: 0`).
+2. `migrate -service=waitingroom -down-to=2`: bỏ trigger `session.state` / `*.revoked`, bảng `waitingroom.event_state`; trả các dòng audit của phòng chờ về `public.audit_log`. Mất: `event_state` (projection, Up dựng lại). Dòng outbox trigger đã ghi còn trong `waitingroom.outbox`.
+3. `migrate -service=commerce -down-to=2`: bỏ `commerce.wr_queue`, `commerce.wr_revocation`. Mất: hai projection đó (Up dựng lại từ bảng phòng chờ).
+4. `migrate -down-to=28`: Down 00029, bảng `waiting_room_*` về `public` kèm dữ liệu, `waiting_room_outbox_cursor` tạo lại rỗng, grant chuyển tiếp của GO-API-90 trở lại, `public` đứng đầu `search_path` của `dticket`.
+5. Chạy image trước GO-API-91 (`c4f8cad`) cho queue và commerce.
+
+**Về trước GO-API-89 (Task 12, schema `catalog` / `commerce`; ruling: chuỗi Down, không view tương thích):**
+1. Dừng queue-http, queue-controller, commerce, catalog.
+2. `migrate -service=waitingroom -down-to=2` (bỏ qua nếu chuỗi `waitingroom` đã ở 2): Down 00029 ở bước 5 từ chối khi `waitingroom` còn ở 3. Mất như mục trên (`event_state`). `waitingroom` ở 2 là đủ: `carried_order`, `event_availability` (Task 13) ở lại, image cũ không đọc chúng.
+3. `migrate -down-service=commerce` (= `-service=commerce -down-to=0`): Down 00003 (projection phòng chờ), Down 00002 chuyển mọi dòng outbox (kể cả lịch sử đã publish, giữ `seq` / `published_at`), job, `periodic_lease`, `audit_log`, `inbox` về bảng `public`, nâng `public.outbox_seq` lên trên các seq đó; Down 00001 bỏ bảng hạ tầng (đã rỗng) của schema.
+4. `migrate -down-service=catalog`: như trên cho catalog.
+5. `migrate -down-to=25`: Down 00029 (nếu còn), 00028 (chỉ dữ liệu, no-op), 00027 (no-op), 00026 (bảng, kiểu enum, FK về `public`; `catalog.ticket_type` thành `public.catalog_ticket_type_def`).
+6. Chạy image trước GO-API-89 (`bce9f89`, `cmd/api` + `cmd/queue`).
+
+Mất: `commerce.sale_show.name` (bản sao, snapshot sau điền lại). Không quay lại: các job `tickets.issue` / `email.send` mà 00026 / 00028 đã giao cho ticketing / notification (hai dịch vụ đó vẫn chạy chúng). Seq của catalog trả về có thể trùng seq public (vô hại, có version guard).
+
+`TestDownToTarget` (migrations, int) chạy đúng thứ tự Task 14 ở trên; `TestDownRestoresRows` chạy thứ tự Task 12 và kiểm số dòng trả về.
 
 ## Deploy
 
@@ -278,7 +298,7 @@ Ngoài metric, đặt rule trên log ERROR có `alert=P1` (điều kiện go-liv
 - `ops/runbooks/dlq-replay.md`: bản ghi vào DLQ và phát lại.
 - `ops/runbooks/projection-rebuild.md`: consumer bị chặn, drift catalog ↔ commerce, dựng lại projection.
 - `ops/runbooks/kafka-outage.md`: Kafka chết, broker mất dữ liệu.
-- `ops/runbooks/waiting-room-local.md`: vận hành phòng chờ ở máy dev (viết trước khi tách; phần dựng stack còn nói `api`).
+- `ops/runbooks/waiting-room-local.md`: vận hành phòng chờ ở máy dev (dựng stack theo các dịch vụ sau khi tách).
 - Chưa có runbook riêng cho checkout và thanh toán. Cần viết từ [flows.md](flows.md) và bảng sự cố ở spec 07 §8.
 
 ## Khoảng trống đã biết

@@ -284,3 +284,63 @@ func DownService(ctx context.Context, url, schema string) error {
 	}
 	return nil
 }
+
+// DownTo rolls one chain back to version target, newest migration first, and reports each step: the legacy
+// chain (schema "" or "public", table public.goose_db_version) or one service schema's chain. It refuses a
+// target above the chain's current version (it never applies anything) and a negative one. A target equal
+// to the current version is a no-op. Ordering rules between chains are the caller's (operations runbook):
+// e.g. a service chain is rolled back before the legacy migration that created its tables.
+func DownTo(ctx context.Context, url, schema string, target int64, report func(string)) error {
+	if target < 0 {
+		return fmt.Errorf("down-to %d: the target must be >= 0", target)
+	}
+	if report == nil {
+		report = func(string) {}
+	}
+	var (
+		p     *goose.Provider
+		db    *sql.DB
+		chain = "legacy"
+		err   error
+	)
+	switch schema {
+	case "", "public":
+		if db, err = openDB(url, "public"); err != nil {
+			return fmt.Errorf("open: %w", err)
+		}
+		if p, err = goose.NewProvider(goose.DialectPostgres, db, FS); err != nil {
+			db.Close()
+			return fmt.Errorf("goose provider: %w", err)
+		}
+	case "all":
+		return fmt.Errorf("down-to takes the legacy chain or one service schema, not all")
+	default:
+		want, err := selectSchemas([]string{schema})
+		if err != nil {
+			return err
+		}
+		chain = want[0].Schema
+		if p, db, err = schemaProvider(url, want[0]); err != nil {
+			return err
+		}
+	}
+	defer db.Close()
+	cur, err := p.GetDBVersion(ctx)
+	if err != nil {
+		return fmt.Errorf("%s: current version: %w", chain, err)
+	}
+	if target > cur {
+		return fmt.Errorf("%s: down-to %d is above the current version %d (down-to never applies migrations)", chain, target, cur)
+	}
+	report(fmt.Sprintf("%s: version %d → %d", chain, cur, target))
+	res, err := p.DownTo(ctx, target)
+	for _, r := range res {
+		if r != nil && r.Source != nil {
+			report(fmt.Sprintf("%s: down %05d %s (%s)", chain, r.Source.Version, r.Source.Path, r.Duration))
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("%s: goose down-to %d: %w", chain, target, err)
+	}
+	return nil
+}
