@@ -22,11 +22,15 @@ import (
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 
+	"github.com/dticket/backend/internal/contracts/wrredis"
 	"github.com/dticket/backend/internal/platform"
 	"github.com/dticket/backend/internal/platform/kafkax"
 	"github.com/dticket/backend/internal/platform/outboxrelay"
 	"github.com/dticket/backend/internal/testkit"
+	wradmin "github.com/dticket/backend/internal/wr/admin"
 	"github.com/dticket/backend/internal/wr/core"
+	wrpg "github.com/dticket/backend/internal/wr/pg"
+	wrstore "github.com/dticket/backend/internal/wr/store"
 )
 
 // seedSaleShow gives the guard's show → event lookup (commerce's sale projection) one show of event ev.
@@ -231,7 +235,7 @@ func TestProjectionLagBound(t *testing.T) {
 	}
 }
 
-// cfgReadCounter counts the gate witness's reads (HMGET <cfg> state sessionId) of one key.
+// cfgReadCounter counts the gate witness's reads (HMGET <cfg> state sessionId epoch) of one key.
 type cfgReadCounter struct {
 	key string
 	n   atomic.Int64
@@ -240,13 +244,15 @@ type cfgReadCounter struct {
 func (h *cfgReadCounter) DialHook(next redis.DialHook) redis.DialHook { return next }
 func (h *cfgReadCounter) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
-		if a := cmd.Args(); len(a) == 4 && strings.EqualFold(fmt.Sprint(a[0]), "hmget") && a[1] == h.key {
+		if a := cmd.Args(); len(a) == 5 && strings.EqualFold(fmt.Sprint(a[0]), "hmget") && a[1] == h.key {
 			h.n.Add(1)
 		}
 		return next(ctx, cmd)
 	}
 }
-func (h *cfgReadCounter) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook { return next }
+func (h *cfgReadCounter) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
 
 // Fix round 1 (I1): the projection stalled (relay, queue controller or commerce.wr-projection down: nothing
 // reaches commerce.wr_queue) while staff switch an event's gate on. The guard must not fail open: the event
@@ -313,4 +319,70 @@ func TestGateWhileProjectionStalled(t *testing.T) {
 	s, err := dead.EventQueueSession(bg, ev)
 	require.NoError(t, err)
 	require.Nil(t, s)
+}
+
+// Fix round 2: gate ON while the queue controller is down (crash, restart, rollout): no cfg is ever written and
+// the relay (in the controller) does not run, so the projection has nothing either. Gate ON writes the armed
+// marker right after its commit: the guard refuses the event's orders without an admission. OFF deletes it (the
+// order passes again); a stale marker of a session the projection holds ENDED is ignored. A failed marker write
+// answers 503 (never a silent success) and ON again re-arms the same session.
+func TestGateArmedWhileControllerDown(t *testing.T) {
+	e := startEnv(t)
+	e.reset(t)
+	ev := uuid.NewString()
+	show := seedSaleShow(t, e.pool, ev, "proj-armed")
+	_, err := e.pool.Exec(bg, `INSERT INTO waitingroom.event_state (event_id, status, version) VALUES ($1, 'ON_SALE', 1)`, ev)
+	require.NoError(t, err)
+	ek := core.NewKeys(ev)
+	svc := wradmin.New(wradmin.Deps{Repo: wrpg.NewRepo(e.pool), Store: wrstore.New(e.rdb, "main"), Stores: wrstore.NewRegistry(e.rdb)})
+	stalled, err := NewQueueDirectory(e.pool, QueueSourceProjection, WithGateCfg(e.rdb, 0, nil)) // nothing projects
+	require.NoError(t, err)
+	now := time.Now()
+	q := newQueueResolver(e.pool, stalled, "main", func() time.Time { return now }, time.Minute, time.Second)
+	gated := func() bool {
+		now = now.Add(1100 * time.Millisecond) // past the 1 s cache
+		tg, err := q.target(bg, orderFor(show))
+		require.NoError(t, err)
+		return !tg.ungated
+	}
+	g := New(Deps{Redis: e.rdb, Pool: e.pool, Directory: stalled, JwksURL: e.issuer.jwksURL, ApiTaskCount: 1, Tuning: noCache()})
+
+	require.False(t, gated())
+	on, err := svc.GateOn(bg, ev, nil, uuid.NewString())
+	require.NoError(t, err)
+	require.Zero(t, e.rdb.Exists(bg, ek.Cfg).Val(), "the controller is down: no cfg")
+	require.Equal(t, wrredis.ArmedValue(int64(on.Epoch), on.ID), e.rdb.Get(bg, ek.Armed).Val())
+	require.True(t, gated(), "armed: the event is gated although nothing else shows the gate")
+	require.Error(t, g.Check(bg, orderFor(show), uuid.NewString()), "an order without an admission is refused")
+
+	_, err = svc.GateOff(bg, ev, uuid.NewString())
+	require.NoError(t, err)
+	require.Zero(t, e.rdb.Exists(bg, ek.Armed).Val(), "OFF clears the marker")
+	require.False(t, gated())
+	time.Sleep(1100 * time.Millisecond) // the guard's own 1 s event → queue cache
+	require.NoError(t, g.Check(bg, orderFor(show), uuid.NewString()), "off: passes")
+
+	// a stale marker (its session ended, its OFF lost) once the projection holds that session ENDED: not a gate
+	on2, err := svc.GateOn(bg, ev, nil, uuid.NewString())
+	require.NoError(t, err)
+	_, err = e.pool.Exec(bg, `UPDATE waiting_room_session SET state = 'ENDED' WHERE id = $1`, on2.ID)
+	require.NoError(t, err)
+	require.True(t, gated(), "still armed, the projection has nothing")
+	_, err = e.pool.Exec(bg, `INSERT INTO commerce.wr_queue (queue_id, session_id, event_id, state, prequeue_at, opens_at, epoch, hold_budget, hold_rate, version)
+		VALUES ($1, $2, $3, 'ENDED', now(), now(), $4, 6, 150, 9)`, ev, on2.ID, ev, on2.Epoch)
+	require.NoError(t, err)
+	require.False(t, gated(), "the projection holds that epoch ENDED: the stale marker is ignored")
+
+	// the marker write fails: 503, the gate is on in PG; ON again (Redis back) answers the same session, armed
+	dead := wradmin.New(wradmin.Deps{Repo: wrpg.NewRepo(e.pool), Store: wrstore.New(deadRedis(t), "main"), Stores: wrstore.NewRegistry(deadRedis(t))})
+	_, err = dead.GateOn(bg, ev, nil, uuid.NewString())
+	var ae *wradmin.Error
+	require.ErrorAs(t, err, &ae)
+	require.Equal(t, []any{503, "WR_RECOVERING"}, []any{ae.Status, ae.Code})
+	require.Equal(t, "GATE_NOT_ARMED", ae.Details.(map[string]any)["reason"])
+	again, err := svc.GateOn(bg, ev, nil, uuid.NewString())
+	require.NoError(t, err)
+	require.Equal(t, ae.Details.(map[string]any)["sessionId"], again.ID)
+	require.Equal(t, wrredis.ArmedValue(int64(again.Epoch), again.ID), e.rdb.Get(bg, ek.Armed).Val())
+	require.True(t, gated())
 }

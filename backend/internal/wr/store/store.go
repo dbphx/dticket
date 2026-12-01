@@ -19,6 +19,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/dticket/backend/internal/wr/adapters"
+	"github.com/dticket/backend/internal/contracts/wrredis"
 	"github.com/dticket/backend/internal/wr/core"
 )
 
@@ -1064,6 +1065,17 @@ func (s *Store) TakeFailoverEvent(ctx context.Context) (*adapters.RedisEvent, er
 		ev.At = int64(at)
 	}
 	return &ev, nil
+}
+
+// Arm writes the event gate's armed marker (wrredis Keys.Armed = wrredis.ArmedValue(epoch, sessionID)): the
+// guard's witness of a gate switched on in PG before the controller has written cfg (fix round 2).
+func (s *Store) Arm(ctx context.Context, epoch int64, sessionID string) error {
+	return s.r.Set(ctx, s.K.Armed, wrredis.ArmedValue(epoch, sessionID), 0).Err()
+}
+
+// Disarm deletes the armed marker only while it still names that session (a later gate's marker stays).
+func (s *Store) Disarm(ctx context.Context, epoch int64, sessionID string) (bool, error) {
+	return s.runBool(ctx, wrCompareDel, []string{s.K.Armed}, wrredis.ArmedValue(epoch, sessionID))
 }
 
 // ClearFailoverEvent is DEL only if the key still holds raw.

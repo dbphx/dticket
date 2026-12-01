@@ -6,7 +6,10 @@
 // here only; TestKeysGolden and TestScriptsHashStable pin them, so a change is a deliberate contract change.
 package wrredis
 
-import "strconv"
+import (
+	"strconv"
+	"strings"
+)
 
 // Keys holds the Redis key names for one queue (spec 06 §5.3), all prefixed "wr:{qid}:".
 type Keys struct {
@@ -30,6 +33,29 @@ type Keys struct {
 	// Carried is a ZSET, the companion of Active: the same carry:{orderId} members with the same scores
 	// (sync_carried.lua), so the carried buyers are counted and diffed without scanning Active.
 	Carried string
+	// Armed is a STRING "<epoch>:<sessionId>": the event gate switched on in PG, written by queue-http's gate ON
+	// right after its commit, before the controller has written cfg (fix round 2). Commerce's guard reads it with
+	// cfg as the witness of a gate its projection has not seen; it is ignored once the projection holds that
+	// epoch (or a later one). Deleted by gate OFF and by the controller when it ends the session (ArmedValue).
+	Armed string
+}
+
+// ArmedValue is the Armed marker of session sessionID of epoch epoch.
+func ArmedValue(epoch int64, sessionID string) string {
+	return strconv.FormatInt(epoch, 10) + ":" + sessionID
+}
+
+// ParseArmed splits an Armed marker; ok is false for anything else.
+func ParseArmed(v string) (epoch int64, sessionID string, ok bool) {
+	e, sid, found := strings.Cut(v, ":")
+	if !found || sid == "" {
+		return 0, "", false
+	}
+	n, err := strconv.ParseInt(e, 10, 64)
+	if err != nil || n <= 0 {
+		return 0, "", false
+	}
+	return n, sid, true
 }
 
 func NewKeys(qid string) Keys {
@@ -41,6 +67,7 @@ func NewKeys(qid string) Keys {
 		Health: p + "health", Leader: p + "leader", OpenLock: p + "openLock", OpenSeal: p + "openSeal",
 		Gap: p + "gap", Status: p + "status", FailoverEvent: p + "failoverEvent", WriterLag: p + "writerLag",
 		ApiHealth: p + "apiHealth", Touched: p + "touched", TouchedCursor: p + "touchedCursor", Carried: p + "carried",
+		Armed: p + "armed",
 	}
 }
 

@@ -45,6 +45,8 @@ type Store interface {
 	FeedHead(ctx context.Context) (int64, int64, error)
 	GetEntries(ctx context.Context, cids []string) ([]*store.Entry, error)
 	TrimTouched(ctx context.Context, beforeMs int64) error
+	// the event gate's armed marker (fix round 2): deleted once the session is ended in Redis
+	Disarm(ctx context.Context, epoch int64, sessionID string) (bool, error)
 }
 
 // Repo is the PG surface the tick uses (*pg.Repo). The controller role's pool has no query timeout

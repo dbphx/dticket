@@ -133,7 +133,7 @@ func (s *Service) GateOn(ctx context.Context, id string, body map[string]any, st
 	for attempt := 0; ; attempt++ {
 		out, err := s.gateOnTx(ctx, ev, v, staffID)
 		if err == nil {
-			return ToSession(out), nil
+			return s.arm(ctx, out)
 		}
 		if pgCode(err) != "23505" {
 			return Session{}, err
@@ -143,12 +143,28 @@ func (s *Service) GateOn(ctx context.Context, id string, body map[string]any, st
 			return Session{}, rerr
 		}
 		if row != nil {
-			return ToSession(row), nil
+			return s.arm(ctx, row)
 		}
 		if attempt > 0 {
 			return Session{}, conflict(map[string]any{"reason": "GATE_SWITCHING"})
 		}
 	}
+}
+
+// arm writes the gate's armed marker (wrredis Keys.Armed) after the ON commit (fix round 2): commerce's guard
+// reads it, with the queue's cfg, as the witness of a gate its projection has not seen yet, so a gate switched
+// on while the queue controller is down (no cfg written) or the relay is behind still gates the event's orders.
+// The session is committed first; a failed Redis write then answers 503 WR_RECOVERING (Retry-After: 1) with the
+// session id, never a silent success: the gate is on in PG, and ON again (idempotent: the same session) re-arms.
+func (s *Service) arm(ctx context.Context, row *pg.SessionRow) (Session, error) {
+	if err := s.storeFor(row.QueueID).Arm(ctx, int64(row.Epoch), row.ID); err != nil {
+		s.log.Error("gate on: armed marker not written; the guard may not see this gate until the controller writes cfg",
+			"eventId", row.QueueID, "sessionId", row.ID, "err", err.Error())
+		one := 1
+		return Session{}, &Error{Code: string(core.ErrRecovering), Status: 503, RetryAfterS: &one,
+			Details: map[string]any{"reason": "GATE_NOT_ARMED", "sessionId": row.ID}}
+	}
+	return ToSession(row), nil
 }
 
 func (s *Service) gateOnTx(ctx context.Context, ev string, v createInput, staffID string) (*pg.SessionRow, error) {
@@ -253,6 +269,11 @@ func (s *Service) GateOff(ctx context.Context, id, staffID string) (GateOffResul
 	}
 	if out == nil {
 		return GateOffResult{}, nil
+	}
+	// the armed marker of this session (best effort: a stale one is ignored by the guard once its projection
+	// holds this epoch, and the controller deletes it when it ends the session in Redis)
+	if _, err := s.storeFor(out.QueueID).Disarm(ctx, int64(out.Epoch), out.ID); err != nil {
+		s.log.Warn("gate off: armed marker not cleared", "eventId", ev, "sessionId", out.ID, "err", err.Error())
 	}
 	sess := ToSession(out)
 	return GateOffResult{Session: &sess}, nil

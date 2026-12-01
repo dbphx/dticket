@@ -588,6 +588,11 @@ func (c *Controller) endIfPgEnded(ctx context.Context) error {
 	if ok {
 		c.log.Info("session ended in PG: Redis state OFF", "from", cfg.State, "sessionId", sid)
 	}
+	// the gate's armed marker of this session goes with it (a later gate's marker stays; a failure only leaves a
+	// marker the guard ignores once its projection holds this epoch)
+	if _, err := c.store.Disarm(ctx, int64(row.Epoch), sid); err != nil {
+		c.log.Warn("armed marker not cleared", "sessionId", sid, "err", err.Error())
+	}
 	return nil
 }
 

@@ -117,6 +117,8 @@ type Store interface {
 	RedisTimeMs(ctx context.Context) (int64, error)
 	MarkCustomerBlocked(ctx context.Context, cid string) error
 	UnmarkCustomerBlocked(ctx context.Context, cid string) error
+	Arm(ctx context.Context, epoch int64, sessionID string) error
+	Disarm(ctx context.Context, epoch int64, sessionID string) (bool, error)
 }
 
 var (

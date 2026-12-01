@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"time"
 
@@ -192,8 +193,9 @@ func (d projectionDirectory) EventQueueSession(ctx context.Context, eventID stri
 	}
 	var s EventQueueSession
 	var sessionID, state string
-	err := d.pool.QueryRow(ctx, `SELECT session_id::text, state, prequeue_at, opens_at, prequeue_at <= now() FROM wr_queue
-		WHERE queue_id = $1`, eventID).Scan(&sessionID, &state, &s.PrequeueAt, &s.OpensAt, &s.Live)
+	var epoch int64
+	err := d.pool.QueryRow(ctx, `SELECT session_id::text, state, epoch, prequeue_at, opens_at, prequeue_at <= now() FROM wr_queue
+		WHERE queue_id = $1`, eventID).Scan(&sessionID, &state, &epoch, &s.PrequeueAt, &s.OpensAt, &s.Live)
 	found := err == nil
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return nil, err
@@ -205,20 +207,42 @@ func (d projectionDirectory) EventQueueSession(ctx context.Context, eventID stri
 	if d.rdb == nil {
 		return nil, nil
 	}
-	cfg, err := withTimeout(ctx, d.timeout, "gate cfg read", func(ctx context.Context) ([]any, error) {
-		return d.rdb.HMGet(ctx, wrredis.NewKeys(eventID).Cfg, "state", "sessionId").Result()
+	// one round trip: the queue's cfg and the gate's armed marker (written by gate ON right after its commit, so
+	// a gate switched on while the controller is down, before any cfg exists, is seen too)
+	k := wrredis.NewKeys(eventID)
+	type witness struct {
+		cfg   []any
+		armed string
+	}
+	w, err := withTimeout(ctx, d.timeout, "gate witness read", func(ctx context.Context) (witness, error) {
+		pipe := d.rdb.Pipeline()
+		hm := pipe.HMGet(ctx, k.Cfg, "state", "sessionId", "epoch")
+		ar := pipe.Get(ctx, k.Armed)
+		if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
+			return witness{}, err
+		}
+		return witness{cfg: hm.Val(), armed: ar.Val()}, nil
 	})
 	if err != nil {
 		d.log.Warn("admission guard: event queue cfg unreadable, gate from the projection only", "eventId", eventID, "err", err.Error())
 		return nil, nil
 	}
-	cfgState, _ := cfg[0].(string)
-	cfgSession, _ := cfg[1].(string)
-	if cfgState == "" || cfgState == string(core.StateOff) || (found && strings.EqualFold(cfgSession, sessionID)) {
+	// a session the projection already holds (its ENDED row, of this epoch or a later one) is no witness
+	seen := func(ep int64, sid string) bool {
+		return found && (ep > 0 && ep <= epoch || strings.EqualFold(sid, sessionID))
+	}
+	cfgState, _ := w.cfg[0].(string)
+	cfgSession, _ := w.cfg[1].(string)
+	cfgEpochRaw, _ := w.cfg[2].(string)
+	cfgEpoch, _ := strconv.ParseInt(cfgEpochRaw, 10, 64)
+	cfgLive := cfgState != "" && cfgState != string(core.StateOff) && !seen(cfgEpoch, cfgSession)
+	armEpoch, armSession, armed := wrredis.ParseArmed(w.armed)
+	armedLive := armed && !seen(armEpoch, armSession)
+	if !cfgLive && !armedLive {
 		return nil, nil
 	}
-	d.log.Warn("admission guard: the event queue runs a session the projection does not show: gated (projection behind)",
-		"eventId", eventID, "cfgState", cfgState, "cfgSessionId", cfgSession, "projectedSessionId", sessionID)
+	d.log.Warn("admission guard: the event queue runs (or arms) a session the projection does not show: gated (projection behind)",
+		"eventId", eventID, "cfgState", cfgState, "cfgSessionId", cfgSession, "armed", w.armed, "projectedSessionId", sessionID)
 	gateFromCfg.Inc()
 	return &EventQueueSession{Live: true}, nil
 }

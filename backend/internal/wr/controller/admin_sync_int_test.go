@@ -56,11 +56,15 @@ func TestAdminSync(t *testing.T) {
 		sid := e.insertSession(t, sessOver{State: "ACTIVE"})
 		hn := e.makeController(t, t0+10_000)
 		hn.tick(t)
+		row, err := e.repo.SessionByID(bg, sid)
+		require.NoError(t, err)
+		require.NoError(t, e.st.Arm(bg, int64(row.Epoch), sid)) // the gate's armed marker (fix round 2)
 		e.setIssued(t, 10) // people still queued: the controller would not end it on its own
 		e.pgSet(t, sid, `state = 'ENDED'`)
 		r := hn.ticks(t, 1)
 		require.Equal(t, core.StateOff, r.State)
 		require.Equal(t, core.StateOff, e.cfg(t).State)
+		require.Zero(t, e.rdb.Exists(bg, e.k.Armed).Val(), "the controller deletes the ended session's armed marker")
 	})
 
 	e.run(t, "open-prequeue: PG PREQUEUE while Redis OFF → PREQUEUE before prequeueAt", func(t *testing.T) {

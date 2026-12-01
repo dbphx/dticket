@@ -33,13 +33,19 @@ func TestKeysGolden(t *testing.T) {
 		"bucket1": k.Bucket1, "bucket2": k.Bucket2, "health": k.Health, "leader": k.Leader, "openLock": k.OpenLock,
 		"openSeal": k.OpenSeal, "gap": k.Gap, "status": k.Status, "failoverEvent": k.FailoverEvent,
 		"writerLag": k.WriterLag, "apiHealth": k.ApiHealth, "touched": k.Touched, "touchedCursor": k.TouchedCursor,
-		"carried": k.Carried,
+		"carried": k.Carried, "armed": k.Armed,
 	}
 	require.Equal(t, g.Keys, got)
 	require.Equal(t, g.KeyFns, map[string]string{
 		"entry": k.Entry("c1"), "rvJti": k.RvJti("j1"), "rvCid": k.RvCid("c1"), "stats": k.Stats(1763640000),
-		"rlJoin": k.RlJoin("c1"),
+		"rlJoin": k.RlJoin("c1"), "armedValue": wrredis.ArmedValue(7, "s1"),
 	})
+	ep, sid, ok := wrredis.ParseArmed("7:s1")
+	require.Equal(t, []any{int64(7), "s1", true}, []any{ep, sid, ok})
+	for _, bad := range []string{"", "s1", "0:s1", "x:s1", "7:"} {
+		_, _, ok := wrredis.ParseArmed(bad)
+		require.False(t, ok, bad)
+	}
 }
 
 // The shared scripts' SHA1 (EVALSHA) is pinned: a change to a script both sides run is a contract change,

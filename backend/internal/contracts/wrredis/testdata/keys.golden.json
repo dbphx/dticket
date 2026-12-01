@@ -25,13 +25,15 @@
     "apiHealth": "wr:main:apiHealth",
     "touched": "wr:main:touched",
     "touchedCursor": "wr:main:touchedCursor",
-    "carried": "wr:main:carried"
+    "carried": "wr:main:carried",
+    "armed": "wr:main:armed"
   },
   "keyFns": {
     "entry": "wr:main:e:c1",
     "rvJti": "wr:main:rv:j1",
     "rvCid": "wr:main:rvc:c1",
     "stats": "wr:main:stats:1763640000",
-    "rlJoin": "wr:main:rl:join:c1"
+    "rlJoin": "wr:main:rl:join:c1",
+    "armedValue": "7:s1"
   }
 }
