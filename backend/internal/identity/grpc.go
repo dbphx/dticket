@@ -123,8 +123,8 @@ type GRPCServerOptions struct {
 	Authz map[string][]string
 }
 
-// NewGRPCServer is identity's gRPC server (cmd/identity, :9021): ProfileService ← commerce, catalog,
-// notification, waiting-room; CustomerAdminService ← commerce, waiting-room (grpcx.Allowlist; the caller is
+// NewGRPCServer is identity's gRPC server (cmd/identity, :9021): ProfileService ← commerce,
+// waiting-room; CustomerAdminService ← commerce, waiting-room (grpcx.Allowlist; the caller is
 // the client certificate's SAN outside dev). The caller serves it and sets its readiness.
 func NewGRPCServer(o GRPCServerOptions) (*grpc.Server, error) {
 	so := grpcx.ServerOptions{Name: "identity", Log: o.Log, Authz: o.Authz, Dev: o.Dev}

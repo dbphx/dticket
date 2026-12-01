@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
@@ -56,7 +57,9 @@ func Dial(_ context.Context, target string, o ClientOptions) (*grpc.ClientConn, 
 			if err != nil {
 				return err
 			}
-			return inv(ctx, method, req, reply, cc, opts...)
+			err = inv(ctx, method, req, reply, cc, opts...)
+			alertRefused(err, method, caller)
+			return err
 		}),
 		grpc.WithChainStreamInterceptor(func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, st grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
 			ctx, err := outgoing(ctx, method, caller)
@@ -66,6 +69,23 @@ func Dial(_ context.Context, target string, o ClientOptions) (*grpc.ClientConn, 
 			return st(ctx, desc, cc, method, opts...)
 		}),
 	)
+}
+
+// refusedPrefix starts the message of the server's allowlist refusal (server.go): told apart from a business
+// PERMISSION_DENIED (ACCOUNT_BLOCKED …), which carries an ErrorInfo and its own message.
+const refusedPrefix = "grpcx: caller "
+
+// alertRefused logs alert=P1 when the server's allowlist refused this call: the client certificate's SAN (or
+// the dev caller header) is not allowed for the method, a deployment error that otherwise degrades silently
+// (e.g. the queue's blocklist refresh keeps its last set; final review I7). Reports whether it logged.
+func alertRefused(err error, method, caller string) bool {
+	st, ok := status.FromError(err)
+	if !ok || st.Code() != codes.PermissionDenied || !strings.HasPrefix(st.Message(), refusedPrefix) {
+		return false
+	}
+	slog.Default().Error("grpc call refused by the server's allowlist: check this service's certificate SAN and grpcx.Allowlist",
+		"alert", "P1", "method", method, "caller", caller, "err", st.Message())
+	return true
 }
 
 func outgoing(ctx context.Context, method, caller string) (context.Context, error) {

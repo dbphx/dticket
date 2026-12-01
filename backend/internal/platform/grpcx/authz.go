@@ -12,7 +12,7 @@ var Allowlist = map[string][]string{
 	"/dticket.commerce.v1.InventoryAdminService/*": {"catalog"},
 	"/dticket.commerce.v1.ReportService/*":         {"catalog"},
 	"/dticket.commerce.v1.OrderQueryService/*":     {"notification"},
-	"/dticket.identity.v1.ProfileService/*":        {"commerce", "catalog", "notification", "waiting-room"},
+	"/dticket.identity.v1.ProfileService/*":        {"commerce", "waiting-room"}, // catalog, notification never call identity (final review M3)
 	"/dticket.identity.v1.CustomerAdminService/*":  {"commerce", "waiting-room"},
 }
 

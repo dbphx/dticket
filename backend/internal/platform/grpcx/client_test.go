@@ -1,7 +1,9 @@
 package grpcx
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -35,4 +37,24 @@ func TestRetryOnlyReads(t *testing.T) {
 
 	_, err = Dial(context.Background(), addr, ClientOptions{RetryReads: []string{"NoSlash"}})
 	require.Error(t, err)
+}
+
+// The server's allowlist refusal is a deployment error (a wrong certificate SAN, a caller missing from
+// Allowlist): the client logs it alert=P1 (final review I7: the queue's identity calls degraded silently). A
+// business PERMISSION_DENIED (ACCOUNT_BLOCKED …) and any other code are not alerts.
+func TestAlertRefused(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	refused := status.Errorf(codes.PermissionDenied, refusedPrefix+"%q may not call %s", "queue-http", "/m")
+	require.True(t, alertRefused(refused, "/dticket.identity.v1.CustomerAdminService/ListLockedCustomers", "waiting-room"))
+	require.Contains(t, buf.String(), `"alert":"P1"`)
+	require.Contains(t, buf.String(), "ListLockedCustomers")
+	buf.Reset()
+	require.False(t, alertRefused(Error("ACCOUNT_BLOCKED", nil, 0), "/m", "commerce"))
+	require.False(t, alertRefused(status.Error(codes.Unavailable, "down"), "/m", "commerce"))
+	require.False(t, alertRefused(nil, "/m", "commerce"))
+	require.Empty(t, buf.String())
 }

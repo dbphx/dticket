@@ -277,7 +277,7 @@ func (c chain) checkAuthz(ctx context.Context, method string) error {
 		return nil
 	}
 	c.log.Warn("grpc caller refused", "method", method, "caller", caller)
-	return status.Errorf(codes.PermissionDenied, "grpcx: caller %q may not call %s", caller, method)
+	return status.Errorf(codes.PermissionDenied, refusedPrefix+"%q may not call %s", caller, method)
 }
 
 func (c chain) authzUnary(ctx context.Context, req any, info *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {

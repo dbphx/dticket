@@ -68,8 +68,8 @@ func (p *testPKI) files(t *testing.T, name string) grpcx.TLSFiles {
 }
 
 // Identity's gRPC in prod mode (real TLS 1.3 mTLS, the caller is the client certificate's SAN, the real
-// allowlist; Task 7 / 8 review: not only the plaintext header). ProfileService: commerce, catalog,
-// notification and waiting-room reach the handler; CustomerAdminService: only commerce (risk) and
+// allowlist; Task 7 / 8 review: not only the plaintext header). ProfileService: commerce and
+// waiting-room reach the handler (catalog and notification no longer: they never call identity); CustomerAdminService: only commerce (risk) and
 // waiting-room (admin block). Any other certificate is PERMISSION_DENIED, also when its header claims an
 // allowed name; a client without a certificate does not get through the handshake. The handler answers
 // before any database read (a non-uuid id is NOT_FOUND, a bad page token BAD_REQUEST), so no database is
@@ -118,8 +118,11 @@ func TestIdentityGRPCCallerNamesMTLS(t *testing.T) {
 		return status.Code(err)
 	}
 
-	for _, name := range []string{"commerce", "catalog", "notification", "waiting-room"} {
+	for _, name := range []string{"commerce", "waiting-room"} {
 		require.Equal(t, codes.NotFound, profile(dial(name, name)), "ProfileService ← %s", name)
+	}
+	for _, name := range []string{"catalog", "notification"} {
+		require.Equal(t, codes.PermissionDenied, profile(dial(name, name)), "ProfileService: not %s", name)
 	}
 	for _, name := range []string{"commerce", "waiting-room"} {
 		c := dial(name, name)

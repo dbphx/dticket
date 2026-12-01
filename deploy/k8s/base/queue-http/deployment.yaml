@@ -106,4 +106,4 @@ spec:
             sizeLimit: 64Mi
         - name: grpc-tls
           secret:
-            secretName: dticket-queue-http-grpc-tls # tls.crt, tls.key (SAN = queue), ca.crt
+            secretName: dticket-queue-http-grpc-tls # tls.crt, tls.key (SAN = waiting-room: grpcx.Allowlist's caller name), ca.crt

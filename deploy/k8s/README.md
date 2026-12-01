@@ -39,7 +39,10 @@ Images: `backend/Dockerfile` with `--build-arg BIN=<identity|catalog|commerce|ti
 | queue-controller | – | – | 3100 (`WR_CONTROLLER_METRICS_PORT`) |
 
 The `internal` port is never routed by the edge. The `grpc` ports are cluster-internal (mTLS, `GRPC_TLS_*` from the
-Secret `dticket-<svc>-grpc-tls`, SAN = service name; the waiting room's client certificate is the `queue-*` one).
+Secret `dticket-<svc>-grpc-tls`). The certificate's SAN is the caller name of `grpcx.Allowlist`, not the Deployment
+name: `identity`, `catalog`, `commerce`, `notification`, and **`waiting-room` for both queue Deployments**
+(`queue-http`, `queue-controller`; identity's `CustomerAdminService` allows `waiting-room` only). A wrong SAN is
+`PERMISSION_DENIED`, logged `alert=P1` by the calling client.
 
 ## Rules every workload keeps (checked by `tools/k8s/manifests.test.mjs`)
 
@@ -64,7 +67,7 @@ Secret `dticket-<svc>-grpc-tls`, SAN = service name; the waiting room's client c
 | `dticket-notification` | `NOTIFICATION_DATABASE_URL`, `SMTP_*` |
 | `dticket-queue-http`, `dticket-queue-controller` | `WAITINGROOM_DATABASE_URL`, `REDIS_URL`, `INTERNAL_TOKEN`, `WR_TICKET_KEYS`, `WR_ADMISSION_KEYS` (the waiting room signing keys), `TURNSTILE_SECRET` |
 | `dticket-migrate` | `DATABASE_URL` (the owner role `dticket`) |
-| `dticket-<svc>-grpc-tls` | `tls.crt`, `tls.key`, `ca.crt` |
+| `dticket-<svc>-grpc-tls` | `tls.crt`, `tls.key` (SAN: `identity`, `catalog`, `commerce`, `notification`; `waiting-room` for `dticket-queue-http-grpc-tls` and `dticket-queue-controller-grpc-tls`), `ca.crt` |
 
 Not complete for a production launch: the buyer OTP has no provider yet (`OTP_MODE` only accepts `log`, refused
 outside development), and the prod values in the ConfigMaps (`KAFKA_BROKERS`, public URLs) are placeholders.
