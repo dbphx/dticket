@@ -39,12 +39,15 @@ func main() {
 	service := flag.String("service", "all", "all, or one service schema (identity, catalog, commerce, waitingroom, ticketing, notification): legacy chain first, then that schema")
 	downService := flag.String("down-service", "", "roll one service schema's chain back to 0 and exit")
 	backfill := flag.Bool("backfill-event-state", false, "then write every event's catalog.event.state snapshot and apply it to commerce's sale projection")
-	downTo := flag.Int64("down-to", -1, "roll one chain back to this version and exit: the legacy chain (no -service), or -service=<schema>")
+	downTo := flag.Int64("down-to", 0, "roll one chain back to this version and exit: the legacy chain (no -service), or -service=<schema>")
 	flag.Parse()
-	serviceSet := false
-	flag.Visit(func(f *flag.Flag) { serviceSet = serviceSet || f.Name == "service" })
-	if *downTo >= 0 && (*downService != "" || *seed || *backfill) {
-		fmt.Fprintln(os.Stderr, "migrate: -down-to cannot be combined with -down-service, -seed or -backfill-event-state")
+	serviceSet, downToSet := false, false
+	flag.Visit(func(f *flag.Flag) {
+		serviceSet = serviceSet || f.Name == "service"
+		downToSet = downToSet || f.Name == "down-to"
+	})
+	if err := checkDownTo(downToSet, *downTo, *downService != "" || *seed || *backfill); err != nil {
+		fmt.Fprintln(os.Stderr, "migrate:", err)
 		os.Exit(2)
 	}
 	if *seed {
@@ -58,7 +61,7 @@ func main() {
 	if url == "" {
 		url = "postgres://dticket:dticket@localhost:5432/dticket"
 	}
-	if *downTo >= 0 {
+	if downToSet {
 		schema := ""
 		if serviceSet && *service != "all" {
 			schema = *service
@@ -115,6 +118,22 @@ func main() {
 		}
 		fmt.Printf("event state backfill: %d events\n", n)
 	}
+}
+
+// checkDownTo validates -down-to: given explicitly it must be ≥ 0 (a negative value would otherwise fall through to
+// the Up path and apply migrations, the opposite of what was asked) and alone (no -down-service, -seed or
+// -backfill-event-state).
+func checkDownTo(set bool, n int64, others bool) error {
+	if !set {
+		return nil
+	}
+	if n < 0 {
+		return fmt.Errorf("-down-to=%d: the target version must be 0 or more", n)
+	}
+	if others {
+		return errors.New("-down-to cannot be combined with -down-service, -seed or -backfill-event-state")
+	}
+	return nil
 }
 
 // backfillEventState runs catalog.BackfillEventState on catalog's tables (search_path catalog: catalog's event /
