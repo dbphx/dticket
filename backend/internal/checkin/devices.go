@@ -356,14 +356,27 @@ func (m *Module) enroll(r *http.Request, code string, key json.RawMessage, appVe
 		var id, label, show string
 		var gate *string
 		var createdBy uuid.UUID
-		err := tx.QueryRow(r.Context(), `UPDATE checkin_device d SET status = 'ACTIVE', token_hash = $2, device_public_key = $3,
+		// the device's show, then its latest show start from the tickets' snapshots (parsed here: a malformed
+		// showStartsAt in one snapshot is skipped, never a failed cast)
+		var showID uuid.UUID
+		err := tx.QueryRow(r.Context(), `SELECT show_id FROM checkin_device
+		  WHERE enroll_code_hash = $1 AND status = 'PENDING' AND enroll_expires_at > now() AND gate_id IS NOT NULL`, HashSecret(code)).Scan(&showID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errEnrollCode
+		}
+		if err != nil {
+			return err
+		}
+		expires, err := deviceExpiry(r.Context(), tx, showID)
+		if err != nil {
+			return err
+		}
+		err = tx.QueryRow(r.Context(), `UPDATE checkin_device d SET status = 'ACTIVE', token_hash = $2, device_public_key = $3,
 		    enrolled_at = now(), enrolled_by = d.created_by, app_version = nullif($4, ''), user_agent = nullif($5, ''), last_seen_at = now(),
-		    expires_at = coalesce((SELECT max((p.payload->>'showStartsAt')::timestamptz) FROM ticket t
-		                             JOIN order_snapshot p ON p.order_id = t.order_id WHERE t.show_id = d.show_id)
-		                          + make_interval(secs => $6), now() + make_interval(secs => $7))
+		    expires_at = $6
 		  WHERE enroll_code_hash = $1 AND status = 'PENDING' AND enroll_expires_at > now() AND gate_id IS NOT NULL
 		  RETURNING id::text, label, show_id::text, gate_id::text, created_by`,
-			HashSecret(code), HashSecret(token), stored, appVersion, ua, ExpiryAfterShow.Seconds(), ExpiryWithoutShow.Seconds()).
+			HashSecret(code), HashSecret(token), stored, appVersion, ua, expires).
 			Scan(&id, &label, &show, &gate, &createdBy)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return errEnrollCode
@@ -386,4 +399,32 @@ func (m *Module) enroll(r *http.Request, code string, key json.RawMessage, appVe
 	}
 	out.ServerTime = time.Now().UTC()
 	return out, nil
+}
+
+// deviceExpiry is a device's expires_at: the latest showStartsAt among show's tickets' order snapshots +
+// ExpiryAfterShow, else now + ExpiryWithoutShow. Values that are not RFC 3339 are skipped, so one malformed
+// snapshot never fails an enroll.
+func deviceExpiry(ctx context.Context, tx pgx.Tx, show uuid.UUID) (time.Time, error) {
+	rows, err := tx.Query(ctx, `SELECT DISTINCT p.payload->>'showStartsAt' FROM ticket t JOIN order_snapshot p ON p.order_id = t.order_id
+	  WHERE t.show_id = $1 AND p.payload ? 'showStartsAt'`, show)
+	if err != nil {
+		return time.Time{}, err
+	}
+	vals, err := pgx.CollectRows(rows, pgx.RowTo[*string])
+	if err != nil {
+		return time.Time{}, err
+	}
+	var latest time.Time
+	for _, v := range vals {
+		if v == nil {
+			continue
+		}
+		if t, err := time.Parse(time.RFC3339Nano, *v); err == nil && t.After(latest) {
+			latest = t
+		}
+	}
+	if latest.IsZero() {
+		return time.Now().Add(ExpiryWithoutShow), nil
+	}
+	return latest.Add(ExpiryAfterShow), nil
 }

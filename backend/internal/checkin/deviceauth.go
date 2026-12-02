@@ -97,10 +97,17 @@ func ParsePublicKey(raw json.RawMessage) (*ecdsa.PublicKey, error) {
 	return pub, nil
 }
 
-// VerifySignature checks sig (base64url raw r‖s, 64 bytes) over msg with SHA-256.
+// decodeSig reads X-Device-Sig: strict unpadded base64url of raw r‖s (64 bytes), so a signature has exactly
+// one accepted spelling.
+func decodeSig(sig string) ([]byte, bool) {
+	b, err := base64.RawURLEncoding.Strict().DecodeString(sig)
+	return b, err == nil && len(b) == 64
+}
+
+// VerifySignature checks sig (strict unpadded base64url of raw r‖s, 64 bytes) over msg with SHA-256.
 func VerifySignature(pub *ecdsa.PublicKey, msg, sig string) bool {
-	b, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(sig, "="))
-	if err != nil || len(b) != 64 {
+	b, ok := decodeSig(sig)
+	if !ok {
 		return false
 	}
 	d := sha256.Sum256([]byte(msg))
@@ -122,8 +129,10 @@ func checkTimestamp(ts string, now time.Time) (time.Time, error) {
 	return t, nil
 }
 
-// replayCache remembers the signatures seen within the window, per process: the exact same signed request
-// (a captured one, replayed) is refused. ECDSA signatures are randomized, so a device's own retry signs anew.
+// replayCache remembers the signatures seen within the window, per process: a captured signed request replayed
+// is refused. Keyed on device id + r, not on the header: (r, s) and (r, n−s) both verify (ecdsa.Verify takes
+// high S, and WebCrypto does not normalize it), and r alone fixes the signature's random nonce. ECDSA signatures
+// are randomized, so a device's own retry signs anew (another r).
 // Replicas do not share it: a replay sent to another replica within the window passes (the device endpoints
 // are idempotent; the ts window bounds it).
 type replayCache struct {
@@ -231,7 +240,8 @@ func (a *DeviceAuth) Authenticate(r *http.Request) (Device, error) {
 	if err != nil || !VerifySignature(pub, SigningString(r.Method, r.URL.RequestURI(), ts, body), sig) {
 		return Device{}, ErrSignature
 	}
-	if !a.replay.first(sig, now) {
+	raw, _ := decodeSig(sig) // verified above
+	if !a.replay.first(d.ID.String()+":"+hex.EncodeToString(raw[:32]), now) {
 		return Device{}, ErrSignature
 	}
 	if gate != nil {

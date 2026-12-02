@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -574,4 +575,67 @@ func TestEnrollCodeRace(t *testing.T) {
 		}
 	}
 	require.Equal(t, 1, ok)
+}
+
+// the replay cache cannot be dodged by re-encoding the same signature: padding, or (r, n−s), the other valid
+// ECDSA encoding; a fresh signature of the same request passes
+func TestReplayOtherEncodings(t *testing.T) {
+	e := start(t)
+	show := uuid.NewString()
+	_, code := e.newDevice(t, show, e.gate(t, show, "Cổng A"), "A-01")
+	d, r := e.enroll(t, code)
+	require.Equal(t, http.StatusOK, r.code, r.raw)
+
+	body := []byte(`{}`)
+	sign := func(ts string) []byte {
+		sum := sha256.Sum256(body)
+		dg := sha256.Sum256([]byte("POST\n/v1/checkin/heartbeat\n" + ts + "\n" + hex.EncodeToString(sum[:])))
+		rr, ss, err := ecdsa.Sign(rand.Reader, d.key, dg[:])
+		require.NoError(t, err)
+		sig := make([]byte, 64)
+		rr.FillBytes(sig[:32])
+		ss.FillBytes(sig[32:])
+		return sig
+	}
+	send := func(ts, sig string) resp {
+		return e.do(t, http.MethodPost, "/v1/checkin/heartbeat", map[string]any{}, http.Header{"Authorization": {"Device " + d.token},
+			"X-Device-Ts": {ts}, "X-Device-Sig": {sig}})
+	}
+	ts := strconv.FormatInt(time.Now().UnixMilli(), 10)
+	sig := sign(ts)
+	enc := base64.RawURLEncoding.EncodeToString(sig)
+	require.Equal(t, http.StatusOK, send(ts, enc).code)
+
+	r = send(ts, enc+"=")
+	require.Equal(t, http.StatusUnauthorized, r.code, "appended '=': "+r.raw)
+	require.Equal(t, "DEVICE_SIGNATURE_INVALID", r.errCode())
+
+	n := elliptic.P256().Params().N
+	flipped := make([]byte, 64)
+	copy(flipped[:32], sig[:32])
+	new(big.Int).Sub(n, new(big.Int).SetBytes(sig[32:])).FillBytes(flipped[32:])
+	r = send(ts, base64.RawURLEncoding.EncodeToString(flipped))
+	require.Equal(t, http.StatusUnauthorized, r.code, "s → n−s: "+r.raw)
+	require.Equal(t, "DEVICE_SIGNATURE_INVALID", r.errCode())
+
+	require.Equal(t, http.StatusOK, send(ts, base64.RawURLEncoding.EncodeToString(sign(ts))).code, "a fresh signature, same ts")
+}
+
+// a snapshot with a malformed showStartsAt is ignored when computing the device's expiry, never a 500
+func TestEnrollIgnoresMalformedShowStart(t *testing.T) {
+	e := start(t)
+	show := uuid.NewString()
+	starts := time.Now().Add(48 * time.Hour).Truncate(time.Second)
+	e.buy(t, show, starts)
+	e.buy(t, show, starts.Add(time.Hour))
+	_, err := e.pool.Exec(bg, `UPDATE order_snapshot p SET payload = jsonb_set(payload, '{showStartsAt}', '"not-a-time"')
+	  WHERE p.order_id = (SELECT t.order_id FROM ticket t JOIN order_snapshot q ON q.order_id = t.order_id
+	                      WHERE t.show_id = $1 ORDER BY (q.payload->>'showStartsAt') DESC LIMIT 1)`, show)
+	require.NoError(t, err)
+	_, code := e.newDevice(t, show, e.gate(t, show, "Cổng A"), "A-01")
+	d, r := e.enroll(t, code)
+	require.Equal(t, http.StatusOK, r.code, r.raw)
+	var exp time.Time
+	require.NoError(t, e.pool.QueryRow(bg, `SELECT expires_at FROM checkin_device WHERE id = $1`, d.id).Scan(&exp))
+	require.WithinDuration(t, starts.Add(18*time.Hour), exp, time.Second, "the well-formed start counts, the bad one is skipped")
 }
