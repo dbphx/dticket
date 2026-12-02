@@ -1,9 +1,9 @@
 // Service worker of the check-in PWA (scope /checkin/, served as /checkin/sw.js with Cache-Control: no-cache):
 // the app opens with no network at the gate. Install precaches the shell and every built file; the list and the
 // version are written into this file at build time (vite.config.ts), so each deploy is a new worker and a new
-// cache, and the old cache goes on activate. The shell is network-first (a fresh page when online), assets
-// cache-first. API answers are never cached here: the tickets live in IndexedDB.
-import { cacheName, staleCaches, swRoute, useCachedShell } from './sw-policy.js';
+// cache, and the old cache goes on activate. The shell is network-first (a fresh page when online, the cached
+// one after 3 s), assets cache-first. API answers are never cached here: the tickets live in IndexedDB.
+import { cacheName, shellAnswer, staleCaches, swRoute } from './sw-policy.js';
 
 // replaced by the build with {"version": "...", "files": ["/checkin/", "/checkin/assets/..."]}
 declare const __DT_CHECKIN_SW__: { version: string; files: string[] };
@@ -41,19 +41,8 @@ sw.addEventListener('fetch', (e) => {
   const route = swRoute(new URL(req.url), req.method, sw.location.origin, req.mode);
   if (route === 'pass') return;
   if (route === 'shell') {
-    e.respondWith((async () => {
-      let res: Response | null = null;
-      try {
-        res = await fetch(req);
-      } catch {
-        res = null;
-      }
-      if (res && !useCachedShell(res.status)) return res;
-      const hit = await caches.match('/checkin/', { cacheName: CACHE, ignoreSearch: true });
-      if (hit) return hit;
-      if (res) return res;
-      throw new TypeError('offline and no cached page');
-    })());
+    // network-first within SHELL_TIMEOUT_MS; no network, a 5xx or a slow network: the cached shell
+    e.respondWith(shellAnswer(() => fetch(req), () => caches.match('/checkin/', { cacheName: CACHE, ignoreSearch: true })));
     return;
   }
   e.respondWith((async () => {

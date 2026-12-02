@@ -2,8 +2,8 @@
 // opens with no network at the gate. Install precaches the page shell (/tickets) and its built assets; the list
 // and the version are written into this file at build time (vite.config.ts ticketsServiceWorker), so every
 // deploy is a new worker with a new cache, and the old cache goes on activate. The page is network-first (a
-// fresh shell when online), assets cache-first. API responses are never cached here (sw-policy.ts).
-import { cacheName, staleCaches, swRoute, useCachedShell } from './sw-policy.js';
+// fresh shell when online, the cached one after 3 s), assets cache-first. API responses are never cached here (sw-policy.ts).
+import { cacheName, shellAnswer, staleCaches, swRoute } from './sw-policy.js';
 
 // replaced by the build (vite.config.ts) with {"version": "...", "files": ["/tickets", "/_web/..."]}
 declare const __DT_TICKETS_SW__: { version: string; files: string[] };
@@ -43,20 +43,8 @@ sw.addEventListener('fetch', (e) => {
   const route = swRoute(new URL(req.url), req.method, sw.location.origin, req.mode);
   if (route === 'pass') return; // the browser's own fetch: the api, other pages, other origins
   if (route === 'shell') {
-    e.respondWith((async () => {
-      let res: Response | null = null;
-      try {
-        res = await fetch(req);
-      } catch {
-        res = null;
-      }
-      if (res && !useCachedShell(res.status)) return res;
-      // no network, or a 5xx from the edge: the cached shell (it then shows the saved copy of the tickets)
-      const hit = await caches.match('/tickets', { cacheName: CACHE, ignoreSearch: true });
-      if (hit) return hit;
-      if (res) return res;
-      throw new TypeError('offline and no cached page');
-    })());
+    // network-first within SHELL_TIMEOUT_MS; no network, a 5xx or a slow network: the cached shell
+    e.respondWith(shellAnswer(() => fetch(req), () => caches.match('/tickets', { cacheName: CACHE, ignoreSearch: true })));
     return;
   }
   e.respondWith((async () => (await caches.match(req, { cacheName: CACHE })) ?? fetch(req))());

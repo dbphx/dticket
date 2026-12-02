@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { cacheName, staleCaches, swRoute, useCachedShell } from '../src/sw-policy.js';
+import { cacheName, shellAnswer, staleCaches, swRoute, useCachedShell } from '../src/sw-policy.js';
 
 const o = 'https://x.test';
 const u = (p: string) => new URL(p, o);
@@ -24,5 +24,25 @@ describe('swRoute', () => {
   });
   it('old caches go, the web app’s do not', () => {
     expect(staleCaches([cacheName('a'), cacheName('b'), 'dt-tickets-x'], 'b')).toEqual([cacheName('a')]);
+  });
+});
+
+describe('shellAnswer (network-first with a timeout)', () => {
+  const page = (body: string, status = 200) => new Response(body, { status });
+  const never = () => new Promise<Response>(() => undefined);
+  it('the network answer when it comes in time', async () => {
+    const r = await shellAnswer(async () => page('net'), async () => page('cache'), 50);
+    expect(await r.text()).toBe('net');
+  });
+  it('the cached shell after the timeout (lie-fi), on no network, and on a 5xx', async () => {
+    expect(await (await shellAnswer(never, async () => page('cache'), 20)).text()).toBe('cache');
+    expect(await (await shellAnswer(async () => { throw new TypeError('offline'); }, async () => page('cache'), 50)).text()).toBe('cache');
+    expect(await (await shellAnswer(async () => page('err', 502), async () => page('cache'), 50)).text()).toBe('cache');
+  });
+  it('no cached shell: waits for the slow network, else the 5xx, else fails', async () => {
+    const slow = () => new Promise<Response>((res) => setTimeout(() => res(page('slow')), 40));
+    expect(await (await shellAnswer(slow, async () => undefined, 10)).text()).toBe('slow');
+    expect((await shellAnswer(async () => page('err', 503), async () => undefined, 50)).status).toBe(503);
+    await expect(shellAnswer(async () => { throw new TypeError('offline'); }, async () => undefined, 50)).rejects.toThrow(TypeError);
   });
 });

@@ -15,8 +15,9 @@ input { min-height: 52px; width: 100%; padding: 0 14px; border-radius: 12px; bor
 #bar [data-online="false"] { color: #fdba74; }
 #bar .grow { flex: 1; }
 
-#enroll { flex: 1; display: flex; flex-direction: column; gap: 14px; padding: 20px 16px; max-width: 480px; margin: 0 auto; width: 100%; }
-#enroll h1 { margin: 0; font-size: 24px; }
+#enroll, #revoked { flex: 1; display: flex; flex-direction: column; gap: 14px; padding: 20px 16px; max-width: 480px; margin: 0 auto; width: 100%; }
+#enroll h1, #revoked h1 { margin: 0; font-size: 24px; }
+#revoked-pending { color: #fca5a5; font-size: 20px; font-weight: 700; margin: 0; }
 #enroll form { display: flex; flex-direction: column; gap: 10px; }
 #enroll-error, #boot-note { color: #fca5a5; min-height: 1.4em; margin: 0; }
 #boot-note { color: var(--muted); }

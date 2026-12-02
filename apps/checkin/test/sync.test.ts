@@ -41,8 +41,10 @@ async function rig(handler: Handler, nowMs = 1_700_000_000_000) {
   const api = fakeApi(handler);
   const events: string[] = [];
   let revoked = 0;
-  const s = new Syncer({ api, store, index, clock, appVersion: '1.0.0', battery: async () => 77, onRevoked: () => { revoked++; }, onChange: (e) => events.push(e) });
-  return { store, index, clock, api, s, events, revoked: () => revoked };
+  const pendingRevoked: number[] = [];
+  const s = new Syncer({ api, store, index, clock, appVersion: '1.0.0', battery: async () => 77, onRevoked: () => { revoked++; },
+    onRevokedPending: (n) => { pendingRevoked.push(n); }, onChange: (e) => events.push(e) });
+  return { store, index, clock, api, s, events, revoked: () => revoked, pendingRevoked };
 }
 
 describe('bootstrap', () => {
@@ -283,6 +285,80 @@ describe('offline after an error never rejects good scans', () => {
     await r.store.addRejected({ id: scan(1).id, at: 1, reason: 'x', code: null, scan: scan(1) });
     await r.s.loadUnsent();
     expect(r.s.state.unsent).toBe(1);
+  });
+});
+
+describe('revoked with scans not uploaded yet (the server quarantines them)', () => {
+  const revokedAnswer = { status: 401, json: { error: { code: 'DEVICE_REVOKED' } } };
+  const sent = (r: Awaited<ReturnType<typeof rig>>) => r.api.calls.filter((c) => c.target === '/v1/checkin/scans')
+    .flatMap((c) => (c.body as { scans: OutScan[] }).scans.map((x) => x.id));
+
+  it('a revoked heartbeat hands the whole outbox over in batches of ≤ 200, then wipes', async () => {
+    const r = await rig(() => revokedAnswer);
+    const all = Array.from({ length: 250 }, (_, i) => scan(i + 1));
+    for (const s of all) await r.store.recordScan(s, null, null);
+    await r.store.putTickets([ticket(1)]);
+    await r.s.heartbeat();
+    const posts = r.api.calls.filter((c) => c.target === '/v1/checkin/scans');
+    expect(posts.map((p) => (p.body as { scans: unknown[] }).scans.length)).toEqual([200, 50]);
+    expect(sent(r)).toEqual(all.map((s) => s.id));
+    expect(r.revoked()).toBe(1);
+    expect(r.pendingRevoked).toEqual([]);
+    expect(await r.store.outbox()).toEqual([]);
+    expect(await r.store.allTickets()).toEqual([]);
+  });
+
+  it('revoked mid-upload: the batch the server took is quarantined, the rest follows; a dropped network keeps the rest and wipes nothing', async () => {
+    let calls = 0;
+    const r = await rig((_m, target, body) => {
+      if (target !== '/v1/checkin/scans') return revokedAnswer;
+      calls++;
+      if (calls === 1) return { json: { results: (body as { scans: OutScan[] }).scans.map((x) => ({ id: x.id, serverResult: 'OK', conflict: false })) } };
+      if (calls === 3) throw new NetworkError('down'); // the 2nd batch is quarantined (401), the 3rd call has no network
+      return revokedAnswer;
+    });
+    const all = Array.from({ length: 450 }, (_, i) => scan(i + 1));
+    for (const s of all) await r.store.recordScan(s, null, null);
+    await r.store.putTickets([ticket(1)]);
+    await r.s.syncOnce();
+    // batch 1 accepted, batch 2 answered DEVICE_REVOKED (quarantined), batch 3 lost the network
+    expect((await r.store.outbox()).map((s) => s.id)).toEqual(all.slice(400).map((s) => s.id));
+    expect(r.revoked()).toBe(0);
+    expect(r.pendingRevoked).toEqual([50]);
+    expect(r.s.state.revokedUnsent).toBe(50);
+    expect(await r.store.allTickets()).toHaveLength(1);
+    expect(r.api.calls.some((c) => c.target.startsWith('/v1/checkin/sync'))).toBe(false);
+
+    // nothing else runs while revoked: no delta, no heartbeat, no normal upload
+    const before = r.api.calls.length;
+    await r.s.syncOnce();
+    await r.s.heartbeat();
+    expect(r.api.calls.length).toBe(before);
+
+    // the network is back: the retry hands the last 50 over, then wipes
+    await r.s.revoke();
+    expect(sent(r).slice(-50)).toEqual(all.slice(400).map((s) => s.id));
+    expect(r.revoked()).toBe(1);
+    expect(await r.store.outbox()).toEqual([]);
+    expect(await r.store.allTickets()).toEqual([]);
+    await r.s.revoke();
+    expect(r.revoked()).toBe(1);
+  });
+
+  it('deviceRevoked in a delta with scans the server cannot take (5xx): blocking, nothing wiped', async () => {
+    const r = await rig((_m, target) => {
+      if (target === '/v1/checkin/scans') return { status: 503, json: { error: { code: 'SERVICE_UNAVAILABLE' } } };
+      return { json: { gate: gateA, gates: [], keys: [], tickets: [], deviceRevoked: true, syncSeq: 5, serverTime: new Date(1_700_000_000_000).toISOString() } };
+    });
+    await r.store.recordScan(scan(1), null, null);
+    await r.store.setMeta('syncSeq', 4);
+    r.s.state.pending = 1;
+    // the normal upload backs off on the 503, the delta says revoked: the hand-over also meets the 503
+    await r.s.syncOnce();
+    expect(r.revoked()).toBe(0);
+    expect(r.pendingRevoked).toEqual([1]);
+    expect(await r.store.outbox()).toHaveLength(1);
+    expect(await r.store.getMeta('syncSeq')).toBe(4);
   });
 });
 

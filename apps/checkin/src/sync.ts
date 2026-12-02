@@ -73,6 +73,8 @@ export interface SyncState {
   lastError: string | null;
   /** Scans the server refused or could not take (rejected list + a batch stuck on an error): the banner "Có lượt quét không gửi được". */
   unsent: number;
+  /** Revoked / expired, but this many scans could not be handed to the server yet: the device keeps them (blocking screen). */
+  revokedUnsent: number;
 }
 
 export type SyncEvent = 'state' | 'tickets' | 'gate' | 'keys';
@@ -84,7 +86,10 @@ export interface SyncDeps {
   clock: Clock;
   appVersion: string;
   battery?: () => Promise<number | null>;
+  /** Revoked and every scan handed to the server: the device has been wiped. */
   onRevoked: () => void;
+  /** Revoked, but `unsent` scans could not be uploaded (no network, a server error): nothing was wiped. */
+  onRevokedPending?: (unsent: number) => void;
   onChange?: (e: SyncEvent) => void;
 }
 
@@ -106,10 +111,15 @@ const pick = (t: TicketRec): TicketRec => ({
 });
 
 export class Syncer {
-  readonly state: SyncState = { online: true, lastSyncAt: null, syncing: false, pending: 0, conflicts: [], lastError: null, unsent: 0 };
+  readonly state: SyncState = { online: true, lastSyncAt: null, syncing: false, pending: 0, conflicts: [], lastError: null, unsent: 0, revokedUnsent: 0 };
   private failures = 0;
   private backoffUntil = 0;
   private busy: Promise<boolean> | null = null;
+  private revoking: Promise<void> | null = null;
+  /** Set at the first DEVICE_REVOKED: the normal calls stop, only revoke() (the hand-over) runs. */
+  private revoked = false;
+  /** The hand-over finished and the device was wiped: revoke() is a no-op. */
+  private wiped = false;
   private again = false;
   private timers: ReturnType<typeof setInterval>[] = [];
 
@@ -128,7 +138,8 @@ export class Syncer {
     void this.d.store.setMeta('offsetMs', this.d.clock.offsetMs);
   }
 
-  /** One call, typed: no shared state between calls (a stale status of another call can never be read). */
+  /** One call, typed: no shared state between calls (a stale status of another call can never be read). A
+   *  DEVICE_REVOKED answer is only reported: the caller hands over what it was sending, then calls revoke(). */
   private async callRaw(method: string, target: string, body?: unknown, timeoutMs?: number): Promise<CallResult> {
     const t0 = this.d.clock.rawNow();
     try {
@@ -142,19 +153,17 @@ export class Syncer {
         this.state.online = false;
         return { kind: 'network' };
       }
-      if (e instanceof ApiError && e.code === 'DEVICE_REVOKED') {
-        await this.revoke();
-        return { kind: 'revoked' };
-      }
+      if (e instanceof ApiError && e.code === 'DEVICE_REVOKED') return { kind: 'revoked' };
       this.state.lastError = e instanceof ApiError ? e.code : String(e);
       this.state.online = true;
       return { kind: 'http', status: e instanceof ApiError ? e.status : 0, code: e instanceof ApiError ? e.code : String(e) };
     }
   }
 
-  /** callRaw for the callers that only want the answer (null: no network, revoked or an error). */
+  /** callRaw for the callers that only want the answer (null: no network, revoked or an error; revoked runs revoke()). */
   private async call(method: string, target: string, body?: unknown, timeoutMs?: number): Promise<{ json: any; t0: number; t1: number } | null> {
     const r = await this.callRaw(method, target, body, timeoutMs);
+    if (r.kind === 'revoked') await this.revoke();
     return r.kind === 'ok' ? r : null;
   }
 
@@ -163,10 +172,58 @@ export class Syncer {
     await this.refreshUnsent(0);
   }
 
-  async revoke(): Promise<void> {
+  /**
+   * The server says this device is revoked or expired (any call: upload, delta, heartbeat). The scans it has not
+   * uploaded are people already let in, so they go first: the whole outbox, ≤ 200 per call, to /v1/checkin/scans,
+   * where the server quarantines a revoked device's signed upload (checkin_scan_rejected) before answering 401.
+   * Only when the outbox is empty is the device wiped (onRevoked). If a call fails (no network, a server error)
+   * nothing is wiped: the outbox stays, onRevokedPending(n) shows the blocking screen, and calling revoke()
+   * again (the app retries) resumes. One revoke at a time.
+   */
+  revoke(): Promise<void> {
+    this.revoked = true;
+    if (this.wiped) return Promise.resolve();
+    if (!this.revoking) {
+      this.revoking = this.drainAndWipe().finally(() => { this.revoking = null; });
+    }
+    return this.revoking;
+  }
+
+  private async drainAndWipe(): Promise<void> {
+    this.stop();
+    const left = await this.drainRevoked();
+    this.state.revokedUnsent = left;
+    this.state.pending = left;
+    if (left > 0) {
+      this.emit('state');
+      this.d.onRevokedPending?.(left);
+      return;
+    }
     await this.d.store.wipe();
     this.d.index.load([]);
+    this.wiped = true;
     this.d.onRevoked();
+  }
+
+  /** Hands the outbox to the server after a revoke; returns how many scans are left (0 = all handed over). */
+  private async drainRevoked(): Promise<number> {
+    for (;;) {
+      const all = await this.d.store.outbox();
+      if (all.length === 0) return 0;
+      const batch = all.slice(0, BATCH);
+      const r = await this.callRaw('POST', '/v1/checkin/scans', { scans: batch });
+      if (r.kind === 'revoked') {
+        await this.d.store.removeOutbox(batch.map((s) => s.id)); // quarantined by the server
+        continue;
+      }
+      if (r.kind === 'ok') {
+        // not revoked for this call after all (a race with a re-activation): the answers apply as usual
+        const n = await this.applyResults(batch, (r.json as { results?: ScanResultResponse[] }).results ?? []);
+        if (n === 0) return all.length;
+        continue;
+      }
+      return all.length; // no network or an error: keep everything, try again later
+    }
   }
 
   /** The tickets of an answer into memory and IndexedDB, overwriting by id. */
@@ -269,6 +326,7 @@ export class Syncer {
   private async failedBatch(batch: OutScan[], first: Extract<CallResult, { kind: 'http' }>): Promise<void> {
     if (refused(first)) {
       let offline = false;
+      let revoked = false;
       for (const s of batch) {
         if (batch.length === 1) {
           await this.reject(s, first.code);
@@ -281,10 +339,18 @@ export class Syncer {
           // this scan alone is refused: it will never go through, keep it for staff in the rejected list
           await this.reject(s, one.code);
           await this.d.store.removeOutbox([s.id]);
+        } else if (one.kind === 'revoked') {
+          await this.d.store.removeOutbox([s.id]); // quarantined by the server; revoke() hands over the rest
+          revoked = true;
+          break;
         } else {
-          offline = (one as CallResult).kind !== 'http'; // no network / revoked: not a failure of the scans, no backoff
+          offline = (one as CallResult).kind !== 'http'; // no network: not a failure of the scans, no backoff
           break; // the rest stays in the outbox
         }
+      }
+      if (revoked) {
+        await this.revoke();
+        return;
       }
       await this.refreshPending();
       if (offline) return;
@@ -301,14 +367,19 @@ export class Syncer {
 
   /** Uploads the whole outbox, ≤ 200 per call, oldest first; stops at the first failed call. */
   async upload(): Promise<void> {
-    if (this.d.clock.rawNow() < this.backoffUntil) return;
+    if (this.revoked || this.d.clock.rawNow() < this.backoffUntil) return;
     for (;;) {
       const all = await this.d.store.outbox();
       this.state.pending = all.length;
       if (all.length === 0) return;
       const batch = all.slice(0, BATCH);
       const r = await this.callRaw('POST', '/v1/checkin/scans', { scans: batch });
-      if (r.kind === 'network' || r.kind === 'revoked') return;
+      if (r.kind === 'network') return;
+      if (r.kind === 'revoked') {
+        await this.d.store.removeOutbox(batch.map((s) => s.id)); // quarantined by the server
+        await this.revoke();
+        return;
+      }
       if (r.kind === 'http') {
         await this.failedBatch(batch, r);
         await this.refreshPending();
@@ -334,6 +405,7 @@ export class Syncer {
     this.busy = (async () => {
       try {
         await this.upload();
+        if (this.revoked) return false;
         const ok = await this.delta();
         await this.refreshPending();
         return ok;
@@ -357,6 +429,7 @@ export class Syncer {
   }
 
   async heartbeat(): Promise<void> {
+    if (this.revoked) return;
     await this.refreshPending();
     const battery = (await this.d.battery?.()) ?? null;
     const r = await this.call('POST', '/v1/checkin/heartbeat', { battery, pendingScans: this.state.pending, appVersion: this.d.appVersion });
@@ -367,7 +440,7 @@ export class Syncer {
     this.emit('state');
   }
 
-  /** The 5 s sync loop and the 30 s heartbeat. */
+  /** The 5 s sync loop and the 30 s heartbeat (stopped by a revoke). */
   start(): void {
     this.stop();
     this.timers.push(setInterval(() => { void this.syncOnce(); }, SYNC_EVERY_MS));

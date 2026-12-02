@@ -20,7 +20,8 @@ export interface Store {
   pruneLocal(beforeMs: number): Promise<void>;
   addRejected(r: RejectedScan): Promise<void>;
   rejected(): Promise<RejectedScan[]>;
-  /** Everything but the device identity (enrolment: token + CryptoKey in meta) — used for a new show. */
+  /** Everything, the device identity too (meta holds the token and the CryptoKey): the device must enroll again.
+   *  Used after a revoke / expiry, once the outbox has been handed to the server (Syncer.revoke). */
   wipe(): Promise<void>;
 }
 

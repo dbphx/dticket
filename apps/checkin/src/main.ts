@@ -32,6 +32,7 @@ class App {
   private result!: ResultView;
   private queue: Promise<unknown> = Promise.resolve();
   private tick: ReturnType<typeof setInterval> | null = null;
+  private revokedRetry: ReturnType<typeof setInterval> | null = null;
   private root = document.getElementById('app')!;
   private video = h('video', { playsinline: true, muted: true, autoplay: true });
   private camNote = h('div', { class: 'cam-note', hidden: true });
@@ -51,6 +52,8 @@ class App {
 
   private showEnroll(message = ''): void {
     this.stopShift();
+    if (this.revokedRetry) clearInterval(this.revokedRetry);
+    this.revokedRetry = null;
     document.body.dataset.screen = 'enroll';
     const err = h('p', { id: 'enroll-error', role: 'alert' }, message);
     const input = h('input', { id: 'enroll-code', autocomplete: 'off', autocapitalize: 'characters', spellcheck: 'false', inputmode: 'text', 'aria-label': 'Mã ghép máy', maxlength: '24' });
@@ -151,7 +154,8 @@ class App {
           return b ? Math.round(b.level * 100) : null;
         } catch { return null; }
       },
-      onRevoked: () => { this.showEnroll('Thiết bị đã bị thu hồi. Dữ liệu trên máy đã được xoá.'); },
+      onRevoked: () => { this.showEnroll('Thiết bị đã bị thu hồi. Các lượt quét đã gửi lên máy chủ; dữ liệu trên máy đã được xoá.'); },
+      onRevokedPending: (n) => { this.showRevokedPending(n); },
       onChange: (e) => {
         if (e === 'gate' || e === 'keys') void this.loadConfig().then(() => this.paint());
         this.paint();
@@ -182,6 +186,32 @@ class App {
     await this.startCamera();
     torch.hidden = !this.camera.torchSupported;
     this.paint();
+  }
+
+  /**
+   * Revoked / expired with scans the server has not got yet: a blocking screen, nothing wiped. The hand-over is
+   * retried every 10 s and by the button; when it gets through the device is wiped (onRevoked → enroll screen).
+   * A reload comes back here too (the first call answers DEVICE_REVOKED again).
+   */
+  private showRevokedPending(n: number): void {
+    const text = `Thiết bị đã bị thu hồi — còn ${n} lượt quét chưa gửi.`;
+    const existing = document.getElementById('revoked-pending');
+    if (existing && document.body.dataset.screen === 'revoked') {
+      existing.textContent = text;
+      return;
+    }
+    const syncer = this.syncer;
+    this.stopShift();
+    if (!syncer) return;
+    document.body.dataset.screen = 'revoked';
+    const btn = h('button', { class: 'primary', type: 'button', onclick: () => { void syncer.revoke(); } }, 'Gửi lại ngay');
+    this.root.replaceChildren(h('main', { id: 'revoked' },
+      h('h1', {}, 'Thiết bị đã bị thu hồi'),
+      h('p', { id: 'revoked-pending', role: 'alert' }, text),
+      h('p', {}, 'Không quét thêm được. Giữ máy mở và có mạng: các lượt quét còn lại sẽ tự gửi lên máy chủ, sau đó dữ liệu trên máy mới được xoá. Không xoá dữ liệu trình duyệt, không gỡ ứng dụng.'),
+      btn));
+    if (this.revokedRetry) clearInterval(this.revokedRetry);
+    this.revokedRetry = setInterval(() => { void syncer.revoke(); }, 10_000);
   }
 
   private stopShift(): void {

@@ -2,7 +2,7 @@
 // assets only; the api (JSON lives in localStorage, never in the SW cache), other origins and writes go to the
 // network untouched. The cache name carries the build's version, so a deploy installs a new one.
 import { describe, expect, it } from 'vitest';
-import { CACHE_PREFIX, cacheName, staleCaches, swRoute, useCachedShell } from '../src/sw-policy.js';
+import { CACHE_PREFIX, cacheName, shellAnswer, staleCaches, swRoute, useCachedShell } from '../src/sw-policy.js';
 
 const O = 'http://localhost:8080';
 const r = (path: string, o: { method?: string; mode?: RequestMode; origin?: string } = {}) =>
@@ -35,5 +35,25 @@ describe('tickets service worker policy', () => {
   it('one cache per version; older ones are stale, foreign caches are left alone', () => {
     expect(cacheName('abc123')).toBe(`${CACHE_PREFIX}abc123`);
     expect(staleCaches([cacheName('old'), cacheName('abc123'), 'other-app'], 'abc123')).toEqual([cacheName('old')]);
+  });
+});
+
+describe('shellAnswer (network-first with a timeout)', () => {
+  const page = (body: string, status = 200) => new Response(body, { status });
+  const never = () => new Promise<Response>(() => undefined);
+  it('the network answer when it comes in time', async () => {
+    const r = await shellAnswer(async () => page('net'), async () => page('cache'), 50);
+    expect(await r.text()).toBe('net');
+  });
+  it('the cached shell after the timeout (lie-fi), on no network, and on a 5xx', async () => {
+    expect(await (await shellAnswer(never, async () => page('cache'), 20)).text()).toBe('cache');
+    expect(await (await shellAnswer(async () => { throw new TypeError('offline'); }, async () => page('cache'), 50)).text()).toBe('cache');
+    expect(await (await shellAnswer(async () => page('err', 502), async () => page('cache'), 50)).text()).toBe('cache');
+  });
+  it('no cached shell: waits for the slow network, else the 5xx, else fails', async () => {
+    const slow = () => new Promise<Response>((res) => setTimeout(() => res(page('slow')), 40));
+    expect(await (await shellAnswer(slow, async () => undefined, 10)).text()).toBe('slow');
+    expect((await shellAnswer(async () => page('err', 503), async () => undefined, 50)).status).toBe(503);
+    await expect(shellAnswer(async () => { throw new TypeError('offline'); }, async () => undefined, 50)).rejects.toThrow(TypeError);
   });
 });
