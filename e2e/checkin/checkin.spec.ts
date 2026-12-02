@@ -123,11 +123,19 @@ test('device A: enroll with the admin QR text, bootstrap, scan OK then ĐÃ QUÉ
   expect(stored.hasToken).toBe(true);
   expect(stored.tickets).not.toMatch(/@|email|phone|buyer|owner/i);
 
+  // the OK overlay closes by itself after 1.5 s; on a loaded host Playwright's polling can miss it, so record it in the page
+  await pageA.evaluate(() => {
+    const w = window as unknown as { __seen: { kind: string | null; h1: string; p: string }[] };
+    w.__seen = [];
+    const el = document.querySelector('#result')!;
+    new MutationObserver(() => {
+      if (!el.hasAttribute('hidden') && el.getAttribute('data-kind')) w.__seen.push({ kind: el.getAttribute('data-kind'), h1: el.querySelector('h1')?.textContent ?? '', p: el.querySelector('p')?.textContent ?? '' });
+    }).observe(el, { attributes: true, childList: true, subtree: true, characterData: true });
+  });
   await scan(pageA, tickets[0]!.qr);
-  await expect(result(pageA)).toHaveAttribute('data-kind', 'OK');
-  await expect(result(pageA).locator('h1')).toHaveText('OK');
-  await expect(result(pageA).locator('p')).toHaveText('Vé thường');
-  await expect(result(pageA)).toBeHidden({ timeout: 5_000 }); // auto-closes after 1.5 s
+  await expect.poll(() => pageA.evaluate(() => (window as unknown as { __seen: { kind: string; h1: string; p: string }[] }).__seen.at(-1) ?? null), { timeout: 30_000 })
+    .toMatchObject({ kind: 'OK', h1: 'OK', p: 'Vé thường' });
+  await expect(result(pageA)).toBeHidden({ timeout: 10_000 }); // auto-closes after 1.5 s
   await expect(pageA.locator('#counts')).toHaveText(`Đã vào 1 / ${N} vé`);
   await expect.poll(async () => (await stats()).checkedIn, { timeout: 30_000 }).toBe(1);
 

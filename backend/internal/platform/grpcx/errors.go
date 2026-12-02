@@ -55,10 +55,11 @@ var Reasons = map[string]Reason{
 	"UNSUPPORTED_MEDIA_TYPE": {codes.InvalidArgument, http.StatusUnsupportedMediaType, 0, "Content-Type must be application/json."},
 
 	// NOT_FOUND
-	"NOT_FOUND":       {codes.NotFound, http.StatusNotFound, 0, "Not found."},
-	"EVENT_NOT_FOUND": {codes.NotFound, http.StatusNotFound, 0, "Event not found."},
-	"SHOW_NOT_FOUND":  {codes.NotFound, http.StatusNotFound, 0, "Show not found."},
-	"ORDER_NOT_FOUND": {codes.NotFound, http.StatusNotFound, 0, "Order not found."},
+	"NOT_FOUND":        {codes.NotFound, http.StatusNotFound, 0, "Not found."},
+	"EVENT_NOT_FOUND":  {codes.NotFound, http.StatusNotFound, 0, "Event not found."},
+	"SHOW_NOT_FOUND":   {codes.NotFound, http.StatusNotFound, 0, "Show not found."},
+	"ORDER_NOT_FOUND":  {codes.NotFound, http.StatusNotFound, 0, "Order not found."},
+	"TICKET_NOT_FOUND": {codes.NotFound, http.StatusNotFound, 0, "Ticket not found."},
 
 	// ALREADY_EXISTS
 	"SLUG_TAKEN":          {codes.AlreadyExists, http.StatusConflict, 0, "This slug is already taken."},
@@ -83,7 +84,9 @@ var Reasons = map[string]Reason{
 	"IDEMPOTENCY_IN_PROGRESS": {codes.Aborted, http.StatusConflict, time.Second, "A request with this Idempotency-Key is in progress."},
 
 	// UNAUTHENTICATED
-	"UNAUTHENTICATED": {codes.Unauthenticated, http.StatusUnauthorized, 0, "Authentication required."},
+	"UNAUTHENTICATED":          {codes.Unauthenticated, http.StatusUnauthorized, 0, "Authentication required."},
+	"DEVICE_SIGNATURE_INVALID": {codes.Unauthenticated, http.StatusUnauthorized, 0, "The device signature is invalid."},
+	"DEVICE_REVOKED":           {codes.Unauthenticated, http.StatusUnauthorized, 0, "This device is revoked or expired."},
 
 	// PERMISSION_DENIED
 	"ACCOUNT_BLOCKED":    {codes.PermissionDenied, http.StatusForbidden, 0, "This account is blocked."},

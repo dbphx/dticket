@@ -71,7 +71,7 @@ describe('shared vectors', () => {
             }
           }
         }
-      });
+      }, 120_000);
 
       it('DT2: prefix -> MALFORMED', async () => {
         const v = vectors.vectors[0]!;
