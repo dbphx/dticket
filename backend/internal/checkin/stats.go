@@ -201,7 +201,7 @@ func (m *Module) anomalies(ctx context.Context, show uuid.UUID, kind string) ([]
 	    t.checked_in_at, fg.name
 	  FROM checkin_scan s
 	  CROSS JOIN LATERAL (SELECT CASE WHEN s.conflict THEN 'DUPLICATE' ELSE s.server_result END AS kind) k
-	  LEFT JOIN ticket t ON t.id = s.ticket_id
+	  LEFT JOIN ticket t ON t.id = s.ticket_id AND t.show_id = s.show_id
 	  LEFT JOIN checkin_gate g ON g.id = s.gate_id
 	  LEFT JOIN checkin_device d ON d.id = s.device_id
 	  LEFT JOIN checkin_scan fs ON fs.id = t.first_scan_id

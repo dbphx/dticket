@@ -55,10 +55,17 @@ func (m *Module) streamCSV(w http.ResponseWriter, r *http.Request, name string, 
 	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte("\uFEFF"))
+	// a gone client (closed connection, cancelled request) ends the export: no more rows are read for nobody
+	if _, err := w.Write([]byte("\uFEFF")); err != nil {
+		return nil
+	}
 	cw := csv.NewWriter(w)
 	_ = cw.Write(header)
 	for rows.Next() {
+		if r.Context().Err() != nil || cw.Error() != nil {
+			m.log.Info("checkin: csv export stopped, client gone", "file", name)
+			return nil
+		}
 		rec, err := scan(rows)
 		if err != nil {
 			m.log.Error("checkin: csv export cut short", "file", name, "err", err.Error())
@@ -66,7 +73,7 @@ func (m *Module) streamCSV(w http.ResponseWriter, r *http.Request, name string, 
 		}
 		_ = cw.Write(rec)
 	}
-	if err := rows.Err(); err != nil {
+	if err := rows.Err(); err != nil && r.Context().Err() == nil {
 		m.log.Error("checkin: csv export cut short", "file", name, "err", err.Error())
 	}
 	cw.Flush()
@@ -101,7 +108,7 @@ func (m *Module) scansCSV(w http.ResponseWriter, r *http.Request, show uuid.UUID
 	    t.ticket_type_name, t.zone_code, t.seat_label, s.method, s.direction, s.device_result, s.server_result, s.conflict,
 	    s.was_offline, s.clock_offset_ms
 	  FROM checkin_scan s LEFT JOIN checkin_gate g ON g.id = s.gate_id LEFT JOIN checkin_device d ON d.id = s.device_id
-	       LEFT JOIN ticket t ON t.id = s.ticket_id
+	       LEFT JOIN ticket t ON t.id = s.ticket_id AND t.show_id = s.show_id
 	  WHERE s.show_id = $1 ORDER BY s.scanned_at, s.id`, show)
 	return m.streamCSV(w, r, "scans-"+show.String()+".csv", scansHeader, rows, err, func(rows pgx.Rows) ([]string, error) {
 		var (

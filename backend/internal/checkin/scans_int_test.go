@@ -4,9 +4,12 @@ package checkin_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"net/http/httptest"
 	"sort"
 	"strconv"
 	"strings"
@@ -651,4 +654,63 @@ func TestStatsAndScansCSV(t *testing.T) {
 
 	r = e.do(t, http.MethodGet, "/v1/admin/shows/"+show+"/checkin/stats", nil, nil)
 	require.Equal(t, http.StatusUnauthorized, r.code)
+}
+
+// A WRONG_SHOW scan keeps its row in the show's anomalies and scans.csv, but never shows the other show's
+// ticket (code, type, zone, seat) to this show's staff.
+func TestWrongShowScanHidesOtherShowsTicket(t *testing.T) {
+	e := start(t)
+	showA, showB := uuid.NewString(), uuid.NewString()
+	o := e.buyItems(t, showA, time.Now().Add(time.Hour), item("Vé bí mật", "SECRET", "S-9", 1))
+	tk := e.ticketsOf(t, o)[0]
+	d, _ := e.gateDevice(t, showB, "Cổng B", "B-01")
+	s := scan(tk, time.Now())
+	res := results(t, e.upload(t, d, s))
+	require.Equal(t, "WRONG_SHOW", res[s["id"].(string)]["serverResult"])
+
+	r := e.staffDo(t, http.MethodGet, "/v1/admin/shows/"+showB+"/checkin/anomalies", nil)
+	require.Equal(t, http.StatusOK, r.code, r.raw)
+	list := r.body["anomalies"].([]any)
+	require.Len(t, list, 1, r.raw)
+	require.NotContains(t, r.raw, "Vé bí mật")
+	require.NotContains(t, r.raw, "S-9")
+
+	raw := e.rawGet(t, "/v1/admin/shows/"+showB+"/checkin/scans.csv")
+	rows := readCSV(t, raw)
+	require.Len(t, rows, 2)
+	require.Equal(t, "WRONG_SHOW", rows[1][13])
+	require.NotContains(t, raw.raw, "Vé bí mật")
+	require.NotContains(t, raw.raw, "S-9")
+	require.Empty(t, rows[1][6]) // ticket_code
+}
+
+// brokenWriter is a client that went away: every Write fails.
+type brokenWriter struct {
+	hdr    http.Header
+	writes int
+}
+
+func (b *brokenWriter) Header() http.Header       { return b.hdr }
+func (b *brokenWriter) WriteHeader(int)           {}
+func (b *brokenWriter) Write([]byte) (int, error) { b.writes++; return 0, errors.New("broken pipe") }
+
+func TestCSVStopsWhenClientIsGone(t *testing.T) {
+	e := start(t)
+	show := uuid.NewString()
+	e.buyItems(t, show, time.Now().Add(time.Hour), item("Vé thường", "GA", "", 1), item("Vé thường", "GA", "", 1))
+	for _, path := range []string{"/attendees.csv", "/checkin/scans.csv"} {
+		w := &brokenWriter{hdr: http.Header{}}
+		req := httptest.NewRequest(http.MethodGet, "/v1/admin/shows/"+show+path, nil)
+		req.Header.Set("X-Dev-Staff", e.staff)
+		e.h.ServeHTTP(w, req)
+		require.Equal(t, 1, w.writes, path) // the BOM failed: nothing else was attempted
+	}
+	// a cancelled request stops the loop between rows
+	ctx, cancel := context.WithCancel(bg)
+	cancel()
+	req := httptest.NewRequest(http.MethodGet, "/v1/admin/shows/"+show+"/attendees.csv", nil).WithContext(ctx)
+	req.Header.Set("X-Dev-Staff", e.staff)
+	rec := httptest.NewRecorder()
+	e.h.ServeHTTP(rec, req)
+	require.NotContains(t, rec.Body.String(), "Vé thường")
 }
