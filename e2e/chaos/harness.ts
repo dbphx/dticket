@@ -690,12 +690,18 @@ export class Chaos {
     this.result('inv1-redis', disagree.length === 0, `${present.length} checked; ${disagree.length} disagree${disagree.length ? `: ${disagree.slice(0, 8).join('; ')}` : ''}`);
     expect.soft(disagree, 'inv1: Redis e:{cid}.seq equals PG after recovery').toEqual([]);
 
-    // inv 2: no duplicate seq, no duplicate admission per customer
+    // inv 2: no duplicate seq; no two live admissions of a customer at once. An admission is live from redeemed_at
+    // until it expires or is revoked (GO-API-106: a paid order revokes it, and the buyer may queue again for a
+    // second admission, so several admissions per customer are fine as long as their live spans do not overlap).
     const dupSeq = await psql(`SELECT seq, count(*) FROM waiting_room_ticket WHERE session_id = '${sid}' AND seq IS NOT NULL GROUP BY seq HAVING count(*) > 1 LIMIT 20`);
-    const dupAdm = await psql(`SELECT customer_id, count(*) FROM waiting_room_admission WHERE session_id = '${sid}' GROUP BY customer_id HAVING count(*) > 1 LIMIT 20`);
+    const dupAdm = await psql(`SELECT a.customer_id, a.jti, b.jti FROM waiting_room_admission a
+      JOIN waiting_room_admission b ON b.session_id = a.session_id AND b.customer_id = a.customer_id
+       AND (b.redeemed_at, b.jti) > (a.redeemed_at, a.jti)
+       AND b.redeemed_at < LEAST(a.expires_at, a.revoked_at)
+      WHERE a.session_id = '${sid}' LIMIT 20`);
     this.result('inv2', dupSeq.length === 0 && dupAdm.length === 0, `dup seqs ${JSON.stringify(dupSeq)}; dup admissions ${JSON.stringify(dupAdm)}`);
     expect.soft(dupSeq, 'inv2: no seq handed out twice').toEqual([]);
-    expect.soft(dupAdm, 'inv2: no customer admitted twice').toEqual([]);
+    expect.soft(dupAdm, 'inv2: no two live admissions of a customer at once').toEqual([]);
 
     // inv 3: no HTTP 500; 502/504 only where the case allows them
     const e500 = this.log.http500();

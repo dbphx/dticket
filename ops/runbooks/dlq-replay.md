@@ -41,7 +41,9 @@ go run ./backend/cmd/kafkatopics dlq-replay -group <group> [-offset N] [-brokers
 
 - `ticketing`: `SELECT count(*) FROM ticketing.ticket WHERE order_id = '<id>'` khớp số item; `ticketing.job` không còn `tickets.issue` của đơn đó tồn đọng.
 - `notification`: `notification.email_message` có dòng của đơn; `notification.job` không còn `email.send` tồn.
-- `waitingroom.orders`: `waitingroom.carried_order` đúng trạng thái; admission có `released_at`.
+- `waitingroom.orders`: `waitingroom.carried_order` đúng trạng thái; admission có `released_at` (và `revoked_at` khi `order.paid` có `admissionJti`, GO-API-106).
+
+**`waitingroom.orders` và Redis mất dữ liệu (GO-API-106):** `order.paid` kết thúc admission theo thứ tự Redis trước (`rv:{jti}`, ra khỏi `active`, entry `USED_UP`), PG sau (`released_at` + `revoked_at`). Bản ghi vào DLQ giữa hai bước thì Redis đã kết thúc mà PG còn sống. Nếu Redis bị flush / failover mất dữ liệu trước khi phát lại, recovery dựng từ PG: entry `ADMITTED`, jti vào lại `active`, không `rv:{jti}`: khách mua tiếp được bằng token cũ và giữ một suất tới khi admission hết hạn. Phát lại DLQ `waitingroom.orders` **sau** recovery để kết thúc lại (idempotent). Kiểm: `SELECT jti, released_at, revoked_at FROM waitingroom.waiting_room_admission WHERE jti = '<admissionJti>'` có cả hai mốc.
 - Không có bản ghi mới vào DLQ (`dticket_kafka_dlq_total` đứng yên).
 
 Ghi chú khi deploy cuốn chiếu notification (GO-API-83): api cũ ghi `public.email_message` thất bại nên bản ghi có thể vào DLQ `notification`; phát lại bằng `dlq-replay -group notification` sau khi deploy xong.
