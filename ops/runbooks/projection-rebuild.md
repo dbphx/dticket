@@ -13,6 +13,7 @@ Cảnh báo: `dticket_kafka_consumer_blocked{group} == 1` (P1), `dticket_project
 | `waitingroom.carried_order` | `waitingroom.orders` (DLQ) | `dticket.commerce.order.v1` (7 ngày) | đếm `maxActive` thiếu người đang checkout | `WR_ORDER_EVENTS=outbox` + `backend/migrations/ops/grant-commerce-outbox-to-wr.sql` |
 | `waitingroom.event_availability` | `waitingroom.availability` (DLQ) | `dticket.commerce.availability.v1` (compact) + event-state | nhãn AVAILABLE / LOW / SOLD_OUT | `WR_AVAILABILITY_SOURCE=tables` (queue) + cùng grant |
 | `catalog.availability_proj` | `catalog.availability` (DLQ) | `dticket.commerce.availability.v1` | số vé còn lại trên trang sự kiện | không có cho `svc_catalog` (xem [operations.md](../../docs/system/operations.md#khoảng-trống-đã-biết)) |
+| `ticketing.show_schedule` | `ticketing.show-schedule` (chặn) | `dticket.catalog.event-state.v1` | "Vé của tôi" hiện giờ cũ của suất bị dời (và xếp sai tab Sắp tới / Đã qua); thiết bị enroll sau khi dời nhận hạn theo giờ cũ (tối thiểu 24 h) | giờ trong snapshot đơn (tự động) |
 | `ticketing.order_snapshot`, `ticketing.order_state` | `ticketing` (DLQ) | `dticket.commerce.order.v1` | vé | [dlq-replay.md](dlq-replay.md) |
 
 Mọi bản áp đều có version guard (`version`, `(epoch, version)`, `as_of`, hoặc `dt-seq` cùng nguồn), nên áp lại một bản cũ hoặc trùng là no-op.
@@ -47,7 +48,7 @@ Nguyên tắc: **đừng xoá** `commerce.sale_event` / `sale_show`. Các cột 
 Với các projection khác, khi dữ liệu thiếu hoặc hỏng:
 
 - **`commerce.customer_proj`:** `cmd/identity -backfill-customer-state [-batch N]` ghi một `identity.customer.state` cho mỗi khách (không tăng version): dòng thiếu được thêm, dòng đúng không đổi. Kiểm: `SELECT count(*) FROM commerce.customer_proj` gần bằng `SELECT count(*) FROM identity.customer`, lag group về 0.
-- **Đọc lại từ đầu topic compact** (`commerce.wr-projection`, `waitingroom.event-state`, `waitingroom.availability`, `catalog.availability`, `commerce.customer-projection`): dừng mọi thành viên group, rồi
+- **Đọc lại từ đầu topic compact** (`commerce.wr-projection`, `waitingroom.event-state`, `waitingroom.availability`, `catalog.availability`, `commerce.customer-projection`, `ticketing.show-schedule`): dừng mọi thành viên group, rồi
   ```
   kafka-consumer-groups.sh --bootstrap-server <broker> --group <group> --all-topics --reset-offsets --to-earliest --execute
   ```

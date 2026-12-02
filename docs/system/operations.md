@@ -220,6 +220,11 @@ Thứ tự bắt buộc, rút từ các task (compose làm sẵn bằng one-shot
 5. Lần chạy đầu của group `waitingroom.orders` chỉ đọc 30 phút gần nhất (`WR_ORDER_EVENTS_LOOKBACK`), không đọc lại 7 ngày.
 6. **Deploy cuốn chiếu:** bản cũ và mới không được cùng chạy qua một ranh giới schema. Đã biết: api cũ (Task 9) có thể biến job huỷ được xếp lại thành no-op; api cũ ghi loại vé thì `hideAbsent` của bản mới ẩn nó; api cũ ghi `public.email_message` thì bản ghi vào DLQ `notification`. Luôn dừng bản cũ trước.
 7. Xoay khoá ký identity: công bố khoá mới trong JWKS trước khi ký (cooldown refetch 30 s của bên verify).
+8. **ticketing 00007 / group `ticketing.show-schedule`** (fix wave sau GO-API-104): migration chỉ tạo bảng mới. Lần chạy đầu của group đọc `dticket.catalog.event-state.v1` từ đầu (compact) nên mọi suất có dòng sau vài giây; trước đó "Vé của tôi" và hạn thiết bị dùng giờ trong snapshot đơn như cũ. Kiểm: `SELECT count(*) FROM ticketing.show_schedule` ≈ số suất của catalog, lag group về 0.
+
+### Cửa sổ deploy ticketing 00004
+
+`migrations/ticketing/00004_ticket_model.sql` thêm cột có `DEFAULT nextval(...)` (viết lại cả bảng `ticketing.ticket`) và chạy `UPDATE issued_at` trên mọi dòng, **dưới ACCESS EXCLUSIVE** trong một transaction (`lock_timeout` 2 s chỉ áp cho lúc chờ khoá, không cho lúc chạy). Trong lúc đó mọi đọc / ghi `ticket` chờ: phát vé, hoàn tiền (void), "Vé của tôi". Ở quy mô hiện tại (vài chục nghìn vé) là vài giây. Với bảng hàng triệu dòng: chạy trong cửa sổ bảo trì ngoài giờ bán và **không trùng ngày diễn**, đo thời gian trên bản sao dữ liệu trước; nếu quá dài thì tách thành ADD COLUMN không default + backfill theo lô + SET DEFAULT.
 
 ## Job và tác vụ định kỳ
 
@@ -294,7 +299,7 @@ Lag của consumer group không có metric phía ứng dụng: lấy từ export
 | `dticket_projection_drift > 0` trong 5 phút | P1 | projection-rebuild |
 | `increase(dticket_projection_drift_check_failures_total[10m]) > 0` | P1 | projection-rebuild |
 | `dticket_projection_sale_state_drift > 0` (và log `sale state differs between commerce and catalog`, kể cả khi đã hội tụ) | P1 | projection-rebuild |
-| lag group (broker) > 0 quá 30 s cho `commerce.wr-projection`, `commerce.catalog-projection`, `waitingroom.event-state` | P1 | projection-rebuild |
+| lag group (broker) > 0 quá 30 s cho `commerce.wr-projection`, `commerce.catalog-projection`, `waitingroom.event-state`, `ticketing.show-schedule` | P1 | projection-rebuild |
 | `sum(rate(dticket_customer_proj_fallback_total[5m]))` vượt 0,1 % số đơn (k6 mục tiêu < 0,1 % số hold) | P3 | lag `commerce.customer-projection`, relay `identity` |
 | `increase(dticket_customer_proj_fallback_errors_total[5m]) > 0` | P2 | identity / gRPC |
 | `increase(dticket_guard_gate_from_cfg_total[5m]) > 0` | P3 | projection `wr_queue` chậm: relay `waitingroom`, `commerce.wr-projection` |
@@ -338,7 +343,9 @@ Những điểm người vận hành phải biết (từ các minor để lại 
 - **Cổng và route:** ticketing public `:4024`, nội bộ `:9124`; gateway `^~ /v1/me/tickets`, `^~ /v1/checkin/`, `/checkin/` (PWA); backoffice `~ ^/v1/admin/(shows/[^/]+/(checkin|attendees)|checkin/)`. Giới hạn `/v1/checkin/enroll` chỉ ở nginx (10 r/phút/IP): sau LB phải đặt `real_ip` đúng, và nhiều máy sau một NAT của sân (cùng IP) có thể bị 429, thử lại sau 60 s.
 - **Cờ:** `STAFF_AUTH_MODE` (`mock` chỉ dev/test), `WEB_BASE_URL` (notification; mail vé), không có cờ riêng cho soát vé. Rollback `TICKETING_MODE=inprocess` vẫn nạp khoá ký (cùng chính sách) nhưng **không** phục vụ HTTP soát vé.
 - **Build web prod:** image web phải build **không** có `VITE_CHECKIN_TEST_HOOK` (và không dùng `pnpm pages:build`, vốn bật cờ cho image compose); `apps/checkin` build bằng `pnpm --filter @dticket/checkin build`.
-- **Thu hồi / mất máy:** admin → tab "Soát vé" → Thu hồi. Máy sẽ nhận `DEVICE_REVOKED` ở lần gọi kế (cần online) và xoá dữ liệu; máy mất offline vẫn quét được tới khi có mạng hoặc hết `expires_at` (show + 18 h). Dữ liệu trên máy không có PII nhưng có danh sách mã vé + chữ ký công khai; xoá dữ liệu sau hạn + 24 h chưa làm.
+- **Thu hồi / mất máy:** admin → tab "Soát vé" → Thu hồi. Máy nhận `DEVICE_REVOKED` ở lần gọi kế (cần online), gửi hết scan chưa gửi (server giữ ở `checkin_scan_rejected`, reason `DEVICE_REVOKED`, xét tay) rồi mới xoá dữ liệu; chưa gửi được thì giữ nguyên và hiện màn chặn "còn N lượt quét chưa gửi". Máy mất offline vẫn quét được tới khi có mạng hoặc hết `expires_at` (= max(giờ bắt đầu theo `show_schedule` + 18 h, lúc enroll + 24 h)). Dữ liệu trên máy không có PII nhưng có danh sách mã vé + chữ ký công khai; xoá dữ liệu sau hạn + 24 h chưa làm.
+- **`attendees.csv`:** cột `buyer_email` trống với đơn có lần đổi trạng thái cuối quá 30 ngày (`tickets.retention` xoá e-mail khỏi snapshot; snapshot vẫn giữ cho phần hiển thị). Vé thường bán trước ngày diễn > 30 ngày nên vào ngày diễn phần lớn cột này trống: cần e-mail thì tra đơn ở admin đơn hàng (commerce). Đổi chính sách giữ e-mail (vd. tới hết suất + N ngày) là việc riêng.
+- **Suất bị dời giờ:** "Vé của tôi" và hạn thiết bị theo `ticketing.show_schedule` (group `ticketing.show-schedule`). Group bị chặn hoặc lag thì cả hai dùng giờ trong snapshot đơn (giờ lúc mua): xem projection-rebuild. Thiết bị enroll trước khi dời giữ hạn cũ.
 - **Dữ liệu cũ:** vé phát trước GO-API-98 mà snapshot đã bị xoá (> 30 ngày) không có ghế / chủ / hạng trong snapshot: backfill từ commerce trước go-live, không thì "Vé của tôi" hiện thiếu và QR không mang ghế.
 
 ## Điều kiện go-live

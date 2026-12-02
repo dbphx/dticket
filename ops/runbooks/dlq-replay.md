@@ -12,7 +12,7 @@ Cảnh báo: `increase(dticket_kafka_dlq_total{group=…}[5m]) > 0` (P2; với `
 | `waitingroom.availability` | `dticket.commerce.availability.v1`, `dticket.catalog.event-state.v1` | nhãn còn vé của `status.events` cũ | `dticket.dlq.waitingroom.availability.v1` |
 | `catalog.availability` | `dticket.commerce.availability.v1` | số vé còn lại trên trang sự kiện cũ | `dticket.dlq.catalog.availability.v1` |
 
-Các group **chặn** (`commerce.catalog-projection`, `commerce.customer-projection`, `commerce.wr-projection`, `waitingroom.event-state`) không có DLQ: xem [projection-rebuild.md](projection-rebuild.md).
+Các group **chặn** (`commerce.catalog-projection`, `commerce.customer-projection`, `commerce.wr-projection`, `waitingroom.event-state`, `ticketing.show-schedule`) không có DLQ: xem [projection-rebuild.md](projection-rebuild.md).
 
 Một bản ghi vào DLQ sau 5 lần thử trên cùng partition (chờ 100 ms, 500 ms, 2 s, 5 s, ±20 %), hoặc ngay khi lỗi là `kafkax.ErrPermanent` (payload không giải mã được, schema lạ). Bản ghi DLQ giữ key, value, header gốc, thêm `dt-dlq-topic`, `dt-dlq-partition`, `dt-dlq-offset`, `dt-dlq-error` (chuỗi kiểu lỗi + thông điệp đã lọc, không có PII). DLQ giữ 30 ngày.
 

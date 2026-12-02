@@ -43,7 +43,7 @@ flowchart LR
 | catalog | `cmd/catalog` | `catalog`, `catalogadmin` (trừ e-mail, risk), `media`, `htmlsafe` | `catalog` / `svc_catalog` | `/v1/events*`, `/v1/admin/*` (trừ e-mail, risk-flags) | chỉ `grpc.health.v1` (`CatalogQueryService` có proto, chưa phục vụ: chưa ai gọi) | event-state, catalog.event | `catalog.availability` |
 | commerce | `cmd/commerce` (`cmd/api` là alias, log WARN, bỏ ở Task 17) | `commerce/app`, `orders`, `orders/saleproj`, `inventory`, `inventory/admin`, `inventory/availability`, `payments`, `guard`, `risk`, `idempotency`, `ratelimit`, `commerce/commercehttp`, `wr/apihealth` (bên ghi) | `commerce` / `svc_commerce` | `/v1/me/orders*`, `/v1/payments/*`, `~ ^/v1/shows/[^/]+/seats$`, `/v1/admin/risk-flags*` (:8081) | `SaleStateService`, `SaleControlService`, `InventoryAdminService`, `ReportService`, `OrderQueryService` | commerce.order, commerce.payment, commerce.availability | `commerce.catalog-projection`, `commerce.customer-projection`, `commerce.wr-projection` |
 | waiting-room | `cmd/queue` (`WR_ROLE=http` \| `controller`) | `wr/*` | `waitingroom` / `svc_waitingroom` | `/wr/v1/*`, `/admin/v1/waiting-room/*` (:8081), `/internal/*` | – | session-state, revocation (relay ở controller) | `waitingroom.orders`, `waitingroom.availability`, `waitingroom.event-state` (controller) |
-| ticketing | `cmd/ticketing` | `tickets` | `ticketing` / `svc_ticketing` | `^~ /v1/me/tickets` (Vé của tôi) | – (9024 dành sẵn) | ticketing.ticket | `ticketing` |
+| ticketing | `cmd/ticketing` | `tickets` | `ticketing` / `svc_ticketing` | `^~ /v1/me/tickets` (Vé của tôi) | – (9024 dành sẵn) | ticketing.ticket | `ticketing`, `ticketing.show-schedule` |
 | notification | `cmd/notification` | `notification`, `notification/admin`, `mail` | `notification` / `svc_notification` | `/v1/admin/emails*` (:8081; commerce là backup) | – (9025 dành sẵn) | notification.email (khai báo, chưa ghi) | `notification` |
 
 Mọi dịch vụ đọc JWT người mua bằng JWKS của identity (`platform/jwks`: cache 5 phút, kid lạ refetch tối đa 1 lần/30 s, identity chết vẫn dùng khoá đã cache thêm 1 giờ); không gọi identity theo từng request.
@@ -102,13 +102,14 @@ Tạo bởi `cmd/kafkatopics ensure` (idempotent; compose one-shot `kafka-init`,
 | `dticket.waitingroom.revocation.v1` | queueId | `waitingroom.admission.revoked`, `waitingroom.customer.revoked` | 3 / 6 | 7 ngày | waiting-room |
 | `dticket.dlq.<group>.v1` | key gốc | bản ghi gốc + `dt-dlq-topic/partition/offset/error` | 1 / 3 | 30 ngày | consumer (group có DLQ) |
 
-Không gửi: `inventory.hold.*`, `inventory.sold.*`, `catalog.show.rescheduled` (route rỗng: đánh dấu `published_at`, `topic = NULL`). Dev RF 1; prod RF 3, `min.insync.replicas=2`.
+Không gửi: `inventory.hold.*`, `inventory.sold.*`, `catalog.show.rescheduled` (route rỗng: đánh dấu `published_at`, `topic = NULL`; giờ mới của suất đi bằng `catalog.event.state`, ticketing đọc nó qua group `ticketing.show-schedule`). Dev RF 1; prod RF 3, `min.insync.replicas=2`.
 
 ### Consumer group
 
 | Group | Dịch vụ | Topic | Hiệu ứng (một tx PG, rồi commit offset) | Lỗi lặp lại |
 |---|---|---|---|---|
 | `ticketing` | ticketing | commerce.order | `order.paid` → `ticketing.order_snapshot` + `inbox` + job `tickets.issue`; hoàn / huỷ → `ticketing.order_state` | DLQ sau 5 lần, `alert=P1` |
+| `ticketing.show-schedule` | ticketing (cả `TICKETING_MODE=inprocess`) | catalog.event-state | upsert `ticketing.show_schedule` (giờ bắt đầu của suất) khi `version` mới hơn | **chặn**, `alert=P1` (cũ thì "Vé của tôi" / hạn thiết bị dùng giờ trong snapshot đơn) |
 | `notification` | notification | ticketing.ticket | `tickets.issued` → `email_message` (`ON CONFLICT (order_id) DO NOTHING`) + job `email.send` | DLQ sau 5 lần, `alert=P1` |
 | `commerce.catalog-projection` | commerce | catalog.event-state | `ApplyEventState` (version guard; chỉ cột mô tả) | **chặn**, `alert=P1` |
 | `commerce.customer-projection` | commerce | identity.customer-state | upsert `customer_proj` khi `version` mới hơn | **chặn**, `alert=P1` |
