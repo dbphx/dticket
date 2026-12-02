@@ -3,6 +3,7 @@
 import './style.css';
 import { parse } from '@dticket/qr';
 import { ApiError, DeviceApi, NetworkError, enroll, generateDeviceKey, sha256Hex, b64urlDecode } from './api.js';
+import { SAVE_FAILED, commitScan } from './commit.js';
 import { Camera } from './camera.js';
 import { APP_VERSION } from './config.js';
 import { Debounce, decide, decideManual, normalizeCode, uuidv7, type Ctx, type Result } from './scan.js';
@@ -225,6 +226,8 @@ class App {
     const pending = q('pending');
     if (pending) {
       pending.textContent = st.pending > 0 ? `${st.pending} quét chờ gửi` : 'Đã gửi hết';
+      if (st.unsent > 0) this.setBanner(`Có lượt quét không gửi được (${st.unsent})`, 'unsent');
+      else if (document.getElementById('banner')?.dataset.kind === 'unsent') this.setBanner('');
       pending.dataset.count = String(st.pending);
     }
     const net = q('net');
@@ -296,28 +299,22 @@ class App {
     await this.finish(r, 'QR', text);
   }
 
-  /** Shows the result, applies a check-in to the local state at once, then writes the scan. */
+  /** Writes the scan first, then shows the result: a scan that could not be saved is never admitted (commit.ts). */
   private async finish(r: Result, method: 'QR' | 'MANUAL_CODE', rawText: string | null): Promise<void> {
     const now = this.clock.now();
-    let updated: TicketRec | null = null;
-    if (r.fetched && r.ticket) this.index.put(r.ticket);
-    if (r.kind === 'OK' && r.ticket) {
-      updated = { ...r.ticket, status: 'CHECKED_IN', checkedInAt: new Date(now).toISOString(), checkedInGateName: this.gate?.name ?? null, checkedInDeviceLabel: this.device!.label };
-      this.index.put(updated);
+    const c = await commitScan({
+      r, method, rawText, nowMs: now, scanId: this.newId(now), gate: this.gate, deviceLabel: this.device!.label,
+      offsetMs: this.clock.offsetMs, wasOffline: !(this.syncer?.state.online ?? false), store: this.store, index: this.index,
+    });
+    if (!c.ok) {
+      this.result.show(SAVE_FAILED);
+      beep(2);
+      return;
     }
     this.result.show(r);
     beep(r.kind === 'OK' ? 1 : 2);
     this.paint();
-    const scan: OutScan = {
-      id: this.newId(now), ticketId: r.ticketId, ticketVersion: r.ticketVersion,
-      rawHash: rawText === null ? null : await sha256Hex(new TextEncoder().encode(rawText)),
-      method, direction: 'IN', deviceResult: r.deviceResult, scannedAt: new Date(now).toISOString(),
-      clockOffsetMs: Math.round(this.clock.offsetMs), wasOffline: !(this.syncer?.state.online ?? false), operatorLabel: null, gateId: this.gate?.id ?? null,
-    };
-    const local: LocalScan = { id: scan.id, at: now, ticketId: r.ticketId, code: r.ticket?.code ?? null, result: r.deviceResult, method };
-    await this.store.recordScan(scan, local, updated ?? (r.fetched ? r.ticket : null));
     this.syncer?.kick();
-    this.paint();
   }
 
   // ------------------------------------------------------------------ manual code, history

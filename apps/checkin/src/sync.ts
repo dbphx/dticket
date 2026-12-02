@@ -61,6 +61,8 @@ export interface SyncState {
   conflicts: Conflict[];
   /** The last error that is not "no network" (a signature the server refused, …). */
   lastError: string | null;
+  /** Scans the server refused or could not take (rejected list + a batch stuck on an error): the banner "Có lượt quét không gửi được". */
+  unsent: number;
 }
 
 export type SyncEvent = 'state' | 'tickets' | 'gate' | 'keys';
@@ -94,7 +96,10 @@ const pick = (t: TicketRec): TicketRec => ({
 });
 
 export class Syncer {
-  readonly state: SyncState = { online: true, lastSyncAt: null, syncing: false, pending: 0, conflicts: [], lastError: null };
+  readonly state: SyncState = { online: true, lastSyncAt: null, syncing: false, pending: 0, conflicts: [], lastError: null, unsent: 0 };
+  private lastStatus: number | null = null;
+  private failures = 0;
+  private backoffUntil = 0;
   private busy: Promise<boolean> | null = null;
   private again = false;
   private timers: ReturnType<typeof setInterval>[] = [];
@@ -122,6 +127,7 @@ export class Syncer {
       const t1 = this.d.clock.rawNow();
       this.state.online = true;
       this.state.lastError = null;
+      this.lastStatus = null;
       return { json: r.json, t0, t1 };
     } catch (e) {
       if (e instanceof NetworkError) {
@@ -133,6 +139,7 @@ export class Syncer {
         return null;
       }
       this.state.lastError = e instanceof ApiError ? e.code : String(e);
+      this.lastStatus = e instanceof ApiError ? e.status : 0;
       this.state.online = true;
       return null;
     }
@@ -214,35 +221,87 @@ export class Syncer {
     return true;
   }
 
+  /** Reads one answer of /scans: clears what the server answered, files REJECTED, notes conflicts. */
+  private async applyResults(batch: OutScan[], results: ScanResultResponse[]): Promise<number> {
+    const byId = new Map(batch.map((s) => [s.id, s]));
+    const clear: string[] = [];
+    for (const res of results) {
+      const s = byId.get(res.id);
+      if (!s) continue;
+      clear.push(res.id);
+      if (res.serverResult === 'REJECTED') {
+        await this.reject(s, res.reason ?? 'REJECTED');
+      } else if (res.conflict && s.ticketId) {
+        this.state.conflicts.push({ ticketId: s.ticketId, scanId: s.id });
+      }
+    }
+    await this.d.store.removeOutbox(clear);
+    return clear.length;
+  }
+
+  private async reject(s: OutScan, reason: string): Promise<void> {
+    await this.d.store.addRejected({ id: s.id, at: this.d.clock.now(), reason, code: this.d.index.byId(s.ticketId ?? '')?.code ?? null, scan: s });
+  }
+
+  private async refreshUnsent(stuck: number): Promise<void> {
+    this.state.unsent = (await this.d.store.rejected()).length + stuck;
+  }
+
+  /** A batch the server answered with an error (not "no network"): 4xx → one scan at a time so a bad scan blocks no other; else back off. */
+  private async failedBatch(batch: OutScan[]): Promise<void> {
+    const st = this.lastStatus ?? 0;
+    const clientError = st >= 400 && st < 500 && st !== 401 && st !== 408 && st !== 429;
+    if (clientError) {
+      for (const s of batch) {
+        const one = batch.length === 1 ? null : await this.call('POST', '/v1/checkin/scans', { scans: [s] });
+        if (one) {
+          await this.applyResults([s], (one.json as { results?: ScanResultResponse[] }).results ?? []);
+        } else if (this.lastStatus !== null && this.lastStatus >= 400 && this.lastStatus < 500 && this.lastStatus !== 401 && this.lastStatus !== 408 && this.lastStatus !== 429) {
+          // this scan alone is refused: it will never go through, keep it for staff in the rejected list
+          await this.reject(s, this.state.lastError ?? `HTTP_${this.lastStatus}`);
+          await this.d.store.removeOutbox([s.id]);
+        } else {
+          break; // a network or server problem now: back off below
+        }
+      }
+      await this.refreshPending();
+      const left = (await this.d.store.outbox()).length;
+      if (left === 0) {
+        this.failures = 0;
+        await this.refreshUnsent(0);
+        return;
+      }
+    }
+    this.failures++;
+    this.backoffUntil = this.d.clock.rawNow() + Math.min(SYNC_EVERY_MS * 2 ** this.failures, 60_000);
+    await this.refreshUnsent((await this.d.store.outbox()).length);
+  }
+
   /** Uploads the whole outbox, ≤ 200 per call, oldest first; stops at the first failed call. */
   async upload(): Promise<void> {
+    if (this.d.clock.rawNow() < this.backoffUntil) return;
     for (;;) {
       const all = await this.d.store.outbox();
       this.state.pending = all.length;
       if (all.length === 0) return;
       const batch = all.slice(0, BATCH);
       const r = await this.call('POST', '/v1/checkin/scans', { scans: batch });
-      if (!r) return;
-      const results = ((r.json as { results?: ScanResultResponse[] }).results ?? []);
-      const byId = new Map(batch.map((s) => [s.id, s]));
-      const clear: string[] = [];
-      for (const res of results) {
-        const s = byId.get(res.id);
-        if (!s) continue;
-        clear.push(res.id);
-        if (res.serverResult === 'REJECTED') {
-          await this.d.store.addRejected({ id: s.id, at: this.d.clock.now(), reason: res.reason ?? 'REJECTED', code: this.d.index.byId(s.ticketId ?? '')?.code ?? null, scan: s });
-        } else if (res.conflict && s.ticketId) {
-          this.state.conflicts.push({ ticketId: s.ticketId, scanId: s.id });
+      if (!r) {
+        if (this.lastStatus !== null) {
+          await this.failedBatch(batch);
+          await this.refreshPending();
+          this.emit('state');
         }
+        return;
       }
-      if (clear.length === 0) return; // an answer that names none of ours: do not spin
-      await this.d.store.removeOutbox(clear);
+      this.failures = 0;
+      this.backoffUntil = 0;
+      const n = await this.applyResults(batch, (r.json as { results?: ScanResultResponse[] }).results ?? []);
+      await this.refreshUnsent(0);
+      if (n === 0) return; // an answer that names none of ours: do not spin
       await this.refreshPending();
       this.emit('state');
-      if (batch.length < BATCH) {
-        if ((await this.d.store.outbox()).length === 0) return;
-      }
+      if (batch.length < BATCH && (await this.d.store.outbox()).length === 0) return;
     }
   }
 

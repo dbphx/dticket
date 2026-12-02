@@ -194,6 +194,52 @@ describe('scan upload', () => {
   });
 });
 
+describe('upload errors that are not "no network"', () => {
+  const deltaEmpty = { gate: gateA, gates: [gateA], keys: [], tickets: [], deviceRevoked: false, syncSeq: 1, serverTime: new Date(1_700_000_000_000).toISOString() };
+
+  it('a 400 batch is retried one scan at a time: the bad one is rejected, the others go through', async () => {
+    const bad = scan(2).id;
+    const r = await rig((_m, target, body) => {
+      if (target !== '/v1/checkin/scans') return { json: deltaEmpty };
+      const scans = (body as { scans: OutScan[] }).scans;
+      if (scans.length > 1 || scans[0]!.id === bad) return { status: 400, json: { error: { code: 'VALIDATION_FAILED' } } };
+      return { json: { results: [{ id: scans[0]!.id, serverResult: 'OK', conflict: false }] } };
+    });
+    for (const n of [1, 2, 3]) await r.store.recordScan(scan(n), null, null);
+    await r.s.upload();
+    expect(await r.store.outbox()).toEqual([]);
+    expect((await r.store.rejected()).map((x) => [x.id, x.reason])).toEqual([[bad, 'VALIDATION_FAILED']]);
+    expect(r.s.state.unsent).toBe(1);
+  });
+
+  it('a 500 backs off (no retry at the next 5 s tick), counts the scans as unsent, and recovers', async () => {
+    let now = 1_700_000_000_000;
+    let fail = true;
+    const store = memStore();
+    const index = new TicketIndex();
+    const clock = new Clock(() => now);
+    const api = fakeApi((_m, target, body) => {
+      if (target !== '/v1/checkin/scans') return { json: deltaEmpty };
+      if (fail) return { status: 500, json: { error: { code: 'INTERNAL' } } };
+      return { json: { results: (body as { scans: OutScan[] }).scans.map((s) => ({ id: s.id, serverResult: 'OK', conflict: false })) } };
+    });
+    const s = new Syncer({ api, store, index, clock, appVersion: '1', onRevoked: () => {} });
+    await store.recordScan(scan(1), null, null);
+    await store.recordScan(scan(2), null, null);
+    await s.upload();
+    expect(api.calls.filter((c) => c.target === '/v1/checkin/scans')).toHaveLength(1);
+    expect(s.state.unsent).toBe(2);
+    now += 5_000;
+    await s.upload();
+    expect(api.calls.filter((c) => c.target === '/v1/checkin/scans')).toHaveLength(1); // still backing off
+    now += 60_000;
+    fail = false;
+    await s.upload();
+    expect(await store.outbox()).toEqual([]);
+    expect(s.state.unsent).toBe(0);
+  });
+});
+
 describe('heartbeat', () => {
   it('sends battery, pending scans and the app version', async () => {
     const r = await rig(() => ({ json: { serverTime: new Date(1_700_000_000_000).toISOString(), deviceRevoked: false } }));
