@@ -38,6 +38,9 @@ export interface Strings {
   revoked: string;
   expired: string;
   expiredDetail: string;
+  /** USED_UP: the turn is finished (paid, given back, or ran out); a neutral "join again to buy more". */
+  usedUp: string;
+  usedUpDetail: string;
   off: string;
   /** The queue this page waited in went OFF: staff switched the event's waiting room off. */
   gateOff: string;
@@ -90,6 +93,8 @@ export const VI: Strings = {
   revoked: 'Quyền vào hàng của bạn đã bị thu hồi.',
   expired: 'Lượt của bạn đã hết hạn.',
   expiredDetail: 'Bạn có thể vào lại hàng chờ.',
+  usedUp: 'Lượt mua của bạn đã kết thúc.',
+  usedUpDetail: 'Xếp hàng lại để mua tiếp.',
   off: 'Phòng chờ đang tắt.',
   gateOff: 'Phòng chờ đã tắt — bạn có thể mua ngay.',
   scheduled: (time) => `Hàng chờ chưa mở. Mở lúc ${time}.`,
@@ -147,6 +152,8 @@ export const EN: Strings = {
   revoked: 'Your access to this sale has been revoked.',
   expired: 'Your turn has expired.',
   expiredDetail: 'You can join the queue again.',
+  usedUp: 'Your turn is over.',
+  usedUpDetail: 'Join the queue again to buy more.',
   off: 'The waiting room is off.',
   gateOff: 'The waiting room has been switched off — you can buy now.',
   scheduled: (time) => `The queue is not open yet. Opens at ${time}.`,

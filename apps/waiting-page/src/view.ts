@@ -118,7 +118,12 @@ export function view(s: StatusJson | null, ticket: TicketView | null, clock: Ser
   // the customer's own outcome wins over the queue state
   if (ticket?.status === 'REVOKED') return vm({ kind: 'REVOKED', headline: t.revoked });
   if (ticket?.status === 'ADMITTED') return vm({ kind: 'ADMITTED', headline: t.admitted, redirect: true });
-  if (ticket?.status === 'EXPIRED' || ticket?.status === 'USED_UP') {
+  // USED_UP: the turn is finished (paid — order.paid ends the admission —, given back, or ran out): neutral
+  // wording; both offer the rejoin button (kind EXPIRED)
+  if (ticket?.status === 'USED_UP') {
+    return vm({ kind: 'EXPIRED', headline: t.usedUp, detail: t.usedUpDetail, canJoin: s.state !== 'DRAINING' });
+  }
+  if (ticket?.status === 'EXPIRED') {
     return vm({ kind: 'EXPIRED', headline: t.expired, detail: t.expiredDetail, canJoin: s.state !== 'DRAINING' });
   }
   const mine = ticket && (ticket.status === 'PRE' || ticket.status === 'WAITING') ? ticket : null;

@@ -111,10 +111,16 @@ func TestOrderConsumer(t *testing.T) {
 		require.Less(t, took, 2*time.Second)
 		require.True(t, inActive(t, otherJti))
 		require.Nil(t, released(t, otherJti))
-		// entry keeps its admission (the token stays valid until exp; only the slot is freed)
+		// GO-API-106: the paid admission is ended: USED_UP (the buyer joins again to buy more), its token revoked
 		en, err := e.st.GetEntry(bg, paidCid)
 		require.NoError(t, err)
-		require.Equal(t, core.EntryAdmitted, en.Status)
+		require.Equal(t, core.EntryUsedUp, en.Status)
+		require.EqualValues(t, 1, e.rdb.Exists(bg, e.k.RvJti(paidJti)).Val())
+		require.Zero(t, e.rdb.Exists(bg, e.k.RvJti(otherJti)).Val())
+		require.Zero(t, e.rdb.Exists(bg, e.k.RvCid(paidCid)).Val())
+		other, err := e.st.GetEntry(bg, otherCid)
+		require.NoError(t, err)
+		require.Equal(t, core.EntryAdmitted, other.Status)
 		require.NotNil(t, cursor(t))
 	})
 
@@ -191,6 +197,8 @@ func TestOrderConsumer(t *testing.T) {
 		require.Equal(t, 0, poll(t, c))
 		require.True(t, inActive(t, jti2))
 		require.Nil(t, released(t, jti2))
+		require.Zero(t, e.rdb.Exists(bg, e.k.RvJti(jti2)).Val())
+		require.Equal(t, core.EntryAdmitted, e.entry(t, xc).Status)
 	})
 
 	e.run(t, "ZREM only when e:{cid}.jti matches; unknown customers just advance the cursor", func(t *testing.T) {
@@ -205,6 +213,12 @@ func TestOrderConsumer(t *testing.T) {
 		require.Equal(t, 3, poll(t, c))
 		require.True(t, inActive(t, xj))
 		require.NotNil(t, released(t, xj))
+		// the paid jti's token is dead all the same; the entry (now on another admission) is untouched
+		require.EqualValues(t, 1, e.rdb.Exists(bg, e.k.RvJti(xj)).Val())
+		en, err := e.st.GetEntry(bg, xc)
+		require.NoError(t, err)
+		require.Equal(t, core.EntryAdmitted, en.Status)
+		require.Zero(t, e.rdb.Exists(bg, e.k.RvJti(*en.Jti)).Val())
 	})
 
 	e.run(t, "only polls while leader", func(t *testing.T) {
@@ -415,4 +429,84 @@ func TestOrderConsumerReleasesOnlyThePaidAdmission(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, inActive(t, E, oj))
 	require.Nil(t, releasedAt(t, oj))
+}
+
+// TestPaidEndsAdmission (GO-API-106): "A vào mua, thanh toán xong nếu thoát ra thì vẫn xếp hàng lại". maxActive 1;
+// both order.paid paths (the outbox poller and the Kafka OrderSink). A pays → A's admission is ended: rv:{jti}
+// for its remaining lifetime, out of `active`, entry USED_UP, PG released_at + revoked_at (jti only, no customer
+// revocation). B (called, refused CHECKOUT_FULL while A held the slot) redeems at once. A joins again and gets a
+// new number at the back; A is admitted only once B's slot frees too.
+func TestPaidEndsAdmission(t *testing.T) {
+	e := startEnv(t)
+	paths := map[string]func(t *testing.T, cid, jti string){
+		"outbox": func(t *testing.T, cid, jti string) {
+			_, err := adapters.InsertOrderEvent(bg, e.pool, "order.paid", map[string]any{"customerId": cid, "admissionJti": jti}, "")
+			require.NoError(t, err)
+			src := adapters.NewPgOutboxSource(e.pool)
+			src.SettleMs = 0
+			c := NewOrderConsumer(OrderConsumerDeps{Stores: store.NewRegistry(e.rdb), Repo: e.srp, Source: src,
+				IsLeader: func() bool { return true }})
+			_, err = c.PollOnce(bg)
+			require.NoError(t, err)
+		},
+		"kafka sink": func(t *testing.T, cid, jti string) {
+			sink := NewOrderSink(OrderSinkDeps{Stores: store.NewRegistry(e.rdb), Repo: e.repo})
+			require.NoError(t, sink.OrderPaid(bg, adapters.OrderPaidEvent{OrderID: uuid.NewString(), CustomerID: cid,
+				EventID: uuid.NewString(), Jti: jti, OccurredAt: time.Now()}))
+		},
+	}
+	for name, pay := range paths {
+		e.run(t, name, func(t *testing.T) {
+			sid := e.insertSession(t, sessOver{State: "ACTIVE", MaxActive: ip(1)})
+			e.seedRedis(t, sid, core.StateActive, 1)
+			e.patchCfg(t, "maxActive", 1)
+			a, b := uuid.NewString(), uuid.NewString()
+			e.putEntry(t, a, store.Entry{Seq: i64p(1)})
+			e.putEntry(t, b, store.Entry{Seq: i64p(2)})
+			e.setIssued(t, 2)
+			e.setServing(t, 2)
+			e.setCeiling(t, 1_000)
+			aj, _ := e.admit(t, sid, a, 1)
+			rb, err := e.st.Redeem(bg, b, 2, uuid.NewString())
+			require.NoError(t, err)
+			requireFull(t, rb)
+
+			time.Sleep(5 * time.Millisecond) // the payment is recorded after the redeem
+			pay(t, a, aj)
+
+			// A's admission is over
+			en := e.entry(t, a)
+			require.Equal(t, core.EntryUsedUp, en.Status)
+			require.Equal(t, aj, *en.Jti)
+			require.Zero(t, e.rdb.ZCard(bg, e.k.Active).Val())
+			ttl := e.rdb.PTTL(bg, e.k.RvJti(aj)).Val()
+			require.Greater(t, ttl, time.Minute, "rv:{jti} for the admission's remaining lifetime")
+			require.Zero(t, e.rdb.Exists(bg, e.k.RvCid(a)).Val(), "never the customer")
+			var released, revoked *time.Time
+			require.NoError(t, e.pool.QueryRow(bg, `SELECT released_at, revoked_at FROM waiting_room_admission WHERE jti = $1`, aj).
+				Scan(&released, &revoked))
+			require.NotNil(t, released)
+			require.NotNil(t, revoked)
+			var rvRows int
+			require.NoError(t, e.pool.QueryRow(bg, `SELECT count(*)::int FROM waiting_room_revocation`).Scan(&rvRows))
+			require.Zero(t, rvRows)
+
+			// B takes the freed slot at once
+			bj, _ := e.admit(t, sid, b, 2)
+
+			// A comes back: a new number at the back (not the old admission handed back)
+			r := e.join(t, a, i64p(1))
+			require.Equal(t, store.JoinNew, r.Kind)
+			require.EqualValues(t, 3, seqOf(t, r))
+			e.setServing(t, 3)
+			ra, err := e.st.Redeem(bg, a, 3, uuid.NewString())
+			require.NoError(t, err)
+			requireFull(t, ra) // B holds the only slot
+			pay(t, b, bj)
+			aj2, _ := e.admit(t, sid, a, 3)
+			require.NotEqual(t, aj, aj2)
+			require.Equal(t, core.EntryAdmitted, e.entry(t, a).Status)
+			require.Zero(t, e.rdb.Exists(bg, e.k.RvJti(aj2)).Val(), "the new admission is live")
+		})
+	}
 }

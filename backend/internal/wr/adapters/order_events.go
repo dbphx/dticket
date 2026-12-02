@@ -24,8 +24,12 @@ type OrderEventCursor struct {
 	CreatedAt string
 }
 
-// OrderRelease is one paid admission; QueueID is the queue of its session (whose `active` holds the jti).
-type OrderRelease struct{ CustomerID, Jti, QueueID string }
+// OrderRelease is one paid admission; QueueID is the queue of its session (whose `active` holds the jti), TtlMs
+// its remaining lifetime (the rv:{jti} ttl when e:{cid} no longer holds the jti).
+type OrderRelease struct {
+	CustomerID, Jti, QueueID string
+	TtlMs                    int64
+}
 
 // OrderPaidBatch is one poll of order.paid.
 type OrderPaidBatch struct {
@@ -89,7 +93,8 @@ const pollPaidSQL = `WITH batch AS (
          UNION ALL
          SELECT created_at, CASE WHEN cid ~* $7 THEN cid::uuid END AS cid, CASE WHEN jti ~* $7 THEN jti::uuid END AS jti FROM overlap
        ), rel AS (
-         SELECT DISTINCT a.jti, a.customer_id, s.queue_id FROM ev
+         SELECT DISTINCT a.jti, a.customer_id, s.queue_id,
+           GREATEST(0, (extract(epoch FROM a.expires_at - now()) * 1000))::bigint AS ttl_ms FROM ev
          JOIN waiting_room_admission a ON a.customer_id = ev.cid AND (ev.jti IS NULL OR a.jti = ev.jti)
          JOIN waiting_room_session s ON s.id = a.session_id
          WHERE (ev.jti IS NOT NULL OR s.queue_id = 'main')
@@ -98,9 +103,9 @@ const pollPaidSQL = `WITH batch AS (
        ), last AS (
          SELECT id, created_at FROM batch ORDER BY created_at DESC, id DESC LIMIT 1
        )
-       SELECT 'r' AS k, jti::text AS a, customer_id::text AS b, queue_id::text AS q FROM rel
-       UNION ALL SELECT 'l', id::text, created_at::text, NULL FROM last
-       UNION ALL SELECT 'n', count(*)::text, NULL, NULL FROM batch`
+       SELECT 'r' AS k, jti::text AS a, customer_id::text AS b, queue_id::text AS q, ttl_ms AS t FROM rel
+       UNION ALL SELECT 'l', id::text, created_at::text, NULL, NULL FROM last
+       UNION ALL SELECT 'n', count(*)::text, NULL, NULL, NULL FROM batch`
 
 func (s *PgOutboxSource) PollPaid(ctx context.Context, cursor *OrderEventCursor, limit int) (OrderPaidBatch, error) {
 	var createdAt, id *string
@@ -116,13 +121,18 @@ func (s *PgOutboxSource) PollPaid(ctx context.Context, cursor *OrderEventCursor,
 	for rows.Next() {
 		var k, a string
 		var b, q *string
-		if err := rows.Scan(&k, &a, &b, &q); err != nil {
+		var ttl *int64
+		if err := rows.Scan(&k, &a, &b, &q, &ttl); err != nil {
 			return OrderPaidBatch{}, err
 		}
 		switch k {
 		case "r":
 			if b != nil && q != nil {
-				out.Releases = append(out.Releases, OrderRelease{Jti: a, CustomerID: *b, QueueID: *q})
+				r := OrderRelease{Jti: a, CustomerID: *b, QueueID: *q}
+				if ttl != nil {
+					r.TtlMs = *ttl
+				}
+				out.Releases = append(out.Releases, r)
 			}
 		case "l":
 			if b != nil {

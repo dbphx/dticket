@@ -67,6 +67,11 @@ func TestPgOutboxSourcePollPaid(t *testing.T) {
 	b, err := src.PollPaid(ctx, nil, 10)
 	require.NoError(t, err)
 	require.Equal(t, 2, b.Count)
+	require.Len(t, b.Releases, 1)
+	// the admission's remaining lifetime (≈ 10 min): the rv:{jti} ttl when e:{cid} no longer holds the jti
+	require.Greater(t, b.Releases[0].TtlMs, int64(590_000))
+	require.LessOrEqual(t, b.Releases[0].TtlMs, int64(600_000))
+	b.Releases[0].TtlMs = 0
 	require.Equal(t, []OrderRelease{{CustomerID: cid, Jti: jti, QueueID: "main"}}, b.Releases)
 	require.NotNil(t, b.Last)
 	require.Equal(t, id, b.Last.ID)
@@ -77,6 +82,8 @@ func TestPgOutboxSourcePollPaid(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 0, again.Count)
 	require.Nil(t, again.Last)
+	require.Len(t, again.Releases, 1)
+	again.Releases[0].TtlMs = 0
 	require.Equal(t, b.Releases, again.Releases)
 
 	// a released admission is not released again

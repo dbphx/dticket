@@ -506,7 +506,37 @@ func TestAdmissionsEtc(t *testing.T) {
 		require.Contains(t, c.CreatedAt, ".123456") // microseconds kept
 		act, _ := e.repo.ActiveAdmissions(ctx, e.sid, time.Now())
 		require.Empty(t, act)
+		// GO-API-106: a paid admission is ended, not only released: revoked_at keeps its token dead (guard's PG list,
+		// recovery's rv:{jti}, the admission.revoked event) — the jti only, no customer revocation
+		var released, revoked *time.Time
+		require.NoError(t, e.pool.QueryRow(ctx, `SELECT released_at, revoked_at FROM waiting_room_admission WHERE jti = $1`, a.JTI).
+			Scan(&released, &revoked))
+		require.NotNil(t, released)
+		require.NotNil(t, revoked)
+		var rvc int
+		require.NoError(t, e.pool.QueryRow(ctx, `SELECT count(*)::int FROM waiting_room_revocation`).Scan(&rvc))
+		require.Zero(t, rvc)
 		require.NoError(t, e.repo.MarkReleasedAndAdvance(ctx, nil, "c1", nil))
+		// idempotent: a replay keeps the first stamps
+		require.NoError(t, e.repo.MarkReleasedAndAdvance(ctx, []string{a.JTI}, "c1", nil))
+		var revoked2 *time.Time
+		require.NoError(t, e.pool.QueryRow(ctx, `SELECT revoked_at FROM waiting_room_admission WHERE jti = $1`, a.JTI).Scan(&revoked2))
+		require.True(t, revoked.Equal(*revoked2))
+	})
+
+	t.Run("paidReleases carries the remaining lifetime", func(t *testing.T) {
+		e := top.reset(t)
+		a := adm(e, func(a *AdmissionRow) {
+			a.RedeemedAt = time.Now().Add(-time.Minute)
+			a.ExpiresAt = time.Now().Add(5 * time.Minute)
+		})
+		require.NoError(t, e.repo.InsertAdmission(ctx, a))
+		rel, err := e.repo.PaidReleases(ctx, a.CustomerID, a.JTI, time.Now())
+		require.NoError(t, err)
+		require.Len(t, rel, 1)
+		require.Equal(t, a.JTI, rel[0].Jti)
+		require.Greater(t, rel[0].TtlMs, int64(290_000))
+		require.LessOrEqual(t, rel[0].TtlMs, int64(300_000))
 	})
 
 	t.Run("maxIssuedSeq", func(t *testing.T) {

@@ -618,13 +618,17 @@ func (r *Repo) MarkReleased(ctx context.Context, jti string) error {
 	return err
 }
 
-// MarkReleasedAndAdvance (§7.6) sets released_at for jtis (bulk, idempotent) and the consumer's outbox
-// cursor (nil = unchanged), in one transaction.
+// MarkReleasedAndAdvance (§7.6 order.paid) ends the paid admissions (bulk, idempotent): released_at (no longer
+// holds a place) and revoked_at (GO-API-106: the guard's PG list, recovery's rv:{jti} and the
+// waitingroom.admission.revoked event keep the token dead; the buyer joins again to buy more). Only the jtis: no
+// waiting_room_revocation row. The consumer's outbox cursor (nil = unchanged) moves in the same transaction.
 func (r *Repo) MarkReleasedAndAdvance(ctx context.Context, jtis []string, consumer string, cursor *OutboxCursor) error {
 	return r.Tx(ctx, func(c Querier) error {
 		if len(jtis) > 0 {
 			if _, err := c.Exec(ctx,
-				`UPDATE waiting_room_admission SET released_at = now() WHERE jti = ANY($1::uuid[]) AND released_at IS NULL`, jtis); err != nil {
+				`UPDATE waiting_room_admission
+           SET released_at = COALESCE(released_at, now()), revoked_at = COALESCE(revoked_at, now())
+         WHERE jti = ANY($1::uuid[]) AND (released_at IS NULL OR revoked_at IS NULL)`, jtis); err != nil {
 				return err
 			}
 		}
@@ -639,14 +643,19 @@ func (r *Repo) MarkReleasedAndAdvance(ctx context.Context, jtis []string, consum
 	})
 }
 
-// PaidRelease is one live admission an order.paid frees; QueueID is its session's queue.
-type PaidRelease struct{ Jti, CustomerID, QueueID string }
+// PaidRelease is one live admission an order.paid ends; QueueID is its session's queue, TtlMs its remaining
+// lifetime (the rv:{jti} ttl when e:{cid} no longer holds the jti).
+type PaidRelease struct {
+	Jti, CustomerID, QueueID string
+	TtlMs                    int64
+}
 
 // paidReleasesSQL is PgOutboxSource's match for one order.paid (WR_ORDER_EVENTS=kafka): with a jti, that
 // admission (in its own queue); without one, the customer's admissions in `main` only. Only admissions still
 // unreleased, unrevoked and unexpired in a non-ENDED session, redeemed before the payment was recorded (a
 // redelivered event never frees an admission taken after it).
-const paidReleasesSQL = `SELECT a.jti::text, a.customer_id::text, s.queue_id
+const paidReleasesSQL = `SELECT a.jti::text, a.customer_id::text, s.queue_id,
+       GREATEST(0, (extract(epoch FROM a.expires_at - now()) * 1000))::bigint
      FROM waiting_room_admission a JOIN waiting_room_session s ON s.id = a.session_id
      WHERE a.customer_id = $1::uuid AND ($2::uuid IS NULL OR a.jti = $2::uuid)
        AND ($2::uuid IS NOT NULL OR s.queue_id = 'main')
@@ -666,7 +675,7 @@ func (r *Repo) PaidReleases(ctx context.Context, customerID, jti string, occurre
 	}
 	return collect(rows, func(row pgx.Row) (PaidRelease, error) {
 		var x PaidRelease
-		return x, row.Scan(&x.Jti, &x.CustomerID, &x.QueueID)
+		return x, row.Scan(&x.Jti, &x.CustomerID, &x.QueueID, &x.TtlMs)
 	})
 }
 

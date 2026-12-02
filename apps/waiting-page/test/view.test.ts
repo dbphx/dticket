@@ -138,6 +138,16 @@ describe('view()', () => {
       expect(vm.kind).toBe('EXPIRED');
       expect(vm.canJoin).toBe(true);
     }
+    expect(view(status(), { ticket: 't', seq: 3, status: 'EXPIRED' }, clockAt(NOW)).headline).toBe('Lượt của bạn đã hết hạn.');
+  });
+
+  it('USED_UP (paid, or the turn given back / over): a neutral "turn finished, join again", not an error', () => {
+    const vm = view(status(), { ticket: 't', seq: 3, status: 'USED_UP' }, clockAt(NOW));
+    expect(vm.headline).toBe('Lượt mua của bạn đã kết thúc.');
+    expect(vm.detail).toBe('Xếp hàng lại để mua tiếp.');
+    const en = view(status(), { ticket: 't', seq: 3, status: 'USED_UP' }, clockAt(NOW), { strings: EN });
+    expect(en.headline).toBe('Your turn is over.');
+    expect(en.detail).toBe('Join the queue again to buy more.');
   });
 
   it('ACTIVE without a ticket → join button', () => {

@@ -1,7 +1,9 @@
 package controller
 
-// Spec 06 §7.6: `order.paid` frees the buyer's checkout slot, so `active` keeps matching the number of
-// people who may still create orders. Two drivers (WR_ORDER_EVENTS):
+// Spec 06 §7.6: `order.paid` ENDS the paid admission (GO-API-106): its checkout slot is freed, so `active` keeps
+// matching the number of people who may still create orders, and its token is revoked (rv:{jti} + admission
+// revoked_at; the entry becomes USED_UP), so a buyer who paid joins the queue again to buy more. Only that jti:
+// never rvc:{cid}, never a newer admission of the same customer. Two drivers (WR_ORDER_EVENTS):
 //   - kafka (the default, plan services-split Task 13): OrderSink, pushed one record at a time by
 //     adapters.KafkaOrderSource (consumer group waitingroom.orders, run by cmd/queue in every controller
 //     process; Kafka spreads the partitions). It also keeps the carried-buyer projection.
@@ -50,8 +52,9 @@ type OrderConsumerDeps struct {
 }
 
 // OrderConsumer: each batch is the live admissions that `order.paid` rows paid for (PgOutboxSource: new
-// rows + a 30 s overlap re-read for late commits) → ZREM their jti from `active` (non-leader Lua, only
-// while e:{cid}.jti is that jti); then ONE PG transaction marks them released and advances the cursor.
+// rows + a 30 s overlap re-read for late commits) → end them in Redis (release_active.lua, non-leader: rv:{jti};
+// and only while e:{cid}.jti is that jti: ZREM from `active`, ADMITTED → USED_UP); then ONE PG transaction marks
+// them released + revoked and advances the cursor.
 // A failure before the commit replays the batch; both halves are idempotent, so each event takes effect once.
 type OrderConsumer struct {
 	d   OrderConsumerDeps
@@ -131,8 +134,8 @@ func (o *OrderConsumer) loop(sched, io context.Context, done chan struct{}) {
 }
 
 // PollOnce is one batch: a set-based query (new events after the cursor + the overlap re-read, joined with
-// the unreleased admissions of every non-ENDED session), a pipelined ZREM per queue, then one PG
-// transaction for released_at + cursor. Returns the number of new events consumed (the cursor moved past them).
+// the unreleased admissions of every non-ENDED session), a pipelined release_active.lua per queue, then one PG
+// transaction for released_at + revoked_at + cursor. Returns the number of new events consumed (the cursor moved past them).
 func (o *OrderConsumer) PollOnce(ctx context.Context) (int, error) {
 	cur, err := o.d.Repo.OutboxCursor(ctx, OrderConsumerName)
 	if err != nil {
@@ -156,7 +159,7 @@ func (o *OrderConsumer) PollOnce(ctx context.Context) (int, error) {
 		if _, seen := byQueue[r.QueueID]; !seen {
 			order = append(order, r.QueueID)
 		}
-		byQueue[r.QueueID] = append(byQueue[r.QueueID], store.CustomerJti{CustomerID: r.CustomerID, Jti: r.Jti})
+		byQueue[r.QueueID] = append(byQueue[r.QueueID], store.CustomerJti{CustomerID: r.CustomerID, Jti: r.Jti, TtlMs: r.TtlMs})
 		jtis[i] = r.Jti
 	}
 	for _, qid := range order {
@@ -176,7 +179,7 @@ func (o *OrderConsumer) PollOnce(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	if len(b.Releases) > 0 {
-		o.log.Info("order.paid: checkout slots released", "n", len(b.Releases))
+		o.log.Info("order.paid: admissions ended, checkout slots released", "n", len(b.Releases))
 	}
 	return b.Count, nil
 }
@@ -210,10 +213,11 @@ type OrderSinkDeps struct {
 	Logger *slog.Logger
 }
 
-// OrderSink is the adapters.OrderEventSink of WR_ORDER_EVENTS=kafka. order.paid with an admissionJti frees that
+// OrderSink is the adapters.OrderEventSink of WR_ORDER_EVENTS=kafka. order.paid with an admissionJti ends that
 // admission in its session's queue; without one, the customer's admission in `main` only (PgOutboxSource's
-// match, pg.PaidReleases): ZREM from `active` (the non-leader Lua, only while e:{cid}.jti is that jti), then
-// released_at in PG (no cursor: Kafka's committed offset is the cursor). Then, and for order.created /
+// match, pg.PaidReleases): release_active.lua (the non-leader Lua: rv:{jti}; and only while e:{cid}.jti is that
+// jti: ZREM from `active`, ADMITTED → USED_UP), then released_at + revoked_at in PG (no cursor: Kafka's
+// committed offset is the cursor). Then, and for order.created /
 // cancelled / expired, the carried-buyer projection. Every step is idempotent, so a redelivered record is
 // harmless; a failure makes the consumer retry the record (5 tries, then the DLQ).
 type OrderSink struct {
@@ -263,7 +267,7 @@ func (s *OrderSink) release(ctx context.Context, rel []pg.PaidRelease) error {
 			s.log.Error("order.paid: admission in an invalid queue; not released in Redis", "qid", r.QueueID)
 			continue
 		}
-		byQueue[r.QueueID] = append(byQueue[r.QueueID], store.CustomerJti{CustomerID: r.CustomerID, Jti: r.Jti})
+		byQueue[r.QueueID] = append(byQueue[r.QueueID], store.CustomerJti{CustomerID: r.CustomerID, Jti: r.Jti, TtlMs: r.TtlMs})
 	}
 	for qid, rows := range byQueue {
 		if _, err := s.d.Stores.For(qid).ReleaseActiveMany(ctx, rows); err != nil {
@@ -273,6 +277,6 @@ func (s *OrderSink) release(ctx context.Context, rel []pg.PaidRelease) error {
 	if err := s.d.Repo.MarkReleasedAndAdvance(ctx, jtis, OrderConsumerName, nil); err != nil {
 		return err
 	}
-	s.log.Info("order.paid: checkout slots released", "n", len(rel))
+	s.log.Info("order.paid: admissions ended, checkout slots released", "n", len(rel))
 	return nil
 }

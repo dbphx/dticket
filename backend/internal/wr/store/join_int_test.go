@@ -93,18 +93,50 @@ func TestJoin(t *testing.T) {
 		require.Equal(t, store.JoinOutcome{Kind: store.JoinRevoked}, e.join(t, "c2", nil))
 	})
 
-	e.run(t, "releaseActive (non-leader Lua): ZREM only when e:{cid}.jti matches", func(t *testing.T) {
+	e.run(t, "releaseActive (order.paid ends the admission): rv:{jti}, out of active, USED_UP; only the matching jti", func(t *testing.T) {
 		now := time.Now().UnixMilli()
 		e.putEntry(t, "c1", store.Entry{Seq: i64(3), Status: core.EntryAdmitted, Jti: str("j1"), AdmExp: i64(now + 300_000), AdmJwt: str("x")})
 		require.NoError(t, e.rdb.ZAdd(ctx, e.k.Active, zm(now+300_000, "j1"), zm(now+300_000, "j2")).Err())
-		ok, err := s.ReleaseActive(ctx, "c1", "j2")
+		// an older paid jti of c1 (the entry moved on to j1): its token dies (rv for the PG ttl), j1 is untouched
+		ok, err := s.ReleaseActive(ctx, "c1", "j0", 120_000)
 		require.NoError(t, err)
 		require.False(t, ok)
-		ok, err = s.ReleaseActive(ctx, "c1", "j1")
+		require.Greater(t, e.rdb.PTTL(ctx, e.k.RvJti("j0")).Val().Milliseconds(), int64(110_000))
+		require.Zero(t, e.rdb.Exists(ctx, e.k.RvJti("j1")).Val())
+		require.Equal(t, []string{"j1", "j2"}, e.rdb.ZRange(ctx, e.k.Active, 0, -1).Val())
+		require.Equal(t, core.EntryAdmitted, e.getEntry(t, "c1").Status)
+
+		ok, err = s.ReleaseActive(ctx, "c1", "j1", 0)
 		require.NoError(t, err)
 		require.True(t, ok)
 		require.Equal(t, []string{"j2"}, e.rdb.ZRange(ctx, e.k.Active, 0, -1).Val())
-		require.Equal(t, core.EntryAdmitted, e.getEntry(t, "c1").Status)
+		en := e.getEntry(t, "c1")
+		require.Equal(t, core.EntryUsedUp, en.Status)
+		require.Equal(t, "j1", *en.Jti)
+		ttl := e.rdb.PTTL(ctx, e.k.RvJti("j1")).Val().Milliseconds()
+		require.Greater(t, ttl, int64(290_000)) // the entry's admExp wins over the caller's ttl
+		require.LessOrEqual(t, ttl, int64(301_000))
+		require.Zero(t, e.rdb.Exists(ctx, e.k.RvCid("c1")).Val(), "a jti revocation, never the customer")
+		// idempotent: a redelivery changes nothing
+		ok, err = s.ReleaseActive(ctx, "c1", "j1", 0)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, core.EntryUsedUp, e.getEntry(t, "c1").Status)
+
+		// rejoin after paying: a new number at the back
+		e.setIssued(t, 5)
+		r := e.join(t, "c1", i64(3))
+		require.Equal(t, store.JoinNew, r.Kind)
+		require.Greater(t, seqOf(t, r), int64(3))
+	})
+
+	e.run(t, "releaseActive keeps a REVOKED entry REVOKED", func(t *testing.T) {
+		now := time.Now().UnixMilli()
+		e.putEntry(t, "c1", store.Entry{Seq: i64(3), Status: core.EntryRevoked, Jti: str("j1"), AdmExp: i64(now + 300_000), AdmJwt: str("x")})
+		ok, err := s.ReleaseActive(ctx, "c1", "j1", 0)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, core.EntryRevoked, e.getEntry(t, "c1").Status)
 	})
 
 	e.run(t, "W4c: expired user rejoins and can redeem new ticket (firstTryAt cleared)", func(t *testing.T) {
