@@ -402,11 +402,11 @@ func (s *spyRepo) CarriedOrders(ctx context.Context, qid, sessionID string) ([]p
 	}
 	return s.Repo.CarriedOrders(ctx, qid, sessionID)
 }
-func (s *spyRepo) MarkReleasedAndAdvance(ctx context.Context, jtis []string, consumer string, cur *pg.OutboxCursor) error {
+func (s *spyRepo) MarkReleasedAndAdvance(ctx context.Context, ended, released []string, consumer string, cur *pg.OutboxCursor) error {
 	if err := s.hit("MarkReleasedAndAdvance"); err != nil {
 		return err
 	}
-	return s.Repo.MarkReleasedAndAdvance(ctx, jtis, consumer, cur)
+	return s.Repo.MarkReleasedAndAdvance(ctx, ended, released, consumer, cur)
 }
 
 // spyStore: hooks run around the real call; a hook gets the original and decides.

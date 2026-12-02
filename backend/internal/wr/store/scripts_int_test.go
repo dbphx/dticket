@@ -32,7 +32,7 @@ func TestScriptsSurviveScriptFlush(t *testing.T) {
 		e.putEntry(t, "b", store.Entry{Seq: i64(2), Status: core.EntryAdmitted, Jti: str("jb"), AdmExp: i64(now + 60_000), AdmJwt: str("x")})
 		require.NoError(t, e.rdb.ZAdd(ctx, e.k.Active, zm(now+60_000, "ja"), zm(now+60_000, "jb")).Err())
 		require.NoError(t, e.rdb.ScriptFlush(ctx).Err())
-		n, err := e.s.ReleaseActiveMany(ctx, []store.CustomerJti{{CustomerID: "a", Jti: "ja"}, {CustomerID: "b", Jti: "jb"}, {CustomerID: "b", Jti: "nope"}})
+		n, err := e.s.ReleaseActiveMany(ctx, []store.CustomerJti{{CustomerID: "a", Jti: "ja", End: true}, {CustomerID: "b", Jti: "jb"}, {CustomerID: "b", Jti: "nope"}})
 		require.NoError(t, err)
 		require.EqualValues(t, 2, n)
 

@@ -72,6 +72,7 @@ func TestPgOutboxSourcePollPaid(t *testing.T) {
 	require.Greater(t, b.Releases[0].TtlMs, int64(590_000))
 	require.LessOrEqual(t, b.Releases[0].TtlMs, int64(600_000))
 	b.Releases[0].TtlMs = 0
+	// no admissionJti in the payload: the customer match, slot only (End false)
 	require.Equal(t, []OrderRelease{{CustomerID: cid, Jti: jti, QueueID: "main"}}, b.Releases)
 	require.NotNil(t, b.Last)
 	require.Equal(t, id, b.Last.ID)

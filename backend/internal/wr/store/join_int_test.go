@@ -98,7 +98,7 @@ func TestJoin(t *testing.T) {
 		e.putEntry(t, "c1", store.Entry{Seq: i64(3), Status: core.EntryAdmitted, Jti: str("j1"), AdmExp: i64(now + 300_000), AdmJwt: str("x")})
 		require.NoError(t, e.rdb.ZAdd(ctx, e.k.Active, zm(now+300_000, "j1"), zm(now+300_000, "j2")).Err())
 		// an older paid jti of c1 (the entry moved on to j1): its token dies (rv for the PG ttl), j1 is untouched
-		ok, err := s.ReleaseActive(ctx, "c1", "j0", 120_000)
+		ok, err := s.ReleaseActive(ctx, "c1", "j0", 120_000, true)
 		require.NoError(t, err)
 		require.False(t, ok)
 		require.Greater(t, e.rdb.PTTL(ctx, e.k.RvJti("j0")).Val().Milliseconds(), int64(110_000))
@@ -106,7 +106,7 @@ func TestJoin(t *testing.T) {
 		require.Equal(t, []string{"j1", "j2"}, e.rdb.ZRange(ctx, e.k.Active, 0, -1).Val())
 		require.Equal(t, core.EntryAdmitted, e.getEntry(t, "c1").Status)
 
-		ok, err = s.ReleaseActive(ctx, "c1", "j1", 0)
+		ok, err = s.ReleaseActive(ctx, "c1", "j1", 0, true)
 		require.NoError(t, err)
 		require.True(t, ok)
 		require.Equal(t, []string{"j2"}, e.rdb.ZRange(ctx, e.k.Active, 0, -1).Val())
@@ -118,7 +118,7 @@ func TestJoin(t *testing.T) {
 		require.LessOrEqual(t, ttl, int64(301_000))
 		require.Zero(t, e.rdb.Exists(ctx, e.k.RvCid("c1")).Val(), "a jti revocation, never the customer")
 		// idempotent: a redelivery changes nothing
-		ok, err = s.ReleaseActive(ctx, "c1", "j1", 0)
+		ok, err = s.ReleaseActive(ctx, "c1", "j1", 0, true)
 		require.NoError(t, err)
 		require.True(t, ok)
 		require.Equal(t, core.EntryUsedUp, e.getEntry(t, "c1").Status)
@@ -130,10 +130,26 @@ func TestJoin(t *testing.T) {
 		require.Greater(t, seqOf(t, r), int64(3))
 	})
 
+	e.run(t, "releaseActive without end (no-jti order.paid): the slot only, the admission lives on", func(t *testing.T) {
+		now := time.Now().UnixMilli()
+		e.putEntry(t, "c1", store.Entry{Seq: i64(3), Status: core.EntryAdmitted, Jti: str("j1"), AdmExp: i64(now + 300_000), AdmJwt: str("x")})
+		require.NoError(t, e.rdb.ZAdd(ctx, e.k.Active, zm(now+300_000, "j1")).Err())
+		ok, err := s.ReleaseActive(ctx, "c1", "j0", 120_000, false)
+		require.NoError(t, err)
+		require.False(t, ok)
+		require.Zero(t, e.rdb.Exists(ctx, e.k.RvJti("j0")).Val())
+		ok, err = s.ReleaseActive(ctx, "c1", "j1", 120_000, false)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Empty(t, e.rdb.ZRange(ctx, e.k.Active, 0, -1).Val())
+		require.Zero(t, e.rdb.Exists(ctx, e.k.RvJti("j1")).Val())
+		require.Equal(t, core.EntryAdmitted, e.getEntry(t, "c1").Status)
+	})
+
 	e.run(t, "releaseActive keeps a REVOKED entry REVOKED", func(t *testing.T) {
 		now := time.Now().UnixMilli()
 		e.putEntry(t, "c1", store.Entry{Seq: i64(3), Status: core.EntryRevoked, Jti: str("j1"), AdmExp: i64(now + 300_000), AdmJwt: str("x")})
-		ok, err := s.ReleaseActive(ctx, "c1", "j1", 0)
+		ok, err := s.ReleaseActive(ctx, "c1", "j1", 0, true)
 		require.NoError(t, err)
 		require.True(t, ok)
 		require.Equal(t, core.EntryRevoked, e.getEntry(t, "c1").Status)

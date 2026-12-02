@@ -499,7 +499,7 @@ func TestAdmissionsEtc(t *testing.T) {
 		require.NoError(t, err)
 		require.Nil(t, c)
 		cur := OutboxCursor{ID: uuid.NewString(), CreatedAt: "2026-11-17 10:00:00.123456+00"}
-		require.NoError(t, e.repo.MarkReleasedAndAdvance(ctx, []string{a.JTI}, "c1", &cur))
+		require.NoError(t, e.repo.MarkReleasedAndAdvance(ctx, []string{a.JTI}, nil, "c1", &cur))
 		c, err = e.repo.OutboxCursor(ctx, "c1")
 		require.NoError(t, err)
 		require.Equal(t, cur.ID, c.ID)
@@ -516,12 +516,21 @@ func TestAdmissionsEtc(t *testing.T) {
 		var rvc int
 		require.NoError(t, e.pool.QueryRow(ctx, `SELECT count(*)::int FROM waiting_room_revocation`).Scan(&rvc))
 		require.Zero(t, rvc)
-		require.NoError(t, e.repo.MarkReleasedAndAdvance(ctx, nil, "c1", nil))
+		require.NoError(t, e.repo.MarkReleasedAndAdvance(ctx, nil, nil, "c1", nil))
 		// idempotent: a replay keeps the first stamps
-		require.NoError(t, e.repo.MarkReleasedAndAdvance(ctx, []string{a.JTI}, "c1", nil))
+		require.NoError(t, e.repo.MarkReleasedAndAdvance(ctx, []string{a.JTI}, nil, "c1", nil))
 		var revoked2 *time.Time
 		require.NoError(t, e.pool.QueryRow(ctx, `SELECT revoked_at FROM waiting_room_admission WHERE jti = $1`, a.JTI).Scan(&revoked2))
 		require.True(t, revoked.Equal(*revoked2))
+
+		// the no-jti customer match only releases: the token lives on
+		b := adm(e, func(x *AdmissionRow) { x.Seq = 4 })
+		require.NoError(t, e.repo.InsertAdmission(ctx, b))
+		require.NoError(t, e.repo.MarkReleasedAndAdvance(ctx, nil, []string{b.JTI}, "c1", nil))
+		require.NoError(t, e.pool.QueryRow(ctx, `SELECT released_at, revoked_at FROM waiting_room_admission WHERE jti = $1`, b.JTI).
+			Scan(&released, &revoked))
+		require.NotNil(t, released)
+		require.Nil(t, revoked)
 	})
 
 	t.Run("paidReleases carries the remaining lifetime", func(t *testing.T) {
@@ -537,6 +546,11 @@ func TestAdmissionsEtc(t *testing.T) {
 		require.Equal(t, a.JTI, rel[0].Jti)
 		require.Greater(t, rel[0].TtlMs, int64(290_000))
 		require.LessOrEqual(t, rel[0].TtlMs, int64(300_000))
+		require.True(t, rel[0].End, "named by the order: ended")
+		rel, err = e.repo.PaidReleases(ctx, a.CustomerID, "", time.Now())
+		require.NoError(t, err)
+		require.Len(t, rel, 1)
+		require.False(t, rel[0].End, "the no-jti customer match only frees the slot")
 	})
 
 	t.Run("maxIssuedSeq", func(t *testing.T) {

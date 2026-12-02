@@ -36,7 +36,7 @@ const (
 
 type orderRepo interface {
 	OutboxCursor(ctx context.Context, consumer string) (*pg.OutboxCursor, error)
-	MarkReleasedAndAdvance(ctx context.Context, jtis []string, consumer string, cursor *pg.OutboxCursor) error
+	MarkReleasedAndAdvance(ctx context.Context, ended, released []string, consumer string, cursor *pg.OutboxCursor) error
 }
 
 type OrderConsumerDeps struct {
@@ -152,30 +152,19 @@ func (o *OrderConsumer) PollOnce(ctx context.Context) (int, error) {
 	if len(b.Releases) == 0 && b.Last == nil {
 		return 0, nil
 	}
-	byQueue := map[string][]store.CustomerJti{}
-	var order []string
-	jtis := make([]string, len(b.Releases))
+	rows := make([]paidRow, len(b.Releases))
 	for i, r := range b.Releases {
-		if _, seen := byQueue[r.QueueID]; !seen {
-			order = append(order, r.QueueID)
-		}
-		byQueue[r.QueueID] = append(byQueue[r.QueueID], store.CustomerJti{CustomerID: r.CustomerID, Jti: r.Jti, TtlMs: r.TtlMs})
-		jtis[i] = r.Jti
+		rows[i] = paidRow{QueueID: r.QueueID, CustomerJti: store.CustomerJti{CustomerID: r.CustomerID, Jti: r.Jti, TtlMs: r.TtlMs, End: r.End}}
 	}
-	for _, qid := range order {
-		if !core.ValidQid(qid) { // PG checks queue_id; never stall the cursor on a bad row
-			o.log.Error("order consumer: admission in an invalid queue; not released in Redis", "qid", qid, "n", len(byQueue[qid]))
-			continue
-		}
-		if _, err := o.d.Stores.For(qid).ReleaseActiveMany(ctx, byQueue[qid]); err != nil {
-			return 0, err
-		}
+	ended, released, err := endPaid(ctx, o.d.Stores, o.log, rows)
+	if err != nil {
+		return 0, err
 	}
 	var last *pg.OutboxCursor
 	if b.Last != nil {
 		last = &pg.OutboxCursor{ID: b.Last.ID, CreatedAt: b.Last.CreatedAt}
 	}
-	if err := o.d.Repo.MarkReleasedAndAdvance(ctx, jtis, OrderConsumerName, last); err != nil {
+	if err := o.d.Repo.MarkReleasedAndAdvance(ctx, ended, released, OrderConsumerName, last); err != nil {
 		return 0, err
 	}
 	if len(b.Releases) > 0 {
@@ -200,7 +189,7 @@ func (e OrderEvents) Outbox() bool { return e == OrderEventsOutbox }
 
 type orderSinkRepo interface {
 	PaidReleases(ctx context.Context, customerID, jti string, occurredAt time.Time) ([]pg.PaidRelease, error)
-	MarkReleasedAndAdvance(ctx context.Context, jtis []string, consumer string, cursor *pg.OutboxCursor) error
+	MarkReleasedAndAdvance(ctx context.Context, ended, released []string, consumer string, cursor *pg.OutboxCursor) error
 	ApplyCarriedCreated(ctx context.Context, c pg.CarriedCreated) error
 	ApplyCarriedEnded(ctx context.Context, orderID, eventID, status string) error
 }
@@ -259,24 +248,64 @@ func (s *OrderSink) release(ctx context.Context, rel []pg.PaidRelease) error {
 	if len(rel) == 0 {
 		return nil
 	}
-	byQueue := map[string][]store.CustomerJti{}
-	jtis := make([]string, 0, len(rel))
-	for _, r := range rel {
-		jtis = append(jtis, r.Jti)
-		if !core.ValidQid(r.QueueID) {
-			s.log.Error("order.paid: admission in an invalid queue; not released in Redis", "qid", r.QueueID)
-			continue
-		}
-		byQueue[r.QueueID] = append(byQueue[r.QueueID], store.CustomerJti{CustomerID: r.CustomerID, Jti: r.Jti, TtlMs: r.TtlMs})
+	rows := make([]paidRow, len(rel))
+	for i, r := range rel {
+		rows[i] = paidRow{QueueID: r.QueueID, CustomerJti: store.CustomerJti{CustomerID: r.CustomerID, Jti: r.Jti, TtlMs: r.TtlMs, End: r.End}}
 	}
-	for qid, rows := range byQueue {
-		if _, err := s.d.Stores.For(qid).ReleaseActiveMany(ctx, rows); err != nil {
-			return err
-		}
+	ended, released, err := endPaid(ctx, s.d.Stores, s.log, rows)
+	if err != nil {
+		return err
 	}
-	if err := s.d.Repo.MarkReleasedAndAdvance(ctx, jtis, OrderConsumerName, nil); err != nil {
+	if err := s.d.Repo.MarkReleasedAndAdvance(ctx, ended, released, OrderConsumerName, nil); err != nil {
 		return err
 	}
 	s.log.Info("order.paid: admissions ended, checkout slots released", "n", len(rel))
 	return nil
+}
+
+// paidRow is one admission an order.paid reached, in its session's queue.
+type paidRow struct {
+	QueueID string
+	store.CustomerJti
+}
+
+// endPaid is the Redis half shared by both paid paths: release_active.lua per queue (pipelined). An admission
+// reached twice (by an event naming it and by a no-jti customer match) is ended. Returns the jtis for PG: ended
+// (released + revoked) and released only (the no-jti match: the slot, never the token). A row in an invalid
+// queue is logged and skipped in Redis (PG checks queue_id; never stall the consumer on a bad row) but still
+// marked in PG.
+func endPaid(ctx context.Context, stores *store.Registry, log *slog.Logger, rows []paidRow) (ended, released []string, err error) {
+	idx := map[string]int{}
+	var uniq []paidRow
+	for _, r := range rows {
+		if i, ok := idx[r.Jti]; ok {
+			uniq[i].End = uniq[i].End || r.End
+			continue
+		}
+		idx[r.Jti] = len(uniq)
+		uniq = append(uniq, r)
+	}
+	byQueue := map[string][]store.CustomerJti{}
+	var order []string
+	for _, r := range uniq {
+		if r.End {
+			ended = append(ended, r.Jti)
+		} else {
+			released = append(released, r.Jti)
+		}
+		if !core.ValidQid(r.QueueID) {
+			log.Error("order.paid: admission in an invalid queue; not released in Redis", "qid", r.QueueID)
+			continue
+		}
+		if _, seen := byQueue[r.QueueID]; !seen {
+			order = append(order, r.QueueID)
+		}
+		byQueue[r.QueueID] = append(byQueue[r.QueueID], r.CustomerJti)
+	}
+	for _, qid := range order {
+		if _, err := stores.For(qid).ReleaseActiveMany(ctx, byQueue[qid]); err != nil {
+			return nil, nil, err
+		}
+	}
+	return ended, released, nil
 }

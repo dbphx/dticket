@@ -909,11 +909,21 @@ func (s *Store) RevokeCustomer(ctx context.Context, cid string, jtis []RevokedJt
 	return err
 }
 
-// ReleaseActive (§7.6 order.paid, release_active.lua) ends the paid admission: rv:{jti} for its remaining
-// lifetime (the entry's admExp, else ttlMs from PG); and only while e:{cid}.jti is that jti: ZREM active jti and
-// ADMITTED → USED_UP. true = the entry held that jti.
-func (s *Store) ReleaseActive(ctx context.Context, cid, jti string, ttlMs int64) (bool, error) {
-	return s.runBool(ctx, wrReleaseActive, []string{s.K.Entry(cid), s.K.Active}, jti, fmtInt(max(0, ttlMs)), s.K.Prefix)
+// ReleaseActive (§7.6 order.paid, release_active.lua). end (the order named this admission) ends it: rv:{jti}
+// for its remaining lifetime (the entry's admExp, else ttlMs from PG); and only while e:{cid}.jti is that jti: ZREM
+// active jti and ADMITTED → USED_UP. !end (the no-jti customer match) only frees the slot: ZREM while e:{cid}.jti
+// is that jti. true = the entry held that jti.
+func (s *Store) ReleaseActive(ctx context.Context, cid, jti string, ttlMs int64, end bool) (bool, error) {
+	return s.runBool(ctx, wrReleaseActive, []string{s.K.Entry(cid), s.K.Active}, releaseActiveArgs(CustomerJti{
+		CustomerID: cid, Jti: jti, TtlMs: ttlMs, End: end}, s.K.Prefix)...)
+}
+
+func releaseActiveArgs(x CustomerJti, prefix string) []any {
+	end := "0"
+	if x.End {
+		end = "1"
+	}
+	return []any{x.Jti, fmtInt(max(0, x.TtlMs)), prefix, end}
 }
 
 // ReleaseAdmission (POST /wr/v1/release): the buyer gives the place back: jti out of `active`, rv:{jti} until
@@ -969,6 +979,9 @@ func (s *Store) RedisTimeMs(ctx context.Context) (int64, error) {
 type CustomerJti struct {
 	CustomerID, Jti string
 	TtlMs           int64
+	// End: the order named this admission (payload.admissionJti): end it (rv:{jti}, USED_UP). false: the no-jti
+	// customer match, which only frees the slot.
+	End bool
 }
 
 // ReleaseActiveMany is ReleaseActive for many admissions in one pipeline. Returns how many entries held their jti.
@@ -981,15 +994,15 @@ func (s *Store) ReleaseActiveMany(ctx context.Context, rows []CustomerJti) (int6
 	p := s.r.Pipeline()
 	cmds := make([]*redis.Cmd, len(rows))
 	for i, x := range rows {
-		cmds[i] = sc.EvalSha(ctx, p, []string{s.K.Entry(x.CustomerID), s.K.Active}, x.Jti, fmtInt(max(0, x.TtlMs)), s.K.Prefix)
+		cmds[i] = sc.EvalSha(ctx, p, []string{s.K.Entry(x.CustomerID), s.K.Active}, releaseActiveArgs(x, s.K.Prefix)...)
 	}
 	_, _ = p.Exec(ctx) // per-command errors are read below
 	var n int64
 	for i, c := range cmds {
 		v, err := c.Result()
 		if isNoScript(err) {
-			v, err = sc.Run(ctx, s.r, []string{s.K.Entry(rows[i].CustomerID), s.K.Active}, rows[i].Jti,
-				fmtInt(max(0, rows[i].TtlMs)), s.K.Prefix).Result()
+			v, err = sc.Run(ctx, s.r, []string{s.K.Entry(rows[i].CustomerID), s.K.Active},
+				releaseActiveArgs(rows[i], s.K.Prefix)...).Result()
 		}
 		if err != nil && !errors.Is(err, redis.Nil) {
 			return 0, err
