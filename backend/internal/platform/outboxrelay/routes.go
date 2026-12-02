@@ -67,7 +67,8 @@ var CommerceRoutes = map[string]string{
 }
 
 // CatalogRoutes routes the outbox of the catalog schema (cmd/catalog); catalog.show.rescheduled is dropped
-// (the topic table does not carry it).
+// (the topic table does not carry it): a show's new start reaches the services in catalog.event.state, written
+// in the same transaction (ticketing: group ticketing.show-schedule → ticketing.show_schedule).
 var CatalogRoutes = map[string]string{
 	"catalog.event.cancelled":    TopicCatalogEvent,
 	"catalog.show.cancelled":     TopicCatalogEvent,

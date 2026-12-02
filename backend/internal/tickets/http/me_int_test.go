@@ -330,3 +330,83 @@ func TestMyTickets(t *testing.T) {
 		}
 	})
 }
+
+// state is catalog.event.state of event with one show starting at startsAt, as a Kafka record.
+func stateRecord(t *testing.T, eventID, showID string, version int64, startsAt time.Time) kafkax.Record {
+	t.Helper()
+	b, err := protojson.Marshal(&eventsv1.EventState{EventId: eventID, Version: version, Status: "ON_SALE",
+		Shows: []*eventsv1.ShowState{{ShowId: showID, Status: "SCHEDULED", StartsAt: timestamppb.New(startsAt),
+			EndsAt: timestamppb.New(startsAt.Add(3 * time.Hour))}}})
+	require.NoError(t, err)
+	return kafkax.Record{Topic: tickets.TopicEventState, Key: eventID, Value: b,
+		Headers: map[string]string{kafkax.HeaderEventID: uuid.Must(uuid.NewV7()).String(), kafkax.HeaderEventType: tickets.EventStateType}}
+}
+
+// a show catalog reschedules is listed at its new time and in the tab of its new time (final review I3); an
+// older snapshot of the event never undoes it; a malformed snapshot start never fails the list (M2).
+func TestMyTicketsFollowShowSchedule(t *testing.T) {
+	t.Parallel()
+	e := start(t)
+	proj := &tickets.ScheduleProjection{Pool: e.pool}
+	me := uuid.NewString()
+	now := time.Now().UTC().Truncate(time.Second)
+	postponed := e.buy(t, me, now.Add(-48*time.Hour), "Hoãn")
+	tok := e.token(t, me)
+
+	var l listJSON
+	require.Equal(t, http.StatusOK, e.get(t, "/v1/me/tickets?upcoming=false", tok, &l))
+	require.Equal(t, []string{postponed.ShowId}, showIDs(l), "before the schedule: the snapshot's start, past")
+
+	newStart := now.Add(24 * time.Hour)
+	require.NoError(t, proj.Handle(bg, stateRecord(t, postponed.EventId, postponed.ShowId, 5, newStart)))
+	require.Equal(t, http.StatusOK, e.get(t, "/v1/me/tickets", tok, &l))
+	require.Equal(t, []string{postponed.ShowId}, showIDs(l), "rescheduled: upcoming")
+	require.True(t, l.Shows[0].StartsAt.Equal(newStart), l.Shows[0].StartsAt)
+	require.Equal(t, http.StatusOK, e.get(t, "/v1/me/tickets?upcoming=false", tok, &l))
+	require.Empty(t, l.Shows)
+	var one showJSON
+	require.Equal(t, http.StatusOK, e.get(t, "/v1/me/tickets/"+func() string {
+		var u listJSON
+		e.get(t, "/v1/me/tickets", tok, &u)
+		return u.Shows[0].Tickets[0].ID
+	}(), tok, &one))
+	require.True(t, one.StartsAt.Equal(newStart), "one ticket: the scheduled start too")
+
+	// an older (or replayed) state changes nothing; a newer one moves it again
+	require.NoError(t, proj.Handle(bg, stateRecord(t, postponed.EventId, postponed.ShowId, 4, now.Add(-48*time.Hour))))
+	require.NoError(t, proj.Handle(bg, stateRecord(t, postponed.EventId, postponed.ShowId, 5, now.Add(-48*time.Hour))))
+	require.Equal(t, http.StatusOK, e.get(t, "/v1/me/tickets", tok, &l))
+	require.True(t, l.Shows[0].StartsAt.Equal(newStart), "older version ignored")
+	require.NoError(t, proj.Handle(bg, stateRecord(t, postponed.EventId, postponed.ShowId, 6, newStart.Add(time.Hour))))
+	require.Equal(t, http.StatusOK, e.get(t, "/v1/me/tickets", tok, &l))
+	require.True(t, l.Shows[0].StartsAt.Equal(newStart.Add(time.Hour)))
+
+	// malformed records: a state of another key / undecodable is permanent; other event types are ignored
+	bad := stateRecord(t, postponed.EventId, postponed.ShowId, 7, now)
+	bad.Key = uuid.NewString()
+	require.ErrorIs(t, proj.Handle(bg, bad), kafkax.ErrPermanent)
+	bad = stateRecord(t, postponed.EventId, postponed.ShowId, 7, now)
+	bad.Value = []byte("{")
+	require.ErrorIs(t, proj.Handle(bg, bad), kafkax.ErrPermanent)
+	bad.Headers[kafkax.HeaderEventType] = "catalog.event.cancelled"
+	require.NoError(t, proj.Handle(bg, bad))
+
+	// M2: one snapshot with a malformed showStartsAt (no schedule row) is listed with an unknown start
+	broken := e.buy(t, me, now.Add(48*time.Hour), "Hỏng")
+	_, err := e.pool.Exec(bg, `UPDATE order_snapshot SET payload = jsonb_set(payload, '{showStartsAt}', '"not-a-time"') WHERE order_id = $1`,
+		broken.OrderId)
+	require.NoError(t, err)
+	var raw struct {
+		Shows []struct {
+			ShowID   string  `json:"showId"`
+			StartsAt *string `json:"startsAt"`
+		} `json:"shows"`
+	}
+	require.Equal(t, http.StatusOK, e.get(t, "/v1/me/tickets", tok, &raw))
+	require.Len(t, raw.Shows, 2)
+	require.Equal(t, postponed.ShowId, raw.Shows[0].ShowID, "known start first")
+	require.Equal(t, broken.ShowId, raw.Shows[1].ShowID, "unknown start: upcoming, last")
+	require.Nil(t, raw.Shows[1].StartsAt)
+	require.Equal(t, http.StatusOK, e.get(t, "/v1/me/tickets?upcoming=false", tok, &l))
+	require.Empty(t, l.Shows)
+}

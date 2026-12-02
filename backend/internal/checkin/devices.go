@@ -314,8 +314,8 @@ type enrolledGate struct {
 
 var errEnrollCode = &apiErr{http.StatusConflict, "ENROLL_CODE_INVALID", "This enroll code is unknown, used or expired.", nil}
 
-// ExpiryAfterShow / ExpiryWithoutShow: a device's expires_at is the latest show start among the show's
-// tickets (their order snapshots) + ExpiryAfterShow, else enroll time + ExpiryWithoutShow.
+// ExpiryAfterShow / ExpiryWithoutShow: a device's expires_at is the show's start (show_schedule, else the
+// latest among its tickets' order snapshots) + ExpiryAfterShow, never before enroll time + ExpiryWithoutShow.
 const (
 	ExpiryAfterShow   = 18 * time.Hour
 	ExpiryWithoutShow = 24 * time.Hour
@@ -356,8 +356,7 @@ func (m *Module) enroll(r *http.Request, code string, key json.RawMessage, appVe
 		var id, label, show string
 		var gate *string
 		var createdBy uuid.UUID
-		// the device's show, then its latest show start from the tickets' snapshots (parsed here: a malformed
-		// showStartsAt in one snapshot is skipped, never a failed cast)
+		// the device's show, then its expiry from the show's start (deviceExpiry)
 		var showID uuid.UUID
 		err := tx.QueryRow(r.Context(), `SELECT show_id FROM checkin_device
 		  WHERE enroll_code_hash = $1 AND status = 'PENDING' AND enroll_expires_at > now() AND gate_id IS NOT NULL`, HashSecret(code)).Scan(&showID)
@@ -401,30 +400,35 @@ func (m *Module) enroll(r *http.Request, code string, key json.RawMessage, appVe
 	return out, nil
 }
 
-// deviceExpiry is a device's expires_at: the latest showStartsAt among show's tickets' order snapshots +
-// ExpiryAfterShow, else now + ExpiryWithoutShow. Values that are not RFC 3339 are skipped, so one malformed
-// snapshot never fails an enroll.
+// deviceExpiry is a device's expires_at: max(show start + ExpiryAfterShow, now + ExpiryWithoutShow). The show
+// start is ticketing's show_schedule (fed by catalog.event.state, so a postponed show counts at its new time),
+// else the latest showStartsAt among show's tickets' order snapshots; values that are not RFC 3339 are skipped,
+// so one malformed snapshot never fails an enroll. The floor keeps a device enrolled for a show whose start is
+// long past (a late audit, a reschedule ticketing has not seen yet) from being born expired.
 func deviceExpiry(ctx context.Context, tx pgx.Tx, show uuid.UUID) (time.Time, error) {
-	rows, err := tx.Query(ctx, `SELECT DISTINCT p.payload->>'showStartsAt' FROM ticket t JOIN order_snapshot p ON p.order_id = t.order_id
-	  WHERE t.show_id = $1 AND p.payload ? 'showStartsAt'`, show)
+	floor := time.Now().Add(ExpiryWithoutShow)
+	latest, ok, err := tickets.ScheduledStart(ctx, tx, show)
 	if err != nil {
 		return time.Time{}, err
 	}
-	vals, err := pgx.CollectRows(rows, pgx.RowTo[*string])
-	if err != nil {
-		return time.Time{}, err
-	}
-	var latest time.Time
-	for _, v := range vals {
-		if v == nil {
-			continue
+	if !ok {
+		rows, err := tx.Query(ctx, `SELECT DISTINCT p.payload->>'showStartsAt' FROM ticket t JOIN order_snapshot p ON p.order_id = t.order_id
+		  WHERE t.show_id = $1 AND p.payload ? 'showStartsAt'`, show)
+		if err != nil {
+			return time.Time{}, err
 		}
-		if t, err := time.Parse(time.RFC3339Nano, *v); err == nil && t.After(latest) {
-			latest = t
+		vals, err := pgx.CollectRows(rows, pgx.RowTo[*string])
+		if err != nil {
+			return time.Time{}, err
+		}
+		for _, v := range vals {
+			if t := tickets.ParseShowStart(v); t != nil && t.After(latest) {
+				latest = *t
+			}
 		}
 	}
-	if latest.IsZero() {
-		return time.Now().Add(ExpiryWithoutShow), nil
+	if latest.IsZero() || latest.Add(ExpiryAfterShow).Before(floor) {
+		return floor, nil
 	}
 	return latest.Add(ExpiryAfterShow), nil
 }

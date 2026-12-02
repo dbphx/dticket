@@ -669,3 +669,38 @@ func TestEnrollIgnoresMalformedShowStart(t *testing.T) {
 	require.NoError(t, e.pool.QueryRow(bg, `SELECT expires_at FROM checkin_device WHERE id = $1`, d.id).Scan(&exp))
 	require.WithinDuration(t, starts.Add(18*time.Hour), exp, time.Second, "the well-formed start counts, the bad one is skipped")
 }
+
+// a device enrolled for a show whose start is long past is not born expired: it lives at least a day and
+// bootstraps (final review I1)
+func TestEnrollForPastShowStillBootstraps(t *testing.T) {
+	e := start(t)
+	show := uuid.NewString()
+	e.buy(t, show, time.Now().Add(-72*time.Hour))
+	_, code := e.newDevice(t, show, e.gate(t, show, "Cổng A"), "A-01")
+	d, r := e.enroll(t, code)
+	require.Equal(t, http.StatusOK, r.code, r.raw)
+	var exp time.Time
+	require.NoError(t, e.pool.QueryRow(bg, `SELECT expires_at FROM checkin_device WHERE id = $1`, d.id).Scan(&exp))
+	require.WithinDuration(t, time.Now().Add(24*time.Hour), exp, 5*time.Second, "floor: now + 24 h")
+	b := e.signed(t, d, d.key, http.MethodGet, "/v1/checkin/bootstrap", nil, time.Now())
+	require.Equal(t, http.StatusOK, b.code, b.raw)
+}
+
+// a postponed show: the device's expiry follows ticketing's show_schedule, not the frozen snapshot (I1 / I3)
+func TestEnrollFollowsShowSchedule(t *testing.T) {
+	e := start(t)
+	show, event := uuid.NewString(), uuid.NewString()
+	e.buy(t, show, time.Now().Add(-72*time.Hour))
+	newStart := time.Now().Add(72 * time.Hour).Truncate(time.Second)
+	st := &eventsv1.EventState{EventId: event, Version: 3, Status: "ON_SALE",
+		Shows: []*eventsv1.ShowState{{ShowId: show, Status: "SCHEDULED", StartsAt: timestamppb.New(newStart)}}}
+	n, err := tickets.ApplyShowSchedule(bg, e.pool, st, nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, n)
+	_, code := e.newDevice(t, show, e.gate(t, show, "Cổng A"), "A-01")
+	d, r := e.enroll(t, code)
+	require.Equal(t, http.StatusOK, r.code, r.raw)
+	var exp time.Time
+	require.NoError(t, e.pool.QueryRow(bg, `SELECT expires_at FROM checkin_device WHERE id = $1`, d.id).Scan(&exp))
+	require.WithinDuration(t, newStart.Add(18*time.Hour), exp, time.Second, "scheduled start + 18 h")
+}

@@ -23,16 +23,19 @@ const signBatch = 500
 // columns a legacy row lacks come from the order's stored snapshot when it is still there (owner, ticket
 // type, number, name, seat, zone); ticket_type_no is 0 when the snapshot lacks it or is gone. The QR is the
 // row's version and issued_at, signed with the active kid. A ticket that cannot be signed (a seat label over
-// 24 bytes) is logged alert=P1 and left for the next run. Returns how many it signed.
+// 24 bytes) is logged alert=P1 and left for the next run; the run moves past it by id, so a batch of them never
+// stops the tickets after it from being signed. Returns how many it signed.
 func (s *Service) SignMissing(ctx context.Context) (int, error) {
 	if s.Signer == nil {
 		return 0, errNoSigner
 	}
 	total := 0
+	var after uuid.UUID // cursor by id: a batch full of unsignable tickets never stalls the run
 	for {
-		n, full, err := s.signBatch(ctx)
+		n, last, full, err := s.signBatch(ctx, after)
 		total += n
-		if err != nil || !full || n == 0 {
+		after = last
+		if err != nil || !full {
 			if total > 0 {
 				s.log.Info("tickets.sign_missing: signed", "tickets", total)
 			}
@@ -52,12 +55,13 @@ type unsignedTicket struct {
 	snapshot                          []byte
 }
 
-func (s *Service) signBatch(ctx context.Context) (signed int, full bool, err error) {
+// signBatch signs up to signBatch unsigned tickets with id > after; last is the highest id it read.
+func (s *Service) signBatch(ctx context.Context, after uuid.UUID) (signed int, last uuid.UUID, full bool, err error) {
 	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `SELECT t.id, t.show_id, t.order_item_id::text, t.issued_at, t.version, t.owner_customer_id::text,
             t.ticket_type_id::text, t.ticket_type_name, t.show_seat_id::text, t.seat_label, t.zone_code, t.ticket_type_no, p.payload
           FROM ticket t LEFT JOIN order_snapshot p ON p.order_id = t.order_id
-          WHERE t.qr_payload IS NULL ORDER BY t.id LIMIT $1 FOR UPDATE OF t SKIP LOCKED`, signBatch)
+          WHERE t.qr_payload IS NULL AND t.id > $2 ORDER BY t.id LIMIT $1 FOR UPDATE OF t SKIP LOCKED`, signBatch, after)
 		if err != nil {
 			return err
 		}
@@ -70,7 +74,9 @@ func (s *Service) signBatch(ctx context.Context) (signed int, full bool, err err
 			return err
 		}
 		full = len(todo) == signBatch
+		last = after
 		for _, t := range todo {
+			last = t.id
 			ok, err := s.signOne(ctx, tx, t)
 			if err != nil {
 				return err
@@ -82,9 +88,9 @@ func (s *Service) signBatch(ctx context.Context) (signed int, full bool, err err
 		return nil
 	})
 	if err != nil {
-		return 0, false, err
+		return 0, after, false, err
 	}
-	return signed, full, nil
+	return signed, last, full, nil
 }
 
 // signOne fills t's missing columns from its snapshot item and stores its signed QR.

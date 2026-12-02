@@ -85,3 +85,25 @@ func TestBackfillSignsLegacyTickets(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, n, "signed once")
 }
+
+// A full batch of tickets that can never be signed (seat label over 24 bytes) at the head of the id order does
+// not stop the run: the tickets after them are signed (final review M3).
+func TestBackfillMovesPastUnsignable(t *testing.T) {
+	e := startVoidEnv(t)
+	show := uuid.NewString()
+	_, err := e.owner.Exec(bg, `INSERT INTO ticketing.ticket (id, order_id, order_item_id, event_id, show_id, code, seat_label, created_at, issued_at)
+        SELECT ('00000000-0000-4000-8000-' || lpad(to_hex(g), 12, '0'))::uuid, gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), $1,
+               'U' || lpad(g::text, 9, '0'), repeat('X', 30), now(), now()
+          FROM generate_series(1, 501) g`, show)
+	require.NoError(t, err)
+	good := uuid.NewString()
+	_, err = e.owner.Exec(bg, `INSERT INTO ticketing.ticket (id, order_id, order_item_id, event_id, show_id, code, created_at, issued_at)
+        VALUES ('ffffffff-0000-4000-8000-000000000001', gen_random_uuid(), $2, gen_random_uuid(), $1, 'G000000001', now(), now())`, show, good)
+	require.NoError(t, err)
+	n, err := e.svc.SignMissing(bg)
+	require.NoError(t, err)
+	require.Equal(t, 1, n, "the signable ticket after 501 unsignable ones is signed")
+	var signed bool
+	require.NoError(t, e.owner.QueryRow(bg, `SELECT qr_payload IS NOT NULL FROM ticketing.ticket WHERE order_item_id = $1`, good).Scan(&signed))
+	require.True(t, signed)
+}

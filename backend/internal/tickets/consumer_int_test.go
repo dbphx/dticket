@@ -376,3 +376,36 @@ func (h *staleLog) Handle(_ context.Context, r slog.Record) error {
 }
 func (h *staleLog) WithAttrs([]slog.Attr) slog.Handler { return h }
 func (h *staleLog) WithGroup(string) slog.Handler      { return h }
+
+// catalog.event.state on the event-state topic reaches ticketing.show_schedule through Run (group
+// ticketing.show-schedule, the service's pool and the inprocess owner pool alike): the latest version wins, a
+// redelivered older state changes nothing.
+func TestRunProjectsShowSchedule(t *testing.T) {
+	e := startKafkaEnv(t)
+	for _, pool := range []*pgxpool.Pool{e.svc, e.inproc} {
+		event, show := uuid.NewString(), uuid.NewString()
+		at := time.Now().UTC().Truncate(time.Second).Add(72 * time.Hour)
+		state := func(version int64, starts time.Time) kafkax.Message {
+			b, err := protojson.Marshal(&eventsv1.EventState{EventId: event, Version: version, Status: "ON_SALE",
+				Shows: []*eventsv1.ShowState{{ShowId: show, Status: "SCHEDULED", StartsAt: timestamppb.New(starts)}}})
+			require.NoError(t, err)
+			return kafkax.Message{Topic: tickets.TopicEventState, Key: event, Value: b,
+				Headers: map[string]string{kafkax.HeaderEventID: eventID(), kafkax.HeaderEventType: tickets.EventStateType}}
+		}
+		require.NoError(t, e.prod.PublishSync(bg, []kafkax.Message{state(2, at.Add(-time.Hour)), state(3, at), state(1, at.Add(-48*time.Hour))}))
+		ctx, cancel := context.WithCancel(bg)
+		done := make(chan struct{})
+		go func() {
+			_ = tickets.Run(ctx, tickets.RunOptions{Pool: pool, Brokers: []string{e.brokers}, Producer: e.prod, PollInterval: 50 * time.Millisecond})
+			close(done)
+		}()
+		require.Eventually(t, func() bool {
+			return e.n(t, `SELECT count(*) FROM ticketing.show_schedule WHERE show_id = $1 AND version = 3`, show) == 1
+		}, 30*time.Second, 100*time.Millisecond)
+		var got time.Time
+		require.NoError(t, e.owner.QueryRow(bg, `SELECT starts_at FROM ticketing.show_schedule WHERE show_id = $1`, show).Scan(&got))
+		require.True(t, got.Equal(at), got)
+		cancel()
+		<-done
+	}
+}

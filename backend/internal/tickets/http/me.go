@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"sort"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -13,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/dticket/backend/internal/api"
+	"github.com/dticket/backend/internal/tickets"
 )
 
 // UpcomingWindow: a show stays "upcoming" until this long after its start (the buyer still needs the QR at
@@ -20,7 +22,8 @@ import (
 const UpcomingWindow = 6 * time.Hour
 
 // me is the buyer's "Vé của tôi": the tickets the caller owns (owner_customer_id), VOID ones included without
-// their QR, with the display fields of their order's snapshot (ticketing reads nothing of catalog or commerce).
+// their QR, with the display fields of their order's snapshot and the show's start from show_schedule
+// (ticketing reads nothing of catalog or commerce directly).
 type me struct {
 	pool *pgxpool.Pool
 	auth *api.BuyerAuth
@@ -60,30 +63,38 @@ type row struct {
 	show
 }
 
-// selectTickets reads the caller's tickets with their snapshot's display fields; the caller appends WHERE
-// conditions on t / starts_at and the ORDER BY.
+// selectTickets reads the caller's tickets with their show's start (ticketing's show_schedule, fed by
+// catalog.event.state, so a rescheduled show has its new time; else the order snapshot's showStartsAt, parsed
+// in Go so one malformed snapshot never fails the list) and their snapshot's display fields; the caller
+// appends WHERE conditions on t.
 const selectTickets = `SELECT t.id::text, t.code, t.status, coalesce(t.ticket_type_name, ''), t.seat_label, t.zone_code,
        CASE WHEN t.status = 'VOID' THEN NULL ELSE t.qr_payload END, t.checked_in_at, t.void_reason,
        t.show_id::text, t.event_id::text, coalesce(p.payload->>'eventTitle', ''), coalesce(p.payload->>'showName', ''),
-       (p.payload->>'showStartsAt')::timestamptz, coalesce(p.payload->>'venueName', ''), coalesce(p.payload->>'venueAddress', '')
-  FROM ticket t LEFT JOIN order_snapshot p ON p.order_id = t.order_id
+       ss.starts_at, p.payload->>'showStartsAt', coalesce(p.payload->>'venueName', ''), coalesce(p.payload->>'venueAddress', '')
+  FROM ticket t LEFT JOIN order_snapshot p ON p.order_id = t.order_id LEFT JOIN show_schedule ss ON ss.show_id = t.show_id
  WHERE t.owner_customer_id = $1`
 
 func scanRow(r pgx.CollectableRow) (row, error) {
 	var x row
+	var scheduled *time.Time
+	var snapshot *string
 	err := r.Scan(&x.ID, &x.Code, &x.Status, &x.TicketTypeName, &x.SeatLabel, &x.ZoneCode, &x.QR, &x.CheckedInAt, &x.VoidReason,
-		&x.ShowID, &x.EventID, &x.EventTitle, &x.ShowName, &x.StartsAt, &x.VenueName, &x.VenueAddress)
+		&x.ShowID, &x.EventID, &x.EventTitle, &x.ShowName, &scheduled, &snapshot, &x.VenueName, &x.VenueAddress)
 	if x.CheckedInAt != nil {
 		*x.CheckedInAt = x.CheckedInAt.UTC()
 	}
-	if x.StartsAt != nil {
-		*x.StartsAt = x.StartsAt.UTC()
+	if scheduled != nil {
+		at := scheduled.UTC()
+		x.StartsAt = &at
+	} else {
+		x.StartsAt = tickets.ParseShowStart(snapshot)
 	}
 	return x, err
 }
 
 // list: GET /v1/me/tickets?upcoming=true|false. upcoming (default): shows starting after now − UpcomingWindow
-// (or of unknown start), soonest first; false: the others, latest first. Tickets within a show by issue order.
+// (or of unknown start), soonest first; false: the others, latest first; the start is show_schedule's, else the
+// snapshot's. Then by show id, tickets within a show by id.
 func (m *me) list(w http.ResponseWriter, r *http.Request) {
 	upcoming := true
 	switch r.URL.Query().Get("upcoming") {
@@ -100,14 +111,7 @@ func (m *me) list(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"shows": []any{}})
 		return
 	}
-	q := selectTickets + ` AND ((p.payload->>'showStartsAt')::timestamptz IS NULL
-         OR (p.payload->>'showStartsAt')::timestamptz >= now() - make_interval(secs => $2))
-       ORDER BY 14 ASC NULLS LAST, 10, 1`
-	if !upcoming {
-		q = selectTickets + ` AND (p.payload->>'showStartsAt')::timestamptz < now() - make_interval(secs => $2)
-       ORDER BY 14 DESC, 10, 1`
-	}
-	rows, err := m.pool.Query(r.Context(), q, cid, UpcomingWindow.Seconds())
+	rows, err := m.pool.Query(r.Context(), selectTickets, cid)
 	var all []row
 	if err == nil {
 		all, err = pgx.CollectRows(rows, scanRow)
@@ -116,6 +120,29 @@ func (m *me) list(w http.ResponseWriter, r *http.Request) {
 		m.fail(w, r, err)
 		return
 	}
+	// upcoming: start unknown or after now − UpcomingWindow, soonest first (unknown last); past: latest first;
+	// then by show id, then ticket id
+	cut := time.Now().Add(-UpcomingWindow)
+	kept := all[:0]
+	for _, x := range all {
+		if (x.StartsAt == nil || !x.StartsAt.Before(cut)) == upcoming {
+			kept = append(kept, x)
+		}
+	}
+	all = kept
+	sort.SliceStable(all, func(i, j int) bool {
+		a, b := all[i], all[j]
+		if c := compareStart(a.StartsAt, b.StartsAt); c != 0 {
+			if upcoming {
+				return c < 0
+			}
+			return c > 0
+		}
+		if a.ShowID != b.ShowID {
+			return a.ShowID < b.ShowID
+		}
+		return a.ID < b.ID
+	})
 	type group struct {
 		show
 		Tickets []ticket `json:"tickets"`
@@ -157,6 +184,19 @@ func (m *me) one(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, x)
+}
+
+// compareStart orders two starts, an unknown one after every known one.
+func compareStart(a, b *time.Time) int {
+	switch {
+	case a == nil && b == nil:
+		return 0
+	case a == nil:
+		return 1
+	case b == nil:
+		return -1
+	}
+	return a.Compare(*b)
 }
 
 func (m *me) fail(w http.ResponseWriter, r *http.Request, err error) {

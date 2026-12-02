@@ -36,7 +36,8 @@ type RunOptions struct {
 	Dev bool
 }
 
-// Run is ticketing: the order consumer (group ticketing), the tickets.issue job runner (with the periodic
+// Run is ticketing: the order consumer (group ticketing), the show schedule projection (group
+// ticketing.show-schedule, catalog.event.state → show_schedule), the tickets.issue job runner (with the periodic
 // tickets.sign_missing), the relay of the
 // ticketing outbox and the hourly cleanups (outbox / inbox; order snapshots past Retention, order states kept). It returns when ctx is done and all of them have stopped. Kafka
 // down: the consumer waits, jobs already queued are issued, tickets.issued rows wait in the outbox.
@@ -50,6 +51,11 @@ func Run(ctx context.Context, o RunOptions) error {
 		}
 	}
 	cons, err := kafkax.NewConsumer(NewConsumer(o.Pool, o.Log).Config(o.Brokers))
+	if err != nil {
+		return err
+	}
+	// catalog.event.state → show_schedule (group ticketing.show-schedule, blocking: no DLQ)
+	sched, err := kafkax.NewConsumer((&ScheduleProjection{Pool: o.Pool, Log: o.Log}).Config(o.Brokers))
 	if err != nil {
 		return err
 	}
@@ -72,11 +78,11 @@ func Run(ctx context.Context, o RunOptions) error {
 	relay := outboxrelay.New(outboxrelay.Options{Pool: o.Pool, Producer: o.Producer, Routes: outboxrelay.TicketingRoutes,
 		Schema: Schema, Holder: o.RelayHolder, Log: o.Log})
 	var wg sync.WaitGroup
-	for _, f := range []func(context.Context) error{cons.Run, runner.Run, relay.Run} {
+	for _, f := range []func(context.Context) error{cons.Run, sched.Run, runner.Run, relay.Run} {
 		wg.Add(1)
 		go func() { defer wg.Done(); _ = f(ctx) }()
 	}
-	o.Log.Info("ticketing running", "group", ConsumerGroup, "topic", TopicOrder)
+	o.Log.Info("ticketing running", "group", ConsumerGroup, "topic", TopicOrder, "scheduleGroup", ScheduleGroup)
 	wg.Wait()
 	return nil
 }
