@@ -78,6 +78,7 @@ export interface Strings {
     notFoundLead: string;
     seeOthers: string;
     queueNote: string;
+    lapsed: string;
     left: (n: number) => string;
   };
   checkout: {
@@ -400,6 +401,7 @@ export const VI: Strings = {
     notFoundLead: 'Sự kiện đã bị gỡ hoặc chưa được công bố.',
     seeOthers: 'Xem các sự kiện khác',
     queueNote: 'Khi đông người, bạn sẽ vào phòng chờ trước khi mua.',
+    lapsed: 'Hết thời gian mua vé. Bấm "Mua vé" để xếp hàng lại.',
     left: (n) => `Còn ${n} vé`,
   },
   checkout: {
@@ -417,7 +419,7 @@ export const VI: Strings = {
     zonePickFirst: 'Chọn một khu vực trên sơ đồ.',
     admissionLeft: 'Thời gian mua vé còn',
     admissionWarn: 'Còn chưa đầy 1 phút để đặt vé. Hết giờ bạn sẽ được đưa lại phòng chờ.',
-    admissionLapsed: 'Hết thời gian mua vé. Đang đưa bạn lại phòng chờ…',
+    admissionLapsed: 'Hết thời gian mua vé. Đang đưa bạn về trang sự kiện…',
     admissionSoldOut: 'Hết thời gian mua vé, và sự kiện đã bán hết vé.',
     less: (n) => `Bớt 1 ${n}`,
     more: (n) => `Thêm 1 ${n}`,
@@ -676,6 +678,7 @@ export const EN: Strings = {
     notFoundLead: 'This event was removed or is not published yet.',
     seeOthers: 'See other events',
     queueNote: 'When it is busy you go through the waiting room first.',
+    lapsed: 'Your time to buy ran out. Press "Buy tickets" to queue again.',
     left: (n) => `${n} left`,
   },
   checkout: {
@@ -693,7 +696,7 @@ export const EN: Strings = {
     zonePickFirst: 'Choose an area on the map.',
     admissionLeft: 'Time left to buy',
     admissionWarn: 'Less than a minute left to order. Then you go back to the waiting room.',
-    admissionLapsed: 'Your time to buy is up. Taking you back to the waiting room…',
+    admissionLapsed: 'Your time to buy is up. Taking you back to the event page…',
     admissionSoldOut: 'Your time to buy is up, and the event is sold out.',
     less: (n) => `One less ${n}`,
     more: (n) => `One more ${n}`,

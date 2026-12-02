@@ -22,6 +22,14 @@ $('shows-h').textContent = t.event.shows;
 $('about-h').textContent = t.event.about;
 const main = $('main');
 const slug = slugFrom(location.pathname, '/events/');
+// ?expired=1: the checkout sent the buyer back here when the time to buy ran out; say so once, never rejoin the
+// queue by itself (the buyer presses "Mua vé" to queue again). The flag leaves the URL so a reload is clean.
+const lapsed = new URLSearchParams(location.search).get('expired') === '1';
+if (lapsed) {
+  const u = new URL(location.href);
+  u.searchParams.delete('expired');
+  history.replaceState(history.state, '', u.pathname + u.search + u.hash);
+}
 
 function notFound(): void {
   document.title = `${t.event.notFound} — DTicket`;
@@ -89,7 +97,7 @@ function render(e: EventDetail): void {
     const toBuy = (ok: boolean) => {
       buy.href = ok ? waitingUrl(e.slug, e.id) : loginUrl(waitingUrl(e.slug, e.id));
       buy.textContent = ok ? t.event.buy : t.event.buyLogin;
-      note.textContent = ok ? t.event.queueNote : t.event.loginNote;
+      note.textContent = lapsed ? t.event.lapsed : ok ? t.event.queueNote : t.event.loginNote;
     };
     toBuy(!!api.token());
     buy.removeAttribute('aria-disabled');

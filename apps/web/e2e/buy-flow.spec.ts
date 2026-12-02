@@ -185,7 +185,7 @@ test('signed out: "Mua vé" asks to sign in; signup (phone, dev OTP shown on the
   expect(me.profileComplete).toBe(true);
 });
 
-test('time to buy: the admission lapses on the checkout → back to the waiting room with a note, a new number', async ({ page }) => {
+test('time to buy: the admission lapses on the checkout → back to the event page with a note, never auto-requeued', async ({ page }) => {
   test.setTimeout(4 * MIN);
   await endLiveSessions();
   await openGate(SEED_EVENT, { admissionTtlS: 60 }); // the event's waiting room, 1 minute to buy
@@ -206,12 +206,19 @@ test('time to buy: the admission lapses on the checkout → back to the waiting 
   await expect(page.locator('#adm-left')).toHaveText(/^0[01]:\d\d$/);
   await expect(timer).toHaveClass(/warn/);
 
-  // at zero: back to the waiting room for this event, told why; the old admission is gone
-  await page.waitForURL((u) => u.pathname === '/waiting' && u.searchParams.get('expired') === '1', { timeout: 90_000 });
-  expect(new URL(page.url()).searchParams.get('return')).toBe('/checkout/dem-nhac-mua-ha');
-  await expect(page.locator('#requeued')).toContainText('Hết thời gian mua vé');
+  // at zero: back to the event page, told why (the flag leaves the URL); the old admission is gone
+  await page.waitForURL((u) => u.pathname === '/events/dem-nhac-mua-ha', { timeout: 90_000 });
+  await expect(page.locator('#buy-note')).toContainText('Hết thời gian mua vé');
+  expect(new URL(page.url()).searchParams.get('expired')).toBeNull();
   expect(await page.evaluate(() => sessionStorage.getItem('dt_wr_admission'))).toBeNull();
-  // back in the queue by itself, with a new number at the back (spec 06: a lapsed admission is used up)
+  // never back in the queue by itself: stays on the event page; "Mua vé" queues again with a new number
+  await page.waitForTimeout(3_000);
+  expect(new URL(page.url()).pathname).toBe('/events/dem-nhac-mua-ha');
+  await page.locator('#buy').click();
+  await page.waitForURL((u) => u.pathname === '/waiting');
+  // the used-up turn shows "Vào lại hàng chờ" (EXPIRED view) or a plain "Vào hàng chờ" (JOIN): the buyer presses it
+  await expect(page.locator('body')).toHaveAttribute('data-view', /^(JOIN|EXPIRED)$/, { timeout: 30_000 });
+  await page.locator('#join').click();
   await expect.poll(async () => Number(await page.locator('body').getAttribute('data-seq')) || 0, { timeout: 30_000 })
     .toBeGreaterThan(firstSeq);
   await page.waitForURL(inCheckout, { timeout: 60_000 });

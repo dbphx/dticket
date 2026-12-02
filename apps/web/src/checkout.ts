@@ -8,7 +8,7 @@
 // While the tab holds a waiting-room admission, leaving the checkout by the site's own links (or "Rời khỏi trang
 // mua vé") asks first, then gives the place back (POST /wr/v1/release) so the next number is called at once.
 import { admissionForEvent, clearAdmissionForEvent, clearOrder, readOrder, releasePath, saveOrder } from './admission.js';
-import { ADMISSION_WARN_MS, admissionDeadline, requeueUrl, soldOut } from './admission-timer.js';
+import { ADMISSION_WARN_MS, admissionDeadline, lapsedUrl, soldOut } from './admission-timer.js';
 import { showWithCountdown, stopCountdown as stopRetryCountdown } from './retry-countdown.js';
 import { ZoneMap, zoneOpen, zoneTypes, type MapData, type Zone } from './zonemap.js';
 import { ApiError } from './api.js';
@@ -537,7 +537,7 @@ async function admissionLapsed(): Promise<void> {
   say(tc.admissionLapsed);
   errorBox.textContent = tc.admissionLapsed;
   errorBox.hidden = false;
-  location.replace(requeueUrl(slug, event?.id));
+  location.replace(lapsedUrl(slug));
 }
 setInterval(() => { paintAdmission(); paintLeave(); }, 1_000);
 

@@ -161,7 +161,7 @@ Spec: `06-waiting-room.md`.
   - `admissionTtlS` (thời gian được ở trong trang mua vé) sửa được bằng PATCH; giá trị mới áp dụng cho người vào từ lúc sửa. Lỗi cũ (từ GO-API-38, sửa GO-API-75): PATCH `admissionTtlS` trả 500 vì cột `admission_ttl_s` thiếu trong whitelist cột PG (`sessionPatchColumns`).
   - **Web (2026-11-29):** `admissionForEvent` chỉ nhận admission có `qid` đúng id sự kiện; `clearAdmissionForEvent` còn xoá admission `main` hoặc cũ, giữ admission của sự kiện khác. Trang chờ có `GateOffWatch` (`view.ts`): đã thấy hàng sống rồi status OFF thì hiện "Phòng chờ đã tắt — bạn có thể mua ngay." và sau `GATE_OFF_NOTICE_MS` (1,5 s) sang checkout; reset khi đổi hàng.
 - **Thời gian mua vé** (web checkout): khách vào qua phòng chờ sẽ thấy đồng hồ đếm hạn token vào cửa.
-  - Hết giờ khi chưa có đơn: nếu còn vé thì khách được đưa về `/waiting?…&expired=1`; phòng chờ báo lý do, tự xếp lại vào hàng và cấp số mới. Nếu hết vé thì chỉ báo hết vé.
+  - Hết giờ khi chưa có đơn: nếu còn vé thì khách được đưa về trang sự kiện `/events/{slug}?expired=1`, trang báo "Hết thời gian mua vé" (cờ bị xoá khỏi URL). Không tự xếp hàng lại: khách bấm "Mua vé" nếu muốn mua tiếp và nhận số mới. Nếu hết vé thì chỉ báo hết vé.
   - `ADMISSION_EXPIRED` từ server khi bấm "Đặt vé" được xử lý giống hệt.
 - **Chọn sơ đồ cho sự kiện** (`venues.go`): sơ đồ ghế đi theo địa điểm, nên chọn địa điểm khi thêm suất diễn là chọn sơ đồ.
   - `POST /v1/admin/venues {name, provinceCode}` tạo địa điểm mới, chưa có sơ đồ.

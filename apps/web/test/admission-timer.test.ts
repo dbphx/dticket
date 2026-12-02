@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ADMISSION_WARN_MS, admissionDeadline, requeueUrl, soldOut } from '../src/admission-timer.js';
+import { ADMISSION_WARN_MS, admissionDeadline, lapsedUrl, soldOut } from '../src/admission-timer.js';
 import type { CatalogEvent } from '../src/checkout-model.js';
 
 const tt = (onSale: boolean, available: number | null) => ({ id: 't', code: 'GA', name: 'GA', mode: 'GA', onSale, price: 1, available });
@@ -19,8 +19,7 @@ describe('admission time on the checkout', () => {
     expect(soldOut(ev('ON_SALE', tt(true, 0), tt(true, 1)))).toBe(false);
     expect(soldOut(ev('ON_SALE', tt(true, null)))).toBe(false); // seated: counted on the seat map
   });
-  it('back to the queue for this event, flagged as a lapsed time', () => {
-    expect(requeueUrl('hoa-nhac-mua-dong')).toBe('/waiting?return=/checkout/hoa-nhac-mua-dong&expired=1');
-    expect(requeueUrl('hoa-nhac-mua-dong', 'abc-1')).toBe('/waiting?return=/checkout/hoa-nhac-mua-dong&event=abc-1&expired=1');
+  it('back to the event page, flagged as a lapsed time', () => {
+    expect(lapsedUrl('hoa-nhac-mua-dong')).toBe('/events/hoa-nhac-mua-dong?expired=1');
   });
 });
