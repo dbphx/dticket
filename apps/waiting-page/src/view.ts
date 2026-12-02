@@ -98,7 +98,8 @@ export function view(s: StatusJson | null, ticket: TicketView | null, clock: Ser
     kind: 'RECOVERING', headline: t.reconnecting, detail: t.reconnectingDetail, note: null,
     position: null, eta: null, progress: null, canJoin: false, canLeave: false, redirect: false,
     message: s ? (t.lang === 'en' ? s.message.en ?? s.message.vi : s.message.vi) : null,
-    events: (s?.events ?? []).map((e) => ({
+    // an event's own queue (qid = its event id) shows only that event, never the whole catalogue
+    events: (s?.events ?? []).filter((e) => !s || s.qid === 'main' || e.eventId === s.qid).map((e) => ({
       title: e.title,
       badge: e.status === 'SOLD_OUT' ? t.soldOut : e.status === 'LOW' ? t.low : null,
       soldOut: e.status === 'SOLD_OUT',

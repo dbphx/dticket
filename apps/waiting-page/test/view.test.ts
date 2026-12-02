@@ -171,6 +171,17 @@ describe('view()', () => {
     ]);
   });
 
+  it("an event's own queue lists only that event", () => {
+    const vm = view(status({
+      qid: 'b',
+      events: [
+        { eventId: 'a', slug: 'a', title: 'Đêm nhạc A', status: 'SOLD_OUT' },
+        { eventId: 'b', slug: 'b', title: 'Đêm nhạc B', status: 'LOW' },
+      ],
+    }), waiting(99_999), clockAt(NOW));
+    expect(vm.events).toEqual([{ title: 'Đêm nhạc B', badge: 'Sắp hết', soldOut: false }]);
+  });
+
   it('English strings and message.en when the language is English', () => {
     const vm = view(status({ message: { vi: 'vi', en: 'en' } }), waiting(500), clockAt(NOW), { strings: EN });
     expect(vm.headline).toBe("It's your turn!");
