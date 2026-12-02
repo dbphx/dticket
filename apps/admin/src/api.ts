@@ -50,6 +50,21 @@ export class AdminApi {
     return this.request<T>(method, path, body === undefined ? undefined : JSON.stringify(body));
   }
 
+  /** GETs a file (a CSV export) with the staff header; the bytes as a Blob. */
+  async blob(path: string): Promise<Blob> {
+    const headers: Record<string, string> = {};
+    const staff = this.staff();
+    if (staff) headers['x-dev-staff'] = staff;
+    const res = await this.f(path, { method: 'GET', headers });
+    if (!res.ok) {
+      let json: any = null;
+      try { json = await res.json(); } catch { json = null; }
+      const e = json?.error ?? {};
+      throw new ApiError(res.status, typeof e.code === 'string' ? e.code : `HTTP_${res.status}`, e.details ?? {});
+    }
+    return res.blob();
+  }
+
   /** Sends text that already is JSON (an uploaded .json file) as the body, unchanged. */
   async sendJsonText<T = unknown>(method: string, path: string, text: string): Promise<T> {
     return this.request<T>(method, path, text);

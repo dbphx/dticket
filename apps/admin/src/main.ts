@@ -5,7 +5,7 @@
 //   #/events/{id}?tab= one workspace per event: overview (checklist, sales, waiting room), info (content, link /
 //                      slug with a 301 once published, cover, listed), schedule (sale time, shows), tickets (types,
 //                      prices), seats (seat map per show), waiting (the waiting-room switch, settings, live numbers),
-//                      limits (per account / show / order), risk (anti-bot flags of its shows); publish / sale / cancel
+//                      limits (per account / show / order), risk (anti-bot flags of its shows), checkin (Soát vé: gates, scanner devices, live numbers, CSV); publish / sale / cancel
 //   #/venues           venues; #/venues/{id}: upload / download the seat map (JSON), preview
 //   #/risk             checkout anti-bot flags (07 §8.1): score per customer, dismiss / block the customer
 //   #/emails           ticket e-mails (status / orderId / eventId filters); #/emails/{id}: preview, text, resend
@@ -15,6 +15,7 @@ import { countsText, downloadLink, fetchSeatMap, seatMapPreview, seatMapUploader
 import { askInPage, field, h, slugify, val } from './dom.js';
 import { saleAction, stoppedLine } from './sale.js';
 import { MAX_COVER_BYTES, uploadCover, validSlug } from './media.js';
+import { checkinTab } from './checkin.js';
 import { riskFlagsView } from './risk.js';
 import { EMAIL_FILTERS, emailDetailView, emailsTable } from './emails.js';
 import { publicEventUrl } from './public-site.js';
@@ -255,7 +256,7 @@ async function renderNewEvent(): Promise<void> {
 
 const EVENT_TABS: [EventTab, string][] = [
   ['overview', 'Tổng quan'], ['info', 'Thông tin'], ['schedule', 'Thời gian & suất diễn'], ['tickets', 'Loại vé & giá'],
-  ['seats', 'Sơ đồ ghế'], ['waiting', 'Phòng chờ'], ['limits', 'Giới hạn mua'], ['risk', 'Chống bot'],
+  ['seats', 'Sơ đồ ghế'], ['waiting', 'Phòng chờ'], ['limits', 'Giới hạn mua'], ['risk', 'Chống bot'], ['checkin', 'Soát vé'],
 ];
 
 /** Stops what the current page keeps running (the waiting room's live poll); route() calls it first. */
@@ -317,6 +318,12 @@ async function renderEvent(id: string): Promise<void> {
       const t = waitingRoomTab(api, ev, wr ?? { gate: null, error: null }, {
         ok: (m) => flash('ok', m), err: (m) => flash('err', m), reload,
       });
+      pageStop = t.stop;
+      body = t.el;
+      break;
+    }
+    case 'checkin': {
+      const t = checkinTab(api, ev, { ok: (m) => flash('ok', m), err: (m) => flash('err', m) });
       pageStop = t.stop;
       body = t.el;
       break;

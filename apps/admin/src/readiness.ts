@@ -8,7 +8,7 @@ export interface ReadyShow { status: string; ticketTypes: ReadyTicketType[]; sec
 export interface ReadyEvent { coverMediaId: string | null; saleOpensAt: string | null; shows: ReadyShow[] }
 
 /** The event page's tabs (#/events/{id}?tab=…). */
-export type EventTab = 'overview' | 'info' | 'schedule' | 'tickets' | 'seats' | 'waiting' | 'limits' | 'risk';
+export type EventTab = 'overview' | 'info' | 'schedule' | 'tickets' | 'seats' | 'waiting' | 'limits' | 'risk' | 'checkin';
 
 export interface ReadyItem { key: string; label: string; done: boolean; hint: string; tab: EventTab }
 

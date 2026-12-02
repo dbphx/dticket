@@ -40,6 +40,10 @@ importers:
         version: 3.2.7(@types/node@24.19.2)(jiti@2.7.0)(jsdom@31.0.1)(tsx@4.23.15)(yaml@2.9.1)
 
   apps/admin:
+    dependencies:
+      qrcode-generator:
+        specifier: 1.4.4
+        version: 1.4.4
     devDependencies:
       '@dticket/config':
         specifier: workspace:*

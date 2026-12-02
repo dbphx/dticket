@@ -38,7 +38,7 @@ test('event: pick a venue with a seat map, preview it, seats made at once, secti
   await page.getByRole('button', { name: 'Tạo bản nháp' }).click();
   // the event page opens on "Tổng quan"; the tabs hold everything about the event
   await expect(page.getByRole('navigation', { name: 'Quản lý sự kiện' }).getByRole('link')).toHaveText([
-    'Tổng quan', 'Thông tin', 'Thời gian & suất diễn', 'Loại vé & giá', 'Sơ đồ ghế', 'Phòng chờ', 'Giới hạn mua', 'Chống bot']);
+    'Tổng quan', 'Thông tin', 'Thời gian & suất diễn', 'Loại vé & giá', 'Sơ đồ ghế', 'Phòng chờ', 'Giới hạn mua', 'Chống bot', 'Soát vé']);
   await page.getByRole('navigation', { name: 'Quản lý sự kiện' }).getByRole('link', { name: 'Thời gian & suất diễn', exact: true }).click();
 
   // the venue list says which seat map comes with each venue; picking one shows it
