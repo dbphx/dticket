@@ -663,14 +663,16 @@ type PaidRelease struct {
 
 // paidReleasesSQL is PgOutboxSource's match for one order.paid (WR_ORDER_EVENTS=kafka): with a jti, that
 // admission (in its own queue); without one, the customer's admissions in `main` only. Only admissions still
-// unreleased, unrevoked and unexpired in a non-ENDED session, redeemed before the payment was recorded (a
-// redelivered event never frees an admission taken after it).
+// unrevoked and unexpired in a non-ENDED session, redeemed before the payment was recorded (a redelivered event
+// never frees an admission taken after it); the no-jti match also needs it unreleased, while a named jti is
+// matched even when already released (a slot-only no-jti payment keeps its token alive: the named payment must
+// still end it, GO-API-106).
 const paidReleasesSQL = `SELECT a.jti::text, a.customer_id::text, s.queue_id,
        GREATEST(0, (extract(epoch FROM a.expires_at - now()) * 1000))::bigint, $2::uuid IS NOT NULL
      FROM waiting_room_admission a JOIN waiting_room_session s ON s.id = a.session_id
      WHERE a.customer_id = $1::uuid AND ($2::uuid IS NULL OR a.jti = $2::uuid)
        AND ($2::uuid IS NOT NULL OR s.queue_id = 'main')
-       AND s.state <> 'ENDED' AND a.released_at IS NULL AND a.revoked_at IS NULL
+       AND s.state <> 'ENDED' AND ($2::uuid IS NOT NULL OR a.released_at IS NULL) AND a.revoked_at IS NULL
        AND a.expires_at > now() AND a.redeemed_at <= $3`
 
 // PaidReleases are the live admissions one order.paid frees (customerID and jti are uuids; jti "" = none;

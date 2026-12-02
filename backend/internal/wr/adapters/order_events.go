@@ -66,6 +66,9 @@ const uuidPattern = `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1
 // redeemed before the paying order began. LIMIT: an order transaction that commits more than 30 s after it
 // began is still missed. Rows younger than SettleMs wait one more poll.
 //
+// An event naming its admission matches it while it is unrevoked even if already released: a no-jti payment
+// (slot only) may have released it while its token lives on, and the named payment must still end it (GO-API-106).
+//
 // Which admission an event frees: payload.admissionJti (the admission the order was created with) names
 // exactly one, in its own queue. A buyer may hold admissions in several queues at once; matching by
 // customer alone would free their slot in every queue and over-admit the others. An event without an
@@ -101,7 +104,7 @@ const pollPaidSQL = `WITH batch AS (
          JOIN waiting_room_admission a ON a.customer_id = ev.cid AND (ev.jti IS NULL OR a.jti = ev.jti)
          JOIN waiting_room_session s ON s.id = a.session_id
          WHERE (ev.jti IS NOT NULL OR s.queue_id = 'main')
-           AND s.state <> 'ENDED' AND a.released_at IS NULL AND a.revoked_at IS NULL
+           AND s.state <> 'ENDED' AND (ev.jti IS NOT NULL OR a.released_at IS NULL) AND a.revoked_at IS NULL
            AND a.expires_at > now() AND a.redeemed_at <= ev.created_at
        ), last AS (
          SELECT id, created_at FROM batch ORDER BY created_at DESC, id DESC LIMIT 1

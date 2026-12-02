@@ -108,6 +108,16 @@ func TestPaidAdmission(t *testing.T) {
 		require.NoError(t, e.rdb.FlushAll(bg).Err())
 		require.NoError(t, e.guardOf(nil).Check(bg, req(a.token, "header"), a.cid))
 	})
+	run("a slot-only (no-jti) payment, then a payment naming the admission: the token is dead (N1)", func(t *testing.T) {
+		sid := e.seedLive(t, liveOpts{})
+		a := e.admit(t, admitOpts{sessionID: sid, entry: map[string]string{"admJwt": "jwt"}})
+		paid(t, a, false)
+		require.NoError(t, e.guardOf(nil).Check(bg, req(a.token, "header"), a.cid))
+		paid(t, a, true)
+		rejects(t, e.guardOf(nil).Check(bg, req(a.token, "header"), a.cid), core.ErrAdmissionInvalid)
+		require.NoError(t, e.rdb.FlushAll(bg).Err())
+		rejects(t, e.guardOf(nil).Check(bg, req(a.token, "header"), a.cid), core.ErrAdmissionInvalid)
+	})
 }
 
 // GO-API-106 review: order.paid revokes one admission per paid order, so the guard's PG list (reloaded every 30 s

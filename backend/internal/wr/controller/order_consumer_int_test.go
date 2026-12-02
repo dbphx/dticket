@@ -598,3 +598,58 @@ func TestPaidThenRecovery(t *testing.T) {
 	require.Equal(t, store.JoinNew, r.Kind)
 	require.Greater(t, seqOf(t, r), int64(2))
 }
+
+// TestNamedPaymentAfterSlotOnlyRelease (GO-API-106 re-review N1): a no-jti payment (a carried order) frees the
+// slot only (released_at, token alive); a later payment of an order that names that admission must still end it:
+// rv:{jti}, entry USED_UP, PG revoked_at. Both paths; the outbox poll also re-reads both events in its overlap.
+func TestNamedPaymentAfterSlotOnlyRelease(t *testing.T) {
+	e := startEnv(t)
+	outbox := func(t *testing.T, cid, jti string) {
+		p := map[string]any{"customerId": cid, "orderId": uuid.NewString()}
+		if jti != "" {
+			p["admissionJti"] = jti
+		}
+		_, err := adapters.InsertOrderEvent(bg, e.pool, "order.paid", p, "")
+		require.NoError(t, err)
+		src := adapters.NewPgOutboxSource(e.pool)
+		src.SettleMs = 0
+		c := NewOrderConsumer(OrderConsumerDeps{Stores: store.NewRegistry(e.rdb), Repo: e.srp, Source: src,
+			IsLeader: func() bool { return true }})
+		_, err = c.PollOnce(bg)
+		require.NoError(t, err)
+	}
+	sinkPay := func(t *testing.T, cid, jti string) {
+		sink := NewOrderSink(OrderSinkDeps{Stores: store.NewRegistry(e.rdb), Repo: e.repo})
+		require.NoError(t, sink.OrderPaid(bg, adapters.OrderPaidEvent{OrderID: uuid.NewString(), CustomerID: cid,
+			EventID: uuid.NewString(), Jti: jti, OccurredAt: time.Now()}))
+	}
+	for name, pay := range map[string]func(t *testing.T, cid, jti string){"outbox": outbox, "kafka sink": sinkPay} {
+		e.run(t, name, func(t *testing.T) {
+			sid := e.insertSession(t, sessOver{State: "ACTIVE", MaxActive: ip(1)})
+			e.seedRedis(t, sid, core.StateActive, 1)
+			a := uuid.NewString()
+			e.putEntry(t, a, store.Entry{Seq: i64p(1)})
+			e.setIssued(t, 1)
+			e.setServing(t, 1)
+			e.setCeiling(t, 1_000)
+			aj, _ := e.admit(t, sid, a, 1)
+			time.Sleep(5 * time.Millisecond)
+			pay(t, a, "") // slot only
+			require.Zero(t, e.rdb.ZCard(bg, e.k.Active).Val())
+			require.Equal(t, core.EntryAdmitted, e.entry(t, a).Status)
+			require.Zero(t, e.rdb.Exists(bg, e.k.RvJti(aj)).Val())
+
+			time.Sleep(5 * time.Millisecond)
+			pay(t, a, aj) // the order that names the admission
+			require.Equal(t, core.EntryUsedUp, e.entry(t, a).Status)
+			require.Greater(t, e.rdb.PTTL(bg, e.k.RvJti(aj)).Val(), time.Minute)
+			require.Zero(t, e.rdb.ZCard(bg, e.k.Active).Val())
+			var released, revoked *time.Time
+			require.NoError(t, e.pool.QueryRow(bg, `SELECT released_at, revoked_at FROM waiting_room_admission WHERE jti = $1`, aj).
+				Scan(&released, &revoked))
+			require.NotNil(t, released)
+			require.NotNil(t, revoked)
+			require.Zero(t, e.rdb.Exists(bg, e.k.RvCid(a)).Val())
+		})
+	}
+}
