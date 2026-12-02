@@ -41,4 +41,7 @@ message Revocation {
   google.protobuf.Timestamp revoked_at = 6;
   // epoch is the session's epoch (the queue's session counter).
   int64 epoch = 7;
+  // expires_at is set on waitingroom.admission.revoked: the admission's expiry; past it the revocation no longer
+  // matters (the token's exp refuses it), so projections may drop it (GO-API-106).
+  google.protobuf.Timestamp expires_at = 8;
 }

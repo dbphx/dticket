@@ -170,7 +170,10 @@ func (d wrpgDirectory) Revoked(ctx context.Context, sessionID string) (map[strin
 	if err != nil {
 		return nil, nil, err
 	}
-	rows, err = d.pool.Query(ctx, `SELECT jti::text FROM waitingroom.waiting_room_admission WHERE session_id = $1 AND revoked_at IS NOT NULL`, sessionID)
+	// only unexpired admissions: an expired token is refused by its exp anyway, and order.paid revokes one admission
+	// per paid order (GO-API-106), so the full set would grow with the sale
+	rows, err = d.pool.Query(ctx, `SELECT jti::text FROM waitingroom.waiting_room_admission
+		WHERE session_id = $1 AND revoked_at IS NOT NULL AND expires_at > now()`, sessionID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -270,7 +273,10 @@ func (d projectionDirectory) LiveSession(ctx context.Context, qid string) (*Live
 }
 
 func (d projectionDirectory) Revoked(ctx context.Context, sessionID string) (map[string]bool, map[string]bool, error) {
-	rows, err := d.pool.Query(ctx, `SELECT kind, subject::text FROM wr_revocation WHERE session_id = $1`, sessionID)
+	// expired admission rows are skipped (expires_at NULL: customer rows, and admission rows applied before commerce
+	// 00004): the token's exp refuses them anyway (GO-API-106: one row per paid order)
+	rows, err := d.pool.Query(ctx, `SELECT kind, subject::text FROM wr_revocation
+		WHERE session_id = $1 AND (expires_at IS NULL OR expires_at > now())`, sessionID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -355,19 +361,28 @@ func ApplyRevocation(ctx context.Context, db RowQuerier, typ string, rv *eventsv
 	if rv.GetRevokedAt() != nil {
 		revokedAt = rv.GetRevokedAt().AsTime()
 	}
+	var expiresAt *time.Time // admission rows: the admission's expiry (nil from producers before GO-API-106)
+	if kind == "admission" && rv.GetExpiresAt() != nil {
+		t := rv.GetExpiresAt().AsTime()
+		expiresAt = &t
+	}
 	var n int
 	return db.QueryRow(ctx, `WITH ins AS (
-		INSERT INTO wr_revocation (session_id, kind, subject, queue_id, epoch, revoked_at) VALUES ($1, $2, $3, $4, $5, $6)
+		INSERT INTO wr_revocation (session_id, kind, subject, queue_id, epoch, revoked_at, expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
 		ON CONFLICT DO NOTHING RETURNING 1)
-		SELECT count(*) FROM ins`, rv.GetSessionId(), kind, subject, rv.GetQueueId(), rv.GetEpoch(), revokedAt).Scan(&n)
+		SELECT count(*) FROM ins`, rv.GetSessionId(), kind, subject, rv.GetQueueId(), rv.GetEpoch(), revokedAt, expiresAt).Scan(&n)
 }
 
 // CleanupRevocations deletes the revocations of sessions that are no longer their queue's current one, 8 days
 // after the revocation (longer than the revocation topic's 7-day retention). A live session's revocations stay
 // for as long as it lives (a gate has no end time).
+// Admission rows whose admission has expired (expires_at, GO-API-106: one per paid order) go as soon as they
+// expire: the token's exp refuses them anyway, and a redelivered event that brings one back is skipped by the read.
 func CleanupRevocations(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
-	tag, err := pool.Exec(ctx, `DELETE FROM wr_revocation r WHERE r.revoked_at < now() - interval '8 days'
-		AND NOT EXISTS (SELECT 1 FROM wr_queue q WHERE q.session_id = r.session_id AND q.state <> 'ENDED')`)
+	tag, err := pool.Exec(ctx, `DELETE FROM wr_revocation r WHERE (r.revoked_at < now() - interval '8 days'
+		AND NOT EXISTS (SELECT 1 FROM wr_queue q WHERE q.session_id = r.session_id AND q.state <> 'ENDED'))
+		OR (r.kind = 'admission' AND r.expires_at < now())`)
 	return tag.RowsAffected(), err
 }
 

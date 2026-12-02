@@ -181,7 +181,10 @@ type Revocation struct {
 	Reason    string                 `protobuf:"bytes,5,opt,name=reason,proto3" json:"reason,omitempty"`
 	RevokedAt *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=revoked_at,json=revokedAt,proto3" json:"revoked_at,omitempty"`
 	// epoch is the session's epoch (the queue's session counter).
-	Epoch         int64 `protobuf:"varint,7,opt,name=epoch,proto3" json:"epoch,omitempty"`
+	Epoch int64 `protobuf:"varint,7,opt,name=epoch,proto3" json:"epoch,omitempty"`
+	// expires_at is set on waitingroom.admission.revoked: the admission's expiry; past it the revocation no longer
+	// matters (the token's exp refuses it), so projections may drop it (GO-API-106).
+	ExpiresAt     *timestamppb.Timestamp `protobuf:"bytes,8,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -265,6 +268,13 @@ func (x *Revocation) GetEpoch() int64 {
 	return 0
 }
 
+func (x *Revocation) GetExpiresAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.ExpiresAt
+	}
+	return nil
+}
+
 var File_dticket_events_v1_waitingroom_proto protoreflect.FileDescriptor
 
 const file_dticket_events_v1_waitingroom_proto_rawDesc = "" +
@@ -287,7 +297,7 @@ const file_dticket_events_v1_waitingroom_proto_rawDesc = "" +
 	"prequeueAt\x12\x1f\n" +
 	"\vhold_budget\x18\f \x01(\x05R\n" +
 	"holdBudget\x12\x1b\n" +
-	"\thold_rate\x18\r \x01(\x05R\bholdRate\"\xe2\x01\n" +
+	"\thold_rate\x18\r \x01(\x05R\bholdRate\"\x9d\x02\n" +
 	"\n" +
 	"Revocation\x12\x19\n" +
 	"\bqueue_id\x18\x01 \x01(\tR\aqueueId\x12\x1d\n" +
@@ -299,7 +309,9 @@ const file_dticket_events_v1_waitingroom_proto_rawDesc = "" +
 	"\x06reason\x18\x05 \x01(\tR\x06reason\x129\n" +
 	"\n" +
 	"revoked_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\trevokedAt\x12\x14\n" +
-	"\x05epoch\x18\a \x01(\x03R\x05epochB;Z9github.com/dticket/backend/gen/dticket/events/v1;eventsv1b\x06proto3"
+	"\x05epoch\x18\a \x01(\x03R\x05epoch\x129\n" +
+	"\n" +
+	"expires_at\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAtB;Z9github.com/dticket/backend/gen/dticket/events/v1;eventsv1b\x06proto3"
 
 var (
 	file_dticket_events_v1_waitingroom_proto_rawDescOnce sync.Once
@@ -324,11 +336,12 @@ var file_dticket_events_v1_waitingroom_proto_depIdxs = []int32{
 	2, // 1: dticket.events.v1.SessionState.closes_at:type_name -> google.protobuf.Timestamp
 	2, // 2: dticket.events.v1.SessionState.prequeue_at:type_name -> google.protobuf.Timestamp
 	2, // 3: dticket.events.v1.Revocation.revoked_at:type_name -> google.protobuf.Timestamp
-	4, // [4:4] is the sub-list for method output_type
-	4, // [4:4] is the sub-list for method input_type
-	4, // [4:4] is the sub-list for extension type_name
-	4, // [4:4] is the sub-list for extension extendee
-	0, // [0:4] is the sub-list for field type_name
+	2, // 4: dticket.events.v1.Revocation.expires_at:type_name -> google.protobuf.Timestamp
+	5, // [5:5] is the sub-list for method output_type
+	5, // [5:5] is the sub-list for method input_type
+	5, // [5:5] is the sub-list for extension type_name
+	5, // [5:5] is the sub-list for extension extendee
+	0, // [0:5] is the sub-list for field type_name
 }
 
 func init() { file_dticket_events_v1_waitingroom_proto_init() }
