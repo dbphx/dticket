@@ -149,6 +149,7 @@ services:
       - ./apps/waiting-page/dist:/usr/share/nginx/html:ro
       - ./apps/web/dist:/usr/share/nginx/web:ro
       - ./apps/admin/dist:/usr/share/nginx/admin:ro
+      - ./apps/checkin/dist:/usr/share/nginx/checkin:ro
 
   # ---- profile full: the whole stack in containers ----
   keys: # one-shot: dev signing keys (Go twin of `pnpm keys:dev`) into the keys volume; kept on later runs

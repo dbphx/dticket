@@ -22,6 +22,16 @@ export default defineConfig({
     { name: 'web', testDir: 'apps/web/e2e', use: { ...devices['Desktop Chrome'], locale: 'vi-VN' } },
     // backoffice: its own listener (:8081, loopback), never the buyer edge
     { name: 'admin', testDir: 'apps/admin/e2e', use: { ...devices['Desktop Chrome'], locale: 'vi-VN', baseURL: 'http://localhost:8081' } },
+    // Check-in PWA (e2e/checkin/checkin.spec.ts, GO-API-103): enroll from the backoffice code, bootstrap, scan with
+    // window.__dtScan (only in the e2e image: `pnpm pages:build` sets VITE_CHECKIN_TEST_HOOK=1), offline queue,
+    // sync, a voided ticket, a second device. Needs `pnpm full:up` (rebuilt: the web image bakes the PWA in).
+    {
+      name: 'checkin', testDir: 'e2e/checkin', timeout: 5 * 60_000,
+      use: {
+        ...devices['Desktop Chrome'], locale: 'vi-VN', permissions: ['camera'],
+        launchOptions: { args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] },
+      },
+    },
     // Web checkout e2e (GO-API-31, e2e/checkout.spec.ts): GA + mock payment, seats, cancel, hold expiry. Needs
     // `pnpm full:up` (MOCK gateway, backoffice :8081, psql through docker compose). Opt-in only
     // (`pnpm e2e:checkout` sets E2E_CHECKOUT=1), never part of `pnpm e2e`. Also "Vé của tôi"

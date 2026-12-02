@@ -1,0 +1,49 @@
+:root { color-scheme: dark; --bg: #111827; --fg: #f9fafb; --muted: #9ca3af; --card: #1f2937; --green: #16a34a; --red: #dc2626; --orange: #ea580c; --yellow: #ca8a04; }
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.4 system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; -webkit-tap-highlight-color: transparent; overscroll-behavior: none; }
+#app { height: 100%; display: flex; flex-direction: column; }
+button, input { font: inherit; }
+button { min-height: 48px; padding: 0 18px; border: 0; border-radius: 12px; background: #374151; color: var(--fg); }
+button.primary { background: var(--green); font-weight: 600; }
+button:disabled { opacity: .5; }
+input { min-height: 52px; width: 100%; padding: 0 14px; border-radius: 12px; border: 2px solid #374151; background: #0b1220; color: var(--fg); letter-spacing: .12em; text-transform: uppercase; }
+[hidden] { display: none !important; }
+
+#bar { display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: center; padding: 8px 14px; padding-top: max(8px, env(safe-area-inset-top)); background: #0b1220; font-size: 14px; }
+#bar .gate { font-weight: 700; }
+#bar [data-level="ok"] { color: #86efac; } #bar [data-level="warn"] { color: #fdba74; } #bar [data-level="danger"] { color: #fca5a5; font-weight: 700; }
+#bar [data-online="false"] { color: #fdba74; }
+#bar .grow { flex: 1; }
+
+#enroll { flex: 1; display: flex; flex-direction: column; gap: 14px; padding: 20px 16px; max-width: 480px; margin: 0 auto; width: 100%; }
+#enroll h1 { margin: 0; font-size: 24px; }
+#enroll form { display: flex; flex-direction: column; gap: 10px; }
+#enroll-error, #boot-note { color: #fca5a5; min-height: 1.4em; margin: 0; }
+#boot-note { color: var(--muted); }
+
+#scan { flex: 1; display: flex; flex-direction: column; min-height: 0; position: relative; }
+.viewport { flex: 1; position: relative; overflow: hidden; background: #000; min-height: 220px; }
+.viewport video { width: 100%; height: 100%; object-fit: cover; }
+.viewport .frame { position: absolute; inset: 20% 20%; border: 3px solid rgba(255,255,255,.7); border-radius: 16px; pointer-events: none; }
+.viewport .cam-note { position: absolute; inset: auto 12px 12px 12px; padding: 10px 12px; border-radius: 10px; background: rgba(0,0,0,.65); font-size: 14px; }
+#banner { padding: 10px 14px; background: var(--yellow); color: #111; font-weight: 600; }
+#banner[data-kind="dup"] { background: var(--red); color: #fff; }
+nav.actions { display: flex; gap: 10px; padding: 10px 14px; padding-bottom: max(10px, env(safe-area-inset-bottom)); background: #0b1220; }
+nav.actions button { flex: 1; }
+#counts { padding: 6px 14px; font-size: 14px; color: var(--muted); }
+
+#result { position: fixed; inset: 0; z-index: 20; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 24px; text-align: center; }
+#result[data-tone="green"] { background: var(--green); } #result[data-tone="red"] { background: var(--red); } #result[data-tone="orange"] { background: var(--orange); }
+#result h1 { margin: 0; font-size: clamp(36px, 12vw, 72px); letter-spacing: .02em; }
+#result p { margin: 0; font-size: clamp(20px, 5vw, 32px); }
+#result small { font-size: 16px; opacity: .85; letter-spacing: .1em; }
+
+.sheet { position: fixed; inset: 0; z-index: 10; overflow: auto; background: var(--bg); padding: 16px; padding-top: max(16px, env(safe-area-inset-top)); display: flex; flex-direction: column; gap: 12px; }
+.sheet h2 { margin: 0; font-size: 20px; }
+.sheet .row { display: flex; gap: 10px; }
+.sheet .warn { padding: 10px 12px; border-radius: 10px; background: var(--yellow); color: #111; font-weight: 600; }
+.sheet .card { padding: 12px 14px; border-radius: 12px; background: var(--card); }
+.sheet .card[data-tone="green"] { border-left: 6px solid var(--green); } .sheet .card[data-tone="red"] { border-left: 6px solid var(--red); } .sheet .card[data-tone="orange"] { border-left: 6px solid var(--orange); }
+.sheet ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; font-size: 14px; }
+.sheet li { padding: 8px 10px; border-radius: 8px; background: var(--card); display: flex; justify-content: space-between; gap: 8px; }
+.sheet li.bad { border-left: 4px solid var(--red); }

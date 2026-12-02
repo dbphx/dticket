@@ -220,6 +220,23 @@ for (const { rel, ports } of confs) {
   });
 
   if (ports.includes(80)) {
+    test(`${rel} :80: the check-in PWA is static under /checkin/; its shell and service worker are no-cache`, () => {
+      const edge = conf.server(80);
+      for (const p of ['/checkin/', '/checkin/sw.js', '/checkin/manifest.webmanifest']) {
+        const l = match(edge, p);
+        assert.equal(l.mod, '=', p);
+        assert.equal(l.proxies.length, 0, `${p} is static`);
+        assert.deepEqual(l.children.find((d) => d.name === 'add_header')?.args, ['Cache-Control', 'no-cache', 'always'], `${p} no-cache`);
+      }
+      const assets = match(edge, '/checkin/assets/index-abc.js');
+      assert.equal(assets.proxies.length, 0);
+      assert.deepEqual(assets.children.find((d) => d.name === 'root')?.args, ['/usr/share/nginx']); // → /usr/share/nginx/checkin/assets/…
+      assert.deepEqual(match(edge, '/checkin/').children.find((d) => d.name === 'try_files')?.args, ['/checkin/index.html', '=404']);
+      assert.equal(upstreamOf(conf.server(80), '/checkin/sw.js').upstream, null);
+    });
+  }
+
+  if (ports.includes(80)) {
     const edge = conf.server(80);
     test(`${rel} :80: the final table`, () => {
       const table = [

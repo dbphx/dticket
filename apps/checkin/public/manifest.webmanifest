@@ -1,0 +1,12 @@
+{
+  "name": "dticket Soát vé",
+  "short_name": "Soát vé",
+  "lang": "vi",
+  "start_url": "/checkin/",
+  "scope": "/checkin/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#111827",
+  "theme_color": "#111827",
+  "icons": [{ "src": "/checkin/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }]
+}
