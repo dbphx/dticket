@@ -56,7 +56,20 @@ func DeviceFrom(ctx context.Context) (Device, bool) {
 	return d, ok
 }
 
-// SigningString is what the device signs: method \n path-with-query \n X-Device-Ts \n hex(sha256(body)).
+// requestTarget is the request-target of the request line exactly as the client sent it: the path, then
+// "?" and the raw query when there is one, with no decoding or re-encoding (GET /v1/checkin/sync?since=123
+// → "/v1/checkin/sync?since=123"; GET /v1/checkin/lookup?code=ab%2Dcd → "/v1/checkin/lookup?code=ab%2Dcd").
+// A device signs `url.pathname + url.search` of the URL it fetches (fetch sends exactly that); the gateways
+// proxy_pass without a URI part, so the request line reaches ticketing unchanged.
+func requestTarget(r *http.Request) string {
+	if r.RequestURI != "" {
+		return r.RequestURI
+	}
+	return r.URL.RequestURI() // a request built in-process (no request line)
+}
+
+// SigningString is what the device signs: method \n request-target (requestTarget) \n X-Device-Ts \n
+// hex(sha256(body)).
 func SigningString(method, requestURI, ts string, body []byte) string {
 	sum := sha256.Sum256(body)
 	return method + "\n" + requestURI + "\n" + ts + "\n" + hex.EncodeToString(sum[:])
@@ -237,7 +250,7 @@ func (a *DeviceAuth) Authenticate(r *http.Request) (Device, error) {
 		return Device{}, err
 	}
 	pub, err := ParsePublicKey(keyRaw)
-	if err != nil || !VerifySignature(pub, SigningString(r.Method, r.URL.RequestURI(), ts, body), sig) {
+	if err != nil || !VerifySignature(pub, SigningString(r.Method, requestTarget(r), ts, body), sig) {
 		return Device{}, ErrSignature
 	}
 	raw, _ := decodeSig(sig) // verified above
@@ -269,16 +282,23 @@ func (a *DeviceAuth) Authenticate(r *http.Request) (Device, error) {
 func (a *DeviceAuth) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		d, err := a.Authenticate(r)
-		switch {
-		case err == nil:
-			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), deviceKey{}, d)))
-		case errors.Is(err, ErrSignature):
-			api.RenderError(w, http.StatusUnauthorized, "DEVICE_SIGNATURE_INVALID", "Device signature invalid.", nil)
-		case errors.Is(err, ErrRevoked):
-			api.RenderError(w, http.StatusUnauthorized, "DEVICE_REVOKED", "This device is revoked or expired.", nil)
-		default:
-			a.log.Error("checkin: device auth failed", "err", err.Error())
-			api.RenderError(w, http.StatusInternalServerError, "INTERNAL", "Internal error.", nil)
+		if err != nil {
+			renderAuthErr(w, a.log, err)
+			return
 		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), deviceKey{}, d)))
 	})
+}
+
+// renderAuthErr answers an Authenticate error: 401 DEVICE_SIGNATURE_INVALID / DEVICE_REVOKED, else 500.
+func renderAuthErr(w http.ResponseWriter, log *slog.Logger, err error) {
+	switch {
+	case errors.Is(err, ErrSignature):
+		api.RenderError(w, http.StatusUnauthorized, "DEVICE_SIGNATURE_INVALID", "Device signature invalid.", nil)
+	case errors.Is(err, ErrRevoked):
+		api.RenderError(w, http.StatusUnauthorized, "DEVICE_REVOKED", "This device is revoked or expired.", nil)
+	default:
+		log.Error("checkin: device auth failed", "err", err.Error())
+		api.RenderError(w, http.StatusInternalServerError, "INTERNAL", "Internal error.", nil)
+	}
 }

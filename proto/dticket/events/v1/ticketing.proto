@@ -46,3 +46,27 @@ message TicketVoided {
   // reason: REFUND | SHOW_CANCELLED | ADMIN.
   string reason = 5;
 }
+
+// TicketCheckedIn is ticket.checked_in on dticket.ticketing.ticket.v1 (key = order_id): a VALID ticket became
+// CHECKED_IN by an uploaded gate scan (spec 03 §4.6). A later, earlier-dated scan that takes over the check-in
+// is told by checkin.duplicate_detected, not by a second ticket.checked_in.
+message TicketCheckedIn {
+  string ticket_id = 1;
+  string order_id = 2;
+  string show_id = 3;
+  string gate_id = 4;
+  google.protobuf.Timestamp scanned_at = 5;
+  string scan_id = 6;
+  string device_id = 7;
+}
+
+// CheckinDuplicateDetected is checkin.duplicate_detected on dticket.ticketing.ticket.v1 (key = order_id): two
+// scans accepted on devices (offline) for one ticket. scan_ids[0] / gate_ids[0] is the winner (earliest
+// scanned_at, tie by scan id), the rest are DUPLICATE with conflict = true.
+message CheckinDuplicateDetected {
+  string ticket_id = 1;
+  string order_id = 2;
+  string show_id = 3;
+  repeated string scan_ids = 4;
+  repeated string gate_ids = 5;
+}

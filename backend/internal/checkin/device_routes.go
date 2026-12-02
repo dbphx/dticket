@@ -12,7 +12,7 @@ import (
 
 // Device routes (spec 03 §7 "Thiết bị soát vé"): the gateway sends ^~ /v1/checkin/ here on the buyer edge,
 // POST /v1/checkin/enroll rate-limited per IP. Enroll takes the one-time code; every other route is signed
-// (DeviceAuth). Bootstrap, sync, scans and lookups come in Task 6.
+// (DeviceAuth): bootstrap, sync, lookups and heartbeat by Middleware, scans by itself (quarantine).
 func (m *Module) mountDevice(r chi.Router) {
 	r.Post("/v1/checkin/enroll", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
@@ -32,6 +32,11 @@ func (m *Module) mountDevice(r chi.Router) {
 		writeJSON(w, http.StatusOK, out)
 	})
 	r.With(m.auth.Middleware).Post("/v1/checkin/heartbeat", m.heartbeat)
+	r.With(m.auth.Middleware).Get("/v1/checkin/bootstrap", m.bootstrap)
+	r.With(m.auth.Middleware).Get("/v1/checkin/sync", m.sync)
+	r.With(m.auth.Middleware).Get("/v1/checkin/tickets/{ticketId}", m.ticketByID)
+	r.With(m.auth.Middleware).Get("/v1/checkin/lookup", m.lookup)
+	r.Post("/v1/checkin/scans", m.scans) // authenticates itself: a revoked device's upload is quarantined
 }
 
 // heartbeat: POST /v1/checkin/heartbeat {battery?, pendingScans?, appVersion?} (every 30 s) → the dashboard's

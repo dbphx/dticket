@@ -143,6 +143,48 @@ func (m *Module) mountAdmin(r chi.Router) {
 		writeJSON(w, http.StatusOK, d)
 		return nil
 	}))
+	r.Get("/v1/admin/shows/{showId}/checkin/stats", m.staffed(func(w http.ResponseWriter, r *http.Request, staff uuid.UUID) error {
+		show, err := pathUUID(r, "showId")
+		if err != nil {
+			return err
+		}
+		st, err := m.stats(r.Context(), show)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, st)
+		return nil
+	}))
+	r.Get("/v1/admin/shows/{showId}/checkin/anomalies", m.staffed(func(w http.ResponseWriter, r *http.Request, staff uuid.UUID) error {
+		show, err := pathUUID(r, "showId")
+		if err != nil {
+			return err
+		}
+		kind := r.URL.Query().Get("kind")
+		if kind != "" && !anomalyKinds[kind] {
+			return invalid(map[string]any{"kind": "DUPLICATE, VOID, UNKNOWN_TICKET, WRONG_SHOW or STALE_VERSION"})
+		}
+		list, err := m.anomalies(r.Context(), show, kind)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"anomalies": list})
+		return nil
+	}))
+	r.Get("/v1/admin/shows/{showId}/checkin/scans.csv", m.staffed(func(w http.ResponseWriter, r *http.Request, staff uuid.UUID) error {
+		show, err := pathUUID(r, "showId")
+		if err != nil {
+			return err
+		}
+		return m.scansCSV(w, r, show)
+	}))
+	r.Get("/v1/admin/shows/{showId}/attendees.csv", m.staffed(func(w http.ResponseWriter, r *http.Request, staff uuid.UUID) error {
+		show, err := pathUUID(r, "showId")
+		if err != nil {
+			return err
+		}
+		return m.attendeesCSV(w, r, show)
+	}))
 }
 
 // staffed authenticates staff (401 UNAUTHENTICATED otherwise) and renders the handler's error.

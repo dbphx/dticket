@@ -4,6 +4,7 @@ package checkin_test
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -12,6 +13,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -56,6 +58,7 @@ func start(t *testing.T) *env {
 	auth := api.NewBuyerAuth(api.BuyerAuthOptions{})
 	svc := tickets.NewService(pool, nil)
 	svc.Signer = testkit.TicketSigner(t)
+	require.NoError(t, tickets.SyncSigningKeys(bg, pool, svc.Signer, true, nil))
 	return &env{pool: pool, h: tickethttp.NewRouter(pool, auth, adapters.MockStaffAuth{}, nil), c: tickets.NewConsumer(pool, nil),
 		svc: svc, staff: uuid.NewString()}
 }
@@ -63,11 +66,20 @@ func start(t *testing.T) *env {
 // buy issues the tickets of a one-item paid order of show starting at startsAt.
 func (e *env) buy(t *testing.T, showID string, startsAt time.Time) {
 	t.Helper()
+	e.buyItems(t, showID, startsAt, &eventsv1.OrderSnapshotItem{OrderItemId: uuid.NewString(), TicketTypeId: uuid.NewString(),
+		TicketTypeName: "Vé thường", ZoneCode: "GA", UnitPrice: 375000, TicketTypeNo: 1})
+}
+
+// buyItems issues the tickets of a paid order of show with items; returns the order id.
+func (e *env) buyItems(t *testing.T, showID string, startsAt time.Time, items ...*eventsv1.OrderSnapshotItem) string {
+	t.Helper()
+	var total int64
+	for _, it := range items {
+		total += it.UnitPrice
+	}
 	s := &eventsv1.OrderSnapshot{OrderId: uuid.NewString(), OrderCode: "DT26120001", CustomerId: uuid.NewString(), EventId: uuid.NewString(),
 		ShowId: showID, BuyerEmail: "buyer@example.com", EventTitle: "Đêm nhạc", ShowName: "Suất 1", VenueName: "Nhà hát",
-		ShowStartsAt: timestamppb.New(startsAt), Total: 375000,
-		Items: []*eventsv1.OrderSnapshotItem{{OrderItemId: uuid.NewString(), TicketTypeId: uuid.NewString(), TicketTypeName: "Vé thường",
-			ZoneCode: "GA", UnitPrice: 375000, TicketTypeNo: 1}}}
+		ShowStartsAt: timestamppb.New(startsAt), Total: total, Items: items}
 	b, err := protojson.Marshal(&eventsv1.OrderPaid{OrderId: s.OrderId, CustomerId: s.CustomerId, ShowId: showID, EventId: s.EventId,
 		Total: s.Total, PaidAttemptId: uuid.NewString(), Snapshot: s})
 	require.NoError(t, err)
@@ -76,12 +88,14 @@ func (e *env) buy(t *testing.T, showID string, startsAt time.Time) {
 		"dt-seq": strconv.FormatInt(e.seqNo, 10), "dt-seq-src": "public"}
 	require.NoError(t, e.c.Handle(bg, kafkax.Record{Topic: tickets.TopicOrder, Key: s.OrderId, Value: b, Headers: h}))
 	require.NoError(t, e.svc.HandleIssue(bg, json.RawMessage(`{"orderId":"`+s.OrderId+`"}`)))
+	return s.OrderId
 }
 
 type resp struct {
 	code int
 	body map[string]any
 	raw  string
+	hdr  http.Header
 }
 
 func (r resp) errCode() string {
@@ -106,7 +120,7 @@ func (e *env) do(t *testing.T, method, path string, body any, hdr http.Header) r
 	}
 	rec := httptest.NewRecorder()
 	e.h.ServeHTTP(rec, req)
-	out := resp{code: rec.Code, raw: rec.Body.String()}
+	out := resp{code: rec.Code, raw: rec.Body.String(), hdr: rec.Header()}
 	_ = json.Unmarshal(rec.Body.Bytes(), &out.body)
 	return out
 }
@@ -164,6 +178,12 @@ func (e *env) enroll(t *testing.T, code string) (*device, resp) {
 // signed is a device request signed by key (WebCrypto shape: raw r‖s, base64url) at ts.
 func (e *env) signed(t *testing.T, d *device, key *ecdsa.PrivateKey, method, path string, body []byte, ts time.Time) resp {
 	t.Helper()
+	return e.signedH(t, d, key, method, path, body, ts, nil)
+}
+
+// signedH is signed with extra request headers (a gzip Accept-Encoding: the body is then decompressed).
+func (e *env) signedH(t *testing.T, d *device, key *ecdsa.PrivateKey, method, path string, body []byte, ts time.Time, hdr http.Header) resp {
+	t.Helper()
 	tsStr := strconv.FormatInt(ts.UnixMilli(), 10)
 	sum := sha256.Sum256(body)
 	msg := method + "\n" + path + "\n" + tsStr + "\n" + hex.EncodeToString(sum[:])
@@ -177,10 +197,20 @@ func (e *env) signed(t *testing.T, d *device, key *ecdsa.PrivateKey, method, pat
 	req.Header.Set("Authorization", "Device "+d.token)
 	req.Header.Set("X-Device-Ts", tsStr)
 	req.Header.Set("X-Device-Sig", base64.RawURLEncoding.EncodeToString(sig))
+	for k, v := range hdr {
+		req.Header[k] = v
+	}
 	rec := httptest.NewRecorder()
 	e.h.ServeHTTP(rec, req)
-	out := resp{code: rec.Code, raw: rec.Body.String()}
-	_ = json.Unmarshal(rec.Body.Bytes(), &out.body)
+	raw := rec.Body.Bytes()
+	if rec.Header().Get("Content-Encoding") == "gzip" {
+		zr, err := gzip.NewReader(bytes.NewReader(raw))
+		require.NoError(t, err)
+		raw, err = io.ReadAll(zr)
+		require.NoError(t, err)
+	}
+	out := resp{code: rec.Code, raw: string(raw), hdr: rec.Header()}
+	_ = json.Unmarshal(raw, &out.body)
 	return out
 }
 

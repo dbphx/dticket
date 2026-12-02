@@ -23,9 +23,11 @@ const outboxImport = "github.com/dticket/backend/internal/outbox"
 // is "<expr>"). A new call site fails the test until it is added here, after checking that it follows the
 // aggregate's row lock (TestOutboxAddAfterLock checks that mechanically).
 var golden = []string{
-	"catalog/state.go:addState catalog.event.state",      // EmitEventState's UPDATE of the event row / the backfill's FOR SHARE
-	"catalogadmin/repo.go:outbox <typ>",                  // the catalog helper: its callers hold lockEvent
-	"identity/state.go:addState identity.customer.state", // EmitState's UPDATE of the row / the backfill's FOR SHARE
+	"catalog/state.go:addState catalog.event.state",          // EmitEventState's UPDATE of the event row / the backfill's FOR SHARE
+	"catalogadmin/repo.go:outbox <typ>",                      // the catalog helper: its callers hold lockEvent
+	"checkin/scans.go:decideScan checkin.duplicate_detected", // ticketing: lockOrderState, then the ticket FOR UPDATE
+	"checkin/scans.go:decideScan ticket.checked_in",          // ticketing: lockOrderState, then the ticket FOR UPDATE
+	"identity/state.go:addState identity.customer.state",     // EmitState's UPDATE of the row / the backfill's FOR SHARE
 	"inventory/hold.go:createHold inventory.hold.created",
 	"inventory/release.go:convertHoldToSold inventory.hold.converted",
 	"inventory/release.go:reacquire inventory.sold.reacquired",
@@ -91,7 +93,7 @@ func lockFor(dir, aggregate, typ string) (lock, bool) {
 		return eventStateLock, true
 	case aggregate == "event" || aggregate == "show" || dir == "catalogadmin":
 		return eventLock, true
-	case aggregate == "tickets": // tickets.issued, ticket.voided: key orderId, in the ticketing schema
+	case aggregate == "tickets": // tickets.issued, ticket.voided, ticket.checked_in, checkin.duplicate_detected: key orderId, in the ticketing schema
 		return ticketsLock, true
 	case aggregate == "customer": // identity.customer.state, key customerId
 		return customerLock, true

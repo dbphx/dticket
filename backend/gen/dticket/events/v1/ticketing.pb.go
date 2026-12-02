@@ -337,6 +337,180 @@ func (x *TicketVoided) GetReason() string {
 	return ""
 }
 
+// TicketCheckedIn is ticket.checked_in on dticket.ticketing.ticket.v1 (key = order_id): a VALID ticket became
+// CHECKED_IN by an uploaded gate scan (spec 03 §4.6). A later, earlier-dated scan that takes over the check-in
+// is told by checkin.duplicate_detected, not by a second ticket.checked_in.
+type TicketCheckedIn struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	TicketId      string                 `protobuf:"bytes,1,opt,name=ticket_id,json=ticketId,proto3" json:"ticket_id,omitempty"`
+	OrderId       string                 `protobuf:"bytes,2,opt,name=order_id,json=orderId,proto3" json:"order_id,omitempty"`
+	ShowId        string                 `protobuf:"bytes,3,opt,name=show_id,json=showId,proto3" json:"show_id,omitempty"`
+	GateId        string                 `protobuf:"bytes,4,opt,name=gate_id,json=gateId,proto3" json:"gate_id,omitempty"`
+	ScannedAt     *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=scanned_at,json=scannedAt,proto3" json:"scanned_at,omitempty"`
+	ScanId        string                 `protobuf:"bytes,6,opt,name=scan_id,json=scanId,proto3" json:"scan_id,omitempty"`
+	DeviceId      string                 `protobuf:"bytes,7,opt,name=device_id,json=deviceId,proto3" json:"device_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TicketCheckedIn) Reset() {
+	*x = TicketCheckedIn{}
+	mi := &file_dticket_events_v1_ticketing_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TicketCheckedIn) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TicketCheckedIn) ProtoMessage() {}
+
+func (x *TicketCheckedIn) ProtoReflect() protoreflect.Message {
+	mi := &file_dticket_events_v1_ticketing_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TicketCheckedIn.ProtoReflect.Descriptor instead.
+func (*TicketCheckedIn) Descriptor() ([]byte, []int) {
+	return file_dticket_events_v1_ticketing_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *TicketCheckedIn) GetTicketId() string {
+	if x != nil {
+		return x.TicketId
+	}
+	return ""
+}
+
+func (x *TicketCheckedIn) GetOrderId() string {
+	if x != nil {
+		return x.OrderId
+	}
+	return ""
+}
+
+func (x *TicketCheckedIn) GetShowId() string {
+	if x != nil {
+		return x.ShowId
+	}
+	return ""
+}
+
+func (x *TicketCheckedIn) GetGateId() string {
+	if x != nil {
+		return x.GateId
+	}
+	return ""
+}
+
+func (x *TicketCheckedIn) GetScannedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.ScannedAt
+	}
+	return nil
+}
+
+func (x *TicketCheckedIn) GetScanId() string {
+	if x != nil {
+		return x.ScanId
+	}
+	return ""
+}
+
+func (x *TicketCheckedIn) GetDeviceId() string {
+	if x != nil {
+		return x.DeviceId
+	}
+	return ""
+}
+
+// CheckinDuplicateDetected is checkin.duplicate_detected on dticket.ticketing.ticket.v1 (key = order_id): two
+// scans accepted on devices (offline) for one ticket. scan_ids[0] / gate_ids[0] is the winner (earliest
+// scanned_at, tie by scan id), the rest are DUPLICATE with conflict = true.
+type CheckinDuplicateDetected struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	TicketId      string                 `protobuf:"bytes,1,opt,name=ticket_id,json=ticketId,proto3" json:"ticket_id,omitempty"`
+	OrderId       string                 `protobuf:"bytes,2,opt,name=order_id,json=orderId,proto3" json:"order_id,omitempty"`
+	ShowId        string                 `protobuf:"bytes,3,opt,name=show_id,json=showId,proto3" json:"show_id,omitempty"`
+	ScanIds       []string               `protobuf:"bytes,4,rep,name=scan_ids,json=scanIds,proto3" json:"scan_ids,omitempty"`
+	GateIds       []string               `protobuf:"bytes,5,rep,name=gate_ids,json=gateIds,proto3" json:"gate_ids,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CheckinDuplicateDetected) Reset() {
+	*x = CheckinDuplicateDetected{}
+	mi := &file_dticket_events_v1_ticketing_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CheckinDuplicateDetected) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CheckinDuplicateDetected) ProtoMessage() {}
+
+func (x *CheckinDuplicateDetected) ProtoReflect() protoreflect.Message {
+	mi := &file_dticket_events_v1_ticketing_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CheckinDuplicateDetected.ProtoReflect.Descriptor instead.
+func (*CheckinDuplicateDetected) Descriptor() ([]byte, []int) {
+	return file_dticket_events_v1_ticketing_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *CheckinDuplicateDetected) GetTicketId() string {
+	if x != nil {
+		return x.TicketId
+	}
+	return ""
+}
+
+func (x *CheckinDuplicateDetected) GetOrderId() string {
+	if x != nil {
+		return x.OrderId
+	}
+	return ""
+}
+
+func (x *CheckinDuplicateDetected) GetShowId() string {
+	if x != nil {
+		return x.ShowId
+	}
+	return ""
+}
+
+func (x *CheckinDuplicateDetected) GetScanIds() []string {
+	if x != nil {
+		return x.ScanIds
+	}
+	return nil
+}
+
+func (x *CheckinDuplicateDetected) GetGateIds() []string {
+	if x != nil {
+		return x.GateIds
+	}
+	return nil
+}
+
 var File_dticket_events_v1_ticketing_proto protoreflect.FileDescriptor
 
 const file_dticket_events_v1_ticketing_proto_rawDesc = "" +
@@ -377,7 +551,22 @@ const file_dticket_events_v1_ticketing_proto_rawDesc = "" +
 	"\border_id\x18\x02 \x01(\tR\aorderId\x12\"\n" +
 	"\rorder_item_id\x18\x03 \x01(\tR\vorderItemId\x12\x17\n" +
 	"\ashow_id\x18\x04 \x01(\tR\x06showId\x12\x16\n" +
-	"\x06reason\x18\x05 \x01(\tR\x06reasonB;Z9github.com/dticket/backend/gen/dticket/events/v1;eventsv1b\x06proto3"
+	"\x06reason\x18\x05 \x01(\tR\x06reason\"\xec\x01\n" +
+	"\x0fTicketCheckedIn\x12\x1b\n" +
+	"\tticket_id\x18\x01 \x01(\tR\bticketId\x12\x19\n" +
+	"\border_id\x18\x02 \x01(\tR\aorderId\x12\x17\n" +
+	"\ashow_id\x18\x03 \x01(\tR\x06showId\x12\x17\n" +
+	"\agate_id\x18\x04 \x01(\tR\x06gateId\x129\n" +
+	"\n" +
+	"scanned_at\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\tscannedAt\x12\x17\n" +
+	"\ascan_id\x18\x06 \x01(\tR\x06scanId\x12\x1b\n" +
+	"\tdevice_id\x18\a \x01(\tR\bdeviceId\"\xa1\x01\n" +
+	"\x18CheckinDuplicateDetected\x12\x1b\n" +
+	"\tticket_id\x18\x01 \x01(\tR\bticketId\x12\x19\n" +
+	"\border_id\x18\x02 \x01(\tR\aorderId\x12\x17\n" +
+	"\ashow_id\x18\x03 \x01(\tR\x06showId\x12\x19\n" +
+	"\bscan_ids\x18\x04 \x03(\tR\ascanIds\x12\x19\n" +
+	"\bgate_ids\x18\x05 \x03(\tR\agateIdsB;Z9github.com/dticket/backend/gen/dticket/events/v1;eventsv1b\x06proto3"
 
 var (
 	file_dticket_events_v1_ticketing_proto_rawDescOnce sync.Once
@@ -391,21 +580,24 @@ func file_dticket_events_v1_ticketing_proto_rawDescGZIP() []byte {
 	return file_dticket_events_v1_ticketing_proto_rawDescData
 }
 
-var file_dticket_events_v1_ticketing_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
+var file_dticket_events_v1_ticketing_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
 var file_dticket_events_v1_ticketing_proto_goTypes = []any{
-	(*TicketsIssued)(nil),         // 0: dticket.events.v1.TicketsIssued
-	(*IssuedTicket)(nil),          // 1: dticket.events.v1.IssuedTicket
-	(*TicketVoided)(nil),          // 2: dticket.events.v1.TicketVoided
-	(*timestamppb.Timestamp)(nil), // 3: google.protobuf.Timestamp
+	(*TicketsIssued)(nil),            // 0: dticket.events.v1.TicketsIssued
+	(*IssuedTicket)(nil),             // 1: dticket.events.v1.IssuedTicket
+	(*TicketVoided)(nil),             // 2: dticket.events.v1.TicketVoided
+	(*TicketCheckedIn)(nil),          // 3: dticket.events.v1.TicketCheckedIn
+	(*CheckinDuplicateDetected)(nil), // 4: dticket.events.v1.CheckinDuplicateDetected
+	(*timestamppb.Timestamp)(nil),    // 5: google.protobuf.Timestamp
 }
 var file_dticket_events_v1_ticketing_proto_depIdxs = []int32{
-	3, // 0: dticket.events.v1.TicketsIssued.show_starts_at:type_name -> google.protobuf.Timestamp
+	5, // 0: dticket.events.v1.TicketsIssued.show_starts_at:type_name -> google.protobuf.Timestamp
 	1, // 1: dticket.events.v1.TicketsIssued.tickets:type_name -> dticket.events.v1.IssuedTicket
-	2, // [2:2] is the sub-list for method output_type
-	2, // [2:2] is the sub-list for method input_type
-	2, // [2:2] is the sub-list for extension type_name
-	2, // [2:2] is the sub-list for extension extendee
-	0, // [0:2] is the sub-list for field type_name
+	5, // 2: dticket.events.v1.TicketCheckedIn.scanned_at:type_name -> google.protobuf.Timestamp
+	3, // [3:3] is the sub-list for method output_type
+	3, // [3:3] is the sub-list for method input_type
+	3, // [3:3] is the sub-list for extension type_name
+	3, // [3:3] is the sub-list for extension extendee
+	0, // [0:3] is the sub-list for field type_name
 }
 
 func init() { file_dticket_events_v1_ticketing_proto_init() }
@@ -419,7 +611,7 @@ func file_dticket_events_v1_ticketing_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_dticket_events_v1_ticketing_proto_rawDesc), len(file_dticket_events_v1_ticketing_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   3,
+			NumMessages:   5,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

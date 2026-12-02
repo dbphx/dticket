@@ -29,8 +29,10 @@ var WaitingRoomRoutes = map[string]string{
 // TicketingRoutes routes the outbox of the ticketing schema (the ticketing service, or the monolith with
 // TICKETING_MODE=inprocess).
 var TicketingRoutes = map[string]string{
-	"tickets.issued": TopicTicket,
-	"ticket.voided":  TopicTicket,
+	"tickets.issued":             TopicTicket,
+	"ticket.voided":              TopicTicket,
+	"ticket.checked_in":          TopicTicket,
+	"checkin.duplicate_detected": TopicTicket,
 }
 
 // IdentityRoutes routes the outbox of the identity schema (cmd/identity, or the api in the IDENTITY_MODE=
@@ -99,6 +101,8 @@ var Schemas = func() map[string]string {
 		"identity.customer.state":       name(&eventsv1.CustomerState{}),
 		"tickets.issued":                name(&eventsv1.TicketsIssued{}),
 		"ticket.voided":                 name(&eventsv1.TicketVoided{}),
+		"ticket.checked_in":             name(&eventsv1.TicketCheckedIn{}),
+		"checkin.duplicate_detected":    name(&eventsv1.CheckinDuplicateDetected{}),
 		"email.sent":                    name(&eventsv1.EmailEvent{}),
 		"email.failed":                  name(&eventsv1.EmailEvent{}),
 		"waitingroom.session.state":     name(&eventsv1.SessionState{}),
