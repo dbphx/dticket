@@ -285,6 +285,7 @@ function showPanel(api: AdminApi, show: CheckinShow, hooks: CheckinHooks, save: 
   // ----- live numbers -----
   const statsBox = h('div', { 'data-stats': true, 'aria-live': 'polite' });
   const anomBox = h('div', { 'data-anomalies': true });
+  const updated = h('p', { class: 'small muted', 'data-updated': true, role: 'status' });
   const renderStats = (s: Stats) => {
     const errs = Object.entries(s.errors ?? {});
     statsBox.replaceChildren(
@@ -310,13 +311,18 @@ function showPanel(api: AdminApi, show: CheckinShow, hooks: CheckinHooks, save: 
     if (!panel.isConnected && ++detached >= DETACHED_ROUNDS) { stop(); return; }
     if (panel.isConnected) detached = 0;
     if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
-      try {
-        const [s, a, d] = await Promise.all([
-          api.call<Stats>('GET', `${B}/stats`), api.call<{ anomalies: Anomaly[] }>('GET', `${B}/anomalies`),
-          api.call<{ devices: Device[] }>('GET', `${B}/devices`)]);
-        if (stopped) return;
-        renderStats(s); renderAnomalies(a.anomalies ?? []); renderDevices(d.devices ?? []);
-      } catch { /* next round */ }
+      const [s, a, d] = await Promise.allSettled([
+        api.call<Stats>('GET', `${B}/stats`), api.call<{ anomalies: Anomaly[] }>('GET', `${B}/anomalies`),
+        api.call<{ devices: Device[] }>('GET', `${B}/devices`)]);
+      if (stopped) return;
+      if (s.status === 'fulfilled') renderStats(s.value);
+      if (a.status === 'fulfilled') renderAnomalies(a.value.anomalies ?? []);
+      if (d.status === 'fulfilled') renderDevices(d.value.devices ?? []);
+      const at = new Date().toLocaleTimeString('vi-VN', { hour12: false, timeZone: 'Asia/Ho_Chi_Minh' });
+      const failed = [s, a, d].some((x) => x.status === 'rejected');
+      updated.textContent = failed ? `Không tải được số liệu lúc ${at}, đang thử lại` : `Cập nhật lúc ${at}`;
+      updated.setAttribute('data-stale', failed ? 'true' : 'false');
+      updated.className = failed ? 'small err-text' : 'small muted';
     }
     if (!stopped) timer = setTimeout(() => void poll(), STATS_POLL_MS);
   };
@@ -332,7 +338,7 @@ function showPanel(api: AdminApi, show: CheckinShow, hooks: CheckinHooks, save: 
   panel.replaceChildren(
     h('h3', {}, 'Cổng'), gateList,
     h('h3', {}, 'Thiết bị'), deviceForm, enrollBox, devTable,
-    h('h3', {}, 'Số liệu trực tiếp'), statsBox,
+    h('h3', {}, 'Số liệu trực tiếp'), updated, statsBox,
     h('h3', {}, 'Bất thường'), anomBox,
     h('h3', {}, 'Xuất dữ liệu'),
     h('div', { class: 'row' },

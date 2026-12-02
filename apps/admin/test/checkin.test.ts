@@ -25,7 +25,7 @@ const stats = (o: Record<string, unknown> = {}) => ({
 const dev = (o: Record<string, unknown> = {}) => ({ id: 'd1', label: 'A-01', showId: SHOW, gateId: 'g1', gateName: 'Cổng A', status: 'ACTIVE',
   lastSeenAt: new Date().toISOString(), batteryLevel: 80, pendingScanCount: 2, ...o });
 
-interface Fx { failPost?: Error; gates: any[]; devices: any[]; stats: any; anomalies: any[]; blobs: Record<string, string> }
+interface Fx { failGet?: Set<string>; failPost?: Error; gates: any[]; devices: any[]; stats: any; anomalies: any[]; blobs: Record<string, string> }
 let fx: Fx;
 let calls: string[];
 let bodies: Record<string, unknown>;
@@ -39,6 +39,7 @@ function mount() {
     call: async (m: string, p: string, b?: unknown) => {
       calls.push(`${m} ${p}`);
       if (b !== undefined) bodies[`${m} ${p}`] = b;
+      if (m === 'GET' && fx.failGet && [...fx.failGet].some((x) => p.endsWith(x))) throw new ApiError(503, 'DOWN');
       if (m === 'POST' && fx.failPost) throw fx.failPost;
       if (m === 'GET' && p.endsWith('/checkin/gates')) return { gates: fx.gates };
       if (m === 'GET' && p.endsWith('/checkin/devices')) return { devices: fx.devices };
@@ -197,5 +198,21 @@ describe('the tab', () => {
     form.dispatchEvent(new Event('submit', { cancelable: true }));
     await flush();
     expect(msgs.err).toEqual(['Tên cổng đã có trong suất này.']);
+  });
+
+  it('a failing poll says so, keeps rendering what succeeded, and clears on the next success', async () => {
+    mount(); await flush();
+    expect(q('[data-updated]').getAttribute('data-stale')).toBe('false');
+    expect(q('[data-updated]').textContent).toContain('Cập nhật lúc');
+    fx.failGet = new Set(['/checkin/stats']);
+    fx.anomalies = [{ kind: 'VOID', scanId: 's7', ticketCode: 'ZZZ999', scannedAt: '2026-12-20T13:00:00Z' }];
+    await vi.advanceTimersByTimeAsync(5000); await flush();
+    expect(q('[data-updated]').getAttribute('data-stale')).toBe('true');
+    expect(q('[data-updated]').textContent).toMatch(/Không tải được số liệu lúc \d{2}:\d{2}:\d{2}, đang thử lại/);
+    expect(q('[data-anomalies]').textContent).toContain('ZZZ999'); // the other endpoints still render
+    expect(q('[data-stats]').textContent).toContain('40'); // old numbers stay, flagged stale
+    fx.failGet = undefined;
+    await vi.advanceTimersByTimeAsync(5000); await flush();
+    expect(q('[data-updated]').getAttribute('data-stale')).toBe('false');
   });
 });

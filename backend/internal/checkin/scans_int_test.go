@@ -705,12 +705,24 @@ func TestCSVStopsWhenClientIsGone(t *testing.T) {
 		e.h.ServeHTTP(w, req)
 		require.Equal(t, 1, w.writes, path) // the BOM failed: nothing else was attempted
 	}
-	// a cancelled request stops the loop between rows
+	// the request is cancelled after the first write (the BOM): the row loop must see it and stop, so no row is flushed
 	ctx, cancel := context.WithCancel(bg)
-	cancel()
+	defer cancel()
+	cw := &cancelOnWrite{ResponseRecorder: httptest.NewRecorder(), cancel: cancel}
 	req := httptest.NewRequest(http.MethodGet, "/v1/admin/shows/"+show+"/attendees.csv", nil).WithContext(ctx)
 	req.Header.Set("X-Dev-Staff", e.staff)
-	rec := httptest.NewRecorder()
-	e.h.ServeHTTP(rec, req)
-	require.NotContains(t, rec.Body.String(), "Vé thường")
+	e.h.ServeHTTP(cw, req)
+	require.NotContains(t, cw.Body.String(), "Vé thường")
+}
+
+// cancelOnWrite cancels the request context on the first Write: the client left after the BOM.
+type cancelOnWrite struct {
+	*httptest.ResponseRecorder
+	cancel func()
+}
+
+func (c *cancelOnWrite) Write(b []byte) (int, error) {
+	n, err := c.ResponseRecorder.Write(b)
+	c.cancel()
+	return n, err
 }
