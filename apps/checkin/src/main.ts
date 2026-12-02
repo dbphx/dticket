@@ -173,6 +173,7 @@ class App {
     } else {
       this.syncer.state.lastSyncAt = (await this.store.getMeta<number>('lastSyncAt')) ?? null;
     }
+    await this.syncer.loadUnsent();
     this.syncer.start();
     this.tick = setInterval(() => this.paint(), 1000);
     this.camera = new Camera(this.video, { onText: (t) => this.onCameraText(t), onIdle: () => this.camIdle() });

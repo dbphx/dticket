@@ -50,6 +50,16 @@ export class TicketIndex {
   }
 }
 
+type CallResult =
+  | { kind: 'ok'; json: any; t0: number; t1: number }
+  | { kind: 'network' }
+  | { kind: 'revoked' }
+  | { kind: 'http'; status: number; code: string };
+
+/** An HTTP answer that says this very request can never succeed (not auth, timeout or rate limit). */
+const refused = (r: CallResult): r is Extract<CallResult, { kind: 'http' }> =>
+  r.kind === 'http' && r.status >= 400 && r.status < 500 && r.status !== 401 && r.status !== 408 && r.status !== 429;
+
 export interface Conflict { ticketId: string; scanId: string }
 
 export interface SyncState {
@@ -97,7 +107,6 @@ const pick = (t: TicketRec): TicketRec => ({
 
 export class Syncer {
   readonly state: SyncState = { online: true, lastSyncAt: null, syncing: false, pending: 0, conflicts: [], lastError: null, unsent: 0 };
-  private lastStatus: number | null = null;
   private failures = 0;
   private backoffUntil = 0;
   private busy: Promise<boolean> | null = null;
@@ -119,30 +128,39 @@ export class Syncer {
     void this.d.store.setMeta('offsetMs', this.d.clock.offsetMs);
   }
 
-  /** A call; a network failure is "offline" (returns null), DEVICE_REVOKED wipes, anything else is an error. */
-  private async call(method: string, target: string, body?: unknown, timeoutMs?: number): Promise<{ json: any; t0: number; t1: number } | null> {
+  /** One call, typed: no shared state between calls (a stale status of another call can never be read). */
+  private async callRaw(method: string, target: string, body?: unknown, timeoutMs?: number): Promise<CallResult> {
     const t0 = this.d.clock.rawNow();
     try {
       const r = await this.d.api.request(method, target, body, { timeoutMs });
       const t1 = this.d.clock.rawNow();
       this.state.online = true;
       this.state.lastError = null;
-      this.lastStatus = null;
-      return { json: r.json, t0, t1 };
+      return { kind: 'ok', json: r.json, t0, t1 };
     } catch (e) {
       if (e instanceof NetworkError) {
         this.state.online = false;
-        return null;
+        return { kind: 'network' };
       }
       if (e instanceof ApiError && e.code === 'DEVICE_REVOKED') {
         await this.revoke();
-        return null;
+        return { kind: 'revoked' };
       }
       this.state.lastError = e instanceof ApiError ? e.code : String(e);
-      this.lastStatus = e instanceof ApiError ? e.status : 0;
       this.state.online = true;
-      return null;
+      return { kind: 'http', status: e instanceof ApiError ? e.status : 0, code: e instanceof ApiError ? e.code : String(e) };
     }
+  }
+
+  /** callRaw for the callers that only want the answer (null: no network, revoked or an error). */
+  private async call(method: string, target: string, body?: unknown, timeoutMs?: number): Promise<{ json: any; t0: number; t1: number } | null> {
+    const r = await this.callRaw(method, target, body, timeoutMs);
+    return r.kind === 'ok' ? r : null;
+  }
+
+  /** At boot: the rejected scans of before the reload count as unsent at once. */
+  async loadUnsent(): Promise<void> {
+    await this.refreshUnsent(0);
   }
 
   async revoke(): Promise<void> {
@@ -247,26 +265,30 @@ export class Syncer {
     this.state.unsent = (await this.d.store.rejected()).length + stuck;
   }
 
-  /** A batch the server answered with an error (not "no network"): 4xx → one scan at a time so a bad scan blocks no other; else back off. */
-  private async failedBatch(batch: OutScan[]): Promise<void> {
-    const st = this.lastStatus ?? 0;
-    const clientError = st >= 400 && st < 500 && st !== 401 && st !== 408 && st !== 429;
-    if (clientError) {
+  /** A batch the server answered with an HTTP error: 4xx → one scan at a time so a bad scan blocks no other; else back off. */
+  private async failedBatch(batch: OutScan[], first: Extract<CallResult, { kind: 'http' }>): Promise<void> {
+    if (refused(first)) {
+      let offline = false;
       for (const s of batch) {
-        const one = batch.length === 1 ? null : await this.call('POST', '/v1/checkin/scans', { scans: [s] });
-        if (one) {
-          await this.applyResults([s], (one.json as { results?: ScanResultResponse[] }).results ?? []);
-        } else if (this.lastStatus !== null && this.lastStatus >= 400 && this.lastStatus < 500 && this.lastStatus !== 401 && this.lastStatus !== 408 && this.lastStatus !== 429) {
+        if (batch.length === 1) {
+          await this.reject(s, first.code);
+          await this.d.store.removeOutbox([s.id]);
+          break;
+        }
+        const one = await this.callRaw('POST', '/v1/checkin/scans', { scans: [s] });
+        if (one.kind === 'ok') await this.applyResults([s], (one.json as { results?: ScanResultResponse[] }).results ?? []);
+        else if (refused(one)) {
           // this scan alone is refused: it will never go through, keep it for staff in the rejected list
-          await this.reject(s, this.state.lastError ?? `HTTP_${this.lastStatus}`);
+          await this.reject(s, one.code);
           await this.d.store.removeOutbox([s.id]);
         } else {
-          break; // a network or server problem now: back off below
+          offline = (one as CallResult).kind !== 'http'; // no network / revoked: not a failure of the scans, no backoff
+          break; // the rest stays in the outbox
         }
       }
       await this.refreshPending();
-      const left = (await this.d.store.outbox()).length;
-      if (left === 0) {
+      if (offline) return;
+      if ((await this.d.store.outbox()).length === 0) {
         this.failures = 0;
         await this.refreshUnsent(0);
         return;
@@ -285,13 +307,12 @@ export class Syncer {
       this.state.pending = all.length;
       if (all.length === 0) return;
       const batch = all.slice(0, BATCH);
-      const r = await this.call('POST', '/v1/checkin/scans', { scans: batch });
-      if (!r) {
-        if (this.lastStatus !== null) {
-          await this.failedBatch(batch);
-          await this.refreshPending();
-          this.emit('state');
-        }
+      const r = await this.callRaw('POST', '/v1/checkin/scans', { scans: batch });
+      if (r.kind === 'network' || r.kind === 'revoked') return;
+      if (r.kind === 'http') {
+        await this.failedBatch(batch, r);
+        await this.refreshPending();
+        this.emit('state');
         return;
       }
       this.failures = 0;

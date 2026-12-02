@@ -240,6 +240,52 @@ describe('upload errors that are not "no network"', () => {
   });
 });
 
+describe('offline after an error never rejects good scans', () => {
+  const deltaEmpty = { gate: gateA, gates: [gateA], keys: [], tickets: [], deviceRevoked: false, syncSeq: 1, serverTime: new Date(1_700_000_000_000).toISOString() };
+
+  it('batch 400, then the single calls lose the network: nothing rejected, everything stays in the outbox', async () => {
+    let singles = 0;
+    const r = await rig((_m, target, body) => {
+      if (target !== '/v1/checkin/scans') return { json: deltaEmpty };
+      if ((body as { scans: OutScan[] }).scans.length > 1) return { status: 400, json: { error: { code: 'VALIDATION_FAILED' } } };
+      singles++;
+      throw new NetworkError('down');
+    });
+    for (const n of [1, 2, 3]) await r.store.recordScan(scan(n), null, null);
+    await r.s.upload();
+    expect(singles).toBe(1);
+    expect(await r.store.rejected()).toEqual([]);
+    expect((await r.store.outbox()).map((s) => s.id)).toEqual([scan(1).id, scan(2).id, scan(3).id]);
+    expect(r.s.state.unsent).toBe(0); // a dropped network is not a failure of the scans
+  });
+
+  it('an earlier heartbeat 400, then an upload with no network: nothing rejected, no false backoff', async () => {
+    let offline = false;
+    const r = await rig((_m, target) => {
+      if (offline && target === '/v1/checkin/scans') throw new NetworkError('down');
+      if (target === '/v1/checkin/heartbeat') return { status: 400, json: { error: { code: 'VALIDATION_FAILED' } } };
+      return { json: deltaEmpty };
+    });
+    await r.s.heartbeat();
+    offline = true;
+    await r.store.recordScan(scan(1), null, null);
+    await r.s.upload();
+    expect(await r.store.rejected()).toEqual([]);
+    expect(await r.store.outbox()).toHaveLength(1);
+    expect(r.s.state.unsent).toBe(0);
+    offline = false;
+    await r.s.upload(); // no backoff was set by the offline failure: it is tried at once and (here) answered
+    expect(r.api.calls.filter((c) => c.target === '/v1/checkin/scans')).toHaveLength(2);
+  });
+
+  it('rejected scans from before a reload count as unsent at boot', async () => {
+    const r = await rig(() => ({ json: deltaEmpty }));
+    await r.store.addRejected({ id: scan(1).id, at: 1, reason: 'x', code: null, scan: scan(1) });
+    await r.s.loadUnsent();
+    expect(r.s.state.unsent).toBe(1);
+  });
+});
+
 describe('heartbeat', () => {
   it('sends battery, pending scans and the app version', async () => {
     const r = await rig(() => ({ json: { serverTime: new Date(1_700_000_000_000).toISOString(), deviceRevoked: false } }));
