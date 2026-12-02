@@ -12,7 +12,7 @@ Một Postgres, mỗi dịch vụ một schema và một role `svc_<schema>` (`U
 | `catalog` | `category`, `venue`, `venue_section`, `seat`, `event`, `event_slug_history`, `show`, `ticket_type` (định nghĩa; trước 00026 là `catalog_ticket_type_def`), `media_asset`, `availability_proj` | như trên |
 | `commerce` | `ticket_type` (dòng tồn kho, cùng id với định nghĩa), `ticket_type_bucket`, `show_seat`, `show_section`, `hold`, `hold_line`, `customer_show_quota`, `orders`, `order_item`, `order_status_history`, `payment_*`, `refund*`, `idempotency_key`, `risk_flag`, `risk_checkout_event`; projection `sale_event`, `sale_show`, `customer_proj`, `wr_queue`, `wr_revocation` | như trên |
 | `waitingroom` | `waiting_room_session`, `_ticket`, `_admission`, `_revocation`, `_serving_log`, `_open_batch`, `_flag`; projection `carried_order`, `event_availability`, `event_state` | như trên |
-| `ticketing` | `ticket`, `order_snapshot`, `order_state` | như trên |
+| `ticketing` | `ticket`, `order_snapshot`, `order_state`, `ticket_signing_key`, `checkin_gate`, `checkin_device`, `checkin_scan`, `checkin_scan_rejected` | như trên |
 | `notification` | `email_message` (+ `event_id`, `ticket_codes`) | như trên |
 | `public` | không còn bảng sống từ 00029: chỉ lịch sử (`outbox`, `inbox`, `job`, `periodic_lease`, `audit_log` cũ) và `goose_db_version` của chuỗi legacy | |
 
@@ -64,7 +64,7 @@ Một Postgres, mỗi dịch vụ một schema và một role `svc_<schema>` (`U
 | `catalog` | `00002_moved_rows.sql`: job `media.*`, lease, audit, dòng outbox chưa gửi của catalog từ `public` |
 | `commerce` | `00002_moved_rows.sql`: job, lease, audit, outbox (giữ `parked_*`) của commerce; `commerce.outbox_seq` đặt trên `max(public.outbox.seq) + 1 000 000` (ticketing so `dt-seq` chỉ tiến). `00003_wr_projection.sql`: `wr_queue`, `wr_revocation`, điền từ bảng phòng chờ lúc deploy |
 | `waitingroom` | `00002_projections.sql`: `carried_order` (chép đơn đang chờ thanh toán từ bảng commerce), `event_availability`; thu hồi quyền đọc commerce của `svc_waitingroom`. `00003_events.sql`: `event_state` (điền từ `catalog.event`), trigger ghi `session.state` / `*.revoked` vào `waitingroom.outbox`, một `session.state` cho mỗi phiên sống, chuyển audit phòng chờ còn lại từ `public.audit_log` |
-| `ticketing` | `00002_issue_jobs.sql`: job `tickets.issue` đang chờ (giữ lease). `00003_order_state_src.sql`: `order_state.version_src` (nguồn của `dt-seq`) |
+| `ticketing` | `00002_issue_jobs.sql`: job `tickets.issue` đang chờ (giữ lease). `00003_order_state_src.sql`: `order_state.version_src` (nguồn của `dt-seq`). `00004_ticket_model.sql`: mô hình vé (bên dưới). `00005_checkin.sql`: `checkin_gate`, `checkin_device`. `00006_checkin_scan.sql`: `checkin_scan`, `checkin_scan_rejected`, `ticket.change_xid` + trigger |
 | `notification` | `00002_send_jobs.sql`: job `email.send` đang chờ (giữ lease, không gửi đôi) |
 
 Đổi kho S3 sang SeaweedFS không thêm migration. Lưu ý: ràng buộc CHECK `MEDIA_ABANDONED` được sửa trực tiếp trong `00007`, nên volume dev cũ cần `docker compose down -v`.
@@ -111,6 +111,14 @@ Một Postgres, mỗi dịch vụ một schema và một role `svc_<schema>` (`U
 - `ticket`: `order_item_id UNIQUE` (một vé cho mỗi dòng `order_item`, mà mỗi dòng là một ghế hoặc một vé GA), `code UNIQUE` (10 ký tự Crockford base32), index theo `order_id`.
 - `email_message`: `order_id` (UNIQUE), `to_addr`, `subject`, nội dung HTML và text, `status` CHECK `QUEUED|SENT|LOGGED|FAILED`, `attempts`, `last_error`, `sent_at`. `orders.buyer_email` có từ 00005.
 
+**Vé QR và soát vé (ticketing 00004–00006)**
+- `ticket` (thêm cột): `status` VALID|CHECKED_IN|VOID, `version`, `change_seq` (từ sequence `ticket_change_seq`, đổi theo mỗi đổi trạng thái hoặc ký bù), `void_reason` (CHECK `REFUND|SHOW_CANCELLED|ADMIN`), `qr_payload` (`DT1:…`), `signing_kid`, `issued_at`, `checked_in_at`, `first_scan_id`, hiển thị (chủ `owner_customer_id`, `ticket_type_id/no/name`, `seat_id/label`, `zone_code`), `change_xid xid8` (trigger `ticket_change_xid` đặt `pg_current_xact_id()` khi INSERT và khi `change_seq` đổi; con trỏ của `sync`). `UNIQUE (order_item_id) WHERE status IN ('VALID','CHECKED_IN')` (thay unique cũ: cho phép vé VOID cạnh vé mới). Index `(show_id, change_seq)`, `(show_id, change_xid)`, `(owner_customer_id, show_id)`, partial `qr_payload IS NULL`. ADD COLUMN có `nextval` nên 00004 viết lại bảng dưới ACCESS EXCLUSIVE (`lock_timeout` 2 s, `cmd/migrate` thử lại): ổn ở quy mô hiện tại, tính lại nếu bảng lớn.
+- `ticket_signing_key(kid smallint PK, public_key bytea, status ACTIVE|RETIRED|REVOKED, activated_at, retired_at, revoked_at)`.
+- `checkin_gate(id, show_id, name unique/show không phân biệt hoa thường, allowed_ticket_type_ids uuid[], allowed_zone_codes text[], updated_at)`. Luật: rỗng = mọi thứ.
+- `checkin_device(id, show_id, gate_id FK ON DELETE SET NULL, label, status PENDING|ACTIVE|REVOKED|EXPIRED, enroll_code_hash (unique khi PENDING), enroll_expires_at, token_hash unique, public_key jwk, expires_at, last_seen_at, battery_level, pending_scans, app_version, last_sync_seq, created_by)`. CHECK: PENDING/ACTIVE phải có cổng; ACTIVE phải có token, khoá, hạn. `enroll_code_hash` giữ lại sau khi enroll.
+- `checkin_scan(id UUIDv7 PK, show_id, ticket_id, device_id, gate_id, method QR|MANUAL_CODE, direction IN, device_result, server_result, conflict, scanned_at, received_at, raw_hash 32 B, ticket_version, clock_offset_ms, was_offline, operator_label)`: **không FK** (lịch sử). Index `(show_id, scanned_at)`, `(ticket_id, scanned_at)`, `(show_id, gate_id, scanned_at)`. `checkin_scan_rejected(id, device_id, body jsonb, reason, received_at)`.
+- Snapshot: `order_snapshot` của đơn đã có vé **không bị xoá** nữa; sau 30 ngày chỉ bỏ `buyerEmail` / `buyerName` (job `tickets.retention`), phần hiển thị ở lại cho "Vé của tôi" và `attendees.csv`. Snapshot đơn chưa có vé và đã kết thúc vẫn xoá. Hệ quả: bảng snapshot tăng theo số vé.
+
 **Hạ tầng**
 - `idempotency_key`: gồm scope, key, route, hash, trạng thái, `lease`, `locked_until`, `expires_at`.
 - `job`: theo 07 §4.4, `dedupe_key UNIQUE`, index `job_due`.
@@ -124,6 +132,7 @@ Một Postgres, mỗi dịch vụ một schema và một role `svc_<schema>` (`U
 | `show_status` | SCHEDULED, CANCELLED, ENDED |
 | `hold_status` | ACTIVE, CONVERTED, RELEASED, EXPIRED |
 | `show_seat_status` | available, held, sold, blocked |
+| `ticket.status` | VALID, CHECKED_IN, VOID (lý do REFUND, SHOW_CANCELLED, ADMIN) |
 | `order_status` | PENDING_PAYMENT, PAID, FULFILLED (chưa dùng: module tickets giữ đơn ở PAID), EXPIRED, CANCELLED, PARTIALLY_REFUNDED, REFUNDED |
 | `attempt_status` | CREATED, PENDING, SUCCEEDED, FAILED, EXPIRED, AMOUNT_MISMATCH |
 | `payment_provider` | VNPAY, MOMO, ZALOPAY, FREE, OFFLINE, MOCK |

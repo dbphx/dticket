@@ -170,6 +170,8 @@ Khi hoàn tiền thành công:
 
 Hết số lần thử thì mở `payment_incident` loại `REFUND_STALLED`. Kết thúc ở `MANUAL_REQUIRED` thì đơn giữ PAID; luồng staff xử lý tiếp chưa có.
 
+Vé (ticketing, cùng sự kiện `order.refunded` / `order.partially_refunded`): consumer void các vé của `orderItemIds` trong cùng tx với `order_state` (`SALE_CANCELLED` → `SHOW_CANCELLED`, còn lại → `REFUND`; xem [modules.md](modules.md#tickets-ticketing)). Vé đã `CHECKED_IN` chỉ bị void khi lý do là `SHOW_CANCELLED` (P1); hoàn tiền kiểu khác thì vé giữ nguyên và log P1.
+
 ## 8. Admin huỷ suất hoặc sự kiện
 
 Lệnh huỷ của commerce (`SaleStateService`, chạy trước tx của catalog) xếp job `orders.cancel_show` (dedupe `cancel:<showId>`) trong cùng tx; job (`orders/cancel_show.go`):
@@ -279,6 +281,36 @@ Spec `06-waiting-room.md` §3, §7. Khách đi từ trang sự kiện tới chec
    - **Dấu `armed`:** sau khi commit phiên, queue-http ghi `wr:{eventId}:armed` = `<epoch>:<sessionId>` để guard chặn đơn không có admission ngay cả khi queue-controller chết (chưa ai ghi cfg, relay cũng không chạy): 503 tới khi controller ghi cfg. Ghi dấu lỗi → `503 WR_RECOVERING` (`details.reason = GATE_NOT_ARMED`, `Retry-After: 1`; phiên đã có trong PG), bấm bật lại (idempotent, cùng phiên) để ghi lại dấu. Tắt cổng và controller (khi kết thúc phiên trong Redis) xoá dấu; dấu sót lại bị bỏ qua khi projection đã có epoch đó ở trạng thái ENDED. Xoá dấu lỗi khi tắt chỉ log WARN: sự kiện còn bị gác tới khi projection thấy ENDED.
    - **Người đã có đơn khi bật** (carried): đơn `PENDING_PAYMENT` còn hold, không mang admission, của sự kiện E được đồng bộ vào `active` của hàng E (và tập `carried`) mỗi nhịp, nên tính vào `maxActive` và không bị đẩy quá tải; khi cổng tắt hoặc hàng kết thúc thì xoá. Tick: dọn `active` + đồng bộ carried **trước** khi chuyển trạng thái (spec 06 §6.1).
    - **Người mua:** nút "Mua vé" → `/waiting?…&event=E`; status OFF (`qid = E`, không `opensAt`) → thẳng sang checkout; đang xếp hàng mà cổng tắt → "Phòng chờ đã tắt — bạn có thể mua ngay." rồi sang checkout sau 1,5 giây.
+
+## 17. Vé QR, "Vé của tôi" và soát vé (GO-API-97…104)
+
+Spec: [03-tickets-checkin.md](../superpowers/specs/dticket/03-tickets-checkin.md). Runbook ngày diễn: [ops/runbooks/gate-day.md](../../ops/runbooks/gate-day.md).
+
+### 17.1 Phát vé và xem vé
+1. `tickets.issue` tạo `ticket` (uuid v7), ký QR trong cùng tx (version 1, `issued_at` cắt tới giây). Không ký được (không khoá, ghế > 24 byte) → job lỗi, thử lại, log P1; không có vé chưa ký.
+2. `tickets.issued` → notification gửi mail có link `{WEB_BASE_URL}/tickets`.
+3. Người mua mở `/tickets` → `GET /v1/me/tickets?upcoming=true|false` (token kiểm cục bộ bằng JWKS; không blocklist; `no-store`). Nội dung hiển thị lấy từ `order_snapshot` (nên snapshot của đơn đã có vé được **giữ**, chỉ xoá `buyerEmail` / `buyerName` sau 30 ngày). Offline: bản sao localStorage gắn chủ.
+
+### 17.2 Thiết lập ngày diễn
+1. Staff (tab "Soát vé"): tạo cổng, rồi "Thêm thiết bị" → mã 8 ký tự (15 phút, dùng một lần) hiện kèm QR `DTENROLL:{code}`.
+2. Máy: `POST /v1/checkin/enroll {enrollCode, publicKey (JWK P-256), appVersion}` (không ký; giới hạn 10 r/phút/IP, burst 5, vượt → 429). Mã sai / hết hạn / đã dùng: `409 ENROLL_CODE_INVALID` (đọc kiểu Crockford: không phân biệt hoa thường, bỏ `-` và khoảng trắng, O→0, I/L→1). Nhận `deviceToken` (chỉ trả một lần), gate, serverTime.
+3. Mọi request sau: `Authorization: Device <token>`, `X-Device-Ts` (ms, ±5 phút), `X-Device-Sig` = ECDSA P-256 raw r‖s, base64url **không padding**, trên `METHOD\n<request-target đúng như gửi>\n<ts>\nhex(sha256(body))`. Sai → `401 DEVICE_SIGNATURE_INVALID`; máy bị thu hồi / hết hạn → `401 DEVICE_REVOKED` (máy xoá dữ liệu, về màn enroll). Chữ ký đã thấy (khoá `device id + r`) bị từ chối 10 phút, cache chỉ trong tiến trình.
+4. `GET /v1/checkin/bootstrap` (gzip): mọi vé của show mọi trạng thái (12 trường, **không PII**), cổng, khoá công khai, `syncSeq`.
+
+### 17.3 Đồng bộ
+- Mỗi 5 s khi online: `GET /v1/checkin/sync?since=<syncSeq>`. `syncSeq` là **con trỏ mờ**: `pg_snapshot_xmin` của snapshot REPEATABLE READ lúc đọc, so với `ticket.change_xid` (trigger đặt `pg_current_xact_id()` khi INSERT và khi `change_seq` đổi). Giao dịch commit muộn với seq thấp không bị bỏ sót; vé có thể về hai lần, máy ghi đè theo id (một câu trả lời vẫn nói VALID không bao giờ xoá lượt vào cổng cục bộ chưa gửi). Xmin là của cả cluster: một transaction dài ở đâu đó giữ con trỏ lại, tốn băng thông chứ không sai.
+- Heartbeat mỗi 30 s (pin, số scan chờ, phiên bản app, đồng hồ lệch qua `serverTime`).
+
+### 17.4 Quét
+1. Máy quyết định offline theo thứ tự: không đọc được mã / sai chữ ký / kid lạ → `VÉ KHÔNG HỢP LỆ` (đỏ); không có trong danh sách; vé đã huỷ; `SAI SUẤT` (cam); `SAI KHU` (cam, "Vé {hạng} — vui lòng đến {cổng}"; danh sách rỗng = mọi thứ, cả hai danh sách cùng có thì phải khớp cả hai); `ĐÃ QUÉT` (đỏ, "lúc hh:mm ở {cổng} (máy {nhãn})"); `OK` (xanh). OK tự đóng sau 1,5 s, lỗi chờ chạm. Cùng `ticket_id` trong 3 s bị bỏ qua (cửa sổ trượt).
+2. Máy **ghi trước, hiện OK sau**: outbox + lịch sử + trạng thái vé trong một transaction IndexedDB. Ghi lỗi thì không nhận vé.
+3. Nhập tay: mã 10 ký tự (Crockford), hiện thẻ vé, bắt bấm "Cho vào" lần hai; dữ liệu chưa đồng bộ thì cờ "Dữ liệu chưa đồng bộ". Server ghi `method=MANUAL_CODE`.
+4. Upload `POST /v1/checkin/scans {scans:[≤200]}`, cũ nhất trước, idempotent theo `id` (UUIDv7 do máy sinh). Mỗi scan một transaction: `order_state` FOR UPDATE → `ticket` FOR UPDATE → idempotency → quyết. `VALID` → `CHECKED_IN` (`checked_in_at = scannedAt`, `first_scan_id`, `ticket.checked_in`). `CHECKED_IN` → **first-scan-wins** theo `scannedAt`, hoà theo `id`; kẻ thua `DUPLICATE, conflict=true` (nếu scan đến sau nhưng sớm hơn thì nó giành check-in và scan cũ thành DUPLICATE), ghi `checkin.duplicate_detected`. Scan OK trên máy mà vé VOID → `serverResult=VOID` (bất thường). Kết quả khác: `STALE_VERSION`, `UNKNOWN_TICKET`, `WRONG_SHOW`. Scan không hợp lệ (id không phải UUIDv7, `scannedAt` ngoài −7 ngày…+10 phút…) → `REJECTED` + vào `checkin_scan_rejected`, máy thôi gửi lại; phần còn lại của lô vẫn xử lý. Lô lỗi 4xx (trừ 401/408/429): máy gửi lại từng scan để tách scan hỏng; lỗi 5xx / 401 / 429: lùi 10 s nhân đôi tới 60 s; mạng rớt: giữ nguyên trong outbox.
+5. Máy bị thu hồi mà gửi scan đúng chữ ký: `401 DEVICE_REVOKED` và cả body được giữ ở `checkin_scan_rejected` (`DEVICE_REVOKED`) để xét tay.
+
+### 17.5 Dashboard và xuất file
+- `GET …/checkin/stats` (admin poll 5 s): `valid`, `checkedIn`, theo cổng, theo hạng vé, 15 phút gần nhất, lỗi theo `serverResult`, thiết bị (`online` = thấy trong 60 s). Đếm theo cổng của scan thắng.
+- `…/checkin/anomalies[?kind=…]` (≤ 1000, mới trước): DUPLICATE, VOID, UNKNOWN_TICKET, WRONG_SHOW, STALE_VERSION. `…/checkin/scans.csv`, `/v1/admin/shows/{id}/attendees.csv`: BOM UTF-8, `attachment`, stream, giờ RFC 3339 +07:00, ô văn bản bắt đầu bằng `= + - @ \t \r` được thêm `'` đầu. Attendees gồm cả vé VOID kèm trạng thái; `buyer_email` trống sau 30 ngày.
 
 ## 16. Sự kiện giữa các dịch vụ
 

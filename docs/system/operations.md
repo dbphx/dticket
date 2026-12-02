@@ -85,7 +85,7 @@ Thiếu hoặc sai cấu hình S3 không làm catalog dừng: media bị tắt, 
 Phí giao dịch nằm trong bảng `payment_method_config`, không lấy từ env.
 
 ### ticketing (`cmd/ticketing`)
-`TICKETING_HTTP_ADDR` (`:4024`, route `/v1/me/tickets*`, `/v1/checkin/*`, `/v1/admin/shows/{id}/checkin/*`, `/v1/admin/checkin/*`), `STAFF_AUTH_MODE` (route admin soát vé; `mock` = `X-Dev-Staff` chỉ trong development / test, `real` trả 401 tới khi có spec 04), `TICKETING_INTERNAL_ADDR` (`:9124`, health / metrics), `IDENTITY_JWKS_URL` / `IDENTITY_ISSUER` / `IDENTITY_AUDIENCE` (token người mua, không có blocklist), `TICKETING_DATABASE_URL` (`svc_ticketing`, `search_path=ticketing`), `TICKETING_PG_MAX_CONNS` (8, tối thiểu 2), `KAFKA_BROKERS`.
+`TICKET_SIGNING_KEYS` (JSON `[{"kid":1,"privateJwk":{…Ed25519}}]`) và `TICKET_SIGNING_ACTIVE_KID` (**bắt buộc ngoài dev**: thiếu thì ticketing không khởi động; dev chỉ WARN và job phát vé thử lại; cấu hình một nửa là lỗi; dev sinh bằng `pnpm keys:dev`, k8s lấy từ Secret), `TICKETING_HTTP_ADDR` (`:4024`, route `/v1/me/tickets*`, `/v1/checkin/*`, `/v1/admin/shows/{id}/checkin/*`, `/v1/admin/checkin/*`), `STAFF_AUTH_MODE` (route admin soát vé; `mock` = `X-Dev-Staff` chỉ trong development / test, `real` trả 401 tới khi có spec 04), `TICKETING_INTERNAL_ADDR` (`:9124`, health / metrics), `IDENTITY_JWKS_URL` / `IDENTITY_ISSUER` / `IDENTITY_AUDIENCE` (token người mua, không có blocklist), `TICKETING_DATABASE_URL` (`svc_ticketing`, `search_path=ticketing`), `TICKETING_PG_MAX_CONNS` (8, tối thiểu 2), `KAFKA_BROKERS`.
 
 ### notification (`cmd/notification`)
 | Biến | Mặc định | Ghi chú |
@@ -243,6 +243,7 @@ Tác vụ định kỳ lease bằng `max(period, 2 phút)` trừ khi dùng `Ever
 | identity | dọn outbox | vòng lặp | – | 1 giờ | `cmd/identity` |
 | ticketing | `tickets.issue` | job | 60 s / 4 | từ consumer `order.paid` | `tickets/issue.go` |
 | ticketing | `tickets.retention`, `outbox.cleanup` | định kỳ | – | 1 giờ | `tickets/run.go` |
+| ticketing | `tickets.sign_missing` | định kỳ | – | 60 s (lease; batch 500) | `tickets/backfill.go` |
 | notification | `email.send` | job | 60 s / 4 | từ consumer `tickets.issued`; thử lại +1 / 5 / 15 phút / 1 giờ, tối đa 5 lần (chịu được SMTP chết cỡ một giờ) | `mail/service.go` |
 | notification | `outbox.cleanup` | định kỳ | – | 1 giờ | `notification/run.go` |
 | mọi dịch vụ có outbox | relay | lease `outbox.relay` | 10 s | liên tục | `platform/outboxrelay` |
@@ -304,10 +305,11 @@ Lag của consumer group không có metric phía ứng dụng: lấy từ export
 Không có bộ đếm "số đơn tạo" ở commerce, nên tỷ lệ fallback / đơn phải lấy mẫu số từ nơi khác (log truy cập gateway cho `POST /v1/me/orders` 201, hoặc `dticket_relay_published_total{topic="dticket.commerce.order.v1"}` làm cận trên).
 
 ### Log `alert=P1`
-Ngoài metric, đặt rule trên log ERROR có `alert=P1` (điều kiện go-live): vi phạm bất biến, lỗi kéo dài của job `orders.cancel_show` (và chờ catalog quá 10 lần dưới `SALE_STATE_SOURCE=catalog`), refund kẹt, partition bị chặn, bản ghi vào DLQ, dòng outbox bị park, job drift không đọc được commerce, `tickets.issue` không có đơn. Ngoài ra có `payment_incident` (ví dụ `SIGNATURE_FAILURE_BURST` khi có hơn 10 chữ ký sai trong 5 phút, `REFUND_STALLED`).
+Ngoài metric, đặt rule trên log ERROR có `alert=P1` (điều kiện go-live): vi phạm bất biến, lỗi kéo dài của job `orders.cancel_show` (và chờ catalog quá 10 lần dưới `SALE_STATE_SOURCE=catalog`), refund kẹt, partition bị chặn, bản ghi vào DLQ, dòng outbox bị park, job drift không đọc được commerce, `tickets.issue` không có đơn, và (vé / soát vé) **hoàn tiền một vé đã vào cổng** ("refund of a checked-in ticket", vé giữ CHECKED_IN), **vé CHECKED_IN bị void do huỷ suất** (SHOW_CANCELLED), **payload hoàn tiền không giải mã được** ("refund applied to order_state but its tickets not voided; void them by hand"), phát hoặc ký vé thất bại (không ký được thì vé không được lưu). Ngoài ra có `payment_incident` (ví dụ `SIGNATURE_FAILURE_BURST` khi có hơn 10 chữ ký sai trong 5 phút, `REFUND_STALLED`).
 
 ## Runbook
 
+- `ops/runbooks/gate-day.md`: ngày diễn có soát vé: enroll / bootstrap thiết bị, offline, thu hồi máy mất, xuất CSV, giới hạn đã biết.
 - `ops/runbooks/relay-backlog.md`: outbox tồn đọng, dòng park, loại chưa route.
 - `ops/runbooks/dlq-replay.md`: bản ghi vào DLQ và phát lại.
 - `ops/runbooks/projection-rebuild.md`: consumer bị chặn, drift catalog ↔ commerce, dựng lại projection.
@@ -330,6 +332,15 @@ Những điểm người vận hành phải biết (từ các minor để lại 
 - `cancelFails` của job huỷ đếm theo tiến trình và không giới hạn; `risk.Action` giữ khoá `risk_flag` trong lúc gọi gRPC (≤ 6 s).
 - Đổi tên / tỉnh của venue chỉ qua `PATCH /v1/admin/venues/{id}` (phát lại state của các sự kiện chưa ENDED có suất ở đó). Sửa `catalog.venue` bằng SQL thì snapshot (và vé / e-mail) giữ giá trị cũ tới lần ghi admin kế tiếp.
 
+## Vé QR và soát vé: vận hành
+
+- **Khoá ký:** tạo cặp Ed25519 (`cmd/keys` hoặc `pnpm keys:dev` cho dev), đặt `TICKET_SIGNING_KEYS` + `TICKET_SIGNING_ACTIVE_KID` vào Secret của ticketing. Xoay: thêm kid mới vào `TICKET_SIGNING_KEYS` giữ khoá cũ (cũ thành `RETIRED`, vé cũ vẫn verify), đổi `ACTIVE_KID`, khởi động lại. Thiết bị nhận khoá mới ở lần `sync` kế tiếp. Không có job phát lại vé theo kid (hoãn).
+- **Cổng và route:** ticketing public `:4024`, nội bộ `:9124`; gateway `^~ /v1/me/tickets`, `^~ /v1/checkin/`, `/checkin/` (PWA); backoffice `~ ^/v1/admin/(shows/[^/]+/(checkin|attendees)|checkin/)`. Giới hạn `/v1/checkin/enroll` chỉ ở nginx (10 r/phút/IP): sau LB phải đặt `real_ip` đúng, và nhiều máy sau một NAT của sân (cùng IP) có thể bị 429, thử lại sau 60 s.
+- **Cờ:** `STAFF_AUTH_MODE` (`mock` chỉ dev/test), `WEB_BASE_URL` (notification; mail vé), không có cờ riêng cho soát vé. Rollback `TICKETING_MODE=inprocess` vẫn nạp khoá ký (cùng chính sách) nhưng **không** phục vụ HTTP soát vé.
+- **Build web prod:** image web phải build **không** có `VITE_CHECKIN_TEST_HOOK` (và không dùng `pnpm pages:build`, vốn bật cờ cho image compose); `apps/checkin` build bằng `pnpm --filter @dticket/checkin build`.
+- **Thu hồi / mất máy:** admin → tab "Soát vé" → Thu hồi. Máy sẽ nhận `DEVICE_REVOKED` ở lần gọi kế (cần online) và xoá dữ liệu; máy mất offline vẫn quét được tới khi có mạng hoặc hết `expires_at` (show + 18 h). Dữ liệu trên máy không có PII nhưng có danh sách mã vé + chữ ký công khai; xoá dữ liệu sau hạn + 24 h chưa làm.
+- **Dữ liệu cũ:** vé phát trước GO-API-98 mà snapshot đã bị xoá (> 30 ngày) không có ghế / chủ / hạng trong snapshot: backfill từ commerce trước go-live, không thì "Vé của tôi" hiện thiếu và QR không mang ghế.
+
 ## Điều kiện go-live
 
 Trước khi bật thanh toán thật:
@@ -340,6 +351,7 @@ Trước khi bật thanh toán thật:
 5. **Cấu hình prod:** `SMTP_HOST` (và `SMTP_USER`/`SMTP_PASSWORD`/`SMTP_FROM` thật) cho notification, nếu không mọi mail vé chỉ ở `LOGGED` và khách không nhận được vé; `PAYMENT_PUBLIC_BASE_URL` dùng https; khoá identity thật; `STAFF_AUTH_MODE` thật (RBAC chưa có); mTLS gRPC (`GRPC_TLS_*` mỗi dịch vụ, SAN = tên caller trong `grpcx.Allowlist`: tên dịch vụ, riêng hai Deployment queue dùng SAN `waiting-room`; SAN sai → `PERMISSION_DENIED`, client log `alert=P1`); Kafka RF 3, `min.insync.replicas=2` (`kafkatopics ensure -env production`); mật khẩu role `svc_*`; `S3_*` của catalog trỏ AWS S3 kèm CloudFront OAC, thay cho nginx CDN của dev. Với hai bucket: bucket media chỉ cho CloudFront đọc (OAC), bucket upload private hoàn toàn; đặt `S3_UPLOAD_BUCKET`; **CORS trên bucket upload** cho origin backoffice (method `PUT`, header `*`, expose `ETag`), vì ở dev việc này do `s3-init` làm (PutBucketCors) còn prod phải tự đặt; cân nhắc lifecycle rule trên bucket upload làm lớp dự phòng cho upload thô không xoá được; chính sách đọc ẩn danh của dev (`infra/s3/s3.json`) không áp dụng ở prod.
 6. **Index:** nếu chạy trên một DB lớn đã có dữ liệu thì cân nhắc tạo index bằng `CREATE INDEX CONCURRENTLY` (`00009` hiện không dùng CONCURRENTLY; `00024` dùng CONCURRENTLY nhưng không `lock_timeout`, nghi là nguyên nhân một lần `migrate` thoát 1 trên compose).
 7. **Đo lại hold p95 trên staging** (Task 17) và chạy một lần `pnpm e2e:chaos` xanh trọn vẹn.
+8. **Vé QR và soát vé:** khoá ký thật trong Secret (và bản sao lưu an toàn: mất khoá = không tạo vé mới ký được cùng kid); backfill vé cũ mất snapshot từ commerce; **thử camera trên Android tầm trung và iPhone thật (iOS Safari)** trước sự kiện thật đầu tiên (e2e chỉ chạy camera giả của Chrome); image web prod không có `VITE_CHECKIN_TEST_HOOK`; header bảo mật cho buyer edge :80 (CSP, `X-Content-Type-Options`, `Referrer-Policy`; có sẵn từ trước, chưa có ở bất kỳ conf nào, PWA và "Vé của tôi" chạy trên origin này); `STAFF_AUTH_MODE=real` + RBAC thật cho route soát vé (spec 04); `WEB_BASE_URL` https; đặt rule log P1 mới ở trên.
 
 ## Reset DB dev
 

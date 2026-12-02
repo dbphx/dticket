@@ -27,6 +27,26 @@
 | `TestExpiredAttemptQueriedLate`, `TestReconcileR2PendingCodes` | `payments` | thanh toán muộn sau khi hết hạn được phát hiện và xử lý; R2 không bỏ sót tiền đã bị trừ |
 | `TestCancelShowJob`, `HoldVsAdminCancelRace` | `orders` | admin huỷ suất / sự kiện (job `orders.cancel_show`): nhả đơn chờ, hoàn đơn đã trả, chạy lại không gây trùng |
 
+## Vé QR và soát vé (GO-API-96…104)
+
+| Test | Ở đâu | Chứng minh gì |
+|---|---|---|
+| vectors QR | `backend/internal/tickets/qr`, `packages/qr` (71 test) | Go và TS cùng một `vectors.json`: payload hợp lệ, mọi mã lỗi, base45 chặt, chữ ký S không chuẩn, chuỗi quá dài |
+| `TestIssueWritesSignedQR`, `TestRefundVoidsTickets`, `TestRefundVoidsCheckedInOnlyForShowCancel`, `TestUndecodableRefundStillAppliesState`, `TestBackfillSignsLegacyTickets`, `TestSyncSigningKeys` | `internal/tickets` | ký khi phát (không khoá thì job lỗi), void theo lý do, vé CHECKED_IN chỉ void khi huỷ suất (+ log P1), hoàn lỗi payload vẫn áp state, ký bù, xoay khoá |
+| `TestMyTickets` | `tickets/http` | danh sách, vé người khác 404, VOID không có `qr`, vé mua trước 30 ngày vẫn hiện (snapshot giữ) |
+| `TestSyncDoesNotSkipLateCommit` | `checkin` | con trỏ `pg_snapshot_xmin`: commit muộn với seq thấp không bị bỏ sót (đổi sang `xmax` thì test đỏ) |
+| `TestScanChecksInOnce`, `TestFirstScanWinsOutOfOrder`, `TestScanOfVoidTicketIsAnomaly`, `TestUploadIdempotent`, `TestRevokedDeviceScansQuarantined` | `checkin` | first-scan-wins, hoà theo id, VOID là bất thường, gửi lại cùng lô cùng kết quả, thiết bị bị thu hồi vào quarantine |
+| `TestReplayOtherEncodings`, signing-string tests | `checkin` | chữ ký sai / lệch ts ±5 phút / replay / mã hoá khác → `DEVICE_SIGNATURE_INVALID`; request-target đúng như gửi |
+| `TestCSVStopsWhenClientIsGone`, `TestAttendeesCSV` | `checkin` | CSV stream dừng khi client mất, BOM, chống CSV injection |
+| `apps/checkin` (60 test) | `pnpm --filter @dticket/checkin test` | `decide` 8 kiểm tra, nhập tay, debounce, ký request, sync (cô lập lô lỗi, backoff, không từ chối scan khi mạng rớt), ghi trước khi OK, `bundle.test.ts` (build prod không có `__dtScan`), decode QR thật bằng jsqr |
+| `apps/web` tickets (253 test web) | `pnpm --filter web test` | trang "Vé của tôi", bản sao offline gắn chủ, chính sách service worker |
+| `e2e/web/my-tickets.spec.ts` | project `checkout` | mua → `/tickets` → QR giải ra khớp `qr_payload` trong DB và verify bằng khoá trong `ticket_signing_key`; offline reload |
+| `e2e/checkin` | `pnpm e2e:checkin` (project `checkin`, camera giả của Chrome) | enroll bằng QR và bằng mã gõ, khoá không xuất được, 20 scan offline rồi upload đúng thứ tự, void thấy sau sync, DUPLICATE giữa hai máy kèm banner, nhập tay có xác nhận lần hai |
+| `apps/admin/e2e/checkin.spec.ts` | project `admin` | tab "Soát vé": cổng, mã enroll, thu hồi, CSV |
+| gateway / k8s | `routes.test.mjs`, `tools/k8s/manifests.test.mjs` | route ticketing trên mọi listener của ba nginx, giới hạn enroll, port `http` / `internal` của ticketing |
+
+**Chưa kiểm:** camera và decode thật trên iOS Safari và máy thật (e2e chỉ chứng minh luồng camera giả khởi động; decode được test đơn vị trên khung QR đã vẽ); kiểm tải cho `scans` / `sync`.
+
 ## Test chập chờn đã chẩn đoán
 
 Đã sửa ở `8efdaf4`, mỗi test chạy `-count=5` đều pass.

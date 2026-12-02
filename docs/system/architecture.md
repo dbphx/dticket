@@ -13,7 +13,9 @@ flowchart LR
   GW -->|/v1/events*, /v1/admin/*| CAT[catalog]
   GW -->|/v1/me/orders*, /v1/payments/*, /v1/shows/:id/seats, /v1/admin/risk-flags*| COM[commerce ×2]
   GW -->|/v1/admin/emails*| NOT[notification]
-  GW -->|/v1/me/tickets*| TIK[ticketing]
+  GW -->|/v1/me/tickets*, /v1/checkin/*, :8081 …/checkin/*| TIK[ticketing]
+  GW -->|/checkin/ PWA tĩnh| PWA[apps/checkin]
+  PWA -.->|ký request bằng khoá thiết bị| GW
   CAT -->|gRPC: SaleState, SaleControl, InventoryAdmin, Report| COM
   NOT -->|gRPC: OrderQuery| COM
   COM -->|gRPC: GetBuyerProfile khi projection thiếu/cũ| ID
@@ -170,6 +172,7 @@ Bảng route cuối (GO-API-92), được `tools/gateway/routes.test.mjs` (`pnpm
   - `^~ /v1/me/tickets`, `^~ /v1/checkin/` (thiết bị soát vé) → `ticketing`; `= /v1/checkin/enroll` giới hạn 10 r/phút mỗi IP (burst 5), vượt → `429 RATE_LIMITED` (JSON).
   - `^~ /v1/admin/` và mọi `/v1/` khác → **404**. `/dev/*` không có ở đây.
   - Các trang `/`, `/login`, `/signup`, `/account`, `/events`, `/events/{slug}`, `/checkout/{slug}`, `/payment-result`, `/tickets` ("Vé của tôi", QR vẽ ở client, bản sao offline trong localStorage `dt_my_tickets_v1` gắn với chủ (sub của access token), xoá khi đăng nhập / đăng xuất; service worker `/tickets-sw.js` scope `/tickets`, `Cache-Control: no-cache`), `/waiting` phục vụ file tĩnh; đường dẫn lạ → 404 (không bao giờ là trang chờ).
+  - `/checkin/` → PWA soát vé tĩnh (`apps/checkin/dist` baked vào image `web` tại `/usr/share/nginx/checkin`; dev: mount `apps/checkin/dist`); `= /checkin/`, `/checkin/sw.js`, `manifest.webmanifest` là `no-cache`; `/checkin` → 302 `/checkin/`.
 - **`:8081`, backoffice, chỉ bind 127.0.0.1**
   - `/backoffice/` phục vụ SPA staff. Có CSP.
   - `~ ^/v1/admin/(shows/[^/]+/(checkin|attendees)|checkin/)` → `ticketing` (cổng, thiết bị soát vé; regex nên thắng prefix `/v1/admin/`).
@@ -179,6 +182,25 @@ Bảng route cuối (GO-API-92), được `tools/gateway/routes.test.mjs` (`pnpm
 - **`:4020`** (chỉ dev/compose, loopback): `/dev/` → `identity`, rồi bảng :80 và :8081 gộp lại; đường dẫn khác → 404. e2e, tools và k6 (`API`) gọi qua đây.
 
 Upstream không giữ keepalive (kết nối cache tới replica bị SIGKILL không nhận RST); `proxy_next_upstream error timeout`, 2 lần thử. Admin chỉ mở trên loopback từ commit 812f46d. Buyer edge không đặt CSP; Turnstile cần `challenges.cloudflare.com` nếu sau này thêm CSP.
+
+## Vé QR và soát vé
+
+```mermaid
+flowchart LR
+  K[(Kafka order.paid / refunded)] --> T[ticketing consumer]
+  T -->|ký Ed25519, TICKET_SIGNING_KEYS| TK[(ticketing.ticket + qr_payload)]
+  TK -->|GET /v1/me/tickets| W[Vé của tôi<br/>QR vẽ ở client + bản sao offline]
+  A[Admin tab Soát vé] -->|cổng, mã enroll| TK
+  D[PWA /checkin/<br/>IndexedDB, khoá ECDSA không xuất được] -->|enroll, bootstrap, sync 5 s, scans ≤ 200| TK
+  D -.->|verify Ed25519 offline bằng khoá công khai trong bootstrap| D
+  TK -->|outbox ticket.voided, ticket.checked_in, checkin.duplicate_detected| K
+```
+
+- **Một nguồn sự thật:** ticketing. Thiết bị quét quyết định tại chỗ (offline được); server xếp lại bằng first-scan-wins khi thiết bị gửi lên.
+- **Khoá ký:** private key chỉ có ở ticketing (env). Thiết bị chỉ nhận khoá công khai (`bootstrap.keys`, kèm `status`) nên ai cũng verify được nhưng không ký được. Rò khoá private = giả vé hàng loạt: xoay khoá bằng kid mới (cũ thành `RETIRED`, vẫn verify được vé đã phát). Thu hồi (`REVOKED`) hiện chưa có công cụ phát lại vé (`tickets.reissue-by-kid` hoãn).
+- **Thiết bị:** enroll bằng mã 8 ký tự một lần (15 phút), nhận token 32 byte (lưu SHA-256) và gắn với khoá công khai P-256 của máy; token bị chép mà không có khoá → `DEVICE_SIGNATURE_INVALID`. `expires_at` = giờ bắt đầu muộn nhất của show + 18 h (không có vé: + 24 h).
+- **Cổng vào (gate)** là cấu hình (hạng vé + khu được phép), server **không** chặn theo cổng; máy đọc luật từ bootstrap và báo `SAI KHU`.
+- Cổng nội bộ: ticketing public `:4024`, health / metrics `:9124`.
 
 ## Binary khác
 

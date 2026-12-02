@@ -27,6 +27,27 @@
 
 ---
 
+> **Bản Go (GO-API-96…104): những gì đã dựng so với thiết kế gốc.** Tài liệu vận hành: [docs/system](../../../system/README.md) (modules, flows §17, data-model, operations) và [ops/runbooks/gate-day.md](../../../../ops/runbooks/gate-day.md).
+>
+> | Thiết kế gốc | Bản Go |
+> |---|---|
+> | §2.1 `ticket` | thêm `status`, `version`, `change_seq` (sequence `ticket_change_seq`), `void_reason`, `qr_payload`, `signing_kid`, `issued_at`, `checked_in_at`, `first_scan_id`, cột hiển thị (chủ, hạng, ghế, khu), `change_xid` (con trỏ sync). `UNIQUE (order_item_id) WHERE status IN ('VALID','CHECKED_IN')`. Lý do void: `REFUND`, `SHOW_CANCELLED`, `ADMIN`; `CHECKED_IN → VOID` chỉ cho `SHOW_CANCELLED` |
+> | §2.5 "Vé của tôi" | `/tickets` (hai tab Sắp tới / Đã qua); QR vẽ SVG ở client; bản sao offline là **localStorage** `dt_my_tickets_v1` gắn `owner` = `sub` (không phải IndexedDB), chỉ tab Sắp tới; service worker chỉ cache shell. Người mua bị chặn vẫn xem được vé (ticketing không có blocklist). Snapshot của đơn đã có vé được giữ (chỉ bỏ email / tên sau 30 ngày) |
+> | §3.1 payload | đúng như spec; chuỗi tối đa 202 ký tự (ghế 24 byte), không phải 200 |
+> | §3.2 khoá | khoá từ env (`TICKET_SIGNING_KEYS`, `TICKET_SIGNING_ACTIVE_KID`), không KMS; bảng `ticket_signing_key` với `kid smallint` (kid > 32767 bị từ chối); mới có **verify** khoá `RETIRED`, chưa có job phát lại |
+> | §4.1 bảng | `checkin_gate` dùng `allowed_zone_codes` (không phải `allowed_section_labels`) và `allowed_ticket_type_ids`; `checkin_device` thêm `created_by`, `last_sync_seq`; **không** có `direction_mode`, `checkin_show_config`; `checkin_scan` không FK (lịch sử), chỉ `direction = IN`, `method` là `QR` hoặc `MANUAL_CODE`; thêm `checkin_scan_rejected` |
+> | §4.2 enroll | mã 8 ký tự Crockford, 15 phút, dùng một lần (`UPDATE … RETURNING` nguyên tử); **không có PIN ca** (`operator_label` luôn null); `expires_at` = giờ bắt đầu muộn nhất + 18 h, không có vé thì + 24 h; chưa xoá dữ liệu máy khi hết hạn + 24 h |
+> | §4.3 offline | IndexedDB không PII; khoá ECDSA P-256 không xuất được; bootstrap mang mọi vé của show ở mọi trạng thái |
+> | §4.4 sync | con trỏ **mờ** `syncSeq` = `pg_snapshot_xmin` so với `change_xid` (không phải `change_seq`, để commit muộn không bị sót); 5 s; một vé có thể về hai lần |
+> | §4.5 quét | màn hình và câu chữ như spec; "SAI SUẤT" chưa kèm ngày / địa điểm (bootstrap `show` chỉ có `{id}`); server **không** ép cổng, máy đọc luật từ bootstrap; ghi trước, hiện OK sau |
+> | §4.6 xung đột | first-scan-wins theo `scannedAt`, hoà theo `scan.id`; kẻ thua `DUPLICATE, conflict=true`; scan OK trên máy cho vé VOID → `serverResult=VOID` (bất thường) |
+> | §4.7 nhập tay | mã 10 ký tự, xác nhận lần hai, `method=MANUAL_CODE`; **không** tra cứu theo SĐT |
+> | §5 dashboard | tab "Soát vé" của admin, **poll `stats` mỗi 5 s** (không SSE, không Redis counter); thiết bị, bất thường, CSV (`scans.csv`, `attendees.csv`) |
+> | §7 API | `bootstrap`, `sync`, `scans`, `heartbeat`, `lookup`, `tickets/{id}` đã dựng; chữ ký thiết bị: `Authorization: Device <token>` + `X-Device-Sig` (ECDSA P-256 raw r‖s, base64url không padding) trên `METHOD\n<request-target>\n<ts>\nhex(sha256(body))`, `X-Device-Ts` ±5 phút; replay cache theo tiến trình; `/v1/checkin/enroll` giới hạn 10 r/phút/IP ở nginx |
+> | Triển khai | ticketing có HTTP công khai `:4024` (health `:9124`); PWA ở `/checkin/` (`apps/checkin`); gateway `^~ /v1/me/tickets`, `^~ /v1/checkin/`, backoffice `…/(checkin\|attendees)` |
+>
+> **Hoãn (đã ghi, chưa làm):** PDF vé (§2.4); PIN ca (§4.2 bước 4); SSE + Redis counter cho dashboard (§5); re-entry (§4.8) và tra cứu theo SĐT (§4.7) (P2); chuyển nhượng vé (§2.7), QR động (§3.4), Apple / Google Wallet (§2.6) (P3); job phát lại theo kid `tickets.reissue-by-kid` (§3.2); "SAI SUẤT" kèm ngày / địa điểm; xoá dữ liệu thiết bị khi hết hạn + 24 h; replay cache dùng chung giữa replica; camera chưa kiểm trên iOS Safari và máy thật.
+
 ## 2. Module `tickets`
 
 ### 2.1 Bảng `ticket`
