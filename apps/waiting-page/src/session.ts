@@ -86,6 +86,18 @@ export function safeReturn(raw: string | null, origin: string): string {
   return u.origin + u.pathname + u.search + u.hash;
 }
 
+/** The event page of a checkout `return` (absolute, from safeReturn): `/checkout/{slug}` → `/events/{slug}`; else null. */
+export function eventPageOf(ret: string): string | null {
+  let u: URL;
+  try {
+    u = new URL(ret);
+  } catch {
+    return null;
+  }
+  const m = /^\/checkout\/([a-z0-9]+(?:-[a-z0-9]+)*)\/?$/.exec(u.pathname);
+  return m ? `${u.origin}/events/${m[1]}` : null;
+}
+
 /** `sub` of a JWT (the access token), without verification: only used to key client-side state. */
 export function tokenSubject(jwt: string | null | undefined): string | null {
   if (!jwt) return null;

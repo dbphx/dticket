@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ADMISSION_KEY, DEFAULT_RETURN, handoffToken, loginTarget, memoryStorage, purgeExpiredAdmission, readAdmission, safeReturn, sget, sset, takeAdmission, tokenSubject } from '../src/session.js';
+import { ADMISSION_KEY, DEFAULT_RETURN, eventPageOf, handoffToken, loginTarget, memoryStorage, purgeExpiredAdmission, readAdmission, safeReturn, sget, sset, takeAdmission, tokenSubject } from '../src/session.js';
 
 const O = 'http://localhost:8080';
 const DEF = `${O}${DEFAULT_RETURN}`;
@@ -118,5 +118,18 @@ describe('handoffToken (#token= fragment, dev/e2e only: VITE_DEV_TOKEN_FRAGMENT=
     expect(handoffToken('', true)).toEqual({ token: null, strip: false });
     expect(handoffToken('#', false)).toEqual({ token: null, strip: false });
     expect(handoffToken('#other=1', true)).toEqual({ token: null, strip: false });
+  });
+});
+
+describe('eventPageOf', () => {
+  it('maps a checkout return to its event page', () => {
+    expect(eventPageOf(`${O}/checkout/dem-nhac-mua-ha`)).toBe(`${O}/events/dem-nhac-mua-ha`);
+    expect(eventPageOf(`${O}/checkout/dem-nhac-mua-ha?x=1`)).toBe(`${O}/events/dem-nhac-mua-ha`);
+  });
+  it('null for any other return', () => {
+    expect(eventPageOf(`${O}/events`)).toBeNull();
+    expect(eventPageOf(`${O}/checkout/`)).toBeNull();
+    expect(eventPageOf(`${O}/checkout/a/b`)).toBeNull();
+    expect(eventPageOf('not a url')).toBeNull();
   });
 });

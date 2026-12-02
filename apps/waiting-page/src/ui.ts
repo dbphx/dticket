@@ -43,6 +43,8 @@ export interface UiExtras {
   otherTab?: boolean;
   /** Why the buyer is here again (the checkout's time ran out); null = nothing to say. */
   requeued?: string | null;
+  /** The event page ("Về trang sự kiện", shown next to "Vào lại hàng chờ" when the turn is over); null = none. */
+  eventPage?: string | null;
 }
 
 function $(id: string): HTMLElement {
@@ -61,11 +63,12 @@ export class Ui {
   private readonly els = {
     headline: $('headline'), requeued: $('requeued'), detail: $('detail'), note: $('note'), waiting: $('waiting'), progress: $('progress'),
     bar: $('bar'), eta: $('eta'), message: $('message'), events: $('events'), error: $('error'),
-    join: $('join') as HTMLButtonElement, openHere: $('open-here') as HTMLButtonElement, leave: $('leave') as HTMLButtonElement, confirm: $('confirm'),
+    join: $('join') as HTMLButtonElement, toEvent: $('to-event') as HTMLButtonElement, openHere: $('open-here') as HTMLButtonElement, leave: $('leave') as HTMLButtonElement, confirm: $('confirm'),
     mySeq: $('my-seq'), serving: $('serving'),
     confirmText: $('confirm-text'), confirmYes: $('confirm-yes') as HTMLButtonElement, confirmNo: $('confirm-no') as HTMLButtonElement,
   };
   private lastEvents = '';
+  private eventPage: string | null = null;
   private lastServing = '';
 
   constructor(private readonly t: Strings, h: UiHandlers) {
@@ -78,10 +81,12 @@ export class Ui {
     this.els.leave.textContent = t.leave;
     this.els.progress.setAttribute('aria-label', t.progressLabel);
     this.els.openHere.textContent = t.openHere;
+    this.els.toEvent.textContent = t.toEvent;
     $('room').textContent = t.room;
     $('lbl-mine').textContent = t.yourNumber;
     $('lbl-serving').textContent = t.nowServing;
     this.els.join.addEventListener('click', () => h.onJoin());
+    this.els.toEvent.addEventListener('click', () => { if (this.eventPage) location.assign(this.eventPage); });
     this.els.openHere.addEventListener('click', () => h.onOpenHere());
     // in-page confirm (ruling 7: never window.confirm)
     this.els.leave.addEventListener('click', () => {
@@ -160,6 +165,8 @@ export class Ui {
     e.join.hidden = !vm.canJoin;
     e.join.textContent = vm.kind === 'EXPIRED' ? this.t.rejoin : this.t.join;
     e.join.disabled = !!x.busy;
+    this.eventPage = x.eventPage ?? null;
+    e.toEvent.hidden = !(vm.kind === 'EXPIRED' && this.eventPage);
     e.leave.hidden = !vm.canLeave;
     if (!vm.canLeave) e.confirm.hidden = true;
 

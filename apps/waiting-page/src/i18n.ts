@@ -9,6 +9,7 @@ export interface Strings {
   inPrequeue: string;
   join: string;
   rejoin: string;
+  toEvent: string;
   leave: string;
   leaveConfirm: string;
   leaveYes: string;
@@ -66,6 +67,7 @@ export const VI: Strings = {
   inPrequeue: 'Bạn đã ở trong hàng chờ. Khi mở bán, bạn sẽ được xếp thứ tự.',
   join: 'Vào hàng chờ',
   rejoin: 'Vào lại hàng chờ',
+  toEvent: 'Về trang sự kiện',
   leave: 'Rời hàng',
   leaveConfirm: 'Rời hàng? Bạn sẽ mất lượt hiện tại và phải xếp lại từ cuối.',
   leaveYes: 'Rời hàng',
@@ -125,6 +127,7 @@ export const EN: Strings = {
   inPrequeue: "You're in the queue. When the sale opens you'll get your place.",
   join: 'Join the queue',
   rejoin: 'Join again',
+  toEvent: 'Back to the event',
   leave: 'Leave the queue',
   leaveConfirm: 'Leave the queue? You lose your place and would start again at the back.',
   leaveYes: 'Leave',

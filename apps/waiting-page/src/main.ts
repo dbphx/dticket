@@ -6,7 +6,7 @@ import { chosenLang, langSwitch } from './lang.js';
 import { GenWatcher, QueueClient, WrApiError } from './queue-client.js';
 import { eventParam } from './queue-select.js';
 import {
-  ACCESS_KEY, ADMISSION_KEY, handoffToken, loginTarget, memoryStorage, purgeExpiredAdmission, safeReturn, sdel, sget, sset, tokenSubject,
+  ACCESS_KEY, ADMISSION_KEY, eventPageOf, handoffToken, loginTarget, memoryStorage, purgeExpiredAdmission, safeReturn, sdel, sget, sset, tokenSubject,
 } from './session.js';
 import type { StatusJson } from './types.js';
 import { TokenKeeper, refreshAccessToken } from './token-keeper.js';
@@ -24,6 +24,8 @@ const PRE_RECHECK_MS = 25_000;
 const params = new URLSearchParams(location.search);
 /** Always an absolute URL on this origin (review fix 1). */
 const ret = safeReturn(params.get('return'), location.origin);
+/** "Về trang sự kiện" when the turn is over (the checkout's event; null for any other return). */
+const eventPage = eventPageOf(ret);
 /** An old link from the checkout (time to buy ran out): a note only — never joins the queue by itself. */
 const requeued = params.get('expired') === '1';
 /** The event the buyer queues for (`event`, a lower-case uuid; anything else is ignored → the main queue). */
@@ -316,6 +318,7 @@ function render(): void {
     error, notice: vm.kind === 'JOIN' || vm.kind === 'PREQUEUE' ? notice : null, seq: ticket?.seq ?? null,
     busy: joining || leaving, otherTab: turn && (admission?.otherTab() ?? null) !== null,
     requeued: requeued && !turn && vm.kind !== 'OFF' ? strings.requeued : null,
+    eventPage,
   });
   if (!status || navigating) return;
 
