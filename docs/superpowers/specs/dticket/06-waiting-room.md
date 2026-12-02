@@ -181,7 +181,7 @@ Mỗi khách có **một bản ghi duy nhất cho mỗi session**. Mọi luồng
 | `holdsUsed` | Số lần tạo đơn đã dùng của admission hiện có |
 
 ```
- PRE ──(mở cửa, được gán seq)──► WAITING ──(đổi vé thành công)──► ADMITTED ──(admission hết hạn)──► USED_UP
+ PRE ──(mở cửa, được gán seq)──► WAITING ──(đổi vé thành công)──► ADMITTED ──(admission hết hạn / trả suất / đơn đã thanh toán)──► USED_UP
  WAITING ──(quá redeemWindow)──► EXPIRED
  PRE/WAITING ──(khách rời)──► ABANDONED
  bất kỳ ──(admin thu hồi)──► REVOKED   (cuối cùng: không vào lại được trong session)
@@ -502,9 +502,16 @@ Khách rời trang mua vé (bấm "Rời khỏi trang mua vé" hoặc link của
 
 ### 7.6 Suất checkout
 
-**Từ GO-API-90:** `queue` đọc `order.paid` từ Kafka (group `waitingroom.orders`, topic `dticket.commerce.order.v1`, key orderId), không poll outbox. `order.paid` có `admissionJti` → nhả đúng admission đó trong hàng của phiên nó (Lua `ZREM active` + PG `released_at`); không có jti → admission của khách trong `main`. Lỗi lặp lại 5 lần → DLQ `dticket.dlq.waitingroom.orders.v1` (phát lại: `ops/runbooks/dlq-replay.md`); consumer chết hoặc Kafka chết → chỗ chỉ được trả khi admission hết hạn (≤ 900 s). Nhả sau khi trả tiền đo được 0,4–1,7 s.
+**Từ GO-API-90:** `queue` đọc `order.paid` từ Kafka (group `waitingroom.orders`, topic `dticket.commerce.order.v1`, key orderId), không poll outbox. `order.paid` có `admissionJti` → kết thúc đúng admission đó trong hàng của phiên nó (Lua `release_active.lua` + PG `released_at` + `revoked_at`, xem dưới); không có jti → admission của khách trong `main`. Lỗi lặp lại 5 lần → DLQ `dticket.dlq.waitingroom.orders.v1` (phát lại: `ops/runbooks/dlq-replay.md`); consumer chết hoặc Kafka chết → chỗ chỉ được trả khi admission hết hạn (≤ 900 s). Nhả sau khi trả tiền đo được 0,4–1,7 s.
 
-`queue` tiêu thụ outbox `order.paid` của `02` → `ZREM active jti` (khách đã mua xong). `order.expired`/`order.cancelled` **không** giải phóng suất, vì khách vẫn đang dùng quyền mua (huỷ đơn xong vẫn chọn lại được trong hold budget). Suất được giải phóng khi khách mua xong, khi khách rời trang mua vé (§7.5a) hoặc khi token hết hạn. Nhờ vậy `active` luôn khớp số người còn quyền tạo đơn.
+`queue` tiêu thụ outbox `order.paid` của `02` → **kết thúc admission đã thanh toán** (khách đã mua xong). **Từ GO-API-106 (2026-12-02):** "A vào mua, thanh toán xong nếu thoát ra thì vẫn xếp hàng lại": trước đây chỉ `ZREM active jti`, token còn dùng được tới `exp` (người đã trả tiền vẫn tạo đơn tiếp trong `holdBudget` trong khi người kế tiếp đã được gọi, `maxActive = 1` mà hai người cùng mua). Nay `release_active.lua` (không cần leader) làm như trả suất (§7.5a), chỉ cho **jti đó**:
+
+- `rv:{jti}` đến `exp` của admission (`admExp` của entry; entry đã sang admission khác thì TTL lấy từ `expires_at` trong PG): guard trả `403 ADMISSION_INVALID`, đúng mã của admin thu hồi.
+- Chỉ khi `e:{cid}.jti` đúng là jti đó (admission mới hơn của cùng khách không bị đụng tới): `ZREM active jti`, và entry `ADMITTED` → `USED_UP` (trạng thái khác như `REVOKED` giữ nguyên). Trang chờ hiện "Lượt mua của bạn đã kết thúc. Xếp hàng lại để mua tiếp." với nút vào lại hàng; `join` cấp số mới ở cuối hàng (nhánh 5), không trả lại admission cũ.
+- PG (sau Redis, cùng transaction với cursor khi poll outbox): `waiting_room_admission.released_at` + `revoked_at` của jti đó. Trigger phát `waitingroom.admission.revoked` → `commerce.wr_revocation`; recovery khôi phục `rv:{jti}` từ `revoked_at`. **Không** ghi `waiting_room_revocation`, **không** `rvc:{cid}`: khách không bị thu hồi, vào lại hàng được.
+- Khách carried (`carry:{orderId}`, checkout không qua phòng chờ) không đổi: `order.paid` vẫn chỉ đóng bia mộ của đơn.
+
+`order.expired`/`order.cancelled` **không** giải phóng suất, vì khách vẫn đang dùng quyền mua (huỷ đơn xong vẫn chọn lại được trong hold budget). Suất được giải phóng khi khách mua xong, khi khách rời trang mua vé (§7.5a) hoặc khi token hết hạn. Nhờ vậy `active` luôn khớp số người còn quyền tạo đơn. Muốn mua thêm sau khi đã thanh toán thì xếp hàng lại.
 
 ### 7.7 Admin (`/v1/admin/waiting-room/*` trên `api`, quyền `waiting_room.control`, step-up 2FA cho thao tác ghi)
 

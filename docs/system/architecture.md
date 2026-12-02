@@ -114,7 +114,7 @@ Không gửi: `inventory.hold.*`, `inventory.sold.*`, `catalog.show.rescheduled`
 | `commerce.catalog-projection` | commerce | catalog.event-state | `ApplyEventState` (version guard; chỉ cột mô tả) | **chặn**, `alert=P1` |
 | `commerce.customer-projection` | commerce | identity.customer-state | upsert `customer_proj` khi `version` mới hơn | **chặn**, `alert=P1` |
 | `commerce.wr-projection` | commerce | waitingroom.session-state, waitingroom.revocation | `wr_queue` (guard `(epoch, version)`), `wr_revocation` | **chặn**, `alert=P1` |
-| `waitingroom.orders` | queue-controller | commerce.order | `order.paid` → nhả admission (Lua `ZREM` + `released_at`); `order.*` → `waitingroom.carried_order` | DLQ sau 5 lần (xấu nhất: chờ admission hết hạn ≤ 900 s) |
+| `waitingroom.orders` | queue-controller | commerce.order | `order.paid` → kết thúc admission (Lua `rv:{jti}` + `ZREM` + `USED_UP`; `released_at` + `revoked_at`; GO-API-106); `order.*` → `waitingroom.carried_order` | DLQ sau 5 lần (xấu nhất: chờ admission hết hạn ≤ 900 s) |
 | `waitingroom.availability` | queue-controller | commerce.availability, catalog.event-state | `waitingroom.event_availability` (guard `asOf` / version) | DLQ sau 5 lần |
 | `waitingroom.event-state` | queue-controller | catalog.event-state | `waitingroom.event_state`; CANCELLED / ENDED → kết thúc phiên sống | **chặn**, `alert=P1` |
 | `catalog.availability` | catalog | commerce.availability | `catalog.availability_proj` (guard `asOf`) | DLQ sau 5 lần |
