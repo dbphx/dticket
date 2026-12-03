@@ -17,6 +17,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/dticket/backend/internal/api"
+	"github.com/dticket/backend/internal/pgerr"
 	"github.com/dticket/backend/internal/platform/proxyaddr"
 )
 
@@ -203,8 +204,8 @@ func (m *Module) clearRefreshCookie(w http.ResponseWriter) {
 		HttpOnly: true, Secure: !m.insecure, SameSite: http.SameSiteStrictMode})
 }
 
-// fail renders an apiError; a Redis failure is 503 SERVICE_UNAVAILABLE (I4); anything else is logged and
-// answered 500 INTERNAL.
+// fail renders an apiError; a Redis failure is 503 SERVICE_UNAVAILABLE (I4), as is a Postgres overload or
+// failover error (pgerr.Unavailable) while the client is connected; anything else is logged and answered 500 INTERNAL.
 func (m *Module) fail(w http.ResponseWriter, r *http.Request, err error) {
 	var ae *apiError
 	if errors.As(err, &ae) {
@@ -221,6 +222,12 @@ func (m *Module) fail(w http.ResponseWriter, r *http.Request, err error) {
 	if isRedisDown(err) {
 		m.log.Warn("identity: redis unavailable", "path", r.URL.Path, "err", err.Error())
 		m.fail(w, r, errUnavailable)
+		return
+	}
+	if r.Context().Err() == nil && pgerr.Unavailable(err) {
+		// overload or failover of Postgres (deadline, pooler queue timeout, connect error, 08 / 53300 / 57P0x)
+		m.log.Warn("identity: database unavailable", "path", r.URL.Path, "err", err.Error())
+		api.RenderUnavailable(w)
 		return
 	}
 	m.log.Error("identity request failed", "path", r.URL.Path, "err", err.Error())

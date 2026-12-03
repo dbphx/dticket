@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
@@ -46,5 +48,20 @@ func TestFailMapsRedisErrorsTo503(t *testing.T) {
 	}
 	rec := httptest.NewRecorder()
 	m.fail(rec, httptest.NewRequest("POST", "/", nil), errors.New("boom"))
+	require.Equal(t, 500, rec.Code)
+}
+
+// A Postgres overload / failover error (pooler queue timeout, deadline) is 503 + Retry-After, not 500.
+func TestFailMapsDatabaseUnavailableTo503(t *testing.T) {
+	m := New(Options{Signer: mustSigner(t), Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	for _, err := range []error{context.DeadlineExceeded, &pgconn.PgError{Code: "08P01", Message: "query_wait_timeout"}} {
+		rec := httptest.NewRecorder()
+		m.fail(rec, httptest.NewRequest("POST", "/dev/token", nil), fmt.Errorf("token: %w", err))
+		require.Equal(t, 503, rec.Code)
+		require.Equal(t, "1", rec.Header().Get("Retry-After"))
+		require.Contains(t, rec.Body.String(), `"code":"SERVICE_UNAVAILABLE"`)
+	}
+	rec := httptest.NewRecorder()
+	m.fail(rec, httptest.NewRequest("POST", "/dev/token", nil), errors.New("boom"))
 	require.Equal(t, 500, rec.Code)
 }
