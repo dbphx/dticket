@@ -10,7 +10,7 @@
 import { randomUUID } from 'node:crypto';
 import { expect, test } from '@playwright/test';
 import { BuyerApi, admin, createSaleEvent, invariantViolations, mockIpnForm, postIpn, sqlValue, type ApiAnswer, type SaleEvent } from '../checkout-fixtures.js';
-import { psql, containers, killContainer, restoreStack, sleep } from '../chaos/harness.js';
+import { psql, containers, docker, killContainer, restoreStack, sleep } from '../chaos/harness.js';
 
 /** M1-M3 of backend/internal/payments/apply.go (moneyInvariants), restricted to one show's orders. */
 function moneyViolationsSql(showId: string): string {
@@ -57,6 +57,34 @@ async function payAndNotify(b: BuyerApi, orderId: string, deadlineMs: number): P
     if (status === 200) return;
     if (Date.now() > deadlineMs) throw new Error(`IPN of ${orderId} never answered 200 (last ${status})`);
     await sleep(300 + Math.random() * 400);
+  }
+}
+
+/**
+ * How many requests each running commerce replica handled since `since`, from its "request" log line
+ * (method + path + status): proves the gateway really spread them. Returns the per-replica counts.
+ */
+async function replicaHits(since: Date, method: string, path: string): Promise<number[]> {
+  const out: number[] = [];
+  for (const c of (await containers('commerce')).filter((x) => x.status === 'running')) {
+    const logs = (await docker(['logs', '--since', since.toISOString(), c.id], { timeoutMs: 60_000 })).stdout
+      + (await docker(['logs', '--since', since.toISOString(), c.id], { timeoutMs: 60_000, allowFail: true })).stderr;
+    out.push(logs.split('\n').filter((l) => l.includes(`"method":"${method}"`) && l.includes(`"path":"${path}"`)).length);
+  }
+  return out;
+}
+
+/** Polls `probe` (a short interval) and kills one commerce replica the first time `inFlight` holds; fails if the window is missed. */
+async function killWhen(what: string, probe: () => Promise<{ text: string; inFlight: boolean; over: boolean }>, victimIndex: number): Promise<string> {
+  const running = (await containers('commerce')).filter((c) => c.status === 'running');
+  for (;;) {
+    const p = await probe();
+    if (p.inFlight) {
+      await killContainer(running[victimIndex]!);
+      return p.text;
+    }
+    if (p.over) throw new Error(`${what}: the work finished before the kill window was seen (${p.text}); the test would not have tested a kill`);
+    await sleep(20);
   }
 }
 
@@ -125,12 +153,19 @@ test('duplicate IPN: one success sent 20 times at once', async () => {
   const form = await mockIpnForm(p.body.payUrl, 'pay');
 
   // the gateway spreads the 20 POSTs over the three replicas
+  const t0 = new Date();
   const statuses = await Promise.all(Array.from({ length: 20 }, () => postIpn(form)));
   const counts = statuses.reduce<Record<number, number>>((m, s) => ({ ...m, [s]: (m[s] ?? 0) + 1 }), {});
   test.info().annotations.push({ type: 'IPN answers', description: JSON.stringify(counts) });
   expect(statuses.filter((s) => s !== 200), JSON.stringify(counts)).toEqual([]);
 
   await expect.poll(async () => (await b.get(orderId)).body?.status, { timeout: 30_000 }).toBe('PAID');
+  // proof of spread: >= 2 replicas logged IPN requests, 20 in all
+  const ipnHits = await replicaHits(t0, 'POST', '/v1/payments/mock/ipn');
+  test.info().annotations.push({ type: 'IPN hits per replica', description: JSON.stringify(ipnHits) });
+  console.log(`[scale] IPN requests per commerce replica: ${JSON.stringify(ipnHits)}`);
+  expect(ipnHits.filter((n) => n > 0).length, JSON.stringify(ipnHits)).toBeGreaterThanOrEqual(2);
+  expect(ipnHits.reduce((a, n) => a + n, 0), JSON.stringify(ipnHits)).toBe(20);
   // M4: one PAID transition in the history, one order.paid, one SUCCEEDED attempt, nothing refunded
   expect(await sqlValue(`SELECT count(*) FROM commerce.order_status_history WHERE order_id = '${orderId}' AND to_status = 'PAID'`)).toBe('1');
   expect(await sqlValue(`SELECT count(*) FROM commerce.outbox WHERE type = 'order.paid' AND payload->>'orderId' = '${orderId}'`)).toBe('1');
@@ -152,7 +187,13 @@ test('duplicate create: same Idempotency-Key 10 times at once', async () => {
   const b = await BuyerApi.create();
   const key = randomUUID();
   const body = orderBody(ev);
+  const t0 = new Date();
   const answers = await Promise.all(Array.from({ length: 10 }, () => b.order(body, key)));
+  const createHits = await replicaHits(t0, 'POST', '/v1/me/orders');
+  test.info().annotations.push({ type: 'create hits per replica', description: JSON.stringify(createHits) });
+  console.log(`[scale] order create requests per commerce replica: ${JSON.stringify(createHits)}`);
+  expect(createHits.filter((n) => n > 0).length, JSON.stringify(createHits)).toBeGreaterThanOrEqual(2);
+  expect(createHits.reduce((a, n) => a + n, 0), JSON.stringify(createHits)).toBe(10);
   const by = answers.reduce<Record<string, number>>((m, a) => { const k = `${a.status} ${a.code ?? ''}`.trim(); return { ...m, [k]: (m[k] ?? 0) + 1 }; }, {});
   test.info().annotations.push({ type: 'create answers', description: JSON.stringify(by) });
   // every answer is the one order or "in progress" (the loser of the lease); never another 2xx order, never a 5xx
@@ -175,14 +216,16 @@ test('duplicate create: same Idempotency-Key 10 times at once', async () => {
 });
 
 test('replica killed mid-flow: 30 payments and 30 refunds, no double PAID or refund', async () => {
-  // NOTE: the mock gateway keeps its state in each replica's memory, so "the gateway was called twice" cannot be
-  // observed in dev; this test checks the DB side only (history, refund_auto_uq, refund status, M1-M3). The mock's
-  // "mock refund call" log line (refundRef) is there for a manual count: docker logs <commerce> | grep -c.
-  test.setTimeout(10 * 60_000);
+  // LIMIT: the mock gateway's refund state lives in each replica's process memory (and dies with a killed one), so
+  // "the gateway was called twice for one refund" is a mock artefact here and is NOT asserted; this test checks the DB
+  // side only (history, refund_auto_uq, refund status, M1-M3). A double gateway call is verified on the
+  // sandbox / staging gateway per the runbook. The kills are gated on DB state: a replica is killed only once the
+  // work is observed in flight, and the test fails if that window is missed.
+  test.setTimeout(15 * 60_000);
   const N = 30;
   const ev = await createSaleEvent({ ga: { capacity: N, maxPerOrder: 1 }, slugPrefix: 'scale-kill' });
   const buyers = await Promise.all(Array.from({ length: N }, () => BuyerApi.create()));
-  const deadline = Date.now() + 8 * 60_000;
+  const deadline = Date.now() + 14 * 60_000;
   const orders = await Promise.all(buyers.map(async (b) => {
     const a = await untilAnswered(() => b.order(orderBody(ev), randomUUID()), deadline);
     expect(a.status, JSON.stringify(a)).toBe(201);
@@ -191,23 +234,36 @@ test('replica killed mid-flow: 30 payments and 30 refunds, no double PAID or ref
   const before = await sqlValue(`SELECT count(*) FROM commerce.orders`);
 
   // phase 1: 30 payments in flight, one commerce replica SIGKILLed in the middle of them
-  const running = (await containers('commerce')).filter((c) => c.status === 'running');
-  const pay = Promise.all(buyers.map((b, i) => sleep(i * 15).then(() => payAndNotify(b, orders[i]!, deadline))));
-  await sleep(150);
-  await killContainer(running[0]!);
+  const paidCount = () => sqlValue(`SELECT count(*) FROM commerce.orders WHERE show_id = '${ev.showId}' AND status = 'PAID'`);
+  const pay = Promise.all(buyers.map((b, i) => sleep(i * 60).then(() => payAndNotify(b, orders[i]!, deadline))));
+  const paidAtKill = await killWhen('payment phase', async () => {
+    const n = Number(await paidCount());
+    return { text: `PAID=${n}/${N}`, inFlight: n >= 1 && n < N, over: n >= N };
+  }, 0);
+  console.log(`[scale] payment phase: replica killed at ${paidAtKill}`);
+  test.info().annotations.push({ type: 'kill (payments)', description: paidAtKill });
   await pay;
   await expect.poll(() => sqlValue(`SELECT count(*) FROM commerce.orders WHERE show_id = '${ev.showId}' AND status = 'PAID'`), { timeout: 120_000 }).toBe(String(N));
   await restoreStack();
   await stackReady();
 
   // phase 2: the show is cancelled (SALE_CANCELLED refunds for all 30), another replica killed while they run
-  const victim = (await containers('commerce')).filter((c) => c.status === 'running')[1]!;
   const cancel = untilCancelled(ev.showId, deadline);
-  await sleep(200);
-  await killContainer(victim);
+  const refundAtKill = await killWhen('refund phase', async () => {
+    const [n = '0', ok = '0'] = (await psql(`SELECT count(*), count(*) FILTER (WHERE status = 'SUCCEEDED') FROM commerce.refund WHERE order_id IN (SELECT id FROM commerce.orders WHERE show_id = '${ev.showId}')`))[0] ?? [];
+    const total = Number(n); const done = Number(ok);
+    return { text: `refunds=${total}/${N}, SUCCEEDED=${done}/${N}`, inFlight: total >= 1 && done < N, over: done >= N };
+  }, 1);
+  console.log(`[scale] refund phase: replica killed at ${refundAtKill}`);
+  test.info().annotations.push({ type: 'kill (refunds)', description: refundAtKill });
   await cancel;
+  // orders.cancel_show is one job per show with a 5 min lease (orders/expire.go): when the replica running it is
+  // killed, the refunds it had not created yet wait for the lease to expire (a surviving replica then re-runs it,
+  // idempotently), so the settle time below is "lease + execution", not a hang
+  const settleFrom = Date.now();
   await expect.poll(() => sqlValue(`SELECT count(*) FROM commerce.refund WHERE order_id IN (SELECT id FROM commerce.orders WHERE show_id = '${ev.showId}') AND status = 'SUCCEEDED'`),
-    { timeout: 5 * 60_000, intervals: [2_000] }).toBe(String(N));
+    { timeout: 8 * 60_000, intervals: [2_000] }).toBe(String(N));
+  console.log(`[scale] refund phase: all ${N} SUCCEEDED ${Math.round((Date.now() - settleFrom) / 1000)} s after the cancel call returned`);
   await restoreStack();
   await stackReady();
   await sleep(5_000); // a late duplicate would land after the first

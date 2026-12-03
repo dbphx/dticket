@@ -21,3 +21,8 @@ pnpm full:up         # back to one replica per service
   dev; the tests check the database only. The mock logs `mock refund call refundRef=...` (INFO) for each refund call,
   for a manual count: `docker logs <commerce container> 2>&1 | grep -c 'mock refund call'`.
 - Run it after a fresh `full:up` only once catalog publish answers (the first minutes can 503 while catalog -> commerce gRPC warms up).
+- `restoreStack` (the chaos harness teardown, run before the suite and after every test) also runs `CONFIG SET maxmemory 0`
+  and `DEL wr:main:health` on the stack's Redis (it never flushes it).
+- The kills of the last test are gated on DB state (PAID strictly between 1 and N-1; refunds created and not all
+  SUCCEEDED) and the test fails if that window is missed. Tests 2 and 3 prove the spread by counting each commerce
+  replica's "request" log lines for the IPN / order-create path.
