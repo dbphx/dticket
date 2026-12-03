@@ -141,7 +141,7 @@ func (s *Service) readShow(ctx context.Context, showID string) (showInfo, error)
 func (m *Module) create(w http.ResponseWriter, r *http.Request) {
 	in, err := parseCreate(r)
 	if err != nil {
-		m.svc.renderErr(w, err)
+		m.svc.renderErr(w, r, err)
 		return
 	}
 	e, _ := idempotency.FromContext(r.Context())
@@ -153,7 +153,7 @@ func (m *Module) create(w http.ResponseWriter, r *http.Request) {
 		AdmissionJti: guard.AdmissionJti(r.Context()), Req: in,
 	})
 	if err != nil {
-		m.svc.renderErr(w, err)
+		m.svc.renderErr(w, r, err)
 		return
 	}
 	if status == http.StatusCreated {
@@ -370,7 +370,7 @@ func (m *Module) cancel(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	body, err := m.svc.Cancel(ctx, id, api.CustomerID(r.Context()), e)
 	if err != nil {
-		m.svc.renderErr(w, err)
+		m.svc.renderErr(w, r, err)
 		return
 	}
 	writeCompleted(w, http.StatusOK, body)
@@ -428,8 +428,9 @@ func (s *Service) Cancel(ctx context.Context, orderID, customerID string, e idem
 	})
 }
 
-// renderErr maps a create / cancel / get failure to the API answer (07 §3.1 codes).
-func (s *Service) renderErr(w http.ResponseWriter, err error) {
+// renderErr maps a create / cancel / get failure to the API answer (07 §3.1 codes). An overload or failover
+// error (pgerr.Unavailable) while the client is still connected is 503 + Retry-After, not 500.
+func (s *Service) renderErr(w http.ResponseWriter, r *http.Request, err error) {
 	var ae *apiError
 	switch {
 	case errors.As(err, &ae):
@@ -442,6 +443,9 @@ func (s *Service) renderErr(w http.ResponseWriter, err error) {
 	case errors.Is(err, inventory.ErrBusy) || pgerr.Code(err) == "55P03" || pgerr.Code(err) == "57014":
 		w.Header().Set("Retry-After", "1")
 		api.RenderError(w, http.StatusServiceUnavailable, "INVENTORY_BUSY", "Too many buyers right now, try again shortly.", nil)
+	case r.Context().Err() == nil && pgerr.Unavailable(err):
+		s.log.Warn("orders: database unavailable", "err", err.Error())
+		api.RenderUnavailable(w)
 	default:
 		if ie, ok := inventory.AsError(err); ok {
 			api.RenderError(w, ie.Status, ie.Code, inventoryMessage(ie.Code), ie.Details)

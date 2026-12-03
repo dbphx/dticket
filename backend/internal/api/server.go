@@ -91,6 +91,13 @@ func RenderError(w http.ResponseWriter, status int, code, message string, detail
 	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": code, "message": message, "details": details}})
 }
 
+// RenderUnavailable answers 503 SERVICE_UNAVAILABLE with Retry-After: 1: the database is overloaded or failing
+// over (pgerr.Unavailable), the same request may be sent again (keyed writes: same Idempotency-Key).
+func RenderUnavailable(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "1")
+	RenderError(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "Temporarily unavailable, try again shortly.", nil)
+}
+
 // NewInternalServer is the internal listener's handler (API_INTERNAL_ADDR, never published or routed
 // by the gateway): GET /healthz, /readyz (ready's readiness; nil = always ready) and /metrics.
 func NewInternalServer(ready *health.Registry) http.Handler {

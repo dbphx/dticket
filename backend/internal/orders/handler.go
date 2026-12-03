@@ -187,7 +187,7 @@ func (m *Module) get(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		m.svc.renderErr(w, err)
+		m.svc.renderErr(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, v)

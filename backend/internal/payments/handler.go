@@ -127,18 +127,18 @@ func (m *Module) create(w http.ResponseWriter, r *http.Request) {
 		BuyerEmail *string `json:"buyerEmail"`
 	}
 	if err := decodeStrict(r, &req); err != nil {
-		m.svc.renderErr(w, err)
+		m.svc.renderErr(w, r, err)
 		return
 	}
 	if req.Method == "" || len(req.Method) > 32 {
-		m.svc.renderErr(w, &apiError{Status: http.StatusBadRequest, Code: "VALIDATION_FAILED", Message: "method is required."})
+		m.svc.renderErr(w, r, &apiError{Status: http.StatusBadRequest, Code: "VALIDATION_FAILED", Message: "method is required."})
 		return
 	}
 	email := ""
 	if req.BuyerEmail != nil {
 		var ok bool
 		if email, ok = orders.NormalizeBuyerEmail(*req.BuyerEmail); !ok {
-			m.svc.renderErr(w, &apiError{Status: http.StatusBadRequest, Code: "VALIDATION_FAILED", Message: "Invalid request.",
+			m.svc.renderErr(w, r, &apiError{Status: http.StatusBadRequest, Code: "VALIDATION_FAILED", Message: "Invalid request.",
 				Details: map[string]any{"issues": []string{"buyerEmail: not a valid e-mail address"}, "field": "buyerEmail"}})
 			return
 		}
@@ -149,7 +149,7 @@ func (m *Module) create(w http.ResponseWriter, r *http.Request) {
 	body, err := m.svc.CreateAttempt(ctx, AttemptInput{OrderID: id, CustomerID: api.CustomerID(r.Context()),
 		Method: strings.ToUpper(req.Method), Key: e.Key, Entry: e, ClientIP: m.clientIP(r), UserAgent: r.UserAgent(), BuyerEmail: email})
 	if err != nil {
-		m.svc.renderErr(w, err)
+		m.svc.renderErr(w, r, err)
 		return
 	}
 	w.Header().Set(idempotency.CompletedHeader, "1")
@@ -176,8 +176,9 @@ func decodeStrict(r *http.Request, v any) error {
 	return nil
 }
 
-// renderErr maps a payments failure to the API answer (02 §9.4).
-func (s *Service) renderErr(w http.ResponseWriter, err error) {
+// renderErr maps a payments failure to the API answer (02 §9.4). An overload or failover error
+// (pgerr.Unavailable) while the client is still connected is 503 + Retry-After, not 500.
+func (s *Service) renderErr(w http.ResponseWriter, r *http.Request, err error) {
 	var ae *apiError
 	switch {
 	case errors.As(err, &ae):
@@ -189,6 +190,9 @@ func (s *Service) renderErr(w http.ResponseWriter, err error) {
 	case errors.Is(err, inventory.ErrBusy) || pgerr.Code(err) == "55P03" || pgerr.Code(err) == "57014":
 		w.Header().Set("Retry-After", "1")
 		api.RenderError(w, http.StatusServiceUnavailable, "INVENTORY_BUSY", "Too many buyers right now, try again shortly.", nil)
+	case r.Context().Err() == nil && pgerr.Unavailable(err):
+		s.log.Warn("payments: database unavailable", "err", err.Error())
+		api.RenderUnavailable(w)
 	default:
 		s.log.Error("payments: request failed", "err", err.Error())
 		api.RenderError(w, http.StatusInternalServerError, "INTERNAL", "Internal error.", nil)
@@ -506,7 +510,7 @@ func (m *Module) mockPay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		m.svc.renderErr(w, err)
+		m.svc.renderErr(w, r, err)
 		return
 	}
 	b := make([]byte, 8)

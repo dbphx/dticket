@@ -10,6 +10,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/dticket/backend/internal/api"
+	"github.com/dticket/backend/internal/pgerr"
 )
 
 // slugRe is the event.slug CHECK constraint.
@@ -47,7 +48,7 @@ func (m *Module) list(w http.ResponseWriter, r *http.Request) {
 	}
 	items, err := m.repo.List(r.Context(), statuses)
 	if err != nil {
-		m.internal(w, err)
+		m.internal(w, r, err)
 		return
 	}
 	writeJSON(w, map[string]any{"items": items}, listCache)
@@ -75,7 +76,7 @@ func (m *Module) get(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		m.internal(w, err)
+		m.internal(w, r, err)
 		return
 	}
 	writeJSON(w, d, detailCache)
@@ -85,7 +86,14 @@ func notFound(w http.ResponseWriter) {
 	api.RenderError(w, http.StatusNotFound, "EVENT_NOT_FOUND", "Event not found.", nil)
 }
 
-func (m *Module) internal(w http.ResponseWriter, err error) {
+// internal answers a failed read: an overload or failover error (pgerr.Unavailable) while the client is still
+// connected is 503 + Retry-After, anything else 500.
+func (m *Module) internal(w http.ResponseWriter, r *http.Request, err error) {
+	if r.Context().Err() == nil && pgerr.Unavailable(err) {
+		m.log.Warn("catalog query: database unavailable", "err", err.Error())
+		api.RenderUnavailable(w)
+		return
+	}
 	m.log.Error("catalog query failed", "err", err.Error())
 	api.RenderError(w, http.StatusInternalServerError, "INTERNAL", "Internal error.", nil)
 }

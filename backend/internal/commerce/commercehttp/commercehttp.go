@@ -21,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/dticket/backend/internal/api"
+	"github.com/dticket/backend/internal/pgerr"
 	"github.com/dticket/backend/internal/platform"
 	"github.com/dticket/backend/internal/risk"
 	"github.com/dticket/backend/internal/wr/adapters"
@@ -148,6 +149,11 @@ func (m *Module) seats(w http.ResponseWriter, r *http.Request) {
 	v, err := ShowSeats(r.Context(), m.pool, strings.ToLower(id))
 	if errors.Is(err, errShowNotFound) {
 		showNotFound(w)
+		return
+	}
+	if err != nil && r.Context().Err() == nil && pgerr.Unavailable(err) {
+		m.log.Warn("seat map query: database unavailable", "err", err.Error())
+		api.RenderUnavailable(w)
 		return
 	}
 	if err != nil {
