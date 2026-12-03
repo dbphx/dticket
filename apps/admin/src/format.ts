@@ -75,6 +75,7 @@ const MESSAGES: Record<string, string> = {
   TICKET_TYPE_NOT_FOUND: 'Không tìm thấy loại vé.',
   SLUG_TAKEN: 'Đường dẫn (slug) này đã được dùng, bởi sự kiện khác hoặc là link cũ của sự kiện khác.',
   CODE_TAKEN: 'Mã loại vé đã có trong suất này.',
+  ID_CONFLICT: 'Lần gửi trước đã được lưu với thông tin khác. Tải lại trang để xem; gửi lại sẽ tạo mục mới.',
   EVENT_NOT_EDITABLE: 'Sự kiện đã kết thúc hoặc đã huỷ, không sửa được.',
   SHOW_NOT_EDITABLE: 'Suất diễn không còn ở trạng thái lên lịch.',
   INVALID_STATE_TRANSITION: 'Không chuyển được sang trạng thái này.',

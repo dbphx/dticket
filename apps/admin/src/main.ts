@@ -11,6 +11,7 @@
 //   #/emails           ticket e-mails (status / orderId / eventId filters); #/emails/{id}: preview, text, resend
 import './style.css';
 import { AdminApi, ApiError } from './api.js';
+import { CreateId } from './create-id.js';
 import { countsText, downloadLink, fetchSeatMap, seatMapPreview, seatMapUploader } from './seatmap.js';
 import { askInPage, field, h, slugify, val } from './dom.js';
 import { saleAction, stoppedLine } from './sale.js';
@@ -709,13 +710,14 @@ function addShowForm(eventId: string, venues: Option[], reload: () => void): HTM
     h('p', { class: 'small' }, h('a', { href: '#/venues' }, 'Thêm địa điểm mới hoặc tải sơ đồ ghế (JSON)')),
     h('button', { type: 'submit' }, 'Thêm suất'),
   );
+  const showId = new CreateId(); // a retried submit sends the same id: the server answers the show it made
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     const body: Record<string, unknown> = {
       venueId: venue.value, startsAt: fromVnInput(val(form, 'startsAt')), endsAt: fromVnInput(val(form, 'endsAt')),
     };
     if (val(form, 'name')) body.name = val(form, 'name');
-    const show = await attempt(() => api.call<{ id: string }>('POST', `/v1/admin/events/${eventId}/shows`, body));
+    const show = await attempt(() => showId.run((id) => api.call<{ id: string }>('POST', `/v1/admin/events/${eventId}/shows`, { ...body, id })));
     if (!show) return;
     const v = venues.find((o) => o.id === venue.value);
     if (hasSeatMap(v) && makeSeats.checked) {
@@ -963,10 +965,11 @@ async function renderVenues(): Promise<void> {
       field('Tỉnh/thành', h('select', { name: 'provinceCode', required: true },
         ...PROVINCES.map(([c, n]) => h('option', { value: c }, n))))),
     h('button', { type: 'submit' }, 'Thêm địa điểm'));
+  const venueId = new CreateId(); // a retried submit sends the same id: the server answers the venue it made
   create.addEventListener('submit', async (e) => {
     e.preventDefault();
-    const v = await attempt(() => api.call<{ id: string }>('POST', '/v1/admin/venues',
-      { name: val(create, 'name'), provinceCode: val(create, 'provinceCode') }), 'Đã thêm địa điểm. Tải sơ đồ ghế (JSON) nếu có chỗ ngồi.');
+    const v = await attempt(() => venueId.run((id) => api.call<{ id: string }>('POST', '/v1/admin/venues',
+      { id, name: val(create, 'name'), provinceCode: val(create, 'provinceCode') })), 'Đã thêm địa điểm. Tải sơ đồ ghế (JSON) nếu có chỗ ngồi.');
     if (v) go(`#/venues/${v.id}`);
   });
   shell(

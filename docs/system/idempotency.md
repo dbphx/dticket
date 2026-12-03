@@ -7,7 +7,7 @@ Rà soát của GO-API-116 (03/12/2026, nhánh `feat/scalable-deploy`): mọi đ
 - **an toàn**: chạy lại / song song không đổi kết quả, có bằng chứng ở cột bảo vệ;
 - **chấp nhận**: có thể lệch, nhưng lệch không đụng tới tiền, vé, tồn kho, và lý do ghi ngay trong dòng;
 - **đã sửa**: hở thật, có test tái hiện (đỏ trước khi sửa), đã sửa trong GO-API-116;
-- **hở — cần quyết định**: hở thật nhưng cách sửa có đánh đổi, cần người quyết; các phương án ghi ở [cuối file](#cần-quyết-định).
+- **hở — cần quyết định**: hở thật nhưng cách sửa có đánh đổi, cần người quyết ([cuối file](#cần-quyết-định); hiện không còn mục nào).
 
 Hạ tầng chung mà nhiều dòng dựa vào (đọc trước):
 
@@ -44,12 +44,12 @@ Hạ tầng chung mà nhiều dòng dựa vào (đọc trước):
 
 | # | Điểm | Chạy lại / song song: bảo vệ | Kết luận |
 |---|---|---|---|
-| C1 | `POST /v1/admin/events` (`internal/catalogadmin/handler.go:200`, `:319`) | id UUIDv7 mới mỗi lần, nhưng slug UNIQUE (`migrations/00004_catalog.sql:23`) + advisory xact lock của slug (`claimSlug`): gửi lại → `409 SLUG_TAKEN`, không tạo sự kiện thứ hai | an toàn |
-| C2 | `POST /v1/admin/events/{id}/shows` (`handler.go:208`, `:669`) | không có khoá tự nhiên: gửi lại sau khi mất phản hồi tạo **suất thứ hai** giống hệt | **hở — cần quyết định** ([D1](#d1-tạo-mới-qua-post-không-có-khoá-tự-nhiên)) |
-| C3 | `POST /v1/admin/shows/{id}/ticket-types` (`handler.go:211`, `:1030`) | `UNIQUE (show_id, code)` (`catalog_ticket_type_def_show_id_code_key`) → `409 CODE_TAKEN`; suất `FOR UPDATE` (`lockShow`, `handler.go:739`) | an toàn |
-| C4 | `POST /v1/admin/venues` (`handler.go:215`, `venues.go:19`) | không có khoá tự nhiên: gửi lại tạo **địa điểm thứ hai** | **hở — cần quyết định** ([D1](#d1-tạo-mới-qua-post-không-có-khoá-tự-nhiên)) |
+| C1 | `POST /v1/admin/events` (`internal/catalogadmin/handler.go:200`, `:319`) | id UUIDv7 mới mỗi lần, nhưng slug UNIQUE (`migrations/00004_catalog.sql:23`) + advisory xact lock của slug (`claimSlug`): gửi lại → `409 SLUG_TAKEN`, không tạo sự kiện thứ hai (lần gửi lại báo lỗi thay vì trả sự kiện; danh sách đã có nó) | an toàn |
+| C2 | `POST /v1/admin/events/{id}/shows` (`handler.go:208`, `:669`) | trước GO-API-116 không có khoá tự nhiên: gửi lại sau khi mất phản hồi tạo suất thứ hai. Nay body nhận `id` của client (backoffice sinh một lần cho mỗi lần gửi form, gửi lại dùng cùng id: `apps/admin/src/create-id.ts`); dưới `lockEvent` suất đã có id đó, cùng sự kiện và cùng trường → `200` với suất đó; khác trường hoặc thuộc sự kiện khác → `409 ID_CONFLICT`; `INSERT … ON CONFLICT (id) DO NOTHING`. Không có `id` → server sinh như cũ | **đã sửa** (GO-API-116). Test `TestCreateWithClientIDIsIdempotent` (`internal/catalogadmin/create_id_int_test.go`, gửi song song hai lần), `apps/admin/test/create-id.test.ts` |
+| C3 | `POST /v1/admin/shows/{id}/ticket-types` (`handler.go:211`, `:1030`) | `UNIQUE (show_id, code)` (`catalog_ticket_type_def_show_id_code_key`) → `409 CODE_TAKEN`; suất `FOR UPDATE` (`lockShow`, `handler.go:739`): gửi lại không tạo loại vé thứ hai (lần gửi lại báo lỗi, trang tải lại thấy loại vé) | an toàn |
+| C4 | `POST /v1/admin/venues` (`handler.go:215`, `venues.go:22`) | như C2: `id` của client, `INSERT … ON CONFLICT (id) DO NOTHING`; trùng id cùng tên và tỉnh → `200` với địa điểm hiện tại, khác → `409 ID_CONFLICT` | **đã sửa** (GO-API-116), cùng test với C2 |
 | C5 | `PATCH /v1/admin/events/{id}`, `/shows/{id}`, `/ticket-types/{id}`, `/venues/{id}`; `POST …/publish`, `…/start-sale` (`handler.go:202-216`) | đặt giá trị tuyệt đối dưới `lockEvent` / `lockShow` `FOR UPDATE` (`repo.go:348`, `handler.go:739`), chuyển trạng thái kiểm trạng thái hiện tại; mỗi lần ghi tăng `state_version` + snapshot outbox (`salestate.go:46`); gửi lại cho cùng kết quả | an toàn |
-| C6 | `POST …/stop-sale`, `…/resume-sale`, `…/cancel`, `/shows/{id}/cancel` (`handler.go:205-210`) | `saleLock` = advisory lock phiên trên pool riêng nối thẳng Postgres (`salestate.go:199`), rồi lệnh commerce idempotent (C/M9), rồi tx catalog; catalog chết giữa hai bước: job drift hội tụ catalog theo commerce (`drift.go:246`) | an toàn (với điều kiện `CATALOG_SALE_LOCK_DATABASE_URL` không đi qua PgBouncer: [D4](#d4-dsn-của-sale-lock)) |
+| C6 | `POST …/stop-sale`, `…/resume-sale`, `…/cancel`, `/shows/{id}/cancel` (`handler.go:205-210`) | `saleLock` = advisory lock phiên trên pool riêng nối thẳng Postgres (`salestate.go:199`), rồi lệnh commerce idempotent (M9), rồi tx catalog; catalog chết giữa hai bước: job drift hội tụ catalog theo commerce (`drift.go:246`). Pool đó lấy `CATALOG_SALE_LOCK_DATABASE_URL`, mặc định = `CATALOG_DATABASE_URL` (`internal/api/catalog_config.go:87`); qua PgBouncer chế độ transaction thì khoá phiên không còn loại trừ. Compose đặt biến nối thẳng Postgres (`docker-compose.yml:367`) | an toàn khi cấu hình đúng; Task 9 đặt và kiểm (overlay k8s + test manifest) |
 | C7 | `DELETE /v1/admin/ticket-types/{id}` (`handler.go:1251`) | `InventoryAdminService.DeleteTicketType` trước (commerce kiểm trạng thái), rồi xoá định nghĩa; gọi lại sau khi đã xoá → 404, không có hiệu ứng phụ | an toàn |
 | C8 | `PUT /v1/admin/venues/{id}/seatmap` (`seats.go:32`) | thay thế toàn bộ (PUT), `CountCommittedSeatsByVenue` → `409 SEATMAP_IN_USE` | an toàn |
 | C9 | `POST /v1/admin/shows/{id}/seats/materialize`, `…/assign` (`seats.go:236`, `:394`) | commerce `Materialize` xoá rồi tạo lại `show_seat` (thay thế, `internal/inventory/admin/seats.go:91`) dưới `sale_event → sale_show FOR UPDATE`; `Assign` đặt giá trị tuyệt đối, bỏ qua ghế held / sold | an toàn |
@@ -102,7 +102,7 @@ Hạ tầng chung mà nhiều dòng dựa vào (đọc trước):
 | T8 | Chống phát lại chữ ký thiết bị (`replayCache`, `deviceauth.go:151`) | cache trong tiến trình: request đã ký bị phát lại sang replica khác trong cửa sổ ±5 phút thì qua. Mọi route thiết bị đều idempotent (T5–T7, đọc) nên phát lại không đổi dữ liệu | chấp nhận (ghi rõ trong code) |
 | T9 | `POST /v1/admin/shows/{showId}/checkin/gates` (`admin_routes.go:27`, `gates.go:121`) | `checkin_gate_show_name` UNIQUE (show, lower(name)) (`migrations/ticketing/00005_checkin.sql:21`) → gửi lại thành `409`, không cổng thứ hai | an toàn |
 | T10 | `PATCH` / `DELETE` cổng, `PATCH` / `POST …/revoke` thiết bị (`admin_routes.go:43-128`) | đặt giá trị tuyệt đối / chuyển trạng thái; xoá lần hai → 404 | an toàn |
-| T11 | `POST /v1/admin/shows/{showId}/checkin/devices` (`admin_routes.go:90`) | mỗi lần một thiết bị PENDING với mã enroll mới (15 phút); bản thừa không enroll thì hết hạn, không đụng vé | chấp nhận (thuộc [D1](#d1-tạo-mới-qua-post-không-có-khoá-tự-nhiên) nếu muốn gọn danh sách) |
+| T11 | `POST /v1/admin/shows/{showId}/checkin/devices` (`admin_routes.go:90`) | mỗi lần một thiết bị PENDING với mã enroll mới (15 phút); bản thừa không enroll thì hết hạn, không đụng vé | chấp nhận (chỉ là bản thừa hết hạn sau 15 phút; không cần `id` của client) |
 | T12 | `tickets.retention`, `outbox.cleanup` (`run.go:72-76`), relay `ticketing.outbox` | lease + điều kiện thời gian; relay một leader | an toàn |
 
 ## notification
@@ -148,31 +148,22 @@ Hạ tầng chung mà nhiều dòng dựa vào (đọc trước):
 
 ## Cần quyết định
 
-### D1. Tạo mới qua POST không có khoá tự nhiên
+Không còn mục mở. Hai mục của bản rà soát đầu đã có quyết định (03/12/2026):
 
-`POST /v1/admin/events/{id}/shows` (C2) và `POST /v1/admin/venues` (C4) sinh id mới mỗi lần; staff bấm lại sau khi mất phản hồi (mạng chập, pod bị thu hồi sau commit) tạo bản thứ hai. Không do N replica gây ra (nginx không gửi lại POST), nhưng không idempotent. Không đụng tiền / vé: suất thừa chưa có loại vé thì không bán được, staff huỷ tay.
-
-Phương án:
-
-1. **Idempotency-Key cho route admin tạo mới** (dùng lại `internal/idempotency`, bảng `idempotency_key` trong schema catalog, backoffice sinh key mỗi lần mở form). Chắc nhất; tốn một migration catalog + sửa backoffice.
-2. **Client sinh id** (`PUT /v1/admin/shows/{id}` với UUIDv7 do backoffice tạo; `INSERT … ON CONFLICT (id) DO NOTHING`). Gọn ở server, đổi hợp đồng API.
-3. **Chấp nhận**: ghi vào runbook "bấm lại mà ra bản trùng thì huỷ bản thừa". Không tốn gì; dữ liệu catalog có thể có bản rác.
-
-### D4. DSN của sale lock
-
-`saleLock` (C6) là advisory lock **phiên**; nếu `CATALOG_SALE_LOCK_DATABASE_URL` không đặt thì nó lấy `CATALOG_DATABASE_URL` (`internal/api/catalog_config.go:87`). Ở chỗ `CATALOG_DATABASE_URL` trỏ vào PgBouncer chế độ transaction, khoá không còn loại trừ (lock và unlock có thể rơi vào hai kết nối server khác nhau) và có thể kẹt trên một kết nối server. Compose đã đặt biến này nối thẳng Postgres (`docker-compose.yml:367`); manifest k8s (Task 9) chưa có. Phương án: (a) Task 9 bắt buộc đặt biến trong overlay và có test manifest kiểm nó không trỏ vào pooler; (b) code từ chối khởi động khi biến trống mà `CATALOG_DATABASE_URL` trỏ vào cổng của pooler; (c) đổi sang khoá bằng dòng trong bảng (giống `periodic_lease`), không cần phiên. Đề xuất (a), vì (b) phải đoán pooler theo host / cổng.
+- **D1 (C2, C4), ruling R8:** tạo suất / địa điểm nhận `id` của client, gửi lại trả đúng dòng đã tạo; đã sửa trong GO-API-116. Các route tạo khác không cần: sự kiện (slug UNIQUE), loại vé (mã UNIQUE trong suất), cổng soát vé (tên UNIQUE trong suất) gửi lại thành `409`, không tạo bản thứ hai; thiết bị soát vé và presign ảnh tạo bản thừa tự hết hạn / bị dọn (T11, C10).
+- **D4 (C6):** DSN của sale lock là việc cấu hình; Task 9 đặt `CATALOG_SALE_LOCK_DATABASE_URL` nối thẳng Postgres trong mọi overlay k8s và thêm test manifest kiểm nó.
 
 ## Đếm
 
 | Dịch vụ | Dòng | an toàn | chấp nhận | đã sửa | cần quyết định |
 |---|---|---|---|---|---|
 | identity | 14 | 13 | 0 | 1 | 0 |
-| catalog | 15 | 12 | 1 | 0 | 2 |
+| catalog | 15 | 12 | 1 | 2 | 0 |
 | commerce | 23 | 22 | 1 | 0 | 0 |
 | ticketing | 12 | 10 | 2 | 0 | 0 |
 | notification | 4 | 3 | 1 | 0 | 0 |
 | queue-http | 12 | 11 | 0 | 1 | 0 |
 | queue-controller | 6 | 6 | 0 | 0 | 0 |
-| **Tổng** | **86** | **77** | **5** | **2** | **2** |
+| **Tổng** | **86** | **77** | **5** | **4** | **0** |
 
-Cùng nhóm "đã biết, chấp nhận" từ trước: mail vé ít nhất một lần (N2). D4 là điều kiện cấu hình, ghi để Task 9 mang theo.
+Cùng nhóm "đã biết, chấp nhận" từ trước: mail vé ít nhất một lần (N2). C6 tính vào "an toàn" với điều kiện cấu hình mà Task 9 đặt và kiểm.

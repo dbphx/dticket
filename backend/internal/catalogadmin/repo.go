@@ -302,11 +302,7 @@ func (r *Repo) Options(ctx context.Context) (cats, venues []Option, err error) {
 		cats = append(cats, o)
 	}
 	rows.Close()
-	rows, err = r.pool.Query(ctx, `SELECT v.id::text, v.name, v.province_code,
-       (SELECT count(*) FROM seat s WHERE s.venue_id = v.id AND NOT s.is_deleted)::int,
-       (SELECT count(DISTINCT s.section_id) FROM seat s WHERE s.venue_id = v.id AND NOT s.is_deleted)::int,
-       (SELECT count(*) FROM venue_section vs WHERE vs.venue_id = v.id AND vs.is_zone)::int
-     FROM venue v ORDER BY v.name`)
+	rows, err = r.pool.Query(ctx, `SELECT `+venueOptionCols+` FROM venue v ORDER BY v.name`)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -393,4 +389,18 @@ func audit(ctx context.Context, t pgx.Tx, actor, action, target string, details 
 // outbox writes a catalog event (key = the event id) through the shared outbox package, after lockEvent.
 func outbox(ctx context.Context, t pgx.Tx, aggregate, key, typ string, payload any) error {
 	return ob.Add(ctx, t, aggregate, key, typ, payload)
+}
+
+// venueOptionCols are the columns of a venue Option (FROM venue v): id, name, province, live seats, sections, zones.
+const venueOptionCols = `v.id::text, v.name, v.province_code,
+       (SELECT count(*) FROM seat s WHERE s.venue_id = v.id AND NOT s.is_deleted)::int,
+       (SELECT count(DISTINCT s.section_id) FROM seat s WHERE s.venue_id = v.id AND NOT s.is_deleted)::int,
+       (SELECT count(*) FROM venue_section vs WHERE vs.venue_id = v.id AND vs.is_zone)::int`
+
+// venueOption is one venue as the options list shows it.
+func (r *Repo) venueOption(ctx context.Context, id string) (Option, error) {
+	o := Option{Seats: new(int), Sections: new(int), Zones: new(int)}
+	err := r.pool.QueryRow(ctx, `SELECT `+venueOptionCols+` FROM venue v WHERE v.id = $1`, id).
+		Scan(&o.ID, &o.Name, &o.ProvinceCode, o.Seats, o.Sections, o.Zones)
+	return o, err
 }

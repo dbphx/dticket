@@ -14,10 +14,14 @@ import (
 // Province codes are the two-digit codes of the public catalog filter (e.g. "79" Hồ Chí Minh, "01" Hà Nội).
 var provinceRe = regexp.MustCompile(`^[0-9]{2}$`)
 
-// createVenue: POST /v1/admin/venues {name, provinceCode} → 201 Option (no seat map yet: upload one with
-// PUT /v1/admin/venues/{id}/seatmap, or leave it without one for standing / GA shows).
+// createVenue: POST /v1/admin/venues {id?, name, provinceCode} → 201 Option (no seat map yet: upload one with
+// PUT /v1/admin/venues/{id}/seatmap, or leave it without one for standing / GA shows). id is the client's
+// (the backoffice makes one per submission and sends it again on a retry): a venue with that id already made
+// with the same name and province answers 200 with it (a retried create, GO-API-116); other fields → 409
+// ID_CONFLICT. Without id the server makes one.
 func (m *Module) createVenue(ctx context.Context, _ *http.Request, staff string, b *in) (int, any, error) {
-	b.only("name", "provinceCode")
+	b.only("id", "name", "provinceCode")
+	clientID, _ := b.id("id", false)
 	name, _ := b.str("name", true, false, 1, 200)
 	prov, _ := b.str("provinceCode", true, false, 2, 2)
 	if prov != nil && !provinceRe.MatchString(*prov) {
@@ -32,18 +36,48 @@ func (m *Module) createVenue(ctx context.Context, _ *http.Request, staff string,
 		return 0, nil, nil
 	}
 	zero, zero2 := 0, 0
-	out := Option{ID: uuid.Must(uuid.NewV7()).String(), Name: n, ProvinceCode: prov, Seats: &zero, Sections: &zero2, Zones: new(int)}
+	id := uuid.Must(uuid.NewV7()).String()
+	if clientID != nil {
+		id = strings.ToLower(*clientID)
+	}
+	out := Option{ID: id, Name: n, ProvinceCode: prov, Seats: &zero, Sections: &zero2, Zones: new(int)}
+	replayed := false
 	err := m.repo.tx(ctx, func(t pgx.Tx) error {
-		if _, err := t.Exec(ctx, `INSERT INTO venue (id, name, province_code) VALUES ($1, $2, $3)`, out.ID, out.Name, *prov); err != nil {
+		// a concurrent create of the same id waits here for the other's commit, then inserts nothing
+		tag, err := t.Exec(ctx, `INSERT INTO venue (id, name, province_code) VALUES ($1, $2, $3) ON CONFLICT (id) DO NOTHING`,
+			out.ID, out.Name, *prov)
+		if err != nil {
 			return err
+		}
+		if tag.RowsAffected() == 0 {
+			var same bool
+			if err := t.QueryRow(ctx, `SELECT name = $2 AND province_code IS NOT DISTINCT FROM $3 FROM venue WHERE id = $1`,
+				out.ID, out.Name, *prov).Scan(&same); err != nil {
+				return err
+			}
+			if !same {
+				return errIDConflict
+			}
+			replayed = true
+			return nil
 		}
 		return audit(ctx, t, staff, "CATALOG_VENUE_CREATE", out.ID, map[string]any{"name": out.Name, "provinceCode": *prov})
 	})
 	if err != nil {
 		return 0, nil, err
 	}
+	if replayed { // the stored venue as it is now (a seat map may have been uploaded since)
+		v, err := m.repo.venueOption(ctx, out.ID)
+		if err != nil {
+			return 0, nil, err
+		}
+		return http.StatusOK, v, nil
+	}
 	return http.StatusCreated, out, nil
 }
+
+// errIDConflict: a create's client id names a row made by another request (other fields, or another parent).
+var errIDConflict = fail(http.StatusConflict, "ID_CONFLICT", "This id is already used by another object.", nil)
 
 // patchVenue: PATCH /v1/admin/venues/{id} {name?, provinceCode?} → 200 Option (spec 01 §8 "GET/PATCH
 // /admin/venues/{id}"). The venue's name and province are in the snapshot of every event with a show there

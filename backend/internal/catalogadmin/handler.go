@@ -671,7 +671,8 @@ func (m *Module) createShow(ctx context.Context, r *http.Request, staff string, 
 	if err != nil {
 		return 0, nil, err
 	}
-	b.only("venueId", "name", "startsAt", "endsAt", "maxTicketsPerCustomer")
+	b.only("id", "venueId", "name", "startsAt", "endsAt", "maxTicketsPerCustomer")
+	clientID, _ := b.id("id", false)
 	venue, _ := b.id("venueId", true)
 	name, _ := b.str("name", false, true, 1, 200)
 	starts, _ := b.time("startsAt", true, false)
@@ -683,7 +684,12 @@ func (m *Module) createShow(ctx context.Context, r *http.Request, staff string, 
 	if len(b.issues) > 0 {
 		return 0, nil, nil
 	}
+	id := uuid.Must(uuid.NewV7()).String()
+	if clientID != nil {
+		id = strings.ToLower(*clientID)
+	}
 	var out ShowView
+	replayed := false
 	err = m.repo.tx(ctx, func(t pgx.Tx) error {
 		status, err := lockEvent(ctx, t, eventID)
 		if errors.Is(err, errNotFound) {
@@ -692,13 +698,33 @@ func (m *Module) createShow(ctx context.Context, r *http.Request, staff string, 
 		if err != nil {
 			return err
 		}
+		// a retried create (client id, GO-API-116): the show already made under this event with these fields
+		// is the answer (200); a concurrent create of the same event waited on lockEvent above, one of another
+		// event waits on the INSERT below and then finds a show that is not its own (409)
+		var same *bool
+		if err := t.QueryRow(ctx, `SELECT event_id = $2 AND venue_id = $3 AND name IS NOT DISTINCT FROM $4 AND starts_at = $5
+           AND ends_at = $6 AND max_tickets_per_customer IS NOT DISTINCT FROM $7 FROM show WHERE id = $1`,
+			id, eventID, venue, name, starts, ends, maxPer).Scan(&same); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if same != nil {
+			if !*same {
+				return errIDConflict
+			}
+			replayed = true
+			out, err = m.show(ctx, t, id)
+			return err
+		}
 		if err := editableEvent(status); err != nil {
 			return err
 		}
-		id := uuid.Must(uuid.NewV7()).String()
-		if _, err := t.Exec(ctx, `INSERT INTO show (id, event_id, venue_id, name, starts_at, ends_at, max_tickets_per_customer)
-           VALUES ($1,$2,$3,$4,$5,$6,$7)`, id, eventID, venue, name, starts, ends, maxPer); err != nil {
+		tag, err := t.Exec(ctx, `INSERT INTO show (id, event_id, venue_id, name, starts_at, ends_at, max_tickets_per_customer)
+           VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (id) DO NOTHING`, id, eventID, venue, name, starts, ends, maxPer)
+		if err != nil {
 			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return errIDConflict // made meanwhile under another event (this event's creates are serialised above)
 		}
 		if err := syncEventDates(ctx, t, eventID); err != nil {
 			return err
@@ -712,6 +738,9 @@ func (m *Module) createShow(ctx context.Context, r *http.Request, staff string, 
 		out, err = m.show(ctx, t, id)
 		return err
 	})
+	if replayed {
+		return http.StatusOK, out, err
+	}
 	return 201, out, err
 }
 
