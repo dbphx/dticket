@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -42,9 +43,30 @@ func NewPGPool(ctx context.Context, url string, maxConns int32, connectTimeout t
 		pool.Close()
 		return nil, fmt.Errorf("ping pg: %w", err)
 	}
+	if err := VerifySearchPath(ctx, pool, sp); err != nil {
+		pool.Close()
+		return nil, err
+	}
 	slog.Default().Info("pg pool", "user", cfg.ConnConfig.User, "search_path", sp, "search_path_from_dsn", fromDSN,
 		"max_conns", cfg.MaxConns)
 	return pool, nil
+}
+
+// VerifySearchPath checks that a connection of pool really runs with search_path want (compared without
+// double quotes and spaces). Behind a transaction pooler (PgBouncer) a DSN startup parameter is not reliably
+// kept, so the schema must come from the role's default (ALTER ROLE … SET search_path, migration 00030); this
+// is the check that the role default and the pool agree.
+func VerifySearchPath(ctx context.Context, pool *pgxpool.Pool, want string) error {
+	var got string
+	if err := pool.QueryRow(ctx, `SHOW search_path`).Scan(&got); err != nil {
+		return fmt.Errorf("show search_path: %w", err)
+	}
+	norm := func(s string) string { return strings.NewReplacer(`"`, "", " ", "").Replace(s) }
+	if norm(got) != norm(want) {
+		return fmt.Errorf("pg search_path is %q, want %q: behind a transaction pooler the role default applies "+
+			"(ALTER ROLE … SET search_path); a pool on another schema must connect directly", got, want)
+	}
+	return nil
 }
 
 // WithSearchPath returns the postgres URL raw with its search_path parameter set to searchPath (replacing

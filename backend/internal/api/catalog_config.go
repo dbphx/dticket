@@ -22,6 +22,10 @@ type CatalogConfig struct {
 	// DatabaseURL is CATALOG_DATABASE_URL (else DATABASE_URL) with search_path catalog: role svc_catalog in
 	// deployments. Without a search_path it is set to catalog; any other is refused.
 	DatabaseURL string
+	// SaleLockDatabaseURL is CATALOG_SALE_LOCK_DATABASE_URL (default DatabaseURL), same search_path rule: the
+	// sale-lock pool holds session advisory locks, which a transaction pooler does not keep, so in a pooled
+	// deployment it points at postgres directly.
+	SaleLockDatabaseURL string
 	// HTTPAddr (CATALOG_HTTP_ADDR, default :4022): the routes and /healthz; GRPCAddr (CATALOG_GRPC_ADDR,
 	// default :9022, never published): grpc.health.v1 only (no client of CatalogQueryService exists yet);
 	// InternalAddr (CATALOG_INTERNAL_ADDR, default :9122, never published or routed): /healthz, /readyz,
@@ -74,16 +78,15 @@ func LoadCatalogConfig(env map[string]string) (CatalogConfig, error) {
 	if c.DatabaseURL == "" {
 		c.DatabaseURL = "postgres://dticket:dticket@localhost:5432/dticket"
 	}
-	switch sp := platform.SearchPathOf(c.DatabaseURL); sp {
-	case "":
-		u, err := platform.WithSearchPath(c.DatabaseURL, CatalogSchema)
-		if err != nil {
-			return c, fmt.Errorf("CATALOG_DATABASE_URL: %w", err)
+	var err error
+	if c.DatabaseURL, err = catalogSearchPath("CATALOG_DATABASE_URL", c.DatabaseURL); err != nil {
+		return c, err
+	}
+	c.SaleLockDatabaseURL = c.DatabaseURL
+	if v := get("CATALOG_SALE_LOCK_DATABASE_URL"); v != "" {
+		if c.SaleLockDatabaseURL, err = catalogSearchPath("CATALOG_SALE_LOCK_DATABASE_URL", v); err != nil {
+			return c, err
 		}
-		c.DatabaseURL = u
-	case CatalogSchema:
-	default:
-		return c, fmt.Errorf("CATALOG_DATABASE_URL: search_path %q, want %q", sp, CatalogSchema)
 	}
 	ports := map[string]string{}
 	for _, a := range []struct {
@@ -125,7 +128,6 @@ func LoadCatalogConfig(env map[string]string) (CatalogConfig, error) {
 			*n.v = i
 		}
 	}
-	var err error
 	if c.KafkaBrokers, err = kafkax.ParseBrokers(get("KAFKA_BROKERS")); err != nil {
 		return c, fmt.Errorf("KAFKA_BROKERS: %w", err)
 	}
@@ -171,4 +173,20 @@ func LoadCatalogConfig(env map[string]string) (CatalogConfig, error) {
 	c.S3Bucket, c.S3UploadBucket, c.S3UseSSL = m.S3Bucket, m.S3UploadBucket, m.S3UseSSL
 	c.MediaPublicBaseURL, c.MediaEnabled, c.MediaDisabledReason = m.MediaPublicBaseURL, m.MediaEnabled, m.MediaDisabledReason
 	return c, nil
+}
+
+// catalogSearchPath returns raw with search_path catalog: set when it names none, refused when it names another.
+func catalogSearchPath(name, raw string) (string, error) {
+	switch sp := platform.SearchPathOf(raw); sp {
+	case "":
+		u, err := platform.WithSearchPath(raw, CatalogSchema)
+		if err != nil {
+			return "", fmt.Errorf("%s: %w", name, err)
+		}
+		return u, nil
+	case CatalogSchema:
+		return raw, nil
+	default:
+		return "", fmt.Errorf("%s: search_path %q, want %q", name, sp, CatalogSchema)
+	}
 }

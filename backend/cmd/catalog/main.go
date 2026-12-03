@@ -111,8 +111,9 @@ func run(ctx context.Context, cfg api.CatalogConfig, log *slog.Logger, ln net.Li
 	}
 	defer wpool.Close()
 	// the sale commands' per-event advisory locks (catalogadmin saleLock): one connection per command in flight,
-	// held across commerce's call and catalog's transaction, never a request's connection
-	lpool, err := platform.NewPGPool(ctx, cfg.DatabaseURL, int32(cfg.SaleLockPGMaxConns), 0)
+	// held across commerce's call and catalog's transaction, never a request's connection. Session advisory
+	// locks need a session-stable connection, so its URL (CATALOG_SALE_LOCK_DATABASE_URL) may bypass a pooler.
+	lpool, err := platform.NewPGPool(ctx, cfg.SaleLockDatabaseURL, int32(cfg.SaleLockPGMaxConns), 0)
 	if err != nil {
 		return fmt.Errorf("postgres (sale locks): %w", err)
 	}

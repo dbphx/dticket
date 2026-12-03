@@ -844,12 +844,13 @@ func TestDownToTarget(t *testing.T) {
 	require.True(t, exists("commerce.outbox"))
 
 	steps = nil
-	require.ErrorContains(t, migrations.DownTo(ctx, u, "", 30, report), "above the current version")
+	require.ErrorContains(t, migrations.DownTo(ctx, u, "", 31, report), "above the current version")
 	require.NoError(t, migrations.DownTo(ctx, u, "", 28, report))
 	require.Equal(t, int64(28), version("public.goose_db_version"))
 	require.True(t, exists("public.waiting_room_session"), "00029 Down moved the waiting room back to public")
 	require.False(t, exists("waitingroom.waiting_room_session"))
 	require.True(t, exists("commerce.sale_event"), "earlier legacy migrations stay")
-	require.Equal(t, []string{"legacy: version 29 → 28"}, steps[:1])
-	require.Contains(t, steps[1], "legacy: down 00029")
+	require.Equal(t, []string{"legacy: version 30 → 28"}, steps[:1])
+	require.Contains(t, steps[1], "legacy: down 00030")
+	require.Contains(t, steps[2], "legacy: down 00029")
 }

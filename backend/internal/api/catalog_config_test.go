@@ -21,3 +21,18 @@ func TestCatalogConfigRefusesAvailabilityTables(t *testing.T) {
 	_, err = LoadCatalogConfig(map[string]string{"APP_ENV": "test", "AVAILABILITY_SOURCE": "file"})
 	require.ErrorContains(t, err, "AVAILABILITY_SOURCE")
 }
+
+// CATALOG_SALE_LOCK_DATABASE_URL defaults to the catalog DSN and follows the same search_path rule.
+func TestCatalogConfig_SaleLockURL(t *testing.T) {
+	c, err := LoadCatalogConfig(map[string]string{"APP_ENV": "test"})
+	require.NoError(t, err)
+	require.Equal(t, c.DatabaseURL, c.SaleLockDatabaseURL)
+	c, err = LoadCatalogConfig(map[string]string{"APP_ENV": "test", "CATALOG_DATABASE_URL": "postgres://u:p@db:5432/d"})
+	require.NoError(t, err)
+	require.Equal(t, c.DatabaseURL, c.SaleLockDatabaseURL)
+	c, err = LoadCatalogConfig(map[string]string{"APP_ENV": "test", "CATALOG_SALE_LOCK_DATABASE_URL": "postgres://u:p@direct:5432/d"})
+	require.NoError(t, err)
+	require.Equal(t, "postgres://u:p@direct:5432/d?search_path=catalog", c.SaleLockDatabaseURL)
+	_, err = LoadCatalogConfig(map[string]string{"APP_ENV": "test", "CATALOG_SALE_LOCK_DATABASE_URL": "postgres://u:p@direct:5432/d?search_path=public"})
+	require.ErrorContains(t, err, "CATALOG_SALE_LOCK_DATABASE_URL")
+}
