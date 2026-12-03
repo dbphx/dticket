@@ -55,6 +55,8 @@ const (
 	// MinSample: fleet-wide requests in the window before the 5xx rate or p95 count (GO-API-124 F1: 20; the
 	// rate itself trips at core.TripPct). There is no absolute error count: 5 errors in a busy minute are noise.
 	MinSample = 20
+	// HangAfter: a request canceled by its client after running this long is still a fault (review round 1).
+	HangAfter = 2 * time.Second
 	// MainQid: the hash every pod beats into (liveness) and where orders without a queue are counted.
 	MainQid = "main"
 )
@@ -117,16 +119,18 @@ func (s Sample) Api5xxPct() float64 {
 // Recorder keeps one bucket per second over Window, per queue: the order of an admission counts in the
 // admission's queue (qid), an order without one in MainQid.
 type Recorder struct {
-	now    func() time.Time
-	mu     sync.Mutex
-	queues map[string]*[int(Window / time.Second)]bucket
+	now func() time.Time
+	// hangAfter: HangAfter (tests shorten it)
+	hangAfter time.Duration
+	mu        sync.Mutex
+	queues    map[string]*[int(Window / time.Second)]bucket
 }
 
 func NewRecorder(now func() time.Time) *Recorder {
 	if now == nil {
 		now = time.Now
 	}
-	return &Recorder{now: now, queues: map[string]*[int(Window / time.Second)]bucket{}}
+	return &Recorder{now: now, hangAfter: HangAfter, queues: map[string]*[int(Window / time.Second)]bucket{}}
 }
 
 // Record adds one answer of the order route to MainQid (status ≥ 500 is a fault).
@@ -282,7 +286,8 @@ func (r *Recorder) Middleware(next http.Handler) http.Handler { return r.Middlew
 
 // MiddlewareFor records every answer of next in the queue qidOf names (MainQid when nil or ""). A request
 // whose client went away (its context canceled) is not recorded at all: whatever the handler answered, the
-// buyer hung up, which says nothing about checkout (GO-API-124 F1; a server-set deadline still counts). A
+// buyer hung up, which says nothing about checkout (GO-API-124 F1; a server-set deadline still counts), unless
+// it had already run HangAfter or longer: then it is a fault (a hung checkout). A
 // 503 of backpressureCodes counts as an answer, not a fault. A panic counts as a 500 and is re-raised for
 // the recoverer.
 func (r *Recorder) MiddlewareFor(next http.Handler, qidOf func(*http.Request) string) http.Handler {
@@ -300,7 +305,12 @@ func (r *Recorder) MiddlewareFor(next http.Handler, qidOf func(*http.Request) st
 				r.record(qid, true, time.Since(start))
 				panic(rec)
 			}
+			// a quick hang-up says nothing about checkout; a request that hung past hangAfter before the client gave
+			// up is a hung checkout, which must still brake (review round 1)
 			if errors.Is(req.Context().Err(), context.Canceled) {
+				if time.Since(start) >= r.hangAfter {
+					r.record(qid, true, time.Since(start))
+				}
 				return
 			}
 			st := sw.status

@@ -152,3 +152,25 @@ func TestMiddlewareAttributesTheOrdersQueue(t *testing.T) {
 	require.EqualValues(t, 0, r.SnapshotFor("evB").Total)
 	require.ElementsMatch(t, []string{"main", "evA"}, r.Queues())
 }
+
+// Review round 1, item 5: a request the client gave up on after hanging longer than HangAfter is a fault (a hung
+// checkout must still brake); a quick hang-up stays ignored.
+func TestMiddlewareCountsLongHangsEvenWhenCanceled(t *testing.T) {
+	c := newClock()
+	r := NewRecorder(c.now)
+	slow := func(d time.Duration) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			time.Sleep(d)
+			w.WriteHeader(503)
+		})
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r.hangAfter = 50 * time.Millisecond // HangAfter is 2 s; shortened so the test runs fast
+	serve(r.Middleware(slow(80*time.Millisecond)), ctx)
+	require.EqualValues(t, 1, r.Snapshot().Err5xx, "hung past HangAfter, then canceled: a fault")
+	serve(r.Middleware(slow(0)), ctx)
+	s := r.Snapshot()
+	require.EqualValues(t, 1, s.Total, "a quick hang-up is not recorded")
+	require.Equal(t, 2*time.Second, HangAfter)
+}
