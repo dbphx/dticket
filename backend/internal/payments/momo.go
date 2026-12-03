@@ -171,8 +171,12 @@ func (m *MoMo) IPNResponse(_ ApplyOutcome, err error) (int, []byte) {
 
 // verifyResponse checks the signature of a query / refund response: hex HMAC-SHA256 over accessKey plus every
 // scalar field except signature, keys a→z (arrays such as refundTrans are not signed). A missing or wrong
-// signature is ErrBadSignature: the answer is not trusted (gateway detail to confirm in the sandbox).
-func (m *MoMo) verifyResponse(raw map[string]any) error {
+// signature is ErrBadSignature: the answer is not trusted (gateway detail to confirm in the sandbox) — except
+// an unsigned error answer (no signature, resultCode ≠ 0): a *GatewayError, retried like a timeout.
+func (m *MoMo) verifyResponse(op string, raw map[string]any) error {
+	if toString(raw["signature"]) == "" && toString(raw["resultCode"]) != "0" {
+		return &GatewayError{Provider: MethodMoMo, Op: op, Code: toString(raw["resultCode"]), Message: toString(raw["message"])}
+	}
 	f := map[string]string{}
 	for k, v := range raw {
 		switch v.(type) {
@@ -198,7 +202,7 @@ func (m *MoMo) query(ctx context.Context, a Attempt) (map[string]any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("momo query: %w", err)
 	}
-	if err := m.verifyResponse(resp); err != nil {
+	if err := m.verifyResponse("query", resp); err != nil {
 		return nil, err
 	}
 	return resp, nil
@@ -272,7 +276,7 @@ func (m *MoMo) Refund(ctx context.Context, rq RefundReq) (RefundResult, error) {
 	if err != nil {
 		return RefundResult{}, fmt.Errorf("momo refund: %w", err)
 	}
-	if err := m.verifyResponse(raw); err != nil {
+	if err := m.verifyResponse("refund", raw); err != nil {
 		return RefundResult{}, err
 	}
 	resp := map[string]string{}

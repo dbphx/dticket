@@ -259,6 +259,11 @@ func (v *VNPay) api(ctx context.Context, req map[string]string, hashFields, resp
 	if err != nil {
 		return nil, fmt.Errorf("vnpay %s: %w", req["vnp_Command"], err)
 	}
+	if resp["vnp_SecureHash"] == "" && resp["vnp_ResponseCode"] != "00" {
+		// an unsigned error answer (the sandbox's "99 Unexpected error"): the gateway failed, nothing was forged.
+		// Retried like a timeout; its content decides nothing. An unsigned "00" is never trusted (below).
+		return nil, &GatewayError{Provider: MethodVNPay, Op: req["vnp_Command"], Code: resp["vnp_ResponseCode"], Message: resp["vnp_Message"]}
+	}
 	parts = make([]string, len(respFields))
 	for i, f := range respFields {
 		parts[i] = resp[f]

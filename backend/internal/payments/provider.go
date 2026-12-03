@@ -15,9 +15,11 @@ package payments
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -77,6 +79,19 @@ const (
 
 // ErrBadSignature: the callback's signature (or merchant code) does not verify. Never processed further.
 var ErrBadSignature = errors.New("payments: invalid signature")
+
+// GatewayError: the gateway's merchant API answered an error without signing it (e.g. VNPay sandbox's
+// `{"vnp_ResponseCode":"99","vnp_Message":"Unexpected error"}`). It is a gateway-side failure, retried like a
+// timeout; it is not ErrBadSignature (nothing forged) and its content never decides anything.
+type GatewayError struct {
+	Provider      Method
+	Op            string // querydr, refund, query, …
+	Code, Message string
+}
+
+func (e *GatewayError) Error() string {
+	return fmt.Sprintf("%s %s: gateway error %s %q (unsigned)", strings.ToLower(string(e.Provider)), e.Op, e.Code, e.Message)
+}
 
 // gatewayTimeout bounds every gateway HTTP call: keyed handlers must finish well within the 30 s
 // idempotency lease.
