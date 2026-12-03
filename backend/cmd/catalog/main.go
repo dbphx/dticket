@@ -113,6 +113,10 @@ func run(ctx context.Context, cfg api.CatalogConfig, log *slog.Logger, ln net.Li
 	// the sale commands' per-event advisory locks (catalogadmin saleLock): one connection per command in flight,
 	// held across commerce's call and catalog's transaction, never a request's connection. Session advisory
 	// locks need a session-stable connection, so its URL (CATALOG_SALE_LOCK_DATABASE_URL) may bypass a pooler.
+	if cfg.SaleLockViaPooler() {
+		log.Warn("CATALOG_SALE_LOCK_DATABASE_URL is not set: the sale-lock pool uses CATALOG_DATABASE_URL; behind a " +
+			"transaction pooler its session advisory locks do not hold (set it to postgres directly, :5432)")
+	}
 	lpool, err := platform.NewPGPool(ctx, cfg.SaleLockDatabaseURL, int32(cfg.SaleLockPGMaxConns), 0)
 	if err != nil {
 		return fmt.Errorf("postgres (sale locks): %w", err)

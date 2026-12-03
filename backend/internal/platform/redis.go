@@ -12,8 +12,9 @@ import (
 )
 
 // ParseRedisURL parses a redis:// or rediss:// URL. For rediss:// with a caFile, the server certificate is
-// verified against that CA (the dev CA of cmd/devtls) and ServerName is the URL host; without a caFile the
-// system roots apply (Memorystore with a public CA). redis:// ignores caFile.
+// verified against that CA and ServerName is the URL host: the dev CA of cmd/devtls, or in prod Memorystore's
+// per-instance server CA (not a public CA: REDIS_CA_FILE must hold every certificate of the instance's
+// serverCaCerts, two during a rotation). Without a caFile the system roots apply. redis:// ignores caFile.
 func ParseRedisURL(url, caFile string) (*redis.Options, error) {
 	opt, err := redis.ParseURL(url)
 	if err != nil {

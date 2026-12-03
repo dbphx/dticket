@@ -36,3 +36,14 @@ func TestCatalogConfig_SaleLockURL(t *testing.T) {
 	_, err = LoadCatalogConfig(map[string]string{"APP_ENV": "test", "CATALOG_SALE_LOCK_DATABASE_URL": "postgres://u:p@direct:5432/d?search_path=public"})
 	require.ErrorContains(t, err, "CATALOG_SALE_LOCK_DATABASE_URL")
 }
+
+// Outside development / test, a sale-lock DSN equal to the catalog DSN (through the pooler) is reported.
+func TestCatalogConfig_SaleLockViaPooler(t *testing.T) {
+	dsn := "postgres://u:p@pooler:6432/d?search_path=catalog"
+	require.True(t, CatalogConfig{DatabaseURL: dsn, SaleLockDatabaseURL: dsn}.SaleLockViaPooler())
+	require.False(t, CatalogConfig{DatabaseURL: dsn, SaleLockDatabaseURL: dsn, DevEnv: true}.SaleLockViaPooler())
+	require.False(t, CatalogConfig{DatabaseURL: dsn, SaleLockDatabaseURL: "postgres://u:p@direct:5432/d?search_path=catalog"}.SaleLockViaPooler())
+	c, err := LoadCatalogConfig(map[string]string{"APP_ENV": "test"})
+	require.NoError(t, err)
+	require.False(t, c.SaleLockViaPooler())
+}

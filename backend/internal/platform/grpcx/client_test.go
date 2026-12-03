@@ -5,6 +5,7 @@ import (
 	"context"
 	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -57,4 +58,14 @@ func TestAlertRefused(t *testing.T) {
 	require.False(t, alertRefused(status.Error(codes.Unavailable, "down"), "/m", "commerce"))
 	require.False(t, alertRefused(nil, "/m", "commerce"))
 	require.Empty(t, buf.String())
+}
+
+// A restarted peer is redialled within seconds: the reconnect backoff is capped at 3 s (gRPC default: 120 s).
+func TestClientConnectParams(t *testing.T) {
+	b := ClientConnectParams.Backoff
+	require.Equal(t, 200*time.Millisecond, b.BaseDelay)
+	require.InDelta(t, 1.6, b.Multiplier, 1e-9)
+	require.InDelta(t, 0.2, b.Jitter, 1e-9)
+	require.Equal(t, 3*time.Second, b.MaxDelay)
+	require.Equal(t, 2*time.Second, ClientConnectParams.MinConnectTimeout)
 }

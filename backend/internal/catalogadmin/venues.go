@@ -77,7 +77,7 @@ func (m *Module) createVenue(ctx context.Context, _ *http.Request, staff string,
 }
 
 // errIDConflict: a create's client id names a row made by another request (other fields, or another parent).
-var errIDConflict = fail(http.StatusConflict, "ID_CONFLICT", "This id is already used by another object.", nil)
+var errIDConflict = fail(http.StatusConflict, "ID_CONFLICT", "An earlier attempt with this id may have been saved with other fields: reload before creating again.", nil)
 
 // patchVenue: PATCH /v1/admin/venues/{id} {name?, provinceCode?} → 200 Option (spec 01 §8 "GET/PATCH
 // /admin/venues/{id}"). The venue's name and province are in the snapshot of every event with a show there

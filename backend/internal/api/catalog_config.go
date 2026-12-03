@@ -62,6 +62,13 @@ type CatalogConfig struct {
 	DevEnv                                                                                     bool
 }
 
+// SaleLockViaPooler reports a deployment (not development / test) whose sale-lock pool shares the catalog DSN:
+// CATALOG_SALE_LOCK_DATABASE_URL is unset, so the session advisory locks would go through the transaction
+// pooler, which does not keep them. cmd/catalog logs a WARN at startup.
+func (c CatalogConfig) SaleLockViaPooler() bool {
+	return !c.DevEnv && c.SaleLockDatabaseURL == c.DatabaseURL
+}
+
 // LoadCatalogConfig builds a CatalogConfig from env; it applies defaults and rejects unsafe combinations.
 // INVENTORY_ADMIN=inprocess is refused (commerce's inventory is another process since Task 12).
 func LoadCatalogConfig(env map[string]string) (CatalogConfig, error) {

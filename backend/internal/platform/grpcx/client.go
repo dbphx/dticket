@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
@@ -33,6 +35,14 @@ type ClientOptions struct {
 // Retry policy of idempotent reads (plan "gRPC rules").
 const retryPolicy = `{"maxAttempts":3,"initialBackoff":"0.05s","maxBackoff":"0.2s","backoffMultiplier":2,"retryableStatusCodes":["UNAVAILABLE"]}`
 
+// ClientConnectParams bound the reconnect backoff: gRPC's default reaches 120 s between attempts, so a peer
+// that restarted (rollout, HPA, pod kill) could stay unreachable from this client for minutes and every call
+// fails UNAVAILABLE meanwhile. Capped at 3 s, a moved or restarted pod is found again within seconds.
+var ClientConnectParams = grpc.ConnectParams{
+	Backoff:           backoff.Config{BaseDelay: 200 * time.Millisecond, Multiplier: 1.6, Jitter: 0.2, MaxDelay: 3 * time.Second},
+	MinConnectTimeout: 2 * time.Second,
+}
+
 // Dial returns a client connection to target with the dticket client chain: otel (stats handler,
 // propagates traceparent), x-dticket-caller and x-dticket-actor (WithActor) metadata, a refusal of calls
 // without a deadline (every call sets one: plan "gRPC rules" deadlines), and the retry service config
@@ -50,6 +60,7 @@ func Dial(_ context.Context, target string, o ClientOptions) (*grpc.ClientConn, 
 	return grpc.NewClient(target,
 		grpc.WithTransportCredentials(creds),
 		grpc.WithKeepaliveParams(ClientKeepalive),
+		grpc.WithConnectParams(ClientConnectParams),
 		grpc.WithStatsHandler(otelgrpc.NewClientHandler(otelgrpc.WithPropagators(tracing.Propagator()))),
 		grpc.WithDefaultServiceConfig(sc),
 		grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, inv grpc.UnaryInvoker, opts ...grpc.CallOption) error {
