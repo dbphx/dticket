@@ -39,7 +39,11 @@ type Service struct {
 	// Sale is SALE_STATE_SOURCE: the rows the payment transactions lock first (zero value: commerce's sale
 	// projection). Set before serving.
 	Sale catalog.SaleSource
-	now  func() time.Time
+	// UnconfirmedAfter: PAYMENT_UNCONFIRMED_AFTER, how long after its hold expired an attempt with no gateway
+	// result opens a PAYMENT_UNCONFIRMED incident (0 = DefaultUnconfirmedAfter, 30 min). Set before serving.
+	UnconfirmedAfter time.Duration
+
+	now func() time.Time
 }
 
 // PaidHook is told about an order that just became PAID (risk.Service.AfterPaid). It must not block.
@@ -167,7 +171,8 @@ func (s *Service) apply(ctx context.Context, r VerifiedResult) (ApplyOutcome, st
 	if err != nil {
 		return "", "", err
 	}
-	out, err := pgerr.TxRetry(ctx, s.pool, true, func(tx pgx.Tx) (ApplyOutcome, error) {
+	var locked Attempt // the attempt as locked by the last run of applyTx
+	applyTx := func(tx pgx.Tx) (ApplyOutcome, error) {
 		sale, err := s.Sale.LockForSale(ctx, tx, showID) // 0. event, show FOR SHARE
 		if err != nil && !errors.Is(err, catalog.ErrSalesClosed) {
 			return "", err
@@ -181,6 +186,7 @@ func (s *Service) apply(ctx context.Context, r VerifiedResult) (ApplyOutcome, st
 		if err != nil {
 			return "", err
 		}
+		locked = a
 		switch {
 		case a.Status == attemptSucceeded:
 			return Duplicate, nil
@@ -240,6 +246,15 @@ func (s *Service) apply(ctx context.Context, r VerifiedResult) (ApplyOutcome, st
 			}
 			return Refunded, s.autoRefund(ctx, tx, o, a, kindDuplicatePayment, "order already paid by another attempt")
 		}
+	}
+	out, err := pgerr.TxRetry(ctx, s.pool, true, func(tx pgx.Tx) (ApplyOutcome, error) {
+		locked = Attempt{}
+		out, err := applyTx(tx)
+		if err != nil {
+			return "", err
+		}
+		// a late result closes the attempt's PAYMENT_UNCONFIRMED incident, in the same tx (unconfirmed.go)
+		return out, s.resolveUnconfirmed(ctx, tx, locked, r, out)
 	})
 	return out, orderID, err
 }

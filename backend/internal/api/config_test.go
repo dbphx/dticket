@@ -2,6 +2,7 @@ package api
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -267,6 +268,21 @@ func TestLoadConfigPayments(t *testing.T) {
 	require.ErrorContains(t, err, "PAYMENT_PUBLIC_BASE_URL must be https")
 	_, err = LoadConfig(merge(prod, map[string]string{"PAYMENT_METHODS": "VNPAY"}, vnp))
 	require.ErrorContains(t, err, "PAYMENT_PUBLIC_BASE_URL is required")
+}
+
+// PAYMENT_UNCONFIRMED_AFTER: how long after its hold expired an attempt with no gateway result opens a
+// PAYMENT_UNCONFIRMED incident (GO-API-127). Default 30 minutes; a Go duration ≥ 1 minute.
+func TestLoadConfigPaymentUnconfirmedAfter(t *testing.T) {
+	c, err := LoadConfig(testEnv)
+	require.NoError(t, err)
+	require.Equal(t, 30*time.Minute, c.PaymentUnconfirmedAfter)
+	c, err = LoadConfig(with(map[string]string{"PAYMENT_UNCONFIRMED_AFTER": "45m"}))
+	require.NoError(t, err)
+	require.Equal(t, 45*time.Minute, c.PaymentUnconfirmedAfter)
+	for _, bad := range []string{"soon", "30s", "-5m"} {
+		_, err = LoadConfig(with(map[string]string{"PAYMENT_UNCONFIRMED_AFTER": bad}))
+		require.ErrorContains(t, err, "PAYMENT_UNCONFIRMED_AFTER", bad)
+	}
 }
 
 func merge(ms ...map[string]string) map[string]string {

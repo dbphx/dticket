@@ -342,6 +342,7 @@ func Run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	runner := jobs.NewRunner(wpool, log)
 	payWorker := payments.NewService(wpool, log, providers...)
 	payWorker.Sale = sale
+	payWorker.UnconfirmedAfter = cfg.PaymentUnconfirmedAfter // PAYMENT_UNCONFIRMED incidents (GO-API-127)
 	// checkout anti-bot (07 §8.1): flags and score (risk). The score read and the backoffice use the request
 	// pool; evaluations (async after commit, drained at shutdown) get their own small pool, capped in flight
 	// at its size, so they never compete with hold expiry / payment queries on the worker pool

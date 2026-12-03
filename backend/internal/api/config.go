@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	ticketmail "github.com/dticket/backend/internal/mail"
 	"github.com/dticket/backend/internal/platform/grpcx"
@@ -133,7 +134,10 @@ type Config struct {
 	MoMoPartnerCode      string // MOMO_PARTNER_CODE
 	MoMoAccessKey        string // MOMO_ACCESS_KEY
 	MoMoSecretKey        string // MOMO_SECRET_KEY
-	MoMoEndpoint         string // MOMO_ENDPOINT (https://test-payment.momo.vn; /v2/gateway/api/… appended)
+	// PaymentUnconfirmedAfter: PAYMENT_UNCONFIRMED_AFTER (default 30m, ≥ 1m). An attempt with no gateway result
+	// this long after its hold expired opens a PAYMENT_UNCONFIRMED incident (payments.Service.UnconfirmedAfter).
+	PaymentUnconfirmedAfter time.Duration
+	MoMoEndpoint            string // MOMO_ENDPOINT (https://test-payment.momo.vn; /v2/gateway/api/… appended)
 
 	// Media (internal/media, 01 §1.6): the object store over the S3 API (SeaweedFS in dev, AWS S3 in production) and
 	// the CDN origin of the stored keys. Incomplete or invalid S3 settings never stop the api: MediaEnabled is
@@ -634,6 +638,14 @@ func loadPayments(c *Config, get func(...string) string) error {
 	c.VNPayPayURL, c.VNPayAPIURL = get("VNPAY_PAY_URL"), get("VNPAY_API_URL")
 	c.MoMoPartnerCode, c.MoMoAccessKey = get("MOMO_PARTNER_CODE"), get("MOMO_ACCESS_KEY")
 	c.MoMoSecretKey, c.MoMoEndpoint = get("MOMO_SECRET_KEY"), get("MOMO_ENDPOINT")
+	c.PaymentUnconfirmedAfter = 30 * time.Minute
+	if v := get("PAYMENT_UNCONFIRMED_AFTER"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < time.Minute {
+			return fmt.Errorf("PAYMENT_UNCONFIRMED_AFTER: %q is not a duration of at least 1m", v)
+		}
+		c.PaymentUnconfirmedAfter = d
+	}
 	c.MockSecret = get("MOCK_SECRET")
 	if c.MockSecret == "" && c.DevEnv {
 		c.MockSecret = devMockSecret
