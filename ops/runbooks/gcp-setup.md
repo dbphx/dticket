@@ -106,7 +106,7 @@ gcloud sql instances patch dticket-pg --enable-connection-pooling \
 - **`pool_mode=transaction`**: kết nối thật được giữ theo từng transaction (đủ để HPA mở hàng trăm pod).
 - **`max_prepared_statements` > 0** (dev dùng 200): pgx giữ cache prepared statement mặc định và **không** dùng `default_query_exec_mode=exec` (mất kiểu tham số `jsonb`, lỗi `unknown type (OID 0)`). Pooler không có tham số này thì lỗi `prepared statement "stmtcache_…" does not exist` rải rác dưới tải.
 
-Cỡ pool: khởi đầu **50 kết nối thật mỗi role `svc_*`**, `max_client_conn` ≥ 710 (công thức và tính toán ở [operations.md, Kết nối Postgres](../../docs/system/operations.md#kết-nối-postgres)). Ghi lại giá trị đã đặt, và chỉnh sau k6 staging.
+Cỡ pool: khởi đầu **50 kết nối thật mỗi role `svc_*`** (6 × 50 = 300), `max_client_conn` ≥ 710, hàng đợi phía pooler ngắn (tương đương `query_wait_timeout` ≈ 10 s nếu cờ có) để client đang chờ lỗi nhanh và nhận 503 thay vì treo; nếu cờ có giới hạn kết nối thật theo database (tương đương `max_db_connections`) thì đặt ≤ 400. Tổng phải dưới `max_connections=500` trừ các kết nối nối thẳng (sale lock 4 × 6 pod catalog = 24, migrate, công cụ) và chỗ của superuser (công thức ở [operations.md, Kết nối Postgres](../../docs/system/operations.md#kết-nối-postgres)). Ghi lại giá trị đã đặt, và chỉnh sau k6 staging.
 
 ### 4.2 Role owner và role `svc_*`
 
@@ -180,14 +180,18 @@ export REDIS_HOST=$(gcloud redis instances describe dticket-redis --region="$REG
 export REDIS_PORT=$(gcloud redis instances describe dticket-redis --region="$REGION" --format='value(port)')   # TLS: 6378
 export REDIS_AUTH=$(gcloud redis instances get-auth-string dticket-redis --region="$REGION" --format='value(authString)')
 
-# CA của server (chứng chỉ công khai, không phải bí mật): ConfigMap dticket-redis-ca, khoá ca.pem
-gcloud redis instances describe dticket-redis --region="$REGION" --format='value(serverCaCerts[0].cert)' > redis-ca.pem
+# CA của server: CA riêng của instance (không phải CA công khai, không bí mật). Ghép MỌI chứng chỉ trong
+# serverCaCerts: lúc xoay vòng danh sách có hai CA (cũ và mới), chỉ lấy [0] thì đổi CA xong client từ chối kết nối.
+gcloud redis instances describe dticket-redis --region="$REGION" --format=json | jq -r '.serverCaCerts[].cert' > redis-ca.pem
+grep -c 'BEGIN CERTIFICATE' redis-ca.pem   # 1, hoặc 2 trong lúc xoay vòng
 kubectl -n dticket create configmap dticket-redis-ca --from-file=ca.pem=redis-ca.pem
 ```
 
+Client nối bằng **IP** (`REDIS_HOST`) và kiểm tên server theo đúng host đó, nên chứng chỉ server của Memorystore phải mang IP ấy trong SAN. Kiểm từ một máy trong VPC (VM tạm hoặc `kubectl run` một pod có `openssl`): `openssl s_client -connect "$REDIS_HOST:$REDIS_PORT" -CAfile redis-ca.pem -verify_ip "$REDIS_HOST" </dev/null | grep 'Verify return code'` phải là `0 (ok)`.
+
 `REDIS_URL` trong Secret của identity, commerce, queue-http, queue-controller: `rediss://:$REDIS_AUTH@$REDIS_HOST:$REDIS_PORT/0`. `REDIS_CA_FILE=/etc/dticket/redis-ca/ca.pem` đã có trong `config.yaml` của overlay và được mount bởi `mounts.yaml`. Redis dùng `noeviction`: đặt `maxmemory-policy` tương ứng: `gcloud redis instances update dticket-redis --region="$REGION" --update-redis-config=maxmemory-policy=noeviction`.
 
-CA của Memorystore có hạn (xoay vòng định kỳ): ghi lịch cập nhật ConfigMap `dticket-redis-ca` và rollout lại bốn service.
+CA của Memorystore có hạn (xoay vòng định kỳ): khi bắt đầu xoay vòng, tạo lại `redis-ca.pem` bằng lệnh trên (lúc đó có hai CA), cập nhật ConfigMap `dticket-redis-ca` và rollout lại bốn service **trước** khi instance đổi sang CA mới.
 
 ## 6. Managed Service for Apache Kafka (3 zone)
 
@@ -433,7 +437,7 @@ Ngoài [operations.md, điều kiện go-live](../../docs/system/operations.md#�
 - [ ] `LB_STATIC_IP` đã thay bằng IP tĩnh thật (mục 9); `kubectl -n dticket get pods -l app.kubernetes.io/name=web` không crash-loop.
 - [ ] Cloud SQL: `pool_mode=transaction`, `max_prepared_statements` > 0; role migrate có quyền `ALTER ROLE … SET` (mục 4.2); `SELECT rolconfig FROM pg_roles` đúng sáu schema.
 - [ ] `CATALOG_SALE_LOCK_DATABASE_URL` trỏ thẳng `PG_IP:5432` (không phải `:6432`).
-- [ ] Redis `rediss://` + CA: log của identity, commerce, queue không có lỗi TLS; Kafka SASL: Job `kafkatopics` hoàn tất, mọi dịch vụ không có lỗi `SASL`.
+- [ ] Redis `rediss://` + CA: `redis-ca.pem` chứa mọi CA của `serverCaCerts`; `openssl s_client … -verify_ip "$REDIS_HOST"` trả `0 (ok)` (chứng chỉ Memorystore khớp đúng IP app nối tới, mục 5); log của identity, commerce, queue không có lỗi TLS; Kafka SASL: Job `kafkatopics` hoàn tất, mọi dịch vụ không có lỗi `SASL`.
 - [ ] Hoàn tiền gọi lại sau khi pod chết kiểm đúng một lần trên sandbox (mục 11.8).
 - [ ] Bài kiểm GCS (mục 7) và CORS bucket upload.
 - [ ] Failover Cloud SQL và Memorystore đã thử (mục 12) và số liệu ghi lại.
@@ -444,6 +448,6 @@ Ngoài [operations.md, điều kiện go-live](../../docs/system/operations.md#�
 ## 14. Vận hành sau đó: điều cần biết
 
 - **Scale-down và job đang chạy.** HPA thu nhỏ gửi SIGTERM (grace 30 s). Job đang chạy hoàn tất, hoặc handler bị ngắt thì claim **không được nhả** và job chạy lại khi lease hết (hold.expire 30 s, `tickets.issue` / `payment.query` / `payment.refund` / `email.send` 1 phút, `media.process` 2 phút). Riêng `orders.cancel_show` xử lý ngắt: tự đặt lại sau 1 giây, nên scale-down êm **không** làm trễ hoàn tiền huỷ suất. **Chết cứng** (SIGKILL, OOM, node thu hồi, quá grace) thì job chờ hết lease: với `orders.cancel_show` là **tới 5 phút trễ hoàn tiền** (`backend/internal/orders/expire.go:52`; e2e scale đã thấy và nó phục hồi đúng). Chi tiết: [operations.md](../../docs/system/operations.md#scale-trên-compose-và-graceful-shutdown). Lúc sale đang đóng / suất vừa huỷ, tránh ép node (drain, cập nhật Autopilot) hơn mức cần.
-- **Kết nối.** Công thức pool và giới hạn ở [operations.md](../../docs/system/operations.md#kết-nối-postgres): `Σ pool mỗi pod × HPA tối đa ≤ giới hạn client của pooler`; 50 kết nối thật mỗi role. Nâng HPA tối đa thì tính lại.
+- **Kết nối.** Công thức pool và giới hạn ở [operations.md](../../docs/system/operations.md#kết-nối-postgres): `Σ pool mỗi pod × HPA tối đa ≤ giới hạn client của pooler`; 50 kết nối thật mỗi role. Nâng HPA tối đa thì tính lại giới hạn client; **số kết nối thật (tức số câu lệnh chạy cùng lúc) do pool mỗi role của pooler quyết định, không do số pod**: thêm pod commerce chỉ thêm client xếp hàng ở pooler.
 - **Khoá và chứng chỉ có hạn:** khoá service account Kafka, CA Memorystore, cert gRPC (365 ngày), cert Google-managed: đặt lịch.
 - Số replica commerce do heartbeat đếm; `API_TASK_COUNT` giữ bằng số tối thiểu của HPA (2).

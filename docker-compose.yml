@@ -21,6 +21,9 @@ x-kafka-client-env: &kafka-client-env
 services:
   postgres:
     image: postgres:16-alpine
+    # 200 = PgBouncer's max_db_connections (100, infra/pgbouncer/pgbouncer.ini) + the direct connections (catalog
+    # sale locks 4 per catalog process, migrate, tools, `pnpm dev` beside the full stack) + 3 superuser slots
+    command: ["postgres", "-c", "max_connections=200"]
     environment:
       POSTGRES_USER: dticket
       POSTGRES_PASSWORD: dticket
@@ -35,6 +38,9 @@ services:
     build: { context: infra/pgbouncer }
     image: dticket-pgbouncer:local
     ports: ["127.0.0.1:6432:6432"]
+    environment: # the auth file is written from these at start (infra/pgbouncer/entrypoint.sh)
+      SVC_DB_PASSWORD: ${SVC_DB_PASSWORD:-dticket-svc-dev}
+      OWNER_DB_PASSWORD: dticket # = POSTGRES_PASSWORD
     depends_on:
       postgres: { condition: service_healthy }
     healthcheck:
@@ -395,6 +401,7 @@ services:
     depends_on:
       migrate: { condition: service_completed_successfully }
       pgbouncer: { condition: service_healthy }
+      devtls: { condition: service_completed_successfully } # ./.dev/tls (Kafka / Redis CA) written before start
       s3-init: { condition: service_completed_successfully }
   identity: # plan services-split Task 8: login, sessions, the JWKS, /v1/me*, /dev/* (gateway); its gRPC :9021; relays identity.outbox
     profiles: ["full"]
@@ -449,6 +456,7 @@ services:
       keys: { condition: service_completed_successfully }
       migrate: { condition: service_completed_successfully }
       pgbouncer: { condition: service_healthy }
+      devtls: { condition: service_completed_successfully } # ./.dev/tls (Kafka / Redis CA) written before start
   notification: # plan services-split Task 6: tickets.issued (Kafka) → the ticket e-mail; /v1/admin/emails* (gateway :8081)
     profiles: ["full"]
     build: { context: ., dockerfile: backend/Dockerfile, args: { BIN: notification } }
@@ -478,6 +486,7 @@ services:
     depends_on:
       migrate: { condition: service_completed_successfully }
       pgbouncer: { condition: service_healthy }
+      devtls: { condition: service_completed_successfully } # ./.dev/tls (Kafka / Redis CA) written before start
   web: # the edge: nginx with both Vite apps baked in (apps/web/Dockerfile) and infra/compose/nginx.conf
     profiles: ["full"]
     build: { context: ., dockerfile: apps/web/Dockerfile }

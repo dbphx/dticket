@@ -48,7 +48,9 @@ the pods' `catalog` sale-lock connection goes straight to Postgres, a newly scal
 "remaining connection slots are reserved"), commerce got `context deadline exceeded` on PgBouncer (default_pool_size 20 is
 shared with compose) and `POST /v1/me/orders` answered 500 in bursts. The data stayed correct (0 violations, every paid
 order has its tickets), but buyers were lost, so the sold count did not reach capacity. The recorded pass is therefore capped
-at 2000 VU; the limits were not raised. On staging (real pooler sizes) rerun with `VU3=3000`. Evidence of the 3000 VU run (`results/` is git-ignored, so the excerpts are kept here):
+at 2000 VU. Fixed since (GO-API-122): PgBouncer's real connections are capped per role (sum 95, `max_db_connections` 100)
+under the compose Postgres `max_connections=200`, a client queued over 10 s fails fast (`query_wait_timeout`), and overload
+or failover errors answer 503 + `Retry-After` instead of 500 (docs/system/operations.md, "Kết nối Postgres"). On staging (real pooler sizes) rerun with `VU3=3000`. Evidence of the 3000 VU run (`results/` is git-ignored, so the excerpts are kept here):
 
 ```
 pg_stat_activity during the burst (max_connections 100, superuser_reserved 3), connections per role:
