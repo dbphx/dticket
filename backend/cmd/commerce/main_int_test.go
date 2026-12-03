@@ -81,7 +81,7 @@ func TestRunGuardRedisDown(t *testing.T) {
 	pool, err := platform.NewPGPool(ctx, purl, 2, 3*time.Second)
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
-	rdb, err := platform.NewRedis(rurl)
+	rdb, err := platform.NewRedis(rurl, platform.RedisTuning{})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = rdb.Close() })
 	k := core.NewKeys("main")

@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# One small image per Go binary: docker build -f backend/Dockerfile --build-arg BIN=queue|commerce|catalog|identity|ticketing|notification|migrate|keys|kafkatopics . (api = the deprecated alias of commerce)
+# One small image per Go binary: docker build -f backend/Dockerfile --build-arg BIN=queue|commerce|catalog|identity|ticketing|notification|migrate|keys|kafkatopics|devtls . (api = the deprecated alias of commerce)
 # (context: the repo root, for go.work). Lua scripts and SQL migrations are //go:embed-ed in the binary.
 FROM golang:1.26 AS build
 WORKDIR /src

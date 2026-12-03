@@ -211,7 +211,7 @@ const QueueRedisReadTimeout = 3 * time.Second
 // Lua call whose reply timed out, Redis may already have run it, and join/leave/redeem/settle/advance are
 // not idempotent. Dial retries stay at the default (a refused dial never reached Redis).
 func newQueueRedis(cfg config.Config) (*redis.Client, error) {
-	return platform.NewRedisNoRetry(cfg.RedisURL, platform.RedisTuning{ReadTimeout: QueueRedisReadTimeout})
+	return platform.NewRedisNoRetry(cfg.RedisURL, platform.RedisTuning{ReadTimeout: QueueRedisReadTimeout, CAFile: cfg.RedisCAFile})
 }
 
 func connect(ctx context.Context, cfg config.Config, o runOptions) (*redis.Client, *pgxpool.Pool, error) {

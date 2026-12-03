@@ -101,7 +101,7 @@ func startKafkaInfra(t *testing.T) *kenv {
 	curl, err := platform.WithSearchPath(base, "commerce")
 	require.NoError(t, err)
 	e := &kenv{pool: newPool(testkit.WaitingRoomURL(t, base)), cpool: newPool(curl), brokers: brokers}
-	e.rdb, err = platform.NewRedis(rurl)
+	e.rdb, err = platform.NewRedis(rurl, platform.RedisTuning{})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = e.rdb.Close() })
 	e.repo = pg.NewRepo(e.pool)

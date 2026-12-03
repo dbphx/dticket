@@ -87,7 +87,10 @@ export async function waitHealthy(c: ContainerInfo, timeoutMs = 90_000): Promise
 }
 
 export async function redisCli(args: string[], opts: { input?: string; timeoutMs?: number; allowFail?: boolean } = {}): Promise<string> {
-  return (await compose(['exec', '-T', 'redis', 'redis-cli', ...args], { timeoutMs: 30_000, ...opts })).stdout;
+  // Redis is TLS-only with a password (the dev CA is mounted at /tls in the redis container)
+  const pw = process.env.REDIS_PASSWORD ?? 'dticket-redis-dev';
+  const tls = ['--tls', '--cacert', '/tls/ca.pem', '-a', pw, '--no-auth-warning'];
+  return (await compose(['exec', '-T', 'redis', 'redis-cli', ...tls, ...args], { timeoutMs: 30_000, ...opts })).stdout;
 }
 
 /** psql -At: rows of '|'-separated columns. */

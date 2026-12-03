@@ -120,7 +120,7 @@ type env struct {
 
 func startEnv(t *testing.T) *env {
 	t.Helper()
-	rdb, err := platform.NewRedis(testkit.StartRedis(t))
+	rdb, err := platform.NewRedis(testkit.StartRedis(t), platform.RedisTuning{})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = rdb.Close() })
 	// the queue's search_path (its tables first); the outbox rollback's cursor table from its ops script

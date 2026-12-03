@@ -50,7 +50,7 @@ func startStateEnv(t *testing.T) *stateEnv {
 	if rurl == "" || purl == "" {
 		t.FailNow()
 	}
-	rdb, err := platform.NewRedis(rurl)
+	rdb, err := platform.NewRedis(rurl, platform.RedisTuning{})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = rdb.Close() })
 	iurl, err := platform.WithSearchPath(purl, identity.Schema) // identity's pool: its own schema (00022)

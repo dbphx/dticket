@@ -34,12 +34,45 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
+  # One-shot: writes the dev CA and the server certificate into ./.dev/tls (git-ignored; existing files are kept).
+  # Runs as root so it can write the bind mount on any host; the files are 0644 (dev only).
+  devtls:
+    build: { context: ., dockerfile: backend/Dockerfile, args: { BIN: devtls } }
+    image: dticket-devtls:local
+    user: "0:0"
+    command: ["-out", "/out"]
+    environment:
+      APP_ENV: development
+    volumes: ["./.dev/tls:/out"]
+  # TLS only (like Memorystore with in-transit encryption) and a password; the plaintext port is off.
   redis:
     image: redis:7-alpine
-    command: ["redis-server", "--maxmemory-policy", "noeviction"]
+    command:
+      - redis-server
+      - --maxmemory-policy
+      - noeviction
+      - --port
+      - "0"
+      - --tls-port
+      - "6379"
+      - --tls-cert-file
+      - /tls/server.pem
+      - --tls-key-file
+      - /tls/server-key.pem
+      - --tls-ca-cert-file
+      - /tls/ca.pem
+      - --tls-auth-clients
+      - "no"
+      - --requirepass
+      - ${REDIS_PASSWORD:-dticket-redis-dev}
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-dticket-redis-dev} # read by the healthcheck
     ports: ["6379:6379"]
+    volumes: ["./.dev/tls:/tls:ro"]
+    depends_on:
+      devtls: { condition: service_completed_successfully }
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli --tls --cacert /tls/ca.pem -a \"$${REDIS_PASSWORD:-dticket-redis-dev}\" --no-auth-warning ping | grep -q PONG"]
       interval: 2s
       timeout: 3s
       retries: 30
@@ -193,7 +226,8 @@ services:
       # its own role (LOGIN from the migrate seed) and schema (plan services-split Task 14): unqualified SQL lands in
       # the waiting room's tables only
       WAITINGROOM_DATABASE_URL: ${WAITINGROOM_DATABASE_URL:-postgres://svc_waitingroom:${SVC_DB_PASSWORD:-dticket-svc-dev}@pgbouncer:6432/dticket?search_path=waitingroom&target_session_attrs=read-write}
-      REDIS_URL: redis://redis:6379
+      REDIS_URL: rediss://:${REDIS_PASSWORD:-dticket-redis-dev}@redis:6379/0
+      REDIS_CA_FILE: /tls/ca.pem
       QUEUE_HTTP_PORT: "3000"
       INTERNAL_TOKEN: dev-internal-token-change-me
       TRUST_PROXY_HOPS: "1" # behind the web nginx
@@ -219,7 +253,7 @@ services:
       WR_ORDER_EVENTS: ${WR_ORDER_EVENTS:-kafka}
       WR_ORDER_EVENTS_LOOKBACK: ${WR_ORDER_EVENTS_LOOKBACK:-30m}
       WR_AVAILABILITY_SOURCE: ${WR_AVAILABILITY_SOURCE:-projection}
-    volumes: ["keys:/keys:ro"]
+    volumes: ["keys:/keys:ro", "./.dev/tls:/tls:ro"]
     healthcheck:
       test: ["CMD", "/app", "-healthcheck"]
       interval: 2s
@@ -241,6 +275,7 @@ services:
       WR_ROLE: controller
     volumes:
       - "keys:/keys:ro"
+      - ./.dev/tls:/tls:ro
       - ./tools/dev/events.json:/etc/dticket/events.json:ro
     depends_on: *after-setup
   commerce: # plan services-split Task 12 (the former api): orders, payments, inventory, the guard, risk; gRPC :9023
@@ -265,7 +300,8 @@ services:
       # The rollbacks that run another service in commerce (IDENTITY_MODE / TICKETING_MODE / NOTIFICATION_MODE=
       # inprocess) need the owner here: COMMERCE_DATABASE_URL=postgres://dticket:dticket@postgres:5432/dticket?search_path=commerce
       COMMERCE_DATABASE_URL: ${COMMERCE_DATABASE_URL:-postgres://svc_commerce:${SVC_DB_PASSWORD:-dticket-svc-dev}@pgbouncer:6432/dticket?search_path=commerce&target_session_attrs=read-write}
-      REDIS_URL: redis://redis:6379
+      REDIS_URL: rediss://:${REDIS_PASSWORD:-dticket-redis-dev}@redis:6379/0
+      REDIS_CA_FILE: /tls/ca.pem
       # the outbox relay publishes here. No depends_on on kafka / kafka-init on purpose: the api must start and
       # serve with Kafka down (rows stay pending in the outbox and drain later), and a depends_on
       # (service_healthy / service_completed_successfully) would keep it from starting. The topics come from
@@ -297,7 +333,7 @@ services:
       SMTP_USER: ${SMTP_USER:-}
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
       SMTP_FROM: ${SMTP_FROM:-DTicket <no-reply@dticket.local>}
-    volumes: ["keys:/keys:ro"]
+    volumes: ["keys:/keys:ro", "./.dev/tls:/tls:ro"]
     healthcheck:
       test: ["CMD", "/app", "-healthcheck"]
       interval: 2s
@@ -351,14 +387,15 @@ services:
       APP_ENV: development
       # its own role (LOGIN from the migrate seed) and schema: unqualified SQL lands in identity's tables only
       IDENTITY_DATABASE_URL: postgres://svc_identity:${SVC_DB_PASSWORD:-dticket-svc-dev}@pgbouncer:6432/dticket?search_path=identity&target_session_attrs=read-write
-      REDIS_URL: redis://redis:6379
+      REDIS_URL: rediss://:${REDIS_PASSWORD:-dticket-redis-dev}@redis:6379/0
+      REDIS_CA_FILE: /tls/ca.pem
       KAFKA_BROKERS: kafka:9092 # no depends_on on kafka, as for commerce: the relay waits, identity serves without it
       IDENTITY_HTTP_ADDR: ":4021" # the routes, reached through the gateway (:80, :4020 facade); not published
       IDENTITY_GRPC_ADDR: ":9021" # ProfileService, CustomerAdminService: internal network only, never published
       IDENTITY_INTERNAL_ADDR: ":9121" # health, metrics
       OTP_MODE: log
       TRUST_PROXY_HOPS: "1" # behind the web nginx
-    volumes: ["keys:/keys:ro"]
+    volumes: ["keys:/keys:ro", "./.dev/tls:/tls:ro"]
     healthcheck:
       test: ["CMD", "/app", "-healthcheck"]
       interval: 2s

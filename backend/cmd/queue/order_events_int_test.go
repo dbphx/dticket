@@ -71,7 +71,7 @@ func TestControllerOrderEventsModes(t *testing.T) {
 			pool, err := platform.NewPGPool(context.Background(), base, 4, 5*time.Second)
 			require.NoError(t, err)
 			t.Cleanup(pool.Close)
-			rdb, err := platform.NewRedis(rurl)
+			rdb, err := platform.NewRedis(rurl, platform.RedisTuning{})
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = rdb.Close() })
 

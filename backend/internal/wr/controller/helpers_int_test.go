@@ -104,7 +104,7 @@ func startEnvQid(t *testing.T, qid string) *env {
 	// the queue's search_path (its tables first); the outbox rollback's cursor table from its ops script
 	testkit.ApplyOps(t, purl, "grant-commerce-outbox-to-wr.sql")
 	purl = testkit.WaitingRoomURL(t, purl)
-	rdb, err := platform.NewRedis(rurl)
+	rdb, err := platform.NewRedis(rurl, platform.RedisTuning{})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = rdb.Close() })
 	pool, err := platform.NewPGPool(bg, purl, 10, 3*time.Second)

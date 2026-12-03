@@ -94,7 +94,7 @@ func TestShutdownFlushesWriter(t *testing.T) {
 	pool, err := platform.NewPGPool(ctx, pgURL, 2, 3*time.Second)
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
-	rdb, err := platform.NewRedis(redisURL)
+	rdb, err := platform.NewRedis(redisURL, platform.RedisTuning{})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = rdb.Close() })
 	sid := uuid.NewString()

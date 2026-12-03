@@ -40,6 +40,7 @@ type Config struct {
 	// DatabaseURL is WAITINGROOM_DATABASE_URL (else DATABASE_URL) with search_path=waitingroom.
 	DatabaseURL string
 	RedisURL    string
+	RedisCAFile string // REDIS_CA_FILE: CA of a rediss:// server (empty = system roots)
 	NodeEnv     string
 	// InternalToken guards POST /internal/redis-events; empty = the route always answers 401.
 	InternalToken string
@@ -163,6 +164,7 @@ func Load(rawEnv map[string]string) (Config, error) {
 		problems = append(problems, "REDIS_URL must be a URL")
 	}
 	c.RedisURL = env["REDIS_URL"]
+	c.RedisCAFile = env["REDIS_CA_FILE"]
 
 	c.Port = 3000
 	portRaw, hasPort := env["PORT"]

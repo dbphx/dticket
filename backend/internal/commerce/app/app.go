@@ -232,14 +232,14 @@ func Run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 		return fmt.Errorf("postgres (workers): %w", err)
 	}
 	defer wpool.Close()
-	rdb, err := platform.NewRedis(cfg.RedisURL)
+	rdb, err := platform.NewRedis(cfg.RedisURL, platform.RedisTuning{CAFile: cfg.RedisCAFile})
 	if err != nil {
 		return fmt.Errorf("redis: %w", err)
 	}
 	defer rdb.Close()
 
 	// the guard gets its own Redis client, tuned for its down / slow split (B1, guard.TuneRedisOptions)
-	grdb, err := newGuardRedis(cfg.RedisURL)
+	grdb, err := newGuardRedis(cfg.RedisURL, cfg.RedisCAFile)
 	if err != nil {
 		return fmt.Errorf("guard redis: %w", err)
 	}
@@ -267,7 +267,7 @@ func Run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	}
 	// the identity Redis client (rate limits, risk; identity itself in the inprocess rollback): short
 	// timeouts, no command retry (I4, M1)
-	irdb, err := newIdentityRedis(cfg.RedisURL)
+	irdb, err := newIdentityRedis(cfg.RedisURL, cfg.RedisCAFile)
 	if err != nil {
 		return fmt.Errorf("identity redis: %w", err)
 	}
@@ -727,9 +727,9 @@ const (
 // idempotent (failScript INCR, hitScript's limit check would see its own first run), and go-redis would
 // re-run one whose reply timed out (M1). Short timeouts and one dial attempt make an outage a fast 503
 // instead of ~20 s of retries (I4).
-func newIdentityRedis(url string) (*redis.Client, error) {
+func newIdentityRedis(url, caFile string) (*redis.Client, error) {
 	return platform.NewRedisNoRetry(url, platform.RedisTuning{
-		ReadTimeout: identityRedisReadTimeout, DialTimeout: identityRedisDialTimeout, DialerRetries: 1,
+		ReadTimeout: identityRedisReadTimeout, DialTimeout: identityRedisDialTimeout, DialerRetries: 1, CAFile: caFile,
 	})
 }
 
@@ -737,10 +737,10 @@ func newIdentityRedis(url string) (*redis.Client, error) {
 // retry, one dial attempt, DialTimeout 80 % of the guard's Redis timeout). go-redis defaults would retry a
 // refused connection for ~400 ms, past the 250 ms timeout: Redis down would be classed "slow" and answer
 // 503 instead of taking the in-process / PG fallbacks.
-func newGuardRedis(url string) (*redis.Client, error) {
-	opt, err := redis.ParseURL(url)
+func newGuardRedis(url, caFile string) (*redis.Client, error) {
+	opt, err := platform.ParseRedisURL(url, caFile)
 	if err != nil {
-		return nil, fmt.Errorf("parse redis url: %w", err)
+		return nil, err
 	}
 	guard.TuneRedisOptions(opt, guard.DefaultTuning().RedisTimeout)
 	return redis.NewClient(opt), nil

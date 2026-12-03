@@ -13,7 +13,7 @@ import (
 )
 
 func TestRedisHealthMetricsRoundTrip(t *testing.T) {
-	rdb, err := platform.NewRedis(testkit.StartRedis(t))
+	rdb, err := platform.NewRedis(testkit.StartRedis(t), platform.RedisTuning{})
 	require.NoError(t, err)
 	defer rdb.Close()
 	m := NewRedisHealthMetrics(rdb, "main")

@@ -10,7 +10,7 @@ import (
 // I4 / M1: identity's own Redis client: short timeouts, no command retry (its scripts are not idempotent:
 // failScript INCR, hitScript), one dial attempt, so a Redis outage surfaces fast as a 503.
 func TestIdentityRedisClient(t *testing.T) {
-	rdb, err := newIdentityRedis("redis://127.0.0.1:6379/0")
+	rdb, err := newIdentityRedis("redis://127.0.0.1:6379/0", "")
 	require.NoError(t, err)
 	defer rdb.Close()
 	o := rdb.Options()

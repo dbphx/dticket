@@ -188,7 +188,7 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 		return fmt.Errorf("postgres: %w", err)
 	}
 	defer pool.Close()
-	rdb, err := NewIdentityRedis(cfg.RedisURL)
+	rdb, err := NewIdentityRedis(cfg.RedisURL, cfg.RedisCAFile)
 	if err != nil {
 		return fmt.Errorf("redis: %w", err)
 	}
@@ -314,8 +314,8 @@ func NewSigner(cfg api.Config, log *slog.Logger) (*identity.Signer, error) {
 
 // NewIdentityRedis is identity's Redis client: no command retry (its scripts are not idempotent), short
 // timeouts and one dial attempt (an outage is a fast 503), as cmd/api's identity client.
-func NewIdentityRedis(url string) (*redis.Client, error) {
-	return platform.NewRedisNoRetry(url, platform.RedisTuning{ReadTimeout: 500 * time.Millisecond, DialTimeout: 250 * time.Millisecond, DialerRetries: 1})
+func NewIdentityRedis(url, caFile string) (*redis.Client, error) {
+	return platform.NewRedisNoRetry(url, platform.RedisTuning{ReadTimeout: 500 * time.Millisecond, DialTimeout: 250 * time.Millisecond, DialerRetries: 1, CAFile: caFile})
 }
 
 func runBackfill(ctx context.Context, env map[string]string, batch int, log *slog.Logger) (int, error) {

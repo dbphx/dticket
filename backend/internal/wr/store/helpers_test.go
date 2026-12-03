@@ -50,7 +50,7 @@ type env struct {
 // startEnv starts one Redis container shared by the subtests of a group.
 func startEnv(t *testing.T) *env {
 	t.Helper()
-	rdb, err := platform.NewRedis(testkit.StartRedis(t))
+	rdb, err := platform.NewRedis(testkit.StartRedis(t), platform.RedisTuning{})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = rdb.Close() })
 	return &env{rdb: rdb, s: store.New(rdb, "main"), k: core.NewKeys("main")}

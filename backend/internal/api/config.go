@@ -29,6 +29,7 @@ type Config struct {
 	InternalAddr string
 	DatabaseURL  string // DATABASE_URL
 	RedisURL     string // REDIS_URL
+	RedisCAFile  string // REDIS_CA_FILE: CA of a rediss:// server (the dev CA; empty = system roots)
 	// KafkaBrokers is KAFKA_BROKERS (comma list of host:port, default 127.0.0.1:19092, the compose EXTERNAL
 	// listener). The outbox relay publishes there (never on a request path); the api starts and serves
 	// without a reachable Kafka, and the outbox rows wait.
@@ -243,6 +244,7 @@ func LoadConfig(env map[string]string) (Config, error) {
 	if c.RedisURL == "" {
 		c.RedisURL = "redis://localhost:6379"
 	}
+	c.RedisCAFile = get("REDIS_CA_FILE")
 	if c.KafkaBrokers, err = kafkax.ParseBrokers(get("KAFKA_BROKERS")); err != nil {
 		return Config{}, fmt.Errorf("KAFKA_BROKERS: %w", err)
 	}
@@ -680,6 +682,7 @@ func LoadIdentityConfig(env map[string]string) (Config, error) {
 	if c.RedisURL = get("REDIS_URL"); c.RedisURL == "" {
 		c.RedisURL = "redis://localhost:6379"
 	}
+	c.RedisCAFile = get("REDIS_CA_FILE")
 	var err error
 	if c.KafkaBrokers, err = kafkax.ParseBrokers(get("KAFKA_BROKERS")); err != nil {
 		return Config{}, fmt.Errorf("KAFKA_BROKERS: %w", err)

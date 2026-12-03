@@ -29,7 +29,7 @@ import (
 
 func TestSupervisorStartsAndStopsQueues(t *testing.T) {
 	ctx := context.Background()
-	rdb, err := platform.NewRedis(testkit.StartRedis(t))
+	rdb, err := platform.NewRedis(testkit.StartRedis(t), platform.RedisTuning{})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = rdb.Close() })
 	pool, err := platform.NewPGPool(ctx, testkit.StartPG(t), 10, 3*time.Second)
