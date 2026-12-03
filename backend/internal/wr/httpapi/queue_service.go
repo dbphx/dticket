@@ -647,6 +647,13 @@ func (s *QueueService) commitWithRetry(ctx context.Context, who Caller, jti, tok
 	return recovering()
 }
 
+// checkoutFullRetryMs: the WR_BUSY CHECKOUT_FULL hint: door / effective rate ± 30 %, within 2–10 s.
+func checkoutFullRetryMs(door, effRate float64, rand func() float64) int {
+	base := 1000 * door / math.Max(effRate, 1)
+	ms := int(base * (1 + (rand()*2-1)*0.3))
+	return min(10_000, max(2_000, ms))
+}
+
 func (s *QueueService) redeemError(ctx context.Context, cfg *store.WrCfg, who Caller, out store.RedeemOutcome) error {
 	details := out.Details
 	switch out.Code {
@@ -677,9 +684,10 @@ func (s *QueueService) redeemError(ctx context.Context, cfg *store.WrCfg, who Ca
 				if n, ok := details["maxActive"].(float64); ok {
 					d["maxActive"] = int64(n)
 				}
-				if ms < 2000 { // a buyer must finish or time out first: no point asking every few ms
-					d["retryAfterMs"], ms = 2000, 2000
-				}
+				// a place frees only when a buyer finishes or times out: about door / rate away, between
+				// 2 and 10 s (review round 1, item 6)
+				ms = checkoutFullRetryMs(door, cfg.Rate*cfg.BrakeFactor, rand.Float64)
+				d["retryAfterMs"] = ms
 			}
 		}
 		return wrError(core.ErrBusy, d, withRetryAfter(max(1, int(math.Ceil(float64(ms)/1000)))))

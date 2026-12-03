@@ -21,10 +21,11 @@ type Limit struct {
 type AccountLimits struct{ Me, Redeem, Release Limit }
 
 // DefaultAccountLimits: /me 10 per 20 s (the page polls it rarely: bootstrap, rechecks; ≥ 2 s apart on average,
-// reloads allowed), /redeem 60 per minute (the page retries on the Retry-After hint, ≥ 0.35 s), /release 10 per
+// reloads allowed), /redeem 300 per minute (the page retries on the hint: RATE ≥ 0.35 s, so at most ~172 a
+// minute; CHECKOUT_FULL ≥ 2 s; review round 1 raised it from 60, which real buyers could reach), /release 10 per
 // minute. WR_RL_ME / WR_RL_REDEEM / WR_RL_RELEASE ("N/window", e.g. "10/20s") override them (config).
 func DefaultAccountLimits() AccountLimits {
-	return AccountLimits{Me: Limit{N: 10, Window: 20 * time.Second}, Redeem: Limit{N: 60, Window: time.Minute},
+	return AccountLimits{Me: Limit{N: 10, Window: 20 * time.Second}, Redeem: Limit{N: 300, Window: time.Minute},
 		Release: Limit{N: 10, Window: time.Minute}}
 }
 

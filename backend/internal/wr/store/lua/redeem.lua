@@ -1,9 +1,10 @@
 -- redeem (spec 06 §7.3 steps 1–12). Step order matters.
 -- KEYS: 1 cfg, 2 e:{cid}, 3 rvc:{cid}, 4 serving, 5 activeClock, 6 passed, 7 active, 8 bucket1, 9 door
 -- ARGV: 1 ticketSeq, 2 jti, 3 key prefix, 4 cid, 5 doorLiveMs
--- door (GO-API-124 F2): a ZSET {cid: last valve-1 refusal ms}. A refusal (step 11) adds / re-scores the buyer
--- and answers the live door size (refused within doorLiveMs) for the retry hint; the reservation (step 12)
--- and an expired window (step 8) take the buyer out; members idle for 6 × doorLiveMs are trimmed.
+-- door (GO-API-124 F2): a ZSET {cid: last refusal ms}. A refusal by valve 1 (step 11) or a full checkout
+-- (step 10) adds / re-scores the buyer and answers the live door size (refused within doorLiveMs) for the
+-- retry hint; the reservation (step 12) and an expired window (step 8) take the buyer out; members idle for
+-- 6 × doorLiveMs are trimmed, and the key expires after that long without a refusal.
 -- Reply (last element is always metaJson):
 --   {'ADMITTED_EXISTING', admJwt, meta} | {'RESERVED', jti, exp, meta}
 -- | {'PENDING', jti, reservedAtMs, seq, meta}   (reserved, JWT never committed: HTTP self-heals)
@@ -99,10 +100,20 @@ if e.firstTryAt == '' then
   bump(ARGV[3], 'arrivals', 1)
 end
 
--- 10. checkout full (expired admissions do not count)
+-- at_door: the buyer waits for valve 1 or for a place in the checkout; returns the live door size
+local function at_door()
+  local live = tonumber(ARGV[5] or '10000')
+  redis.call('ZADD', KEYS[9], now, ARGV[4])
+  redis.call('ZREMRANGEBYSCORE', KEYS[9], '-inf', '(' .. int_str(now - 6 * live))
+  redis.call('PEXPIRE', KEYS[9], 6 * live)
+  return redis.call('ZCOUNT', KEYS[9], int_str(now - live), '+inf')
+end
+
+-- 10. checkout full (expired admissions do not count); the buyer waits at the door too (review round 1)
 if redis.call('ZCOUNT', KEYS[7], '(' .. int_str(now), '+inf') >= tonumber(c[6]) then
   bump(ARGV[3], 'redeem429', 1)
-  return err('WR_BUSY', { reason = 'CHECKOUT_FULL', maxActive = tonumber(c[6]) })
+  if not KEYS[9] then return err('WR_BUSY', { reason = 'CHECKOUT_FULL', maxActive = tonumber(c[6]) }) end
+  return err('WR_BUSY', { reason = 'CHECKOUT_FULL', maxActive = tonumber(c[6]), door = at_door() })
 end
 
 -- 11. valve 1: token bucket, refill rate × brakeFactor per second, capacity burst
@@ -116,11 +127,7 @@ if tokens < 1 then
   redis.call('HSET', KEYS[8], 'tokens', tostring(tokens), 'ts', int_str(now))
   bump(ARGV[3], 'redeem429', 1)
   if not KEYS[9] then return err('WR_BUSY', { reason = 'RATE' }) end
-  local live = tonumber(ARGV[5] or '10000')
-  redis.call('ZADD', KEYS[9], now, ARGV[4])
-  redis.call('ZREMRANGEBYSCORE', KEYS[9], '-inf', '(' .. int_str(now - 6 * live))
-  local door = redis.call('ZCOUNT', KEYS[9], int_str(now - live), '+inf')
-  return err('WR_BUSY', { reason = 'RATE', door = door })
+  return err('WR_BUSY', { reason = 'RATE', door = at_door() })
 end
 redis.call('HSET', KEYS[8], 'tokens', tostring(tokens - 1), 'ts', int_str(now))
 if KEYS[9] then redis.call('ZREM', KEYS[9], ARGV[4]) end

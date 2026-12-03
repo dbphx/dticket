@@ -212,7 +212,7 @@ func TestRedeem(t *testing.T) {
 		called(t, "c1", 1, 0, 500_000)
 		full := e.redeem(t, "c1", 1, "j")
 		errOf(core.ErrBusy, full)
-		require.Equal(t, map[string]any{"reason": "CHECKOUT_FULL", "maxActive": float64(0)}, full.Details) // step 10: why the turn waits
+		require.Equal(t, map[string]any{"reason": "CHECKOUT_FULL", "maxActive": float64(0), "door": float64(1)}, full.Details) // step 10: why the turn waits
 		require.EqualValues(t, 500_000, *e.getEntry(t, "c1").FirstTryAt)
 		e.setActiveClock(t, 5_000_000)
 		errOf(core.ErrBusy, e.redeem(t, "c1", 1, "j"))
@@ -361,6 +361,19 @@ func TestRedeem(t *testing.T) {
 		require.ElementsMatch(t, []string{"c2", "c3"}, e.rdb.ZRange(ctx, e.k.Door, 0, -1).Val())
 		c, _ = s.Counters(ctx)
 		require.EqualValues(t, 1, c.Door)
+	})
+
+	// Review round 1, item 6: a buyer refused because the checkout is full waits at the door too, and the door
+	// size comes back so the hint can reflect it
+	e.run(t, "checkout full: the buyer is at the door; the reply names the door; the door key expires", func(t *testing.T) {
+		e.setCfg(t, 1_000_000, func(c *store.WrCfg) { c.MaxActive = 0 })
+		called(t, "c1", 1, 0, 0)
+		r := e.redeem(t, "c1", 1, "j1")
+		errOf(core.ErrBusy, r)
+		require.Equal(t, map[string]any{"reason": "CHECKOUT_FULL", "maxActive": float64(0), "door": float64(1)}, r.Details)
+		require.Equal(t, []string{"c1"}, e.rdb.ZRange(ctx, e.k.Door, 0, -1).Val())
+		ttl := e.rdb.PTTL(ctx, e.k.Door).Val()
+		require.Greater(t, ttl, time.Duration(0), "the door expires once nobody is refused any more")
 	})
 
 	e.run(t, "valve 1 arrivals: the first try of a called number bumps stats arrivals once", func(t *testing.T) {

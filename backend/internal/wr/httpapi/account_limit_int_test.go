@@ -60,6 +60,9 @@ func TestAccountLimits(t *testing.T) {
 func TestAccountLimitsDefaults(t *testing.T) {
 	d := DefaultAccountLimits()
 	require.Equal(t, Limit{N: 10, Window: 20 * time.Second}, d.Me, "≥ 2 s between polls on average, bursts for reloads")
-	require.Equal(t, Limit{N: 60, Window: time.Minute}, d.Redeem)
+	// review round 1, item 6: above the fastest pace the page's own retries can reach (RATE hint ≥ 350 ms:
+	// ≤ 172 a minute; CHECKOUT_FULL ≥ 2 s: ≤ 30)
+	require.Equal(t, Limit{N: 300, Window: time.Minute}, d.Redeem)
+	require.Greater(t, d.Redeem.N, int(time.Minute/(350*time.Millisecond))+1)
 	require.Equal(t, Limit{N: 10, Window: time.Minute}, d.Release)
 }

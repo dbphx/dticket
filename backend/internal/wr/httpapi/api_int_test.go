@@ -493,6 +493,26 @@ func TestAPI(t *testing.T) {
 		require.Equal(t, "CHECKOUT_FULL", r.errDetails(t)["reason"])
 		require.EqualValues(t, 1, r.errDetails(t)["maxActive"])
 		require.GreaterOrEqual(t, r.errDetails(t)["retryAfterMs"].(float64), float64(2000))
+		// review round 1, item 6: the hint grows with the door (others waiting for a place), within 2–10 s:
+		// 600 at the door at 100/s → about 6 s; 5 000 → capped at 10 s
+		e.patchCfg(t, "rate", "100", "brakeFactor", "1")
+		for _, c := range []struct {
+			n        int
+			min, max float64
+		}{{600, 4_000, 8_000}, {5_000, 9_000, 10_000}} {
+			nowMs := float64(time.Now().UnixMilli())
+			for i := range c.n {
+				require.NoError(t, e.rdb.ZAdd(bg, e.k.Door, redis.Z{Score: nowMs, Member: fmt.Sprintf("full-%d", i)}).Err())
+			}
+			r = a.redeem(auth, map[string]any{"ticket": jt})
+			require.Equal(t, "CHECKOUT_FULL", r.errDetails(t)["reason"])
+			ms := r.errDetails(t)["retryAfterMs"].(float64)
+			require.GreaterOrEqual(t, ms, c.min, "door %d", c.n)
+			require.LessOrEqual(t, ms, c.max, "door %d", c.n)
+			ra, _ := strconv.Atoi(r.header.Get("Retry-After"))
+			require.GreaterOrEqual(t, ra, int(c.min/1000))
+			require.NoError(t, e.rdb.Del(bg, e.k.Door).Err())
+		}
 		require.NoError(t, e.rdb.ZRem(bg, e.k.Active, "someone-else").Err())
 
 		e.putEntry(t, cid, store.Entry{Seq: &jseq, Status: core.EntryWaiting, FirstTryAt: i64(700_000)})
