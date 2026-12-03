@@ -300,7 +300,7 @@ services:
     build: { context: ., dockerfile: backend/Dockerfile, args: { BIN: commerce } }
     image: dticket-commerce:local
     command: ["-envfile", "-root", "/keys"]
-    # two replicas (Task 15): the gateway balances over both (the service name resolves to both). What must run once
+    # several replicas when scaled (docker-compose.scale.yml; 1 by default): the gateway balances over all (the service name resolves to all). What must run once
     # is leased in commerce.periodic_lease: the outbox relay (outbox.relay), the periodic jobs (jobs.Runner.Every:
     # sweeper, availability, reconcile, cleanups); queued jobs are claimed FOR UPDATE SKIP LOCKED; the Kafka
     # consumers share their groups. Proved by chaos CH-16 (one replica killed) and CH-20 (relay leader killed).

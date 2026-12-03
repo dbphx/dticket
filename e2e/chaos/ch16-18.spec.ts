@@ -1,7 +1,7 @@
 // Checkout chaos (GO-API-31), part of the opt-in `chaos` project (`pnpm e2e:chaos -g CH-1[678]`, against
 // `pnpm full:up:scale`; e2e/chaos/README.md). Each case has its own ON_SALE event (e2e/checkout-fixtures.ts), the
 // waiting room OFF, and ends with the inventory invariants (01 §8.3: I1–I4, I6) empty.
-//   CH-16 one of the two commerce replicas is SIGKILLed while order POSTs are in flight → every buyer's retry with
+//   CH-16 one of the commerce replicas (2+) is SIGKILLed while order POSTs are in flight → every buyer's retry with
 //         the same Idempotency-Key is answered by the surviving replica while the killed one is still down (the
 //         edge fails over), with the same order as a first 201 (never a second one), one order per buyer; after the
 //         killed replica is back, a replay is still the same order.

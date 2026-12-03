@@ -1,6 +1,6 @@
 // Chaos harness for the waiting room (e2e/chaos/README.md): fault injection through docker compose and
 // redis-cli, a swarm of HTTP bots, one real browser buyer, and the invariant checker run after every case.
-// Runs against `pnpm full:up` (compose project dticket-full, profile full). The admin API, tokens, login
+// Runs against `pnpm full:up:scale` (compose project dticket-full, profile full). The admin API, tokens, login
 // hand-off and edge-state helpers come from apps/waiting-page/e2e/helpers.ts.
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';

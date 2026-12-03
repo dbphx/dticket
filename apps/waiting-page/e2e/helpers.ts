@@ -156,7 +156,10 @@ export async function apiJoin(accessToken: string, q?: string): Promise<{ seq: n
  */
 export function composeArgs(...args: string[]): string[] {
   const project = process.env.E2E_COMPOSE_PROJECT;
-  return ['compose', ...(project ? ['-p', project, '--profile', 'full'] : []), ...args];
+  // E2E_COMPOSE_FILES (comma list, e.g. docker-compose.yml,docker-compose.scale.yml) keeps overrides on every call:
+  // a call without the scale file would reconcile the replicas back to the base file's 1.
+  const files = (process.env.E2E_COMPOSE_FILES ?? '').split(',').map((f) => f.trim()).filter(Boolean).flatMap((f) => ['-f', f]);
+  return ['compose', ...files, ...(project ? ['-p', project, '--profile', 'full'] : []), ...args];
 }
 
 /** The environment for docker commands: DOCKER_HOST as given, else OrbStack's socket when it exists. */

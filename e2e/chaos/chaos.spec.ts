@@ -1,4 +1,4 @@
-// Waiting-room chaos suite (e2e/chaos/README.md lists every case). Runs against `pnpm full:up` with
+// Waiting-room chaos suite (e2e/chaos/README.md lists every case). Runs against `pnpm full:up:scale` with
 // `pnpm e2e:chaos`. Each case: a fresh ACTIVE session (the seed event's own gate, queue QID), N HTTP bots joined ahead of one real browser buyer,
 // one injected fault while the buyer waits, then Chaos.finish(): the buyer must reach checkout with the
 // seq it joined with, probes must get through, and the invariants (PG ↔ Redis ↔ clients, no duplicates,
