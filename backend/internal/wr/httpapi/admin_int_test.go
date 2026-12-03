@@ -23,6 +23,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 
+	"github.com/dticket/backend/internal/wr/admin"
 	"github.com/dticket/backend/internal/wr/core"
 	"github.com/dticket/backend/internal/wr/pg"
 	"github.com/dticket/backend/internal/wr/store"
@@ -572,6 +573,34 @@ func TestAdmin(t *testing.T) {
 		require.Equal(t, 401, a.do("POST", u+gone+"/unblock", map[string]any{"reason": "r"}, nil).code)
 	})
 
+	// N replicas (GO-API-116): an unblock that runs (on another replica) after the block's identity commit and
+	// before the waiting room's own marker write must not end with the marker on an active customer (no TTL:
+	// refused until the next unblock). unblockAfterBlock runs the whole unblock route right after identity's block.
+	run("a block racing an unblock never leaves the marker on an active customer", func(t *testing.T, a *app) {
+		var self *app
+		ran := false
+		self = e.makeApp(t, func(d *Deps) {
+			d.Customers = &unblockAfterBlock{CustomerAdmin: d.Customers, fn: func(cid string) {
+				if ran {
+					return
+				}
+				ran = true
+				r := self.api("POST", "/admin/v1/waiting-room/customers/"+cid+"/unblock", map[string]any{"reason": "appeal accepted"})
+				require.Equal(t, 200, r.code, string(r.body))
+			}}
+		})
+		cid := uuid.NewString()
+		_, err := e.pool.Exec(bg, `INSERT INTO identity.customer (id, email) VALUES ($1, $2)`, cid, cid+"@x.vn")
+		require.NoError(t, err)
+		r := self.api("POST", "/admin/v1/waiting-room/customers/"+cid+"/block", map[string]any{"reason": "fraud"})
+		require.Equal(t, 200, r.code, string(r.body))
+		require.True(t, ran)
+		var got string
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT status FROM identity.customer WHERE id = $1`, cid).Scan(&got))
+		require.Equal(t, "active", got, "the unblock committed last")
+		require.Zero(t, e.rdb.Exists(bg, blocklist.Key(cid)).Val(), "no marker on an active customer")
+	})
+
 	// round 4 / M4: admin writes take application/json only (a cross-site form can send text/plain or a
 	// form encoding, never JSON without a preflight); a bodyless POST still works
 	run("admin writes refuse a non-JSON body with 415", func(t *testing.T, a *app) {
@@ -855,4 +884,19 @@ func TestJoinRefusesBlockMarker(t *testing.T) {
 	me := b.me(qauth)
 	require.Equal(t, 403, me.code, string(me.body))
 	require.Equal(t, "ACCOUNT_BLOCKED", me.errCode(t))
+}
+
+// unblockAfterBlock is CustomerAdmin with fn(cid) run after each successful Block (an unblock from another
+// replica landing in the block's window).
+type unblockAfterBlock struct {
+	admin.CustomerAdmin
+	fn func(cid string)
+}
+
+func (u *unblockAfterBlock) Block(ctx context.Context, cid, reason, staffID string) (string, error) {
+	prev, err := u.CustomerAdmin.Block(ctx, cid, reason, staffID)
+	if err == nil {
+		u.fn(cid)
+	}
+	return prev, err
 }

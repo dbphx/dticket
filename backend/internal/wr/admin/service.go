@@ -636,12 +636,16 @@ var errNoIdentity = &Error{Code: "SERVICE_UNAVAILABLE", Status: 503}
 
 // BlockCustomer locks the account at once instead of waiting for its access token to expire (≤ 15 min,
 // the token says blocked=false until then):
+//  0. the marker id:blocked:{cid} (no TTL) in the waiting room's Redis, which the api (BuyerAuth) and the
+//     queue's join read on every request (blocklist.Checker; the locked set from identity every 2 s holds it
+//     without Redis). It is written BEFORE identity's commit (GO-API-116): an unblock (another replica) that
+//     commits after the block clears it after its own commit, so a marker written after the block's commit
+//     could outlive that unblock and refuse an active customer. A failed step 1 takes it back (best effort);
 //  1. identity (CustomerAdminService.BlockCustomer, the source of truth): customer.status = 'locked' (active
 //     or deletion_pending; deleted → 404), its sessions revoked, the state event commerce projects, identity's
-//     own CUSTOMER_BLOCK audit and the session-independent marker id:blocked:{cid} (no TTL), which the api
-//     (BuyerAuth) and the queue's join read on every request (blocklist.Checker; the locked set from identity
-//     every 2 s holds it without Redis); identity refuses a locked customer at login and refresh;
-//  2. the waiting room's audit CUSTOMER_BLOCK {reason, previousStatus} and the marker again (idempotent);
+//     own CUSTOMER_BLOCK audit and its own marker (identity re-reads the status after it); identity refuses a
+//     locked customer at login and refresh;
+//  2. the waiting room's audit CUSTOMER_BLOCK {reason, previousStatus};
 //  3. in the session Redis is running, the customer revocation (as Revoke), so admissions die too.
 //
 // Every step is idempotent: a failure after 1 answers an error and a retry completes the rest.
@@ -654,8 +658,16 @@ func (s *Service) BlockCustomer(ctx context.Context, cid string, body map[string
 	if s.customers == nil {
 		return BlockResult{}, errNoIdentity
 	}
+	if err := s.store.MarkCustomerBlocked(ctx, cid); err != nil {
+		return BlockResult{}, err
+	}
 	prev, err := s.customers.Block(ctx, cid, reason, staffID)
 	if err != nil {
+		// not blocked (or not known to be): no marker of ours stays behind. A block that did commit behind a
+		// lost answer is still refused by the locked set within 2 s, and the staff member retries.
+		if uerr := s.store.UnmarkCustomerBlocked(context.WithoutCancel(ctx), cid); uerr != nil {
+			s.log.Warn("block failed and its marker was not taken back", "customerId", cid, "err", uerr.Error())
+		}
 		return BlockResult{}, err
 	}
 	pctx, cancel := s.pgCtx(ctx)
@@ -664,9 +676,6 @@ func (s *Service) BlockCustomer(ctx context.Context, cid string, body map[string
 	})
 	cancel()
 	if err != nil {
-		return BlockResult{}, err
-	}
-	if err := s.store.MarkCustomerBlocked(ctx, cid); err != nil {
 		return BlockResult{}, err
 	}
 	out := BlockResult{CustomerID: cid, Locked: true, Status: "locked"}

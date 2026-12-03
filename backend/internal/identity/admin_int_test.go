@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -16,6 +17,7 @@ import (
 	commonv1 "github.com/dticket/backend/gen/dticket/common/v1"
 	identityv1 "github.com/dticket/backend/gen/dticket/identity/v1"
 	"github.com/dticket/backend/internal/blocklist"
+	"github.com/dticket/backend/internal/identity"
 	"github.com/dticket/backend/internal/identity/identitytest"
 	"github.com/dticket/backend/internal/platform/grpcx"
 )
@@ -95,6 +97,55 @@ func TestBlockCustomerSetsMarkerRevokesSessionsEmitsState(t *testing.T) {
 	st2, _, _, _, _ := grpcx.HTTPError(err)
 	require.Equal(t, 404, st2)
 	require.Empty(t, e.states(t, gone))
+}
+
+// N replicas (GO-API-116): a block's marker write runs after its commit, so an unblock committed and finished
+// (marker cleared) on another replica before it must not leave the marker of a customer who is active again
+// (id:blocked:{cid} has no TTL: the customer would be refused until the next unblock). beforeSet runs the whole
+// unblock between the block's commit and its marker write.
+func TestBlockMarkerDoesNotOutliveAConcurrentUnblock(t *testing.T) {
+	e := startStateEnv(t)
+	_, cid := e.login(t, "+84912000131")
+	other := &identity.Admin{Pool: e.pool, Redis: e.rdb}
+	ran := false
+	slow := &identity.Admin{Pool: e.pool, Redis: beforeSet{Cmdable: e.rdb, fn: func() {
+		if ran {
+			return
+		}
+		ran = true
+		st, err := other.Unblock(ctx, cid, "", "appeal accepted", "")
+		require.NoError(t, err)
+		require.Equal(t, "active", st)
+	}}}
+	prev, err := slow.Block(ctx, cid, "fraud", "")
+	require.NoError(t, err)
+	require.Equal(t, "active", prev)
+	require.True(t, ran, "the unblock ran between the block's commit and its marker")
+
+	var st string
+	require.NoError(t, e.pool.QueryRow(ctx, `SELECT status FROM customer WHERE id = $1`, cid).Scan(&st))
+	require.Equal(t, "active", st, "the unblock committed last")
+	n, err := e.rdb.Exists(ctx, blocklist.Key(cid)).Result()
+	require.NoError(t, err)
+	require.Zero(t, n, "no marker on an active customer")
+
+	// a plain block still leaves its marker
+	_, err = other.Block(ctx, cid, "fraud", "")
+	require.NoError(t, err)
+	n, err = e.rdb.Exists(ctx, blocklist.Key(cid)).Result()
+	require.NoError(t, err)
+	require.EqualValues(t, 1, n)
+}
+
+// beforeSet runs fn before every SET (the blocklist marker write).
+type beforeSet struct {
+	redis.Cmdable
+	fn func()
+}
+
+func (b beforeSet) Set(ctx context.Context, key string, value any, exp time.Duration) *redis.StatusCmd {
+	b.fn()
+	return b.Cmdable.Set(ctx, key, value, exp)
 }
 
 // ListLockedCustomers pages through the locked customers by id: every locked one exactly once, in id order,

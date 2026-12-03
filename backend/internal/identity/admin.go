@@ -89,12 +89,32 @@ func (a *Admin) Block(ctx context.Context, customerID, reason, staffID string) (
 		return "", err
 	}
 	if a.Redis != nil {
-		if err := blocklist.Mark(ctx, a.Redis, cid); err != nil {
+		if err := a.markBlocked(ctx, cid); err != nil {
 			a.log().Warn("identity: blocklist marker not written; the locked set applies the block within 2 s", "customerId", cid, "err", err.Error())
 		}
 	}
 	a.log().Warn("customer blocked", "customerId", cid, "staffId", staffID, "previousStatus", prev)
 	return prev, nil
+}
+
+// markBlocked sets the marker after the block's commit, then reads the status again: an unblock that committed
+// and cleared the marker (another replica, or a concurrent request) between the commit and the SET would
+// otherwise leave the marker (no TTL) on an active customer, refused until the next unblock. The unblock
+// clears it after its own commit, so every interleaving ends without the marker when the customer is not
+// locked. The other way round (the unblock's DEL after a later block's SET) leaves a locked customer without
+// the marker; the locked set of every verifier still refuses them within 2 s.
+func (a *Admin) markBlocked(ctx context.Context, cid string) error {
+	if err := blocklist.Mark(ctx, a.Redis, cid); err != nil {
+		return err
+	}
+	var status string
+	if err := a.Pool.QueryRow(ctx, `SELECT status FROM customer WHERE id = $1`, cid).Scan(&status); err != nil {
+		return fmt.Errorf("re-read status: %w", err) // the marker stays: a refusal too many, never a block missed
+	}
+	if status == "locked" {
+		return nil
+	}
+	return blocklist.Unmark(ctx, a.Redis, cid)
 }
 
 // Unblock gives a locked customer back restore ("" = the status before its block: the latest CUSTOMER_BLOCK
