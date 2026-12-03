@@ -23,6 +23,17 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
+  pgbouncer: # no profile: dev (services on the host) and full both go through it; transaction pooling, infra/pgbouncer
+    build: { context: infra/pgbouncer }
+    image: dticket-pgbouncer:local
+    ports: ["127.0.0.1:6432:6432"]
+    depends_on:
+      postgres: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 6432"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
   redis:
     image: redis:7-alpine
     command: ["redis-server", "--maxmemory-policy", "noeviction"]
@@ -181,7 +192,7 @@ services:
       APP_ENV: development # mock adapters below are refused anywhere else
       # its own role (LOGIN from the migrate seed) and schema (plan services-split Task 14): unqualified SQL lands in
       # the waiting room's tables only
-      WAITINGROOM_DATABASE_URL: ${WAITINGROOM_DATABASE_URL:-postgres://svc_waitingroom:${SVC_DB_PASSWORD:-dticket-svc-dev}@postgres:5432/dticket?search_path=waitingroom}
+      WAITINGROOM_DATABASE_URL: ${WAITINGROOM_DATABASE_URL:-postgres://svc_waitingroom:${SVC_DB_PASSWORD:-dticket-svc-dev}@pgbouncer:6432/dticket?search_path=waitingroom&target_session_attrs=read-write}
       REDIS_URL: redis://redis:6379
       QUEUE_HTTP_PORT: "3000"
       INTERNAL_TOKEN: dev-internal-token-change-me
@@ -218,6 +229,7 @@ services:
       keys: { condition: service_completed_successfully }
       migrate: { condition: service_completed_successfully }
       redis: { condition: service_healthy }
+      pgbouncer: { condition: service_healthy }
   queue-controller: # 2 replicas: one wins the leader lock ("became leader"), the other stands by
     profiles: ["full"]
     build: { context: ., dockerfile: backend/Dockerfile, args: { BIN: queue } }
@@ -252,7 +264,7 @@ services:
       # its own role (LOGIN from the migrate seed) and schema: unqualified SQL lands in commerce's tables only.
       # The rollbacks that run another service in commerce (IDENTITY_MODE / TICKETING_MODE / NOTIFICATION_MODE=
       # inprocess) need the owner here: COMMERCE_DATABASE_URL=postgres://dticket:dticket@postgres:5432/dticket?search_path=commerce
-      COMMERCE_DATABASE_URL: ${COMMERCE_DATABASE_URL:-postgres://svc_commerce:${SVC_DB_PASSWORD:-dticket-svc-dev}@postgres:5432/dticket?search_path=commerce}
+      COMMERCE_DATABASE_URL: ${COMMERCE_DATABASE_URL:-postgres://svc_commerce:${SVC_DB_PASSWORD:-dticket-svc-dev}@pgbouncer:6432/dticket?search_path=commerce&target_session_attrs=read-write}
       REDIS_URL: redis://redis:6379
       # the outbox relay publishes here. No depends_on on kafka / kafka-init on purpose: the api must start and
       # serve with Kafka down (rows stay pending in the outbox and drain later), and a depends_on
@@ -300,7 +312,9 @@ services:
       APP_ENV: development
       STAFF_AUTH_MODE: mock # the backoffice's staff auth (X-Dev-Staff); refused outside development / test
       # its own role (LOGIN from the migrate seed) and schema: unqualified SQL lands in catalog's tables only
-      CATALOG_DATABASE_URL: postgres://svc_catalog:${SVC_DB_PASSWORD:-dticket-svc-dev}@postgres:5432/dticket?search_path=catalog
+      # the sale advisory lock is session-scoped: straight to Postgres as svc_catalog, never through the pooler
+      CATALOG_SALE_LOCK_DATABASE_URL: postgres://svc_catalog:${SVC_DB_PASSWORD:-dticket-svc-dev}@postgres:5432/dticket?search_path=catalog
+      CATALOG_DATABASE_URL: postgres://svc_catalog:${SVC_DB_PASSWORD:-dticket-svc-dev}@pgbouncer:6432/dticket?search_path=catalog&target_session_attrs=read-write
       KAFKA_BROKERS: kafka:9092 # no depends_on on kafka, as for commerce: the relay waits, catalog serves without it
       CATALOG_HTTP_ADDR: ":4022" # the routes, reached through the gateway only (not published)
       CATALOG_GRPC_ADDR: ":9022" # grpc.health.v1: internal network only, never published
@@ -325,6 +339,7 @@ services:
       retries: 30
     depends_on:
       migrate: { condition: service_completed_successfully }
+      pgbouncer: { condition: service_healthy }
       s3-init: { condition: service_completed_successfully }
   identity: # plan services-split Task 8: login, sessions, the JWKS, /v1/me*, /dev/* (gateway); its gRPC :9021; relays identity.outbox
     profiles: ["full"]
@@ -335,7 +350,7 @@ services:
     environment:
       APP_ENV: development
       # its own role (LOGIN from the migrate seed) and schema: unqualified SQL lands in identity's tables only
-      IDENTITY_DATABASE_URL: postgres://svc_identity:${SVC_DB_PASSWORD:-dticket-svc-dev}@postgres:5432/dticket?search_path=identity
+      IDENTITY_DATABASE_URL: postgres://svc_identity:${SVC_DB_PASSWORD:-dticket-svc-dev}@pgbouncer:6432/dticket?search_path=identity&target_session_attrs=read-write
       REDIS_URL: redis://redis:6379
       KAFKA_BROKERS: kafka:9092 # no depends_on on kafka, as for commerce: the relay waits, identity serves without it
       IDENTITY_HTTP_ADDR: ":4021" # the routes, reached through the gateway (:80, :4020 facade); not published
@@ -359,7 +374,7 @@ services:
     environment:
       APP_ENV: development
       # its own role (LOGIN from the migrate seed) and schema: unqualified SQL lands in ticketing's tables only
-      TICKETING_DATABASE_URL: postgres://svc_ticketing:${SVC_DB_PASSWORD:-dticket-svc-dev}@postgres:5432/dticket?search_path=ticketing
+      TICKETING_DATABASE_URL: postgres://svc_ticketing:${SVC_DB_PASSWORD:-dticket-svc-dev}@pgbouncer:6432/dticket?search_path=ticketing&target_session_attrs=read-write
       KAFKA_BROKERS: kafka:9092 # no depends_on on kafka, as for the api: it waits for Kafka, healthy without it
       TICKETING_HTTP_ADDR: ":4024" # the routes (/v1/me/tickets*, /v1/checkin/*, check-in admin), reached through the gateway (:80, :4020 facade); not published
       TICKETING_INTERNAL_ADDR: ":9124" # health, metrics
@@ -377,6 +392,7 @@ services:
     depends_on:
       keys: { condition: service_completed_successfully }
       migrate: { condition: service_completed_successfully }
+      pgbouncer: { condition: service_healthy }
   notification: # plan services-split Task 6: tickets.issued (Kafka) → the ticket e-mail; /v1/admin/emails* (gateway :8081)
     profiles: ["full"]
     build: { context: ., dockerfile: backend/Dockerfile, args: { BIN: notification } }
@@ -385,7 +401,7 @@ services:
       APP_ENV: development
       STAFF_AUTH_MODE: mock # the backoffice's staff auth (X-Dev-Staff); refused outside development / test
       # its own role (LOGIN from the migrate seed) and schema: unqualified SQL lands in notification's tables only
-      NOTIFICATION_DATABASE_URL: postgres://svc_notification:${SVC_DB_PASSWORD:-dticket-svc-dev}@postgres:5432/dticket?search_path=notification
+      NOTIFICATION_DATABASE_URL: postgres://svc_notification:${SVC_DB_PASSWORD:-dticket-svc-dev}@pgbouncer:6432/dticket?search_path=notification&target_session_attrs=read-write
       KAFKA_BROKERS: kafka:9092 # no depends_on on kafka, as for the api: it waits for Kafka, healthy without it
       COMMERCE_GRPC_ADDR: commerce:9023 # the resend's order status (no depends_on: commerce down → 503 on resend only)
       NOTIFICATION_HTTP_ADDR: ":4025" # the e-mail routes, reached through the gateway only (not published)
@@ -404,6 +420,7 @@ services:
       retries: 30
     depends_on:
       migrate: { condition: service_completed_successfully }
+      pgbouncer: { condition: service_healthy }
   web: # the edge: nginx with both Vite apps baked in (apps/web/Dockerfile) and infra/compose/nginx.conf
     profiles: ["full"]
     build: { context: ., dockerfile: apps/web/Dockerfile }

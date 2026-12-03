@@ -1,0 +1,7 @@
+"dticket" "dticket"
+"svc_commerce" "dticket-svc-dev"
+"svc_catalog" "dticket-svc-dev"
+"svc_identity" "dticket-svc-dev"
+"svc_ticketing" "dticket-svc-dev"
+"svc_notification" "dticket-svc-dev"
+"svc_waitingroom" "dticket-svc-dev"
