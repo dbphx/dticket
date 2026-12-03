@@ -125,7 +125,7 @@ export async function restoreStack(): Promise<void> {
   await compose(['up', '-d', '--no-build', '--no-deps', '--wait', ...STACK_SERVICES], { timeoutMs: 240_000 }).catch((e) => note('up', e));
   await redisCli(['CONFIG', 'SET', 'maxmemory', '0'], { allowFail: true }).catch((e) => note('maxmemory', e));
   // CH-09b feeds the brake through POST /internal/dev/health; drop that sample so no later case inherits it
-  await redisCli(['DEL', 'wr:main:health'], { allowFail: true }).catch((e) => note('health', e));
+  await redisCli(['DEL', 'wr:main:health', `wr:${QID}:health`], { allowFail: true }).catch((e) => note('health', e));
   const until = Date.now() + 120_000;
   for (;;) {
     const ok = await Promise.all([

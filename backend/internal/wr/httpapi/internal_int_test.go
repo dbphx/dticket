@@ -41,6 +41,24 @@ func TestInternal(t *testing.T) {
 		require.Equal(t, h, fromRedis)
 	})
 
+	// review round 1 (minor): the dev health feeds one queue's brake (`q`, default main), not every queue's
+	t.Run("q names the queue whose health hash is written; others untouched", func(t *testing.T) {
+		e.seed(t, "")
+		a := e.makeApp(t, nil)
+		ev := "01900000-0000-7000-8000-000000000011"
+		r := a.do("POST", "/internal/dev/health?q="+ev, map[string]any{"holdP95Ms": 1, "pgCpu": 2, "api5xxPct": 100}, nil)
+		require.Equal(t, 204, r.code, string(r.body))
+		h, err := adapters.NewRedisHealthMetrics(e.rdb, ev).Read(bg)
+		require.NoError(t, err)
+		require.NotNil(t, h)
+		require.Equal(t, 100.0, h.Api5xxPct)
+		h, err = adapters.NewRedisHealthMetrics(e.rdb, "main").Read(bg)
+		require.NoError(t, err)
+		require.Nil(t, h, "main's hash is not written")
+		r = a.do("POST", "/internal/dev/health?q=bad", map[string]any{"holdP95Ms": 1, "pgCpu": 2, "api5xxPct": 0}, nil)
+		require.Equal(t, 400, r.code)
+	})
+
 	t.Run("rejects a bad body with 400", func(t *testing.T) {
 		e.seed(t, "")
 		a := e.makeApp(t, nil)

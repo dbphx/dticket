@@ -227,7 +227,7 @@ test('CH-09b api stopped, health fed by the test as the metrics pipeline: brake 
       // identity's since GO-API-85 and stayed up while commerce was stopped (the brake never moved)
       const up = await fetch(`${EDGE_URL}/v1/me/orders/00000000-0000-4000-8000-000000000001`, { signal: AbortSignal.timeout(2_000) })
         .then((r) => r.status === 401, () => false);
-      await call(c.log, 'probe', 'dev-health', 'POST', `${QUEUE_URL}/internal/dev/health`, { body: { holdP95Ms: 0, pgCpu: 0, api5xxPct: up ? 0 : 100 } });
+      await call(c.log, 'probe', 'dev-health', 'POST', `${QUEUE_URL}/internal/dev/health?q=${QID}`, { body: { holdP95Ms: 0, pgCpu: 0, api5xxPct: up ? 0 : 100 } });
       await sleep(2_000);
     }
   })();

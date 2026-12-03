@@ -60,20 +60,29 @@ func parseHealth(body any) (core.Health, []string) {
 	return h, issues
 }
 
-// postDevHealth is dev only (not registered when NODE_ENV=production): feeds the brake (§6.4) without
-// CloudWatch.
+// postDevHealth is dev only (not registered when NODE_ENV=production): feeds the brake (§6.4) of the queue named
+// by `q` (default the default queue) without CloudWatch.
 func (s *Server) postDevHealth(w http.ResponseWriter, r *http.Request, body any) {
 	h, issues := parseHealth(body)
 	if len(issues) > 0 {
 		writeError(w, &ApiError{Code: CodeBadRequest, Status: 400, Details: map[string]any{"issues": issues}}, s.log)
 		return
 	}
+	// review round 1: one queue's brake (`q`, default the default queue); each controller role reads its own hash
+	qid, err := parseQ(r)
+	if err != nil {
+		writeError(w, err, s.log)
+		return
+	}
+	if qid == "" {
+		qid = s.d.Qid
+	}
 	h.Ts = nowMs()
-	if dm, ok := s.d.Adapters.Metrics.(*adapters.DevMetrics); ok {
+	if dm, ok := s.d.Adapters.Metrics.(*adapters.DevMetrics); ok && qid == s.d.Qid {
 		dm.Set(h)
 	}
 	// the controller runs in another process and reads this hash (RedisHealthMetrics)
-	if err := adapters.NewRedisHealthMetrics(s.d.Redis, s.d.Qid).Write(detached(r), h); err != nil {
+	if err := adapters.NewRedisHealthMetrics(s.d.Redis, qid).Write(detached(r), h); err != nil {
 		writeError(w, err, s.log)
 		return
 	}

@@ -420,7 +420,8 @@ func runController(ctx context.Context, cfg config.Config, o runOptions) error {
 	metricsFor := func(qid string) adapters.MetricsProvider {
 		apiHealth := apihealth.NewReader(apihealth.ReaderOptions{Redis: rdb, Qid: qid})
 		if dev {
-			return adapters.PreferFresh{Override: adapters.NewRedisHealthMetrics(rdb, cfg.Qid), Base: apiHealth}
+			// the dev route's health of this queue (POST /internal/dev/health?q=…) overrides its api report
+			return adapters.PreferFresh{Override: adapters.NewRedisHealthMetrics(rdb, qid), Base: apiHealth}
 		}
 		return apiHealth
 	}
