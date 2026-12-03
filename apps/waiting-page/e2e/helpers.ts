@@ -166,9 +166,12 @@ export function dockerEnv(): NodeJS.ProcessEnv {
   return existsSync(orb) ? { ...process.env, DOCKER_HOST: `unix://${orb}` } : process.env;
 }
 
-/** Ruling 11: `docker compose exec -T redis redis-cli FLUSHALL`, DOCKER_HOST passed through. */
+/** Ruling 11: `docker compose exec -T redis redis-cli FLUSHALL` over TLS with the password (Redis is TLS-only; the
+ *  dev CA is mounted at /tls in the container), DOCKER_HOST passed through. */
 export function redisFlushAll(): void {
-  const out = execFileSync('docker', composeArgs('exec', '-T', 'redis', 'redis-cli', 'FLUSHALL'), {
+  const pw = process.env.REDIS_PASSWORD ?? 'dticket-redis-dev';
+  const tls = ['--tls', '--cacert', '/tls/ca.pem', '-a', pw, '--no-auth-warning'];
+  const out = execFileSync('docker', composeArgs('exec', '-T', 'redis', 'redis-cli', ...tls, 'FLUSHALL'), {
     cwd: REPO_ROOT, env: dockerEnv(), encoding: 'utf8', timeout: 30_000,
   });
   if (!out.includes('OK')) throw new Error(`FLUSHALL: ${out}`);

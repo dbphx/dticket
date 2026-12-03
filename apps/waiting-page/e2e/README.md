@@ -11,7 +11,7 @@ Runs against the whole local stack; the tests never start it.
    directly, build them yourself. Projects: `waiting` (this dir) and `web` (apps/web/e2e, the buy flow).
    A signed-out waiting page goes to the web `/login?next=`; `loginVia` skips the OTP form with a
    `/dev/token` token handed over as `#token=` (the buy-flow spec drives the real OTP form).
-3. `pnpm e2e` (prefix with `DOCKER_HOST=…` if needed: W16b runs `docker compose exec redis redis-cli FLUSHALL`).
+3. `pnpm e2e` (prefix with `DOCKER_HOST=…` if needed: W16b runs `docker compose exec redis redis-cli --tls --cacert /tls/ca.pem -a $REDIS_PASSWORD FLUSHALL`; Redis is TLS-only, default password `dticket-redis-dev`).
 
 The global setup fails fast with a clear message when the stack is not reachable.
 

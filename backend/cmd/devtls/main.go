@@ -59,23 +59,33 @@ func run(dir string, force bool) error {
 			return nil
 		}
 	}
-	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return err
-	}
 	now := time.Now().Add(-time.Minute)
-	caTpl := &x509.Certificate{
-		SerialNumber: serial(), Subject: pkix.Name{CommonName: "dticket dev CA"},
-		NotBefore: now, NotAfter: now.Add(validity),
-		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+	// An existing CA is reused (only -force or a missing CA creates one): rotating it would break a running
+	// Redis / Kafka whose clients trust the old ca.pem.
+	var caKey *ecdsa.PrivateKey
+	var caCert *x509.Certificate
+	var caDER []byte
+	reuseCA := false
+	if !force {
+		caKey, caCert, caDER = loadCA(dir)
+		reuseCA = caCert != nil
 	}
-	caDER, err := x509.CreateCertificate(rand.Reader, caTpl, caTpl, &caKey.PublicKey, caKey)
-	if err != nil {
-		return err
-	}
-	caCert, err := x509.ParseCertificate(caDER)
-	if err != nil {
-		return err
+	if !reuseCA {
+		var err error
+		if caKey, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader); err != nil {
+			return err
+		}
+		caTpl := &x509.Certificate{
+			SerialNumber: serial(), Subject: pkix.Name{CommonName: "dticket dev CA"},
+			NotBefore: now, NotAfter: now.Add(validity),
+			IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		}
+		if caDER, err = x509.CreateCertificate(rand.Reader, caTpl, caTpl, &caKey.PublicKey, caKey); err != nil {
+			return err
+		}
+		if caCert, err = x509.ParseCertificate(caDER); err != nil {
+			return err
+		}
 	}
 	srvKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -104,9 +114,11 @@ func run(dir string, force bool) error {
 	}
 	// server-bundle.pem: key then the chain, the layout of a Kafka PEM keystore.
 	bundle := append(append(append([]byte{}, srvKeyPEM...), srvPEM...), caPEM...)
-	for name, data := range map[string][]byte{
-		"ca.pem": caPEM, "ca-key.pem": caKeyPEM, "server.pem": srvPEM, "server-key.pem": srvKeyPEM, "server-bundle.pem": bundle,
-	} {
+	out := map[string][]byte{"server.pem": srvPEM, "server-key.pem": srvKeyPEM, "server-bundle.pem": bundle}
+	if !reuseCA {
+		out["ca.pem"], out["ca-key.pem"] = caPEM, caKeyPEM
+	}
+	for name, data := range out {
 		p := filepath.Join(dir, name)
 		if err := os.WriteFile(p, data, 0o644); err != nil {
 			return err
@@ -117,6 +129,30 @@ func run(dir string, force bool) error {
 	}
 	fmt.Println("devtls: wrote", files, "to", dir)
 	return nil
+}
+
+// loadCA reads ca.pem and ca-key.pem from dir; all nil when either is missing or unreadable.
+func loadCA(dir string) (*ecdsa.PrivateKey, *x509.Certificate, []byte) {
+	certPEM, err1 := os.ReadFile(filepath.Join(dir, "ca.pem"))
+	keyBytes, err2 := os.ReadFile(filepath.Join(dir, "ca-key.pem"))
+	if err1 != nil || err2 != nil {
+		return nil, nil, nil
+	}
+	cb, _ := pem.Decode(certPEM)
+	kb, _ := pem.Decode(keyBytes)
+	if cb == nil || kb == nil {
+		return nil, nil, nil
+	}
+	cert, err := x509.ParseCertificate(cb.Bytes)
+	if err != nil {
+		return nil, nil, nil
+	}
+	k, err := x509.ParsePKCS8PrivateKey(kb.Bytes)
+	key, ok := k.(*ecdsa.PrivateKey)
+	if err != nil || !ok {
+		return nil, nil, nil
+	}
+	return key, cert, cb.Bytes
 }
 
 func serial() *big.Int {

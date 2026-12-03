@@ -50,3 +50,29 @@ func TestDevTLS_RefusesProduction(t *testing.T) {
 	t.Setenv("APP_ENV", "production")
 	require.Error(t, run(t.TempDir(), false))
 }
+
+func TestDevTLS_KeepsExistingCA(t *testing.T) {
+	t.Setenv("APP_ENV", "development")
+	dir := t.TempDir()
+	require.NoError(t, run(dir, false))
+	caBefore, err := os.ReadFile(filepath.Join(dir, "ca.pem"))
+	require.NoError(t, err)
+	keyBefore, err := os.ReadFile(filepath.Join(dir, "ca-key.pem"))
+	require.NoError(t, err)
+	srvBefore, err := os.ReadFile(filepath.Join(dir, "server.pem"))
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(filepath.Join(dir, "server.pem")))
+
+	require.NoError(t, run(dir, false))
+	caAfter, _ := os.ReadFile(filepath.Join(dir, "ca.pem"))
+	keyAfter, _ := os.ReadFile(filepath.Join(dir, "ca-key.pem"))
+	require.Equal(t, caBefore, caAfter, "the CA is not rotated")
+	require.Equal(t, keyBefore, keyAfter)
+	srvAfter, err := os.ReadFile(filepath.Join(dir, "server.pem"))
+	require.NoError(t, err)
+	require.NotEqual(t, srvBefore, srvAfter, "server cert re-issued")
+	pool := x509.NewCertPool()
+	pool.AddCert(loadCert(t, filepath.Join(dir, "ca.pem")))
+	_, err = loadCert(t, filepath.Join(dir, "server.pem")).Verify(x509.VerifyOptions{Roots: pool, DNSName: "redis"})
+	require.NoError(t, err)
+}
