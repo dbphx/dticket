@@ -322,8 +322,16 @@ services:
     environment:
       APP_ENV: development
       STAFF_AUTH_MODE: mock # admin event management (X-Dev-Staff); refused outside development / test
-      PAYMENT_METHODS: MOCK # mock gateway (Pay / Fail page); refused outside development / test
-      PAYMENT_PUBLIC_BASE_URL: http://localhost:8080 # the buyer edge
+      PAYMENT_METHODS: ${PAYMENT_METHODS:-MOCK} # mock gateway (Pay / Fail page); refused outside development / test. Sandbox gateways: set in .env
+      PAYMENT_PUBLIC_BASE_URL: ${PAYMENT_PUBLIC_BASE_URL:-http://localhost:8080} # the buyer edge (a public tunnel origin when a real gateway must call the IPN)
+      VNPAY_TMN_CODE: ${VNPAY_TMN_CODE:-}
+      VNPAY_HASH_SECRET: ${VNPAY_HASH_SECRET:-}
+      VNPAY_PAY_URL: ${VNPAY_PAY_URL:-}
+      VNPAY_API_URL: ${VNPAY_API_URL:-}
+      MOMO_PARTNER_CODE: ${MOMO_PARTNER_CODE:-}
+      MOMO_ACCESS_KEY: ${MOMO_ACCESS_KEY:-}
+      MOMO_SECRET_KEY: ${MOMO_SECRET_KEY:-}
+      MOMO_ENDPOINT: ${MOMO_ENDPOINT:-}
       API_PORT: "4023"
       # its own role (LOGIN from the migrate seed) and schema: unqualified SQL lands in commerce's tables only.
       # The rollbacks that run another service in commerce (IDENTITY_MODE / TICKETING_MODE / NOTIFICATION_MODE=
@@ -395,7 +403,7 @@ services:
       S3_SECRET_KEY: dticket-dev-secret
       S3_BUCKET: dticket-media-dev
       S3_UPLOAD_BUCKET: dticket-uploads-dev
-      MEDIA_PUBLIC_BASE_URL: http://localhost:8090
+      MEDIA_PUBLIC_BASE_URL: ${MEDIA_PUBLIC_BASE_URL:-http://localhost:8090} # override in .env when the site is opened through a tunnel
     volumes: ["./.dev/tls:/tls:ro"]
     healthcheck:
       test: ["CMD", "/app", "-healthcheck"]
@@ -493,7 +501,7 @@ services:
       devtls: { condition: service_completed_successfully } # ./.dev/tls (Kafka / Redis CA) written before start
   web: # the edge: nginx with both Vite apps baked in (apps/web/Dockerfile) and infra/compose/nginx.conf
     profiles: ["full"]
-    build: { context: ., dockerfile: apps/web/Dockerfile }
+    build: { context: ., dockerfile: apps/web/Dockerfile, args: { VITE_PAYMENT_METHODS: "${VITE_PAYMENT_METHODS:-MOCK}", VITE_PAYMENT_HOSTS: "${VITE_PAYMENT_HOSTS:-}" } }
     image: dticket-web:local
     ports:
       - "127.0.0.1:8080:80" # buyer edge; loopback only (mock staff auth, dev identity in this stack)

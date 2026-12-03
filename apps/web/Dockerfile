@@ -18,7 +18,11 @@ COPY apps/admin/ apps/admin/
 COPY apps/checkin/ apps/checkin/
 RUN --mount=type=cache,target=/root/.local/share/pnpm/store \
     pnpm install --offline --frozen-lockfile --filter "@dticket/web..." --filter "@dticket/waiting-page..." --filter "@dticket/admin..." --filter "@dticket/checkin..."
-RUN pnpm pages:build
+# Payment methods the checkout offers (comma list, display order): MOCK by default; e.g. MOCK,VNPAY for the sandbox.
+ARG VITE_PAYMENT_METHODS=MOCK
+# Gateway hosts the checkout may redirect to (comma list); empty = the defaults in apps/web/src/config.ts.
+ARG VITE_PAYMENT_HOSTS=
+RUN VITE_PAYMENT_METHODS=$VITE_PAYMENT_METHODS VITE_PAYMENT_HOSTS=$VITE_PAYMENT_HOSTS pnpm pages:build
 
 FROM nginx:1.27-alpine
 COPY infra/compose/nginx.conf /etc/nginx/nginx.conf

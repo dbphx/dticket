@@ -19,7 +19,7 @@
     "typecheck": "turbo run typecheck",
     "db:migrate": "go run ./backend/cmd/migrate",
     "db:seed": "APP_ENV=development SVC_DB_PASSWORD=${SVC_DB_PASSWORD:-dticket-svc-dev} go run ./backend/cmd/migrate -seed -backfill-event-state",
-    "pages:build": "VITE_DEV_TOKEN_FRAGMENT=1 VITE_PAYMENT_METHODS=MOCK VITE_CHECKIN_TEST_HOOK=1 pnpm -F @dticket/waiting-page -F @dticket/web -F @dticket/admin -F @dticket/checkin build",
+    "pages:build": "VITE_DEV_TOKEN_FRAGMENT=1 VITE_PAYMENT_METHODS=${VITE_PAYMENT_METHODS:-MOCK} VITE_CHECKIN_TEST_HOOK=1 pnpm -F @dticket/waiting-page -F @dticket/web -F @dticket/admin -F @dticket/checkin build",
     "go:build": "go build -o backend/bin/ ./backend/cmd/...",
     "keys:dev": "tsx tools/dev/keys-dev.ts",
     "dev:failover": "tsx --env-file-if-exists=.env.example --env-file-if-exists=.env --env-file-if-exists=.env.local tools/dev/failover.ts",
