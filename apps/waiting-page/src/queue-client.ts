@@ -53,6 +53,8 @@ export interface QueueClientOpts {
   random?: () => number;
   /** The signed-in account (access token `sub`); the stored ticket is keyed by it. */
   subject?: () => string | null;
+  /** This browser's device id, sent as X-Device-Hash (the edge limits join / redeem per device). */
+  deviceHash?: () => string;
   /** `serverTime` (ms) of an origin response, with when the request started and the answer arrived. */
   onServerTime?: (serverTimeMs: number, sentAtMs: number, receivedAtMs: number) => void;
 }
@@ -145,6 +147,7 @@ export class QueueClient {
 
   private async call<T>(method: string, path: string, body?: unknown, extra: Record<string, string> = {}): Promise<T> {
     const headers: Record<string, string> = { authorization: `Bearer ${await this.o.accessToken()}`, ...extra };
+    if (this.o.deviceHash) headers['x-device-hash'] = this.o.deviceHash();
     if (body !== undefined) headers['content-type'] = 'application/json';
     const sentAt = Date.now();
     const res = await this.f(`${this.o.base}${path}`, {

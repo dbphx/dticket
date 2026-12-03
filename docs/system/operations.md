@@ -120,6 +120,13 @@ Compose truyền `${SMTP_*:-}` vào notification (và commerce cho rollback); kh
 - `VITE_PAYMENT_METHODS`: ví dụ `VNPAY,MOMO`. `pnpm pages:build` dùng `MOCK`.
 - `VITE_PAYMENT_HOSTS`: danh sách host được phép redirect thanh toán. Mặc định là `sandbox.vnpayment.vn`, `pay.vnpay.vn`, `test-payment.momo.vn`, `payment.momo.vn`.
 
+### Giới hạn ở biên cho phòng chờ (web, GO-API-124)
+Image web sinh giới hạn của `POST /wr/v1/join` và `POST /wr/v1/redeem` từ env lúc khởi động (`infra/compose/nginx-templates/`, giá trị mặc định là `ENV` trong `apps/web/Dockerfile`). Mỗi route có hai giới hạn:
+- **Theo thiết bị** (IP thật + header `X-Device-Hash`; không có header thì theo IP): join `WR_EDGE_JOIN_RATE` 5 r/s, burst `WR_EDGE_JOIN_BURST` 20; redeem `WR_EDGE_REDEEM_RATE` 10 r/s, burst 40. Nhờ vậy nhiều người mua sau cùng một IP NAT của nhà mạng không dùng chung một giới hạn.
+- **Theo IP** (header không lách được): join `WR_EDGE_JOIN_IP_RATE` 50 r/s, burst `WR_EDGE_JOIN_IP_BURST` 500; redeem `WR_EDGE_REDEEM_IP_RATE` 100 r/s, burst 1000. Con số này tính cho một đợt mở bán nóng (~1e5 người mua) mà khoảng 1 000 người chung một IP nhà mạng, mỗi người join một lần cộng vài lần thử lại trong một phút.
+
+Vượt giới hạn: `429 RATE_LIMITED` (JSON) kèm `Retry-After: 1`. Trang chờ gửi `X-Device-Hash` (cùng mã thiết bị với trang checkout). Chạy tải từ một IP thì nâng các biến này cho lần chạy.
+
 ### Kết nối Postgres
 Mọi dịch vụ nối Postgres **qua pooler ở chế độ transaction**: dev và compose dùng PgBouncer (`pgbouncer:6432`, `infra/pgbouncer/pgbouncer.ini`), prod dùng Cloud SQL managed connection pooling (`:6432`).
 

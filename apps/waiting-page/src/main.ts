@@ -1,4 +1,5 @@
 // Waiting page entry (spec 06 §7, §9.2; spec 04 "/waiting"; Task 12 rulings 1–9 and review fixes).
+import { deviceHash } from './device.js';
 import { AdmissionCoordinator, backoffMs, isTransient, type AdmissionInfo } from './admission.js';
 import { ServerClock } from './clock.js';
 import { pickStrings } from './i18n.js';
@@ -85,6 +86,7 @@ const client = new QueueClient({
     return t;
   },
   subject: () => tokenSubject(token),
+  deviceHash: () => deviceHash(local),
   onServerTime: (st, sent, received) => clock.observeServerTime(st, sent, received),
 });
 

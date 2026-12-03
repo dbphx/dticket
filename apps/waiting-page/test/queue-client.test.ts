@@ -237,6 +237,21 @@ describe('QueueClient API calls', () => {
     expect(c.ticket()).toMatchObject({ seq: null, status: 'PRE' });
   });
 
+  // GO-API-124 review round 1, item 7: the edge limits join / redeem per device (IP + X-Device-Hash), so buyers
+  // behind one carrier NAT IP do not share one bucket. The page sends the browser's device id with every call.
+  it('sends X-Device-Hash on join and redeem when a device id is given', async () => {
+    const seen: Record<string, string>[] = [];
+    const f = vi.fn(async (u: string | URL | Request, init?: RequestInit) => {
+      seen.push(init?.headers as Record<string, string>);
+      if (String(u).startsWith('/wr/v1/join')) return json(200, { ticket: ticketFor(1), status: 'WAITING', seq: 1, admission: null, pollAfterMs: 3000 });
+      return json(200, { admission: 'adm', expiresAt: new Date(Date.now() + 60_000).toISOString(), serverTime: Date.now() });
+    });
+    const c = makeTab(new Bus(), f as unknown as typeof fetch, new MemStorage(), { deviceHash: () => 'd'.repeat(32) });
+    await c.join('pass');
+    await c.redeem();
+    expect(seen.map((h) => h['x-device-hash'])).toEqual(['d'.repeat(32), 'd'.repeat(32)]);
+  });
+
   it('join sends existingTicket when one is stored', async () => {
     const storage = new MemStorage();
     storage.setItem(TICKET_KEY, JSON.stringify({ sub: 'c1', ticket: ticketFor(5), seq: 5, status: 'WAITING' }));

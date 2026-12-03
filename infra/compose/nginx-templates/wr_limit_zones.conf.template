@@ -1,4 +1,13 @@
-# GO-API-124 F6: per client IP (real_ip) limits of the waiting room's join and redeem on the buyer edge.
-# Rendered by the nginx image (envsubst of /etc/nginx/templates) from WR_EDGE_* (defaults: apps/web/Dockerfile ENV).
-limit_req_zone $binary_remote_addr zone=wr_join:10m rate=${WR_EDGE_JOIN_RATE};
-limit_req_zone $binary_remote_addr zone=wr_redeem:10m rate=${WR_EDGE_REDEEM_RATE};
+# GO-API-124 F6 (+ review round 1): the waiting room's join and redeem limits on the buyer edge. Rendered by the
+# nginx image (envsubst of /etc/nginx/templates) from WR_EDGE_* (defaults: apps/web/Dockerfile ENV).
+#   per device: the client IP (real_ip) plus X-Device-Hash, the IP alone without the header, so the many buyers
+#               behind one carrier NAT IP do not share one bucket;
+#   per IP:     a cap no header can dodge (a bot rotating device hashes still meets it).
+map $http_x_device_hash $wr_client_key {
+  ""      $binary_remote_addr;
+  default $binary_remote_addr$http_x_device_hash;
+}
+limit_req_zone $wr_client_key zone=wr_join:10m rate=${WR_EDGE_JOIN_RATE};
+limit_req_zone $binary_remote_addr zone=wr_join_ip:10m rate=${WR_EDGE_JOIN_IP_RATE};
+limit_req_zone $wr_client_key zone=wr_redeem:10m rate=${WR_EDGE_REDEEM_RATE};
+limit_req_zone $binary_remote_addr zone=wr_redeem_ip:10m rate=${WR_EDGE_REDEEM_IP_RATE};

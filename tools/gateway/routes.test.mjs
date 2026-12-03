@@ -237,23 +237,35 @@ for (const { rel, ports } of confs) {
     }
   });
 
-  // GO-API-124 F6: the buyer edge limits POST /wr/v1/join and /wr/v1/redeem per client IP (real_ip), generously
-  // (NAT / CGNAT): join 5 r/s burst 20, redeem 10 r/s burst 40 by default; over it: 429 RATE_LIMITED (JSON) with
-  // Retry-After. The compose image renders the values from env (WR_EDGE_*; Dockerfile ENV defaults) through the
-  // nginx image's templates; the local dev config writes the defaults. The bench stack (one k6 IP) has none.
+  // GO-API-124 F6 + review round 1 (item 7): the buyer edge limits POST /wr/v1/join and /wr/v1/redeem twice:
+  //   * per device: the client IP plus its X-Device-Hash (the IP alone when the header is absent): join 5 r/s
+  //     burst 20, redeem 10 r/s burst 40, so buyers behind one carrier NAT IP do not share one bucket;
+  //   * per IP, a cap no header can dodge: join 50 r/s burst 500, redeem 100 r/s burst 1000 (sized for a hot
+  //     opening where ~1 000 buyers share one carrier IP, each joining once with a retry or two in a minute).
+  // Over either: 429 RATE_LIMITED (JSON) with Retry-After. The compose image renders the values from env
+  // (WR_EDGE_*; Dockerfile ENV defaults); the local dev config writes the defaults. The bench stack has none.
   if (rel !== 'tools/loadtest/wr/nginx.bench.conf') {
-    test(`${rel}: /wr/v1/join and /wr/v1/redeem are rate-limited per client IP on the buyer edge`, () => {
-      const want = { join: ['wr_join', '5r/s', '20'], redeem: ['wr_redeem', '10r/s', '40'] };
+    test(`${rel}: /wr/v1/join and /wr/v1/redeem are rate-limited per device and per client IP on the buyer edge`, () => {
+      const want = {
+        join: [['wr_join', '$wr_client_key', '5r/s', '20'], ['wr_join_ip', '$binary_remote_addr', '50r/s', '500']],
+        redeem: [['wr_redeem', '$wr_client_key', '10r/s', '40'], ['wr_redeem_ip', '$binary_remote_addr', '100r/s', '1000']],
+      };
       const http = expandIncludes(conf.http.children);
-      for (const [route, [zone, rate, burst]] of Object.entries(want)) {
-        const z = http.find((d) => d.name === 'limit_req_zone' && d.args.includes(`zone=${zone}:10m`));
-        assert.deepEqual(z?.args, ['$binary_remote_addr', `zone=${zone}:10m`, `rate=${rate}`], `${zone} zone`);
+      const key = http.find((d) => d.name === 'map' && d.args[0] === '$http_x_device_hash' && d.args[1] === '$wr_client_key');
+      assert.ok(key, 'map $http_x_device_hash $wr_client_key');
+      assert.deepEqual(key.children.map((d) => [d.name, ...d.args]), [['', '$binary_remote_addr'], ['default', '$binary_remote_addr$http_x_device_hash']]);
+      for (const [route, zones] of Object.entries(want)) {
+        for (const [zone, k, rate] of zones) {
+          const z = http.find((d) => d.name === 'limit_req_zone' && d.args.includes(`zone=${zone}:10m`));
+          assert.deepEqual(z?.args, [k, `zone=${zone}:10m`, `rate=${rate}`], `${zone} zone`);
+        }
         for (const port of ports.filter((p) => p === 80)) {
           const l = match(conf.server(port), `/wr/v1/${route}`);
           assert.equal(l.mod, '=', `:${port} ${route}`);
           assert.deepEqual(l.proxies, ['queue_http'], `:${port} ${route} proxied`);
           const body = expandIncludes(l.children);
-          assert.deepEqual(body.find((d) => d.name === 'limit_req')?.args, [`zone=${zone}`, `burst=${burst}`, 'nodelay'], `:${port} ${route} limit_req`);
+          assert.deepEqual(body.filter((d) => d.name === 'limit_req').map((d) => d.args),
+            zones.map(([zone, , , burst]) => [`zone=${zone}`, `burst=${burst}`, 'nodelay']), `:${port} ${route} limit_req`);
           assert.deepEqual(body.find((d) => d.name === 'limit_req_status')?.args, ['429'], `:${port} ${route} 429`);
           assert.deepEqual(body.find((d) => d.name === 'error_page')?.args, ['429', '=', '@wr_rate_limited'], `:${port} ${route} JSON`);
         }

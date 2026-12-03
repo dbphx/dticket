@@ -29,10 +29,16 @@ COPY infra/compose/upstreams.conf /etc/nginx/upstreams.conf
 COPY infra/compose/nginx-templates/ /etc/nginx/templates/
 ENV NGINX_ENVSUBST_OUTPUT_DIR=/etc/nginx/wr
 RUN mkdir -p /etc/nginx/wr
+# per device (IP + X-Device-Hash) and per IP (a cap for ~1 000 buyers behind one carrier NAT IP); see
+# infra/compose/nginx-templates/wr_limit_zones.conf.template
 ENV WR_EDGE_JOIN_RATE=5r/s
 ENV WR_EDGE_JOIN_BURST=20
+ENV WR_EDGE_JOIN_IP_RATE=50r/s
+ENV WR_EDGE_JOIN_IP_BURST=500
 ENV WR_EDGE_REDEEM_RATE=10r/s
 ENV WR_EDGE_REDEEM_BURST=40
+ENV WR_EDGE_REDEEM_IP_RATE=100r/s
+ENV WR_EDGE_REDEEM_IP_BURST=1000
 COPY --from=build /src/apps/waiting-page/dist /usr/share/nginx/html
 COPY --from=build /src/apps/web/dist /usr/share/nginx/web
 COPY --from=build /src/apps/admin/dist /usr/share/nginx/admin

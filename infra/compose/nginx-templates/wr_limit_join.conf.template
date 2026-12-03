@@ -1,3 +1,4 @@
 limit_req zone=wr_join burst=${WR_EDGE_JOIN_BURST} nodelay;
+limit_req zone=wr_join_ip burst=${WR_EDGE_JOIN_IP_BURST} nodelay;
 limit_req_status 429;
 error_page 429 = @wr_rate_limited;
