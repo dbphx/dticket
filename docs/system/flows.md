@@ -67,6 +67,7 @@ Các trường hợp đặc biệt:
 
 - **Gặp `23505` trên `hold.order_id` hoặc trên PK của orders:** đây là đơn của chính khách (do `orderId` tất định), trả 200 với đơn đó.
 - **Unique `hold_one_active_per_customer_show` bị trùng:** trả 409 `ACTIVE_ORDER_EXISTS {orderId}`.
+- **Unique `orders_one_live_per_admission` bị trùng (GO-API-124, bất biến W5):** admission này đã có một đơn sống (mọi trạng thái trừ `EXPIRED`/`CANCELLED`) → 409 `ADMISSION_USED`; web coi như admission đã dùng (về hàng chờ, xem đơn ở Vé của tôi). Đơn `EXPIRED` trả tiền muộn không được hồi sinh khi admission đã có đơn sống khác: hoàn tiền như `LATE_PAYMENT_NO_INVENTORY` với `details.reason = ADMISSION_USED`.
 - **`ErrNotOwned` khi complete:** rollback, gọi `idempotency.Skip`, trả 409 IN_PROGRESS.
 
 ## 2. Tạo lượt thanh toán

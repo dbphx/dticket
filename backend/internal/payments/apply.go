@@ -359,6 +359,26 @@ func (s *Service) amountMismatch(ctx context.Context, tx pgx.Tx, o orders.Order,
 // order's items are reacquired (all or nothing, capacity still checked) and the order goes PAID; otherwise
 // it keeps its status and the money is refunded automatically (LATE_PAYMENT).
 func (s *Service) late(ctx context.Context, tx pgx.Tx, sale catalog.SaleState, o orders.Order, a Attempt) (ApplyOutcome, error) {
+	// GO-API-124 F4 (W5): one admission, one purchase. While the admission of this expired order already has
+	// another live order (orders_one_live_per_admission), the order is not revived: refunded as a late payment
+	// without inventory, reason ADMISSION_USED.
+	var used bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM orders o2, orders o1 WHERE o1.id = $1
+        AND o1.admission_jti IS NOT NULL AND o2.admission_jti = o1.admission_jti AND o2.id <> o1.id
+        AND o2.status NOT IN ('EXPIRED', 'CANCELLED') AND NOT o2.admission_dup)`, o.ID).Scan(&used); err != nil {
+		return "", err
+	}
+	if used {
+		if err := s.incident(ctx, tx, "LATE_PAYMENT_NO_INVENTORY", o, a, map[string]any{
+			"orderStatus": o.Status, "reason": "ADMISSION_USED"}); err != nil {
+			return "", err
+		}
+		if err := s.autoRefund(ctx, tx, o, a, kindLatePayment, "late payment: the admission already has another order"); err != nil {
+			return "", err
+		}
+		return Refunded, outbox.Add(ctx, tx, "order", o.ID, "order.late_payment_refunded", map[string]any{
+			"orderId": o.ID, "customerId": o.CustomerID, "attemptId": a.ID, "amount": orders.Money(a.Amount)})
+	}
 	if !sale.Closed() && !sale.Started { // starts_at read under the sale lock (SaleSource)
 		rows, err := tx.Query(ctx, `SELECT ticket_type_id::text, show_seat_id::text FROM order_item WHERE order_id = $1 ORDER BY id`, o.ID)
 		if err != nil {

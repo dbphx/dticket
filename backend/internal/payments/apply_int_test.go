@@ -6,6 +6,7 @@ package payments
 
 import (
 	"encoding/json"
+	"github.com/google/uuid"
 	"net/http"
 	"sync"
 	"testing"
@@ -208,6 +209,31 @@ func TestApply(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, Duplicate, out)
 		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM refund WHERE payment_attempt_id = $1`, a.id))
+		e.healthy(t)
+	})
+
+	// GO-API-124 F4 (W5): an expired order paid late is not revived while its admission already has another live
+	// order (orders_one_live_per_admission): one admission, one purchase. Refunded like a late payment without
+	// inventory.
+	t.Run("TestApplyLateAdmissionUsedRefund", func(t *testing.T) {
+		s := seedShow(t, e.pool, 100)
+		o := e.newOrder(t, s, 1)
+		a := e.attempt(t, o)
+		jti := uuid.NewString()
+		_, err := e.pool.Exec(bg, `UPDATE orders SET admission_jti = $2 WHERE id = $1`, o.id, jti)
+		require.NoError(t, err)
+		e.expire(t, o)
+		o2 := e.newOrder(t, s, 1) // the same admission's next order, created after the first expired
+		_, err = e.pool.Exec(bg, `UPDATE orders SET admission_jti = $2 WHERE id = $1`, o2.id, jti)
+		require.NoError(t, err)
+		out, err := e.svc.Apply(bg, success(a, SourceIPN))
+		require.NoError(t, err)
+		require.Equal(t, Refunded, out)
+		require.Equal(t, "EXPIRED", e.orderStatus(t, o.id))
+		require.Equal(t, "PENDING_PAYMENT", e.orderStatus(t, o2.id))
+		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM payment_incident WHERE attempt_id = $1 AND type = 'LATE_PAYMENT_NO_INVENTORY'
+            AND details->>'reason' = 'ADMISSION_USED'`, a.id))
+		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM refund WHERE payment_attempt_id = $1 AND kind = 'LATE_PAYMENT'`, a.id))
 		e.healthy(t)
 	})
 

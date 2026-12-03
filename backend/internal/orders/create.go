@@ -440,7 +440,11 @@ func (s *Service) renderErr(w http.ResponseWriter, r *http.Request, err error) {
 		idempotency.Skip(w)
 		w.Header().Set("Retry-After", "1")
 		api.RenderError(w, http.StatusConflict, "IDEMPOTENCY_IN_PROGRESS", "A request with this Idempotency-Key is in progress.", nil)
-	case errors.Is(err, inventory.ErrBusy) || pgerr.Code(err) == "55P03" || pgerr.Code(err) == "57014":
+	case pgerr.Is(err, "23505", "orders_one_live_per_admission"):
+		// GO-API-124 F4 (W5): this admission already has a live order (pending or paid); the web sends the buyer
+		// to that order, or back to the waiting room once it is paid
+		api.RenderError(w, http.StatusConflict, "ADMISSION_USED", "This waiting-room turn already has an order.", nil)
+		case errors.Is(err, inventory.ErrBusy) || pgerr.Code(err) == "55P03" || pgerr.Code(err) == "57014":
 		w.Header().Set("Retry-After", "1")
 		api.RenderError(w, http.StatusServiceUnavailable, "INVENTORY_BUSY", "Too many buyers right now, try again shortly.", nil)
 	case r.Context().Err() == nil && pgerr.Unavailable(err):

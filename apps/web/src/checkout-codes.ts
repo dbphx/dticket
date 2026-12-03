@@ -9,7 +9,8 @@ import { errorMessage, type Strings } from './i18n.js';
 type D = Record<string, unknown>;
 type Msg = (d: D, retryAfterS: number | null) => string;
 
-const QUEUE_CODES = new Set(['ADMISSION_REQUIRED', 'ADMISSION_EXPIRED', 'ADMISSION_INVALID', 'HOLD_BUDGET_EXCEEDED']);
+// ADMISSION_USED (GO-API-124): this admission already has a live order (one admission, one order)
+const QUEUE_CODES = new Set(['ADMISSION_REQUIRED', 'ADMISSION_EXPIRED', 'ADMISSION_INVALID', 'HOLD_BUDGET_EXCEEDED', 'ADMISSION_USED']);
 
 /** The spacing delay of a retriable HOLD_BUDGET_EXCEEDED, else null. */
 export function holdRetryMs(e: unknown): number | null {
@@ -67,6 +68,7 @@ export const CHECKOUT_VI: Record<string, Msg> = {
     return n !== null ? `Mỗi đơn tối đa ${n} vé.` : 'Bạn đã chọn quá số vé cho phép.';
   },
   ACTIVE_ORDER_EXISTS: () => 'Bạn đang có một đơn chờ thanh toán cho suất này. Hãy thanh toán hoặc huỷ đơn đó.',
+  ADMISSION_USED: () => 'Lượt vào này đã có một đơn hàng. Xem đơn trong mục Vé của tôi; muốn mua thêm, hãy vào lại hàng chờ.',
   SALES_CLOSED: (d) => d.reason === 'QUEUE_NOT_OPEN' ? queueNotOpenMessage(d, 'vi') : d.reason === 'STOPPED' ? 'Sự kiện đã ngừng bán.'
     : d.reason === 'NOT_STARTED' ? 'Loại vé này chưa mở bán.' : 'Loại vé này đã ngừng bán.',
   PHONE_NOT_VERIFIED: () => 'Bạn cần xác minh số điện thoại trước khi đặt vé.',
@@ -106,6 +108,7 @@ export const CHECKOUT_EN: Record<string, Msg> = {
     return n !== null ? `At most ${n} tickets per order.` : 'Too many tickets selected.';
   },
   ACTIVE_ORDER_EXISTS: () => 'You already have an order awaiting payment for this show. Pay or cancel it first.',
+  ADMISSION_USED: () => 'This turn in the queue already has an order. See it in My tickets; to buy more, join the queue again.',
   SALES_CLOSED: (d) => d.reason === 'QUEUE_NOT_OPEN' ? queueNotOpenMessage(d, 'en') : d.reason === 'STOPPED' ? 'Sales for this event have stopped.'
     : d.reason === 'NOT_STARTED' ? 'This ticket type is not on sale yet.' : 'This ticket type is no longer on sale.',
   PHONE_NOT_VERIFIED: () => 'Please verify your phone number before ordering.',

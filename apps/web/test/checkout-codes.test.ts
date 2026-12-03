@@ -36,6 +36,17 @@ describe('checkout: which refusals spend the admission', () => {
   });
 });
 
+// GO-API-124 F4 (W5): one admission, one live order. ADMISSION_USED (409) spends the admission: the buyer's
+// order is in "Vé của tôi"; another purchase goes through the queue again.
+describe('ADMISSION_USED', () => {
+  it('spends the admission and points to the existing order', () => {
+    const e = new ApiError(409, 'ADMISSION_USED');
+    expect(spendsAdmission(e)).toBe(true);
+    expect(checkoutMessage(VI, e)).toBe('Lượt vào này đã có một đơn hàng. Xem đơn trong mục Vé của tôi; muốn mua thêm, hãy vào lại hàng chờ.');
+    expect(checkoutMessage(EN, e)).toBe('This turn in the queue already has an order. See it in My tickets; to buy more, join the queue again.');
+  });
+});
+
 describe('SALES_CLOSED reasons', () => {
   it('STOPPED (staff stopped the event sale) names the event, vi and en', () => {
     const e = new ApiError(409, 'SALES_CLOSED', { reason: 'STOPPED' });
