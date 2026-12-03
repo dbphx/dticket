@@ -3,6 +3,9 @@
 # compares them. Mounted over /etc/nginx/upstreams.conf by patch.yaml. Every name is a ClusterIP Service: kube-proxy
 # picks the ready endpoints behind its one virtual IP, so pod churn (HPA scale-down, rollouts) is the Service's job and
 # nginx never sees it. `resolve` only re-reads the Service IP (valid=10s), which changes when the Service is recreated.
+# No max_fails / fail_timeout (unlike compose, where each replica is its own server): the one server is the Service's
+# virtual IP, and ejecting it for a few failed requests (one slow pod) would cut the whole service off. A single-server
+# group is never marked down; notification's primary keeps nginx's default (1 failure, 10 s on the commerce backup).
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -13,26 +16,26 @@ data:
     resolver_timeout 1s;
     upstream queue_http {
       zone queue_http 64k;
-      server queue-http.dticket.svc.cluster.local:3000 resolve max_fails=3 fail_timeout=5s;
+      server queue-http.dticket.svc.cluster.local:3000 resolve;
     }
     upstream commerce {
       zone commerce 64k;
-      server commerce.dticket.svc.cluster.local:4023 resolve max_fails=3 fail_timeout=5s;
+      server commerce.dticket.svc.cluster.local:4023 resolve;
     }
     upstream catalog {
       zone catalog 64k;
-      server catalog.dticket.svc.cluster.local:4022 resolve max_fails=3 fail_timeout=5s;
+      server catalog.dticket.svc.cluster.local:4022 resolve;
     }
     upstream identity {
       zone identity 64k;
-      server identity.dticket.svc.cluster.local:4021 resolve max_fails=3 fail_timeout=5s;
+      server identity.dticket.svc.cluster.local:4021 resolve;
     }
     upstream ticketing {
       zone ticketing 64k;
-      server ticketing.dticket.svc.cluster.local:4024 resolve max_fails=3 fail_timeout=5s;
+      server ticketing.dticket.svc.cluster.local:4024 resolve;
     }
     upstream notification {
       zone notification 64k;
-      server notification.dticket.svc.cluster.local:4025 resolve max_fails=3 fail_timeout=5s;
+      server notification.dticket.svc.cluster.local:4025 resolve;
       server commerce.dticket.svc.cluster.local:4023 resolve backup;
     }

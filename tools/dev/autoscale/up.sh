@@ -32,7 +32,8 @@ fi
 k -n kube-system rollout status deploy/metrics-server --timeout=180s
 
 # the signing keys of the compose services (keys volume of dticket-full; the repo's .env.local as a fallback)
-if KEYS=$(docker run --rm -v dticket-full_keys:/keys:ro alpine:latest cat /keys/.env.local 2>/dev/null); then :; else
+# (alpine pinned: the tag infra/pgbouncer builds from)
+if KEYS=$(docker run --rm -v dticket-full_keys:/keys:ro alpine:3.20 cat /keys/.env.local 2>/dev/null); then :; else
   echo "dev:k8s:up: keys volume unreadable, using .env.local" >&2
   KEYS=$(cat .env.local)
 fi

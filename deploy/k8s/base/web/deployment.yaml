@@ -60,6 +60,12 @@ spec:
           envFrom:
             - configMapRef:
                 name: dticket-web
+          # endpoint removal reaches kube-proxy and the GCLB (NEG) seconds after SIGTERM: keep serving meanwhile, so a
+          # scale-down or rollout sends no request to a closed socket (502). 15 s + nginx's graceful quit < 30 s grace.
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "15"]
           startupProbe:
             httpGet:
               path: /

@@ -116,6 +116,8 @@ test('Deployment web: the nginx gateway keeps the workload rules (probes on http
     /- containerPort: 80\n\s+name: http/,
     /- containerPort: 8081\n\s+name: backoffice/,
     /mountPath: \/var\/cache\/nginx/,
+    // the GCLB / kube-proxy keep sending to a terminating pod until its endpoint is removed: nginx keeps serving 15 s
+    /lifecycle:\n\s+preStop:\n\s+exec:\n\s+command:\n\s+- sleep\n\s+- "15"/,
   ]) assert.match(t, re);
   assert.doesNotMatch(t, /secretRef:/);
   const svc = of('Service').find((d) => d.name === 'web').text;
@@ -346,11 +348,14 @@ for (const [env, set] of [['dev', dev], ['dev-hpa', devHpa], ['prod-gcp', prod]]
     const servers = [...cmText.matchAll(/^\s*server (\S+?);?\s/gm)].map((m) => m[1]);
     assert.ok(servers.length >= 7, 'every upstream group declares its server');
     for (const sv of servers) assert.match(sv, /^[a-z-]+\.dticket\.svc\.cluster\.local:\d+$/, sv);
-    // same groups, ports and options as infra/compose/upstreams.conf
+    // the one server is the Service's ClusterIP (kube-proxy balances the pods): never ejected by max_fails
+    assert.doesNotMatch(cmText, /max_fails|fail_timeout/, 'no max_fails / fail_timeout on a ClusterIP server');
+    // same groups, ports and options as infra/compose/upstreams.conf, less compose's per-replica max_fails / fail_timeout
     const compose = readText('infra/compose/upstreams.conf');
     const names = (t) => [...t.matchAll(/^\s*upstream (\S+) \{/gm)].map((m) => m[1]).sort();
     assert.deepEqual(names(cmText), names(compose));
-    const ports = (t) => [...t.matchAll(/^\s*server \S+?:(\d+) (.*?);?$/gm)].map((m) => `${m[1]} ${m[2].replace(/;$/, '')}`).sort();
+    const ports = (t) => [...t.matchAll(/^\s*server \S+?:(\d+) (.*?);?$/gm)]
+      .map((m) => `${m[1]} ${m[2].replace(/;$/, '').replace(/ max_fails=\d+ fail_timeout=\w+/, '')}`).sort();
     assert.deepEqual(ports(cmText), ports(compose));
   });
 }
