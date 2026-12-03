@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -231,6 +232,45 @@ func TestApply(t *testing.T) {
 		require.Equal(t, Refunded, out)
 		require.Equal(t, "EXPIRED", e.orderStatus(t, o.id))
 		require.Equal(t, "PENDING_PAYMENT", e.orderStatus(t, o2.id))
+		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM payment_incident WHERE attempt_id = $1 AND type = 'LATE_PAYMENT_NO_INVENTORY'
+            AND details->>'reason' = 'ADMISSION_USED'`, a.id))
+		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM refund WHERE payment_attempt_id = $1 AND kind = 'LATE_PAYMENT'`, a.id))
+		e.healthy(t)
+	})
+
+	// Review round 1, item 3: the "admission used" check of late() reads without a lock; a new order of the same
+	// admission committing while the late payment runs makes the revive hit orders_one_live_per_admission (23505).
+	// The late payment must then be refunded, not fail (and be retried forever).
+	t.Run("TestApplyLateRacesANewOrderOfTheAdmission", func(t *testing.T) {
+		s := seedShow(t, e.pool, 100)
+		o := e.newOrder(t, s, 1)
+		a := e.attempt(t, o)
+		jti := uuid.NewString()
+		_, err := e.pool.Exec(bg, `UPDATE orders SET admission_jti = $2 WHERE id = $1`, o.id, jti)
+		require.NoError(t, err)
+		e.expire(t, o)
+		o2 := e.newOrder(t, s, 1)
+		// the new order takes the admission in a transaction that commits while the late payment runs
+		tx, err := e.pool.Begin(bg)
+		require.NoError(t, err)
+		_, err = tx.Exec(bg, `UPDATE orders SET admission_jti = $2 WHERE id = $1`, o2.id, jti)
+		require.NoError(t, err)
+		type result struct {
+			out ApplyOutcome
+			err error
+		}
+		done := make(chan result, 1)
+		go func() {
+			out, err := e.svc.Apply(bg, success(a, SourceIPN))
+			done <- result{out, err}
+		}()
+		time.Sleep(700 * time.Millisecond) // the revive now waits on the uncommitted index entry
+		require.NoError(t, tx.Commit(bg))
+		r := <-done
+		require.NoError(t, r.err)
+		require.Equal(t, Refunded, r.out)
+		require.Equal(t, "EXPIRED", e.orderStatus(t, o.id))
+		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM orders WHERE admission_jti = $1 AND status NOT IN ('EXPIRED', 'CANCELLED')`, jti))
 		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM payment_incident WHERE attempt_id = $1 AND type = 'LATE_PAYMENT_NO_INVENTORY'
             AND details->>'reason' = 'ADMISSION_USED'`, a.id))
 		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM refund WHERE payment_attempt_id = $1 AND kind = 'LATE_PAYMENT'`, a.id))

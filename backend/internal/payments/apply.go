@@ -381,6 +381,11 @@ func (s *Service) late(ctx context.Context, tx pgx.Tx, sale catalog.SaleState, o
 		if err != nil {
 			return "", err
 		}
+		// the revive may still meet a new order of the same admission that committed after the check above
+		// (orders_one_live_per_admission, 23505 in markPaid): undo the revive to this savepoint and refund
+		if _, err := tx.Exec(ctx, `SAVEPOINT late_revive`); err != nil {
+			return "", err
+		}
 		ok, err := inventory.Reacquire(ctx, tx, o.ShowID, o.ID, o.CustomerID, items)
 		if err != nil {
 			if _, refused := inventory.AsError(err); !refused {
@@ -393,10 +398,17 @@ func (s *Service) late(ctx context.Context, tx pgx.Tx, sale catalog.SaleState, o
 			ok = false
 		}
 		if ok {
-			if err := s.markPaid(ctx, tx, o, a, true); err != nil {
+			err := s.markPaid(ctx, tx, o, a, true)
+			if err == nil {
+				return Late, nil
+			}
+			if !pgerr.Is(err, "23505", "orders_one_live_per_admission") {
 				return "", err
 			}
-			return Late, nil
+			if _, err := tx.Exec(ctx, `ROLLBACK TO SAVEPOINT late_revive`); err != nil {
+				return "", err
+			}
+			used = true
 		}
 	}
 	details := map[string]any{"orderStatus": o.Status, "showStarted": sale.Started, "saleClosed": sale.Closed()}
