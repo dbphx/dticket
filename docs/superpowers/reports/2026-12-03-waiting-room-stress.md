@@ -202,3 +202,37 @@ Sự kiện `[TEST-WR] test-wr-*` (7), tất cả session đã `end` (ENDED):
 | 01a23b9d-19c6-7eaa-86ca-f34ed51deb7a | 5c4ed4e0-dc8a-4730-a2d3-edb536f77a1b | A1b/assign_open |
 
 Kèm theo: ~210k khách dev (identity `customer`, SĐT +849…), khoảng 230k key Redis `wr:<eventId>:*` (e:, fl:, stats:, rv:), các dòng `waitingroom.*` và `commerce.*` của các sự kiện trên. Thay đổi chẩn đoán trên Redis dùng chung: `CONFIG SET latency-monitor-threshold 20` (đã trả về 0), `SLOWLOG RESET` và `LATENCY RESET` một lần; Redis được restart graceful một lần (A4); queue-http và queue-controller của compose bị restart/kill một lần mỗi cái. Không FLUSH, không đụng Kafka, không `down -v`, không đụng k8s.
+
+---
+
+## Kết quả sau khi sửa (GO-API-124, 2026-12-03 23:28–23:53)
+
+Stack compose `dticket-full` dựng lại từ branch sau các commit GO-API-124 (volumes giữ nguyên). Khi chạy tải từ một IP, giới hạn mới ở biên (theo IP) và theo tài khoản được nâng tạm qua env (`WR_EDGE_*`, `WR_RL_*`) để đo đúng thứ cần đo; xong thì trả về mặc định. Chi tiết từng bản sửa: `2026-12-03-waiting-room-fixes.md`.
+
+| Phát hiện | Trước | Sau | Bằng chứng |
+|---|---|---|---|
+| R1 phanh đóng băng toàn bộ | 5 lỗi 5xx (kể cả client huỷ) → brake **0 trên cả 6 hàng** ≥ 2 phút; 35 485 × 503 WR_PAUSED | Hàng nóng A tự giảm dần 1 → 0.7 → 0.49 → 0.343 → 0.24 → 0.2; hàng B và E1/E2 **không bao giờ về 0**, vẫn tiếp tục cho vào; **0 × WR_PAUSED**. A chỉ về 0 sau khi chính đơn của A lỗi ≥ 50 % suốt 20 s (PG timeout) — đúng thiết kế "thật sự hỏng". 80 request client huỷ không bị tính | S3: `calling-*-s3a/s3b`, log controller `brakeFactor changed` theo qid |
+| R2 bão 429 khi redeem | 20 : 1 (98 086 / 4 883), gọi → vào p50 9,7 s, p95 60 s | Van 1 là giới hạn (E2, maxActive 3000): **1,4 : 1** (5 507 / 3 984), p50 **3,0 s**, p95 **28,7 s**. Khi checkout đầy (E1, 300/300, brake 0.2 vì PG chậm): 5,8 : 1, p95 84 s — lúc đó giới hạn là chỗ trống checkout, không phải stepper | `calling-*-after-e2`, `calling-*-after`; mô phỏng `plan_sim_test.go`: 53 : 1 → 0,98 : 1 |
+| R3 bot giữ hết chỗ | Bot giữ 94/100 chỗ; người thật **86 đơn** | Bot **0 admission** (41 968 × 403 BOT_CHECK_FAILED); người thật **2 980 đơn** (mốc không bot trước đây: 4 267); vào → admission p50 4,1 s (trước 7,8 s), p95 9,9 s | S4: `bots-load-*-s4b` |
+| R4 / W5 một admission hai đơn | Đơn thứ 2 tạo sau 24 ms, PAID | Lần thử sau 17 ms → **409 ADMISSION_USED**; mọi tấn công khác vẫn PASS | S5: `bots-auth.mjs` |
+| R5 không giới hạn tốc độ | Không có ở /me, /redeem, /release, không có theo IP | 40 join liền từ một IP: 24 qua, 16 × **429 RATE_LIMITED** + `Retry-After: 1`; giới hạn theo tài khoản có test | curl trên stack thật; `account_limit_int_test.go` |
+| R6 409 WR_OFF giả | 6 / 11 / 5 ở giây đầu | **0** (12 124 + 3 998 + 4 000 + 1 000 lượt join vào hàng mới) | `storm-*-after*`, `storm-*-s3*` |
+| R7 dương tính giả SUPERHUMAN | 251 người thật bị gắn cờ | **0** (bot bị bắt bởi DEVICE_FANOUT: 294/300) | `waiting_room_flag` của phiên S4 |
+| R8 tick không có deadline | Quan sát từ log | Chưa tái hiện trên stack; test: PG treo → tick xong < 1,5 s, vẫn giữ leader | `tick_deadline_int_test.go` |
+
+Join khi máy rảnh: p50 10 ms, p95 203 ms (E2). Lần S1 đo được p50 4 s vì lúc đó máy đang chạy song song bộ test tích hợp (load average 45 trên 8 CPU).
+
+Bất biến (`invariants-check.mjs`, sau mọi kịch bản): **I1–I6, W1–W5 đều OK**. Trùng lặp cũ của R4 (jti `01a23b85-…`) được migration giữ lại, đánh dấu `admission_dup`, và nay được in riêng một dòng thông tin, không tính là lỗi.
+
+`commerce.orders`: 55 405 (23:08, trước khi dựng lại) → 65 342 (23:53). Các sự kiện `[TEST-WR]` mới chiếm 9 908 đơn (CANCELLED 9 618, EXPIRED 277, PENDING_PAYMENT 11, PAID 2); phần còn lại là của e2e checkout và các đơn `[TEST-PAY]` của agent VNPay chạy song song.
+
+Sự kiện tạo thêm (đều `[TEST-WR]`, phiên đã ENDED):
+
+| eventId | sessionId | dùng cho |
+|---|---|---|
+| 01a23cbc-1842-76da-bffa-76ff3cf43957 | a0445c21-f974-4005-b475-893fc9497f70 | S1 (hàng mới) + S2 (checkout đầy) |
+| 01a23cc4-72d2-702a-869f-5ac26663b2d5 | 35ec2c44-a040-433e-9adb-2f3b1fe11b2d | S2 (van 1 là giới hạn) |
+| 01a23cc7-4ffe-7315-bac0-794ce54f4c80 | 155ad94a-e7a6-49fb-8d99-56d9ee50a678 | S3 hàng nóng A |
+| 01a23cc7-8192-7b68-8e54-3caeeac1a317 | 44771298-1bad-44a0-85f9-4254c544fea2 | S3 hàng B |
+| 01a23ccb-4676-7200-9ca3-48f1d7c0e353 | 01a05425-8074-4c22-9d97-29fce76469b9 | S4 bot + người thật |
+| 01a23cd0-0266-751a-af76-358baa3c9351 | 4b14c327-09a5-4288-bef0-9c3e4ad003ad | S5 tấn công admission |

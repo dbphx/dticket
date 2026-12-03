@@ -5,7 +5,9 @@
 //   W3     no order of a gated event without an admission (created while the event had a live session)
 //   W4     an order's admission belongs to the order's customer and to a session of the order's event queue,
 //          and the order was created before the admission expired
-//   W5     one purchase per admission (GO-API-106: PAID ends the turn): at most one PAID/REFUNDED order per jti
+//   W5     one purchase per admission (GO-API-106: PAID ends the turn): at most one PAID/REFUNDED order per jti.
+//          Orders marked admission_dup (duplicates from before GO-API-124's unique index, kept by its migration) are
+//          left out and listed on their own line.
 // W2–W5 are limited to the [TEST-WR] events unless --all.
 //   node invariants-check.mjs [--all]
 import { execFileSync } from 'node:child_process';
@@ -50,9 +52,12 @@ const checks = {
       AND (a.jti IS NULL OR a.customer_id <> o.customer_id OR s.event_id IS DISTINCT FROM o.event_id OR o.created_at > a.expires_at)`,
   'W5 more than one purchase per admission': `
     SELECT o.admission_jti || ' ' || count(*) || ' paid orders: ' || string_agg(o.id::text, ',') FROM commerce.orders o
-    WHERE o.event_id IN ${evIds} AND o.admission_jti IS NOT NULL AND o.status IN ('PAID', 'REFUNDED')
+    WHERE o.event_id IN ${evIds} AND o.admission_jti IS NOT NULL AND o.status IN ('PAID', 'REFUNDED') AND NOT o.admission_dup
     GROUP BY o.admission_jti HAVING count(*) > 1`,
 };
+// informational: the duplicates the GO-API-124 migration kept (never a failure)
+const kept = psql(`SELECT o.admission_jti || ' ' || o.id FROM commerce.orders o WHERE o.event_id IN ${evIds} AND o.admission_dup`);
+console.log(`info W5 duplicates kept from before the unique index (admission_dup): ${kept.length}${kept.length ? ' — ' + kept.join('; ') : ''}`);
 let bad = 0;
 for (const [name, sql] of Object.entries(checks)) {
   let rows;
