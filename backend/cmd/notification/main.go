@@ -54,6 +54,7 @@ import (
 type config struct {
 	databaseURL  string
 	brokers      []string
+	security     kafkax.Security
 	addr         string
 	internalAddr string
 	commerceAddr string
@@ -90,6 +91,9 @@ func loadConfig(env map[string]string) (config, error) {
 	var err error
 	if c.brokers, err = kafkax.ParseBrokers(env["KAFKA_BROKERS"]); err != nil {
 		return c, fmt.Errorf("KAFKA_BROKERS: %w", err)
+	}
+	if c.security, err = kafkax.SecurityFromEnv(env); err != nil {
+		return c, err
 	}
 	if c.addr == "" {
 		c.addr = ":4025"
@@ -241,7 +245,7 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 	bctx, stopBackground := context.WithCancel(context.WithoutCancel(ctx))
 	bgDone := make(chan struct{})
 	go func() {
-		_ = notification.Run(bctx, notification.RunOptions{Pool: pool, Brokers: cfg.brokers, Sender: sender, Log: log,
+		_ = notification.Run(bctx, notification.RunOptions{Pool: pool, Brokers: cfg.brokers, KafkaSecurity: cfg.security, Sender: sender, Log: log,
 			WebBaseURL: cfg.webBaseURL})
 		close(bgDone)
 	}()

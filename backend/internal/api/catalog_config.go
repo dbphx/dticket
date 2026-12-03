@@ -39,6 +39,8 @@ type CatalogConfig struct {
 	// the client certificate commerce's allowlist checks. Required outside development / test.
 	GRPCTLS      grpcx.TLSFiles
 	KafkaBrokers []string
+	// KafkaSecurity is KAFKA_TLS / KAFKA_CA_FILE / KAFKA_SASL_* (zero = plaintext).
+	KafkaSecurity kafkax.Security
 	// PGMaxConns (CATALOG_PG_MAX_CONNS, default 10): the request pool; WorkerPGMaxConns
 	// (CATALOG_WORKER_PG_MAX_CONNS, default 4, >= 2): jobs, the relay, the projection consumer;
 	// SaleLockPGMaxConns (CATALOG_SALE_LOCK_PG_MAX_CONNS, default 4): the sale commands' advisory locks (one
@@ -130,6 +132,9 @@ func LoadCatalogConfig(env map[string]string) (CatalogConfig, error) {
 	}
 	if c.KafkaBrokers, err = kafkax.ParseBrokers(get("KAFKA_BROKERS")); err != nil {
 		return c, fmt.Errorf("KAFKA_BROKERS: %w", err)
+	}
+	if c.KafkaSecurity, err = kafkax.SecurityFromGetter(func(k string) string { return get(k) }); err != nil {
+		return c, err
 	}
 	c.GRPCTLS = grpcx.TLSFiles{Cert: get("GRPC_TLS_CERT"), Key: get("GRPC_TLS_KEY"), CA: get("GRPC_TLS_CA")}
 	if err := c.GRPCTLS.Validate(); err != nil {

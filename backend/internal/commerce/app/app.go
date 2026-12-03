@@ -387,7 +387,7 @@ func Run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	// beside the request path, never on it (dt-seq-src "commerce"). Kafka down: commerce serves as before, rows
 	// stay pending (dticket_outbox_pending) and drain once it is back. The producer does not connect until it
 	// publishes.
-	producer, err := kafkax.NewProducer(kafkax.ProducerConfig{Brokers: cfg.KafkaBrokers, ClientID: "commerce-outbox-relay", Log: log})
+	producer, err := kafkax.NewProducer(kafkax.ProducerConfig{Brokers: cfg.KafkaBrokers, Security: cfg.KafkaSecurity, ClientID: "commerce-outbox-relay", Log: log})
 	if err != nil {
 		return fmt.Errorf("kafka producer: %w", err)
 	}
@@ -427,7 +427,7 @@ func Run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 		nctx, stopNotif := context.WithCancel(context.WithoutCancel(ctx))
 		notifDone := make(chan struct{})
 		go func() {
-			_ = notification.Run(nctx, notification.RunOptions{Pool: npool, Brokers: cfg.KafkaBrokers, Sender: sender, Log: log,
+			_ = notification.Run(nctx, notification.RunOptions{Pool: npool, Brokers: cfg.KafkaBrokers, KafkaSecurity: cfg.KafkaSecurity, Sender: sender, Log: log,
 				WebBaseURL: cfg.WebBaseURL})
 			close(notifDone)
 		}()
@@ -453,7 +453,7 @@ func Run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 		tctx, stopTicketing := context.WithCancel(context.WithoutCancel(ctx))
 		ticketingDone := make(chan struct{})
 		go func() {
-			if err := tickets.Run(tctx, tickets.RunOptions{Pool: tpool, Brokers: cfg.KafkaBrokers, Producer: producer, Log: log,
+			if err := tickets.Run(tctx, tickets.RunOptions{Pool: tpool, Brokers: cfg.KafkaBrokers, KafkaSecurity: cfg.KafkaSecurity, Producer: producer, Log: log,
 				OnIssued: onIssued, Signer: cfg.TicketSigner, Dev: cfg.DevEnv}); err != nil {
 				log.Error("ticketing (inprocess) stopped: no tickets are issued", "alert", "P1", "err", err.Error())
 			}
@@ -484,7 +484,7 @@ func Run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	customers := customerSource(cfg, pool, icc, log)
 	// identity.customer.state → commerce.customer_proj (group commerce.customer-projection, blocking), in
 	// either CUSTOMER_SOURCE mode, so that a flip back to projection finds it current
-	proj, err := kafkax.NewConsumer((&orders.CustomerProjection{Pool: wpool, Log: log}).Config(cfg.KafkaBrokers))
+	proj, err := kafkax.NewConsumer((&orders.CustomerProjection{Pool: wpool, Log: log}).Config(cfg.KafkaBrokers).WithSecurity(cfg.KafkaSecurity))
 	if err != nil {
 		return fmt.Errorf("customer projection consumer: %w", err)
 	}
@@ -494,7 +494,7 @@ func Run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	defer func() { stopProj(); <-projDone }()
 	log.Info("customer source", "mode", cfg.CustomerSource, "identity_grpc", identityTarget(cfg, gln.Addr()))
 	// catalog.event.state → commerce.sale_event / sale_show (group commerce.catalog-projection, blocking: no DLQ)
-	sproj, err := kafkax.NewConsumer((&saleproj.Projection{Pool: wpool, Log: log}).Config(cfg.KafkaBrokers))
+	sproj, err := kafkax.NewConsumer((&saleproj.Projection{Pool: wpool, Log: log}).Config(cfg.KafkaBrokers).WithSecurity(cfg.KafkaSecurity))
 	if err != nil {
 		return fmt.Errorf("catalog projection consumer: %w", err)
 	}
@@ -506,7 +506,7 @@ func Run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	// the waiting room's session states and revocations → commerce.wr_queue / wr_revocation (group
 	// commerce.wr-projection, blocking: no DLQ), in either GUARD_QUEUE_SOURCE mode, so that a flip back to
 	// projection finds it current
-	wproj, err := kafkax.NewConsumer((&guard.WRProjection{Pool: wpool, Log: log}).Config(cfg.KafkaBrokers))
+	wproj, err := kafkax.NewConsumer((&guard.WRProjection{Pool: wpool, Log: log}).Config(cfg.KafkaBrokers).WithSecurity(cfg.KafkaSecurity))
 	if err != nil {
 		return fmt.Errorf("waiting-room projection consumer: %w", err)
 	}

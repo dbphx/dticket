@@ -80,6 +80,8 @@ type Config struct {
 	AvailabilitySource string
 	// KafkaBrokers is KAFKA_BROKERS (default 127.0.0.1:19092): the controller's consumers.
 	KafkaBrokers []string
+	// KafkaSecurity is KAFKA_TLS / KAFKA_CA_FILE / KAFKA_SASL_* (zero = plaintext).
+	KafkaSecurity kafkax.Security
 	// Ring and Signer are set for the http role only.
 	Ring   *core.TicketKeyring
 	Signer *keys.AdmissionSigner
@@ -233,6 +235,11 @@ func Load(rawEnv map[string]string) (Config, error) {
 		problems = append(problems, "KAFKA_BROKERS: "+err.Error())
 	} else {
 		c.KafkaBrokers = b
+	}
+	if s, err := kafkax.SecurityFromEnv(env); err != nil {
+		problems = append(problems, err.Error())
+	} else {
+		c.KafkaSecurity = s
 	}
 	c.GRPCTLS = grpcx.TLSFilesFromEnv(env)
 	if err := c.GRPCTLS.Validate(); err != nil {

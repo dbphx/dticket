@@ -32,6 +32,8 @@ type RunOptions struct {
 	// WebBaseURL is the buyer web's origin (WEB_BASE_URL, mail.ParseWebBaseURL): the ticket e-mail links to
 	// {WebBaseURL}/tickets.
 	WebBaseURL string
+	// KafkaSecurity is the client security of the consumer (zero = plaintext).
+	KafkaSecurity kafkax.Security
 	// PollInterval of the job runner (0 = the runner's default).
 	PollInterval time.Duration
 }
@@ -45,7 +47,7 @@ func Run(ctx context.Context, o RunOptions) error {
 	}
 	mc := mail.NewConsumer(o.Pool, o.Log)
 	mc.WebBaseURL = o.WebBaseURL
-	cons, err := kafkax.NewConsumer(mc.Config(o.Brokers))
+	cons, err := kafkax.NewConsumer(mc.Config(o.Brokers).WithSecurity(o.KafkaSecurity))
 	if err != nil {
 		return err
 	}

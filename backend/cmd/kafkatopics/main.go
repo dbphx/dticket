@@ -54,6 +54,14 @@ func run(ctx context.Context, cmd string, args []string) error {
 	if err != nil {
 		return fmt.Errorf("brokers: %w", err)
 	}
+	sec, err := kafkax.SecurityFromEnv(envMap())
+	if err != nil {
+		return err
+	}
+	secOpts, err := sec.Opts()
+	if err != nil {
+		return err
+	}
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 
 	switch cmd {
@@ -66,7 +74,7 @@ func run(ctx context.Context, cmd string, args []string) error {
 		return errors.New(usage)
 	}
 
-	cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+	cl, err := kgo.NewClient(append(secOpts, kgo.SeedBrokers(brokers...))...)
 	if err != nil {
 		return err
 	}
@@ -90,13 +98,22 @@ func run(ctx context.Context, cmd string, args []string) error {
 	case "list":
 		return list(ctx, adm)
 	default:
-		n, err := kafkax.ReplayDLQ(ctx, brokers, *group, *offset, log)
+		n, err := kafkax.ReplayDLQ(ctx, brokers, sec, *group, *offset, log)
 		if err != nil {
 			return err
 		}
 		fmt.Printf("replayed %d records of %s\n", n, kafkax.DLQTopic(*group))
 		return nil
 	}
+}
+
+// envMap is the KAFKA_* security environment (KAFKA_TLS, KAFKA_CA_FILE, KAFKA_SASL_*).
+func envMap() map[string]string {
+	m := map[string]string{}
+	for _, k := range []string{"KAFKA_TLS", "KAFKA_CA_FILE", "KAFKA_SASL_MECHANISM", "KAFKA_SASL_USERNAME", "KAFKA_SASL_PASSWORD"} {
+		m[k] = os.Getenv(k)
+	}
+	return m
 }
 
 // waitBroker pings until a broker answers or d passes (kafka-init starts once the broker is healthy, a host

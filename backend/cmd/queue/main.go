@@ -471,7 +471,7 @@ func startConsumers(ctx context.Context, cfg config.Config, pool *pgxpool.Pool, 
 	var runs []func(context.Context) error
 	if !controller.OrderEvents(cfg.OrderEvents).Outbox() {
 		sink := controller.NewOrderSink(controller.OrderSinkDeps{Stores: store.NewRegistry(rdb), Repo: pg.NewRepo(pool), Logger: log})
-		c, err := kafkax.NewConsumer((&adapters.KafkaOrderSource{Sink: sink, Log: log, Lookback: cfg.OrderEventsLookback}).Config(cfg.KafkaBrokers))
+		c, err := kafkax.NewConsumer((&adapters.KafkaOrderSource{Sink: sink, Log: log, Lookback: cfg.OrderEventsLookback}).Config(cfg.KafkaBrokers).WithSecurity(cfg.KafkaSecurity))
 		if err != nil {
 			return nil, err
 		}
@@ -493,18 +493,18 @@ func startConsumers(ctx context.Context, cfg config.Config, pool *pgxpool.Pool, 
 		})
 	}
 	if !adapters.AvailabilitySource(cfg.AvailabilitySource).Tables() {
-		c, err := kafkax.NewConsumer((&adapters.AvailabilityProjection{Pool: pool, Log: log}).Config(cfg.KafkaBrokers))
+		c, err := kafkax.NewConsumer((&adapters.AvailabilityProjection{Pool: pool, Log: log}).Config(cfg.KafkaBrokers).WithSecurity(cfg.KafkaSecurity))
 		if err != nil {
 			return nil, err
 		}
 		runs = append(runs, c.Run)
 	}
 	es, err := kafkax.NewConsumer((&adapters.EventStateProjection{Repo: pg.NewRepo(pool), Actor: controller.SystemActor, Log: log}).
-		Config(cfg.KafkaBrokers))
+		Config(cfg.KafkaBrokers).WithSecurity(cfg.KafkaSecurity))
 	if err != nil {
 		return nil, err
 	}
-	producer, err := kafkax.NewProducer(kafkax.ProducerConfig{Brokers: cfg.KafkaBrokers, ClientID: "waitingroom-outbox-relay", Log: log})
+	producer, err := kafkax.NewProducer(kafkax.ProducerConfig{Brokers: cfg.KafkaBrokers, Security: cfg.KafkaSecurity, ClientID: "waitingroom-outbox-relay", Log: log})
 	if err != nil {
 		return nil, err
 	}

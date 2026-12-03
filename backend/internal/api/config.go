@@ -34,6 +34,8 @@ type Config struct {
 	// listener). The outbox relay publishes there (never on a request path); the api starts and serves
 	// without a reachable Kafka, and the outbox rows wait.
 	KafkaBrokers []string
+	// KafkaSecurity is KAFKA_TLS / KAFKA_CA_FILE / KAFKA_SASL_* (zero = plaintext).
+	KafkaSecurity kafkax.Security
 	// TicketingMode is TICKETING_MODE: "service" (default: the ticketing service issues the tickets from
 	// order.paid on Kafka; the api runs nothing of ticketing) or "inprocess" (the rollback: payments queues
 	// tickets.issue in the ticketing schema with PAID and the api runs ticketing itself).
@@ -247,6 +249,9 @@ func LoadConfig(env map[string]string) (Config, error) {
 	c.RedisCAFile = get("REDIS_CA_FILE")
 	if c.KafkaBrokers, err = kafkax.ParseBrokers(get("KAFKA_BROKERS")); err != nil {
 		return Config{}, fmt.Errorf("KAFKA_BROKERS: %w", err)
+	}
+	if c.KafkaSecurity, err = kafkax.SecurityFromGetter(func(k string) string { return get(k) }); err != nil {
+		return Config{}, err
 	}
 	switch c.TicketingMode = get("TICKETING_MODE"); c.TicketingMode {
 	case "":
@@ -686,6 +691,9 @@ func LoadIdentityConfig(env map[string]string) (Config, error) {
 	var err error
 	if c.KafkaBrokers, err = kafkax.ParseBrokers(get("KAFKA_BROKERS")); err != nil {
 		return Config{}, fmt.Errorf("KAFKA_BROKERS: %w", err)
+	}
+	if c.KafkaSecurity, err = kafkax.SecurityFromGetter(func(k string) string { return get(k) }); err != nil {
+		return Config{}, err
 	}
 	c.GRPCTLS = grpcx.TLSFiles{Cert: get("GRPC_TLS_CERT"), Key: get("GRPC_TLS_KEY"), CA: get("GRPC_TLS_CA")}
 	if err := c.GRPCTLS.Validate(); err != nil {

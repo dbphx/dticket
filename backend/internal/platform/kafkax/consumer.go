@@ -29,9 +29,10 @@ var (
 
 // ConsumerConfig configures NewConsumer. Exactly one of DLQ and Blocking is set (Consumer groups table).
 type ConsumerConfig struct {
-	Brokers []string
-	Group   string
-	Topics  []string
+	Brokers  []string
+	Security Security // zero = plaintext
+	Group    string
+	Topics   []string
 	// DLQ: after MaxTries failures (at once on ErrPermanent) the record is written to DLQTopic(Group) with
 	// the dt-dlq-* headers, then its offset is committed and the partition moves on.
 	DLQ bool
@@ -138,6 +139,12 @@ func NewConsumer(c ConsumerConfig) (*Consumer, error) {
 	return &Consumer{cfg: c, log: log.With("group", c.Group), workers: map[topicPartition]*worker{}}, nil
 }
 
+// WithSecurity returns c with the client security s (zero = plaintext).
+func (c ConsumerConfig) WithSecurity(s Security) ConsumerConfig {
+	c.Security = s
+	return c
+}
+
 // Run joins the group and consumes until ctx is done, then commits what was handled, leaves the group and
 // returns nil. A Consumer runs once.
 func (c *Consumer) Run(ctx context.Context) error {
@@ -149,7 +156,11 @@ func (c *Consumer) Run(ctx context.Context) error {
 	c.ran, c.runCtx = true, ctx
 	c.mu.Unlock()
 
-	cl, err := kgo.NewClient(
+	secOpts, err := c.cfg.Security.Opts()
+	if err != nil {
+		return err
+	}
+	cl, err := kgo.NewClient(append(secOpts,
 		kgo.SeedBrokers(c.cfg.Brokers...),
 		kgo.ClientID(c.cfg.Group),
 		kgo.ConsumerGroup(c.cfg.Group),
@@ -168,7 +179,7 @@ func (c *Consumer) Run(ctx context.Context) error {
 		kgo.RequiredAcks(kgo.AllISRAcks()), // DLQ records
 		kgo.RecordDeliveryTimeout(DeliveryTimeout),
 		kgo.ProducerLinger(0),
-	)
+	)...)
 	if err != nil {
 		return err
 	}
@@ -426,12 +437,16 @@ func sleep(ctx context.Context, d time.Duration) bool {
 // start) up to the end offsets at the time of the call, to their original topic (dt-dlq-topic) with their
 // original key, value and headers (the dt-dlq-* headers dropped). The DLQ records stay; the group's
 // handlers dedupe, so a replay is always safe. n is the number of records re-published.
-func ReplayDLQ(ctx context.Context, brokers []string, group string, from int64, log *slog.Logger) (n int, err error) {
+func ReplayDLQ(ctx context.Context, brokers []string, sec Security, group string, from int64, log *slog.Logger) (n int, err error) {
 	if log == nil {
 		log = slog.Default()
 	}
 	topic := DLQTopic(group)
-	admCl, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+	secOpts, err := sec.Opts()
+	if err != nil {
+		return 0, err
+	}
+	admCl, err := kgo.NewClient(append(secOpts, kgo.SeedBrokers(brokers...))...)
 	if err != nil {
 		return 0, err
 	}
@@ -459,9 +474,9 @@ func ReplayDLQ(ctx context.Context, brokers []string, group string, from int64, 
 	if len(want) == 0 {
 		return 0, nil
 	}
-	cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...),
+	cl, err := kgo.NewClient(append(secOpts, kgo.SeedBrokers(brokers...),
 		kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{topic: parts}),
-		kgo.RequiredAcks(kgo.AllISRAcks()), kgo.RecordDeliveryTimeout(DeliveryTimeout), kgo.ProducerLinger(0))
+		kgo.RequiredAcks(kgo.AllISRAcks()), kgo.RecordDeliveryTimeout(DeliveryTimeout), kgo.ProducerLinger(0))...)
 	if err != nil {
 		return 0, err
 	}

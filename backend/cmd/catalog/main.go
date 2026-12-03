@@ -126,7 +126,7 @@ func run(ctx context.Context, cfg api.CatalogConfig, log *slog.Logger, ln net.Li
 	}
 	defer func() { _ = cc.Close() }()
 
-	producer, err := kafkax.NewProducer(kafkax.ProducerConfig{Brokers: cfg.KafkaBrokers, ClientID: "catalog-outbox-relay", Log: log})
+	producer, err := kafkax.NewProducer(kafkax.ProducerConfig{Brokers: cfg.KafkaBrokers, Security: cfg.KafkaSecurity, ClientID: "catalog-outbox-relay", Log: log})
 	if err != nil {
 		return fmt.Errorf("kafka producer: %w", err)
 	}
@@ -165,7 +165,7 @@ func run(ctx context.Context, cfg api.CatalogConfig, log *slog.Logger, ln net.Li
 
 	// commerce.availability → availability_proj (group catalog.availability, DLQ), in either AVAILABILITY_SOURCE
 	// mode, so that the projection is current whichever the public catalog reads
-	aproj, err := kafkax.NewConsumer((&catalog.AvailabilityProjection{Pool: wpool, Log: log}).Config(cfg.KafkaBrokers))
+	aproj, err := kafkax.NewConsumer((&catalog.AvailabilityProjection{Pool: wpool, Log: log}).Config(cfg.KafkaBrokers).WithSecurity(cfg.KafkaSecurity))
 	if err != nil {
 		return fmt.Errorf("availability projection consumer: %w", err)
 	}

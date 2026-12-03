@@ -270,7 +270,7 @@ func TestConsumerRetryThenDLQ(t *testing.T) {
 	stop()
 
 	// replay: back to the original topic, original headers, no dt-dlq-*
-	n, err := ReplayDLQ(context.Background(), []string{brokers}, g, -1, nil)
+	n, err := ReplayDLQ(context.Background(), []string{brokers}, Security{}, g, -1, nil)
 	require.NoError(t, err)
 	require.Equal(t, 1, n)
 	all := readAll(t, brokers, "t.dlq", 3)

@@ -18,6 +18,7 @@ type ProducerConfig struct {
 	Brokers  []string
 	ClientID string
 	Log      *slog.Logger
+	Security Security // zero = plaintext
 }
 
 // Producer publishes records synchronously with the idempotent producer (acks=all, producer ids and
@@ -48,6 +49,11 @@ func NewProducer(c ProducerConfig) (*Producer, error) {
 	if c.ClientID != "" {
 		opts = append(opts, kgo.ClientID(c.ClientID))
 	}
+	sec, err := c.Security.Opts()
+	if err != nil {
+		return nil, err
+	}
+	opts = append(opts, sec...)
 	cl, err := kgo.NewClient(opts...)
 	if err != nil {
 		return nil, err

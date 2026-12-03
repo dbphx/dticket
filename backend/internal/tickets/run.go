@@ -27,6 +27,8 @@ type RunOptions struct {
 	OnIssued IssuedHook
 	// PollInterval of the job runner (0 = the runner's default).
 	PollInterval time.Duration
+	// KafkaSecurity is the client security of the consumers (zero = plaintext).
+	KafkaSecurity kafkax.Security
 	// RelayHolder names the relay in its lease row ("" = host-pid-random).
 	RelayHolder string
 	// Signer signs the ticket QRs (LoadSigner); nil only in development: tickets.issue then fails and retries.
@@ -50,12 +52,12 @@ func Run(ctx context.Context, o RunOptions) error {
 			return fmt.Errorf("ticket signing keys: %w", err)
 		}
 	}
-	cons, err := kafkax.NewConsumer(NewConsumer(o.Pool, o.Log).Config(o.Brokers))
+	cons, err := kafkax.NewConsumer(NewConsumer(o.Pool, o.Log).Config(o.Brokers).WithSecurity(o.KafkaSecurity))
 	if err != nil {
 		return err
 	}
 	// catalog.event.state → show_schedule (group ticketing.show-schedule, blocking: no DLQ)
-	sched, err := kafkax.NewConsumer((&ScheduleProjection{Pool: o.Pool, Log: o.Log}).Config(o.Brokers))
+	sched, err := kafkax.NewConsumer((&ScheduleProjection{Pool: o.Pool, Log: o.Log}).Config(o.Brokers).WithSecurity(o.KafkaSecurity))
 	if err != nil {
 		return err
 	}

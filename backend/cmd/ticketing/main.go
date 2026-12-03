@@ -59,6 +59,7 @@ type config struct {
 	dev         bool
 	databaseURL string
 	brokers     []string
+	security    kafkax.Security
 	addr        string
 	internal    string
 	jwksURL     string
@@ -93,6 +94,9 @@ func loadConfig(env map[string]string) (config, error) {
 	var err error
 	if c.brokers, err = kafkax.ParseBrokers(env["KAFKA_BROKERS"]); err != nil {
 		return c, fmt.Errorf("KAFKA_BROKERS: %w", err)
+	}
+	if c.security, err = kafkax.SecurityFromEnv(env); err != nil {
+		return c, err
 	}
 	if c.addr == "" {
 		c.addr = ":4024"
@@ -206,7 +210,7 @@ func run(ctx context.Context, cfg config, signer *qr.Signer, log *slog.Logger) e
 		return fmt.Errorf("postgres: %w", err)
 	}
 	defer pool.Close()
-	producer, err := kafkax.NewProducer(kafkax.ProducerConfig{Brokers: cfg.brokers, ClientID: "ticketing-outbox-relay", Log: log})
+	producer, err := kafkax.NewProducer(kafkax.ProducerConfig{Brokers: cfg.brokers, Security: cfg.security, ClientID: "ticketing-outbox-relay", Log: log})
 	if err != nil {
 		return fmt.Errorf("kafka producer: %w", err)
 	}
@@ -236,7 +240,7 @@ func run(ctx context.Context, cfg config, signer *qr.Signer, log *slog.Logger) e
 	bctx, stopBackground := context.WithCancel(context.WithoutCancel(ctx))
 	bgDone := make(chan error, 1)
 	go func() {
-		bgDone <- tickets.Run(bctx, tickets.RunOptions{Pool: pool, Brokers: cfg.brokers, Producer: producer, Log: log,
+		bgDone <- tickets.Run(bctx, tickets.RunOptions{Pool: pool, Brokers: cfg.brokers, KafkaSecurity: cfg.security, Producer: producer, Log: log,
 			Signer: signer, Dev: cfg.dev})
 	}()
 

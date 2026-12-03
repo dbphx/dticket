@@ -215,7 +215,7 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 
 	// identity.outbox → Kafka: the relay is the only producer and never on a request path (Kafka down: the
 	// rows wait, dticket_outbox_pending{schema="identity"})
-	producer, err := kafkax.NewProducer(kafkax.ProducerConfig{Brokers: cfg.KafkaBrokers, ClientID: "identity-outbox-relay", Log: log})
+	producer, err := kafkax.NewProducer(kafkax.ProducerConfig{Brokers: cfg.KafkaBrokers, Security: cfg.KafkaSecurity, ClientID: "identity-outbox-relay", Log: log})
 	if err != nil {
 		return fmt.Errorf("kafka producer: %w", err)
 	}
