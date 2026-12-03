@@ -64,6 +64,8 @@ var Reasons = map[string]Reason{
 	// ALREADY_EXISTS
 	"SLUG_TAKEN":          {codes.AlreadyExists, http.StatusConflict, 0, "This slug is already taken."},
 	"ACTIVE_ORDER_EXISTS": {codes.AlreadyExists, http.StatusConflict, 0, "An active order already exists."},
+	// GO-API-124 F4: this waiting-room admission already has a live order
+	"ADMISSION_USED": {codes.AlreadyExists, http.StatusConflict, 0, "This waiting-room turn already has an order."},
 
 	// FAILED_PRECONDITION (409)
 	"SALES_CLOSED":               {codes.FailedPrecondition, http.StatusConflict, 0, "Sales are closed."},

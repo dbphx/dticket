@@ -368,18 +368,8 @@ func (s *Service) late(ctx context.Context, tx pgx.Tx, sale catalog.SaleState, o
         AND o2.status NOT IN ('EXPIRED', 'CANCELLED') AND NOT o2.admission_dup)`, o.ID).Scan(&used); err != nil {
 		return "", err
 	}
-	if used {
-		if err := s.incident(ctx, tx, "LATE_PAYMENT_NO_INVENTORY", o, a, map[string]any{
-			"orderStatus": o.Status, "reason": "ADMISSION_USED"}); err != nil {
-			return "", err
-		}
-		if err := s.autoRefund(ctx, tx, o, a, kindLatePayment, "late payment: the admission already has another order"); err != nil {
-			return "", err
-		}
-		return Refunded, outbox.Add(ctx, tx, "order", o.ID, "order.late_payment_refunded", map[string]any{
-			"orderId": o.ID, "customerId": o.CustomerID, "attemptId": a.ID, "amount": orders.Money(a.Amount)})
-	}
-	if !sale.Closed() && !sale.Started { // starts_at read under the sale lock (SaleSource)
+	// used: skip the reacquire, fall through to the refund below (one incident / refund / outbox path)
+	if !used && !sale.Closed() && !sale.Started { // starts_at read under the sale lock (SaleSource)
 		rows, err := tx.Query(ctx, `SELECT ticket_type_id::text, show_seat_id::text FROM order_item WHERE order_id = $1 ORDER BY id`, o.ID)
 		if err != nil {
 			return "", err
@@ -409,8 +399,11 @@ func (s *Service) late(ctx context.Context, tx pgx.Tx, sale catalog.SaleState, o
 			return Late, nil
 		}
 	}
-	if err := s.incident(ctx, tx, "LATE_PAYMENT_NO_INVENTORY", o, a, map[string]any{
-		"orderStatus": o.Status, "showStarted": sale.Started, "saleClosed": sale.Closed()}); err != nil {
+	details := map[string]any{"orderStatus": o.Status, "showStarted": sale.Started, "saleClosed": sale.Closed()}
+	if used {
+		details["reason"] = "ADMISSION_USED"
+	}
+	if err := s.incident(ctx, tx, "LATE_PAYMENT_NO_INVENTORY", o, a, details); err != nil {
 		return "", err
 	}
 	if err := s.autoRefund(ctx, tx, o, a, kindLatePayment, "late payment: the tickets could not be reacquired"); err != nil {
