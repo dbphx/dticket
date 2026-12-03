@@ -181,3 +181,89 @@ Các test này kiểm hành vi đã có, nên xanh ngay từ đầu.
 | Không chạy | rebuild stack (theo yêu cầu), `e2e:chaos`, e2e UI; không gửi request nào tới VNPay |
 
 Ghi chú về branch: phần sửa được làm và kiểm trong một worktree (cùng commit `47639e4`), rồi áp vào `feat/scalable-deploy` dưới dạng một patch và commit ở đó.
+
+## Vòng review 2
+
+Kết luận review lại: an toàn tiền vẫn ổn, nhưng còn ba lỗi về cảnh báo. Đã sửa cả ba, theo kiểu test trước, trên `feat/scalable-deploy` (checkout chính).
+
+### a) `GATEWAY_API_DOWN` giữa nhiều pod
+
+**Lỗi cũ.** Mỗi pod tự đếm số lần lỗi liên tiếp của riêng nó. Với nhiều pod, có thể không pod nào tới 5 lần, nên incident không bao giờ mở. Ngược lại, chỉ cần một pod gọi được cổng là incident đóng, trong khi các pod khác vẫn lỗi. Sau đó incident lại mở thêm một dòng mới và một P1 mới, tức là bật / tắt liên tục.
+
+**Sửa.** Số đếm nay nằm chung trong Postgres: bảng mới `commerce.payment_gateway_health` (migration `00011`).
+- Mỗi lần gọi cổng, pod cộng 1 vào ô "lỗi" hoặc "thành công" của phút hiện tại, theo giờ của DB.
+- Mỗi phút có 8 dòng cho mỗi cổng, chọn ngẫu nhiên mỗi lần gọi, để không có một dòng bị mọi pod tranh nhau ghi.
+- Mỗi lần gọi chỉ thêm một câu upsert nhỏ.
+- Lỗi của phần đếm này chỉ được ghi log, không bao giờ làm job thanh toán lỗi.
+
+**Quy tắc đã chọn** (cửa sổ 5 phút, đếm theo phút):
+- **Mở** khi cả cụm có ít nhất 5 lần lỗi và không lần nào thành công.
+- **Đóng** khi có ít nhất 1 lần thành công và không lần nào lỗi.
+
+Tôi không chọn quy tắc tỉ lệ (≥ 80 % lỗi với ≥ 10 lần gọi), vì lúc ít tải nó chậm báo.
+
+Mở và đóng đều đúng một lần: lần mở dùng `INSERT … SELECT … WHERE` cùng unique index đã có; lần đóng dùng `UPDATE … WHERE status = 'OPEN'`. Tác vụ mới `payments.gateway_alerts` chạy mỗi phút: nó kiểm việc đóng và xoá số đếm cũ hơn 1 giờ.
+
+**Test** (thấy đỏ trước khi sửa):
+- `TestGatewayAPIDownAcrossPods`:
+  - 3 "pod" lỗi 2, 2, 1 lần: sau lần lỗi thứ 4 chưa mở, sau lần thứ 5 mở, và chỉ một dòng.
+  - Một pod gọi được cổng trong khi pod khác vẫn lỗi: vẫn mở, không có dòng thứ hai.
+  - Sau 5 phút yên (dời số đếm về quá khứ): chưa đóng khi chưa có lần thành công nào trong cửa sổ, đóng sau lần thành công đầu, và chỉ đóng một lần.
+- `TestGatewayAPIDownConcurrentOpeners`: 4 tiến trình cùng lỗi một lúc chỉ tạo đúng 1 incident.
+
+### b) `PAYMENT_UNCONFIRMED` báo nhầm
+
+**Lỗi cũ.** Vòng 1 bỏ điều kiện `pay_url IS NOT NULL` và thêm điều kiện bỏ qua lượt `CREATED`. Nhưng khi hold hết hạn, lượt `CREATED` đã thành `EXPIRED`, nên điều kiện đó không lọc được gì. Kết quả: lượt chưa bao giờ có URL thanh toán (khách chưa từng tới cổng) cũng mở ticket.
+
+**Sửa.** Đưa lại điều kiện `pay_url IS NOT NULL`, bỏ điều kiện `CREATED`.
+
+**Test.** `TestUnconfirmedNeedsPayURL` thay cho test cũ (test cũ ép một trạng thái không có thật):
+- lượt hết hạn **không** có URL thanh toán: không mở gì (thấy đỏ trước khi sửa);
+- lượt hết hạn **có** URL: mở một ticket.
+
+### c) `GATEWAY_NO_WORKER` có thể mở mãi
+
+**Lỗi cũ.** Một lượt có kết quả bằng IPN thì không bao giờ được job tra cứu xử lý tiếp. Vì vậy dấu `handback_since` của nó không được xoá và incident không đóng. Khi đó, lần sự cố thật kế tiếp không page ai, vì incident cũ vẫn đang mở.
+
+**Sửa:**
+- Dấu "đang bị trả lại" được xoá khi lượt hoặc refund **rời trạng thái chờ theo bất kỳ đường nào**:
+  - trong `Apply`, cùng tx, khi có kết quả cuối (IPN, return, tra cứu, đối soát);
+  - khi job tra cứu thấy lượt đã có kết quả;
+  - khi refund `SUCCEEDED` hoặc `MANUAL_REQUIRED`.
+- `GATEWAY_NO_WORKER` chỉ đóng khi **không còn** lượt hay refund nào của cổng đó đang bị trả lại. Việc kiểm chạy ở `payments.gateway_alerts` (mỗi phút), và mỗi khi một dấu được xoá. Hai index nhỏ mới giúp câu kiểm này nhanh: `pa_handed_back`, dựng `CONCURRENTLY`, và `refund_handed_back`.
+- Đường refund nay cũng mở `GATEWAY_NO_WORKER` (một cho mỗi cổng), ngoài `REFUND_STALLED` của chính refund đó.
+- `REFUND_STALLED` có unique index `payment_incident_refund_stalled_open` (tối đa một dòng OPEN mỗi refund) và lệnh ghi có `ON CONFLICT DO NOTHING`. Trước khi dựng index, migration đóng các dòng trùng nếu có, giữ dòng cũ nhất. DB dev ngày 04/12 không có dòng `REFUND_STALLED` nào.
+
+**Test** (thấy đỏ trước khi sửa):
+- `TestRefundHandedBackTooLong`: refund bị trả lại 30 phút mở cả `REFUND_STALLED` lẫn `GATEWAY_NO_WORKER`. Khi pod có cổng làm xong refund, `GATEWAY_NO_WORKER` đóng.
+- `TestQueryHandedBackTooLong`: hai lượt bị trả lại. Lượt 1 được pod có cổng xử lý: incident **vẫn mở**, vì lượt 2 còn bị trả lại. Lượt 2 có kết quả bằng **IPN**: dấu của nó bị xoá, và lần kiểm định kỳ đóng incident.
+- `TestRefundStalledUnique`: dòng `REFUND_STALLED` OPEN thứ hai cho cùng refund bị DB từ chối; 8 goroutine chạy đua chỉ tạo 1 dòng.
+
+### Tài liệu
+
+- `operations.md`:
+  - rule cảnh báo ghi đúng quy tắc mở / đóng mới;
+  - bảng job thêm `payments.unconfirmed`, `payments.gateway_alerts`, và lịch đầy đủ của `payment.query`;
+  - mục Deploy, bước 9: **chạy migration commerce `00010` / `00011` trước khi rollout commerce mới**. Image cũ vẫn chạy được trên schema mới, vì migration chỉ thêm.
+- Runbook mục 5 và 6: quy tắc mới, câu SQL xem số đếm của cổng, và câu SQL xem việc nào còn bị trả lại.
+- `flows.md` và `idempotency.md` (M24) cập nhật.
+
+### Kiểm
+
+| Bước | Kết quả |
+|---|---|
+| `go vet ./...`, `go test ./...` | xanh, 45 gói `ok` |
+| Test tích hợp, chạy lần lượt (`-tags int -p 1`) | `internal/payments` ok (54 s), `internal/orders` ok, `internal/outbox` ok, `internal/jobs` ok. `migrations`: lần đầu đỏ ở `TestServiceRolesIsolated`, vì test này giữ danh sách mọi bảng mà chưa có bảng mới `payment_gateway_health`. Đã thêm bảng vào danh sách, chạy lại: ok (120 s) |
+| `pnpm k8s:validate` | 44/44 xanh |
+| `pnpm full:up` (đọc `.env`, giữ volume) | exit 0; commerce `PAYMENT_METHODS=MOCK,VNPAY` (VNPay vẫn bật); `commerce.goose_db_version` = 11; có bảng `payment_gateway_health` và hai index mới |
+| `commerce.orders` trước / sau khi rebuild | 73 778 đơn (29 080 PAID) / 73 778 (29 080): không mất gì |
+| Smoke MOCK (`tools/dev/autoscale/smoke.mjs` trỏ vào compose `:8080` / `:8081` / `:4020`) | `{"ok":true,"status":"PAID","tickets":2,"ordersBefore":73778,"ordersAfter":73779}` |
+| Không chạy | `e2e:chaos`, e2e UI, stack k8s OrbStack; không gửi request nào tới VNPay |
+
+### Còn lại sau vòng 2
+
+- **B1 vẫn chặn go-live:** VNPay phải bật `merchant_webapi`. Nếu không, hệ thống không tự cứu được tiền khách khi mất IPN, và không tự hoàn tiền được. Nó chỉ báo cho người trực.
+- **Phải hỏi VNPay:** câu trả lời `91` thật có ký không (đã ghi trong danh sách go-live).
+- **Quy tắc `GATEWAY_API_DOWN` cần ít nhất 5 lần gọi lỗi trong 5 phút.** Khi rất ít tải (dưới 5 lần gọi tra cứu / hoàn tiền trong 5 phút), API cổng chết sẽ không page. Khi đó tín hiệu là rule `rate(dticket_payment_gateway_errors_total)` (P2) và các ticket `PAYMENT_UNCONFIRMED`.
+- **Mỗi lần gọi cổng thêm một câu ghi DB nhỏ** (upsert vào 8 dòng của phút hiện tại). Chi phí này chưa đo dưới tải thật.
+- **Sau khi rebuild, bảng `payment_gateway_health` còn trống**, vì chưa có job tra cứu nào chạy (lần đầu là +2 phút sau khi tạo lượt). Quy tắc mở / đóng mới chỉ được kiểm bằng test tích hợp, chưa thấy chạy trên stack dev.

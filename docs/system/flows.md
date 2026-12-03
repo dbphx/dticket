@@ -152,11 +152,12 @@ Lượt thanh toán EXPIRED vẫn được hỏi lại cổng khi `result_source
 
 Các lần hỏi mỗi giờ được rải ngẫu nhiên trong 5 phút, để khi cổng sống lại thì các lần hỏi dồn lại không đổ vào cổng cùng một lúc.
 
-Lượt đã hết hạn 30 phút (`PAYMENT_UNCONFIRMED_AFTER`) mà vẫn chưa có kết quả (và cổng chưa trả lời "chưa trả" sau lúc hết hạn) thì tác vụ `payments.unconfirmed` (5 phút một lần) mở một incident `PAYMENT_UNCONFIRMED` cho lượt đó. Đây là ticket cho staff (log WARN `alert=P3`), không phải page. Lượt `CREATED` (chưa có URL thanh toán) không bao giờ mở incident.
+Lượt đã có URL thanh toán, đã hết hạn 30 phút (`PAYMENT_UNCONFIRMED_AFTER`) mà vẫn chưa có kết quả (và cổng chưa trả lời "chưa trả" sau lúc hết hạn) thì tác vụ `payments.unconfirmed` (5 phút một lần) mở một incident `PAYMENT_UNCONFIRMED` cho lượt đó. Đây là ticket cho staff (log WARN `alert=P3`), không phải page. Lượt không có URL thanh toán (khách chưa bao giờ được đưa sang cổng) không bao giờ mở incident.
 
 Page (log `alert=P1`) đến từ incident theo cổng, tối đa một incident đang mở cho mỗi cổng:
-- `GATEWAY_API_DOWN`: API tra cứu / hoàn tiền của cổng lỗi 5 lần liên tiếp trong một tiến trình. Tự đóng khi cổng trả lời lại.
-- `GATEWAY_NO_WORKER`: job tra cứu của cổng bị trả lại suốt 30 phút vì không pod nào đang chạy có cổng đó. Tự đóng khi một pod có cổng nhận job.
+- `GATEWAY_API_DOWN`: Mở khi, trong 5 phút gần nhất, mọi pod commerce cộng lại có **ít nhất 5 lần gọi cổng lỗi và không lần nào thành công**. Đóng khi, trong 5 phút gần nhất, có **ít nhất 1 lần thành công và không lần nào lỗi**. Mọi pod ghi số lần gọi cổng vào bảng `payment_gateway_health` (theo phút, theo giờ DB), nên quyết định dựa trên cả cụm chứ không trên từng pod. Nhờ vậy incident không bật / tắt liên tục khi chỉ một pod gọi được cổng.
+- `GATEWAY_NO_WORKER`: một job tra cứu hoặc một refund của cổng bị trả lại suốt 30 phút vì không pod nào đang chạy có cổng đó. Đóng khi không còn lượt thanh toán hay refund nào của cổng đó đang bị trả lại. Dấu "đang bị trả lại" (`handback_since`) được xoá khi lượt có kết quả theo bất kỳ đường nào (IPN, return, tra cứu, đối soát), và khi refund xong hoặc chuyển cho staff.
+- Tác vụ `payments.gateway_alerts` (mỗi phút) kiểm việc đóng hai incident này.
  Khi kết quả tới, `Apply` đóng incident trong cùng tx. Xử lý: [ops/runbooks/payments.md](../../ops/runbooks/payments.md).
 
 Khi thành công thì vào nhánh late của `Apply`:

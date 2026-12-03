@@ -267,6 +267,7 @@ Thứ tự bắt buộc, rút từ các task (compose làm sẵn bằng one-shot
 6. **Deploy cuốn chiếu:** bản cũ và mới không được cùng chạy qua một ranh giới schema. Đã biết: api cũ (Task 9) có thể biến job huỷ được xếp lại thành no-op; api cũ ghi loại vé thì `hideAbsent` của bản mới ẩn nó; api cũ ghi `public.email_message` thì bản ghi vào DLQ `notification`. Luôn dừng bản cũ trước.
 7. Xoay khoá ký identity: công bố khoá mới trong JWKS trước khi ký (cooldown refetch 30 s của bên verify).
 8. **ticketing 00007 / group `ticketing.show-schedule`** (fix wave sau GO-API-104): migration chỉ tạo bảng mới. Lần chạy đầu của group đọc `dticket.catalog.event-state.v1` từ đầu (compact) nên mọi suất có dòng sau vài giây; trước đó "Vé của tôi" và hạn thiết bị dùng giờ trong snapshot đơn như cũ. Kiểm: `SELECT count(*) FROM ticketing.show_schedule` ≈ số suất của catalog, lag group về 0.
+9. **commerce 00010 / 00011 (GO-API-127): chạy migration trước khi rollout commerce mới.** Code mới ghi vào `commerce.payment_gateway_health`, các cột `handback_since` và dùng các index mới; image cũ chạy được trên schema mới (chỉ thêm, không đổi). `00011` chạy không trong transaction và dựng index `pa_handed_back` bằng `CONCURRENTLY`: thanh toán vẫn ghi được trong lúc dựng.
 
 ### Cửa sổ deploy ticketing 00004
 
@@ -279,7 +280,9 @@ Tác vụ định kỳ lease bằng `max(period, 2 phút)` trừ khi dùng `Ever
 | Dịch vụ | Tên | Loại | Lease / batch | Lịch | Đăng ký ở |
 |---|---|---|---|---|---|
 | commerce | `hold.expire` | job | 30 s / 8 | hết hạn + 2 s | `orders/expire.go` |
-| commerce | `payment.query` | job | 60 s / 8 | +2m, +5m, +15m, +60m | `payments/query.go` |
+| commerce | `payment.query` | job | 60 s / 8 | +2m, +5m, +15m, +60m, rồi mỗi giờ tới +24h (rải trong 5 phút) | `payments/query.go` |
+| commerce | `payments.unconfirmed` | định kỳ | – | 5 phút | `payments/unconfirmed.go` |
+| commerce | `payments.gateway_alerts` | định kỳ | – | 1 phút: đóng `GATEWAY_API_DOWN` / `GATEWAY_NO_WORKER` khi đủ điều kiện, xoá số đếm cổng cũ hơn 1 giờ | `payments/gateway_health.go` |
 | commerce | `refund.execute` | job | 60 s / 4 | khi có refund | `payments/query.go` |
 | commerce | `orders.cancel_show` | job | 5 phút / 4 | khi lệnh huỷ (cùng tx, dedupe `cancel:<showId>`); lỗi → lùi lịch, không bao giờ bỏ | `orders/cancel_show.go` |
 | commerce | `inventory.sweeper` | định kỳ | – | 30 s | `orders/expire.go` |
@@ -355,8 +358,8 @@ Lag của consumer group không có metric phía ứng dụng: lấy từ export
 | `dticket_notification_backup_hits_total` tăng | P2 | rollback notification |
 | `increase(dticket_order_snapshot_incomplete_total[1h]) > 0` | P3 | drift / projection bán |
 | Kafka không trả lời, mọi schema tồn cùng lúc | P1 | `ops/runbooks/kafka-outage.md` |
-| log ERROR `alert=P1` "gateway merchant API is failing" (incident `GATEWAY_API_DOWN`, một cho mỗi cổng) | P1 | `ops/runbooks/payments.md` mục 5 |
-| log ERROR `alert=P1` "no running worker has this gateway" (incident `GATEWAY_NO_WORKER`, một cho mỗi cổng) | P1 | `ops/runbooks/payments.md` mục 6 |
+| log ERROR `alert=P1` "gateway merchant API is failing" (incident `GATEWAY_API_DOWN`, một cho mỗi cổng). Mở khi, trong 5 phút gần nhất, mọi pod commerce cộng lại có **ít nhất 5 lần gọi cổng lỗi và không lần nào thành công**. Đóng khi, trong 5 phút gần nhất, có **ít nhất 1 lần thành công và không lần nào lỗi**. Số đếm dùng chung qua bảng `commerce.payment_gateway_health` | P1 | `ops/runbooks/payments.md` mục 5 |
+| log ERROR `alert=P1` "no running worker has this gateway" (incident `GATEWAY_NO_WORKER`, một cho mỗi cổng). Mở khi một job tra cứu hoặc một refund bị trả lại suốt 30 phút. Đóng khi không còn lượt thanh toán hay refund nào của cổng đó đang bị trả lại | P1 | `ops/runbooks/payments.md` mục 6 |
 | `increase(dticket_payment_unconfirmed_total{provider=…}[15m]) >= 5` | P1 | `ops/runbooks/payments.md` mục 1 |
 | `increase(dticket_payment_unconfirmed_total{provider=…}[15m]) > 0` | P2 | `ops/runbooks/payments.md` mục 1 |
 | `rate(dticket_payment_gateway_errors_total[5m]) > 0` kéo dài 15 phút | P2 | `ops/runbooks/payments.md` mục 5 |
