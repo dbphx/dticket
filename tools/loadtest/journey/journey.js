@@ -70,11 +70,20 @@ const hex = (n) => Array.from({ length: n }, () => Math.floor(Math.random() * 16
 const uuid = () => `${hex(8)}-${hex(4)}-4${hex(3)}-a${hex(3)}-${hex(12)}`;
 const think = (lo, hi) => sleep(lo + Math.random() * (hi - lo));
 
+/** The dev token, with a fresh id per attempt on a network error or 5xx (as e2e/chaos/harness.ts mint): /dev/token
+ * derives a synthetic phone from the id (identity DevPhone, 10^8 values), so once the dev database holds ~10^5
+ * customers about 0.1 % of new ids collide on customer_phone_key and answer 500 every time; a dev-route artefact,
+ * not a buyer failure. Every failed attempt still counts in journey_5xx. */
 function login() {
-  const res = http.post(`${FACADE}/dev/token`, JSON.stringify({ customerId: uuid() }), { headers: JSON_H, tags: { name: 'dev_token' }, timeout: '30s' });
-  note(res);
-  const b = res.status === 200 ? parse(res) : null;
-  return b ? { authorization: `Bearer ${b.accessToken}`, 'x-device-hash': hex(32) } : null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const res = http.post(`${FACADE}/dev/token`, JSON.stringify({ customerId: uuid() }), { headers: JSON_H, tags: { name: 'dev_token' }, timeout: '30s' });
+    note(res);
+    const b = res.status === 200 ? parse(res) : null;
+    if (b) return { authorization: `Bearer ${b.accessToken}`, 'x-device-hash': hex(32) };
+    if (res.status !== 0 && res.status < 500) return null;
+    sleep(1 + Math.random());
+  }
+  return null;
 }
 
 /** Join, poll /status like the waiting page (every ~3 s), redeem when called. Returns the admission or null. */
