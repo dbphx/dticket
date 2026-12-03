@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -107,6 +108,9 @@ func (m *Mock) Refund(_ context.Context, rq RefundReq) (RefundResult, error) {
 	if rq.Amount <= 0 {
 		return RefundResult{Status: RefundFailed, Permanent: true}, fmt.Errorf("mock refund: amount %d", rq.Amount)
 	}
+	// One line per gateway call: with N replicas the mock's state is per replica, so this log is the only way to
+	// count how often a refund reached the "gateway" (e2e/scale/README.md).
+	slog.Info("mock refund call", "refundRef", rq.RefundRef, "amount", rq.Amount)
 	r := RefundResult{Status: RefundSucceeded, ProviderRefundTxnID: "MOCKRF-" + rq.RefundRef, ResultCode: "0"}
 	m.mu.Lock()
 	m.refunds[rq.RefundRef] = r
