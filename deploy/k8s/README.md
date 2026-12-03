@@ -93,6 +93,7 @@ it: chaos CH-16 (one replica killed mid-order) and CH-20 (the relay leader kille
 | Overlay | What |
 |---|---|
 | `overlays/dev` | the base at 1 replica per workload, no HPA |
+| `overlays/dev-hpa` | OrbStack Kubernetes against the compose data stack (`pnpm dev:k8s:up` / `dev:k8s:down`): real HPAs (CPU 60 %; web 1-3, queue-http 1-4, commerce 1-4, the others 1-2; queue-controller 1), images `dticket-*:local` with `imagePullPolicy: Never`, gateway on localhost:18080 / 18081 / 14020, development mocks, Secrets made by `tools/dev/autoscale/up.sh`; metrics-server from `addons/metrics-server` (docs/system/operations.md) |
 | `overlays/prod-gcp` | GKE Autopilot, `asia-southeast1`: HPA (CPU 60 %; web 2-6, queue-http 2-10, commerce 2-10, identity / catalog / ticketing / notification 2-6; queue-controller fixed 2), zone spread (`topology.kubernetes.io/zone`), a ServiceAccount per service with a Workload Identity annotation, Gateway API (`gke-l7-global-external-managed`, Cloud Armor `dticket-armor`; domain and certificate are placeholders), NetworkPolicies, Kafka TLS + SASL PLAIN, Redis CA mount |
 
 prod-gcp details worth knowing:

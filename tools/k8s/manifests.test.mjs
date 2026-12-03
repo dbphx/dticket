@@ -1,4 +1,4 @@
-// deploy/k8s (plan services-split Task 15, scalable-deploy Task 9): builds base and the overlays dev and prod-gcp with
+// deploy/k8s (plan services-split Task 15, scalable-deploy Tasks 9, 11): builds base and the overlays dev, dev-hpa and prod-gcp with
 // `kubectl kustomize` (no cluster needed) and checks the rules every workload must keep. `pnpm k8s:validate`;
 // kubectl must be installed.
 import { test } from 'node:test';
@@ -134,6 +134,90 @@ test('dev: every Deployment runs one replica, no HPA', () => {
   assert.equal(of('HorizontalPodAutoscaler', dev).length, 0);
 });
 
+// dev-hpa (scalable-deploy Task 11): OrbStack Kubernetes, real HPAs, the compose data stack (dticket-full) behind
+// OrbStack's container domains; images are compose's dticket-*:local (the Docker image store, never pulled)
+const DEV_HPA = { web: [1, 3], 'queue-http': [1, 4], commerce: [1, 4], identity: [1, 2], catalog: [1, 2], ticketing: [1, 2], notification: [1, 2] };
+const devHpa = render('deploy/k8s/overlays/dev-hpa');
+const devHpaDep = (name) => of('Deployment', devHpa).find((d) => d.name === name).text;
+const devHpaCm = (name) => of('ConfigMap', devHpa).find((d) => d.name === name)?.text ?? '';
+const IMAGE = { 'queue-http': 'queue', 'queue-controller': 'queue' };
+
+test('dev-hpa: HPA per the table (CPU 60), queue-controller fixed at 1 with none', () => {
+  const hpas = of('HorizontalPodAutoscaler', devHpa);
+  assert.deepEqual(hpas.map((d) => d.name).sort(), Object.keys(DEV_HPA).sort());
+  for (const h of hpas) {
+    const [min, max] = DEV_HPA[h.name];
+    assert.match(h.text, new RegExp(`scaleTargetRef:\\n\\s+apiVersion: apps/v1\\n\\s+kind: Deployment\\n\\s+name: ${h.name}$`, 'm'), h.name);
+    assert.match(h.text, new RegExp(`^  minReplicas: ${min}$`, 'm'), `${h.name} min`);
+    assert.match(h.text, new RegExp(`^  maxReplicas: ${max}$`, 'm'), `${h.name} max`);
+    assert.match(h.text, /name: cpu\n\s+target:\n\s+averageUtilization: 60\n\s+type: Utilization/, `${h.name} cpu 60`);
+    assert.doesNotMatch(devHpaDep(h.name), /^  replicas:/m, `${h.name} has no pinned replicas`);
+  }
+  assert.equal(replicasOf({ text: devHpaDep('queue-controller') }), 1);
+  assert.ok(!hpas.some((h) => h.name === 'queue-controller'));
+});
+
+test('dev-hpa: every container runs the local compose image with imagePullPolicy Never; no Jobs', () => {
+  assert.deepEqual(of('Deployment', devHpa).map((d) => d.name).sort(), [...SERVICES].sort());
+  for (const name of SERVICES) {
+    const t = devHpaDep(name);
+    const images = [...t.matchAll(/^\s+image: (\S+)$/gm)].map((m) => m[1]);
+    const policies = [...t.matchAll(/^\s+imagePullPolicy: (\S+)$/gm)].map((m) => m[1]);
+    assert.deepEqual(images, [`dticket-${IMAGE[name] ?? name}:local`], `${name} image`);
+    assert.deepEqual(policies, ['Never'], `${name} pull policy`);
+  }
+  assert.equal(of('Job', devHpa).length, 0, 'migrate and kafkatopics belong to the compose stack');
+});
+
+test('dev-hpa: the gateway is published on localhost:18080 (buyer), 18081 (backoffice), 14020 (api facade)', () => {
+  const svc = of('Service', devHpa).find((d) => d.name === 'web-local')?.text ?? '';
+  assert.match(svc, /^  type: LoadBalancer$/m);
+  const ports = [...svc.matchAll(/- name: \S+\n\s+port: (\d+)\n\s+protocol: TCP\n\s+targetPort: (\S+)/g)].map((m) => `${m[1]}->${m[2]}`).sort();
+  assert.deepEqual(ports, ['14020->4020', '18080->http', '18081->backoffice']);
+  for (const p of ['8080', '8081', '3000', '4020']) assert.doesNotMatch(svc, new RegExp(`^\\s+port: ${p}$`, 'm'), `no clash with compose :${p}`);
+});
+
+test('dev-hpa: development mode, Kafka K8S listener and Redis over the OrbStack domains, dev CA mounted', () => {
+  const common = devHpaCm('dticket-common');
+  assert.match(common, /APP_ENV: development/);
+  assert.match(common, /KAFKA_BROKERS: kafka\.dticket-full\.orb\.local:9094/);
+  assert.match(common, /KAFKA_TLS: "true"/);
+  assert.match(common, /KAFKA_SASL_MECHANISM: PLAIN/);
+  assert.match(common, /KAFKA_CA_FILE: \/etc\/dticket\/dev-ca\/ca\.pem/);
+  assert.match(common, /REDIS_CA_FILE: \/etc\/dticket\/dev-ca\/ca\.pem/);
+  for (const name of GO_SERVICES) {
+    assert.match(devHpaDep(name), /mountPath: \/etc\/dticket\/dev-ca\n\s+name: dev-ca\n\s+readOnly: true/, `${name} mounts the dev CA`);
+    assert.match(devHpaDep(name), /configMap:\n\s+name: dticket-dev-ca/, name);
+    assert.doesNotMatch(devHpaCm(`dticket-${name}`), /NODE_ENV: production/, `${name}: NODE_ENV production would turn the dev mocks off`);
+  }
+  // compose runs gRPC in plaintext (development): no mTLS files, and the (absent) grpc-tls Secrets are optional
+  for (const name of ['identity', 'catalog', 'commerce', 'notification', 'queue-http', 'queue-controller']) {
+    assert.match(devHpaCm(`dticket-${name}`), /GRPC_TLS_CERT: ""/, name);
+    assert.match(devHpaDep(name), /optional: true\n\s+secretName: dticket-[a-z-]+-grpc-tls/, name);
+  }
+});
+
+test('dev-hpa: up.sh builds DSNs through PgBouncer (read-write), the sale lock straight to Postgres; down.sh only deletes k8s objects', () => {
+  const up = readText('tools/dev/autoscale/up.sh');
+  const down = readText('tools/dev/autoscale/down.sh');
+  assert.match(up, /orbstack/, 'checks the kube context');
+  assert.match(up, /v1beta1\.metrics\.k8s\.io/, 'applies metrics-server only when the Metrics API is missing');
+  assert.match(up, /deploy\/k8s\/addons\/metrics-server/);
+  const dsns = [...up.matchAll(/([A-Z_]+_DATABASE_URL)=["']?(postgres(?:ql)?:\/\/[^"'\s]+)/g)];
+  assert.ok(dsns.length >= 7, `a DSN per service, found ${dsns.length}`);
+  for (const [, key, dsn] of dsns) {
+    if (key === 'CATALOG_SALE_LOCK_DATABASE_URL') {
+      assert.match(dsn, /@postgres\.dticket-full\.orb\.local:5432\//, key);
+    } else {
+      assert.match(dsn, /@pgbouncer\.dticket-full\.orb\.local:6432\//, key);
+      assert.match(dsn, /target_session_attrs=read-write/, key);
+    }
+    assert.doesNotMatch(dsn, /default_query_exec_mode/, key);
+  }
+  for (const t of [up, down]) assert.doesNotMatch(t, /docker (compose|stop|rm|kill|volume)|--scale|\bdown -v/, 'never touches the compose stack');
+  assert.match(down, /kubectl[^\n]*delete -k deploy\/k8s\/overlays\/dev-hpa/);
+});
+
 const prod = render('deploy/k8s/overlays/prod-gcp');
 const cm = (name) => of('ConfigMap', prod).find((d) => d.name === name)?.text ?? '';
 const dep = (name) => of('Deployment', prod).find((d) => d.name === name).text;
@@ -251,7 +335,7 @@ test('web binds :80 as non-root through the unprivileged-port sysctl', () => {
   assert.match(of('Deployment').find((d) => d.name === 'web').text, /sysctls:\n\s+- name: net\.ipv4\.ip_unprivileged_port_start\n\s+value: "0"/);
 });
 
-for (const [env, set] of [['dev', dev], ['prod-gcp', prod]]) {
+for (const [env, set] of [['dev', dev], ['dev-hpa', devHpa], ['prod-gcp', prod]]) {
   test(`${env}: web mounts upstreams.conf with kube-dns and FQDN upstream servers`, () => {
     const web = of('Deployment', set).find((d) => d.name === 'web').text;
     assert.match(web, /mountPath: \/etc\/nginx\/upstreams\.conf\n\s+name: upstreams\n\s+readOnly: true\n\s+subPath: upstreams\.conf/);
@@ -268,6 +352,15 @@ for (const [env, set] of [['dev', dev], ['prod-gcp', prod]]) {
     assert.deepEqual(names(cmText), names(compose));
     const ports = (t) => [...t.matchAll(/^\s*server \S+?:(\d+) (.*?);?$/gm)].map((m) => `${m[1]} ${m[2].replace(/;$/, '')}`).sort();
     assert.deepEqual(ports(cmText), ports(compose));
+  });
+}
+
+// base's `namespace:` does not reach what an overlay or a component adds (HPAs, the upstreams ConfigMap, ...): each
+// overlay sets it again, or those objects land in `default` (found applying dev-hpa on a real cluster)
+const CLUSTER_SCOPED = new Set(['Namespace', 'GatewayClass']);
+for (const [env, set] of [['dev', dev], ['dev-hpa', devHpa], ['prod-gcp', prod]]) {
+  test(`${env}: every namespaced object is in namespace dticket`, () => {
+    for (const d of set.filter((x) => !CLUSTER_SCOPED.has(x.kind))) assert.match(d.text, /^  namespace: dticket$/m, `${d.kind}/${d.name}`);
   });
 }
 

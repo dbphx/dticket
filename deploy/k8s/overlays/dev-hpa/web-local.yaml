@@ -1,0 +1,26 @@
+# The gateway on the Mac's localhost: OrbStack publishes a LoadBalancer Service's ports on localhost. Ports beside
+# compose's (8080 buyer, 8081 backoffice, 4020 api facade) so both stacks run at once. 4020 is nginx's api facade
+# (/dev/* + the API tables, infra/compose/nginx.conf): dev tooling and the e2e helpers (E2E_IDENTITY_URL).
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-local
+  labels:
+    app.kubernetes.io/name: web
+spec:
+  type: LoadBalancer
+  selector:
+    app.kubernetes.io/name: web
+  ports:
+    - name: http
+      port: 18080
+      targetPort: http
+      protocol: TCP
+    - name: backoffice
+      port: 18081
+      targetPort: backoffice
+      protocol: TCP
+    - name: facade
+      port: 14020
+      targetPort: 4020
+      protocol: TCP

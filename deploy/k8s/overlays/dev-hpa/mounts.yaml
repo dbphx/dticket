@@ -1,0 +1,146 @@
+# The dev CA (ConfigMap dticket-dev-ca, key ca.pem: .dev/tls/ca.pem, made by up.sh; a public certificate) into every
+# Go service: Kafka (all of them) and Redis (identity, commerce, the queue) verify the compose servers with it. The
+# grpc-tls Secrets do not exist here (plaintext gRPC, config.yaml): their volumes are optional.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: identity
+spec:
+  template:
+    spec:
+      containers:
+        - name: identity
+          volumeMounts:
+            - name: dev-ca
+              mountPath: /etc/dticket/dev-ca
+              readOnly: true
+      volumes:
+        - name: dev-ca
+          configMap:
+            name: dticket-dev-ca
+        - name: grpc-tls
+          secret:
+            optional: true
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: catalog
+spec:
+  template:
+    spec:
+      containers:
+        - name: catalog
+          volumeMounts:
+            - name: dev-ca
+              mountPath: /etc/dticket/dev-ca
+              readOnly: true
+      volumes:
+        - name: dev-ca
+          configMap:
+            name: dticket-dev-ca
+        - name: grpc-tls
+          secret:
+            optional: true
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: commerce
+spec:
+  template:
+    spec:
+      containers:
+        - name: commerce
+          volumeMounts:
+            - name: dev-ca
+              mountPath: /etc/dticket/dev-ca
+              readOnly: true
+      volumes:
+        - name: dev-ca
+          configMap:
+            name: dticket-dev-ca
+        - name: grpc-tls
+          secret:
+            optional: true
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ticketing
+spec:
+  template:
+    spec:
+      containers:
+        - name: ticketing
+          volumeMounts:
+            - name: dev-ca
+              mountPath: /etc/dticket/dev-ca
+              readOnly: true
+      volumes:
+        - name: dev-ca
+          configMap:
+            name: dticket-dev-ca
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: notification
+spec:
+  template:
+    spec:
+      containers:
+        - name: notification
+          volumeMounts:
+            - name: dev-ca
+              mountPath: /etc/dticket/dev-ca
+              readOnly: true
+      volumes:
+        - name: dev-ca
+          configMap:
+            name: dticket-dev-ca
+        - name: grpc-tls
+          secret:
+            optional: true
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: queue-http
+spec:
+  template:
+    spec:
+      containers:
+        - name: queue-http
+          volumeMounts:
+            - name: dev-ca
+              mountPath: /etc/dticket/dev-ca
+              readOnly: true
+      volumes:
+        - name: dev-ca
+          configMap:
+            name: dticket-dev-ca
+        - name: grpc-tls
+          secret:
+            optional: true
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: queue-controller
+spec:
+  template:
+    spec:
+      containers:
+        - name: queue-controller
+          volumeMounts:
+            - name: dev-ca
+              mountPath: /etc/dticket/dev-ca
+              readOnly: true
+      volumes:
+        - name: dev-ca
+          configMap:
+            name: dticket-dev-ca
+        - name: grpc-tls
+          secret:
+            optional: true

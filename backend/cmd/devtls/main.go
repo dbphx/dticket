@@ -25,7 +25,10 @@ import (
 const validity = 825 * 24 * time.Hour
 
 var (
-	serverDNS = []string{"localhost", "redis", "kafka", "pgbouncer"}
+	// the compose service names, plus their OrbStack container domains (<service>.<project>.orb.local) for the pods
+	// of the dev-hpa overlay (OrbStack Kubernetes), which reach the dticket-full data stack by those names
+	serverDNS = []string{"localhost", "redis", "kafka", "pgbouncer",
+		"redis.dticket-full.orb.local", "kafka.dticket-full.orb.local", "pgbouncer.dticket-full.orb.local"}
 	serverIPs = []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")}
 )
 
@@ -53,6 +56,11 @@ func run(dir string, force bool) error {
 			if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
 				missing = true
 			}
+		}
+		// a server certificate from an older devtls (fewer SANs) is re-issued; the CA is kept below
+		if !missing && !serverCoversSANs(dir) {
+			missing = true
+			fmt.Println("devtls: server certificate lacks a SAN, re-issuing it (CA kept)")
 		}
 		if !missing {
 			fmt.Println("devtls: files already exist in", dir, "(use -force to regenerate)")
@@ -153,6 +161,32 @@ func loadCA(dir string) (*ecdsa.PrivateKey, *x509.Certificate, []byte) {
 		return nil, nil, nil
 	}
 	return key, cert, cb.Bytes
+}
+
+// serverCoversSANs reports whether dir/server.pem names every serverDNS entry (false when unreadable).
+func serverCoversSANs(dir string) bool {
+	b, err := os.ReadFile(filepath.Join(dir, "server.pem"))
+	if err != nil {
+		return false
+	}
+	blk, _ := pem.Decode(b)
+	if blk == nil {
+		return false
+	}
+	c, err := x509.ParseCertificate(blk.Bytes)
+	if err != nil {
+		return false
+	}
+	have := map[string]bool{}
+	for _, n := range c.DNSNames {
+		have[n] = true
+	}
+	for _, n := range serverDNS {
+		if !have[n] {
+			return false
+		}
+	}
+	return true
 }
 
 func serial() *big.Int {

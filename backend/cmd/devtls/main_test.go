@@ -31,7 +31,8 @@ func TestDevTLS_ChainVerifies(t *testing.T) {
 	ca, srv := loadCert(t, filepath.Join(dir, "ca.pem")), loadCert(t, filepath.Join(dir, "server.pem"))
 	pool := x509.NewCertPool()
 	pool.AddCert(ca)
-	for _, name := range []string{"redis", "kafka", "localhost", "pgbouncer", "127.0.0.1"} {
+	for _, name := range []string{"redis", "kafka", "localhost", "pgbouncer", "127.0.0.1",
+		"redis.dticket-full.orb.local", "kafka.dticket-full.orb.local", "pgbouncer.dticket-full.orb.local"} {
 		_, err := srv.Verify(x509.VerifyOptions{Roots: pool, DNSName: name})
 		require.NoError(t, err, name)
 	}
@@ -75,4 +76,29 @@ func TestDevTLS_KeepsExistingCA(t *testing.T) {
 	pool.AddCert(loadCert(t, filepath.Join(dir, "ca.pem")))
 	_, err = loadCert(t, filepath.Join(dir, "server.pem")).Verify(x509.VerifyOptions{Roots: pool, DNSName: "redis"})
 	require.NoError(t, err)
+}
+
+// A server certificate from an older devtls (fewer SANs) is re-issued on a plain run; the CA stays.
+func TestDevTLS_ReissuesServerCertMissingSANs(t *testing.T) {
+	t.Setenv("APP_ENV", "development")
+	dir := t.TempDir()
+	saved := serverDNS
+	serverDNS = []string{"localhost", "redis", "kafka", "pgbouncer"} // the SANs before dev-hpa
+	require.NoError(t, run(dir, false))
+	serverDNS = saved
+	caBefore, _ := os.ReadFile(filepath.Join(dir, "ca.pem"))
+	srvBefore, _ := os.ReadFile(filepath.Join(dir, "server.pem"))
+
+	require.NoError(t, run(dir, false))
+	caAfter, _ := os.ReadFile(filepath.Join(dir, "ca.pem"))
+	srvAfter, _ := os.ReadFile(filepath.Join(dir, "server.pem"))
+	require.Equal(t, caBefore, caAfter, "the CA is not rotated")
+	require.NotEqual(t, srvBefore, srvAfter, "server cert re-issued")
+	pool := x509.NewCertPool()
+	pool.AddCert(loadCert(t, filepath.Join(dir, "ca.pem")))
+	_, err := loadCert(t, filepath.Join(dir, "server.pem")).Verify(x509.VerifyOptions{Roots: pool, DNSName: "kafka.dticket-full.orb.local"})
+	require.NoError(t, err)
+	require.NoError(t, run(dir, false))
+	again, _ := os.ReadFile(filepath.Join(dir, "server.pem"))
+	require.Equal(t, srvAfter, again, "a current certificate is kept")
 }

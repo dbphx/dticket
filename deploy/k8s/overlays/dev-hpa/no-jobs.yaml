@@ -1,0 +1,12 @@
+# The schema and the topics belong to the compose stack (its migrate and kafka-init): no Jobs here.
+$patch: delete
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: migrate
+---
+$patch: delete
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: kafkatopics

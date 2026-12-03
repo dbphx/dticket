@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# pnpm dev:k8s:up: the dev-hpa overlay (deploy/k8s/overlays/dev-hpa) on OrbStack's Kubernetes, against the running
+# compose data stack of `pnpm full:up` (project dticket-full). Reads the compose stack, never changes it: no compose
+# command, no replica count, no container stopped. Makes the dev Secrets and the dev CA ConfigMap from .dev/tls and the
+# compose keys volume (the signing keys the compose services use), applies metrics-server when the Metrics API is
+# missing (OrbStack's k3s ships without it), applies the overlay and waits for every Deployment.
+# Needs: `orb start k8s` (context orbstack), `pnpm full:up` running, the dticket-*:local images (built by full:up).
+set -euo pipefail
+cd "$(dirname "$0")/../../.."
+
+CTX=orbstack
+NS=dticket
+k() { kubectl --context "$CTX" "$@"; }
+
+kubectl config get-contexts "$CTX" >/dev/null 2>&1 || { echo "dev:k8s:up: no kube context '$CTX': run 'orb start k8s'" >&2; exit 1; }
+for c in postgres pgbouncer redis kafka; do
+  [ "$(docker inspect -f '{{.State.Running}}' "dticket-full-$c-1" 2>/dev/null)" = true ] \
+    || { echo "dev:k8s:up: dticket-full-$c-1 is not running: pnpm full:up first" >&2; exit 1; }
+done
+for img in identity catalog commerce ticketing notification queue web; do
+  docker image inspect "dticket-$img:local" >/dev/null 2>&1 || { echo "dev:k8s:up: image dticket-$img:local missing: pnpm full:up builds it" >&2; exit 1; }
+done
+[ -f .dev/tls/ca.pem ] || { echo "dev:k8s:up: .dev/tls/ca.pem missing: pnpm full:up runs devtls" >&2; exit 1; }
+openssl x509 -in .dev/tls/server.pem -noout -ext subjectAltName 2>/dev/null | grep -q 'kafka.dticket-full.orb.local' \
+  || { echo "dev:k8s:up: the devtls server certificate lacks the OrbStack names: rerun devtls (pnpm full:up) and restart redis / kafka" >&2; exit 1; }
+
+# metrics-server: only when the Metrics API is missing (vendored, pinned: deploy/k8s/addons/metrics-server/README.md)
+if ! k get apiservice v1beta1.metrics.k8s.io >/dev/null 2>&1; then
+  echo "dev:k8s:up: applying metrics-server (deploy/k8s/addons/metrics-server)"
+  k apply -f deploy/k8s/addons/metrics-server/components.yaml
+fi
+k -n kube-system rollout status deploy/metrics-server --timeout=180s
+
+# the signing keys of the compose services (keys volume of dticket-full; the repo's .env.local as a fallback)
+if KEYS=$(docker run --rm -v dticket-full_keys:/keys:ro alpine:latest cat /keys/.env.local 2>/dev/null); then :; else
+  echo "dev:k8s:up: keys volume unreadable, using .env.local" >&2
+  KEYS=$(cat .env.local)
+fi
+# the keys tool writes single-quoted KEY='value' lines (eval: macOS bash 3.2 cannot `source <(...)`)
+eval "$KEYS"
+
+PW=${SVC_DB_PASSWORD:-dticket-svc-dev}
+REDIS_URL="rediss://:${REDIS_PASSWORD:-dticket-redis-dev}@redis.dticket-full.orb.local:6379/0"
+KAFKA_USER=${KAFKA_SASL_USERNAME:-dticket}
+KAFKA_PASS=${KAFKA_SASL_PASSWORD:-dticket-kafka-dev}
+# services through PgBouncer (transaction pooling), read-write; the catalog's sale lock (a session advisory lock)
+# straight to Postgres
+IDENTITY_DATABASE_URL="postgres://svc_identity:${PW}@pgbouncer.dticket-full.orb.local:6432/dticket?search_path=identity&target_session_attrs=read-write"
+CATALOG_DATABASE_URL="postgres://svc_catalog:${PW}@pgbouncer.dticket-full.orb.local:6432/dticket?search_path=catalog&target_session_attrs=read-write"
+CATALOG_SALE_LOCK_DATABASE_URL="postgres://svc_catalog:${PW}@postgres.dticket-full.orb.local:5432/dticket?search_path=catalog"
+COMMERCE_DATABASE_URL="postgres://svc_commerce:${PW}@pgbouncer.dticket-full.orb.local:6432/dticket?search_path=commerce&target_session_attrs=read-write"
+TICKETING_DATABASE_URL="postgres://svc_ticketing:${PW}@pgbouncer.dticket-full.orb.local:6432/dticket?search_path=ticketing&target_session_attrs=read-write"
+NOTIFICATION_DATABASE_URL="postgres://svc_notification:${PW}@pgbouncer.dticket-full.orb.local:6432/dticket?search_path=notification&target_session_attrs=read-write"
+WAITINGROOM_DATABASE_URL="postgres://svc_waitingroom:${PW}@pgbouncer.dticket-full.orb.local:6432/dticket?search_path=waitingroom&target_session_attrs=read-write"
+
+k create namespace "$NS" --dry-run=client -o yaml | k apply -f -
+k -n "$NS" create configmap dticket-dev-ca --from-file=ca.pem=.dev/tls/ca.pem --dry-run=client -o yaml | k apply -f -
+secret() { # secret <name> KEY=value...
+  local name=$1; shift
+  local args=()
+  for kv in "$@"; do args+=("--from-literal=$kv"); done
+  k -n "$NS" create secret generic "$name" "${args[@]}" --dry-run=client -o yaml | k apply -f -
+}
+KAFKA=("KAFKA_SASL_USERNAME=$KAFKA_USER" "KAFKA_SASL_PASSWORD=$KAFKA_PASS")
+secret dticket-identity "IDENTITY_DATABASE_URL=$IDENTITY_DATABASE_URL" "REDIS_URL=$REDIS_URL" "${KAFKA[@]}" \
+  "IDENTITY_PRIVATE_JWK=$IDENTITY_PRIVATE_JWK" "IDENTITY_KID=$IDENTITY_KID" "OTP_PEPPER=$OTP_PEPPER" \
+  "IDENTITY_DEV=${IDENTITY_DEV:-1}" "COOKIE_INSECURE=${COOKIE_INSECURE:-1}"
+secret dticket-catalog "CATALOG_DATABASE_URL=$CATALOG_DATABASE_URL" "CATALOG_SALE_LOCK_DATABASE_URL=$CATALOG_SALE_LOCK_DATABASE_URL" \
+  "${KAFKA[@]}" "S3_ACCESS_KEY=dticket" "S3_SECRET_KEY=dticket-dev-secret"
+secret dticket-commerce "COMMERCE_DATABASE_URL=$COMMERCE_DATABASE_URL" "REDIS_URL=$REDIS_URL" "${KAFKA[@]}"
+secret dticket-ticketing "TICKETING_DATABASE_URL=$TICKETING_DATABASE_URL" "${KAFKA[@]}" \
+  "TICKET_SIGNING_KEYS=$TICKET_SIGNING_KEYS" "TICKET_SIGNING_ACTIVE_KID=$TICKET_SIGNING_ACTIVE_KID"
+secret dticket-notification "NOTIFICATION_DATABASE_URL=$NOTIFICATION_DATABASE_URL" "${KAFKA[@]}"
+for q in queue-http queue-controller; do
+  secret "dticket-$q" "WAITINGROOM_DATABASE_URL=$WAITINGROOM_DATABASE_URL" "REDIS_URL=$REDIS_URL" "${KAFKA[@]}" \
+    "INTERNAL_TOKEN=dev-internal-token-change-me" \
+    "WR_TICKET_KEYS=$WR_TICKET_KEYS" "WR_TICKET_ACTIVE_KID=$WR_TICKET_ACTIVE_KID" \
+    "WR_ADMISSION_KEYS=$WR_ADMISSION_KEYS" "WR_ADMISSION_ACTIVE_KID=$WR_ADMISSION_ACTIVE_KID"
+done
+
+k apply -k deploy/k8s/overlays/dev-hpa
+for d in identity catalog commerce ticketing notification queue-http queue-controller web; do
+  k -n "$NS" rollout status "deploy/$d" --timeout=300s
+done
+k -n "$NS" get pods -o wide
+k -n "$NS" get hpa
+echo "dev-hpa up: buyer http://localhost:18080, backoffice http://localhost:18081, api facade http://localhost:14020"

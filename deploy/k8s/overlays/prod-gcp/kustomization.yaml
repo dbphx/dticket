@@ -3,6 +3,7 @@
 # release tag or digest. Starting resources are base's placeholders: adjust them after the k6 staging runs.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
+namespace: dticket # base's namespace does not reach what this overlay and its components add
 resources:
   - ../../base
   - hpa.yaml

@@ -1,0 +1,38 @@
+# dev-hpa (plan scalable-deploy Task 11): the base on OrbStack's Kubernetes (k3s, context `orbstack`) with REAL HPAs,
+# against the compose data stack of `pnpm full:up` (project dticket-full: Postgres, PgBouncer, Redis TLS, Kafka
+# SASL_SSL). Pods reach those containers by their OrbStack domains (<service>.dticket-full.orb.local, resolved inside
+# the cluster); Kafka advertises its K8S listener (:9094) under that name, and the devtls server certificate carries
+# the names. Images are compose's dticket-*:local (OrbStack Kubernetes shares the Docker image store: Never pulled).
+# The gateway is published on localhost:18080 / 18081 / 14020 (Service web-local), beside compose's 8080 / 8081 / 4020.
+# Secrets and the dev CA ConfigMap are made by tools/dev/autoscale/up.sh from .dev/tls and the keys volume (never
+# committed). `pnpm dev:k8s:up` / `pnpm dev:k8s:down`; docs/system/operations.md.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: dticket # base's namespace does not reach what this overlay and its components add
+resources:
+  - ../../base
+  - hpa.yaml
+  - web-local.yaml
+components:
+  - ../../components/web-upstreams
+patches:
+  - path: config.yaml
+  - path: mounts.yaml
+  - path: no-jobs.yaml
+  # every Deployment has one container: the local image is never pulled
+  - target:
+      kind: Deployment
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: Never
+replicas:
+  - { name: queue-controller, count: 1 } # no HPA: one leader (a standby would only wait for the lock)
+images:
+  - { name: dticket/identity, newName: dticket-identity, newTag: local }
+  - { name: dticket/catalog, newName: dticket-catalog, newTag: local }
+  - { name: dticket/commerce, newName: dticket-commerce, newTag: local }
+  - { name: dticket/ticketing, newName: dticket-ticketing, newTag: local }
+  - { name: dticket/notification, newName: dticket-notification, newTag: local }
+  - { name: dticket/queue, newName: dticket-queue, newTag: local }
+  - { name: dticket/web, newName: dticket-web, newTag: local }

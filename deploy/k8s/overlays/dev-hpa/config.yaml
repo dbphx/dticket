@@ -1,0 +1,92 @@
+# dev-hpa settings over base: those of docker-compose.yml's `full` profile (development, the mocks), pointed at the
+# compose data stack through OrbStack's container domains. Secrets (DSNs, REDIS_URL, Kafka SASL, signing keys) are
+# made by tools/dev/autoscale/up.sh. gRPC runs in plaintext, as in compose (GRPC_TLS_* empty: development only).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dticket-common
+data:
+  APP_ENV: development # the mocks below are refused anywhere else
+  LOG_LEVEL: info
+  STAFF_AUTH_MODE: mock # backoffice X-Dev-Staff, as compose
+  OTP_MODE: log
+  # the K8S listener of the compose kafka (docker-compose.yml), advertised under this name; SASL_SSL with the dev CA
+  KAFKA_BROKERS: kafka.dticket-full.orb.local:9094
+  KAFKA_TLS: "true"
+  KAFKA_SASL_MECHANISM: PLAIN
+  KAFKA_CA_FILE: /etc/dticket/dev-ca/ca.pem # ConfigMap dticket-dev-ca (.dev/tls/ca.pem), mounts.yaml
+  REDIS_CA_FILE: /etc/dticket/dev-ca/ca.pem
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dticket-identity
+data:
+  GRPC_TLS_CERT: ""
+  GRPC_TLS_KEY: ""
+  GRPC_TLS_CA: ""
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dticket-catalog
+data:
+  GRPC_TLS_CERT: ""
+  GRPC_TLS_KEY: ""
+  GRPC_TLS_CA: ""
+  # media: the compose s3 (SeaweedFS) from the pod; the browser keeps compose's localhost endpoints
+  S3_ENDPOINT: s3.dticket-full.orb.local:8333
+  S3_PUBLIC_ENDPOINT: http://localhost:9000
+  S3_BUCKET: dticket-media-dev
+  S3_UPLOAD_BUCKET: dticket-uploads-dev
+  MEDIA_PUBLIC_BASE_URL: http://localhost:8090
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dticket-commerce
+data:
+  GRPC_TLS_CERT: ""
+  GRPC_TLS_KEY: ""
+  GRPC_TLS_CA: ""
+  PAYMENT_METHODS: MOCK # mock gateway (Pay / Fail page); refused outside development / test
+  PAYMENT_PUBLIC_BASE_URL: http://localhost:18080 # this overlay's buyer edge (web-local)
+  CHECKOUT_TURNSTILE: "off"
+  # Only a fallback: commerce counts live replicas by heartbeat in Postgres. Keep it at the HPA minimum.
+  API_TASK_COUNT: "1"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dticket-notification
+data:
+  GRPC_TLS_CERT: ""
+  GRPC_TLS_KEY: ""
+  GRPC_TLS_CA: ""
+  WEB_BASE_URL: http://localhost:18080
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dticket-queue-http
+data:
+  NODE_ENV: development # base's "production" turns the dev mocks off
+  IDENTITY_MODE: mock
+  TURNSTILE_MODE: mock
+  METRICS_MODE: mock
+  GRPC_TLS_CERT: ""
+  GRPC_TLS_KEY: ""
+  GRPC_TLS_CA: ""
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dticket-queue-controller
+data:
+  NODE_ENV: development
+  IDENTITY_MODE: mock
+  TURNSTILE_MODE: mock
+  METRICS_MODE: mock
+  GRPC_TLS_CERT: ""
+  GRPC_TLS_KEY: ""
+  GRPC_TLS_CA: ""
