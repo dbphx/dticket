@@ -5,6 +5,7 @@
 import { availabilityMap, hot, upcoming, type Availability, type HotReason, type ListedEvent } from './event-picks.js';
 import { formatDateTime, formatPrice, stubDate } from './format.js';
 import { errorMessage } from './i18n.js';
+import { lazyImg } from './lazy-img.js';
 import { mascotEl } from './mascot.js';
 import { $, el, shell } from './shell.js';
 
@@ -35,8 +36,7 @@ function card(e: EventSummary): HTMLLIElement {
     el('span', { class: 'price', text: e.minPrice !== null ? t.events.from(formatPrice(e.minPrice, t.lang)) : '' }),
     el('span', { class: 'badge', text: t.events.onSale }));
   const cover = e.coverUrl
-    ? el('img', { class: 'card-cover', src: e.coverUrl, srcset: e.coverSrcset ?? undefined, sizes: '(min-width: 40rem) 480px, 100vw',
-      alt: '', loading: 'lazy', width: '480', height: '270' })
+    ? lazyImg({ cls: 'card-cover', src: e.coverUrl, srcset: e.coverSrcset, sizes: '(min-width: 40rem) 480px, 100vw', width: 480, height: 270 })
     : null;
   const stub = el('div', { class: 'stub' },
     ...(cover ? [cover] : []),
@@ -51,8 +51,7 @@ function card(e: EventSummary): HTMLLIElement {
 /** A compact card for the rails: cover, title, date, price and one badge. */
 function mini(e: EventSummary, badge: { text: string; cls: string } | null): HTMLLIElement {
   const cover = e.coverUrl
-    ? el('img', { class: 'card-cover', src: e.coverUrl, srcset: e.coverSrcset ?? undefined, sizes: '(min-width: 64rem) 300px, 78vw',
-      alt: '', loading: 'lazy', width: '480', height: '270' })
+    ? lazyImg({ cls: 'card-cover', src: e.coverUrl, srcset: e.coverSrcset, sizes: '(min-width: 64rem) 300px, 78vw', width: 480, height: 270 })
     : el('div', { class: 'cover-ph', 'aria-hidden': 'true' });
   const foot = el('div', { class: 'foot' },
     el('span', { class: 'price', text: e.minPrice !== null ? t.events.from(formatPrice(e.minPrice, t.lang)) : '' }),

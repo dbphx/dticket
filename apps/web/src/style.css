@@ -215,6 +215,9 @@ button:disabled { cursor: progress; }
 /* cover images (01 §1.6): 16:9, from the CDN */
 .cover { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 12px; margin: 0 0 18px; background: rgba(127, 127, 127, .15); }
 .card-cover { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 10px; margin-bottom: 10px; }
+/* covers load when scrolled near (lazy-img.ts): a quiet placeholder fills the reserved box until the picture is in */
+.card-cover.lazy { background: color-mix(in srgb, currentColor 8%, transparent); }
+.card-cover.lazy.loaded { background: none; }
 
 /* checkout (Task 12): quantities, seat map, order awaiting payment */
 .pick h2, #order h2 { font-size: 1.05rem; margin-bottom: 8px; }
