@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Starts the load-test ("bench") stack: postgres + redis + kafka (+ kafka-init topics) + nginx (bench config) in docker, then the Go
+# Starts the load-test ("bench") stack: postgres + pgbouncer (:6432, the svc_* DSNs of .env.example) + redis + kafka (+ kafka-init topics) + nginx (bench config) in docker, then the Go
 # services: queue-http :3000 and :3001 and one queue-controller (backend/bin/queue), identity :4021 (backend/bin/identity:
 # the buyer tokens through POST /dev/token, the JWKS the api and the queue verify, gRPC :9021, health :9121;
 # IDENTITY_DATABASE_URL from .env.example, role svc_identity), catalog :4022 (backend/bin/catalog: the public
@@ -45,8 +45,8 @@ pnpm -s keys:dev >/dev/null
 pnpm -s build >/dev/null              # turbo build (waiting-page dist served by nginx)
 (cd "$ROOT/backend" && go build -o bin/ ./cmd/queue ./cmd/identity ./cmd/catalog ./cmd/commerce ./cmd/ticketing ./cmd/notification)   # → backend/bin/{queue,identity,catalog,commerce,ticketing,notification}
 
-echo "== docker (postgres, redis, kafka + topics, nginx bench config)"
-"${COMPOSE[@]}" up -d --wait --force-recreate nginx postgres redis kafka
+echo "== docker (postgres, pgbouncer, redis, kafka + topics, nginx bench config)"
+"${COMPOSE[@]}" up -d --wait --force-recreate nginx postgres pgbouncer redis kafka
 "${COMPOSE[@]}" run --build --rm kafka-init   # topics (idempotent; --build: the topic table is compiled in)
 pnpm -s db:seed   # migrations + the dev seed (the show / ticket type the order scenarios buy)
 
