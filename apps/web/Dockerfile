@@ -23,6 +23,7 @@ RUN pnpm pages:build
 FROM nginx:1.27-alpine
 COPY infra/compose/nginx.conf /etc/nginx/nginx.conf
 COPY infra/compose/real_ip.conf /etc/nginx/real_ip.conf
+COPY infra/compose/upstreams.conf /etc/nginx/upstreams.conf
 COPY --from=build /src/apps/waiting-page/dist /usr/share/nginx/html
 COPY --from=build /src/apps/web/dist /usr/share/nginx/web
 COPY --from=build /src/apps/admin/dist /usr/share/nginx/admin

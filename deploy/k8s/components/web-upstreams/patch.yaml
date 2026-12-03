@@ -1,0 +1,18 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  template:
+    spec:
+      containers:
+        - name: web
+          volumeMounts:
+            - name: upstreams
+              mountPath: /etc/nginx/upstreams.conf
+              subPath: upstreams.conf
+              readOnly: true
+      volumes:
+        - name: upstreams
+          configMap:
+            name: dticket-web-upstreams

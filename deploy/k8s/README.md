@@ -97,10 +97,23 @@ it: chaos CH-16 (one replica killed mid-order) and CH-20 (the relay leader kille
 prod-gcp details worth knowing:
 
 - `API_TASK_COUNT` is `"2"`, only the fallback when commerce cannot read its heartbeat count from Postgres.
-- nginx trusts `X-Forwarded-For` only from `35.191.0.0/16` and `130.211.0.0/22` (ConfigMap `dticket-web-real-ip` over `/etc/nginx/real_ip.conf`); never RFC1918, every pod is in it.
-- NetworkPolicy: `web` accepts only the load balancer ranges on 80 and 8081; the Go services accept only dticket pods (web and each other) plus the managed Prometheus collector on the internal ports. Egress is not restricted.
+- nginx trusts `X-Forwarded-For` only from `35.191.0.0/16`, `130.211.0.0/22` and the Gateway's reserved static IP (`LB_STATIC_IP/32`, placeholder; the Gateway binds it through `addresses`): the global ALB appends its forwarding-rule IP to the header, and `real_ip_recursive` must skip it to reach the buyer. ConfigMap `dticket-web-real-ip` over `/etc/nginx/real_ip.conf`; never RFC1918, every pod is in it.
+- The web pod sets the sysctl `net.ipv4.ip_unprivileged_port_start=0` so nginx binds :80 as user 65532 with no capability.
+- web's resolver and upstreams: the image default `/etc/nginx/upstreams.conf` (`infra/compose/upstreams.conf`) is for compose (Docker DNS, short names). dev and prod-gcp mount `components/web-upstreams` over it: `resolver kube-dns.kube-system.svc.cluster.local valid=10s` and `<svc>.dticket.svc.cluster.local:<port>` servers, same groups and options.
+- NetworkPolicy: `web` accepts only the load balancer ranges on 80 and 8081. Each Go service has its own policy (`<svc>-ingress`) opening each port to its real callers only, plus the managed Prometheus collector (`gmp-system`) on the internal port. Egress is not restricted. The edges, with the client code that needs each:
+
+| Target | Port | Allowed sources | Client |
+|---|---|---|---|
+| each service with routes | its `http` port | web | the nginx upstreams |
+| identity | 4021 (JWKS) | + commerce, queue-http, ticketing | `internal/commerce/app/app.go:304`, `internal/wr/adapters/adapters.go:92`, `cmd/ticketing/main.go:75` |
+| queue-http | 3000 (JWKS) | + commerce | `internal/commerce/app/app.go:262` (the guard) |
+| identity | 9021 (gRPC) | commerce, queue-http, queue-controller | `internal/commerce/app/app.go:667`, `cmd/queue/main.go:200` (both roles) |
+| commerce | 9023 (gRPC) | catalog, notification | `cmd/catalog/main.go:257`, `internal/notification/orders.go:34` |
+| catalog 9022, ticketing 9024 | gRPC | nobody (health only / reserved) | none |
+
+  No service calls commerce from the queue, and web reaches no gRPC port. Add the edge here and in `networkpolicy.yaml` with any new client.
 - The backoffice listener (`:8081`) has no public route: add one only behind a staff IdP.
-- The web image's nginx.conf resolves upstreams with the compose resolver (`127.0.0.11`); an image for a cluster must point `resolver` at kube-dns before this overlay serves traffic.
+- **Go-live requirement:** the `dticket/web` image must be a production build. `apps/web/Dockerfile` builds a dev image (`VITE_DEV_TOKEN_FRAGMENT=1`, `VITE_CHECKIN_TEST_HOOK=1`, the compose `nginx.conf` with its dev facade on :4020/:3000); a prod image without the dev flags is needed before this overlay serves buyers.
 
 ## Edge (final gateway table)
 

@@ -1,4 +1,7 @@
-# Ingress rules (Dataplane V2 on Autopilot enforces them). A pod selected by a policy accepts only what the policy lists.
+# Ingress per Go service (Dataplane V2 on Autopilot enforces them): each port is opened to its real callers only, as the
+# clients are wired in code (file:line in each header; deploy/k8s/README.md lists the edges). A pod selected by a policy
+# accepts nothing else. Egress is not restricted. Kubelet probes come from the node and are not filtered. The managed
+# Prometheus collector (namespace gmp-system) scrapes the internal ports. Jobs (migrate, kafkatopics) take no ingress.
 #
 # web: only the Google Cloud load balancer (health checks and proxies) on its serving ports.
 apiVersion: networking.k8s.io/v1
@@ -21,43 +24,206 @@ spec:
         - { protocol: TCP, port: 80 }
         - { protocol: TCP, port: 8081 }
 ---
-# The Go services: only dticket pods (web, and the services among themselves: catalog, notification, queue-http and
-# queue-controller to commerce / identity over gRPC and JWKS, commerce to identity and queue-http JWKS). Nothing from
-# outside the namespace except the managed Prometheus collector reading /metrics on the internal ports.
-# Kubelet probes come from the node and are not filtered.
+# identity: web (its routes); JWKS (:4021) from commerce (app.go:304), queue-http (adapters.go:92) and ticketing (cmd/ticketing/main.go:75);
+# gRPC :9021 from commerce (app.go:667, GetBuyerProfile) and the queue (cmd/queue/main.go:200: CustomerAdmin from queue-http,
+# ListLockedCustomers from queue-controller).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: services-from-dticket
+  name: identity-ingress
 spec:
   podSelector:
-    matchExpressions:
-      - key: app.kubernetes.io/name
-        operator: In
-        values:
-          - identity
-          - catalog
-          - commerce
-          - ticketing
-          - notification
-          - queue-http
-          - queue-controller
+    matchLabels:
+      app.kubernetes.io/name: identity
   policyTypes:
     - Ingress
   ingress:
     - from:
         - podSelector:
             matchLabels:
-              app.kubernetes.io/part-of: dticket
+              app.kubernetes.io/name: web
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: commerce
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: queue-http
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ticketing
+      ports:
+        - { protocol: TCP, port: 4021 }
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: commerce
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: queue-controller
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: queue-http
+      ports:
+        - { protocol: TCP, port: 9021 }
     - from:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: gmp-system
       ports:
         - { protocol: TCP, port: 9121 }
+---
+# catalog: web only. Its gRPC port (:9022) serves health only: nothing calls it, so no rule opens it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: catalog-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: catalog
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: web
+      ports:
+        - { protocol: TCP, port: 4022 }
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gmp-system
+      ports:
         - { protocol: TCP, port: 9122 }
+---
+# commerce: web (its routes); gRPC :9023 from catalog (cmd/catalog/main.go:257) and notification (internal/notification/orders.go:34).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: commerce-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: commerce
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: web
+      ports:
+        - { protocol: TCP, port: 4023 }
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: catalog
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: notification
+      ports:
+        - { protocol: TCP, port: 9023 }
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gmp-system
+      ports:
         - { protocol: TCP, port: 9020 }
+---
+# ticketing: web only (:9024 is reserved, nothing serves it).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ticketing-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: ticketing
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: web
+      ports:
+        - { protocol: TCP, port: 4024 }
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gmp-system
+      ports:
         - { protocol: TCP, port: 9124 }
+---
+# notification: web only.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: notification-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: notification
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: web
+      ports:
+        - { protocol: TCP, port: 4025 }
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gmp-system
+      ports:
         - { protocol: TCP, port: 9125 }
+---
+# queue-http: web (its routes); the commerce guard fetches its JWKS on :3000 (internal/commerce/app/app.go:262).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: queue-http-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: queue-http
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: web
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: commerce
+      ports:
+        - { protocol: TCP, port: 3000 }
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gmp-system
+      ports:
         - { protocol: TCP, port: 3090 }
+---
+# queue-controller: no traffic. Only the metrics scrape.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: queue-controller-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: queue-controller
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gmp-system
+      ports:
         - { protocol: TCP, port: 3100 }

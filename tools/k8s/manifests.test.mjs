@@ -201,11 +201,14 @@ test('prod-gcp: the catalog Deployment receives CATALOG_SALE_LOCK_DATABASE_URL f
   assert.match(readText('deploy/k8s/overlays/prod-gcp/config.yaml'), /CATALOG_SALE_LOCK_DATABASE_URL/);
 });
 
-test('prod-gcp: nginx trusts X-Forwarded-For from the GCLB ranges only (real_ip.conf)', () => {
+test('prod-gcp: nginx trusts X-Forwarded-For from the GCLB ranges and the Gateway IP only (real_ip.conf)', () => {
   const real = cm('dticket-web-real-ip');
   const conf = /real_ip\.conf: \|\n((?:    .*\n?)+)/.exec(real)?.[1] ?? '';
   const from = [...conf.matchAll(/^\s*set_real_ip_from\s+(\S+);/gm)].map((m) => m[1]).sort();
-  assert.deepEqual(from, ['130.211.0.0/22', '35.191.0.0/16']);
+  // the GCLB ranges, plus the Gateway's reserved static IP (placeholder): the ALB appends its forwarding-rule IP to
+  // X-Forwarded-For, and real_ip_recursive must skip it to reach the buyer
+  assert.deepEqual(from, ['130.211.0.0/22', '35.191.0.0/16', 'LB_STATIC_IP/32']);
+  assert.match(of('Gateway', prod)[0].text, /addresses:\n\s+- type: NamedAddress\n\s+value: dticket-lb-ip/);
   assert.match(conf, /real_ip_header X-Forwarded-For;/);
   assert.match(conf, /real_ip_recursive on;/);
   assert.doesNotMatch(conf, /\b(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/, 'no RFC1918 range');
@@ -231,19 +234,73 @@ test('prod-gcp: Gateway API on the global external managed class, route to web, 
   assert.match(of('GCPBackendPolicy', prod)[0].text, /name: web\n/);
 });
 
-test('prod-gcp: NetworkPolicy lets only the GCLB ranges reach web, and only web and the services reach the Go services', () => {
-  const nps = of('NetworkPolicy', prod);
-  const web = nps.find((d) => d.name === 'web-from-gclb');
+test('prod-gcp: NetworkPolicy lets only the GCLB ranges reach web, on its serving ports', () => {
+  const web = of('NetworkPolicy', prod).find((d) => d.name === 'web-from-gclb');
   assert.ok(web, 'web policy');
   const cidrs = [...web.text.matchAll(/cidr: (\S+)/g)].map((m) => m[1]).sort();
   assert.deepEqual(cidrs, ['130.211.0.0/22', '35.191.0.0/16']);
   assert.match(web.text, /app\.kubernetes\.io\/name: web/);
   assert.deepEqual([...web.text.matchAll(/port: (\d+)/g)].map((m) => m[1]).sort(), ['80', '8081']);
   assert.doesNotMatch(web.text, /podSelector:\n\s+matchLabels:\n\s+app\.kubernetes\.io\/part-of/, 'no pod may reach web');
-  const go = nps.find((d) => d.name === 'services-from-dticket');
-  assert.ok(go, 'services policy');
-  assert.doesNotMatch(go.text, /ipBlock|0\.0\.0\.0\/0/);
-  assert.match(go.text, /app\.kubernetes\.io\/part-of: dticket/);
-  for (const s of GO_SERVICES) assert.match(go.text, new RegExp(`- ${s}$`, 'm'), s);
-  assert.doesNotMatch(go.text, /^\s+- web$/m, 'web is a source, not a target of this policy');
+});
+
+test('web binds :80 as non-root through the unprivileged-port sysctl', () => {
+  assert.match(of('Deployment').find((d) => d.name === 'web').text, /sysctls:\n\s+- name: net\.ipv4\.ip_unprivileged_port_start\n\s+value: "0"/);
+});
+
+for (const [env, set] of [['dev', dev], ['prod-gcp', prod]]) {
+  test(`${env}: web mounts upstreams.conf with kube-dns and FQDN upstream servers`, () => {
+    const web = of('Deployment', set).find((d) => d.name === 'web').text;
+    assert.match(web, /mountPath: \/etc\/nginx\/upstreams\.conf\n\s+name: upstreams\n\s+readOnly: true\n\s+subPath: upstreams\.conf/);
+    assert.match(web, /configMap:\n\s+name: dticket-web-upstreams/);
+    const cmText = of('ConfigMap', set).find((d) => d.name === 'dticket-web-upstreams')?.text ?? '';
+    assert.match(cmText, /resolver kube-dns\.kube-system\.svc\.cluster\.local valid=10s/);
+    assert.doesNotMatch(cmText, /127\.0\.0\.11/);
+    const servers = [...cmText.matchAll(/^\s*server (\S+?);?\s/gm)].map((m) => m[1]);
+    assert.ok(servers.length >= 7, 'every upstream group declares its server');
+    for (const sv of servers) assert.match(sv, /^[a-z-]+\.dticket\.svc\.cluster\.local:\d+$/, sv);
+    // same groups, ports and options as infra/compose/upstreams.conf
+    const compose = readText('infra/compose/upstreams.conf');
+    const names = (t) => [...t.matchAll(/^\s*upstream (\S+) \{/gm)].map((m) => m[1]).sort();
+    assert.deepEqual(names(cmText), names(compose));
+    const ports = (t) => [...t.matchAll(/^\s*server \S+?:(\d+) (.*?);?$/gm)].map((m) => `${m[1]} ${m[2].replace(/;$/, '')}`).sort();
+    assert.deepEqual(ports(cmText), ports(compose));
+  });
+}
+
+// every allowed ingress edge: [target service, port, sources]; the source of the code that needs it is in the README
+const ALL_HTTP = { identity: 4021, catalog: 4022, commerce: 4023, ticketing: 4024, notification: 4025, 'queue-http': 3000 };
+const GRPC_EDGES = { 9021: ['commerce', 'queue-controller', 'queue-http'], 9023: ['catalog', 'notification'] };
+const JWKS_EXTRA = { 4021: ['commerce', 'queue-http', 'ticketing'], 3000: ['commerce'] };
+const INTERNAL = { identity: 9121, catalog: 9122, commerce: 9020, ticketing: 9124, notification: 9125, 'queue-http': 3090, 'queue-controller': 3100 };
+const edgesOf = (np) => {
+  const rules = np.text.split(/^  - from:$/m).slice(1);
+  return rules.flatMap((r) => {
+    const ports = [...r.matchAll(/port: (\d+)/g)].map((m) => Number(m[1]));
+    const src = [...r.matchAll(/app\.kubernetes\.io\/name: (\S+)/g)].map((m) => m[1]);
+    const ns = /kubernetes\.io\/metadata\.name: (\S+)/.exec(r)?.[1];
+    return ports.map((port) => ({ port, from: ns ? [`ns:${ns}`] : src.sort() }));
+  });
+};
+test('prod-gcp: one NetworkPolicy per Go service lets only its real callers reach each port', () => {
+  const nps = of('NetworkPolicy', prod);
+  for (const svc of GO_SERVICES) {
+    const np = nps.find((d) => d.name === `${svc}-ingress`);
+    assert.ok(np, `${svc}-ingress`);
+    assert.match(np.text, new RegExp(`podSelector:\\n\\s+matchLabels:\\n\\s+app\\.kubernetes\\.io/name: ${svc}\\n`));
+    assert.doesNotMatch(np.text, /ipBlock|0\.0\.0\.0\/0|part-of/, svc);
+    const want = [];
+    if (ALL_HTTP[svc]) want.push({ port: ALL_HTTP[svc], from: ['web', ...(JWKS_EXTRA[ALL_HTTP[svc]] ?? [])].sort() });
+    for (const [port, from] of Object.entries(GRPC_EDGES)) if ((port === '9021' && svc === 'identity') || (port === '9023' && svc === 'commerce')) want.push({ port: Number(port), from });
+    want.push({ port: INTERNAL[svc], from: ['ns:gmp-system'] });
+    const key = (e) => `${e.port}<-${e.from.join(',')}`;
+    assert.deepEqual(edgesOf(np).map(key).sort(), want.map(key).sort(), svc);
+  }
+  // web cannot reach any gRPC port, or any internal one
+  for (const np of nps.filter((d) => d.name !== 'web-from-gclb')) {
+    for (const e of edgesOf(np).filter((x) => [9021, 9022, 9023, 9024].includes(x.port))) assert.ok(!e.from.includes('web'), `${np.name} :${e.port}`);
+  }
+  assert.ok(!nps.some((d) => d.name === 'services-from-dticket'), 'the blanket policy is gone');
+  // Jobs (migrate, kafkatopics) take no ingress: no policy names them
+  for (const np of nps) assert.doesNotMatch(np.text, /name: (migrate|kafkatopics)\n/);
 });

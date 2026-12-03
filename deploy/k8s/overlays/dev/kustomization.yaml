@@ -4,6 +4,8 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
   - ../../base
+components:
+  - ../../components/web-upstreams
 replicas:
   - { name: identity, count: 1 }
   - { name: catalog, count: 1 }

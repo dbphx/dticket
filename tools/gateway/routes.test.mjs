@@ -64,7 +64,12 @@ function loadConf(rel) {
   const tree = parseNginx(readFileSync(join(root, rel), 'utf8'));
   const http = tree.find((d) => d.name === 'http');
   const upstreams = new Map();
-  for (const d of http.children.filter((d) => d.name === 'upstream')) {
+  // the compose config keeps its resolver and upstream groups in /etc/nginx/upstreams.conf (infra/compose/upstreams.conf)
+  const inc = http.children.some((d) => d.name === 'include' && d.args[0] === '/etc/nginx/upstreams.conf');
+  const upstreamDecls = inc
+    ? [...http.children, ...parseNginx(`http { ${readFileSync(join(root, 'infra/compose/upstreams.conf'), 'utf8')} }`).find((d) => d.name === 'http').children]
+    : http.children;
+  for (const d of upstreamDecls.filter((d) => d.name === 'upstream')) {
     upstreams.set(d.args[0], d.children.filter((s) => s.name === 'server').map((s) => s.args));
   }
   const servers = http.children.filter((d) => d.name === 'server').map((s) => ({

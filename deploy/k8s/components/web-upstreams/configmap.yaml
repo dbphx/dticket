@@ -1,0 +1,37 @@
+# web's resolver and upstream groups for a cluster: kube-dns and the Services' FQDNs. Same upstream names, ports and
+# options as infra/compose/upstreams.conf (the image default: Docker DNS, short names); tools/k8s/manifests.test.mjs
+# compares them. Mounted over /etc/nginx/upstreams.conf by patch.yaml. The `resolve` re-resolution (every 10 s) is
+# what drops a scaled-down or replaced pod from an upstream group.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dticket-web-upstreams
+data:
+  upstreams.conf: |
+    resolver kube-dns.kube-system.svc.cluster.local valid=10s ipv6=off;
+    resolver_timeout 1s;
+    upstream queue_http {
+      zone queue_http 64k;
+      server queue-http.dticket.svc.cluster.local:3000 resolve max_fails=3 fail_timeout=5s;
+    }
+    upstream commerce {
+      zone commerce 64k;
+      server commerce.dticket.svc.cluster.local:4023 resolve max_fails=3 fail_timeout=5s;
+    }
+    upstream catalog {
+      zone catalog 64k;
+      server catalog.dticket.svc.cluster.local:4022 resolve max_fails=3 fail_timeout=5s;
+    }
+    upstream identity {
+      zone identity 64k;
+      server identity.dticket.svc.cluster.local:4021 resolve max_fails=3 fail_timeout=5s;
+    }
+    upstream ticketing {
+      zone ticketing 64k;
+      server ticketing.dticket.svc.cluster.local:4024 resolve max_fails=3 fail_timeout=5s;
+    }
+    upstream notification {
+      zone notification 64k;
+      server notification.dticket.svc.cluster.local:4025 resolve max_fails=3 fail_timeout=5s;
+      server commerce.dticket.svc.cluster.local:4023 resolve backup;
+    }

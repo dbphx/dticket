@@ -8,6 +8,9 @@ metadata:
   name: dticket
 spec:
   gatewayClassName: gke-l7-global-external-managed
+  addresses:
+    - type: NamedAddress
+      value: dticket-lb-ip # placeholder: the global static IP reserved by the platform (= LB_STATIC_IP in web-real-ip.yaml)
   listeners:
     - name: https
       protocol: HTTPS

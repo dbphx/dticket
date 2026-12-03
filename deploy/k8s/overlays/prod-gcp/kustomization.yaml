@@ -10,6 +10,8 @@ resources:
   - web-real-ip.yaml
   - networkpolicy.yaml
   - gateway.yaml
+components:
+  - ../../components/web-upstreams
 patches:
   - path: config.yaml
   - path: replicas.yaml

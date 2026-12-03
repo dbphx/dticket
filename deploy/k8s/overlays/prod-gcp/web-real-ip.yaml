@@ -1,5 +1,8 @@
-# nginx trusts X-Forwarded-For only from the Google Cloud load balancer's ranges (health checks and the GFE proxies),
-# so the rate-limit key ($remote_addr after real_ip) is the buyer's address and a pod cannot forge it. Never add
+# nginx trusts X-Forwarded-For only from the Google Cloud load balancer: its ranges (health checks and the GFE proxies)
+# and the Gateway's reserved static IP. The global external ALB sends `X-Forwarded-For: <client>, <forwarding-rule IP>`,
+# so without that IP real_ip_recursive stops at the VIP and every buyer shares one $remote_addr. The platform reserves
+# the address (ops/runbooks/gcp-setup.md) and gateway.yaml binds it (`addresses`); replace LB_STATIC_IP with it.
+# The rate-limit key ($remote_addr after real_ip) is then the buyer's address and a pod cannot forge it. Never add
 # 10/8, 172.16/12 or 192.168/16 here: every pod in the cluster sits in one of them. Replaces the web image's default
 # /etc/nginx/real_ip.conf (infra/compose/real_ip.conf, the compose bridge). tools/k8s/manifests.test.mjs checks it.
 apiVersion: v1
@@ -10,5 +13,6 @@ data:
   real_ip.conf: |
     set_real_ip_from 35.191.0.0/16;
     set_real_ip_from 130.211.0.0/22;
+    set_real_ip_from LB_STATIC_IP/32; # placeholder: the Gateway's reserved static IP
     real_ip_header X-Forwarded-For;
     real_ip_recursive on;
