@@ -74,7 +74,7 @@ Khi Redis chết, mỗi replica commerce lấy `holdRate / ApiTaskCount` (`inter
 
 ### 2. Postgres sau pooler (chế độ transaction)
 
-- **Prepared statement:** đặt `default_query_exec_mode=exec` trong DSN (pgx đọc tham số này từ connection string), không sửa code. Dev và prod đều đi qua pooler.
+- **Prepared statement:** giữ chế độ mặc định của pgx (cache prepared statement). Pooler bật hỗ trợ prepared statement ở chế độ transaction: PgBouncer `max_prepared_statements=200`, Cloud SQL managed pooling cờ `max_prepared_statements` tương ứng. Không dùng `default_query_exec_mode=exec` vì chế độ đó làm mất kiểu tham số (`jsonb` từ `map[string]any` lỗi `unknown type (OID 0)`). Dev và prod đều đi qua pooler.
 - **search_path:** đang truyền bằng tham số khởi động trong DSN; pooler ở chế độ transaction không đảm bảo giữ tham số này. Chuyển sang `ALTER ROLE svc_<schema> SET search_path = <schema>` (migration), và kiểm lúc khởi động bằng `SHOW search_path` thay vì đọc DSN. Giữ nguyên luật "khác schema của mình thì từ chối khởi động".
 - **Khoá ngừng bán của catalog** (`pg_try_advisory_lock` theo phiên, `internal/catalogadmin/salestate.go:211`): pool khoá riêng (`lockPool`) nối thẳng Postgres, không qua pooler (DSN riêng, ví dụ `CATALOG_SALE_LOCK_DATABASE_URL`).
 - **Migration** (`cmd/migrate`) luôn nối thẳng Postgres.
@@ -110,7 +110,7 @@ Người dùng yêu cầu dev gần mô hình prod nhất có thể. Nguyên t�
 
 | Đường | Prod | Dev |
 |---|---|---|
-| App → Postgres | qua managed pooling (transaction), `default_query_exec_mode=exec`, `target_session_attrs=read-write`, role `svc_*` có `search_path` | qua **PgBouncer** chế độ transaction, cùng tham số DSN, cùng role |
+| App → Postgres | qua managed pooling (transaction, `max_prepared_statements` > 0), `target_session_attrs=read-write`, role `svc_*` có `search_path` | qua **PgBouncer** chế độ transaction, cùng tham số DSN, cùng role |
 | Migrate, khoá ngừng bán → Postgres | nối thẳng | nối thẳng |
 | App → Redis | `rediss://` + AUTH + CA | Redis bật **TLS + `requirepass`**, CA tự ký sinh bởi `keys` (cùng nơi sinh khoá JWT) |
 | App → Kafka | TLS + SASL PLAIN (khoá service account) | Kafka bật **TLS + SASL PLAIN** (user dev) |

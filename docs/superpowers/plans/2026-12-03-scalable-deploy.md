@@ -17,7 +17,7 @@
 - Không kéo image bên thứ ba mới. Chỉ được: image đang có trong `docker-compose.yml`, và `alpine` chính thức (cho PgBouncer). Cluster kind (`kindest/node`) không dùng trong plan này.
 - Test Go hiện có (testkit chạy container plaintext riêng) phải xanh mà không cần TLS / SASL: biến mới không đặt ⇒ hành vi cũ.
 - Biến môi trường mới: `REDIS_CA_FILE`, `KAFKA_TLS`, `KAFKA_CA_FILE`, `KAFKA_SASL_MECHANISM` (`""` | `PLAIN`), `KAFKA_SASL_USERNAME`, `KAFKA_SASL_PASSWORD`, `CATALOG_SALE_LOCK_DATABASE_URL`. Mỗi biến ghi vào `.env.example` và `docs/system/operations.md`.
-- DSN của service qua pooler mang `default_query_exec_mode=exec&target_session_attrs=read-write`; `DATABASE_URL` (owner, migrate, rollback inprocess) và `CATALOG_SALE_LOCK_DATABASE_URL` nối thẳng Postgres.
+- DSN của service qua pooler mang `target_session_attrs=read-write`; `DATABASE_URL` (owner, migrate, rollback inprocess) và `CATALOG_SALE_LOCK_DATABASE_URL` nối thẳng Postgres.
 - Heartbeat: ghi mỗi **5 s**, đếm instance thấy trong **15 s**, tối thiểu 1; PG lỗi ⇒ dùng `API_TASK_COUNT` (mặc định 1).
 - HPA prod: gateway 2–6, queue-http 2–10, commerce 2–10, identity 2–6, catalog 2–6, ticketing 2–6, notification 2–6; queue-controller cố định 2, không HPA.
 - Vùng GCP `asia-southeast1`; GKE Autopilot; Kafka prod SASL PLAIN qua TLS.
@@ -69,8 +69,8 @@
 - Consumes: Task 1 (role search_path, `CATALOG_SALE_LOCK_DATABASE_URL`).
 - Produces: endpoint dev `pgbouncer:6432` (container) / `127.0.0.1:6432` (máy).
 
-- [ ] **Step 1: Build image** — Dockerfile `FROM alpine:3.20`, `apk add --no-cache pgbouncer`, chạy bằng user `pgbouncer`, `EXPOSE 6432`. ini: `listen_addr=0.0.0.0`, `listen_port=6432`, `pool_mode=transaction`, `[databases] * = host=postgres port=5432`, `auth_type=scram-sha-256`, `auth_file=/etc/pgbouncer/userlist.txt`, `max_client_conn=2000`, `default_pool_size=20`, `max_prepared_statements=0`, `ignore_startup_parameters=extra_float_digits`. userlist: `dticket`/`dticket` và mỗi `svc_*`/`dticket-svc-dev` (mật khẩu dev, đã có trong `.env.example`).
-- [ ] **Step 2: Compose** — service `pgbouncer` không profile (chạy cho cả `dev` và `full`), `depends_on: postgres healthy`, `ports: ["127.0.0.1:6432:6432"]`, healthcheck `pg_isready -h 127.0.0.1 -p 6432`. Mọi `*_DATABASE_URL` của service (compose và `.env.example`) đổi sang `@pgbouncer:6432` / `@localhost:6432` + `&default_query_exec_mode=exec&target_session_attrs=read-write`. `DATABASE_URL` (owner) và `CATALOG_SALE_LOCK_DATABASE_URL` (`svc_catalog`, cổng 5432) nối thẳng. Service phụ thuộc `pgbouncer` thay vì `postgres`.
+- [ ] **Step 1: Build image** — Dockerfile `FROM alpine:3.20`, `apk add --no-cache pgbouncer`, chạy bằng user `pgbouncer`, `EXPOSE 6432`. ini: `listen_addr=0.0.0.0`, `listen_port=6432`, `pool_mode=transaction`, `[databases] * = host=postgres port=5432`, `auth_type=scram-sha-256`, `auth_file=/etc/pgbouncer/userlist.txt`, `max_client_conn=2000`, `default_pool_size=20`, `max_prepared_statements=200`, `ignore_startup_parameters=extra_float_digits`. userlist: `dticket`/`dticket` và mỗi `svc_*`/`dticket-svc-dev` (mật khẩu dev, đã có trong `.env.example`).
+- [ ] **Step 2: Compose** — service `pgbouncer` không profile (chạy cho cả `dev` và `full`), `depends_on: postgres healthy`, `ports: ["127.0.0.1:6432:6432"]`, healthcheck `pg_isready -h 127.0.0.1 -p 6432`. Mọi `*_DATABASE_URL` của service (compose và `.env.example`) đổi sang `@pgbouncer:6432` / `@localhost:6432` + `&target_session_attrs=read-write`. `DATABASE_URL` (owner) và `CATALOG_SALE_LOCK_DATABASE_URL` (`svc_catalog`, cổng 5432) nối thẳng. Service phụ thuộc `pgbouncer` thay vì `postgres`.
 - [ ] **Step 3: Verify**
   - `SELECT count(*) FROM commerce.orders` ghi lại; `pnpm full:up`; cùng câu lệnh ⇒ bằng nhau.
   - `docker compose -p dticket-full exec pgbouncer psql -h 127.0.0.1 -p 6432 -U svc_commerce -c 'SHOW search_path' dticket` ⇒ `commerce`.
@@ -228,7 +228,7 @@ Người dùng yêu cầu: mọi service phải idempotent, scale lên không đ
 - [ ] **Step 1: Write the failing test rules** trong `manifests.test.mjs`:
   - base: không Deployment nào có `spec.replicas`.
   - dev: mọi Deployment `replicas: 1`, không có HPA.
-  - prod-gcp: HPA đúng bảng Global Constraints (min/max, `averageUtilization` CPU 60); queue-controller `replicas: 2`, không HPA; mọi Deployment có `topologySpreadConstraints` theo `topology.kubernetes.io/zone`; ConfigMap có `KAFKA_TLS=true`, `KAFKA_SASL_MECHANISM=PLAIN`; mọi `*_DATABASE_URL` mẫu trong overlay chứa `default_query_exec_mode=exec`.
+  - prod-gcp: HPA đúng bảng Global Constraints (min/max, `averageUtilization` CPU 60); queue-controller `replicas: 2`, không HPA; mọi Deployment có `topologySpreadConstraints` theo `topology.kubernetes.io/zone`; ConfigMap có `KAFKA_TLS=true`, `KAFKA_SASL_MECHANISM=PLAIN`; mọi `*_DATABASE_URL` mẫu trong overlay chứa `target_session_attrs=read-write`.
   - Các luật cũ (probe, securityContext, PDB, maxUnavailable 0) áp cho `web`.
 - [ ] **Step 2: Run, expect FAIL** — `pnpm k8s:validate`
 - [ ] **Step 3: Implement** overlay. `gateway.yaml`: `Gateway` lớp `gke-l7-global-external-managed`, `HTTPRoute` → service `web`, `GCPBackendPolicy` gắn chính sách Cloud Armor tên giữ chỗ `dticket-armor`; tên miền / chứng chỉ là giá trị giữ chỗ. `serviceaccounts.yaml`: annotation `iam.gke.io/gcp-service-account: <svc>@PROJECT_ID.iam.gserviceaccount.com`. `resources` khởi đầu ghi chú "chỉnh sau k6 staging".
