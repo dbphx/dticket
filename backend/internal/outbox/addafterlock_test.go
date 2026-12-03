@@ -48,8 +48,9 @@ var golden = []string{
 	"payments/refund.go:refundManual refund.failed",
 	"payments/refund.go:refundOrder <typ>",
 	"payments/refund.go:refundSucceeded refund.completed",
-	"tickets/issue.go:issue tickets.issued",     // ticketing: under the order_state row lock
-	"tickets/void.go:voidTickets ticket.voided", // ticketing: lockOrderState, then the ticket rows by id
+	"payments/unconfirmed.go:openUnconfirmed payment.incident_opened", // orders.LockOrder first, same tx
+	"tickets/issue.go:issue tickets.issued",                           // ticketing: under the order_state row lock
+	"tickets/void.go:voidTickets ticket.voided",                       // ticketing: lockOrderState, then the ticket rows by id
 	"wr/adapters/order_events.go:InsertOrderEvent <typ>",
 }
 
