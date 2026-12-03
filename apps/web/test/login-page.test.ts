@@ -164,7 +164,7 @@ describe('/login: username + password', () => {
     type('#password', 'matkhau123');
     submit('#pw-form');
     await flush();
-    expect(q('#pw-error').textContent).toBe('Hệ thống đang bận. Vui lòng thử lại sau ít phút.');
+    expect(q('#pw-error').textContent).toBe('Hệ thống đang quá tải. Vui lòng thử lại sau ít phút.');
   });
 });
 

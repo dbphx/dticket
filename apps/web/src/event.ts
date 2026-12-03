@@ -4,6 +4,7 @@ import { formatDateTime, formatPrice } from './format.js';
 import { errorMessage } from './i18n.js';
 import { loginUrl, movedEventPath, slugFrom, waitingUrl } from './nav.js';
 import { sanitizeHtml } from './sanitize.js';
+import { mascotEl } from './mascot.js';
 import { $, el, shell } from './shell.js';
 
 interface TicketType { id: string; code: string; mode: string; onSale: boolean; name: string; price: number; available: number | null }
@@ -38,6 +39,7 @@ function notFound(): void {
   err.className = 'lead';
   err.replaceChildren(t.event.notFoundLead, ' ', el('a', { href: '/events', text: t.event.seeOthers }));
   err.hidden = false;
+  err.before(mascotEl(document, 'confused', 'result-mascot'));
   main.setAttribute('aria-busy', 'false');
 }
 

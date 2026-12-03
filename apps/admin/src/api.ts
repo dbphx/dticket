@@ -9,6 +9,8 @@ export class ApiError extends Error {
     readonly status: number,
     readonly code: string,
     readonly details: Record<string, unknown> = {},
+    /** The Retry-After header (seconds), when the answer had one. */
+    readonly retryAfterS: number | null = null,
   ) {
     super(code);
     this.name = 'ApiError';
@@ -85,7 +87,8 @@ export class AdminApi {
     }
     if (!res.ok) {
       const e = json?.error ?? {};
-      throw new ApiError(res.status, typeof e.code === 'string' ? e.code : `HTTP_${res.status}`, e.details ?? {});
+      const ra = Number(res.headers?.get?.('retry-after'));
+      throw new ApiError(res.status, typeof e.code === 'string' ? e.code : `HTTP_${res.status}`, e.details ?? {}, Number.isFinite(ra) && ra > 0 ? ra : null);
     }
     return json as T;
   }

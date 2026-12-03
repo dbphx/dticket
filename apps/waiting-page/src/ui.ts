@@ -1,6 +1,7 @@
 // DOM rendering of a ViewModel. All text goes through textContent (no HTML injection from status.message
 // or event titles).
 import type { Strings } from './i18n.js';
+import { setPose, type Pose } from './mascot.js';
 import type { ViewKind, ViewModel } from './view.js';
 
 /** Position updates reach screen readers at most this often (ruling 8); state changes go at once. */
@@ -27,6 +28,12 @@ export class LiveAnnouncer {
   }
 }
 
+/** Bé Tích's pose per screen: waiting, celebrating when called, sleepy while paused, puzzled when refused. */
+export const POSE: Record<ViewKind, Pose> = {
+  OFF: 'party', SCHEDULED: 'wait', PREQUEUE: 'wait', OPENING: 'wait', JOIN: 'wait', WAITING: 'wait', CALLED: 'party', ADMITTED: 'party',
+  PAUSED: 'sleepy', DRAINING: 'sleepy', RECOVERING: 'sorry', REVOKED: 'confused', EXPIRED: 'sleepy',
+};
+
 export interface UiHandlers {
   onJoin(): void;
   onLeave(): void;
@@ -39,6 +46,8 @@ export interface UiExtras {
   notice?: string | null;
   seq?: number | null;
   busy?: boolean;
+  /** The error's text only counts its wait down: not read out again every second. */
+  errorTicking?: boolean;
   /** Our turn, and another tab of this account already opened checkout. */
   otherTab?: boolean;
   /** Why the buyer is here again (the checkout's time ran out); null = nothing to say. */
@@ -64,7 +73,7 @@ export class Ui {
     headline: $('headline'), requeued: $('requeued'), detail: $('detail'), note: $('note'), waiting: $('waiting'), progress: $('progress'),
     bar: $('bar'), eta: $('eta'), message: $('message'), events: $('events'), error: $('error'),
     join: $('join') as HTMLButtonElement, toEvent: $('to-event') as HTMLButtonElement, openHere: $('open-here') as HTMLButtonElement, leave: $('leave') as HTMLButtonElement, confirm: $('confirm'),
-    mySeq: $('my-seq'), serving: $('serving'),
+    mySeq: $('my-seq'), serving: $('serving'), mascot: $('mascot'),
     confirmText: $('confirm-text'), confirmYes: $('confirm-yes') as HTMLButtonElement, confirmNo: $('confirm-no') as HTMLButtonElement,
   };
   private lastEvents = '';
@@ -117,7 +126,11 @@ export class Ui {
     e.openHere.hidden = !x.otherTab;
     show(e.note, vm.note);
     show(e.message, vm.message);
+    // announced when it appears (role=alert); the per-second countdown that follows is silent
+    if (x.errorTicking && e.error.textContent && !e.error.hidden) e.error.setAttribute('aria-live', 'off');
+    else e.error.removeAttribute('aria-live');
     show(e.error, x.error);
+    setPose(e.mascot, x.error ? 'sorry' : POSE[vm.kind]);
 
     const waiting = vm.progress !== null && (vm.kind === 'WAITING' || vm.kind === 'PAUSED' || vm.kind === 'CALLED');
     e.waiting.hidden = !waiting;

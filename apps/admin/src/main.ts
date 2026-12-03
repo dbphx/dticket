@@ -90,7 +90,9 @@ function shell(...content: (Node | null)[]): void {
   app.replaceChildren(
     h('div', { class: 'layout' },
       h('aside', { class: 'side' },
-        h('a', { href: '#/events', class: 'brand' }, 'DTicket', h('span', {}, 'Ban tổ chức')),
+        h('a', { href: '#/events', class: 'brand' },
+          h('img', { src: `${import.meta.env.BASE_URL}mark.svg`, alt: '', width: 32, height: 32, class: 'brand-mark' }),
+          h('div', { class: 'brand-text' }, 'DTicket', h('span', {}, 'Ban tổ chức'))),
         h('a', { href: '#/events/new', class: 'button create' }, '+ Tạo sự kiện'),
         h('nav', {},
           h('a', { href: '#/events', class: here === '#/events' || here.startsWith('#/events/') && here !== '#/events/new' ? 'active' : '' }, 'Sự kiện của tôi'),
@@ -107,6 +109,10 @@ function shell(...content: (Node | null)[]): void {
 
 /** Runs a write, shows its error, returns null on failure. */
 async function attempt<T>(fn: () => Promise<T>, ok?: string): Promise<T | null> {
+  // the button that started the write stays off until it answers: no double create / double stop
+  const active = document.activeElement;
+  const btn = active instanceof HTMLButtonElement && !active.disabled ? active : null;
+  if (btn) { btn.disabled = true; btn.setAttribute('aria-busy', 'true'); }
   try {
     const v = await fn();
     if (ok) flash('ok', ok);
@@ -118,6 +124,8 @@ async function attempt<T>(fn: () => Promise<T>, ok?: string): Promise<T | null> 
     }
     flash('err', errorMessage(e));
     return null;
+  } finally {
+    if (btn) { btn.disabled = false; btn.removeAttribute('aria-busy'); }
   }
 }
 

@@ -7,6 +7,7 @@ import { clearAdmission, clearOrder } from './admission.js';
 import { checkoutMessage } from './checkout-codes.js';
 import { isSlug, loginUrl, TICKETS_URL } from './nav.js';
 import { pollOrder, type ResultOrder, type ResultState } from './result-state.js';
+import { mascotEl, setPose, type Pose } from './mascot.js';
 import { $, shell } from './shell.js';
 
 const { t, api, storage } = shell('payment-result', 'Kết quả thanh toán');
@@ -19,6 +20,10 @@ const payAgain = $('pay-again') as HTMLAnchorElement;
 const toEvent = $('to-event') as HTMLAnchorElement;
 const toTickets = $('to-tickets') as HTMLAnchorElement;
 document.title = `${tr.title} — DTicket`;
+// Bé Tích says the outcome at a glance (decorative; the text carries it)
+const mascot = mascotEl(document, 'wait', 'result-mascot');
+$('title').before(mascot);
+const POSE: Record<ResultState['kind'], Pose> = { paid: 'party', pending: 'wait', slow: 'wait', failed: 'sorry', expired: 'sleepy', cancelled: 'sleepy', refunded: 'wait' };
 $('title').textContent = tr.title;
 result.textContent = tr.checking;
 $('order-lbl').textContent = t.checkout.orderLabel;
@@ -46,9 +51,11 @@ function render(s: ResultState, o: ResultOrder): void {
   const x = TEXT[s.kind];
   body.dataset.state = s.kind.toUpperCase();
   body.dataset.status = o.status;
+  setPose(mascot, POSE[s.kind]);
   $('title').textContent = x.title;
   document.title = `${x.title} — DTicket`;
   result.textContent = x.title;
+  result.classList.add('sr-only'); // the heading says it already; still announced (role=status)
   $('order').hidden = false;
   $('order-id').textContent = o.orderId;
   const led = $('order-status');
@@ -76,6 +83,9 @@ function fail(e: unknown): void {
   err.textContent = checkoutMessage(t, e);
   err.hidden = false;
   body.dataset.state = 'ERROR';
+  setPose(mascot, 'confused');
+  // nothing is being checked any more: drop "Đang kiểm tra…" unless an earlier answer is on screen
+  if ($('order').hidden) result.textContent = '';
 }
 
 async function main(): Promise<void> {

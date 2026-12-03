@@ -10,7 +10,7 @@ const SW_FILE = 'sw.js';
 const SW_MANIFEST = '__DT_CHECKIN_SW__';
 const BASE = '/checkin/';
 // files of public/ (copied after the bundle is generated, so the worker's list names them by hand)
-const PUBLIC_FILES = ['manifest.webmanifest', 'icon.svg'];
+const PUBLIC_FILES = ['manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png', 'apple-touch-icon.png'];
 
 /**
  * The service worker (src/sw.ts) is built as its own entry at the dist root (/checkin/sw.js, a fixed name: the

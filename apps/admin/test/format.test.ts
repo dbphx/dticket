@@ -44,3 +44,12 @@ describe('labels and errors', () => {
     expect(m).toMatch(/vài giây/);
   });
 });
+
+describe('overload and rate limits (GO-API-125)', () => {
+  it('says how long to wait when the server named it', () => {
+    expect(errorMessage(new ApiError(503, 'SERVICE_UNAVAILABLE', {}, 15))).toBe('Hệ thống đang quá tải, thử lại sau 15 giây.');
+    expect(errorMessage(new ApiError(503, 'HTTP_503'))).toBe('Hệ thống đang quá tải, thử lại sau ít phút.');
+    expect(errorMessage(new ApiError(429, 'HTTP_429', {}, 3))).toBe('Thao tác quá nhanh, thử lại sau 3 giây.');
+    expect(errorMessage(new ApiError(429, 'RATE_LIMITED', { retryAfter: 20 }))).toBe('Thao tác quá nhanh, thử lại sau 20 giây.');
+  });
+});

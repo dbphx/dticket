@@ -52,7 +52,7 @@ describe('checkout codes', () => {
   it('falls back to the shared messages (queue codes, network, unknown)', () => {
     expect(checkoutMessage(VI, new ApiError(0, 'NETWORK'))).toBe(VI.network);
     expect(checkoutMessage(VI, new ApiError(403, 'ADMISSION_EXPIRED'))).toBe('Sự kiện đang đông, bạn cần vào hàng chờ.');
-    expect(checkoutMessage(VI, new ApiError(500, 'WHAT'))).toBe('Đã có lỗi xảy ra. Mã tham chiếu: WHAT.');
+    expect(checkoutMessage(VI, new ApiError(500, 'WHAT'))).toBe('Hệ thống đang gặp sự cố tạm thời. Vui lòng thử lại sau ít phút (mã tham chiếu WHAT).');
   });
   it('unavailableSeatIds reads details.unavailableSeatIds (strings only)', () => {
     expect(unavailableSeatIds(new ApiError(409, 'SEAT_UNAVAILABLE', { unavailableSeatIds: ['a', 2, 'b'] }))).toEqual(['a', 'b']);

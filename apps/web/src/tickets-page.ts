@@ -10,6 +10,7 @@ import { go } from './go.js';
 import { loginUrl } from './nav.js';
 import { qrSvg } from './qr-render.js';
 import { forgetMine, readMine, saveMine, tokenSubject } from './my-tickets-store.js';
+import { mascotEl } from './mascot.js';
 import { $, el, shell } from './shell.js';
 import { localStore } from './storage.js';
 import { tablist } from './tabs.js';
@@ -122,7 +123,8 @@ function ticketItem(k: MyTicket, s: MyShow): HTMLElement {
 function render(which: Which, data: Mine): void {
   const panel = $(`panel-${which}`);
   if (data.shows.length === 0) {
-    panel.replaceChildren(el('p', { class: 'empty muted', text: which === 'upcoming' ? tt.emptyUpcoming : tt.emptyPast }));
+    panel.replaceChildren(el('div', { class: 'state' }, mascotEl(document, 'sleepy'),
+      el('p', { class: 'empty muted', text: which === 'upcoming' ? tt.emptyUpcoming : tt.emptyPast })));
     return;
   }
   panel.replaceChildren(...data.shows.map((s) => {

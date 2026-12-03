@@ -57,6 +57,12 @@ export interface Strings {
     empty: string;
     from: (price: string) => string;
     onSale: string;
+    hotTitle: string;
+    hotLead: string;
+    upcomingTitle: string;
+    upcomingLead: string;
+    allTitle: string;
+    badge: { low: string; new: string; soon: string; notOnSale: string; soldOut: string };
   };
   event: {
     back: string;
@@ -205,6 +211,8 @@ export interface Strings {
   /** A wait shown in an error ran out (the live countdown's last text). */
   canRetry: string;
   generic: (ref: string) => string;
+  /** A 5xx without a known code: a temporary fault, with the reference for support. */
+  serverError: (ref: string) => string;
 }
 
 export type AccountProblem =
@@ -267,6 +275,19 @@ const retryOf = (d: D, r: number | null): number => {
   const v = typeof d.retryAfter === 'number' ? d.retryAfter : r;
   return v && v > 0 ? v : 60;
 };
+
+/** SERVICE_UNAVAILABLE's wait: details.retryAfter or Retry-After; null when the server named none. */
+const overloadWait = (d: D, r: number | null): number | null => {
+  const v = typeof d.retryAfter === 'number' ? d.retryAfter : r;
+  return v && v > 0 ? Math.ceil(v) : null;
+};
+
+/**
+ * 409 ADMISSION_USED (backend orders/create.go, payments/apply.go): this admission already has an order (one
+ * admission, one order). Same words as the checkout's own message (checkout-codes.ts), for pages other than checkout.
+ */
+const admissionUsedVi = () => 'Lượt vào này đã có một đơn hàng. Xem đơn trong mục Vé của tôi; muốn mua thêm, hãy vào lại hàng chờ.';
+const admissionUsedEn = () => 'This turn in the queue already has an order. See it in My tickets; to buy more, join the queue again.';
 
 const queueVi = () => 'Sự kiện đang đông, bạn cần vào hàng chờ.';
 const queueEn = () => 'This event is busy: please go through the waiting room.';
@@ -380,6 +401,12 @@ export const VI: Strings = {
     empty: 'Hiện chưa có sự kiện nào đang mở bán.',
     from: (p) => `Từ ${p}`,
     onSale: 'Đang bán',
+    hotTitle: 'Sự kiện hot',
+    hotLead: 'Đang mở bán, nhiều người quan tâm',
+    upcomingTitle: 'Sắp diễn ra',
+    upcomingLead: 'Trong 30 ngày tới',
+    allTitle: 'Tất cả sự kiện đang mở bán',
+    badge: { low: 'Sắp hết vé', new: 'Mới mở bán', soon: 'Sắp diễn ra', notOnSale: 'Sắp mở bán', soldOut: 'Hết vé' },
   },
   event: {
     back: '← Tất cả sự kiện',
@@ -541,11 +568,16 @@ export const VI: Strings = {
     INVALID_CREDENTIALS: () => 'Tên đăng nhập hoặc mật khẩu không đúng.',
     USERNAME_TAKEN: () => 'Tên đăng nhập này đã có người dùng. Hãy chọn tên khác.',
     ACCOUNT_ALREADY_SET: () => 'Tài khoản này đã được hoàn tất trước đó.',
-    SERVICE_UNAVAILABLE: () => 'Hệ thống đang bận. Vui lòng thử lại sau ít phút.',
+    SERVICE_UNAVAILABLE: (d, r) => {
+      const w = overloadWait(d, r);
+      return w ? `Hệ thống đang quá tải. Thử lại sau ${waitVi(w)}.` : 'Hệ thống đang quá tải. Vui lòng thử lại sau ít phút.';
+    },
+    ADMISSION_USED: admissionUsedVi,
   },
   network: 'Mất kết nối. Kiểm tra mạng rồi thử lại.',
   canRetry: 'Bạn có thể thử lại.',
-  generic: (ref) => `Đã có lỗi xảy ra. Mã tham chiếu: ${ref}.`,
+  generic: (ref) => `Đã có lỗi xảy ra. Vui lòng thử lại; nếu vẫn lỗi, hãy liên hệ hỗ trợ kèm mã tham chiếu ${ref}.`,
+  serverError: (ref) => `Hệ thống đang gặp sự cố tạm thời. Vui lòng thử lại sau ít phút (mã tham chiếu ${ref}).`,
 };
 
 export const EN: Strings = {
@@ -657,6 +689,12 @@ export const EN: Strings = {
     empty: 'No events are on sale right now.',
     from: (p) => `From ${p}`,
     onSale: 'On sale',
+    hotTitle: 'Hot right now',
+    hotLead: 'On sale and in demand',
+    upcomingTitle: 'Coming up',
+    upcomingLead: 'In the next 30 days',
+    allTitle: 'All events on sale',
+    badge: { low: 'Few left', new: 'Just opened', soon: 'Coming up', notOnSale: 'Sale soon', soldOut: 'Sold out' },
   },
   event: {
     back: '← All events',
@@ -819,21 +857,41 @@ export const EN: Strings = {
     INVALID_CREDENTIALS: () => 'Wrong username or password.',
     USERNAME_TAKEN: () => 'This username is taken. Please choose another.',
     ACCOUNT_ALREADY_SET: () => 'This account was already completed.',
-    SERVICE_UNAVAILABLE: () => 'We are busy right now. Please try again in a few minutes.',
+    SERVICE_UNAVAILABLE: (d, r) => {
+      const w = overloadWait(d, r);
+      return w ? `We are overloaded right now. Try again in ${waitEn(w)}.` : 'We are overloaded right now. Please try again in a few minutes.';
+    },
+    ADMISSION_USED: admissionUsedEn,
   },
   network: 'Connection lost. Check your network and try again.',
   canRetry: 'You can try again now.',
-  generic: (ref) => `Something went wrong. Reference: ${ref}.`,
+  generic: (ref) => `Something went wrong. Please try again; if it keeps failing, contact support with reference ${ref}.`,
+  serverError: (ref) => `We are having a temporary problem. Please try again in a few minutes (reference ${ref}).`,
 };
 
 export function pickStrings(language: string | undefined | null): Strings {
   return language && /^en\b/i.test(language) ? EN : VI;
 }
 
-/** Spec 04 §3.3: code → message; unknown → generic message with the code as reference. */
+/**
+ * The code the messages know an error by: its own, or, for an answer without a JSON error body (an edge or
+ * proxy page: `HTTP_<status>`), the one its status means (429 → RATE_LIMITED, 503 → SERVICE_UNAVAILABLE).
+ */
+export function canonicalCode(e: ApiError): string {
+  if (e.code === `HTTP_${e.status}`) {
+    if (e.status === 429) return 'RATE_LIMITED';
+    if (e.status === 503) return 'SERVICE_UNAVAILABLE';
+  }
+  return e.code;
+}
+
+/** Spec 04 §3.3: code → message; unknown → a plain message with the code as reference (never the code alone). */
 export function errorMessage(t: Strings, e: unknown): string {
   if (!(e instanceof ApiError)) return t.generic('UNKNOWN');
   if (e.code === 'NETWORK') return t.network;
-  const f = t.errors[e.code];
-  return f ? f(e.details, e.retryAfterS) : t.generic(e.code);
+  const f = t.errors[canonicalCode(e)];
+  if (f) return f(e.details, e.retryAfterS);
+  if (e.status === 429) return t.errors.RATE_LIMITED!(e.details, e.retryAfterS);
+  if (e.status === 503) return t.errors.SERVICE_UNAVAILABLE!(e.details, e.retryAfterS);
+  return e.status >= 500 ? t.serverError(e.code) : t.generic(e.code);
 }

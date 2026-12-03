@@ -19,7 +19,13 @@ export const REFRESH_GAP_MS = 1_000;
 export const MOCK_TURNSTILE_TOKEN = 'pass';
 
 export class WrApiError extends Error {
-  constructor(readonly status: number, readonly code: string, readonly details: Record<string, unknown> = {}) {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    readonly details: Record<string, unknown> = {},
+    /** The Retry-After header (seconds), when the answer had one. */
+    readonly retryAfterS: number | null = null,
+  ) {
     super(code);
     this.name = 'WrApiError';
   }
@@ -164,7 +170,8 @@ export class QueueClient {
     if (typeof st === 'number') this.o.onServerTime?.(st, sentAt, Date.now());
     if (!res.ok) {
       const e = (data as { error?: { code?: string; details?: Record<string, unknown> } } | null)?.error;
-      throw new WrApiError(res.status, e?.code ?? `HTTP_${res.status}`, e?.details ?? {});
+      const ra = Number(res.headers?.get?.('retry-after'));
+      throw new WrApiError(res.status, e?.code ?? `HTTP_${res.status}`, e?.details ?? {}, Number.isFinite(ra) && ra > 0 ? ra : null);
     }
     return data as T;
   }

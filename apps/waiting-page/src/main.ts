@@ -4,6 +4,7 @@ import { AdmissionCoordinator, backoffMs, isTransient, type AdmissionInfo } from
 import { ServerClock } from './clock.js';
 import { pickStrings } from './i18n.js';
 import { chosenLang, langSwitch } from './lang.js';
+import { errorText, secondsLeft, waitSeconds } from './errors.js';
 import { GenWatcher, QueueClient, WrApiError } from './queue-client.js';
 import { eventParam } from './queue-select.js';
 import {
@@ -101,6 +102,8 @@ let leaving = false;
 let navigating = false;
 let lastMeAt = 0;
 let error: string | null = null;
+/** The refusal on screen whose wait is counting down (Retry-After), and when it ends; null = none. */
+let errorWait: { e: unknown; until: number } | null = null;
 let notice: string | null = null;
 /** Our number was called but the checkout is full (maxActive buyers on it): we wait for a free place. */
 let full: { maxActive: number | null } | null = null;
@@ -142,8 +145,19 @@ function goLogin(): void {
 }
 
 function messageFor(e: unknown): string {
-  if (e instanceof WrApiError) return strings.errors[e.code] ?? strings.genericError;
-  return strings.genericError;
+  return errorText(strings, e);
+}
+
+/** Shows a refused call (null for WR_OFF); a named wait counts down and keeps "Vào hàng chờ" off meanwhile. */
+function setError(e: unknown): void {
+  error = failText(e);
+  const w = error === null ? null : waitSeconds(e);
+  errorWait = w ? { e, until: Date.now() + w * 1000 } : null;
+}
+
+function clearError(): void {
+  error = null;
+  errorWait = null;
 }
 
 /** WR_OFF: the queue is not live (any more). No error text: ask the status now and the OFF view sends the buyer back. */
@@ -196,7 +210,7 @@ async function bootstrap(): Promise<void> {
 async function join(auto: boolean): Promise<void> {
   if (joining) return;
   joining = true;
-  error = null;
+  clearError();
   notice = null;
   render();
   try {
@@ -208,10 +222,10 @@ async function join(auto: boolean): Promise<void> {
       } catch (e) {
         if (e instanceof WrApiError && e.status === 401) return goLogin();
         if (!auto || !isTransient(e)) {
-          error = failText(e);
+          setError(e);
           return;
         }
-        await sleep(backoffMs(attempt));
+        await sleep(Math.max(backoffMs(attempt), e instanceof WrApiError && e.retryAfterS ? e.retryAfterS * 1000 : 0));
       }
     }
   } finally {
@@ -249,7 +263,8 @@ const newAdmission = (channel: BroadcastChannel) => new AdmissionCoordinator({
     if (changed) render();
   },
   onError: (e) => {
-    error = e instanceof WrApiError && (e.code === 'WR_TICKET_EXPIRED' || e.code === 'WR_REVOKED') ? null : failText(e);
+    if (e instanceof WrApiError && (e.code === 'WR_TICKET_EXPIRED' || e.code === 'WR_REVOKED')) clearError();
+    else setError(e);
     render();
   },
 });
@@ -276,7 +291,7 @@ function enterQueue(channel: BroadcastChannel): void {
   leftByUser = false;
   lastMeAt = 0;
   full = null;
-  error = null;
+  clearError();
   notice = null;
   genWatcher.reset();
   if (!navigating) sdel(session, ADMISSION_KEY); // an admission of the old queue is not for this one
@@ -285,14 +300,14 @@ function enterQueue(channel: BroadcastChannel): void {
 async function leave(): Promise<void> {
   if (leaving) return;
   leaving = true;
-  error = null;
+  clearError();
   try {
     await client.leave();
     leftByUser = true;
     notice = strings.left;
   } catch (e) {
     if (e instanceof WrApiError && e.status === 401) return goLogin();
-    error = failText(e);
+    setError(e);
   } finally {
     leaving = false;
     render();
@@ -309,6 +324,18 @@ const ui = new Ui(strings, {
 });
 
 function render(): void {
+  // a refusal that named its wait: count it down here (render runs every second), then say it is over
+  let waiting = false;
+  if (errorWait) {
+    const left = secondsLeft(errorWait.until, Date.now());
+    if (left > 0) {
+      error = errorText(strings, errorWait.e, left);
+      waiting = true;
+    } else {
+      error = strings.canRetry;
+      errorWait = null;
+    }
+  }
   const ticket = client.ticket();
   const base = view(status, ticket, clock, { strings, pollFailed });
   // called, but every checkout place is taken: say so instead of "taking you to checkout"
@@ -318,7 +345,7 @@ function render(): void {
   const turn = vm.kind === 'CALLED' || vm.kind === 'ADMITTED';
   ui.render(vm, {
     error, notice: vm.kind === 'JOIN' || vm.kind === 'PREQUEUE' ? notice : null, seq: ticket?.seq ?? null,
-    busy: joining || leaving, otherTab: turn && (admission?.otherTab() ?? null) !== null,
+    busy: joining || leaving || waiting, errorTicking: waiting, otherTab: turn && (admission?.otherTab() ?? null) !== null,
     requeued: requeued && !turn && vm.kind !== 'OFF' ? strings.requeued : null,
     eventPage,
   });

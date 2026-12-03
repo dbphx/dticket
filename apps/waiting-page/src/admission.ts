@@ -111,7 +111,7 @@ export class AdmissionCoordinator {
         if (e instanceof WrApiError && e.status === 401) return this.d.onAuth();
         if (e instanceof WrApiError && e.status === 429) {
           this.d.onFull?.(checkoutFull(e));
-          const ms = typeof e.details.retryAfterMs === 'number' ? e.details.retryAfterMs : 1_000;
+          const ms = typeof e.details.retryAfterMs === 'number' ? e.details.retryAfterMs : e.retryAfterS ? e.retryAfterS * 1000 : 1_000;
           await sleep(Math.max(MIN_RETRY_AFTER_MS, ms));
           continue;
         }
@@ -120,7 +120,9 @@ export class AdmissionCoordinator {
           return this.d.onNotYet();
         }
         if (isTransient(e)) {
-          await sleep(backoffMs(attempt++, this.d.random));
+          // a 503 that names its wait (Retry-After: the brake, an overloaded backend) is not asked sooner
+          const ra = e instanceof WrApiError && e.retryAfterS ? e.retryAfterS * 1000 : 0;
+          await sleep(Math.max(ra, backoffMs(attempt++, this.d.random)));
           continue;
         }
         return this.d.onError(e);

@@ -466,6 +466,20 @@ describe("checkout: the event's queue is not open yet (GO-API-58)", () => {
   });
 });
 
+describe('checkout: one admission, one order (409 ADMISSION_USED)', () => {
+  it('says it plainly and offers "Vào hàng chờ" to buy more', async () => {
+    await open();
+    q<HTMLButtonElement>('li[data-tt="ga"] .more').click();
+    orderAnswers = [{ status: 409, body: { error: { code: 'ADMISSION_USED', message: 'x', details: {} } } }];
+    submit();
+    await settle();
+    expect(q('#error').textContent).toBe('Lượt vào này đã có một đơn hàng. Xem đơn trong mục Vé của tôi; muốn mua thêm, hãy vào lại hàng chờ.');
+    expect(q('#to-queue').hidden).toBe(false);
+    expect(q('#to-queue').textContent).toBe('Vào hàng chờ');
+    expect(q<HTMLAnchorElement>('#to-queue').getAttribute('href')).toBe(`/waiting?return=/checkout/dem-nhac&event=${EV}`);
+  });
+});
+
 describe('leaving the checkout gives the place back', () => {
   it('no admission (queue off): no "Rời khỏi trang mua vé", the links just go', async () => {
     await open();

@@ -126,6 +126,11 @@ export function errorMessage(e: unknown): string {
     }
   }
   if (MESSAGES[e.code]) return MESSAGES[e.code]!;
+  // 429 / 503 (rate limit, overload, failover): say how long to wait when the server named it
+  const wait = e.retryAfterS ?? (typeof d.retryAfter === 'number' ? d.retryAfter : null);
+  const after = wait ? `thử lại sau ${Math.ceil(wait)} giây` : 'thử lại sau ít phút';
+  if (e.status === 429 || e.code === 'RATE_LIMITED') return `Thao tác quá nhanh, ${after}.`;
+  if (e.status === 503 || e.code === 'SERVICE_UNAVAILABLE') return `Hệ thống đang quá tải, ${after}.`;
   // no JSON error body: an nginx page (413 above its body limit, 502/504 while the api restarts)
   if (e.code === `HTTP_${e.status}`) {
     if (e.status === 413) return 'Tệp gửi lên quá lớn, máy chủ từ chối (tối đa 2 MB cho sơ đồ ghế).';

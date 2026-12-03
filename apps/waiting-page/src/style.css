@@ -142,3 +142,52 @@ header.top { display: flex; align-items: center; gap: 12px; }
   border: 1px solid var(--line); background: transparent; color: var(--muted); cursor: pointer; }
 .lang-switch:hover, .lang-switch:focus-visible { color: var(--fg); border-color: var(--fg); }
 .top .room { margin-left: auto; }
+
+/* mascot "Bé Tích" (src/mascot.ts): colours from the page tokens, motion only when the buyer allows it */
+.mascot-wrap { display: inline-block; line-height: 0; width: var(--m-size, 96px); height: var(--m-size, 96px); flex: none; }
+.mascot { width: 100%; height: 100%; overflow: visible;
+  --m-ink: #1d2420; --m-paper: #fbf8f1; --m-hl: var(--accent); --m-blush: #f0a020; }
+.mascot .m-body { fill: var(--m-paper); stroke: var(--m-ink); stroke-width: 3; stroke-linejoin: round; }
+.mascot .m-tear { stroke: var(--m-hl); stroke-width: 2.5; stroke-dasharray: 4 4; stroke-linecap: round; }
+.mascot .m-stub { stroke: color-mix(in srgb, var(--m-ink) 35%, transparent); stroke-width: 3; stroke-linecap: round; }
+.mascot .m-stroke, .mascot .m-leg { fill: none; stroke: var(--m-ink); stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+.mascot .m-arm, .mascot .m-leg { stroke: var(--m-limb, var(--fg)); stroke-width: 3.5; }
+.mascot .m-eyes, .mascot .m-mouth { fill: var(--m-ink); }
+.mascot .m-cheek { fill: var(--m-blush); opacity: .45; }
+.mascot .m-confetti { fill: var(--m-hl); } .mascot .m-confetti .m-c2 { fill: var(--m-blush); }
+.mascot .m-zz, .mascot .m-q { fill: var(--muted); font: 800 16px var(--sans); }
+.mascot .m-q { font-size: 22px; fill: var(--m-hl); }
+.mascot .m-drop { fill: #5aa9e6; }
+.mascot .m-fig, .mascot .m-eyes, .mascot .m-arm, .mascot .m-confetti > *, .mascot .m-zz > * { transform-box: fill-box; transform-origin: 50% 100%; }
+.mascot .m-eyes { transform-origin: 50% 50%; }
+.mascot[data-pose="wait"] .m-fig { animation: m-bob 2.4s ease-in-out infinite; }
+.mascot[data-pose="wait"] .m-eyes { animation: m-blink 4.8s infinite; }
+.mascot[data-pose="party"] .m-fig { animation: m-jump .9s cubic-bezier(.3, .7, .4, 1) infinite; }
+.mascot[data-pose="party"] .m-arm-l { transform-origin: 100% 100%; animation: m-wave .45s ease-in-out infinite alternate; }
+.mascot[data-pose="party"] .m-arm-r { transform-origin: 0 100%; animation: m-wave .45s ease-in-out infinite alternate-reverse; }
+.mascot[data-pose="party"] .m-confetti > * { animation: m-fall 1.8s linear infinite; }
+.mascot[data-pose="party"] .m-confetti > :nth-child(2n) { animation-delay: -.9s; }
+.mascot[data-pose="sleepy"] .m-fig { animation: m-breathe 3.2s ease-in-out infinite; transform-origin: 50% 100%; }
+.mascot[data-pose="sleepy"] .m-zz > * { animation: m-float 2.6s ease-in-out infinite; }
+.mascot[data-pose="sleepy"] .m-zz > .m-z2 { animation-delay: -1.3s; }
+.mascot[data-pose="confused"] .m-fig { transform-origin: 50% 100%; animation: m-tilt 3s ease-in-out infinite; }
+@keyframes m-bob { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-4px); } }
+@keyframes m-blink { 0%, 92%, 100% { transform: scaleY(1); } 95% { transform: scaleY(.1); } }
+@keyframes m-jump { 0%, 100% { transform: translateY(0) scale(1, 1); } 15% { transform: translateY(0) scale(1.06, .94); } 50% { transform: translateY(-12px) scale(.97, 1.03); } }
+@keyframes m-wave { from { transform: rotate(-10deg); } to { transform: rotate(12deg); } }
+@keyframes m-fall { 0% { transform: translateY(-6px) rotate(0); opacity: 0; } 15% { opacity: 1; } 100% { transform: translateY(40px) rotate(200deg); opacity: 0; } }
+@keyframes m-breathe { 0%, 100% { transform: scale(1, 1); } 50% { transform: scale(1.02, .97); } }
+@keyframes m-float { 0% { transform: translate(0, 4px); opacity: 0; } 30% { opacity: 1; } 100% { transform: translate(6px, -10px); opacity: 0; } }
+@keyframes m-tilt { 0%, 100% { transform: rotate(-4deg); } 50% { transform: rotate(4deg); } }
+
+/* ---------- UI/UX pass (GO-API-125) ---------- */
+.logo { display: inline-flex; align-items: center; }
+.logo-mark { flex: none; border-radius: 7px; margin-right: 8px; }
+/* Bé Tích next to the headline: waits with the buyer, jumps when the number is called (decorative, aria-hidden) */
+.hero { display: flex; align-items: center; gap: 14px; }
+.hero .mascot-wrap { --m-size: 76px; }
+@media (min-width: 40rem) { .hero .mascot-wrap { --m-size: 92px; } }
+body[data-view="CALLED"] .hero .mascot-wrap, body[data-view="ADMITTED"] .hero .mascot-wrap { --m-size: 104px; }
+.hero h1 { flex: 1; min-width: 0; }
+/* a wait is counting down: the error reads as a notice, not a failure */
+.error { font-variant-numeric: tabular-nums; }

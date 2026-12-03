@@ -3,13 +3,22 @@
 // copy of the error whose wait is the seconds left, so the wording stays in one place. The box is announced once
 // (when the error appears) and once more when the wait is over; the seconds in between are not read out.
 import { ApiError } from './api.js';
+import { canonicalCode } from './i18n.js';
+
+const COUNTED = new Set(['OTP_LOCKED', 'RATE_LIMITED', 'HOLD_BUDGET_EXCEEDED', 'INVENTORY_BUSY', 'IDEMPOTENCY_IN_PROGRESS', 'SERVICE_UNAVAILABLE']);
 
 /** The wait (seconds) an error's message shows, as the messages compute it; null when it shows none. */
 export function waitSeconds(e: unknown): number | null {
   if (!(e instanceof ApiError)) return null;
   const r = e.retryAfterS && e.retryAfterS > 0 ? e.retryAfterS : null;
   const d = e.details;
-  switch (e.code) {
+  // an unknown code at 429 reads as RATE_LIMITED (errorMessage), so it counts the same way
+  const code = canonicalCode(e);
+  switch (e.status === 429 && !COUNTED.has(code) ? 'RATE_LIMITED' : code) {
+    case 'SERVICE_UNAVAILABLE': {
+      const v = typeof d.retryAfter === 'number' ? d.retryAfter : r;
+      return v && v > 0 ? Math.ceil(v) : null; // no wait named: "thử lại sau ít phút", nothing to count
+    }
     case 'OTP_LOCKED':
     case 'RATE_LIMITED': {
       const v = typeof d.retryAfter === 'number' ? d.retryAfter : r;

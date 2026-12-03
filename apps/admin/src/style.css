@@ -241,3 +241,17 @@ details.more summary { cursor: pointer; color: var(--brand); font-size: 13px; ma
 .err-text { color: var(--err-ink); }
 .badge-mail-sent, .badge-mail-logged { color: var(--ok-ink); background: var(--ok-bg); border-color: transparent; }
 .badge-mail-failed { color: var(--err-ink); background: var(--err-bg); border-color: transparent; }
+
+/* ---------- UI/UX pass (GO-API-125) ---------- */
+.side .brand { flex-direction: row; align-items: center; gap: 10px; }
+.brand-mark { flex: none; border-radius: 8px; }
+.brand-text { display: flex; flex-direction: column; line-height: 1.2; }
+.side .brand .brand-text > span { font-size: 12px; color: var(--brand); text-transform: uppercase; letter-spacing: .08em; }
+button[aria-busy="true"] { cursor: progress; }
+@media (max-width: 860px) {
+  .layout { grid-template-columns: minmax(0, 1fr); }
+  .layout > main { min-width: 0; }
+  .side nav { flex-direction: row; flex-wrap: wrap; width: 100%; order: 3; }
+  .side nav a { min-height: 44px; display: inline-flex; align-items: center; }
+  nav.tabs { overflow-x: auto; flex-wrap: nowrap; }
+}

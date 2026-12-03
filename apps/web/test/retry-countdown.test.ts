@@ -17,6 +17,15 @@ describe('the wait an error message shows', () => {
     expect(waitSeconds(new ApiError(409, 'SOLD_OUT'))).toBeNull();
     expect(waitSeconds(new Error('x'))).toBeNull();
   });
+  it('503 SERVICE_UNAVAILABLE and bare edge 429 / 503 answers count down their Retry-After', () => {
+    expect(waitSeconds(new ApiError(503, 'SERVICE_UNAVAILABLE', {}, 20))).toBe(20);
+    expect(waitSeconds(new ApiError(503, 'SERVICE_UNAVAILABLE'))).toBeNull(); // "ít phút": nothing to count
+    expect(waitSeconds(new ApiError(503, 'HTTP_503', {}, 9))).toBe(9);
+    expect(waitSeconds(new ApiError(429, 'HTTP_429', {}, 4))).toBe(4);
+    expect(waitSeconds(new ApiError(429, 'SOMETHING_NEW', {}, 6))).toBe(6);
+    expect(errorMessage(VI, withWait(new ApiError(503, 'SERVICE_UNAVAILABLE', {}, 20), 7))).toBe('Hệ thống đang quá tải. Thử lại sau 7 giây.');
+    expect(errorMessage(EN, withWait(new ApiError(503, 'HTTP_503', {}, 20), 1))).toBe('We are overloaded right now. Try again in 1 s.');
+  });
   it('the same message with fewer seconds, in vi and en', () => {
     const e = new ApiError(429, 'RATE_LIMITED', {}, 12);
     expect(errorMessage(EN, withWait(e, 11))).toBe('Too many attempts. Try again in 11 s.');

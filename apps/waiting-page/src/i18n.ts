@@ -56,6 +56,20 @@ export interface Strings {
   nowServing: string;
   errors: Record<string, string>;
   genericError: string;
+  /** 429: too fast, try again in `s` seconds. */
+  rateLimited: (s: number) => string;
+  /** 503 SERVICE_UNAVAILABLE: overloaded, try again in `s` seconds (null: none named). */
+  overloaded: (s: number | null) => string;
+  /** The wait shown in an error is over. */
+  canRetry: string;
+}
+
+function waitVi(s: number): string {
+  return s >= 120 ? `${Math.ceil(s / 60)} phút` : `${s} giây`;
+}
+
+function waitEn(s: number): string {
+  return s >= 120 ? `${Math.ceil(s / 60)} min` : `${s} s`;
 }
 
 export const VI: Strings = {
@@ -116,6 +130,9 @@ export const VI: Strings = {
     WR_REVOKED: 'Quyền vào hàng của bạn đã bị thu hồi.',
   },
   genericError: 'Có lỗi xảy ra. Vui lòng thử lại.',
+  rateLimited: (s) => `Bạn thao tác quá nhanh. Thử lại sau ${waitVi(s)}.`,
+  overloaded: (s) => s ? `Hệ thống đang quá tải. Thử lại sau ${waitVi(s)} — bạn không mất chỗ trong hàng.` : 'Hệ thống đang quá tải. Vui lòng thử lại sau ít phút — bạn không mất chỗ trong hàng.',
+  canRetry: 'Bạn có thể thử lại.',
 };
 
 export const EN: Strings = {
@@ -176,6 +193,9 @@ export const EN: Strings = {
     WR_REVOKED: 'Your access to this sale has been revoked.',
   },
   genericError: 'Something went wrong. Please try again.',
+  rateLimited: (s) => `Too many attempts. Try again in ${waitEn(s)}.`,
+  overloaded: (s) => s ? `We are overloaded right now. Try again in ${waitEn(s)} — you keep your place.` : 'We are overloaded right now. Please try again in a few minutes — you keep your place.',
+  canRetry: 'You can try again now.',
 };
 
 export function pickStrings(language: string | undefined | null): Strings {
