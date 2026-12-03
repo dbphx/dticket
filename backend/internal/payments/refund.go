@@ -89,7 +89,8 @@ func (s *Service) refundStalled(ctx context.Context, refundID string, cause erro
         FROM refund r
        WHERE r.id = $1 AND r.status IN ('APPROVED','FAILED','PROCESSING')
          AND (NOT $3 OR EXISTS (SELECT 1 FROM job j WHERE j.dedupe_key = 'refund:' || r.id::text AND j.attempts >= j.max_attempts))
-         AND NOT EXISTS (SELECT 1 FROM payment_incident i WHERE i.type = 'REFUND_STALLED' AND i.details->>'refundId' = r.id::text)`,
+         AND NOT EXISTS (SELECT 1 FROM payment_incident i WHERE i.type = 'REFUND_STALLED' AND i.details->>'refundId' = r.id::text)
+      ON CONFLICT ((details->>'refundId')) WHERE type = 'REFUND_STALLED' AND status = 'OPEN' DO NOTHING`,
 		refundID, cause.Error(), jobDone)
 	if err != nil {
 		s.log.Error("refund.execute: stalled check failed", "refundId", refundID, "err", err.Error())
@@ -178,9 +179,11 @@ func (s *Service) handleRefund(ctx context.Context, payload json.RawMessage) err
 		if err != nil {
 			return err
 		}
-		if age >= handbackAlertAfter { // nobody has done it for 30 minutes: staff must know (once per refund)
+		if age >= handbackAlertAfter { // nobody has done it for 30 minutes: staff must know
 			s.refundStalled(ctx, r.ID, fmt.Errorf("no worker has provider %s (handed back for %s)", a.Provider,
-				age.Round(time.Minute)), false)
+				age.Round(time.Minute)), false) // once per refund
+			s.openGatewayIncident(ctx, "GATEWAY_NO_WORKER", a.Provider, map[string]any{"refundId": r.ID,
+				"handedBackForSeconds": int(age.Seconds())}) // once per gateway: the page
 		}
 		return jobs.ErrRetryAt{At: time.Now().Add(missingGatewayRetry)}
 	}
@@ -188,6 +191,7 @@ func (s *Service) handleRefund(ctx context.Context, payload json.RawMessage) err
 		if _, err := s.pool.Exec(ctx, `UPDATE refund SET handback_since = NULL WHERE id = $1`, r.ID); err != nil {
 			return err
 		}
+		s.closeNoWorkerIfClear(ctx, a.Provider)
 	}
 	if r.Ref == "" {
 		r.Ref = refundRef(uuid.MustParse(r.ID))
@@ -292,7 +296,7 @@ func (s *Service) refundSucceeded(ctx context.Context, r refundRow, res RefundRe
 				return struct{}{}, err
 			}
 		}
-		tag, err := tx.Exec(ctx, `UPDATE refund SET status = 'SUCCEEDED', completed_at = now(), failure_reason = NULL,
+		tag, err := tx.Exec(ctx, `UPDATE refund SET status = 'SUCCEEDED', completed_at = now(), failure_reason = NULL, handback_since = NULL,
             provider_refund_txn_id = coalesce($2, provider_refund_txn_id), updated_at = now()
           WHERE id = $1 AND status <> 'SUCCEEDED'`, r.ID, nonEmpty(res.ProviderRefundTxnID))
 		if err != nil {
@@ -388,7 +392,7 @@ func (s *Service) refundManual(ctx context.Context, r refundRow, reason, code st
 		if _, err := orders.LockOrder(ctx, tx, r.OrderID); err != nil {
 			return err
 		}
-		tag, err := tx.Exec(ctx, `UPDATE refund SET status = 'MANUAL_REQUIRED', failure_reason = left($2, 500), updated_at = now()
+		tag, err := tx.Exec(ctx, `UPDATE refund SET status = 'MANUAL_REQUIRED', failure_reason = left($2, 500), handback_since = NULL, updated_at = now()
           WHERE id = $1 AND status IN ('APPROVED','FAILED','PROCESSING')`, r.ID, reason)
 		if err != nil || tag.RowsAffected() == 0 {
 			return err

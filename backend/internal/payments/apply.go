@@ -255,6 +255,12 @@ func (s *Service) apply(ctx context.Context, r VerifiedResult) (ApplyOutcome, st
 		if err != nil {
 			return "", err
 		}
+		// a final result ends a hand-back too (whatever path brought it: IPN, return, query, reconciliation)
+		if locked.HandedBack && r.Outcome != OutcomePending {
+			if _, err := tx.Exec(ctx, `UPDATE payment_attempt SET handback_since = NULL WHERE id = $1`, locked.ID); err != nil {
+				return "", err
+			}
+		}
 		// a late result closes the attempt's PAYMENT_UNCONFIRMED incident, in the same tx (unconfirmed.go)
 		return out, s.resolveUnconfirmed(ctx, tx, locked, r, out)
 	})

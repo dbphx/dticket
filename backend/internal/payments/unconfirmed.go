@@ -9,7 +9,7 @@ package payments
 // PAYMENT_UNCONFIRMED incident: payment.incident_opened, metric dticket_payment_unconfirmed_total{provider}, and
 // a WARN log with alert=P3 (a ticket for staff, not a page: during an outage of the gateway's API every
 // abandoned checkout becomes one; the page is GATEWAY_API_DOWN, gateway_health.go). It is skipped when:
-//   - the attempt is CREATED (the gateway call that makes its pay URL never finished: the buyer got no URL), or
+//   - the attempt has no pay URL (the gateway call that makes it never finished: the buyer never got one), or
 //   - the gateway answered "nothing paid" after the expiry (notPaidPending: VNPay 91 / 01, MoMo 1000 / 42), or
 //   - it already has one (unique index payment_incident_unconfirmed_once: exactly once per attempt).
 // Any other answer still opens it: no answer at all (every query failed), or a pending code that may mean the
@@ -47,7 +47,7 @@ var PaymentUnconfirmed CounterVec
 
 // unconfirmedSQL is the attempt test, shared by the scan and the insert. $1 = UnconfirmedAfter in seconds,
 // $2 = the scan window on created_at (attemptStuckAfter) in seconds, $3 = notPaidPendingKeys.
-const unconfirmedSQL = awaitingResultSQL + ` AND status <> 'CREATED' AND created_at > now() - make_interval(secs => $2)
+const unconfirmedSQL = awaitingResultSQL + ` AND pay_url IS NOT NULL AND created_at > now() - make_interval(secs => $2)
   AND expires_at < now() - make_interval(secs => $1)
   AND NOT coalesce(last_queried_at > expires_at AND provider::text || ':' || pending_code = ANY($3::text[]), false)`
 

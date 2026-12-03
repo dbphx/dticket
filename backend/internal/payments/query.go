@@ -57,6 +57,7 @@ func (s *Service) Register(r *jobs.Runner) {
 	r.Handle(QueueRefund, s.HandleRefund, time.Minute, 4)
 	s.RegisterReconcile(r)
 	s.registerUnconfirmed(r)
+	s.registerGatewayAlerts(r)
 }
 
 // HandleQuery is the payment.query job (02 §4.3): an attempt with a final result is done; else (CREATED /
@@ -85,6 +86,9 @@ func (s *Service) HandleQuery(ctx context.Context, payload json.RawMessage) erro
 		return err
 	}
 	if !a.awaitsResult() {
+		if a.HandedBack { // its result came another way (IPN, return): the hand-back is over
+			s.clearAttemptHandback(ctx, a)
+		}
 		return nil
 	}
 	res, err := s.query(ctx, a)
@@ -101,10 +105,7 @@ func (s *Service) HandleQuery(ctx context.Context, payload json.RawMessage) erro
 		return jobs.ErrRetryAt{At: time.Now().Add(missingGatewayRetry)}
 	}
 	if a.HandedBack { // this worker has the gateway: the hand-back is over
-		if _, err := s.pool.Exec(ctx, `UPDATE payment_attempt SET handback_since = NULL WHERE id = $1`, a.ID); err != nil {
-			return err
-		}
-		s.closeGatewayIncident(ctx, "GATEWAY_NO_WORKER", a.Provider, "a worker with the gateway took the job")
+		s.clearAttemptHandback(ctx, a)
 	}
 	var gw gatewayFailure
 	switch {
@@ -159,6 +160,16 @@ type gatewayFailure struct{ err error }
 
 func (g gatewayFailure) Error() string { return g.err.Error() }
 func (g gatewayFailure) Unwrap() error { return g.err }
+
+// clearAttemptHandback removes a's hand-back mark and closes GATEWAY_NO_WORKER if nothing of the gateway is
+// handed back any more (best effort: logged, never fails the job).
+func (s *Service) clearAttemptHandback(ctx context.Context, a Attempt) {
+	if _, err := s.pool.Exec(ctx, `UPDATE payment_attempt SET handback_since = NULL WHERE id = $1`, a.ID); err != nil {
+		s.log.Warn("payment.query: hand-back mark not cleared", "attemptId", a.ID, "err", err.Error())
+		return
+	}
+	s.closeNoWorkerIfClear(ctx, a.Provider)
+}
 
 func isBadSignature(err error) bool { return errors.Is(err, ErrBadSignature) }
 
