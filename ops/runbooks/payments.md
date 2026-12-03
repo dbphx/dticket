@@ -1,6 +1,6 @@
 # Runbook: thanh toán và hoàn tiền
 
-Dùng khi có cảnh báo về tiền của khách: mất IPN (`PAYMENT_UNCONFIRMED`), hoàn tiền kẹt (`REFUND_STALLED`), trả tiền hai lần (`DUPLICATE_PAYMENT`), lệch số tiền (`AMOUNT_MISMATCH`), hoặc API của cổng (VNPay / MoMo) chết.
+Dùng khi có cảnh báo về tiền của khách: API của cổng (VNPay / MoMo) chết (`GATEWAY_API_DOWN`), không pod nào có cổng (`GATEWAY_NO_WORKER`), mất IPN (`PAYMENT_UNCONFIRMED`), hoàn tiền kẹt (`REFUND_STALLED`), trả tiền hai lần (`DUPLICATE_PAYMENT`), hoặc lệch số tiền (`AMOUNT_MISMATCH`).
 
 Nguyên tắc chung:
 - **Không bao giờ hoàn tiền hai lần.** Trước khi làm gì bằng tay, luôn tra trạng thái giao dịch trên cổng (portal merchant hoặc API tra cứu).
@@ -13,12 +13,16 @@ Mã nguồn: `backend/internal/payments/` (`query.go`, `unconfirmed.go`, `refund
 
 | Tín hiệu | Mức | Ý nghĩa | Mục |
 |---|---|---|---|
-| Log ERROR `payment unconfirmed` có `alert=P1`; `increase(dticket_payment_unconfirmed_total[15m]) > 0`; incident `PAYMENT_UNCONFIRMED` | **P1** | Lượt thanh toán hết hạn đã 30 phút mà chưa biết khách đã trả hay chưa. Có thể đã trừ tiền khách | [1](#1-mất-ipn-payment_unconfirmed) |
-| Log ERROR `refund stalled` có `alert=P2`; incident `REFUND_STALLED` | P2 | Hoàn tiền thất bại 6 lần liên tiếp (khoảng 1 giờ). Hệ thống vẫn tự thử lại mỗi giờ | [2](#2-hoàn-tiền-kẹt-refund_stalled) |
+| Log ERROR `gateway merchant API is failing` có `alert=P1`; incident `GATEWAY_API_DOWN` | **P1** | API tra cứu / hoàn tiền của một cổng lỗi 5 lần liên tiếp. Mỗi cổng chỉ có một incident đang mở; tự đóng khi cổng trả lời lại (trong khoảng 1 phút) | [5](#5-api-của-cổng-chết-gateway_api_down) |
+| Log ERROR `no running worker has this gateway` có `alert=P1`; incident `GATEWAY_NO_WORKER` | **P1** | Job tra cứu của một cổng bị trả lại suốt 30 phút vì không pod commerce nào đang chạy có cổng đó | [6](#6-không-pod-nào-có-cổng-gateway_no_worker) |
+| `increase(dticket_payment_unconfirmed_total{provider=…}[15m]) > 0` | P2 (P1 nếu ≥ 5 trong 15 phút) | Có lượt thanh toán hết hạn 30 phút mà chưa biết khách đã trả hay chưa | [1](#1-mất-ipn-payment_unconfirmed) |
+| Log WARN `payment unconfirmed` có `alert=P3`; incident `PAYMENT_UNCONFIRMED` | P3 (ticket) | Một lượt cụ thể cần tra trên portal. Có thể đã trừ tiền khách | [1](#1-mất-ipn-payment_unconfirmed) |
+| Log ERROR `refund stalled` có `alert=P2`; incident `REFUND_STALLED` | P2 | Hoàn tiền lỗi cổng 7 lần liên tiếp (khoảng 63 phút), hoặc không pod nào có cổng của nó suốt 30 phút. Hệ thống vẫn tự thử lại | [2](#2-hoàn-tiền-kẹt-refund_stalled) |
 | Incident `REFUND_FAILED`, refund `MANUAL_REQUIRED` | P2 | Cổng từ chối hẳn (ví dụ quá hạn hoàn), hoặc gọi cổng 5 lần đều lỗi | [2](#2-hoàn-tiền-kẹt-refund_stalled) |
 | Incident `DUPLICATE_PAYMENT` | P3 | Một đơn được trả hai lần. Hệ thống tự hoàn lần thừa | [3](#3-trả-tiền-hai-lần-duplicate_payment) |
 | Incident `AMOUNT_MISMATCH` | P2 | Cổng báo số tiền khác đơn. Refund chờ người duyệt | [4](#4-lệch-số-tiền-amount_mismatch) |
-| `rate(dticket_payment_gateway_errors_total[5m]) > 0` kéo dài 15 phút | P2 | API tra cứu / hoàn tiền của cổng đang lỗi | [5](#5-api-của-cổng-chết) |
+| `rate(dticket_payment_gateway_errors_total[5m]) > 0` kéo dài 15 phút | P2 | API tra cứu / hoàn tiền của cổng đang lỗi chập chờn | [5](#5-api-của-cổng-chết-gateway_api_down) |
+| `increase(dticket_payment_job_handbacks_total[10m]) > 0` | P3 | Có pod commerce thiếu cấu hình cổng (job bị trả lại cho pod khác) | [6](#6-không-pod-nào-có-cổng-gateway_no_worker) |
 | `dticket_reconcile_violations_total{check="R1 …"}` / `{check="R2 …"}` | P1 | Đối soát hằng ngày: refund không đổi > 24 h; lượt thanh toán chưa có kết quả > 72 h | mục 1, 2 |
 
 Xem các incident đang mở:
@@ -30,7 +34,13 @@ SELECT id, type, order_id, attempt_id, created_at, details
 
 ## 1. Mất IPN (`PAYMENT_UNCONFIRMED`)
 
-**Chuyện gì đã xảy ra.** Khách được đưa sang cổng, hold hết hạn, nhưng ta chưa nhận được IPN và mọi lần tra cứu đều lỗi. Đơn đã EXPIRED. Nếu khách thật sự đã trả, tiền đang ở cổng mà khách không có vé.
+**Chuyện gì đã xảy ra.** Khách được đưa sang cổng, hold hết hạn đã 30 phút, nhưng ta vẫn chưa biết khách đã trả hay chưa. Có hai khả năng:
+- mọi lần tra cứu đều lỗi (thường do API của cổng chết: xem có `GATEWAY_API_DOWN` không), hoặc
+- cổng trả lời bằng một mã "đang chờ" mà không chắc là chưa trả (ví dụ VNPay `07`, MoMo `7000`, hoặc một mã lạ: `details.pendingCode`).
+
+Đơn đã EXPIRED. Nếu khách thật sự đã trả, tiền đang ở cổng mà khách không có vé.
+
+Một incident này là một **ticket** (P3), không phải page: khi API của cổng chết, mỗi lần khách bỏ dở thanh toán cũng thành một incident. Page (P1) là `GATEWAY_API_DOWN`.
 
 Hệ thống vẫn tự làm, không cần người can thiệp:
 - `payment.query` hỏi cổng theo lịch: +2, +5, +15, +60 phút sau khi tạo lượt, rồi mỗi giờ tới +24 giờ. Cổng lỗi không làm mất lịch.
@@ -56,7 +66,7 @@ Ngưỡng 30 phút đổi bằng `PAYMENT_UNCONFIRMED_AFTER` của commerce (ví
 
 ## 2. Hoàn tiền kẹt (`REFUND_STALLED`)
 
-**Chuyện gì đã xảy ra.** Job `refund.execute` gặp lỗi cổng 6 lần liên tiếp. Trước mỗi lần gọi hoàn lại, hệ thống **luôn tra cứu trước**; nếu tra cứu lỗi thì không gọi hoàn (để không hoàn hai lần). Refund vẫn ở trạng thái `FAILED` và được thử lại sau 1, 2, 4, 8, 16, 32 phút, rồi mỗi giờ, không giới hạn.
+**Chuyện gì đã xảy ra.** Job `refund.execute` gặp lỗi cổng 7 lần liên tiếp (lần thứ 7 tới khoảng 63 phút sau lần lỗi đầu), hoặc không pod commerce nào có cổng của refund suốt 30 phút (`details.error` có `no worker has provider …`: xem [mục 6](#6-không-pod-nào-có-cổng-gateway_no_worker)). Trước mỗi lần gọi hoàn lại, hệ thống **luôn tra cứu trước**; nếu tra cứu lỗi thì không gọi hoàn (để không hoàn hai lần). Refund vẫn ở trạng thái `FAILED` và được thử lại sau 1, 2, 4, 8, 16, 32 phút, rồi mỗi giờ, không giới hạn.
 
 ```sql
 SELECT id, kind, status, amount, attempt_count, gateway_errors, failure_reason, updated_at
@@ -84,7 +94,13 @@ INSERT INTO commerce.job (queue, dedupe_key, payload, run_at)
 VALUES ('refund.execute', 'refund:<refundId>', '{"refundId":"<refundId>"}', now()) ON CONFLICT (dedupe_key) DO NOTHING;
 ```
 
-**Refund `MANUAL_REQUIRED`** (incident `REFUND_FAILED`): hệ thống đã dừng. Chưa có giao diện staff. Hoàn tay trên portal của cổng, rồi ghi lại trong incident. Đơn vẫn giữ nguyên trạng thái (ví dụ PAID của suất đã huỷ) cho tới khi có luồng staff; báo dev để cập nhật đơn. **Không** đặt refund về `FAILED` để chạy lại sau khi đã hoàn tay với MoMo: tra cứu MoMo tìm theo mã refund của ta, sẽ không thấy lần hoàn tay và sẽ hoàn lần nữa.
+**Refund `MANUAL_REQUIRED`** (incident `REFUND_FAILED`): hệ thống đã dừng. Chưa có giao diện staff.
+
+1. **Trước tiên, kiểm trên portal của cổng xem giao dịch này đã có hoàn tiền chưa** (tìm theo `providerRef` của lượt thanh toán). Khi refund dừng sau 5 lần gọi cổng lỗi, một lần gọi trước đó có thể đã tới cổng mà ta không nhận được câu trả lời: tiền có thể **đã được hoàn**.
+2. Đã có hoàn tiền với đúng số tiền: **không hoàn nữa**. Ghi mã giao dịch hoàn vào incident.
+3. Chưa có: hoàn tay trên portal, rồi ghi lại trong incident.
+
+ Sau đó: đơn vẫn giữ nguyên trạng thái (ví dụ PAID của suất đã huỷ) cho tới khi có luồng staff; báo dev để cập nhật đơn. **Không** đặt refund về `FAILED` để chạy lại sau khi đã hoàn tay với MoMo: tra cứu MoMo tìm theo mã refund của ta, sẽ không thấy lần hoàn tay và sẽ hoàn lần nữa.
 
 ## 3. Trả tiền hai lần (`DUPLICATE_PAYMENT`)
 
@@ -108,9 +124,9 @@ COMMIT;
 
 Từ chối: `UPDATE commerce.refund SET status = 'REJECTED', updated_at = now() WHERE id = '<refundId>' AND status = 'REQUESTED';`
 
-## 5. API của cổng chết
+## 5. API của cổng chết (`GATEWAY_API_DOWN`)
 
-Biểu hiện: `dticket_payment_gateway_errors_total{op="VNPAY.query"}` (hoặc `.refund`, `.query_refund`, `MOMO.…`) tăng đều; WARN `payment.query: gateway error, the next query stays scheduled`; nhiều `PAYMENT_UNCONFIRMED` cùng lúc.
+Biểu hiện: incident `GATEWAY_API_DOWN` (một cho mỗi cổng, `details.provider`, `details.lastError`); `dticket_payment_gateway_errors_total{op="VNPAY.query"}` (hoặc `.refund`, `.query_refund`, `MOMO.…`) tăng đều; WARN `payment.query: gateway error, the next query stays scheduled`; nhiều `PAYMENT_UNCONFIRMED` cùng lúc. Incident tự đóng khi một pod commerce nhận được câu trả lời của cổng (chậm nhất khoảng 1 phút sau đó).
 
 Hệ thống chịu được, không mất việc: tra cứu giữ lịch (tới +24 h, sau đó là đối soát), hoàn tiền lùi tới mỗi giờ. Thanh toán mới vẫn chạy được vì IPN và URL thanh toán không cần API này.
 
@@ -120,12 +136,21 @@ Hệ thống chịu được, không mất việc: tra cứu giữ lịch (tới
    - Timeout hoặc connection reset: mạng có vấn đề, hoặc cổng đang chặn IP của ta (nhờ cổng mở IP đi ra của cụm).
 2. Mọi request đủ trường đều trả `99 Unexpected error` không chữ ký: API `merchant_webapi` chưa bật cho TMN, hoặc cổng hỏng. Liên hệ VNPay (hotrovnpay@vnpay.vn) kèm TMN và giờ lỗi.
 3. Trong lúc chờ: xử lý từng `PAYMENT_UNCONFIRMED` bằng tra portal ([mục 1](#1-mất-ipn-payment_unconfirmed)).
-4. Cổng sống lại: không cần làm gì, các job tự chạy theo lịch. Muốn nhanh hơn thì chạy ngay các job đang chờ:
+4. Cổng sống lại: không cần làm gì. Các job tự chạy theo lịch, và các lần hỏi mỗi giờ đã được rải trong 5 phút để không dồn vào cổng cùng lúc. Muốn nhanh hơn thì đưa job đang chờ lên sớm **theo từng đợt 500**, cách nhau 1 phút, để cổng vừa sống lại không bị dồn tải. Chạy lại câu này cho tới khi nó báo `UPDATE 0`:
 
 ```sql
 UPDATE commerce.job SET run_at = now()
- WHERE queue IN ('payment.query', 'refund.execute') AND done_at IS NULL AND run_at > now();
+ WHERE id IN (SELECT id FROM commerce.job
+               WHERE queue IN ('payment.query', 'refund.execute') AND done_at IS NULL AND run_at > now()
+               ORDER BY run_at LIMIT 500);
 ```
+
+## 6. Không pod nào có cổng (`GATEWAY_NO_WORKER`)
+
+**Chuyện gì đã xảy ra.** Pod commerce nào thiếu một cổng trong `PAYMENT_METHODS` (hoặc thiếu khoá của cổng đó) thì không làm job của cổng ấy: nó trả job lại sau 1 phút để pod khác làm (WARN `gateway not enabled in this process, job left to another worker`, metric `dticket_payment_job_handbacks_total`). Khi một job tra cứu bị trả lại suốt 30 phút, nghĩa là **không pod nào đang chạy** có cổng đó: mở `GATEWAY_NO_WORKER` (một cho mỗi cổng). Refund bị trả lại suốt 30 phút thì mở `REFUND_STALLED` của refund đó.
+
+1. Xem cấu hình của từng pod commerce: mọi pod cùng một DB phải có cùng `PAYMENT_METHODS` và đủ khoá của từng cổng (`deploy/k8s/README.md`, Secret `dticket-commerce`). Ở dev: stack k8s OrbStack dùng chung DB với compose, nên cũng phải có khoá cổng (`pnpm dev:k8s:up` lấy từ `.env`).
+2. Sửa Secret, rồi rollout lại commerce. Khi một pod có cổng nhận job, incident tự đóng và các job chạy tiếp.
 
 ## Phát lại
 

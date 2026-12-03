@@ -126,3 +126,58 @@ Trước đây, khi IPN bị mất và API tra cứu của VNPay hỏng, khách 
 - **`REFUND_STALLED` không gửi sự kiện outbox** (giữ như trước). Cảnh báo dựa vào log `alert=P2` và bảng incident.
 - **Gọi lại refund VNPay với cùng `vnp_RequestId`** (ghi chú trong B4) chưa kiểm được: cần VNPay bật API.
 - **Thanh toán trả về `pay_url` rỗng** không bao giờ mở incident (vì khách chưa tới cổng). Với MoMo, nếu API tạo đơn tạo được đơn nhưng ta mất câu trả lời, khách vẫn không có URL để trả, nên an toàn.
+
+## Vòng review 1
+
+Kết luận review độc lập: "Approve with fixes", không có lỗ hổng làm mất tiền. Đã sửa hết các mục dưới đây, theo kiểu test trước. Không rebuild stack lần này (controller đang rebuild web). Muốn thấy các incident mới trên dev thì cần chạy lại commerce với code này (`pnpm full:up`, có migration commerce `00010`).
+
+### Quan trọng
+
+**1. Quá nhiều page P1 khi API cổng chết.** Trước đây mỗi lượt thanh toán chưa xác nhận là một P1. Khi API tra cứu của cổng chết, mỗi lần khách bỏ dở thanh toán cũng thành một P1. Bây giờ:
+- `PAYMENT_UNCONFIRMED` vẫn mở đúng một lần mỗi lượt, nhưng chỉ là **ticket**: log WARN `alert=P3`. Metric thành `dticket_payment_unconfirmed_total{provider}` để đặt rule theo tốc độ.
+- Page (P1) đến từ incident theo cổng, tối đa **một incident đang mở cho mỗi cổng**:
+  - `GATEWAY_API_DOWN`: API của cổng lỗi 5 lần liên tiếp trong một tiến trình. Tự đóng khi cổng trả lời lại. Một tiến trình không tự lỗi thì chỉ kiểm việc đóng tối đa mỗi phút một lần, nên incident đóng trong khoảng 1 phút và lần tra cứu thành công không tốn thêm một câu ghi DB.
+  - `GATEWAY_NO_WORKER`: xem mục 2.
+- Quét theo `created_at` trong 72 giờ (dùng được index `pa_awaiting_result`), và bỏ qua lượt `CREATED`. Bỏ điều kiện `pay_url IS NOT NULL`, vì nó không lọc được gì. Lượt `PENDING` của đơn đã PAID bằng lượt khác **vẫn** được quét: đó có thể là tiền khách trả lần hai.
+- Rule cảnh báo ghi ở `operations.md`: log P1 của hai incident theo cổng; `increase(dticket_payment_unconfirmed_total{provider}[15m]) >= 5` là P1, `> 0` là P2.
+- Danh sách go-live thêm một câu hỏi cho VNPay: câu trả lời `91` (không tìm thấy giao dịch) của hệ thống thật có ký không. Nếu không ký, ta không bao giờ phân loại được "khách chưa trả", và mỗi lần khách bỏ dở sẽ thành một ticket.
+- Test: `TestUnconfirmedIsTicketLevel` (log là WARN và `alert=P3`), `TestUnconfirmedSkipsCreated`, `TestGatewayAPIDownOncePerProvider` (8 lần lỗi thì có 1 incident và 1 log P1; một tiến trình khác thành công thì incident đóng). Cả ba đều thấy đỏ trước khi sửa.
+
+**2. Vòng lặp "không pod nào có cổng" trước đây im lặng.** Bây giờ:
+- Metric `dticket_payment_job_handbacks_total{op}` đếm mỗi lần một job bị trả lại.
+- Lần trả lại đầu tiên ghi `handback_since` (cột mới trên `payment_attempt` và `refund`, migration `00010`). Pod có cổng nhận job thì xoá dấu đó.
+- Job tra cứu bị trả lại ≥ 30 phút: mở `GATEWAY_NO_WORKER` (một cho mỗi cổng, log P1). Pod có cổng nhận job thì incident tự đóng.
+- Refund bị trả lại ≥ 30 phút: mở `REFUND_STALLED` một lần, `details.error` = "no worker has provider X".
+- Test: `TestRefundHandedBackTooLong`, `TestQueryHandedBackTooLong` (thấy đỏ trước khi sửa).
+
+**3. Runbook, refund `MANUAL_REQUIRED`.** Bước đầu tiên bây giờ là "kiểm trên portal của cổng xem giao dịch đã có hoàn tiền chưa", trước mọi lần hoàn tay. Lý do: một lần gọi trước đó có thể đã tới cổng mà ta không nhận được câu trả lời.
+
+### Nhỏ
+
+- **Ngưỡng `REFUND_STALLED`: đổi từ 6 lên 7**, cho khớp ý định "khoảng 1 giờ". Với lịch chờ 1, 2, 4, 8, 16, 32 phút, lần lỗi thứ 6 tới sau 31 phút, còn lần thứ 7 tới sau 63 phút. Đã sửa comment, migration `00009`, runbook, `flows.md` và `idempotency.md`.
+- **Rải ngẫu nhiên các lần hỏi mỗi giờ** trong 5 phút (`queryTailJitter`), để khi cổng sống lại thì các lần hỏi dồn lại không đổ vào cổng cùng một lúc. Test lịch hỏi được sửa để cho phép khoảng này.
+- Câu SQL "chạy job ngay" trong runbook: chạy theo từng đợt 500 (`LIMIT`), mỗi đợt cách nhau 1 phút.
+- Runbook mục 1 ghi rõ: incident cũng mở khi cổng trả một mã "đang chờ" không chắc là chưa trả (VNPay `07`, MoMo `7000`, mã lạ), không chỉ khi mọi lần tra cứu đều lỗi.
+- Sửa comment ở đầu `unconfirmed.go` và comment về khoá của migration `00008`: cả file chạy trong một transaction, nên khoá ACCESS EXCLUSIVE được giữ suốt lúc VALIDATE.
+- Web: bản build production mặc định **chỉ** cho phép `pay.vnpay.vn` và `payment.momo.vn`. Bản dev, và image local (`pnpm pages:build` đặt `VITE_PAYMENT_SANDBOX=1`), cho phép thêm các host sandbox. `VITE_PAYMENT_HOSTS` vẫn thay được cả hai danh sách. Có test cho cả ba trường hợp.
+
+### Test thêm theo yêu cầu review
+
+Các test này kiểm hành vi đã có, nên xanh ngay từ đầu.
+- `TestRefundCrashAfterClaimQueryDown`: refund `PROCESSING` với `attempt_count = 1` (tiến trình chết giữa lúc nhận lượt gọi và lúc ghi kết quả), API tra cứu chết. Kết quả: 0 lần gọi hoàn, 1 lần tra cứu, `ErrRetryAt`.
+- `TestOpenUnconfirmedConcurrent`: 4 lần quét chạy cùng lúc mở đúng 1 incident và 1 dòng outbox.
+- MoMo trả `resultCode 0` không ký thì là `ErrBadSignature`: đã có trong `TestMoMoUnsignedErrorIsGatewayError` từ vòng đầu.
+- `TestVNPayQuery91SignedOrNot`: `91` có ký thì là "đang chờ", `91` không ký thì là `GatewayError`.
+- `TestUnconfirmedClosesByIPNAndReconciliation`: incident cũng đóng khi kết quả tới bằng IPN (`source = IPN`) và bằng đối soát (`source = RECONCILIATION`).
+
+### Kiểm
+
+| Bước | Kết quả |
+|---|---|
+| `go vet ./...`, `go test ./...` | xanh, 45 gói `ok` |
+| Test tích hợp, chạy lần lượt (`-tags int -p 1`) | `internal/payments` ok (54 s), `migrations` ok (118 s, có `00010`), `internal/orders` ok (143 s), `internal/outbox` ok, `internal/jobs` ok (73 s) |
+| Web: `vitest run`, `tsc --noEmit` (`apps/web`) | 283/283 test xanh; tsc exit 0 |
+| `pnpm k8s:validate` | 44/44 xanh |
+| Không chạy | rebuild stack (theo yêu cầu), `e2e:chaos`, e2e UI; không gửi request nào tới VNPay |
+
+Ghi chú về branch: phần sửa được làm và kiểm trong một worktree (cùng commit `47639e4`), rồi áp vào `feat/scalable-deploy` dưới dạng một patch và commit ở đó.
