@@ -39,7 +39,10 @@ type SupervisorOptions struct {
 	Redis   *redis.Client
 	Pool    *pgxpool.Pool
 	Metrics adapters.MetricsProvider
-	Events  adapters.EventAvailabilitySource
+	// MetricsFor, when set, gives each queue's role its own brake input (GO-API-124 F1: per-queue api health);
+	// Metrics is then unused.
+	MetricsFor func(qid string) adapters.MetricsProvider
+	Events     adapters.EventAvailabilitySource
 	// OrderEvents is WR_ORDER_EVENTS (RoleOptions.OrderEventsMode).
 	OrderEvents OrderEvents
 	Logger      *slog.Logger
@@ -95,8 +98,12 @@ func NewSupervisor(o SupervisorOptions) *Supervisor {
 		stores = store.NewRegistry(o.Redis)
 	}
 	s.newRole = func(qid string) (role, error) {
+		metrics := o.Metrics
+		if o.MetricsFor != nil {
+			metrics = o.MetricsFor(qid)
+		}
 		return NewRole(RoleOptions{
-			Redis: o.Redis, Pool: o.Pool, Metrics: o.Metrics, Events: o.Events, Qid: qid, Stores: stores, OrderEventsMode: o.OrderEvents,
+			Redis: o.Redis, Pool: o.Pool, Metrics: metrics, Events: o.Events, Qid: qid, Stores: stores, OrderEventsMode: o.OrderEvents,
 			Logger: s.log.With("qid", qid),
 		})
 	}

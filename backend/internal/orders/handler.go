@@ -119,7 +119,9 @@ func (m *Module) Mount(r chi.Router) {
 
 	create := m.phoneVerified(begin(http.HandlerFunc(m.create)))
 	if m.health != nil {
-		create = m.health.Middleware(create)
+		// per queue: the order of an admission counts in the admission's queue, so one event's failing
+		// checkout brakes that event only (GO-API-124 F1)
+		create = m.health.MiddlewareFor(create, func(r *http.Request) string { return guard.AdmissionQid(r.Context()) })
 	}
 	r.With(m.auth.Middleware, m.rateLimit(ratelimit.OrderCreate), phoneClaim, createLookup, m.turnstile, m.riskGate,
 		guard.Middleware(m.guard, customerID)).

@@ -321,6 +321,13 @@ func AdmissionJti(ctx context.Context) string {
 	return a.Jti
 }
 
+// AdmissionQid is the queue of the admission Middleware verified for this request ("" when the waiting room
+// was OFF or outside the guard). The order route's health is counted per queue (apihealth, GO-API-124 F1).
+func AdmissionQid(ctx context.Context) string {
+	a, _ := ctx.Value(admissionKey{}).(VerifiedAdmission)
+	return a.Qid
+}
+
 // AdmissionIssuedAt is the iat of the admission Middleware verified for this request (ok = false when the
 // waiting room was OFF, outside the guard, or the token had no iat). The checkout rules time the order
 // against it (risk SUPERHUMAN_CHECKOUT).

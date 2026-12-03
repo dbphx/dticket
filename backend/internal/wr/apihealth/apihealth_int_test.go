@@ -30,6 +30,12 @@ func client(t *testing.T) *redis.Client {
 // pod writes a pod report: total requests, err5xx of them 5xx, every one taking latencyMs.
 func pod(t *testing.T, rdb redis.Cmdable, id string, ts time.Time, total, err5xx int64, latencyMs int) {
 	t.Helper()
+	podQ(t, rdb, "main", id, ts, total, err5xx, latencyMs)
+}
+
+// podQ is pod for queue qid's hash (wr:{qid}:apiHealth: the orders of that queue's admissions).
+func podQ(t *testing.T, rdb redis.Cmdable, qid, id string, ts time.Time, total, err5xx int64, latencyMs int) {
+	t.Helper()
 	r := NewRecorder(func() time.Time { return ts })
 	for i := int64(0); i < total; i++ {
 		st := 201
@@ -41,7 +47,7 @@ func pod(t *testing.T, rdb redis.Cmdable, id string, ts time.Time, total, err5xx
 	s := r.Snapshot()
 	b, err := json.Marshal(podReport{Ts: ts.UnixMilli(), Total: s.Total, Err5xx: s.Err5xx, Hist: s.Hist[:]})
 	require.NoError(t, err)
-	require.NoError(t, rdb.HSet(bg, core.NewKeys("main").ApiHealth, id, string(b)).Err())
+	require.NoError(t, rdb.HSet(bg, core.NewKeys(qid).ApiHealth, id, string(b)).Err())
 }
 
 func read(t *testing.T, r *Reader) *core.Health {
@@ -112,31 +118,28 @@ func TestReaderAggregatesPods(t *testing.T) {
 	require.Equal(t, &core.Health{Ts: c.now().UnixMilli()}, read(t, r))
 }
 
-// I2: one 5xx or one slow request in a quiet minute must not brake the sale.
+// I2: one 5xx or one slow request in a quiet minute must not brake the sale. GO-API-124 F1: the rate needs
+// MinSample (20) requests; there is no absolute error count any more (5 errors used to be enough).
 func TestReaderMinimumSample(t *testing.T) {
 	rdb := client(t)
 	c := newClock()
 	r := NewReader(ReaderOptions{Redis: rdb, Now: c.now})
 
-	// 30 checkouts, 1 failed (3.3 %): below the 50-request floor and below 5 errors → no rate, but not
-	// healthy either: hold (nil), so a low-traffic broken checkout is not released
-	pod(t, rdb, "a", c.now(), 30, 1, 30)
+	// 19 checkouts, 5 failed: below the 20-request floor → no rate, but not healthy either: hold (nil), so a
+	// low-traffic broken checkout is not released
+	pod(t, rdb, "a", c.now(), 19, 5, 30)
 	require.Nil(t, read(t, r))
 	// below the floor without errors: healthy
-	pod(t, rdb, "a", c.now(), 30, 0, 30)
+	pod(t, rdb, "a", c.now(), 19, 0, 30)
 	require.Equal(t, &core.Health{Ts: c.now().UnixMilli()}, read(t, r))
 
-	// 5 errors are enough on their own, whatever the volume
-	pod(t, rdb, "a", c.now(), 10, 5, 30)
-	require.InDelta(t, 50.0, read(t, r).Api5xxPct, 1e-9)
+	// at the floor the rate counts: 20 requests, 5 errors = 25 %
+	pod(t, rdb, "a", c.now(), 20, 5, 30)
+	require.InDelta(t, 25.0, read(t, r).Api5xxPct, 1e-9)
 
-	// at the floor the rate counts: 60 requests, 3 errors = 5 %
-	pod(t, rdb, "a", c.now(), 60, 3, 30)
-	require.InDelta(t, 5.0, read(t, r).Api5xxPct, 1e-9)
-
-	// p95 below the floor (40 requests, all slow) does not count
+	// p95 below the floor (19 requests, all slow) does not count
 	require.NoError(t, rdb.Del(bg, "wr:main:apiHealth").Err())
-	pod(t, rdb, "a", c.now(), 40, 0, 900)
+	pod(t, rdb, "a", c.now(), 19, 0, 900)
 	require.Zero(t, read(t, r).HoldP95Ms)
 
 	// p95 is pooled by request count: a pod with 2 requests (one slow) does not dominate 100 fast ones
@@ -149,6 +152,69 @@ func TestReaderMinimumSample(t *testing.T) {
 	pod(t, rdb, "small", c.now(), 30, 0, 900)
 	pod(t, rdb, "big", c.now(), 30, 0, 900)
 	require.Greater(t, read(t, r).HoldP95Ms, 500.0)
+}
+
+// GO-API-124 F1: an event queue's brake reads the orders of its own admissions (wr:{qid}:apiHealth); the api's
+// liveness (a global failure) still comes from the main hash every pod beats into.
+func TestReaderPerQueue(t *testing.T) {
+	rdb := client(t)
+	c := newClock()
+	ra := NewReader(ReaderOptions{Redis: rdb, Qid: "evA", Now: c.now})
+	rb := NewReader(ReaderOptions{Redis: rdb, Qid: "evB", Now: c.now})
+	rm := NewReader(ReaderOptions{Redis: rdb, Now: c.now})
+	pod(t, rdb, "p1", c.now(), 100, 0, 30)          // main: ungated orders, healthy
+	podQ(t, rdb, "evA", "p1", c.now(), 100, 60, 30) // event A's checkout failing
+	podQ(t, rdb, "evB", "p1", c.now(), 100, 0, 30)  // event B fine
+	require.InDelta(t, 60.0, read(t, ra).Api5xxPct, 1e-9)
+	require.EqualValues(t, 0, read(t, rb).Api5xxPct, "A's errors do not brake B")
+	require.EqualValues(t, 0, read(t, rm).Api5xxPct, "nor main")
+
+	// a queue without orders yet, while the api beats: healthy
+	rc := NewReader(ReaderOptions{Redis: rdb, Qid: "evC", Now: c.now})
+	require.Equal(t, &core.Health{Ts: c.now().UnixMilli()}, read(t, rc))
+	// B's last report ages out (no order of B in a while): healthy on the main heartbeat, not stale
+	c.add(15 * time.Second)
+	pod(t, rdb, "p1", c.now(), 100, 0, 30)
+	require.Equal(t, &core.Health{Ts: c.now().UnixMilli()}, read(t, rb))
+}
+
+// the api dead is global: every queue's reader sees it, from the main heartbeat.
+func TestReaderPerQueueApiDead(t *testing.T) {
+	rdb := client(t)
+	c := newClock()
+	r := NewReader(ReaderOptions{Redis: rdb, Qid: "evA", Now: c.now})
+	read(t, r)
+	readsEvery(t, c, r, 2)
+	pod(t, rdb, "p1", c.now(), 50, 0, 30)
+	require.NotNil(t, read(t, r))
+	readsEvery(t, c, r, 2)
+	h := readsEvery(t, c, r, 1)
+	require.True(t, h.Down)
+	require.EqualValues(t, 100, h.Api5xxPct)
+}
+
+func TestPublisherWritesEachQueuesReport(t *testing.T) {
+	rdb := client(t)
+	c := newClock()
+	rec := NewRecorder(c.now)
+	rec.RecordFor("evA", 500, ms(40))
+	rec.RecordFor("evA", 201, ms(40))
+	p := NewPublisher(PublisherOptions{Redis: rdb, Recorder: rec, PodID: "api-1", Now: c.now})
+	require.NoError(t, p.PublishOnce(bg))
+	var got podReport
+	raw, err := rdb.HGet(bg, "wr:evA:apiHealth", "api-1").Result()
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal([]byte(raw), &got))
+	require.EqualValues(t, 2, got.Total)
+	require.EqualValues(t, 1, got.Err5xx)
+	// main always beats (liveness), even without an ungated order
+	raw, err = rdb.HGet(bg, "wr:main:apiHealth", "api-1").Result()
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal([]byte(raw), &got))
+	require.EqualValues(t, 0, got.Total)
+	ttl, err := rdb.PTTL(bg, "wr:evA:apiHealth").Result()
+	require.NoError(t, err)
+	require.Greater(t, ttl, time.Minute)
 }
 
 // TestReaderApiDead (chaos CH-09): every api pod stopped publishing for DeadAfter while the controller
@@ -165,7 +231,7 @@ func TestReaderApiDead(t *testing.T) {
 
 	require.EqualValues(t, 0, readsEvery(t, c, r, 1).Api5xxPct, "silent 5 s")
 	require.EqualValues(t, 0, readsEvery(t, c, r, 1).Api5xxPct, "silent 10 s: still live")
-	require.Equal(t, &core.Health{Api5xxPct: 100, Ts: c.now().Add(5 * time.Second).UnixMilli()}, readsEvery(t, c, r, 1),
+	require.Equal(t, &core.Health{Api5xxPct: 100, Down: true, Ts: c.now().Add(5 * time.Second).UnixMilli()}, readsEvery(t, c, r, 1),
 		"silent 15 s: dead")
 
 	// the api comes back: healthy again at once (the brake then waits its 60 s, §6.4)

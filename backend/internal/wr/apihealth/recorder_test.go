@@ -1,6 +1,7 @@
 package apihealth
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -80,4 +81,74 @@ func TestMiddlewareRecordsStatusAndPanics(t *testing.T) {
 	s := r.Snapshot()
 	require.EqualValues(t, 4, s.Total)
 	require.EqualValues(t, 2, s.Err5xx, "502 and the panic (recovered as 500 upstream)")
+}
+
+// GO-API-124 F1: which order-route answers are checkout faults.
+
+func serve(h http.Handler, ctx context.Context) {
+	req := httptest.NewRequest("POST", "/v1/me/orders", nil)
+	if ctx != nil {
+		req = req.WithContext(ctx)
+	}
+	h.ServeHTTP(httptest.NewRecorder(), req)
+}
+
+func answer(status int, code string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(`{"error":{"code":"` + code + `","message":"x","details":{}}}`))
+	})
+}
+
+func TestMiddlewareIgnoresClientGone(t *testing.T) {
+	c := newClock()
+	r := NewRecorder(c.now)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // the buyer hung up: whatever the handler answers is not a checkout fault
+	serve(r.Middleware(answer(500, "INTERNAL")), ctx)
+	serve(r.Middleware(answer(503, "SERVICE_UNAVAILABLE")), ctx)
+	require.Equal(t, Sample{}, r.Snapshot())
+}
+
+func TestMiddlewareCountsServerTimeout(t *testing.T) {
+	// a deadline set by the server (not the client) is a slow checkout: it counts
+	c := newClock()
+	r := NewRecorder(c.now)
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	serve(r.Middleware(answer(500, "INTERNAL")), ctx)
+	require.EqualValues(t, 1, r.Snapshot().Err5xx)
+}
+
+func TestMiddlewareClassifies5xx(t *testing.T) {
+	c := newClock()
+	r := NewRecorder(c.now)
+	// designed back pressure: answered, not a fault
+	serve(r.Middleware(answer(503, "INVENTORY_BUSY")), nil)
+	s := r.Snapshot()
+	require.EqualValues(t, 1, s.Total)
+	require.EqualValues(t, 0, s.Err5xx, "INVENTORY_BUSY is the sale lock's back pressure")
+	// the database cannot serve, an internal error, a bad gateway: faults
+	serve(r.Middleware(answer(503, "SERVICE_UNAVAILABLE")), nil)
+	serve(r.Middleware(answer(500, "INTERNAL")), nil)
+	serve(r.Middleware(answer(502, "BAD_GATEWAY")), nil)
+	s = r.Snapshot()
+	require.EqualValues(t, 4, s.Total)
+	require.EqualValues(t, 3, s.Err5xx)
+}
+
+func TestMiddlewareAttributesTheOrdersQueue(t *testing.T) {
+	c := newClock()
+	r := NewRecorder(c.now)
+	qidOf := func(req *http.Request) string { return req.Header.Get("X-Qid") }
+	h := r.MiddlewareFor(answer(500, "INTERNAL"), qidOf)
+	req := httptest.NewRequest("POST", "/v1/me/orders", nil)
+	req.Header.Set("X-Qid", "evA")
+	h.ServeHTTP(httptest.NewRecorder(), req)
+	serve(h, nil) // no queue (ungated order): main
+	require.EqualValues(t, 1, r.SnapshotFor("evA").Err5xx)
+	require.EqualValues(t, 1, r.SnapshotFor("main").Err5xx)
+	require.EqualValues(t, 0, r.SnapshotFor("evB").Total)
+	require.ElementsMatch(t, []string{"main", "evA"}, r.Queues())
 }

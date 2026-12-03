@@ -347,24 +347,29 @@ func TestTick(t *testing.T) {
 
 	// ---------- brake (§6.4) ----------
 
-	e.run(t, "brake: api5xx 3% → brakeFactor 0 and step 0", func(t *testing.T) {
+	e.run(t, "brake: api5xx 3% (under the trip rate) keeps 1; 30% slows ×0.7 per evaluation, never 0 (F1)", func(t *testing.T) {
 		e.insertSession(t, sessOver{State: "ACTIVE"})
 		e.setIssued(t, 100_000)
 		hn := e.makeController(t, t0+10_000)
-		sick := func() { hn.metrics.Set(core.Health{Api5xxPct: 3, HoldP95Ms: 100, PgCpu: 10, Ts: hn.clock.t()}) }
-		sick()
+		health := func(pct float64) {
+			hn.metrics.Set(core.Health{Api5xxPct: pct, HoldP95Ms: 100, PgCpu: 10, Ts: hn.clock.t()})
+		}
+		health(3)
 		for range 4 {
 			require.Equal(t, 1.0, hn.tick(t).BrakeFactor)
 			hn.clock.add(1_000)
-			sick()
+			health(3)
 		}
-		r5 := hn.tick(t) // 5th tick evaluates health
-		require.Equal(t, 0.0, r5.BrakeFactor)
-		require.Equal(t, 0.0, e.cfg(t).BrakeFactor)
-		hn.clock.add(1_000)
-		r6 := hn.tick(t)
-		require.EqualValues(t, 0, r6.Step)
-		require.Equal(t, 0.0, r6.BrakeFactor)
+		require.Equal(t, 1.0, hn.tick(t).BrakeFactor, "3 %: under core.TripPct, the old rule stopped here")
+		var r TickReport
+		for range 40 {
+			hn.clock.add(1_000)
+			health(30)
+			r = hn.tick(t)
+			require.Greater(t, r.BrakeFactor, 0.0, "30 %% never stops the queue")
+		}
+		require.Equal(t, 0.2, r.BrakeFactor)
+		require.Greater(t, r.Step, int64(0))
 	})
 
 	// B2 (chaos CH-09): the api reports its own health (apihealth); a dead api stops reporting
@@ -396,15 +401,18 @@ func TestTick(t *testing.T) {
 		require.Equal(t, 0.0, fiveTicks(t, hn).BrakeFactor, "silent 15 s: the api is down")
 		require.Equal(t, 0.0, e.cfg(t).BrakeFactor)
 	})
-	e.run(t, "brake: the api reports 5xx > 2 % → brakeFactor 0; a healthy report keeps 1", func(t *testing.T) {
+	e.run(t, "brake: the api reports 5xx ≥ 20 % of ≥ 20 requests → ×0.7; a healthy report keeps 1 (F1)", func(t *testing.T) {
 		e.insertSession(t, sessOver{State: "ACTIVE"})
 		e.setIssued(t, 100_000)
 		hn := e.makeController(t, t0+10_000, apiReader)
-		apiReport(t, t0+10_000, 100, 1)
-		require.Equal(t, 1.0, fiveTicks(t, hn).BrakeFactor)
-		apiReport(t, hn.clock.t(), 100, 3)
+		apiReport(t, t0+10_000, 100, 3)
+		require.Equal(t, 1.0, fiveTicks(t, hn).BrakeFactor, "3 %: healthy")
+		apiReport(t, hn.clock.t(), 19, 10)
 		hn.clock.add(1_000)
-		require.Equal(t, 0.0, fiveTicks(t, hn).BrakeFactor)
+		require.Equal(t, 1.0, fiveTicks(t, hn).BrakeFactor, "10 errors of 19: below the minimum sample, hold")
+		apiReport(t, hn.clock.t(), 100, 25)
+		hn.clock.add(1_000)
+		require.Equal(t, 0.7, fiveTicks(t, hn).BrakeFactor)
 	})
 	e.run(t, "brake: no api ever reported (a stack without an api) → hold at 1", func(t *testing.T) {
 		e.insertSession(t, sessOver{State: "ACTIVE"})
@@ -538,7 +546,7 @@ func TestTick(t *testing.T) {
 				if _, err := e.st.SealPrequeue(ctx, "ctl-A"); err != nil { // the opening job, mid-tick
 					return nil, err
 				}
-				return &core.Health{Api5xxPct: 3, HoldP95Ms: 100, PgCpu: 10, Ts: hn.clock.t()}, nil
+				return &core.Health{Api5xxPct: 100, Down: true, HoldP95Ms: 100, PgCpu: 10, Ts: hn.clock.t()}, nil
 			})
 		})
 		hn.tick(t)

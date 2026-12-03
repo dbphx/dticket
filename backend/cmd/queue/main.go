@@ -407,10 +407,18 @@ func runController(ctx context.Context, cfg config.Config, o runOptions) error {
 	// the brake's input (§6.4, B2): every api pod publishes its order-route health (apihealth); a silent
 	// api counts as down. Mock metrics: /internal/dev/health (in queue-http) writes wr:{qid}:health and,
 	// while fresh, overrides the api's report (tests and tools play the metrics pipeline)
-	apiHealth := apihealth.NewReader(apihealth.ReaderOptions{Redis: rdb, Qid: cfg.Qid})
-	var metrics adapters.MetricsProvider = apiHealth
-	if _, dev := cfg.Adapters.Metrics.(*adapters.DevMetrics); dev {
-		metrics = adapters.PreferFresh{Override: adapters.NewRedisHealthMetrics(rdb, cfg.Qid), Base: apiHealth}
+	// Per queue (GO-API-124 F1): each role judges the orders of its own admissions (wr:{qid}:apiHealth); the
+	// api's liveness (every pod silent → down) is global, read from wr:main:apiHealth by every role.
+	dev := false
+	if _, ok := cfg.Adapters.Metrics.(*adapters.DevMetrics); ok {
+		dev = true
+	}
+	metricsFor := func(qid string) adapters.MetricsProvider {
+		apiHealth := apihealth.NewReader(apihealth.ReaderOptions{Redis: rdb, Qid: qid})
+		if dev {
+			return adapters.PreferFresh{Override: adapters.NewRedisHealthMetrics(rdb, cfg.Qid), Base: apiHealth}
+		}
+		return apiHealth
 	}
 	// status.events: the catalog's events on sale and what is left of them (spec 06 §7.1, spec 01), from the
 	// waitingroom.event_availability projection (AVAILABILITY_SOURCE=projection) or the tables (the rollback)
@@ -431,7 +439,7 @@ func runController(ctx context.Context, cfg config.Config, o runOptions) error {
 	// RedisEvents stays nil (a private sink per role, TS `new RedisEventSink()`): POST /internal/redis-events
 	// runs in another process and reaches the controller through Redis.
 	sup := controller.NewSupervisor(controller.SupervisorOptions{
-		Redis: rdb, Pool: pool, Metrics: metrics, Events: events, Logger: log, StopTimeout: ControllerStopTimeout,
+		Redis: rdb, Pool: pool, MetricsFor: metricsFor, Events: events, Logger: log, StopTimeout: ControllerStopTimeout,
 		OrderEvents: orderEvents,
 	})
 	serveControllerMetrics(ctx, o.Env, log)

@@ -400,12 +400,15 @@ Mỗi 5 giây controller đọc `health` (từ CloudWatch/OTel, `05` §7) và đ
 
 | Điều kiện | `brakeFactor` |
 |---|---|
-| api 5xx > 2 % trong 1 phút | **0** (dừng gọi số và dừng đổi vé mới), cảnh báo P1 |
-| hold p95 > 500 ms **hoặc** PG CPU > 75 % | × 0.7, tối thiểu 0.2 |
+| api chết (mọi pod im lặng ≥ 10 s, lỗi toàn cục) | **0** ngay (dừng gọi số và dừng đổi vé mới), cảnh báo P1 |
+| api 5xx ≥ 50 % liên tục ≥ 20 s | **0** |
+| api 5xx ≥ 20 % (cần ≥ 20 request trong 1 phút) **hoặc** hold p95 > 500 ms **hoặc** PG CPU > 75 % | × 0.7 mỗi lần đánh giá, tối thiểu 0.2 |
 | bình thường | tăng +0.1 mỗi 30 s, tối đa 1.0 |
 | `health.ts` cũ hơn 30 s | giữ nguyên, không tăng |
 
-Sau khi về 0, chỉ bắt đầu tăng lại khi 5xx < 1 % liên tục 60 giây, bắt đầu từ 0.2. Admin có thể ghi đè bất kỳ lúc nào (`PATCH autoBrake=false`, đặt `rate`).
+Sau khi về 0, chỉ bắt đầu tăng lại khi 5xx < 5 % liên tục 60 giây, bắt đầu từ 0.2.
+
+**GO-API-124 F1 (sửa R1 của stress 2026-12-03):** trước đây "api 5xx > 2 %" (5 lỗi là đủ) đặt 0 cho mọi hàng. Nay: (a) không đếm request mà client đã huỷ (context canceled) và 503 `INVENTORY_BUSY` (back pressure có chủ đích); đếm 500, 502, 504, panic và 503 `SERVICE_UNAVAILABLE` (DB không phục vụ được); (b) tỉ lệ ≥ 20 % trên ≥ 20 request, không còn ngưỡng tuyệt đối; (c) giảm dần ×0.7, sàn 0.2, chỉ về 0 khi api chết hoặc ≥ 50 % kéo dài; (d) đơn của một admission được tính vào `wr:{qid}:apiHealth` của hàng đó, controller mỗi hàng đọc hash của hàng mình; chỉ "api chết" đọc từ `wr:main:apiHealth` (nhịp tim của mọi pod) và áp cho mọi hàng. Admin có thể ghi đè bất kỳ lúc nào (`PATCH autoBrake=false`, đặt `rate`).
 
 ---
 
