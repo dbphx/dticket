@@ -26,3 +26,5 @@ pnpm full:up         # back to one replica per service
 - The kills of the last test are gated on DB state (PAID strictly between 1 and N-1; refunds created and not all
   SUCCEEDED) and the test fails if that window is missed. Tests 2 and 3 prove the spread by counting each commerce
   replica's "request" log lines for the IPN / order-create path.
+- Killing the replica that runs `orders.cancel_show` (one job per show, 5 min lease) delays the refunds it had not
+  created yet until the lease expires, so the refund settle wait is up to 8 min; that is the designed recovery, not a hang.

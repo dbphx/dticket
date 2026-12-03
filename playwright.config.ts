@@ -47,7 +47,7 @@ export default defineConfig({
     // Scale suite (e2e/scale/README.md): oversell, duplicate IPN / create and a killed replica on three commerce
     // replicas. Opt-in only (`pnpm e2e:scale` sets E2E_SCALE=1) against `pnpm full:up:scale`; never part of `pnpm e2e`.
     ...(process.env.E2E_SCALE === '1'
-      ? [{ name: 'scale', testDir: 'e2e/scale', timeout: 10 * 60_000, use: { ...devices['Desktop Chrome'], locale: 'vi-VN' } }]
+      ? [{ name: 'scale', testDir: 'e2e/scale', timeout: 16 * 60_000, use: { ...devices['Desktop Chrome'], locale: 'vi-VN' } }]
       : []),
     // Security / abuse suite (e2e/security/README.md): forged tokens, farms, OTP brute force, CSRF, hardening.
     // Opt-in only (`pnpm e2e:security` sets E2E_SECURITY=1) against `pnpm full:up`; never part of `pnpm e2e`.
