@@ -161,6 +161,8 @@ type Controller struct {
 	pgDownSince      *int64
 	pgWriteFailed    bool
 	autoPausePending *autoPause
+	// pendingServing: serving-log rows not written yet (PG slow or down), oldest first
+	pendingServing   []pg.ServingLogRow
 	autoMu           sync.Mutex
 	autoHardPausedAt *int64 // guarded by autoMu (read from other goroutines)
 }

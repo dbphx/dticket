@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -88,6 +89,14 @@ func (c *Controller) TickOnce(ctx context.Context) (TickReport, error) {
 		c.log.Info("became leader", "id", c.ID())
 	}
 	c.jobCtx()
+	// a tick slowed by PG (at most TickPGBudget) leaves the lease renewed, whichever way it returns (review round 1)
+	defer func() {
+		if time.Since(started) > c.lock.ttl/3 {
+			if leader, _, err := c.lock.Ensure(ctx); err == nil && !leader {
+				c.resetLeadership()
+			}
+		}
+	}()
 	c.leaderTicks++
 	dtMs := int64(c.interval / time.Millisecond)
 	if c.lastTickAt != nil {
@@ -300,9 +309,10 @@ func (c *Controller) TickOnce(ctx context.Context) (TickReport, error) {
 
 	// 10. serving log; every 5 ticks: brake (§6.4) and holdsUsed sync (§9.1)
 	if advancing {
-		row := pg.ServingLogRow{SessionID: cur.SessionID, ActiveClockMs: activeClock, Serving: serving, Issued: cnt.Issued}
-		c.pgWrite(func() error { return c.repo.AppendServingLog(ctx, row) })
+		c.pendingServing = append(c.pendingServing, pg.ServingLogRow{SessionID: cur.SessionID, ActiveClockMs: activeClock,
+			Serving: serving, Issued: cnt.Issued})
 	}
+	c.flushServingLog(ctx)
 	if c.leaderTicks%everyNTicks == 0 {
 		if cur, err = c.updateBrake(ctx, cur, now); err != nil {
 			return TickReport{}, err
@@ -854,6 +864,25 @@ func (c *Controller) flushAutoPause(ctx context.Context) {
 	c.log.Info("auto hardPause persisted and audited", "details", details)
 }
 
+// maxPendingServing bounds the serving-log rows kept for a slow PG (about 10 minutes of ticks); older ones are
+// dropped first (the log is a recovery aid, its latest rows matter most).
+const maxPendingServing = 600
+
+// flushServingLog writes the pending serving-log rows in order and keeps the ones a failed or skipped write
+// left (review round 1, item 4: a row skipped because PG was slow is written on a later tick, no gap).
+func (c *Controller) flushServingLog(ctx context.Context) {
+	if n := len(c.pendingServing); n > maxPendingServing {
+		c.pendingServing = c.pendingServing[n-maxPendingServing:]
+	}
+	for len(c.pendingServing) > 0 {
+		row := c.pendingServing[0]
+		if !c.pgWrite(func() error { return c.repo.AppendServingLog(ctx, row) }) {
+			return
+		}
+		c.pendingServing = c.pendingServing[1:]
+	}
+}
+
 func (c *Controller) pgWrite(fn func() error) bool {
 	if err := fn(); err != nil {
 		c.pgFailed(err, true)
@@ -879,6 +908,11 @@ func pgRead[T any](c *Controller, fn func() (T, error)) (v T, known bool) {
 }
 
 func (c *Controller) pgFailed(err error, write bool) {
+	if errors.Is(err, errTickBudget) {
+		// PG answered earlier calls of this tick: slow, not down (review round 1, item 4)
+		c.log.Warn("PG slow: the tick's PG budget is spent, call skipped", "err", err, "write", write)
+		return
+	}
 	if c.pgDownSince == nil {
 		now := c.now
 		c.pgDownSince = &now

@@ -26,7 +26,7 @@ func (h hangRepo) LiveSession(ctx context.Context, qid string) (*pg.SessionRow, 
 
 // GO-API-124 F3 (stress R8): the tick's PG calls had no deadline while the leader lease is 3 s and renewed only
 // at the start of a tick: a slow PG made a tick outlive the lease ("caller is not the leader" mid-tick). Each PG
-// call of a tick is now bounded (TickPGCallTimeout) and the tick's PG work as a whole (TickPGBudget < LeaderTTL);
+// call of a tick ends by the tick's PG budget (TickPGBudget < LeaderTTL);
 // a PG that does not answer in time is an unknown read (the §9.2 outage path), the tick goes on and keeps the lease.
 func TestTickPGDeadline(t *testing.T) {
 	e := startEnv(t)
@@ -38,7 +38,10 @@ func TestTickPGDeadline(t *testing.T) {
 		r := hn.tick(t)
 		took := time.Since(start)
 		require.True(t, r.Leader)
-		require.Less(t, took, LeaderTTL/2, "tick took %s", took)
+		// review round 1: no per-call cap any more, the hung call gets the whole budget; the tick still ends well
+		// inside the lease
+		require.Less(t, took, TickPGBudget+500*time.Millisecond, "tick took %s", took)
+		require.Less(t, took, LeaderTTL)
 		require.Less(t, TickPGBudget, LeaderTTL)
 		ttl := e.rdb.PTTL(bg, e.k.Leader).Val()
 		require.Greater(t, ttl, LeaderTTL/2, "the lease is still ours and fresh")

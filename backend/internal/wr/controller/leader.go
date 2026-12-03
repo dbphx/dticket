@@ -76,10 +76,7 @@ func (l *LeaderLock) Ensure(ctx context.Context) (leader, gained bool, err error
 	return ok, ok, nil
 }
 
-// GO-API-124 F3: a tick's PG work is bounded below the lease. Each PG call of a tick gets TickPGCallTimeout,
-// and every call of the tick ends by TickPGBudget after the tick started; a call past it fails at once (an
-// unknown read / failed write: the §9.2 outage path). Calls outside a tick (jobs) keep their own deadlines.
-const (
-	TickPGCallTimeout = time.Second
-	TickPGBudget      = 2 * time.Second
-)
+// TickPGBudget (GO-API-124 F3): a tick's PG work is bounded below the lease: every PG call of a tick ends by
+// TickPGBudget after the tick started. A call that had a real chance (≥ 1 s) and still failed is a PG failure
+// (the §9.2 outage path); one starved by the earlier calls is not (tickRepo). Jobs keep their own deadlines.
+const TickPGBudget = 2 * time.Second

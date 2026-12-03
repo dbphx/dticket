@@ -2,6 +2,8 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/dticket/backend/internal/wr/core"
@@ -15,8 +17,17 @@ func withTickBudget(ctx context.Context, start time.Time) context.Context {
 	return context.WithValue(ctx, tickBudgetKey{}, start.Add(TickPGBudget))
 }
 
-// tickRepo bounds the PG calls made inside a tick (GO-API-124 F3, stress R8): TickPGCallTimeout each, and none
-// past the tick's budget. A call outside a tick (no budget in ctx) passes through unchanged.
+// errTickBudget marks a PG call cut short only because earlier calls of the same tick had spent the tick's
+// budget (it got less than starvedBelow). PG answered those earlier calls, so it is slow, not down: such a
+// failure never counts toward the §9.2 outage hard pause (review round 1, item 4).
+var errTickBudget = errors.New("tick PG budget spent")
+
+// starvedBelow: a call allotted less than this before the budget ran out is "starved"; one that had at least this
+// long and still timed out is a real failure (PG cannot answer one query within the tick).
+const starvedBelow = time.Second
+
+// tickRepo bounds the PG calls made inside a tick (GO-API-124 F3, stress R8): none runs past the tick's budget
+// (TickPGBudget). A call outside a tick (no budget in ctx) passes through unchanged.
 type tickRepo struct{ inner Repo }
 
 func newTickRepo(r Repo) Repo {
@@ -29,91 +40,79 @@ func newTickRepo(r Repo) Repo {
 	return tickRepo{inner: r}
 }
 
-func pgCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+// pgDo runs fn under the tick's budget; see errTickBudget for how a cut-short call is reported.
+func pgDo[T any](ctx context.Context, fn func(context.Context) (T, error)) (T, error) {
 	end, ok := ctx.Value(tickBudgetKey{}).(time.Time)
 	if !ok {
-		return ctx, func() {}
+		return fn(ctx)
 	}
-	if d := time.Now().Add(TickPGCallTimeout); d.Before(end) {
-		end = d
+	allotted := time.Until(end)
+	cctx, cancel := context.WithDeadline(ctx, end)
+	defer cancel()
+	v, err := fn(cctx)
+	if err != nil && ctx.Err() == nil && cctx.Err() != nil && allotted < starvedBelow {
+		return v, fmt.Errorf("%w: %w", errTickBudget, err)
 	}
-	return context.WithDeadline(ctx, end)
+	return v, err
+}
+
+func pgDo0(ctx context.Context, fn func(context.Context) error) error {
+	_, err := pgDo(ctx, func(ctx context.Context) (struct{}, error) { return struct{}{}, fn(ctx) })
+	return err
 }
 
 func (t tickRepo) LiveSession(ctx context.Context, qid string) (*pg.SessionRow, error) {
-	ctx, cancel := pgCtx(ctx)
-	defer cancel()
-	return t.inner.LiveSession(ctx, qid)
+	return pgDo(ctx, func(ctx context.Context) (*pg.SessionRow, error) { return t.inner.LiveSession(ctx, qid) })
 }
 
 func (t tickRepo) SessionByID(ctx context.Context, id string) (*pg.SessionRow, error) {
-	ctx, cancel := pgCtx(ctx)
-	defer cancel()
-	return t.inner.SessionByID(ctx, id)
+	return pgDo(ctx, func(ctx context.Context) (*pg.SessionRow, error) { return t.inner.SessionByID(ctx, id) })
 }
 
 func (t tickRepo) UpdateSessionState(ctx context.Context, id string, state core.SessionState, from []core.SessionState) (bool, error) {
-	ctx, cancel := pgCtx(ctx)
-	defer cancel()
-	return t.inner.UpdateSessionState(ctx, id, state, from)
+	return pgDo(ctx, func(ctx context.Context) (bool, error) { return t.inner.UpdateSessionState(ctx, id, state, from) })
 }
 
 func (t tickRepo) RaiseCeiling(ctx context.Context, sessionID string, newCeiling int64) error {
-	ctx, cancel := pgCtx(ctx)
-	defer cancel()
-	return t.inner.RaiseCeiling(ctx, sessionID, newCeiling)
+	return pgDo0(ctx, func(ctx context.Context) error { return t.inner.RaiseCeiling(ctx, sessionID, newCeiling) })
 }
 
 func (t tickRepo) AppendServingLog(ctx context.Context, x pg.ServingLogRow) error {
-	ctx, cancel := pgCtx(ctx)
-	defer cancel()
-	return t.inner.AppendServingLog(ctx, x)
+	return pgDo0(ctx, func(ctx context.Context) error { return t.inner.AppendServingLog(ctx, x) })
 }
 
 func (t tickRepo) Audit(ctx context.Context, actor, action, target string, details any, c pg.Querier) error {
-	ctx, cancel := pgCtx(ctx)
-	defer cancel()
-	return t.inner.Audit(ctx, actor, action, target, details, c)
+	return pgDo0(ctx, func(ctx context.Context) error { return t.inner.Audit(ctx, actor, action, target, details, c) })
 }
 
 func (t tickRepo) ActiveAdmissionHolds(ctx context.Context, sessionID string, now time.Time) ([]pg.AdmissionHold, error) {
-	ctx, cancel := pgCtx(ctx)
-	defer cancel()
-	return t.inner.ActiveAdmissionHolds(ctx, sessionID, now)
+	return pgDo(ctx, func(ctx context.Context) ([]pg.AdmissionHold, error) {
+		return t.inner.ActiveAdmissionHolds(ctx, sessionID, now)
+	})
 }
 
 func (t tickRepo) SyncHoldsUsed(ctx context.Context, rows []pg.HoldsUsed) error {
-	ctx, cancel := pgCtx(ctx)
-	defer cancel()
-	return t.inner.SyncHoldsUsed(ctx, rows)
+	return pgDo0(ctx, func(ctx context.Context) error { return t.inner.SyncHoldsUsed(ctx, rows) })
 }
 
 func (t tickRepo) LatestServing(ctx context.Context, sessionID string) (*pg.LatestServing, error) {
-	ctx, cancel := pgCtx(ctx)
-	defer cancel()
-	return t.inner.LatestServing(ctx, sessionID)
+	return pgDo(ctx, func(ctx context.Context) (*pg.LatestServing, error) { return t.inner.LatestServing(ctx, sessionID) })
 }
 
 func (t tickRepo) OpenBatch(ctx context.Context, sessionID string) (*pg.OpenBatchRow, error) {
-	ctx, cancel := pgCtx(ctx)
-	defer cancel()
-	return t.inner.OpenBatch(ctx, sessionID)
+	return pgDo(ctx, func(ctx context.Context) (*pg.OpenBatchRow, error) { return t.inner.OpenBatch(ctx, sessionID) })
 }
 
 func (t tickRepo) PersistAutoHardPause(ctx context.Context, id string, pausedAt time.Time) (bool, error) {
-	ctx, cancel := pgCtx(ctx)
-	defer cancel()
-	return t.inner.PersistAutoHardPause(ctx, id, pausedAt)
+	return pgDo(ctx, func(ctx context.Context) (bool, error) { return t.inner.PersistAutoHardPause(ctx, id, pausedAt) })
 }
 
 func (t tickRepo) UpsertTicketsSync(ctx context.Context, sessionID string, rows []pg.TicketRow) error {
-	ctx, cancel := pgCtx(ctx)
-	defer cancel()
-	return t.inner.UpsertTicketsSync(ctx, sessionID, rows)
+	return pgDo0(ctx, func(ctx context.Context) error { return t.inner.UpsertTicketsSync(ctx, sessionID, rows) })
 }
 
 func (t tickRepo) CarriedOrders(ctx context.Context, qid, sessionID string) ([]pg.CarriedOrder, error) {
-	ctx, cancel := pgCtx(ctx)
-	defer cancel()
-	return t.inner.CarriedOrders(ctx, qid, sessionID)
+	return pgDo(ctx, func(ctx context.Context) ([]pg.CarriedOrder, error) {
+		return t.inner.CarriedOrders(ctx, qid, sessionID)
+	})
 }
