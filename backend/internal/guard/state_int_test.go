@@ -179,7 +179,7 @@ func TestState(t *testing.T) {
 		s, c := resolver(rdb, nil, nil)
 		require.Equal(t, core.StateOff, state(t, s))
 		c.AddMs(1_100)
-		g := New(Deps{Redis: rdb, Pool: e.pool, Directory: e.dirOf(e.pool), JwksURL: e.issuer.jwksURL, ApiTaskCount: 1, Tuning: noCache()})
+		g := New(Deps{Redis: rdb, Pool: e.pool, Directory: e.dirOf(e.pool), JwksURL: e.issuer.jwksURL, Tuning: noCache()})
 		start := pause(t)
 		sn := snap(t, s)
 		require.Equal(t, core.StateOff, sn.State)

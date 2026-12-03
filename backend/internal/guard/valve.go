@@ -36,8 +36,9 @@ type HoldValveOptions struct {
 	Redis redis.UniversalClient
 	Qid   string // default "main"
 	Now   func() time.Time
-	// ApiTaskCount: the in-process global limiter gets holdRate / ApiTaskCount (§7.9 step 6).
-	ApiTaskCount int
+	// TaskCount: live replicas sharing holdRate; the in-process global limiter gets holdRate / TaskCount
+	// (§7.9 step 6). Must be cheap and never block. nil = 1.
+	TaskCount func() int
 	// Limits when Check gets none (default holdBudget 6, holdRate 150).
 	Limits func() HoldLimits
 	// Spacing: minimum gap between two holds of one admission (default 3 s).
@@ -252,12 +253,16 @@ func (v *HoldValve) checkLocal(jti string, lim HoldLimits, takeToken func() (boo
 	return nil
 }
 
-// takeLocalToken: in-process bucket, refill and capacity holdRate / apiTaskCount.
+// takeLocalToken: in-process bucket, refill and capacity holdRate / TaskCount().
 func (v *HoldValve) takeLocalToken(lim HoldLimits) bool {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	now := v.o.Now()
-	rate := lim.HoldRate / math.Max(1, float64(v.o.ApiTaskCount))
+	tasks := 1
+	if v.o.TaskCount != nil {
+		tasks = v.o.TaskCount()
+	}
+	rate := lim.HoldRate / math.Max(1, float64(tasks))
 	b := v.bucket
 	if b == nil {
 		b = &bucket{tokens: rate, ts: now}

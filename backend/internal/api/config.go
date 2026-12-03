@@ -88,7 +88,7 @@ type Config struct {
 	IdentityGRPCServerName string
 
 	WrJwksURL    string // WR_JWKS_URL (admission tokens), default http://localhost:$QUEUE_HTTP_PORT/wr/v1/.well-known/jwks.json
-	ApiTaskCount int    // API_TASK_COUNT, api tasks sharing holdRate when Redis is down
+	ApiTaskCount int    // API_TASK_COUNT, default 1: only the fallback replica count for holdRate when Redis is down; commerce counts live replicas (instance heartbeat)
 	// Pools (07 §2): requests and background workers (job queue, sweeper) never share connections.
 	PGMaxConns int // PG_MAX_CONNS, request pool, default 10
 	// WORKER_PG_MAX_CONNS, worker pool, default 8 (>= 2). Sizing rule: ≥ the batch of the busiest queue

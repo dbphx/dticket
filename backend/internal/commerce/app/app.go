@@ -18,6 +18,8 @@ package app
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -46,6 +48,7 @@ import (
 	"github.com/dticket/backend/internal/catalog"
 	"github.com/dticket/backend/internal/commerce"
 	"github.com/dticket/backend/internal/commerce/commercehttp"
+	"github.com/dticket/backend/internal/commerce/instances"
 	"github.com/dticket/backend/internal/guard"
 	"github.com/dticket/backend/internal/idempotency"
 	"github.com/dticket/backend/internal/identity"
@@ -246,7 +249,17 @@ func Run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	sale := catalog.SaleSource(cfg.SaleStateSource)
 	// GUARD_QUEUE_SOURCE (plan services-split Task 14): the guard's PG reads of the waiting room (Resolve, the
 	// Redis-down fallbacks): commerce.wr_queue / wr_revocation (default) or the waiting room's tables (the rollback)
-	g := guard.New(guard.Deps{Redis: grdb, Pool: pool, JwksURL: cfg.WrJwksURL, ApiTaskCount: cfg.ApiTaskCount, Log: log,
+	// live replica count (Postgres heartbeat): the Redis-down hold limiter shares holdRate over it; API_TASK_COUNT
+	// is only the fallback while no good count is known
+	hostname, _ := os.Hostname()
+	var rnd [4]byte
+	_, _ = rand.Read(rnd[:])
+	replicas := instances.New(wpool, hostname+"-"+hex.EncodeToString(rnd[:]), instances.Options{Fallback: cfg.ApiTaskCount, Log: log})
+	rctx0, stopReplicas := context.WithCancel(context.WithoutCancel(ctx))
+	replicasDone := make(chan struct{})
+	go func() { replicas.Run(rctx0); close(replicasDone) }()
+	defer func() { stopReplicas(); <-replicasDone }()
+	g := guard.New(guard.Deps{Redis: grdb, Pool: pool, JwksURL: cfg.WrJwksURL, TaskCount: replicas.Count, Log: log,
 		SaleFromCatalog: !sale.Projection(), QueueSource: cfg.GuardQueueSource})
 	tp, err := proxyaddr.New(&cfg.TrustProxyHops, cfg.TrustProxyCIDRs)
 	if err != nil {
@@ -359,6 +372,7 @@ func Run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 		_, err := idemStore.DeleteExpired(ctx)
 		return err
 	})
+	runner.Every("instances.cleanup", time.Hour, replicas.Cleanup)
 	// the revocations of sessions that ended more than 8 days ago (the guard's projection, Task 14)
 	runner.Every("guard.revocation.cleanup", time.Hour, func(ctx context.Context) error {
 		_, err := guard.CleanupRevocations(ctx, wpool)

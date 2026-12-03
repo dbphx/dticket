@@ -69,10 +69,10 @@ type Deps struct {
 	// Qid: the queue of an order whose body names no known show (never an event's order: an event is
 	// gated only by its own queue), default "main".
 	Qid string
-	// ApiTaskCount: api tasks sharing holdRate when Redis is down (§7.9 step 6).
-	ApiTaskCount int
-	Now          func() time.Time
-	Log          *slog.Logger
+	// TaskCount: live replicas sharing holdRate when Redis is down (§7.9 step 6); nil = 1.
+	TaskCount func() int
+	Now       func() time.Time
+	Log       *slog.Logger
 	// Tuning: nil = DefaultTuning().
 	Tuning *Tuning
 	// HTTPClient for the JWKS fetch (tests); nil = default.
@@ -154,7 +154,7 @@ func New(d Deps) *Guard {
 				Cache: t.StateCache, PgCache: t.PgStateCache, RedisTimeout: t.RedisTimeout, Log: log}),
 			rev: NewRevocationChecker(RevocationOptions{Redis: d.Redis, Pool: d.Pool, Directory: dir, Qid: qid, Now: d.Now,
 				Cache: t.RevocationCache, PgRefresh: t.PgRevocationRefresh, RedisTimeout: t.RedisTimeout, Breaker: breaker, Log: log}),
-			valve: NewHoldValve(HoldValveOptions{Redis: d.Redis, Qid: qid, Now: d.Now, ApiTaskCount: d.ApiTaskCount,
+			valve: NewHoldValve(HoldValveOptions{Redis: d.Redis, Qid: qid, Now: d.Now, TaskCount: d.TaskCount,
 				Spacing: t.HoldSpacing, RedisTimeout: t.RedisTimeout, LocalMaxEntries: t.LocalBudgetMaxEntries, Breaker: breaker, Log: log}),
 		}
 	}

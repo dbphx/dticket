@@ -51,7 +51,7 @@ func (e *env) valveOf(o valveOpts) *HoldValve {
 	if to == 0 {
 		to = 300 * time.Millisecond
 	}
-	return NewHoldValve(HoldValveOptions{Redis: rdb, Now: now, ApiTaskCount: n, RedisTimeout: to,
+	return NewHoldValve(HoldValveOptions{Redis: rdb, Now: now, TaskCount: func() int { return n }, RedisTimeout: to,
 		Limits: func() HoldLimits { return lim }})
 }
 
@@ -86,7 +86,7 @@ func TestValve(t *testing.T) {
 	run("one admission, 20 calls in 10 s → ≤ holdBudget successes spaced ≥ 3 s; others HOLD_BUDGET_EXCEEDED", func(t *testing.T) {
 		sid := e.seedLive(t, liveOpts{})
 		a := e.admit(t, admitOpts{sessionID: sid})
-		g := New(Deps{Redis: e.rdb, Pool: e.pool, Directory: e.dirOf(e.pool), JwksURL: e.issuer.jwksURL, ApiTaskCount: 1})
+		g := New(Deps{Redis: e.rdb, Pool: e.pool, Directory: e.dirOf(e.pool), JwksURL: e.issuer.jwksURL})
 		var okAt []time.Time
 		rejected := 0
 		for i := 0; i < 20; i++ {
@@ -128,7 +128,7 @@ func TestValve(t *testing.T) {
 	run("holdBudget defaults to 6 when no limits are given", func(t *testing.T) {
 		sid := e.seedLive(t, liveOpts{holdBudget: intp(1)})
 		a := e.admit(t, admitOpts{sessionID: sid, holdsUsed: 5})
-		v := NewHoldValve(HoldValveOptions{Redis: e.rdb, ApiTaskCount: 1, RedisTimeout: 300 * time.Millisecond})
+		v := NewHoldValve(HoldValveOptions{Redis: e.rdb, RedisTimeout: 300 * time.Millisecond})
 		require.NoError(t, v.Check(bg, a.cid, a.jti, none))
 		require.NoError(t, e.rdb.HDel(bg, k.Entry(a.cid), "lastHoldAt").Err())
 		rejects(t, v.Check(bg, a.cid, a.jti, none), core.ErrHoldBudgetExceeded)
@@ -401,7 +401,7 @@ func TestValveConnectionDownFallsBack(t *testing.T) {
 	r := clientOf(t, url)
 	require.NoError(t, r.Ping(bg).Err())
 	c := newFakeClock()
-	v := NewHoldValve(HoldValveOptions{Redis: r, Now: c.Now, ApiTaskCount: 4, RedisTimeout: 250 * time.Millisecond,
+	v := NewHoldValve(HoldValveOptions{Redis: r, Now: c.Now, TaskCount: func() int { return 4 }, RedisTimeout: 250 * time.Millisecond,
 		Limits: func() HoldLimits { return HoldLimits{HoldBudget: 6, HoldRate: 40} }})
 	stop()
 	perSecond := 40 / 4

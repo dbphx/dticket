@@ -263,7 +263,7 @@ func TestServiceRolesIsolated(t *testing.T) {
 		"commerce": {"customer_proj", "sale_event", "sale_show", "wr_queue", "wr_revocation", "ticket_type", "ticket_type_bucket", "show_seat", "show_section",
 			"hold", "hold_line", "customer_show_quota", "orders", "order_item", "order_status_history", "payment_attempt",
 			"payment_callback_log", "payment_incident", "payment_method_config", "refund_batch", "refund", "refund_item",
-			"idempotency_key", "risk_checkout_event", "risk_flag"},
+			"idempotency_key", "risk_checkout_event", "risk_flag", "instance_heartbeat"},
 		// new in 00025 (catalog.availability); moved from public in 00026 (ticket_type was catalog_ticket_type_def)
 		"catalog": {"availability_proj", "category", "venue", "venue_section", "seat", "media_asset", "event",
 			"event_slug_history", "show", "ticket_type"},

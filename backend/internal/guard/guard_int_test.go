@@ -31,7 +31,7 @@ func noCache() *Tuning {
 }
 
 func (e *env) guardOf(over func(d *Deps)) *Guard {
-	d := Deps{Redis: e.rdb, Pool: e.pool, JwksURL: e.issuer.jwksURL, ApiTaskCount: 1, Tuning: noCache()}
+	d := Deps{Redis: e.rdb, Pool: e.pool, JwksURL: e.issuer.jwksURL, Tuning: noCache()}
 	if over != nil {
 		over(&d)
 	}

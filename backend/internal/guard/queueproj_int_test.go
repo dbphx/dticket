@@ -272,7 +272,7 @@ func TestGateWhileProjectionStalled(t *testing.T) {
 	stalled, err := NewQueueDirectory(e.pool, QueueSourceProjection, WithGateCfg(rdb, 0, nil)) // nothing projects
 	require.NoError(t, err)
 	tun := DefaultTuning()
-	g := New(Deps{Redis: rdb, Pool: e.pool, Directory: stalled, JwksURL: e.issuer.jwksURL, ApiTaskCount: 1, Tuning: &tun})
+	g := New(Deps{Redis: rdb, Pool: e.pool, Directory: stalled, JwksURL: e.issuer.jwksURL, Tuning: &tun})
 	check := func() error { return g.Check(bg, orderFor(show), uuid.NewString()) }
 	waitCache := func() { time.Sleep(1100 * time.Millisecond) }
 
@@ -345,7 +345,7 @@ func TestGateArmedWhileControllerDown(t *testing.T) {
 		require.NoError(t, err)
 		return !tg.ungated
 	}
-	g := New(Deps{Redis: e.rdb, Pool: e.pool, Directory: stalled, JwksURL: e.issuer.jwksURL, ApiTaskCount: 1, Tuning: noCache()})
+	g := New(Deps{Redis: e.rdb, Pool: e.pool, Directory: stalled, JwksURL: e.issuer.jwksURL, Tuning: noCache()})
 
 	require.False(t, gated())
 	on, err := svc.GateOn(bg, ev, nil, uuid.NewString())
