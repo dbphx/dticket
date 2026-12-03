@@ -85,19 +85,9 @@ type QueueService struct {
 	flags *FlagRecorder
 }
 
-// DefaultFlagChallengeScore: the session flag score at which redeem asks for Turnstile (GO-API-124 F7):
-// DEVICE_FANOUT (50) alone, or IP_FANOUT (30) with another signal; IP_FANOUT alone (CGNAT) is not enough.
-const DefaultFlagChallengeScore = 50
-
-func (s *QueueService) challengeScore() int {
-	switch {
-	case s.d.FlagChallengeScore < 0:
-		return 0
-	case s.d.FlagChallengeScore == 0:
-		return DefaultFlagChallengeScore
-	}
-	return s.d.FlagChallengeScore
-}
+// challengeScore is the session flag score at which redeem requires Turnstile (GO-API-124 F7); 0 = off, the
+// default (config enables it: dev with the mock verifier, or a page that renders the widget).
+func (s *QueueService) challengeScore() int { return max(0, s.d.FlagChallengeScore) }
 
 func newQueueService(d Deps, flags *FlagRecorder, log *slog.Logger) *QueueService {
 	return &QueueService{d: d, log: log, k: core.NewKeys(d.Qid), flags: flags}

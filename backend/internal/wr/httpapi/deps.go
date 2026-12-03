@@ -131,8 +131,8 @@ type Deps struct {
 	Log       *slog.Logger
 	// AccountLimits: per-account limits of /me, /redeem, /release (GO-API-124 F6); zero = DefaultAccountLimits.
 	AccountLimits AccountLimits
-	// FlagChallengeScore: the session flag score at which redeem requires Turnstile (WR_FLAG_CHALLENGE_SCORE);
-	// 0 = DefaultFlagChallengeScore, negative = off (GO-API-124 F7).
+	// FlagChallengeScore: the session flag score at which redeem requires Turnstile (WR_FLAG_CHALLENGE_SCORE,
+	// GO-API-124 F7); 0 or less = off.
 	FlagChallengeScore int
 	// AfterReserve is a test hook: called right after redeem.lua reserved an admission.
 	AfterReserve func(cid, jti string)

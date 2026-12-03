@@ -310,3 +310,28 @@ func TestFlagChallengeScoreEnv(t *testing.T) {
 	_, err = Load(merge(base(t), admissionEnv(t), map[string]string{"WR_ROLE": "http", "WR_FLAG_CHALLENGE_SCORE": "x"}))
 	require.ErrorContains(t, err, "WR_FLAG_CHALLENGE_SCORE")
 }
+
+// Review round 1, item 1: the flag challenge is off unless configured. It is refused at start (config error)
+// when on with a real Turnstile verifier and no WR_FLAG_CHALLENGE_PAGE_READY=true: the waiting page sends the
+// mock token until it renders the widget, so every flagged buyer would be refused forever. Dev (APP_ENV
+// development / test with TURNSTILE_MODE=mock, where the page's token passes) defaults it on (50).
+func TestFlagChallengeDefaults(t *testing.T) {
+	prod := merge(base(t), admissionEnv(t), prodAdapters, map[string]string{"WR_ROLE": "http", "NODE_ENV": "production",
+		"APP_ENV": "production", "INTERNAL_TOKEN": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"})
+	c, err := Load(prod)
+	require.NoError(t, err)
+	require.Equal(t, 0, c.FlagChallengeScore, "production default: off")
+
+	_, err = Load(merge(prod, map[string]string{"WR_FLAG_CHALLENGE_SCORE": "50"}))
+	require.ErrorContains(t, err, "WR_FLAG_CHALLENGE_PAGE_READY")
+	c, err = Load(merge(prod, map[string]string{"WR_FLAG_CHALLENGE_SCORE": "50", "WR_FLAG_CHALLENGE_PAGE_READY": "true"}))
+	require.NoError(t, err)
+	require.Equal(t, 50, c.FlagChallengeScore)
+
+	c, err = Load(merge(base(t), admissionEnv(t), map[string]string{"WR_ROLE": "http", "APP_ENV": "development"}))
+	require.NoError(t, err)
+	require.Equal(t, 50, c.FlagChallengeScore, "dev with the mock verifier: on")
+	c, err = Load(merge(base(t), admissionEnv(t), map[string]string{"WR_ROLE": "http", "APP_ENV": "development", "WR_FLAG_CHALLENGE_SCORE": "0"}))
+	require.NoError(t, err)
+	require.Equal(t, 0, c.FlagChallengeScore, "explicit 0 turns it off in dev")
+}

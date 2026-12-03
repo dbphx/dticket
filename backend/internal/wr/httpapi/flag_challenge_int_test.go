@@ -15,7 +15,7 @@ import (
 func TestFlaggedRedeemChallenge(t *testing.T) {
 	e := startEnv(t)
 	e.seed(t, "")
-	a := e.makeApp(t, nil)
+	a := e.makeApp(t, func(d *Deps) { d.FlagChallengeScore = 50 })
 	type acct struct {
 		auth   string
 		ticket any
@@ -47,5 +47,24 @@ func TestFlaggedRedeemChallenge(t *testing.T) {
 
 	// the first account (no flag) is not challenged
 	r = redeem(accts[0], "fail")
+	require.Equal(t, 200, r.code, string(r.body))
+}
+
+// Review round 1, item 1: without a configured score the challenge is off (the page cannot solve it yet).
+func TestFlagChallengeOffByDefault(t *testing.T) {
+	e := startEnv(t)
+	e.seed(t, "")
+	a := e.makeApp(t, nil)
+	var auth string
+	var j map[string]any
+	for range 4 {
+		_, auth = e.token(t)
+		j = a.join(auth, nil, "x-device-hash", "bot-dev").json(t)
+		a.srv.Flags().Settle()
+	}
+	seq := int64(j["seq"].(float64))
+	e.setServing(t, seq)
+	e.addPassed(t, 0, seq)
+	r := a.do("POST", "/wr/v1/redeem", map[string]any{"ticket": j["ticket"], "turnstileToken": "fail"}, authH(auth, "x-device-hash", "bot-dev"))
 	require.Equal(t, 200, r.code, string(r.body))
 }

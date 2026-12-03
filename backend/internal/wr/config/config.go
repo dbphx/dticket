@@ -56,7 +56,7 @@ type Config struct {
 	// per-account limits (GO-API-124 F6); zero = its defaults.
 	RlMe, RlRedeem, RlRelease RateLimit
 	// FlagChallengeScore is WR_FLAG_CHALLENGE_SCORE: the session flag score at which redeem requires Turnstile
-	// (GO-API-124 F7); unset = 0 (queue-http's default, 50), negative = off.
+	// (GO-API-124 F7). 0 or less = off, the default; dev with the mock verifier defaults to DevFlagChallengeScore.
 	FlagChallengeScore int
 	// PgConnectTimeoutMs defaults to 3000 for http; nil (no timeout) for the controller.
 	PgConnectTimeoutMs *int
@@ -287,12 +287,13 @@ func Load(rawEnv map[string]string) (Config, error) {
 			*dst = l
 		}
 	}
+	challengeSet := false
 	if v, ok := env["WR_FLAG_CHALLENGE_SCORE"]; ok {
 		n, err := strconv.Atoi(strings.TrimSpace(v))
 		if err != nil {
 			problems = append(problems, "WR_FLAG_CHALLENGE_SCORE must be an integer")
 		}
-		c.FlagChallengeScore = n
+		c.FlagChallengeScore, challengeSet = n, true
 	}
 	poolSet, timeoutSet := false, false
 	var pool, timeout int
@@ -324,6 +325,19 @@ func Load(rawEnv map[string]string) (Config, error) {
 		problems = append(problems, err.Error())
 	}
 	c.Adapters = ad
+	// The flag challenge (GO-API-124 F7, review round 1): off unless configured. Dev (APP_ENV development / test with
+	// the mock Turnstile verifier, which accepts the waiting page's dev token) defaults it on. With a real verifier
+	// it needs WR_FLAG_CHALLENGE_PAGE_READY=true (the waiting page renders the Turnstile widget on BOT_CHECK_FAILED
+	// FLAGGED); otherwise the queue refuses to start, since every flagged buyer would be refused forever.
+	_, mockTurnstile := ad.Turnstile.(adapters.MockTurnstileVerifier)
+	devEnv := env["APP_ENV"] == "development" || env["APP_ENV"] == "test"
+	if !challengeSet && devEnv && mockTurnstile {
+		c.FlagChallengeScore = DevFlagChallengeScore
+	}
+	if c.FlagChallengeScore > 0 && !mockTurnstile && env["WR_FLAG_CHALLENGE_PAGE_READY"] != "true" {
+		problems = append(problems, "WR_FLAG_CHALLENGE_SCORE > 0 with a real Turnstile verifier needs WR_FLAG_CHALLENGE_PAGE_READY=true "+
+			"(set it only once the waiting page renders the Turnstile widget on BOT_CHECK_FAILED FLAGGED)")
+	}
 	if role == "http" {
 		ring, err := keys.LoadTicketKeyring(env)
 		if err != nil {
@@ -369,6 +383,10 @@ func Load(rawEnv map[string]string) (Config, error) {
 	}
 	return c, nil
 }
+
+// DevFlagChallengeScore: the flag challenge score dev gets by default (DEVICE_FANOUT alone, or IP_FANOUT plus
+// another signal).
+const DevFlagChallengeScore = 50
 
 // RateLimit is N requests per Window.
 type RateLimit struct {
