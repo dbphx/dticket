@@ -596,6 +596,8 @@ func (c *Controller) endIfPgEnded(ctx context.Context) error {
 	return nil
 }
 
+func window(m map[store.StatsField]int64) core.Window { return store.StatsWindowOf(m) }
+
 // wantStep is §6.3.
 func (c *Controller) wantStep(ctx context.Context, cfg store.WrCfg, cnt store.Counters, now int64) (int64, error) {
 	t := int64(math.Floor(float64(now) / 1000))
@@ -603,12 +605,10 @@ func (c *Controller) wantStep(ctx context.Context, cfg store.WrCfg, cnt store.Co
 	if err != nil {
 		return 0, err
 	}
-	w60, err := c.store.StatsWindow(ctx, t-60, t)
-	if err != nil {
-		return 0, err
-	}
-	ratio := core.ComputeRedeemRatio(float64(w120["redeems"]), float64(w120["called"]), float64(now-cfg.OpensAt)/1000)
-	backlog := core.ComputeBacklog(float64(w60["called"]), float64(w60["redeems"]), ratio)
+	// GO-API-124 F2: the show-up ratio from arrivals (not valve-1-capped redeems); the backlog is the door
+	// (called buyers refused by valve 1 and still retrying), not an estimate that was ≈ 0 by construction
+	ratio := core.PlanRatio(window(w120), float64(now-cfg.OpensAt)/1000)
+	backlog := float64(cnt.Door)
 	return int64(core.ComputeStep(core.StepInput{
 		Rate: cfg.Rate, BrakeFactor: cfg.BrakeFactor, RedeemRatio: ratio, Backlog: backlog,
 		Active: float64(cnt.ActiveCount), MaxActive: float64(cfg.MaxActive), Issued: float64(cnt.Issued), Serving: float64(cnt.Serving),

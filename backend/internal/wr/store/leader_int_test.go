@@ -208,7 +208,7 @@ func TestStatsWindow(t *testing.T) {
 		w, err := s.StatsWindow(ctx, 100, 101)
 		require.NoError(t, err)
 		require.Equal(t, map[store.StatsField]int64{
-			"joins": 5, "called": 5, "redeems": 1, "redeem429": 0, "abandons": 0, "holds": 0, "hold429": 4,
+			"joins": 5, "called": 5, "redeems": 1, "redeem429": 0, "abandons": 0, "holds": 0, "hold429": 4, "arrivals": 0,
 		}, w)
 	})
 

@@ -38,6 +38,9 @@ type Keys struct {
 	// cfg as the witness of a gate its projection has not seen; it is ignored once the projection holds that
 	// epoch (or a later one). Deleted by gate OFF and by the controller when it ends the session (ArmedValue).
 	Armed string
+	// Door is a ZSET {cid: last valve-1 refusal ms}: called buyers waiting for valve 1 (redeem.lua; queue-only,
+	// GO-API-124 F2). Its live members (refused within core.DoorLiveMs) are the stepper's backlog and the retry hint.
+	Door string
 }
 
 // ArmedValue is the Armed marker of session sessionID of epoch epoch.
@@ -67,7 +70,7 @@ func NewKeys(qid string) Keys {
 		Health: p + "health", Leader: p + "leader", OpenLock: p + "openLock", OpenSeal: p + "openSeal",
 		Gap: p + "gap", Status: p + "status", FailoverEvent: p + "failoverEvent", WriterLag: p + "writerLag",
 		ApiHealth: p + "apiHealth", Touched: p + "touched", TouchedCursor: p + "touchedCursor", Carried: p + "carried",
-		Armed: p + "armed",
+		Armed: p + "armed", Door: p + "door",
 	}
 }
 

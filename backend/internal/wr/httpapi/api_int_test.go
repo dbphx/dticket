@@ -466,6 +466,22 @@ func TestAPI(t *testing.T) {
 		ra, _ := strconv.Atoi(r.header.Get("Retry-After"))
 		require.GreaterOrEqual(t, ra, 1)
 		require.Equal(t, "RATE", r.errDetails(t)["reason"]) // valve 1: the bucket is empty
+		// GO-API-124 F2: the hint is the door (live refused buyers) / effective rate: 300 ahead at rate×brake
+		// 100/s → 3 s ± 30 % (it was 500 ms whatever the backlog)
+		prev := e.rdb.HMGet(bg, e.k.Cfg, "rate", "brakeFactor").Val()
+		e.patchCfg(t, "rate", "100", "brakeFactor", "1")
+		nowMs := float64(time.Now().UnixMilli())
+		for i := range 300 {
+			require.NoError(t, e.rdb.ZAdd(bg, e.k.Door, redis.Z{Score: nowMs, Member: fmt.Sprintf("other-%d", i)}).Err())
+		}
+		require.NoError(t, e.rdb.HSet(bg, e.k.Bucket1, "tokens", "0", "ts", time.Now().UnixMilli()+60_000).Err())
+		r = a.redeem(auth, map[string]any{"ticket": jt})
+		require.Equal(t, 429, r.code)
+		ms = r.errDetails(t)["retryAfterMs"].(float64)
+		require.GreaterOrEqual(t, ms, float64(2100), "301 at the door, 100/s")
+		require.LessOrEqual(t, ms, float64(3900))
+		require.NoError(t, e.rdb.Del(bg, e.k.Door).Err())
+		e.patchCfg(t, "rate", prev[0], "brakeFactor", prev[1])
 		require.NoError(t, e.rdb.Del(bg, e.k.Bucket1).Err())
 
 		// checkout full: maxActive buyers hold an unexpired admission → WR_BUSY CHECKOUT_FULL with the cap, ≥ 2 s

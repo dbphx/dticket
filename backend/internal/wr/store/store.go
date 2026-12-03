@@ -18,8 +18,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 
-	"github.com/dticket/backend/internal/wr/adapters"
 	"github.com/dticket/backend/internal/contracts/wrredis"
+	"github.com/dticket/backend/internal/wr/adapters"
 	"github.com/dticket/backend/internal/wr/core"
 )
 
@@ -240,11 +240,12 @@ func (p CfgPatch) flat() []any {
 
 type StatsField string
 
-var statsFields = []StatsField{"joins", "called", "redeems", "redeem429", "abandons", "holds", "hold429"}
+var statsFields = []StatsField{"joins", "called", "redeems", "redeem429", "abandons", "holds", "hold429", "arrivals"}
 
 // Counters: ActiveCount is every live member of `active` (what redeem compares with maxActive), Carried the
 // carried buyers among them (carry:{orderId}, SyncCarried); ActiveCount − Carried = live admissions.
-type Counters struct{ Issued, Serving, Ceiling, ActiveClock, ActiveCount, Carried int64 }
+// Door: called buyers refused by valve 1 who retried within core.DoorLiveMs (the stepper's backlog, GO-API-124 F2).
+type Counters struct{ Issued, Serving, Ceiling, ActiveClock, ActiveCount, Carried, Door int64 }
 
 // Admitted is the live admissions (ActiveCount without the carried buyers).
 func (c Counters) Admitted() int64 { return max(0, c.ActiveCount-c.Carried) }
@@ -424,8 +425,8 @@ func (s *Store) RestoreEntry(ctx context.Context, cid string, e Entry) error {
 func (s *Store) Redeem(ctx context.Context, cid string, ticketSeq int64, jti string) (RedeemOutcome, error) {
 	k := s.K
 	r, err := s.runStrings(ctx, wrRedeem,
-		[]string{k.Cfg, k.Entry(cid), k.RvCid(cid), k.Serving, k.ActiveClock, k.Passed, k.Active, k.Bucket1},
-		fmtInt(ticketSeq), jti, k.Prefix)
+		[]string{k.Cfg, k.Entry(cid), k.RvCid(cid), k.Serving, k.ActiveClock, k.Passed, k.Active, k.Bucket1, k.Door},
+		fmtInt(ticketSeq), jti, k.Prefix, cid, fmtInt(core.DoorLiveMs))
 	if err != nil {
 		return RedeemOutcome{}, err
 	}
@@ -730,6 +731,11 @@ func (s *Store) SealPrequeue(ctx context.Context, leaderID string) (*Seal, error
 	return nil, fmt.Errorf("seal_prequeue.lua: unexpected reply %q", r)
 }
 
+// StatsWindowOf is the planner's view of a StatsWindow sum.
+func StatsWindowOf(m map[StatsField]int64) core.Window {
+	return core.Window{Called: float64(m["called"]), Redeems: float64(m["redeems"]), Arrivals: float64(m["arrivals"])}
+}
+
 // StatsWindow sums stats:{sec} for sec in [fromSec, toSec] (both inclusive).
 func (s *Store) StatsWindow(ctx context.Context, fromSec, toSec int64) (map[StatsField]int64, error) {
 	sum := make(map[StatsField]int64, len(statsFields))
@@ -785,14 +791,15 @@ func (s *Store) Transition(ctx context.Context, leaderID string, from, to core.W
 // Counters is one consistent read of the tick counters; ActiveCount = live members of `active` (Redis TIME).
 func (s *Store) Counters(ctx context.Context) (Counters, error) {
 	k := s.K
-	r, err := s.runStrings(ctx, wrCounters, []string{k.Issued, k.Serving, k.Ceiling, k.ActiveClock, k.Active, k.Carried})
+	r, err := s.runStrings(ctx, wrCounters, []string{k.Issued, k.Serving, k.Ceiling, k.ActiveClock, k.Active, k.Carried, k.Door},
+		fmtInt(core.DoorLiveMs))
 	if err != nil {
 		return Counters{}, err
 	}
-	if len(r) < 6 {
+	if len(r) < 7 {
 		return Counters{}, fmt.Errorf("counters.lua: unexpected reply %q", r)
 	}
-	return Counters{toInt(r[0]), toInt(r[1]), toInt(r[2]), toInt(r[3]), toInt(r[4]), toInt(r[5])}, nil
+	return Counters{toInt(r[0]), toInt(r[1]), toInt(r[2]), toInt(r[3]), toInt(r[4]), toInt(r[5]), toInt(r[6])}, nil
 }
 
 // CarryPrefix marks a carried buyer in `active` and its companion `carried`: carry:{orderId} (sync_carried.lua).

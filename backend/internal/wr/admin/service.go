@@ -811,7 +811,7 @@ func (s *Service) Live(ctx context.Context, id string) (any, error) {
 	var (
 		c                         store.Counters
 		pre, origin, hold503, lag int64
-		w10, w120, w60            map[store.StatsField]int64
+		w10, w120                 map[store.StatsField]int64
 		flagsOpen                 *int
 		errs                      [9]error
 	)
@@ -820,7 +820,6 @@ func (s *Service) Live(ctx context.Context, id string) (any, error) {
 	wg.Go(func() { pre, errs[1] = st.PreCount(ctx) })
 	wg.Go(func() { w10, errs[2] = st.StatsWindow(ctx, sec-statsWindowS+1, sec) })
 	wg.Go(func() { w120, errs[3] = st.StatsWindow(ctx, sec-120, sec-20) })
-	wg.Go(func() { w60, errs[4] = st.StatsWindow(ctx, sec-60, sec) })
 	wg.Go(func() { origin, errs[5] = st.StatsFieldWindow(ctx, "statusOrigin", sec-statsWindowS+1, sec) })
 	// written by the api's AdmissionGuard (internal/guard, hold_budget.lua) on a global valve 2 reject
 	wg.Go(func() { hold503, errs[6] = st.StatsFieldWindow(ctx, "hold503", sec-statsWindowS+1, sec) })
@@ -841,8 +840,8 @@ func (s *Service) Live(ctx context.Context, id string) (any, error) {
 		return nil, err
 	}
 	per := func(n int64) float64 { return float64(n) / statsWindowS }
-	redeemRatio := core.ComputeRedeemRatio(float64(w120["redeems"]), float64(w120["called"]), float64(now-cfg.OpensAt)/1000)
-	backlog := core.ComputeBacklog(float64(w60["called"]), float64(w60["redeems"]), redeemRatio)
+	redeemRatio := core.PlanRatio(store.StatsWindowOf(w120), float64(now-cfg.OpensAt)/1000)
+	backlog := float64(c.Door) // GO-API-124 F2: the door, as the stepper sees it
 	effectiveRate := cfg.Rate * cfg.BrakeFactor
 	waiting := max(0, c.Issued-c.Serving)
 	var pgState *string

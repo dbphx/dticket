@@ -180,18 +180,22 @@ func TestTick(t *testing.T) {
 		require.Equal(t, [][3]int64{{1_000, 88, 1_000}, {2_000, 176, 1_000}}, got)
 	})
 
-	e.run(t, "uses the redeemRatio (t−120..t−20) and backlog (t−60..t) windows on the injected clock", func(t *testing.T) {
+	e.run(t, "uses the show-up ratio (t−120..t−20) and the door as backlog on the injected clock (F2)", func(t *testing.T) {
 		e.insertSession(t, sessOver{State: "ACTIVE"})
 		e.setIssued(t, 100_000)
 		now := t0 + 300_000
 		ts := sec(now)
-		// ratio window: 1000 called / 500 redeemed → 0.5 → step = ceil(70 / 0.5) = 140
-		require.NoError(t, e.rdb.HSet(bg, e.k.Stats(ts-100), "called", "1000", "redeems", "500").Err())
+		// ratio window: 1000 called / 500 came (arrivals; redeems capped by valve 1 do not count) → 0.5
+		// → step = ceil(70 / 0.5) = 140
+		require.NoError(t, e.rdb.HSet(bg, e.k.Stats(ts-100), "called", "1000", "redeems", "100", "arrivals", "500").Err())
 		hn := e.makeController(t, now)
 		require.EqualValues(t, 140, hn.tick(t).Step)
 
-		// backlog: called60 2000 * 0.5 − redeems60 0 = 1000 > 70 * 10 → step 0
-		require.NoError(t, e.rdb.HSet(bg, e.k.Stats(ts-10), "called", "2000").Err())
+		// the door: 351 live refused buyers > 70 × DoorSeconds (5) → step 0
+		rs := e.redisSec(t)
+		for i := range 351 {
+			require.NoError(t, e.rdb.ZAdd(bg, e.k.Door, redis.Z{Score: float64(rs * 1000), Member: "d" + strconv.Itoa(i)}).Err())
+		}
 		hn.clock.set(now)
 		require.EqualValues(t, 0, hn.tick(t).Step)
 	})

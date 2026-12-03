@@ -325,11 +325,54 @@ func TestRedeem(t *testing.T) {
 	e.run(t, "Task 9 fix: meta reports a newly set firstTryAt and the ADMITTED to USED_UP flip", func(t *testing.T) {
 		called(t, "c1", 1, 0, 5_000)
 		require.NoError(t, e.rdb.HSet(ctx, e.k.Bucket1, "tokens", "0", "ts", fmt.Sprint(time.Now().UnixMilli()+60_000)).Err())
-		rate := map[string]any{"reason": "RATE"} // valve 1 (the bucket), not a full checkout
+		rate := map[string]any{"reason": "RATE", "door": float64(1)} // valve 1 (the bucket), not a full checkout
 		require.Equal(t, store.RedeemOutcome{Kind: store.RedeemError, Code: core.ErrBusy, Details: rate, FirstTryAt: i64(5_000)}, e.redeem(t, "c1", 1, "j1"))
 		require.Equal(t, store.RedeemOutcome{Kind: store.RedeemError, Code: core.ErrBusy, Details: rate}, e.redeem(t, "c1", 1, "j1"))
 		e.putEntry(t, "c2", store.Entry{Seq: i64(1), Status: core.EntryAdmitted, Jti: str("old"), AdmExp: i64(time.Now().UnixMilli() - 60_000), AdmJwt: str("jwt")})
 		require.Equal(t, store.RedeemOutcome{Kind: store.RedeemError, Code: core.ErrTicketExpired, UsedUp: true}, e.redeem(t, "c2", 1, "x"))
+	})
+
+	// GO-API-124 F2: a valve-1 refusal puts the buyer at the door (ZSET scored by its last refusal); the reply
+	// tells how many live buyers wait there (the retry hint), Counters.Door counts them for the stepper, and an
+	// admission or an expired window takes the buyer out.
+	e.run(t, "valve 1 refusal: the buyer is at the door; Counters.Door; reserve leaves it", func(t *testing.T) {
+		e.setCfg(t, 1_000_000, func(c *store.WrCfg) { c.Rate, c.Burst, c.MaxActive = 0, 0, 100 })
+		e.setServing(t, 10)
+		e.addPassed(t, 0, 10)
+		for i := int64(1); i <= 3; i++ {
+			e.putEntry(t, fmt.Sprintf("c%d", i), store.Entry{Seq: i64(i), Status: core.EntryWaiting})
+		}
+		r1 := e.redeem(t, "c1", 1, "j1")
+		errOf(core.ErrBusy, r1)
+		require.Equal(t, map[string]any{"reason": "RATE", "door": float64(1)}, r1.Details)
+		require.Equal(t, map[string]any{"reason": "RATE", "door": float64(2)}, e.redeem(t, "c2", 2, "j2").Details)
+		require.Equal(t, map[string]any{"reason": "RATE", "door": float64(2)}, e.redeem(t, "c1", 1, "j1").Details, "a retry is not counted twice")
+		c, err := s.Counters(ctx)
+		require.NoError(t, err)
+		require.EqualValues(t, 2, c.Door)
+		// one who stopped retrying more than DoorLiveMs ago is not waiting any more
+		require.NoError(t, e.rdb.ZAdd(ctx, e.k.Door, zm(time.Now().UnixMilli()-core.DoorLiveMs-1_000, "c3")).Err())
+		c, _ = s.Counters(ctx)
+		require.EqualValues(t, 2, c.Door)
+		// admitted: out of the door
+		e.patchCfg(t, "rate", "100", "burst", "10")
+		require.NoError(t, e.rdb.Del(ctx, e.k.Bucket1).Err())
+		require.Equal(t, store.RedeemReserved, e.redeem(t, "c1", 1, "j1").Kind)
+		require.ElementsMatch(t, []string{"c2", "c3"}, e.rdb.ZRange(ctx, e.k.Door, 0, -1).Val())
+		c, _ = s.Counters(ctx)
+		require.EqualValues(t, 1, c.Door)
+	})
+
+	e.run(t, "valve 1 arrivals: the first try of a called number bumps stats arrivals once", func(t *testing.T) {
+		e.setCfg(t, 1_000_000, func(c *store.WrCfg) { c.Rate, c.Burst, c.MaxActive = 0, 0, 100 })
+		called(t, "c1", 1, 0, 0)
+		sec := time.Now().Unix()
+		e.redeem(t, "c1", 1, "j1")
+		e.redeem(t, "c1", 1, "j1")
+		w, err := s.StatsWindow(ctx, sec-2, sec+2)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, w["arrivals"])
+		require.EqualValues(t, 2, w["redeem429"])
 	})
 
 	e.run(t, "Task 9 fix: SettleAdmission swaps the reservation for the PG admission, only while it is current", func(t *testing.T) {

@@ -12,8 +12,9 @@ var baseStep = StepInput{Rate: 70, BrakeFactor: 1, RedeemRatio: 0.5, Backlog: 0,
 func with(f func(*StepInput)) StepInput { i := baseStep; f(&i); return i }
 
 func TestStepZeroWhenBacklogOver(t *testing.T) {
-	require.Equal(t, 0, ComputeStep(with(func(i *StepInput) { i.Backlog = 701 })))
-	require.Equal(t, 140, ComputeStep(with(func(i *StepInput) { i.Backlog = 700 })))
+	// GO-API-124 F2: DoorSeconds (5 s) of admissions at the door, was 10 s
+	require.Equal(t, 0, ComputeStep(with(func(i *StepInput) { i.Backlog = 351 })))
+	require.Equal(t, 140, ComputeStep(with(func(i *StepInput) { i.Backlog = 350 })))
 }
 
 func TestStepZeroWhenActiveHigh(t *testing.T) {

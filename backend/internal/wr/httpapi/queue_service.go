@@ -82,12 +82,11 @@ type QueueService struct {
 	d       Deps
 	log     *slog.Logger
 	k       core.Keys
-	backlog *BacklogEstimator
 	flags   *FlagRecorder
 }
 
 func newQueueService(d Deps, flags *FlagRecorder, log *slog.Logger) *QueueService {
-	return &QueueService{d: d, log: log, k: core.NewKeys(d.Qid), backlog: NewBacklogEstimator(d.Store, nil), flags: flags}
+	return &QueueService{d: d, log: log, k: core.NewKeys(d.Qid), flags: flags}
 }
 
 // RequireCfg (§7 preamble): cfg unreadable (Redis error or lost) → 503 WR_RECOVERING, never WR_OFF.
@@ -652,13 +651,13 @@ func (s *QueueService) redeemError(ctx context.Context, cfg *store.WrCfg, who Ca
 		}
 		return wrError(core.ErrTicketStale, map[string]any{"ticket": tk}, withSetCookie(ticketCookie(tk)))
 	case core.ErrBusy:
-		est := Backlog{Backlog: 0, EffRate: cfg.Rate * cfg.BrakeFactor}
-		if v, err := s.backlog.Estimate(ctx, cfg); err != nil {
-			s.log.Warn("backlog estimate failed", "err", err.Error())
-		} else {
-			est = v
+		// GO-API-124 F2: valve 1's refusal names the door (live refused buyers, redeem.lua): the wait is about
+		// door / effective rate. The old stats estimate was ≈ 0 by construction: every hint was 500 ms.
+		door := 0.0
+		if v, ok := details["door"].(float64); ok {
+			door = v
 		}
-		ms := core.RetryAfterMs(est.Backlog, est.EffRate, rand.Float64)
+		ms := core.RetryAfterMs(door, cfg.Rate*cfg.BrakeFactor, rand.Float64)
 		d := map[string]any{"retryAfterMs": ms}
 		// why the turn waits: CHECKOUT_FULL (maxActive buyers are on the checkout already) or RATE (valve 1)
 		if reason, ok := details["reason"].(string); ok {
