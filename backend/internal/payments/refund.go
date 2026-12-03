@@ -23,8 +23,9 @@ const (
 	maxRefundCalls = 5
 	// refundRecheck: a refund the gateway reports as processing is queried again after this (02 §6.3: +10m).
 	refundRecheck = 10 * time.Minute
-	// refundStalledAfter: gateway failures in a row (≈ 1 h with refundBackoff) before REFUND_STALLED opens.
-	refundStalledAfter = 6
+	// refundStalledAfter: gateway failures in a row before REFUND_STALLED opens. With refundBackoff the 7th
+	// failure comes 1+2+4+8+16+32 = 63 minutes after the first: about one hour, as intended.
+	refundStalledAfter = 7
 	// refundBackoffMax caps the wait between two tries of a refund whose gateway keeps failing.
 	refundBackoffMax = time.Hour
 )
@@ -45,6 +46,7 @@ type refundRow struct {
 	ID, OrderID, AttemptID, Kind, Status, Ref string
 	Amount, AttemptAmount                     int64
 	Calls                                     int
+	HandedBack                                bool
 }
 
 // HandleRefund is the refund.execute job (02 §6.2–§6.3) for the system refunds Apply creates (LATE_PAYMENT,
@@ -102,8 +104,13 @@ func (s *Service) refundStalled(ctx context.Context, refundID string, cause erro
 // refundRetry records a gateway failure of refund r (one more in a row, the reason) and reschedules its job
 // after refundBackoff; REFUND_STALLED opens at refundStalledAfter. The refund's status is left as it is
 // (FAILED after a failed call: retryable).
-func (s *Service) refundRetry(ctx context.Context, r refundRow, provider Method, op string, cause error) error {
-	s.gatewayFailed(provider, op, cause)
+// apiDown: the call itself failed (counts towards GATEWAY_API_DOWN); false for a refusal the gateway answered.
+func (s *Service) refundRetry(ctx context.Context, r refundRow, provider Method, op string, cause error, apiDown bool) error {
+	if apiDown {
+		s.gatewayFailed(ctx, provider, op, cause)
+	} else {
+		GatewayErrors.Add(string(provider)+"."+op, 1)
+	}
 	var n int
 	// updated_at stays: a failed retry is not progress, so R1 (refund unchanged > 24 h) still reports it
 	if err := s.pool.QueryRow(ctx, `UPDATE refund SET gateway_errors = gateway_errors + 1, failure_reason = left($2, 500)
@@ -120,7 +127,8 @@ func (s *Service) refundRetry(ctx context.Context, r refundRow, provider Method,
 }
 
 // refundAnswered resets the refund's failures in a row: the gateway answered.
-func (s *Service) refundAnswered(ctx context.Context, r refundRow) error {
+func (s *Service) refundAnswered(ctx context.Context, r refundRow, provider Method) error {
+	s.gatewayOK(ctx, provider)
 	_, err := s.pool.Exec(ctx, `UPDATE refund SET gateway_errors = 0 WHERE id = $1 AND gateway_errors <> 0`, r.ID)
 	return err
 }
@@ -135,9 +143,10 @@ func (s *Service) handleRefund(ctx context.Context, payload json.RawMessage) err
 	}
 	var r refundRow
 	err := s.pool.QueryRow(ctx, `SELECT r.id::text, r.order_id::text, r.payment_attempt_id::text, r.kind::text, r.status::text,
-        coalesce(r.provider_refund_ref, ''), r.amount, a.amount, r.attempt_count
+        coalesce(r.provider_refund_ref, ''), r.amount, a.amount, r.attempt_count,
+        r.handback_since IS NOT NULL
       FROM refund r JOIN payment_attempt a ON a.id = r.payment_attempt_id WHERE r.id = $1`, j.RefundID).
-		Scan(&r.ID, &r.OrderID, &r.AttemptID, &r.Kind, &r.Status, &r.Ref, &r.Amount, &r.AttemptAmount, &r.Calls)
+		Scan(&r.ID, &r.OrderID, &r.AttemptID, &r.Kind, &r.Status, &r.Ref, &r.Amount, &r.AttemptAmount, &r.Calls, &r.HandedBack)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -165,9 +174,20 @@ func (s *Service) handleRefund(ctx context.Context, payload json.RawMessage) err
 			return s.refundManual(ctx, r, "no adapter for gateway "+string(a.Provider), "")
 		}
 		// this process runs without that gateway (PAYMENT_METHODS): leave the job to a worker that has it
-		s.log.Warn("refund.execute: gateway not enabled in this process, job left to another worker", "refundId", r.ID,
-			"provider", a.Provider, "retryIn", missingGatewayRetry.String())
+		age, err := s.handBack(ctx, "refund", r.ID, a.Provider, "refund")
+		if err != nil {
+			return err
+		}
+		if age >= handbackAlertAfter { // nobody has done it for 30 minutes: staff must know (once per refund)
+			s.refundStalled(ctx, r.ID, fmt.Errorf("no worker has provider %s (handed back for %s)", a.Provider,
+				age.Round(time.Minute)), false)
+		}
 		return jobs.ErrRetryAt{At: time.Now().Add(missingGatewayRetry)}
+	}
+	if r.HandedBack { // this worker has the gateway: the hand-back is over
+		if _, err := s.pool.Exec(ctx, `UPDATE refund SET handback_since = NULL WHERE id = $1`, r.ID); err != nil {
+			return err
+		}
 	}
 	if r.Ref == "" {
 		r.Ref = refundRef(uuid.MustParse(r.ID))
@@ -182,9 +202,9 @@ func (s *Service) handleRefund(ctx context.Context, payload json.RawMessage) err
 		qr, err := p.QueryRefund(qctx, req)
 		cancel()
 		if err != nil { // no proof the earlier call did not happen: never call again now
-			return s.refundRetry(ctx, r, a.Provider, "query_refund", fmt.Errorf("refund %s: query: %w", r.ID, err))
+			return s.refundRetry(ctx, r, a.Provider, "query_refund", fmt.Errorf("refund %s: query: %w", r.ID, err), true)
 		}
-		if err := s.refundAnswered(ctx, r); err != nil {
+		if err := s.refundAnswered(ctx, r, a.Provider); err != nil {
 			return err
 		}
 		switch {
@@ -218,9 +238,9 @@ func (s *Service) handleRefund(ctx context.Context, payload json.RawMessage) err
           WHERE id = $1 AND status = 'PROCESSING'`, r.ID, cerr.Error()); err != nil {
 			return err
 		}
-		return s.refundRetry(ctx, r, a.Provider, "refund", fmt.Errorf("refund %s: %w", r.ID, cerr))
+		return s.refundRetry(ctx, r, a.Provider, "refund", fmt.Errorf("refund %s: %w", r.ID, cerr), true)
 	}
-	if err := s.refundAnswered(ctx, r); err != nil {
+	if err := s.refundAnswered(ctx, r, a.Provider); err != nil {
 		return err
 	}
 	switch {
@@ -236,7 +256,7 @@ func (s *Service) handleRefund(ctx context.Context, payload json.RawMessage) err
 		return err
 	}
 	// a refusal that may pass on retry (maxRefundCalls bounds these calls)
-	return s.refundRetry(ctx, r, a.Provider, "refund", fmt.Errorf("refund %s: gateway answered %s %s", r.ID, res.ResultCode, res.Message))
+	return s.refundRetry(ctx, r, a.Provider, "refund", fmt.Errorf("refund %s: gateway answered %s %s", r.ID, res.ResultCode, res.Message), false)
 }
 
 // refundSucceeded closes the refund and announces it (refund.completed). System refunds do not change the

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -82,4 +83,26 @@ func TestMoMoUnsignedErrorIsGatewayError(t *testing.T) {
 	m = testMoMo(fixedJSON(t, map[string]any{"resultCode": 0, "message": "Thành công.", "orderId": a.ProviderRef}))
 	_, err = m.Query(context.Background(), a)
 	require.ErrorIs(t, err, ErrBadSignature)
+}
+
+// review: VNPay querydr 91 (transaction not found) is "nothing paid" only when signed; unsigned it is a
+// gateway error (go-live: confirm real VNPay signs its 91 answer).
+func TestVNPayQuery91SignedOrNot(t *testing.T) {
+	signed := map[string]any{"vnp_ResponseId": "R1", "vnp_Command": "querydr", "vnp_ResponseCode": "91",
+		"vnp_Message": "Not found", "vnp_TmnCode": "DTICKET1", "vnp_TxnRef": "ABCDEFGHIJKLMNOPQRST"}
+	parts := make([]string, len(vnpQueryResponseFields))
+	for i, f := range vnpQueryResponseFields {
+		if v, ok := signed[f]; ok {
+			parts[i] = v.(string)
+		}
+	}
+	signed["vnp_SecureHash"] = hmac512(strings.Join(parts, "|"))
+	r, err := testVNPay(fixedJSON(t, signed)).Query(context.Background(), testAttempt())
+	require.NoError(t, err)
+	require.Equal(t, OutcomePending, r.Outcome)
+	require.Equal(t, "91", r.ResultCode)
+
+	_, err = testVNPay(fixedJSON(t, map[string]any{"vnp_ResponseCode": "91", "vnp_Message": "Not found"})).
+		Query(context.Background(), testAttempt())
+	requireGatewayError(t, err, "91")
 }

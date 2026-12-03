@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"time"
 
 	"github.com/google/uuid"
@@ -35,6 +36,9 @@ var queryOffsets = func() []time.Duration {
 // only while the money may still be in flight: the tail stops once the attempt expired and its gateway said
 // "nothing paid" (notPaidPending). A gateway error always chains the next query.
 const queryTailFrom = 4
+
+// queryTailJitter spreads each hourly tail query over [offset, offset+queryTailJitter).
+const queryTailJitter = 5 * time.Minute
 
 type queryJob struct {
 	AttemptID string `json:"attemptId"`
@@ -86,14 +90,26 @@ func (s *Service) HandleQuery(ctx context.Context, payload json.RawMessage) erro
 	res, err := s.query(ctx, a)
 	var notHere errGatewayNotHere
 	if errors.As(err, &notHere) { // leave the job to a worker that has the gateway
-		s.log.Warn("payment.query: gateway not enabled in this process, job left to another worker", "attemptId", a.ID,
-			"provider", a.Provider, "retryIn", missingGatewayRetry.String())
+		age, herr := s.handBack(ctx, "payment_attempt", a.ID, a.Provider, "query")
+		if herr != nil {
+			return herr
+		}
+		if age >= handbackAlertAfter {
+			s.openGatewayIncident(ctx, "GATEWAY_NO_WORKER", a.Provider, map[string]any{"attemptId": a.ID,
+				"handedBackForSeconds": int(age.Seconds())})
+		}
 		return jobs.ErrRetryAt{At: time.Now().Add(missingGatewayRetry)}
+	}
+	if a.HandedBack { // this worker has the gateway: the hand-back is over
+		if _, err := s.pool.Exec(ctx, `UPDATE payment_attempt SET handback_since = NULL WHERE id = $1`, a.ID); err != nil {
+			return err
+		}
+		s.closeGatewayIncident(ctx, "GATEWAY_NO_WORKER", a.Provider, "a worker with the gateway took the job")
 	}
 	var gw gatewayFailure
 	switch {
 	case errors.As(err, &gw):
-		s.gatewayFailed(a.Provider, "query", err)
+		s.gatewayFailed(ctx, a.Provider, "query", err)
 		s.log.Warn("payment.query: gateway error, the next query stays scheduled", "attemptId", a.ID,
 			"provider", a.Provider, "n", j.N, "err", err.Error())
 	case err != nil:
@@ -113,8 +129,11 @@ func (s *Service) HandleQuery(ctx context.Context, payload json.RawMessage) erro
 			return err
 		}
 		next := j.N + 1
-		return jobs.Enqueue(ctx, tx, QueueQuery, fmt.Sprintf("%s:%d", a.ID, next), queryJob{AttemptID: a.ID, N: next},
-			created.Add(queryOffsets[next-1]))
+		at := created.Add(queryOffsets[next-1])
+		if next > queryTailFrom { // spread the hourly tail: an outage's backlog does not hit the gateway in one burst
+			at = at.Add(rand.N(queryTailJitter))
+		}
+		return jobs.Enqueue(ctx, tx, QueueQuery, fmt.Sprintf("%s:%d", a.ID, next), queryJob{AttemptID: a.ID, N: next}, at)
 	})
 }
 
@@ -141,13 +160,9 @@ type gatewayFailure struct{ err error }
 func (g gatewayFailure) Error() string { return g.err.Error() }
 func (g gatewayFailure) Unwrap() error { return g.err }
 
-// gatewayFailed counts and, for a response that does not verify, logs a failed gateway call.
-func (s *Service) gatewayFailed(m Method, op string, err error) {
-	GatewayErrors.Add(string(m)+"."+op, 1)
-	if errors.Is(err, ErrBadSignature) {
-		s.log.Error("payments: gateway response signature does not verify", "provider", m, "op", op, "err", err.Error())
-	}
-}
+func isBadSignature(err error) bool { return errors.Is(err, ErrBadSignature) }
+
+func isNoRows(err error) bool { return errors.Is(err, pgx.ErrNoRows) }
 
 // query asks the attempt's gateway and applies the answer; it returns the gateway's result.
 func (s *Service) query(ctx context.Context, a Attempt) (VerifiedResult, error) {
@@ -170,6 +185,7 @@ func (s *Service) queryAs(ctx context.Context, a Attempt, source string) (ApplyO
 	if err != nil {
 		return "", VerifiedResult{}, gatewayFailure{fmt.Errorf("query %s: %w", a.ID, err)}
 	}
+	s.gatewayOK(ctx, a.Provider)
 	res.Provider, res.ProviderRef, res.Source = a.Provider, a.ProviderRef, source
 	out, err := s.Apply(ctx, res)
 	if err != nil {

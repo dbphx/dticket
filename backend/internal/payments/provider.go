@@ -133,6 +133,8 @@ type Attempt struct {
 	PayURL                 string
 	// ResultSource is payment_attempt.result_source: set once a final gateway result was recorded ("" = none).
 	ResultSource string
+	// HandedBack: payment_attempt.handback_since is set (a worker without the gateway handed its job back).
+	HandedBack bool
 }
 
 // awaitsResult: the gateway may still report a result we lack — CREATED / PENDING, or EXPIRED (the hold ran

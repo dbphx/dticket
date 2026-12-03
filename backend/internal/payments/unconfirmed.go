@@ -6,12 +6,16 @@ package payments
 //
 // payments.unconfirmed runs every 5 minutes. An attempt still awaiting its result (Attempt.awaitsResult) whose
 // hold expired more than UnconfirmedAfter ago (default 30 min, PAYMENT_UNCONFIRMED_AFTER) opens one
-// PAYMENT_UNCONFIRMED incident: ERROR log with alert=P1, payment.incident_opened, metric
-// dticket_payment_unconfirmed_total. It is skipped when:
-//   - the attempt has no pay URL (the buyer never reached the gateway), or
+// PAYMENT_UNCONFIRMED incident: payment.incident_opened, metric dticket_payment_unconfirmed_total{provider}, and
+// a WARN log with alert=P3 (a ticket for staff, not a page: during an outage of the gateway's API every
+// abandoned checkout becomes one; the page is GATEWAY_API_DOWN, gateway_health.go). It is skipped when:
+//   - the attempt is CREATED (the gateway call that makes its pay URL never finished: the buyer got no URL), or
 //   - the gateway answered "nothing paid" after the expiry (notPaidPending: VNPay 91 / 01, MoMo 1000 / 42), or
 //   - it already has one (unique index payment_incident_unconfirmed_once: exactly once per attempt).
-// Only attempts that expired within the last 72 h are scanned; older ones are R2's.
+// Any other answer still opens it: no answer at all (every query failed), or a pending code that may mean the
+// money is in flight (VNPay 07, MoMo 7000 / 7002 / 9000, an unknown code).
+// Only attempts created within the last 72 h are scanned (index pa_awaiting_result on created_at); older ones
+// are R2's.
 //
 // Apply closes the incident (RESOLVED, details.resolution) when the result arrives: paid (on time, late, or
 // refunded), failed, or a "nothing paid" answer after the expiry (a false alarm).
@@ -20,7 +24,6 @@ import (
 	"context"
 	"errors"
 	"strconv"
-	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -39,13 +42,13 @@ const (
 	unconfirmedBatch        = 200
 )
 
-// PaymentUnconfirmed counts PAYMENT_UNCONFIRMED incidents opened (dticket_payment_unconfirmed_total).
-var PaymentUnconfirmed atomic.Int64
+// PaymentUnconfirmed counts PAYMENT_UNCONFIRMED incidents opened, per provider (dticket_payment_unconfirmed_total).
+var PaymentUnconfirmed CounterVec
 
 // unconfirmedSQL is the attempt test, shared by the scan and the insert. $1 = UnconfirmedAfter in seconds,
-// $2 = the scan window (attemptStuckAfter) in seconds, $3 = notPaidPendingKeys.
-const unconfirmedSQL = awaitingResultSQL + ` AND pay_url IS NOT NULL
-  AND expires_at < now() - make_interval(secs => $1) AND expires_at > now() - make_interval(secs => $2)
+// $2 = the scan window on created_at (attemptStuckAfter) in seconds, $3 = notPaidPendingKeys.
+const unconfirmedSQL = awaitingResultSQL + ` AND status <> 'CREATED' AND created_at > now() - make_interval(secs => $2)
+  AND expires_at < now() - make_interval(secs => $1)
   AND NOT coalesce(last_queried_at > expires_at AND provider::text || ':' || pending_code = ANY($3::text[]), false)`
 
 func (s *Service) unconfirmedAfter() time.Duration {
@@ -118,9 +121,9 @@ func (s *Service) openUnconfirmed(ctx context.Context, attemptID, orderID string
 	if err != nil || id == "" {
 		return false, err
 	}
-	PaymentUnconfirmed.Add(1)
-	s.log.Error("payments: payment unconfirmed: no gateway result after the hold expired, money may be taken",
-		"alert", "P1", "incidentId", id, "type", "PAYMENT_UNCONFIRMED", "orderId", orderID, "attemptId", attemptID,
+	PaymentUnconfirmed.Add(provider, 1)
+	s.log.Warn("payments: payment unconfirmed: no gateway result after the hold expired, money may be taken",
+		"alert", "P3", "incidentId", id, "type", "PAYMENT_UNCONFIRMED", "orderId", orderID, "attemptId", attemptID,
 		"provider", provider, "providerRef", ref, "amount", amount, "expiredAt", expires.UTC())
 	return true, nil
 }

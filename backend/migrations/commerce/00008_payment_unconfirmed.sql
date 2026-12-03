@@ -4,9 +4,10 @@
 -- IPN the same day instead of R2 after 72 h. At most one per attempt (payment_incident_unconfirmed_once: the
 -- sweep inserts ON CONFLICT DO NOTHING); Apply closes it (status RESOLVED) when the result finally arrives.
 --
--- Lock cost: payment_incident is a small table (one row per incident). The new CHECK is added NOT VALID (an
--- instant catalog change) and then validated (a scan of that small table under SHARE UPDATE EXCLUSIVE); the
--- partial index is tiny (no row has the new type yet).
+-- Lock cost: goose runs this file in one transaction. The DROP / ADD CONSTRAINT take ACCESS EXCLUSIVE on
+-- payment_incident and keep it until the commit, so the VALIDATE scan also runs under that lock (VALIDATE alone
+-- would only need SHARE UPDATE EXCLUSIVE). payment_incident is small (one row per incident), so the lock is short;
+-- the partial index is tiny (no row has the new type yet).
 ALTER TABLE commerce.payment_incident DROP CONSTRAINT IF EXISTS payment_incident_type_check;
 ALTER TABLE commerce.payment_incident ADD CONSTRAINT payment_incident_type_check CHECK (type IN (
   'LATE_PAYMENT_NO_INVENTORY','DUPLICATE_PAYMENT','AMOUNT_MISMATCH','SIGNATURE_FAILURE_BURST','RECON_DIFF',

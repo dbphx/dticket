@@ -43,7 +43,8 @@ type Service struct {
 	// result opens a PAYMENT_UNCONFIRMED incident (0 = DefaultUnconfirmedAfter, 30 min). Set before serving.
 	UnconfirmedAfter time.Duration
 
-	now func() time.Time
+	now    func() time.Time
+	health *gatewayHealth
 }
 
 // PaidHook is told about an order that just became PAID (risk.Service.AfterPaid). It must not block.
@@ -60,7 +61,8 @@ func NewService(pool *pgxpool.Pool, log *slog.Logger, providers ...Provider) *Se
 	}
 	st := idempotency.NewStore(pool)
 	st.Log = log
-	s := &Service{pool: pool, idem: st, log: log, providers: map[Method]Provider{}, now: time.Now}
+	s := &Service{pool: pool, idem: st, log: log, providers: map[Method]Provider{}, now: time.Now,
+		health: newGatewayHealth()}
 	for _, p := range providers {
 		s.providers[p.Method()] = p
 	}
@@ -105,13 +107,13 @@ const (
 const attemptCols = `a.id::text, a.order_id::text, o.code, a.seq, a.provider::text, a.method, a.provider_ref,
   coalesce(a.provider_request_id, ''), coalesce(a.provider_txn_id, ''), a.amount, a.payment_fee_amount, a.status::text,
   coalesce(a.provider_created_at, a.created_at), coalesce(a.expires_at, a.created_at), coalesce(a.client_ip, ''),
-  coalesce(a.pay_url, ''), coalesce(a.result_source, '')`
+  coalesce(a.pay_url, ''), coalesce(a.result_source, ''), a.handback_since IS NOT NULL`
 
 func scanAttempt(row pgx.Row) (Attempt, error) {
 	var a Attempt
 	var prov string
 	err := row.Scan(&a.ID, &a.OrderID, &a.OrderCode, &a.Seq, &prov, &a.Method, &a.ProviderRef, &a.ProviderRequestID,
-		&a.ProviderTxnID, &a.Amount, &a.PaymentFee, &a.Status, &a.ProviderCreatedAt, &a.ExpiresAt, &a.ClientIP, &a.PayURL, &a.ResultSource)
+		&a.ProviderTxnID, &a.Amount, &a.PaymentFee, &a.Status, &a.ProviderCreatedAt, &a.ExpiresAt, &a.ClientIP, &a.PayURL, &a.ResultSource, &a.HandedBack)
 	a.Provider = Method(prov)
 	return a, err
 }

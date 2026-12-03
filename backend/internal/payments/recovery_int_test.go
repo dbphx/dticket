@@ -172,7 +172,12 @@ func TestPaymentRecovery(t *testing.T) {
 		for n := 1; n <= len(want); n++ {
 			at, ok := e.queryJobAt(t, a.id, n)
 			require.True(t, ok, "query %d queued", n)
-			require.Equal(t, want[n-1], at, "query %d", n)
+			if n <= queryTailFrom {
+				require.Equal(t, want[n-1], at, "query %d", n)
+			} else { // the hourly tail is spread over up to queryTailJitter so a gateway outage does not end in one burst
+				require.GreaterOrEqual(t, at, want[n-1], "query %d", n)
+				require.Less(t, at, want[n-1]+queryTailJitter, "query %d", n)
+			}
 			require.NoError(t, down.HandleQuery(bg, json.RawMessage(`{"attemptId":"`+a.id+`","n":`+strconv.Itoa(n)+`}`)), "query %d", n)
 		}
 		// after +24 h the daily reconciliation (D-1 / D-2 sweep) takes over
@@ -213,7 +218,7 @@ func TestPaymentRecovery(t *testing.T) {
             last_queried_at = now(), pending_code = 'PENDING' WHERE id = $1`, a3.id)
 		require.NoError(t, err)
 
-		before := PaymentUnconfirmed.Load()
+		before := PaymentUnconfirmed.Get("MOCK")
 		n, err := e.svc.OpenUnconfirmed(bg)
 		require.NoError(t, err)
 		require.GreaterOrEqual(t, n, 1)
@@ -224,7 +229,7 @@ func TestPaymentRecovery(t *testing.T) {
             AND order_id = $2 AND details->>'provider' = 'MOCK' AND details->>'providerRef' = $3`, a.id, o.id, a.ref))
 		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM outbox WHERE type = 'payment.incident_opened'
             AND payload->>'type' = 'PAYMENT_UNCONFIRMED' AND payload->>'orderId' = $1`, o.id))
-		require.Greater(t, PaymentUnconfirmed.Load(), before)
+		require.Greater(t, PaymentUnconfirmed.Get("MOCK"), before)
 		_, c = e.unconfirmed(t, a2.id)
 		require.Equal(t, 0, c)
 		_, c = e.unconfirmed(t, a3.id)
