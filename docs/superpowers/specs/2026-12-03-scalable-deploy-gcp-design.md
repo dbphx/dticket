@@ -165,6 +165,16 @@ Design này thêm những thứ để giữ các bảo vệ trên khi scale:
   3. Cùng một `Idempotency-Key` gửi đồng thời tới các replica: đúng một đơn.
   4. Giết một replica commerce giữa lúc thanh toán / hoàn tiền: không đơn nào PAID hai lần, không refund nào gọi cổng hai lần.
 
+## Dev tự scale và giả lập người dùng (người dùng duyệt 2026-12-03, kể cả bật Kubernetes của OrbStack)
+
+Mục tiêu: ngay ở dev, thấy HPA thật tự thêm / bớt pod dưới tải giả lập, và dữ liệu vẫn đúng trong lúc scale.
+
+- **Nơi chạy:** Kubernetes có sẵn của OrbStack (k3s; kéo image hệ thống của k3s, người dùng đã đồng ý). Service Go chạy bằng overlay `dev-hpa` (dựa trên base, giống prod-gcp nhưng nhỏ): gateway HPA 1–3, queue-http 1–4, commerce 1–4, identity / catalog / ticketing / notification 1–2, queue-controller ×1. Postgres, PgBouncer, Redis, Kafka vẫn chạy bằng compose; pod nối tới chúng qua mạng host của OrbStack.
+- **Image service:** dùng image `dticket-*:local` đã build bằng compose (OrbStack k8s dùng chung image của Docker), không cần registry.
+- **Giả lập người dùng:** kịch bản k6 đi trọn hành trình người mua (xem trang sự kiện, đăng nhập dev, xếp hàng, redeem, giữ chỗ, trả tiền mock, xem vé), tăng tải theo bậc 100 → 1000 → 3000 người ảo, giữ mỗi bậc vài phút rồi hạ. Dùng image `grafana/k6:0.54.0` đã có trên máy.
+- **Một lượt chạy** (`pnpm dev:autoscale`): dựng overlay, chạy k6, ghi số pod theo thời gian, cuối lượt chạy `invariants.mjs`. Thành công khi commerce và queue-http đạt > 1 pod lúc tải cao và về lại 1 sau khi hạ tải; không vi phạm bất biến; không đơn nào PAID hai lần.
+- **Giới hạn:** một máy nên thêm pod không thêm CPU thật; chỉ chứng minh HPA và tính đúng dữ liệu. Tốc độ thật đo trên staging GCP.
+
 ## Kiểm thử
 
 - Unit: đếm heartbeat (có, hết hạn, PG lỗi → dùng dự phòng); kiểm `search_path` bằng `SHOW`; cấu hình TLS/SASL cho Redis và Kafka.

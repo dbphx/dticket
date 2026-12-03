@@ -14,7 +14,7 @@
 
 - Khác biệt dev / prod chỉ ở cấu hình; không nhánh code `if prod`.
 - Không lệnh nào xoá volume dữ liệu dev (`down -v`, `volume rm`); `pnpm full:up` sau mỗi task giữ nguyên dữ liệu (số dòng `commerce.orders` trước = sau).
-- Không kéo image bên thứ ba mới. Chỉ được: image đang có trong `docker-compose.yml`, và `alpine` chính thức (cho PgBouncer). Cluster kind (`kindest/node`) không dùng trong plan này.
+- Không kéo image bên thứ ba mới. Chỉ được: image đang có trong `docker-compose.yml`, và `alpine` chính thức (cho PgBouncer). Kubernetes của OrbStack được bật cho Task 11–12 (người dùng đồng ý); không dùng kind / minikube.
 - Test Go hiện có (testkit chạy container plaintext riêng) phải xanh mà không cần TLS / SASL: biến mới không đặt ⇒ hành vi cũ.
 - Biến môi trường mới: `REDIS_CA_FILE`, `KAFKA_TLS`, `KAFKA_CA_FILE`, `KAFKA_SASL_MECHANISM` (`""` | `PLAIN`), `KAFKA_SASL_USERNAME`, `KAFKA_SASL_PASSWORD`, `CATALOG_SALE_LOCK_DATABASE_URL`. Mỗi biến ghi vào `.env.example` và `docs/system/operations.md`.
 - DSN của service qua pooler mang `target_session_attrs=read-write`; `DATABASE_URL` (owner, migrate, rollback inprocess) và `CATALOG_SALE_LOCK_DATABASE_URL` nối thẳng Postgres.
@@ -245,3 +245,26 @@ Người dùng yêu cầu: mọi service phải idempotent, scale lên không đ
 - [ ] **Step 2: Docs** như Files; công thức: pool mỗi pod × HPA tối đa ≤ giới hạn client của pooler; kết nối thật 50 mỗi role `svc_*`.
 - [ ] **Step 3: Verify** — `pnpm test:gateway`, `pnpm k8s:validate` xanh; link trong docs trỏ đúng file.
 - [ ] **Step 4: Commit** — `GO-API-119 docs(ops): GCP setup runbook; operations, architecture and k8s docs for the scalable deploy`
+
+### Task 11: Overlay `dev-hpa` trên Kubernetes của OrbStack
+
+**Files:**
+- Create: `deploy/k8s/overlays/dev-hpa/` (kustomization, hpa, config trỏ tới compose qua mạng host của OrbStack, image `dticket-*:local` với `imagePullPolicy: Never`), `tools/dev/autoscale/up.sh`, `tools/dev/autoscale/down.sh`
+- Modify: `tools/k8s/manifests.test.mjs` (luật cho dev-hpa), `package.json` (`dev:k8s:up`, `dev:k8s:down`)
+
+- [ ] **Step 1: Test luật** — dev-hpa: HPA gateway 1–3, queue-http 1–4, commerce 1–4, identity / catalog / ticketing / notification 1–2, queue-controller `replicas: 1` không HPA; mọi container `imagePullPolicy: Never`. `pnpm k8s:validate` FAIL trước khi có overlay.
+- [ ] **Step 2: Bật Kubernetes của OrbStack** (`orb start k8s`) nếu context `orbstack` chưa có; kiểm metrics-server chạy (k3s có sẵn).
+- [ ] **Step 3: Overlay + script** — `up.sh`: kiểm context `orbstack`, `kubectl apply -k`, chờ mọi Deployment sẵn sàng. `down.sh`: `kubectl delete -k` (không đụng compose, không đụng volume). Gateway của dev-hpa phục vụ ở cổng riêng (18080), không tranh cổng với compose `full`.
+- [ ] **Step 4: Verify** — `pnpm k8s:validate` xanh; `pnpm dev:k8s:up` ⇒ mọi pod Ready; một đơn mock qua gateway dev-hpa thành công; `kubectl get hpa` hiện số liệu CPU (không `<unknown>`); `pnpm dev:k8s:down` dọn sạch.
+- [ ] **Step 5: Commit** — `GO-API-120 feat(dev): dev-hpa overlay on OrbStack Kubernetes (real HPA against the compose data stack)`
+
+### Task 12: Giả lập người dùng và lượt chạy tự scale
+
+**Files:**
+- Create: `tools/loadtest/journey/journey.js` (k6), `tools/dev/autoscale/run.sh`, `tools/dev/autoscale/README.md`
+- Modify: `package.json` (`dev:autoscale`)
+
+- [ ] **Step 1: Kịch bản k6** — hành trình: xem trang sự kiện → đăng nhập dev → join → chờ được gọi → redeem → `POST /v1/me/orders` → thanh toán mock (IPN) → `GET /v1/me/tickets`. Bậc tải 100 → 1000 → 3000 VU, mỗi bậc 3 phút, hạ về 0 trong 2 phút. Sự kiện riêng mỗi lượt, sức chứa nhỏ hơn số người mua.
+- [ ] **Step 2: `run.sh`** — chạy k6 (`grafana/k6:0.54.0`) vào gateway dev-hpa; mỗi 10 s ghi `kubectl get hpa` và số pod ra `results/<thời điểm>/hpa.log`; cuối lượt chạy `invariants.mjs` và in tóm tắt: số pod tối đa từng service, số vé bán / sức chứa, số vi phạm.
+- [ ] **Step 3: Verify** — `pnpm dev:autoscale`: commerce và queue-http đạt > 1 pod lúc tải cao và về 1 sau khi hạ tải trong ≤ 10 phút; 0 vi phạm bất biến; vé bán = sức chứa; không đơn PAID hai lần. Ghi kết quả vào README.
+- [ ] **Step 4: Commit** — `GO-API-121 test(dev): simulated buyers drive HPA on dev-hpa; invariants hold while pods scale`
