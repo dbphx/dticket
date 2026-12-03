@@ -23,7 +23,23 @@ const (
 	maxRefundCalls = 5
 	// refundRecheck: a refund the gateway reports as processing is queried again after this (02 §6.3: +10m).
 	refundRecheck = 10 * time.Minute
+	// refundStalledAfter: gateway failures in a row (≈ 1 h with refundBackoff) before REFUND_STALLED opens.
+	refundStalledAfter = 6
+	// refundBackoffMax caps the wait between two tries of a refund whose gateway keeps failing.
+	refundBackoffMax = time.Hour
 )
+
+// refundBackoff is the wait after the n-th gateway failure in a row: 1, 2, 4, 8, 16, 32 minutes, then every
+// hour, for as long as it takes (REFUND_STALLED tells staff after refundStalledAfter).
+func refundBackoff(n int) time.Duration {
+	if n < 1 {
+		n = 1
+	}
+	if n > 7 {
+		return refundBackoffMax
+	}
+	return min(time.Duration(1<<(n-1))*time.Minute, refundBackoffMax)
+}
 
 type refundRow struct {
 	ID, OrderID, AttemptID, Kind, Status, Ref string
@@ -37,8 +53,14 @@ type refundRow struct {
 // answer), the refund is queried at the gateway first, so money is never returned twice. Each call is
 // claimed in its own committed UPDATE (attempt_count fencing) before the gateway is called.
 //
-// When the job's last attempt (job.max_attempts) still fails, a REFUND_STALLED incident makes the stuck
-// refund visible (once per refund).
+// A gateway that fails (unreachable, an error answer, a failed query before calling again, a non-final
+// refusal) does not fail the job (GO-API-127, sandbox report B4): the refund stays retryable, its failures in a
+// row are counted (refund.gateway_errors) and the job is rescheduled after refundBackoff. After
+// refundStalledAfter failures in a row a REFUND_STALLED incident makes it visible (once per refund) while the
+// retries go on. The refund is never called again without a query answer first (02 §6.3).
+//
+// A database error fails the job (the runner retries it); when the job's last attempt (job.max_attempts)
+// still fails, REFUND_STALLED opens too.
 func (s *Service) HandleRefund(ctx context.Context, payload json.RawMessage) error {
 	err := s.handleRefund(ctx, payload)
 	var retry jobs.ErrRetryAt
@@ -47,30 +69,60 @@ func (s *Service) HandleRefund(ctx context.Context, payload json.RawMessage) err
 	}
 	var j refundJob
 	if json.Unmarshal(payload, &j) == nil && j.RefundID != "" {
-		s.refundStalled(ctx, j.RefundID, err)
+		s.refundStalled(ctx, j.RefundID, err, true)
 	}
 	return err
 }
 
-// refundStalled opens a REFUND_STALLED incident when the refund's job has used its last attempt.
-func (s *Service) refundStalled(ctx context.Context, refundID string, cause error) {
+// refundStalled opens the refund's REFUND_STALLED incident (once per refund): after refundStalledAfter
+// gateway failures in a row, or (jobDone) when its job has used its last attempt.
+func (s *Service) refundStalled(ctx context.Context, refundID string, cause error, jobDone bool) {
 	if _, err := uuid.Parse(refundID); err != nil {
 		return
 	}
 	tag, err := s.pool.Exec(ctx, `INSERT INTO payment_incident (order_id, attempt_id, type, details)
       SELECT r.order_id, r.payment_attempt_id, 'REFUND_STALLED',
-             jsonb_build_object('refundId', r.id::text, 'error', left($2, 500), 'attempts', j.attempts)
-        FROM refund r JOIN job j ON j.dedupe_key = 'refund:' || r.id::text
-       WHERE r.id = $1 AND j.attempts >= j.max_attempts AND r.status IN ('APPROVED','FAILED','PROCESSING')
+             jsonb_build_object('refundId', r.id::text, 'error', left($2, 500), 'gatewayErrors', r.gateway_errors,
+               'refundCalls', r.attempt_count, 'jobOutOfAttempts', $3::boolean)
+        FROM refund r
+       WHERE r.id = $1 AND r.status IN ('APPROVED','FAILED','PROCESSING')
+         AND (NOT $3 OR EXISTS (SELECT 1 FROM job j WHERE j.dedupe_key = 'refund:' || r.id::text AND j.attempts >= j.max_attempts))
          AND NOT EXISTS (SELECT 1 FROM payment_incident i WHERE i.type = 'REFUND_STALLED' AND i.details->>'refundId' = r.id::text)`,
-		refundID, cause.Error())
+		refundID, cause.Error(), jobDone)
 	if err != nil {
 		s.log.Error("refund.execute: stalled check failed", "refundId", refundID, "err", err.Error())
 		return
 	}
 	if tag.RowsAffected() > 0 {
-		s.log.Error("refund.execute: refund stalled, its job is out of attempts", "refundId", refundID, "err", cause.Error())
+		s.log.Error("refund.execute: refund stalled, staff must look (retries go on)", "alert", "P2", "refundId", refundID,
+			"jobOutOfAttempts", jobDone, "err", cause.Error())
 	}
+}
+
+// refundRetry records a gateway failure of refund r (one more in a row, the reason) and reschedules its job
+// after refundBackoff; REFUND_STALLED opens at refundStalledAfter. The refund's status is left as it is
+// (FAILED after a failed call: retryable).
+func (s *Service) refundRetry(ctx context.Context, r refundRow, provider Method, op string, cause error) error {
+	s.gatewayFailed(provider, op, cause)
+	var n int
+	// updated_at stays: a failed retry is not progress, so R1 (refund unchanged > 24 h) still reports it
+	if err := s.pool.QueryRow(ctx, `UPDATE refund SET gateway_errors = gateway_errors + 1, failure_reason = left($2, 500)
+      WHERE id = $1 RETURNING gateway_errors`, r.ID, cause.Error()).Scan(&n); err != nil {
+		return err
+	}
+	wait := refundBackoff(n)
+	s.log.Warn("refund.execute: gateway failed, refund retried later", "refundId", r.ID, "provider", provider, "op", op,
+		"failuresInARow", n, "retryIn", wait.String(), "err", cause.Error())
+	if n >= refundStalledAfter {
+		s.refundStalled(ctx, r.ID, cause, false)
+	}
+	return jobs.ErrRetryAt{At: time.Now().Add(wait)}
+}
+
+// refundAnswered resets the refund's failures in a row: the gateway answered.
+func (s *Service) refundAnswered(ctx context.Context, r refundRow) error {
+	_, err := s.pool.Exec(ctx, `UPDATE refund SET gateway_errors = 0 WHERE id = $1 AND gateway_errors <> 0`, r.ID)
+	return err
 }
 
 func (s *Service) handleRefund(ctx context.Context, payload json.RawMessage) error {
@@ -129,8 +181,11 @@ func (s *Service) handleRefund(ctx context.Context, payload json.RawMessage) err
 		qctx, cancel := context.WithTimeout(ctx, gatewayTimeout)
 		qr, err := p.QueryRefund(qctx, req)
 		cancel()
-		if err != nil {
-			return fmt.Errorf("refund %s: query: %w", r.ID, err)
+		if err != nil { // no proof the earlier call did not happen: never call again now
+			return s.refundRetry(ctx, r, a.Provider, "query_refund", fmt.Errorf("refund %s: query: %w", r.ID, err))
+		}
+		if err := s.refundAnswered(ctx, r); err != nil {
+			return err
 		}
 		switch {
 		case qr.Status == RefundSucceeded:
@@ -158,12 +213,15 @@ func (s *Service) handleRefund(ctx context.Context, payload json.RawMessage) err
 	cctx, cancel := context.WithTimeout(ctx, gatewayTimeout)
 	res, cerr := p.Refund(cctx, req)
 	cancel()
-	if cerr != nil {
+	if cerr != nil { // the call may or may not have reached the gateway: the next run queries first
 		if _, err := s.pool.Exec(ctx, `UPDATE refund SET status = 'FAILED', failure_reason = left($2, 500), updated_at = now()
           WHERE id = $1 AND status = 'PROCESSING'`, r.ID, cerr.Error()); err != nil {
 			return err
 		}
-		return fmt.Errorf("refund %s: %w", r.ID, cerr)
+		return s.refundRetry(ctx, r, a.Provider, "refund", fmt.Errorf("refund %s: %w", r.ID, cerr))
+	}
+	if err := s.refundAnswered(ctx, r); err != nil {
+		return err
 	}
 	switch {
 	case res.Status == RefundSucceeded:
@@ -177,7 +235,8 @@ func (s *Service) handleRefund(ctx context.Context, payload json.RawMessage) err
       WHERE id = $1 AND status = 'PROCESSING'`, r.ID, res.ResultCode+" "+res.Message); err != nil {
 		return err
 	}
-	return fmt.Errorf("refund %s: gateway answered %s %s", r.ID, res.ResultCode, res.Message)
+	// a refusal that may pass on retry (maxRefundCalls bounds these calls)
+	return s.refundRetry(ctx, r, a.Provider, "refund", fmt.Errorf("refund %s: gateway answered %s %s", r.ID, res.ResultCode, res.Message))
 }
 
 // refundSucceeded closes the refund and announces it (refund.completed). System refunds do not change the

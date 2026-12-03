@@ -5,6 +5,8 @@ package payments
 // GO-API-127: payment recovery after the VNPay sandbox test (docs/superpowers/reports/2026-12-03-vnpay-sandbox.md).
 //   P1 (B2): a lost IPN while the gateway API is down — the payment.query chain keeps its schedule, a
 //            PAYMENT_UNCONFIRMED incident opens once per attempt, and a late result closes it.
+//   P3 (B4): a refund whose gateway query fails backs off and keeps retrying (REFUND_STALLED after a while),
+//            never calling the refund again without a query proving the first call did not happen.
 //   P4 (B5): a worker whose process lacks the attempt's gateway leaves the job to a capable worker.
 
 import (
@@ -13,6 +15,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -85,8 +88,76 @@ func (e *env) unconfirmed(t *testing.T, attemptID string) (status string, n int)
 	return status, n
 }
 
+// switchGateway: refund and refund query fail (unsigned 99) while down; counts the calls.
+type switchGateway struct {
+	*Mock
+	down             atomic.Bool
+	refunds, queries atomic.Int32
+}
+
+func (g *switchGateway) Refund(ctx context.Context, rq RefundReq) (RefundResult, error) {
+	g.refunds.Add(1)
+	if g.down.Load() {
+		return RefundResult{}, &GatewayError{Provider: MethodMock, Op: "refund", Code: "99", Message: "Unexpected error"}
+	}
+	return g.Mock.Refund(ctx, rq)
+}
+
+func (g *switchGateway) QueryRefund(ctx context.Context, rq RefundReq) (RefundResult, error) {
+	g.queries.Add(1)
+	if g.down.Load() {
+		return RefundResult{}, &GatewayError{Provider: MethodMock, Op: "query", Code: "99", Message: "Unexpected error"}
+	}
+	return g.Mock.QueryRefund(ctx, rq)
+}
+
 func TestPaymentRecovery(t *testing.T) {
 	e := startEnv(t)
+
+	t.Run("TestRefundBacksOffWhileGatewayDown", func(t *testing.T) {
+		s := seedShow(t, e.pool, 100)
+		_, rid := e.cancelledPaid(t, s)
+		g := &switchGateway{Mock: NewMock(mockSecret, "https://shop.example")}
+		g.down.Store(true)
+		svc := NewService(e.pool, e.log, g)
+		payload := json.RawMessage(`{"refundId":"` + rid + `"}`)
+		stalled := func() int {
+			return e.count(t, `SELECT count(*) FROM payment_incident WHERE type = 'REFUND_STALLED' AND details->>'refundId' = $1`, rid)
+		}
+		// bounded exponential back-off: 1, 2, 4, 8, 16, 32 minutes, then every hour
+		wait := []time.Duration{1, 2, 4, 8, 16, 32, 60, 60, 60}
+		var firstUpdate time.Time
+		for i, w := range wait {
+			if i == 1 {
+				require.NoError(t, e.pool.QueryRow(bg, `SELECT updated_at FROM refund WHERE id = $1`, rid).Scan(&firstUpdate))
+			}
+			r := requireRetryAt(t, svc.HandleRefund(bg, payload), w*time.Minute+5*time.Second)
+			require.Greater(t, time.Until(r.At), w*time.Minute-5*time.Second, "run %d", i+1)
+			require.Equal(t, "FAILED", e.str(t, `SELECT status::text FROM refund WHERE id = $1`, rid), "run %d: still retryable", i+1)
+			if i+1 < refundStalledAfter {
+				require.Equal(t, 0, stalled(), "run %d", i+1)
+			}
+		}
+		// visible after refundStalledAfter failures in a row, once, while the retries go on
+		require.Equal(t, 1, stalled())
+		// the refund was called once; every later run stopped at the query (never return money twice)
+		require.Equal(t, int32(1), g.refunds.Load())
+		require.Equal(t, int32(len(wait)-1), g.queries.Load())
+		require.Equal(t, 1, e.count(t, `SELECT attempt_count FROM refund WHERE id = $1`, rid))
+		require.Equal(t, len(wait), e.count(t, `SELECT gateway_errors FROM refund WHERE id = $1`, rid))
+		require.Contains(t, e.str(t, `SELECT failure_reason FROM refund WHERE id = $1`, rid), "gateway error 99")
+		// a failed retry is not progress: updated_at stays, so R1 (refund unchanged > 24 h) still sees it
+		var lastUpdate time.Time
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT updated_at FROM refund WHERE id = $1`, rid).Scan(&lastUpdate))
+		require.True(t, lastUpdate.Equal(firstUpdate), "updated_at moved: %v → %v", firstUpdate, lastUpdate)
+
+		// the gateway is back: the query proves the first call did not happen, the refund is called again
+		g.down.Store(false)
+		require.NoError(t, svc.HandleRefund(bg, payload))
+		require.Equal(t, "SUCCEEDED", e.str(t, `SELECT status::text FROM refund WHERE id = $1`, rid))
+		require.Equal(t, int32(2), g.refunds.Load())
+		require.Equal(t, 0, e.count(t, `SELECT gateway_errors FROM refund WHERE id = $1`, rid))
+	})
 
 	t.Run("TestQueryChainSurvivesGatewayErrors", func(t *testing.T) {
 		s := seedShow(t, e.pool, 100)

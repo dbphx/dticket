@@ -329,15 +329,19 @@ func TestPaymentsHTTP(t *testing.T) {
 		require.NoError(t, e.pool.QueryRow(bg, `SELECT id::text FROM refund WHERE payment_attempt_id = $1`, a.id).Scan(&rid))
 		down := NewService(e.pool, e.log, &downGateway{Mock: NewMock(mockSecret, "https://shop.example")})
 		payload := json.RawMessage(`{"refundId":"` + rid + `"}`)
-		require.Error(t, down.HandleRefund(bg, payload)) // the call fails
-		require.Error(t, down.HandleRefund(bg, payload)) // the query before re-calling fails
+		// GO-API-127: a gateway failure reschedules the job (jobs.ErrRetryAt, no job attempt used) instead of
+		// failing it, so the job never runs out of attempts on a gateway outage
+		var retry jobs.ErrRetryAt
+		require.ErrorAs(t, down.HandleRefund(bg, payload), &retry) // the call fails
+		require.ErrorAs(t, down.HandleRefund(bg, payload), &retry) // the query before re-calling fails
 		require.Equal(t, 0, e.count(t, `SELECT count(*) FROM payment_incident WHERE type = 'REFUND_STALLED' AND details->>'refundId' = $1`, rid))
-		// the job's last attempt: still failing → visible as an incident (once)
+		// even on the job's last attempt: still a reschedule; REFUND_STALLED comes from the failures in a row
+		// (recovery_int_test.go TestRefundBacksOffWhileGatewayDown)
 		_, err = e.pool.Exec(bg, `UPDATE job SET attempts = max_attempts WHERE dedupe_key = $1`, "refund:"+rid)
 		require.NoError(t, err)
-		require.Error(t, down.HandleRefund(bg, payload))
-		require.Error(t, down.HandleRefund(bg, payload))
-		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM payment_incident WHERE type = 'REFUND_STALLED' AND details->>'refundId' = $1`, rid))
+		require.ErrorAs(t, down.HandleRefund(bg, payload), &retry)
+		require.Equal(t, "FAILED", e.str(t, `SELECT status::text FROM refund WHERE id = $1`, rid))
+		require.Equal(t, 0, e.count(t, `SELECT count(*) FROM payment_incident WHERE type = 'REFUND_STALLED' AND details->>'refundId' = $1`, rid))
 
 		// an approved AMOUNT_MISMATCH refund returns everything received: a full refund of that amount
 		o2 := e.newOrder(t, s, 1)
