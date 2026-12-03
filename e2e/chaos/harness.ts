@@ -107,7 +107,7 @@ export async function leaderContainer(): Promise<{ value: string; container: Con
   return { value, container };
 }
 
-const STACK_SERVICES = ['postgres', 'redis', 'kafka', 'queue-http', 'queue-controller', 'identity', 'catalog', 'commerce', 'ticketing', 'notification', 'web'];
+const STACK_SERVICES = ['postgres', 'pgbouncer', 'redis', 'kafka', 'queue-http', 'queue-controller', 'identity', 'catalog', 'commerce', 'ticketing', 'notification', 'web'];
 
 /**
  * Teardown of every case, also after a failure: unpause whatever is paused, reset Redis maxmemory, bring every

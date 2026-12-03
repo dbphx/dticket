@@ -1,5 +1,5 @@
 // Checkout chaos (GO-API-31), part of the opt-in `chaos` project (`pnpm e2e:chaos -g CH-1[678]`, against
-// `pnpm full:up`; e2e/chaos/README.md). Each case has its own ON_SALE event (e2e/checkout-fixtures.ts), the
+// `pnpm full:up:scale`; e2e/chaos/README.md). Each case has its own ON_SALE event (e2e/checkout-fixtures.ts), the
 // waiting room OFF, and ends with the inventory invariants (01 §8.3: I1–I4, I6) empty.
 //   CH-16 one of the two commerce replicas is SIGKILLed while order POSTs are in flight → every buyer's retry with
 //         the same Idempotency-Key is answered by the surviving replica while the killed one is still down (the
@@ -56,7 +56,7 @@ test('CH-16 a commerce replica killed between create and response: the other ans
   test.setTimeout(5 * 60_000);
   const ev = await createSaleEvent({ ga: { capacity: 100 }, slugPrefix: 'ch16' });
   const replicas = (await containers('commerce')).filter((c) => c.status === 'running');
-  expect(replicas, 'commerce runs two replicas (compose deploy.replicas: 2)').toHaveLength(2);
+  expect(replicas.length, 'commerce runs 2+ replicas (pnpm full:up:scale)').toBeGreaterThanOrEqual(2);
   const killed = replicas[0]!;
   const body = { showId: ev.showId, items: [{ ticketTypeId: ev.gaId, qty: 1 }] };
   const buyers = await Promise.all(Array.from({ length: 12 }, () => BuyerApi.create()));

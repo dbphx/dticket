@@ -1,0 +1,9 @@
+# Scale / chaos override: `pnpm full:up:scale` (docker compose -f docker-compose.yml -f docker-compose.scale.yml).
+# The base file runs one replica per service; the chaos suite (pnpm e2e:chaos) and scale checks need several.
+services:
+  commerce:
+    deploy: { replicas: 3 }
+  queue-http:
+    deploy: { replicas: 2 }
+  queue-controller:
+    deploy: { replicas: 2 }

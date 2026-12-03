@@ -1,5 +1,5 @@
 // Events chaos (plan services-split Task 15), part of the opt-in `chaos` project (`pnpm e2e:chaos -g CH-19|CH-20`,
-// against `pnpm full:up`; e2e/chaos/README.md). Each case has its own ON_SALE event (e2e/checkout-fixtures.ts) and
+// against `pnpm full:up:scale`; e2e/chaos/README.md). Each case has its own ON_SALE event (e2e/checkout-fixtures.ts) and
 // ends with the inventory invariants empty.
 //   CH-19 Kafka is stopped for 60 s while admitted buyers order and pay: the checkout keeps working (nothing on the
 //         buy path waits for Kafka), the paid orders' events wait in commerce.outbox, and once Kafka is back every
@@ -136,7 +136,7 @@ test('CH-20 relay leader killed mid-batch: the other replica republishes, no los
   test.setTimeout(8 * 60_000);
   const N = 12;
   const replicas = await containers('commerce');
-  expect(replicas.filter((c) => c.status === 'running'), 'commerce runs two replicas (compose deploy.replicas: 2)').toHaveLength(2);
+  expect(replicas.filter((c) => c.status === 'running').length, 'commerce runs 2+ replicas (pnpm full:up:scale)').toBeGreaterThanOrEqual(2);
   let leader: Awaited<ReturnType<typeof relayLeader>> = { holder: '', container: null };
   await expect.poll(async () => (leader = await relayLeader()).container?.name ?? `no leader (${leader.holder})`, { timeout: 30_000 })
     .toMatch(/commerce/);

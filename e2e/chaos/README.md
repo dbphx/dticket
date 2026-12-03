@@ -3,10 +3,11 @@
 End-to-end failure tests for the waiting room (spec 06 §7, §9) against the whole stack in containers.
 
 ```sh
-pnpm full:up            # compose project dticket-full, profile full (postgres, redis, kafka, queue-http ×2,
-                        # queue-controller ×2, commerce ×2, identity, catalog, ticketing, notification, web on :8080;
-                        # admin :3000; api facade :4020)
-pnpm e2e:chaos          # E2E_CHAOS=1 E2E_COMPOSE_PROJECT=dticket-full playwright test --project chaos
+pnpm full:up:scale      # the chaos suite needs replicas: docker-compose.yml + docker-compose.scale.yml
+                        # (commerce ×3, queue-http ×2, queue-controller ×2; the rest ×1: pgbouncer, postgres, redis,
+                        # kafka, identity, catalog, ticketing, notification, web on :8080; admin :3000; api facade :4020).
+                        # Plain `pnpm full:up` is 1 replica per service and fails the replica asserts (CH-08, CH-16, CH-19).
+pnpm e2e:chaos          # needs the scale stack. E2E_CHAOS=1 E2E_COMPOSE_PROJECT=dticket-full playwright test --project chaos
 pnpm e2e:chaos -g CH-07 # one case
 ```
 
