@@ -27,7 +27,7 @@ Phân vai dữ liệu:
 - **Postgres** là trọng tài duy nhất về tồn kho, đơn và tiền. Một cluster, mỗi dịch vụ một schema và một role; không SQL chéo schema.
 - **Redis** chỉ điều tiết lưu lượng: hàng chờ, van 2, rate limit, cache chặn khách. Guard (commerce) và phòng chờ dùng chung khoá theo hợp đồng `contracts/wrredis`.
 - **Kafka** chở sự kiện và snapshot trạng thái giữa dịch vụ; không là nguồn đúng (sự kiện còn trong outbox).
-- **Kho S3 + CDN** giữ ảnh. Dev dùng SeaweedFS (hai bucket: upload private và media đọc công khai); prod là S3 + CloudFront.
+- **Kho S3 + CDN** giữ ảnh. Dev dùng SeaweedFS (hai bucket: upload private và media đọc công khai); prod là GCS (API tương thích S3, khoá HMAC) + Cloud CDN.
 
 ## Mục lục
 

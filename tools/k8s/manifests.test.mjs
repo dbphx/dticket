@@ -35,6 +35,9 @@ test('one Deployment, Service, PodDisruptionBudget and ConfigMap per service', (
   // Deploy step 3 (operations.md): the migrations, then the event state backfill (as compose's migrate does)
   const migrate = of('Job').find((d) => d.name === 'migrate').text;
   assert.match(migrate, /args:\n\s+- -service=all\n\s+- -backfill-event-state\n/, 'migrate Job args');
+  // the kafkatopics Job authenticates to Managed Kafka (SASL) with an optional Secret; beyond the dev case it must stay
+  const kt = of('Job').find((d) => d.name === 'kafkatopics').text;
+  assert.match(kt, /- secretRef:[^\n]*\n\s+name: dticket-kafkatopics\n\s+optional: true\n/, 'kafkatopics Job envFrom secretRef dticket-kafkatopics (optional)');
   for (const d of docs.filter((x) => x.kind !== 'Namespace')) assert.match(d.text, /^  namespace: dticket$/m, `${d.kind}/${d.name} namespace`);
 });
 
