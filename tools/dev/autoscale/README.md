@@ -50,7 +50,9 @@ shared with compose) and `POST /v1/me/orders` answered 500 in bursts. The data s
 order has its tickets), but buyers were lost, so the sold count did not reach capacity. The recorded pass is therefore capped
 at 2000 VU. Fixed since (GO-API-122): PgBouncer's real connections are capped per role (sum 95, `max_db_connections` 100)
 under the compose Postgres `max_connections=200`, a client queued over 10 s fails fast (`query_wait_timeout`), and overload
-or failover errors answer 503 + `Retry-After` instead of 500 (docs/system/operations.md, "Kết nối Postgres"). On staging (real pooler sizes) rerun with `VU3=3000`. Evidence of the 3000 VU run (`results/` is git-ignored, so the excerpts are kept here):
+or failover errors answer 503 + `Retry-After` instead of 500 (docs/system/operations.md, "Kết nối Postgres"). Rerun of the
+pass profile after that fix (`VU3=2000 CAPACITY=8000`): GATE PASSED, 222.9k requests, p95 503 ms, 5xx 0.06 %, 0 unexpected
+of 26060 journeys, 8000 / 8000 sold = paid = issued, 0 violations, max pods commerce 3 / web 3 / others 2. On staging (real pooler sizes) rerun with `VU3=3000`. Evidence of the 3000 VU run (`results/` is git-ignored, so the excerpts are kept here):
 
 ```
 pg_stat_activity during the burst (max_connections 100, superuser_reserved 3), connections per role:
