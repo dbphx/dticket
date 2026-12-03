@@ -146,9 +146,11 @@ Mã: `orders/expire.go`.
 
 Lượt thanh toán EXPIRED vẫn được hỏi lại cổng khi `result_source` còn trống (`awaitsResult`):
 
-- worker query, chuỗi +2m/+5m/+15m/+60m;
+- worker query: +2m, +5m, +15m, +60m, rồi mỗi giờ tới +24h (tính từ lúc tạo lượt). Cổng lỗi (không gọi được, trả lỗi, phản hồi không ký) **không** làm mất lịch: lần kế tiếp vẫn được xếp. Từ +2h trở đi, chuỗi dừng sớm khi lượt đã hết hạn và cổng trả lời "chưa trả" (VNPay 91 / 01, MoMo 1000 / 42);
 - return URL;
-- QUERY_SWEEP của đối soát (D-1/D-2).
+- QUERY_SWEEP của đối soát (D-1/D-2), sau mốc +24h.
+
+Lượt đã hết hạn 30 phút (`PAYMENT_UNCONFIRMED_AFTER`) mà vẫn chưa có kết quả (và cổng chưa trả lời "chưa trả" sau lúc hết hạn) thì tác vụ `payments.unconfirmed` (5 phút một lần) mở một incident `PAYMENT_UNCONFIRMED` cho lượt đó (log `alert=P1`). Khi kết quả tới, `Apply` đóng incident trong cùng tx. Xử lý: [ops/runbooks/payments.md](../../ops/runbooks/payments.md).
 
 Khi thành công thì vào nhánh late của `Apply`:
 
@@ -161,15 +163,17 @@ Mã: `payments/refund.go`. Job `refund.execute` (lease 60 s, batch 4):
 
 - fence bằng `attempt_count`;
 - `requestId = refund.id`;
-- **trước khi gọi lại sau một lần lỗi, luôn `QueryRefund` trước**;
-- `ErrRetryAt` không tính là một lần thử.
+- **trước khi gọi lại sau một lần lỗi, luôn `QueryRefund` trước**; tra cứu lỗi thì không gọi lại;
+- `ErrRetryAt` không tính là một lần thử;
+- cổng lỗi (gọi hoàn lỗi, tra cứu lỗi, cổng từ chối nhưng có thể thử lại): refund giữ `FAILED`, job xếp lại sau 1, 2, 4, 8, 16, 32 phút rồi mỗi giờ, không giới hạn. Số lần lỗi liên tiếp nằm ở `refund.gateway_errors`; cổng trả lời được thì về 0;
+- pod commerce không bật cổng của refund thì trả job lại sau 1 phút cho pod khác (chỉ cổng không có adapter nào, ví dụ ZALOPAY, mới thành `MANUAL_REQUIRED`).
 
 Khi hoàn tiền thành công:
 
 - dưới orders FOR UPDATE: `ReleaseSold` (suất đã huỷ thì không trả vé về kho), các item thành REFUNDED, đơn thành REFUNDED hoặc PARTIALLY_REFUNDED;
 - có nhiều lớp chặn để không chạy hai lần: trạng thái đơn, kiểm lại trạng thái refund trong tx, `UPDATE … WHERE status <> 'SUCCEEDED'`, bộ lọc item.
 
-Hết số lần thử thì mở `payment_incident` loại `REFUND_STALLED`. Kết thúc ở `MANUAL_REQUIRED` thì đơn giữ PAID; luồng staff xử lý tiếp chưa có.
+Lỗi cổng 6 lần liên tiếp (khoảng 1 giờ) thì mở `payment_incident` loại `REFUND_STALLED` (một lần, việc thử lại vẫn tiếp tục). Lỗi DB làm job hết lượt cũng mở `REFUND_STALLED`. Xử lý: [ops/runbooks/payments.md](../../ops/runbooks/payments.md). Kết thúc ở `MANUAL_REQUIRED` thì đơn giữ PAID; luồng staff xử lý tiếp chưa có.
 
 Vé (ticketing, cùng sự kiện `order.refunded` / `order.partially_refunded`): consumer void các vé của `orderItemIds` trong cùng tx với `order_state` (`SALE_CANCELLED` → `SHOW_CANCELLED`, còn lại → `REFUND`; xem [modules.md](modules.md#tickets-ticketing)). Vé đã `CHECKED_IN` chỉ bị void khi lý do là `SHOW_CANCELLED` (P1); hoàn tiền kiểu khác thì vé giữ nguyên và log P1.
 

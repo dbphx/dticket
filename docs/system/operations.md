@@ -82,7 +82,8 @@ Thiếu hoặc sai cấu hình S3 không làm catalog dừng: media bị tắt, 
 | `PAYMENT_METHODS` | dev `MOCK`, nơi khác rỗng | `MOCK\|VNPAY\|MOMO`; MOCK bị từ chối ngoài DevEnv |
 | `PAYMENT_PUBLIC_BASE_URL` | dev `http://localhost:8080` | origin công khai cho return và IPN; bắt buộc https ngoài dev |
 | `MOCK_SECRET` | | khoá HMAC của form IPN mock |
-| `VNPAY_TMN_CODE`, `VNPAY_HASH_SECRET`, `VNPAY_PAY_URL`, `VNPAY_API_URL` | | sandbox: `sandbox.vnpayment.vn` |
+| `VNPAY_TMN_CODE`, `VNPAY_HASH_SECRET`, `VNPAY_PAY_URL`, `VNPAY_API_URL` | | sandbox: trang thanh toán hiện ở `sandbox.vnpaytest.vn` (`sandbox.vnpayment.vn` vẫn trả lời API) |
+| `PAYMENT_UNCONFIRMED_AFTER` | `30m` (tối thiểu `1m`) | lượt hết hạn lâu chừng này mà chưa có kết quả từ cổng thì mở incident `PAYMENT_UNCONFIRMED` (`alert=P1`) |
 | `MOMO_PARTNER_CODE`, `MOMO_ACCESS_KEY`, `MOMO_SECRET_KEY`, `MOMO_ENDPOINT` | | sandbox: `test-payment.momo.vn` |
 | `CHECKOUT_TURNSTILE` | `off` ở dev, `enforce` ở nơi khác | `off` bị từ chối ngoài DevEnv. **Chỉ bật `enforce` ở prod sau khi web checkout mới (GO-API-31) đã deploy**; trước đó dùng `log` |
 | `TURNSTILE_MODE` / `TURNSTILE_SECRET` | `mock` ở dev | `mock` nhận token `"pass"`; `real` cần `TURNSTILE_SECRET` |
@@ -328,6 +329,8 @@ Mỗi dịch vụ phục vụ `/metrics` (Prometheus), `/healthz`, `/readyz` tr�
 | `dticket_order_snapshot_incomplete_total` | – | commerce | `order.paid` thiếu thông tin hiển thị |
 | `dticket_notification_backup_hits_total` | – | commerce | request e-mail admin rơi vào backup khi notification chết |
 | `dticket_ticketing_stale_order_event_total` | – | ticketing | sự kiện đơn cũ hơn `order_state` (bỏ) |
+| `dticket_payment_unconfirmed_total` | – | commerce | số incident `PAYMENT_UNCONFIRMED` đã mở (có thể đã trừ tiền khách mà đơn hết hạn) |
+| `dticket_payment_gateway_errors_total{op}` | – | commerce | lần gọi cổng của worker bị lỗi; `op` = `<CỔNG>.query`, `.refund`, `.query_refund` |
 | `dticket_inventory_check_violations_total`, `dticket_reconcile_violations_total`, `dticket_ipn_signature_invalid_total`, `dticket_risk_eval_dropped_total`, `dticket_ratelimit_fail_open_total` | – | commerce | các bộ đếm trước đây chỉ nằm trong bộ nhớ |
 
 Lag của consumer group không có metric phía ứng dụng: lấy từ exporter phía broker, hoặc `kafka-consumer-groups.sh --describe --group <g>`.
@@ -351,11 +354,13 @@ Lag của consumer group không có metric phía ứng dụng: lấy từ export
 | `dticket_notification_backup_hits_total` tăng | P2 | rollback notification |
 | `increase(dticket_order_snapshot_incomplete_total[1h]) > 0` | P3 | drift / projection bán |
 | Kafka không trả lời, mọi schema tồn cùng lúc | P1 | `ops/runbooks/kafka-outage.md` |
+| `increase(dticket_payment_unconfirmed_total[15m]) > 0` | P1 | `ops/runbooks/payments.md` |
+| `rate(dticket_payment_gateway_errors_total[5m]) > 0` kéo dài 15 phút | P2 | `ops/runbooks/payments.md` |
 
 Không có bộ đếm "số đơn tạo" ở commerce, nên tỷ lệ fallback / đơn phải lấy mẫu số từ nơi khác (log truy cập gateway cho `POST /v1/me/orders` 201, hoặc `dticket_relay_published_total{topic="dticket.commerce.order.v1"}` làm cận trên).
 
 ### Log `alert=P1`
-Ngoài metric, đặt rule trên log ERROR có `alert=P1` (điều kiện go-live): vi phạm bất biến, lỗi kéo dài của job `orders.cancel_show` (và chờ catalog quá 10 lần dưới `SALE_STATE_SOURCE=catalog`), refund kẹt, partition bị chặn, bản ghi vào DLQ, dòng outbox bị park, job drift không đọc được commerce, `tickets.issue` không có đơn, và (vé / soát vé) **hoàn tiền một vé đã vào cổng** ("refund of a checked-in ticket", vé giữ CHECKED_IN), **vé CHECKED_IN bị void do huỷ suất** (SHOW_CANCELLED), **payload hoàn tiền không giải mã được** ("refund applied to order_state but its tickets not voided; void them by hand"), phát hoặc ký vé thất bại (không ký được thì vé không được lưu). Ngoài ra có `payment_incident` (ví dụ `SIGNATURE_FAILURE_BURST` khi có hơn 10 chữ ký sai trong 5 phút, `REFUND_STALLED`).
+Ngoài metric, đặt rule trên log ERROR có `alert=P1` (điều kiện go-live): vi phạm bất biến, lỗi kéo dài của job `orders.cancel_show` (và chờ catalog quá 10 lần dưới `SALE_STATE_SOURCE=catalog`), refund kẹt, partition bị chặn, bản ghi vào DLQ, dòng outbox bị park, job drift không đọc được commerce, `tickets.issue` không có đơn, và (vé / soát vé) **hoàn tiền một vé đã vào cổng** ("refund of a checked-in ticket", vé giữ CHECKED_IN), **vé CHECKED_IN bị void do huỷ suất** (SHOW_CANCELLED), **payload hoàn tiền không giải mã được** ("refund applied to order_state but its tickets not voided; void them by hand"), phát hoặc ký vé thất bại (không ký được thì vé không được lưu). **Thanh toán chưa xác nhận** ("payment unconfirmed": lượt hết hạn 30 phút mà chưa biết khách đã trả chưa, incident `PAYMENT_UNCONFIRMED`). Ngoài ra có `payment_incident` (ví dụ `SIGNATURE_FAILURE_BURST` khi có hơn 10 chữ ký sai trong 5 phút, `REFUND_STALLED` với log `alert=P2`).
 
 ## Runbook
 
@@ -365,7 +370,7 @@ Ngoài metric, đặt rule trên log ERROR có `alert=P1` (điều kiện go-liv
 - `ops/runbooks/projection-rebuild.md`: consumer bị chặn, drift catalog ↔ commerce, dựng lại projection.
 - `ops/runbooks/kafka-outage.md`: Kafka chết, broker mất dữ liệu.
 - `ops/runbooks/waiting-room-local.md`: vận hành phòng chờ ở máy dev (dựng stack theo các dịch vụ sau khi tách).
-- Chưa có runbook riêng cho checkout và thanh toán. Cần viết từ [flows.md](flows.md) và bảng sự cố ở spec 07 §8.
+- `ops/runbooks/payments.md`: mất IPN (`PAYMENT_UNCONFIRMED`), hoàn tiền kẹt (`REFUND_STALLED`, `MANUAL_REQUIRED`), trả hai lần (`DUPLICATE_PAYMENT`), duyệt refund lệch số tiền (`AMOUNT_MISMATCH`), API cổng chết, cách phát lại một kết quả thanh toán.
 
 ## Khoảng trống đã biết
 
@@ -398,7 +403,11 @@ Những điểm người vận hành phải biết (từ các minor để lại 
 ## Điều kiện go-live
 
 Trước khi bật thanh toán thật:
-1. **Kiểm trên sandbox VNPay và MoMo:** cách mã hoá và ký; danh sách trường MoMo dùng để ký phản hồi; mã 91/01 (VNPay) và 42 (MoMo) có đúng nghĩa "chưa thu tiền" không; cổng có chống trùng `requestId` khi hoàn tiền không.
+1. **Kiểm trên sandbox VNPay và MoMo:** cách mã hoá và ký; danh sách trường MoMo dùng để ký phản hồi; mã 91/01 (VNPay) và 42 (MoMo) có đúng nghĩa "chưa thu tiền" không; cổng có chống trùng `requestId` khi hoàn tiền không. Kết quả lần kiểm VNPay ngày 03/12/2026: [báo cáo](../superpowers/reports/2026-12-03-vnpay-sandbox.md). Còn thiếu cho VNPay:
+   - **VNPay phải bật API `merchant_webapi` (querydr, refund) cho TMN.** Hiện sandbox trả `99 Unexpected error` (không ký) cho mọi request đủ trường. Không có API này thì không tra cứu được khi mất IPN và không hoàn tiền tự động được. Bật xong, chạy lại kịch bản 5, 6, 8, 9 của báo cáo (`tools/dev/vnpay/`).
+   - **Tên host:** trang thanh toán sandbox hiện ở `sandbox.vnpaytest.vn` (đã có trong `DEFAULT_PAYMENT_HOSTS` của web). Host production (`pay.vnpay.vn`) và URL API production phải lấy từ hợp đồng / tài liệu VNPay gửi, đặt vào `VNPAY_PAY_URL`, `VNPAY_API_URL` và `VITE_PAYMENT_HOSTS` nếu khác mặc định.
+   - **Đăng ký URL IPN** với VNPay cho TMN production: `https://<PAYMENT_PUBLIC_BASE_URL>/v1/payments/vnpay/ipn`. VNPay không gửi IPN tới URL chưa đăng ký, và trong lần kiểm, VNPay không gửi lại IPN đã lỡ.
+   - **IP đi ra** của cụm (Cloud NAT) có thể phải được VNPay cho phép để gọi API.
 2. **Allowlist IP** của cổng, hoặc `limit_req` của nginx, trên `/v1/payments/`. IPN và return hiện không giới hạn tần suất ở edge.
 3. **Rule cảnh báo** ở mục [Rule cảnh báo](#rule-cảnh-báo) và cho log `alert=P1`, kèm exporter lag của Kafka.
 4. **`CHECKOUT_TURNSTILE=enforce`** chỉ sau khi web mới đã deploy. Phải build web với `VITE_TURNSTILE_SITE_KEY`, nếu không mọi đơn sẽ bị 403.
