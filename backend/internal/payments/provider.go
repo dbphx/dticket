@@ -93,6 +93,22 @@ func (e *GatewayError) Error() string {
 	return fmt.Sprintf("%s %s: gateway error %s %q (unsigned)", strings.ToLower(string(e.Provider)), e.Op, e.Code, e.Message)
 }
 
+// knownProvider: this code base has an adapter for m (MOCK, VNPAY, MOMO). A process may still run without
+// one of them (PAYMENT_METHODS); another payment_provider value (ZALOPAY, …) has no adapter anywhere.
+func knownProvider(m Method) bool { return m == MethodMock || m == MethodVNPay || m == MethodMoMo }
+
+// missingGatewayRetry: a worker whose process lacks a known gateway reschedules that gateway's job after this
+// (one WARN per job and run), so a worker that has it takes the job (sandbox report B5: a k8s commerce without
+// VNPAY sharing the database finalized VNPay refunds as MANUAL_REQUIRED).
+const missingGatewayRetry = time.Minute
+
+// errGatewayNotHere: the attempt's gateway is known but not enabled in this process.
+type errGatewayNotHere struct{ provider Method }
+
+func (e errGatewayNotHere) Error() string {
+	return "payments: gateway " + string(e.provider) + " is not enabled in this process"
+}
+
 // gatewayTimeout bounds every gateway HTTP call: keyed handlers must finish well within the 30 s
 // idempotency lease.
 const gatewayTimeout = 10 * time.Second

@@ -109,7 +109,13 @@ func (s *Service) handleRefund(ctx context.Context, payload json.RawMessage) err
 	}
 	p, ok := s.providers[a.Provider]
 	if !ok {
-		return s.refundManual(ctx, r, "gateway "+string(a.Provider)+" is not enabled", "")
+		if !knownProvider(a.Provider) { // no build has an adapter for it: staff refund it by hand
+			return s.refundManual(ctx, r, "no adapter for gateway "+string(a.Provider), "")
+		}
+		// this process runs without that gateway (PAYMENT_METHODS): leave the job to a worker that has it
+		s.log.Warn("refund.execute: gateway not enabled in this process, job left to another worker", "refundId", r.ID,
+			"provider", a.Provider, "retryIn", missingGatewayRetry.String())
+		return jobs.ErrRetryAt{At: time.Now().Add(missingGatewayRetry)}
 	}
 	if r.Ref == "" {
 		r.Ref = refundRef(uuid.MustParse(r.ID))

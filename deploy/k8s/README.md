@@ -63,7 +63,7 @@ name: `identity`, `catalog`, `commerce`, `notification`, and **`waiting-room` fo
 |---|---|
 | `dticket-identity` | `IDENTITY_DATABASE_URL` (`svc_identity`, `search_path=identity`), `REDIS_URL`, `IDENTITY_PRIVATE_JWK`, `OTP_PEPPER` |
 | `dticket-catalog` | `CATALOG_DATABASE_URL`, `CATALOG_SALE_LOCK_DATABASE_URL` (prod: a DIRECT Postgres DSN, Cloud SQL private IP `:5432`, not the pooler: the sale lock is a session advisory lock), `S3_*` credentials and buckets |
-| `dticket-commerce` | `COMMERCE_DATABASE_URL`, `REDIS_URL`, payment provider keys (`VNPAY_*`, `MOMO_*`), `PAYMENT_METHODS`, `TURNSTILE_SECRET` |
+| `dticket-commerce` | `COMMERCE_DATABASE_URL`, `REDIS_URL`, `TURNSTILE_SECRET`, `PAYMENT_METHODS` (e.g. `VNPAY,MOMO`), and the keys of each gateway it lists: VNPay `VNPAY_TMN_CODE`, `VNPAY_HASH_SECRET`, `VNPAY_PAY_URL`, `VNPAY_API_URL`; MoMo `MOMO_PARTNER_CODE`, `MOMO_ACCESS_KEY`, `MOMO_SECRET_KEY`, `MOMO_ENDPOINT`. Optional: `PAYMENT_PUBLIC_BASE_URL` (overrides the ConfigMap's; the origin the gateways call for IPN / return). Every commerce Pod of a database must get the same gateways: a Pod without one hands that gateway's jobs back every minute (WARN `gateway not enabled in this process`) |
 | `dticket-ticketing` | `TICKETING_DATABASE_URL`, `TICKET_SIGNING_KEYS`, `TICKET_SIGNING_ACTIVE_KID` (the ticket QR keys) |
 | `dticket-notification` | `NOTIFICATION_DATABASE_URL`, `SMTP_*` |
 | `dticket-queue-http`, `dticket-queue-controller` | `WAITINGROOM_DATABASE_URL`, `REDIS_URL`, `INTERNAL_TOKEN`, `WR_TICKET_KEYS`, `WR_ADMISSION_KEYS` (the waiting room signing keys), `TURNSTILE_SECRET` |

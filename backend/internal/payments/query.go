@@ -66,6 +66,12 @@ func (s *Service) HandleQuery(ctx context.Context, payload json.RawMessage) erro
 		return nil
 	}
 	res, err := s.query(ctx, a)
+	var notHere errGatewayNotHere
+	if errors.As(err, &notHere) { // leave the job to a worker that has the gateway
+		s.log.Warn("payment.query: gateway not enabled in this process, job left to another worker", "attemptId", a.ID,
+			"provider", a.Provider, "retryIn", missingGatewayRetry.String())
+		return jobs.ErrRetryAt{At: time.Now().Add(missingGatewayRetry)}
+	}
 	if err != nil {
 		return err
 	}
@@ -97,7 +103,10 @@ func (s *Service) query(ctx context.Context, a Attempt) (VerifiedResult, error) 
 func (s *Service) queryAs(ctx context.Context, a Attempt, source string) (ApplyOutcome, VerifiedResult, error) {
 	p, ok := s.providers[a.Provider]
 	if !ok {
-		return "", VerifiedResult{}, fmt.Errorf("payments: gateway %s of attempt %s is not enabled", a.Provider, a.ID)
+		if knownProvider(a.Provider) {
+			return "", VerifiedResult{}, errGatewayNotHere{a.Provider}
+		}
+		return "", VerifiedResult{}, fmt.Errorf("payments: no adapter for gateway %s of attempt %s", a.Provider, a.ID)
 	}
 	qctx, cancel := context.WithTimeout(ctx, gatewayTimeout)
 	res, err := p.Query(qctx, a)

@@ -68,7 +68,30 @@ secret dticket-identity "IDENTITY_DATABASE_URL=$IDENTITY_DATABASE_URL" "REDIS_UR
   "IDENTITY_DEV=${IDENTITY_DEV:-1}" "COOKIE_INSECURE=${COOKIE_INSECURE:-1}"
 secret dticket-catalog "CATALOG_DATABASE_URL=$CATALOG_DATABASE_URL" "CATALOG_SALE_LOCK_DATABASE_URL=$CATALOG_SALE_LOCK_DATABASE_URL" \
   "${KAFKA[@]}" "S3_ACCESS_KEY=dticket" "S3_SECRET_KEY=dticket-dev-secret"
-secret dticket-commerce "COMMERCE_DATABASE_URL=$COMMERCE_DATABASE_URL" "REDIS_URL=$REDIS_URL" "${KAFKA[@]}"
+# Payment gateways: the same ones as the compose commerce (the repo's .env), when set there. This cluster's
+# commerce shares the compose database and runs payment.query / refund.execute jobs: without VNPAY_* it would only
+# hand VNPay jobs back (GO-API-127 P4), and with VNPAY it can do them. Keys missing from .env keep the overlay's
+# defaults (PAYMENT_METHODS=MOCK, PAYMENT_PUBLIC_BASE_URL=http://localhost:18080 in config.yaml): Secret values
+# win over the ConfigMap's (envFrom order). Values are never printed.
+# VITE_PAYMENT_METHODS / VITE_PAYMENT_HOSTS are baked into dticket-web:local when compose builds it (build args
+# from the same .env): the web Pod has no runtime setting for them, so nothing to pass here.
+dotenv() { # dotenv KEY: the value of KEY in .env (last line wins; surrounding quotes removed), empty if absent
+  [ -f .env ] || return 0
+  local line
+  line=$(grep -E "^[[:space:]]*(export[[:space:]]+)?$1=" .env | tail -n 1) || return 0
+  line=${line#*=}
+  line=${line%$'\r'}
+  case $line in \"*\") line=${line#\"}; line=${line%\"} ;; \'*\') line=${line#\'}; line=${line%\'} ;; esac
+  printf '%s' "$line"
+}
+PAY=()
+for key in PAYMENT_METHODS PAYMENT_PUBLIC_BASE_URL VNPAY_TMN_CODE VNPAY_HASH_SECRET VNPAY_PAY_URL VNPAY_API_URL \
+  MOMO_PARTNER_CODE MOMO_ACCESS_KEY MOMO_SECRET_KEY MOMO_ENDPOINT; do
+  val=$(dotenv "$key")
+  [ -n "$val" ] && PAY+=("$key=$val")
+done
+[ ${#PAY[@]} -gt 0 ] && echo "dev:k8s:up: commerce gets the payment keys of .env: $(printf '%s\n' "${PAY[@]}" | cut -d= -f1 | tr '\n' ' ')"
+secret dticket-commerce "COMMERCE_DATABASE_URL=$COMMERCE_DATABASE_URL" "REDIS_URL=$REDIS_URL" "${KAFKA[@]}" ${PAY[@]+"${PAY[@]}"}
 secret dticket-ticketing "TICKETING_DATABASE_URL=$TICKETING_DATABASE_URL" "${KAFKA[@]}" \
   "TICKET_SIGNING_KEYS=$TICKET_SIGNING_KEYS" "TICKET_SIGNING_ACTIVE_KID=$TICKET_SIGNING_ACTIVE_KID"
 secret dticket-notification "NOTIFICATION_DATABASE_URL=$NOTIFICATION_DATABASE_URL" "${KAFKA[@]}"
