@@ -9,3 +9,4 @@ test-results
 .superpowers/
 backend/bin/
 .dev/
+tools/dev/autoscale/results/*/
