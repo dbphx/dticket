@@ -89,7 +89,10 @@ describe('payment redirect targets', () => {
     }
   });
   it('default hosts: VNPay and MoMo test + production; VITE_PAYMENT_HOSTS overrides', () => {
-    expect(parseHosts(undefined)).toEqual(['sandbox.vnpayment.vn', 'pay.vnpay.vn', 'test-payment.momo.vn', 'payment.momo.vn']);
+    // sandbox.vnpaytest.vn: the host VNPay's sandbox sends buyers to today (GO-API-127, sandbox report B6)
+    expect(parseHosts(undefined)).toEqual(['sandbox.vnpayment.vn', 'sandbox.vnpaytest.vn', 'pay.vnpay.vn', 'test-payment.momo.vn', 'payment.momo.vn']);
+    expect(safePayUrl('https://sandbox.vnpaytest.vn/paymentv2/vpcpay.html?a=1', origin, parseHosts(undefined)))
+      .toBe('https://sandbox.vnpaytest.vn/paymentv2/vpcpay.html?a=1');
     expect(parseHosts(' Pay.Example.vn , bad host!, x.vn:8443')).toEqual(['pay.example.vn', 'x.vn:8443']);
   });
   it('the result page of an order', () => {
