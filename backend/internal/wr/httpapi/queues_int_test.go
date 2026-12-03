@@ -387,3 +387,27 @@ func TestEndedQueueBundleDropped(t *testing.T) {
 	require.Equal(t, "WR_OFF", r.errCode(t))
 	require.Equal(t, 1, a.srv.queues.bundles())
 }
+
+// GO-API-124 F5 (stress R6): a queue that went live after queue-http's last snapshot answered a false 409
+// WR_OFF to its first joins (6–11 per new queue in the stress run). A queue id absent from the snapshot whose
+// Redis cfg says it is live makes queue-http refresh the snapshot (coalesced) before answering.
+func TestNewQueueFirstSecondNoFalseOff(t *testing.T) {
+	e := startEnv(t)
+	e.seed(t, "")
+	cr := &countRepo{}
+	a := e.makeApp(t, func(d *Deps) { cr.Repo = d.Repo; d.Repo = cr })
+	_, auth := e.token(t)
+	// a snapshot is loaded (no event queue yet)
+	r := a.do("POST", "/wr/v1/join?q="+uuid.NewString(), map[string]any{"turnstileToken": "pass"}, authH(auth))
+	require.Equal(t, "WR_OFF", r.errCode(t))
+	before := cr.snapshots.Load()
+
+	ev := uuid.NewString()
+	e.seedQueue(t, ev, time.Now().Add(-time.Second)) // goes live now: PG session + its cfg
+	for range 5 {
+		_, auth := e.token(t)
+		r = a.do("POST", "/wr/v1/join?q="+ev, map[string]any{"turnstileToken": "pass"}, authH(auth))
+		require.Equal(t, 200, r.code, string(r.body))
+	}
+	require.LessOrEqual(t, cr.snapshots.Load()-before, int32(1), "one refresh for the new queue, not one per request")
+}

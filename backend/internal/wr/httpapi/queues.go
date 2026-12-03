@@ -98,14 +98,21 @@ func (q *queueSet) bundles() int {
 // others use the previous snapshot (only the very first load waits). A failed refresh keeps the previous
 // snapshot and is retried a second later. ok=false: PG has never answered.
 func (q *queueSet) snapshot(ctx context.Context, now int64) (map[string]time.Time, bool) {
+	return q.snapshotWithin(ctx, now, now-snapshotMs+1, false)
+}
+
+// snapshotWithin is a snapshot taken at or after minAt (ms). wait = false: while another caller refreshes,
+// use the previous snapshot; wait = true: wait for that refresh, and refresh again if it is still older than
+// minAt (a forced lookup, queueFor: concurrent callers share one refresh).
+func (q *queueSet) snapshotWithin(ctx context.Context, now, minAt int64, wait bool) (map[string]time.Time, bool) {
 	q.smu.Lock()
 	s := q.snap
 	q.smu.Unlock()
-	if s.ok && now-s.at < snapshotMs {
+	if s.ok && s.at >= minAt {
 		return s.queues, true
 	}
 	if !q.refreshMu.TryLock() {
-		if s.ok {
+		if s.ok && !wait {
 			return s.queues, true
 		}
 		q.refreshMu.Lock()
@@ -114,7 +121,7 @@ func (q *queueSet) snapshot(ctx context.Context, now int64) (map[string]time.Tim
 	q.smu.Lock()
 	s = q.snap
 	q.smu.Unlock()
-	if (s.ok || s.at > 0) && now-s.at < snapshotMs {
+	if (s.ok || s.at > 0) && s.at >= minAt {
 		return s.queues, s.ok
 	}
 	rows, err := q.repo.LiveQueueSessions(ctx)
@@ -196,9 +203,28 @@ func (s *Server) queueFor(ctx context.Context, qid string) (*queueBundle, error)
 		return nil, recovering()
 	}
 	if _, in := live[qid]; !in {
-		return nil, nil
+		// GO-API-124 F5: the snapshot may predate the queue (up to 1 s, more while a refresh is in flight). A
+		// queue whose Redis cfg is live (its controller writes cfg after PG has the session) is looked up again
+		// in a snapshot taken after this check; callers waiting together share one refresh. A random queue id
+		// costs one Redis read, never a PG query.
+		if !s.queues.cfgLive(ctx, qid) {
+			return nil, nil
+		}
+		if live, ok = s.queues.snapshotWithin(ctx, nowMs(), nowMs(), true); !ok {
+			return nil, recovering()
+		}
+		if _, in := live[qid]; !in {
+			return nil, nil
+		}
 	}
 	return s.queues.get(qid), nil
+}
+
+// cfgLive: qid's Redis cfg holds a state other than OFF (a Redis error counts as not live: the snapshot stays
+// the authority).
+func (q *queueSet) cfgLive(ctx context.Context, qid string) bool {
+	st, err := q.base.Redis.HGet(ctx, core.NewKeys(qid).Cfg, "state").Result()
+	return err == nil && st != "" && st != string(core.StateOff)
 }
 
 // statusQuery reads /status's query from the raw string, not URL.Query(): the edge caches /status under
