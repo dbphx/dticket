@@ -72,7 +72,7 @@ describe('movedEventPath (an old event link followed by a 301)', () => {
   });
 });
 
-import { parseHosts } from '../src/config.js';
+import { parseHosts, sandboxBuild } from '../src/config.js';
 import { isSlug, paymentResultUrl, safePayUrl } from '../src/nav.js';
 
 describe('payment redirect targets', () => {
@@ -88,12 +88,25 @@ describe('payment redirect targets', () => {
       expect(safePayUrl(bad, origin, hosts), String(bad)).toBeNull();
     }
   });
-  it('default hosts: VNPay and MoMo test + production; VITE_PAYMENT_HOSTS overrides', () => {
-    // sandbox.vnpaytest.vn: the host VNPay's sandbox sends buyers to today (GO-API-127, sandbox report B6)
-    expect(parseHosts(undefined)).toEqual(['sandbox.vnpayment.vn', 'sandbox.vnpaytest.vn', 'pay.vnpay.vn', 'test-payment.momo.vn', 'payment.momo.vn']);
-    expect(safePayUrl('https://sandbox.vnpaytest.vn/paymentv2/vpcpay.html?a=1', origin, parseHosts(undefined)))
+  it('default hosts: production only in a production build; sandbox hosts too in dev / local images', () => {
+    // GO-API-127 review: a production bundle never redirects to a sandbox host by default
+    expect(parseHosts(undefined, false)).toEqual(['pay.vnpay.vn', 'payment.momo.vn']);
+    expect(safePayUrl('https://sandbox.vnpaytest.vn/paymentv2/vpcpay.html?a=1', origin, parseHosts(undefined, false))).toBeNull();
+    // sandbox.vnpaytest.vn: the host VNPay's sandbox sends buyers to today (sandbox report B6)
+    expect(parseHosts(undefined, true)).toEqual(['pay.vnpay.vn', 'payment.momo.vn', 'sandbox.vnpayment.vn', 'sandbox.vnpaytest.vn', 'test-payment.momo.vn']);
+    expect(safePayUrl('https://sandbox.vnpaytest.vn/paymentv2/vpcpay.html?a=1', origin, parseHosts(undefined, true)))
       .toBe('https://sandbox.vnpaytest.vn/paymentv2/vpcpay.html?a=1');
-    expect(parseHosts(' Pay.Example.vn , bad host!, x.vn:8443')).toEqual(['pay.example.vn', 'x.vn:8443']);
+  });
+  it('VITE_PAYMENT_HOSTS overrides the defaults in every build mode', () => {
+    for (const sandbox of [true, false]) {
+      expect(parseHosts(' Pay.Example.vn , bad host!, x.vn:8443', sandbox)).toEqual(['pay.example.vn', 'x.vn:8443']);
+    }
+  });
+  it('sandbox defaults: dev server, or a local image (VITE_PAYMENT_SANDBOX=1)', () => {
+    expect(sandboxBuild({ DEV: true })).toBe(true);
+    expect(sandboxBuild({ DEV: false, VITE_PAYMENT_SANDBOX: '1' })).toBe(true);
+    expect(sandboxBuild({ DEV: false })).toBe(false);
+    expect(sandboxBuild({ DEV: false, VITE_PAYMENT_SANDBOX: '0' })).toBe(false);
   });
   it('the result page of an order', () => {
     expect(paymentResultUrl('0b7c-1')).toBe('/payment-result?orderId=0b7c-1');
