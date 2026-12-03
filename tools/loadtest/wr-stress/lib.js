@@ -68,7 +68,8 @@ export function me(c, ticket) {
   return res;
 }
 export function redeem(c, ticket, body = {}) {
-  const res = http.post(`${BASE}/wr/v1/redeem${qs}`, JSON.stringify({ ticket, ...body }),
+  // the waiting page sends its Turnstile token on redeem (dev: 'pass'); GO-API-124 F7 challenges flagged accounts
+  const res = http.post(`${BASE}/wr/v1/redeem${qs}`, JSON.stringify({ ticket, turnstileToken: 'pass', ...body }),
     { headers: auth(c, JSON_H), tags: { name: 'redeem' }, timeout: '30s' });
   note('redeem', res);
   return res;

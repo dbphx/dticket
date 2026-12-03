@@ -85,7 +85,11 @@ export function spammer() {
   }
   join(c, {}, { 'x-device-hash': 'bot-device-1' }); // ignores 429 + Retry-After
   me(c, botTicket);
-  if (botTicket) redeem(c, botTicket); // before being called
+  // a bot cannot solve the Turnstile challenge (GO-API-124 F7): dev's failing token
+  if (botTicket) {
+    const r = redeem(c, botTicket, { turnstileToken: 'fail' }); // before being called, then when called
+    outcome.add(1, { kind: `bot_redeem_${r.status}_${code(r)}` });
+  }
   const r = http.get(`${BASE}/wr/v1/status?q=${uuid4()}`, { tags: { name: 'status_bust' }, timeout: '30s' });
   outcome.add(1, { kind: `bust_${r.status}_${r.headers['X-Cache-Status'] || ''}` });
   order(c, null, { route: 'order_noadm' });
