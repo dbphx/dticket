@@ -39,6 +39,7 @@ Phân vai dữ liệu:
 | [data-model.md](data-model.md) | schema và role, migration 00001–00029 và chuỗi theo schema, projection, ràng buộc chống bán vượt, enum trạng thái |
 | [operations.md](operations.md) | biến môi trường theo dịch vụ, cờ khởi động và rollback, deploy, job, metric và rule cảnh báo, khoảng trống đã biết, điều kiện go-live, reset DB dev |
 | [decisions.md](decisions.md) | các quyết định đã chốt và chỗ lệch khỏi spec |
+| [idempotency.md](idempotency.md) | rà soát mọi điểm ghi khi chạy N replica hoặc chạy lại: route, consumer, job, relay, gRPC, trạng thái trong tiến trình; chỗ đã sửa và chỗ cần quyết định |
 | [testing.md](testing.md) | các tầng test, test chập chờn, kết quả trên stack thật, test của bản tách |
 | [adr/2026-11-30-services-split.md](adr/2026-11-30-services-split.md) | ADR tách dịch vụ |
 | `ops/runbooks/` | `relay-backlog.md`, `dlq-replay.md`, `projection-rebuild.md`, `kafka-outage.md`, `waiting-room-local.md` |
