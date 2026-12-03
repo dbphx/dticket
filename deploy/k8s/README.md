@@ -68,6 +68,7 @@ name: `identity`, `catalog`, `commerce`, `notification`, and **`waiting-room` fo
 | `dticket-notification` | `NOTIFICATION_DATABASE_URL`, `SMTP_*` |
 | `dticket-queue-http`, `dticket-queue-controller` | `WAITINGROOM_DATABASE_URL`, `REDIS_URL`, `INTERNAL_TOKEN`, `WR_TICKET_KEYS`, `WR_ADMISSION_KEYS` (the waiting room signing keys), `TURNSTILE_SECRET` |
 | every service Secret above | prod-gcp adds `KAFKA_SASL_USERNAME`, `KAFKA_SASL_PASSWORD` (Managed Kafka service account key), and `REDIS_URL` is `rediss://` (Memorystore) |
+| `dticket-kafkatopics` | `KAFKA_SASL_USERNAME`, `KAFKA_SASL_PASSWORD` (optional Secret of the `kafkatopics` Job: Managed Kafka needs SASL even to create topics) |
 | `dticket-migrate` | `DATABASE_URL` (the owner role `dticket`) |
 | `dticket-<svc>-grpc-tls` | `tls.crt`, `tls.key` (SAN: `identity`, `catalog`, `commerce`, `notification`; `waiting-room` for `dticket-queue-http-grpc-tls` and `dticket-queue-controller-grpc-tls`), `ca.crt` |
 
@@ -84,7 +85,7 @@ Base pins no replica count (one by default): `overlays/dev` runs 1 of each; `ove
 (min 2) and pins queue-controller at 2. What must run once is leased in the service's `periodic_lease` table: the outbox
 relay (`outbox.relay`, lease 10 s, renewed every 3 s) and the periodic jobs (`jobs.Runner.Every`); queued jobs are
 claimed `FOR UPDATE SKIP LOCKED`; Kafka consumers share their consumer group; the waiting room controller elects its
-leader in Redis. In-memory caches are per replica by design. Compose runs commerce with `deploy.replicas: 2` to prove
+leader in Redis. In-memory caches are per replica by design. `docker-compose.yml` runs one replica of each; `docker-compose.scale.yml` (`pnpm full:up:scale`) runs commerce ×3, queue-http ×2, queue-controller ×2 to prove
 it: chaos CH-16 (one replica killed mid-order) and CH-20 (the relay leader killed mid-batch) in `e2e/chaos`.
 
 ## Overlays
@@ -107,7 +108,7 @@ prod-gcp details worth knowing:
 | each service with routes | its `http` port | web | the nginx upstreams |
 | identity | 4021 (JWKS) | + commerce, queue-http, ticketing | `internal/commerce/app/app.go:304`, `internal/wr/adapters/adapters.go:92`, `cmd/ticketing/main.go:75` |
 | queue-http | 3000 (JWKS) | + commerce | `internal/commerce/app/app.go:262` (the guard) |
-| identity | 9021 (gRPC) | commerce, queue-http, queue-controller | `internal/commerce/app/app.go:667`, `cmd/queue/main.go:200` (both roles) |
+| identity | 9021 (gRPC) | commerce, queue-http | `internal/commerce/app/app.go:667`, `cmd/queue/main.go:264` (`runHTTP`: CustomerAdmin and ListLockedCustomers; the controller never dials identity) |
 | commerce | 9023 (gRPC) | catalog, notification | `cmd/catalog/main.go:257`, `internal/notification/orders.go:34` |
 | catalog 9022, ticketing 9024 | gRPC | nobody (health only / reserved) | none |
 

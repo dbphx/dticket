@@ -26,7 +26,7 @@ Không dịch vụ nào phụ thuộc Kafka để khởi động hay trả lời
    - vé / e-mail: `TICKETING_MODE=inprocess` (+ `NOTIFICATION_MODE=inprocess`) cho commerce: vé và mail được xếp ngay trong tx thanh toán, không cần Kafka ([operations.md](../../docs/system/operations.md#rollback-theo-dịch-vụ));
    - nhả chỗ phòng chờ: `WR_ORDER_EVENTS=outbox` cho queue-controller (poll `commerce.outbox`) + `backend/migrations/ops/grant-commerce-outbox-to-wr.sql`.
 2. Đợt mở bán lớn đang chạy: hạ `rate` của phiên để bù số chỗ không được nhả, hoặc giảm `admissionTtlS` cho người vào sau.
-3. Khôi phục Kafka (compose: `docker compose -p dticket-full start kafka`; dev: `docker compose --profile dev up -d kafka`). Topic thiếu: `kafkatopics ensure` (compose `run --build --rm kafka-init`).
+3. Khôi phục Kafka (compose: `docker compose -p dticket-full start kafka`; dev: `docker compose --profile dev up -d kafka`). Topic thiếu: `kafkatopics ensure` (compose `run --build --rm kafka-init`; từ máy dev cần `KAFKA_*`, xem [dlq-replay.md](dlq-replay.md#phát-lại)).
 
 ## Sau khi Kafka sống lại
 

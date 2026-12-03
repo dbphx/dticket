@@ -9,13 +9,20 @@ Nguồn: `backend/internal/api/config.go` (commerce), `backend/internal/api/cata
 **Quy tắc chung:**
 - `DevEnv` đúng khi `APP_ENV` là `development` hoặc `test` (và `NODE_ENV` khác `production`). Mọi tiện ích dev đều bị `LoadConfig` **từ chối** khi không ở DevEnv, nên tiến trình sẽ không khởi động.
 - `-envfile` (dev) nạp `.env.example`, `.env`, `.env.local` ở gốc repo (biến của tiến trình thắng); prod chỉ đọc biến môi trường (k8s: ConfigMap `dticket-common`, ConfigMap và Secret `dticket-<svc>`).
-- Mỗi dịch vụ nối PG bằng role của mình qua `<SVC>_DATABASE_URL` (nếu trống thì `DATABASE_URL`), `search_path` phải là schema của nó (thiếu thì tự thêm, khác thì từ chối khởi động).
+- Mỗi dịch vụ nối PG bằng role của mình qua `<SVC>_DATABASE_URL` (nếu trống thì `DATABASE_URL`). Schema của dịch vụ là `search_path` mặc định của role (`ALTER ROLE svc_<schema> SET search_path`, migration 00030): lúc khởi động pool chạy `SHOW search_path` và **từ chối khởi động** nếu khác schema của mình. Qua pooler chế độ transaction, tham số `search_path` trong DSN không được giữ, nên không dựa vào nó. Pool nối sai schema của role (rollback `inprocess` trên DSN owner) phải nối thẳng Postgres. Các quy tắc pooler: [Kết nối Postgres](#kết-nối-postgres).
 
 ### Chung cho mọi dịch vụ
 | Biến | Mặc định | Ghi chú |
 |---|---|---|
 | `APP_ENV`, `LOG_LEVEL` | | |
-| `KAFKA_BROKERS` | `127.0.0.1:19092` | danh sách `host:port` phân cách dấu phẩy; compose `kafka:9092` |
+| `KAFKA_BROKERS` | `127.0.0.1:19092` | danh sách `host:port` phân cách dấu phẩy; compose `kafka:9092`; prod: địa chỉ bootstrap của Managed Kafka |
+| `KAFKA_TLS` | trống (plaintext) | `true` bật TLS tới broker. Dev, compose và prod đều đặt `true` |
+| `KAFKA_CA_FILE` | trống (CA hệ thống) | PEM CA của chứng chỉ broker. Dev: `.dev/tls/ca.pem` (compose `/tls/ca.pem`); prod (Managed Kafka, CA công cộng): để trống |
+| `KAFKA_SASL_MECHANISM` | trống | chỉ nhận `PLAIN`; bắt buộc `KAFKA_TLS=true` cùng `KAFKA_SASL_USERNAME` và `KAFKA_SASL_PASSWORD` (thiếu thì từ chối khởi động). Prod: username = email service account, password = khoá service account (base64) |
+| `KAFKA_SASL_USERNAME`, `KAFKA_SASL_PASSWORD` | – | thông tin SASL PLAIN. Dev: `dticket` / `dticket-kafka-dev`. Nằm trong Secret, không trong ConfigMap. Mọi tiến trình dùng Kafka đọc đủ bộ `KAFKA_*` này, kể cả `kafkatopics` và công cụ chạy từ máy dev (không đọc `-envfile`) |
+| `REDIS_URL` | – | `redis://` hoặc `rediss://` (TLS + mật khẩu: `rediss://:<AUTH>@host:port/0`; Memorystore dùng cổng 6378). Mọi chỗ tạo client Redis đi qua `internal/platform` nên cùng hiểu `rediss://` |
+| `REDIS_CA_FILE` | trống (CA hệ thống) | PEM CA ký chứng chỉ server của `rediss://`. Dev: `.dev/tls/ca.pem` (đường dẫn tương đối tính từ thư mục chạy tiến trình, thường là gốc repo; compose `/tls/ca.pem`); prod: CA của Memorystore mount từ ConfigMap `dticket-redis-ca` tại `/etc/dticket/redis-ca/ca.pem` |
+| `REDIS_PASSWORD` | `dticket-redis-dev` | **chỉ của compose**: mật khẩu `requirepass` của container `redis` và phần mật khẩu trong `REDIS_URL` mà compose đặt cho dịch vụ. Dịch vụ không đọc biến này; chúng chỉ đọc `REDIS_URL`. Prod: mật khẩu AUTH nằm trong `REDIS_URL` của Secret |
 | `GRPC_TLS_CERT`, `GRPC_TLS_KEY`, `GRPC_TLS_CA` | – | mTLS gRPC (chứng chỉ của chính dịch vụ, SAN = tên dịch vụ; queue dùng chứng chỉ `waiting-room`). **Bắt buộc ngoài dev** cho identity, catalog, commerce, notification, queue (ticketing không có gRPC) |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | – | bật xuất trace OTLP; trống thì không xuất |
 | `STAFF_AUTH_MODE` | `real` | catalog, commerce (risk), notification, queue. `real` hiện trả 401 cho mọi request (RBAC spec 04 chưa có); `mock` (header `X-Dev-Staff`) chỉ ở DevEnv |
@@ -46,7 +53,8 @@ Nguồn: `backend/internal/api/config.go` (commerce), `backend/internal/api/cata
 | Biến | Mặc định | Ghi chú |
 |---|---|---|
 | `CATALOG_HTTP_ADDR` / `CATALOG_GRPC_ADDR` / `CATALOG_INTERNAL_ADDR` | `:4022` / `:9022` / `:9122` | gRPC chỉ có health |
-| `CATALOG_DATABASE_URL` | – | role `svc_catalog`, `search_path=catalog` |
+| `CATALOG_DATABASE_URL` | – | role `svc_catalog` (schema `catalog` là `search_path` của role); qua pooler, kèm `target_session_attrs=read-write` |
+| `CATALOG_SALE_LOCK_DATABASE_URL` | = `CATALOG_DATABASE_URL` | DSN của pool khoá lệnh bán (`pg_try_advisory_lock` theo **phiên**, `catalogadmin/salestate.go`). **Phải nối thẳng Postgres** (`:5432`, không qua pooler): pooler chế độ transaction giao phiên cho client khác thì khoá không còn loại trừ. Dev `localhost:5432` / compose `postgres:5432`; prod: IP riêng của instance Cloud SQL `:5432`, trong Secret `dticket-catalog`. Để trống là rơi về DSN thường, tức là qua pooler: sai ngoài dev |
 | `CATALOG_PG_MAX_CONNS` / `CATALOG_WORKER_PG_MAX_CONNS` / `CATALOG_SALE_LOCK_PG_MAX_CONNS` | 10 / 4 / 4 | pool request / job / advisory lock lệnh bán (không giữ kết nối của request) |
 | `COMMERCE_GRPC_ADDR` | `localhost:9023` | lệnh bán, đẩy snapshot, tồn kho, số liệu |
 | `COMMERCE_GRPC_SERVER_NAME` | `commerce` | tên chứng chỉ mTLS chờ |
@@ -63,13 +71,13 @@ Thiếu hoặc sai cấu hình S3 không làm catalog dừng: media bị tắt, 
 |---|---|---|
 | `API_PORT` (tên cũ `API_STUB_PORT`) | 4023 | |
 | `API_GRPC_ADDR` / `API_INTERNAL_ADDR` | `:9023` / `:9020` | |
-| `COMMERCE_DATABASE_URL` | – | role `svc_commerce`, `search_path=commerce`. Các rollback chạy dịch vụ khác trong commerce (`IDENTITY_MODE` / `TICKETING_MODE` / `NOTIFICATION_MODE=inprocess`) cần DSN owner |
+| `COMMERCE_DATABASE_URL` | – | role `svc_commerce`, qua pooler, kèm `target_session_attrs=read-write`. Các rollback chạy dịch vụ khác trong commerce (`IDENTITY_MODE` / `TICKETING_MODE` / `NOTIFICATION_MODE=inprocess`) cần DSN owner **nối thẳng** `:5432` (khác schema của role nên không đi qua pooler) |
 | `REDIS_URL` | – | bắt buộc |
 | `IDENTITY_JWKS_URL` | `http://localhost:4021/v1/auth/.well-known/jwks.json` | JWKS của identity |
 | `IDENTITY_GRPC` | `localhost:9021` | fallback `customer_proj`, chặn khách từ cờ rủi ro |
 | `IDENTITY_GRPC_SERVER_NAME` | `identity` (khi inprocess: `commerce`) | tên chứng chỉ mTLS chờ |
 | `WR_JWKS_URL` | `http://localhost:$QUEUE_HTTP_PORT/wr/v1/.well-known/jwks.json` | verify admission JWT |
-| `API_TASK_COUNT` | 1 | số replica commerce chia nhau `holdRate` khi Redis chết; **phải bằng số replica** (compose 2) |
+| `API_TASK_COUNT` | 1 | **chỉ là giá trị dự phòng** của số replica commerce, dùng khi chưa đọc được số đếm thật từ Postgres (xem [Số replica commerce](#số-replica-commerce-heartbeat)). Đặt bằng số replica tối thiểu (k8s prod-gcp: 2); không cần bằng số replica đang chạy |
 | `PG_MAX_CONNS` / `WORKER_PG_MAX_CONNS` / `RISK_PG_MAX_CONNS` | 10 / 8 (tối thiểu 2) / 2 (tối thiểu 1) | request / job runner (nên ≥ batch của queue bận nhất, 8) / risk (cũng là giới hạn số đánh giá đồng thời) |
 | `PAYMENT_METHODS` | dev `MOCK`, nơi khác rỗng | `MOCK\|VNPAY\|MOMO`; MOCK bị từ chối ngoài DevEnv |
 | `PAYMENT_PUBLIC_BASE_URL` | dev `http://localhost:8080` | origin công khai cho return và IPN; bắt buộc https ngoài dev |
@@ -113,7 +121,28 @@ Compose truyền `${SMTP_*:-}` vào notification (và commerce cho rollback); kh
 - `VITE_PAYMENT_HOSTS`: danh sách host được phép redirect thanh toán. Mặc định là `sandbox.vnpayment.vn`, `pay.vnpay.vn`, `test-payment.momo.vn`, `payment.momo.vn`.
 
 ### Kết nối Postgres
-Mỗi replica commerce mở tối đa 10 + 8 + 2 = **20 kết nối**; catalog 10 + 4 + 4 = 18; identity 10; ticketing 8; notification 8; queue `PG_POOL_MAX` 25 (http) / 10 (controller). Nhân với số replica khi đặt `max_connections` hoặc PgBouncer (một pool cho mỗi role `svc_*`). Công thức và ví dụ (2 replica mỗi dịch vụ: 198 + dự phòng) trong `.env.example`, mục pool của commerce.
+Mọi dịch vụ nối Postgres **qua pooler ở chế độ transaction**: dev và compose dùng PgBouncer (`pgbouncer:6432`, `infra/pgbouncer/pgbouncer.ini`), prod dùng Cloud SQL managed connection pooling (`:6432`).
+
+**Quy tắc pooler** (code đã tuân theo; cấu hình nào vi phạm thì sai ngay cả khi test xanh):
+- `pool_mode=transaction` và **`max_prepared_statements` > 0** (dev 200). pgx giữ chế độ mặc định (cache prepared statement theo giao thức), nên pooler phải hiểu prepared statement. Không đặt `default_query_exec_mode=exec` trong DSN: chế độ đó làm mất kiểu tham số (`jsonb` từ `map[string]any` lỗi `unknown type (OID 0)`).
+- DSN của dịch vụ mang `target_session_attrs=read-write` (sau failover pooler có thể đang đứng trước bản chỉ đọc; client phải tìm được primary).
+- Schema đến từ role (`ALTER ROLE svc_<schema> SET search_path`), không từ tham số DSN; pool kiểm `SHOW search_path` lúc khởi động. PgBouncer đặt `ignore_startup_parameters = extra_float_digits,search_path`.
+- **Nối thẳng Postgres `:5432`, không qua pooler:** `cmd/migrate` (DSN owner trong `DATABASE_URL`), `CATALOG_SALE_LOCK_DATABASE_URL` (khoá advisory theo phiên của catalog), DSN owner của các rollback `inprocess`, và mọi công cụ cần `SET` / `LISTEN` / khoá theo phiên. Code không có `LISTEN`/`NOTIFY` và không `SET` cấp phiên; advisory lock còn lại là `pg_advisory_xact_lock` (theo transaction, chạy được sau pooler).
+- Transaction đang chạy lúc failover thì lỗi. Client gửi lại an toàn nhờ idempotency key, job và lease tự chạy lại; code không thêm retry. `/readyz` đỏ khi mất Postgres nên trong khoảng 60 đến 120 giây failover gateway trả 503.
+
+**Công thức kích cỡ.** Mỗi replica commerce mở tối đa 10 + 8 + 2 = **20 kết nối** tới pooler; catalog 10 + 4 + 4 = 18 (4 của pool khoá nối thẳng Postgres, không tính vào pooler); identity 10; ticketing 8; notification 8; queue `PG_POOL_MAX` 25 (http) / 10 (controller). Hai giới hạn khác nhau:
+1. **Phía client của pooler** (`max_client_conn`): `Σ (pool mỗi pod × số pod tối đa của HPA) ≤ giới hạn client`. Tính theo HPA **tối đa**, không theo số replica đang chạy: commerce 20 × 10 + catalog 14 × 6 + identity 10 × 6 + ticketing 8 × 6 + notification 8 × 6 + queue-http 25 × 10 + queue-controller 10 × 2 = 200 + 84 + 60 + 48 + 48 + 250 + 20 = **710**, cộng chỗ cho migration và công cụ. Dev: `max_client_conn = 2000`.
+2. **Phía Postgres (kết nối thật):** pooler gom client về `default_pool_size` kết nối thật **cho mỗi cặp (database, role)**; khởi đầu **50 mỗi role `svc_*`** ở prod (dev 20). Tổng `6 × 50 = 300` phải nằm dưới `max_connections` của Postgres trừ `superuser_reserved_connections`, trừ các kết nối nối thẳng (catalog sale lock 4 × số pod catalog, migrate, công cụ). Pooler chia kết nối thật theo thời gian dùng, nên số thật cần thường nhỏ hơn nhiều so với tổng pool phía client; chỉnh lại sau k6 trên staging.
+
+Pool nhỏ của job (`WORKER_PG_MAX_CONNS`, `RISK_PG_MAX_CONNS`) vẫn là kết nối client thật sự: đừng hạ dưới batch của queue bận nhất (xem bảng commerce). Ví dụ cũ (2 replica mỗi dịch vụ: 198 + dự phòng) ở `.env.example`, mục pool của commerce.
+
+### Số replica commerce (heartbeat)
+Guard của commerce chia `holdRate` cho số replica khi Redis chết. Số này **không còn cố định theo `API_TASK_COUNT`**: mỗi replica ghi một dòng vào `commerce.instance_heartbeat` mỗi 5 giây và đếm các dòng thấy trong 15 giây gần nhất (`internal/commerce/instances`; mỗi câu lệnh là một autocommit, an toàn sau pooler). `Count()` chỉ đọc một biến nguyên tử, không bao giờ chạm DB trong đường nóng; chưa có số đếm hoặc số cuối cũ hơn 30 giây thì dùng `API_TASK_COUNT` (dự phòng, ≥ 1). Log INFO `commerce replicas` kèm `count` mỗi khi số đổi; WARN `commerce replica heartbeat failed` khi ghi / đếm lỗi. Dòng cũ hơn 1 giờ bị tác vụ `instances.cleanup` xoá. HPA tăng giảm replica nên không phải sửa cấu hình nào; `API_TASK_COUNT` chỉ cần đặt bằng số tối thiểu (prod-gcp: 2).
+
+### Scale trên compose và graceful shutdown
+- `docker-compose.yml` chạy **một replica** mỗi dịch vụ (máy dev 1 node). `docker-compose.scale.yml` là override: commerce ×3, queue-http ×2, queue-controller ×2. `pnpm full:up:scale` dựng stack đó; `pnpm e2e:chaos` và `pnpm e2e:scale` cần nó (chạy trên `pnpm full:up` thì các assert nhiều replica đỏ). Mọi lệnh compose khác phải mang cả hai `-f` (`-p dticket-full -f docker-compose.yml -f docker-compose.scale.yml --profile full …`), nếu không compose hạ stack về 1 replica.
+- **SIGTERM (HPA thu nhỏ, rollout) và job đang chạy:** commerce, identity, catalog, ticketing, notification nhận SIGTERM: ngừng nhận request và huỷ context của job runner; `Runner.Run` chờ các handler đang chạy trả về (tối đa `terminationGracePeriodSeconds: 30`, sau đó SIGKILL). `jobs.Runner.process` ghi kết quả bằng `context.WithoutCancel`, nên: handler hoàn tất → job `done`; handler trả `jobs.ErrRetryAt` → `locked_until` được xoá và job chạy lại đúng giờ đó; handler trả lỗi thường vì bị ngắt (`ctx.Err() != nil`) → runner **không nhả claim** (log WARN `job interrupted by shutdown`), job chỉ chạy lại khi lease hết. Lease theo queue: `orders.cancel_show` 5 phút, `media.process` 2 phút, `tickets.issue` / `payment.query` / `payment.refund` / `email.send` 1 phút, `hold.expire` 30 giây. Riêng `orders.cancel_show` có xử lý ngắt: `blocked()` thấy `ctx.Err() != nil` thì trả `ErrRetryAt{+1 s}` (log WARN `run interrupted, rescheduled`, các đơn đã đóng vẫn đóng), nên **scale-down êm không trễ hoàn tiền 5 phút**. Kết quả: HPA thu nhỏ trễ job tối đa bằng lease của queue đó (hold.expire 30 s, tickets / thanh toán / e-mail 1 phút, cả đối với handler chưa xử lý ngắt), và không bao giờ mất job hay chạy trùng (mọi handler idempotent: [idempotency.md](idempotency.md)).
+- **Chết cứng (SIGKILL, OOM, node bị thu hồi, quá 30 s grace):** không có bước nhả nào; job đang giữ claim chờ hết lease. Với `orders.cancel_show` đó là **tới 5 phút trễ hoàn tiền** (`orders/expire.go:52`, e2e scale đã đo và phục hồi đúng). Tác vụ định kỳ (`runner.Every`, `jobs.go` `runEvery`) và relay outbox nhả lease khi shutdown êm; chết cứng thì chờ hết lease (relay 10 s, tác vụ định kỳ `max(chu kỳ, 2 phút)`).
 
 ## Cờ khởi động và rollback
 
@@ -331,7 +360,9 @@ Những điểm người vận hành phải biết (từ các minor để lại 
 - **Lượt thu hồi khách cũ hơn 7 ngày** của một phiên còn sống không dựng lại được từ topic (`revocation` giữ 7 ngày).
 - **Chaos CH-15** (mở bán lớn, Lua `assign_open` quá 3 s) vẫn `fixme`: cần ~10^5 người trong prequeue. Lần `pnpm e2e:chaos` trọn vẹn ở GO-API-94: 20 pass, CH-15 skip.
 - **Dev:** `identity.DevPhone` (`+849` + 8 chữ số từ id) đụng nhau khi có ~10 000 khách dev (CH-10 từng 500 `customer_phone_key`); chỉ ở dev, reset DB khi gặp.
-- `API_TASK_COUNT` phải bằng số replica commerce (compose 2, k8s README); không tự đồng bộ.
+- `API_TASK_COUNT` chỉ còn là giá trị dự phòng của số replica commerce (số thật do heartbeat Postgres đếm, 15 s); nếu heartbeat không ghi / đọc được quá 30 s thì guard chia `holdRate` theo giá trị này.
+- Job đang chạy khi pod bị giết cứng (SIGKILL, OOM, node thu hồi) chờ hết lease mới được nhận lại: `orders.cancel_show` tới 5 phút (hoàn tiền huỷ suất trễ tương ứng). Scale-down êm không bị trễ này ([Scale trên compose và graceful shutdown](#scale-trên-compose-và-graceful-shutdown)).
+- Mock cổng thanh toán của dev giữ trạng thái hoàn tiền theo từng tiến trình, nên chaos / scale không chứng minh được việc gọi hoàn tiền lại sau khi pod chết không gọi cổng hai lần (GO-API-117): chỉ có ràng buộc DB `refund_auto_uq` và đọc code; phải kiểm trên sandbox thật ([gcp-setup.md](../../ops/runbooks/gcp-setup.md#11-kiểm-sau-khi-dựng)).
 - k8s base: tag image `latest`, `resources` là giá trị giữ chỗ, Secret `dticket-migrate` có thể cần `SVC_DB_PASSWORD`.
 - Log gRPC INFO mỗi lần gọi (`ListLockedCustomers` mỗi 2 s mỗi replica queue) gây ồn log.
 - `cancelFails` của job huỷ đếm theo tiến trình và không giới hạn; `risk.Action` giữ khoá `risk_flag` trong lúc gọi gRPC (≤ 6 s).
@@ -359,6 +390,7 @@ Trước khi bật thanh toán thật:
 6. **Index:** nếu chạy trên một DB lớn đã có dữ liệu thì cân nhắc tạo index bằng `CREATE INDEX CONCURRENTLY` (`00009` hiện không dùng CONCURRENTLY; `00024` dùng CONCURRENTLY nhưng không `lock_timeout`, nghi là nguyên nhân một lần `migrate` thoát 1 trên compose).
 7. **Đo lại hold p95 trên staging** (Task 17) và chạy một lần `pnpm e2e:chaos` xanh trọn vẹn.
 8. **Vé QR và soát vé:** khoá ký thật trong Secret (và bản sao lưu an toàn: mất khoá = không tạo vé mới ký được cùng kid); backfill vé cũ mất snapshot từ commerce; **thử camera trên Android tầm trung và iPhone thật (iOS Safari)** trước sự kiện thật đầu tiên (e2e chỉ chạy camera giả của Chrome); image web prod không có `VITE_CHECKIN_TEST_HOOK`; header bảo mật cho buyer edge :80 (CSP, `X-Content-Type-Options`, `Referrer-Policy`; có sẵn từ trước, chưa có ở bất kỳ conf nào, PWA và "Vé của tôi" chạy trên origin này); `STAFF_AUTH_MODE=real` + RBAC thật cho route soát vé (spec 04); `WEB_BASE_URL` https; đặt rule log P1 mới ở trên.
+9. **Hạ tầng GCP** ([gcp-setup.md](../../ops/runbooks/gcp-setup.md), danh sách go-live ở mục 13 của runbook): image `dticket/web` bản production (không `VITE_DEV_TOKEN_FRAGMENT`, không `VITE_CHECKIN_TEST_HOOK`, không facade dev); thay `LB_STATIC_IP` trong `overlays/prod-gcp/web-real-ip.yaml` bằng IP tĩnh đã đặt (còn nguyên chữ `LB_STATIC_IP` thì nginx của web không khởi động được và pod crash-loop); `CATALOG_SALE_LOCK_DATABASE_URL` nối thẳng `:5432`; Cloud SQL pooling `pool_mode=transaction` và `max_prepared_statements` > 0; role migrate có quyền `ALTER ROLE … SET`; thử hoàn tiền gọi lại sau khi pod chết trên sandbox cổng thanh toán (mock dev không chứng minh được); `pnpm e2e:scale` và `pnpm e2e:chaos` xanh trên `pnpm full:up:scale`.
 
 ## Reset DB dev
 

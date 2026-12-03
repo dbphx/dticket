@@ -33,7 +33,7 @@ pnpm full:down   # add -v to drop its data and dev keys
 ```
 
 - Services: `keys` and `migrate` (one-shots: dev keys into the `keys` volume, goose `Up` + `-seed`),
-  `queue-http` ×2, `queue-controller` ×2 (one logs `became leader`), `api`, `web` (nginx with both Vite
+  `queue-http`, `queue-controller` (one replica each; `pnpm full:up:scale` runs 2 of each plus 3 commerce, one controller logs `became leader`), `commerce`, `web` (nginx with both Vite
   apps, `infra/compose/nginx.conf`), postgres, redis.
 - Own project name `dticket-full`, so its volumes never touch the `pnpm dev` data. It uses the same host
   ports (`:8080`, `:5432`, `:6379`, `127.0.0.1:3000` admin, `127.0.0.1:4020` api dev routes): stop

@@ -270,7 +270,7 @@ for (const [env, set] of [['dev', dev], ['prod-gcp', prod]]) {
 
 // every allowed ingress edge: [target service, port, sources]; the source of the code that needs it is in the README
 const ALL_HTTP = { identity: 4021, catalog: 4022, commerce: 4023, ticketing: 4024, notification: 4025, 'queue-http': 3000 };
-const GRPC_EDGES = { 9021: ['commerce', 'queue-controller', 'queue-http'], 9023: ['catalog', 'notification'] };
+const GRPC_EDGES = { 9021: ['commerce', 'queue-http'], 9023: ['catalog', 'notification'] };
 const JWKS_EXTRA = { 4021: ['commerce', 'queue-http', 'ticketing'], 3000: ['commerce'] };
 const INTERNAL = { identity: 9121, catalog: 9122, commerce: 9020, ticketing: 9124, notification: 9125, 'queue-http': 3090, 'queue-controller': 3100 };
 const edgesOf = (np) => {

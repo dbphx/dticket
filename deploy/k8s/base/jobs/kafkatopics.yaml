@@ -30,6 +30,9 @@ spec:
           envFrom:
             - configMapRef:
                 name: dticket-common
+            - secretRef: # prod-gcp: KAFKA_SASL_USERNAME / KAFKA_SASL_PASSWORD; absent where the broker has no SASL
+                name: dticket-kafkatopics
+                optional: true
           resources: # placeholders
             requests: { cpu: 50m, memory: 32Mi }
             limits: { cpu: 200m, memory: 64Mi }

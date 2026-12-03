@@ -37,7 +37,7 @@ Phân vai dữ liệu:
 | [modules.md](modules.md) | package theo dịch vụ; từng package `backend/internal/*`: trách nhiệm, API chính, bảng sở hữu, bất biến |
 | [flows.md](flows.md) | luồng đặt vé, thanh toán, huỷ, hết hạn, hoàn tiền, đối soát, ghế, media, slug, chống bot, thứ tự khoá, sự kiện giữa dịch vụ (outbox, relay, consumer, projection) |
 | [data-model.md](data-model.md) | schema và role, migration 00001–00029 và chuỗi theo schema, projection, ràng buộc chống bán vượt, enum trạng thái |
-| [operations.md](operations.md) | biến môi trường theo dịch vụ, cờ khởi động và rollback, deploy, job, metric và rule cảnh báo, khoảng trống đã biết, điều kiện go-live, reset DB dev |
+| [operations.md](operations.md) | biến môi trường theo dịch vụ, kết nối Postgres qua pooler, số replica commerce, scale và graceful shutdown, cờ khởi động và rollback, deploy, job, metric và rule cảnh báo, khoảng trống đã biết, điều kiện go-live, reset DB dev |
 | [decisions.md](decisions.md) | các quyết định đã chốt và chỗ lệch khỏi spec |
 | [idempotency.md](idempotency.md) | rà soát mọi điểm ghi khi chạy N replica hoặc chạy lại: route, consumer, job, relay, gRPC, trạng thái trong tiến trình; chỗ đã sửa và chỗ cần quyết định |
 | [testing.md](testing.md) | các tầng test, test chập chờn, kết quả trên stack thật, test của bản tách |

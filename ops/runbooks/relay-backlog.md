@@ -17,7 +17,7 @@ Notification không có relay (`email.sent` / `email.failed` chưa được ghi)
 ## Chẩn đoán
 
 1. **Relay có leader không?** `SELECT holder, until FROM <schema>.periodic_lease WHERE name = 'outbox.relay';` `until` trong quá khứ → không tiến trình nào giữ lease: kiểm tiến trình của schema (bảng trên) còn sống, log `outbox relay`.
-2. **Kafka có nhận không?** Log leader có `produce` lỗi / timeout (delivery timeout 30 s), `kafka-broker-api-versions.sh --bootstrap-server <broker>` (compose: `docker compose -p dticket-full exec kafka /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092`). Kafka chết → [kafka-outage.md](kafka-outage.md).
+2. **Kafka có nhận không?** Log leader có `produce` lỗi / timeout (delivery timeout 30 s), `kafka-broker-api-versions.sh --bootstrap-server <broker>` (compose: `docker compose -p dticket-full exec kafka /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 --command-config /tmp/hc.properties`; `/tmp/hc.properties` là file client SASL_SSL mà healthcheck của `kafka` đã ghi sẵn, hoặc tự dựng như trong [dlq-replay.md](dlq-replay.md#chẩn-đoán)). Kafka chết → [kafka-outage.md](kafka-outage.md).
 3. **Tồn ở đâu:**
    ```sql
    SELECT type, count(*), min(created_at), count(*) FILTER (WHERE parked_at IS NOT NULL) AS parked

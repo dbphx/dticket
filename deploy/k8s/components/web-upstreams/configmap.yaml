@@ -1,7 +1,8 @@
 # web's resolver and upstream groups for a cluster: kube-dns and the Services' FQDNs. Same upstream names, ports and
 # options as infra/compose/upstreams.conf (the image default: Docker DNS, short names); tools/k8s/manifests.test.mjs
-# compares them. Mounted over /etc/nginx/upstreams.conf by patch.yaml. The `resolve` re-resolution (every 10 s) is
-# what drops a scaled-down or replaced pod from an upstream group.
+# compares them. Mounted over /etc/nginx/upstreams.conf by patch.yaml. Every name is a ClusterIP Service: kube-proxy
+# picks the ready endpoints behind its one virtual IP, so pod churn (HPA scale-down, rollouts) is the Service's job and
+# nginx never sees it. `resolve` only re-reads the Service IP (valid=10s), which changes when the Service is recreated.
 apiVersion: v1
 kind: ConfigMap
 metadata:

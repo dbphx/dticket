@@ -1,0 +1,449 @@
+# Runbook: dựng dticket trên GCP
+
+Dựng từng bước hạ tầng prod ở `asia-southeast1` (Singapore) bằng `gcloud`, rồi `kubectl apply -k deploy/k8s/overlays/prod-gcp`. Thiết kế: [spec scalable-deploy](../../docs/superpowers/specs/2026-12-03-scalable-deploy-gcp-design.md). Manifest, Secret và quy tắc workload: [deploy/k8s/README.md](../../deploy/k8s/README.md). Biến môi trường, công thức kết nối, deploy: [operations.md](../../docs/system/operations.md). Terraform là việc sau.
+
+## Chưa kiểm trên GCP thật (đọc trước)
+
+Runbook này viết khi **chưa có tài khoản GCP để chạy thử**. Phần code và manifest đã kiểm trên compose và `pnpm k8s:validate`; các lệnh `gcloud` dưới đây chưa được chạy. Làm theo, và khi một lệnh lỗi thì sửa runbook ngay.
+
+- **Presigned PUT lên GCS qua minio-go chưa kiểm.** Kế hoạch là dùng API tương thích S3 của GCS (`S3_ENDPOINT=storage.googleapis.com`, khoá HMAC) mà không đổi code. Phải thử thật trước khi chốt: presigned PUT có giới hạn kích thước, `ETag` trả về, xoá, đọc; giá trị `S3_REGION` mà GCS chấp nhận khi ký. Không chạy được thì thêm một store GCS riêng sau interface `media.Store` (`backend/internal/media/store.go`). Cách thử: mục [7](#7-gcs-và-cloud-cdn).
+- **Tên cờ của Cloud SQL managed connection pooling** (`--enable-connection-pooling`, `pool_mode`, `max_prepared_statements`) và tên tier Enterprise Plus đổi theo phiên bản gcloud: chạy `gcloud sql instances patch --help` / `gcloud beta sql instances create --help` và đối chiếu. Hai giá trị bắt buộc không đổi: `pool_mode=transaction`, `max_prepared_statements` > 0.
+- **Gateway API trên Autopilot** (`gke-l7-global-external-managed`, `GCPBackendPolicy`, `HealthCheckPolicy`) và tên CRD của Managed Kafka / Memorystore chưa kiểm cùng nhau.
+- Thời gian failover thật của Cloud SQL, Memorystore và việc dịch vụ hồi phục thế nào chưa đo: mục [12](#12-thử-failover) là bài đo đầu tiên.
+- Hoàn tiền gọi lại sau khi pod chết không gọi cổng thanh toán hai lần: mock dev không chứng minh được (mock giữ trạng thái hoàn tiền theo từng tiến trình), phải kiểm trên sandbox: mục [11](#11-kiểm-sau-khi-dựng).
+
+## 1. Project và API
+
+```bash
+export PROJECT_ID=dticket-prod            # đổi thành project thật
+export REGION=asia-southeast1
+export NET=dticket-vpc
+export SUBNET=dticket-subnet
+
+gcloud projects create "$PROJECT_ID" --set-as-default      # hoặc dùng project có sẵn, gắn billing
+gcloud config set project "$PROJECT_ID"
+gcloud config set compute/region "$REGION"
+
+gcloud services enable \
+  compute.googleapis.com container.googleapis.com servicenetworking.googleapis.com \
+  sqladmin.googleapis.com redis.googleapis.com managedkafka.googleapis.com \
+  secretmanager.googleapis.com artifactregistry.googleapis.com iam.googleapis.com \
+  iamcredentials.googleapis.com storage.googleapis.com certificatemanager.googleapis.com
+```
+
+Artifact Registry và image (một image mỗi binary, `backend/Dockerfile --build-arg BIN=…`; queue-http và queue-controller dùng chung `queue`):
+
+```bash
+gcloud artifacts repositories create dticket --repository-format=docker --location="$REGION"
+gcloud auth configure-docker "$REGION-docker.pkg.dev"
+export REG="$REGION-docker.pkg.dev/$PROJECT_ID/dticket"
+export TAG=$(git rev-parse --short HEAD)
+
+for BIN in identity catalog commerce ticketing notification queue migrate kafkatopics; do
+  docker build --platform linux/amd64 -f backend/Dockerfile --build-arg BIN=$BIN -t "$REG/$BIN:$TAG" . && docker push "$REG/$BIN:$TAG"
+done
+```
+
+Image `web` của prod **không** build bằng `apps/web/Dockerfile` hiện tại (nó build bản dev). Xem mục [13](#13-danh-sách-go-live) trước khi đẩy `web`.
+
+## 2. VPC và Private Service Access
+
+Cloud SQL, Memorystore và Managed Kafka đều dùng IP riêng trong VPC.
+
+```bash
+gcloud compute networks create "$NET" --subnet-mode=custom
+gcloud compute networks subnets create "$SUBNET" --network="$NET" --region="$REGION" \
+  --range=10.10.0.0/20 --enable-private-ip-google-access
+
+# Private Service Access cho Cloud SQL và Memorystore
+gcloud compute addresses create google-managed-services-"$NET" --global \
+  --purpose=VPC_PEERING --prefix-length=16 --network="$NET"
+gcloud services vpc-peerings connect --service=servicenetworking.googleapis.com \
+  --ranges=google-managed-services-"$NET" --network="$NET"
+
+# egress ra internet (cổng thanh toán, SMTP) từ node riêng tư
+gcloud compute routers create dticket-router --network="$NET" --region="$REGION"
+gcloud compute addresses create dticket-egress-ip --region="$REGION"      # IP cố định để cổng thanh toán allowlist
+gcloud compute routers nats create dticket-nat --router=dticket-router --region="$REGION" \
+  --nat-external-ip-pool=dticket-egress-ip --nat-all-subnet-ip-ranges
+```
+
+## 3. GKE Autopilot
+
+```bash
+gcloud container clusters create-auto dticket --region="$REGION" \
+  --network="$NET" --subnetwork="$SUBNET" --enable-private-nodes \
+  --release-channel=regular
+gcloud container clusters get-credentials dticket --region="$REGION"
+
+kubectl get gatewayclass          # phải có gke-l7-global-external-managed (Gateway API bật sẵn trên Autopilot)
+```
+
+Autopilot bật sẵn Workload Identity và chọn node theo `resources` của pod; `topology.yaml` của overlay rải pod theo zone. Cập nhật `resources` placeholder của base sau các lần chạy k6 trên staging.
+
+## 4. Cloud SQL Postgres 16 (Enterprise Plus, HA) và pooler
+
+```bash
+gcloud sql instances create dticket-pg \
+  --database-version=POSTGRES_16 --edition=ENTERPRISE_PLUS --tier=db-perf-optimized-N-8 \
+  --region="$REGION" --availability-type=REGIONAL \
+  --network="projects/$PROJECT_ID/global/networks/$NET" --no-assign-ip \
+  --enable-point-in-time-recovery --backup-start-time=19:00 \
+  --database-flags=max_connections=500,log_min_duration_statement=500
+
+gcloud sql databases create dticket --instance=dticket-pg
+export PG_IP=$(gcloud sql instances describe dticket-pg --format='value(ipAddresses[0].ipAddress)')
+```
+
+### 4.1 Managed connection pooling (bắt buộc: transaction + prepared statements)
+
+```bash
+gcloud sql instances patch dticket-pg --enable-connection-pooling \
+  --connection-pooling-flags=pool_mode=transaction,max_prepared_statements=200
+```
+
+(Đối chiếu tên cờ như đã ghi ở đầu runbook.) Hai điều kiện, thiếu một là hỏng:
+- **`pool_mode=transaction`**: kết nối thật được giữ theo từng transaction (đủ để HPA mở hàng trăm pod).
+- **`max_prepared_statements` > 0** (dev dùng 200): pgx giữ cache prepared statement mặc định và **không** dùng `default_query_exec_mode=exec` (mất kiểu tham số `jsonb`, lỗi `unknown type (OID 0)`). Pooler không có tham số này thì lỗi `prepared statement "stmtcache_…" does not exist` rải rác dưới tải.
+
+Cỡ pool: khởi đầu **50 kết nối thật mỗi role `svc_*`**, `max_client_conn` ≥ 710 (công thức và tính toán ở [operations.md, Kết nối Postgres](../../docs/system/operations.md#kết-nối-postgres)). Ghi lại giá trị đã đặt, và chỉnh sau k6 staging.
+
+### 4.2 Role owner và role `svc_*`
+
+Role `dticket` là **owner** chạy `cmd/migrate`, nối **thẳng** `:5432` (không qua pooler). Role `svc_<schema>` chạy dịch vụ, qua pooler `:6432`.
+
+```bash
+gcloud sql users create dticket --instance=dticket-pg --password="$(openssl rand -base64 24)"   # lưu vào Secret Manager (mục 8)
+```
+
+User tạo bằng `gcloud sql users create` thuộc `cloudsqlsuperuser` (có `CREATEROLE`), không phải superuser thật. Migration 00018 tạo role thiếu dưới dạng `NOLOGIN`, và **migration 00030 chạy `ALTER ROLE svc_<schema> SET search_path = <schema>`** cho từng role: dịch vụ lấy schema từ role (pooler transaction không giữ tham số `search_path` của DSN) và **từ chối khởi động** nếu `SHOW search_path` sai. Vì vậy:
+
+- role migrate (`dticket`) phải có quyền `ALTER ROLE … SET` trên sáu role `svc_*`: là thành viên `cloudsqlsuperuser` / có `CREATEROLE`, **và (PG16) là người tạo ra role đó hoặc được `ADMIN OPTION` trên nó**;
+- cách đơn giản nhất: **tạo sáu role bằng chính `dticket`** (người tạo tự có `ADMIN OPTION`), với `LOGIN` và mật khẩu:
+
+```bash
+# một pod tạm trong VPC để chạy psql (Cloud SQL chỉ có IP riêng)
+kubectl run psql --rm -it --restart=Never --image=postgres:16-alpine -- \
+  psql "host=$PG_IP port=5432 dbname=dticket user=dticket sslmode=require"
+```
+```sql
+CREATE ROLE svc_identity     LOGIN PASSWORD '…';
+CREATE ROLE svc_catalog      LOGIN PASSWORD '…';
+CREATE ROLE svc_commerce     LOGIN PASSWORD '…';
+CREATE ROLE svc_waitingroom  LOGIN PASSWORD '…';
+CREATE ROLE svc_ticketing    LOGIN PASSWORD '…';
+CREATE ROLE svc_notification LOGIN PASSWORD '…';
+```
+
+Nếu các role đã tạo bằng user khác (vd. `postgres`): `GRANT svc_<schema> TO dticket WITH ADMIN OPTION;` cho từng role, nếu không migration 00030 báo `permission denied to alter role`.
+
+### 4.3 Migrate (nối thẳng, `cmd/migrate`)
+
+Lần đầu chạy bằng Job `migrate` ở mục 10 (DSN owner trong Secret `dticket-migrate`). Muốn chạy trước khi có Deployment:
+
+```bash
+kubectl create namespace dticket
+kubectl -n dticket create secret generic dticket-migrate \
+  --from-literal=DATABASE_URL="postgres://dticket:OWNER_PASSWORD@$PG_IP:5432/dticket?sslmode=require"
+kubectl -n dticket run migrate --rm -i --restart=Never --image="$REG/migrate:$TAG" \
+  --env="DATABASE_URL=postgres://dticket:OWNER_PASSWORD@$PG_IP:5432/dticket?sslmode=require" \
+  -- -service=all -backfill-event-state
+```
+
+Kiểm: schema của từng role đã đặt (dịch vụ sẽ từ chối khởi động nếu sai).
+
+```sql
+SELECT rolname, rolconfig FROM pg_roles WHERE rolname LIKE 'svc\_%' ORDER BY 1;
+-- rolconfig = {search_path=identity} (…catalog, commerce, waitingroom, ticketing, notification)
+```
+
+### 4.4 Ba DSN khác nhau
+
+Mỗi dịch vụ đọc DSN từ Secret (mục 8). Mẫu đầy đủ ở `deploy/k8s/overlays/prod-gcp/config.yaml`:
+
+| Biến | Đi đâu | Ghi chú |
+|---|---|---|
+| `<SVC>_DATABASE_URL`, `WAITINGROOM_DATABASE_URL` | `PG_IP:6432` (pooler) | `?search_path=<schema>&target_session_attrs=read-write&sslmode=require` |
+| `CATALOG_SALE_LOCK_DATABASE_URL` | `PG_IP:5432`, **nối thẳng instance** | khoá lệnh bán là advisory lock theo **phiên**; pooler transaction giao phiên cho client khác thì khoá mất tác dụng. Đặt trong Secret `dticket-catalog`. Thiếu biến này catalog rơi về DSN pooler: **sai** |
+| `DATABASE_URL` của `dticket-migrate` | `PG_IP:5432` | owner |
+
+Rollback `*_MODE=inprocess` của commerce cần DSN owner nối thẳng `:5432` (xem [operations.md](../../docs/system/operations.md#cờ-khởi-động-và-rollback)).
+
+## 5. Memorystore Redis (Standard, AUTH + mã hoá đường truyền)
+
+```bash
+gcloud redis instances create dticket-redis --region="$REGION" --tier=standard --size=5 \
+  --redis-version=redis_7_0 --network="$NET" --connect-mode=private-service-access \
+  --transit-encryption-mode=SERVER_AUTHENTICATION --enable-auth
+
+export REDIS_HOST=$(gcloud redis instances describe dticket-redis --region="$REGION" --format='value(host)')
+export REDIS_PORT=$(gcloud redis instances describe dticket-redis --region="$REGION" --format='value(port)')   # TLS: 6378
+export REDIS_AUTH=$(gcloud redis instances get-auth-string dticket-redis --region="$REGION" --format='value(authString)')
+
+# CA của server (chứng chỉ công khai, không phải bí mật): ConfigMap dticket-redis-ca, khoá ca.pem
+gcloud redis instances describe dticket-redis --region="$REGION" --format='value(serverCaCerts[0].cert)' > redis-ca.pem
+kubectl -n dticket create configmap dticket-redis-ca --from-file=ca.pem=redis-ca.pem
+```
+
+`REDIS_URL` trong Secret của identity, commerce, queue-http, queue-controller: `rediss://:$REDIS_AUTH@$REDIS_HOST:$REDIS_PORT/0`. `REDIS_CA_FILE=/etc/dticket/redis-ca/ca.pem` đã có trong `config.yaml` của overlay và được mount bởi `mounts.yaml`. Redis dùng `noeviction`: đặt `maxmemory-policy` tương ứng: `gcloud redis instances update dticket-redis --region="$REGION" --update-redis-config=maxmemory-policy=noeviction`.
+
+CA của Memorystore có hạn (xoay vòng định kỳ): ghi lịch cập nhật ConfigMap `dticket-redis-ca` và rollout lại bốn service.
+
+## 6. Managed Service for Apache Kafka (3 zone)
+
+```bash
+gcloud managed-kafka clusters create dticket --location="$REGION" \
+  --cpu=3 --memory=3GiB --subnets="projects/$PROJECT_ID/regions/$REGION/subnetworks/$SUBNET"
+
+export KAFKA_BOOTSTRAP=$(gcloud managed-kafka clusters describe dticket --location="$REGION" --format='value(bootstrapAddress)')
+# dạng bootstrap.dticket.asia-southeast1.managedkafka.PROJECT_ID.cloud.goog:9092
+
+# service account cho SASL PLAIN: username = email, password = khoá JSON mã hoá base64
+gcloud iam service-accounts create dticket-kafka --display-name="dticket Kafka client"
+gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+  --member="serviceAccount:dticket-kafka@$PROJECT_ID.iam.gserviceaccount.com" --role=roles/managedkafka.client
+gcloud iam service-accounts keys create kafka-key.json --iam-account="dticket-kafka@$PROJECT_ID.iam.gserviceaccount.com"
+export KAFKA_SASL_USERNAME="dticket-kafka@$PROJECT_ID.iam.gserviceaccount.com"
+export KAFKA_SASL_PASSWORD=$(base64 < kafka-key.json | tr -d '\n')
+```
+
+Cụm trải ba zone nên RF 3 và `min.insync.replicas=2` đạt được. Dùng SASL **PLAIN** qua TLS (cùng cơ chế với dev); không dùng OAUTHBEARER vì client Go phải chạy thêm một server xác thực cục bộ. Đổi lại phải quản lý và **xoay vòng khoá service account** (tạo khoá mới, cập nhật Secret, rollout, xoá khoá cũ). Chứng chỉ của Google là CA công cộng nên `KAFKA_CA_FILE` để trống (đã đặt như vậy trong overlay).
+
+Tạo topic (idempotent, RF 3, `min.insync.replicas=2`): Job `kafkatopics` ở mục 10 (cần Secret `dticket-kafkatopics` ở mục 8). Chạy tay một lần để thấy lỗi sớm:
+
+```bash
+kubectl -n dticket run kafkatopics --rm -i --restart=Never --image="$REG/kafkatopics:$TAG" \
+  --env=KAFKA_BROKERS="$KAFKA_BOOTSTRAP" --env=KAFKA_TLS=true --env=KAFKA_SASL_MECHANISM=PLAIN \
+  --env=KAFKA_SASL_USERNAME="$KAFKA_SASL_USERNAME" --env=KAFKA_SASL_PASSWORD="$KAFKA_SASL_PASSWORD" \
+  -- ensure -env production
+```
+
+## 7. GCS và Cloud CDN
+
+Hai bucket (catalog dùng `S3_BUCKET` cho ảnh đã xử lý và `S3_UPLOAD_BUCKET` cho upload thô; phải khác nhau, nếu không media bị tắt):
+
+```bash
+gcloud storage buckets create gs://$PROJECT_ID-uploads --location="$REGION" \
+  --uniform-bucket-level-access --public-access-prevention
+gcloud storage buckets create gs://$PROJECT_ID-media --location="$REGION" --uniform-bucket-level-access
+
+# service account cho catalog và khoá HMAC (API tương thích S3)
+gcloud iam service-accounts create dticket-catalog
+gcloud storage buckets add-iam-policy-binding gs://$PROJECT_ID-uploads \
+  --member="serviceAccount:dticket-catalog@$PROJECT_ID.iam.gserviceaccount.com" --role=roles/storage.objectAdmin
+gcloud storage buckets add-iam-policy-binding gs://$PROJECT_ID-media \
+  --member="serviceAccount:dticket-catalog@$PROJECT_ID.iam.gserviceaccount.com" --role=roles/storage.objectAdmin
+gcloud storage hmac create "dticket-catalog@$PROJECT_ID.iam.gserviceaccount.com"     # in accessId (S3_ACCESS_KEY) và secret (S3_SECRET_KEY)
+```
+
+**CORS trên bucket upload** (ở dev do `s3-init` đặt; ở prod phải tự đặt): origin backoffice, method `PUT`, header `*`, expose `ETag`.
+
+```bash
+cat > uploads-cors.json <<'EOF'
+[{"origin": ["https://BACKOFFICE_ORIGIN"], "method": ["PUT"], "responseHeader": ["*"], "maxAgeSeconds": 3600}]
+EOF
+gcloud storage buckets update gs://$PROJECT_ID-uploads --cors-file=uploads-cors.json
+```
+
+(`ETag` được GCS trả sẵn cho PUT; nếu trình duyệt không đọc được `ETag`, thêm `ETag` vào `responseHeader`.) Cân nhắc lifecycle rule trên bucket upload làm lớp dự phòng cho upload thô không xoá được (`gcloud storage buckets update … --lifecycle-file=…`: xoá object `uploads/` sau 2 ngày).
+
+**Cloud CDN cho bucket media.** Ảnh đã xử lý là công khai theo thiết kế (như dev: đọc ẩn danh); bucket upload thì private hoàn toàn. Backend bucket cần bucket đọc được ẩn danh (hoặc ký URL; code hiện không ký):
+
+```bash
+gcloud storage buckets add-iam-policy-binding gs://$PROJECT_ID-media --member=allUsers --role=roles/storage.objectViewer
+gcloud compute backend-buckets create dticket-media --gcs-bucket-name=$PROJECT_ID-media --enable-cdn \
+  --cache-mode=CACHE_ALL_STATIC --default-ttl=31536000
+gcloud compute addresses create dticket-media-ip --global
+gcloud compute ssl-certificates create dticket-media-cert --domains=media.DOMAIN --global
+gcloud compute url-maps create dticket-media --default-backend-bucket=dticket-media
+gcloud compute target-https-proxies create dticket-media-proxy --url-map=dticket-media --ssl-certificates=dticket-media-cert
+gcloud compute forwarding-rules create dticket-media-fr --global --target-https-proxy=dticket-media-proxy \
+  --address=dticket-media-ip --ports=443
+```
+
+(Gateway API của GKE không route tới backend bucket, nên media dùng một load balancer riêng; DNS `media.DOMAIN` trỏ tới `dticket-media-ip`.) Chính sách đọc ẩn danh của dev (`infra/s3/s3.json`) không áp dụng ở prod; ở prod đó là IAM `allUsers` trên bucket **media** đúng như trên.
+
+Biến của catalog (Secret `dticket-catalog` + ConfigMap `dticket-catalog`):
+
+```
+S3_ENDPOINT=storage.googleapis.com   S3_USE_SSL=true   S3_PUBLIC_ENDPOINT=https://storage.googleapis.com
+S3_REGION=…   (giá trị GCS chấp nhận khi ký: kiểm thật, xem đầu runbook)
+S3_ACCESS_KEY=<HMAC accessId>   S3_SECRET_KEY=<HMAC secret>
+S3_BUCKET=$PROJECT_ID-media   S3_UPLOAD_BUCKET=$PROJECT_ID-uploads
+MEDIA_PUBLIC_BASE_URL=https://media.DOMAIN
+```
+
+**Bài kiểm GCS thật (thủ công, một lần, trước khi chốt):** dùng catalog trên staging hoặc một `go run` với các biến trên; qua backoffice (hoặc `POST /v1/admin/media/presign`): (1) presign, PUT một ảnh nhỏ và một ảnh vượt giới hạn kích thước (phải bị từ chối), (2) response PUT có `ETag`, (3) `…/complete` rồi job `media.process` ghi các biến thể `_wN.jpg` vào bucket media, (4) object `uploads/{id}` bị xoá, (5) `GET https://media.DOMAIN/media/YYYY/MM/<id>_w960.jpg` trả 200 và header cache. Bất kỳ bước nào lỗi: thêm store GCS riêng như đã ghi.
+
+## 8. Secret Manager rồi `kubectl create secret`
+
+Bí mật gốc nằm ở Secret Manager; đồng bộ vào k8s bằng External Secrets hoặc add-on Secret Manager của GKE (tuỳ chọn của đội, không bắt buộc). Cách tối thiểu, tạo bằng tay từ Secret Manager:
+
+```bash
+printf %s "$KAFKA_SASL_PASSWORD" | gcloud secrets create dticket-kafka-sasl-password --data-file=-   # ví dụ; làm tương tự cho từng bí mật
+# lấy ra khi tạo Secret k8s: gcloud secrets versions access latest --secret=dticket-kafka-sasl-password
+```
+
+Mỗi Secret `dticket-<svc>` (khoá theo [deploy/k8s/README.md](../../deploy/k8s/README.md#secrets-provisioned-by-the-platform-never-committed)); **mọi service Secret** thêm `KAFKA_SASL_USERNAME`, `KAFKA_SASL_PASSWORD`, và `REDIS_URL` là `rediss://`:
+
+```bash
+KS="--from-literal=KAFKA_SASL_USERNAME=$KAFKA_SASL_USERNAME --from-literal=KAFKA_SASL_PASSWORD=$KAFKA_SASL_PASSWORD"
+RU="rediss://:$REDIS_AUTH@$REDIS_HOST:$REDIS_PORT/0"
+DSN() { echo "postgres://svc_$1:$2@$PG_IP:6432/dticket?search_path=$1&target_session_attrs=read-write&sslmode=require"; }
+
+kubectl -n dticket create secret generic dticket-identity $KS \
+  --from-literal=IDENTITY_DATABASE_URL="$(DSN identity "$PW_IDENTITY")" --from-literal=REDIS_URL="$RU" \
+  --from-literal=IDENTITY_PRIVATE_JWK="$IDENTITY_PRIVATE_JWK" --from-literal=OTP_PEPPER="$OTP_PEPPER"
+
+kubectl -n dticket create secret generic dticket-catalog $KS \
+  --from-literal=CATALOG_DATABASE_URL="$(DSN catalog "$PW_CATALOG")" \
+  --from-literal=CATALOG_SALE_LOCK_DATABASE_URL="postgres://svc_catalog:$PW_CATALOG@$PG_IP:5432/dticket?search_path=catalog&sslmode=require" \
+  --from-literal=S3_ACCESS_KEY="$HMAC_ID" --from-literal=S3_SECRET_KEY="$HMAC_SECRET"      # + S3_* còn lại
+
+kubectl -n dticket create secret generic dticket-commerce $KS \
+  --from-literal=COMMERCE_DATABASE_URL="$(DSN commerce "$PW_COMMERCE")" --from-literal=REDIS_URL="$RU" \
+  --from-literal=PAYMENT_METHODS=VNPAY,MOMO --from-literal=TURNSTILE_SECRET="$TURNSTILE_SECRET"   # + VNPAY_*, MOMO_*
+
+kubectl -n dticket create secret generic dticket-ticketing $KS \
+  --from-literal=TICKETING_DATABASE_URL="$(DSN ticketing "$PW_TICKETING")" \
+  --from-literal=TICKET_SIGNING_KEYS="$TICKET_SIGNING_KEYS" --from-literal=TICKET_SIGNING_ACTIVE_KID="$TICKET_SIGNING_ACTIVE_KID"
+
+kubectl -n dticket create secret generic dticket-notification $KS \
+  --from-literal=NOTIFICATION_DATABASE_URL="$(DSN notification "$PW_NOTIFICATION")"                # + SMTP_*
+
+for Q in queue-http queue-controller; do
+  kubectl -n dticket create secret generic dticket-$Q $KS \
+    --from-literal=WAITINGROOM_DATABASE_URL="$(DSN waitingroom "$PW_WAITINGROOM")" --from-literal=REDIS_URL="$RU" \
+    --from-literal=INTERNAL_TOKEN="$INTERNAL_TOKEN" --from-literal=WR_TICKET_KEYS="$WR_TICKET_KEYS" \
+    --from-literal=WR_ADMISSION_KEYS="$WR_ADMISSION_KEYS" --from-literal=TURNSTILE_SECRET="$TURNSTILE_SECRET"
+done
+
+# Job kafkatopics: Managed Kafka cần SASL cả khi tạo topic
+kubectl -n dticket create secret generic dticket-kafkatopics $KS
+```
+
+Khoá ký (vé, phòng chờ, identity) tạo bằng `backend/cmd/keys` (`go run ./backend/cmd/keys`), giữ **bản sao lưu an toàn**: mất khoá ký vé thì không tạo vé mới ký cùng kid.
+
+**Secret mTLS gRPC** `dticket-<svc>-grpc-tls` (`tls.crt`, `tls.key`, `ca.crt`) cho identity, catalog, commerce, notification, queue-http, queue-controller. **SAN phải là tên caller trong `grpcx.Allowlist`**: `identity`, `catalog`, `commerce`, `notification`; riêng **hai Secret của queue dùng SAN `waiting-room`**. SAN sai thì `PERMISSION_DENIED` và client log `alert=P1`. Cấp bằng CA nội bộ (cert-manager hoặc `openssl`), cùng một `ca.crt`:
+
+```bash
+for P in identity:identity catalog:catalog commerce:commerce notification:notification queue-http:waiting-room queue-controller:waiting-room; do
+  SVC=${P%%:*}; SAN=${P##*:}
+  openssl req -newkey rsa:2048 -nodes -keyout $SVC.key -subj "/CN=$SAN" -addext "subjectAltName=DNS:$SAN" -out $SVC.csr
+  openssl x509 -req -in $SVC.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 365 -copy_extensions copy -out $SVC.crt
+  kubectl -n dticket create secret generic dticket-$SVC-grpc-tls --from-file=tls.crt=$SVC.crt --from-file=tls.key=$SVC.key --from-file=ca.crt=ca.crt
+done
+```
+
+(Cert hết hạn sau 365 ngày: ghi lịch xoay.)
+
+## 9. Workload Identity, IP tĩnh, Cloud Armor, chứng chỉ
+
+```bash
+# Workload Identity: mỗi KSA (identity, catalog, commerce, ticketing, notification, queue-http, queue-controller) → GSA dticket-<svc>
+# (annotation iam.gke.io/gcp-service-account có sẵn trong overlay serviceaccounts.yaml). Hiện chỉ catalog cần API Google (GCS).
+for SVC in identity commerce ticketing notification queue-http queue-controller; do
+  gcloud iam service-accounts create dticket-$SVC 2>/dev/null || true
+done
+for SVC in identity catalog commerce ticketing notification queue-http queue-controller; do
+  gcloud iam service-accounts add-iam-policy-binding "dticket-$SVC@$PROJECT_ID.iam.gserviceaccount.com" \
+    --role=roles/iam.workloadIdentityUser --member="serviceAccount:$PROJECT_ID.svc.id.goog[dticket/$SVC]"
+done
+```
+
+**IP tĩnh của load balancer: đặt trước, rồi thay `LB_STATIC_IP`.** Gateway gắn địa chỉ qua `addresses` (tên `dticket-lb-ip`), và nginx của `web` chỉ tin `X-Forwarded-For` từ dải GCLB **cộng IP này**: ALB toàn cầu gửi `X-Forwarded-For: <client>, <IP forwarding rule>`; không tin IP đó thì `real_ip_recursive` dừng ở VIP và mọi người mua dùng chung một `$remote_addr` (một bucket rate limit cho tất cả).
+
+```bash
+gcloud compute addresses create dticket-lb-ip --global
+export LB_IP=$(gcloud compute addresses describe dticket-lb-ip --global --format='value(address)')
+sed -i.bak "s#LB_STATIC_IP#$LB_IP#" deploy/k8s/overlays/prod-gcp/web-real-ip.yaml      # trong nhánh / bản sao dùng để deploy
+grep -n "$LB_IP" deploy/k8s/overlays/prod-gcp/web-real-ip.yaml
+```
+
+**Còn nguyên chữ `LB_STATIC_IP` thì dòng `set_real_ip_from LB_STATIC_IP/32` không hợp lệ: nginx của web không khởi động, pod crash-loop.** Chỉ sửa ở nhánh deploy: `tools/k8s/manifests.test.mjs` kiểm placeholder và sẽ đỏ trên bản đã thay (tuỳ chọn: giữ bản deploy có IP thật bằng một overlay riêng đè `web-real-ip.yaml`).
+
+```bash
+# chứng chỉ do Google quản lý cho Gateway (gateway.yaml: pre-shared-certs dticket-cert) và tên miền
+gcloud compute ssl-certificates create dticket-cert --domains=DOMAIN --global
+# DNS: A record DOMAIN → $LB_IP
+
+# Cloud Armor: chính sách dticket-armor (gateway.yaml GCPBackendPolicy)
+gcloud compute security-policies create dticket-armor --description="dticket edge"
+gcloud compute security-policies rules create 1000 --security-policy=dticket-armor \
+  --expression="true" --action=throttle --rate-limit-threshold-count=600 --rate-limit-threshold-interval-sec=60 \
+  --conform-action=allow --exceed-action=deny-429 --enforce-on-key=IP
+```
+
+Sửa `hostname`, `hostnames` trong `gateway.yaml` và `PAYMENT_PUBLIC_BASE_URL`, `WEB_BASE_URL`, `MEDIA_PUBLIC_BASE_URL` trong các ConfigMap (đang là `*.example.invalid`). Allowlist IP của cổng thanh toán cho IPN: [operations.md, go-live 2](../../docs/system/operations.md#điều-kiện-go-live); IP egress là `dticket-egress-ip` ở mục 2.
+
+## 10. Apply overlay
+
+Pin image theo tag đã đẩy (một lần trong nhánh deploy; overlay không ghim sẵn):
+
+```bash
+cd deploy/k8s/overlays/prod-gcp
+for BIN in identity catalog commerce ticketing notification queue web migrate kafkatopics; do
+  kustomize edit set image dticket/$BIN=$REG/$BIN:$TAG
+done
+cd -
+kubectl kustomize deploy/k8s/overlays/prod-gcp >/dev/null && echo ok      # hoặc pnpm k8s:validate (trước khi thay LB_STATIC_IP)
+kubectl apply -k deploy/k8s/overlays/prod-gcp
+kubectl -n dticket wait --for=condition=complete job/kafkatopics job/migrate --timeout=10m
+kubectl -n dticket rollout status deploy/identity deploy/catalog deploy/commerce deploy/ticketing deploy/notification deploy/queue-http deploy/queue-controller deploy/web
+```
+
+Lần đầu, Deployment và Job chạy cùng lúc: dịch vụ có thể `CrashLoopBackOff` vài phút tới khi `migrate` xong rồi tự khởi động lại (đã chạy migrate tay ở 4.3 thì không). Lần sau theo thứ tự ở [operations.md, Deploy](../../docs/system/operations.md#deploy) (migrate và topic trước, rồi rollout; identity trước commerce; commerce trước queue-controller). Job có pod template bất biến: CD xoá hoặc đổi tên Job trước mỗi bản phát hành.
+
+Gateway cấp IP và cert mất vài phút: `kubectl -n dticket get gateway dticket -o wide`, `kubectl -n dticket describe httproute web`.
+
+## 11. Kiểm sau khi dựng
+
+1. **Pod và probe:** `kubectl -n dticket get pods` (mọi pod `Ready`). Mỗi dịch vụ có `/healthz` và `/readyz` trên cổng internal (bảng cổng ở README k8s): `kubectl -n dticket port-forward deploy/commerce 9020:9020` rồi `curl -s localhost:9020/readyz` (đỏ chỉ khi Postgres mất).
+2. **Role và schema:** log khởi động không có `search_path`; nếu dịch vụ thoát với lỗi `search_path` thì sai bước 4.2 / 4.3.
+3. **Đếm replica:** `kubectl -n dticket logs deploy/commerce | grep "commerce replicas"` ra `count=<số pod commerce>` (không phải số trong `API_TASK_COUNT`); đổi `kubectl scale` thì log đổi sau tối đa 15 giây.
+4. **Qua gateway công khai:** `curl -s https://DOMAIN/wr/v1/status | jq .state`, `curl -s https://DOMAIN/v1/events | jq '.items|length'`.
+5. **IP thật:** gửi 12 request tới `POST https://DOMAIN/v1/checkin/enroll` từ một máy: các request sau thứ 5 trả 429 (10 r/phút mỗi IP, burst 5). Từ máy thứ hai, request đầu vẫn 4xx của nghiệp vụ, không 429: chứng tỏ rate limit theo IP người mua, không theo VIP.
+6. **Một đơn trọn vẹn.** MOCK bị từ chối khi `APP_ENV=production` (`PAYMENT_METHODS=MOCK` làm commerce không khởi động), nên dùng sandbox VNPay / MoMo (`VNPAY_*`, `MOMO_*` trỏ sandbox): đăng nhập, vào phòng chờ, giữ chỗ, thanh toán sandbox; kiểm đơn `PAID`, vé phát một lần, e-mail vé một lần, outbox không tồn (`dticket_outbox_oldest_pending_seconds` ~ 0).
+7. **Media:** bài kiểm GCS ở mục 7.
+8. **Hoàn tiền gọi lại sau khi pod chết (sandbox, không làm được ở dev):** mock cổng của dev giữ trạng thái hoàn tiền theo từng tiến trình nên không chứng minh được. Trên sandbox VNPay / MoMo: (a) trả một đơn, (b) huỷ suất ở backoffice để job hoàn tiền chạy, (c) **ngay khi log commerce ghi gọi hoàn tiền**, `kubectl -n dticket delete pod <commerce-pod> --grace-period=0 --force`, (d) chờ pod khác nhận lại job (≤ lease 1 phút của `payment.refund`), (e) kiểm: `SELECT id, status, attempt_count, provider_refund_ref FROM commerce.refund WHERE payment_attempt_id = '<id>';` có **đúng một** dòng `SUCCEEDED` (ràng buộc `refund_auto_uq`), và trang quản trị sandbox của cổng ghi **một** giao dịch hoàn tiền cho đơn đó (cổng chống trùng `requestId`; đọc `QueryRefund` trước khi gọi lại). Hai giao dịch hoàn tiền là bug nghiêm trọng: dừng go-live.
+
+## 12. Thử failover
+
+Làm trên staging trước, lúc không có tải thật, và ghi thời gian từng giai đoạn.
+
+```bash
+# Cloud SQL: chuyển sang bản dự phòng
+gcloud sql instances failover dticket-pg
+# Memorystore Standard: failover tay (limited-data-loss: chỉ lỗi nếu mất dữ liệu trong ngưỡng)
+gcloud redis instances failover dticket-redis --region="$REGION" --data-protection-mode=limited-data-loss
+```
+
+**Cần quan sát và kỳ vọng:**
+
+- **Cloud SQL (60 đến 120 giây):** `/readyz` đỏ, gateway trả 503 trong khoảng đó; transaction đang chạy lỗi, client gửi lại cùng `Idempotency-Key` được trả cùng kết quả, không tạo đơn / hold hai lần; job và lease tự chạy lại; log `job finish update` / `every lease` lỗi tạm rồi hết. Sau đó `target_session_attrs=read-write` tìm lại primary. Sau đó chạy các truy vấn bất biến của kho (`backend/internal/inventory/invariants.sql`) trên staging: phải rỗng.
+- **Memorystore:** endpoint giữ nguyên, client kết nối lại. Guard hạ về đọc PG (bất biến kho ở PG, không đổi); rate limit fail-open; **đăng nhập mật khẩu fail-closed** (người dùng thấy lỗi tạm); phòng chờ phục hồi: `WR_RECOVERY` trong audit, `gen` tăng, controller đối chiếu Redis → PG mỗi 5 s. Replication bất đồng bộ nên có thể mất vài lượt ghi gần nhất: phòng chờ có thể cho vào quá `maxActive` hoặc mất vài lượt xếp hàng trong chốc lát, rồi tự khôi phục. **Tồn kho, vé, tiền luôn đúng** (nằm ở Postgres). Nếu dùng DLQ `waitingroom.orders` trong lúc này, phát lại **sau** khi phục hồi ([dlq-replay.md](dlq-replay.md)).
+- **Kafka:** không có thao tác failover tay; kiểm ở [kafka-outage.md](kafka-outage.md) nếu một broker bị thay.
+- Trong mọi trường hợp: `dticket_outbox_oldest_pending_seconds` quay về ~ 0 sau khi hết sự cố; DLQ không có bản ghi mới (`dticket_kafka_dlq_total` đứng yên); log `commerce replicas` vẫn đúng.
+
+## 13. Danh sách go-live
+
+Ngoài [operations.md, điều kiện go-live](../../docs/system/operations.md#điều-kiện-go-live) (sandbox VNPay / MoMo, `CHECKOUT_TURNSTILE=enforce`, SMTP, rule cảnh báo, khoá ký, soát vé), với GCP phải xong:
+
+- [ ] **Image `dticket/web` bản production, không cờ dev.** `apps/web/Dockerfile` hiện build bản dev (`pnpm pages:build` bật `VITE_DEV_TOKEN_FRAGMENT=1`, `VITE_CHECKIN_TEST_HOOK=1`, và dùng `infra/compose/nginx.conf` có facade dev `:4020` / `:3000`). Image prod phải: build web **không** có `VITE_DEV_TOKEN_FRAGMENT` và **không** có `VITE_CHECKIN_TEST_HOOK` (kiểm `grep -r __dtScan apps/checkin/dist` rỗng), có `VITE_TURNSTILE_SITE_KEY`, `VITE_PAYMENT_METHODS=VNPAY,MOMO`; không có listener / route `/dev/*`; vẫn nạp `real_ip.conf` và `upstreams.conf` như bản compose (ConfigMap của overlay thay hai file này).
+- [ ] `LB_STATIC_IP` đã thay bằng IP tĩnh thật (mục 9); `kubectl -n dticket get pods -l app.kubernetes.io/name=web` không crash-loop.
+- [ ] Cloud SQL: `pool_mode=transaction`, `max_prepared_statements` > 0; role migrate có quyền `ALTER ROLE … SET` (mục 4.2); `SELECT rolconfig FROM pg_roles` đúng sáu schema.
+- [ ] `CATALOG_SALE_LOCK_DATABASE_URL` trỏ thẳng `PG_IP:5432` (không phải `:6432`).
+- [ ] Redis `rediss://` + CA: log của identity, commerce, queue không có lỗi TLS; Kafka SASL: Job `kafkatopics` hoàn tất, mọi dịch vụ không có lỗi `SASL`.
+- [ ] Hoàn tiền gọi lại sau khi pod chết kiểm đúng một lần trên sandbox (mục 11.8).
+- [ ] Bài kiểm GCS (mục 7) và CORS bucket upload.
+- [ ] Failover Cloud SQL và Memorystore đã thử (mục 12) và số liệu ghi lại.
+- [ ] Cloud Armor, chứng chỉ và DNS đã hoạt động; `hostname` placeholder `*.example.invalid` đã thay hết.
+- [ ] `pnpm e2e:scale` và `pnpm e2e:chaos` xanh trên compose (`pnpm full:up:scale`) ở đúng commit sẽ deploy.
+- [ ] Đo lại hold p95 trên staging (mục tiêu tuyệt đối ≤ 50 ms) và chỉnh `resources`, giới hạn HPA, cỡ pool từ số liệu đó.
+
+## 14. Vận hành sau đó: điều cần biết
+
+- **Scale-down và job đang chạy.** HPA thu nhỏ gửi SIGTERM (grace 30 s). Job đang chạy hoàn tất, hoặc handler bị ngắt thì claim **không được nhả** và job chạy lại khi lease hết (hold.expire 30 s, `tickets.issue` / `payment.query` / `payment.refund` / `email.send` 1 phút, `media.process` 2 phút). Riêng `orders.cancel_show` xử lý ngắt: tự đặt lại sau 1 giây, nên scale-down êm **không** làm trễ hoàn tiền huỷ suất. **Chết cứng** (SIGKILL, OOM, node thu hồi, quá grace) thì job chờ hết lease: với `orders.cancel_show` là **tới 5 phút trễ hoàn tiền** (`backend/internal/orders/expire.go:52`; e2e scale đã thấy và nó phục hồi đúng). Chi tiết: [operations.md](../../docs/system/operations.md#scale-trên-compose-và-graceful-shutdown). Lúc sale đang đóng / suất vừa huỷ, tránh ép node (drain, cập nhật Autopilot) hơn mức cần.
+- **Kết nối.** Công thức pool và giới hạn ở [operations.md](../../docs/system/operations.md#kết-nối-postgres): `Σ pool mỗi pod × HPA tối đa ≤ giới hạn client của pooler`; 50 kết nối thật mỗi role. Nâng HPA tối đa thì tính lại.
+- **Khoá và chứng chỉ có hạn:** khoá service account Kafka, CA Memorystore, cert gRPC (365 ngày), cert Google-managed: đặt lịch.
+- Số replica commerce do heartbeat đếm; `API_TASK_COUNT` giữ bằng số tối thiểu của HPA (2).

@@ -11,7 +11,7 @@ flowchart LR
   GW -->|/wr/v1/*, /admin/v1/waiting-room/*| QH[queue-http]
   GW -->|/v1/auth/*, /v1/me, /v1/me/account, /v1/me/password| ID[identity]
   GW -->|/v1/events*, /v1/admin/*| CAT[catalog]
-  GW -->|/v1/me/orders*, /v1/payments/*, /v1/shows/:id/seats, /v1/admin/risk-flags*| COM[commerce ×2]
+  GW -->|/v1/me/orders*, /v1/payments/*, /v1/shows/:id/seats, /v1/admin/risk-flags*| COM[commerce ×N]
   GW -->|/v1/admin/emails*| NOT[notification]
   GW -->|/v1/me/tickets*, /v1/checkin/*, :8081 …/checkin/*| TIK[ticketing]
   GW -->|/checkin/ PWA tĩnh| PWA[apps/checkin]
@@ -19,8 +19,8 @@ flowchart LR
   CAT -->|gRPC: SaleState, SaleControl, InventoryAdmin, Report| COM
   NOT -->|gRPC: OrderQuery| COM
   COM -->|gRPC: GetBuyerProfile khi projection thiếu/cũ| ID
-  QH -->|gRPC: CustomerAdmin| ID
-  QC[queue-controller] -->|gRPC: ListLockedCustomers| ID
+  QH -->|gRPC: CustomerAdmin, ListLockedCustomers| ID
+  QC[queue-controller]
   COM <-->|guard, van 2, rate limit| R[(Redis 7)]
   QH --- R
   QC --- R
@@ -59,7 +59,8 @@ Mọi dịch vụ đọc JWT người mua bằng JWKS của identity (`platform/
 | notification | 4025 (`NOTIFICATION_HTTP_ADDR`) | – (9025 dành sẵn) | 9125 (`NOTIFICATION_INTERNAL_ADDR`) |
 | queue-http | 3000 (`QUEUE_HTTP_PORT`) | – | 3090 (`WR_HTTP_INTERNAL_ADDR`) |
 | queue-controller | – | – | 3100 (`WR_CONTROLLER_METRICS_PORT`) |
-| kafka | `kafka:9092` trong mạng compose, host `127.0.0.1:19092` (listener EXTERNAL cho công cụ), controller 9093 (nội bộ) | | |
+| kafka | `kafka:9092` trong mạng compose, host `127.0.0.1:19092` (listener EXTERNAL cho công cụ); cả hai là SASL_SSL (TLS bằng CA dev, SASL PLAIN), như Managed Kafka của prod; controller 9093 và inter-broker 9095 là plaintext nội bộ | | |
+| pgbouncer | `pgbouncer:6432` (host `127.0.0.1:6432`): mọi dịch vụ nối Postgres qua đây ở chế độ transaction; owner, `cmd/migrate`, rollback `inprocess` và `CATALOG_SALE_LOCK_DATABASE_URL` nối thẳng `postgres:5432` | | |
 
 Compose không publish cổng gRPC và cổng nội bộ ra host. Cổng nội bộ không bao giờ đi qua gateway. k8s: `deploy/k8s/README.md`.
 
@@ -141,21 +142,25 @@ Group chặn không có DLQ vì bỏ qua một bản ghi là sai nghiệp vụ (
 | Service | Profile | Image | Cổng host | Vai trò |
 |---|---|---|---|---|
 | `postgres` | luôn chạy | `postgres:16-alpine` | 5432 | dữ liệu chính, một schema mỗi dịch vụ |
-| `redis` | luôn chạy | `redis:7-alpine`, `noeviction` | 6379 | hàng chờ, van 2, rate limit, marker chặn khách |
-| `kafka`, `kafka-init` | luôn chạy | `apache/kafka:4.4.0@sha256:833b…` (KRaft, 1 broker), `dticket-kafkatopics:local` | 127.0.0.1:19092 | sự kiện giữa dịch vụ; `kafka-init` chạy `kafkatopics ensure` (`pnpm dev` / `full:up` chạy nó riêng sau `up --wait`) |
+| `pgbouncer` | luôn chạy | `dticket-pgbouncer:local` (PgBouncer 1.22, `infra/pgbouncer`) | 127.0.0.1:6432 | pooler chế độ transaction trước Postgres, `max_prepared_statements=200`; cả `pnpm dev` và `full` đi qua đây (giống Cloud SQL managed pooling ở prod) |
+| `devtls` | luôn chạy (one-shot) | `dticket-devtls:local` (`backend/cmd/devtls`) | – | ghi CA dev và chứng chỉ server vào `./.dev/tls` (git-ignored; file có sẵn thì giữ); Redis và Kafka đọc từ đây, dịch vụ đọc CA qua `REDIS_CA_FILE` / `KAFKA_CA_FILE` |
+| `redis` | luôn chạy | `redis:7-alpine`, `noeviction`, chỉ TLS + `requirepass` | 6379 | hàng chờ, van 2, rate limit, marker chặn khách; cổng plaintext tắt, như Memorystore với in-transit encryption |
+| `kafka`, `kafka-init` | luôn chạy | `apache/kafka:4.4.0@sha256:833b…` (KRaft, 1 broker, SASL_SSL), `dticket-kafkatopics:local` | 127.0.0.1:19092 | sự kiện giữa dịch vụ; `kafka-init` chạy `kafkatopics ensure` (`pnpm dev` / `full:up` chạy nó riêng sau `up --wait`) |
 | `s3`, `s3-init` | luôn chạy | `${S3_IMAGE}`, mặc định `chrislusf/seaweedfs:3.97@sha256:bb05…` | 127.0.0.1:9000 | kho ảnh S3 dev; `s3-init` tạo hai bucket (`dticket-uploads-dev` private + CORS, `dticket-media-dev` đọc ẩn danh) và 9 ảnh seed |
 | `cdn` | luôn chạy | `nginx:1.27-alpine` + `infra/cdn/nginx.conf` | 127.0.0.1:8090 | CDN giả: chỉ `GET/HEAD /media/YYYY/MM/<uuid>(.jpg\|.png\|_wN.jpg)`, cache 365 ngày, proxy tới `s3:8333/dticket-media-dev` |
 | `nginx` | `dev` | `nginx:1.27-alpine` + `infra/local/nginx.conf` | 127.0.0.1:8080, :8081, :4020 | gateway cho `pnpm dev`; upstream là tiến trình trên máy |
 | `keys` | `full` | `dticket-keys:local` | – | sinh `.env.local` (khoá JWT, ticket key) |
 | `migrate` | `full` | `dticket-migrate:local` | – | migration mọi schema, seed (`-seed`), `-backfill-event-state` |
-| `queue-http` | `full` | `dticket-queue:local`, `WR_ROLE=http` | – | 2 replica |
-| `queue-controller` | `full` | `dticket-queue:local`, `WR_ROLE=controller` | – | 2 replica, một leader lock (tick); consumer và relay chạy ở cả hai (group / lease) |
+| `queue-http` | `full` | `dticket-queue:local`, `WR_ROLE=http` | – | 1 replica (2 với `docker-compose.scale.yml`) |
+| `queue-controller` | `full` | `dticket-queue:local`, `WR_ROLE=controller` | – | 1 replica (2 với `docker-compose.scale.yml`), một leader lock (tick); consumer và relay chạy ở cả hai (group / lease) |
 | `identity` | `full` | `dticket-identity:local` | – | |
 | `catalog` | `full` | `dticket-catalog:local` | – | |
-| `commerce` | `full` | `dticket-commerce:local` | – | 2 replica (`deploy.replicas: 2`, `API_TASK_COUNT=2`) |
+| `commerce` | `full` | `dticket-commerce:local` | – | 1 replica (3 với `docker-compose.scale.yml`); số replica đang sống do heartbeat Postgres đếm, `API_TASK_COUNT` chỉ là giá trị dự phòng |
 | `ticketing` | `full` | `dticket-ticketing:local` | – | |
 | `notification` | `full` | `dticket-notification:local` | – | |
 | `web` | `full` | `dticket-web:local` | 127.0.0.1:8080, :8081, :3000, :4020 | gateway; :4020 là facade dev |
+
+Compose mặc định chạy **một replica** mỗi dịch vụ (máy dev 1 node). `docker-compose.scale.yml` là override cho chaos / scale: commerce ×3, queue-http ×2, queue-controller ×2 (`pnpm full:up:scale`, rồi `pnpm e2e:chaos` / `pnpm e2e:scale`). Nginx của `web` nạp `real_ip.conf` và `upstreams.conf` (include; k8s thay bằng ConfigMap).
 
 Không dịch vụ nào có `depends_on` lên Kafka: Kafka chết thì dịch vụ vẫn khởi động và phục vụ, sự kiện nằm trong outbox. Mỗi dịch vụ nối PG bằng role của mình (`<SVC>_DATABASE_URL=postgres://svc_<schema>:…?search_path=<schema>`, mật khẩu dev `SVC_DB_PASSWORD`, mặc định `dticket-svc-dev`).
 
