@@ -411,3 +411,25 @@ func TestNewQueueFirstSecondNoFalseOff(t *testing.T) {
 	}
 	require.LessOrEqual(t, cr.snapshots.Load()-before, int32(1), "one refresh for the new queue, not one per request")
 }
+
+// Review round 1 (minor): a queue whose Redis cfg still says live while PG no longer lists it (ended, the
+// controller not caught up yet) forces at most one fresh lookup a second, not one per request.
+func TestLiveCfgMissingFromPGIsLookedUpOnceASecond(t *testing.T) {
+	e := startEnv(t)
+	e.seed(t, "")
+	cr := &countRepo{}
+	a := e.makeApp(t, func(d *Deps) { cr.Repo = d.Repo; d.Repo = cr })
+	ev := uuid.NewString()
+	sid := e.seedQueue(t, ev, time.Now().Add(-time.Minute))
+	_, err := e.pool.Exec(bg, `UPDATE waiting_room_session SET state = 'ENDED' WHERE id = $1`, sid)
+	require.NoError(t, err)
+	_, auth := e.token(t)
+	before := cr.snapshots.Load()
+	start := time.Now()
+	for range 50 {
+		r := a.do("POST", "/wr/v1/join?q="+ev, map[string]any{"turnstileToken": "pass"}, authH(auth))
+		require.Equal(t, "WR_OFF", r.errCode(t))
+	}
+	secs := int32(time.Since(start)/time.Second) + 1
+	require.LessOrEqual(t, cr.snapshots.Load()-before, 2*secs, "%d lookups in %d s", cr.snapshots.Load()-before, secs)
+}

@@ -59,6 +59,10 @@ type queueSet struct {
 	smu       sync.Mutex
 	snap      liveSnapshot
 	refreshMu sync.Mutex
+
+	// absent: queues a fresh lookup did not find although their cfg is live → until (ms)
+	amu    sync.Mutex
+	absent map[string]int64
 }
 
 func newQueueSet(d Deps, repo *DeadlineRepo, flags *FlagRecorder, log *slog.Logger) *queueSet {
@@ -207,17 +211,47 @@ func (s *Server) queueFor(ctx context.Context, qid string) (*queueBundle, error)
 		// queue whose Redis cfg is live (its controller writes cfg after PG has the session) is looked up again
 		// in a snapshot taken after this check; callers waiting together share one refresh. A random queue id
 		// costs one Redis read, never a PG query.
-		if !s.queues.cfgLive(ctx, qid) {
+		if s.queues.knownAbsent(qid) || !s.queues.cfgLive(ctx, qid) {
 			return nil, nil
 		}
 		if live, ok = s.queues.snapshotWithin(ctx, nowMs(), nowMs(), true); !ok {
 			return nil, recovering()
 		}
 		if _, in := live[qid]; !in {
+			s.queues.markAbsent(qid)
 			return nil, nil
 		}
 	}
 	return s.queues.get(qid), nil
+}
+
+// absentForMs: a queue whose live cfg a fresh lookup did not find in PG (ended there, the controller not caught
+// up yet) is not looked up again for this long (review round 1: one PG query a second, not one per request).
+const absentForMs = 1_000
+
+func (q *queueSet) knownAbsent(qid string) bool {
+	q.amu.Lock()
+	defer q.amu.Unlock()
+	until, ok := q.absent[qid]
+	if ok && nowMs() >= until {
+		delete(q.absent, qid)
+		return false
+	}
+	return ok
+}
+
+func (q *queueSet) markAbsent(qid string) {
+	q.amu.Lock()
+	defer q.amu.Unlock()
+	if q.absent == nil {
+		q.absent = map[string]int64{}
+	}
+	for id, until := range q.absent { // keep it small: drop the expired ones
+		if nowMs() >= until {
+			delete(q.absent, id)
+		}
+	}
+	q.absent[qid] = nowMs() + absentForMs
 }
 
 // cfgLive: qid's Redis cfg holds a state other than OFF (a Redis error counts as not live: the snapshot stays
