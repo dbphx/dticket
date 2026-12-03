@@ -107,6 +107,8 @@ spec:
               mountPath: /var/cache/nginx # proxy cache (/wr/v1/status, 1 s) and the temp paths
             - name: nginx-run
               mountPath: /run # nginx.pid
+            - name: nginx-wr
+              mountPath: /etc/nginx/wr # GO-API-124: the edge limits rendered from WR_EDGE_* at start
       volumes:
         - name: tmp
           emptyDir:
@@ -115,6 +117,10 @@ spec:
           emptyDir:
             sizeLimit: 128Mi
         - name: nginx-run
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: nginx-wr
           emptyDir:
             medium: Memory
             sizeLimit: 1Mi

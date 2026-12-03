@@ -248,6 +248,10 @@ services:
     # keys from the volume (-envfile -root /keys loads /keys/.env.local); the environment below wins over it
     command: ["-envfile", "-root", "/keys"]
     environment: &queue-env
+      # GO-API-124 F6: queue-http's per-account limits (N/window); load tests raise them
+      WR_RL_ME: ${WR_RL_ME:-10/20s}
+      WR_RL_REDEEM: ${WR_RL_REDEEM:-60/1m}
+      WR_RL_RELEASE: ${WR_RL_RELEASE:-10/1m}
       WR_ROLE: http
       APP_ENV: development # mock adapters below are refused anywhere else
       # its own role (LOGIN from the migrate seed) and schema (plan services-split Task 14): unqualified SQL lands in
@@ -496,6 +500,12 @@ services:
       - "127.0.0.1:8081:8081" # backoffice (/backoffice/, /v1/admin/*), never on the buyer edge
       - "127.0.0.1:3000:3000" # queue-http (admin API) for dev tooling, like `pnpm dev`'s :3000
       - "127.0.0.1:4020:4020" # the api facade: /dev/* + the :80 and :8081 API tables, for the e2e helpers, tools and k6
+    environment:
+      # GO-API-124 F6: the buyer edge's per-IP limits of /wr/v1/join and /wr/v1/redeem (load tests from one IP raise them)
+      WR_EDGE_JOIN_RATE: ${WR_EDGE_JOIN_RATE:-5r/s}
+      WR_EDGE_JOIN_BURST: ${WR_EDGE_JOIN_BURST:-20}
+      WR_EDGE_REDEEM_RATE: ${WR_EDGE_REDEEM_RATE:-10r/s}
+      WR_EDGE_REDEEM_BURST: ${WR_EDGE_REDEEM_BURST:-40}
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/waiting"]
       interval: 2s

@@ -52,6 +52,9 @@ type Config struct {
 	TrustCloudfrontHeader bool
 	// PgPoolMax defaults to 25 for http and 10 for the controller.
 	PgPoolMax int
+	// RlMe / RlRedeem / RlRelease: WR_RL_ME / WR_RL_REDEEM / WR_RL_RELEASE, "N/window" (e.g. 10/20s): queue-http's
+	// per-account limits (GO-API-124 F6); zero = its defaults.
+	RlMe, RlRedeem, RlRelease RateLimit
 	// PgConnectTimeoutMs defaults to 3000 for http; nil (no timeout) for the controller.
 	PgConnectTimeoutMs *int
 	// AdminEnabled defaults to true outside production, false in production.
@@ -272,6 +275,15 @@ func Load(rawEnv map[string]string) (Config, error) {
 		}
 		c.TrustCloudfrontHeader = v == "true"
 	}
+	for name, dst := range map[string]*RateLimit{"WR_RL_ME": &c.RlMe, "WR_RL_REDEEM": &c.RlRedeem, "WR_RL_RELEASE": &c.RlRelease} {
+		if v, ok := env[name]; ok {
+			l, err := ParseRateLimit(v)
+			if err != nil {
+				problems = append(problems, name+": "+err.Error())
+			}
+			*dst = l
+		}
+	}
 	poolSet, timeoutSet := false, false
 	var pool, timeout int
 	if v, ok := env["PG_POOL_MAX"]; ok {
@@ -346,4 +358,27 @@ func Load(rawEnv map[string]string) (Config, error) {
 		c.AdminEnabled = !prod
 	}
 	return c, nil
+}
+
+// RateLimit is N requests per Window.
+type RateLimit struct {
+	N      int
+	Window time.Duration
+}
+
+// ParseRateLimit reads "N/window" (N ≥ 0, window a Go duration > 0), e.g. "10/20s".
+func ParseRateLimit(v string) (RateLimit, error) {
+	n, w, ok := strings.Cut(strings.TrimSpace(v), "/")
+	if !ok {
+		return RateLimit{}, fmt.Errorf("want N/window, e.g. 10/20s, got %q", v)
+	}
+	count, err := strconv.Atoi(n)
+	if err != nil || count < 0 {
+		return RateLimit{}, fmt.Errorf("want N/window, e.g. 10/20s, got %q", v)
+	}
+	d, err := time.ParseDuration(w)
+	if err != nil || d <= 0 {
+		return RateLimit{}, fmt.Errorf("want N/window, e.g. 10/20s, got %q", v)
+	}
+	return RateLimit{N: count, Window: d}, nil
 }

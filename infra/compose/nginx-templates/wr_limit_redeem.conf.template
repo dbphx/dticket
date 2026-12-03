@@ -1,0 +1,3 @@
+limit_req zone=wr_redeem burst=${WR_EDGE_REDEEM_BURST} nodelay;
+limit_req_status 429;
+error_page 429 = @wr_rate_limited;

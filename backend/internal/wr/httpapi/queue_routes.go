@@ -72,6 +72,18 @@ func (s *Server) gate(ctx context.Context, r *http.Request) (*cfgAndCaller, erro
 	return &cfgAndCaller{cfg, who, b.svc}, nil
 }
 
+// gateLimited is gate plus the account's limit of route (GO-API-124 F6).
+func (s *Server) gateLimited(ctx context.Context, r *http.Request, route string, l Limit) (*cfgAndCaller, error) {
+	g, err := s.gate(ctx, r)
+	if err != nil {
+		return nil, err
+	}
+	if err := limitAccount(ctx, s.d.Redis, g.svc.k, route, g.who.Cid, l); err != nil {
+		return nil, err
+	}
+	return g, nil
+}
+
 func (s *Server) postJoin(w http.ResponseWriter, r *http.Request, body any) {
 	ctx := detached(r)
 	g, err := s.gate(ctx, r)
@@ -90,7 +102,7 @@ func (s *Server) postJoin(w http.ResponseWriter, r *http.Request, body any) {
 
 func (s *Server) postRedeem(w http.ResponseWriter, r *http.Request, body any) {
 	ctx := detached(r)
-	g, err := s.gate(ctx, r)
+	g, err := s.gateLimited(ctx, r, "redeem", s.limits.Redeem)
 	if err != nil {
 		writeError(w, err, s.log)
 		return
@@ -106,7 +118,7 @@ func (s *Server) postRedeem(w http.ResponseWriter, r *http.Request, body any) {
 
 func (s *Server) getMe(w http.ResponseWriter, r *http.Request) {
 	ctx := detached(r)
-	g, err := s.gate(ctx, r)
+	g, err := s.gateLimited(ctx, r, "me", s.limits.Me)
 	if err != nil {
 		writeError(w, err, s.log)
 		return
@@ -145,7 +157,7 @@ func (s *Server) deleteMe(w http.ResponseWriter, r *http.Request) {
 // there was an admission to release (idempotent); the dt_wr cookie is cleared either way.
 func (s *Server) postRelease(w http.ResponseWriter, r *http.Request, _ any) {
 	ctx := detached(r)
-	g, err := s.gate(ctx, r)
+	g, err := s.gateLimited(ctx, r, "release", s.limits.Release)
 	if err != nil {
 		writeError(w, err, s.log)
 		return

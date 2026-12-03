@@ -116,6 +116,8 @@ test('Deployment web: the nginx gateway keeps the workload rules (probes on http
     /- containerPort: 80\n\s+name: http/,
     /- containerPort: 8081\n\s+name: backoffice/,
     /mountPath: \/var\/cache\/nginx/,
+    // GO-API-124 F6: the image renders its edge limits into /etc/nginx/wr at start (read-only root fs)
+    /mountPath: \/etc\/nginx\/wr\n\s+name: nginx-wr/,
     // the GCLB / kube-proxy keep sending to a terminating pod until its endpoint is removed: nginx keeps serving 15 s
     /lifecycle:\n\s+preStop:\n\s+exec:\n\s+command:\n\s+- sleep\n\s+- "15"/,
   ]) assert.match(t, re);

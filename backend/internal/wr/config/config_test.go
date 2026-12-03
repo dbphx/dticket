@@ -286,3 +286,19 @@ func TestWaitingRoomDatabaseURL(t *testing.T) {
 	_, err = Load(merge(ctl(t), map[string]string{"DATABASE_URL": ""}))
 	require.ErrorContains(t, err, "WAITINGROOM_DATABASE_URL (or DATABASE_URL) is required")
 }
+
+// GO-API-124 F6: the per-account limits of /me, /redeem, /release from WR_RL_* ("N/window"); unset = zero
+// (queue-http's defaults).
+func TestAccountLimitsEnv(t *testing.T) {
+	c, err := Load(merge(base(t), admissionEnv(t), map[string]string{"WR_ROLE": "http",
+		"WR_RL_ME": "10/20s", "WR_RL_REDEEM": "120/1m", "WR_RL_RELEASE": "0/1m"}))
+	require.NoError(t, err)
+	require.Equal(t, RateLimit{N: 10, Window: 20 * time.Second}, c.RlMe)
+	require.Equal(t, RateLimit{N: 120, Window: time.Minute}, c.RlRedeem)
+	require.Equal(t, RateLimit{N: 0, Window: time.Minute}, c.RlRelease)
+	c, err = Load(merge(base(t), admissionEnv(t), map[string]string{"WR_ROLE": "http"}))
+	require.NoError(t, err)
+	require.Equal(t, RateLimit{}, c.RlMe)
+	_, err = Load(merge(base(t), admissionEnv(t), map[string]string{"WR_ROLE": "http", "WR_RL_ME": "ten"}))
+	require.ErrorContains(t, err, "WR_RL_ME")
+}

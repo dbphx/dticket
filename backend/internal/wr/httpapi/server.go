@@ -36,6 +36,8 @@ type Server struct {
 	writerL *WriterLifecycle
 	// admin is nil when the admin routes are off.
 	admin *admin.Service
+	// limits: the per-account limits of /me, /redeem, /release (GO-API-124 F6)
+	limits AccountLimits
 }
 
 // NewServer builds the routes and starts the writer, the writer-lag publisher and the flag flusher.
@@ -63,7 +65,7 @@ func NewServer(d Deps) (*Server, error) {
 	}
 	repo := NewDeadlineRepo(d.Repo, d.PGTimeout)
 	d.Repo = repo
-	s := &Server{d: d, log: d.Log.With("role", "queue-http"), tp: tp, admin: adm}
+	s := &Server{d: d, log: d.Log.With("role", "queue-http"), tp: tp, admin: adm, limits: d.AccountLimits.withDefaults()}
 	s.flags = newFlagRecorder(d, repo, s.log)
 	s.queues = newQueueSet(d, repo, s.flags, s.log)
 	s.svc, s.status = s.queues.main.svc, s.queues.main.status

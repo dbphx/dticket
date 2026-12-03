@@ -280,6 +280,9 @@ func runHTTP(ctx context.Context, cfg config.Config, o runOptions) error {
 		InternalToken: cfg.InternalToken, NodeEnv: cfg.NodeEnv, InstanceID: instanceID(), Qid: cfg.Qid,
 		TrustProxyHops: &hops, TrustProxyCIDRs: cfg.TrustProxyCIDRs, TrustCloudfrontHeader: cfg.TrustCloudfrontHeader,
 		AdminEnabled: &admin, AdminRepo: repo, AdminStore: st, Log: log,
+		// GO-API-124 F6: WR_RL_ME / WR_RL_REDEEM / WR_RL_RELEASE (unset = queue-http's defaults)
+		AccountLimits: httpapi.AccountLimits{Me: httpapi.Limit(cfg.RlMe), Redeem: httpapi.Limit(cfg.RlRedeem),
+			Release: httpapi.Limit(cfg.RlRelease)},
 		// round 4 I2: the admin block marker (Redis; the locked set from identity when Redis cannot answer)
 		Blocked:   blocked.Blocked,
 		Customers: wradmin.GRPCCustomers{Client: customers},

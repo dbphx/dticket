@@ -24,6 +24,15 @@ FROM nginx:1.27-alpine
 COPY infra/compose/nginx.conf /etc/nginx/nginx.conf
 COPY infra/compose/real_ip.conf /etc/nginx/real_ip.conf
 COPY infra/compose/upstreams.conf /etc/nginx/upstreams.conf
+# GO-API-124 F6: the waiting room's per-IP edge limits, rendered at start by the image's envsubst step
+# (/etc/nginx/templates → /etc/nginx/wr); override with WR_EDGE_* in the container env.
+COPY infra/compose/nginx-templates/ /etc/nginx/templates/
+ENV NGINX_ENVSUBST_OUTPUT_DIR=/etc/nginx/wr
+RUN mkdir -p /etc/nginx/wr
+ENV WR_EDGE_JOIN_RATE=5r/s
+ENV WR_EDGE_JOIN_BURST=20
+ENV WR_EDGE_REDEEM_RATE=10r/s
+ENV WR_EDGE_REDEEM_BURST=40
 COPY --from=build /src/apps/waiting-page/dist /usr/share/nginx/html
 COPY --from=build /src/apps/web/dist /usr/share/nginx/web
 COPY --from=build /src/apps/admin/dist /usr/share/nginx/admin

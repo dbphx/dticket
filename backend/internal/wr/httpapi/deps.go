@@ -129,6 +129,8 @@ type Deps struct {
 	// PGTimeout: deadline of every PG call on the http path; 0 = HTTPPGQueryTimeout.
 	PGTimeout time.Duration
 	Log       *slog.Logger
+	// AccountLimits: per-account limits of /me, /redeem, /release (GO-API-124 F6); zero = DefaultAccountLimits.
+	AccountLimits AccountLimits
 	// AfterReserve is a test hook: called right after redeem.lua reserved an admission.
 	AfterReserve func(cid, jti string)
 }

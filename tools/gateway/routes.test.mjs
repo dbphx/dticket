@@ -89,6 +89,19 @@ function loadConf(rel) {
   return { rel, http, upstreams, servers, server: (port) => servers.find((s) => s.ports.includes(String(port))) };
 }
 
+
+// The compose image renders /etc/nginx/wr/*.conf from infra/compose/nginx-templates/*.conf.template with the
+// Dockerfile's ENV defaults (nginx image envsubst); an include of one is replaced by its rendered directives.
+const dockerEnv = Object.fromEntries([...readFileSync(join(root, 'apps/web/Dockerfile'), 'utf8').matchAll(/^ENV\s+(\w+)=(\S+)/gm)].map((m) => [m[1], m[2]]));
+function expandIncludes(children) {
+  return children.flatMap((d) => {
+    const m = d.name === 'include' && /^\/etc\/nginx\/wr\/(.+\.conf)$/.exec(d.args[0]);
+    if (!m) return [d];
+    const tpl = readFileSync(join(root, 'infra/compose/nginx-templates', `${m[1]}.template`), 'utf8');
+    return parseNginx(tpl.replace(/\$\{(\w+)\}/g, (all, k) => dockerEnv[k] ?? all));
+  });
+}
+
 export function match(server, path) {
   const locs = server.locations;
   const exact = locs.find((l) => l.mod === '=' && l.path === path);
@@ -223,6 +236,39 @@ for (const { rel, ports } of confs) {
       assert.notEqual(match(conf.server(port), '/v1/checkin/heartbeat'), l, `:${port} other device routes are not limited`);
     }
   });
+
+  // GO-API-124 F6: the buyer edge limits POST /wr/v1/join and /wr/v1/redeem per client IP (real_ip), generously
+  // (NAT / CGNAT): join 5 r/s burst 20, redeem 10 r/s burst 40 by default; over it: 429 RATE_LIMITED (JSON) with
+  // Retry-After. The compose image renders the values from env (WR_EDGE_*; Dockerfile ENV defaults) through the
+  // nginx image's templates; the local dev config writes the defaults. The bench stack (one k6 IP) has none.
+  if (rel !== 'tools/loadtest/wr/nginx.bench.conf') {
+    test(`${rel}: /wr/v1/join and /wr/v1/redeem are rate-limited per client IP on the buyer edge`, () => {
+      const want = { join: ['wr_join', '5r/s', '20'], redeem: ['wr_redeem', '10r/s', '40'] };
+      const http = expandIncludes(conf.http.children);
+      for (const [route, [zone, rate, burst]] of Object.entries(want)) {
+        const z = http.find((d) => d.name === 'limit_req_zone' && d.args.includes(`zone=${zone}:10m`));
+        assert.deepEqual(z?.args, ['$binary_remote_addr', `zone=${zone}:10m`, `rate=${rate}`], `${zone} zone`);
+        for (const port of ports.filter((p) => p === 80)) {
+          const l = match(conf.server(port), `/wr/v1/${route}`);
+          assert.equal(l.mod, '=', `:${port} ${route}`);
+          assert.deepEqual(l.proxies, ['queue_http'], `:${port} ${route} proxied`);
+          const body = expandIncludes(l.children);
+          assert.deepEqual(body.find((d) => d.name === 'limit_req')?.args, [`zone=${zone}`, `burst=${burst}`, 'nodelay'], `:${port} ${route} limit_req`);
+          assert.deepEqual(body.find((d) => d.name === 'limit_req_status')?.args, ['429'], `:${port} ${route} 429`);
+          assert.deepEqual(body.find((d) => d.name === 'error_page')?.args, ['429', '=', '@wr_rate_limited'], `:${port} ${route} JSON`);
+        }
+      }
+      for (const port of ports.filter((p) => p === 80)) {
+        const named = conf.server(port).locations.find((x) => x.path === '@wr_rate_limited');
+        assert.ok(named?.ret?.[0] === '429' && named.ret[1].includes('"RATE_LIMITED"'), `:${port} JSON 429`);
+        assert.ok(named.children.some((d) => d.name === 'add_header' && d.args[0] === 'Retry-After'), `:${port} Retry-After`);
+        for (const p of ['/wr/v1/me', '/wr/v1/release', '/wr/v1/status']) {
+          const l = match(conf.server(port), p);
+          assert.ok(!expandIncludes(l.children).some((d) => d.name === 'limit_req'), `:${port} ${p} not edge-limited`);
+        }
+      }
+    });
+  }
 
   if (ports.includes(80)) {
     test(`${rel} :80: the check-in PWA is static under /checkin/; its shell and service worker are no-cache`, () => {
