@@ -64,9 +64,13 @@ func TestOneLiveOrderPerAdmission(t *testing.T) {
 		}
 		wg.Wait()
 		require.ElementsMatch(t, []int{201, 409}, codes, "%v %+v", codes, bodies)
+		var live string
+		require.NoError(t, e.pool.QueryRow(bg, `SELECT id::text FROM orders WHERE admission_jti = $1`, a.jti).Scan(&live))
 		for i := range codes {
 			if codes[i] == 409 {
 				require.Equal(t, "ADMISSION_USED", bodies[i].Error.Code)
+				// review round 1: the web sends the buyer to the admission's order
+				require.Equal(t, map[string]any{"orderId": live}, bodies[i].Error.Details)
 			}
 		}
 		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM orders WHERE admission_jti = $1`, a.jti))
@@ -86,6 +90,7 @@ func TestOneLiveOrderPerAdmission(t *testing.T) {
 		code, body, raw := e.orderOf(ev, a)
 		require.Equal(t, 409, code, raw)
 		require.Equal(t, "ADMISSION_USED", body.Error.Code)
+		require.Equal(t, map[string]any{"orderId": orderID}, body.Error.Details)
 	})
 
 	t.Run("a cancelled order gives the admission back (its hold budget still applies)", func(t *testing.T) {

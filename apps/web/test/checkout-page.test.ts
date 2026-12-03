@@ -242,6 +242,18 @@ describe('checkout page', () => {
     expect(q('#result').textContent).toBe('Bạn đang có một đơn chờ thanh toán cho suất này.');
   });
 
+  // GO-API-124 review round 1: this waiting-room turn already has an order (one admission, one live order):
+  // the 409 names it, and the checkout opens it like ACTIVE_ORDER_EXISTS
+  it('ADMISSION_USED resumes the admission\'s order', async () => {
+    await open();
+    q<HTMLButtonElement>('li[data-tt="ga"] .more').click();
+    orderAnswers = [{ status: 409, body: { error: { code: 'ADMISSION_USED', details: { orderId: 'o-adm' } } } }];
+    submit();
+    await settle();
+    expect(document.body.dataset.step).toBe('ORDER');
+    expect(q('#order-id').textContent).toBe('o-adm');
+  });
+
   it('nothing chosen: no request, a hint', async () => {
     await open();
     submit();

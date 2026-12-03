@@ -214,7 +214,23 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (int, []byte, erro
 	if ownOrderExists(err, orderID) {
 		return s.recoverOrder(ctx, in, orderID)
 	}
+	if in.AdmissionJti != "" && pgerr.Is(err, "23505", "orders_one_live_per_admission") {
+		return 0, nil, s.admissionUsed(ctx, in.AdmissionJti)
+	}
 	return 0, nil, err
+}
+
+// admissionUsed is 409 ADMISSION_USED (GO-API-124 F4, W5) naming the admission's live order, so the web can
+// send the buyer to it (details.orderId; absent if it ended in between).
+func (s *Service) admissionUsed(ctx context.Context, jti string) error {
+	details := map[string]any{}
+	var id string
+	if err := s.pool.QueryRow(ctx, `SELECT id::text FROM orders WHERE admission_jti = $1
+        AND status NOT IN ('EXPIRED', 'CANCELLED') AND NOT admission_dup`, jti).Scan(&id); err == nil {
+		details["orderId"] = id
+	}
+	return &apiError{Status: http.StatusConflict, Code: "ADMISSION_USED", Message: "This waiting-room turn already has an order.",
+		Details: details}
 }
 
 // ownOrderExists: the create failed because this deterministic order id is already taken — the hold of a
@@ -441,10 +457,9 @@ func (s *Service) renderErr(w http.ResponseWriter, r *http.Request, err error) {
 		w.Header().Set("Retry-After", "1")
 		api.RenderError(w, http.StatusConflict, "IDEMPOTENCY_IN_PROGRESS", "A request with this Idempotency-Key is in progress.", nil)
 	case pgerr.Is(err, "23505", "orders_one_live_per_admission"):
-		// GO-API-124 F4 (W5): this admission already has a live order (pending or paid); the web sends the buyer
-		// to that order, or back to the waiting room once it is paid
+		// GO-API-124 F4 (W5): a path other than Create (which names the order, admissionUsed) hit the index
 		api.RenderError(w, http.StatusConflict, "ADMISSION_USED", "This waiting-room turn already has an order.", nil)
-		case errors.Is(err, inventory.ErrBusy) || pgerr.Code(err) == "55P03" || pgerr.Code(err) == "57014":
+	case errors.Is(err, inventory.ErrBusy) || pgerr.Code(err) == "55P03" || pgerr.Code(err) == "57014":
 		w.Header().Set("Retry-After", "1")
 		api.RenderError(w, http.StatusServiceUnavailable, "INVENTORY_BUSY", "Too many buyers right now, try again shortly.", nil)
 	case r.Context().Err() == nil && pgerr.Unavailable(err):

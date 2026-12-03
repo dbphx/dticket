@@ -615,7 +615,8 @@ async function orderFailed(e: unknown): Promise<void> {
   const code = e instanceof ApiError ? e.code : '';
   say('');
   if (code === 'UNAUTHENTICATED') return toLogin();
-  if (code === 'ACTIVE_ORDER_EXISTS') {
+  // ADMISSION_USED (GO-API-124): this waiting-room turn already has an order; open it like ACTIVE_ORDER_EXISTS
+  if (code === 'ACTIVE_ORDER_EXISTS' || code === 'ADMISSION_USED') {
     const id = e instanceof ApiError && typeof e.details.orderId === 'string' ? e.details.orderId : null;
     if (id && (await resumeOrder(id))) return;
   }
