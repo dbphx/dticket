@@ -3,7 +3,7 @@
 // overloaded or failing-over backend) name their wait in Retry-After; the page counts it down and keeps
 // "Vào hàng chờ" off until it is over, so nobody hammers a struggling queue by pressing again.
 import type { Strings } from './i18n.js';
-import { WrApiError } from './queue-client.js';
+import { RETRY_AFTER_MAX_S, WrApiError } from './queue-client.js';
 
 /** The code the messages know an error by (an edge answer without a JSON error body reads by its status). */
 export function canonicalCode(e: WrApiError): string {
@@ -24,8 +24,9 @@ export function waitSeconds(e: unknown): number | null {
   const ra = e.retryAfterS && e.retryAfterS > 0 ? e.retryAfterS : null;
   const ms = typeof e.details.retryAfterMs === 'number' && e.details.retryAfterMs > 0 ? Math.ceil(e.details.retryAfterMs / 1000) : null;
   const s = typeof e.details.retryAfter === 'number' && e.details.retryAfter > 0 ? Math.ceil(e.details.retryAfter) : null;
-  if (code === 'RATE_LIMITED') return ra ?? s ?? ms ?? 60;
-  if (code === 'SERVICE_UNAVAILABLE') return ra ?? s ?? ms;
+  const cap = (n: number | null) => (n === null ? null : Math.min(RETRY_AFTER_MAX_S, n));
+  if (code === 'RATE_LIMITED') return cap(ra ?? s ?? ms ?? 60);
+  if (code === 'SERVICE_UNAVAILABLE') return cap(ra ?? s ?? ms);
   return null;
 }
 

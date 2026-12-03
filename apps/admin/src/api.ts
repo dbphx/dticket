@@ -4,6 +4,25 @@
 
 export const STAFF_KEY = 'dt_staff';
 
+/** The longest wait a Retry-After header can impose (s): a huge value must never lock a button or stall a poll. */
+export const RETRY_AFTER_MAX_S = 300;
+
+/**
+ * The Retry-After header as whole seconds to wait: delta-seconds ("12") or an HTTP-date ("Wed, 03 Dec 2026
+ * 15:00:00 GMT", counted from `nowMs`). Missing, unreadable, negative, zero or past → null (no wait named);
+ * anything longer than RETRY_AFTER_MAX_S is cut to it.
+ */
+export function parseRetryAfter(raw: string | null | undefined, nowMs: number = Date.now()): number | null {
+  const v = raw?.trim();
+  if (!v) return null;
+  let s: number;
+  if (/^\d+(\.\d+)?$/.test(v)) s = Number(v);
+  else if (/[a-z]/i.test(v)) s = (Date.parse(v) - nowMs) / 1000; // an HTTP-date always has a day / month name
+  else return null; // "-5", "1e9", "soon!"…
+  if (!Number.isFinite(s) || s <= 0) return null;
+  return Math.min(RETRY_AFTER_MAX_S, Math.ceil(s));
+}
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -87,8 +106,7 @@ export class AdminApi {
     }
     if (!res.ok) {
       const e = json?.error ?? {};
-      const ra = Number(res.headers?.get?.('retry-after'));
-      throw new ApiError(res.status, typeof e.code === 'string' ? e.code : `HTTP_${res.status}`, e.details ?? {}, Number.isFinite(ra) && ra > 0 ? ra : null);
+      throw new ApiError(res.status, typeof e.code === 'string' ? e.code : `HTTP_${res.status}`, e.details ?? {}, parseRetryAfter(res.headers?.get?.('retry-after')));
     }
     return json as T;
   }

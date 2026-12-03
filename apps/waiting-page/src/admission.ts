@@ -3,7 +3,7 @@
 // instead) rather than redeeming and creating a second order. If the leader dies while CALLED, the next
 // leader redeems (redeem is idempotent server-side). One coordinator per queue, on that queue's channel
 // ('dt-wr' / 'dt-wr:<qid>'): tabs waiting for different events never see each other's admissions.
-import { WrApiError } from './queue-client.js';
+import { RETRY_AFTER_MAX_S, WrApiError } from './queue-client.js';
 import type { ChannelLike } from './tabs.js';
 import type { RedeemResp } from './types.js';
 
@@ -112,7 +112,7 @@ export class AdmissionCoordinator {
         if (e instanceof WrApiError && e.status === 429) {
           this.d.onFull?.(checkoutFull(e));
           const ms = typeof e.details.retryAfterMs === 'number' ? e.details.retryAfterMs : e.retryAfterS ? e.retryAfterS * 1000 : 1_000;
-          await sleep(Math.max(MIN_RETRY_AFTER_MS, ms));
+          await sleep(Math.min(RETRY_AFTER_MAX_S * 1000, Math.max(MIN_RETRY_AFTER_MS, ms)));
           continue;
         }
         if (e instanceof WrApiError && (e.code === 'WR_NOT_YET' || e.code === 'WR_TICKET_INVALID')) {

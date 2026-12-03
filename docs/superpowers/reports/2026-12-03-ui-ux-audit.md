@@ -1,6 +1,6 @@
 # Audit UI/UX các web app dticket — 2026-12-03
 
-Nhánh `feat/ui-ux` (tách từ `feat/scalable-deploy` @ d6e9a53), commit GO-API-125. Chỉ sửa frontend (apps/web,
+Nhánh `feat/ui-ux` (rebase lên `feat/scalable-deploy` @ feaf8f6), commit GO-API-125. Chỉ sửa frontend (apps/web,
 apps/waiting-page, apps/admin, apps/checkin); không đụng Go, nginx, compose.
 
 ## Cách xem
@@ -24,7 +24,7 @@ Mức độ: **P0** chặn người mua · **P1** gây khó hiểu · **P2** tra
 | # | Mức | Phát hiện | Người mua thấy gì | Sửa | Trạng thái | Ảnh |
 |---|---|---|---|---|---|---|
 | W1 | **P0** | Thanh điều hướng khi đã đăng nhập tràn ngang trên điện thoại (trang rộng 496 px ở màn 390 px) | Nút "Đăng xuất", "Tài khoản" bị đẩy ra ngoài màn hình; cả trang bị co nhỏ/kéo ngang; chữ nav vỡ thành 3 dòng ("VÉ / CỦA / TÔI") | Nav xuống dòng trên màn ≤ 40rem, mỗi link cao ≥ 44 px, ẩn chip tên (đã có link "Tài khoản") | ✅ Đã sửa | before/web-events-in-m, before/web-checkout-m → after/web-events-in-m, after/web-checkout-m |
-| W2 | **P1** | 409 "một lượt vào → một đơn" chưa có thông điệp | "Đã có lỗi xảy ra. Mã tham chiếu: ADMISSION_ALREADY_USED." và không có nút quay lại hàng chờ | Thông điệp "Lượt vào này đã được dùng để mua một đơn khác. Hãy vào lại hàng chờ nếu bạn muốn mua thêm." + nút "Vào hàng chờ" (mã coi như đã dùng lượt). Nhận cả `ADMISSION_USED`/`ADMISSION_CONSUMED` cho tới khi backend chốt tên | ✅ Đã chuẩn bị | before/web-checkout-409-m → after/web-checkout-409-m |
+| W2 | **P1** | 409 `ADMISSION_USED` ("một lượt vào → một đơn", backend orders/create.go, payments/apply.go) | Bản build cũ: "Đã có lỗi xảy ra. Mã tham chiếu: …" và không có nút quay lại hàng chờ | Checkout dùng câu của nhánh chính (checkout-codes.ts): "Lượt vào này đã có một đơn hàng. Xem đơn trong mục Vé của tôi; muốn mua thêm, hãy vào lại hàng chờ." + nút "Vào hàng chờ". Bảng lỗi chung (i18n.ts) dùng đúng câu đó cho các trang khác. Test trang checkout kiểm tra câu + nút | ✅ | before/web-checkout-409-m → after/web-checkout-409-m |
 | W3 | **P1** | 429 từ edge/nginx (không có JSON) hiện mã thô | "Đã có lỗi xảy ra. Mã tham chiếu: HTTP_429." | `HTTP_429` → như RATE_LIMITED, đếm ngược theo Retry-After; `HTTP_503` → quá tải; 5xx lạ → "Hệ thống đang gặp sự cố tạm thời… (mã tham chiếu X)" | ✅ | before/web-checkout-edge429-m → after/web-checkout-edge429-m |
 | W4 | **P1** | 503 SERVICE_UNAVAILABLE bỏ qua Retry-After | "Hệ thống đang bận. Vui lòng thử lại sau ít phút." dù server nói 20 giây; nút "Đặt vé" đã bị khoá 20 s nhưng chữ không nói | "Hệ thống đang quá tải. Thử lại sau 20 giây." đếm ngược từng giây (không đọc lại mỗi giây cho screen reader), hết giờ → "Bạn có thể thử lại." và nút mở lại | ✅ | before/web-checkout-503-m → after/web-checkout-503-m, after/web-checkout-429-m |
 | W5 | P1 | Lỗi tải danh sách sự kiện / danh sách rỗng chỉ là một dòng chữ | Một dòng đỏ trơ trọi | Linh vật + câu chữ thân thiện, 503 có số giây | ✅ | before/web-events-503-m, before/web-events-empty-m → after/… |
@@ -57,7 +57,7 @@ trong trang (không dùng `confirm`), Esc đóng, focus trả về nút; không 
 
 | # | Mức | Phát hiện | Nhân viên thấy gì | Sửa | Trạng thái | Ảnh |
 |---|---|---|---|---|---|---|
-| A1 | P1 | Không chống bấm đúp ở các thao tác ghi (tạo sự kiện, lưu, ngừng bán…) | Bấm hai lần → hai request | `attempt()` khoá nút đã bấm (`disabled` + `aria-busy`) tới khi API trả lời | ✅ | — |
+| A1 | P1 | Không chống bấm đúp ở các thao tác ghi (tạo sự kiện, lưu, ngừng bán…) | Bấm hai lần → hai request | `attempt()` khoá nút đã bấm (`disabled` + `aria-busy`) tới khi API trả lời. Nút được lấy từ chính sự kiện click / submit (`busy.ts`), không từ `document.activeElement` (Safari không focus nút khi bấm) | ✅ | — |
 | A2 | P1 | 429 / 503 hiện "Máy chủ đang gặp sự cố (lỗi 503)" hoặc "Lỗi 429: RATE_LIMITED" | Không biết chờ bao lâu | "Hệ thống đang quá tải, thử lại sau N giây." / "Thao tác quá nhanh, …" theo Retry-After | ✅ | — |
 | A3 | P2 | Trên màn hẹp, sidebar và danh sách sự kiện tràn ngang (620 px ở 390 px) | Phải kéo ngang | Lưới `minmax(0,1fr)`, nav xuống dòng, tab cuộn ngang | ✅ | before/admin-events-m → after/admin-events-m |
 | A4 | P2 | Trang đăng nhập nhân viên ghi "Đăng nhập thật (2FA) sẽ có ở spec 04" | Biệt ngữ nội bộ | Chỉ là màn dev-login; để nguyên tới khi có staff IdP | ⏳ | — |
@@ -123,28 +123,32 @@ màn ghép máy (after/checkin-enroll-m).
 
 ---
 
+## Đọc header Retry-After (cả 3 client: web, phòng chờ, admin)
+
+`parseRetryAfter()` nhận cả số giây ("12") lẫn ngày HTTP ("Thu, 03 Dec 2026 15:00:30 GMT"). Giá trị sai, âm, bằng 0
+hoặc đã qua → coi như không có. Giá trị lớn hơn 300 giây bị cắt về 300, để một header lạ không thể khoá nút hay dừng
+việc hỏi trạng thái quá 5 phút. Phòng chờ cũng cắt `retryAfterMs` / `retryAfter` trong body về 300 giây.
+
 ## Việc cần backend (không sửa trong nhánh này)
 
-1. **Tên mã 409 "một lượt vào → một đơn"**: frontend đang nhận `ADMISSION_ALREADY_USED` (và `ADMISSION_USED`,
-   `ADMISSION_CONSUMED`). Khi chốt tên khác, thêm vào `QUEUE_CODES` (apps/web/src/checkout-codes.ts) và bảng `errors`
-   trong apps/web/src/i18n.ts.
-2. **Retry-After cho mọi 429/503**, kể cả trang lỗi của nginx (`limit_req` hiện trả HTML không có Retry-After → frontend
+1. **Retry-After cho mọi 429/503**, kể cả trang lỗi của nginx (`limit_req` hiện trả HTML không có Retry-After → frontend
    rơi về "thử lại sau 1 phút"/"ít phút"). Nên trả JSON `{error:{code:'RATE_LIMITED'}}` + `Retry-After`.
-3. **Dữ liệu cho "hot"**: thêm vào `GET /v1/events` mỗi sự kiện `availability` (`AVAILABLE|LOW|SOLD_OUT`, hoặc tỉ lệ vé
+2. **Dữ liệu cho "hot"**: thêm vào `GET /v1/events` mỗi sự kiện `availability` (`AVAILABLE|LOW|SOLD_OUT`, hoặc tỉ lệ vé
    còn) và một chỉ số bán gần đây (số vé bán trong 1–6 giờ qua) hoặc lượt xem; khi đó thay điểm trong
    `event-picks.ts`. Hiện "Sắp hết vé" chỉ có khi hàng chờ chung đang bật.
-4. **Trạng thái hàng chờ theo sự kiện trong list** (`waitingRoom: 'ACTIVE'|'SCHEDULED'|…`) để gắn badge "Đang xếp hàng"
+3. **Trạng thái hàng chờ theo sự kiện trong list** (`waitingRoom: 'ACTIVE'|'SCHEDULED'|…`) để gắn badge "Đang xếp hàng"
    mà không phải gọi `/wr/v1/status?event=` cho từng thẻ.
-5. Turnstile thật ở join/redeem (phòng chờ vẫn gửi token mock `pass`, TODO spec 06 §8.1) — cần site key + widget.
+4. Turnstile thật ở join/redeem (phòng chờ vẫn gửi token mock `pass`, TODO spec 06 §8.1) — cần site key + widget.
 
 ## Kiểm thử
 
 - `pnpm -F <app> typecheck`: web, waiting-page, admin, checkin — đạt.
-- Vitest: web 31 file / 268 test, waiting-page 11 / 118, admin 15 / 87, checkin 8 / 66 — đạt. (Khi chạy cả 4 app song
-  song, `account-page.test.ts` có lần hết thời gian chờ; chạy lại riêng và toàn bộ web đều đạt — test chậm, không liên
-  quan thay đổi.)
-- Test mới: `apps/web/test/event-picks.test.ts`; thêm ca trong `i18n.test.ts` (503 + Retry-After, HTTP_429/503, 409),
-  `retry-countdown.test.ts` (đếm ngược 503/edge 429), `checkout-model.test.ts` (409 dùng lượt);
+- Vitest: web 32 file / 275 test, waiting-page 12 / 125, admin 17 / 96, checkin 8 / 66 — đạt. (Khi chạy cả 4 app song
+  song, `account-page.test.ts` có lần hết thời gian chờ; chạy lần lượt thì đạt — test chậm, không liên quan thay đổi.)
+- Test mới: `apps/web/test/event-picks.test.ts`; `retry-after.test.ts` ở web, phòng chờ, admin (số giây, ngày HTTP,
+  giá trị sai, âm, quá lớn); `apps/admin/test/busy.test.ts` (nút bấm được khoá dù focus ở chỗ khác, submit bằng Enter,
+  nút mở lại khi lỗi); ca mới trong `i18n.test.ts` (503 + Retry-After, HTTP_429/503, 409 ADMISSION_USED),
+  `retry-countdown.test.ts` (đếm ngược 503/edge 429), `checkout-page.test.ts` (409 ADMISSION_USED → câu + nút "Vào hàng chờ");
   `apps/waiting-page/test/errors.test.ts` (mã, thời gian chờ, câu chữ, Retry-After từ client, tư thế linh vật);
   `apps/admin/test/format.test.ts` (429/503).
 - `vite build` cả 4 app — đạt (service worker check-in liệt kê các icon mới).

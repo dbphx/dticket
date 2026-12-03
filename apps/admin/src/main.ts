@@ -9,6 +9,7 @@
 //   #/venues           venues; #/venues/{id}: upload / download the seat map (JSON), preview
 //   #/risk             checkout anti-bot flags (07 §8.1): score per customer, dismiss / block the customer
 //   #/emails           ticket e-mails (status / orderId / eventId filters); #/emails/{id}: preview, text, resend
+import { currentTrigger, trackTriggers, withBusy } from './busy.js';
 import './style.css';
 import { AdminApi, ApiError } from './api.js';
 import { CreateId } from './create-id.js';
@@ -107,14 +108,14 @@ function shell(...content: (Node | null)[]): void {
   );
 }
 
+trackTriggers(document);
+
 /** Runs a write, shows its error, returns null on failure. */
 async function attempt<T>(fn: () => Promise<T>, ok?: string): Promise<T | null> {
-  // the button that started the write stays off until it answers: no double create / double stop
-  const active = document.activeElement;
-  const btn = active instanceof HTMLButtonElement && !active.disabled ? active : null;
-  if (btn) { btn.disabled = true; btn.setAttribute('aria-busy', 'true'); }
+  // the button that started the write stays off until it answers: no double create / double stop (busy.ts)
+  const btn = currentTrigger();
   try {
-    const v = await fn();
+    const v = await withBusy(btn, fn);
     if (ok) flash('ok', ok);
     return v;
   } catch (e) {
@@ -124,8 +125,6 @@ async function attempt<T>(fn: () => Promise<T>, ok?: string): Promise<T | null> 
     }
     flash('err', errorMessage(e));
     return null;
-  } finally {
-    if (btn) { btn.disabled = false; btn.removeAttribute('aria-busy'); }
   }
 }
 

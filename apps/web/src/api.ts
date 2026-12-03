@@ -7,6 +7,25 @@ import { sdel, sget, sset } from './storage.js';
 /** Same key as apps/waiting-page/src/session.ts ACCESS_KEY: the waiting page reads the token from here. */
 export const ACCESS_KEY = 'dt_access';
 
+/** The longest wait a Retry-After header can impose (s): a huge value must never lock a button or stall a poll. */
+export const RETRY_AFTER_MAX_S = 300;
+
+/**
+ * The Retry-After header as whole seconds to wait: delta-seconds ("12") or an HTTP-date ("Wed, 03 Dec 2026
+ * 15:00:00 GMT", counted from `nowMs`). Missing, unreadable, negative, zero or past → null (no wait named);
+ * anything longer than RETRY_AFTER_MAX_S is cut to it.
+ */
+export function parseRetryAfter(raw: string | null | undefined, nowMs: number = Date.now()): number | null {
+  const v = raw?.trim();
+  if (!v) return null;
+  let s: number;
+  if (/^\d+(\.\d+)?$/.test(v)) s = Number(v);
+  else if (/[a-z]/i.test(v)) s = (Date.parse(v) - nowMs) / 1000; // an HTTP-date always has a day / month name
+  else return null; // "-5", "1e9", "soon!"…
+  if (!Number.isFinite(s) || s <= 0) return null;
+  return Math.min(RETRY_AFTER_MAX_S, Math.ceil(s));
+}
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -143,7 +162,6 @@ export class Api {
     const err = (data as { error?: { code?: unknown; details?: unknown } } | null)?.error;
     const code = typeof err?.code === 'string' && err.code ? err.code : `HTTP_${res.status}`;
     const details = err?.details && typeof err.details === 'object' ? err.details as Record<string, unknown> : {};
-    const ra = Number(res.headers.get('retry-after'));
-    throw new ApiError(res.status, code, details, Number.isFinite(ra) && ra > 0 ? ra : null);
+    throw new ApiError(res.status, code, details, parseRetryAfter(res.headers.get('retry-after')));
   }
 }

@@ -35,6 +35,11 @@ describe('waiting page refusals', () => {
     expect(errorText(VI, new WrApiError(400, 'ODD'))).toBe(VI.genericError);
   });
 
+  it('a huge wait (header or body) is cut to 300 s', () => {
+    expect(waitSeconds(new WrApiError(429, 'RATE_LIMITED', { retryAfterMs: 1e12 }))).toBe(300);
+    expect(waitSeconds(new WrApiError(503, 'SERVICE_UNAVAILABLE', { retryAfter: 86400 }))).toBe(300);
+  });
+
   it('seconds left round up and stop at 0', () => {
     expect(secondsLeft(10_000, 9_001)).toBe(1);
     expect(secondsLeft(10_000, 12_000)).toBe(0);
@@ -48,6 +53,17 @@ describe('waiting page refusals', () => {
     const e = await c.join().catch((x: unknown) => x);
     expect(e).toBeInstanceOf(WrApiError);
     expect((e as WrApiError).retryAfterS).toBe(7);
+  });
+
+  it('the client cuts a huge Retry-After to 300 s and ignores garbage', async () => {
+    const bc = { postMessage() {}, addEventListener() {}, removeEventListener() {}, close() {} } as unknown as BroadcastChannel;
+    const answer = (ra: string) => (async () => new Response(JSON.stringify({ error: { code: 'RATE_LIMITED' } }), { status: 429, headers: { 'retry-after': ra } })) as typeof fetch;
+    for (const [ra, want] of [['86400', 300], ['soon', null], ['-3', null]] as const) {
+      const c = new QueueClient({ base: '', accessToken: async () => 't', storage: sessionStorage, channel: bc, fetch: answer(ra) });
+      (c as unknown as { qid: string }).qid = 'main';
+      const e = await c.join().catch((x: unknown) => x);
+      expect((e as WrApiError).retryAfterS, ra).toBe(want);
+    }
   });
 });
 
