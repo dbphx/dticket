@@ -71,4 +71,4 @@ const checks = {
 const out = { violations, violationCount: violations.length, ordersByStatus: byStatus, ordersTotalAfter: ordersTotal, ...checks };
 if (process.argv[3]) writeFileSync(process.argv[3], JSON.stringify(out, null, 1));
 console.log(JSON.stringify(out));
-process.exitCode = violations.length || !checks.soldEqualsPaidItems || !checks.issuedEqualsPaidItems || !checks.heldZero ? 1 : 0;
+process.exitCode = violations.length || !checks.soldEqualsCapacity || !checks.soldEqualsPaidItems || !checks.issuedEqualsPaidItems || !checks.heldZero ? 1 : 0;

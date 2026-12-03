@@ -40,7 +40,8 @@ export const options = {
     },
   },
   summaryTrendStats: ['avg', 'med', 'p(90)', 'p(95)', 'p(99)', 'max'],
-  thresholds: { journey_5xx: ['rate<0.01'] },
+  // journey_5xx: server errors per request < 1 %; journey_failed: a journey that hit an unexpected answer < 0.1 % of journeys
+  thresholds: { journey_5xx: ['rate<0.01'], journey_failed: ['rate<0.001'] },
 };
 
 const journeys = new Counter('journey_started');
@@ -50,6 +51,8 @@ const soldOut = new Counter('journey_sold_out');
 const gaveUp = new Counter('journey_gave_up');
 const unexpected = new Counter('journey_unexpected');
 const e5xx = new Rate('journey_5xx');
+const failedRate = new Rate('journey_failed');
+let failedNow = false;
 const orderMs = new Trend('journey_order_ms', true);
 const waitS = new Trend('journey_wait_s');
 
@@ -58,7 +61,7 @@ const JSON_H = { 'content-type': 'application/json' };
 http.setResponseCallback(http.expectedStatuses({ min: 200, max: 499 }));
 let logged = 0;
 const warn = (what, res) => { if (__VU <= 20 && logged++ < 2) console.warn(`${what}: ${res.request.method} ${res.url.replace(/[0-9a-f-]{36}/g, ':id')} -> ${res.status} ${String(res.body).slice(0, 160)} ${res.error || ''}`); };
-const bad = (tags) => { unexpected.add(1, tags); if (__VU <= 20 && logged++ < 2) console.warn(`unexpected ${JSON.stringify(tags)}`); };
+const bad = (tags) => { failedNow = true; unexpected.add(1, tags); if (__VU <= 20 && logged++ < 2) console.warn(`unexpected ${JSON.stringify(tags)}`); };
 const designed503 = (res) => res.status === 503 && /WR_PAUSED|WR_RECOVERING|INVENTORY_BUSY/.test(String(res.body));
 const note = (res) => { const bad = (res.status === 0 || res.status >= 500) && !designed503(res); if (bad) warn('5xx', res); e5xx.add(bad); };
 const parse = (res) => { try { return res.body ? JSON.parse(res.body) : null; } catch (_) { return null; } };
@@ -155,16 +158,24 @@ function pay(auth, orderId) {
 }
 
 export default function () {
+  failedNow = false;
+  journey();
+  failedRate.add(failedNow);
+}
+
+function journey() {
   journeys.add(1);
   // 1 look at the event page
-  note(http.get(`${BASE}/v1/events/${SLUG}`, { tags: { name: 'event_page' }, timeout: '30s' }));
+  const page = http.get(`${BASE}/v1/events/${SLUG}`, { tags: { name: 'event_page' }, timeout: '30s' });
+  note(page);
+  if (page.status !== 200) bad({ where: 'event_page', status: String(page.status) });
   think(1, 4);
   // 2 log in (dev token)
   const auth = login();
   if (!auth) { bad({ where: 'login' }); think(5, 10); return; }
   // 3-4 queue
   const admission = waitForAdmission(auth);
-  if (!admission) { gaveUp.add(1); think(5, 10); return; }
+  if (!admission) { gaveUp.add(1); bad({ where: 'admission' }); think(5, 10); return; }
   think(1, 3);
   // 5 order (INSUFFICIENT_QUANTITY: take one, then give up)
   let qty = QTY;
@@ -188,14 +199,25 @@ export default function () {
   for (let i = 0; i < 20 && status !== 'PAID'; i++) {
     const o = http.get(`${BASE}/v1/me/orders/${orderId}`, { headers: auth, tags: { name: 'order_status' }, timeout: '30s' });
     note(o);
-    status = o.status === 200 ? (parse(o) || {}).status : null;
+    if (o.status !== 200) { bad({ where: 'order_status', status: String(o.status) }); return; }
+    status = (parse(o) || {}).status;
     if (status !== 'PAID') sleep(1);
   }
   if (status !== 'PAID') { bad({ where: 'paid_status' }); return; }
   paid.add(1);
   ticketsPaid.add(qty);
   think(2, 4);
-  note(http.get(`${BASE}/v1/me/tickets`, { headers: auth, tags: { name: 'tickets' }, timeout: '30s' }));
+  // the tickets are issued from order.paid (Kafka): allow a few seconds, then the list must hold this show's tickets
+  let got = 0;
+  for (let i = 0; i < 15 && got === 0; i++) {
+    const t = http.get(`${BASE}/v1/me/tickets`, { headers: auth, tags: { name: 'tickets' }, timeout: '30s' });
+    note(t);
+    if (t.status !== 200) { bad({ where: 'tickets', status: String(t.status) }); return; }
+    const b = parse(t);
+    got = ((b && b.shows) || []).reduce((n, sh) => n + ((sh.tickets && sh.tickets.length) || 0), 0);
+    if (got === 0) sleep(1);
+  }
+  if (got === 0) { bad({ where: 'tickets_empty' }); return; }
   think(5, 10);
 }
 
@@ -211,7 +233,7 @@ export function handleSummary(data) {
     p99ms: Number(m('http_req_duration', 'p(99)').toFixed(1)),
     orderP95ms: Number(m('journey_order_ms', 'p(95)').toFixed(1)),
     journeys: m('journey_started', 'count'), paidOrders: m('journey_paid', 'count'), ticketsPaid: m('journey_tickets_paid', 'count'),
-    soldOut: m('journey_sold_out', 'count'), gaveUp: m('journey_gave_up', 'count'), unexpected: m('journey_unexpected', 'count'),
+    soldOut: m('journey_sold_out', 'count'), gaveUp: m('journey_gave_up', 'count'), unexpected: m('journey_unexpected', 'count'), failedJourneyRate: Number(m('journey_failed', 'rate').toFixed(5)),
     peakVUs: m('vus_max', 'max'),
   };
   return { [`${out}/k6-summary.json`]: JSON.stringify({ brief, data }, null, 1), [`${out}/k6-brief.json`]: JSON.stringify(brief, null, 1), stdout: `\nK6_BRIEF ${JSON.stringify(brief)}\n` };

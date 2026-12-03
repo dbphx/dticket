@@ -4,6 +4,7 @@
 # SCALEDOWN_WAIT_S, default 600) for every HPA to be back at 1 pod; then checks the data (verify.mjs) and prints a summary.
 # Starts the stack with `pnpm dev:k8s:up` and stops it with `pnpm dev:k8s:down` at the end (KEEP_UP=1 leaves it up).
 # Never touches compose: no container stopped, nothing flushed. Results: tools/dev/autoscale/results/<timestamp>/.
+# Exit code 0 only when every criterion holds (gate.mjs: pods, data, k6); otherwise 1.
 # Knobs (env): VU1 VU2 VU3 (100/1000/3000), STAGE_S (180), DOWN_S (120), CAPACITY (12000), QTY (2), SCALEDOWN_WAIT_S.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
@@ -73,6 +74,7 @@ docker run --rm --ulimit nofile=1048576:1048576 -v "$(pwd)/tools/loadtest/journe
   grafana/k6:0.54.0 run --quiet /scripts/journey.js 2>&1 | tee "$OUT/k6.log"
 K6_RC=${PIPESTATUS[0]}
 set -e
+echo "$K6_RC" > "$OUT/k6.rc"
 K6_END=$(date +%s)
 log "k6 finished rc=$K6_RC after $((K6_END - K6_START))s"
 node "$HERE/prep.mjs" end "$SESSION" >/dev/null 2>&1 || true; SESSION=""
@@ -105,5 +107,11 @@ grep -h K6_BRIEF "$OUT/k6.log" || true
 node -e "const v=JSON.parse(require('fs').readFileSync('$OUT/verify.json','utf8'));console.log('tickets sold',v.ticketsSold+'/'+v.capacity,'| paid items',v.paidItems,'| issued',v.ticketsIssued,'| held',v.held,'| pending orders',v.pendingOrders);console.log('orders by status',JSON.stringify(v.ordersByStatus));console.log('invariant violations',v.violationCount);v.violations.slice(0,10).forEach(x=>console.log('  '+x))"
 echo "commerce.orders before $ORDERS_BEFORE after $ORDERS_AFTER"
 echo "results: $OUT"
-[ "$MAXCUR" = 1 ] || { echo "FAIL: HPAs not back at 1 pod within ${WAIT}s" >&2; exit 1; }
-exit "$VERIFY_RC"
+echo
+log "pass gate"
+set +e
+node "$HERE/gate.mjs" "$OUT" "$WAIT"
+GATE_RC=$?
+set -e
+[ "$VERIFY_RC" = 0 ] || GATE_RC=1
+exit "$GATE_RC"
