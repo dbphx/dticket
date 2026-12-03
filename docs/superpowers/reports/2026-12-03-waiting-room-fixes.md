@@ -156,3 +156,61 @@ Lưu ý: `endLiveSessions()` của e2e trang chờ force-end mọi phiên chưa 
 - **Giới hạn theo IP:** 5 r/s, burst 20 cho join là rộng, nhưng một văn phòng hoặc nhà mạng CGNAT có rất nhiều người cùng lúc vẫn có thể chạm. Chỉnh qua `WR_EDGE_*`.
 - **Kịch bản checkout đầy:** E1 (checkout luôn 300/300, brake 0.2 vì PG laptop chậm) cho p95 vào 84 s, tệ hơn trước. Lúc đó giới hạn là chỗ trống checkout, không phải stepper, nên con số không so được trực tiếp.
 - **Chưa đổi gì trên stack k8s dev-hpa:** chỉ manifest được sửa (thêm `emptyDir` cho nginx).
+
+---
+
+## Vòng review 1 (2026-12-04)
+
+Review độc lập kết luận "Needs fixes". Mỗi mục dưới đây: test viết trước và chạy đỏ, rồi mới sửa. Commit trailer `Claude Fable 5.2` theo yêu cầu của controller.
+
+### Các mục đã sửa
+
+| Mục | Vấn đề | Sửa | Test | Commit |
+|---|---|---|---|---|
+| 1 (Critical) | Không đặt `WR_FLAG_CHALLENGE_SCORE` thì thách thức vẫn bật (50), trong khi trang chờ chỉ gửi token mock → ở production khách bị gắn cờ bị từ chối mãi | Mặc định **tắt**. Dev (`APP_ENV` development/test + `TURNSTILE_MODE=mock`, token của trang qua được) mặc định 50. Bật với Turnstile thật mà thiếu `WR_FLAG_CHALLENGE_PAGE_READY=true` thì **queue không khởi động** (chọn từ chối khởi động thay vì tự tắt kèm WARN: cấu hình sai thì lộ ngay lúc deploy). Thêm một mục vào danh sách go-live trong `operations.md` | `TestFlagChallengeDefaults`, `TestFlagChallengeOffByDefault` | 33a148e |
+| 2 | Migration 00006 dựng unique index trong transaction | 00006 chỉ thêm cột và đánh dấu trùng (một transaction). 00007 (`NO TRANSACTION`): đánh dấu lại, xoá index INVALID còn sót, `CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS` (cùng tên, nên trên DB dev là no-op) | `TestOrdersOneLivePerAdmissionIndex`: DB mới, trạng thái DB dev, index INVALID. `migrate` trên DB dev thật: commerce lên version 7, index valid | c95def2 |
+| 3 | `late()` kiểm tra "admission đã dùng" không khoá; đơn mới commit chen giữa → 23505 → giao dịch thanh toán lỗi mãi | Phần hồi sinh đơn chạy dưới `SAVEPOINT late_revive`; gặp 23505 của index này thì quay về savepoint và đi đường hoàn tiền (`reason: ADMISSION_USED`) | `TestApplyLateRacesANewOrderOfTheAdmission`: còn đúng một đơn sống, tiền muộn được hoàn, không lỗi | 19b4afa |
+| 4 | Ngân sách PG của tick bị tính là sự cố PG → PG chậm mà vẫn chạy bị hard pause | Lệnh nhận dưới 1 s ngân sách mà hết giờ thì báo "budget spent", **không** tính vào sự cố. Lệnh có ≥ 1 s mà vẫn lỗi thì vẫn tính. Bỏ trần 1 s mỗi lệnh. Dòng serving log bị bỏ qua được xếp hàng, ghi bù theo thứ tự ở tick sau. Tick chậm gia hạn lease trước khi trả về | `TestSlowPGIsNotAnOutage`: PG trễ 1,5 s mỗi lệnh suốt 40 s → không hard pause, serving log không hở dòng nào | f2a9437 |
+| 5 | Mọi request client huỷ đều bị bỏ qua, kể cả khi checkout đang treo | Huỷ sau ≥ 2 s (`HangAfter`) thì tính là lỗi; huỷ nhanh vẫn bỏ qua | `TestMiddlewareCountsLongHangsEvenWhenCanceled` | 44d6d0e |
+| 6 | Giới hạn redeem 60/phút thấp hơn nhịp thử lại của chính trang chờ | `CHECKOUT_FULL` cũng đưa người mua vào "cửa" (stepper thấy người đang chờ); gợi ý chờ = số người ở cửa / tốc độ, trong khoảng 2–10 s. Giới hạn redeem theo tài khoản: **300/phút**, cao hơn nhịp nhanh nhất trang chờ đạt được (~172/phút). Server gửi `Retry-After` + JSON `RATE_LIMITED`, trang chờ chờ theo `retryAfterMs` | `redeem_int_test` (CHECKOUT_FULL ở cửa, key cửa có hạn), `api_int_test` (600 người → ~6 s; 5 000 → trần 10 s), `TestAccountLimitsDefaults` | 1b3b5cb |
+| 7 | Một IP nhà mạng (CGNAT) là một xô giới hạn chung | Mỗi route hai giới hạn. **Theo thiết bị** (IP + `X-Device-Hash`; không có header thì theo IP): join 5 r/s burst 20, redeem 10 r/s burst 40. **Theo IP**, header không lách được: join 50 r/s burst 500, redeem 100 r/s burst 1000. Lý do cho con số theo IP: đợt mở bán ~1e5 người, ~1 000 người chung một IP nhà mạng, mỗi người join một lần cộng vài lần thử lại trong một phút. Tất cả chỉnh qua `WR_EDGE_*`. Trang chờ giờ gửi `X-Device-Hash` (cùng mã thiết bị với checkout) | `routes.test.mjs`, `queue-client.test.ts`, `nginx -t`. Trên stack thật: 40 join không header → 16 × 429; 40 join, mỗi cái một mã thiết bị → 0 × 429 | 56154dc |
+
+### Mục nhỏ
+
+- gofmt `orders/create.go`.
+- `ADMISSION_USED` kèm `details.orderId`; checkout mở đơn đó như với `ACTIVE_ORDER_EXISTS` (adae4bb).
+- Key `door` có hạn: `PEXPIRE` mỗi lần từ chối, gồm trong 1b3b5cb.
+- Cache âm 1 s cho đường tra PG khi cfg Redis còn sống mà PG không còn liệt kê hàng (17c4def): trước 16 lần tra PG mỗi giây, sau ≤ 1.
+- Health dev chỉ phanh một hàng (`POST /internal/dev/health?q=…`, mặc định hàng mặc định), mỗi role đọc hash của hàng mình; CH-09b gửi `q` của hàng nó dùng (7f9c8ea).
+
+### Kiểm chứng
+
+- `go test ./...` xanh.
+- Test tích hợp chạy tuần tự (`-p 1`), không chạy song song với gì khác: wr/… (10 gói), orders, orders/saleproj, payments, guard, contracts/wrredis, migrations — **tất cả ok**.
+- vitest: waiting-page 112/112; web 258/258 (một lần chạy cả bộ đỏ một test rồi không lặp lại ở hai lần sau).
+- `pnpm test:gateway` 46/46; `pnpm k8s:validate` 44/44.
+- Dựng lại bằng `pnpm full:up` thường lúc 00:44; stack giữ `.env` (VNPay bật, không chuyển sang chỉ-MOCK). Thách thức cờ bật trên compose nhờ mặc định dev (`APP_ENV=development`, `TURNSTILE_MODE=mock`).
+
+Kịch bản wr-stress chạy qua facade `:4020` (cùng nginx, không có giới hạn biên theo IP) vì bộ tạo tải chỉ có một IP. Giới hạn theo tài khoản giữ mặc định.
+
+| Kịch bản | Trước khi sửa | Vòng 0 | Vòng review 1 |
+|---|---|---|---|
+| Bão redeem (van 1 là giới hạn, 1 000 người, 120 s) | 20 : 1, p95 60 s | 1,4 : 1, p50 3,0 s, p95 28,7 s | **1,05 : 1** (4 179 / 3 992), p50 **2,2 s**, p95 **16,1 s**; 0 × RATE_LIMITED với người thật |
+| 300 bot + 200 người thật (maxActive 100) | người thật 86 đơn, bot giữ 94/100 chỗ | 2 980 đơn, bot 0 admission | **4 480 đơn** (mốc không bot: 4 267), bot **0 admission** (54 095 × 403 BOT_CHECK_FAILED), `/me` của bot 36 244 × 429; vào → admission p50 3,6 s, p95 5,2 s; SUPERHUMAN_REDEEM 0 |
+
+Bất biến I1–I6, W1–W5: **OK**. Một trùng lặp cũ (jti `01a23b85-…`) được in riêng, không tính lỗi.
+
+`commerce.orders`: 65 342 → 73 776 (+8 434 = 3 954 + 4 480 đơn của hai sự kiện test mới).
+
+Sự kiện test mới, phiên đều đã end:
+
+| eventId | sessionId | dùng cho |
+|---|---|---|
+| 01a23d02-cddc-785b-bbc4-4548b20fab7b | 0bfd0b20-32fd-4403-af79-391a7c7ced66 | bão redeem |
+| 01a23d05-59b4-75b8-b004-a4e13abaaa94 | 0242b16c-7f7f-4bcb-81f2-2088f0d36dd8 | bot + người thật |
+
+### Không làm / cần controller xử lý
+
+- `e2e:chaos`: không chạy, theo yêu cầu (controller sẽ xếp lịch). CH-09b đã được cập nhật cho health theo hàng.
+- `docker-compose.yml`: không cần thêm dòng nào cho thách thức cờ (mặc định dev đã bật). Muốn ghi rõ thì thêm vào `x-queue-env` / `&queue-env`: `WR_FLAG_CHALLENGE_SCORE: ${WR_FLAG_CHALLENGE_SCORE:-50}`. Dòng `WR_RL_REDEEM` (do tôi thêm từ trước) đã đổi mặc định thành `300/1m`; chỉ dòng đó được stage.
+- **Sự cố khi làm:** một script của tôi mở `apps/web/Dockerfile` để ghi trước khi kiểm tra nội dung, nên file bị ghi rỗng. Tôi đã dựng lại ngay từ HEAD cộng thay đổi chưa commit của controller (`ARG VITE_PAYMENT_METHODS` / `RUN VITE_PAYMENT_METHODS=… pnpm pages:build`, đúng như `git diff` trước đó). Controller nên kiểm lại file nếu đã sửa thêm gì sau lần đó.
