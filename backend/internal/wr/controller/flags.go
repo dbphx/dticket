@@ -34,7 +34,10 @@ const (
 	NewAccountWindowMs = 2 * 60_000 // first 2 minutes of PREQUEUE
 	subnetMaxOthers    = 20         // more than 20 other new accounts in the /24
 	SuperhumanMs       = 300
-	superhumanMinAccts = 2 // "repeated across several accounts of the IP or device"
+	// superhumanMinAccts: "repeated across several accounts" of one device (GO-API-124 F7: was 2 accounts of
+	// one IP or device; the waiting page redeems on its own as soon as it sees the call, so a same-tick redeem
+	// is normal, and behind CGNAT many real buyers share an IP: 251 real buyers were flagged in the stress run)
+	superhumanMinAccts = 3
 	flagKindJoin       = "join"
 )
 

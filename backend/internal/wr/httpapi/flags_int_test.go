@@ -120,29 +120,46 @@ func TestFlags(t *testing.T) {
 		require.Equal(t, []string{last}, burst)
 	})
 
-	t.Run("SUPERHUMAN_REDEEM: two accounts on one device redeem within 300 ms of the call", func(t *testing.T) {
-		sid := e.seed(t, "")
-		a := e.makeApp(t, nil)
+	fastRedeems := func(t *testing.T, a *app, n int, hdr ...string) []string {
+		t.Helper()
 		var cids []string
-		for range 2 {
+		for range n {
 			cid, auth := e.token(t)
 			cids = append(cids, cid)
-			j := a.join(auth, nil, "x-device-hash", "dev-fast").json(t)
+			j := a.join(auth, nil, hdr...).json(t)
 			seq := int64(j["seq"].(float64))
 			e.setServing(t, seq)
 			e.addPassed(t, 5_000, seq)
 			e.setActiveClock(t, 5_100)
-			r := a.do("POST", "/wr/v1/redeem", map[string]any{"ticket": j["ticket"]}, authH(auth, "x-device-hash", "dev-fast"))
+			r := a.do("POST", "/wr/v1/redeem", map[string]any{"ticket": j["ticket"], "turnstileToken": "pass"}, authH(auth, hdr...))
 			require.Equal(t, 200, r.code, string(r.body))
 			a.srv.Flags().Settle()
 		}
 		a.srv.Flags().Flush(bg)
+		return cids
+	}
+	superhuman := func(t *testing.T, sid string) []string {
 		var hits []string
 		for _, r := range e.flagRows(t, sid) {
 			if r.rule == "SUPERHUMAN_REDEEM" {
 				hits = append(hits, r.customerID)
 			}
 		}
-		require.Equal(t, []string{cids[1]}, hits)
+		return hits
+	}
+
+	t.Run("SUPERHUMAN_REDEEM: three accounts on one device redeem within 300 ms of the call (F7)", func(t *testing.T) {
+		sid := e.seed(t, "")
+		a := e.makeApp(t, nil)
+		cids := fastRedeems(t, a, 3, "x-device-hash", "dev-fast")
+		require.Equal(t, []string{cids[2]}, superhuman(t, sid))
+	})
+
+	// GO-API-124 F7 (stress R7): accounts sharing only an IP (CGNAT, an office) are not a fast-redeem ring
+	t.Run("SUPERHUMAN_REDEEM: fast redeems of accounts sharing only an IP are not flagged (F7)", func(t *testing.T) {
+		sid := e.seed(t, "")
+		a := e.makeApp(t, nil)
+		fastRedeems(t, a, 4)
+		require.Empty(t, superhuman(t, sid))
 	})
 }

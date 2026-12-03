@@ -87,8 +87,10 @@ func TestEvaluateFlags(t *testing.T) {
 		r := ev(func(e *JoinEvent) { e.Kind = "redeem"; e.RedeemLatencyMs = ip64(120) })
 		fast := func(v int64) RecentIndex { return recent(func(x *RecentIndex) { x.FastRedeemAccounts = v }) }
 		require.Empty(t, EvaluateFlags(r, fast(1)))
-		require.Equal(t, []FlagHit{{Rule: FlagSuperhumanRedeem, Score: 40, Details: map[string]any{"latencyMs": int64(120), "accounts": int64(2)}}},
-			EvaluateFlags(r, fast(2)))
+		// GO-API-124 F7: 3 accounts of one device (was 2 of one IP or device: 251 real buyers behind one IP flagged)
+		require.Empty(t, EvaluateFlags(r, fast(2)))
+		require.Equal(t, []FlagHit{{Rule: FlagSuperhumanRedeem, Score: 40, Details: map[string]any{"latencyMs": int64(120), "accounts": int64(3)}}},
+			EvaluateFlags(r, fast(3)))
 		slow := r
 		slow.RedeemLatencyMs = ip64(300)
 		require.Empty(t, EvaluateFlags(slow, fast(5)))

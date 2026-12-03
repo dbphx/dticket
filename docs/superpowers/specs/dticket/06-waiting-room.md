@@ -599,10 +599,12 @@ Câu "fail closed" (D5) nghĩa là: khi có sự cố, **không ai mới vào đ
 | `IP_FANOUT` | Một IP có trên 8 tài khoản vào hàng trong 10 phút | 30 |
 | `DEVICE_FANOUT` | Một `device_hash` có trên 3 tài khoản | 50 |
 | `NEW_ACCOUNT_BURST` | Tài khoản tạo dưới 24 giờ, vào hàng trong 2 phút đầu PREQUEUE, cùng dải /24 với trên 20 tài khoản mới khác | 40 |
-| `SUPERHUMAN_REDEEM` | Đổi vé dưới 300 ms sau khi được gọi, lặp lại trên nhiều tài khoản cùng IP hoặc thiết bị | 40 |
+| `SUPERHUMAN_REDEEM` | Đổi vé dưới 300 ms sau khi được gọi, lặp lại trên ≥ 3 tài khoản cùng thiết bị (GO-API-124: không tính theo IP) | 40 |
 | `TURNSTILE_LOWSCORE` | Turnstile báo tương tác bất thường | 20 |
 
 Tổng điểm từ 60 trở lên được đưa lên đầu danh sách. Thu hồi do người quyết định.
+
+**Thách thức khi đổi vé (GO-API-124 F7):** khách có tổng điểm cờ trong phiên ≥ `WR_FLAG_CHALLENGE_SCORE` (mặc định 50: `DEVICE_FANOUT` một mình, hoặc `IP_FANOUT` kèm một tín hiệu khác; `IP_FANOUT` một mình thì không, vì CGNAT) không bị chặn nhưng phải qua Turnstile ở `POST /wr/v1/redeem`; không qua → `403 BOT_CHECK_FAILED {reason: FLAGGED}`, không có admission, không tốn gì. Điểm lưu ở Redis `wr:{qid}:fl:{sessionId}:score` (mỗi luật cộng một lần). Đặt đơn: giữ chế độ `CHECKOUT_TURNSTILE` hiện có.
 
 ### 8.3 Nhóm vào trước
 

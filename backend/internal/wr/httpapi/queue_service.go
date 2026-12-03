@@ -79,10 +79,24 @@ func stateError(state core.WrState) *ApiError {
 
 // QueueService is queue.service.ts, bound to one queue: d.Store, d.Restorer and d.Qid are that queue's.
 type QueueService struct {
-	d       Deps
-	log     *slog.Logger
-	k       core.Keys
-	flags   *FlagRecorder
+	d     Deps
+	log   *slog.Logger
+	k     core.Keys
+	flags *FlagRecorder
+}
+
+// DefaultFlagChallengeScore: the session flag score at which redeem asks for Turnstile (GO-API-124 F7):
+// DEVICE_FANOUT (50) alone, or IP_FANOUT (30) with another signal; IP_FANOUT alone (CGNAT) is not enough.
+const DefaultFlagChallengeScore = 50
+
+func (s *QueueService) challengeScore() int {
+	switch {
+	case s.d.FlagChallengeScore < 0:
+		return 0
+	case s.d.FlagChallengeScore == 0:
+		return DefaultFlagChallengeScore
+	}
+	return s.d.FlagChallengeScore
 }
 
 func newQueueService(d Deps, flags *FlagRecorder, log *slog.Logger) *QueueService {
@@ -333,6 +347,13 @@ func (s *QueueService) Redeem(ctx context.Context, cfg *store.WrCfg, who Caller,
 	}
 	if cfg.TurnstileMode == "strict" && !s.d.Adapters.Turnstile.Verify(ctx, asString(body["turnstileToken"]), "wr-redeem", strOr(who.IP, "")) {
 		return RedeemResult{}, wrError(core.ErrBotCheckFailed, nil)
+	}
+	// GO-API-124 F7: a customer whose flag score in this session reached the challenge score is not blocked; it
+	// must pass Turnstile here. Unsolved: 403 BOT_CHECK_FAILED {reason: FLAGGED}, no admission, nothing spent.
+	if cfg.TurnstileMode != "strict" && s.challengeScore() > 0 &&
+		s.flags.Score(ctx, s.k, cfg.SessionID, who.Cid) >= s.challengeScore() &&
+		!s.d.Adapters.Turnstile.Verify(ctx, asString(body["turnstileToken"]), "wr-redeem", strOr(who.IP, "")) {
+		return RedeemResult{}, wrError(core.ErrBotCheckFailed, map[string]any{"reason": "FLAGGED"})
 	}
 	r, err := s.redeemOnce(ctx, cfg, who, *t, false)
 	if err != nil {

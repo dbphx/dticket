@@ -302,3 +302,11 @@ func TestAccountLimitsEnv(t *testing.T) {
 	_, err = Load(merge(base(t), admissionEnv(t), map[string]string{"WR_ROLE": "http", "WR_RL_ME": "ten"}))
 	require.ErrorContains(t, err, "WR_RL_ME")
 }
+
+func TestFlagChallengeScoreEnv(t *testing.T) {
+	c, err := Load(merge(base(t), admissionEnv(t), map[string]string{"WR_ROLE": "http", "WR_FLAG_CHALLENGE_SCORE": "70"}))
+	require.NoError(t, err)
+	require.Equal(t, 70, c.FlagChallengeScore)
+	_, err = Load(merge(base(t), admissionEnv(t), map[string]string{"WR_ROLE": "http", "WR_FLAG_CHALLENGE_SCORE": "x"}))
+	require.ErrorContains(t, err, "WR_FLAG_CHALLENGE_SCORE")
+}

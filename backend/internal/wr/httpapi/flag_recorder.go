@@ -134,7 +134,7 @@ func joinEvent(kind string, cfg *store.WrCfg, who Caller, at int64) controller.J
 // OnJoin after a successful join in the queue of k. Returns at once; the work runs detached.
 func (f *FlagRecorder) OnJoin(k core.Keys, cfg *store.WrCfg, who Caller, at int64) {
 	ev := joinEvent("join", cfg, who, at)
-	f.detach(cfg.SessionID, &ev, func(ctx context.Context) (controller.RecentIndex, error) {
+	f.detach(k, cfg.SessionID, &ev, func(ctx context.Context) (controller.RecentIndex, error) {
 		return f.joinIndex(ctx, k, cfg.SessionID, ev)
 	})
 }
@@ -142,7 +142,7 @@ func (f *FlagRecorder) OnJoin(k core.Keys, cfg *store.WrCfg, who Caller, at int6
 // OnRedeem after a successful redeem of seq in the queue of k. Returns at once; the work runs detached.
 func (f *FlagRecorder) OnRedeem(k core.Keys, cfg *store.WrCfg, who Caller, seq int64, at int64) {
 	ev := joinEvent("redeem", cfg, who, at)
-	f.detach(cfg.SessionID, &ev, func(ctx context.Context) (controller.RecentIndex, error) {
+	f.detach(k, cfg.SessionID, &ev, func(ctx context.Context) (controller.RecentIndex, error) {
 		return f.redeemIndex(ctx, k, cfg.SessionID, &ev, seq)
 	})
 }
@@ -178,7 +178,7 @@ func (f *FlagRecorder) Flush(ctx context.Context) {
 }
 
 // detach runs index then the rules; index may fill ev (redeem latency) before they read it.
-func (f *FlagRecorder) detach(sessionID string, ev *controller.JoinEvent, index func(context.Context) (controller.RecentIndex, error)) {
+func (f *FlagRecorder) detach(k core.Keys, sessionID string, ev *controller.JoinEvent, index func(context.Context) (controller.RecentIndex, error)) {
 	if sessionID == "" {
 		return
 	}
@@ -199,6 +199,9 @@ func (f *FlagRecorder) detach(sessionID string, ev *controller.JoinEvent, index 
 		}
 		for _, hit := range controller.EvaluateFlags(*ev, recent) {
 			f.push(pendingFlag{sessionID: sessionID, customerID: ev.Cid, hit: hit})
+			if err := f.addScore(ctx, k, sessionID, ev.Cid, hit); err != nil {
+				f.log.Warn("flags: score update failed", "err", err.Error())
+			}
 		}
 	}()
 }
@@ -297,10 +300,8 @@ func (f *FlagRecorder) redeemIndex(ctx context.Context, k core.Keys, sessionID s
 	if latency >= controller.SuperhumanMs {
 		return r, nil
 	}
+	// GO-API-124 F7: fast redeems are counted per device only (an IP is shared by real buyers behind CGNAT)
 	var keys []string
-	if ev.IP != nil && *ev.IP != "" {
-		keys = append(keys, flKey(k, sessionID, "fast:ip", *ev.IP))
-	}
 	if ev.DeviceHash != nil && *ev.DeviceHash != "" {
 		keys = append(keys, flKey(k, sessionID, "fast:dev", *ev.DeviceHash))
 	}
@@ -323,4 +324,36 @@ func (f *FlagRecorder) redeemIndex(ctx context.Context, k core.Keys, sessionID s
 		r.FastRedeemAccounts = max(r.FastRedeemAccounts, c.Val())
 	}
 	return r, nil
+}
+
+// scoreKey is the session's flag score per customer: HASH {cid: Σ score of its distinct rules} (GO-API-124 F7).
+func scoreKey(k core.Keys, sessionID string) string { return k.Prefix + "fl:" + sessionID + ":score" }
+
+// addScore adds hit's score to the customer's session score once per rule (the rule set dedupes, like the
+// waiting_room_flag unique key).
+func (f *FlagRecorder) addScore(ctx context.Context, k core.Keys, sessionID, cid string, hit controller.FlagHit) error {
+	rules := flKey(k, sessionID, "rules", cid)
+	added, err := f.redis.SAdd(ctx, rules, string(hit.Rule)).Result()
+	if err != nil || added == 0 {
+		return err
+	}
+	_, err = f.redis.TxPipelined(ctx, func(p redis.Pipeliner) error {
+		p.Expire(ctx, rules, deviceTTL)
+		p.HIncrBy(ctx, scoreKey(k, sessionID), cid, int64(hit.Score))
+		p.Expire(ctx, scoreKey(k, sessionID), deviceTTL)
+		return nil
+	})
+	return err
+}
+
+// Score is the customer's flag score in the session (0 when none or unreadable: a Redis error never blocks).
+func (f *FlagRecorder) Score(ctx context.Context, k core.Keys, sessionID, cid string) int {
+	if f == nil || sessionID == "" {
+		return 0
+	}
+	n, err := f.redis.HGet(ctx, scoreKey(k, sessionID), cid).Int()
+	if err != nil {
+		return 0
+	}
+	return n
 }

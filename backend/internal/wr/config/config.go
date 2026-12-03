@@ -55,6 +55,9 @@ type Config struct {
 	// RlMe / RlRedeem / RlRelease: WR_RL_ME / WR_RL_REDEEM / WR_RL_RELEASE, "N/window" (e.g. 10/20s): queue-http's
 	// per-account limits (GO-API-124 F6); zero = its defaults.
 	RlMe, RlRedeem, RlRelease RateLimit
+	// FlagChallengeScore is WR_FLAG_CHALLENGE_SCORE: the session flag score at which redeem requires Turnstile
+	// (GO-API-124 F7); unset = 0 (queue-http's default, 50), negative = off.
+	FlagChallengeScore int
 	// PgConnectTimeoutMs defaults to 3000 for http; nil (no timeout) for the controller.
 	PgConnectTimeoutMs *int
 	// AdminEnabled defaults to true outside production, false in production.
@@ -283,6 +286,13 @@ func Load(rawEnv map[string]string) (Config, error) {
 			}
 			*dst = l
 		}
+	}
+	if v, ok := env["WR_FLAG_CHALLENGE_SCORE"]; ok {
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			problems = append(problems, "WR_FLAG_CHALLENGE_SCORE must be an integer")
+		}
+		c.FlagChallengeScore = n
 	}
 	poolSet, timeoutSet := false, false
 	var pool, timeout int

@@ -211,6 +211,19 @@ func TestTick(t *testing.T) {
 		require.EqualValues(t, 0, hn.tick(t).Step)
 	})
 
+	// GO-API-124 F8 (stress R3): admissions that never buy hold a place only until their expiry (admissionTtlS);
+	// once expired they no longer count, so the stepper calls again without waiting for a prune.
+	e.run(t, "expired idle admissions do not stop the stepper (F8)", func(t *testing.T) {
+		e.insertSession(t, sessOver{State: "ACTIVE", MaxActive: ip(10)})
+		e.setIssued(t, 1_000)
+		s := e.redisSec(t)
+		for i := range 9 {
+			require.NoError(t, e.rdb.ZAdd(bg, e.k.Active, redis.Z{Score: float64((s - 1) * 1000), Member: "idle" + strconv.Itoa(i)}).Err())
+		}
+		hn := e.makeController(t, t0+10_000)
+		require.Greater(t, hn.tick(t).Step, int64(0))
+	})
+
 	e.run(t, "does not advance in PAUSED; activeClock frozen in hardPause", func(t *testing.T) {
 		sid := e.insertSession(t, sessOver{State: "ACTIVE"})
 		e.setIssued(t, 1_000)
