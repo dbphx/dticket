@@ -61,6 +61,8 @@ func (c *Controller) AdvancePerSec() float64 {
 // outage brake instead. The loop calls it one at a time; a direct caller must not overlap it with a
 // running loop.
 func (c *Controller) TickOnce(ctx context.Context) (TickReport, error) {
+	started := time.Now()
+	ctx = withTickBudget(ctx, started)
 	now := c.clock().UnixMilli()
 	c.now = now
 
@@ -242,6 +244,15 @@ func (c *Controller) TickOnce(ctx context.Context) (TickReport, error) {
 			}
 		} else {
 			c.log.Warn("transition lost a race; state changed concurrently", "from", from, "to", to)
+		}
+	}
+
+	// GO-API-124 F3: a tick slowed by PG (bounded by TickPGBudget) renews its lease before it writes N, so the
+	// lease never runs out under a working leader; a lost lease ends the tick here
+	if time.Since(started) > c.lock.ttl/3 {
+		if leader, _, err := c.lock.Ensure(ctx); err != nil || !leader {
+			c.resetLeadership()
+			return TickReport{State: cur.State, BrakeFactor: cur.BrakeFactor}, err
 		}
 	}
 

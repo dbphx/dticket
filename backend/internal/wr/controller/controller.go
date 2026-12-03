@@ -174,7 +174,7 @@ type autoPause struct {
 // New builds the controller; it does nothing until Start (or TickOnce).
 func New(d Deps) *Controller {
 	c := &Controller{
-		store: d.Store, repo: d.Repo, metrics: d.Metrics, opening: d.Opening, recovery: d.Recovery, events: d.Events,
+		store: d.Store, repo: newTickRepo(d.Repo), metrics: d.Metrics, opening: d.Opening, recovery: d.Recovery, events: d.Events,
 		clock: d.Clock, log: d.Logger, qid: d.Qid, interval: d.Interval, sidecars: d.Sidecars, lag: d.WriterLag,
 	}
 	if c.lag == nil {
