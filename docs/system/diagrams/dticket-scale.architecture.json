@@ -1,0 +1,382 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "dticket — mô hình khi scale",
+    "output": "archify-out/scale/dticket-scale.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/dbphx/dticket.git",
+      "provider": "github",
+      "link_mode": "local-only",
+      "revision": "abb885eb05ba25620471872075c35785bcf8e856"
+    }
+  },
+  "layout": {
+    "mode": "auto"
+  },
+  "components": [
+    {
+      "id": "users",
+      "type": "external",
+      "label": "Người mua",
+      "sublabel": "đỉnh mở bán, ~10^5 người",
+      "sources": [
+        {
+          "path": "docs/system/operations.md",
+          "line": 332,
+          "end_line": 332
+        }
+      ]
+    },
+    {
+      "id": "cdn",
+      "type": "cloud",
+      "label": "CDN",
+      "sublabel": "web tĩnh, ảnh sự kiện",
+      "sources": [
+        {
+          "path": "docker-compose.yml",
+          "line": 128,
+          "end_line": 128
+        }
+      ]
+    },
+    {
+      "id": "gw",
+      "type": "cloud",
+      "label": "Gateway / Ingress",
+      "sublabel": "×N · cache status 1 s",
+      "sources": [
+        {
+          "path": "infra/compose/nginx.conf",
+          "line": 86,
+          "end_line": 86
+        },
+        {
+          "path": "infra/compose/nginx.conf",
+          "line": 104,
+          "end_line": 110
+        }
+      ]
+    },
+    {
+      "id": "qhttp",
+      "type": "backend",
+      "label": "queue-http",
+      "sublabel": "×N HPA · join, status",
+      "sources": [
+        {
+          "path": "deploy/k8s/base/queue-http/deployment.yaml",
+          "line": 12,
+          "end_line": 12
+        }
+      ]
+    },
+    {
+      "id": "qctl",
+      "type": "backend",
+      "label": "queue-controller",
+      "sublabel": "×2 · 1 leader gọi số",
+      "sources": [
+        {
+          "path": "deploy/k8s/base/queue-controller/deployment.yaml",
+          "line": 12,
+          "end_line": 12
+        },
+        {
+          "path": "backend/internal/wr/controller/controller.go",
+          "line": 23,
+          "end_line": 26
+        }
+      ]
+    },
+    {
+      "id": "identity",
+      "type": "security",
+      "label": "identity",
+      "sublabel": "×N HPA · argon2id CPU",
+      "sources": [
+        {
+          "path": "deploy/k8s/base/identity/deployment.yaml",
+          "line": 12,
+          "end_line": 12
+        },
+        {
+          "path": "docs/system/operations.md",
+          "line": 41,
+          "end_line": 41
+        }
+      ]
+    },
+    {
+      "id": "catalog",
+      "type": "backend",
+      "label": "catalog",
+      "sublabel": "×N · đọc nhiều",
+      "sources": [
+        {
+          "path": "deploy/k8s/base/catalog/deployment.yaml",
+          "line": 12,
+          "end_line": 12
+        }
+      ]
+    },
+    {
+      "id": "commerce",
+      "type": "backend",
+      "label": "commerce",
+      "sublabel": "×N HPA · TASK_COUNT = N",
+      "sources": [
+        {
+          "path": "deploy/k8s/base/commerce/deployment.yaml",
+          "line": 12,
+          "end_line": 12
+        },
+        {
+          "path": "docs/system/operations.md",
+          "line": 72,
+          "end_line": 72
+        }
+      ]
+    },
+    {
+      "id": "ticketing",
+      "type": "backend",
+      "label": "ticketing",
+      "sublabel": "≤ 6 consumer · SKIP LOCKED",
+      "sources": [
+        {
+          "path": "deploy/k8s/base/ticketing/deployment.yaml",
+          "line": 12,
+          "end_line": 12
+        }
+      ]
+    },
+    {
+      "id": "notif",
+      "type": "backend",
+      "label": "notification",
+      "sublabel": "≤ 6 consumer · SKIP LOCKED",
+      "sources": [
+        {
+          "path": "deploy/k8s/base/notification/deployment.yaml",
+          "line": 12,
+          "end_line": 12
+        }
+      ]
+    },
+    {
+      "id": "redis",
+      "type": "database",
+      "label": "Redis",
+      "sublabel": "1 node · CẦN HA",
+      "sources": [
+        {
+          "path": "docs/system/architecture.md",
+          "line": 222,
+          "end_line": 222
+        }
+      ]
+    },
+    {
+      "id": "kafka",
+      "type": "messagebus",
+      "label": "Kafka",
+      "sublabel": "RF 3, 6 partition / topic",
+      "sources": [
+        {
+          "path": "docs/system/architecture.md",
+          "line": 91,
+          "end_line": 92
+        }
+      ]
+    },
+    {
+      "id": "pgb",
+      "type": "cloud",
+      "label": "PgBouncer",
+      "sublabel": "CHƯA CÓ · pool / role",
+      "sources": [
+        {
+          "path": "docs/system/operations.md",
+          "line": 116,
+          "end_line": 116
+        }
+      ]
+    },
+    {
+      "id": "pg",
+      "type": "database",
+      "label": "Postgres primary",
+      "sublabel": "NÚT THẮT · tồn kho bucket",
+      "sources": [
+        {
+          "path": "docs/system/flows.md",
+          "line": 56,
+          "end_line": 56
+        }
+      ]
+    },
+    {
+      "id": "pgs",
+      "type": "database",
+      "label": "Postgres standby",
+      "sublabel": "CHƯA CÓ · failover",
+      "sources": [
+        {
+          "path": "docs/system/operations.md",
+          "line": 264,
+          "end_line": 264
+        }
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "id": "u-cdn",
+      "from": "users",
+      "to": "cdn",
+      "label": "HTTPS",
+      "variant": "emphasis"
+    },
+    {
+      "id": "cdn-gw",
+      "from": "cdn",
+      "to": "gw",
+      "label": "API",
+      "variant": "emphasis"
+    },
+    {
+      "id": "gw-q",
+      "from": "gw",
+      "to": "qhttp",
+      "label": "xếp hàng (đông nhất)",
+      "variant": "emphasis"
+    },
+    {
+      "id": "gw-id",
+      "from": "gw",
+      "to": "identity",
+      "label": "đăng nhập"
+    },
+    {
+      "id": "gw-cat",
+      "from": "gw",
+      "to": "catalog",
+      "label": "xem sự kiện"
+    },
+    {
+      "id": "gw-com",
+      "from": "gw",
+      "to": "commerce",
+      "label": "chỉ người được gọi",
+      "variant": "security"
+    },
+    {
+      "id": "q-r",
+      "from": "qhttp",
+      "to": "redis",
+      "label": "Lua hàng chờ"
+    },
+    {
+      "id": "qc-r",
+      "from": "qctl",
+      "to": "redis",
+      "label": "gọi số theo maxActive"
+    },
+    {
+      "id": "com-r",
+      "from": "commerce",
+      "to": "redis",
+      "label": "van 2, sức khoẻ route"
+    },
+    {
+      "id": "com-pgb",
+      "from": "commerce",
+      "to": "pgb",
+      "label": "20 kết nối / replica",
+      "variant": "emphasis"
+    },
+    {
+      "id": "id-pgb",
+      "from": "identity",
+      "to": "pgb"
+    },
+    {
+      "id": "cat-pgb",
+      "from": "catalog",
+      "to": "pgb"
+    },
+    {
+      "id": "pgb-pg",
+      "from": "pgb",
+      "to": "pg",
+      "label": "gom kết nối"
+    },
+    {
+      "id": "pg-pgs",
+      "from": "pg",
+      "to": "pgs",
+      "label": "replication",
+      "variant": "dashed"
+    },
+    {
+      "id": "com-k",
+      "from": "commerce",
+      "to": "kafka",
+      "label": "relay outbox (1 leader)",
+      "variant": "dashed"
+    },
+    {
+      "id": "k-tk",
+      "from": "kafka",
+      "to": "ticketing",
+      "label": "order.paid",
+      "variant": "dashed"
+    },
+    {
+      "id": "k-nt",
+      "from": "kafka",
+      "to": "notif",
+      "label": "tickets.issued",
+      "variant": "dashed"
+    },
+    {
+      "id": "k-qc",
+      "from": "kafka",
+      "to": "qctl",
+      "label": "order.paid",
+      "variant": "dashed"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "emerald",
+      "title": "Scale ngang (thêm replica)",
+      "items": [
+        "queue-http, commerce, identity, catalog: không giữ trạng thái, HPA theo CPU / p95",
+        "commerce: đặt API_TASK_COUNT = số replica",
+        "ticketing, notification: tối đa 6 consumer mỗi group (6 partition)"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Không nhanh hơn khi thêm replica",
+      "items": [
+        "queue-controller: một leader gọi số",
+        "Relay outbox, job định kỳ: lease, một nơi chạy",
+        "Tốc độ bán = tốc độ gọi số, không phải số người truy cập"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "Nút thắt và việc chưa có",
+      "items": [
+        "Postgres: điểm chết duy nhất, cần PgBouncer + standby",
+        "Redis 1 node: cần HA; sau này chia theo sự kiện bằng Cluster",
+        "Chưa có HPA; resources k8s đang là giá trị giữ chỗ; chưa đo trên staging"
+      ]
+    }
+  ]
+}

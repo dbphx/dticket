@@ -1,0 +1,371 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "dticket — luồng mua một vé",
+    "output": "archify-out/buy/dticket-buy-flow.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/dbphx/dticket.git",
+      "provider": "github",
+      "link_mode": "local-only",
+      "revision": "abb885eb05ba25620471872075c35785bcf8e856"
+    }
+  },
+  "participants": [
+    {
+      "id": "buyer",
+      "type": "external",
+      "label": "Người mua",
+      "sublabel": "web",
+      "sources": [
+        {
+          "path": "apps/web/src/checkout.ts"
+        }
+      ]
+    },
+    {
+      "id": "qhttp",
+      "type": "backend",
+      "label": "Phòng chờ",
+      "sublabel": "queue http + ctl",
+      "sources": [
+        {
+          "path": "backend/internal/wr/httpapi/queue_routes.go",
+          "line": 75,
+          "end_line": 100
+        },
+        {
+          "path": "backend/internal/wr/controller/tick.go",
+          "line": 63,
+          "end_line": 63
+        },
+        {
+          "path": "backend/internal/wr/controller/order_consumer.go",
+          "line": 277,
+          "end_line": 306
+        }
+      ]
+    },
+    {
+      "id": "redis",
+      "type": "database",
+      "label": "Redis",
+      "sublabel": "wr:{qid}",
+      "sources": [
+        {
+          "path": "backend/internal/wr/store/store.go",
+          "line": 393,
+          "end_line": 424
+        },
+        {
+          "path": "backend/internal/wr/store/store.go",
+          "line": 912,
+          "end_line": 917
+        }
+      ]
+    },
+    {
+      "id": "commerce",
+      "type": "backend",
+      "label": "commerce",
+      "sublabel": "guard + PG",
+      "sources": [
+        {
+          "path": "backend/internal/orders/handler.go",
+          "line": 120,
+          "end_line": 126
+        },
+        {
+          "path": "backend/internal/guard/guard.go",
+          "line": 193,
+          "end_line": 200
+        },
+        {
+          "path": "backend/internal/payments/apply.go",
+          "line": 268,
+          "end_line": 274
+        }
+      ]
+    },
+    {
+      "id": "pay",
+      "type": "external",
+      "label": "VNPay/MoMo",
+      "sublabel": "cổng",
+      "sources": [
+        {
+          "path": "backend/internal/payments/handler.go",
+          "line": 110,
+          "end_line": 113
+        }
+      ]
+    },
+    {
+      "id": "kafka",
+      "type": "messagebus",
+      "label": "Kafka",
+      "sublabel": "outbox relay",
+      "sources": [
+        {
+          "path": "backend/internal/platform/outboxrelay/relay.go",
+          "line": 132,
+          "end_line": 132
+        }
+      ]
+    },
+    {
+      "id": "ticketing",
+      "type": "backend",
+      "label": "ticketing",
+      "sublabel": "vé QR",
+      "sources": [
+        {
+          "path": "backend/internal/tickets/consumer.go",
+          "line": 26,
+          "end_line": 26
+        },
+        {
+          "path": "backend/internal/tickets/issue.go",
+          "line": 90,
+          "end_line": 106
+        }
+      ]
+    },
+    {
+      "id": "notif",
+      "type": "backend",
+      "label": "notification",
+      "sublabel": "mail",
+      "sources": [
+        {
+          "path": "backend/internal/mail/consumer.go",
+          "line": 61,
+          "end_line": 62
+        },
+        {
+          "path": "backend/internal/mail/service.go",
+          "line": 81,
+          "end_line": 81
+        }
+      ]
+    }
+  ],
+  "segments": [
+    {
+      "from": 140,
+      "to": 330,
+      "label": "1. Xếp hàng"
+    },
+    {
+      "from": 340,
+      "to": 520,
+      "label": "2. Giữ chỗ"
+    },
+    {
+      "from": 530,
+      "to": 760,
+      "label": "3. Thanh toán"
+    },
+    {
+      "from": 770,
+      "to": 1090,
+      "label": "4. Sau thanh toán (bất đồng bộ)"
+    }
+  ],
+  "messages": [
+    {
+      "id": "join",
+      "from": "buyer",
+      "to": "qhttp",
+      "y": 160,
+      "label": "POST /wr/v1/join",
+      "variant": "emphasis"
+    },
+    {
+      "id": "join-lua",
+      "from": "qhttp",
+      "to": "redis",
+      "y": 190,
+      "label": "join.lua → số thứ tự",
+      "variant": "default"
+    },
+    {
+      "id": "tick",
+      "from": "qhttp",
+      "to": "redis",
+      "y": 225,
+      "label": "tick: gọi số theo maxActive",
+      "variant": "default",
+      "note": "Phanh tự động khi route đặt vé chậm"
+    },
+    {
+      "id": "redeem",
+      "from": "buyer",
+      "to": "qhttp",
+      "y": 280,
+      "label": "POST /wr/v1/redeem",
+      "variant": "emphasis"
+    },
+    {
+      "id": "admission",
+      "from": "qhttp",
+      "to": "buyer",
+      "y": 310,
+      "label": "admission JWT (jti)",
+      "variant": "return"
+    },
+    {
+      "id": "order",
+      "from": "buyer",
+      "to": "commerce",
+      "y": 360,
+      "label": "POST /v1/me/orders + X-Admission-Token",
+      "variant": "emphasis"
+    },
+    {
+      "id": "guard",
+      "from": "commerce",
+      "to": "redis",
+      "y": 395,
+      "label": "guard: jti, rv:{jti}, van 2",
+      "variant": "security",
+      "note": "Redis chết → đọc bản sao trạng thái trong PG"
+    },
+    {
+      "id": "order-ok",
+      "from": "commerce",
+      "to": "buyer",
+      "y": 470,
+      "label": "201 đơn + hạn giữ chỗ",
+      "variant": "return",
+      "note": "Một tx PG: hold, đơn, job hold.expire, outbox"
+    },
+    {
+      "id": "pay-create",
+      "from": "buyer",
+      "to": "commerce",
+      "y": 550,
+      "label": "POST /payments",
+      "variant": "default"
+    },
+    {
+      "id": "pay-redirect",
+      "from": "commerce",
+      "to": "pay",
+      "y": 580,
+      "label": "tạo giao dịch",
+      "variant": "default"
+    },
+    {
+      "id": "pay-user",
+      "from": "buyer",
+      "to": "pay",
+      "y": 615,
+      "label": "trả tiền ở cổng",
+      "variant": "emphasis"
+    },
+    {
+      "id": "ipn",
+      "from": "pay",
+      "to": "commerce",
+      "y": 650,
+      "label": "IPN có chữ ký",
+      "variant": "security",
+      "note": "Apply: PAID + order.paid vào outbox, cùng tx"
+    },
+    {
+      "id": "ipn-ack",
+      "from": "commerce",
+      "to": "pay",
+      "y": 720,
+      "label": "200 ack",
+      "variant": "return"
+    },
+    {
+      "id": "relay",
+      "from": "commerce",
+      "to": "kafka",
+      "y": 790,
+      "label": "order.paid",
+      "variant": "dashed"
+    },
+    {
+      "id": "to-tk",
+      "from": "kafka",
+      "to": "ticketing",
+      "y": 820,
+      "label": "order.paid",
+      "variant": "dashed",
+      "note": "Job tickets.issue: ký QR Ed25519"
+    },
+    {
+      "id": "issued",
+      "from": "ticketing",
+      "to": "kafka",
+      "y": 900,
+      "label": "tickets.issued",
+      "variant": "dashed"
+    },
+    {
+      "id": "to-nt",
+      "from": "kafka",
+      "to": "notif",
+      "y": 930,
+      "label": "tickets.issued",
+      "variant": "dashed"
+    },
+    {
+      "id": "mail",
+      "from": "notif",
+      "to": "buyer",
+      "y": 960,
+      "label": "mail vé QR",
+      "variant": "return"
+    },
+    {
+      "id": "to-qc",
+      "from": "kafka",
+      "to": "qhttp",
+      "y": 995,
+      "label": "order.paid",
+      "variant": "dashed"
+    },
+    {
+      "id": "release",
+      "from": "qhttp",
+      "to": "redis",
+      "y": 1025,
+      "label": "release_active: rv:{jti}, USED_UP",
+      "variant": "default",
+      "note": "Hết lượt: mua tiếp phải xếp hàng lại"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "emerald",
+      "title": "Đường đồng bộ",
+      "items": [
+        "Xếp hàng và giữ chỗ chỉ chạm Redis + Postgres",
+        "Tồn kho đúng nhờ CHECK trong Postgres, không nhờ Redis"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "Lưới an toàn",
+      "items": [
+        "Mất IPN: job payment.query hỏi lại +2/5/15/60 phút",
+        "Hết hạn giữ chỗ: job hold.expire trả chỗ",
+        "Đối soát hằng ngày 03:00–09:00"
+      ]
+    },
+    {
+      "dot": "violet",
+      "title": "Bất đồng bộ",
+      "items": [
+        "Kafka chết: đơn vẫn PAID, vé và mail ra khi Kafka sống lại",
+        "Hết giờ mua mà chưa trả tiền: về trang sự kiện, không tự xếp lại"
+      ]
+    }
+  ]
+}

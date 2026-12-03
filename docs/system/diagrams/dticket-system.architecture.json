@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "dticket — sơ đồ hệ thống",
+    "output": "archify-out/system/dticket-system.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/dbphx/dticket.git",
+      "provider": "github",
+      "link_mode": "local-only",
+      "revision": "abb885eb05ba25620471872075c35785bcf8e856"
+    }
+  },
+  "layout": { "mode": "auto" },
+  "components": [
+    { "id": "buyer", "type": "external", "label": "Người mua", "sublabel": "web, trang chờ, vé QR", "sources": [{ "path": "apps/web" }, { "path": "apps/waiting-page" }] },
+    { "id": "staff", "type": "external", "label": "Admin, soát vé", "sublabel": "backoffice, PWA checkin", "sources": [{ "path": "apps/admin" }, { "path": "apps/checkin" }] },
+    { "id": "gw", "type": "cloud", "label": "Gateway nginx", "sublabel": "buyer edge, backoffice :8081", "sources": [{ "path": "infra/compose/nginx.conf", "line": 123, "end_line": 180 }] },
+    { "id": "qhttp", "type": "backend", "label": "queue-http", "sublabel": "join, redeem, admission JWT", "sources": [{ "path": "backend/internal/wr/httpapi/queue_routes.go", "line": 75, "end_line": 100 }] },
+    { "id": "qctl", "type": "backend", "label": "queue-controller", "sublabel": "leader: gọi số, nhả lượt", "sources": [{ "path": "backend/internal/wr/controller/tick.go", "line": 63, "end_line": 63 }, { "path": "backend/internal/wr/controller/order_consumer.go", "line": 277, "end_line": 306 }] },
+    { "id": "identity", "type": "security", "label": "identity", "sublabel": "đăng nhập, JWKS, hồ sơ", "sources": [{ "path": "backend/cmd/identity/main.go", "line": 1, "end_line": 10 }, { "path": "backend/internal/identity/grpc.go", "line": 35, "end_line": 46 }] },
+    { "id": "catalog", "type": "backend", "label": "catalog", "sublabel": "sự kiện, suất, ảnh", "sources": [{ "path": "backend/cmd/catalog/main.go", "line": 7, "end_line": 7 }, { "path": "backend/internal/catalogadmin/salestate.go", "line": 84, "end_line": 90 }] },
+    { "id": "commerce", "type": "backend", "label": "commerce", "sublabel": "giữ chỗ, đơn, thanh toán, guard", "tag": "lõi bán vé", "sources": [{ "path": "backend/internal/orders/handler.go", "line": 120, "end_line": 126 }, { "path": "backend/internal/payments/apply.go", "line": 268, "end_line": 274 }, { "path": "backend/internal/guard/guard.go", "line": 193, "end_line": 200 }] },
+    { "id": "ticketing", "type": "backend", "label": "ticketing", "sublabel": "phát vé QR, soát vé", "sources": [{ "path": "backend/cmd/ticketing/main.go", "line": 1, "end_line": 3 }, { "path": "backend/internal/tickets/consumer.go", "line": 26, "end_line": 26 }] },
+    { "id": "notif", "type": "backend", "label": "notification", "sublabel": "mail vé", "sources": [{ "path": "backend/cmd/notification/main.go", "line": 1, "end_line": 5 }, { "path": "backend/internal/mail/consumer.go", "line": 61, "end_line": 62 }] },
+    { "id": "kafka", "type": "messagebus", "label": "Kafka", "sublabel": "sự kiện qua outbox relay", "sources": [{ "path": "docker-compose.yml", "line": 40, "end_line": 41 }, { "path": "backend/internal/platform/outboxrelay/relay.go", "line": 132, "end_line": 132 }] },
+    { "id": "redis", "type": "database", "label": "Redis", "sublabel": "hàng chờ, van 2, rate limit", "sources": [{ "path": "docker-compose.yml", "line": 26, "end_line": 27 }] },
+    { "id": "pg", "type": "database", "label": "Postgres", "sublabel": "một schema mỗi dịch vụ", "sources": [{ "path": "docker-compose.yml", "line": 14, "end_line": 15 }] },
+    { "id": "pay", "type": "external", "label": "VNPay / MoMo", "sublabel": "cổng thanh toán", "sources": [{ "path": "backend/internal/payments/handler.go", "line": 110, "end_line": 113 }] },
+    { "id": "smtp", "type": "external", "label": "SMTP", "sublabel": "gửi mail", "sources": [{ "path": "backend/internal/mail/sender.go", "line": 169, "end_line": 169 }] }
+  ],
+  "connections": [
+    { "id": "buyer-gw", "from": "buyer", "to": "gw", "label": "HTTPS", "variant": "emphasis" },
+    { "id": "staff-gw", "from": "staff", "to": "gw", "label": "backoffice" },
+    { "id": "gw-q", "from": "gw", "to": "qhttp", "label": "/wr/v1" },
+    { "id": "gw-id", "from": "gw", "to": "identity", "label": "/v1/auth, /v1/me" },
+    { "id": "gw-cat", "from": "gw", "to": "catalog", "label": "/v1/events" },
+    { "id": "gw-com", "from": "gw", "to": "commerce", "label": "đơn, thanh toán", "variant": "emphasis" },
+    { "id": "gw-tk", "from": "gw", "to": "ticketing", "label": "vé, checkin" },
+    { "id": "gw-nt", "from": "gw", "to": "notif", "label": "admin emails" },
+    { "id": "pay-gw", "from": "pay", "to": "gw", "label": "IPN", "variant": "security" },
+    { "id": "com-pay", "from": "commerce", "to": "pay", "label": "tạo GD, query" },
+    { "id": "q-redis", "from": "qhttp", "to": "redis", "label": "Lua hàng chờ" },
+    { "id": "qc-redis", "from": "qctl", "to": "redis", "label": "gọi số, release" },
+    { "id": "com-redis", "from": "commerce", "to": "redis", "label": "guard, van 2", "variant": "security" },
+    { "id": "com-pg", "from": "commerce", "to": "pg", "label": "tx tồn kho + outbox", "variant": "emphasis" },
+    { "id": "cat-com", "from": "catalog", "to": "commerce", "label": "gRPC SaleState" },
+    { "id": "com-id", "from": "commerce", "to": "identity", "label": "gRPC hồ sơ (fallback)", "variant": "dashed" },
+    { "id": "com-kafka", "from": "commerce", "to": "kafka", "label": "order.paid", "variant": "dashed" },
+    { "id": "kafka-tk", "from": "kafka", "to": "ticketing", "label": "order.paid", "variant": "dashed" },
+    { "id": "tk-kafka", "from": "ticketing", "to": "kafka", "label": "tickets.issued", "variant": "dashed" },
+    { "id": "kafka-nt", "from": "kafka", "to": "notif", "label": "tickets.issued", "variant": "dashed" },
+    { "id": "kafka-qc", "from": "kafka", "to": "qctl", "label": "order.paid", "variant": "dashed" },
+    { "id": "nt-smtp", "from": "notif", "to": "smtp", "label": "mail vé QR" }
+  ],
+  "cards": [
+    { "dot": "emerald", "title": "Đường mua", "items": ["Chỉ gateway → commerce → Redis + Postgres, không gRPC", "Tồn kho chỉ ở Postgres (CHECK chặn bán vượt); Redis không giữ số vé", "order.paid ghi outbox cùng tx với PAID"] },
+    { "dot": "violet", "title": "Sau thanh toán (Kafka)", "items": ["ticketing phát vé → tickets.issued → notification gửi mail", "queue-controller kết thúc lượt vào: mua tiếp phải xếp hàng lại", "Kafka chết: vẫn bán được, sự kiện nằm trong outbox"] },
+    { "dot": "slate", "title": "Lược bớt", "items": ["Mọi dịch vụ đều có schema Postgres riêng; chỉ vẽ cạnh của commerce", "catalog/identity cũng phát sự kiện state qua Kafka", "Ảnh sự kiện: S3 + CDN"] }
+  ]
+}
