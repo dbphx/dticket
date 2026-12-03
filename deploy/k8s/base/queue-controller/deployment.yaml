@@ -9,7 +9,6 @@ metadata:
     app.kubernetes.io/name: queue-controller
     app.kubernetes.io/component: queue-controller
 spec:
-  replicas: 2
   revisionHistoryLimit: 5
   selector:
     matchLabels:

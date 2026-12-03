@@ -1,0 +1,18 @@
+# prod-gcp: GKE Autopilot in asia-southeast1 behind a global external Application Load Balancer (Gateway API), Cloud SQL
+# (managed pooling), Memorystore Redis (TLS + AUTH), Managed Kafka (TLS + SASL PLAIN). Pin the images below to a
+# release tag or digest. Starting resources are base's placeholders: adjust them after the k6 staging runs.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+  - hpa.yaml
+  - serviceaccounts.yaml
+  - web-real-ip.yaml
+  - networkpolicy.yaml
+  - gateway.yaml
+patches:
+  - path: config.yaml
+  - path: replicas.yaml
+  - path: topology.yaml
+  - path: serviceaccount-refs.yaml
+  - path: mounts.yaml

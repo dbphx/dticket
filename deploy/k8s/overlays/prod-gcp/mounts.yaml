@@ -1,0 +1,94 @@
+# Mounts: the Memorystore server CA (REDIS_CA_FILE) into the four services that talk to Redis, and the GCLB-only
+# real_ip.conf over the web image's default (which trusts the compose bridge only). The ConfigMap dticket-redis-ca
+# (key ca.pem, the Memorystore server CA) is the platform's, created from the instance's CA certificate; it is a
+# public certificate, not a secret.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: identity
+spec:
+  template:
+    spec:
+      containers:
+        - name: identity
+          volumeMounts:
+            - name: redis-ca
+              mountPath: /etc/dticket/redis-ca
+              readOnly: true
+      volumes:
+        - name: redis-ca
+          configMap:
+            name: dticket-redis-ca
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: commerce
+spec:
+  template:
+    spec:
+      containers:
+        - name: commerce
+          volumeMounts:
+            - name: redis-ca
+              mountPath: /etc/dticket/redis-ca
+              readOnly: true
+      volumes:
+        - name: redis-ca
+          configMap:
+            name: dticket-redis-ca
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: queue-http
+spec:
+  template:
+    spec:
+      containers:
+        - name: queue-http
+          volumeMounts:
+            - name: redis-ca
+              mountPath: /etc/dticket/redis-ca
+              readOnly: true
+      volumes:
+        - name: redis-ca
+          configMap:
+            name: dticket-redis-ca
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: queue-controller
+spec:
+  template:
+    spec:
+      containers:
+        - name: queue-controller
+          volumeMounts:
+            - name: redis-ca
+              mountPath: /etc/dticket/redis-ca
+              readOnly: true
+      volumes:
+        - name: redis-ca
+          configMap:
+            name: dticket-redis-ca
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  template:
+    spec:
+      containers:
+        - name: web
+          volumeMounts:
+            - name: real-ip
+              mountPath: /etc/nginx/real_ip.conf
+              subPath: real_ip.conf
+              readOnly: true
+      volumes:
+        - name: real-ip
+          configMap:
+            name: dticket-web-real-ip

@@ -8,7 +8,7 @@ data:
   API_PORT: "4023"
   API_GRPC_ADDR: ":9023"
   API_INTERNAL_ADDR: ":9020"
-  API_TASK_COUNT: "2"
+  API_TASK_COUNT: "2" # only the fallback when the heartbeat count (PG) is unreadable; commerce normally counts live replicas itself
   IDENTITY_MODE: "remote"
   IDENTITY_JWKS_URL: "http://identity:4021/v1/auth/.well-known/jwks.json"
   IDENTITY_GRPC: "identity:9021"

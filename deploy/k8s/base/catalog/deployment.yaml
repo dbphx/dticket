@@ -9,7 +9,6 @@ metadata:
     app.kubernetes.io/name: catalog
     app.kubernetes.io/component: catalog
 spec:
-  replicas: 2
   revisionHistoryLimit: 5
   selector:
     matchLabels:

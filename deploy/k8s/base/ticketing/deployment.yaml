@@ -9,7 +9,6 @@ metadata:
     app.kubernetes.io/name: ticketing
     app.kubernetes.io/component: ticketing
 spec:
-  replicas: 2
   revisionHistoryLimit: 5
   selector:
     matchLabels:

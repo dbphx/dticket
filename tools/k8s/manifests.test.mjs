@@ -1,21 +1,26 @@
-// deploy/k8s/base (plan services-split Task 15): builds the manifests with `kubectl kustomize` (no cluster needed)
-// and checks the rules every workload must keep. `pnpm k8s:validate`; kubectl must be installed.
+// deploy/k8s (plan services-split Task 15, scalable-deploy Task 9): builds base and the overlays dev and prod-gcp with
+// `kubectl kustomize` (no cluster needed) and checks the rules every workload must keep. `pnpm k8s:validate`;
+// kubectl must be installed.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
-const out = execFileSync('kubectl', ['kustomize', 'deploy/k8s/base'], { cwd: root, encoding: 'utf8' });
-const docs = out.split(/^---$/m).map((d) => d.trim()).filter(Boolean).map((text) => ({
-  text,
-  kind: /^kind: (\S+)$/m.exec(text)?.[1],
-  name: /^metadata:\n(?:  .*\n)*?  name: (\S+)$/m.exec(text)?.[1],
-}));
-const of = (kind) => docs.filter((d) => d.kind === kind);
+const render = (path) => execFileSync('kubectl', ['kustomize', path], { cwd: root, encoding: 'utf8' })
+  .split(/^---$/m).map((d) => d.trim()).filter(Boolean).map((text) => ({
+    text,
+    kind: /^kind: (\S+)$/m.exec(text)?.[1],
+    name: /^metadata:\n(?:  .*\n)*?  name: (\S+)$/m.exec(text)?.[1],
+  }));
+const docs = render('deploy/k8s/base');
+const of = (kind, set = docs) => set.filter((d) => d.kind === kind);
 
-const SERVICES = ['identity', 'catalog', 'commerce', 'ticketing', 'notification', 'queue-http', 'queue-controller'];
+const GO_SERVICES = ['identity', 'catalog', 'commerce', 'ticketing', 'notification', 'queue-http', 'queue-controller'];
+// web = the nginx gateway (apps/web/Dockerfile, infra/compose/nginx.conf): the edge, no Secret, probes on its own port
+const SERVICES = [...GO_SERVICES, 'web'];
 const GRPC = ['identity', 'catalog', 'commerce'];
 // the services with public routes (the edge sends them traffic on their port named http): every one but the controller
 const HTTP = { identity: 4021, catalog: 4022, commerce: 4023, ticketing: 4024, notification: 4025, 'queue-http': 3000 };
@@ -33,7 +38,7 @@ test('one Deployment, Service, PodDisruptionBudget and ConfigMap per service', (
   for (const d of docs.filter((x) => x.kind !== 'Namespace')) assert.match(d.text, /^  namespace: dticket$/m, `${d.kind}/${d.name} namespace`);
 });
 
-for (const d of of('Deployment')) {
+for (const d of of('Deployment').filter((x) => x.name !== 'web')) {
   test(`Deployment ${d.name}: probes, grace period, non-root, read-only root fs, config, resources`, () => {
     const t = d.text;
     for (const re of [
@@ -80,7 +85,165 @@ test('the services with public routes expose their http port, apart from the int
 });
 
 test('the gRPC servers and clients mount their mTLS secret', () => {
-  for (const d of of('Deployment').filter((x) => x.name !== 'ticketing')) {
+  for (const d of of('Deployment').filter((x) => x.name !== 'ticketing' && x.name !== 'web')) {
     assert.match(d.text, new RegExp(`secretName: dticket-${d.name}-grpc-tls`), d.name);
   }
+});
+
+test('base: no Deployment pins spec.replicas (an overlay or an HPA owns the count)', () => {
+  for (const d of of('Deployment')) assert.doesNotMatch(d.text, /^  replicas:/m, d.name);
+});
+
+test('Deployment web: the nginx gateway keeps the workload rules (probes on http, non-root, read-only fs, no Secret)', () => {
+  const t = of('Deployment').find((d) => d.name === 'web').text;
+  for (const re of [
+    /image: dticket\/web:\S+/,
+    /startupProbe:\n(?:\s+\w+: \S+\n)*?\s+httpGet:\n\s+path: \/\n\s+port: http/,
+    /livenessProbe:\n(?:\s+\w+: \S+\n)*?\s+httpGet:\n\s+path: \/\n\s+port: http/,
+    /readinessProbe:\n(?:\s+\w+: \S+\n)*?\s+httpGet:\n\s+path: \/\n\s+port: http/,
+    /terminationGracePeriodSeconds: 30$/m,
+    /runAsNonRoot: true$/m,
+    /runAsUser: 65532$/m,
+    /readOnlyRootFilesystem: true$/m,
+    /allowPrivilegeEscalation: false$/m,
+    /drop:\n\s+- ALL/,
+    /configMapRef:\n\s+name: dticket-web\n/,
+    /maxUnavailable: 0$/m,
+    /resources:\n\s+limits:\n\s+cpu: .+\n\s+memory: .+\n\s+requests:\n\s+cpu: .+\n\s+memory: .+/,
+    /- containerPort: 80\n\s+name: http/,
+    /- containerPort: 8081\n\s+name: backoffice/,
+    /mountPath: \/var\/cache\/nginx/,
+  ]) assert.match(t, re);
+  assert.doesNotMatch(t, /secretRef:/);
+  const svc = of('Service').find((d) => d.name === 'web').text;
+  assert.match(svc, /- name: http\n\s+port: 80\n/);
+  assert.match(svc, /- name: backoffice\n\s+port: 8081\n/);
+});
+
+// ---- overlays ----
+const HPA = { web: [2, 6], 'queue-http': [2, 10], commerce: [2, 10], identity: [2, 6], catalog: [2, 6], ticketing: [2, 6], notification: [2, 6] };
+const replicasOf = (d) => Number(/^  replicas: (\d+)$/m.exec(d.text)?.[1]);
+
+const dev = render('deploy/k8s/overlays/dev');
+test('dev: every Deployment runs one replica, no HPA', () => {
+  assert.deepEqual(of('Deployment', dev).map((d) => d.name).sort(), [...SERVICES].sort());
+  for (const d of of('Deployment', dev)) assert.equal(replicasOf(d), 1, d.name);
+  assert.equal(of('HorizontalPodAutoscaler', dev).length, 0);
+});
+
+const prod = render('deploy/k8s/overlays/prod-gcp');
+const cm = (name) => of('ConfigMap', prod).find((d) => d.name === name)?.text ?? '';
+const dep = (name) => of('Deployment', prod).find((d) => d.name === name).text;
+const readText = (rel) => readFileSync(join(root, rel), 'utf8');
+
+test('prod-gcp: HPA per the table (CPU 60), queue-controller fixed at 2 with none', () => {
+  const hpas = of('HorizontalPodAutoscaler', prod);
+  assert.deepEqual(hpas.map((d) => d.name).sort(), Object.keys(HPA).sort());
+  for (const h of hpas) {
+    const [min, max] = HPA[h.name];
+    assert.match(h.text, new RegExp(`scaleTargetRef:\\n\\s+apiVersion: apps/v1\\n\\s+kind: Deployment\\n\\s+name: ${h.name}$`, 'm'), h.name);
+    assert.match(h.text, new RegExp(`^  minReplicas: ${min}$`, 'm'), `${h.name} min`);
+    assert.match(h.text, new RegExp(`^  maxReplicas: ${max}$`, 'm'), `${h.name} max`);
+    assert.match(h.text, /name: cpu\n\s+target:\n\s+averageUtilization: 60\n\s+type: Utilization/, `${h.name} cpu 60`);
+    // an HPA and a pinned count fight: the Deployment must not carry replicas
+    assert.doesNotMatch(dep(h.name), /^  replicas:/m, `${h.name} has no pinned replicas`);
+  }
+  assert.equal(replicasOf({ text: dep('queue-controller') }), 2);
+  assert.ok(!hpas.some((h) => h.name === 'queue-controller'));
+});
+
+test('prod-gcp: every Deployment spreads over zones and keeps maxUnavailable 0 and a PDB', () => {
+  for (const name of SERVICES) {
+    assert.match(dep(name), new RegExp(`topologySpreadConstraints:\\n(?:.*\\n)*?\\s+- labelSelector:\\n\\s+matchLabels:\\n\\s+app.kubernetes.io/name: ${name}\\n\\s+maxSkew: 1\\n\\s+topologyKey: topology.kubernetes.io/zone\\n`), `${name} zone spread`);
+    assert.match(dep(name), /maxUnavailable: 0$/m, name);
+    assert.ok(of('PodDisruptionBudget', prod).some((d) => d.name === name), `PDB ${name}`);
+  }
+});
+
+test('prod-gcp: Kafka over TLS with SASL PLAIN, Redis CA mounted, no CA file for Kafka (system roots)', () => {
+  const common = cm('dticket-common');
+  assert.match(common, /KAFKA_TLS: "true"/);
+  assert.match(common, /KAFKA_SASL_MECHANISM: PLAIN|KAFKA_SASL_MECHANISM: "PLAIN"/);
+  assert.match(common, /KAFKA_CA_FILE: ""/);
+  assert.match(common, /REDIS_CA_FILE: \/etc\/dticket\/redis-ca\/ca\.pem/);
+  assert.doesNotMatch(common, /KAFKA_BROKERS: "kafka-0\.kafka/, 'brokers are the managed cluster, not the base placeholder');
+  for (const name of ['identity', 'commerce', 'queue-http', 'queue-controller']) {
+    assert.match(dep(name), /name: redis-ca\n\s+readOnly: true/, `${name} mounts the Redis CA`);
+    assert.match(dep(name), /configMap:\n\s+name: dticket-redis-ca/, name);
+  }
+});
+
+test('prod-gcp: API_TASK_COUNT is only the heartbeat fallback ("2")', () => {
+  assert.match(cm('dticket-commerce'), /API_TASK_COUNT: "2"/);
+  assert.match(readText('deploy/k8s/overlays/prod-gcp/config.yaml'), /fallback[^\n]*\n(?:\s*#[^\n]*\n)*\s*API_TASK_COUNT: "2"/i);
+});
+
+test('prod-gcp: every *_DATABASE_URL sample carries target_session_attrs=read-write; the sale lock DSN is direct', () => {
+  const files = ['config.yaml', 'kustomization.yaml'].map((f) => readText(`deploy/k8s/overlays/prod-gcp/${f}`)).join('\n');
+  const samples = [...files.matchAll(/^.*?([A-Z_]*_DATABASE_URL)\b.*?(postgres(?:ql)?:\/\/\S+)/gm)];
+  assert.ok(samples.length >= 7, `expected a DSN sample per service, found ${samples.length}`);
+  for (const [, key, dsn] of samples) {
+    if (key === 'CATALOG_SALE_LOCK_DATABASE_URL' || key === 'DATABASE_URL') {
+      assert.match(dsn, /:5432\//, `${key} sample goes straight to Postgres :5432`);
+    } else {
+      assert.match(dsn, /target_session_attrs=read-write/, `${key} sample`);
+      assert.doesNotMatch(dsn, /default_query_exec_mode/, `${key} sample`);
+    }
+  }
+});
+
+test('prod-gcp: the catalog Deployment receives CATALOG_SALE_LOCK_DATABASE_URL from its Secret, documented in the README', () => {
+  assert.match(dep('catalog'), /secretRef:\n\s+name: dticket-catalog\n/);
+  // the key is a Secret value, never a ConfigMap one
+  for (const c of of('ConfigMap', prod)) assert.doesNotMatch(c.text, /^\s+CATALOG_SALE_LOCK_DATABASE_URL:/m, c.name);
+  const readme = readText('deploy/k8s/README.md');
+  assert.match(readme, /\| `dticket-catalog` \|[^\n]*`CATALOG_SALE_LOCK_DATABASE_URL`/);
+  assert.match(readText('deploy/k8s/overlays/prod-gcp/config.yaml'), /CATALOG_SALE_LOCK_DATABASE_URL/);
+});
+
+test('prod-gcp: nginx trusts X-Forwarded-For from the GCLB ranges only (real_ip.conf)', () => {
+  const real = cm('dticket-web-real-ip');
+  const conf = /real_ip\.conf: \|\n((?:    .*\n?)+)/.exec(real)?.[1] ?? '';
+  const from = [...conf.matchAll(/^\s*set_real_ip_from\s+(\S+);/gm)].map((m) => m[1]).sort();
+  assert.deepEqual(from, ['130.211.0.0/22', '35.191.0.0/16']);
+  assert.match(conf, /real_ip_header X-Forwarded-For;/);
+  assert.match(conf, /real_ip_recursive on;/);
+  assert.doesNotMatch(conf, /\b(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/, 'no RFC1918 range');
+  const web = dep('web');
+  assert.match(web, /mountPath: \/etc\/nginx\/real_ip\.conf\n\s+name: real-ip\n\s+readOnly: true\n\s+subPath: real_ip\.conf/);
+  assert.match(web, /configMap:\n\s+name: dticket-web-real-ip/);
+});
+
+test('prod-gcp: Workload Identity, one ServiceAccount per Go service, wired into its Deployment', () => {
+  const sas = of('ServiceAccount', prod);
+  assert.deepEqual(sas.map((d) => d.name).sort(), [...GO_SERVICES].sort());
+  for (const sa of sas) {
+    assert.match(sa.text, new RegExp(`iam\\.gke\\.io/gcp-service-account: dticket-${sa.name}@PROJECT_ID\\.iam\\.gserviceaccount\\.com`), sa.name);
+    assert.match(dep(sa.name), new RegExp(`serviceAccountName: ${sa.name}$`, 'm'), sa.name);
+  }
+});
+
+test('prod-gcp: Gateway API on the global external managed class, route to web, Cloud Armor policy', () => {
+  assert.match(of('Gateway', prod)[0].text, /gatewayClassName: gke-l7-global-external-managed/);
+  assert.match(of('HTTPRoute', prod)[0].text, /backendRefs:\n\s+- name: web\n\s+port: 80/);
+  assert.doesNotMatch(of('HTTPRoute', prod).map((d) => d.text).join('\n'), /8081|backoffice/, 'the backoffice listener is not public');
+  assert.match(of('GCPBackendPolicy', prod)[0].text, /securityPolicy: dticket-armor/);
+  assert.match(of('GCPBackendPolicy', prod)[0].text, /name: web\n/);
+});
+
+test('prod-gcp: NetworkPolicy lets only the GCLB ranges reach web, and only web and the services reach the Go services', () => {
+  const nps = of('NetworkPolicy', prod);
+  const web = nps.find((d) => d.name === 'web-from-gclb');
+  assert.ok(web, 'web policy');
+  const cidrs = [...web.text.matchAll(/cidr: (\S+)/g)].map((m) => m[1]).sort();
+  assert.deepEqual(cidrs, ['130.211.0.0/22', '35.191.0.0/16']);
+  assert.match(web.text, /app\.kubernetes\.io\/name: web/);
+  assert.deepEqual([...web.text.matchAll(/port: (\d+)/g)].map((m) => m[1]).sort(), ['80', '8081']);
+  assert.doesNotMatch(web.text, /podSelector:\n\s+matchLabels:\n\s+app\.kubernetes\.io\/part-of/, 'no pod may reach web');
+  const go = nps.find((d) => d.name === 'services-from-dticket');
+  assert.ok(go, 'services policy');
+  assert.doesNotMatch(go.text, /ipBlock|0\.0\.0\.0\/0/);
+  assert.match(go.text, /app\.kubernetes\.io\/part-of: dticket/);
+  for (const s of GO_SERVICES) assert.match(go.text, new RegExp(`- ${s}$`, 'm'), s);
+  assert.doesNotMatch(go.text, /^\s+- web$/m, 'web is a source, not a target of this policy');
 });

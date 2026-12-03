@@ -9,7 +9,6 @@ metadata:
     app.kubernetes.io/name: commerce
     app.kubernetes.io/component: commerce
 spec:
-  replicas: 2
   revisionHistoryLimit: 5
   selector:
     matchLabels:

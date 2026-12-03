@@ -9,7 +9,6 @@ metadata:
     app.kubernetes.io/name: identity
     app.kubernetes.io/component: identity
 spec:
-  replicas: 2
   revisionHistoryLimit: 5
   selector:
     matchLabels:

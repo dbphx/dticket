@@ -30,7 +30,7 @@
     "e2e": "pnpm pages:build && playwright test",
     "test:invariants": "node --test tools/invariants/invariants.test.mjs",
     "test:gateway": "node --test tools/gateway/routes.test.mjs",
-    "k8s:validate": "kubectl kustomize deploy/k8s/base >/dev/null && node --test tools/k8s/manifests.test.mjs",
+    "k8s:validate": "kubectl kustomize deploy/k8s/base >/dev/null && kubectl kustomize deploy/k8s/overlays/dev >/dev/null && kubectl kustomize deploy/k8s/overlays/prod-gcp >/dev/null && node --test tools/k8s/manifests.test.mjs",
     "e2e:checkout": "E2E_CHECKOUT=1 E2E_COMPOSE_PROJECT=dticket-full playwright test --project checkout",
     "e2e:checkin": "E2E_COMPOSE_PROJECT=dticket-full playwright test --project checkin",
     "e2e:chaos": "echo 'e2e:chaos needs the scale stack: pnpm full:up:scale' >&2; E2E_CHAOS=1 E2E_COMPOSE_PROJECT=dticket-full E2E_COMPOSE_FILES=docker-compose.yml,docker-compose.scale.yml playwright test --project chaos",

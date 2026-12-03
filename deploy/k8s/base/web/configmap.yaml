@@ -1,0 +1,8 @@
+# web = the nginx gateway (infra/compose/nginx.conf in the image apps/web/Dockerfile). It reads no service env: the
+# routes live in its nginx.conf. This ConfigMap only quiets the entrypoint's startup chatter.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dticket-web
+data:
+  NGINX_ENTRYPOINT_QUIET_LOGS: "1"

@@ -1,0 +1,36 @@
+# prod-gcp settings over base (ConfigMaps only; secrets are the platform's, deploy/k8s/README.md).
+#
+# Secret DSN samples (the Secrets hold the real values; PASSWORD, PRIVATE_IP and PROJECT_ID are placeholders).
+# Service DSNs go through Cloud SQL managed connection pooling (:6432, transaction mode) and carry search_path and
+# target_session_attrs=read-write (the pooler may front a replica after a failover; the client must find the primary):
+#   IDENTITY_DATABASE_URL=postgres://svc_identity:PASSWORD@PRIVATE_IP:6432/dticket?search_path=identity&target_session_attrs=read-write&sslmode=require
+#   CATALOG_DATABASE_URL=postgres://svc_catalog:PASSWORD@PRIVATE_IP:6432/dticket?search_path=catalog&target_session_attrs=read-write&sslmode=require
+#   COMMERCE_DATABASE_URL=postgres://svc_commerce:PASSWORD@PRIVATE_IP:6432/dticket?search_path=commerce&target_session_attrs=read-write&sslmode=require
+#   TICKETING_DATABASE_URL=postgres://svc_ticketing:PASSWORD@PRIVATE_IP:6432/dticket?search_path=ticketing&target_session_attrs=read-write&sslmode=require
+#   NOTIFICATION_DATABASE_URL=postgres://svc_notification:PASSWORD@PRIVATE_IP:6432/dticket?search_path=notification&target_session_attrs=read-write&sslmode=require
+#   WAITINGROOM_DATABASE_URL=postgres://svc_waitingroom:PASSWORD@PRIVATE_IP:6432/dticket?search_path=waitingroom&target_session_attrs=read-write&sslmode=require
+# The catalog's sale lock is a session advisory lock: it must NOT go through the pooler (a transaction-mode pooler
+# hands the session to another client). Secret dticket-catalog, key CATALOG_SALE_LOCK_DATABASE_URL, straight to Cloud SQL :5432:
+#   CATALOG_SALE_LOCK_DATABASE_URL=postgres://svc_catalog:PASSWORD@PRIVATE_IP:5432/dticket?search_path=catalog&sslmode=require
+# Redis: Secret key REDIS_URL=rediss://:AUTH@MEMORYSTORE_IP:6378 (in-transit encryption), CA at REDIS_CA_FILE below.
+# Kafka: Secret keys KAFKA_SASL_USERNAME / KAFKA_SASL_PASSWORD per service (the Managed Kafka service account and its key).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dticket-common
+data:
+  KAFKA_BROKERS: "bootstrap.dticket.asia-southeast1.managedkafka.PROJECT_ID.cloud.goog:9092" # placeholder: the Managed Kafka bootstrap address
+  KAFKA_TLS: "true"
+  KAFKA_SASL_MECHANISM: "PLAIN"
+  KAFKA_CA_FILE: "" # empty: the system roots (Managed Kafka's certificate is a public CA's)
+  REDIS_CA_FILE: "/etc/dticket/redis-ca/ca.pem" # the Memorystore server CA, mounted by mounts.yaml (ConfigMap dticket-redis-ca)
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dticket-commerce
+data:
+  # Only a fallback: commerce counts live replicas by heartbeat in Postgres (5 s write, 15 s window). This is the
+  # count it uses when that read fails; it is not what the HPA scales to. Keep it at the HPA minimum.
+  API_TASK_COUNT: "2"
+  TRUST_PROXY_HOPS: "1" # web (nginx) is the one hop between the load balancer's real_ip.conf and the pod

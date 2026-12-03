@@ -7,7 +7,7 @@ the platform, and an overlay per environment pins the image tags and sizes the r
 Validated without a cluster, in CI and locally:
 
 ```sh
-pnpm k8s:validate     # kubectl kustomize deploy/k8s/base, then tools/k8s/manifests.test.mjs (the rules below)
+pnpm k8s:validate     # kubectl kustomize of base, overlays/dev and overlays/prod-gcp, then tools/k8s/manifests.test.mjs (the rules below)
 ```
 
 There is no CI configuration in this repository yet; the CI job runs `pnpm k8s:validate` and `pnpm test:gateway`
@@ -20,6 +20,7 @@ There is no CI configuration in this repository yet; the CI job runs `pnpm k8s:v
 | `kustomization.yaml` | namespace `dticket`, label `app.kubernetes.io/part-of: dticket`, the image list (one image per binary) |
 | `common/` | ConfigMap `dticket-common` (APP_ENV, LOG_LEVEL, KAFKA_BROKERS, issuer, audience, staff auth) |
 | `<svc>/` | `deployment.yaml`, `service.yaml`, `pdb.yaml`, `configmap.yaml` for identity, catalog, commerce, ticketing, notification, queue-http, queue-controller |
+| `web/` | the nginx gateway (image `dticket/web`, `apps/web/Dockerfile`): `:80` buyer edge, `:8081` backoffice; no Secret, probes `GET /` on `http` |
 | `jobs/` | `migrate` (`-service=all -backfill-event-state`) and `kafkatopics` (`ensure -env production`), run before each rollout |
 
 Images: `backend/Dockerfile` with `--build-arg BIN=<identity|catalog|commerce|ticketing|notification|queue|migrate|keys|kafkatopics>`
@@ -61,24 +62,45 @@ name: `identity`, `catalog`, `commerce`, `notification`, and **`waiting-room` fo
 | Secret | Keys (env) |
 |---|---|
 | `dticket-identity` | `IDENTITY_DATABASE_URL` (`svc_identity`, `search_path=identity`), `REDIS_URL`, `IDENTITY_PRIVATE_JWK`, `OTP_PEPPER` |
-| `dticket-catalog` | `CATALOG_DATABASE_URL`, `S3_*` credentials and buckets |
+| `dticket-catalog` | `CATALOG_DATABASE_URL`, `CATALOG_SALE_LOCK_DATABASE_URL` (prod: a DIRECT Postgres DSN, Cloud SQL private IP `:5432`, not the pooler: the sale lock is a session advisory lock), `S3_*` credentials and buckets |
 | `dticket-commerce` | `COMMERCE_DATABASE_URL`, `REDIS_URL`, payment provider keys (`VNPAY_*`, `MOMO_*`), `PAYMENT_METHODS`, `TURNSTILE_SECRET` |
 | `dticket-ticketing` | `TICKETING_DATABASE_URL`, `TICKET_SIGNING_KEYS`, `TICKET_SIGNING_ACTIVE_KID` (the ticket QR keys) |
 | `dticket-notification` | `NOTIFICATION_DATABASE_URL`, `SMTP_*` |
 | `dticket-queue-http`, `dticket-queue-controller` | `WAITINGROOM_DATABASE_URL`, `REDIS_URL`, `INTERNAL_TOKEN`, `WR_TICKET_KEYS`, `WR_ADMISSION_KEYS` (the waiting room signing keys), `TURNSTILE_SECRET` |
+| every service Secret above | prod-gcp adds `KAFKA_SASL_USERNAME`, `KAFKA_SASL_PASSWORD` (Managed Kafka service account key), and `REDIS_URL` is `rediss://` (Memorystore) |
 | `dticket-migrate` | `DATABASE_URL` (the owner role `dticket`) |
 | `dticket-<svc>-grpc-tls` | `tls.crt`, `tls.key` (SAN: `identity`, `catalog`, `commerce`, `notification`; `waiting-room` for `dticket-queue-http-grpc-tls` and `dticket-queue-controller-grpc-tls`), `ca.crt` |
+
+prod-gcp also needs the ConfigMap `dticket-redis-ca` (key `ca.pem`, the Memorystore server CA, a public certificate)
+in the namespace: identity, commerce, queue-http and queue-controller mount it at `/etc/dticket/redis-ca` (`REDIS_CA_FILE`).
+Service DSNs through the pooler carry `target_session_attrs=read-write` (samples in `overlays/prod-gcp/config.yaml`).
 
 Not complete for a production launch: the buyer OTP has no provider yet (`OTP_MODE` only accepts `log`, refused
 outside development), and the prod values in the ConfigMaps (`KAFKA_BROKERS`, public URLs) are placeholders.
 
 ## Single-leader work with several replicas
 
-Every Deployment runs 2 replicas. What must run once is leased in the service's `periodic_lease` table: the outbox
+Base pins no replica count (one by default): `overlays/dev` runs 1 of each; `overlays/prod-gcp` scales each by an HPA
+(min 2) and pins queue-controller at 2. What must run once is leased in the service's `periodic_lease` table: the outbox
 relay (`outbox.relay`, lease 10 s, renewed every 3 s) and the periodic jobs (`jobs.Runner.Every`); queued jobs are
 claimed `FOR UPDATE SKIP LOCKED`; Kafka consumers share their consumer group; the waiting room controller elects its
 leader in Redis. In-memory caches are per replica by design. Compose runs commerce with `deploy.replicas: 2` to prove
 it: chaos CH-16 (one replica killed mid-order) and CH-20 (the relay leader killed mid-batch) in `e2e/chaos`.
+
+## Overlays
+
+| Overlay | What |
+|---|---|
+| `overlays/dev` | the base at 1 replica per workload, no HPA |
+| `overlays/prod-gcp` | GKE Autopilot, `asia-southeast1`: HPA (CPU 60 %; web 2-6, queue-http 2-10, commerce 2-10, identity / catalog / ticketing / notification 2-6; queue-controller fixed 2), zone spread (`topology.kubernetes.io/zone`), a ServiceAccount per service with a Workload Identity annotation, Gateway API (`gke-l7-global-external-managed`, Cloud Armor `dticket-armor`; domain and certificate are placeholders), NetworkPolicies, Kafka TLS + SASL PLAIN, Redis CA mount |
+
+prod-gcp details worth knowing:
+
+- `API_TASK_COUNT` is `"2"`, only the fallback when commerce cannot read its heartbeat count from Postgres.
+- nginx trusts `X-Forwarded-For` only from `35.191.0.0/16` and `130.211.0.0/22` (ConfigMap `dticket-web-real-ip` over `/etc/nginx/real_ip.conf`); never RFC1918, every pod is in it.
+- NetworkPolicy: `web` accepts only the load balancer ranges on 80 and 8081; the Go services accept only dticket pods (web and each other) plus the managed Prometheus collector on the internal ports. Egress is not restricted.
+- The backoffice listener (`:8081`) has no public route: add one only behind a staff IdP.
+- The web image's nginx.conf resolves upstreams with the compose resolver (`127.0.0.11`); an image for a cluster must point `resolver` at kube-dns before this overlay serves traffic.
 
 ## Edge (final gateway table)
 

@@ -1,0 +1,8 @@
+# queue-controller: exactly 2 (a leader elected in Redis and a standby), never autoscaled. Every other Deployment's
+# count belongs to its HPA (hpa.yaml): base carries no `replicas`.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: queue-controller
+spec:
+  replicas: 2

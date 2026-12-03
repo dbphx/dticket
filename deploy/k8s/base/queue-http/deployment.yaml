@@ -9,7 +9,6 @@ metadata:
     app.kubernetes.io/name: queue-http
     app.kubernetes.io/component: queue-http
 spec:
-  replicas: 2
   revisionHistoryLimit: 5
   selector:
     matchLabels:

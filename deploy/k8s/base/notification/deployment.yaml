@@ -9,7 +9,6 @@ metadata:
     app.kubernetes.io/name: notification
     app.kubernetes.io/component: notification
 spec:
-  replicas: 2
   revisionHistoryLimit: 5
   selector:
     matchLabels:

@@ -1,0 +1,15 @@
+# dev: the base at one replica per workload and no HPA (a small cluster, or a smoke test of the manifests). Images stay
+# at the base's `latest`; pin them here for anything shared. The autoscaling dev overlay is dev-hpa (plan scalable-deploy).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+replicas:
+  - { name: identity, count: 1 }
+  - { name: catalog, count: 1 }
+  - { name: commerce, count: 1 }
+  - { name: ticketing, count: 1 }
+  - { name: notification, count: 1 }
+  - { name: queue-http, count: 1 }
+  - { name: queue-controller, count: 1 }
+  - { name: web, count: 1 }

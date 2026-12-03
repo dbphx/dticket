@@ -1,0 +1,72 @@
+# Gateway API on GKE: a global external Application Load Balancer. Placeholders: the domain, the certificate and the
+# Cloud Armor policy (created by the platform: ops/runbooks/gcp-setup.md). TLS ends at the load balancer; web sees HTTP
+# with X-Forwarded-For (web-real-ip.yaml). Only the buyer edge (web :80) is routed: the backoffice listener (:8081) has
+# no public route until a staff IdP sits in front of it.
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: dticket
+spec:
+  gatewayClassName: gke-l7-global-external-managed
+  listeners:
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: dticket.example.invalid
+      tls:
+        mode: Terminate
+        options:
+          networking.gke.io/pre-shared-certs: dticket-cert # placeholder: a Google-managed certificate
+      allowedRoutes:
+        kinds:
+          - kind: HTTPRoute
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: web
+spec:
+  parentRefs:
+    - name: dticket
+      sectionName: https
+  hostnames:
+    - dticket.example.invalid
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: web
+          port: 80
+---
+apiVersion: networking.gke.io/v1
+kind: GCPBackendPolicy
+metadata:
+  name: web
+spec:
+  default:
+    securityPolicy: dticket-armor # placeholder: the Cloud Armor policy
+    timeoutSec: 30
+  targetRef:
+    group: ""
+    kind: Service
+    name: web
+---
+apiVersion: networking.gke.io/v1
+kind: HealthCheckPolicy
+metadata:
+  name: web
+spec:
+  default:
+    config:
+      type: HTTP
+      httpHealthCheck:
+        port: 80
+        requestPath: /
+  targetRef:
+    group: ""
+    kind: Service
+    name: web

@@ -1,0 +1,63 @@
+# Ingress rules (Dataplane V2 on Autopilot enforces them). A pod selected by a policy accepts only what the policy lists.
+#
+# web: only the Google Cloud load balancer (health checks and proxies) on its serving ports.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: web-from-gclb
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: web
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 35.191.0.0/16
+        - ipBlock:
+            cidr: 130.211.0.0/22
+      ports:
+        - { protocol: TCP, port: 80 }
+        - { protocol: TCP, port: 8081 }
+---
+# The Go services: only dticket pods (web, and the services among themselves: catalog, notification, queue-http and
+# queue-controller to commerce / identity over gRPC and JWKS, commerce to identity and queue-http JWKS). Nothing from
+# outside the namespace except the managed Prometheus collector reading /metrics on the internal ports.
+# Kubelet probes come from the node and are not filtered.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: services-from-dticket
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values:
+          - identity
+          - catalog
+          - commerce
+          - ticketing
+          - notification
+          - queue-http
+          - queue-controller
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/part-of: dticket
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gmp-system
+      ports:
+        - { protocol: TCP, port: 9121 }
+        - { protocol: TCP, port: 9122 }
+        - { protocol: TCP, port: 9020 }
+        - { protocol: TCP, port: 9124 }
+        - { protocol: TCP, port: 9125 }
+        - { protocol: TCP, port: 3090 }
+        - { protocol: TCP, port: 3100 }
