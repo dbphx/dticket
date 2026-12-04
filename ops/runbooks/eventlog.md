@@ -36,7 +36,7 @@ kg() { docker compose -p dticket-full exec -T kafka /opt/kafka/bin/kafka-consume
 
 ## ClickHouse chết hoặc đầy
 
-- eventlog tự chờ: mỗi partition giữ batch đang dở, tạm dừng fetch, thử lại mỗi ≤ 15 s, **không commit offset**. Không cần khởi động lại eventlog. Khi ClickHouse lên, lag về 0 trong vài chục giây (đo ở dev: 597 000 bản ghi trong ~30 s).
+- eventlog tự chờ: mỗi member giữ batch đang dở (≤ 20 000 bản ghi / 32 MiB), không poll thêm, thử lại mỗi ≤ 15 s, **không commit offset**. Không cần khởi động lại eventlog. Khi ClickHouse lên, lag về 0 trong vài chục giây (đo ở dev: 597 000 bản ghi trong ~30 s).
 - Giới hạn: Kafka giữ bản ghi 7 ngày. ClickHouse chết lâu hơn thì phần quá hạn của các topic `delete` (đơn, thanh toán, vé…) không vào được kho log nữa (dữ liệu nghiệp vụ vẫn nguyên trong Postgres).
 - Hết bộ nhớ (container bị kill, `mem_limit` 1280 MB): xem log `clickhouse`; giảm tải đọc (truy vấn tay nặng) hoặc tăng `max_server_memory_usage` trong `infra/clickhouse/config.xml` cùng `mem_limit`.
 - Đầy đĩa: giảm thời hạn giữ (`EVENTLOG_TTL_LONG_DAYS`, khởi động lại eventlog để nó `MODIFY TTL`), hoặc xoá partition cũ: `ch "ALTER TABLE eventlog.events DROP PARTITION 202611"` (theo tháng `YYYYMM` của `ts`).
@@ -53,7 +53,7 @@ kg() { docker compose -p dticket-full exec -T kafka /opt/kafka/bin/kafka-consume
 ch "SELECT ts, topic, \`partition\`, \`offset\`, type, reason, substring(payload, 1, 200) FROM eventlog.rejected FINAL ORDER BY ts DESC LIMIT 20"
 ```
 
-Bản ghi vẫn nằm trên Kafka; consumer đã đi tiếp. `payload is not JSON` / `not one JSON object`: bên ghi sai định dạng. `payload is not a dticket.events.v1.X`: payload không khớp proto mà header `dt-schema` nêu (thường là binary cũ / mới lệch nhau). Sửa bên ghi; muốn nạp lại sau khi sửa eventlog thì đọc lại từ đầu (mục dưới). Kiểu sự kiện **chưa biết** không bị từ chối: nó vào `events` với khoá rỗng; thêm khoá cho nó ở `backend/internal/eventlog/decode.go` (`keys`).
+Bản ghi vẫn nằm trên Kafka; consumer đã đi tiếp. `payload is not JSON` / `not one JSON object`: bên ghi sai định dạng. `payload is not a dticket.events.v1.X`: payload không khớp proto mà header `dt-schema` nêu (thường là binary cũ / mới lệch nhau). `event time outside 1900..2299`: header `dt-occurred-at` ngoài khoảng ClickHouse lưu được. `store refused the row: …`: ClickHouse từ chối đúng dòng đó trong khi vẫn khoẻ (eventlog đã chia batch để tìm ra nó, log ERROR `row refused by the store, moved to rejected`); đọc lỗi kèm theo, đây là bug cần sửa ở `decode.go` / schema. Sửa bên ghi; muốn nạp lại sau khi sửa eventlog thì đọc lại từ đầu (mục dưới). Kiểu sự kiện **chưa biết** không bị từ chối: nó vào `events` với khoá rỗng; thêm khoá cho nó ở `backend/internal/eventlog/decode.go` (`keys`).
 
 ## Kiểm không mất dữ liệu
 
@@ -100,6 +100,23 @@ docker compose -p dticket-full start eventlog    # tự tạo lại database, b�
 
 Đặt `EVENTLOG_TTL_SHORT_DAYS` / `EVENTLOG_TTL_LONG_DAYS` (compose đọc từ shell / `.env`), khởi động lại eventlog; log `eventlog schema ready applied=["ttl events 90/400", …]` xác nhận. ClickHouse áp TTL khi merge, không tức thì. Thời hạn theo quy định kế toán cần được chốt trước khi lên prod.
 
-## Riêng tư
+## Riêng tư và thời hạn giữ
 
-Payload được che trước khi lưu (`backend/internal/platform/pii`): e-mail `a***@domain`, số điện thoại còn 3 số cuối, bỏ trường tên giống token / secret / signature / password / otp / card. Tên người mua, id, IP được giữ. Thấy dữ liệu nhạy cảm lọt vào kho: thêm tên trường vào deny-list của `pii`, deploy, rồi reset kho và đọc lại (mục trên) để ghi đè phần cũ.
+Quyết định (spec, mục "Retention and personal data"): kho log giữ 400 ngày và kiểm soát truy cập yếu hơn DB dịch vụ, nên chỉ giữ thứ cần để truy vết. Payload được che trước khi lưu (`backend/internal/platform/pii`): e-mail `a***@domain`, số điện thoại còn 3 số cuối, tên người còn chữ cái đầu (`N. V. A.`), **mã vé chỉ còn 3 ký tự cuối** (`tickets[].code`: app soát vé nhận mã gõ tay), bỏ trường có từ token / secret / signature / password / otp / card / cookie. Id, mã đơn, IP được giữ (khoá tra cứu). Mỗi lần tra cứu được ghi log (`trace lookup`, có `staff`).
+
+Kiểm kho không còn dữ liệu chưa che:
+
+```sh
+ch "SELECT countIf(type = 'tickets.issued' AND match(payload, '\"code\":\"[^*\"]{4,}\"')) AS ma_ve_chua_che, countIf(match(payload, '\"(fullName|buyerName)\":\"[^\"]*[[:alpha:]]{2}')) AS ten_chua_che, countIf(match(payload, '[A-Za-z0-9._%+-]{2,}@[A-Za-z0-9.-]+\\.[a-z]{2,}')) AS email_chua_che FROM eventlog.events"
+```
+
+Cả ba phải bằng 0. Thấy dữ liệu nhạy cảm lọt vào kho (hoặc thêm một kiểu sự kiện mang thông tin vào cổng / bí mật): thêm rule vào `maskRules` (`backend/internal/eventlog/decode.go`) hoặc từ khoá vào `pii`, deploy eventlog, rồi **làm rỗng kho và đọc lại** để phần đã lưu cũng được che:
+
+```sh
+docker compose -p dticket-full stop eventlog
+ch "TRUNCATE TABLE eventlog.events"; ch "TRUNCATE TABLE eventlog.rejected"
+kg --group eventlog --reset-offsets --to-earliest --all-topics --execute
+docker compose -p dticket-full start eventlog
+```
+
+Chỉ lấy lại được phần Kafka còn giữ (7 ngày; topic compact: trạng thái mới nhất).

@@ -121,8 +121,8 @@ Compose truyền `${SMTP_*:-}` vào notification (và commerce cho rollback); kh
 | `EVENTLOG_CLICKHOUSE_USER` / `EVENTLOG_CLICKHOUSE_PASSWORD` | `eventlog` / – | mật khẩu bắt buộc ngoài dev/test; compose lấy `CLICKHOUSE_USER` / `CLICKHOUSE_PASSWORD` (mặc định dev `dticket-clickhouse-dev`), cùng giá trị container `clickhouse` dùng để tạo user |
 | `EVENTLOG_CLICKHOUSE_DATABASE` | `eventlog` | dịch vụ tự tạo database và bảng lúc khởi động |
 | `EVENTLOG_CLICKHOUSE_TLS` | `false` | `true` cho ClickHouse quản lý (cổng 9440) |
-| `EVENTLOG_TTL_SHORT_DAYS` / `EVENTLOG_TTL_LONG_DAYS` | 90 / 400 | thời hạn giữ: dòng `http` + `limit` (giai đoạn 2) / mọi dòng khác và `rejected`. Đổi rồi khởi động lại: dịch vụ `ALTER TABLE … MODIFY TTL`. **Thời hạn theo quy định kế toán cần chốt trước prod.** |
-| `EVENTLOG_BATCH_ROWS` / `EVENTLOG_FLUSH_MS` | 5000 / 1000 | batch của một partition được ghi khi chạm một trong hai |
+| `EVENTLOG_TTL_SHORT_DAYS` / `EVENTLOG_TTL_LONG_DAYS` | 90 / 400 | thời hạn giữ: dòng `http` + `limit` (giai đoạn 2) / mọi dòng khác và `rejected`. Đổi rồi khởi động lại: dịch vụ `ALTER TABLE … MODIFY TTL` với `materialize_ttl_after_modify = 0` (không viết lại bảng; dòng cũ theo TTL mới khi part được merge). **Thời hạn theo quy định kế toán cần chốt trước prod.** |
+| `EVENTLOG_BATCH_ROWS` / `EVENTLOG_BATCH_BYTES` / `EVENTLOG_FLUSH_MS` | 20000 / 33554432 (32 MiB) / 1000 | batch của cả member (gộp mọi partition) được ghi bằng một insert khi chạm một trong ba; rows và bytes cũng là mức bộ nhớ member giữ khi ClickHouse chết. Compose đặt `mem_limit: 320m`, `GOMEMLIMIT=200MiB` |
 | `KAFKA_*`, `STAFF_AUTH_MODE`, `LOG_LEVEL` | như các dịch vụ khác | |
 
 **Chạy:** `pnpm full:up` dựng luôn `clickhouse` và `eventlog`. Thêm vào stack đang chạy mà không đụng service khác: `docker compose -p dticket-full -f docker-compose.yml -f docker-compose.scale.yml --profile full up -d --build --wait --no-deps clickhouse eventlog web` (`web` chỉ khi nginx hoặc admin đổi). Chạy trên máy (`pnpm dev`): `docker compose --profile eventlog up -d clickhouse` rồi `go run ./backend/cmd/eventlog -envfile` (gateway dev trỏ `/v1/admin/trace` tới `host.docker.internal:4026`; không chạy thì route trả 502). Xem dữ liệu: `docker compose -p dticket-full exec clickhouse clickhouse-client --user eventlog --password dticket-clickhouse-dev`.
@@ -131,7 +131,7 @@ Compose truyền `${SMTP_*:-}` vào notification (và commerce cho rollback); kh
 
 | Chết | Hiện tượng | Tự hồi phục |
 |---|---|---|
-| ClickHouse | `dticket_eventlog_insert_errors_total` tăng, `dticket_eventlog_lag_records` tăng, log WARN "insert failed, retrying; offsets not committed"; `/v1/admin/trace` → `503 EVENTLOG_UNAVAILABLE`; `/readyz` của eventlog fail (container vẫn healthy: healthcheck là `/healthz`) | có: mỗi partition giữ batch đang dở (tối đa ~5 000 dòng + một lần fetch), tạm dừng fetch, thử lại mỗi ≤ 15 s; ClickHouse lên lại thì ghi tiếp rồi mới commit. Kafka giữ bản ghi 7 ngày: ClickHouse chết lâu hơn thì mất phần quá hạn của các topic `delete` |
+| ClickHouse | `dticket_eventlog_insert_errors_total` tăng, `dticket_eventlog_lag_records` tăng, log WARN "insert failed, retrying; offsets not committed"; `/v1/admin/trace` → `503 EVENTLOG_UNAVAILABLE`; `/readyz` của eventlog fail (container vẫn healthy: healthcheck là `/healthz`) | có: mỗi member giữ batch đang dở (≤ 20 000 bản ghi / 32 MiB, cộng tối đa 16 MiB client đã fetch), không poll thêm, thử lại mỗi ≤ 15 s; ClickHouse lên lại thì ghi tiếp rồi mới commit. Kafka giữ bản ghi 7 ngày: ClickHouse chết lâu hơn thì mất phần quá hạn của các topic `delete` |
 | eventlog | trang Truy vết lỗi 502 / 503; lag của group `eventlog` tăng | có: khởi động lại đọc tiếp từ offset đã commit; phần đã insert mà chưa commit được ghi lại và bảng tự gộp |
 | Kafka | eventlog chờ; không có gì mới để ghi | có: sự kiện domain nằm trong outbox, tới sau |
 

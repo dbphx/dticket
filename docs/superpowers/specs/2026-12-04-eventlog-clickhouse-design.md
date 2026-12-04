@@ -99,6 +99,23 @@ C. A log shipper (Vector / Fluent Bit) from container stdout. Good for raw logs,
   retention requirement is the user's to confirm before prod).
 - Schema managed by versioned SQL files applied by the service at start (`eventlog.schema_version`), idempotent.
 
+### Retention and personal data (decided in the phase 1 review, 2026-12-04)
+
+The log is kept long (400 days) in a store with weaker access control than the service databases, so it holds
+only what a trace needs. Before a payload is stored (`backend/internal/platform/pii`, also for rejected
+records): e-mail → `a***@domain`; phone → last 3 digits; a person's name (`fullName`, `buyerName` and the
+like) → initials, because the customer id is the key and the name adds nothing to a trace; any field whose
+key has the word token / secret / signature / password / otp / card / cvv / cookie / authorization / api key →
+dropped; free text has e-mail addresses and phone numbers masked in place. Credentials whose key says nothing
+are masked by path: the ticket code (`tickets[].code` of `tickets.issued`, which the check-in app accepts
+typed by hand) keeps its last 3 characters. The event messages were audited for other credentials (QR
+payloads, tokens, device secrets, enroll codes, OTPs): none is carried by a domain event today; a new event
+type must be checked the same way before it ships (the rule list is `maskRules` in
+`backend/internal/eventlog/decode.go`). Ids, order codes and IPs are kept: they are the lookup keys. A change
+of these rules is applied to what is already stored by emptying the log store and replaying the group
+(runbook), since Kafka still holds the last 7 days. Every trace lookup is logged with the staff id and its
+parameters until the audit topic of phase 2 carries it.
+
 ### Reading it (staff)
 
 - `GET /v1/admin/trace?orderId|orderCode|txn|customerId|requestId|jti|deviceHash|ip&from&to&limit` on the eventlog

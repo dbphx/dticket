@@ -122,7 +122,7 @@ Không gửi: `inventory.hold.*`, `inventory.sold.*`, `catalog.show.rescheduled`
 | `waitingroom.availability` | queue-controller | commerce.availability, catalog.event-state | `waitingroom.event_availability` (guard `asOf` / version) | DLQ sau 5 lần |
 | `waitingroom.event-state` | queue-controller | catalog.event-state | `waitingroom.event_state`; CANCELLED / ENDED → kết thúc phiên sống | **chặn**, `alert=P1` |
 | `catalog.availability` | catalog | commerce.availability | `catalog.availability_proj` (guard `asOf`) | DLQ sau 5 lần |
-| `eventlog` | eventlog (×N) | cả 10 topic domain (không đọc DLQ), từ đầu topic | batch theo partition (5 000 dòng hoặc 1 s) → ClickHouse `eventlog.events`; **commit offset sau khi insert được xác nhận** | insert lỗi: thử lại mãi với back-off, không commit, không chặn dịch vụ nào khác; bản ghi không giải mã được → `eventlog.rejected`, đi tiếp |
+| `eventlog` | eventlog (×N) | cả 10 topic domain (không đọc DLQ), từ đầu topic | một batch mỗi member gộp mọi partition (20 000 bản ghi, 32 MiB hoặc 1 s) → một insert vào ClickHouse `eventlog.events`; **commit offset sau khi insert được xác nhận** | insert lỗi: thử lại mãi với back-off, không commit, không chặn dịch vụ nào khác; bản ghi không giải mã được → `eventlog.rejected`, đi tiếp |
 
 Group chặn không có DLQ vì bỏ qua một bản ghi là sai nghiệp vụ (bỏ một lệnh huỷ = bán suất đã huỷ, bỏ một lệnh khoá = khách bị khoá vẫn mua). Runbook: `ops/runbooks/projection-rebuild.md`, `dlq-replay.md`.
 
@@ -163,7 +163,7 @@ Group chặn không có DLQ vì bỏ qua một bản ghi là sai nghiệp vụ (
 | `ticketing` | `full` | `dticket-ticketing:local` | – | |
 | `notification` | `full` | `dticket-notification:local` | – | |
 | `clickhouse` | `full`, `eventlog` | `clickhouse/clickhouse-server:26.8.54.12-alpine@sha256:0837…` (dòng LTS 26.8; cùng image với `testkit.ClickHouseImage`) | 127.0.0.1:19000 (native), 127.0.0.1:18123 (HTTP) | kho log sự kiện (database `eventlog`); một node, volume `clickhouse`, user `eventlog` + mật khẩu (`CLICKHOUSE_PASSWORD`, mặc định dev `dticket-clickhouse-dev`), tối đa 1 GiB RAM, tắt mọi bảng `system.*_log` (`infra/clickhouse/config.xml`) |
-| `eventlog` | `full` | `dticket-eventlog:local` | – | 1 replica (2 với `docker-compose.scale.yml`); group `eventlog` → ClickHouse; `/v1/admin/trace` sau gateway :8081 |
+| `eventlog` | `full` | `dticket-eventlog:local` | – | 1 replica (2 với `docker-compose.scale.yml`), `mem_limit` 320 MB; group `eventlog` → ClickHouse; `/v1/admin/trace` sau gateway :8081 |
 | `web` | `full` | `dticket-web:local` | 127.0.0.1:8080, :8081, :3000, :4020 | gateway; :4020 là facade dev |
 
 Compose mặc định chạy **một replica** mỗi dịch vụ (máy dev 1 node). `docker-compose.scale.yml` là override cho chaos / scale: commerce ×3, queue-http ×2, queue-controller ×2 (`pnpm full:up:scale`, rồi `pnpm e2e:chaos` / `pnpm e2e:scale`). Nginx của `web` nạp `real_ip.conf` và `upstreams.conf` (include; k8s thay bằng ConfigMap).
@@ -232,7 +232,7 @@ Việc của queue-controller (`backend/internal/wr/controller/`): leader lock; 
 | Postgres | một schema mỗi dịch vụ (bảng chi tiết ở [data-model.md](data-model.md)); mỗi schema có `outbox`, `inbox`, `job`, `periodic_lease`, `audit_log` riêng. `public` chỉ còn bảng lịch sử rỗng và `goose_db_version` | không SQL chéo schema (role chặn) |
 | Redis | trạng thái hàng chờ, van 2 (`holdBudget`, `holdRate`), token bucket rate limit, marker chặn khách, rate limit OTP / mật khẩu, cfg và dấu `armed` của cổng | **không giữ số vé** (spec 07 D1). Mất Redis không làm sai tồn kho |
 | Kafka | sự kiện và snapshot trạng thái giữa dịch vụ | không là nguồn đúng: mọi sự kiện còn trong outbox ≥ 7 ngày sau khi gửi |
-| ClickHouse (database `eventlog`, GO-API-131) | bản sao chỉ-ghi-thêm của sự kiện domain (payload đã che e-mail / số điện thoại, bỏ trường bí mật), 400 ngày; bản ghi không giải mã được (`rejected`) | **không là nguồn đúng**, không dùng để đối soát tiền (trang Đối soát đọc Postgres). Mất cả volume: dựng lại được phần Kafka còn giữ (7 ngày; topic compact: trạng thái mới nhất) |
+| ClickHouse (database `eventlog`, GO-API-131) | bản sao chỉ-ghi-thêm của sự kiện domain (payload đã che e-mail / số điện thoại / tên người / mã vé, bỏ trường bí mật), 400 ngày; bản ghi không giải mã được (`rejected`) | **không là nguồn đúng**, không dùng để đối soát tiền (trang Đối soát đọc Postgres). Mất cả volume: dựng lại được phần Kafka còn giữ (7 ngày; topic compact: trạng thái mới nhất) |
 | Kho S3 (dev SeaweedFS, prod S3), hai bucket | ảnh gốc đã encode lại và các cỡ w480/w960/w1600 | dữ liệu nghiệp vụ |
 
 **Redis dùng chung (ngoại lệ có chủ ý):** guard của commerce chạy Lua của phòng chờ và đọc khoá theo hàng (`cfg`, `boot`, `e:{cid}`, `rv`, `rvc`, `bucket2`, `stats`, `armed`); commerce ghi sức khoẻ route cho phanh của controller. Hợp đồng: `internal/contracts/wrredis` (phòng chờ sở hữu), golden test hai phía.

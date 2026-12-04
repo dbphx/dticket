@@ -132,7 +132,7 @@ routes by `tools/gateway/routes.test.mjs`):
 | buyer edge | `^~ /v1/admin/`, any other `/v1/` | 404 |
 | backoffice | `~ ^/v1/admin/(shows/[^/]+/(checkin\|attendees)\|checkin/)` | ticketing |
 | backoffice | `/v1/admin/emails` | notification (commerce as backup) |
-| backoffice | `/v1/admin/trace` | eventlog — **not in these manifests yet** (GO-API-131 phase 1 is compose only): before a web image built from `infra/compose/nginx.conf` with this route is rolled out here, add an `upstream eventlog` to `components/web-upstreams/configmap.yaml` (nginx refuses to start on an undeclared upstream) and the eventlog Deployment / Service / NetworkPolicy |
+| backoffice | `/v1/admin/trace` | eventlog. The gateway side is in place (`upstream eventlog` in `components/web-upstreams/configmap.yaml`, so the web pod starts); **the eventlog Deployment / Service / NetworkPolicy and a ClickHouse to write to are not in these manifests yet** (GO-API-131 phase 1 is compose only): until they are, the route answers 502 here and nothing else is affected |
 | backoffice | `/v1/admin/risk-flags`, `/v1/admin/sales` | commerce |
 | backoffice | `/v1/admin/` (rest; seat map upload ≤ 3 MB) | catalog |
 | backoffice | `/admin/v1/waiting-room/` | queue-http |
