@@ -26,6 +26,7 @@ import (
 	"github.com/dticket/backend/internal/catalog"
 	"github.com/dticket/backend/internal/catalogadmin"
 	"github.com/dticket/backend/internal/commerce/commercehttp"
+	"github.com/dticket/backend/internal/eventlog"
 	"github.com/dticket/backend/internal/guard"
 	"github.com/dticket/backend/internal/identity"
 	notifadmin "github.com/dticket/backend/internal/notification/admin"
@@ -94,6 +95,9 @@ func All() ([]Route, error) {
 	notificationH := api.NewServer(api.Deps{Log: log, Service: "notification",
 		Notification: notifadmin.New(nil, staff, nil, log)})
 
+	// eventlog (cmd/eventlog): the backoffice trace route
+	eventlogH := api.NewServer(api.Deps{Log: log, Service: "eventlog", Trace: eventlog.NewModule(nil, staff, log)})
+
 	// ticketing (cmd/ticketing): the buyer's tickets, the check-in devices and the check-in backoffice API
 	ticketingH := tickethttp.NewRouter(nil, auth, staff, log)
 
@@ -105,6 +109,7 @@ func All() ([]Route, error) {
 		{"identity", "identity", identityH},
 		{"catalog", "catalog", catalogH},
 		{"commerce", "commerce", commerceH},
+		{"eventlog", "eventlog", eventlogH},
 		{"notification", "notification", notificationH},
 		{"ticketing", "ticketing", ticketingH},
 		{"queue-http", "queue_http", httpapi.RouteTable()},

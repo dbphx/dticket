@@ -7,3 +7,5 @@ services:
     deploy: { replicas: 2 }
   queue-controller:
     deploy: { replicas: 2 }
+  eventlog: # two members share the partitions of group eventlog (a rebalance never commits before the insert)
+    deploy: { replicas: 2 }

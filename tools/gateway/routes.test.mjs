@@ -152,7 +152,7 @@ const primary = routes.filter((r) => !r.backup);
 
 test('cmd/routes lists every service with a public router', () => {
   const services = new Set(routes.map((r) => r.service));
-  assert.deepEqual([...services].sort(), ['catalog', 'commerce', 'identity', 'notification', 'queue-http', 'ticketing']);
+  assert.deepEqual([...services].sort(), ['catalog', 'commerce', 'eventlog', 'identity', 'notification', 'queue-http', 'ticketing']);
 });
 
 test('no route (method + pattern) is served by two services, but /healthz and backups', () => {
@@ -324,6 +324,7 @@ for (const { rel, ports } of confs) {
         ['/v1/events/some-slug', 'catalog'],
         ['/v1/admin/events', null],
         ['/v1/admin/emails', null],
+        ['/v1/admin/trace', null], // the event trace: backoffice only
         ['/v1/admin/risk-flags', null],
         ['/v1/admin/sales', null],
         ['/dev/token', null],
@@ -362,6 +363,7 @@ for (const { rel, ports } of confs) {
       const table = [
         ['/v1/admin/emails', 'notification'],
         ['/v1/admin/emails/a1/resend', 'notification'],
+        ['/v1/admin/trace', 'eventlog'],
         ['/v1/admin/risk-flags', 'commerce'],
         ['/v1/admin/risk-flags/a1/dismiss', 'commerce'],
         ['/v1/admin/sales', 'commerce'],
@@ -408,6 +410,7 @@ for (const { rel, ports } of confs) {
         ['/v1/events', 'catalog'],
         ['/v1/admin/events', 'catalog'],
         ['/v1/admin/emails', 'notification'],
+        ['/v1/admin/trace', 'eventlog'],
         ['/v1/admin/risk-flags', 'commerce'],
         ['/v1/admin/sales/export.csv', 'commerce'],
         ['/v1/admin/shows/a1/cancel', 'catalog'],

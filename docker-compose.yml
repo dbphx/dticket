@@ -499,6 +499,58 @@ services:
       migrate: { condition: service_completed_successfully }
       pgbouncer: { condition: service_healthy }
       devtls: { condition: service_completed_successfully } # ./.dev/tls (Kafka / Redis CA) written before start
+  # ---- event log (spec 2026-12-04-eventlog-clickhouse-design, phase 1): never on the buy path ----
+  # ClickHouse 26.8 (the current LTS line), pinned by tag and digest; the same image is backend/internal/testkit
+  # ClickHouseImage (the Go tests): change both together. One node, 1 GiB, no system log tables
+  # (infra/clickhouse/config.xml). Native :9000 and HTTP :8123 are published on loopback as :19000 and :18123
+  # (host :9000 is the media store). Reset the log store alone: `docker compose -p dticket-full rm -sf clickhouse
+  # eventlog && docker volume rm dticket-full_clickhouse` (ops/runbooks/eventlog.md), then also delete the
+  # consumer group `eventlog` so that everything Kafka still has is read again.
+  clickhouse:
+    profiles: ["full", "eventlog"]
+    image: clickhouse/clickhouse-server:26.8.54.12-alpine@sha256:08372f83b493d1405bd3d39e7a4881f38c27b11e581b41bbfc8ad606ec6e4818
+    environment:
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-eventlog} # replaces the image's password-less default user
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-dticket-clickhouse-dev}
+      CLICKHOUSE_DB: eventlog
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "0"
+    ports: ["127.0.0.1:19000:9000", "127.0.0.1:18123:8123"]
+    volumes:
+      - clickhouse:/var/lib/clickhouse
+      - ./infra/clickhouse/config.xml:/etc/clickhouse-server/config.d/dticket.xml:ro
+      - ./infra/clickhouse/users.xml:/etc/clickhouse-server/users.d/dticket.xml:ro
+    mem_limit: 1280m # max_server_memory_usage is 1 GiB
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8123/ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  eventlog: # group eventlog: every domain topic → ClickHouse (offsets committed after the insert); GET /v1/admin/trace (gateway :8081)
+    profiles: ["full"]
+    build: { context: ., dockerfile: backend/Dockerfile, args: { BIN: eventlog } }
+    image: dticket-eventlog:local
+    environment:
+      APP_ENV: development
+      STAFF_AUTH_MODE: mock # the backoffice's staff auth (X-Dev-Staff); refused outside development / test
+      <<: *kafka-client-env # no depends_on on kafka: it waits for Kafka, healthy without it
+      EVENTLOG_CLICKHOUSE_ADDR: clickhouse:9000 # native protocol; ClickHouse down: batches are retried, nothing committed
+      EVENTLOG_CLICKHOUSE_USER: ${CLICKHOUSE_USER:-eventlog}
+      EVENTLOG_CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-dticket-clickhouse-dev}
+      EVENTLOG_TTL_SHORT_DAYS: ${EVENTLOG_TTL_SHORT_DAYS:-90} # http / limit rows (phase 2)
+      EVENTLOG_TTL_LONG_DAYS: ${EVENTLOG_TTL_LONG_DAYS:-400} # domain events and rejected records
+      EVENTLOG_HTTP_ADDR: ":4026" # the trace route, reached through the gateway only (not published)
+      EVENTLOG_INTERNAL_ADDR: ":9126" # health, metrics
+    volumes: ["./.dev/tls:/tls:ro"]
+    healthcheck:
+      test: ["CMD", "/app", "-healthcheck"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    depends_on:
+      clickhouse: { condition: service_started } # not "healthy": the service retries until the store answers
+      devtls: { condition: service_completed_successfully } # ./.dev/tls (Kafka CA) written before start
   web: # the edge: nginx with both Vite apps baked in (apps/web/Dockerfile) and infra/compose/nginx.conf
     profiles: ["full"]
     build: { context: ., dockerfile: apps/web/Dockerfile, args: { VITE_PAYMENT_METHODS: "${VITE_PAYMENT_METHODS:-MOCK}", VITE_PAYMENT_HOSTS: "${VITE_PAYMENT_HOSTS:-}" } }
@@ -529,8 +581,11 @@ services:
       # the :8081 /v1/admin/emails* upstream. Not a hard dependency of the edge: in the rollback it is scaled
       # to 0 (the api serves the routes, nginx's backup server), so only "started"
       notification: { condition: service_started, required: false }
+      # the :8081 /v1/admin/trace upstream; the edge does not wait for it (the page answers 503 without it)
+      eventlog: { condition: service_started, required: false }
 
 volumes:
+  clickhouse: # the event log store (eventlog.*); safe to delete on its own
   keys:
   s3:
   kafka:
