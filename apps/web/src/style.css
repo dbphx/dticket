@@ -299,6 +299,7 @@ select { font: inherit; padding: 10px 12px; border-radius: 12px; border: 1px sol
 .zone-key .zk-left { grid-column: 2 / span 2; font-size: .8rem; color: var(--muted); }
 .zone-key.sel { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
 .zone-key:disabled { opacity: .55; cursor: not-allowed; }
+.zone-key.off .swatch { background: #4a5150; } /* same grey as a closed area on the map */
 .zone-pick { margin-top: 12px; }
 .zone-pick li.chosen { background: var(--accent-soft); padding-left: 10px; padding-right: 10px; border-radius: 10px; }
 

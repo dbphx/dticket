@@ -333,7 +333,8 @@ function renderZones(): void {
     const b = el('button', { type: 'button', class: `zone-key${open ? '' : ' off'}${chosen === z.code ? ' sel' : ''}`,
       'aria-pressed': String(chosen === z.code), 'data-zone-key': z.code });
     const sw = el('span', { class: 'swatch', 'aria-hidden': 'true' });
-    if (z.section.color && /^#[0-9a-fA-F]{6}$/.test(z.section.color)) sw.style.background = z.section.color;
+    // a zone that cannot be picked (sold out / not on sale) keeps the map's grey, not its price colour
+    if (open && z.section.color && /^#[0-9a-fA-F]{6}$/.test(z.section.color)) sw.style.background = z.section.color;
     b.append(sw, el('span', { class: 'zk-name', text: z.name }), el('span', { class: 'zk-price', text: formatPrice(z.tt.price, t.lang) }),
       el('span', { class: 'zk-left', text: zoneState(z.tt) }));
     b.disabled = !open;
