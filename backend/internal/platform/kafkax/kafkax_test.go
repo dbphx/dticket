@@ -84,7 +84,8 @@ func TestTopicsTable(t *testing.T) {
 		require.GreaterOrEqual(t, tp.PartitionsProd, tp.PartitionsDev, tp.Name)
 		require.Contains(t, []string{"delete", "compact"}, tp.Config["cleanup.policy"], tp.Name)
 	}
-	require.Len(t, Topics, 10+len(DLQGroups))
+	require.Len(t, Topics, 11+len(DLQGroups))
+	require.True(t, seen[AuditTopic])
 	for _, g := range DLQGroups {
 		require.True(t, seen[DLQTopic(g)], g)
 	}

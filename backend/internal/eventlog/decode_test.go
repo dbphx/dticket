@@ -292,7 +292,8 @@ func TestDecodeIsDeterministic(t *testing.T) {
 
 func TestTopicsAreTheDomainTopics(t *testing.T) {
 	ts := Topics()
-	require.Len(t, ts, 10)
+	require.Len(t, ts, 11)
+	require.Contains(t, ts, kafkax.AuditTopic)
 	for _, n := range ts {
 		require.False(t, strings.HasPrefix(n, "dticket.dlq."), n)
 	}

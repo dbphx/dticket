@@ -31,6 +31,10 @@ var (
 	compact    = map[string]string{"cleanup.policy": "compact"}
 )
 
+// AuditTopic carries the audit records of platform/auditlog (key = the trace key: order id, else customer id,
+// else request id). Its only consumer is the event log (group eventlog).
+const AuditTopic = "dticket.log.audit.v1"
+
 // DLQGroups are the consumer groups that move a failing record to their DLQ topic (Consumer groups table);
 // the blocking groups (commerce.*-projection) have none.
 var DLQGroups = []string{"ticketing", "notification", "waitingroom.orders", "waitingroom.availability", "catalog.availability"}
@@ -58,6 +62,8 @@ var Topics = func() []Topic {
 		{Name: "dticket.notification.email.v1", PartitionsDev: 3, PartitionsProd: 6, Config: deleteWeek},
 		{Name: "dticket.waitingroom.session-state.v1", PartitionsDev: 3, PartitionsProd: 6, Config: compact},
 		{Name: "dticket.waitingroom.revocation.v1", PartitionsDev: 3, PartitionsProd: 6, Config: deleteWeek},
+		// the audit records of platform/auditlog (http, gateway, limit): produced directly, acks=1, lossy
+		{Name: AuditTopic, PartitionsDev: 6, PartitionsProd: 12, Config: deleteWeek},
 	}
 	for _, g := range DLQGroups {
 		t = append(t, DLQTopicConfig(g))

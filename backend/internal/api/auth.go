@@ -12,6 +12,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 
+	"github.com/dticket/backend/internal/platform/auditlog"
 	"github.com/dticket/backend/internal/platform/jwks"
 )
 
@@ -163,6 +164,9 @@ func (a *BuyerAuth) Middleware(next http.Handler) http.Handler {
 			token = strings.TrimSpace(rest)
 		}
 		sub, claims, err := a.verify(token)
+		if err == nil || errors.Is(err, ErrBlocked) {
+			auditlog.With(r.Context(), auditlog.KeyCustomerID, sub) // the verified token's subject (memory only)
+		}
 		if errors.Is(err, ErrBlocked) {
 			RenderError(w, http.StatusForbidden, "ACCOUNT_BLOCKED", "This account is blocked.", nil)
 			return

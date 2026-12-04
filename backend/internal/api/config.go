@@ -15,6 +15,7 @@ import (
 	"time"
 
 	ticketmail "github.com/dticket/backend/internal/mail"
+	"github.com/dticket/backend/internal/platform/auditlog"
 	"github.com/dticket/backend/internal/platform/grpcx"
 	"github.com/dticket/backend/internal/platform/kafkax"
 	"github.com/dticket/backend/internal/platform/proxyaddr"
@@ -37,6 +38,9 @@ type Config struct {
 	KafkaBrokers []string
 	// KafkaSecurity is KAFKA_TLS / KAFKA_CA_FILE / KAFKA_SASL_* (zero = plaintext).
 	KafkaSecurity kafkax.Security
+	// Audit is the audit log's producer (AUDITLOG_ENABLED, AUDITLOG_HASH_SALT, AUDITLOG_QUEUE_SIZE,
+	// AUDITLOG_KAFKA_BROKERS; platform/auditlog). The zero value is off. The service sets Audit.Service.
+	Audit auditlog.Config
 	// TicketingMode is TICKETING_MODE: "service" (default: the ticketing service issues the tickets from
 	// order.paid on Kafka; the api runs nothing of ticketing) or "inprocess" (the rollback: payments queues
 	// tickets.issue in the ticketing schema with PAID and the api runs ticketing itself).
@@ -349,6 +353,11 @@ func LoadConfig(env map[string]string) (Config, error) {
 	}
 	c.AppEnv = get("APP_ENV")
 	c.DevEnv = platform.IsDevelopment(env) // one switch for api and queue (round 5 M2)
+	// the audit log (platform/auditlog): on by default in development and test, off in production until
+	// AUDITLOG_ENABLED=true (then AUDITLOG_HASH_SALT is required)
+	if c.Audit, err = auditlog.FromEnv(func(k string) string { return get(k) }, "", c.KafkaBrokers, c.KafkaSecurity, !c.DevEnv, nil); err != nil {
+		return Config{}, err
+	}
 	if c.TicketingMode == "inprocess" {
 		if c.TicketSigner, err = tickets.LoadSigner(func(k string) string { return env[k] }, c.DevEnv, slog.Default()); err != nil {
 			return Config{}, fmt.Errorf("TICKETING_MODE=inprocess: %w", err)
@@ -705,6 +714,9 @@ func LoadIdentityConfig(env map[string]string) (Config, error) {
 		return Config{}, fmt.Errorf("KAFKA_BROKERS: %w", err)
 	}
 	if c.KafkaSecurity, err = kafkax.SecurityFromGetter(func(k string) string { return get(k) }); err != nil {
+		return Config{}, err
+	}
+	if c.Audit, err = auditlog.FromEnv(func(k string) string { return get(k) }, "", c.KafkaBrokers, c.KafkaSecurity, !c.DevEnv, nil); err != nil {
 		return Config{}, err
 	}
 	c.GRPCTLS = grpcx.TLSFiles{Cert: get("GRPC_TLS_CERT"), Key: get("GRPC_TLS_KEY"), CA: get("GRPC_TLS_CA")}

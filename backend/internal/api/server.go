@@ -49,6 +49,9 @@ type Deps struct {
 	Trace Module
 	// Service names the process in traces ("" = "api").
 	Service string
+	// Audit is the audit-log middleware of the service (auditlog.Middleware; nil = none). It runs after the
+	// request id is set and outside the recoverer, so that a panic the recoverer answered is recorded as its 500.
+	Audit func(http.Handler) http.Handler
 }
 
 // NewServer returns the buyer / backoffice api router: /healthz (liveness, unchanged), edge tracing
@@ -64,7 +67,11 @@ func NewServer(d Deps) http.Handler {
 		name = "api"
 	}
 	r := chi.NewRouter()
-	r.Use(tracing.HTTPMiddleware(name), middleware.RequestID, requestLog(log), recoverer(log))
+	r.Use(tracing.HTTPMiddleware(name), middleware.RequestID, requestLog(log))
+	if d.Audit != nil {
+		r.Use(d.Audit)
+	}
+	r.Use(recoverer(log))
 	r.NotFound(func(w http.ResponseWriter, _ *http.Request) {
 		RenderError(w, http.StatusNotFound, "NOT_FOUND", "not found", nil)
 	})

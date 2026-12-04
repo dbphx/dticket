@@ -13,10 +13,20 @@
 //   - free text (a string with spaces: an error message, a reason) has its e-mail addresses and phone numbers
 //     masked in place.
 //
+// HTTP material (the audit records of platform/auditlog: headers, gateway parameters, callback parameters) is
+// masked with MaskHTTP, which also drops the keys that are credentials there and ordinary fields in a domain
+// event: a bare "code" (an OAuth authorization code; a ticket type's code is a label), "sessionId" / "session_id"
+// (the login session; a waiting-room session id is an id), "state" stays. In a URL value the query parameters
+// with a denied name are removed (a VNPay pay URL carries vnp_SecureHash).
+//
+// One key is kept although it has a denied word: signatureValid (keepKeys), the boolean verdict of a signature
+// check. Only its boolean value is kept: a string under that name is dropped.
+//
 // Ids and IPs are kept: they are what a trace is looked up by.
 package pii
 
 import (
+	"net/url"
 	"regexp"
 	"strings"
 	"unicode"
@@ -27,8 +37,16 @@ import (
 // deniedWords when one of them is a whole word of the key (too short to be matched inside other words).
 var (
 	deniedParts = []string{"token", "secret", "password", "passwd", "signature", "cookie", "authorization", "credential",
-		"apikey", "privatekey", "securehash", "creditcard", "debitcard", "cardnumber", "cardholder"}
-	deniedWords = map[string]bool{"otp": true, "card": true, "cards": true, "pwd": true, "cvv": true, "cvc": true, "pin": true}
+		"apikey", "privatekey", "securehash", "creditcard", "debitcard", "cardnumber", "cardholder",
+		// HTTP material (GO-API-131 phase 2): MoMo's accessKey, bearer values, key material
+		"accesskey", "bearer", "hashkey", "signingkey"}
+	deniedWords = map[string]bool{"otp": true, "card": true, "cards": true, "pwd": true, "cvv": true, "cvc": true, "pin": true,
+		// HTTP material: a JWT, a session id claim, a nonce, a salt, an HMAC (the mock gateway's "sig")
+		"jwt": true, "jwts": true, "sid": true, "nonce": true, "salt": true, "hmac": true, "mac": true, "sig": true}
+	// keepKeys are kept whatever their words say, by the key reduced to its words: only as a boolean.
+	keepKeys = map[string]bool{"signaturevalid": true}
+	// deniedHTTP are dropped from HTTP material only (MaskHTTP), by the whole key reduced to its words.
+	deniedHTTP = map[string]bool{"code": true, "sessionid": true, "authcode": true, "oauthcode": true}
 	// nameOwners: a key with the word "name" and one of these is a person's name (fullName, buyer_name); eventTitle,
 	// showName, venueName, ticketTypeName are not.
 	nameOwners = map[string]bool{"full": true, "buyer": true, "customer": true, "holder": true, "first": true, "last": true, "given": true,
@@ -77,10 +95,23 @@ func Words(key string) []string {
 	return out
 }
 
+// Kept reports whether key is one of the keys kept although a word of it is denied (signatureValid). Only a
+// boolean value is kept under it.
+func Kept(key string) bool { return keepKeys[strings.Join(Words(key), "")] }
+
+// DeniedHTTP reports whether a field named key is dropped from HTTP material: Denied, or one of the keys that
+// are credentials only there (code, sessionId).
+func DeniedHTTP(key string) bool {
+	return Denied(key) || deniedHTTP[strings.Join(Words(key), "")]
+}
+
 // Denied reports whether a field named key is dropped.
 func Denied(key string) bool {
 	w := Words(key)
 	joined := strings.Join(w, "")
+	if keepKeys[joined] {
+		return false
+	}
 	for _, p := range deniedParts {
 		if strings.Contains(joined, p) {
 			return true
@@ -247,20 +278,59 @@ func compile(rules []Rule) []rule {
 // Mask returns v (the result of decoding JSON: map[string]any, []any, string, json.Number, bool, nil) with
 // every level masked as the package comment says. Maps and slices are rebuilt, v is not changed.
 func Mask(v any, rules ...Rule) any {
-	return mask(nil, nil, v, compile(rules))
+	return mask(nil, nil, v, compile(rules), false)
+}
+
+// MaskHTTP is Mask for HTTP material: the keys of DeniedHTTP are dropped too, and a URL value loses its query
+// parameters with a denied name.
+func MaskHTTP(v any, rules ...Rule) any {
+	return mask(nil, nil, v, compile(rules), true)
+}
+
+// URL returns the URL s without the query parameters whose name is denied for HTTP material, and without its
+// userinfo and fragment. A value that does not parse loses everything from its "?".
+func URL(s string) string {
+	u, err := url.Parse(s)
+	if err != nil {
+		if i := strings.IndexAny(s, "?#"); i >= 0 {
+			return s[:i]
+		}
+		return s
+	}
+	u.User, u.Fragment, u.RawFragment = nil, "", ""
+	if u.RawQuery != "" {
+		q, err := url.ParseQuery(u.RawQuery)
+		if err != nil {
+			u.RawQuery = ""
+		} else {
+			for k := range q {
+				if DeniedHTTP(k) {
+					q.Del(k)
+				}
+			}
+			u.RawQuery = q.Encode()
+		}
+	}
+	return u.String()
 }
 
 // path is the normalised keys from the root; words the words of the innermost key.
-func mask(path []string, words []string, v any, rules []rule) any {
+func mask(path []string, words []string, v any, rules []rule, http bool) any {
 	switch x := v.(type) {
 	case map[string]any:
 		out := make(map[string]any, len(x))
 		for k, c := range x {
-			if Denied(k) {
+			if Denied(k) || (http && DeniedHTTP(k)) {
 				continue
 			}
 			w := Words(k)
-			out[k] = mask(append(path[:len(path):len(path)], strings.Join(w, "")), w, c, rules)
+			if keepKeys[strings.Join(w, "")] {
+				if b, ok := c.(bool); ok {
+					out[k] = b
+				}
+				continue
+			}
+			out[k] = mask(append(path[:len(path):len(path)], strings.Join(w, "")), w, c, rules, http)
 		}
 		return out
 	case []any:
@@ -270,7 +340,7 @@ func mask(path []string, words []string, v any, rules []rule) any {
 			p = append(path[:len(path)-1:len(path)-1], path[len(path)-1]+"[]")
 		}
 		for i, c := range x {
-			out[i] = mask(p, words, c, rules) // the elements of "emails": […] are e-mails
+			out[i] = mask(p, words, c, rules, http) // the elements of "emails": […] are e-mails
 		}
 		return out
 	case string:
@@ -278,6 +348,9 @@ func mask(path []string, words []string, v any, rules []rule) any {
 			if equal(r.segs, path) {
 				return r.mask(x)
 			}
+		}
+		if http && (strings.HasPrefix(x, "http://") || strings.HasPrefix(x, "https://")) {
+			return URL(x)
 		}
 		return maskString(words, x)
 	default:

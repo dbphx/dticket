@@ -169,3 +169,56 @@ func TestText(t *testing.T) {
 	require.Equal(t, "ref-0912345678 x", Text("ref-0912345678 x"))                         // glued to an id
 	require.Equal(t, "0912345678", Text("0912345678"))                                     // not prose: left alone
 }
+
+// HTTP material (GO-API-131 phase 2): what a header, a gateway parameter or a callback parameter may carry.
+func TestDeniedHTTPMaterial(t *testing.T) {
+	for _, k := range []string{"accessKey", "access_key", "jwt", "id_jwt", "bearer", "Bearer-Token", "nonce", "salt", "hmac", "hmacSha256",
+		"sid", "Authorization", "Proxy-Authorization", "Cookie", "Set-Cookie", "vnp_SecureHash", "vnp_SecureHashType", "signature",
+		"hashSecret", "vnp_HashSecret", "secretKey", "signingKey", "mac", "sig", "X-Sig", "partnerSecret", "X-Api-Key"} {
+		require.True(t, Denied(k), k)
+		require.True(t, DeniedHTTP(k), k)
+	}
+	// credentials only in HTTP material: in a domain event they are ordinary fields
+	for _, k := range []string{"code", "Code", "sessionId", "session_id", "authCode"} {
+		require.True(t, DeniedHTTP(k), k)
+		require.False(t, Denied(k), k)
+	}
+	// kept in both: codes that are results or labels, ids, and words that only contain a short denied word
+	for _, k := range []string{"resultCode", "vnp_ResponseCode", "errorCode", "order_code", "zone_code", "wrSessionId", "queueId", "requestId",
+		"vnp_TxnRef", "transId", "salty", "basalt", "machine", "side", "inside", "announce", "state", "signal", "design", "idempotencyKeyHash", "subjectHash",
+		"deviceHash", "providerTxnId", "admissionJti", "userAgent", "ip"} {
+		require.False(t, DeniedHTTP(k), k)
+	}
+}
+
+// The one keep-rule: signatureValid is the boolean verdict of a signature check, kept although "signature" is
+// denied. Only as a boolean, only under that exact name.
+func TestSignatureValidIsKeptAsABoolean(t *testing.T) {
+	require.True(t, Kept("signatureValid"))
+	require.True(t, Kept("signature_valid"))
+	require.False(t, Denied("signatureValid"))
+	require.False(t, DeniedHTTP("signature_valid"))
+	for _, k := range []string{"signature", "signatureValue", "validSignature", "signatureValidUntil", "xSignatureValid"} {
+		require.False(t, Kept(k), k)
+		require.True(t, Denied(k), k)
+	}
+	in := map[string]any{"signatureValid": true, "signature": "abc", "nested": map[string]any{"signature_valid": false, "signature": "def"},
+		"bad": map[string]any{"signatureValid": "the-signature-itself"}}
+	for _, got := range []any{Mask(in), MaskHTTP(in)} {
+		require.Equal(t, map[string]any{"signatureValid": true, "nested": map[string]any{"signature_valid": false}, "bad": map[string]any{}}, got)
+	}
+}
+
+func TestMaskHTTPAndURL(t *testing.T) {
+	in := map[string]any{"code": "oauth", "sessionId": "s", "resultCode": "00",
+		"payUrl":  "https://user:pw@pay.example/pay?vnp_TxnRef=R1&vnp_SecureHash=abc&signature=x&token=t#frag",
+		"tickets": []any{map[string]any{"code": "DY31QSN2WT"}}}
+	require.Equal(t, map[string]any{"resultCode": "00", "payUrl": "https://pay.example/pay?vnp_TxnRef=R1", "tickets": []any{map[string]any{}}}, MaskHTTP(in))
+	// the domain masking is unchanged: code and sessionId are kept there (a rule may mask a code by its path)
+	got := Mask(in, Rule{Path: "tickets[].code", Mask: Tail(3)}).(map[string]any)
+	require.Equal(t, "oauth", got["code"])
+	require.Equal(t, "s", got["sessionId"])
+	require.Equal(t, []any{map[string]any{"code": "*******2WT"}}, got["tickets"])
+	require.Equal(t, "https://a.example/x", URL("https://a.example/x?%zz"))
+	require.Equal(t, "http://[::1", URL("http://[::1?secret=1"), "a value that does not parse loses its query")
+}

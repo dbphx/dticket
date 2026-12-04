@@ -1,0 +1,72 @@
+syntax = "proto3";
+
+package dticket.events.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/dticket/backend/gen/dticket/events/v1;eventsv1";
+
+// AuditRecord is one record of dticket.log.audit.v1 (key = the trace key: order_id, else customer_id, else
+// request_id), produced directly by a service with backend/internal/platform/auditlog: fire-and-forget, lossy
+// when Kafka is down (anything that must not be lost goes through the outbox). It is masked before it leaves
+// the service: no token, signature, secret, cookie or card field, no request or response body of an HTTP
+// request. An id the record does not carry is "".
+message AuditRecord {
+  // kind is http (one HTTP request of a logged route), gateway (one call to a payment gateway, or one callback
+  // from it) or limit (a refusal or a flag that signals abuse).
+  string kind = 1;
+  // service is the producing service (commerce, queue-http, identity), instance its host name.
+  string service = 2;
+  string instance = 3;
+  google.protobuf.Timestamp at = 4;
+  string request_id = 5;
+  // customer_id comes from a verified access token only.
+  string customer_id = 6;
+  string order_id = 7;
+  string attempt_id = 8;
+  string admission_jti = 9;
+  string queue_id = 10;
+  string event_id = 11;
+  string show_id = 12;
+  // ip is the client address as the service derives it behind its trusted proxies.
+  string ip = 13;
+  // device_hash is the client's X-Device-Hash (client supplied).
+  string device_hash = 14;
+  // status: http → the response status ("201"); gateway → SUCCESS, FAILED, PENDING, ERROR, a refund status, or
+  // the callback's outcome (APPLIED, DUPLICATE, REJECTED_SIGNATURE, …); limit → REFUSED, FLAGGED, PASS, FAIL.
+  string status = 15;
+  // error_code: http → the code of the error envelope; gateway → the gateway's result code; limit → the code
+  // answered to the client, when there is one.
+  string error_code = 16;
+  uint32 duration_ms = 17;
+
+  // http
+  string method = 18;
+  // route is the route pattern (/v1/me/orders/{id}/payments), never the raw path.
+  string route = 19;
+  string user_agent = 20;
+  // idempotency_key_hash is the salted SHA-256 of the Idempotency-Key header (first 32 hex characters).
+  string idempotency_key_hash = 21;
+  // subject_hash is the salted SHA-256 of the e-mail address or phone number the request is about (a sign-in
+  // before any customer id is known): the same person gives the same value.
+  string subject_hash = 22;
+
+  // gateway
+  string provider = 23;
+  // operation is create, query, refund, refund_query, ipn or return.
+  string operation = 24;
+  string provider_ref = 25;
+  string provider_txn_id = 26;
+  string result_code = 27;
+  // signature_valid is set on callbacks and on answers whose signature was checked.
+  optional bool signature_valid = 28;
+  // request and response are the parameters sent and received, secrets and signatures removed, capped.
+  map<string, string> request = 29;
+  map<string, string> response = 30;
+
+  // limit
+  // rule names what refused or flagged: wr.account_limit, guard, wr.flag, risk.flag, turnstile, rate_limit.
+  string rule = 31;
+  // attrs are the rule's details and other small facts (masked like everything else).
+  map<string, string> attrs = 32;
+}

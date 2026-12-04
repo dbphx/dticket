@@ -942,6 +942,6 @@ func TestNewConsumerValidates(t *testing.T) {
 	require.Equal(t, 20000, c.cfg.MaxRows)
 	require.Equal(t, 32<<20, c.cfg.MaxBytes)
 	require.Equal(t, time.Second, c.cfg.FlushInterval)
-	require.Len(t, c.cfg.Topics, 10)
+	require.Len(t, c.cfg.Topics, 11)
 	require.ErrorContains(t, c.Ping(context.Background()), "not started")
 }
