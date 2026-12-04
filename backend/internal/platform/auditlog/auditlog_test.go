@@ -536,6 +536,33 @@ func TestLoggedPolicy(t *testing.T) {
 	}
 }
 
+func TestCandidateCoversEveryLoggedRoute(t *testing.T) {
+	for r := range loggedRoutes {
+		m, p, _ := strings.Cut(r, " ")
+		path := strings.NewReplacer("{id}", "0f5a7a3e-1111-4000-8000-000000000001", "{provider}", "vnpay").Replace(p)
+		require.True(t, Candidate(m, path), r)
+	}
+	for _, r := range []string{"POST /v1/admin/events", "PATCH /admin/v1/waiting-room/sessions/x", "DELETE /v1/admin/ticket-types/x", "PUT /v1/me/password"} {
+		m, p, _ := strings.Cut(r, " ")
+		require.True(t, Candidate(m, p), r)
+	}
+	// the reads that are polled or browsed never enter the middleware
+	for _, p := range []string{"/v1/me/orders/0f5a7a3e-1111-4000-8000-000000000001", "/v1/shows/x/seats", "/v1/events", "/v1/me/tickets", "/v1/admin/sales", "/v1/me"} {
+		require.False(t, Candidate("GET", p), p)
+	}
+	l := newTestLogger(t, &fakeProducer{}, 10)
+	h := router(l, HTTPOptions{}, func(r chi.Router) {
+		r.Get("/v1/me/orders/{id}", func(w http.ResponseWriter, r *http.Request) {
+			require.Nil(t, scopeOf(r.Context()))
+			_, isWrapped := w.(middleware.WrapResponseWriter)
+			require.False(t, isWrapped, "the response writer is the server's own")
+		})
+	})
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest("GET", "/v1/me/orders/0f5a7a3e-1111-4000-8000-000000000001", nil))
+	require.Equal(t, 200, rr.Code)
+}
+
 func TestFromEnv(t *testing.T) {
 	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
 	c, err := FromEnv(env(nil), "commerce", []string{"k:9092"}, zeroSec, false, nil)

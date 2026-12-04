@@ -203,6 +203,17 @@ func Logged(method, pattern string) bool {
 	return false
 }
 
+// Candidate is the check before routing, on the raw path, that keeps the reads out of the middleware
+// altogether (the order status poll, the seat map, the catalogue: no scope, no wrapper, nothing allocated): a
+// request may be one of Logged's only when it is a write, or a GET of the payment callbacks or of /wr/v1/me.
+// It never says no to a route Logged says yes to (TestCandidateCoversEveryLoggedRoute).
+func Candidate(method, path string) bool {
+	if method != http.MethodGet && method != http.MethodHead && method != http.MethodOptions {
+		return true
+	}
+	return method == http.MethodGet && (path == "/wr/v1/me" || strings.HasPrefix(path, "/v1/payments/"))
+}
+
 // errTee keeps the start of an error response, so that the encoder can read the error code of the envelope.
 // A successful response is never copied.
 type errTee struct {
@@ -222,9 +233,10 @@ func (t *errTee) Write(p []byte) (int, error) {
 // Middleware emits one http record per request of a logged route, after the handler returned: method, route
 // pattern, status, error code, duration, request id, the ids the handlers set with With, client IP, device
 // hash, user agent and the hash of the idempotency key. Never a request or response body (of an error
-// response only the code of its envelope is read). It adds no I/O to the request: one small allocation
-// before the handler, one in-memory enqueue after it. A failure of its own (a panic included) never reaches
-// the handler or the response. Mount it after the request-id middleware and outside the recoverer.
+// response only the code of its envelope is read). It adds no I/O to the request: a few small allocations
+// before the handler, one in-memory enqueue after it; a read that cannot be a logged route (Candidate) passes
+// through untouched. A failure of its own (a panic included) never reaches the handler or the response. Mount
+// it after the request-id middleware and outside the recoverer.
 func Middleware(o HTTPOptions) func(http.Handler) http.Handler {
 	logged := o.Logged
 	if logged == nil {
@@ -236,7 +248,7 @@ func Middleware(o HTTPOptions) func(http.Handler) http.Handler {
 			if o.Logger != nil {
 				l = o.Logger()
 			}
-			if !l.Enabled() || skipPaths[r.URL.Path] {
+			if !l.Enabled() || skipPaths[r.URL.Path] || (o.Logged == nil && !Candidate(r.Method, r.URL.Path)) {
 				next.ServeHTTP(w, r)
 				return
 			}
