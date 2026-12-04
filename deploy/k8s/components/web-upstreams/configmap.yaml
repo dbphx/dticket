@@ -39,3 +39,10 @@ data:
       server notification.dticket.svc.cluster.local:4025 resolve;
       server commerce.dticket.svc.cluster.local:4023 resolve backup;
     }
+    # eventlog (the staff trace page, /v1/admin/trace): no Deployment in k8s yet (GO-API-131 phase 3). The group
+    # must exist because nginx.conf names it; with `resolve` a name that does not exist is fine at start and the
+    # route answers 502. The buyer site never depends on the log service.
+    upstream eventlog {
+      zone eventlog 64k;
+      server eventlog.dticket.svc.cluster.local:4026 resolve;
+    }
