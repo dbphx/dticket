@@ -45,7 +45,7 @@ flowchart LR
 | waiting-room | `cmd/queue` (`WR_ROLE=http` \| `controller`) | `wr/*` | `waitingroom` / `svc_waitingroom` | `/wr/v1/*`, `/admin/v1/waiting-room/*` (:8081), `/internal/*` | – | session-state, revocation (relay ở controller) | `waitingroom.orders`, `waitingroom.availability`, `waitingroom.event-state` (controller) |
 | ticketing | `cmd/ticketing` | `tickets` | `ticketing` / `svc_ticketing` | `^~ /v1/me/tickets` (Vé của tôi) | – (9024 dành sẵn) | ticketing.ticket | `ticketing`, `ticketing.show-schedule` |
 | notification | `cmd/notification` | `notification`, `notification/admin`, `mail` | `notification` / `svc_notification` | `/v1/admin/emails*` (:8081; commerce là backup) | – (9025 dành sẵn) | notification.email (khai báo, chưa ghi) | `notification` |
-| eventlog (GO-API-131) | `cmd/eventlog` | `eventlog`, `platform/pii` | không dùng Postgres; ClickHouse database `eventlog` | `/v1/admin/trace` (:8081) | – | – | `eventlog` (10 topic domain) |
+| eventlog (GO-API-131) | `cmd/eventlog` | `eventlog`, `platform/pii` | không dùng Postgres; ClickHouse database `eventlog` | `/v1/admin/trace` (:8081) | – | – | `eventlog` (10 topic domain + topic audit) |
 
 Mọi dịch vụ đọc JWT người mua bằng JWKS của identity (`platform/jwks`: cache 5 phút, kid lạ refetch tối đa 1 lần/30 s, identity chết vẫn dùng khoá đã cache thêm 1 giờ); không gọi identity theo từng request.
 
@@ -104,6 +104,7 @@ Tạo bởi `cmd/kafkatopics ensure` (idempotent; compose one-shot `kafka-init`,
 | `dticket.notification.email.v1` | orderId | `email.sent`, `email.failed` | 3 / 6 | 7 ngày | notification (khai báo, chưa ghi) |
 | `dticket.waitingroom.session-state.v1` | queueId | `waitingroom.session.state` (snapshot, `epoch` + `version`) | 3 / 6 | compact | waiting-room |
 | `dticket.waitingroom.revocation.v1` | queueId | `waitingroom.admission.revoked`, `waitingroom.customer.revoked` | 3 / 6 | 7 ngày | waiting-room |
+| `dticket.log.audit.v1` (GO-API-131 giai đoạn 2) | khoá truy vết: orderId, không có thì customerId, không có thì requestId | bản ghi audit `http`, `gateway`, `limit` (`dticket.events.v1.AuditRecord`, header `dt-event-type: audit.<kind>`) | 6 / 12 | 7 ngày | commerce, queue-http, identity: **ghi thẳng** bằng `platform/auditlog` (`acks=1`, không qua outbox, có thể mất bản ghi khi Kafka chết) |
 | `dticket.dlq.<group>.v1` | key gốc | bản ghi gốc + `dt-dlq-topic/partition/offset/error` | 1 / 3 | 30 ngày | consumer (group có DLQ) |
 
 Không gửi: `inventory.hold.*`, `inventory.sold.*`, `catalog.show.rescheduled` (route rỗng: đánh dấu `published_at`, `topic = NULL`; giờ mới của suất đi bằng `catalog.event.state`, ticketing đọc nó qua group `ticketing.show-schedule`). Dev RF 1; prod RF 3, `min.insync.replicas=2`.
@@ -122,7 +123,7 @@ Không gửi: `inventory.hold.*`, `inventory.sold.*`, `catalog.show.rescheduled`
 | `waitingroom.availability` | queue-controller | commerce.availability, catalog.event-state | `waitingroom.event_availability` (guard `asOf` / version) | DLQ sau 5 lần |
 | `waitingroom.event-state` | queue-controller | catalog.event-state | `waitingroom.event_state`; CANCELLED / ENDED → kết thúc phiên sống | **chặn**, `alert=P1` |
 | `catalog.availability` | catalog | commerce.availability | `catalog.availability_proj` (guard `asOf`) | DLQ sau 5 lần |
-| `eventlog` | eventlog (×N) | cả 10 topic domain (không đọc DLQ), từ đầu topic | một batch mỗi member gộp mọi partition (20 000 bản ghi, 32 MiB hoặc 1 s) → một insert vào ClickHouse `eventlog.events`; **commit offset sau khi insert được xác nhận** | insert lỗi: thử lại mãi với back-off, không commit, không chặn dịch vụ nào khác; bản ghi không giải mã được → `eventlog.rejected`, đi tiếp |
+| `eventlog` | eventlog (×N) | cả 10 topic domain và `dticket.log.audit.v1` (không đọc DLQ), từ đầu topic | một batch mỗi member gộp mọi partition (20 000 bản ghi, 32 MiB hoặc 1 s) → một insert vào ClickHouse `eventlog.events`; **commit offset sau khi insert được xác nhận** | insert lỗi: thử lại mãi với back-off, không commit, không chặn dịch vụ nào khác; bản ghi không giải mã được → `eventlog.rejected`, đi tiếp |
 
 Group chặn không có DLQ vì bỏ qua một bản ghi là sai nghiệp vụ (bỏ một lệnh huỷ = bán suất đã huỷ, bỏ một lệnh khoá = khách bị khoá vẫn mua). Runbook: `ops/runbooks/projection-rebuild.md`, `dlq-replay.md`.
 
@@ -232,7 +233,7 @@ Việc của queue-controller (`backend/internal/wr/controller/`): leader lock; 
 | Postgres | một schema mỗi dịch vụ (bảng chi tiết ở [data-model.md](data-model.md)); mỗi schema có `outbox`, `inbox`, `job`, `periodic_lease`, `audit_log` riêng. `public` chỉ còn bảng lịch sử rỗng và `goose_db_version` | không SQL chéo schema (role chặn) |
 | Redis | trạng thái hàng chờ, van 2 (`holdBudget`, `holdRate`), token bucket rate limit, marker chặn khách, rate limit OTP / mật khẩu, cfg và dấu `armed` của cổng | **không giữ số vé** (spec 07 D1). Mất Redis không làm sai tồn kho |
 | Kafka | sự kiện và snapshot trạng thái giữa dịch vụ | không là nguồn đúng: mọi sự kiện còn trong outbox ≥ 7 ngày sau khi gửi |
-| ClickHouse (database `eventlog`, GO-API-131) | bản sao chỉ-ghi-thêm của sự kiện domain (payload đã che e-mail / số điện thoại / tên người / mã vé, bỏ trường bí mật), 400 ngày; bản ghi không giải mã được (`rejected`) | **không là nguồn đúng**, không dùng để đối soát tiền (trang Đối soát đọc Postgres). Mất cả volume: dựng lại được phần Kafka còn giữ (7 ngày; topic compact: trạng thái mới nhất) |
+| ClickHouse (database `eventlog`, GO-API-131) | bản sao chỉ-ghi-thêm của sự kiện domain (payload đã che e-mail / số điện thoại / tên người / mã vé, bỏ trường bí mật), 400 ngày; bản ghi audit: request HTTP và từ chối / cờ (90 ngày), lần gọi và callback cổng thanh toán (400 ngày), không có body, token, chữ ký; bản ghi không giải mã được (`rejected`) | **không là nguồn đúng**, không dùng để đối soát tiền (trang Đối soát đọc Postgres). Mất cả volume: dựng lại được phần Kafka còn giữ (7 ngày; topic compact: trạng thái mới nhất) |
 | Kho S3 (dev SeaweedFS, prod S3), hai bucket | ảnh gốc đã encode lại và các cỡ w480/w960/w1600 | dữ liệu nghiệp vụ |
 
 **Redis dùng chung (ngoại lệ có chủ ý):** guard của commerce chạy Lua của phòng chờ và đọc khoá theo hàng (`cfg`, `boot`, `e:{cid}`, `rv`, `rvc`, `bucket2`, `stats`, `armed`); commerce ghi sức khoẻ route cho phanh của controller. Hợp đồng: `internal/contracts/wrredis` (phòng chờ sở hữu), golden test hai phía.

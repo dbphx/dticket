@@ -160,6 +160,22 @@ through the outbox.
    masking tests; a load check that the buy path's p95 does not move with the log on, off, and with Kafka down.
 3. Inventory transitions through the outbox; the checks endpoint and UI; k8s manifests.
 
+## Phase 2 as built (2026-12-04)
+
+- Record schema: one protobuf message, `dticket.events.v1.AuditRecord` (`proto/dticket/events/v1/audit.proto`),
+  written as protojson like the domain events; `kind` = http | gateway | limit.
+- `AUDITLOG_ENABLED` is on by default in development / test and **off in production until it is set**; turned
+  on there it needs `AUDITLOG_HASH_SALT`. No k8s manifest sets either yet (phase 3).
+- The route list, the emission points and the masking rules: `docs/system/modules.md`, `platform/auditlog`.
+  There is no hold route: a hold is made by `POST /v1/me/orders`. Reads are not logged, `GET /v1/me/orders/{id}`
+  included (the result page polls it). catalog, ticketing and notification do not carry the middleware.
+- "edge rate limit" of the `limit` record: the edge's own 429s never reach a service and are not in the log.
+- E-mail addresses and phone numbers of a sign-in are not masked-and-kept: only their salted hash leaves the
+  process (`subject_hash`); nothing else of an `http` record carries one.
+- The Kafka client holds a record it cannot deliver for 15 s, then drops it. A connected producer costs about
+  30–35 MiB of memory per process (measured on commerce).
+- Load check and its limits: `docs/system/operations.md`, eventlog section.
+
 ## Left to the builder
 
 Exact ClickHouse tag (current LTS), Go client choice (`clickhouse-go` v2 native protocol expected), column codecs,

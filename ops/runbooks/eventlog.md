@@ -1,6 +1,6 @@
 # Runbook: kho log sự kiện (eventlog + ClickHouse)
 
-Dịch vụ `eventlog` chép mọi sự kiện domain từ Kafka vào ClickHouse (database `eventlog`) và phục vụ trang backoffice "Truy vết" (`GET /v1/admin/trace`). **Nó không nằm trên đường mua và không là nguồn đúng**: khi nó hoặc ClickHouse chết, bán vé, thanh toán, phát vé vẫn chạy; chỉ mất khả năng tra cứu cho tới khi hồi phục. Tổng quan: [docs/system/modules.md](../../docs/system/modules.md) (mục `eventlog`), [operations.md](../../docs/system/operations.md) (biến môi trường, bảng "khi một phần chết"). Hiện chỉ có ở compose (k8s chưa có).
+Dịch vụ `eventlog` chép mọi sự kiện domain và mọi bản ghi audit (giai đoạn 2: request HTTP, lần gọi cổng thanh toán, từ chối / cờ) từ Kafka vào ClickHouse (database `eventlog`) và phục vụ trang backoffice "Truy vết" (`GET /v1/admin/trace`). **Nó không nằm trên đường mua và không là nguồn đúng**: khi nó hoặc ClickHouse chết, bán vé, thanh toán, phát vé vẫn chạy; chỉ mất khả năng tra cứu cho tới khi hồi phục. Tổng quan: [docs/system/modules.md](../../docs/system/modules.md) (mục `eventlog`), [operations.md](../../docs/system/operations.md) (biến môi trường, bảng "khi một phần chết"). Hiện chỉ có ở compose (k8s chưa có).
 
 Lệnh dưới đây dùng stack `dticket-full`; mật khẩu dev mặc định `dticket-clickhouse-dev` (`CLICKHOUSE_PASSWORD`).
 
@@ -122,6 +122,44 @@ ch "SELECT command, is_done, parts_to_do FROM system.mutations WHERE database = 
 ```
 
 (Kho dev đã được làm rỗng và đọc lại sau v2 nên không cần.)
+
+## Bản ghi audit (giai đoạn 2: `http`, `gateway`, `limit`)
+
+commerce, queue-http và identity ghi thẳng lên topic `dticket.log.audit.v1` bằng `backend/internal/platform/auditlog`; eventlog chép chúng vào `events` như mọi topic khác (`source` = `http` / `gateway` / `limit`).
+
+**Được ghi:**
+
+- `http`: một dòng mỗi request của route đặt vé và thanh toán (tạo / huỷ đơn, tạo lần thanh toán, IPN, return), đăng nhập / refresh / đổi tài khoản, phòng chờ (join, redeem, release, me), và mọi lệnh ghi backoffice của commerce và queue-http. Gồm method, route pattern, mã HTTP, mã lỗi, thời gian, request id, id khách (từ token đã verify), id đơn / lần thanh toán / jti / phòng chờ, IP client, device hash, user agent, hash của `Idempotency-Key`, hash (có muối) của e-mail / số điện thoại đăng nhập.
+- `gateway`: mỗi lần gọi cổng (tạo, hỏi kết quả, hoàn tiền, hỏi hoàn tiền) và mỗi callback (IPN, return): cổng, thao tác, mã gửi cổng, mã giao dịch, mã kết quả, chữ ký hợp lệ hay không, thời gian, tham số gửi / nhận đã bỏ chữ ký.
+- `limit`: mỗi lần từ chối báo hiệu lạm dụng (giới hạn theo tài khoản ở phòng chờ, guard từ chối lượt vào, giới hạn theo khách ở commerce, chặn theo điểm rủi ro, giới hạn đăng nhập / OTP), mỗi cờ được gắn (phòng chờ, checkout), mỗi kết quả Turnstile.
+
+**Không bao giờ ghi:** body request và response, header (`Authorization`, `Cookie`, `Set-Cookie`), access / refresh token, JWT, OTP, mật khẩu, chữ ký và khoá bí mật của cổng (`vnp_SecureHash`, `signature`, `accessKey`, hash secret), số thẻ, query của URL thanh toán, e-mail / số điện thoại ở dạng đọc được (chỉ hash), `Idempotency-Key` gốc. Không ghi: health check, poll `/wr/v1/status`, JWKS, catalogue và mọi `GET` chỉ đọc. **429 do nginx ở biên trả không tới dịch vụ**: xem access log nginx.
+
+**Mất bản ghi là hành vi đã chấp nhận.** `Emit` không chặn và không lỗi; hàng đợi đầy hoặc Kafka không nhận thì bản ghi bị bỏ:
+
+```sh
+# dòng WARN mỗi phút của dịch vụ ghi khi có bản ghi rơi, và số dòng audit eventlog đã lưu 10 phút gần đây
+docker compose -p dticket-full logs --since 10m commerce queue-http identity | grep 'audit records dropped'
+ch "SELECT source, service, count() FROM eventlog.events WHERE ts > now() - INTERVAL 10 MINUTE AND source != 'domain' GROUP BY source, service ORDER BY source, service"
+```
+
+`auditlog_dropped_total{reason="kafka"}` tăng = broker không nhận trong 15 s (Kafka chết / topic chưa tạo: chạy `kafka-init`); `queue_full` = flusher không kịp (tăng `AUDITLOG_QUEUE_SIZE`, hoặc xem CPU của dịch vụ). Sự kiện domain không bị ảnh hưởng (chúng đi qua outbox).
+
+**Tắt:** `AUDITLOG_ENABLED=false` rồi tạo lại ba dịch vụ (không cần đụng eventlog hay Kafka); bật lại: bỏ biến. Ở production mặc định đã tắt; bật cần `AUDITLOG_ENABLED=true` và `AUDITLOG_HASH_SALT`.
+
+```sh
+AUDITLOG_ENABLED=false docker compose -p dticket-full -f docker-compose.yml -f docker-compose.scale.yml --profile full up -d --wait --no-deps commerce queue-http identity
+```
+
+**Topic chưa có** (stack dựng trước giai đoạn 2): `docker compose -p dticket-full -f docker-compose.yml -f docker-compose.scale.yml --profile full run --build --rm kafka-init` (chỉ tạo topic thiếu, không đụng topic khác); eventlog cần khởi động lại một lần để đăng ký topic mới.
+
+**Thời hạn giữ:** Kafka 7 ngày; ClickHouse: `http` và `limit` 90 ngày (`EVENTLOG_TTL_SHORT_DAYS`), `gateway` 400 ngày (`EVENTLOG_TTL_LONG_DAYS`).
+
+**Kiểm không có bí mật trong kho** (phải bằng 0):
+
+```sh
+ch "SELECT countIf(match(payload, '(?i)\"(vnp_SecureHash|signature|accessKey|authorization|cookie|set-cookie|password|accessToken|refreshToken|otp|sig|mac)\":')) AS khoa_bi_mat, countIf(source = 'http' AND match(payload, '\"(request|response|body)\":')) AS body_http FROM eventlog.events WHERE source != 'domain'"
+```
 
 ## Đổi thời hạn giữ
 
