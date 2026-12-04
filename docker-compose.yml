@@ -254,6 +254,10 @@ services:
       WR_RL_RELEASE: ${WR_RL_RELEASE:-10/1m}
       WR_ROLE: http
       APP_ENV: development # mock adapters below are refused anywhere else
+      # the audit log (platform/auditlog): http / gateway / limit records → dticket.log.audit.v1, fire-and-forget.
+      # false = off (Emit is a no-op). The salt of the e-mail / phone / idempotency-key hashes (a dev default when empty).
+      AUDITLOG_ENABLED: ${AUDITLOG_ENABLED:-true}
+      AUDITLOG_HASH_SALT: ${AUDITLOG_HASH_SALT:-}
       # its own role (LOGIN from the migrate seed) and schema (plan services-split Task 14): unqualified SQL lands in
       # the waiting room's tables only
       WAITINGROOM_DATABASE_URL: ${WAITINGROOM_DATABASE_URL:-postgres://svc_waitingroom:${SVC_DB_PASSWORD:-dticket-svc-dev}@pgbouncer:6432/dticket?search_path=waitingroom&target_session_attrs=read-write}
@@ -333,6 +337,10 @@ services:
       MOMO_SECRET_KEY: ${MOMO_SECRET_KEY:-}
       MOMO_ENDPOINT: ${MOMO_ENDPOINT:-}
       API_PORT: "4023"
+      # the audit log (platform/auditlog): http / gateway / limit records → dticket.log.audit.v1, fire-and-forget.
+      # false = off (Emit is a no-op). The salt of the e-mail / phone / idempotency-key hashes (a dev default when empty).
+      AUDITLOG_ENABLED: ${AUDITLOG_ENABLED:-true}
+      AUDITLOG_HASH_SALT: ${AUDITLOG_HASH_SALT:-}
       # its own role (LOGIN from the migrate seed) and schema: unqualified SQL lands in commerce's tables only.
       # The rollbacks that run another service in commerce (IDENTITY_MODE / TICKETING_MODE / NOTIFICATION_MODE=
       # inprocess) need the owner here: COMMERCE_DATABASE_URL=postgres://dticket:dticket@postgres:5432/dticket?search_path=commerce
@@ -431,6 +439,8 @@ services:
       IDENTITY_HTTP_ADDR: ":4021" # the routes, reached through the gateway (:80, :4020 facade); not published
       IDENTITY_GRPC_ADDR: ":9021" # ProfileService, CustomerAdminService: internal network only, never published
       IDENTITY_INTERNAL_ADDR: ":9121" # health, metrics
+      AUDITLOG_ENABLED: ${AUDITLOG_ENABLED:-true} # the audit log (sign-in, refresh, account writes); false = off
+      AUDITLOG_HASH_SALT: ${AUDITLOG_HASH_SALT:-}
       OTP_MODE: log
       TRUST_PROXY_HOPS: "1" # behind the web nginx
     volumes: ["keys:/keys:ro", "./.dev/tls:/tls:ro"]
@@ -527,7 +537,7 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
-  eventlog: # group eventlog: every domain topic → ClickHouse (offsets committed after the insert); GET /v1/admin/trace (gateway :8081)
+  eventlog: # group eventlog: every domain topic and the audit topic → ClickHouse (offsets committed after the insert); GET /v1/admin/trace (gateway :8081)
     profiles: ["full"]
     build: { context: ., dockerfile: backend/Dockerfile, args: { BIN: eventlog } }
     image: dticket-eventlog:local
