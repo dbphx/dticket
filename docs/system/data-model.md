@@ -93,7 +93,7 @@ Một Postgres, mỗi dịch vụ một schema và một role `svc_<schema>` (`U
 - `venue_section`, `seat`, `show_seat`: enum `show_seat_status` gồm available, held, sold, blocked. Các CHECK: held ⇔ có `hold_id`, sold ⇔ có `order_id`, blocked ⇔ có `block_reason`, ghế đang bán phải có `ticket_type_id`. Có index `show_seat_avail_idx`.
 
 **Đơn**
-- `orders`: enum `order_status`. CHECK tổng tiền (`total = subtotal − discount + service_fee + payment_fee`), `refunded_amount` không vượt `total`. `hold_id UNIQUE`. Có `paid_attempt_id` (FK) và `admission_jti`.
+- `orders`: enum `order_status`. CHECK tổng tiền (`total = subtotal − discount + service_fee + payment_fee`), `refunded_amount` không vượt `total`. `hold_id UNIQUE`. Có `paid_attempt_id` (FK) và `admission_jti`. Index `orders_buyer_email` (`lower(buyer_email)`) và `orders_buyer_phone` (commerce/00012, dựng CONCURRENTLY) phục vụ ô tìm của báo cáo đối soát (`/v1/admin/sales`).
 - `order_item`: trạng thái ACTIVE, REFUND_PENDING, REFUNDED. Unique `order_item_seat_uq`.
 - `order_status_history`: chỉ thêm, không sửa.
 

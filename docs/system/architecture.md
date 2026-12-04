@@ -11,7 +11,7 @@ flowchart LR
   GW -->|/wr/v1/*, /admin/v1/waiting-room/*| QH[queue-http]
   GW -->|/v1/auth/*, /v1/me, /v1/me/account, /v1/me/password| ID[identity]
   GW -->|/v1/events*, /v1/admin/*| CAT[catalog]
-  GW -->|/v1/me/orders*, /v1/payments/*, /v1/shows/:id/seats, /v1/admin/risk-flags*| COM[commerce ×N]
+  GW -->|/v1/me/orders*, /v1/payments/*, /v1/shows/:id/seats, /v1/admin/risk-flags*, /v1/admin/sales*| COM[commerce ×N]
   GW -->|/v1/admin/emails*| NOT[notification]
   GW -->|/v1/me/tickets*, /v1/checkin/*, :8081 …/checkin/*| TIK[ticketing]
   GW -->|/checkin/ PWA tĩnh| PWA[apps/checkin]
@@ -40,8 +40,8 @@ flowchart LR
 |---|---|---|---|---|---|---|---|
 | gateway | image `web` (nginx + 3 app Vite) | – | – | :80 buyer, :8081 backoffice, :3000 queue admin, :4020 facade dev | – | – | – |
 | identity | `cmd/identity` | `identity`, `blocklist` (bên ghi) | `identity` / `svc_identity` | `/v1/auth/*`, `= /v1/me`, `/v1/me/account`, `/v1/me/password`, `/dev/*` (chỉ :4020) | `ProfileService.GetBuyerProfile`, `CustomerAdminService.{Block,Unblock}Customer`, `ListLockedCustomers` | customer-state | – |
-| catalog | `cmd/catalog` | `catalog`, `catalogadmin` (trừ e-mail, risk), `media`, `htmlsafe` | `catalog` / `svc_catalog` | `/v1/events*`, `/v1/admin/*` (trừ e-mail, risk-flags) | chỉ `grpc.health.v1` (`CatalogQueryService` có proto, chưa phục vụ: chưa ai gọi) | event-state, catalog.event | `catalog.availability` |
-| commerce | `cmd/commerce` (`cmd/api` là alias, log WARN, bỏ ở Task 17) | `commerce/app`, `orders`, `orders/saleproj`, `inventory`, `inventory/admin`, `inventory/availability`, `payments`, `guard`, `risk`, `idempotency`, `ratelimit`, `commerce/commercehttp`, `wr/apihealth` (bên ghi) | `commerce` / `svc_commerce` | `/v1/me/orders*`, `/v1/payments/*`, `~ ^/v1/shows/[^/]+/seats$`, `/v1/admin/risk-flags*` (:8081) | `SaleStateService`, `SaleControlService`, `InventoryAdminService`, `ReportService`, `OrderQueryService` | commerce.order, commerce.payment, commerce.availability | `commerce.catalog-projection`, `commerce.customer-projection`, `commerce.wr-projection` |
+| catalog | `cmd/catalog` | `catalog`, `catalogadmin` (trừ e-mail, risk), `media`, `htmlsafe` | `catalog` / `svc_catalog` | `/v1/events*`, `/v1/admin/*` (trừ e-mail, risk-flags, sales) | chỉ `grpc.health.v1` (`CatalogQueryService` có proto, chưa phục vụ: chưa ai gọi) | event-state, catalog.event | `catalog.availability` |
+| commerce | `cmd/commerce` (`cmd/api` là alias, log WARN, bỏ ở Task 17) | `commerce/app`, `orders`, `orders/saleproj`, `inventory`, `inventory/admin`, `inventory/availability`, `payments`, `guard`, `risk`, `idempotency`, `ratelimit`, `commerce/commercehttp`, `wr/apihealth` (bên ghi) | `commerce` / `svc_commerce` | `/v1/me/orders*`, `/v1/payments/*`, `~ ^/v1/shows/[^/]+/seats$`, `/v1/admin/risk-flags*`, `/v1/admin/sales*` (:8081) | `SaleStateService`, `SaleControlService`, `InventoryAdminService`, `ReportService`, `OrderQueryService` | commerce.order, commerce.payment, commerce.availability | `commerce.catalog-projection`, `commerce.customer-projection`, `commerce.wr-projection` |
 | waiting-room | `cmd/queue` (`WR_ROLE=http` \| `controller`) | `wr/*` | `waitingroom` / `svc_waitingroom` | `/wr/v1/*`, `/admin/v1/waiting-room/*` (:8081), `/internal/*` | – | session-state, revocation (relay ở controller) | `waitingroom.orders`, `waitingroom.availability`, `waitingroom.event-state` (controller) |
 | ticketing | `cmd/ticketing` | `tickets` | `ticketing` / `svc_ticketing` | `^~ /v1/me/tickets` (Vé của tôi) | – (9024 dành sẵn) | ticketing.ticket | `ticketing`, `ticketing.show-schedule` |
 | notification | `cmd/notification` | `notification`, `notification/admin`, `mail` | `notification` / `svc_notification` | `/v1/admin/emails*` (:8081; commerce là backup) | – (9025 dành sẵn) | notification.email (khai báo, chưa ghi) | `notification` |
@@ -182,7 +182,7 @@ Bảng route cuối (GO-API-92), được `tools/gateway/routes.test.mjs` (`pnpm
 - **`:8081`, backoffice, chỉ bind 127.0.0.1**
   - `/backoffice/` phục vụ SPA staff. Có CSP.
   - `~ ^/v1/admin/(shows/[^/]+/(checkin|attendees)|checkin/)` → `ticketing` (cổng, thiết bị soát vé; regex nên thắng prefix `/v1/admin/`).
-  - `/v1/admin/emails` → `notification` (commerce là server `backup`), `/v1/admin/risk-flags` → `commerce`, `/v1/admin/` còn lại → `catalog` (body tối đa 3 MB cho `PUT /v1/admin/venues/{id}/seatmap`).
+  - `/v1/admin/emails` → `notification` (commerce là server `backup`), `/v1/admin/risk-flags` và `/v1/admin/sales` → `commerce`, `/v1/admin/` còn lại → `catalog` (body tối đa 3 MB cho `PUT /v1/admin/venues/{id}/seatmap`).
   - `/admin/v1/waiting-room/` → `queue_http`.
 - **`:3000`**: queue-http, dùng cho admin API phòng chờ và công cụ dev.
 - **`:4020`** (chỉ dev/compose, loopback): `/dev/` → `identity`, rồi bảng :80 và :8081 gộp lại; đường dẫn khác → 404. e2e, tools và k6 (`API`) gọi qua đây.
