@@ -15,8 +15,9 @@
 //     WARN a minute;
 //   - memory is bounded by bytes as well as by records: the queue and the client's buffer each hold at most
 //     MaxBufferBytes (32 MiB by default);
-//   - limit records are capped per rule (LimitPerRule a second, 50 by default): a flood of refusals of one
-//     rule cannot fill the queue the order and payment records share;
+//   - limit records are capped per rule and outcome (LimitPerRule a second, 50 by default; a fifth of it for
+//     PASS / OK): a flood of one kind cannot fill the queue the order and payment records share, nor crowd
+//     out another outcome of the same rule;
 //   - AUDITLOG_ENABLED=false: Start returns a Logger whose Emit does nothing;
 //   - Close flushes for at most 2 s.
 //
@@ -144,7 +145,8 @@ type Config struct {
 	// MaxBufferBytes bounds the queue by the estimated size of its records, and again the encoded bytes the
 	// Kafka client holds (0 = DefaultMaxBufferBytes): at most twice this in all.
 	MaxBufferBytes int
-	// LimitPerRule caps the limit records of one rule a second (0 = DefaultLimitPerRule; negative = no cap).
+	// LimitPerRule caps the limit records of one rule and outcome a second (0 = DefaultLimitPerRule; negative
+	// = no cap); PASS / OK outcomes get a fifth of it.
 	LimitPerRule int
 	Linger       time.Duration
 	// HashSalt salts the hashes of e-mail addresses, phone numbers and idempotency keys (AUDITLOG_HASH_SALT).
@@ -264,12 +266,27 @@ type bucket struct {
 // maxRules bounds the buckets: past it, new rules share one.
 const maxRules = 128
 
-// allowLimit takes one token of rule's bucket; false: the rule is over its cap this second.
-func (l *Logger) allowLimit(rule string, now time.Time) bool {
+// limitKey is the bucket of a limit record: its rule, its outcome and, for the rate limiters, which limit
+// (attrs["limit"]: order.get, payment.create, …). All three are constants of the code, so the set is small.
+// Outcomes do not share a bucket: a burst of Turnstile passes cannot crowd out the failures, nor the refusals
+// of the order poll those of order or payment creation.
+func limitKey(r *Record) string {
+	return r.Rule + "|" + r.Status + "|" + r.Attrs["limit"]
+}
+
+// passDivisor: an outcome that refuses nothing (PASS, OK) gets a fifth of the cap (10 a second by default).
+const passDivisor = 5
+
+// allowLimit takes one token of r's bucket; false: that rule and outcome is over its cap this second.
+func (l *Logger) allowLimit(r *Record, now time.Time) bool {
 	rate := float64(l.cfg.LimitPerRule)
 	if rate < 0 {
 		return true
 	}
+	if r.Status == "PASS" || r.Status == "OK" {
+		rate = max(1, rate/passDivisor)
+	}
+	rule := limitKey(r)
 	l.limMu.Lock()
 	defer l.limMu.Unlock()
 	b := l.buckets[rule]
@@ -415,7 +432,7 @@ func (l *Logger) Emit(ctx context.Context, r Record) {
 	if r.At.IsZero() {
 		r.At = time.Now()
 	}
-	if r.Kind == KindLimit && !l.allowLimit(r.Rule, r.At) {
+	if r.Kind == KindLimit && !l.allowLimit(&r, r.At) {
 		l.drop(ReasonLimitCapped, 1)
 		return
 	}

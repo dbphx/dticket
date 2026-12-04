@@ -623,9 +623,40 @@ func TestLimitRecordsAreCappedPerRule(t *testing.T) {
 	require.Equal(t, DefaultLimitPerRule, 50)
 	// more rules than the table holds share one bucket: the table cannot grow without bound
 	for i := 0; i < 3*maxRules; i++ {
-		l.allowLimit(fmt.Sprintf("rule-%d", i), at)
+		l.allowLimit(&Record{Rule: fmt.Sprintf("rule-%d", i)}, at)
 	}
 	require.LessOrEqual(t, len(l.buckets), maxRules+1)
+}
+
+// Outcomes of one rule do not share a bucket: a burst of passes leaves the failure of the same second its
+// place, and the refusals of the order poll leave those of payment creation theirs. Passes get a fifth of
+// the cap.
+func TestLimitCapIsPerRuleAndOutcome(t *testing.T) {
+	f := &fakeProducer{}
+	l, err := New(Config{Enabled: true, Service: "queue-http", produce: f, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	require.NoError(t, err)
+	at := time.Now()
+	for i := 0; i < 200; i++ {
+		l.Emit(context.Background(), Record{Kind: KindLimit, Rule: "turnstile", Status: "PASS", At: at, Attrs: map[string]string{"action": "wr-join"}})
+	}
+	l.Emit(context.Background(), Record{Kind: KindLimit, Rule: "turnstile", Status: "FAIL", ErrorCode: "BOT_CHECK_FAILED", At: at})
+	for i := 0; i < 200; i++ {
+		l.Emit(context.Background(), Record{Kind: KindLimit, Rule: "rate_limit", Status: "REFUSED", At: at, Attrs: map[string]string{"limit": "order.get"}})
+	}
+	l.Emit(context.Background(), Record{Kind: KindLimit, Rule: "rate_limit", Status: "REFUSED", At: at, Attrs: map[string]string{"limit": "payment.create"}})
+	l.Emit(context.Background(), Record{Kind: KindLimit, Rule: "rate_limit", Status: "REFUSED", At: at, Attrs: map[string]string{"limit": "order.create"}})
+	l.Close()
+	n := map[string]int{}
+	for _, d := range f.docs(t) {
+		k := d["rule"].(string) + " " + d["status"].(string)
+		if a, ok := d["attrs"].(map[string]any); ok && a["limit"] != nil {
+			k += " " + a["limit"].(string)
+		}
+		n[k]++
+	}
+	require.Equal(t, map[string]int{"turnstile PASS": DefaultLimitPerRule / passDivisor, "turnstile FAIL": 1, "rate_limit REFUSED order.get": DefaultLimitPerRule,
+		"rate_limit REFUSED payment.create": 1, "rate_limit REFUSED order.create": 1}, n)
+	require.Equal(t, 10, DefaultLimitPerRule/passDivisor)
 }
 
 // The queue is bounded by bytes too: large records stop being taken long before 10 000 of them are held.
