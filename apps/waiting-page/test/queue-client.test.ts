@@ -280,13 +280,28 @@ describe('QueueClient API calls', () => {
       return json(200, { admission: 'jwt', expiresAt: '2026-12-01T10:30:00.000Z' });
     });
     const c = makeTab(new Bus(), f as unknown as typeof fetch, storage);
-    const r = await c.redeem();
+    const r = await c.redeem('pass');
     expect(r.admission).toBe('jwt');
     expect(bodies).toEqual([
       { ticket: ticketFor(5), turnstileToken: 'pass' },
       { ticket: ticketFor(9), turnstileToken: 'pass' },
     ]);
     expect(c.ticket()).toMatchObject({ seq: 9, status: 'ADMITTED' });
+  });
+
+  // GO-API-132: redeem carries a Turnstile token only when the page has one for it (bot-check.ts)
+  it('redeem without a token sends none; with one sends it', async () => {
+    const storage = new MemStorage();
+    storage.setItem(TICKET_KEY, JSON.stringify({ sub: 'c1', ticket: ticketFor(5), seq: 5, status: 'WAITING' }));
+    const bodies: unknown[] = [];
+    const f = vi.fn(async (_u: string | URL | Request, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body)));
+      return json(200, { admission: 'jwt', expiresAt: '2026-12-01T10:30:00.000Z' });
+    });
+    const c = makeTab(new Bus(), f as unknown as typeof fetch, storage);
+    await c.redeem();
+    await c.redeem('tok-r');
+    expect(bodies).toEqual([{ ticket: ticketFor(5) }, { ticket: ticketFor(5), turnstileToken: 'tok-r' }]);
   });
 
   it('me() sends the stored ticket in X-Queue-Ticket; a 404 NO_ENTRY clears the stored ticket', async () => {
@@ -425,7 +440,7 @@ describe('QueueClient per-event queues', () => {
     expect(urls[0]).toBe(`GET /wr/v1/status?event=${EV}`);
     expect(c.queue()).toBe(EV);
     expect(ch.opened).toEqual([`dt-wr:${EV}`]);
-    await c.join();
+    await c.join('pass');
     await c.me();
     await c.redeem();
     await c.leave();
@@ -444,7 +459,7 @@ describe('QueueClient per-event queues', () => {
     const c = new QueueClient({ base: '', accessToken: async () => 'tok', storage, openChannel: ch.open, fetch: f as unknown as typeof fetch, subject: () => 'c1' });
     const stop = c.pollStatus(() => {});
     await vi.advanceTimersByTimeAsync(5_000);
-    await c.join();
+    await c.join('pass');
     await c.me();
     await c.redeem();
     await c.leave();
@@ -464,8 +479,8 @@ describe('QueueClient per-event queues', () => {
     const stopA = ca.pollStatus(() => {});
     const stopB = cb.pollStatus(() => {});
     await vi.advanceTimersByTimeAsync(5_000);
-    await ca.join();
-    await cb.join();
+    await ca.join('pass');
+    await cb.join('pass');
     expect(ca.ticket()).toMatchObject({ seq: 4 });
     expect(cb.ticket()).toMatchObject({ seq: 9 });
     expect(JSON.parse(storage.getItem(`dt_wr_ticket:${EV}`)!)).toMatchObject({ seq: 4 });
@@ -496,7 +511,7 @@ describe('QueueClient per-event queues', () => {
     await vi.advanceTimersByTimeAsync(5_000);
     expect(c.queue()).toBe('main');
     expect(ch.opened).toEqual(['dt-wr']);
-    await c.join();
+    await c.join('pass');
     expect(c.ticket()).toMatchObject({ seq: 3 });
     expect(c.isLeader()).toBe(true);
 
@@ -512,7 +527,7 @@ describe('QueueClient per-event queues', () => {
     // re-elected on the new channel, alone: leads again and polls
     await vi.advanceTimersByTimeAsync(4_000);
     expect(c.isLeader()).toBe(true);
-    await c.join();
+    await c.join('pass');
     expect(urls.at(-1)).toBe(`POST /wr/v1/join?q=${EV}`);
     expect(c.ticket()).toMatchObject({ seq: 7 });
     stop();
@@ -560,13 +575,13 @@ describe('QueueClient per-event queues', () => {
     const c = new QueueClient({ base: '', accessToken: async () => 'tok', storage, openChannel: ch.open, fetch: f as unknown as typeof fetch, subject: () => 'c1', event: EV });
     const stop = c.pollStatus(() => {});
     await vi.advanceTimersByTimeAsync(5_000);
-    await c.join();
+    await c.join('pass');
     const pending = c.me(); // for EV
     await vi.advanceTimersByTimeAsync(10);
     qid = EV2;
     await vi.advanceTimersByTimeAsync(3_500);
     expect(c.queue()).toBe(EV2);
-    await c.join();
+    await c.join('pass');
     expect(c.ticket()).toMatchObject({ seq: 9 });
     releaseMe();
     await expect(pending).rejects.toMatchObject({ code: 'WR_TICKET_EXPIRED' });

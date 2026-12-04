@@ -72,3 +72,58 @@ describe('Turnstile on the checkout (managed widget, action "checkout", single-u
     await expect(w.token()).rejects.toThrow('BOT_CHECK_UNAVAILABLE');
   });
 });
+
+describe('Turnstile widget callbacks (GO-API-132, shared with the waiting page)', () => {
+  it('error-callback rejects a waiting attempt with BOT_CHECK_UNAVAILABLE at once (not after the 30 s wait)', async () => {
+    const api = fakeApi();
+    const w = new TurnstileWidget('0xKEY', document.createElement('div'), async () => api);
+    await w.ready();
+    const p = w.token();
+    await new Promise((r) => setTimeout(r, 0)); // the attempt is waiting for a token
+    expect(api.opts()['error-callback']!('300030')).toBe(true);
+    await expect(p).rejects.toThrow('BOT_CHECK_UNAVAILABLE');
+  });
+
+  it('an error before the attempt is reported to it at once, and the widget starts over', async () => {
+    const api = fakeApi();
+    const w = new TurnstileWidget('0xKEY', document.createElement('div'), async () => api);
+    await w.ready();
+    api.opts()['error-callback']!();
+    await expect(w.token()).rejects.toThrow('BOT_CHECK_UNAVAILABLE');
+    expect(api.reset).toHaveBeenCalledWith('w1');
+    const next = w.token(); // the error is reported once; the next attempt waits for a token
+    api.opts().callback!('fresh');
+    expect(await next).toBe('fresh');
+  });
+
+  it('timeout-callback (interactive challenge unsolved) resets the widget and rejects BOT_CHECK_PENDING', async () => {
+    const api = fakeApi();
+    const w = new TurnstileWidget('0xKEY', document.createElement('div'), async () => api);
+    await w.ready();
+    const p = w.token();
+    await new Promise((r) => setTimeout(r, 0));
+    api.opts()['timeout-callback']!();
+    await expect(p).rejects.toThrow('BOT_CHECK_PENDING');
+    expect(api.reset).toHaveBeenCalledWith('w1');
+  });
+
+  it('a load failure can be retried: the next attempt loads again', async () => {
+    const api = fakeApi();
+    let fail = true;
+    const load = vi.fn(async () => { if (fail) throw new Error('blocked'); return api; });
+    const w = new TurnstileWidget('0xKEY', document.createElement('div'), load);
+    await expect(w.ready()).rejects.toThrow('BOT_CHECK_UNAVAILABLE');
+    fail = false;
+    await w.ready();
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(api.render).toHaveBeenCalledTimes(1);
+  });
+
+  it('the checkout keeps its defaults: action checkout, no appearance / theme / size set', async () => {
+    const api = fakeApi();
+    await new TurnstileWidget('0xKEY', document.createElement('div'), async () => api, 'en').ready();
+    expect(api.opts()).toMatchObject({ action: 'checkout', language: 'en' });
+    expect(api.opts().appearance).toBeUndefined();
+    expect(api.opts().theme).toBeUndefined();
+  });
+});

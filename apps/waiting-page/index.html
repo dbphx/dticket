@@ -43,6 +43,13 @@
     <p id="message" class="message" hidden></p>
     <ul id="events" class="events" hidden></ul>
     <p id="error" class="error" role="alert" hidden></p>
+    <!-- GO-API-132: the verification step before the queue (Cloudflare Turnstile, managed: invisible for most
+         buyers, a check box when Cloudflare is unsure). Before the buttons, so Tab reaches the check first. -->
+    <div id="bot-check" class="bot-check">
+      <p id="bot-check-text" class="bot-check-text" role="status" hidden></p>
+      <div id="turnstile-join" class="turnstile"></div>
+      <div id="turnstile-redeem" class="turnstile"></div>
+    </div>
     <div class="actions">
       <button type="button" id="join" class="primary" hidden>Vào hàng chờ</button>
       <button type="button" id="to-event" class="secondary" hidden>Về trang sự kiện</button>

@@ -75,6 +75,7 @@ export class Ui {
     join: $('join') as HTMLButtonElement, toEvent: $('to-event') as HTMLButtonElement, openHere: $('open-here') as HTMLButtonElement, leave: $('leave') as HTMLButtonElement, confirm: $('confirm'),
     mySeq: $('my-seq'), serving: $('serving'), mascot: $('mascot'),
     confirmText: $('confirm-text'), confirmYes: $('confirm-yes') as HTMLButtonElement, confirmNo: $('confirm-no') as HTMLButtonElement,
+    botCheck: $('bot-check-text'),
   };
   private lastEvents = '';
   private eventPage: string | null = null;
@@ -105,6 +106,11 @@ export class Ui {
     this.els.confirmNo.addEventListener('click', () => this.closeConfirm());
     this.els.confirmYes.addEventListener('click', () => { this.closeConfirm(); h.onLeave(); });
     this.els.confirm.addEventListener('keydown', (e) => { if (e.key === 'Escape') this.closeConfirm(); });
+  }
+
+  /** The verification step's line (GO-API-132): checking, or "tick the check below"; null hides it. */
+  botCheck(text: string | null): void {
+    show(this.els.botCheck, text);
   }
 
   private closeConfirm(): void {

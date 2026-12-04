@@ -50,7 +50,7 @@ describe('waiting page refusals', () => {
     const bc = { postMessage() {}, addEventListener() {}, removeEventListener() {}, close() {} } as unknown as BroadcastChannel;
     const c = new QueueClient({ base: '', accessToken: async () => 't', storage: sessionStorage, channel: bc, fetch: f });
     (c as unknown as { qid: string }).qid = 'main';
-    const e = await c.join().catch((x: unknown) => x);
+    const e = await c.join('pass').catch((x: unknown) => x);
     expect(e).toBeInstanceOf(WrApiError);
     expect((e as WrApiError).retryAfterS).toBe(7);
   });
@@ -61,7 +61,7 @@ describe('waiting page refusals', () => {
     for (const [ra, want] of [['86400', 300], ['soon', null], ['-3', null]] as const) {
       const c = new QueueClient({ base: '', accessToken: async () => 't', storage: sessionStorage, channel: bc, fetch: answer(ra) });
       (c as unknown as { qid: string }).qid = 'main';
-      const e = await c.join().catch((x: unknown) => x);
+      const e = await c.join('pass').catch((x: unknown) => x);
       expect((e as WrApiError).retryAfterS, ra).toBe(want);
     }
   });

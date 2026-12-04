@@ -1,6 +1,7 @@
 // Waiting page entry (spec 06 §7, §9.2; spec 04 "/waiting"; Task 12 rulings 1–9 and review fixes).
 import { deviceHash } from './device.js';
 import { AdmissionCoordinator, backoffMs, isTransient, type AdmissionInfo } from './admission.js';
+import { BotCheck, isBotCheckFailed, type BotCheckPhase } from './bot-check.js';
 import { ServerClock } from './clock.js';
 import { pickStrings } from './i18n.js';
 import { chosenLang, langSwitch } from './lang.js';
@@ -13,6 +14,7 @@ import {
 } from './session.js';
 import type { StatusJson } from './types.js';
 import { TokenKeeper, refreshAccessToken } from './token-keeper.js';
+import { TurnstileWidget, type TurnstileState } from './turnstile.js';
 import { Ui } from './ui.js';
 import { GATE_OFF_NOTICE_MS, GateOffWatch, view } from './view.js';
 
@@ -95,6 +97,39 @@ const client = new QueueClient({
   deviceHash: () => deviceHash(local),
   onServerTime: (st, sent, received) => clock.observeServerTime(st, sent, received),
 });
+
+/**
+ * GO-API-132: Cloudflare Turnstile before the queue. The site key is baked in at build time
+ * (VITE_TURNSTILE_SITE_KEY, as apps/web); none (unit tests, `pnpm dev` without keys) → the dev token (bot-check.ts).
+ */
+const TURNSTILE_SITE_KEY: string | null = (import.meta.env.VITE_TURNSTILE_SITE_KEY as string | undefined)?.trim() || null;
+/** The verification line: what the buyer sees while a token is being obtained. */
+let botPhase: BotCheckPhase = 'idle';
+let botInteractive = false;
+/** Set once `ui` exists: widget callbacks are async, but never touch `ui` before it is made. */
+let uiUp = false;
+function onTurnstileState(st: TurnstileState): void {
+  botInteractive = st === 'interactive';
+  showBotCheck();
+}
+function showBotCheck(): void {
+  if (!uiUp) return;
+  ui.botCheck(botPhase === 'checking' ? (botInteractive ? strings.botInteractive : strings.botChecking) : null);
+}
+const widget = (id: string, action: string) => {
+  const el = document.getElementById(id)!;
+  // 320 px screens: the compact widget (150 px) fits the card; wider ones take its width (flexible, ≥ 300 px)
+  const size = el.getBoundingClientRect().width >= 300 ? 'flexible' : 'compact';
+  return new TurnstileWidget(TURNSTILE_SITE_KEY, el, undefined, lang, {
+    action, appearance: 'interaction-only', theme: 'auto', size, onState: onTurnstileState,
+  });
+};
+const botCheck = new BotCheck(widget('turnstile-join', 'wr-join'), widget('turnstile-redeem', 'wr-redeem'), (p) => {
+  botPhase = p;
+  if (p !== 'checking') botInteractive = false;
+  showBotCheck();
+});
+botCheck.warm();
 
 let status: StatusJson | null = null;
 let pollFailed = false;
@@ -221,11 +256,13 @@ async function join(auto: boolean): Promise<void> {
   try {
     for (let attempt = 0; ; attempt++) {
       try {
-        await client.join(); // TODO(spec 06 §8.1): real Turnstile widget; the mock token is sent meanwhile
+        // a fresh single-use Turnstile token for every attempt (bot-check.ts)
+        await client.join(await botCheck.joinToken());
         leftByUser = false;
         return;
       } catch (e) {
         if (e instanceof WrApiError && e.status === 401) return goLogin();
+        if (isBotCheckFailed(e)) botCheck.joinRefused(); // the next attempt solves a new challenge
         if (!auto || !isTransient(e)) {
           setError(e);
           return;
@@ -255,7 +292,7 @@ function admit(a: AdmissionInfo): void {
 /** Review fix 3: only the leader redeems; the other tabs are told and offer to open checkout there. One per queue. */
 let admission: AdmissionCoordinator | null = null;
 const newAdmission = (channel: BroadcastChannel) => new AdmissionCoordinator({
-  redeem: () => client.redeem(),
+  redeem: () => botCheck.redeemWith((token) => client.redeem(token)), // strict / flagged: a wr-redeem token
   isLeader: () => client.isLeader(),
   channel,
   onAdmitted: (r) => admit(r),
@@ -327,6 +364,7 @@ const ui = new Ui(strings, {
     if (a) admit(a);
   },
 });
+uiUp = true;
 
 function render(): void {
   // a refusal that named its wait: count it down here (render runs every second), then say it is over

@@ -15,8 +15,6 @@ const MAX_BACKOFF_MS = 10_000;
 export const SOURCE_CHECK_MS = 10_000;
 /** refreshStatus() fetches at most once per this gap; calls inside it are coalesced into one at its end. */
 export const REFRESH_GAP_MS = 1_000;
-// TODO(spec 06 §8.1): render the real Turnstile widget and send its token; the dev adapter accepts 'pass'.
-export const MOCK_TURNSTILE_TOKEN = 'pass';
 
 /** The longest wait a Retry-After header can impose (s): a huge value must never lock a button or stall a poll. */
 export const RETRY_AFTER_MAX_S = 300;
@@ -194,7 +192,8 @@ export class QueueClient {
     return data as T;
   }
 
-  async join(turnstileToken: string = MOCK_TURNSTILE_TOKEN): Promise<JoinResp> {
+  /** §7.2 with a fresh Turnstile token (bot-check.ts: the widget's, or the dev token without a site key). */
+  async join(turnstileToken: string): Promise<JoinResp> {
     const q = this.current();
     const existing = this.ticketOf(q)?.ticket;
     const body: Record<string, string> = { turnstileToken };
@@ -218,13 +217,18 @@ export class QueueClient {
     }
   }
 
-  /** §7.3. WR_TICKET_STALE: take `details.ticket` and retry (twice at most). Other errors go to the caller. */
-  async redeem(): Promise<RedeemResp> {
+  /**
+   * §7.3. WR_TICKET_STALE: take `details.ticket` and retry (twice at most). Other errors go to the caller.
+   * `turnstileToken`: sent when given (strict session, flagged buyer, or the dev token; bot-check.ts).
+   */
+  async redeem(turnstileToken?: string): Promise<RedeemResp> {
     const q = this.current();
     for (let attempt = 0; ; attempt++) {
       const cur = this.ticketOf(q);
       try {
-        const r = await this.call<RedeemResp>('POST', queuePath('/wr/v1/redeem', q), { ticket: cur?.ticket ?? '', turnstileToken: MOCK_TURNSTILE_TOKEN });
+        const body: Record<string, string> = { ticket: cur?.ticket ?? '' };
+        if (turnstileToken !== undefined) body.turnstileToken = turnstileToken;
+        const r = await this.call<RedeemResp>('POST', queuePath('/wr/v1/redeem', q), body);
         this.setTicketOf(q, { ticket: cur?.ticket ?? '', seq: cur?.seq ?? null, status: 'ADMITTED' });
         return r;
       } catch (e) {

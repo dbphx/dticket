@@ -64,6 +64,10 @@ export interface Strings {
   canRetry: string;
   /** The close button of the error bar (error-visible.ts): its accessible name. */
   closeError: string;
+  /** The verification step before the queue (Turnstile, GO-API-132): running, invisible to the buyer. */
+  botChecking: string;
+  /** Cloudflare wants the buyer to tick the check below. */
+  botInteractive: string;
 }
 
 function waitVi(s: number): string {
@@ -127,6 +131,8 @@ export const VI: Strings = {
     PHONE_NOT_VERIFIED: 'Bạn cần xác minh số điện thoại trước khi vào hàng.',
     ACCOUNT_BLOCKED: 'Tài khoản của bạn đang bị khoá.',
     BOT_CHECK_FAILED: 'Không qua được bước kiểm tra chống bot. Vui lòng thử lại.',
+    BOT_CHECK_UNAVAILABLE: 'Không tải được bước xác minh. Kiểm tra mạng (hoặc tắt trình chặn quảng cáo cho trang này) rồi thử lại.',
+    BOT_CHECK_PENDING: 'Bước xác minh chưa hoàn tất. Vui lòng thử lại.',
     RATE_LIMITED: 'Bạn thao tác quá nhanh. Vui lòng thử lại sau ít phút.',
     WR_CLOSED: 'Hàng chờ đã đóng, không nhận thêm người mới.',
     WR_REVOKED: 'Quyền vào hàng của bạn đã bị thu hồi.',
@@ -136,6 +142,8 @@ export const VI: Strings = {
   overloaded: (s) => s ? `Hệ thống đang quá tải. Thử lại sau ${waitVi(s)} — bạn không mất chỗ trong hàng.` : 'Hệ thống đang quá tải. Vui lòng thử lại sau ít phút — bạn không mất chỗ trong hàng.',
   canRetry: 'Bạn có thể thử lại.',
   closeError: 'Đóng thông báo lỗi',
+  botChecking: 'Đang xác minh bạn không phải bot…',
+  botInteractive: 'Xác minh bạn không phải bot: hoàn tất ô kiểm tra bên dưới.',
 };
 
 export const EN: Strings = {
@@ -191,6 +199,8 @@ export const EN: Strings = {
     PHONE_NOT_VERIFIED: 'Please verify your phone number before joining.',
     ACCOUNT_BLOCKED: 'Your account is blocked.',
     BOT_CHECK_FAILED: 'The bot check failed. Please try again.',
+    BOT_CHECK_UNAVAILABLE: 'The verification step could not load. Check your network (or turn off your ad blocker for this page) and try again.',
+    BOT_CHECK_PENDING: 'The verification step is not finished. Please try again.',
     RATE_LIMITED: 'Too many attempts. Please try again in a few minutes.',
     WR_CLOSED: 'The queue is closed to new customers.',
     WR_REVOKED: 'Your access to this sale has been revoked.',
@@ -200,6 +210,8 @@ export const EN: Strings = {
   overloaded: (s) => s ? `We are overloaded right now. Try again in ${waitEn(s)} — you keep your place.` : 'We are overloaded right now. Please try again in a few minutes — you keep your place.',
   canRetry: 'You can try again now.',
   closeError: 'Dismiss error message',
+  botChecking: "Checking you're human…",
+  botInteractive: "Checking you're human: complete the check below.",
 };
 
 export function pickStrings(language: string | undefined | null): Strings {

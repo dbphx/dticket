@@ -207,3 +207,12 @@ button.error-bar-close { flex: none; min-width: 44px; min-height: 44px; margin: 
 button.error-bar-close:hover { background: color-mix(in srgb, var(--danger-ink) 18%, transparent); }
 button.error-bar-close:focus-visible { outline: 3px solid var(--danger-ink); outline-offset: -3px; }
 @keyframes error-bar-in { from { transform: translateY(8px); opacity: 0; } }
+
+/* ---------- the verification step (GO-API-132, Turnstile) ---------- */
+/* the widget containers stay displayed (a hidden container would stop the managed widget); with
+   appearance interaction-only they take no room until Cloudflare asks the buyer to tick the check */
+.bot-check { display: flex; flex-direction: column; min-width: 0; }
+.bot-check:not(:has(> :not([hidden]):not(:empty))) { display: contents; } /* nothing to show: no gap in the card */
+.bot-check-text { color: var(--muted); font-size: .95rem; }
+.bot-check-text:not([hidden]) + .turnstile:not(:empty) { margin-top: 8px; }
+.turnstile { max-width: 100%; overflow-x: auto; }
