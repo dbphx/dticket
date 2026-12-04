@@ -381,13 +381,21 @@ func TestEnsureTopicsIdempotent(t *testing.T) {
 	changes, err := EnsureTopicsReport(ctx, adm, "development", Topics)
 	require.NoError(t, err)
 	require.Len(t, changes, len(Topics), "every topic created")
-	details, err := adm.ListTopics(ctx)
-	require.NoError(t, err)
-	for _, tp := range Topics {
-		d, ok := details[tp.Name]
-		require.True(t, ok, tp.Name)
-		require.Len(t, d.Partitions, int(tp.PartitionsDev), tp.Name)
-	}
+	// a topic just created may be missing from the metadata of the broker asked for a moment
+	var details kadm.TopicDetails
+	require.Eventually(t, func() bool {
+		details, err = adm.ListTopics(ctx)
+		if err != nil {
+			return false
+		}
+		for _, tp := range Topics {
+			if d, ok := details[tp.Name]; !ok || len(d.Partitions) != int(tp.PartitionsDev) {
+				return false
+			}
+		}
+		return true
+	}, 15*time.Second, 200*time.Millisecond, "every topic of the table is listed with its dev partitions")
+	require.Contains(t, details, AuditTopic)
 	cfgs, err := adm.DescribeTopicConfigs(ctx, "dticket.catalog.event-state.v1", "dticket.commerce.order.v1", DLQTopic("ticketing"))
 	require.NoError(t, err)
 	want := map[string]map[string]string{
