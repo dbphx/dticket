@@ -1,9 +1,10 @@
 // Package eventlog is the event log service (docs/superpowers/specs/2026-12-04-eventlog-clickhouse-design.md,
-// phase 1): it copies every record of the domain topics into ClickHouse (database eventlog) with the ids a
-// trace is looked up by, and serves GET /v1/admin/trace. It is never on the buy path and never a source of
+// phases 1 and 2): it copies every record of the domain topics and of the audit topic (the http, gateway and
+// limit records of platform/auditlog) into ClickHouse (database eventlog) with the ids a trace is looked up
+// by, and serves GET /v1/admin/trace. It is never on the buy path and never a source of
 // truth: Postgres decides, this is the append-only copy for investigations.
 //
-//	decode.go    a Kafka record → a Row (keys per event type, masked payload) or a Rejected
+//	decode.go    a Kafka record → a Row (keys per event type or audit record, masked payload) or a Rejected
 //	consumer.go  group eventlog: per-partition batches, offsets committed only after the insert
 //	store.go     ClickHouse: schema (schema/*.sql), batch insert, the trace query
 //	trace.go     GET /v1/admin/trace
@@ -11,9 +12,16 @@ package eventlog
 
 import "time"
 
-// SourceDomain is the source of the rows of phase 1: an event of a domain topic. (Phase 2 adds http, gateway
-// and limit, phase 3 inventory.)
-const SourceDomain = "domain"
+// The sources of a row: an event of a domain topic, or an audit record of dticket.log.audit.v1 by its kind
+// (phase 2: one HTTP request, one payment-gateway call or callback, one refusal or flag). Phase 3 adds
+// inventory. The TTL of events is keyed on it: http and limit rows are kept TTLShortDays, the others
+// TTLLongDays.
+const (
+	SourceDomain  = "domain"
+	SourceHTTP    = "http"
+	SourceGateway = "gateway"
+	SourceLimit   = "limit"
+)
 
 // Row is one row of eventlog.events: a Kafka record with the keys extracted from it. An id the event does not
 // carry is "".

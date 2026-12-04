@@ -50,6 +50,9 @@ var (
 	uuidRe      = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	orderCodeRe = regexp.MustCompile(`^[A-Z0-9]{6,32}$`)
 	tokenRe     = regexp.MustCompile(`^[A-Za-z0-9._:\-]{1,128}$`)
+	// a request id is chi's "host/random-000001" (or the client's X-Request-Id, reduced to these characters by
+	// the producer)
+	requestIDRe = regexp.MustCompile(`^[A-Za-z0-9._:/\-]{1,128}$`)
 )
 
 // Query is a validated trace query.
@@ -108,13 +111,19 @@ func ParseQuery(v url.Values, now time.Time) (q Query, issues []string) {
 	for _, f := range []struct {
 		name string
 		dst  *string
-	}{{"txn", &q.Txn}, {"requestId", &q.RequestID}, {"jti", &q.JTI}, {"deviceHash", &q.DeviceHash}} {
+	}{{"txn", &q.Txn}, {"jti", &q.JTI}, {"deviceHash", &q.DeviceHash}} {
 		if s := get(f.name); s != "" {
 			if !tokenRe.MatchString(s) {
 				issues = append(issues, f.name+": must be 1 to 128 characters of letters, digits, '.', '_', ':' and '-'")
 			}
 			*f.dst = s
 		}
+	}
+	if s := get("requestId"); s != "" {
+		if !requestIDRe.MatchString(s) {
+			issues = append(issues, "requestId: must be 1 to 128 characters of letters, digits, '.', '_', ':', '/' and '-'")
+		}
+		q.RequestID = s
 	}
 	if s := get("ip"); s != "" {
 		a, err := netip.ParseAddr(s)

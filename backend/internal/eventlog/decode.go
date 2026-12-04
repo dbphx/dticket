@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -40,8 +41,8 @@ var (
 
 func inRange(t time.Time) bool { return !t.Before(minTS) && t.Before(maxTS) }
 
-// Topics are the source topics of phase 1: every domain topic of the topic table. The DLQ topics are not
-// read: their records are copies of records of these topics.
+// Topics are the source topics: every domain topic of the topic table and the audit topic (phase 2). The DLQ
+// topics are not read: their records are copies of records of these topics.
 func Topics() []string {
 	var out []string
 	for _, t := range kafkax.Topics {
@@ -83,11 +84,20 @@ func Decode(r kafkax.Record) (row *Row, rej *Rejected, skip bool) {
 	}
 	row = &Row{TS: ts, Source: SourceDomain, Service: serviceOf(r.Topic), Type: typ, Topic: r.Topic, Partition: r.Partition, Offset: r.Offset,
 		Key: strings.ToValidUTF8(r.Key, "?")}
-	if msg := messageFor(r); msg != nil {
+	msg := messageFor(r)
+	if r.Topic == kafkax.AuditTopic {
+		msg = &eventsv1.AuditRecord{} // the audit topic carries nothing else, whatever the headers say
+	} else if _, audit := msg.(*eventsv1.AuditRecord); audit {
+		return reject("schema_mismatch", "an audit record outside the audit topic")
+	}
+	if msg != nil {
 		if err := unmarshal.Unmarshal(r.Value, msg); err != nil {
 			return reject("schema_mismatch", fmt.Sprintf("payload is not a %s", msg.ProtoReflect().Descriptor().FullName()))
 		}
 		keys(row, msg)
+		if row.Source == "" {
+			return reject("schema_mismatch", "audit record of an unknown kind")
+		}
 	}
 	b, err := json.Marshal(pii.Mask(obj, maskRules...))
 	if err != nil {
@@ -175,6 +185,43 @@ func keys(row *Row, m proto.Message) {
 		row.QueueID, row.CustomerID, row.AdmissionJTI = e.GetQueueId(), e.GetCustomerId(), e.GetJti()
 	case *eventsv1.Availability:
 		row.ShowID, row.EventID = e.GetShowId(), e.GetEventId()
+	case *eventsv1.AuditRecord:
+		auditKeys(row, e)
+	}
+}
+
+// auditSources are the kinds of an audit record: the source of its row (the TTL of events is keyed on it).
+var auditSources = map[string]bool{SourceHTTP: true, SourceGateway: true, SourceLimit: true}
+
+// auditKeys fills row from an audit record (platform/auditlog, topic dticket.log.audit.v1): source = its kind
+// ("" when the kind is unknown: the record is rejected), service = the producing service, and
+//
+//	http     type "POST /v1/me/orders"   status = the HTTP status     error_code = the envelope's code
+//	gateway  type "vnpay.ipn"            status = outcome             error_code = the gateway's result code
+//	limit    type = the rule             status = REFUSED | FLAGGED | PASS | FAIL   error_code = the code answered
+func auditKeys(row *Row, e *eventsv1.AuditRecord) {
+	row.Source = ""
+	if auditSources[e.GetKind()] {
+		row.Source = e.GetKind()
+	}
+	row.Service = e.GetService()
+	row.RequestID, row.OrderID, row.CustomerID, row.AttemptID = e.GetRequestId(), e.GetOrderId(), e.GetCustomerId(), e.GetAttemptId()
+	row.AdmissionJTI, row.QueueID, row.EventID, row.ShowID = e.GetAdmissionJti(), e.GetQueueId(), e.GetEventId(), e.GetShowId()
+	row.Provider, row.ProviderTxnID, row.ProviderRef = e.GetProvider(), e.GetProviderTxnId(), e.GetProviderRef()
+	row.DeviceHash, row.Status, row.ErrorCode, row.DurationMS = e.GetDeviceHash(), e.GetStatus(), e.GetErrorCode(), e.GetDurationMs()
+	if a, err := netip.ParseAddr(e.GetIp()); err == nil {
+		row.IP = a.Unmap().String() // as a trace lookup by ip writes it
+	}
+	switch e.GetKind() {
+	case SourceHTTP:
+		row.Type = e.GetMethod() + " " + e.GetRoute()
+	case SourceGateway:
+		row.Type = strings.ToLower(e.GetProvider()) + "." + e.GetOperation()
+		if row.ErrorCode == "" {
+			row.ErrorCode = e.GetResultCode()
+		}
+	case SourceLimit:
+		row.Type = e.GetRule()
 	}
 }
 
