@@ -18,6 +18,7 @@ import (
 
 	"github.com/dticket/backend/internal/api"
 	"github.com/dticket/backend/internal/pgerr"
+	"github.com/dticket/backend/internal/platform/auditlog"
 	"github.com/dticket/backend/internal/platform/proxyaddr"
 )
 
@@ -107,6 +108,7 @@ func (m *Module) otpRequest(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &in) {
 		return
 	}
+	auditlog.With(r.Context(), auditlog.KeySubject, in.Destination) // hashed by the audit log, never stored raw
 	out, err := m.RequestOtp(r.Context(), in, m.clientIP(r), r.UserAgent())
 	if err != nil {
 		m.fail(w, r, err)
@@ -132,6 +134,7 @@ func (m *Module) otpVerify(w http.ResponseWriter, r *http.Request) {
 		m.fail(w, r, err)
 		return
 	}
+	auditlog.With(r.Context(), auditlog.KeyCustomerID, res.Customer.ID)
 	m.setRefreshCookie(w, res)
 	writeJSON(w, http.StatusOK, res)
 }
@@ -144,11 +147,13 @@ func (m *Module) passwordLogin(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &in) {
 		return
 	}
+	auditlog.With(r.Context(), auditlog.KeySubject, in.Username) // hashed by the audit log, never stored raw
 	res, err := m.PasswordLogin(r.Context(), in.Username, in.Password, m.clientIP(r), r.UserAgent())
 	if err != nil {
 		m.fail(w, r, err)
 		return
 	}
+	auditlog.With(r.Context(), auditlog.KeyCustomerID, res.Customer.ID)
 	m.setRefreshCookie(w, res)
 	writeJSON(w, http.StatusOK, res)
 }
@@ -163,6 +168,7 @@ func (m *Module) refresh(w http.ResponseWriter, r *http.Request) {
 		m.fail(w, r, err)
 		return
 	}
+	auditlog.With(r.Context(), auditlog.KeyCustomerID, res.Customer.ID)
 	m.setRefreshCookie(w, res)
 	writeJSON(w, http.StatusOK, res)
 }
@@ -217,6 +223,9 @@ func (m *Module) fail(w http.ResponseWriter, r *http.Request, err error) {
 			details = ae.Details
 		}
 		api.RenderError(w, ae.Status, ae.Code, ae.Message, details)
+		if ae.Status == http.StatusTooManyRequests { // a sign-in / OTP / password limit: an abuse signal (memory only)
+			auditlog.Limit(r.Context(), "identity.rate_limit", "REFUSED", ae.Code, nil)
+		}
 		return
 	}
 	if isRedisDown(err) {

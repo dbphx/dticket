@@ -48,6 +48,7 @@ import (
 	"github.com/dticket/backend/internal/blocklist"
 	"github.com/dticket/backend/internal/identity"
 	"github.com/dticket/backend/internal/platform"
+	"github.com/dticket/backend/internal/platform/auditlog"
 	platformhealth "github.com/dticket/backend/internal/platform/health"
 	"github.com/dticket/backend/internal/platform/kafkax"
 	"github.com/dticket/backend/internal/platform/outboxrelay"
@@ -197,6 +198,15 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	// the audit log (platform/auditlog): sign-in, refresh and account writes, fire-and-forget on its own Kafka
+	// client; flushed for ≤ 2 s when the process stops
+	acfg := cfg.Audit
+	acfg.Service, acfg.Log = "identity", log
+	stopAudit, err := auditlog.Start(acfg)
+	if err != nil {
+		return fmt.Errorf("audit log: %w", err)
+	}
+	defer stopAudit()
 	tp, err := proxyaddr.New(&cfg.TrustProxyHops, cfg.TrustProxyCIDRs)
 	if err != nil {
 		return err
@@ -250,7 +260,8 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 	go func() { _ = gs.Serve(gln) }()
 	defer stopGRPC(gs, 5*time.Second)
 
-	h := api.NewServer(api.Deps{Log: log, Service: "identity", Identity: id})
+	h := api.NewServer(api.Deps{Log: log, Service: "identity", Identity: id,
+		Audit: auditlog.Middleware(auditlog.HTTPOptions{ClientIP: tp.RequestIP})})
 	ln, err := net.Listen("tcp", cfg.addr)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", cfg.addr, err)
