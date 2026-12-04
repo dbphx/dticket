@@ -103,10 +103,26 @@ test('CH-04 Postgres stopped 30 s: join keeps working, redeem 503, PG gets every
   const joined = probes.filter((b) => b.firstSeq !== null);
   c.mark(`joins during the PG outage: ${joined.length}/10`);
   expect(joined, 'join keeps working without PG (tickets buffered in memory)').toHaveLength(10);
-  const r = await c.swarm.redeem(held!);
-  c.mark(`redeem during the PG outage → ${r.status} ${r.body?.error?.code ?? ''}`);
+  // The point of the case: a redeem that would be admitted with PG up answers 503, and nobody is admitted while PG
+  // is down. Valve 1 (redeem.lua step 11) comes before the PG write, and the called bots keep its bucket empty
+  // (the stepper calls a little more than the rate: about one 429 WR_BUSY RATE per admission in a healthy queue),
+  // so the bots stop redeeming until the bucket holds a token again (rate ≥ 1/s) and a 429 is retried like the page does.
+  await c.swarm.holdRedeems(true);
+  await sleep(1_500);
+  const admitted = c.swarm.admitted();
+  let r = await c.swarm.redeem(held!);
+  for (const until = Date.now() + 15_000; r.status === 429 && Date.now() < until; r = await c.swarm.redeem(held!)) {
+    c.mark(`redeem during the PG outage → 429 ${r.body?.error?.code ?? ''} ${r.body?.error?.details?.reason ?? ''}: retried`);
+    await sleep(Math.min(2_000, Number(r.body?.error?.details?.retryAfterMs) || 500));
+  }
+  c.mark(`redeem during the PG outage → ${r.status} ${r.body?.error?.code ?? ''} ${r.body?.error?.details?.reason ?? ''}`);
   expect(r.status, 'redeem without PG: 503 (the admission must be written synchronously)').toBe(503);
+  // WR_RECOVERING = it passed valve 1 and the admission INSERT failed (not WR_PAUSED: a brake would refuse it with PG up too)
+  expect(r.body?.error?.code, 'the 503 comes from the failed PG write').toBe('WR_RECOVERING');
+  expect(held!.admission, 'no admission without its PG row').toBeNull();
+  await c.swarm.holdRedeems(false); // the bots redeem again: 503 each, until PG is back
   await sleep(Math.max(0, 30_000 - (Date.now() - t0)));
+  expect(c.swarm.admitted(), 'nobody is admitted while PG is down').toBe(admitted);
   c.mark('postgres start');
   await compose(['start', 'postgres']);
   await waitHealthy((await containers('postgres'))[0]!);

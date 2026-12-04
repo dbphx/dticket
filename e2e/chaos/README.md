@@ -61,7 +61,7 @@ invariants of `backend/internal/inventory/invariants.sql` — the file the api e
 | CH-01 | Redis loses everything while users wait | `redis-cli FLUSHALL` | origin `/status` never says OFF; `gen` bumps; serving restored; `WR_RECOVERY` audit row | pass |
 | CH-02 | Redis container restart | `compose stop redis`, 10 s, `start` | origin answers 503 while Redis is down | pass |
 | CH-03 | Redis frozen | `compose pause redis` 10 s | origin `/status` 503; only 503 (no 500) in the window; probes joined after unpause | pass |
-| CH-04 | Postgres down | `compose stop postgres` 30 s | 10 joins succeed during the outage; redeem answers 503; every ticket in PG afterwards; an automatic hard pause is resumed by the test as the operator would | pass |
+| CH-04 | Postgres down | `compose stop postgres` 30 s | 10 joins succeed during the outage; a redeem that passes valve 1 (the bots' redeems held, a 429 retried) answers 503 `WR_RECOVERING`; nobody is admitted while PG is down; every ticket in PG afterwards; an automatic hard pause is resumed by the test as the operator would | pass |
 | CH-05 | One queue-http dies | `docker kill -s KILL` queue-http-1 | 20 joins after the kill succeed; serving advances; 502 allowed only for requests in flight (≤ 5 s after the kill); no request left unanswered (20 s client timeout) after that | pass (was bug B3; edge: 1 s connect timeout, next upstream, DNS re-resolve) |
 | CH-06 | Every queue-http dies | SIGKILL both, ~25 s, `start` | page shows "Đang kết nối lại…" (`RECOVERING`) and keeps its seq; leaves RECOVERING after restart; 502 allowed | pass |
 | CH-07 | Leader controller dies | SIGKILL the container named by `wr:<QID>:leader` | another id holds `wr:<QID>:leader` within 5 s; serving advances within 20 s | pass |

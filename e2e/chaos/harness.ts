@@ -243,6 +243,7 @@ export class Swarm {
   private running = false;
   private loopDone: Promise<void> | null = null;
   private inflight = 0;
+  private held = false;
 
   constructor(readonly log: HttpLog, readonly opts: { genDelayMs?: number; maxInflight?: number } = {}) {}
 
@@ -305,6 +306,15 @@ export class Swarm {
     if (body.admission) { b.admission = body.admission; b.status = 'ADMITTED'; }
   }
 
+  /**
+   * Stops (true) or resumes (false) the bots' own redeems; stopping waits for the calls in flight. With the bots
+   * quiet, valve 1's bucket refills, so a redeem the test sends next is not refused 429 WR_BUSY RATE.
+   */
+  async holdRedeems(on: boolean): Promise<void> {
+    this.held = on;
+    while (on && this.inflight > 0) await sleep(50);
+  }
+
   start(): void {
     if (this.running) return;
     this.running = true;
@@ -347,7 +357,7 @@ export class Swarm {
         this.spawn(b, () => this.me(b));
         continue;
       }
-      if (b.manual || !s || b.seq === null) continue;
+      if (b.manual || this.held || !s || b.seq === null) continue;
       if (b.status !== 'WAITING') continue;
       if (s.serving >= b.seq && (s.state === 'ACTIVE' || s.state === 'PAUSED' || s.state === 'DRAINING')) this.spawn(b, async () => { await this.redeem(b); });
     }
