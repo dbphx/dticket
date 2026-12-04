@@ -109,6 +109,8 @@ var Reasons = map[string]Reason{
 	"PAYMENT_PROVIDER_UNAVAILABLE": {codes.Unavailable, http.StatusBadGateway, 0, "The payment provider is unavailable."},
 	// found by TestErrorReasonsMapped
 	"BOT_CHECK_UNAVAILABLE": {codes.Unavailable, http.StatusServiceUnavailable, 0, "The bot check is unavailable, try again shortly."},
+	// the event log's trace route (eventlog/trace.go): ClickHouse unreachable or slower than its timeout
+	"EVENTLOG_UNAVAILABLE": {codes.Unavailable, http.StatusServiceUnavailable, 0, "The event log store is not reachable, try again shortly."},
 
 	// INTERNAL
 	"INTERNAL": {codes.Internal, http.StatusInternalServerError, 0, msgInternal},

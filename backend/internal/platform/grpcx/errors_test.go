@@ -52,7 +52,7 @@ var planTable = map[string]struct {
 	// found by TestErrorReasonsMapped (recorded in the plan's table)
 	"IDEMPOTENCY_KEY_REUSED": {codes.InvalidArgument, 422}, "INVALID_SIGNATURE": {codes.InvalidArgument, 400},
 	"PAYLOAD_TOO_LARGE": {codes.InvalidArgument, 413}, "UNSUPPORTED_MEDIA_TYPE": {codes.InvalidArgument, 415},
-	"CROSS_SITE_REQUEST": {codes.PermissionDenied, 403}, "BOT_CHECK_UNAVAILABLE": {codes.Unavailable, 503},
+	"CROSS_SITE_REQUEST": {codes.PermissionDenied, 403}, "BOT_CHECK_UNAVAILABLE": {codes.Unavailable, 503}, "EVENTLOG_UNAVAILABLE": {codes.Unavailable, 503},
 	"METHOD_NOT_ALLOWED": {codes.Unimplemented, 405},
 }
 
