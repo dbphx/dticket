@@ -143,7 +143,7 @@ docker compose -p dticket-full logs --since 10m commerce queue-http identity | g
 ch "SELECT source, service, count() FROM eventlog.events WHERE ts > now() - INTERVAL 10 MINUTE AND source != 'domain' GROUP BY source, service ORDER BY source, service"
 ```
 
-`auditlog_dropped_total{reason="kafka"}` tăng = broker không nhận trong 15 s (Kafka chết / topic chưa tạo: chạy `kafka-init`); `queue_full` = flusher không kịp (tăng `AUDITLOG_QUEUE_SIZE`, hoặc xem CPU của dịch vụ). Sự kiện domain không bị ảnh hưởng (chúng đi qua outbox).
+`dticket_auditlog_dropped_total{reason="kafka"}` tăng = broker không nhận trong 15 s (Kafka chết / topic chưa tạo: chạy `kafka-init`); `queue_full` = flusher không kịp, hoặc hàng đợi chạm trần byte (tăng `AUDITLOG_QUEUE_SIZE` / `AUDITLOG_MAX_BUFFER_BYTES`, hoặc xem CPU của dịch vụ); `limit_capped` = một luật từ chối hơn 50 lần / giây (bản ghi vượt trần bị bỏ có chủ ý; các bản ghi còn lại cho biết ai). Sự kiện domain không bị ảnh hưởng (chúng đi qua outbox).
 
 **Tắt:** `AUDITLOG_ENABLED=false` rồi tạo lại ba dịch vụ (không cần đụng eventlog hay Kafka); bật lại: bỏ biến. Ở production mặc định đã tắt; bật cần `AUDITLOG_ENABLED=true` và `AUDITLOG_HASH_SALT`.
 
@@ -153,7 +153,11 @@ AUDITLOG_ENABLED=false docker compose -p dticket-full -f docker-compose.yml -f d
 
 **Topic chưa có** (stack dựng trước giai đoạn 2): `docker compose -p dticket-full -f docker-compose.yml -f docker-compose.scale.yml --profile full run --build --rm kafka-init` (chỉ tạo topic thiếu, không đụng topic khác); eventlog cần khởi động lại một lần để đăng ký topic mới.
 
-**Thời hạn giữ:** Kafka 7 ngày; ClickHouse: `http` và `limit` 90 ngày (`EVENTLOG_TTL_SHORT_DAYS`), `gateway` 400 ngày (`EVENTLOG_TTL_LONG_DAYS`).
+**Thời hạn giữ:** Kafka 7 ngày; ClickHouse: `http` và `limit` 90 ngày (`EVENTLOG_TTL_SHORT_DAYS`), `gateway` 400 ngày (`EVENTLOG_TTL_LONG_DAYS`). Bản ghi audit bị từ chối (`eventlog.rejected`, `topic = 'dticket.log.audit.v1'`) theo cùng luật: `http` / `limit` / loại không xác định 90 ngày, `audit.gateway` và mọi bản ghi domain 400 ngày. eventlog đặt TTL này cho bảng `rejected` lúc khởi động (`ALTER … MODIFY TTL … materialize_ttl_after_modify = 0`, log `applied=["ttl rejected 90/400"]` một lần trên kho có sẵn).
+
+**Request id** trong bản ghi luôn do server sinh (`host/xxxx-000001`); `X-Request-Id` client gửi không bao giờ là khoá truy vết, chỉ nằm ở `attrs.client_request_id`. Tìm một request: lấy `request_id` từ dòng log `request` của dịch vụ, hoặc truy theo khách / IP rồi bấm vào dòng.
+
+**Hash** (`subjectHash`, `idempotencyKeyHash`) là HMAC-SHA256 với khoá `AUDITLOG_HASH_SALT`, 128 bit. Bản build trước 2026-12-04 chiều dùng SHA-256 có muối: **giá trị hash đổi một lần** ở lần deploy này, nên không so được hash trước và sau thời điểm đó (đổi `AUDITLOG_HASH_SALT` cũng gây đúng hiệu ứng này).
 
 **Kiểm không có bí mật trong kho** (phải bằng 0):
 

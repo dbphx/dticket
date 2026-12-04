@@ -62,7 +62,7 @@ C. A log shipper (Vector / Fluent Bit) from container stdout. Good for raw logs,
 - `Emit(ctx, Record)` never blocks and never returns an error to the caller: bounded in-memory queue (default
   10 000), one background flusher per process on the service's existing franz-go client settings (TLS / SASL),
   `acks=1`, linger 200 ms, lz4. Queue full or Kafka down → the record is dropped and counted
-  (`auditlog_dropped_total{reason}`), one warning per minute.
+  (`dticket_auditlog_dropped_total{reason}`), one warning per minute.
 - HTTP middleware fills the `http` record from the request context (request id, authenticated customer, route
   pattern); handlers add ids with `auditlog.With(ctx, "order_id", id)`.
 - Masking at the producer: e-mail → `a***@domain` + SHA-256 (salted with `AUDITLOG_HASH_SALT`), phone → last 3
@@ -137,7 +137,7 @@ parameters until the audit topic of phase 2 carries it.
 | eventlog service | unaffected | same; catches up on restart |
 | Kafka | unaffected (outbox keeps domain events) | direct audit records produced meanwhile are dropped and counted; domain and inventory events arrive later through the outbox |
 
-The gap in the last row is accepted and visible (`auditlog_dropped_total`); anything that must not be lost goes
+The gap in the last row is accepted and visible (`dticket_auditlog_dropped_total`); anything that must not be lost goes
 through the outbox.
 
 ### Deployment
@@ -172,6 +172,10 @@ through the outbox.
 - "edge rate limit" of the `limit` record: the edge's own 429s never reach a service and are not in the log.
 - E-mail addresses and phone numbers of a sign-in are not masked-and-kept: only their salted hash leaves the
   process (`subject_hash`); nothing else of an `http` record carries one.
+- After the phase 2 review: the request id is always made by the server (a client's `X-Request-Id` is kept only
+  as `attrs.client_request_id`); hashes are HMAC-SHA256 keyed with the salt, 128 bits; the queue and the Kafka
+  client are bounded by bytes as well (`AUDITLOG_MAX_BUFFER_BYTES`, 32 MiB each); limit records are capped at
+  50 a second per rule; metrics are `dticket_auditlog_*`; rejected audit records follow the short TTL.
 - The Kafka client holds a record it cannot deliver for 15 s, then drops it. A connected producer costs about
   30–35 MiB of memory per process (measured on commerce).
 - Load check and its limits: `docs/system/operations.md`, eventlog section.
