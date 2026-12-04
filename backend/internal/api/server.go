@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/dticket/backend/internal/platform/auditlog"
 	"github.com/dticket/backend/internal/platform/grpcx"
 	"github.com/dticket/backend/internal/platform/health"
 	"github.com/dticket/backend/internal/platform/tracing"
@@ -67,7 +68,8 @@ func NewServer(d Deps) http.Handler {
 		name = "api"
 	}
 	r := chi.NewRouter()
-	r.Use(tracing.HTTPMiddleware(name), middleware.RequestID, requestLog(log))
+	// auditlog.RequestID: chi's request id, always made here (a client's X-Request-Id is never the id)
+	r.Use(tracing.HTTPMiddleware(name), auditlog.RequestID, requestLog(log))
 	if d.Audit != nil {
 		r.Use(d.Audit)
 	}

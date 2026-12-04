@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -135,7 +136,7 @@ func TestQueueFullDropsAndCounts(t *testing.T) {
 	before := Dropped(ReasonQueueFull)
 	// the flusher takes one record and waits in TryProduce; ten more fill the queue; the rest are dropped
 	for i := 0; i < 111; i++ {
-		l.Emit(context.Background(), Record{Kind: KindLimit, Rule: "x"})
+		l.Emit(context.Background(), Record{Kind: KindHTTP, Method: "GET", Route: "/wr/v1/me"})
 		if i == 0 {
 			waitFor(t, func() bool { return len(l.q) == 0 })
 		}
@@ -209,7 +210,7 @@ func TestCloseFlushesWhatIsQueued(t *testing.T) {
 	f := &fakeProducer{}
 	l := newTestLogger(t, f, 1000)
 	for i := 0; i < 500; i++ {
-		l.Emit(context.Background(), Record{Kind: KindLimit, Rule: "x"})
+		l.Emit(context.Background(), Record{Kind: KindHTTP, Method: "GET", Route: "/wr/v1/me"})
 	}
 	l.Close()
 	require.Equal(t, 500, f.count())
@@ -363,7 +364,7 @@ func TestErrorCodeOf(t *testing.T) {
 func router(l *Logger, o HTTPOptions, mount func(r chi.Router)) http.Handler {
 	o.Logger = func() *Logger { return l }
 	r := chi.NewRouter()
-	r.Use(middleware.RequestID, Middleware(o))
+	r.Use(RequestID, Middleware(o))
 	mount(r)
 	return r
 }
@@ -428,7 +429,7 @@ func TestMiddlewareRecordsThePatternAndTheIdsAndNoBody(t *testing.T) {
 	require.Equal(t, "POST", pay["method"])
 	require.Equal(t, "/v1/me/orders/{id}/payments", pay["route"])
 	require.Equal(t, "201", pay["status"])
-	require.Equal(t, "req-abc-1", pay["requestId"])
+	require.Regexp(t, `^[^/]+/[A-Za-z0-9]+-\d{6}$`, pay["requestId"], "made by the server, not the client's X-Request-Id")
 	require.Equal(t, "cust-1", pay["customerId"])
 	require.Equal(t, "0f5a7a3e-1111-4000-8000-000000000001", pay["orderId"])
 	require.Equal(t, "att-9", pay["attemptId"])
@@ -436,7 +437,7 @@ func TestMiddlewareRecordsThePatternAndTheIdsAndNoBody(t *testing.T) {
 	require.Equal(t, "dev-hash-1", pay["deviceHash"])
 	require.Equal(t, "UA/1.0", pay["userAgent"])
 	require.Len(t, pay["idempotencyKeyHash"], 32)
-	require.Equal(t, map[string]any{"method": "VNPAY"}, pay["attrs"])
+	require.Equal(t, map[string]any{"method": "VNPAY", "client_request_id": "req-abc-1"}, pay["attrs"], "the client's id is kept beside it")
 	require.NotContains(t, pay, "request")
 	require.NotContains(t, pay, "response")
 	all := string(f.recs[0].Value) + string(f.recs[1].Value) + string(f.recs[2].Value)
@@ -478,7 +479,8 @@ func TestLimitRecordTakesItsIdentityFromTheRequest(t *testing.T) {
 	require.Equal(t, "cust-7", lim["customerId"])
 	require.Equal(t, "203.0.113.9", lim["ip"])
 	require.Equal(t, "dev-2", lim["deviceHash"])
-	require.Equal(t, "rq-2", lim["requestId"])
+	require.NotEqual(t, "rq-2", lim["requestId"])
+	require.Equal(t, f.docs(t)[1]["requestId"], lim["requestId"], "the request's own id, as on its http record")
 	require.Equal(t, map[string]any{"route": "redeem", "limit": "300"}, lim["attrs"])
 }
 
@@ -547,20 +549,232 @@ func TestCandidateCoversEveryLoggedRoute(t *testing.T) {
 		require.True(t, Candidate(m, p), r)
 	}
 	// the reads that are polled or browsed never enter the middleware
-	for _, p := range []string{"/v1/me/orders/0f5a7a3e-1111-4000-8000-000000000001", "/v1/shows/x/seats", "/v1/events", "/v1/me/tickets", "/v1/admin/sales", "/v1/me"} {
+	for _, p := range []string{"/v1/shows/x/seats", "/v1/events", "/v1/me/tickets", "/v1/admin/sales", "/v1/me", "/v1/me/orders"} {
 		require.False(t, Candidate("GET", p), p)
 	}
-	l := newTestLogger(t, &fakeProducer{}, 10)
-	h := router(l, HTTPOptions{}, func(r chi.Router) {
-		r.Get("/v1/me/orders/{id}", func(w http.ResponseWriter, r *http.Request) {
+	f := &fakeProducer{}
+	l := newTestLogger(t, f, 10)
+	prev := SetDefault(l)
+	defer SetDefault(prev)
+	h := router(l, HTTPOptions{ClientIP: func(*http.Request) string { return "203.0.113.9" }}, func(r chi.Router) {
+		r.Get("/v1/shows/{id}/seats", func(w http.ResponseWriter, r *http.Request) {
 			require.Nil(t, scopeOf(r.Context()))
 			_, isWrapped := w.(middleware.WrapResponseWriter)
 			require.False(t, isWrapped, "the response writer is the server's own")
 		})
+		// the order poll is admitted for the sake of its rate-limit record, and still gets no http record
+		r.Get("/v1/me/orders/{id}", func(w http.ResponseWriter, r *http.Request) {
+			require.NotNil(t, scopeOf(r.Context()))
+			With(r.Context(), KeyCustomerID, "cust-9")
+			Limit(r.Context(), "rate_limit", "REFUSED", "RATE_LIMITED", map[string]string{"limit": "order.get"})
+			w.WriteHeader(429)
+		})
 	})
 	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, httptest.NewRequest("GET", "/v1/me/orders/0f5a7a3e-1111-4000-8000-000000000001", nil))
+	h.ServeHTTP(rr, httptest.NewRequest("GET", "/v1/shows/x/seats", nil))
 	require.Equal(t, 200, rr.Code)
+	req := httptest.NewRequest("GET", "/v1/me/orders/0f5a7a3e-1111-4000-8000-000000000001", nil)
+	req.Header.Set("X-Device-Hash", "dev-9")
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	require.Equal(t, 429, rr.Code)
+	waitFor(t, func() bool { return f.count() == 1 })
+	time.Sleep(20 * time.Millisecond)
+	docs := f.docs(t)
+	require.Len(t, docs, 1, "the limit record only")
+	require.Equal(t, "limit", docs[0]["kind"])
+	require.Equal(t, "cust-9", docs[0]["customerId"])
+	require.Equal(t, "203.0.113.9", docs[0]["ip"])
+	require.Equal(t, "dev-9", docs[0]["deviceHash"])
+	require.NotEmpty(t, docs[0]["requestId"])
+	require.Equal(t, "cust-9", string(f.recs[0].Key))
+}
+
+// A record with no order, customer or request id has no key at all (nil, not empty): Kafka spreads such
+// records over the partitions instead of hashing them all to one.
+func TestRecordWithoutATraceKeyHasANilKey(t *testing.T) {
+	_, rec := emitOne(t, Record{Kind: KindLimit, Rule: "rate_limit", Status: "REFUSED"})
+	require.Nil(t, rec.Key)
+}
+
+// The limit records of one rule are capped a second: a flood of one rule's refusals is dropped and counted,
+// and neither another rule nor the http records are touched.
+func TestLimitRecordsAreCappedPerRule(t *testing.T) {
+	f := &fakeProducer{}
+	l, err := New(Config{Enabled: true, Service: "commerce", produce: f, LimitPerRule: 20, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	require.NoError(t, err)
+	before := Dropped(ReasonLimitCapped)
+	at := time.Now()
+	for i := 0; i < 1000; i++ {
+		l.Emit(context.Background(), Record{Kind: KindLimit, Rule: "rate_limit", At: at})
+	}
+	for i := 0; i < 5; i++ {
+		l.Emit(context.Background(), Record{Kind: KindLimit, Rule: "guard", At: at})
+		l.Emit(context.Background(), Record{Kind: KindHTTP, Method: "POST", Route: "/v1/me/orders", At: at})
+	}
+	l.Emit(context.Background(), Record{Kind: KindLimit, Rule: "rate_limit", At: at.Add(time.Second)}) // a second later the bucket has tokens again
+	l.Close()
+	require.EqualValues(t, 980, Dropped(ReasonLimitCapped)-before)
+	n := map[string]int{}
+	for _, d := range f.docs(t) {
+		n[d["kind"].(string)+" "+fmt.Sprint(d["rule"])]++
+	}
+	require.Equal(t, map[string]int{"limit rate_limit": 21, "limit guard": 5, "http <nil>": 5}, n)
+	require.Equal(t, DefaultLimitPerRule, 50)
+	// more rules than the table holds share one bucket: the table cannot grow without bound
+	for i := 0; i < 3*maxRules; i++ {
+		l.allowLimit(fmt.Sprintf("rule-%d", i), at)
+	}
+	require.LessOrEqual(t, len(l.buckets), maxRules+1)
+}
+
+// The queue is bounded by bytes too: large records stop being taken long before 10 000 of them are held.
+func TestQueueIsBoundedByBytes(t *testing.T) {
+	f := &fakeProducer{hold: make(chan struct{})}
+	l, err := New(Config{Enabled: true, Service: "commerce", produce: f, QueueSize: 10_000, MaxBufferBytes: 1 << 20,
+		Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	require.NoError(t, err)
+	before := Dropped(ReasonQueueFull)
+	big := map[string]string{"blob": strings.Repeat("x", 20_000)}
+	for i := 0; i < 500; i++ {
+		l.Emit(context.Background(), Record{Kind: KindGateway, Provider: "MOMO", Operation: "query", Request: big})
+	}
+	held := l.qBytes.Load()
+	require.LessOrEqual(t, held, int64(1<<20))
+	require.Greater(t, held, int64(900_000))
+	require.Less(t, len(l.q), 60, "about 1 MiB of 20 KB records")
+	require.Greater(t, Dropped(ReasonQueueFull)-before, int64(430))
+	close(f.hold)
+	l.Close()
+	require.Zero(t, l.qBytes.Load(), "what leaves the queue gives its bytes back")
+	require.Equal(t, DefaultMaxBufferBytes, 32<<20)
+	c, err := FromEnv(func(k string) string { return map[string]string{"AUDITLOG_MAX_BUFFER_BYTES": "8388608"}[k] }, "commerce", []string{"k:9092"}, zeroSec, false, nil)
+	require.NoError(t, err)
+	require.Equal(t, 8<<20, c.MaxBufferBytes)
+	_, err = FromEnv(func(k string) string { return map[string]string{"AUDITLOG_MAX_BUFFER_BYTES": "12"}[k] }, "commerce", nil, zeroSec, false, nil)
+	require.Error(t, err)
+}
+
+// neverProducer takes records and never calls back (a broker that does not answer), also after Close.
+type neverProducer struct{ fakeProducer }
+
+func (n *neverProducer) TryProduce(*kgo.Record, func(error)) {}
+
+// At Close every record accepted and not delivered is counted as dropped (shutdown), exactly once, whether it
+// was still queued or in the client without an answer; the final number is logged.
+func TestCloseCountsEveryUndeliveredRecordOnce(t *testing.T) {
+	var logs strings.Builder
+	var mu sync.Mutex
+	p := &neverProducer{}
+	p.stuck = true
+	l, err := New(Config{Enabled: true, Service: "commerce", produce: p, ShutdownFlush: 100 * time.Millisecond,
+		Log: slog.New(slog.NewTextHandler(lockedWriter{&mu, &logs}, nil))})
+	require.NoError(t, err)
+	before, producedBefore := Dropped(ReasonShutdown), Produced()
+	for i := 0; i < 300; i++ {
+		l.Emit(context.Background(), Record{Kind: KindHTTP, Method: "POST", Route: "/v1/me/orders"})
+	}
+	l.Close()
+	require.EqualValues(t, 300, Dropped(ReasonShutdown)-before)
+	require.Equal(t, producedBefore, Produced())
+	l.settle(ReasonKafka) // a callback that arrives after Close counts nothing more
+	l.settle("")
+	require.EqualValues(t, 300, Dropped(ReasonShutdown)-before)
+	require.Equal(t, producedBefore, Produced())
+	mu.Lock()
+	defer mu.Unlock()
+	require.Contains(t, logs.String(), "not_delivered_at_shutdown=300")
+}
+
+// Close against a broker address that swallows packets (TEST-NET-1): bounded by the shutdown flush.
+func TestCloseIsBoundedAgainstABlackholedBroker(t *testing.T) {
+	l, err := New(Config{Enabled: true, Service: "commerce", Brokers: []string{"192.0.2.1:9092"}, ShutdownFlush: 300 * time.Millisecond,
+		Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	require.NoError(t, err)
+	before := Dropped(ReasonShutdown) + Dropped(ReasonKafka)
+	for i := 0; i < 200; i++ {
+		l.Emit(context.Background(), Record{Kind: KindHTTP, Method: "POST", Route: "/v1/me/orders", OrderID: "o"})
+	}
+	start := time.Now()
+	l.Close()
+	require.Less(t, time.Since(start), 1500*time.Millisecond)
+	require.EqualValues(t, 200, Dropped(ReasonShutdown)+Dropped(ReasonKafka)-before, "all of them counted")
+}
+
+// The response writer the handler gets still flushes and hijacks (queue-http and the gateways' callbacks do
+// neither today; a streaming handler tomorrow must not lose it to the audit middleware).
+func TestWrappedWriterKeepsFlusherAndHijacker(t *testing.T) {
+	l := newTestLogger(t, &fakeProducer{}, 10)
+	var flusher, hijacker bool
+	srv := httptest.NewServer(router(l, HTTPOptions{}, func(r chi.Router) {
+		r.Post("/v1/me/orders", func(w http.ResponseWriter, r *http.Request) {
+			require.NotNil(t, scopeOf(r.Context()))
+			_, flusher = w.(http.Flusher)
+			_, hijacker = w.(http.Hijacker)
+			w.WriteHeader(201)
+			w.(http.Flusher).Flush()
+		})
+	}))
+	defer srv.Close()
+	res, err := http.Post(srv.URL+"/v1/me/orders", "application/json", strings.NewReader("{}"))
+	require.NoError(t, err)
+	_ = res.Body.Close()
+	require.Equal(t, 201, res.StatusCode)
+	require.True(t, flusher)
+	require.True(t, hijacker)
+}
+
+// No recoverer inside the middleware (queue-http): a handler that panics before writing is recorded as 500,
+// not as 200, and the panic goes on.
+func TestAPanickingHandlerIsRecordedAs500(t *testing.T) {
+	f := &fakeProducer{}
+	l := newTestLogger(t, f, 10)
+	h := router(l, HTTPOptions{}, func(r chi.Router) {
+		r.Post("/wr/v1/join", func(http.ResponseWriter, *http.Request) { panic("boom") })
+		r.Post("/wr/v1/redeem", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(202); panic("after the answer began") })
+	})
+	require.PanicsWithValue(t, "boom", func() { h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/wr/v1/join", nil)) })
+	require.Panics(t, func() { h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/wr/v1/redeem", nil)) })
+	waitFor(t, func() bool { return f.count() == 2 })
+	docs := f.docs(t)
+	require.Equal(t, "500", docs[0]["status"])
+	require.Equal(t, "202", docs[1]["status"], "what was written stands")
+}
+
+// The client's X-Request-Id never becomes the request id; it is kept as an attr only when it is short and
+// made of the allowed characters.
+func TestClientRequestIDIsNeverTheTraceKey(t *testing.T) {
+	f := &fakeProducer{}
+	l := newTestLogger(t, f, 10)
+	var seen []string
+	h := router(l, HTTPOptions{}, func(r chi.Router) {
+		r.Post("/v1/me/orders", func(w http.ResponseWriter, r *http.Request) {
+			seen = append(seen, middleware.GetReqID(r.Context()), r.Header.Get("X-Request-Id"))
+		})
+	})
+	for _, id := range []string{"victim-host/AbCdEf-000001", "has space", strings.Repeat("a", 65), ""} {
+		req := httptest.NewRequest("POST", "/v1/me/orders", nil)
+		if id != "" {
+			req.Header.Set("X-Request-Id", id)
+		}
+		h.ServeHTTP(httptest.NewRecorder(), req)
+	}
+	waitFor(t, func() bool { return f.count() == 4 })
+	docs := f.docs(t)
+	ids := map[string]bool{}
+	for i, d := range docs {
+		id := d["requestId"].(string)
+		require.NotEqual(t, "victim-host/AbCdEf-000001", id)
+		require.Equal(t, id, seen[2*i], "the handler and the request log see the same server id")
+		require.Empty(t, seen[2*i+1], "the header is gone before chi reads it")
+		require.Equal(t, id, string(f.recs[i].Key))
+		ids[id] = true
+	}
+	require.Len(t, ids, 4)
+	require.Equal(t, map[string]any{"client_request_id": "victim-host/AbCdEf-000001"}, docs[0]["attrs"])
+	for _, d := range docs[1:] {
+		require.NotContains(t, d, "attrs")
+	}
 }
 
 func TestFromEnv(t *testing.T) {

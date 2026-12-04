@@ -11,8 +11,12 @@
 //     them to a Kafka client of its own (acks=1, linger 200 ms, lz4), with TryProduce: a client whose buffer
 //     is full drops the record. The client is not shared with the outbox relay or any consumer;
 //   - Kafka down or slow: records wait in the client (bounded, at most the queue size) for DeliveryTimeout,
-//     then are dropped. Every drop is counted in auditlog_dropped_total{reason} and reported by one WARN a
-//     minute;
+//     then are dropped. Every drop is counted in dticket_auditlog_dropped_total{reason} and reported by one
+//     WARN a minute;
+//   - memory is bounded by bytes as well as by records: the queue and the client's buffer each hold at most
+//     MaxBufferBytes (32 MiB by default);
+//   - limit records are capped per rule (LimitPerRule a second, 50 by default): a flood of refusals of one
+//     rule cannot fill the queue the order and payment records share;
 //   - AUDITLOG_ENABLED=false: Start returns a Logger whose Emit does nothing;
 //   - Close flushes for at most 2 s.
 //
@@ -61,6 +65,11 @@ const (
 	MaxRecord = 24 << 10
 	// MaxUserAgent caps the user agent (characters).
 	MaxUserAgent = 256
+	// DefaultMaxBufferBytes bounds the records waiting to be encoded (their size in memory, estimated) and,
+	// separately, the encoded records the Kafka client holds.
+	DefaultMaxBufferBytes = 32 << 20
+	// DefaultLimitPerRule is how many limit records of one rule are taken a second (and the burst).
+	DefaultLimitPerRule = 50
 )
 
 // Record is one audit record as its caller knows it. A field left empty is filled from the request of ctx
@@ -99,6 +108,22 @@ type Record struct {
 
 	// errBody is the start of an error response of an http record: the encoder reads the error code from it.
 	errBody []byte
+	// size is the record's estimated size in memory while it is queued.
+	size int64
+}
+
+// approxSize estimates what r holds in memory: the struct, its strings and its maps.
+func approxSize(r *Record) int64 {
+	n := 512 + len(r.RequestID) + len(r.CustomerID) + len(r.OrderID) + len(r.AttemptID) + len(r.AdmissionJTI) + len(r.QueueID) +
+		len(r.EventID) + len(r.ShowID) + len(r.IP) + len(r.DeviceHash) + len(r.Status) + len(r.ErrorCode) + len(r.Method) + len(r.Route) +
+		len(r.UserAgent) + len(r.IdempotencyKey) + len(r.Subject) + len(r.Provider) + len(r.Operation) + len(r.ProviderRef) +
+		len(r.ProviderTxnID) + len(r.ResultCode) + len(r.Rule) + cap(r.errBody)
+	for _, m := range []map[string]string{r.Request, r.Response, r.Attrs} {
+		for k, v := range m {
+			n += 48 + len(k) + len(v)
+		}
+	}
+	return int64(n)
 }
 
 // Config configures New.
@@ -116,7 +141,12 @@ type Config struct {
 	// QueueSize bounds the records waiting to be encoded, and again the records waiting in the Kafka client
 	// (0 = DefaultQueueSize).
 	QueueSize int
-	Linger    time.Duration
+	// MaxBufferBytes bounds the queue by the estimated size of its records, and again the encoded bytes the
+	// Kafka client holds (0 = DefaultMaxBufferBytes): at most twice this in all.
+	MaxBufferBytes int
+	// LimitPerRule caps the limit records of one rule a second (0 = DefaultLimitPerRule; negative = no cap).
+	LimitPerRule int
+	Linger       time.Duration
 	// HashSalt salts the hashes of e-mail addresses, phone numbers and idempotency keys (AUDITLOG_HASH_SALT).
 	HashSalt string
 	// ShutdownFlush bounds Close (0 = DefaultShutdownFlush).
@@ -139,8 +169,8 @@ func (p sinkProducer) Flush(context.Context) error                { return nil }
 func (p sinkProducer) Close()                                     {}
 
 // FromEnv reads AUDITLOG_ENABLED (default true outside production; in production it must be set to turn the
-// log on), AUDITLOG_HASH_SALT (required in production when enabled), AUDITLOG_QUEUE_SIZE and
-// AUDITLOG_KAFKA_BROKERS (default: brokers, the service's own). prod is kafkax.IsProd(APP_ENV / NODE_ENV).
+// log on), AUDITLOG_HASH_SALT (required in production when enabled), AUDITLOG_QUEUE_SIZE,
+// AUDITLOG_MAX_BUFFER_BYTES and AUDITLOG_KAFKA_BROKERS (default: brokers, the service's own). prod is kafkax.IsProd(APP_ENV / NODE_ENV).
 func FromEnv(get func(string) string, service string, brokers []string, sec kafkax.Security, prod bool, log *slog.Logger) (Config, error) {
 	c := Config{Service: service, Brokers: brokers, Security: sec, Log: log, Enabled: !prod, HashSalt: get("AUDITLOG_HASH_SALT")}
 	if v := strings.TrimSpace(get("AUDITLOG_ENABLED")); v != "" {
@@ -156,6 +186,13 @@ func FromEnv(get func(string) string, service string, brokers []string, sec kafk
 			return c, fmt.Errorf("AUDITLOG_QUEUE_SIZE %q: want 1 to 1000000", v)
 		}
 		c.QueueSize = n
+	}
+	if v := strings.TrimSpace(get("AUDITLOG_MAX_BUFFER_BYTES")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1<<20 || n > 1<<30 {
+			return c, fmt.Errorf("AUDITLOG_MAX_BUFFER_BYTES %q: want 1048576 to 1073741824", v)
+		}
+		c.MaxBufferBytes = n
 	}
 	if v := strings.TrimSpace(get("AUDITLOG_KAFKA_BROKERS")); v != "" {
 		b, err := kafkax.ParseBrokers(v)
@@ -203,6 +240,78 @@ type Logger struct {
 	warnMu   sync.Mutex
 	pending  map[string]int64
 	lastWarn time.Time
+
+	// qBytes is the estimated size of the queued records.
+	qBytes atomic.Int64
+	// accepted counts the records queued; settled those that ended (acknowledged or dropped). At Close what is
+	// accepted and not settled is dropped (shutdown), once: final stops later callbacks from counting again.
+	accepted atomic.Int64
+	stMu     sync.Mutex
+	settled  int64
+	lost     int64 // of them, dropped as shutdown
+	final    bool
+	// the token buckets of the limit records, by rule
+	limMu   sync.Mutex
+	buckets map[string]*bucket
+}
+
+// bucket is a token bucket: rate tokens a second, at most rate held.
+type bucket struct {
+	tokens float64
+	at     time.Time
+}
+
+// maxRules bounds the buckets: past it, new rules share one.
+const maxRules = 128
+
+// allowLimit takes one token of rule's bucket; false: the rule is over its cap this second.
+func (l *Logger) allowLimit(rule string, now time.Time) bool {
+	rate := float64(l.cfg.LimitPerRule)
+	if rate < 0 {
+		return true
+	}
+	l.limMu.Lock()
+	defer l.limMu.Unlock()
+	b := l.buckets[rule]
+	if b == nil {
+		if len(l.buckets) >= maxRules {
+			rule = ""
+			b = l.buckets[rule]
+		}
+		if b == nil {
+			b = &bucket{tokens: rate, at: now}
+			l.buckets[rule] = b
+		}
+	}
+	if d := now.Sub(b.at).Seconds(); d > 0 {
+		b.tokens = min(rate, b.tokens+d*rate)
+		b.at = now
+	}
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
+// settle ends one accepted record: acknowledged (reason "") or dropped. After Close has counted what was
+// left, it does nothing.
+func (l *Logger) settle(reason string) {
+	l.stMu.Lock()
+	if l.final {
+		l.stMu.Unlock()
+		return
+	}
+	l.settled++
+	if reason == ReasonShutdown {
+		l.lost++
+	}
+	l.stMu.Unlock()
+	if reason == "" {
+		produced.Add(1)
+		return
+	}
+	l.drop(reason, 1)
 }
 
 // New returns the logger of cfg and starts its flusher. It does not connect: a broker that is down drops
@@ -212,7 +321,7 @@ func New(cfg Config) (*Logger, error) {
 		cfg.Log = slog.Default()
 	}
 	registerMetrics()
-	l := &Logger{cfg: cfg, log: cfg.Log.With("component", "auditlog"), pending: map[string]int64{}}
+	l := &Logger{cfg: cfg, log: cfg.Log.With("component", "auditlog"), pending: map[string]int64{}, buckets: map[string]*bucket{}}
 	if !cfg.Enabled {
 		return l, nil
 	}
@@ -233,6 +342,12 @@ func New(cfg Config) (*Logger, error) {
 	}
 	if l.cfg.ShutdownFlush <= 0 {
 		l.cfg.ShutdownFlush = DefaultShutdownFlush
+	}
+	if l.cfg.MaxBufferBytes <= 0 {
+		l.cfg.MaxBufferBytes = DefaultMaxBufferBytes
+	}
+	if l.cfg.LimitPerRule == 0 {
+		l.cfg.LimitPerRule = DefaultLimitPerRule
 	}
 	salt := cfg.HashSalt
 	if salt == "" {
@@ -263,6 +378,7 @@ func New(cfg Config) (*Logger, error) {
 			kgo.ProducerBatchCompression(kgo.Lz4Compression(), kgo.NoCompression()),
 			// what the client may hold while the broker is slow or down; past it TryProduce fails at once
 			kgo.MaxBufferedRecords(l.cfg.QueueSize),
+			kgo.MaxBufferedBytes(l.cfg.MaxBufferBytes),
 			kgo.RecordDeliveryTimeout(DeliveryTimeout),
 			kgo.ProduceRequestTimeout(5*time.Second),
 			kgo.DialTimeout(3*time.Second),
@@ -299,30 +415,43 @@ func (l *Logger) Emit(ctx context.Context, r Record) {
 	if r.At.IsZero() {
 		r.At = time.Now()
 	}
+	if r.Kind == KindLimit && !l.allowLimit(r.Rule, r.At) {
+		l.drop(ReasonLimitCapped, 1)
+		return
+	}
 	fillFromContext(ctx, &r)
 	l.enqueue(&r)
 }
 
 func (l *Logger) enqueue(r *Record) {
+	r.size = approxSize(r)
+	if l.qBytes.Load()+r.size > int64(l.cfg.MaxBufferBytes) {
+		l.drop(ReasonQueueFull, 1)
+		return
+	}
 	select {
 	case l.q <- r:
+		l.qBytes.Add(r.size)
+		l.accepted.Add(1)
 		emitted.Add(1)
 	default:
 		l.drop(ReasonQueueFull, 1)
 	}
 }
 
-// Drop reasons (the label of auditlog_dropped_total).
+// Drop reasons (the label of dticket_auditlog_dropped_total).
 const (
-	ReasonQueueFull = "queue_full" // more records than the flusher encodes: the queue was full
+	ReasonQueueFull = "queue_full" // more records than the flusher encodes: the queue was full (by count or by bytes)
 	ReasonKafka     = "kafka"      // the broker did not take the record in time, or the client's buffer was full
 	ReasonEncode    = "encode"     // the record could not be encoded
 	ReasonTooLarge  = "too_large"  // the record is over MaxRecord
 	ReasonShutdown  = "shutdown"   // not delivered within the shutdown flush
 	ReasonPanic     = "panic"      // a panic inside the library (recovered)
+	// ReasonLimitCapped: a limit record over its rule's cap (LimitPerRule a second)
+	ReasonLimitCapped = "limit_capped"
 )
 
-var reasons = []string{ReasonQueueFull, ReasonKafka, ReasonEncode, ReasonTooLarge, ReasonShutdown, ReasonPanic}
+var reasons = []string{ReasonQueueFull, ReasonKafka, ReasonEncode, ReasonTooLarge, ReasonShutdown, ReasonPanic, ReasonLimitCapped}
 
 func (l *Logger) drop(reason string, n int64) {
 	if n <= 0 {
@@ -365,6 +494,7 @@ func (l *Logger) run() {
 	for {
 		select {
 		case r := <-l.q:
+			l.qBytes.Add(-r.size)
 			l.produce(r)
 		case <-t.C:
 			l.warn(false)
@@ -373,8 +503,9 @@ func (l *Logger) run() {
 			for {
 				select {
 				case r := <-l.q:
+					l.qBytes.Add(-r.size)
 					if time.Now().UnixNano() > l.deadline.Load() {
-						l.drop(ReasonShutdown, 1)
+						l.settle(ReasonShutdown)
 						continue
 					}
 					l.produce(r)
@@ -387,33 +518,38 @@ func (l *Logger) run() {
 }
 
 func (l *Logger) produce(r *Record) {
+	handed := false
 	defer func() {
-		if rec := recover(); rec != nil {
-			l.drop(ReasonPanic, 1)
+		if rec := recover(); rec != nil && !handed {
+			l.settle(ReasonPanic)
 		}
 	}()
 	key, value, err := l.encode(r)
 	if err != nil {
 		if errors.Is(err, errTooLarge) {
-			l.drop(ReasonTooLarge, 1)
+			l.settle(ReasonTooLarge)
 		} else {
-			l.drop(ReasonEncode, 1)
+			l.settle(ReasonEncode)
 		}
 		return
 	}
-	rec := &kgo.Record{Topic: l.cfg.Topic, Key: []byte(key), Value: value, Timestamp: r.At, Headers: []kgo.RecordHeader{
+	rec := &kgo.Record{Topic: l.cfg.Topic, Value: value, Timestamp: r.At, Headers: []kgo.RecordHeader{
 		{Key: kafkax.HeaderEventType, Value: []byte("audit." + string(r.Kind))},
 		{Key: kafkax.HeaderOccurredAt, Value: []byte(r.At.UTC().Format(time.RFC3339Nano))},
 		{Key: kafkax.HeaderSchema, Value: []byte(Schema)},
 	}}
+	if key != "" { // no trace key: a nil key, so that such records spread over the partitions
+		rec.Key = []byte(key)
+	}
+	handed = true
 	l.p.TryProduce(rec, func(err error) {
 		switch {
 		case err == nil:
-			produced.Add(1)
+			l.settle("")
 		case l.closed.Load():
-			l.drop(ReasonShutdown, 1)
+			l.settle(ReasonShutdown)
 		default:
-			l.drop(ReasonKafka, 1)
+			l.settle(ReasonKafka)
 		}
 	})
 	l.warn(false)
@@ -442,17 +578,16 @@ func (l *Logger) Close() {
 			l.log.Warn("audit records not flushed at shutdown", "err", err.Error())
 		}
 		l.p.Close()
-		// records emitted between the closed flag and the end of the drain
-		for {
-			select {
-			case <-l.q:
-				l.drop(ReasonShutdown, 1)
-				continue
-			default:
-			}
-			break
-		}
+		// What was accepted and has not ended by now (still queued, or in the client without its callback yet)
+		// is dropped, counted once: a callback that comes later counts nothing.
+		l.stMu.Lock()
+		l.final = true
+		left := l.accepted.Load() - l.settled
+		lost := l.lost + left
+		l.stMu.Unlock()
+		l.drop(ReasonShutdown, left)
 		l.warn(true)
+		l.log.Info("audit log closed", "accepted", l.accepted.Load(), "not_delivered_at_shutdown", lost)
 	})
 }
 

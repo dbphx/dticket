@@ -207,11 +207,50 @@ func Logged(method, pattern string) bool {
 // altogether (the order status poll, the seat map, the catalogue: no scope, no wrapper, nothing allocated): a
 // request may be one of Logged's only when it is a write, or a GET of the payment callbacks or of /wr/v1/me.
 // It never says no to a route Logged says yes to (TestCandidateCoversEveryLoggedRoute).
+//
+// One read is admitted although Logged keeps it out of the http records: GET /v1/me/orders/{id}. It is rate
+// limited per customer, and the limit record of a customer hammering it must carry who and from where
+// (customer, request id, IP, device): that needs the request's scope.
 func Candidate(method, path string) bool {
 	if method != http.MethodGet && method != http.MethodHead && method != http.MethodOptions {
 		return true
 	}
-	return method == http.MethodGet && (path == "/wr/v1/me" || strings.HasPrefix(path, "/v1/payments/"))
+	return method == http.MethodGet && (path == "/wr/v1/me" || strings.HasPrefix(path, "/v1/payments/") || strings.HasPrefix(path, "/v1/me/orders/"))
+}
+
+type clientRequestIDKey struct{}
+
+// maxClientRequestID caps the client's own request id kept as an attr.
+const maxClientRequestID = 64
+
+// RequestID gives every request an id made by the server (chi's: "host/random-000001"; GetReqID reads it),
+// whatever X-Request-Id the client sent: the id is a trace key, and a client must not be able to choose it,
+// to collide with another request's or to hide in one. The client's value is kept beside it, as the attr
+// client_request_id of the request's http record (letters, digits, . _ : / - only, at most 64 characters).
+// Use it in place of chi's middleware.RequestID.
+func RequestID(next http.Handler) http.Handler {
+	withID := middleware.RequestID(next)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if v := r.Header.Get(middleware.RequestIDHeader); v != "" {
+			r.Header.Del(middleware.RequestIDHeader) // chi would take it as the request's id
+			r = r.WithContext(context.WithValue(r.Context(), clientRequestIDKey{}, v))
+		}
+		withID.ServeHTTP(w, r)
+	})
+}
+
+// clientRequestID is the client's X-Request-Id as it may be kept: "" unless every character is allowed.
+func clientRequestID(ctx context.Context) string {
+	v, _ := ctx.Value(clientRequestIDKey{}).(string)
+	if v == "" || len(v) > maxClientRequestID {
+		return ""
+	}
+	for i := 0; i < len(v); i++ {
+		if !requestIDByte(v[i]) {
+			return ""
+		}
+	}
+	return v
 }
 
 // errTee keeps the start of an error response, so that the encoder can read the error code of the envelope.
@@ -236,7 +275,7 @@ func (t *errTee) Write(p []byte) (int, error) {
 // response only the code of its envelope is read). It adds no I/O to the request: a few small allocations
 // before the handler, one in-memory enqueue after it; a read that cannot be a logged route (Candidate) passes
 // through untouched. A failure of its own (a panic included) never reaches the handler or the response. Mount
-// it after the request-id middleware and outside the recoverer.
+// it after RequestID and outside the recoverer.
 func Middleware(o HTTPOptions) func(http.Handler) http.Handler {
 	logged := o.Logged
 	if logged == nil {
@@ -259,10 +298,13 @@ func Middleware(o HTTPOptions) func(http.Handler) http.Handler {
 			}
 			start := time.Now()
 			r2 := r.WithContext(context.WithValue(r.Context(), scopeKey{}, sc))
-			// deferred: a handler that panics past the recoverer (http.ErrAbortHandler) is still recorded,
+			// deferred: a handler that panics past this middleware (http.ErrAbortHandler, or any panic where no
+			// recoverer sits inside, as in queue-http) is still recorded, as a 500 when nothing was written,
 			// and its panic goes on
-			defer finish(l, logged, sc, ww, tee, r2, start)
+			returned := false
+			defer func() { finish(l, logged, sc, ww, tee, r2, start, !returned) }()
 			next.ServeHTTP(ww, r2)
+			returned = true
 		})
 	}
 }
@@ -274,9 +316,10 @@ func begin(w http.ResponseWriter, r *http.Request, o HTTPOptions) (sc *scope, ww
 			ok = false
 		}
 	}()
+	// the id the server made (RequestID); never the client's header
 	sc = &scope{r: r, clientIP: o.ClientIP, reqID: middleware.GetReqID(r.Context())}
-	if sc.reqID == "" {
-		sc.reqID = r.Header.Get("X-Request-Id")
+	if c := clientRequestID(r.Context()); c != "" {
+		sc.attrs = map[string]string{"client_request_id": c}
 	}
 	ww = middleware.NewWrapResponseWriter(w, r.ProtoMajor)
 	tee = &errTee{ww: ww}
@@ -286,7 +329,7 @@ func begin(w http.ResponseWriter, r *http.Request, o HTTPOptions) (sc *scope, ww
 
 // finish emits the request's record. It runs deferred, also while the handler's panic unwinds: its own
 // recover only catches what it raised itself.
-func finish(l *Logger, logged func(string, string) bool, sc *scope, ww middleware.WrapResponseWriter, tee *errTee, r *http.Request, start time.Time) {
+func finish(l *Logger, logged func(string, string) bool, sc *scope, ww middleware.WrapResponseWriter, tee *errTee, r *http.Request, start time.Time, panicked bool) {
 	defer func() {
 		if recover() != nil {
 			l.drop(ReasonPanic, 1)
@@ -303,6 +346,9 @@ func finish(l *Logger, logged func(string, string) bool, sc *scope, ww middlewar
 	status := ww.Status()
 	if status == 0 {
 		status = http.StatusOK
+		if panicked { // nothing was written: the server answers 500 or cuts the connection, never 200
+			status = http.StatusInternalServerError
+		}
 	}
 	rec := &Record{Kind: KindHTTP, At: start, Duration: time.Since(start), Method: r.Method, Route: pattern,
 		Status: strconv.Itoa(status), UserAgent: r.UserAgent(), IdempotencyKey: r.Header.Get("Idempotency-Key"), errBody: tee.buf}

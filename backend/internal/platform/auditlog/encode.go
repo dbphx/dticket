@@ -2,6 +2,7 @@ package auditlog
 
 import (
 	"bytes"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -89,14 +90,12 @@ func (l *Logger) encode(r *Record) (key string, value []byte, err error) {
 	return key, value, nil
 }
 
-// hash is the salted SHA-256 of s, first 32 hex characters: the same value gives the same hash, the value
-// cannot be read back without the salt.
+// hash is HMAC-SHA256(salt, s) cut to 128 bits (32 hex characters): the same value gives the same hash, and
+// without the salt a hash can neither be read back nor be computed for a guessed value.
 func (l *Logger) hash(s string) string {
-	h := sha256.New()
-	h.Write(l.salt)
-	h.Write([]byte{0})
+	h := hmac.New(sha256.New, l.salt)
 	h.Write([]byte(s))
-	return hex.EncodeToString(h.Sum(nil))[:32]
+	return hex.EncodeToString(h.Sum(nil)[:16])
 }
 
 // normalSubject makes one person's e-mail address or phone number one string: lower case, no spaces; a phone
