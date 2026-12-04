@@ -1,7 +1,8 @@
 // Package commercehttp is the commerce router's own HTTP routes that moved off catalog (plan services-split
 // Task 11): the public seat map of a show (GET /v1/shows/{id}/seats, read from commerce's show_seat /
 // show_section and its sale rows) and the checkout risk-flag backoffice (/v1/admin/risk-flags*, staff auth).
-// The gateway routes ~ ^/v1/shows/[^/]+/seats$ and :8081 /v1/admin/risk-flags to commerce.
+// The gateway routes ~ ^/v1/shows/[^/]+/seats$ and :8081 /v1/admin/risk-flags to commerce. sales.go adds the
+// read-only sales reconciliation report (/v1/admin/sales*, staff auth, :8081 → commerce).
 package commercehttp
 
 import (
@@ -35,6 +36,8 @@ type Module struct {
 	staff adapters.StaffAuth
 	risk  *risk.Service // nil: no /v1/admin/risk-flags routes
 	log   *slog.Logger
+	// salesExportMax: the row cap of /v1/admin/sales/export.csv; 0 = SalesExportMaxRows (tests lower it)
+	salesExportMax int
 }
 
 var _ api.Module = (*Module)(nil)
@@ -56,6 +59,9 @@ func (m *Module) WithRisk(s *risk.Service) *Module {
 // Mount implements api.Module.
 func (m *Module) Mount(r chi.Router) {
 	r.Get("/v1/shows/{id}/seats", m.seats)
+	r.Get("/v1/admin/sales", m.staffRoute(false, m.listSales))
+	r.Get("/v1/admin/sales/summary", m.staffRoute(false, m.salesSummary))
+	r.Get("/v1/admin/sales/export.csv", m.exportSales)
 	if m.risk != nil {
 		r.Get("/v1/admin/risk-flags", m.staffRoute(false, m.listRiskFlags))
 		r.Post("/v1/admin/risk-flags/{id}/dismiss", m.staffRoute(true, m.dismissRiskFlag))

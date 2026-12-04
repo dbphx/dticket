@@ -22,6 +22,7 @@ func TestAllListsEveryService(t *testing.T) {
 	for _, k := range []string{
 		"identity POST /dev/token", "identity GET /v1/me", "catalog GET /v1/events", "catalog PUT /v1/admin/venues/{id}/seatmap",
 		"commerce POST /v1/me/orders", "commerce GET /v1/shows/{id}/seats", "commerce GET /v1/admin/risk-flags",
+		"commerce GET /v1/admin/sales", "commerce GET /v1/admin/sales/summary", "commerce GET /v1/admin/sales/export.csv",
 		"commerce GET /v1/payments/{provider}/return", "notification GET /v1/admin/emails", "queue-http POST /wr/v1/join",
 		"queue-http POST /admin/v1/waiting-room/events/{id}/on", "ticketing GET /v1/me/tickets", "ticketing GET /v1/me/tickets/{id}",
 		"ticketing POST /v1/checkin/enroll", "ticketing POST /v1/checkin/heartbeat", "ticketing GET /v1/admin/shows/{showId}/checkin/gates",
