@@ -136,6 +136,7 @@ func TestOrderPollOverItsLimitIsAudited(t *testing.T) {
 
 	codes := map[int]int{}
 	var refusal string
+	started := time.Now()
 	for i := 0; i < 120; i++ {
 		r := e.do(http.MethodGet, "/v1/me/orders/"+o.id, "", map[string]string{"Authorization": o.b.auth, "X-Device-Hash": "poller-device",
 			"X-Request-Id": "attacker-chosen-id"})
@@ -162,10 +163,14 @@ func TestOrderPollOverItsLimitIsAudited(t *testing.T) {
 	require.NotEqual(t, "attacker-chosen-id", l["requestId"])
 	time.Sleep(50 * time.Millisecond)
 	require.Empty(t, rec.Records(t, "http"), "the poll is not an http record, refused or not")
-	// at most the rule's cap of them was taken; the rest is counted, not queued
-	n := len(rec.Records(t, "limit"))
-	require.LessOrEqual(t, n, auditlog.DefaultLimitPerRule+5)
-	require.EqualValues(t, codes[429]-n, auditlog.Dropped(auditlog.ReasonLimitCapped)-before)
+	// What was not capped was taken, what was capped is counted: together, every refusal. The bucket holds the
+	// cap and refills at the cap a second, so the number taken is bounded by the time the loop took.
+	capped := int(auditlog.Dropped(auditlog.ReasonLimitCapped) - before)
+	require.Greater(t, capped, 0, "more refusals in a burst than the cap")
+	n := len(rec.Wait(t, "limit", codes[429]-capped))
+	require.Equal(t, codes[429], n+capped)
+	elapsed := time.Since(started).Seconds()
+	require.LessOrEqual(t, float64(n), float64(auditlog.DefaultLimitPerRule)*(1+elapsed)+1, "taken: the burst and the refill of %.2f s", elapsed)
 	for _, r := range rec.Raw() {
 		require.Equal(t, o.b.cid, string(r.Key))
 	}
