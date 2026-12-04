@@ -1,0 +1,150 @@
+# Event log service (ClickHouse, async over Kafka) — design
+
+Date: 2026-12-04. Requested by the user: "one log service that writes to ClickHouse, async through Kafka", to trace
+failed transactions, double charges, a seat issued twice, and bot signals.
+
+## Intent
+
+Postgres stays the only place that decides money, inventory and tickets. The event log is an append-only copy of
+everything that happened, kept long enough to investigate, cheap to query by order / customer / device / IP / time.
+It never sits on the buy path: every producer is fire-and-forget or an existing outbox event.
+
+Goals
+- From one identifier (order id or code, gateway transaction id, customer id, admission jti, request id, device
+  hash, IP) staff get one time-ordered trace across services.
+- Detection queries for: an order with two succeeded payments; one seat with two live tickets; one device or IP
+  behind many accounts; abnormal join / redeem / order timing.
+- No effect on correctness or latency of selling when the log pipeline, Kafka or ClickHouse is down.
+
+Non-goals
+- Not a source of truth, not used for reconciliation of money (that page reads Postgres), not a metrics or alerting
+  system, not full application log shipping (stdout logs stay where they are).
+
+Anti-goals
+- A producer that blocks, retries inside a request, or fails a request because the log is unavailable.
+- Secrets, card data, raw tokens, OTPs or password hashes in the log.
+
+## Approaches considered
+
+A. **Own consumer service `eventlog` (chosen).** A Go service reads Kafka and batch-inserts into ClickHouse.
+   Decoding of our protobuf events, TLS + SASL to Kafka, PII masking and offset handling are in our code, tested
+   like the other consumers. Costs one more deployment.
+B. ClickHouse Kafka table engine + materialized views. No service, but protobuf decoding, SASL/TLS and masking move
+   into ClickHouse config, failures are opaque, and prod (managed ClickHouse / Managed Kafka) may not allow it.
+C. A log shipper (Vector / Fluent Bit) from container stdout. Good for raw logs, but unstructured, another image,
+   and it misses the domain events that already exist on Kafka.
+
+## Design
+
+### Sources (all through Kafka)
+
+1. **Domain events that already exist** (outbox → Kafka, transactional, never lost): every topic in
+   `backend/internal/platform/kafkax/topics.go` except compacted state topics' tombstones — order, payment, ticket,
+   e-mail, waiting-room session state and revocation, catalog event, customer state, availability. The service
+   stores each record as it is (decoded to JSON) plus extracted keys.
+2. **New topic `dticket.log.audit.v1`** (delete, 7 d dev / 7 d prod, 6 / 12 partitions, key = trace key): structured
+   audit records produced directly by services with an async producer:
+   - `http` — one record per request on routes that matter (orders, payments incl. IPN / return, holds, auth
+     login / refresh, waiting-room join / redeem / release / me, admin writes): service, instance, method, route
+     pattern, status, error code, duration, request id, customer id, order id, admission jti, queue id, client IP,
+     device hash, user agent, idempotency key hash.
+   - `gateway` — every outbound call to a payment gateway (create, query, refund) and every inbound callback:
+     provider, operation, provider ref / txn id, result code, signature valid, duration, attempt id, order id.
+     Request / response bodies with secrets and signatures removed.
+   - `limit` — every refusal that signals abuse: edge / account rate limit, guard refusal, flag raised, Turnstile
+     outcome, with the same identity fields.
+3. **Phase 2: inventory transitions** — hold created / released / expired / converted and seat status changes,
+   as outbox events on a new topic `dticket.commerce.inventory.v1` written in the same transaction as the change
+   (they must not be lossy: they are the evidence for "one seat, two tickets").
+
+### Producer library (`backend/internal/platform/auditlog`)
+
+- `Emit(ctx, Record)` never blocks and never returns an error to the caller: bounded in-memory queue (default
+  10 000), one background flusher per process on the service's existing franz-go client settings (TLS / SASL),
+  `acks=1`, linger 200 ms, lz4. Queue full or Kafka down → the record is dropped and counted
+  (`auditlog_dropped_total{reason}`), one warning per minute.
+- HTTP middleware fills the `http` record from the request context (request id, authenticated customer, route
+  pattern); handlers add ids with `auditlog.With(ctx, "order_id", id)`.
+- Masking at the producer: e-mail → `a***@domain` + SHA-256 (salted with `AUDITLOG_HASH_SALT`), phone → last 3
+  digits + hash, tokens / signatures / secrets / card fields dropped by a deny-list of keys, IP kept (needed for
+  bot work), bodies capped at 4 KiB.
+- `AUDITLOG_ENABLED=false` turns `Emit` into a no-op (default true in dev, explicit in prod).
+- Graceful shutdown flushes for at most 2 s.
+
+### Service `eventlog` (`backend/cmd/eventlog`, `backend/internal/eventlog`)
+
+- Consumer group `eventlog` on all source topics; scalable (×N replicas share partitions); starts from the
+  earliest offset on first run.
+- Batches per partition: flush at 5 000 rows or 1 s; **offsets are committed only after ClickHouse acknowledged the
+  insert**. A failed insert is retried with back-off (the consumer pauses; Kafka retention is the buffer). A record
+  that cannot be decoded goes to the table `eventlog.rejected` with the reason — the consumer never stalls on one
+  bad record.
+- At-least-once + idempotent storage: every row carries `(topic, partition, offset)`; tables are
+  `ReplacingMergeTree` ordered so a replayed batch collapses; trace queries use `FINAL` (small result sets) and
+  detection queries aggregate with `uniqExact` on the offset key.
+- Health: `/healthz`, `/readyz` (Kafka and ClickHouse reachable), Prometheus metrics: consumer lag, rows inserted,
+  insert errors, rejected, batch latency.
+
+### ClickHouse schema (database `eventlog`)
+
+- `events` — one row per Kafka record of either source: `ts DateTime64(3)`, `source` (domain / http / gateway /
+  limit / inventory), `service`, `type`, `topic`, `partition`, `offset`, `request_id`, `order_id`, `order_code`,
+  `customer_id`, `attempt_id`, `provider`, `provider_txn_id`, `provider_ref`, `admission_jti`, `queue_id`,
+  `event_id`, `show_id`, `seat_id`, `ticket_id`, `ip`, `device_hash`, `status` (HTTP or result), `error_code`,
+  `duration_ms`, `payload String` (JSON, ZSTD). `PARTITION BY toYYYYMM(ts)`, `ORDER BY (toDate(ts), source, type,
+  ts, topic, partition, offset)`.
+- Lookup by id uses data-skipping indexes (bloom filter) on `order_id`, `order_code`, `customer_id`,
+  `provider_txn_id`, `provider_ref`, `request_id`, `admission_jti`, `device_hash`, `ip`, `seat_id`.
+- TTL: `http` and `limit` rows 90 days; domain, gateway and inventory rows 400 days (configurable; the accounting
+  retention requirement is the user's to confirm before prod).
+- Schema managed by versioned SQL files applied by the service at start (`eventlog.schema_version`), idempotent.
+
+### Reading it (staff)
+
+- `GET /v1/admin/trace?orderId|orderCode|txn|customerId|requestId|jti|deviceHash|ip&from&to&limit` on the eventlog
+  service, staff auth like the other admin routes, backoffice listener only: a time-ordered list of events with
+  source, service, type, status and the masked payload. At least one identifier is required; a time window is
+  required for `ip` / `deviceHash`.
+- `GET /v1/admin/trace/checks` — the detection queries over a time window: orders with more than one succeeded
+  payment; seats with more than one live ticket (phase 2 data); devices / IPs with more than N customers; customers
+  whose join → redeem → order timing is below a human floor. Read-only; results are leads for staff, never
+  automatic action.
+- Admin page `#/trace` ("Truy vết"): one search box + window, the timeline, and the checks. Links from the sales
+  reconciliation rows and the risk-flag rows.
+
+### Failure behaviour
+
+| Down | Selling | Log |
+|---|---|---|
+| ClickHouse | unaffected | eventlog retries; Kafka holds records for the topic retention (7 d) |
+| eventlog service | unaffected | same; catches up on restart |
+| Kafka | unaffected (outbox keeps domain events) | direct audit records produced meanwhile are dropped and counted; domain and inventory events arrive later through the outbox |
+
+The gap in the last row is accepted and visible (`auditlog_dropped_total`); anything that must not be lost goes
+through the outbox.
+
+### Deployment
+
+- Dev compose: `clickhouse` (official `clickhouse/clickhouse-server`, a pinned LTS tag, one node, named volume,
+  password, not published outside localhost) and `eventlog` (1 replica; in `docker-compose.scale.yml` ×2).
+  Approved by the user on 2026-12-04 ("ok tôi cần 1 service log như ghi clickhouse và async qua kafka").
+- k8s base + overlays: `eventlog` Deployment, HPA 1–4 on CPU in prod, NetworkPolicy (egress Kafka + ClickHouse,
+  ingress from the web gateway only for `/v1/admin/trace`). ClickHouse itself in prod is managed (ClickHouse Cloud
+  on GCP) or self-hosted on GKE — **open decision for the user before prod**; dev-hpa points at the compose
+  ClickHouse.
+- Topics added to `kafkax/topics.go`; DLQ not needed (rejected rows go to ClickHouse).
+
+## Phases
+
+1. ClickHouse in compose, the `eventlog` service consuming the existing domain topics, schema, trace API, `#/trace`
+   page, docs and runbook, tests (integration against a ClickHouse test container, replay idempotency, bad record,
+   ClickHouse down then back).
+2. Producer library + `dticket.log.audit.v1`; `http`, `gateway`, `limit` records from commerce, queue, identity;
+   masking tests; a load check that the buy path's p95 does not move with the log on, off, and with Kafka down.
+3. Inventory transitions through the outbox; the checks endpoint and UI; k8s manifests.
+
+## Left to the builder
+
+Exact ClickHouse tag (current LTS), Go client choice (`clickhouse-go` v2 native protocol expected), column codecs,
+batch sizes, the exact route list for the `http` record, and the human-floor thresholds of the timing check
+(configurable).
