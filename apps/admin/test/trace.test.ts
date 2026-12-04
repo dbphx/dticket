@@ -4,8 +4,8 @@ import { AdminApi } from '../src/api.js';
 import { emailsTable } from '../src/emails.js';
 import { riskFlagsView } from '../src/risk.js';
 import {
-  EMPTY_TRACE_FILTER, TRACE_LIMIT, type TraceFilter, type TraceItem, type TraceResponse, detectKind, eventLabel, formatVnInstant, payloadText,
-  traceFilterFromParams, traceFilterProblem, traceForm, traceHash, tracePath, traceView,
+  EMPTY_TRACE_FILTER, TRACE_LIMIT, type TraceFilter, type TraceItem, type TraceResponse, describeItem, detectKind, eventLabel, formatMs, formatVnInstant,
+  isFailure, limitRuleLabel, payloadText, sourceOf, traceFilterFromParams, traceFilterProblem, traceForm, traceHash, tracePath, traceView,
 } from '../src/trace.js';
 
 function memStorage(): Storage {
@@ -212,6 +212,123 @@ describe('trace: the timeline', () => {
     const out = traceView(fakeApi(() => json(401, { error: { code: 'UNAUTHENTICATED', message: 'x', details: {} } })).api, filter({ q: ORDER }), { onUnauthenticated });
     await out.ready;
     expect(onUnauthenticated).toHaveBeenCalled();
+  });
+});
+
+describe('trace: the audit records (http, gateway, limit)', () => {
+  const AUDIT = { topic: 'dticket.log.audit.v1', orderCode: '' };
+  const http = (over: Partial<TraceItem> = {}) => item({ ...AUDIT, source: 'http', type: 'POST /v1/me/orders', status: '201', durationMs: 34,
+    requestId: 'commerce-1/AbCdEf-000042', ip: '203.0.113.9', deviceHash: 'dev-1', payload: { kind: 'http', method: 'POST', route: '/v1/me/orders' }, ...over });
+  const gateway = (over: Partial<TraceItem> = {}) => item({ ...AUDIT, source: 'gateway', type: 'vnpay.ipn', status: 'APPLIED', errorCode: '00', durationMs: 40,
+    provider: 'VNPAY', providerRef: 'DT1-1', providerTxnId: '14012345', attemptId: 'att-1',
+    payload: { kind: 'gateway', operation: 'ipn', signatureValid: true, request: { vnp_TxnRef: 'DT1-1' } }, ...over });
+  const limit = (over: Partial<TraceItem> = {}) => item({ ...AUDIT, source: 'limit', service: 'queue-http', type: 'wr.account_limit', status: 'REFUSED',
+    errorCode: 'RATE_LIMITED', orderId: '', payload: { kind: 'limit', rule: 'wr.account_limit', attrs: { route: 'redeem' } }, ...over });
+
+  it('says what each record is: method, route, status and time; provider, operation and result; the rule', () => {
+    expect(describeItem(http())).toEqual({ title: 'POST /v1/me/orders', sub: 'HTTP 201 · 34 ms', code: '' });
+    expect(describeItem(http({ status: '429', errorCode: 'RATE_LIMITED', durationMs: 1234 })).sub).toBe('HTTP 429 · RATE_LIMITED · 1,2 s');
+    expect(describeItem(gateway())).toEqual({ title: 'Cổng báo kết quả (IPN)', sub: 'VNPAY · APPLIED · mã 00 · chữ ký hợp lệ · 40 ms', code: 'vnpay.ipn' });
+    expect(describeItem(gateway({ type: 'momo.create', status: 'SUCCESS', errorCode: '', provider: 'MOMO', durationMs: 0, payload: { operation: 'create' } })))
+      .toEqual({ title: 'Tạo giao dịch tại cổng', sub: 'MOMO · SUCCESS', code: 'momo.create' });
+    expect(describeItem(gateway({ status: 'REJECTED_SIGNATURE', errorCode: '', payload: { operation: 'ipn', signatureValid: false } })).sub)
+      .toBe('VNPAY · REJECTED_SIGNATURE · CHỮ KÝ SAI · 40 ms');
+    expect(describeItem(gateway({ type: 'vnpay.refund_query', payload: 'not an object' })).title).toBe('Hỏi cổng kết quả hoàn tiền'); // from the type
+    expect(describeItem(limit())).toEqual({ title: 'Vượt giới hạn theo tài khoản ở phòng chờ', sub: 'wr.account_limit · từ chối · RATE_LIMITED', code: '' });
+    expect(limitRuleLabel('wr.flag.DEVICE_FANOUT')).toBe('Gắn cờ ở phòng chờ: DEVICE_FANOUT');
+    expect(limitRuleLabel('risk.flag.PAYMENT_FANOUT')).toBe('Gắn cờ rủi ro khi đặt vé: PAYMENT_FANOUT');
+    expect(limitRuleLabel('guard')).toContain('đặt vé');
+    expect(limitRuleLabel('turnstile')).toContain('Turnstile');
+    expect(limitRuleLabel('something.new')).toBe('something.new');
+    expect(describeItem(item())).toEqual({ title: 'Tạo đơn hàng', sub: '', code: 'order.created' }); // a domain event as before
+    expect(formatMs(999)).toBe('999 ms');
+    expect(sourceOf(item({ source: 'inventory' }))).toBe('domain'); // a source the page does not know yet
+  });
+
+  it('tells a failure from a result: HTTP from 400, a bad gateway outcome, a refusal; "00" from a gateway is not an error', () => {
+    expect(isFailure(http())).toBe(false);
+    expect(isFailure(http({ status: '409', errorCode: 'ORDER_NOT_PAYABLE' }))).toBe(true);
+    expect(isFailure(http({ status: '500' }))).toBe(true);
+    expect(isFailure(gateway())).toBe(false);
+    expect(isFailure(gateway({ status: 'ERROR', errorCode: '' }))).toBe(true);
+    expect(isFailure(gateway({ status: 'REJECTED_SIGNATURE' }))).toBe(true);
+    expect(isFailure(limit())).toBe(true);
+    expect(isFailure(limit({ type: 'turnstile', status: 'PASS', errorCode: '' }))).toBe(false);
+    expect(isFailure(limit({ type: 'wr.flag.DEVICE_FANOUT', status: 'FLAGGED', errorCode: '' }))).toBe(true);
+  });
+
+  it('paints an order trace with the requests and the gateway between the domain events, and filters by source', async () => {
+    const { api } = fakeApi(() => json(200, answer([
+      http({ ts: '2026-12-04T03:02:03.000Z', offset: 1 }),
+      item({ ts: '2026-12-04T03:02:03.020Z' }),
+      http({ ts: '2026-12-04T03:02:10.000Z', offset: 2, type: 'POST /v1/me/orders/{id}/payments', status: '200', durationMs: 310, attemptId: 'att-1' }),
+      gateway({ ts: '2026-12-04T03:02:10.300Z', offset: 3, type: 'vnpay.create', status: 'SUCCESS', errorCode: '', durationMs: 290,
+        payload: { operation: 'create', response: { payUrl: 'https://pay.example/vpcpay.html' } } }),
+      gateway({ ts: '2026-12-04T03:03:00.000Z', offset: 4 }),
+      item({ ts: '2026-12-04T03:03:00.050Z', type: 'order.paid', offset: 11 }),
+      limit({ ts: '2026-12-04T03:03:05.000Z', offset: 5, payload: { rule: 'wr.account_limit', note: '<b>x</b>' } }),
+      http({ ts: '2026-12-04T03:03:05.001Z', offset: 6, service: 'queue-http', type: 'POST /wr/v1/redeem', status: '429', errorCode: 'RATE_LIMITED', durationMs: 2 }),
+    ])));
+    const v = traceView(api, filter({ kind: 'orderId', q: ORDER }));
+    await v.ready;
+    const rows = [...v.el.querySelectorAll<HTMLElement>('tr[data-trace]')];
+    expect(rows.map((r) => r.getAttribute('data-source'))).toEqual(['http', 'domain', 'http', 'gateway', 'gateway', 'domain', 'limit', 'http']);
+    const what = (i: number) => rows[i]!.querySelector('[data-fact="what"]')!.textContent;
+    expect(what(0)).toBe('POST /v1/me/ordersHTTP 201 · 34 ms');
+    expect(rows[0]!.querySelector('[data-fact="source"]')!.textContent).toBe('Yêu cầu HTTP');
+    expect(rows[0]!.querySelector('[data-status="201"]')!.textContent).toBe('HTTP 201');
+    expect(rows[0]!.querySelector('[data-status="201"]')!.className).toBe('badge');
+    expect(rows[1]!.querySelector('[data-fact="source"]')).toBeNull(); // a domain event carries no source line
+    expect(what(1)).toContain('Tạo đơn hàng');
+    expect(what(3)).toContain('Tạo giao dịch tại cổng');
+    expect(what(3)).toContain('VNPAY · SUCCESS · 290 ms');
+    expect(what(4)).toContain('Cổng báo kết quả (IPN)');
+    expect(rows[4]!.querySelector('[data-fact="error-code"]')!.textContent).toBe('Mã kết quả cổng: 00');
+    expect(rows[4]!.querySelector('[data-fact="error-code"]')!.className).not.toContain('err-text');
+    expect(rows[4]!.querySelector('[data-status="APPLIED"]')!.className).toBe('badge');
+    expect(what(6)).toContain('Vượt giới hạn theo tài khoản ở phòng chờ');
+    expect(rows[6]!.querySelector('[data-status="REFUSED"]')!.className).toContain('badge-cancelled');
+    expect(rows[6]!.querySelector('pre[data-payload]')!.children.length).toBe(0); // text, never markup
+    expect(rows[7]!.querySelector('[data-status="429"]')!.className).toContain('badge-cancelled');
+    expect(rows[7]!.querySelector('[data-fact="duration"]')!.textContent).toBe('2 ms');
+    expect(rows[2]!.querySelector('dl')!.textContent).toContain('commerce-1/AbCdEf-000042'); // the request id, to trace the request
+
+    // the filter: one toggle per source present, with its count; rows are hidden, nothing is asked again
+    const toggle = (src: string) => v.el.querySelector<HTMLButtonElement>(`[data-source-toggle="${src}"]`)!;
+    expect([...v.el.querySelectorAll('[data-source-toggle]')].map((b) => b.textContent)).toEqual(
+      ['Sự kiện nghiệp vụ (2)', 'Yêu cầu HTTP (3)', 'Cổng thanh toán (2)', 'Chặn / gắn cờ (1)', 'Hiện tất cả']);
+    const visible = () => rows.filter((r) => !r.hidden).map((r) => r.getAttribute('data-source'));
+    toggle('http').click();
+    expect(toggle('http').getAttribute('aria-pressed')).toBe('false');
+    expect(visible()).toEqual(['domain', 'gateway', 'gateway', 'domain', 'limit']);
+    expect(v.el.querySelector('[data-fact="shown"]')!.textContent).toBe('Đang hiện 5 / 8 dòng.');
+    toggle('domain').click();
+    toggle('limit').click();
+    expect(visible()).toEqual(['gateway', 'gateway']);
+    toggle('gateway').click();
+    expect(visible()).toEqual([]);
+    expect(v.el.querySelector('[data-fact="shown"]')!.textContent).toContain('bật lại');
+    toggle('all').click();
+    expect(visible()).toHaveLength(8);
+    expect(v.el.querySelector('[data-fact="shown"]')!.textContent).toBe('');
+    expect(toggle('http').getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('shows no source filter when every row has the same source', async () => {
+    const { api } = fakeApi(() => json(200, answer([item(), item({ offset: 11 })])));
+    const v = traceView(api, filter({ q: 'DT261204TFFZQK' }));
+    await v.ready;
+    expect(v.el.querySelector('[data-source-toggle]')).toBeNull();
+  });
+
+  it('looks a request id up: detected by its shape, a slash allowed', async () => {
+    expect(detectKind('commerce-7d9f/AbCdEf12-000123')).toBe('requestId');
+    expect(detectKind('dMac.local/jE3l68cRbL-000001')).toBe('requestId');
+    expect(detectKind('a/b')).toBe('txn');
+    expect(traceFilterProblem(filter({ kind: 'requestId', q: 'commerce-7d9f/AbCdEf12-000123' }))).toBeNull();
+    expect(traceFilterProblem(filter({ kind: 'requestId', q: 'has space' }))).toContain('Request ID');
+    expect(traceFilterProblem(filter({ kind: 'txn', q: 'a/b' }))).toContain('Mã chỉ gồm');
+    expect(tracePath(filter({ q: 'commerce-7d9f/AbCdEf12-000123' }))).toBe(`/v1/admin/trace?requestId=commerce-7d9f%2FAbCdEf12-000123&limit=${TRACE_LIMIT}`);
   });
 });
 

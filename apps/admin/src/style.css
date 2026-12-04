@@ -270,6 +270,13 @@ button[aria-busy="true"] { cursor: progress; }
 .trace-search .field select, .trace-search .field input { width: 100%; box-sizing: border-box; }
 @media (max-width: 760px) { .trace-search { grid-template-columns: 1fr; } }
 .trace-time { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.trace-sources { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: 8px 0 10px; }
+.trace-source { font-size: 13px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line); background: transparent; color: var(--muted); cursor: pointer; }
+.trace-source[aria-pressed="true"] { color: var(--brand); border-color: var(--brand); font-weight: 600; }
+.trace-source-all { font-size: 13px; padding: 4px 10px; }
+.trace-table tr.trace-src-http td:first-child { box-shadow: inset 3px 0 0 var(--line); }
+.trace-table tr.trace-src-gateway td:first-child { box-shadow: inset 3px 0 0 var(--brand); }
+.trace-table tr.trace-src-limit td:first-child { box-shadow: inset 3px 0 0 var(--err-ink); }
 .trace-detail summary { cursor: pointer; color: var(--brand); }
 .trace-ids { display: grid; grid-template-columns: max-content 1fr; gap: 2px 10px; margin: 8px 0; }
 .trace-ids dt { color: var(--muted); }
