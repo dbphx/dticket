@@ -103,6 +103,7 @@ const MESSAGES: Record<string, string> = {
   RISK_FLAG_NOT_FOUND: 'Không tìm thấy cờ.',
   RISK_FLAG_NOT_OPEN: 'Cờ này đã được người khác xử lý.',
   CUSTOMER_NOT_FOUND: 'Tài khoản khách không còn tồn tại.',
+  REPORT_TIMEOUT: 'Báo cáo mất quá nhiều thời gian: thu hẹp bộ lọc (chọn sự kiện hoặc khoảng ngày ngắn hơn) rồi thử lại.',
 };
 
 /** A Vietnamese explanation of an API (or network) error, with the details that matter. */
@@ -120,6 +121,8 @@ export function errorMessage(e: unknown): string {
       const issues = Array.isArray(d.issues) ? (d.issues as string[]) : [];
       return `Tệp sơ đồ ghế chưa hợp lệ (${issues.length} lỗi): ${issues.slice(0, 5).join('; ')}${issues.length > 5 ? '; …' : ''}`;
     }
+    case 'EXPORT_TOO_LARGE':
+      return `Quá nhiều dòng để xuất một lần (tối đa ${Number(d.maxRows ?? 50000).toLocaleString('vi-VN')} vé): thu hẹp bộ lọc theo sự kiện hoặc khoảng ngày.`;
     case 'VALIDATION_FAILED': {
       const issues = Array.isArray(d.issues) ? (d.issues as string[]) : [];
       return issues.length ? `Dữ liệu chưa hợp lệ: ${issues.join('; ')}` : 'Dữ liệu chưa hợp lệ.';

@@ -8,6 +8,7 @@
 //                      limits (per account / show / order), risk (anti-bot flags of its shows), checkin (Soát vé: gates, scanner devices, live numbers, CSV); publish / sale / cancel
 //   #/venues           venues; #/venues/{id}: upload / download the seat map (JSON), preview
 //   #/risk             checkout anti-bot flags (07 §8.1): score per customer, dismiss / block the customer
+//   #/sales            sales reconciliation (GO-API-129): sold tickets with buyer + payment, totals, CSV; filters in the hash
 //   #/emails           ticket e-mails (status / orderId / eventId filters); #/emails/{id}: preview, text, resend
 import { currentTrigger, trackTriggers, withBusy } from './busy.js';
 import './style.css';
@@ -20,6 +21,7 @@ import { MAX_COVER_BYTES, uploadCover, validSlug } from './media.js';
 import { checkinTab } from './checkin.js';
 import { riskFlagsView } from './risk.js';
 import { EMAIL_FILTERS, emailDetailView, emailsTable } from './emails.js';
+import { salesFilterForm, salesFilterFromParams, salesHash, salesView } from './sales.js';
 import { publicEventUrl } from './public-site.js';
 import { codeFromName, readiness, type EventTab } from './readiness.js';
 import { earlySaleNotice, effectiveMaxActive, gateLabel, liveBox, loadGate, waitingRoomTab, type WrViewData } from './waitingroom.js';
@@ -99,6 +101,7 @@ function shell(...content: (Node | null)[]): void {
           h('a', { href: '#/events', class: here === '#/events' || here.startsWith('#/events/') && here !== '#/events/new' ? 'active' : '' }, 'Sự kiện của tôi'),
           h('a', { href: '#/venues', class: here.startsWith('#/venues') ? 'active' : '' }, 'Địa điểm & sơ đồ ghế'),
           h('a', { href: '#/risk', class: here.startsWith('#/risk') ? 'active' : '' }, 'Cờ chống bot'),
+          h('a', { href: '#/sales', class: here.startsWith('#/sales') ? 'active' : '' }, 'Đối soát bán vé'),
           h('a', { href: '#/emails', class: here.startsWith('#/emails') ? 'active' : '' }, 'Email đã gửi')),
         h('div', { class: 'who' },
           h('span', { class: 'small muted' }, 'Nhân viên'),
@@ -406,7 +409,8 @@ async function overviewTab(ev: EventView, wr: WrViewData | null): Promise<HTMLEl
     stoppedLine(ev) ? h('p', { class: 'flash flash-warn', 'data-fact': 'sale-stopped' }, `${stoppedLine(ev)}. `,
       'Khách thấy "Hết vé" và không đặt được vé mới; đơn đang chờ thanh toán vẫn thanh toán được. Bấm "Mở bán lại" để bán tiếp.') : null,
     facts, shows, wrCard,
-    h('p', { class: 'small' }, h('a', { href: `#/emails?eventId=${ev.id}`, 'data-link': 'emails' }, 'Email đã gửi')));
+    h('p', { class: 'small' }, h('a', { href: `#/sales?eventId=${ev.id}`, 'data-link': 'sales' }, 'Đối soát bán vé'), ' · ',
+      h('a', { href: `#/emails?eventId=${ev.id}`, 'data-link': 'emails' }, 'Email đã gửi')));
 }
 
 /** " · sơ đồ 272 ghế" / " · 12 khu đứng" / both, for a show line. */
@@ -1058,6 +1062,24 @@ async function renderRisk(): Promise<void> {
   );
 }
 
+// ---------- sales reconciliation ----------
+
+async function renderSales(): Promise<void> {
+  const filter = salesFilterFromParams(new URLSearchParams(location.hash.split('?')[1] ?? ''));
+  // the selects: the staff's events, and the shows of the chosen one (a failure leaves the select with the id only)
+  const [list, ev] = await Promise.all([
+    api.call<{ items: ListItem[] }>('GET', '/v1/admin/events').catch(() => null),
+    filter.eventId ? api.call<EventView>('GET', `/v1/admin/events/${filter.eventId}`).catch(() => null) : null,
+  ]);
+  const form = salesFilterForm(filter, { events: list?.items ?? [], shows: ev?.shows ?? [], onSubmit: (f) => go(salesHash(f)) });
+  const view = salesView(api, filter, { onUnauthenticated: () => { api.setStaff(null); go('#/login'); } });
+  shell(
+    h('div', { class: 'page-head' }, h('h1', {}, 'Đối soát bán vé')),
+    h('p', { class: 'muted small' }, 'Danh sách vé đã bán kèm người mua và giao dịch thanh toán, để đối chiếu với sao kê của cổng thanh toán.'),
+    form, view.el,
+  );
+}
+
 // ---------- ticket e-mails ----------
 
 async function renderEmails(): Promise<void> {
@@ -1122,6 +1144,7 @@ async function route(): Promise<void> {
   if (path === '/events/new') return renderNewEvent();
   if (path === '/venues') return renderVenues();
   if (path === '/risk') return renderRisk();
+  if (path === '/sales') return renderSales();
   if (path === '/emails') return renderEmails();
   const em = /^\/emails\/([0-9a-f-]{36})$/.exec(path);
   if (em) return renderEmail(em[1]!);

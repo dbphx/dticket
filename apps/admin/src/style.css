@@ -255,3 +255,11 @@ button[aria-busy="true"] { cursor: progress; }
   .side nav a { min-height: 44px; display: inline-flex; align-items: center; }
   nav.tabs { overflow-x: auto; flex-wrap: nowrap; }
 }
+
+/* sales reconciliation (#/sales) */
+.sales-filter-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 0 12px; }
+.sales-filter-grid .field select, .sales-filter-grid .field input { width: 100%; }
+.sales-scroll { overflow-x: auto; }
+.sales td code { white-space: nowrap; }
+.sales .badge { white-space: nowrap; }
+.sales-filter-grid input[type="search"] { box-sizing: border-box; }
