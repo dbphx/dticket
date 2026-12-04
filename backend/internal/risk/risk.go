@@ -1,12 +1,12 @@
 package risk
 
 import (
-	"strconv"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,8 +21,8 @@ import (
 
 	commonv1 "github.com/dticket/backend/gen/dticket/common/v1"
 	identityv1 "github.com/dticket/backend/gen/dticket/identity/v1"
-	"github.com/dticket/backend/internal/platform/auditlog"
 	"github.com/dticket/backend/internal/pgerr"
+	"github.com/dticket/backend/internal/platform/auditlog"
 	"github.com/dticket/backend/internal/platform/grpcx"
 	wrpg "github.com/dticket/backend/internal/wr/pg"
 )
@@ -100,7 +100,7 @@ type Options struct {
 	Redis redis.Cmdable
 	// Customers blocks a flag's customer through identity (nil: Action answers ErrIdentityUnavailable).
 	Customers CustomerBlocker
-	Log   *slog.Logger
+	Log       *slog.Logger
 	// BlockScore: RISK_BLOCK_SCORE (≤ 0: DefaultBlockScore).
 	BlockScore int
 	// MaxInFlight caps concurrent evaluations (set it to EvalPool's size; ≤ 0: 2).

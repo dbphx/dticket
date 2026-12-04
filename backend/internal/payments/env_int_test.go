@@ -35,6 +35,7 @@ import (
 	"github.com/dticket/backend/internal/inventory"
 	"github.com/dticket/backend/internal/orders"
 	"github.com/dticket/backend/internal/platform"
+	"github.com/dticket/backend/internal/ratelimit"
 	"github.com/dticket/backend/internal/testkit"
 	"github.com/dticket/backend/internal/wr/core"
 )
@@ -89,6 +90,8 @@ type env struct {
 	blocked  sync.Map
 	// audit, when set before build, is the audit-log middleware of the router (as cmd/commerce mounts it)
 	audit func(http.Handler) http.Handler
+	// limiter, when set before build, is the per-customer rate limiter of the order routes
+	limiter *ratelimit.Limiter
 }
 
 func startEnv(t *testing.T) *env {
@@ -145,7 +148,11 @@ func (e *env) build(t *testing.T) {
 	e.svc = NewService(e.pool, e.log, e.mock, e.vnpay)
 	e.osvc = orders.NewService(e.pool, e.log)
 	e.osvc.Payments = e.svc
-	e.h = api.NewServer(api.Deps{Orders: orders.New(e.osvc, auth, g), Payments: New(e.svc, auth), Audit: e.audit})
+	ord := orders.New(e.osvc, auth, g)
+	if e.limiter != nil {
+		ord = ord.WithAntiBot(orders.AntiBot{Limiter: e.limiter})
+	}
+	e.h = api.NewServer(api.Deps{Orders: ord, Payments: New(e.svc, auth), Audit: e.audit})
 }
 
 var showSeq atomic.Int64

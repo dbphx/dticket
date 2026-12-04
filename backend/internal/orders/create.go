@@ -166,7 +166,9 @@ func (m *Module) create(w http.ResponseWriter, r *http.Request) {
 			m.afterCreate(r, v.OrderID, in)
 		}
 	}
-	auditlog.With(r.Context(), auditlog.KeyShowID, in.ShowID)
+	if _, err := uuid.Parse(in.ShowID); err == nil { // a client string: only a UUID becomes the record's show
+		auditlog.With(r.Context(), auditlog.KeyShowID, in.ShowID)
+	}
 	writeCompleted(w, status, body)
 }
 

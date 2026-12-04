@@ -8,11 +8,13 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/dticket/backend/internal/platform/auditlog"
 	"github.com/dticket/backend/internal/platform/auditlog/auditlogtest"
+	"github.com/dticket/backend/internal/ratelimit"
 )
 
 // GO-API-131 phase 2: one buy through the real order and payment handlers (the real guard, Postgres, the mock
@@ -114,5 +116,57 @@ func TestAuditRecordsOfABuy(t *testing.T) {
 		if m["orderId"] == o.id {
 			require.Equal(t, o.id, string(r.Key))
 		}
+	}
+}
+
+// GO-API-131 review I1: a customer hammering GET /v1/me/orders/{id} (the result page's poll, 2 a second) is
+// refused by the real rate limiter behind the real auth, through the server stack as cmd/commerce builds it.
+// The poll itself leaves no http record; each refusal leaves one limit record that says who and from where,
+// keyed by the customer (never an empty key), and a flood of them is capped per rule.
+func TestOrderPollOverItsLimitIsAudited(t *testing.T) {
+	e := startEnv(t)
+	t.Cleanup(func() { e.healthy(t) })
+	e.audit = auditlog.Middleware(auditlog.HTTPOptions{ClientIP: func(*http.Request) string { return "203.0.113.60" }})
+	e.limiter = ratelimit.New(e.rdb, e.log)
+	e.build(t)
+	s := seedShow(t, e.pool, 10)
+	o := e.newOrder(t, s, 1)
+	rec := auditlogtest.Capture(t, "commerce")
+	before := auditlog.Dropped(auditlog.ReasonLimitCapped)
+
+	codes := map[int]int{}
+	var refusal string
+	for i := 0; i < 120; i++ {
+		r := e.do(http.MethodGet, "/v1/me/orders/"+o.id, "", map[string]string{"Authorization": o.b.auth, "X-Device-Hash": "poller-device",
+			"X-Request-Id": "attacker-chosen-id"})
+		codes[r.Code]++
+		if r.Code == 429 {
+			refusal = r.Body.String()
+		}
+	}
+	require.GreaterOrEqual(t, codes[200], 2, "the burst passes: %v", codes)
+	require.Greater(t, codes[429], 100, "%v", codes)
+	require.Equal(t, 120, codes[200]+codes[429])
+	require.Contains(t, refusal, `"code":"RATE_LIMITED"`)
+
+	lims := rec.Wait(t, "limit", 1)
+	l := lims[0]
+	require.Equal(t, "rate_limit", l["rule"])
+	require.Equal(t, "REFUSED", l["status"])
+	require.Equal(t, "RATE_LIMITED", l["errorCode"])
+	require.Equal(t, map[string]any{"limit": "order.get"}, l["attrs"])
+	require.Equal(t, o.b.cid, l["customerId"])
+	require.Equal(t, "203.0.113.60", l["ip"])
+	require.Equal(t, "poller-device", l["deviceHash"])
+	require.NotEmpty(t, l["requestId"])
+	require.NotEqual(t, "attacker-chosen-id", l["requestId"])
+	time.Sleep(50 * time.Millisecond)
+	require.Empty(t, rec.Records(t, "http"), "the poll is not an http record, refused or not")
+	// at most the rule's cap of them was taken; the rest is counted, not queued
+	n := len(rec.Records(t, "limit"))
+	require.LessOrEqual(t, n, auditlog.DefaultLimitPerRule+5)
+	require.EqualValues(t, codes[429]-n, auditlog.Dropped(auditlog.ReasonLimitCapped)-before)
+	for _, r := range rec.Raw() {
+		require.Equal(t, o.b.cid, string(r.Key))
 	}
 }
