@@ -87,6 +87,8 @@ type env struct {
 	osvc     *orders.Service
 	h        http.Handler
 	blocked  sync.Map
+	// audit, when set before build, is the audit-log middleware of the router (as cmd/commerce mounts it)
+	audit func(http.Handler) http.Handler
 }
 
 func startEnv(t *testing.T) *env {
@@ -143,7 +145,7 @@ func (e *env) build(t *testing.T) {
 	e.svc = NewService(e.pool, e.log, e.mock, e.vnpay)
 	e.osvc = orders.NewService(e.pool, e.log)
 	e.osvc.Payments = e.svc
-	e.h = api.NewServer(api.Deps{Orders: orders.New(e.osvc, auth, g), Payments: New(e.svc, auth)})
+	e.h = api.NewServer(api.Deps{Orders: orders.New(e.osvc, auth, g), Payments: New(e.svc, auth), Audit: e.audit})
 }
 
 var showSeq atomic.Int64

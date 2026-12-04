@@ -191,7 +191,7 @@ func (s *Service) queryAs(ctx context.Context, a Attempt, source string) (ApplyO
 		return "", VerifiedResult{}, fmt.Errorf("payments: no adapter for gateway %s of attempt %s", a.Provider, a.ID)
 	}
 	qctx, cancel := context.WithTimeout(ctx, gatewayTimeout)
-	res, err := p.Query(qctx, a)
+	res, err := auditedQuery(qctx, p, a)
 	cancel()
 	if err != nil {
 		return "", VerifiedResult{}, gatewayFailure{fmt.Errorf("query %s: %w", a.ID, err)}

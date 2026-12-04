@@ -16,6 +16,7 @@ import (
 	"github.com/dticket/backend/internal/jobs"
 	"github.com/dticket/backend/internal/orders"
 	"github.com/dticket/backend/internal/pgerr"
+	"github.com/dticket/backend/internal/platform/auditlog"
 )
 
 const (
@@ -77,6 +78,7 @@ func (s *Service) CreateAttempt(ctx context.Context, in AttemptInput) ([]byte, e
 		return nil, err
 	}
 	attemptID := orders.AttemptID(in.OrderID, in.Key)
+	auditlog.With(ctx, auditlog.KeyAttemptID, attemptID)
 	a, err := pgerr.TxRetry(ctx, s.pool, true, func(tx pgx.Tx) (Attempt, error) {
 		return s.prepareAttempt(ctx, tx, in, m, showID, attemptID)
 	})
@@ -86,7 +88,7 @@ func (s *Service) CreateAttempt(ctx context.Context, in AttemptInput) ([]byte, e
 	switch {
 	case a.Status == attemptCreated:
 		gctx, cancel := context.WithTimeout(ctx, gatewayTimeout)
-		payURL, gerr := p.CreatePayment(gctx, a)
+		payURL, gerr := auditedCreate(gctx, p, a)
 		cancel()
 		if gerr != nil {
 			s.log.Warn("payments: gateway create failed", "provider", m, "attemptId", a.ID, "err", gerr.Error())

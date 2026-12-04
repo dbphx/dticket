@@ -1,6 +1,7 @@
 package risk
 
 import (
+	"strconv"
 	"context"
 	"encoding/json"
 	"errors"
@@ -20,6 +21,7 @@ import (
 
 	commonv1 "github.com/dticket/backend/gen/dticket/common/v1"
 	identityv1 "github.com/dticket/backend/gen/dticket/identity/v1"
+	"github.com/dticket/backend/internal/platform/auditlog"
 	"github.com/dticket/backend/internal/pgerr"
 	"github.com/dticket/backend/internal/platform/grpcx"
 	wrpg "github.com/dticket/backend/internal/wr/pg"
@@ -196,6 +198,14 @@ func (s *Service) Record(ctx context.Context, customerID, showID string, orderID
 		if written {
 			n++
 			s.log.Info("risk flag", "rule", h.Rule, "score", h.Score, "customerId", customerID, "showId", showID)
+			// the flag as a limit record of the audit log. Not ctx: an evaluation flags other customers of a
+			// fan-out too, and they must not get the IP and request of the one whose order started it.
+			rec := auditlog.Record{Kind: auditlog.KindLimit, Rule: "risk.flag." + string(h.Rule), Status: "FLAGGED",
+				CustomerID: customerID, ShowID: showID, Attrs: map[string]string{"score": strconv.Itoa(h.Score)}}
+			if orderID != nil {
+				rec.OrderID = *orderID
+			}
+			auditlog.Emit(context.Background(), rec)
 		}
 	}
 	return n, nil

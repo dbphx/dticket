@@ -62,6 +62,7 @@ import (
 	"github.com/dticket/backend/internal/orders/saleproj"
 	"github.com/dticket/backend/internal/payments"
 	"github.com/dticket/backend/internal/platform"
+	"github.com/dticket/backend/internal/platform/auditlog"
 	"github.com/dticket/backend/internal/platform/grpcx"
 	platformhealth "github.com/dticket/backend/internal/platform/health"
 	"github.com/dticket/backend/internal/platform/kafkax"
@@ -265,6 +266,16 @@ func Run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	if err != nil {
 		return err
 	}
+	// the audit log (platform/auditlog; GO-API-131 phase 2): http, gateway and limit records, fire-and-forget on
+	// a Kafka client of its own (never the outbox relay's). Kafka down: records are dropped and counted, selling
+	// is not touched. Stopped last (deferred first): the workers' gateway records are flushed too, for ≤ 2 s.
+	acfg := cfg.Audit
+	acfg.Service, acfg.Log = Schema, log
+	stopAudit, err := auditlog.Start(acfg)
+	if err != nil {
+		return fmt.Errorf("audit log: %w", err)
+	}
+	defer stopAudit()
 	// the identity Redis client (rate limits, risk; identity itself in the inprocess rollback): short
 	// timeouts, no command retry (I4, M1)
 	irdb, err := newIdentityRedis(cfg.RedisURL, cfg.RedisCAFile)
@@ -557,6 +568,12 @@ func Run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 		Orders:       orders.New(orderSvc, auth, g).WithHealth(health).WithAntiBot(antiBot).WithCustomerSource(customers),
 		Payments:     payments.New(paySvc, auth).WithClientIP(tp.RequestIP).WithRateLimit(limiter),
 		Notification: notifAdmin, Service: Schema,
+		Audit: auditlog.Middleware(auditlog.HTTPOptions{ClientIP: func(r *http.Request) string {
+			if ip := reqinfo.ClientIP(r, tp, false); ip != nil {
+				return *ip
+			}
+			return ""
+		}}),
 		// GET /v1/shows/{id}/seats and /v1/admin/risk-flags* are commerce's (Task 11)
 		Commerce: commercehttp.New(pool, staffAuth(cfg.StaffAuthMode), log).WithRisk(riskSvc)})
 	// internal listener (API_INTERNAL_ADDR; tests: a free loopback port): /healthz, /readyz, /metrics.

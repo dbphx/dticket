@@ -27,6 +27,7 @@ import (
 	"github.com/dticket/backend/internal/inventory"
 	"github.com/dticket/backend/internal/orders"
 	"github.com/dticket/backend/internal/pgerr"
+	"github.com/dticket/backend/internal/platform/auditlog"
 	"github.com/dticket/backend/internal/ratelimit"
 )
 
@@ -144,6 +145,8 @@ func (m *Module) create(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	e, _ := idempotency.FromContext(r.Context())
+	auditlog.With(r.Context(), auditlog.KeyOrderID, id)
+	auditlog.With(r.Context(), "method", strings.ToUpper(req.Method))
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), requestTimeout)
 	defer cancel()
 	body, err := m.svc.CreateAttempt(ctx, AttemptInput{OrderID: id, CustomerID: api.CustomerID(r.Context()),
@@ -328,6 +331,7 @@ func (m *Module) ipn(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), requestTimeout)
 	defer cancel()
+	started := time.Now()
 	q, raw, perr := callbackParams(r)
 	if perr != nil {
 		q = url.Values{}
@@ -358,6 +362,8 @@ func (m *Module) ipn(w http.ResponseWriter, r *http.Request) {
 	}
 	status, body := p.IPNResponse(out, err)
 	m.svc.finishCallback(ctx, logID, sigValid, logOutcome(out, err), body)
+	// the answer is decided: the callback's gateway record (queued in memory, never waited for)
+	auditCallback(ctx, p.Method(), "ipn", q, res, sigValid, logOutcome(out, err), statusOr(status), started)
 	if !sigValid && errors.Is(err, ErrBadSignature) && logID != "" {
 		m.svc.badSignature(ctx, p.Method())
 	}
@@ -398,10 +404,12 @@ func (m *Module) ret(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), requestTimeout)
 	defer cancel()
 	q := r.URL.Query()
+	started := time.Now()
 	logID := m.svc.logCallback(ctx, p.Method(), "RETURN", q, nil, m.clientIP(r))
 	res, err := p.VerifyCallback(q)
 	if err != nil {
 		m.svc.finishCallback(ctx, logID, false, logOutcome("", err), nil)
+		auditCallback(ctx, p.Method(), "return", q, res, false, logOutcome("", err), http.StatusBadRequest, started)
 		if errors.Is(err, ErrBadSignature) && logID != "" {
 			m.svc.badSignature(ctx, p.Method())
 		}
@@ -410,6 +418,12 @@ func (m *Module) ret(w http.ResponseWriter, r *http.Request) {
 	}
 	orderID, outcome := m.svc.returnQuery(ctx, p, res.ProviderRef)
 	m.svc.finishCallback(ctx, logID, true, outcome, nil)
+	auditlog.With(ctx, auditlog.KeyOrderID, orderID) // known from the attempt of the reference
+	if orderID == "" {
+		auditCallback(ctx, p.Method(), "return", q, res, true, outcome, http.StatusNotFound, started)
+	} else {
+		auditCallback(ctx, p.Method(), "return", q, res, true, outcome, http.StatusFound, started)
+	}
 	if orderID == "" {
 		api.RenderError(w, http.StatusNotFound, "ORDER_NOT_FOUND", "Order not found.", nil)
 		return
@@ -439,7 +453,7 @@ func (s *Service) returnQuery(ctx context.Context, p Provider, ref string) (stri
 		return a.OrderID, "DUPLICATE"
 	}
 	qctx, cancel := context.WithTimeout(ctx, returnQueryTimeout)
-	qr, err := p.Query(qctx, a)
+	qr, err := auditedQuery(qctx, p, a)
 	cancel()
 	if err != nil {
 		s.log.Warn("payments: return query failed", "provider", p.Method(), "attemptId", a.ID, "err", err.Error())

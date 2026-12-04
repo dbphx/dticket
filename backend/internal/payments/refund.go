@@ -203,7 +203,7 @@ func (s *Service) handleRefund(ctx context.Context, payload json.RawMessage) err
 
 	if r.Calls > 0 { // called before: ask the gateway what became of it first (02 §6.3)
 		qctx, cancel := context.WithTimeout(ctx, gatewayTimeout)
-		qr, err := p.QueryRefund(qctx, req)
+		qr, err := auditedRefund(qctx, "refund_query", p.QueryRefund, req)
 		cancel()
 		if err != nil { // no proof the earlier call did not happen: never call again now
 			return s.refundRetry(ctx, r, a.Provider, "query_refund", fmt.Errorf("refund %s: query: %w", r.ID, err), true)
@@ -235,7 +235,7 @@ func (s *Service) handleRefund(ctx context.Context, payload json.RawMessage) err
 	}
 	r.Calls++
 	cctx, cancel := context.WithTimeout(ctx, gatewayTimeout)
-	res, cerr := p.Refund(cctx, req)
+	res, cerr := auditedRefund(cctx, "refund", p.Refund, req)
 	cancel()
 	if cerr != nil { // the call may or may not have reached the gateway: the next run queries first
 		if _, err := s.pool.Exec(ctx, `UPDATE refund SET status = 'FAILED', failure_reason = left($2, 500), updated_at = now()

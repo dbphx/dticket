@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 
 	"github.com/dticket/backend/internal/api"
 	"github.com/dticket/backend/internal/guard"
+	"github.com/dticket/backend/internal/platform/auditlog"
 	"github.com/dticket/backend/internal/platform/reqinfo"
 	"github.com/dticket/backend/internal/ratelimit"
 	"github.com/dticket/backend/internal/risk"
@@ -147,6 +149,7 @@ func (m *Module) turnstile(next http.Handler) http.Handler {
 			verdict, reason = m.ab.Verifier.Check(ctx, p.TurnstileToken, adapters.TurnstileCheckout, ip), "invalid"
 			cancel()
 		}
+		auditTurnstile(r.Context(), verdict, reason, string(mode), p.ShowID)
 		switch verdict {
 		case adapters.TurnstilePass:
 			next.ServeHTTP(w, r)
@@ -175,6 +178,30 @@ func (m *Module) turnstile(next http.Handler) http.Handler {
 	})
 }
 
+// auditTurnstile emits the Turnstile outcome of a checkout as a limit record (PASS, FAIL, or UNAVAILABLE when
+// siteverify could not answer), with the mode that decides whether a failure refuses the order.
+func auditTurnstile(ctx context.Context, verdict adapters.TurnstileVerdict, reason, mode, showID string) {
+	if !auditlog.Enabled() {
+		return
+	}
+	rec := auditlog.Record{Kind: auditlog.KindLimit, Rule: "turnstile", Status: "FAIL", Attrs: map[string]string{"action": "checkout", "mode": mode}}
+	if _, err := uuid.Parse(showID); err == nil {
+		rec.ShowID = showID
+	}
+	switch verdict {
+	case adapters.TurnstilePass:
+		rec.Status = "PASS"
+	case adapters.TurnstileUnavailable:
+		rec.Status = "UNAVAILABLE"
+	default:
+		rec.Attrs["reason"] = reason
+		if mode == string(TurnstileEnforce) {
+			rec.ErrorCode = "BOT_CHECK_FAILED"
+		}
+	}
+	auditlog.Emit(ctx, rec)
+}
+
 // riskGate refuses a new hold when the (customer, show) score reached RISK_BLOCK_SCORE: one indexed read,
 // before the guard. A failed read lets the request through (the score is a hint, not a lock).
 func (m *Module) riskGate(next http.Handler) http.Handler {
@@ -197,6 +224,8 @@ func (m *Module) riskGate(next http.Handler) http.Handler {
 			m.svc.log.Warn("checkout: hold refused by risk score", "customerId", api.CustomerID(r.Context()),
 				"showId", p.ShowID, "score", score)
 			botCheckFailed(w, "risk")
+			auditlog.Emit(r.Context(), auditlog.Record{Kind: auditlog.KindLimit, Rule: "risk.block", Status: "REFUSED",
+				ErrorCode: "BOT_CHECK_FAILED", ShowID: p.ShowID, Attrs: map[string]string{"score": strconv.Itoa(score)}})
 			return
 		}
 		next.ServeHTTP(w, r)

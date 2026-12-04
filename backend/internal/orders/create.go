@@ -21,6 +21,7 @@ import (
 	"github.com/dticket/backend/internal/jobs"
 	"github.com/dticket/backend/internal/outbox"
 	"github.com/dticket/backend/internal/pgerr"
+	"github.com/dticket/backend/internal/platform/auditlog"
 )
 
 // Request bounds (checked before any SQL).
@@ -161,9 +162,11 @@ func (m *Module) create(w http.ResponseWriter, r *http.Request) {
 			OrderID string `json:"orderId"`
 		}
 		if json.Unmarshal(body, &v) == nil && v.OrderID != "" {
+			auditlog.With(r.Context(), auditlog.KeyOrderID, v.OrderID)
 			m.afterCreate(r, v.OrderID, in)
 		}
 	}
+	auditlog.With(r.Context(), auditlog.KeyShowID, in.ShowID)
 	writeCompleted(w, status, body)
 }
 
@@ -382,6 +385,7 @@ func (m *Module) cancel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	e, _ := idempotency.FromContext(r.Context())
+	auditlog.With(r.Context(), auditlog.KeyOrderID, id)
 	ctx, cancel := detach(r)
 	defer cancel()
 	body, err := m.svc.Cancel(ctx, id, api.CustomerID(r.Context()), e)

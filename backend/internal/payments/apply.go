@@ -20,6 +20,7 @@ import (
 	"github.com/dticket/backend/internal/orders"
 	"github.com/dticket/backend/internal/outbox"
 	"github.com/dticket/backend/internal/pgerr"
+	"github.com/dticket/backend/internal/platform/auditlog"
 )
 
 // Service owns payment attempts, results and refunds. Build one per pool (request pool for the HTTP module,
@@ -189,6 +190,9 @@ func (s *Service) apply(ctx context.Context, r VerifiedResult) (ApplyOutcome, st
 			return "", err
 		}
 		locked = a
+		// the audit records of the request that brought this result (an IPN, a return) name its order and attempt
+		auditlog.With(ctx, auditlog.KeyOrderID, a.OrderID)
+		auditlog.With(ctx, auditlog.KeyAttemptID, a.ID)
 		switch {
 		case a.Status == attemptSucceeded:
 			return Duplicate, nil

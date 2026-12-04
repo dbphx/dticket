@@ -20,6 +20,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/dticket/backend/internal/api"
+	"github.com/dticket/backend/internal/platform/auditlog"
 )
 
 // FailOpen counts requests let through because Redis could not answer: the metric
@@ -117,6 +118,10 @@ func (l *Limiter) Middleware(lim Limit, key func(*http.Request) string) func(htt
 					w.Header().Set("Retry-After", strconv.Itoa(secs))
 					api.RenderError(w, http.StatusTooManyRequests, "RATE_LIMITED", "Too many requests, slow down.",
 						map[string]any{"retryAfterSeconds": secs})
+					// a customer over a limit is an abuse signal: one limit record (queued in memory)
+					if auditlog.Enabled() {
+						auditlog.Limit(r.Context(), "rate_limit", "REFUSED", "RATE_LIMITED", map[string]string{"limit": lim.Name})
+					}
 					return
 				}
 			}

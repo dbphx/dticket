@@ -21,6 +21,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/dticket/backend/internal/api"
+	"github.com/dticket/backend/internal/platform/auditlog"
 	"github.com/dticket/backend/internal/wr/core"
 )
 
@@ -281,6 +282,7 @@ func (g *Guard) check(ctx context.Context, r *http.Request, customerID string) (
 	}
 	// an admission buys only in its own queue (one for event A never buys event B, nor main's)
 	if a.Qid != tg.qid || a.Ep != *snap.Epoch || !strings.EqualFold(a.Sub, customerID) {
+		auditlog.With(ctx, guardReasonKey, "MISMATCH")
 		return VerifiedAdmission{}, core.NewWrError(core.ErrAdmissionInvalid, nil)
 	}
 	// 4. revocation: rv:/rvc: are only trusted when the state was read from a Redis that has not lost its
@@ -295,6 +297,8 @@ func (g *Guard) check(ctx context.Context, r *http.Request, customerID string) (
 		return VerifiedAdmission{}, err
 	}
 	if revoked {
+		auditlog.With(ctx, guardReasonKey, "REVOKED")
+		auditlog.With(ctx, auditlog.KeyAdmissionJTI, a.Jti)
 		return VerifiedAdmission{}, core.NewWrError(core.ErrAdmissionInvalid, nil)
 	}
 	// 5–6. valve 2
@@ -304,6 +308,27 @@ func (g *Guard) check(ctx context.Context, r *http.Request, customerID string) (
 	}
 	return a, nil
 }
+
+// auditRefusal emits the limit record of a guard refusal, after it was answered (rule "guard", the code
+// answered, and the reason when the guard knows one: MISMATCH (another queue, epoch or customer), REVOKED,
+// QUEUE_NOT_OPEN, or the valve's own reason). INVENTORY_BUSY is the guard failing closed on its own
+// dependencies, not something the buyer did: not recorded.
+func auditRefusal(ctx context.Context, we *core.WrError) {
+	if we.Code == core.ErrInventoryBusy || !auditlog.Enabled() {
+		return
+	}
+	attrs := map[string]string{}
+	if reason := auditlog.Get(ctx, guardReasonKey); reason != "" {
+		attrs["reason"] = reason
+	} else if s, ok := we.Details["reason"].(string); ok {
+		attrs["reason"] = s
+	}
+	auditlog.Limit(ctx, "guard", "REFUSED", string(we.Code), attrs)
+}
+
+// guardReasonKey carries why an admission was refused from check to auditRefusal (the answer says only
+// ADMISSION_INVALID).
+const guardReasonKey = "guard_reason"
 
 // queueNotOpen: the order's event has its own waiting room, scheduled, not open yet (prequeue_at to come).
 // The sale window may already be open; nobody buys before the queue opens.
@@ -344,6 +369,9 @@ func Middleware(g *Guard, customerID func(*http.Request) string) func(http.Handl
 			a, err := g.checkVerified(r.Context(), r, customerID(r))
 			if err == nil {
 				if a.Jti != "" {
+					// the request's audit records name the admission it spent (memory only)
+					auditlog.With(r.Context(), auditlog.KeyAdmissionJTI, a.Jti)
+					auditlog.With(r.Context(), auditlog.KeyQueueID, a.Qid)
 					r = r.WithContext(context.WithValue(r.Context(), admissionKey{}, a))
 				}
 				next.ServeHTTP(w, r)
@@ -359,6 +387,7 @@ func Middleware(g *Guard, customerID func(*http.Request) string) func(http.Handl
 				we = busy()
 			}
 			Render(w, we)
+			auditRefusal(r.Context(), we)
 		})
 	}
 }
