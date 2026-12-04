@@ -209,9 +209,13 @@ const QueueRedisReadTimeout = 3 * time.Second
 
 // newQueueRedis: the one Redis client of both roles. No command retry (G6, I2): go-redis would re-send a
 // Lua call whose reply timed out, Redis may already have run it, and join/leave/redeem/settle/advance are
-// not idempotent. Dial retries stay at the default (a refused dial never reached Redis).
+// not idempotent. One dial attempt bounded by the read timeout (GO-API-128, chaos CH-03): a frozen Redis
+// accepts the TCP connection and never answers the TLS handshake, so the go-redis defaults (5 s × 5 attempts)
+// held each command, and with it /wr/v1/status, join and redeem, for 25 s instead of answering 503. The
+// caller's 503 and the client's retry replace the dial retry.
 func newQueueRedis(cfg config.Config) (*redis.Client, error) {
-	return platform.NewRedisNoRetry(cfg.RedisURL, platform.RedisTuning{ReadTimeout: QueueRedisReadTimeout, CAFile: cfg.RedisCAFile})
+	return platform.NewRedisNoRetry(cfg.RedisURL, platform.RedisTuning{ReadTimeout: QueueRedisReadTimeout,
+		DialTimeout: QueueRedisReadTimeout, DialerRetries: 1, CAFile: cfg.RedisCAFile})
 }
 
 func connect(ctx context.Context, cfg config.Config, o runOptions) (*redis.Client, *pgxpool.Pool, error) {

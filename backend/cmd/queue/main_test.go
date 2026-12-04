@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -87,7 +88,8 @@ func TestShutdownHTTP_CleanDrain(t *testing.T) {
 }
 
 // G6 / I2: both roles (http: join/leave/redeem Lua; controller: advance.lua) get a client that never
-// re-sends a command, so a Lua script whose reply timed out is not run twice; dial retries stay.
+// re-sends a command, so a Lua script whose reply timed out is not run twice; one dial attempt, bounded like a
+// reply (GO-API-128).
 func TestQueueRedisNoRetryForBothRoles(t *testing.T) {
 	for _, role := range []string{"http", "controller"} {
 		rdb, err := newQueueRedis(config.Config{Role: role, RedisURL: "redis://127.0.0.1:6379/0"})
@@ -95,7 +97,46 @@ func TestQueueRedisNoRetryForBothRoles(t *testing.T) {
 		o := rdb.Options()
 		require.Equal(t, 0, o.MaxRetries, "%s: no command retry", role)
 		require.Equal(t, QueueRedisReadTimeout, o.ReadTimeout, role)
-		require.Equal(t, 5, o.DialerRetries, "%s: dial retries kept", role)
+		require.Equal(t, 1, o.DialerRetries, "%s: one dial attempt", role)
+		require.Equal(t, QueueRedisReadTimeout, o.DialTimeout, role)
 		_ = rdb.Close()
+	}
+}
+
+// GO-API-128 (chaos CH-03): a frozen Redis (docker pause, a black-holed primary) still completes the TCP
+// handshake in the kernel and then never sends a byte. Every command of either role must fail within about one
+// read timeout, over TLS too: there the dial itself hangs in the TLS handshake, and go-redis's defaults (5 s
+// dial timeout × 5 dial attempts) made each command, and so /wr/v1/status, hang for 25 s.
+func TestQueueRedisFrozenServerFailsWithinReadTimeout(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+	var held []net.Conn
+	defer func() {
+		for _, c := range held {
+			_ = c.Close()
+		}
+	}()
+	go func() {
+		for {
+			c, err := ln.Accept() // accepted, never read, never answered
+			if err != nil {
+				return
+			}
+			held = append(held, c)
+		}
+	}()
+	for _, scheme := range []string{"rediss", "redis"} {
+		t.Run(scheme, func(t *testing.T) {
+			rdb, err := newQueueRedis(config.Config{Role: "http", RedisURL: scheme + "://" + ln.Addr().String() + "/0"})
+			require.NoError(t, err)
+			defer rdb.Close()
+			start := time.Now()
+			err = rdb.Get(context.Background(), "k").Err()
+			took := time.Since(start)
+			require.Error(t, err)
+			t.Logf("failed after %s: %v", took.Round(10*time.Millisecond), err)
+			require.Less(t, took, QueueRedisReadTimeout+time.Second, "a frozen Redis fails one command in about one read timeout")
+		})
 	}
 }
