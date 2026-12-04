@@ -1,40 +1,110 @@
 // Package pii masks personal data and drops secrets before a record is stored outside the service that owns it
-// (the event log, docs/superpowers/specs/2026-12-04-eventlog-clickhouse-design.md): an e-mail keeps its first
-// character and its domain, a phone its last 3 digits, and a field whose key names a token, secret, signature,
-// password, OTP or card is removed. Ids and IPs are kept (they are what a trace is looked up by).
+// (the event log, docs/superpowers/specs/2026-12-04-eventlog-clickhouse-design.md):
+//
+//   - a field whose key names a token, secret, signature, password, OTP, card or cookie is removed (whole
+//     words of the key: accessToken, card_number, vnp_SecureHash; not notPaid or discard);
+//   - an e-mail keeps its first character and its domain, a phone its last 3 digits, a person's name its
+//     initials ("Nguyen Van A" → "N. V. A.");
+//   - a value at a path the caller names is masked by the caller's rule (Rule: tickets[].code → its last 3
+//     characters), for credentials whose key alone says nothing ("code");
+//   - free text (a string with spaces: an error message, a reason) has its e-mail addresses and phone numbers
+//     masked in place.
+//
+// Ids and IPs are kept: they are what a trace is looked up by.
 package pii
 
 import (
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
-// denied are the substrings of a normalised key (lower case, letters and digits only) that drop its field.
-var denied = []string{"token", "secret", "signature", "password", "passwd", "otp", "card", "cvv", "cvc",
-	"authorization", "cookie", "apikey", "privatekey", "securehash"}
+// deniedWords drop a field when one of them is a whole word of its key; deniedPairs when both words follow
+// each other (api_key, privateKey, vnp_SecureHash).
+var (
+	deniedWords = map[string]bool{"token": true, "tokens": true, "secret": true, "secrets": true, "signature": true, "password": true,
+		"passwd": true, "pwd": true, "otp": true, "card": true, "cards": true, "cvv": true, "cvc": true, "authorization": true,
+		"cookie": true, "cookies": true, "apikey": true, "securehash": true, "privatekey": true}
+	deniedPairs = map[[2]string]bool{{"api", "key"}: true, {"private", "key"}: true, {"secret", "key"}: true, {"secure", "hash"}: true}
+	// nameOwners: a key with the word "name" and one of these is a person's name (fullName, buyer_name); eventTitle,
+	// showName, venueName, ticketTypeName are not.
+	nameOwners = map[string]bool{"full": true, "buyer": true, "customer": true, "holder": true, "first": true, "last": true, "given": true,
+		"family": true, "middle": true, "recipient": true, "attendee": true, "owner": true, "user": true, "staff": true, "display": true,
+		"contact": true, "person": true, "payer": true, "cardholder": true, "billing": true, "shipping": true}
+)
 
 var (
 	emailRe     = regexp.MustCompile(`^[^@\s]+@[^@\s]+$`)
 	emailInText = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
 	phoneRe     = regexp.MustCompile(`^\+?[0-9][0-9 .\-()]{6,18}[0-9]$`)
+	// a Vietnamese number inside text: +84 / 84 / 0, then 9 or 10 digits, optionally separated
+	phoneInText = regexp.MustCompile(`(?:\+?84|0)(?:[ .\-]?[0-9]){9,10}`)
 )
 
-func normKey(k string) string {
-	var b strings.Builder
-	for _, r := range k {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			b.WriteRune(unicode.ToLower(r))
+// Words splits a key into its lower-case words at camelCase humps, digits' edges and any other character:
+// "vnp_SecureHash" → vnp, secure, hash; "X-Signature" → x, signature; "notPaid" → not, paid; "paymentURL" →
+// payment, url.
+func Words(key string) []string {
+	var out []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			out = append(out, strings.ToLower(string(cur)))
+			cur = cur[:0]
 		}
 	}
-	return b.String()
+	rs := []rune(key)
+	for i, r := range rs {
+		switch {
+		case !unicode.IsLetter(r) && !unicode.IsDigit(r):
+			flush()
+			continue
+		case unicode.IsUpper(r) && len(cur) > 0:
+			prev := cur[len(cur)-1]
+			nextLower := i+1 < len(rs) && unicode.IsLower(rs[i+1])
+			if !unicode.IsUpper(prev) || nextLower { // aB | ABc → A, Bc
+				flush()
+			}
+		case unicode.IsDigit(r) != (len(cur) > 0 && unicode.IsDigit(cur[len(cur)-1])) && len(cur) > 0:
+			flush()
+		}
+		cur = append(cur, r)
+	}
+	flush()
+	return out
 }
 
-// Denied reports whether a field named key is dropped ("accessToken", "card_number", "otp", "X-Signature" …).
+// Denied reports whether a field named key is dropped.
 func Denied(key string) bool {
-	k := normKey(key)
-	for _, d := range denied {
-		if strings.Contains(k, d) {
+	w := Words(key)
+	for i, x := range w {
+		if deniedWords[x] || (i+1 < len(w) && deniedPairs[[2]string{x, w[i+1]}]) {
+			return true
+		}
+	}
+	return false
+}
+
+func has(words []string, w string) bool {
+	for _, x := range words {
+		if x == w {
+			return true
+		}
+	}
+	return false
+}
+
+// personName reports whether key names a person's name.
+func personName(words []string) bool {
+	if has(words, "fullname") || has(words, "cardholder") {
+		return true
+	}
+	if !has(words, "name") {
+		return false
+	}
+	for _, x := range words {
+		if nameOwners[x] {
 			return true
 		}
 	}
@@ -52,7 +122,7 @@ func Email(s string) string {
 	if at <= 0 || at == len(s)-1 {
 		return "***"
 	}
-	first := []rune(s[:at])[0]
+	first, _ := utf8.DecodeRuneInString(s)
 	return string(first) + "***@" + s[at+1:]
 }
 
@@ -73,18 +143,107 @@ func Phone(s string) string {
 	return "***" + string(digits[len(digits)-3:])
 }
 
-// Text masks every e-mail address inside free text (an error message, a payload that is not JSON).
+// Initials masks a person's name to the first letter of each word: "Nguyen Van A" → "N. V. A.", "Nguyễn Thị
+// Ánh" → "N. T. Á.". A name without a letter becomes "***".
+func Initials(s string) string {
+	fields := strings.Fields(s)
+	if len(fields) == 0 {
+		return ""
+	}
+	var out []string
+	for _, f := range fields {
+		for _, r := range f {
+			if unicode.IsLetter(r) {
+				out = append(out, string(unicode.ToUpper(r))+".")
+				break
+			}
+		}
+	}
+	if len(out) == 0 {
+		return "***"
+	}
+	return strings.Join(out, " ")
+}
+
+// Tail returns a mask that keeps the last n characters: Tail(3)("DY31QSN2WT") = "*******2WT". A value of n
+// characters or fewer is all stars.
+func Tail(n int) func(string) string {
+	return func(s string) string {
+		rs := []rune(s)
+		if len(rs) <= n {
+			return strings.Repeat("*", len(rs))
+		}
+		return strings.Repeat("*", len(rs)-n) + string(rs[len(rs)-n:])
+	}
+}
+
+func wordByte(b byte) bool {
+	return b == '-' || b == '_' || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= 0x80
+}
+
+// Text masks every e-mail address inside s, and, when s is prose (it has a space), every Vietnamese phone
+// number that stands alone (not glued to letters, digits, '-' or '_': an id is never touched).
 func Text(s string) string {
-	return emailInText.ReplaceAllStringFunc(s, Email)
+	s = emailInText.ReplaceAllStringFunc(s, Email)
+	if !strings.ContainsAny(s, " \t\n") {
+		return s
+	}
+	locs := phoneInText.FindAllStringIndex(s, -1)
+	if locs == nil {
+		return s
+	}
+	var b strings.Builder
+	prev := 0
+	for _, l := range locs {
+		if (l[0] > 0 && wordByte(s[l[0]-1])) || (l[1] < len(s) && wordByte(s[l[1]])) {
+			continue
+		}
+		b.WriteString(s[prev:l[0]])
+		b.WriteString(Phone(s[l[0]:l[1]]))
+		prev = l[1]
+	}
+	b.WriteString(s[prev:])
+	return b.String()
+}
+
+// Rule masks the string values at one path of a document. Path is the keys from the root joined by ".", an
+// array level written as "[]" after its key: "tickets[].code", "snapshot.items[].note". Keys compare by their
+// words (ticket_ids = ticketIds). A rule wins over the masking by key name; it never revives a denied key.
+type Rule struct {
+	Path string
+	Mask func(string) string
+}
+
+type rule struct {
+	segs []string // one per key, "[]" appended when the level below is an array
+	mask func(string) string
+}
+
+func compile(rules []Rule) []rule {
+	out := make([]rule, 0, len(rules))
+	for _, r := range rules {
+		var segs []string
+		for _, p := range strings.Split(r.Path, ".") {
+			arr := strings.HasSuffix(p, "[]")
+			seg := strings.Join(Words(strings.TrimSuffix(p, "[]")), "")
+			if arr {
+				seg += "[]"
+			}
+			segs = append(segs, seg)
+		}
+		out = append(out, rule{segs: segs, mask: r.Mask})
+	}
+	return out
 }
 
 // Mask returns v (the result of decoding JSON: map[string]any, []any, string, json.Number, bool, nil) with
-// every level masked: denied keys removed, a string under a key naming an e-mail or a phone masked, any other
-// string that is an e-mail address masked, e-mail addresses inside longer strings masked. Maps and slices
-// are rebuilt, v is not changed.
-func Mask(v any) any { return mask("", v) }
+// every level masked as the package comment says. Maps and slices are rebuilt, v is not changed.
+func Mask(v any, rules ...Rule) any {
+	return mask(nil, nil, v, compile(rules))
+}
 
-func mask(key string, v any) any {
+// path is the normalised keys from the root; words the words of the innermost key.
+func mask(path []string, words []string, v any, rules []rule) any {
 	switch x := v.(type) {
 	case map[string]any:
 		out := make(map[string]any, len(x))
@@ -92,33 +251,57 @@ func mask(key string, v any) any {
 			if Denied(k) {
 				continue
 			}
-			out[k] = mask(k, c)
+			w := Words(k)
+			out[k] = mask(append(path[:len(path):len(path)], strings.Join(w, "")), w, c, rules)
 		}
 		return out
 	case []any:
 		out := make([]any, len(x))
+		p := path
+		if len(p) > 0 {
+			p = append(path[:len(path)-1:len(path)-1], path[len(path)-1]+"[]")
+		}
 		for i, c := range x {
-			out[i] = mask(key, c) // the elements of "emails": […] are e-mails
+			out[i] = mask(p, words, c, rules) // the elements of "emails": […] are e-mails
 		}
 		return out
 	case string:
-		return maskString(normKey(key), x)
+		for _, r := range rules {
+			if equal(r.segs, path) {
+				return r.mask(x)
+			}
+		}
+		return maskString(words, x)
 	default:
 		return v
 	}
 }
 
-func maskString(key, s string) string {
+func equal(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func maskString(words []string, s string) string {
 	switch {
 	case s == "":
 		return s
-	case strings.Contains(key, "email") || strings.Contains(key, "toaddr"):
+	case has(words, "email") || has(words, "emails") || has(words, "mail") || (has(words, "to") && has(words, "addr")):
 		return Email(s)
-	case strings.Contains(key, "phone") || strings.Contains(key, "msisdn") || strings.Contains(key, "mobile"):
+	case has(words, "phone") || has(words, "phones") || has(words, "msisdn") || has(words, "mobile") || has(words, "tel"):
 		if phoneRe.MatchString(strings.TrimSpace(s)) {
 			return Phone(s)
 		}
-		return s // "phoneVerified"-like flags are not strings; a non-number under a phone key is left as it is
+		return Text(s)
+	case personName(words):
+		return Initials(s)
 	case emailRe.MatchString(s):
 		return Email(s)
 	default:
