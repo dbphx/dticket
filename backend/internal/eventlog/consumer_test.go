@@ -569,34 +569,166 @@ func TestMemberIsolatesExactlyTheRefusedRowAmong20000(t *testing.T) {
 	require.False(t, f.broken)
 }
 
-// A batch of one refused row has no stored neighbour to prove the store is up: the proof is the insert of its
-// own rejected record.
-func TestMemberIsolatesASoleRefusedRow(t *testing.T) {
+// A refused row that is the whole batch: the proof is the last row an earlier insert of this member stored
+// in events, stored again.
+func TestMemberIsolatesASoleRefusedRowWithARowStoredBefore(t *testing.T) {
 	f := newFakeStore(t)
-	f.fail = refuse(func(r Row) bool { return true })
+	f.fail = refuse(func(r Row) bool { return r.Offset == 5 })
 	m := newTestMember(t, f, ConsumerConfig{Backoff: []time.Duration{time.Millisecond}, IsolateAfter: 2}, 1)
-	m.add(tp(0), kRecs(0, 0, 1), 1)
+	m.add(tp(0), kRecs(0, 0, 5), 5)
+	require.True(t, m.flush(context.Background()))
+	m.add(tp(0), kRecs(0, 5, 1), 6)
 	require.True(t, m.flush(context.Background()))
 	j := f.journal()
-	require.Equal(t, "commit p0@1", j[len(j)-1])
-	require.Equal(t, 0, f.asRow["0/0"])
+	// two failed tries, the row alone (inferred, so probed), the proof (offset 4 again), the row alone again
+	require.Equal(t, []string{"insert p0@0-4", "commit p0@5", "insert-failed", "insert-failed", "insert-failed", "insert p0@4", "insert-failed",
+		"insert  | rej p0@5", "commit p0@6"}, j)
+	require.Equal(t, 0, f.asRow["0/5"])
+	require.Equal(t, 2, f.asRow["0/4"], "the proof is a copy of a stored row")
 	require.Len(t, f.lastRej, 1)
 }
 
-// More refused rows than a few is not settled row by row: the probe budget ends the search, nothing is
-// rejected, nothing is committed.
-func TestMemberProbeBudgetExceededRejectsNothing(t *testing.T) {
+// A member that never stored a row in events has no proof: a batch the store refuses whole is an outage,
+// whatever the rejected table takes. (An insert into rejected proves nothing about events.)
+func TestMemberWithoutAStoredRowNeverRejects(t *testing.T) {
+	for _, n := range []int{1, 6} {
+		f := newFakeStore(t)
+		f.fail = refuse(func(Row) bool { return true }) // rejected inserts would pass
+		m := newTestMember(t, f, ConsumerConfig{Backoff: []time.Duration{time.Millisecond}, IsolateAfter: 2}, 1)
+		m.add(tp(0), kRecs(0, 0, n), int64(n))
+		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		require.False(t, m.flush(ctx))
+		cancel()
+		require.Zero(t, f.count("commit"))
+		require.Zero(t, f.count("insert "), "nothing was stored, in events or in rejected: %v", f.journal()[:min(8, len(f.journal()))])
+		require.Empty(t, f.lastRej)
+		m.mu.Lock()
+		require.Len(t, m.rows, n)
+		require.Empty(t, m.rejected)
+		m.mu.Unlock()
+	}
+}
+
+// The schema of events changes under the member (a rolling deploy alters a column type, a CONSTRAINT is
+// added): every row is refused with a row-level code, also the row that was stored before. The proof fails,
+// so no row of a small batch is "proven" bad; when the schema is right again everything is stored.
+func TestMemberSchemaMismatchRejectsNothing(t *testing.T) {
+	f := newFakeStore(t)
+	m := newTestMember(t, f, ConsumerConfig{Backoff: []time.Duration{time.Millisecond}, IsolateAfter: 2}, 1)
+	m.add(tp(0), kRecs(0, 0, 3), 3)
+	require.True(t, m.flush(context.Background()))
+	mismatch := true
+	f.fail = func(rows []Row, _ []Rejected) error {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if mismatch && len(rows) > 0 {
+			return &InsertError{Table: "events", Err: &clickhouse.Exception{Code: 469, Name: "VIOLATED_CONSTRAINT"}}
+		}
+		return nil
+	}
+	m.add(tp(0), kRecs(0, 3, 6), 9)
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	require.False(t, m.flush(ctx))
+	cancel()
+	require.Equal(t, 1, f.count("commit"))
+	require.Empty(t, f.lastRej)
+	m.mu.Lock()
+	require.Len(t, m.rows, 6)
+	require.Empty(t, m.rejected)
+	m.mu.Unlock()
+	f.mu.Lock()
+	mismatch = false
+	f.mu.Unlock()
+	require.True(t, m.flush(context.Background()))
+	j := f.journal()
+	require.Equal(t, []string{"insert p0@3-8", "commit p0@9"}, j[len(j)-2:])
+	require.Empty(t, f.lastRej)
+}
+
+// Three refused rows far apart among 20 000: one search does not have the probes for all of them at its
+// first budget, but every row it proves buys the probes to find the next, and what is proven is kept: the
+// batch is settled, not searched for ever.
+func TestMemberIsolatesRefusedRowsFarApartAmong20000(t *testing.T) {
+	f := newFakeStore(t)
+	badAt := map[string]bool{"0/17": true, "1/4021": true, "3/4990": true}
+	f.fail = refuse(func(r Row) bool { return badAt[fmt.Sprintf("%d/%d", r.Partition, r.Offset)] })
+	m := newTestMember(t, f, ConsumerConfig{Backoff: []time.Duration{time.Millisecond}, IsolateAfter: 3}, 4)
+	m.add(tp(0), kRecs(0, 0, 1), 1)
+	require.True(t, m.flush(context.Background())) // a row of this member is in events
+	for p := int32(0); p < 4; p++ {
+		from := 0
+		if p == 0 {
+			from = 1
+		}
+		m.add(tp(p), kRecs(p, from, 5000-from), 5000)
+	}
+	require.True(t, m.flush(context.Background()))
+	j := f.journal()
+	require.Equal(t, []string{"insert p0@1-4999 p1@0-4999 p2@0-4999 p3@0-4999 | rej p0@17 p1@4021 p3@4990", "commit p0@5000 p1@5000 p2@5000 p3@5000"}, j[len(j)-2:])
+	require.Equal(t, 2, f.count("commit"))
+	for k := range badAt {
+		require.Equal(t, 0, f.asRow[k], k)
+	}
+	require.Len(t, f.lastRej, 3)
+	require.LessOrEqual(t, f.calls, 2+3+3*(2*15+4)+16+1+3)
+	require.False(t, f.broken)
+}
+
+// A search that runs out of probes keeps the rows it has proven refused (they go to rejected with the next
+// acknowledged insert) and the next search goes on from there: a batch with many refused rows is settled in
+// several searches, each of at most maxProbes inserts.
+func TestMemberKeepsProvenRowsWhenASearchRunsOutOfProbes(t *testing.T) {
 	f := newFakeStore(t)
 	f.fail = refuse(func(r Row) bool { return r.Offset%2 == 0 })
 	m := newTestMember(t, f, ConsumerConfig{Backoff: []time.Duration{time.Millisecond}, IsolateAfter: 2}, 1)
-	m.add(tp(0), kRecs(0, 0, 2000), 2000)
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer cancel()
-	require.False(t, m.flush(ctx))
-	require.Zero(t, f.count("commit"))
-	require.Empty(t, f.lastRej)
+	m.add(tp(0), kRecs(0, 0, 4000), 4000)
+	// one search: it ends at the cap, with some rows proven and moved, none stored or committed
+	m.flushMu.Lock()
+	require.Error(t, m.attempt(context.Background(), nil, time.Second))
+	m.flushMu.Unlock()
+	before := f.calls
+	require.True(t, m.isolate(context.Background()))
+	require.LessOrEqual(t, f.calls-before, maxProbes)
 	m.mu.Lock()
-	require.Len(t, m.rows, 2000)
+	moved := len(m.rejected)
+	require.Greater(t, moved, 100)
+	require.Less(t, moved, 2000, "one search does not settle 2 000 refused rows")
+	require.Len(t, m.rows, 4000-moved)
+	for _, r := range m.rejected {
+		require.Zero(t, r.Offset%2, "only refused rows are moved")
+	}
+	m.mu.Unlock()
+	require.Zero(t, f.count("commit"))
+	// the following searches finish the batch
+	require.True(t, m.flush(context.Background()))
+	require.Equal(t, 1, f.count("commit"))
+	require.Len(t, f.lastRej, 2000)
+	for off := int64(0); off < 4000; off++ {
+		k := fmt.Sprintf("0/%d", off)
+		if off%2 == 0 {
+			require.Zero(t, f.asRow[k], k)
+		} else {
+			require.GreaterOrEqual(t, f.asRow[k], 1, k)
+		}
+	}
+	require.False(t, f.broken)
+}
+
+// The time budget of a search stays: a store that answers slowly ends the search, and nothing is rejected
+// without proof.
+func TestMemberSearchTimeBudget(t *testing.T) {
+	f := newFakeStore(t)
+	inner := refuse(func(r Row) bool { return r.Offset == 900 })
+	f.fail = func(rows []Row, rej []Rejected) error {
+		time.Sleep(5 * time.Millisecond)
+		return inner(rows, rej)
+	}
+	m := newTestMember(t, f, ConsumerConfig{Backoff: []time.Duration{time.Millisecond}, IsolateAfter: 2, IsolateBudget: 12 * time.Millisecond}, 1)
+	m.add(tp(0), kRecs(0, 0, 1000), 1000)
+	before := f.calls
+	require.False(t, m.isolate(context.Background()))
+	require.LessOrEqual(t, f.calls-before, 4)
+	m.mu.Lock()
 	require.Empty(t, m.rejected)
 	m.mu.Unlock()
 }

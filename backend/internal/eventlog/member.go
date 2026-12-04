@@ -56,6 +56,9 @@ type member struct {
 	// would otherwise hold flushMu, and the revoke callback, for a whole InsertTimeout)
 	revoking int
 	revoked  *sync.Cond // on mu: revoking went back to 0
+	// proof is the last row an acknowledged insert into events stored (nil: none yet). isolate stores it
+	// again to prove that events takes rows before it calls another row refused.
+	proof *Row
 }
 
 func newMember(cfg *ConsumerConfig, log *slog.Logger, commit func(context.Context, []*kgo.Record) error) *member {
@@ -285,6 +288,9 @@ func (m *member) stored(s snapshot, took time.Duration) {
 		}
 	}
 	m.drop(upTo)
+	if n := len(s.rows); n > 0 {
+		m.proof = &s.rows[n-1]
+	}
 	hw := make(map[topicPartition]int64, len(commits))
 	for _, r := range commits {
 		hw[topicPartition{r.Topic, r.Partition}] = m.hw[topicPartition{r.Topic, r.Partition}]
@@ -328,7 +334,8 @@ func (m *member) stored(s snapshot, took time.Duration) {
 //
 // A failed insert is an outage unless its error is about the content of a row (rowLevel): an outage is
 // retried for ever and never rejects or commits anything. A row-level error from the events insert starts,
-// after IsolateAfter of them in a row, the search for the refused rows (isolate); one from the rejected
+// after IsolateAfter of them in a row, the search for the refused rows (isolate; when a search stopped at its
+// budget with rows proven, the next row-level error starts the next search); one from the rejected
 // insert makes the rejected rows of the batch minimal, once.
 func (m *member) flush(ctx context.Context) bool {
 	var failingSince, lastAlert time.Time
@@ -360,8 +367,11 @@ func (m *member) flush(ctx context.Context) bool {
 			continue
 		case row && table == "events":
 			if rowTries++; rowTries >= m.cfg.IsolateAfter && m.isolate(ctx) {
-				rowTries = 0
-				continue // the refused rows are in rejected now: the next try stores the batch
+				// the rows proven refused are in rejected now: the next try stores the batch, or, when it
+				// holds more of them than one search may settle, fails again and is searched again at once
+				// (every search that comes back true moved at least one row)
+				rowTries = m.cfg.IsolateAfter - 1
+				continue
 			}
 		default:
 			rowTries = 0
@@ -391,21 +401,29 @@ func (m *member) flush(ctx context.Context) bool {
 // (a Kafka record is at most ~1 MB), so that it can be replayed by hand.
 const maxRefusedPayload = 1 << 20
 
+// maxProbes is the hard cap of the inserts of one search.
+const maxProbes = 1024
+
 // isolate finds the rows of the batch that the store refuses and moves them to rejected, so that one row
 // cannot hold the member for ever. It is called only after row-level errors, and it never trusts a single
 // failure:
 //
-//   - the batch is halved until failing rows stand alone (a half is not probed when its sibling passed: the
-//     failure is in it);
+//   - the batch is halved until a failing row stands alone (a half is not probed when its sibling passed: the
+//     failure is in it), and that row is settled at once, before the search goes on;
 //   - a row is moved only when it fails alone TWICE with the same row-level code, and between the two an
-//     insert succeeded (a row of the batch already stored by this search, stored again; with no such row, the
-//     row's own record in rejected): proof that the store takes inserts at that moment;
-//   - any error that is not row-level, a different code the second time, a failed proof: the search stops,
-//     nothing is moved, the caller retries with back-off as for an outage;
-//   - at most 2·log2(n)+16 inserts and IsolateBudget of time: more bad rows than a few is not something to
-//     settle row by row;
+//     insert INTO EVENTS succeeded: the last row an acknowledged events insert of this member stored (a flush
+//     or a probe of this search), stored again (the table collapses the copy). Only that proves that events
+//     takes rows at that moment: an insert into rejected says nothing about events (a column type that
+//     changed under a rolling deploy, a new CONSTRAINT refuse every row, and none of them is a bad row);
+//   - no such row yet (a member that never stored one), or the proof fails for whatever reason: nothing more
+//     is moved, the caller retries with back-off as for an outage;
+//   - any error that is not row-level, or a different code the second time: the search stops;
+//   - at most 2·log2(n)+16 inserts, plus 2·log2(n)+4 for every row proven refused (finding the next one costs
+//     that much), never more than maxProbes, and IsolateBudget of time;
+//   - a search that stops early keeps the rows it has proven: they are moved, so every search makes
+//     progress and a batch with a few refused rows far apart is settled in a few searches at most;
 //   - each probe takes the insert lock on its own and can be cut like any insert: a revoke, a lost partition
-//     or a shutdown ends the search at once.
+//     or a shutdown ends the search at once (and moves nothing: the batch changed under it).
 //
 // Rows stored by passing probes are stored again by the next insert (the table collapses them). true: at
 // least one row was moved.
@@ -413,16 +431,19 @@ func (m *member) isolate(ctx context.Context) bool {
 	m.mu.Lock()
 	rows := append([]Row(nil), m.rows...)
 	gen := m.gen
+	proof := m.proof
 	m.mu.Unlock()
 	if len(rows) == 0 {
 		return false
 	}
-	budget := 2*bits.Len(uint(len(rows))) + 16
+	step := 2 * bits.Len(uint(len(rows)))
+	budget := step + 16
 	deadline := time.Now().Add(m.cfg.IsolateBudget)
 	probes := 0
 	errAbort := errors.New("abort")
-	// probe is one insert: nil = stored; errAbort = stop the search; else the row-level code is in code.
-	probe := func(part []Row, rej []Rejected) (code string, err error) {
+	// probe is one insert into events: nil = stored; errAbort = stop the search; else the row-level code is
+	// in code.
+	probe := func(part []Row) (code string, err error) {
 		left := time.Until(deadline)
 		if probes >= budget || left <= 0 {
 			return "", errAbort
@@ -438,11 +459,16 @@ func (m *member) isolate(ctx context.Context) bool {
 		actx, cancel := context.WithTimeout(ctx, min(m.cfg.InsertTimeout, left))
 		m.cancelAttempt, m.interrupted = cancel, false
 		m.mu.Unlock()
-		ierr := m.cfg.Sink.Insert(actx, part, rej)
+		ierr := m.cfg.Sink.Insert(actx, part, nil)
 		cancel()
 		m.mu.Lock()
 		m.cancelAttempt = nil
 		interrupted := m.interrupted
+		if ierr == nil {
+			last := part[len(part)-1]
+			proof = &last
+			m.proof = proof
+		}
 		m.mu.Unlock()
 		if ierr == nil {
 			return "", nil
@@ -458,8 +484,41 @@ func (m *member) isolate(ctx context.Context) bool {
 		code string // of its first failure alone ("" when inferred from its sibling)
 		text string
 	}
-	var cands []candidate
-	good := -1 // a row a probe stored
+	var bad, unproven []candidate
+	// settle decides about a row that stands alone. false: stop the search.
+	settle := func(c candidate) bool {
+		if c.code == "" { // first failure alone
+			code, err := probe(rows[c.i : c.i+1])
+			if err == nil {
+				return true // it stores: not this row
+			}
+			if errors.Is(err, errAbort) {
+				return false
+			}
+			c.code, c.text = code, err.Error()
+		}
+		if proof == nil { // nothing of this member is in events yet: settled when a probe has stored a row
+			unproven = append(unproven, c)
+			return true
+		}
+		// the proof: events takes a row it took before
+		if _, err := probe([]Row{*proof}); err != nil {
+			return false
+		}
+		// second failure alone, same code
+		code, err := probe(rows[c.i : c.i+1])
+		if err == nil {
+			m.log.Warn("a row the store refused once was stored on the second try: not rejected", "topic", rows[c.i].Topic,
+				"partition", rows[c.i].Partition, "offset", rows[c.i].Offset)
+			return true
+		}
+		if errors.Is(err, errAbort) || code != c.code {
+			return false
+		}
+		bad = append(bad, c)
+		budget = min(budget+step+4, maxProbes)
+		return true
+	}
 	aborted := false
 	// search(lo, hi, failed): failed = the range is known to hold a refused row without having been probed
 	var search func(lo, hi int, failed bool) bool
@@ -469,9 +528,8 @@ func (m *member) isolate(ctx context.Context) bool {
 		}
 		var code, text string
 		if !failed {
-			c, err := probe(rows[lo:hi], nil)
+			c, err := probe(rows[lo:hi])
 			if err == nil {
-				good = lo
 				return false
 			}
 			if errors.Is(err, errAbort) {
@@ -481,7 +539,9 @@ func (m *member) isolate(ctx context.Context) bool {
 			code, text = c, err.Error()
 		}
 		if hi-lo == 1 {
-			cands = append(cands, candidate{lo, code, text})
+			if !settle(candidate{lo, code, text}) {
+				aborted = true
+			}
 			return true
 		}
 		mid := lo + (hi-lo)/2
@@ -493,45 +553,15 @@ func (m *member) isolate(ctx context.Context) bool {
 		return true
 	}
 	search(0, len(rows), true) // the caller's insert of the whole batch has just failed
-	if aborted || len(cands) == 0 {
-		return false
-	}
-
-	var bad []candidate
-	for _, c := range cands {
-		if c.code == "" { // first failure alone
-			code, err := probe(rows[c.i:c.i+1], nil)
-			if err == nil {
-				good = c.i
-				continue // it stores: not this row
+	if !aborted && proof != nil {
+		// rows that stood alone before any probe had stored one
+		todo := unproven
+		unproven = nil
+		for _, c := range todo {
+			if !settle(c) {
+				break
 			}
-			if errors.Is(err, errAbort) {
-				return false
-			}
-			c.code, c.text = code, err.Error()
 		}
-		// the proof: an insert that succeeds now
-		var err error
-		if good >= 0 {
-			_, err = probe(rows[good:good+1], nil)
-		} else {
-			_, err = probe(nil, []Rejected{*refused(&rows[c.i], c.code, c.text)})
-		}
-		if err != nil {
-			return false
-		}
-		// second failure alone, same code
-		code, err := probe(rows[c.i:c.i+1], nil)
-		if err == nil {
-			good = c.i
-			m.log.Warn("a row the store refused once was stored on the second try: not rejected", "topic", rows[c.i].Topic,
-				"partition", rows[c.i].Partition, "offset", rows[c.i].Offset)
-			continue
-		}
-		if errors.Is(err, errAbort) || code != c.code {
-			return false
-		}
-		bad = append(bad, c)
 	}
 	if len(bad) == 0 {
 		return false
