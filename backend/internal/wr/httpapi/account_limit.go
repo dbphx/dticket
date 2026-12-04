@@ -3,10 +3,12 @@ package httpapi
 import (
 	"context"
 	"math"
+	"strconv"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 
+	"github.com/dticket/backend/internal/platform/auditlog"
 	"github.com/dticket/backend/internal/wr/core"
 )
 
@@ -64,6 +66,11 @@ func limitAccount(ctx context.Context, rdb redis.Cmdable, k core.Keys, route, ci
 	ms := int64(pttl.Val() / time.Millisecond)
 	if ms <= 0 {
 		ms = l.Window.Milliseconds()
+	}
+	// an account over its limit is an abuse signal: one limit record (queued in memory, never waited for)
+	if auditlog.Enabled() {
+		auditlog.Limit(ctx, "wr.account_limit", "REFUSED", string(core.ErrRateLimited), map[string]string{"route": route,
+			"limit": strconv.Itoa(l.N), "windowS": strconv.Itoa(int(l.Window / time.Second)), "count": strconv.FormatInt(incr.Val(), 10)})
 	}
 	return wrError(core.ErrRateLimited, map[string]any{"retryAfterMs": ms}, withRetryAfter(max(1, int(math.Ceil(float64(ms)/1000)))))
 }

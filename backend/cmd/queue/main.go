@@ -38,6 +38,7 @@ import (
 	"github.com/dticket/backend/internal/platform"
 	"github.com/dticket/backend/internal/platform/grpcx"
 	"github.com/dticket/backend/internal/platform/health"
+	"github.com/dticket/backend/internal/platform/auditlog"
 	"github.com/dticket/backend/internal/platform/kafkax"
 	"github.com/dticket/backend/internal/platform/outboxrelay"
 	"github.com/dticket/backend/internal/platform/metrics"
@@ -254,6 +255,15 @@ func runHTTP(ctx context.Context, cfg config.Config, o runOptions) error {
 	}
 	defer pool.Close()
 	defer rdb.Close()
+	// the audit log (platform/auditlog; GO-API-131 phase 2): http and limit records of the waiting room,
+	// fire-and-forget on a Kafka client of its own. Kafka down: dropped and counted, the queue is not touched.
+	acfg := cfg.Audit
+	acfg.Service, acfg.Log = "queue-http", log
+	stopAudit, err := auditlog.Start(acfg)
+	if err != nil {
+		return fmt.Errorf("audit log: %w", err)
+	}
+	defer stopAudit()
 
 	st := store.New(rdb, cfg.Qid)
 	repo := pg.NewRepo(pool)

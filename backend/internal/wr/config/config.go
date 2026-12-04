@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/dticket/backend/internal/platform"
+	"github.com/dticket/backend/internal/platform/auditlog"
 	"github.com/dticket/backend/internal/platform/grpcx"
 	"github.com/dticket/backend/internal/platform/kafkax"
 	"github.com/dticket/backend/internal/wr/adapters"
@@ -88,6 +89,9 @@ type Config struct {
 	KafkaBrokers []string
 	// KafkaSecurity is KAFKA_TLS / KAFKA_CA_FILE / KAFKA_SASL_* (zero = plaintext).
 	KafkaSecurity kafkax.Security
+	// Audit is the audit log's producer of the http role (AUDITLOG_ENABLED, AUDITLOG_HASH_SALT,
+	// AUDITLOG_QUEUE_SIZE, AUDITLOG_KAFKA_BROKERS; platform/auditlog): on by default outside production.
+	Audit auditlog.Config
 	// Ring and Signer are set for the http role only.
 	Ring   *core.TicketKeyring
 	Signer *keys.AdmissionSigner
@@ -256,6 +260,12 @@ func Load(rawEnv map[string]string) (Config, error) {
 	c.NodeEnv = env["NODE_ENV"]
 	if adapters.IsProduction(env) {
 		c.NodeEnv = "production"
+	}
+	if a, err := auditlog.FromEnv(func(k string) string { return env[k] }, "queue-http", c.KafkaBrokers, c.KafkaSecurity,
+		adapters.IsProduction(env), nil); err != nil {
+		problems = append(problems, err.Error())
+	} else {
+		c.Audit = a
 	}
 	c.InternalToken = env["INTERNAL_TOKEN"]
 

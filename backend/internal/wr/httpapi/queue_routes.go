@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/dticket/backend/internal/platform/auditlog"
 	"github.com/dticket/backend/internal/wr/core"
 	"github.com/dticket/backend/internal/wr/store"
 )
@@ -61,6 +62,7 @@ func (s *Server) gate(ctx context.Context, r *http.Request) (*cfgAndCaller, erro
 	if b == nil {
 		return nil, wrError(core.ErrOff, nil) // not a live queue
 	}
+	auditlog.With(ctx, auditlog.KeyQueueID, b.qid)
 	cfg, err := b.svc.RequireCfg(ctx)
 	if err != nil {
 		return nil, err

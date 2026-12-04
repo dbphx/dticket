@@ -14,6 +14,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 
+	"github.com/dticket/backend/internal/platform/auditlog"
 	"github.com/dticket/backend/internal/wr/admin"
 	"github.com/dticket/backend/internal/wr/store"
 )
@@ -129,6 +130,15 @@ func (s *Server) Close(ctx context.Context) error {
 func (s *Server) routes() chi.Router {
 	r := chi.NewRouter()
 	r.Use(middleware.GetHead) // Fastify exposes HEAD for every GET route
+	// the audit log (platform/auditlog; GO-API-131 phase 2): a request id, then one http record per request of
+	// join / redeem / release / me and of the admin writes, queued in memory after the handler returned. The
+	// status poll and the JWKS never enter it. No response is changed.
+	r.Use(middleware.RequestID, auditlog.Middleware(auditlog.HTTPOptions{ClientIP: func(req *http.Request) string {
+		if ip := clientIP(req, s.tp, s.d.TrustCloudfrontHeader); ip != nil {
+			return *ip
+		}
+		return ""
+	}}))
 	notFound := func(w http.ResponseWriter, req *http.Request) {
 		writeError(w, &ApiError{Code: CodeNotFound, Status: 404, Message: "Cannot " + req.Method + " " + req.URL.RequestURI()}, s.log)
 	}

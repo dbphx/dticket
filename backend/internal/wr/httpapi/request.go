@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/dticket/backend/internal/platform/auditlog"
 	"github.com/dticket/backend/internal/platform/proxyaddr"
 	"github.com/dticket/backend/internal/platform/reqinfo"
 	"github.com/dticket/backend/internal/wr/adapters"
@@ -70,7 +71,9 @@ func authenticate(ctx context.Context, v adapters.AccessTokenVerifier, r *http.R
 	if !uuidRe.MatchString(id.CustomerID) {
 		return Caller{}, &adapters.AuthError{Message: "token subject is not a customer id"}
 	}
-	return Caller{Cid: strings.ToLower(id.CustomerID), Claims: id.Claims, IP: clientIP(r, tp, trustCF), DeviceHash: deviceHash(r)}, nil
+	cid := strings.ToLower(id.CustomerID)
+	auditlog.With(ctx, auditlog.KeyCustomerID, cid) // the verified token's subject (memory only)
+	return Caller{Cid: cid, Claims: id.Claims, IP: clientIP(r, tp, trustCF), DeviceHash: deviceHash(r)}, nil
 }
 
 func ticketCookie(ticket string) string {

@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/dticket/backend/internal/platform/auditlog"
 	"github.com/dticket/backend/internal/wr/controller"
 	"github.com/dticket/backend/internal/wr/core"
 	"github.com/dticket/backend/internal/wr/store"
@@ -199,6 +200,12 @@ func (f *FlagRecorder) detach(k core.Keys, sessionID string, ev *controller.Join
 		}
 		for _, hit := range controller.EvaluateFlags(*ev, recent) {
 			f.push(pendingFlag{sessionID: sessionID, customerID: ev.Cid, hit: hit})
+			// the flag as a limit record of the audit log (this goroutine is detached from the request)
+			if auditlog.Enabled() {
+				auditlog.Emit(ctx, auditlog.Record{Kind: auditlog.KindLimit, Rule: "wr.flag." + string(hit.Rule), Status: "FLAGGED",
+					CustomerID: ev.Cid, IP: strOr(ev.IP, ""), DeviceHash: strOr(ev.DeviceHash, ""),
+					Attrs: map[string]string{"wrSessionId": sessionID, "score": strconv.Itoa(hit.Score), "on": ev.Kind}})
+			}
 			if err := f.addScore(ctx, k, sessionID, ev.Cid, hit); err != nil {
 				f.log.Warn("flags: score update failed", "err", err.Error())
 			}

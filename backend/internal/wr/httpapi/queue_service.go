@@ -8,12 +8,15 @@ import (
 	"log/slog"
 	"math"
 	"math/rand/v2"
+	"strconv"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/dticket/backend/internal/platform/auditlog"
+	"github.com/dticket/backend/internal/wr/adapters"
 	"github.com/dticket/backend/internal/wr/core"
 	"github.com/dticket/backend/internal/wr/keys"
 	"github.com/dticket/backend/internal/wr/pg"
@@ -170,7 +173,7 @@ func (s *QueueService) joinOnce(ctx context.Context, cfg *store.WrCfg, who Calle
 	}
 
 	t := s.validTicket(body["existingTicket"], who.Cid, cfg)
-	if t == nil && !s.d.Adapters.Turnstile.Verify(ctx, asString(body["turnstileToken"]), "wr-join", strOr(who.IP, "")) {
+	if t == nil && !s.turnstile(ctx, asString(body["turnstileToken"]), "wr-join", strOr(who.IP, "")) {
 		return zero, wrError(core.ErrBotCheckFailed, nil)
 	}
 
@@ -302,9 +305,31 @@ func (s *QueueService) rateLimitJoin(ctx context.Context, cid string) error {
 		} else {
 			ms = 0 // -1 / -2: no TTL
 		}
+		if auditlog.Enabled() {
+			auditlog.Limit(ctx, "wr.join_limit", "REFUSED", string(core.ErrRateLimited), map[string]string{"limit": strconv.Itoa(joinLimit),
+				"windowS": strconv.Itoa(joinWindowS), "count": strconv.FormatInt(incr.Val(), 10)})
+		}
 		return wrError(core.ErrRateLimited, nil, withRetryAfter(max(1, int(math.Ceil(float64(ms)/1000)))))
 	}
 	return nil
+}
+
+// turnstile is the Turnstile check of a join or redeem, with its outcome as a limit record of the audit log
+// (PASS / FAIL; action wr-join, wr-redeem, or wr-redeem-flagged for the challenge of a flagged customer).
+func (s *QueueService) turnstile(ctx context.Context, token, action, ip string) bool {
+	verifyAction := adapters.TurnstileAction(action)
+	if action == "wr-redeem-flagged" {
+		verifyAction = adapters.TurnstileRedeem
+	}
+	ok := s.d.Adapters.Turnstile.Verify(ctx, token, verifyAction, ip)
+	if auditlog.Enabled() {
+		status, code := "PASS", ""
+		if !ok {
+			status, code = "FAIL", string(core.ErrBotCheckFailed)
+		}
+		auditlog.Limit(ctx, "turnstile", status, code, map[string]string{"action": action})
+	}
+	return ok
 }
 
 // ---------- POST /wr/v1/redeem (§7.3) ----------
@@ -335,14 +360,14 @@ func (s *QueueService) Redeem(ctx context.Context, cfg *store.WrCfg, who Caller,
 	if t == nil {
 		return RedeemResult{}, wrError(core.ErrTicketInvalid, nil)
 	}
-	if cfg.TurnstileMode == "strict" && !s.d.Adapters.Turnstile.Verify(ctx, asString(body["turnstileToken"]), "wr-redeem", strOr(who.IP, "")) {
+	if cfg.TurnstileMode == "strict" && !s.turnstile(ctx, asString(body["turnstileToken"]), "wr-redeem", strOr(who.IP, "")) {
 		return RedeemResult{}, wrError(core.ErrBotCheckFailed, nil)
 	}
 	// GO-API-124 F7: a customer whose flag score in this session reached the challenge score is not blocked; it
 	// must pass Turnstile here. Unsolved: 403 BOT_CHECK_FAILED {reason: FLAGGED}, no admission, nothing spent.
 	if cfg.TurnstileMode != "strict" && s.challengeScore() > 0 &&
 		s.flags.Score(ctx, s.k, cfg.SessionID, who.Cid) >= s.challengeScore() &&
-		!s.d.Adapters.Turnstile.Verify(ctx, asString(body["turnstileToken"]), "wr-redeem", strOr(who.IP, "")) {
+		!s.turnstile(ctx, asString(body["turnstileToken"]), "wr-redeem-flagged", strOr(who.IP, "")) {
 		return RedeemResult{}, wrError(core.ErrBotCheckFailed, map[string]any{"reason": "FLAGGED"})
 	}
 	r, err := s.redeemOnce(ctx, cfg, who, *t, false)
@@ -371,6 +396,7 @@ func (s *QueueService) redeemOnce(ctx context.Context, cfg *store.WrCfg, who Cal
 	if err != nil {
 		return zero, err
 	}
+	auditlog.With(ctx, auditlog.KeyAdmissionJTI, out.Jti) // "" (an admission that already exists): nothing
 	if out.Kind == store.RedeemReserved && s.d.AfterReserve != nil {
 		s.d.AfterReserve(who.Cid, out.Jti)
 	}
