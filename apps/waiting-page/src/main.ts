@@ -5,6 +5,7 @@ import { ServerClock } from './clock.js';
 import { pickStrings } from './i18n.js';
 import { chosenLang, langSwitch } from './lang.js';
 import { errorText, secondsLeft, waitSeconds } from './errors.js';
+import { catchUnexpected, watchErrors } from './error-visible.js';
 import { GenWatcher, QueueClient, WrApiError } from './queue-client.js';
 import { eventParam } from './queue-select.js';
 import {
@@ -36,6 +37,10 @@ const fastgen = params.get('fastgen') === '1';
 const lang = chosenLang();
 const strings = pickStrings(lang);
 document.querySelector('header.top')?.append(langSwitch(document, lang));
+// an error is seen also when its place is scrolled away or covered, and a failure nobody caught still tells the
+// buyer (error-visible.ts)
+const errorsInView = watchErrors(document, { closeLabel: strings.closeError });
+if (errorsInView) catchUnexpected(window, errorsInView, (e) => errorText(strings, e));
 
 let local: Storage;
 try {

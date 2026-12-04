@@ -64,7 +64,7 @@ function $(id: string): HTMLElement {
 
 function show(el: HTMLElement, text: string | null | undefined): void {
   el.hidden = !text;
-  el.textContent = text ?? '';
+  if (el.textContent !== (text ?? '')) el.textContent = text ?? ''; // render runs every second: the same text is not written again
 }
 
 export class Ui {

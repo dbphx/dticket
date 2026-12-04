@@ -62,6 +62,8 @@ export interface Strings {
   overloaded: (s: number | null) => string;
   /** The wait shown in an error is over. */
   canRetry: string;
+  /** The close button of the error bar (error-visible.ts): its accessible name. */
+  closeError: string;
 }
 
 function waitVi(s: number): string {
@@ -133,6 +135,7 @@ export const VI: Strings = {
   rateLimited: (s) => `Bạn thao tác quá nhanh. Thử lại sau ${waitVi(s)}.`,
   overloaded: (s) => s ? `Hệ thống đang quá tải. Thử lại sau ${waitVi(s)} — bạn không mất chỗ trong hàng.` : 'Hệ thống đang quá tải. Vui lòng thử lại sau ít phút — bạn không mất chỗ trong hàng.',
   canRetry: 'Bạn có thể thử lại.',
+  closeError: 'Đóng thông báo lỗi',
 };
 
 export const EN: Strings = {
@@ -196,6 +199,7 @@ export const EN: Strings = {
   rateLimited: (s) => `Too many attempts. Try again in ${waitEn(s)}.`,
   overloaded: (s) => s ? `We are overloaded right now. Try again in ${waitEn(s)} — you keep your place.` : 'We are overloaded right now. Please try again in a few minutes — you keep your place.',
   canRetry: 'You can try again now.',
+  closeError: 'Dismiss error message',
 };
 
 export function pickStrings(language: string | undefined | null): Strings {
