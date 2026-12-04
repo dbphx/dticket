@@ -194,6 +194,8 @@ func TestCustomerDirectory_RealNotImplemented(t *testing.T) {
 func TestTurnstile_MockPassOnly(t *testing.T) {
 	tv := MockTurnstileVerifier{}
 	require.True(t, tv.Verify(ctx, "pass", TurnstileJoin, "1.1.1.1"))
+	// a page built with a Cloudflare test site key sends the dummy token: the dev mock accepts it too
+	require.True(t, tv.Verify(ctx, "XXXX.DUMMY.TOKEN.XXXX", TurnstileJoin, "1.1.1.1"))
 	require.False(t, tv.Verify(ctx, "nope", TurnstileJoin, "1.1.1.1"))
 	require.False(t, tv.Verify(ctx, "", TurnstileJoin, "1.1.1.1"))
 }
@@ -227,6 +229,9 @@ func TestTurnstile_RealPostsToSiteverifyAndChecksAction(t *testing.T) {
 	require.Equal(t, "application/x-www-form-urlencoded", f.calls[0].Header.Get("Content-Type"))
 	form, err := url.ParseQuery(f.bodies[0])
 	require.NoError(t, err)
+	key := form.Get("idempotency_key")
+	require.Len(t, key, 36, "a UUID idempotency_key per verification")
+	form.Del("idempotency_key")
 	require.Equal(t, url.Values{"secret": {"sec"}, "response": {"tok"}, "remoteip": {"9.9.9.9"}}, form)
 }
 
@@ -561,4 +566,90 @@ func TestAvailabilityStatus(t *testing.T) {
 			t.Errorf("%s %d/%d: %s, want %s", c.status, c.left, c.total, got, c.want)
 		}
 	}
+}
+
+// GO-API-132: the waiting room's verifier (TurnstileOptions) checks success, action, hostname (allow-list) and
+// challenge_ts freshness; a reused / expired token (timeout-or-duplicate) is a definitive Fail; only "cannot
+// answer" (network, 5xx, unreadable, internal-error) is Unavailable.
+func TestTurnstile_WaitingRoomChecks(t *testing.T) {
+	now := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	opts := TurnstileOptions{Hostnames: []string{"localhost", " DTicket-dev.dcompa.online "}, MaxAge: TurnstileTokenMaxAge, Now: func() time.Time { return now }}
+	ts := func(ago time.Duration) string { return now.Add(-ago).Format(time.RFC3339Nano) }
+	body := func(action, host, at string) string {
+		return `{"success":true,"action":"` + action + `","hostname":"` + host + `","challenge_ts":"` + at + `"}`
+	}
+	check := func(secret, b string) TurnstileVerdict {
+		return NewRealTurnstileVerifierWith(secret, &fakeDoer{fn: resp(200, b)}, opts).Check(ctx, "tok", TurnstileJoin, "1.2.3.4")
+	}
+	require.Equal(t, TurnstilePass, check("s", body("wr-join", "localhost", ts(10*time.Second))))
+	require.Equal(t, TurnstilePass, check("s", body("wr-join", "dticket-dev.dcompa.online", ts(time.Minute))), "allow-list is case-insensitive")
+	require.Equal(t, TurnstileFail, check("s", body("wr-redeem", "localhost", ts(time.Second))), "wrong action")
+	require.Equal(t, TurnstileFail, check("s", body("wr-join", "evil.example", ts(time.Second))), "hostname not allowed")
+	require.Equal(t, TurnstileFail, check("s", body("wr-join", "localhost", ts(TurnstileTokenMaxAge+TurnstileClockSkew+time.Second))), "stale challenge_ts")
+	require.Equal(t, TurnstileFail, check("s", body("wr-join", "localhost", ts(-time.Minute))), "challenge_ts from the future")
+	require.Equal(t, TurnstileFail, check("s", body("wr-join", "localhost", "")), "no challenge_ts")
+	require.Equal(t, TurnstileFail, check("s", `{"success":false,"error-codes":["timeout-or-duplicate"]}`), "reused or expired token")
+	require.Equal(t, TurnstileFail, check("s", `{"success":false,"error-codes":["invalid-input-response"]}`))
+	require.Equal(t, TurnstileUnavailable, check("s", `{"success":false,"error-codes":["internal-error"]}`), "Cloudflare's own failure")
+
+	// a Cloudflare test secret answers hostname example.com without action: accepted only with TestSecretsOK
+	testAns := `{"success":true,"hostname":"example.com","challenge_ts":"` + ts(time.Second) + `"}`
+	require.Equal(t, TurnstileFail, check("1x0000000000000000000000000000000AA", testAns))
+	opts.TestSecretsOK = true
+	require.Equal(t, TurnstilePass, check("1x0000000000000000000000000000000AA", testAns))
+	require.Equal(t, TurnstileFail, check("2x0000000000000000000000000000000AA", `{"success":false,"error-codes":["invalid-input-response"]}`))
+	require.Equal(t, TurnstileFail, check("s", testAns), "a real secret never skips the checks")
+
+	// an oversized token never reaches siteverify
+	f := &fakeDoer{fn: resp(200, body("wr-join", "localhost", ts(0)))}
+	require.Equal(t, TurnstileFail, NewRealTurnstileVerifierWith("s", f, opts).Check(ctx, string(make([]byte, 2049)), TurnstileJoin, "i"))
+	require.Empty(t, f.calls)
+}
+
+// The caller's deadline bounds siteverify: a slow Cloudflare is Unavailable, never Fail.
+func TestTurnstile_TimeoutIsUnavailable(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+	}))
+	defer srv.Close()
+	tv := NewRealTurnstileVerifierWith("s", srv.Client(), TurnstileOptions{URL: srv.URL})
+	c, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	require.Equal(t, TurnstileUnavailable, tv.Check(c, "tok", TurnstileJoin, "i"))
+	require.Less(t, time.Since(start), time.Second)
+}
+
+func TestTurnstile_NewRealOptions(t *testing.T) {
+	real := map[string]string{"IDENTITY_MODE": "real", "TURNSTILE_MODE": "real", "METRICS_MODE": "real", "STAFF_AUTH_MODE": "real",
+		"IDENTITY_JWKS_URL": "http://x/j", "IDENTITY_ISSUER": "i", "IDENTITY_AUDIENCE": "a", "NODE_ENV": "production"}
+	with := func(kv ...string) map[string]string {
+		m := map[string]string{}
+		for k, v := range real {
+			m[k] = v
+		}
+		for i := 0; i+1 < len(kv); i += 2 {
+			m[kv[i]] = kv[i+1]
+		}
+		return m
+	}
+	_, err := New(with("TURNSTILE_SECRET", "1x0000000000000000000000000000000AA"))
+	require.ErrorContains(t, err, "test secret")
+	a, err := New(with("TURNSTILE_SECRET", "real-secret"))
+	require.NoError(t, err)
+	rv := a.Turnstile.(*RealTurnstileVerifier)
+	require.Equal(t, ProdTurnstileHostnames, rv.opts.Hostnames)
+	require.Equal(t, TurnstileTokenMaxAge, rv.opts.MaxAge)
+	require.False(t, rv.opts.TestSecretsOK)
+	a, err = New(with("TURNSTILE_SECRET", "real-secret", "TURNSTILE_HOSTNAMES", "Tickets.Example.vn, ,www.example.vn"))
+	require.NoError(t, err)
+	require.Equal(t, []string{"tickets.example.vn", "www.example.vn"}, a.Turnstile.(*RealTurnstileVerifier).opts.Hostnames)
+	a, err = New(with("TURNSTILE_SECRET", "1x0000000000000000000000000000000AA", "NODE_ENV", "", "APP_ENV", "development"))
+	require.NoError(t, err)
+	rv = a.Turnstile.(*RealTurnstileVerifier)
+	require.True(t, rv.opts.TestSecretsOK)
+	require.Equal(t, DevTurnstileHostnames, rv.opts.Hostnames)
 }

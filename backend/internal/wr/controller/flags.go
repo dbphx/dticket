@@ -16,6 +16,10 @@ const (
 	FlagNewAccountBurst   FlagRule = "NEW_ACCOUNT_BURST"
 	FlagSuperhumanRedeem  FlagRule = "SUPERHUMAN_REDEEM"
 	FlagTurnstileLowScore FlagRule = "TURNSTILE_LOWSCORE"
+	// FlagTurnstileUnverified (GO-API-132): the join skipped Turnstile because siteverify could not answer
+	// (fail open). Not a §8.2 detection rule (not in FlagScores): recorded with score 0, it is not a sign of a bot;
+	// it makes redeem challenge the customer instead (httpapi FlagRecorder.OnUnverified).
+	FlagTurnstileUnverified FlagRule = "TURNSTILE_UNVERIFIED"
 )
 
 // FlagScores is FLAG_SCORES.

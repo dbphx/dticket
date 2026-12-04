@@ -333,7 +333,8 @@ func (f *FlagRecorder) redeemIndex(ctx context.Context, k core.Keys, sessionID s
 	return r, nil
 }
 
-// scoreKey is the session's flag score per customer: HASH {cid: Σ score of its distinct rules} (GO-API-124 F7).
+// scoreKey is the session's flag score per customer: HASH {cid: Σ score of its distinct rules} (GO-API-124 F7), plus
+// u:{cid} for a customer whose join skipped Turnstile (GO-API-132, unverifiedField).
 func scoreKey(k core.Keys, sessionID string) string { return k.Prefix + "fl:" + sessionID + ":score" }
 
 // addScore adds hit's score to the customer's session score once per rule (the rule set dedupes, like the
@@ -351,6 +352,63 @@ func (f *FlagRecorder) addScore(ctx context.Context, k core.Keys, sessionID, cid
 		return nil
 	})
 	return err
+}
+
+// unverifiedField: the field of the score hash marking a customer whose join skipped Turnstile (GO-API-132).
+func unverifiedField(cid string) string { return "u:" + cid }
+
+// OnUnverified after a join let in while siteverify could not answer (turnstile.go): the TURNSTILE_UNVERIFIED
+// flag (waiting_room_flag, audit) and the marker that makes redeem challenge the customer. Detached.
+func (f *FlagRecorder) OnUnverified(k core.Keys, cfg *store.WrCfg, who Caller) {
+	if f == nil || cfg.SessionID == "" {
+		return
+	}
+	sessionID := cfg.SessionID
+	f.inflight.Add(1)
+	go func() {
+		defer f.inflight.Done()
+		defer func() {
+			if r := recover(); r != nil {
+				f.log.Warn("flags: unverified mark failed", "err", r)
+			}
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		key := scoreKey(k, sessionID)
+		_, err := f.redis.TxPipelined(ctx, func(p redis.Pipeliner) error {
+			p.HSet(ctx, key, unverifiedField(who.Cid), 1)
+			p.Expire(ctx, key, deviceTTL)
+			return nil
+		})
+		if err != nil {
+			f.log.Warn("flags: unverified mark failed", "err", err.Error())
+		}
+		hit := controller.FlagHit{Rule: controller.FlagTurnstileUnverified, Score: 0,
+			Details: map[string]any{"reason": "siteverify_unavailable"}}
+		f.push(pendingFlag{sessionID: sessionID, customerID: who.Cid, hit: hit})
+		if auditlog.Enabled() {
+			auditlog.Emit(ctx, auditlog.Record{Kind: auditlog.KindLimit, Rule: "wr.flag." + string(hit.Rule), Status: "FLAGGED",
+				CustomerID: who.Cid, IP: strOr(who.IP, ""), DeviceHash: strOr(who.DeviceHash, ""),
+				Attrs: map[string]string{"wrSessionId": sessionID, "score": "0", "on": "join"}})
+		}
+	}()
+}
+
+// Challenge reads, in one command, the customer's flag score in the session and whether its join skipped
+// Turnstile (0, false when none or unreadable: a Redis error never blocks).
+func (f *FlagRecorder) Challenge(ctx context.Context, k core.Keys, sessionID, cid string) (int, bool) {
+	if f == nil || sessionID == "" {
+		return 0, false
+	}
+	v, err := f.redis.HMGet(ctx, scoreKey(k, sessionID), cid, unverifiedField(cid)).Result()
+	if err != nil || len(v) != 2 {
+		return 0, false
+	}
+	score := 0
+	if s, ok := v[0].(string); ok {
+		score, _ = strconv.Atoi(s)
+	}
+	return score, v[1] != nil
 }
 
 // Score is the customer's flag score in the session (0 when none or unreadable: a Redis error never blocks).

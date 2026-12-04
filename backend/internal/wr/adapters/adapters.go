@@ -105,7 +105,13 @@ func New(env map[string]string) (Adapters, error) {
 		if env["TURNSTILE_SECRET"] == "" {
 			return zero, errors.New("TURNSTILE_SECRET is required when TURNSTILE_MODE=real")
 		}
-		a.Turnstile = NewRealTurnstileVerifier(env["TURNSTILE_SECRET"], nil)
+		prod := IsProduction(env)
+		if prod && IsTurnstileTestSecret(env["TURNSTILE_SECRET"]) {
+			return zero, errors.New("TURNSTILE_SECRET is a Cloudflare test secret: refused in production")
+		}
+		a.Turnstile = NewRealTurnstileVerifierWith(env["TURNSTILE_SECRET"], nil, TurnstileOptions{
+			Hostnames: TurnstileHostnames(env, prod), MaxAge: TurnstileTokenMaxAge, TestSecretsOK: !prod,
+		})
 	}
 
 	// real: no external pipeline yet; the controller reads the api's published health (apihealth, cmd/queue)
@@ -118,4 +124,30 @@ func New(env map[string]string) (Adapters, error) {
 		a.StaffAuth = RealStaffAuth{}
 	}
 	return a, nil
+}
+
+// DevTurnstileHostnames: the hostnames a dev / test queue accepts in a siteverify answer when TURNSTILE_HOSTNAMES
+// is unset (the compose stack and the dev tunnel).
+var DevTurnstileHostnames = []string{"localhost", "127.0.0.1", "dticket-dev.dcompa.online"}
+
+// ProdTurnstileHostnames: the production default when TURNSTILE_HOSTNAMES is unset. A placeholder for the
+// production domain (05 names dticket.vn): set TURNSTILE_HOSTNAMES to the real site hostnames at launch.
+var ProdTurnstileHostnames = []string{"dticket.vn", "www.dticket.vn"}
+
+// TurnstileHostnames is TURNSTILE_HOSTNAMES (comma list): the hostnames the widget may have been solved on (the
+// siteverify answer's hostname). Unset: DevTurnstileHostnames, or ProdTurnstileHostnames in production.
+func TurnstileHostnames(env map[string]string, prod bool) []string {
+	var out []string
+	for _, h := range strings.Split(env["TURNSTILE_HOSTNAMES"], ",") {
+		if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
+			out = append(out, h)
+		}
+	}
+	if len(out) > 0 {
+		return out
+	}
+	if prod {
+		return append([]string(nil), ProdTurnstileHostnames...)
+	}
+	return append([]string(nil), DevTurnstileHostnames...)
 }

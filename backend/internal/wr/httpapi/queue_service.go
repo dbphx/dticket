@@ -16,7 +16,6 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/dticket/backend/internal/platform/auditlog"
-	"github.com/dticket/backend/internal/wr/adapters"
 	"github.com/dticket/backend/internal/wr/core"
 	"github.com/dticket/backend/internal/wr/keys"
 	"github.com/dticket/backend/internal/wr/pg"
@@ -92,6 +91,13 @@ type QueueService struct {
 // default (config enables it: dev with the mock verifier, or a page that renders the widget).
 func (s *QueueService) challengeScore() int { return max(0, s.d.FlagChallengeScore) }
 
+// challenged: the customer must pass Turnstile at redeem (flag score at the challenge score, or a join that
+// skipped Turnstile because siteverify was unreachable). One Redis round trip; an error never challenges.
+func (s *QueueService) challenged(ctx context.Context, cfg *store.WrCfg, cid string) bool {
+	score, unverified := s.flags.Challenge(ctx, s.k, cfg.SessionID, cid)
+	return unverified || s.challengeScore() > 0 && score >= s.challengeScore()
+}
+
 func newQueueService(d Deps, flags *FlagRecorder, log *slog.Logger) *QueueService {
 	return &QueueService{d: d, log: log, k: core.NewKeys(d.Qid), flags: flags}
 }
@@ -140,15 +146,20 @@ type JoinResult struct {
 }
 
 func (s *QueueService) Join(ctx context.Context, cfg *store.WrCfg, who Caller, body map[string]any) (JoinResult, error) {
-	r, err := s.joinOnce(ctx, cfg, who, body)
+	var unverified bool
+	r, err := s.joinOnce(ctx, cfg, who, body, &unverified)
 	if err != nil {
 		return r, err
 	}
 	s.flag(func() { s.flags.OnJoin(s.k, cfg, who, nowMs()) })
+	if unverified {
+		// GO-API-132: let in while siteverify was unreachable; challenged at redeem (turnstile.go)
+		s.flag(func() { s.flags.OnUnverified(s.k, cfg, who) })
+	}
 	return r, nil
 }
 
-func (s *QueueService) joinOnce(ctx context.Context, cfg *store.WrCfg, who Caller, body map[string]any) (JoinResult, error) {
+func (s *QueueService) joinOnce(ctx context.Context, cfg *store.WrCfg, who Caller, body map[string]any, unverified *bool) (JoinResult, error) {
 	var zero JoinResult
 	if err := s.rateLimitJoin(ctx, who.Cid); err != nil {
 		return zero, err
@@ -173,8 +184,13 @@ func (s *QueueService) joinOnce(ctx context.Context, cfg *store.WrCfg, who Calle
 	}
 
 	t := s.validTicket(body["existingTicket"], who.Cid, cfg)
-	if t == nil && !s.turnstile(ctx, asString(body["turnstileToken"]), "wr-join", strOr(who.IP, "")) {
-		return zero, wrError(core.ErrBotCheckFailed, nil)
+	if t == nil {
+		switch s.turnstile(ctx, asString(body["turnstileToken"]), "wr-join", strOr(who.IP, "")) {
+		case turnstileRefused:
+			return zero, wrError(core.ErrBotCheckFailed, nil)
+		case turnstileFailOpen:
+			*unverified = true // spec 06 §8.1 is silent on an outage: fail open, challenge at redeem
+		}
 	}
 
 	// A pre-queue ticket (seq null) cannot reach Lua branch 4, so restore it here when e:{cid} is gone.
@@ -314,24 +330,6 @@ func (s *QueueService) rateLimitJoin(ctx context.Context, cid string) error {
 	return nil
 }
 
-// turnstile is the Turnstile check of a join or redeem, with its outcome as a limit record of the audit log
-// (PASS / FAIL; action wr-join, wr-redeem, or wr-redeem-flagged for the challenge of a flagged customer).
-func (s *QueueService) turnstile(ctx context.Context, token, action, ip string) bool {
-	verifyAction := adapters.TurnstileAction(action)
-	if action == "wr-redeem-flagged" {
-		verifyAction = adapters.TurnstileRedeem
-	}
-	ok := s.d.Adapters.Turnstile.Verify(ctx, token, verifyAction, ip)
-	if auditlog.Enabled() {
-		status, code := "PASS", ""
-		if !ok {
-			status, code = "FAIL", string(core.ErrBotCheckFailed)
-		}
-		auditlog.Limit(ctx, "turnstile", status, code, map[string]string{"action": action})
-	}
-	return ok
-}
-
 // ---------- POST /wr/v1/redeem (§7.3) ----------
 
 // checkBlocked: the admin block (blocklist: marker + PG locked set) holds at once on join, redeem and /me,
@@ -360,14 +358,15 @@ func (s *QueueService) Redeem(ctx context.Context, cfg *store.WrCfg, who Caller,
 	if t == nil {
 		return RedeemResult{}, wrError(core.ErrTicketInvalid, nil)
 	}
-	if cfg.TurnstileMode == "strict" && !s.turnstile(ctx, asString(body["turnstileToken"]), "wr-redeem", strOr(who.IP, "")) {
+	// strict: every redeem passes Turnstile. siteverify unreachable fails open (turnstile.go).
+	if cfg.TurnstileMode == "strict" && s.turnstile(ctx, asString(body["turnstileToken"]), "wr-redeem", strOr(who.IP, "")) == turnstileRefused {
 		return RedeemResult{}, wrError(core.ErrBotCheckFailed, nil)
 	}
 	// GO-API-124 F7: a customer whose flag score in this session reached the challenge score is not blocked; it
-	// must pass Turnstile here. Unsolved: 403 BOT_CHECK_FAILED {reason: FLAGGED}, no admission, nothing spent.
-	if cfg.TurnstileMode != "strict" && s.challengeScore() > 0 &&
-		s.flags.Score(ctx, s.k, cfg.SessionID, who.Cid) >= s.challengeScore() &&
-		!s.turnstile(ctx, asString(body["turnstileToken"]), "wr-redeem-flagged", strOr(who.IP, "")) {
+	// must pass Turnstile here. GO-API-132: so must one whose join was let in while siteverify was unreachable.
+	// Unsolved: 403 BOT_CHECK_FAILED {reason: FLAGGED}, no admission, nothing spent.
+	if cfg.TurnstileMode != "strict" && s.challenged(ctx, cfg, who.Cid) &&
+		s.turnstile(ctx, asString(body["turnstileToken"]), "wr-redeem-flagged", strOr(who.IP, "")) == turnstileRefused {
 		return RedeemResult{}, wrError(core.ErrBotCheckFailed, map[string]any{"reason": "FLAGGED"})
 	}
 	r, err := s.redeemOnce(ctx, cfg, who, *t, false)
