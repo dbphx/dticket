@@ -3,10 +3,11 @@
 // watches those elements and, each time one shows a message (an "episode"):
 //   1. checks whether it is fully inside the visual viewport and not under something else (a sticky bar, an
 //      overlay, the soft keyboard: the visual viewport ends above it);
-//   2. if not, and the buyer just pressed something, scrolls it to the middle of the screen;
-//   3. if it still cannot be seen (or nobody pressed anything: a background refusal must not move the page),
-//      repeats the text in one fixed bar at the bottom of the visual viewport, above any bar pinned there,
-//      inside the open modal dialog if there is one.
+//   2. if not, and it answers what the buyer just pressed (the press was at most 5 s ago, in the same part of
+//      the page, and the buyer has not scrolled since), scrolls it to the middle of the screen;
+//   3. if it still cannot be seen (or it is no answer to a press: a background refusal must not move the
+//      page), repeats the text in one fixed bar at the bottom of the visual viewport, above any bar pinned
+//      there, inside the open modal dialog if there is one.
 // The inline message stays where it is. The bar goes when the inline one is in view again, is cleared or
 // replaced, or the buyer closes it; it never takes the focus.
 // Screen readers: the inline message keeps its role=alert and the bar's copy is aria-hidden, so a message is
@@ -76,12 +77,25 @@ export function seen(el: Element, env: Env): Seen {
 const OFF = '[data-error-visible="off"]';
 /** The error elements of the pages; `data-error-visible` opts in a message that has neither. */
 export const ERROR_SELECTOR = '.error, [role="alert"], [data-error-visible]';
-/** A press counts for this long as the cause of an error (a slow answer still scrolls to its message). */
-export const GESTURE_MS = 15_000;
+/** An error answers a press made at most this long ago; a later one came by itself and does not move the page. */
+export const PRESS_MS = 5_000;
 /** The inline message must stay in view this long before the bar goes (a flick past it does not count). */
 export const SEEN_MS = 500;
 const SCROLL_SETTLE_MS = 700;
 const GAP = 12;
+const SCROLL_KEYS = new Set(['PageUp', 'PageDown', 'Home', 'End', 'ArrowUp', 'ArrowDown', ' ']);
+const TYPING = 'input, textarea, select, [contenteditable]';
+
+/**
+ * The part of the page a control acts on: its nearest `[data-error-scope]`, else its form, else its section.
+ * Fallback for a control in none of them: the page's `main`, i.e. any error of the page's content counts as its
+ * answer; a control outside `main` too (the top bar) has no scope and no error answers it. An error is "in the
+ * same part" when the pressed control's scope contains it; mark a region whose presses never cause the page's
+ * error line (a seat map, a stepper list) with its own `data-error-scope`.
+ */
+export function scopeOf(el: Element): Element | null {
+  return el.closest('[data-error-scope]') ?? el.closest('form') ?? el.closest('section') ?? el.closest('main');
+}
 
 function browserEnv(doc: Document, isBar: (el: Element) => boolean): Env {
   const win = doc.defaultView!;
@@ -151,6 +165,11 @@ export interface RevealOptions {
   scroll?: boolean;
 }
 
+export interface ShowOptions {
+  /** The message goes with the buyer's next press (they are trying again: a new failure says so itself). */
+  untilPress?: boolean;
+}
+
 interface Active {
   /** The inline element; null for a message without a home (show()). */
   el: HTMLElement | null;
@@ -160,7 +179,18 @@ interface Active {
   dismissed: boolean;
   /** Since when the inline element has been in view while the bar shows (ms), or null. */
   seenSince: number | null;
+  untilPress: boolean;
 }
+
+interface Press {
+  at: number;
+  /** scopeOf the pressed control, read at the press (the control may be redrawn before the answer comes). */
+  scope: Element | null;
+  /** The buyer scrolled since (wheel, touch, a scroll key): they are reading something else now. */
+  moved: boolean;
+}
+
+let barIds = 0;
 
 export class ErrorVisibility {
   readonly bar: HTMLElement;
@@ -169,9 +199,15 @@ export class ErrorVisibility {
   private readonly last = new WeakMap<Element, string>();
   private readonly episodeAt = new WeakMap<Element, number>();
   private active: Active | null = null;
-  private lastGesture = -Infinity;
+  private press: Press | null = null;
   private serial = 0;
   private framed = false;
+  /** The bar's text is the alert itself (nothing inline announces the message); null while the bar is down. */
+  private alone: boolean | null = null;
+  /** Watched elements the mutation records touched since the last frame, and "something else changed". */
+  private readonly touched = new Set<HTMLElement>();
+  private dirty = false;
+  private scanFramed = false;
   private observer: MutationObserver | null = null;
   private readonly cleanups: Array<() => void> = [];
 
@@ -192,10 +228,14 @@ export class ErrorVisibility {
     icon.append(path);
     const text = doc.createElement('p');
     text.className = 'error-bar-text';
+    text.id = `error-bar-text-${++barIds}`;
     const close = doc.createElement('button');
     close.type = 'button';
     close.className = 'error-bar-close';
     close.setAttribute('aria-label', o.closeLabel);
+    // tabbing to the button reads its name and then the message it closes (a description may point at
+    // aria-hidden text)
+    close.setAttribute('aria-describedby', text.id);
     close.title = o.closeLabel;
     close.textContent = '×';
     close.addEventListener('click', () => this.dismiss());
@@ -215,16 +255,27 @@ export class ErrorVisibility {
       target.addEventListener(type, fn, opts);
       this.cleanups.push(() => target.removeEventListener(type, fn, opts));
     };
-    const gesture = () => { this.lastGesture = this.env.now(); };
-    on(doc, 'click', gesture, { capture: true });
-    on(doc, 'submit', gesture, { capture: true });
-    on(doc, 'keydown', (ev) => { if ((ev as KeyboardEvent).key === 'Enter') gesture(); }, { capture: true });
+    // a press: a click (Enter or Space on a button is one too) or a form being submitted (Enter in a field).
+    // Enter while merely typing is neither.
+    const pressed = (ev: Event) => this.pressed(ev.target);
+    on(doc, 'click', pressed, { capture: true });
+    on(doc, 'submit', pressed, { capture: true });
+    // the buyer's own scrolling (not the page's: focus() and scrollIntoView fire `scroll` too)
+    const scrolled = () => { if (this.press) this.press.moved = true; };
+    on(win, 'wheel', scrolled, { capture: true, passive: true });
+    on(win, 'touchmove', scrolled, { capture: true, passive: true });
+    on(doc, 'keydown', (ev) => {
+      const k = ev as KeyboardEvent;
+      const t = k.target instanceof Element ? k.target : null;
+      if (k.key === 'Escape') return this.escape(k, t);
+      if (SCROLL_KEYS.has(k.key) && !t?.closest(`${TYPING}, button, a[href], [role="button"]`)) scrolled();
+    });
     const moved = () => this.onMoved();
     on(win, 'scroll', moved, { capture: true, passive: true });
     on(win, 'resize', moved);
     on(win?.visualViewport, 'resize', moved);
     on(win?.visualViewport, 'scroll', moved);
-    this.observer = new MutationObserver((records) => this.scan(records));
+    this.observer = new MutationObserver((records) => this.observed(records));
     this.observer.observe(doc.documentElement, {
       subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['hidden', 'class', 'open'],
     });
@@ -236,8 +287,22 @@ export class ErrorVisibility {
     this.observer?.disconnect();
     this.observer = null;
     for (const c of this.cleanups.splice(0)) c();
+    this.touched.clear();
     this.end();
     this.bar.remove();
+  }
+
+  private pressed(target: EventTarget | null): void {
+    if (!(target instanceof Element) || this.bar.contains(target)) return;
+    this.press = { at: this.env.now(), scope: scopeOf(target), moved: false };
+    if (this.active?.el === null && this.active.untilPress) this.end();
+  }
+
+  /** Escape closes the bar, unless a dialog is open or has the focus (Escape is its own to close with). */
+  private escape(ev: KeyboardEvent, target: Element | null): void {
+    if (this.bar.hidden || ev.defaultPrevented) return;
+    if (target?.closest('dialog, [role="dialog"]') || this.host() !== this.doc.body) return;
+    this.dismiss();
   }
 
   /** The text `el` shows as an error right now ('' when it shows none). */
@@ -245,27 +310,64 @@ export class ErrorVisibility {
     return !el.isConnected || el.hidden ? '' : (el.textContent ?? '').trim();
   }
 
-  private watched(): HTMLElement[] {
-    return [...this.doc.querySelectorAll<HTMLElement>(ERROR_SELECTOR)].filter((el) => !el.closest(OFF));
+  private isWatched(el: Element): el is HTMLElement {
+    return el.matches(ERROR_SELECTOR) && !el.closest(OFF);
   }
 
   /**
-   * Reads the error elements again. With the mutation records of a change, an element they touch starts a new
-   * episode even when its text is the same as before (the same refusal after another press), unless nothing
-   * was pressed since its last one (a page that re-renders the same text every second is not a new error).
+   * The mutation observer's callback: only notes which watched elements the records touch (no query of the
+   * document, no layout); the work is done once per frame, however many records there were.
    */
-  scan(records: MutationRecord[] = []): void {
-    const touched = new Set<Element>();
+  private observed(records: MutationRecord[]): void {
+    const a = this.active;
     for (const r of records) {
       const n = r.target.nodeType === 1 ? r.target as Element : r.target.parentElement;
       if (!n || this.bar.contains(n)) continue;
+      if (r.type === 'childList' && (r.addedNodes[0] ?? r.removedNodes[0]) === this.bar && r.addedNodes.length + r.removedNodes.length === 1) continue; // the bar being moved
       const el = n.closest(ERROR_SELECTOR);
-      // a `hidden` / `class` change counts for the element itself only (an ancestor's does not rewrite it)
-      if (el && (r.type !== 'attributes' || el === n)) touched.add(el);
+      if (el && !el.closest(OFF)) {
+        // a `hidden` / `class` change counts for the element itself only (an ancestor's does not rewrite it)
+        if (r.type !== 'attributes' || el === n) this.touched.add(el as HTMLElement);
+      } else if (r.type === 'attributes' && this.last.has(n)) {
+        this.touched.add(n as HTMLElement); // it lost the class that made it an error
+      }
+      if (r.type === 'childList') {
+        for (const added of r.addedNodes) {
+          if (added.nodeType !== 1 || this.bar === added) continue;
+          const e = added as Element;
+          if (this.isWatched(e)) this.touched.add(e);
+          else if (e.firstElementChild) for (const w of e.querySelectorAll<HTMLElement>(ERROR_SELECTOR)) if (!w.closest(OFF)) this.touched.add(w);
+        }
+      }
+      // while a message is up: the element it speaks for (watched or revealed by hand) may be gone or changed,
+      // a container or a modal may have opened or closed
+      if (a?.barred) this.dirty = true;
     }
+    if ((!this.touched.size && !this.dirty) || this.scanFramed) return;
+    this.scanFramed = true;
+    this.env.frame(() => {
+      this.scanFramed = false;
+      const els = [...this.touched].sort((x, y) => (x.compareDocumentPosition(y) & 4 ? -1 : 1));
+      this.touched.clear();
+      this.dirty = false;
+      this.process(els, true);
+    });
+  }
+
+  /** Reads every error element of the document (once, at the start; the observer keeps up from there). */
+  scan(): void {
+    this.process([...this.doc.querySelectorAll<HTMLElement>(ERROR_SELECTOR)].filter((el) => !el.closest(OFF)), false);
+  }
+
+  /**
+   * `els` in document order. An element the mutation records touched (`written`) starts a new episode even when
+   * its text is the same as before (the same refusal after another press), unless nothing was pressed since its
+   * last one (a page that re-renders the same text every second is not a new error).
+   */
+  private process(els: HTMLElement[], written: boolean): void {
     let first: HTMLElement | null = null;
-    for (const el of this.watched()) {
-      const text = this.shown(el);
+    for (const el of els) {
+      const text = el.isConnected && this.isWatched(el) ? this.shown(el) : '';
       const before = this.last.get(el) ?? '';
       this.last.set(el, text);
       const changed = text !== before;
@@ -273,18 +375,18 @@ export class ErrorVisibility {
         if (changed && this.active?.el === el) this.end();
         continue;
       }
-      if (!changed && !touched.has(el)) continue;
+      if (!changed && !written) continue;
       if (before && el.getAttribute('aria-live') === 'off') {
         // a countdown's tick: the same message, a second less
         if (this.active?.el === el) this.retext(text, true);
         continue;
       }
-      if (!changed && this.lastGesture <= (this.episodeAt.get(el) ?? -Infinity)) continue;
+      if (!changed && (this.press?.at ?? -Infinity) <= (this.episodeAt.get(el) ?? -Infinity)) continue;
       first ??= el;
     }
     const a = this.active;
     if (a?.el && !first) {
-      // the element the bar speaks for is gone, or is no error any more (not watched, e.g. revealed by hand)
+      // the element the bar speaks for is gone, or was revealed by hand and the page wrote something else in it
       const text = this.shown(a.el);
       if (!text) this.end();
       else if (text !== a.text) {
@@ -307,12 +409,15 @@ export class ErrorVisibility {
     this.episode(el, o);
   }
 
-  /** A message without a place in the page (an unexpected failure): the bar is its only home. */
-  show(text: string): void {
+  /**
+   * A message without a place in the page (an unexpected failure): the bar is its only home. The same message
+   * again changes nothing (not stacked, not read out again, not brought back once closed) until it is cleared.
+   */
+  show(text: string, o: ShowOptions = {}): void {
     const a = this.active;
-    if (a && a.el === null && a.text === text && a.barred) return; // the same message does not stack or repeat
+    if (a && a.el === null && a.text === text) return;
     this.serial++;
-    this.active = { el: null, text, barred: false, dismissed: false, seenSince: null };
+    this.active = { el: null, text, barred: false, dismissed: false, seenSince: null, untilPress: !!o.untilPress };
     this.raise();
   }
 
@@ -321,16 +426,21 @@ export class ErrorVisibility {
     if (this.active?.el === null) this.end();
   }
 
+  /** The error answers the buyer's last press: a recent one, in the same part of the page, and they stayed there. */
+  private answersPress(el: HTMLElement, now: number): boolean {
+    const p = this.press;
+    return !!p && now - p.at <= PRESS_MS && !p.moved && !!p.scope?.contains(el);
+  }
+
   private episode(el: HTMLElement, o: RevealOptions): void {
     const env = this.env;
     const serial = ++this.serial;
     const now = env.now();
     this.episodeAt.set(el, now);
-    this.active = { el, text: this.shown(el), barred: false, dismissed: false, seenSince: null };
+    this.active = { el, text: this.shown(el), barred: false, dismissed: false, seenSince: null, untilPress: false };
     const state = seen(el, env);
     if (state === 'visible') return this.lower();
-    const pressed = now - this.lastGesture <= GESTURE_MS;
-    if (state === 'unrendered' || o.scroll === false || !pressed) return this.raise();
+    if (state === 'unrendered' || o.scroll === false || !this.answersPress(el, now)) return this.raise();
     this.lower(); // the previous message's bar, while this one scrolls into view
     const smooth = !env.reducedMotion();
     env.scroll(el, smooth);
@@ -349,28 +459,40 @@ export class ErrorVisibility {
     a.seenSince = null;
     this.bar.hidden = false;
     this.mount();
-    // the inline element announces itself (role=alert) when it is rendered: the copy is for the eyes only.
-    // Nothing inline to announce it (no home, not rendered, or outside the open modal, where the page is inert
-    // to assistive technology): the bar's text is the alert.
+    this.dress(true);
+    this.place();
+  }
+
+  /**
+   * Who announces the message. The inline element does (role=alert) when it is rendered: the bar's copy is for
+   * the eyes only (aria-hidden). Nothing inline to announce it (no home, not rendered, or outside the open modal
+   * the bar is in, where the page is inert to assistive technology): the bar's text is the alert. Worked out
+   * again whenever the bar is shown or moves to another layer.
+   */
+  private dress(fresh: boolean): void {
+    const a = this.active;
+    if (!a?.barred) return;
     const host = this.bar.parentElement;
     const alone = a.el === null || this.env.rect(a.el) === null || (!!host && host !== this.doc.body && !host.contains(a.el));
     const t = this.textEl;
+    if (!fresh && alone === this.alone) return;
+    this.alone = alone;
+    t.removeAttribute('aria-live');
     if (alone) {
       t.removeAttribute('aria-hidden');
-      t.removeAttribute('aria-live');
       t.setAttribute('role', 'alert');
+      t.textContent = a.text; // written after the role is on: read out now
     } else {
       t.removeAttribute('role');
-      t.removeAttribute('aria-live');
       t.setAttribute('aria-hidden', 'true');
+      if (t.textContent !== a.text) t.textContent = a.text;
     }
-    if (t.textContent !== a.text) t.textContent = a.text;
-    this.place();
   }
 
   /** Takes the bar away (the message itself stays active inline). */
   private lower(): void {
     if (this.active) { this.active.barred = false; this.active.seenSince = null; }
+    this.alone = null;
     this.bar.hidden = true;
     this.textEl.textContent = '';
     this.textEl.removeAttribute('role');
@@ -397,13 +519,23 @@ export class ErrorVisibility {
     this.textEl.textContent = text;
   }
 
-  /** The bar belongs in the top layer's open modal dialog (outside it, it would be behind it), else in body. */
+  /**
+   * Where the bar goes: into the open modal <dialog> (the top layer: outside it the bar would be behind it), or
+   * into one of the apps' own modals (role=dialog aria-modal=true) when that is an overlay over the whole
+   * screen; else the body. An aria-modal box that sits in the page (the waiting page's "Rời hàng?") covers
+   * nothing and leaves the page's own alert live, so it is no host.
+   */
   private host(): Element {
     const doc = this.doc;
-    let open = this.env.modals();
+    const env = this.env;
+    let open = env.modals();
     if (!open.length) {
-      // the apps' own modals: role=dialog aria-modal=true boxes (assistive technology stays inside them)
-      open = [...doc.querySelectorAll('[aria-modal="true"]')].filter((d) => !d.closest('[hidden]') && !this.bar.contains(d));
+      const vp = env.viewport();
+      open = [...doc.querySelectorAll('[aria-modal="true"]')].filter((d) => {
+        if (this.bar.contains(d) || env.position(d) !== 'fixed') return false;
+        const r = env.rect(d);
+        return !!r && r.left <= vp.left + 1 && r.top <= vp.top + 1 && r.right >= vp.right - 1 && r.bottom >= vp.bottom - 1;
+      });
     }
     return open[open.length - 1] ?? doc.body;
   }
@@ -434,7 +566,7 @@ export class ErrorVisibility {
     s.bottom = `${Math.max(0, lay.height - vp.bottom) + pinned + GAP}px`;
     // never over the field being typed in: when the bar would lie on it, it goes to the top edge instead
     const f = this.doc.activeElement;
-    const typing = f && !this.bar.contains(f) && f.matches('input, textarea, select, [contenteditable]') ? env.rect(f) : null;
+    const typing = f && !this.bar.contains(f) && f.matches(TYPING) ? env.rect(f) : null;
     const b = env.rect(this.bar);
     if (!typing || !b || typing.bottom <= b.top || typing.top >= b.bottom) return;
     const height = b.bottom - b.top;
@@ -458,6 +590,7 @@ export class ErrorVisibility {
     const a = this.active;
     if (!a?.barred) return;
     this.mount();
+    this.dress(false);
     this.place();
     if (!a.el) return;
     if (seen(a.el, this.env) !== 'visible') { a.seenSince = null; return; }
@@ -497,11 +630,39 @@ export function showErrorBar(doc: Document, text: string): void {
   installed.get(doc)?.show(text);
 }
 
+/** How long after `beforeunload` a failure is taken for the navigation's own (a cancelled leave ends it). */
+export const LEAVING_MS = 5_000;
+
 /**
  * A failure no code caught (a rejected promise, an exception in a handler) leaves a button that seems dead: the
- * bar says so, in the page's own generic wording. Errors of other origins' scripts (no error object) are not ours.
+ * bar says so, in the words `text` gives. Not everything unhandled is a failure the buyer should hear of:
+ *   - an AbortError is a request somebody cancelled on purpose;
+ *   - while the page is hidden or being left (pagehide, beforeunload), requests die with the navigation;
+ *   - an exception of a script that is not this site's (an extension, a third-party widget: another origin's
+ *     file, or no file and no stack of ours) is not ours to report.
+ * The message goes with the buyer's next press (they try again; a new failure says so itself) and with a page
+ * restored from the back/forward cache. Returns the function that stops listening.
  */
-export function catchUnexpected(win: Window, v: ErrorVisibility, text: (reason: unknown) => string): void {
-  win.addEventListener('unhandledrejection', (ev) => v.show(text((ev as PromiseRejectionEvent).reason)));
-  win.addEventListener('error', (ev) => { if ((ev as ErrorEvent).error instanceof Error) v.show(text((ev as ErrorEvent).error)); });
+export function catchUnexpected(win: Window, v: ErrorVisibility, text: (reason: unknown) => string, now: () => number = Date.now): () => void {
+  const doc = win.document;
+  const origin = win.location.origin;
+  let leftAt = -Infinity;
+  let gone = false;
+  const quiet = (reason: unknown): boolean =>
+    (reason as { name?: unknown } | null)?.name === 'AbortError' || doc.visibilityState === 'hidden' || gone || now() - leftAt < LEAVING_MS;
+  const ours = (ev: ErrorEvent): boolean => {
+    if (!(ev.error instanceof Error)) return false; // "Script error." of another origin, a resource that failed
+    if (ev.filename) return ev.filename.startsWith(`${origin}/`);
+    return !!ev.error.stack && ev.error.stack.includes(origin);
+  };
+  const say = (reason: unknown) => { if (!quiet(reason)) v.show(text(reason), { untilPress: true }); };
+  const listeners: Array<[string, (ev: Event) => void]> = [
+    ['unhandledrejection', (ev) => say((ev as PromiseRejectionEvent).reason)],
+    ['error', (ev) => { if (ours(ev as ErrorEvent)) say((ev as ErrorEvent).error); }],
+    ['beforeunload', () => { leftAt = now(); }],
+    ['pagehide', () => { gone = true; }],
+    ['pageshow', (ev) => { gone = false; leftAt = -Infinity; if ((ev as PageTransitionEvent).persisted) v.clear(); }],
+  ];
+  for (const [type, fn] of listeners) win.addEventListener(type, fn);
+  return () => { for (const [type, fn] of listeners) win.removeEventListener(type, fn); };
 }

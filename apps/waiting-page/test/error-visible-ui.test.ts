@@ -15,8 +15,9 @@ const JOIN: ViewModel = {
 };
 
 /** The error line is below the fold and the page cannot scroll it into view. */
-function layout(): Env & { scrolls: number; settle(): void } {
+function layout(): Env & { scrolls: number; settle(): void; paint(): void } {
   const pending: Array<() => void> = [];
+  const frames: Array<() => void> = [];
   const below: Box = { left: 16, top: 900, right: 359, bottom: 924 };
   return {
     scrolls: 0,
@@ -30,13 +31,14 @@ function layout(): Env & { scrolls: number; settle(): void } {
     scroll() { this.scrolls++; },
     settled: (_s, then) => { pending.push(then); },
     now: () => Date.now(),
-    frame: (fn) => { pending.push(fn); },
+    frame: (fn) => { frames.push(fn); },
     later: () => {},
-    settle: () => { for (const f of pending.splice(0)) f(); },
+    paint: () => { for (const f of frames.splice(0)) f(); },
+    settle: () => { for (const f of frames.splice(0)) f(); for (const f of pending.splice(0)) f(); },
   };
 }
 
-const flush = () => new Promise<void>((r) => setTimeout(r, 0));
+const flush = async () => { await new Promise<void>((r) => setTimeout(r, 0)); lay.paint(); };
 let v: ErrorVisibility;
 let lay: ReturnType<typeof layout>;
 let ui: Ui;
