@@ -1,7 +1,7 @@
 // Waiting page entry (spec 06 §7, §9.2; spec 04 "/waiting"; Task 12 rulings 1–9 and review fixes).
 import { deviceHash } from './device.js';
 import { AdmissionCoordinator, backoffMs, isTransient, type AdmissionInfo } from './admission.js';
-import { BotCheck, isBotCheckFailed, type BotCheckPhase } from './bot-check.js';
+import { BotCheck, botCheckLine, isBotCheckFailed, type BotCheckPhase } from './bot-check.js';
 import { ServerClock } from './clock.js';
 import { pickStrings } from './i18n.js';
 import { chosenLang, langSwitch } from './lang.js';
@@ -114,14 +114,15 @@ function onTurnstileState(st: TurnstileState): void {
 }
 function showBotCheck(): void {
   if (!uiUp) return;
-  ui.botCheck(botPhase === 'checking' ? (botInteractive ? strings.botInteractive : strings.botChecking) : null);
+  ui.botCheck(botCheckLine(strings, botPhase, botInteractive));
 }
 const widget = (id: string, action: string) => {
   const el = document.getElementById(id)!;
   // 320 px screens: the compact widget (150 px) fits the card; wider ones take its width (flexible, ≥ 300 px)
   const size = el.getBoundingClientRect().width >= 300 ? 'flexible' : 'compact';
   return new TurnstileWidget(TURNSTILE_SITE_KEY, el, undefined, lang, {
-    action, appearance: 'interaction-only', theme: 'auto', size, onState: onTurnstileState,
+    // execute: idle until an attempt asks (no background solves while the buyer waits; expired: not refreshed)
+    action, appearance: 'interaction-only', execution: 'execute', theme: 'auto', size, onState: onTurnstileState,
   });
 };
 const botCheck = new BotCheck(widget('turnstile-join', 'wr-join'), widget('turnstile-redeem', 'wr-redeem'), (p) => {
@@ -363,6 +364,11 @@ const ui = new Ui(strings, {
     const a = admission?.otherTab();
     if (a) admit(a);
   },
+  onRetryCheck: () => {
+    clearError();
+    admission?.retryNow();
+    render();
+  },
 });
 uiUp = true;
 
@@ -391,6 +397,7 @@ function render(): void {
     busy: joining || leaving || waiting, errorTicking: waiting, otherTab: turn && (admission?.otherTab() ?? null) !== null,
     requeued: requeued && !turn && vm.kind !== 'OFF' ? strings.requeued : null,
     eventPage,
+    retryCheck: turn && (admission?.botCheckHeld() ?? false),
   });
   if (!status || navigating) return;
 

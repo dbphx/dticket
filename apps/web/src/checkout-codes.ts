@@ -75,6 +75,8 @@ export const CHECKOUT_VI: Record<string, Msg> = {
   BOT_CHECK_FAILED: () => 'Không xác minh được bạn không phải robot. Vui lòng thử lại.',
   BOT_CHECK_UNAVAILABLE: () => 'Không tải được bước xác minh. Kiểm tra mạng (hoặc trình chặn quảng cáo) rồi thử lại.',
   BOT_CHECK_PENDING: () => 'Đang chờ bước xác minh hoàn tất. Vui lòng thử lại sau giây lát.',
+  /** The api's 503 BOT_CHECK_UNAVAILABLE: Cloudflare's side, not the buyer's browser (GO-API-132 review). */
+  BOT_CHECK_DOWN: () => 'Bước xác minh đang tạm thời gián đoạn. Vui lòng thử lại sau giây lát.',
   INVALID_SEAT_SELECTION: () => 'Ghế đã chọn không hợp lệ cho suất này. Vui lòng chọn lại.',
   TICKET_TYPE_NOT_FOUND: () => 'Loại vé không còn tồn tại. Vui lòng tải lại trang.',
   SHOW_NOT_FOUND: () => 'Không tìm thấy suất diễn.',
@@ -115,6 +117,7 @@ export const CHECKOUT_EN: Record<string, Msg> = {
   BOT_CHECK_FAILED: () => 'We could not verify you are human. Please try again.',
   BOT_CHECK_UNAVAILABLE: () => 'The verification step could not load. Check your network (or ad blocker) and try again.',
   BOT_CHECK_PENDING: () => 'Waiting for the verification step. Try again in a moment.',
+  BOT_CHECK_DOWN: () => 'The verification service is briefly unavailable. Please try again in a moment.',
   INVALID_SEAT_SELECTION: () => 'Those seats are not valid for this show. Please choose again.',
   TICKET_TYPE_NOT_FOUND: () => 'This ticket type no longer exists. Please reload the page.',
   SHOW_NOT_FOUND: () => 'Show not found.',
@@ -139,7 +142,9 @@ export const CHECKOUT_EN: Record<string, Msg> = {
 /** The buyer's message for a checkout failure: these codes first, then the shared ones (queue, network, …). */
 export function checkoutMessage(t: Strings, e: unknown): string {
   if (e instanceof ApiError) {
-    const f = (t.lang === 'en' ? CHECKOUT_EN : CHECKOUT_VI)[e.code];
+    // a server-side 503 BOT_CHECK_UNAVAILABLE is Cloudflare's outage: never blame the buyer's ad-blocker
+    const code = e.code === 'BOT_CHECK_UNAVAILABLE' && e.status >= 500 ? 'BOT_CHECK_DOWN' : e.code;
+    const f = (t.lang === 'en' ? CHECKOUT_EN : CHECKOUT_VI)[code];
     if (f) return f(e.details, e.retryAfterS);
   }
   if (e instanceof Error && !(e instanceof ApiError) && (e.message === 'BOT_CHECK_PENDING' || e.message === 'BOT_CHECK_UNAVAILABLE')) {

@@ -23,7 +23,7 @@ ARG VITE_PAYMENT_METHODS=MOCK
 # Gateway hosts the checkout may redirect to (comma list); empty = the defaults in apps/web/src/config.ts.
 ARG VITE_PAYMENT_HOSTS=
 # Cloudflare Turnstile site key of the checkout and the waiting page (GO-API-132); empty = no widget, the dev token
-# (the queue / api must then run TURNSTILE_MODE=mock). Dev: Cloudflare's test keys (docs/system/operations.md).
+# (the queue / api must then run TURNSTILE_MODE=mock). Dev: Cloudflare's test keys (docs/system/testing.md).
 ARG VITE_TURNSTILE_SITE_KEY=
 RUN VITE_PAYMENT_METHODS=$VITE_PAYMENT_METHODS VITE_PAYMENT_HOSTS=$VITE_PAYMENT_HOSTS VITE_TURNSTILE_SITE_KEY=$VITE_TURNSTILE_SITE_KEY pnpm pages:build
 

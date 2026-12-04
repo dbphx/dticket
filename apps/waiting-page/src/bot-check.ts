@@ -3,13 +3,20 @@
 // for redeem (action wr-redeem: the session runs turnstileMode=strict, or the buyer is flagged — the server answers
 // 403 BOT_CHECK_FAILED, with reason FLAGGED for a flagged buyer). Without a site key (unit tests, `pnpm dev`
 // without keys) the dev token MOCK_TURNSTILE_TOKEN is sent instead, which the mock verifier accepts.
-// Widget failures surface as WrApiError (status 0, code BOT_CHECK_UNAVAILABLE / BOT_CHECK_PENDING): not transient,
-// so the page shows them through its error mechanism and the button stays usable for a retry.
+// When the page cannot get a token at all (script blocked or not loaded in time, widget error) it sends the sentinel
+// TURNSTILE_UNAVAILABLE_TOKEN: the server lets the join in (unverified, challenged at redeem) only while its
+// Cloudflare breaker is open — a real outage takes out the script and siteverify together — and otherwise answers
+// 403 BOT_CHECK_UNAVAILABLE ("allow challenges.cloudflare.com"). An interactive check the buyer did not finish
+// surfaces as WrApiError (status 0, BOT_CHECK_PENDING): not transient, so the page shows it and the button stays
+// usable for a retry.
 import { WrApiError } from './queue-client.js';
+import type { Strings } from './i18n.js';
 import type { RedeemResp } from './types.js';
 
 /** The dev token: accepted only by the mock verifier (TURNSTILE_MODE=mock, dev / test). */
 export const MOCK_TURNSTILE_TOKEN = 'pass';
+/** Sent when no token could be had (backend httpapi.TurnstileUnavailableToken). */
+export const TURNSTILE_UNAVAILABLE_TOKEN = 'unavailable';
 /** How long one attempt waits for a token: long enough for a person to solve an interactive challenge. */
 export const TOKEN_WAIT_MS = 120_000;
 
@@ -85,13 +92,30 @@ export class BotCheck {
       if (!t) throw new WrApiError(0, 'BOT_CHECK_PENDING');
       return t;
     } catch (e) {
-      this.onPhase('failed');
-      if (e instanceof WrApiError) throw e;
-      const code = e instanceof Error && e.message === 'BOT_CHECK_PENDING' ? 'BOT_CHECK_PENDING' : 'BOT_CHECK_UNAVAILABLE';
-      throw new WrApiError(0, code);
+      if (e instanceof WrApiError) {
+        this.onPhase('failed');
+        throw e;
+      }
+      if (e instanceof Error && e.message === 'BOT_CHECK_PENDING') {
+        this.onPhase('failed');
+        throw new WrApiError(0, 'BOT_CHECK_PENDING');
+      }
+      // no token to be had (script blocked / not loaded, widget error): the server decides (breaker)
+      this.onPhase('idle');
+      return TURNSTILE_UNAVAILABLE_TOKEN;
     }
   }
 }
+
+/**
+ * The verification line: "tick the check below" whenever Cloudflare shows an interactive check (it must be
+ * visible then), "checking…" while a token is being obtained, nothing otherwise.
+ */
+export function botCheckLine(t: Strings, phase: BotCheckPhase, interactive: boolean): string | null {
+  if (interactive) return t.botInteractive;
+  return phase === 'checking' ? t.botChecking : null;
+}
+
 
 export function isBotCheckFailed(e: unknown): boolean {
   return e instanceof WrApiError && e.code === 'BOT_CHECK_FAILED';

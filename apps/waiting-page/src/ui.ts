@@ -39,6 +39,8 @@ export interface UiHandlers {
   onLeave(): void;
   /** A follower tab: take the admission another tab received and open checkout here instead. */
   onOpenHere(): void;
+  /** Called, the verification was refused: retry the redeem now (GO-API-132). */
+  onRetryCheck?(): void;
 }
 
 export interface UiExtras {
@@ -54,6 +56,8 @@ export interface UiExtras {
   requeued?: string | null;
   /** The event page ("Về trang sự kiện", shown next to "Vào lại hàng chờ" when the turn is over); null = none. */
   eventPage?: string | null;
+  /** Our turn, the verification was refused and the automatic retry waits: show "Thử lại". */
+  retryCheck?: boolean;
 }
 
 function $(id: string): HTMLElement {
@@ -75,7 +79,7 @@ export class Ui {
     join: $('join') as HTMLButtonElement, toEvent: $('to-event') as HTMLButtonElement, openHere: $('open-here') as HTMLButtonElement, leave: $('leave') as HTMLButtonElement, confirm: $('confirm'),
     mySeq: $('my-seq'), serving: $('serving'), mascot: $('mascot'),
     confirmText: $('confirm-text'), confirmYes: $('confirm-yes') as HTMLButtonElement, confirmNo: $('confirm-no') as HTMLButtonElement,
-    botCheck: $('bot-check-text'),
+    botCheck: $('bot-check-text'), retryCheck: $('retry-check') as HTMLButtonElement,
   };
   private lastEvents = '';
   private eventPage: string | null = null;
@@ -98,6 +102,8 @@ export class Ui {
     this.els.join.addEventListener('click', () => h.onJoin());
     this.els.toEvent.addEventListener('click', () => { if (this.eventPage) location.assign(this.eventPage); });
     this.els.openHere.addEventListener('click', () => h.onOpenHere());
+    this.els.retryCheck.textContent = t.retryCheck;
+    this.els.retryCheck.addEventListener('click', () => h.onRetryCheck?.());
     // in-page confirm (ruling 7: never window.confirm)
     this.els.leave.addEventListener('click', () => {
       this.els.confirm.hidden = false;
@@ -130,6 +136,7 @@ export class Ui {
     show(e.requeued, x.requeued ?? null);
     show(e.detail, x.otherTab ? this.t.otherTab : x.notice ?? vm.detail);
     e.openHere.hidden = !x.otherTab;
+    e.retryCheck.hidden = !x.retryCheck;
     show(e.note, vm.note);
     show(e.message, vm.message);
     // announced when it appears (role=alert); the per-second countdown that follows is silent

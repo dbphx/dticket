@@ -86,3 +86,58 @@ describe('the waiting page widget (managed, wr-join / wr-redeem)', () => {
     expect(load).toHaveBeenCalledTimes(2);
   });
 });
+
+// GO-API-132 review I6: the waiting page renders with execution 'execute' and refresh-expired 'manual': the widget
+// stays idle until an attempt asks; a used token is not followed by a background solve.
+describe('execute mode (the waiting page)', () => {
+  function execApi() {
+    const api = fakeApi() as ReturnType<typeof fakeApi> & { execute: ReturnType<typeof vi.fn> };
+    api.execute = vi.fn();
+    return api;
+  }
+
+  it('renders idle (execute, manual refresh); runs the challenge only inside token(); no reset after use', async () => {
+    const api = execApi();
+    const w = new TurnstileWidget('0xKEY', document.createElement('div'), async () => api, 'vi',
+      { action: 'wr-join', execution: 'execute', appearance: 'interaction-only' });
+    await w.ready();
+    expect(api.opts()).toMatchObject({ execution: 'execute', 'refresh-expired': 'manual' });
+    expect(api.execute).not.toHaveBeenCalled(); // nothing solves while the buyer reads the page
+    const p = w.token();
+    await tick();
+    expect(api.execute).toHaveBeenCalledTimes(1);
+    api.opts().callback!('t1');
+    expect(await p).toBe('t1');
+    const resets = (api.reset as ReturnType<typeof vi.fn>).mock.calls.length;
+    await tick();
+    expect(api.execute).toHaveBeenCalledTimes(1);
+    expect((api.reset as ReturnType<typeof vi.fn>).mock.calls.length).toBe(resets); // idle after the join
+    const q = w.token(); // the next attempt solves anew
+    await tick();
+    expect(api.execute).toHaveBeenCalledTimes(2);
+    api.opts().callback!('t2');
+    expect(await q).toBe('t2');
+  });
+
+  it('the interactive state is reported while an attempt waits (the page shows its line)', async () => {
+    const api = execApi();
+    const states: TurnstileState[] = [];
+    const w = new TurnstileWidget('0xKEY', document.createElement('div'), async () => api, 'vi',
+      { action: 'wr-join', execution: 'execute', onState: (s) => states.push(s) });
+    await w.ready();
+    const p = w.token();
+    await tick();
+    api.opts()['before-interactive-callback']!();
+    expect(states).toEqual(['interactive']);
+    api.opts().callback!('t');
+    expect(await p).toBe('t');
+    expect(states).toEqual(['interactive', 'solved']);
+  });
+
+  it('the checkout keeps render mode: no execute option', async () => {
+    const api = execApi();
+    await new TurnstileWidget('0xKEY', document.createElement('div'), async () => api).ready();
+    expect(api.opts().execution).toBeUndefined();
+    expect(api.opts()['refresh-expired']).toBeUndefined();
+  });
+});

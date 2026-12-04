@@ -68,6 +68,8 @@ export interface Strings {
   botChecking: string;
   /** Cloudflare wants the buyer to tick the check below. */
   botInteractive: string;
+  /** Called, the verification was refused: try it again now (the automatic retry waits a few seconds). */
+  retryCheck: string;
 }
 
 function waitVi(s: number): string {
@@ -133,6 +135,7 @@ export const VI: Strings = {
     BOT_CHECK_FAILED: 'Không qua được bước kiểm tra chống bot. Vui lòng thử lại.',
     BOT_CHECK_UNAVAILABLE: 'Không tải được bước xác minh. Kiểm tra mạng (hoặc tắt trình chặn quảng cáo cho trang này) rồi thử lại.',
     BOT_CHECK_PENDING: 'Bước xác minh chưa hoàn tất. Vui lòng thử lại.',
+    BOT_CHECK_DOWN: 'Bước xác minh đang tạm thời gián đoạn. Vui lòng thử lại sau giây lát — bạn không mất chỗ trong hàng.',
     RATE_LIMITED: 'Bạn thao tác quá nhanh. Vui lòng thử lại sau ít phút.',
     WR_CLOSED: 'Hàng chờ đã đóng, không nhận thêm người mới.',
     WR_REVOKED: 'Quyền vào hàng của bạn đã bị thu hồi.',
@@ -144,6 +147,7 @@ export const VI: Strings = {
   closeError: 'Đóng thông báo lỗi',
   botChecking: 'Đang xác minh bạn không phải bot…',
   botInteractive: 'Xác minh bạn không phải bot: hoàn tất ô kiểm tra bên dưới.',
+  retryCheck: 'Thử lại',
 };
 
 export const EN: Strings = {
@@ -201,6 +205,7 @@ export const EN: Strings = {
     BOT_CHECK_FAILED: 'The bot check failed. Please try again.',
     BOT_CHECK_UNAVAILABLE: 'The verification step could not load. Check your network (or turn off your ad blocker for this page) and try again.',
     BOT_CHECK_PENDING: 'The verification step is not finished. Please try again.',
+    BOT_CHECK_DOWN: 'The verification service is briefly unavailable. Please try again in a moment — you keep your place.',
     RATE_LIMITED: 'Too many attempts. Please try again in a few minutes.',
     WR_CLOSED: 'The queue is closed to new customers.',
     WR_REVOKED: 'Your access to this sale has been revoked.',
@@ -212,6 +217,7 @@ export const EN: Strings = {
   closeError: 'Dismiss error message',
   botChecking: "Checking you're human…",
   botInteractive: "Checking you're human: complete the check below.",
+  retryCheck: 'Try again',
 };
 
 export function pickStrings(language: string | undefined | null): Strings {

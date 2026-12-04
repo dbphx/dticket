@@ -13,6 +13,8 @@ export interface TurnstileOptions {
   language?: string;
   theme?: 'auto' | 'light' | 'dark';
   size?: 'normal' | 'flexible' | 'compact';
+  execution?: 'render' | 'execute';
+  'refresh-expired'?: 'auto' | 'manual' | 'never';
   callback?: (token: string) => void;
   'expired-callback'?: () => void;
   'error-callback'?: (code?: string) => boolean | void;
@@ -23,6 +25,8 @@ export interface TurnstileOptions {
 export interface TurnstileApi {
   render(el: HTMLElement, o: TurnstileOptions): string | undefined;
   reset(id?: string): void;
+  /** Runs the challenge of a widget rendered with execution: 'execute'. */
+  execute?(id?: string): void;
 }
 
 /** What the widget is doing, for a page that shows its state (the waiting page's verification step). */
@@ -34,6 +38,12 @@ export interface TurnstileConfig {
   appearance?: TurnstileOptions['appearance'];
   theme?: TurnstileOptions['theme'];
   size?: TurnstileOptions['size'];
+  /**
+   * 'execute' (the waiting page): the widget stays idle until an attempt asks for a token — no challenge runs
+   * in the background while the buyer waits, and an expired token is not refreshed by itself. Default: the
+   * widget solves on render and right after each token is used (the checkout).
+   */
+  execution?: 'render' | 'execute';
   onState?: (s: TurnstileState) => void;
 }
 
@@ -123,6 +133,10 @@ export class TurnstileWidget {
         },
         'before-interactive-callback': () => c.onState?.('interactive'),
       };
+      if (c.execution === 'execute') {
+        o.execution = 'execute';
+        o['refresh-expired'] = 'manual';
+      }
       if (c.appearance) o.appearance = c.appearance;
       if (c.theme) o.theme = c.theme;
       if (c.size) o.size = c.size;
@@ -148,6 +162,12 @@ export class TurnstileWidget {
       throw new Error(code);
     }
     if (!t) {
+      const run = this.config.execution === 'execute';
+      if (run) {
+        // idle until now: start a challenge for this attempt (reset first: the previous token was used)
+        this.api?.reset(this.id);
+        this.api?.execute?.(this.id);
+      }
       t = await new Promise<string>((resolve, reject) => {
         const w: Waiter = {
           resolve: (v) => { clearTimeout(timer); resolve(v); },
@@ -160,7 +180,8 @@ export class TurnstileWidget {
         this.waiters.push(w);
       });
     }
-    this.api?.reset(this.id); // single-use: the widget fetches the next one now
+    // single-use: the checkout's widget fetches the next one now; an 'execute' widget stays idle until asked
+    if (this.config.execution !== 'execute') this.api?.reset(this.id);
     return t;
   }
 

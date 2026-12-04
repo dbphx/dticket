@@ -11,6 +11,18 @@ export const MIN_RETRY_AFTER_MS = 250;
 export const BACKOFF_BASE_MS = 3_000;
 export const BACKOFF_CAP_MS = 15_000;
 const NOT_YET_COOLDOWN_MS = 3_000;
+/**
+ * A refused verification at redeem (BOT_CHECK_*, not a 5xx) waits this long before the next automatic try,
+ * doubling to BOT_CHECK_COOLDOWN_MAX_MS (GO-API-132 review I5): no token / siteverify call / script load every
+ * render. retryNow() (the page's "Thử lại") tries at once.
+ */
+export const BOT_CHECK_COOLDOWN_MS = 5_000;
+export const BOT_CHECK_COOLDOWN_MAX_MS = 30_000;
+
+/** A refusal of the verification itself (BOT_CHECK_FAILED / _UNAVAILABLE / _PENDING), not a 5xx. */
+export function isBotCheckRefusal(e: unknown): boolean {
+  return e instanceof WrApiError && e.status < 500 && e.code.startsWith('BOT_CHECK_');
+}
 
 /** Exponential back-off with ±20 % jitter: 3 s, 6 s, 12 s, then 15 s. */
 export function backoffMs(attempt: number, random: () => number = Math.random): number {
@@ -62,6 +74,8 @@ export class AdmissionCoordinator {
   private done = false;
   /** Stopped (pagehide, or the page moved to another queue): nothing more is redeemed or handed off. */
   private stopped = false;
+  /** Consecutive verification refusals (the cooldown doubles); 0 = not held. */
+  private botRefusals = 0;
   private readonly onMsg = (e: MessageEvent) => {
     if (!isAdmissionMsg(e.data) || this.done) return;
     this.other = { admission: e.data.admission, expiresAt: e.data.expiresAt ?? null };
@@ -84,6 +98,17 @@ export class AdmissionCoordinator {
     return this.other;
   }
 
+  /** A verification refusal holds the automatic retries (cooldown): the page offers "Thử lại". */
+  botCheckHeld(): boolean {
+    return this.botRefusals > 0 && !this.done;
+  }
+
+  /** "Thử lại": try the redeem now, whatever is left of the cooldown. */
+  retryNow(): void {
+    this.notBefore = 0;
+    this.want();
+  }
+
   /** Called on every render while the view is CALLED/ADMITTED. Redeems only as the leader. */
   want(): void {
     if (this.stopped || this.running || this.done || this.other || !this.d.isLeader() || Date.now() < this.notBefore) return;
@@ -97,6 +122,7 @@ export class AdmissionCoordinator {
       try {
         const r = await this.d.redeem();
         if (this.stopped) return; // an admission of the queue we left: not ours to use
+        this.botRefusals = 0;
         this.d.onFull?.(null);
         this.done = true;
         try {
@@ -118,6 +144,11 @@ export class AdmissionCoordinator {
         if (e instanceof WrApiError && (e.code === 'WR_NOT_YET' || e.code === 'WR_TICKET_INVALID')) {
           this.notBefore = Date.now() + NOT_YET_COOLDOWN_MS;
           return this.d.onNotYet();
+        }
+        if (isBotCheckRefusal(e)) {
+          this.notBefore = Date.now() + Math.min(BOT_CHECK_COOLDOWN_MAX_MS, BOT_CHECK_COOLDOWN_MS * 2 ** this.botRefusals);
+          this.botRefusals++;
+          return this.d.onError(e);
         }
         if (isTransient(e)) {
           // a 503 that names its wait (Retry-After: the brake, an overloaded backend) is not asked sooner

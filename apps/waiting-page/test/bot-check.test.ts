@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { BotCheck, MOCK_TURNSTILE_TOKEN, TOKEN_WAIT_MS, isBotCheckFailed, type BotCheckPhase, type TokenSource } from '../src/bot-check.js';
+import { BotCheck, MOCK_TURNSTILE_TOKEN, TOKEN_WAIT_MS, TURNSTILE_UNAVAILABLE_TOKEN, botCheckLine, isBotCheckFailed, type BotCheckPhase, type TokenSource } from '../src/bot-check.js';
 import { WrApiError } from '../src/queue-client.js';
 import { errorText } from '../src/errors.js';
 import { EN, VI } from '../src/i18n.js';
@@ -56,31 +56,48 @@ describe('BotCheck: a Turnstile token before the queue (GO-API-132)', () => {
     expect(isBotCheckFailed(new WrApiError(409, 'WR_OFF'))).toBe(false);
   });
 
-  it('script blocked / load failure: BOT_CHECK_UNAVAILABLE (not transient: shown, and the button retries)', async () => {
+  it('script blocked / load failure / widget error: the sentinel "unavailable" (the server decides: breaker)', async () => {
     const w = new FakeWidget();
-    w.fail = 'BOT_CHECK_UNAVAILABLE';
     const phases: BotCheckPhase[] = [];
     const b = new BotCheck(w, new FakeWidget(), (p) => phases.push(p));
-    const e = await b.joinToken().catch((x: unknown) => x);
-    expect(e).toBeInstanceOf(WrApiError);
-    expect(e).toMatchObject({ status: 0, code: 'BOT_CHECK_UNAVAILABLE' });
-    expect(errorText(VI, e)).toMatch(/trình chặn quảng cáo/);
-    expect(errorText(EN, e)).toMatch(/ad blocker/);
-    expect(phases).toEqual(['checking', 'failed']);
-    w.fail = null; // the retry works once the script loads
+    for (const fail of ['BOT_CHECK_UNAVAILABLE', 'something odd']) {
+      w.fail = fail;
+      expect(await b.joinToken()).toBe(TURNSTILE_UNAVAILABLE_TOKEN);
+    }
+    expect(phases).toEqual(['checking', 'idle', 'checking', 'idle']);
+    // refused while Cloudflare answers: 403 BOT_CHECK_UNAVAILABLE names the blocker; a 503 does not
+    expect(errorText(VI, new WrApiError(403, 'BOT_CHECK_UNAVAILABLE'))).toMatch(/trình chặn quảng cáo/);
+    expect(errorText(EN, new WrApiError(403, 'BOT_CHECK_UNAVAILABLE'))).toMatch(/ad blocker/);
+    expect(errorText(VI, new WrApiError(503, 'BOT_CHECK_UNAVAILABLE'))).toBe(VI.errors.BOT_CHECK_DOWN);
+    expect(errorText(EN, new WrApiError(503, 'BOT_CHECK_UNAVAILABLE'))).not.toMatch(/ad blocker/);
+    w.fail = null; // the next attempt loads the widget again
     expect(await b.joinToken()).toBe('tok-1');
-    expect(phases.at(-1)).toBe('idle');
   });
 
-  it('a widget error or an unsolved interactive check: a clear message, never a silent wait', async () => {
+  it('an interactive check not finished in time: BOT_CHECK_PENDING, shown, never a silent wait', async () => {
     const w = new FakeWidget();
     const b = new BotCheck(w, new FakeWidget());
     w.fail = 'BOT_CHECK_PENDING';
     const e = await b.joinToken().catch((x: unknown) => x);
-    expect(e).toMatchObject({ code: 'BOT_CHECK_PENDING' });
+    expect(e).toMatchObject({ status: 0, code: 'BOT_CHECK_PENDING' });
     expect(errorText(VI, e)).toBe(VI.errors.BOT_CHECK_PENDING);
-    w.fail = 'something odd';
-    expect(await b.joinToken().catch((x: unknown) => x)).toMatchObject({ code: 'BOT_CHECK_UNAVAILABLE' });
+  });
+
+  it('the verification line: visible whenever Cloudflare asks for an interactive check', () => {
+    expect(botCheckLine(VI, 'idle', false)).toBeNull();
+    expect(botCheckLine(VI, 'checking', false)).toBe(VI.botChecking);
+    expect(botCheckLine(VI, 'checking', true)).toBe(VI.botInteractive);
+    expect(botCheckLine(EN, 'idle', true)).toBe(EN.botInteractive);
+    expect(botCheckLine(VI, 'failed', false)).toBeNull();
+  });
+
+  it('redeem: the sentinel when the widget cannot run after a refusal', async () => {
+    const r = new FakeWidget(true, 'red');
+    r.fail = 'BOT_CHECK_UNAVAILABLE';
+    const b = new BotCheck(new FakeWidget(), r);
+    const call = vi.fn(async (t?: string) => { if (!t) throw refused('FLAGGED'); return ok; });
+    await b.redeemWith(call);
+    expect(call.mock.calls).toEqual([[undefined], [TURNSTILE_UNAVAILABLE_TOKEN]]);
   });
 
   it('redeem (managed session): no token; nothing is solved when the server does not ask', async () => {
@@ -137,10 +154,10 @@ describe('main.ts: only the token source changed (GO-API-132)', () => {
     expect(src).toMatch(/new AdmissionCoordinator\(/);
   });
 
-  it('the managed widget: actions wr-join / wr-redeem, interaction-only, auto theme, the page language', () => {
+  it('the managed widget: actions wr-join / wr-redeem, interaction-only, execute mode, auto theme, the page language', () => {
     expect(src).toMatch(/widget\('turnstile-join', 'wr-join'\)/);
     expect(src).toMatch(/widget\('turnstile-redeem', 'wr-redeem'\)/);
-    expect(src).toMatch(/appearance: 'interaction-only', theme: 'auto'/);
+    expect(src).toMatch(/appearance: 'interaction-only', execution: 'execute', theme: 'auto'/);
     expect(src).toMatch(/new TurnstileWidget\(TURNSTILE_SITE_KEY, el, undefined, lang,/);
     expect(src).toMatch(/import\.meta\.env\.VITE_TURNSTILE_SITE_KEY/);
   });
@@ -150,5 +167,13 @@ describe('main.ts: only the token source changed (GO-API-132)', () => {
       expect(s).not.toMatch(/TODO\(spec 06 §8\.1\)/);
       expect(s).not.toMatch(/MOCK_TURNSTILE_TOKEN|'pass'/);
     }
+  });
+});
+
+describe('main.ts: the verification retry (GO-API-132 review I5)', () => {
+  const src = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
+  it('"Thử lại" retries the redeem now; it shows while the coordinator holds a refused verification', () => {
+    expect(src).toMatch(/onRetryCheck: \(\) => \{\s*clearError\(\);\s*admission\?\.retryNow\(\);/);
+    expect(src).toMatch(/retryCheck: turn && \(admission\?\.botCheckHeld\(\) \?\? false\)/);
   });
 });

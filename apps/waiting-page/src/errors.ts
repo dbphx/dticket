@@ -37,6 +37,8 @@ export function errorText(t: Strings, e: unknown, left?: number): string {
   const wait = left ?? waitSeconds(e);
   if (code === 'RATE_LIMITED') return t.rateLimited(wait ?? 60);
   if (code === 'SERVICE_UNAVAILABLE') return t.overloaded(wait);
+  // a 503 BOT_CHECK_UNAVAILABLE is Cloudflare's side; the 403 / browser one is the buyer's blocker (GO-API-132)
+  if (code === 'BOT_CHECK_UNAVAILABLE' && e.status >= 500) return t.errors.BOT_CHECK_DOWN!;
   return t.errors[code] ?? (e.status >= 500 ? t.overloaded(null) : t.genericError);
 }
 

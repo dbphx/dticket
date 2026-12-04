@@ -206,3 +206,72 @@ describe('AdmissionCoordinator.stop (queue switch)', () => {
     expect(ra).toHaveBeenCalledOnce();
   });
 });
+
+// GO-API-132 review I5: a refused verification at redeem (BOT_CHECK_*) must not re-solve, re-ask siteverify or
+// re-inject the script on every render: a cooldown of 5 s doubling to 30 s; "Thử lại" (retryNow) tries at once.
+describe('AdmissionCoordinator: verification refusals cool down', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it('renders every second do not redeem again inside the cooldown; it grows 5 s → 10 s → … → 30 s', async () => {
+    const redeem = vi.fn(async (): Promise<RedeemResp> => { throw new WrApiError(403, 'BOT_CHECK_FAILED', { reason: 'FLAGGED' }); });
+    const a = tab(new Bus(), { v: true }, redeem);
+    const renders = async (ms: number) => {
+      for (let t = 0; t < ms; t += 1_000) {
+        a.c.want();
+        await vi.advanceTimersByTimeAsync(1_000);
+      }
+    };
+    a.c.want();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(redeem).toHaveBeenCalledTimes(1);
+    expect(a.onError).toHaveBeenCalledTimes(1);
+    expect(a.c.botCheckHeld()).toBe(true);
+    await renders(4_000);
+    expect(redeem).toHaveBeenCalledTimes(1); // 4 renders, no new attempt
+    await renders(2_000);
+    expect(redeem).toHaveBeenCalledTimes(2); // after 5 s
+    await renders(9_000);
+    expect(redeem).toHaveBeenCalledTimes(2); // now 10 s
+    await renders(2_000);
+    expect(redeem).toHaveBeenCalledTimes(3);
+    const at: number[] = [];
+    redeem.mockImplementation(async () => { at.push(Date.now()); throw new WrApiError(403, 'BOT_CHECK_FAILED'); });
+    await renders(200_000);
+    const gaps = at.slice(1).map((t, i) => t - at[i]!);
+    expect(gaps.slice(-3).every((g) => g >= 30_000 && g <= 31_000)).toBe(true); // capped at 30 s, never shorter
+  });
+
+  it('"Thử lại" tries at once; success clears the hold', async () => {
+    let fail = true;
+    const redeem = vi.fn(async (): Promise<RedeemResp> => {
+      if (fail) throw new WrApiError(0, 'BOT_CHECK_PENDING');
+      return OK;
+    });
+    const a = tab(new Bus(), { v: true }, redeem);
+    a.c.want();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(a.c.botCheckHeld()).toBe(true);
+    fail = false;
+    a.c.retryNow();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(redeem).toHaveBeenCalledTimes(2);
+    expect(a.onAdmitted).toHaveBeenCalledWith(OK);
+    expect(a.c.botCheckHeld()).toBe(false);
+  });
+
+  it('a 503 BOT_CHECK_UNAVAILABLE is not a refusal: retried with back-off (Retry-After), not held', async () => {
+    let n = 0;
+    const redeem = vi.fn(async (): Promise<RedeemResp> => {
+      if (n++ === 0) throw new WrApiError(503, 'BOT_CHECK_UNAVAILABLE', {}, 2);
+      return OK;
+    });
+    const a = tab(new Bus(), { v: true }, redeem);
+    a.c.want();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(a.c.botCheckHeld()).toBe(false);
+    expect(a.onError).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(a.onAdmitted).toHaveBeenCalledWith(OK);
+  });
+});

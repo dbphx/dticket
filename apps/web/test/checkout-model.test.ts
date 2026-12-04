@@ -40,6 +40,13 @@ describe('checkout codes', () => {
       expect(checkoutMessage(EN, new ApiError(409, c, {})), c).not.toMatch(/Reference:/);
     }
   });
+  it('a server-side 503 BOT_CHECK_UNAVAILABLE does not blame the ad-blocker; the browser-side one does (GO-API-132)', () => {
+    const down = checkoutMessage(VI, new ApiError(503, 'BOT_CHECK_UNAVAILABLE', {}));
+    expect(down).toBe(CHECKOUT_VI.BOT_CHECK_DOWN!({}, null));
+    expect(down).not.toMatch(/quảng cáo/);
+    expect(checkoutMessage(EN, new ApiError(503, 'BOT_CHECK_UNAVAILABLE', {}))).not.toMatch(/ad blocker/);
+    expect(checkoutMessage(VI, new Error('BOT_CHECK_UNAVAILABLE'))).toMatch(/quảng cáo/);
+  });
   it('details make the message precise', () => {
     expect(checkoutMessage(VI, new ApiError(422, 'QUANTITY_LIMIT_EXCEEDED', { scope: 'ORDER_MAX', limit: 4 }))).toBe('Mỗi đơn tối đa 4 vé.');
     // 01 §5.4: details.remaining (only when ≤ max_per_order)
