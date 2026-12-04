@@ -615,8 +615,14 @@ func refused(r *Row, code, text string) *Rejected {
 	if len(payload) > maxRefusedPayload {
 		payload = strings.ToValidUTF8(payload[:maxRefusedPayload], "")
 	}
-	return &Rejected{TS: ts, Topic: r.Topic, Partition: r.Partition, Offset: r.Offset, Key: r.Key, Type: r.Type,
-		Reason: "store refused the row (" + code + "): " + text, Payload: payload, Class: "store_refused"}
+	typ, reason := r.Type, "store refused the row ("+code+"): "+text
+	if r.Topic == kafkax.AuditTopic {
+		// as a record rejected at decoding: audit.<kind>, which the TTL of rejected is keyed on (a refused
+		// gateway row is kept the long time, not the short one); the row's own type goes into the reason
+		typ, reason = "audit."+r.Source, reason+" [type "+r.Type+"]"
+	}
+	return &Rejected{TS: ts, Topic: r.Topic, Partition: r.Partition, Offset: r.Offset, Key: r.Key, Type: typ,
+		Reason: reason, Payload: payload, Class: "store_refused"}
 }
 
 // minimalRejected runs when the store refused a row of the rejected insert itself: every rejected record of

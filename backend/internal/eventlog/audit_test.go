@@ -133,6 +133,20 @@ func TestDecodeRejectsWhatIsNotAnAuditRecordOfAKnownKind(t *testing.T) {
 	require.Equal(t, "", row.IP)
 }
 
+// A row of the audit topic that the store refuses is rejected with the type a decoding rejection has
+// (audit.<kind>): the TTL of rejected keeps gateway records the long time by that type.
+func TestRefusedAuditRowKeepsItsKindAsType(t *testing.T) {
+	gw := refused(&Row{TS: time.Now().UTC(), Source: SourceGateway, Type: "vnpay.ipn", Topic: kafkax.AuditTopic, Partition: 1, Offset: 5, Payload: "{}"}, "ch-53", "Type mismatch")
+	require.Equal(t, "audit.gateway", gw.Type)
+	require.Contains(t, gw.Reason, "store refused the row (ch-53): Type mismatch")
+	require.Contains(t, gw.Reason, "[type vnpay.ipn]")
+	h := refused(&Row{TS: time.Now().UTC(), Source: SourceHTTP, Type: "POST /v1/me/orders", Topic: kafkax.AuditTopic, Payload: "{}"}, "ch-53", "x")
+	require.Equal(t, "audit.http", h.Type)
+	d := refused(&Row{TS: time.Now().UTC(), Source: SourceDomain, Type: "order.paid", Topic: "dticket.commerce.order.v1", Payload: "{}"}, "ch-53", "x")
+	require.Equal(t, "order.paid", d.Type, "a domain row keeps its event type")
+	require.NotContains(t, d.Reason, "[type")
+}
+
 func TestParseQueryRequestID(t *testing.T) {
 	now := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
 	for _, ok := range []string{"dMac.local/jE3l68cRbL-000001", "commerce-7d9f/AbC-000123", "req_1:2.3"} {
