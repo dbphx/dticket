@@ -54,7 +54,15 @@ export interface SalesSummary {
 /** The page's filter, as it is in the hash: `from` / `to` are days (YYYY-MM-DD, Vietnam time, both included). */
 export interface SalesFilter {
   eventId: string; showId: string; provider: string; status: string; from: string; to: string; q: string;
+  /**
+   * `from` is the default period (the hash named no dates and the user chose none): shown in the form, but a
+   * search (`q`) is then sent without dates, so an old order code is found.
+   */
+  defaultRange?: boolean;
 }
+
+/** A search over all time: `q` with only the default period. */
+export const searchesAllTime = (f: Partial<SalesFilter>): boolean => !!f.defaultRange && !!f.q?.trim();
 
 export const EMPTY_SALES_FILTER: SalesFilter = { eventId: '', showId: '', provider: '', status: '', from: '', to: '', q: '' };
 
@@ -103,24 +111,30 @@ export function salesFilterFromParams(p: URLSearchParams, now: Date = new Date()
   const day = (k: string) => (vnDayStart(get(k)) ? get(k) : '');
   const oneOf = (k: string, list: [string, string][]) => (list.some(([v]) => v === get(k)) ? get(k) : '');
   const dated = p.has('from') || p.has('to') || get('range') === 'all';
-  return { eventId: id('eventId'), showId: id('showId'), provider: oneOf('provider', SALES_PROVIDERS), status: oneOf('status', SALES_STATUSES),
-    from: dated ? day('from') : vnDaysAgo(now, SALES_DEFAULT_DAYS), to: day('to'), q: get('q').slice(0, 100) };
+  const f: SalesFilter = { eventId: id('eventId'), showId: id('showId'), provider: oneOf('provider', SALES_PROVIDERS),
+    status: oneOf('status', SALES_STATUSES), from: dated ? day('from') : vnDaysAgo(now, SALES_DEFAULT_DAYS), to: day('to'), q: get('q').slice(0, 100) };
+  if (!dated) f.defaultRange = true;
+  return f;
 }
 
 /** `#/sales?…` for a filter (empty fields left out); no dates at all is `range=all` (a bare #/sales is the default period). */
 export function salesHash(f: Partial<SalesFilter>): string {
   const q = new URLSearchParams();
-  for (const k of ['eventId', 'showId', 'provider', 'status', 'from', 'to', 'q'] as const) if (f[k]) q.set(k, f[k]!);
-  if (!f.from && !f.to) q.set('range', 'all');
-  return `#/sales?${q.toString()}`;
+  // the default period is not written: the hash stays without dates, so it is still the default when read back
+  const keys = f.defaultRange ? ['eventId', 'showId', 'provider', 'status', 'q'] as const : ['eventId', 'showId', 'provider', 'status', 'from', 'to', 'q'] as const;
+  for (const k of keys) if (f[k]) q.set(k, f[k]!);
+  if (!f.defaultRange && !f.from && !f.to) q.set('range', 'all');
+  const qs = q.toString();
+  return qs ? `#/sales?${qs}` : '#/sales';
 }
 
 /** The api's query string of a filter: the days become instants (`to` is the end of that day, excluded). */
 export function salesQuery(f: Partial<SalesFilter>, extra: Record<string, string> = {}): string {
   const q = new URLSearchParams();
   for (const k of ['eventId', 'showId', 'provider', 'status'] as const) if (f[k]) q.set(k, f[k]!);
-  const from = f.from ? vnDayStart(f.from) : null;
-  const to = f.to ? vnDayStart(f.to, 1) : null;
+  const allTime = searchesAllTime(f); // a search with only the default period looks at every date
+  const from = f.from && !allTime ? vnDayStart(f.from) : null;
+  const to = f.to && !allTime ? vnDayStart(f.to, 1) : null;
   if (from) q.set('from', from);
   if (to) q.set('to', to);
   if (f.q?.trim()) q.set('q', f.q.trim());
@@ -199,10 +213,12 @@ export function summaryView(s: SalesSummary): HTMLElement {
   const rp = s.refundsInPeriod;
   const op = s.otherPayments;
   const hasOther = op.totals.attempts > 0 || op.totals.mismatchAttempts > 0;
+  // a group without a paid order (a never-paid order found by q) has no sale to show: its money is in "Giao dịch ngoài đơn"
+  const byPayment = s.byPayment.filter((g) => g.paidOrders > 0);
   return h('div', { 'data-sales-summary': true },
     h('section', { class: 'card', 'aria-label': 'Tổng hợp' },
       h('div', { class: 'tiles' },
-        tile('paidOrders', 'Đơn đã thanh toán', String(t.paidOrders), t.orders !== t.paidOrders ? `Trong ${t.orders} đơn khớp bộ lọc.` : 'Tính theo đơn, không theo vé.'),
+        tile('paidOrders', 'Đơn đã thanh toán', String(t.paidOrders), !t.paidOrders && t.orders ? `${t.orders} đơn khớp bộ lọc, chưa đơn nào thanh toán.` : 'Tính theo đơn, không theo vé.'),
         tile('ticketsSold', 'Vé đã bán', String(t.ticketsSold), t.ticketsRefunded ? `Trong đó ${t.ticketsRefunded} vé đã hoàn.` : 'Vé của các đơn đã thanh toán.'),
         tile('grossAmount', 'Tổng thu', formatVnd(t.grossAmount), 'Tổng tiền khách đã trả (gồm cả phí).'),
         tile('paymentFeeAmount', 'Phí thanh toán (khách trả)', formatVnd(t.paymentFeeAmount), 'Đã nằm trong tổng thu.'),
@@ -210,16 +226,16 @@ export function summaryView(s: SalesSummary): HTMLElement {
           'Ước tính phí cổng thu của ban tổ chức, theo cấu hình phương thức; số thật xem sao kê.') : null,
         tile('refundedAmount', 'Đã hoàn (của các đơn thanh toán trong kỳ)', formatVnd(t.refundedAmount), 'Tính theo đơn, dù hoàn vào ngày nào.'),
         tile('refundsInPeriod', 'Hoàn tiền trong kỳ (theo ngày hoàn)', formatVnd(rp.completed.amount),
-          `${rp.completed.count} lần hoàn xong trong kỳ, của đơn thanh toán bất kỳ lúc nào.`
+          `${rp.completed.count} lần hoàn xong trong kỳ, của đơn thanh toán bất kỳ lúc nào, gồm cả hoàn tiền của giao dịch ngoài đơn.`
           + (rp.open.count ? ` Còn ${rp.open.count} lần chưa xong (${formatVnd(rp.open.amount)}).` : '')),
         tile('netAmount', 'Doanh thu sau hoàn', formatVnd(t.netAmount), 'Tổng thu trừ "Đã hoàn" của các đơn này.')),
       mismatch ? h('p', { class: 'flash flash-warn', 'data-fact': 'gateway-mismatch' },
         `Tổng số tiền của các giao dịch thanh toán được ghi nhận cho đơn (${formatVnd(t.gatewayAmount)}) khác tổng tiền các đơn (${formatVnd(t.grossAmount)}): cần kiểm tra.`) : null),
     h('section', { class: 'card', 'aria-label': 'Theo cổng thanh toán' },
       h('h3', {}, 'Theo cổng thanh toán'),
-      s.byPayment.length ? h('table', { class: 'grid', 'data-by': 'payment' },
+      byPayment.length ? h('table', { class: 'grid', 'data-by': 'payment' },
         h('thead', {}, h('tr', {}, ...['Cổng · phương thức', 'Đơn', 'Vé', 'Tổng thu', 'Giao dịch ghi nhận cho đơn', 'Phí thanh toán (khách trả)', 'Đã hoàn', 'Doanh thu sau hoàn'].map((x) => h('th', {}, x)))),
-        h('tbody', {}, ...s.byPayment.map((g) => h('tr', { 'data-provider': g.provider ?? '' },
+        h('tbody', {}, ...byPayment.map((g) => h('tr', { 'data-provider': g.provider ?? '' },
           h('td', {}, providerLabel(g.provider, g.method)),
           h('td', { class: 'num' }, g.paidOrders),
           h('td', { class: 'num' }, g.ticketsSold),
@@ -342,7 +358,9 @@ export function salesView(api: AdminApi, filter: SalesFilter, hooks: SalesViewHo
         tbody.replaceChildren();
         shown = 0;
         listBox.replaceChildren(page.items.length ? table
-          : h('p', { class: 'empty', 'data-state': 'empty' }, 'Không có vé nào khớp bộ lọc.'));
+          : h('p', { class: 'empty', 'data-state': 'empty' }, 'Không có vé nào khớp bộ lọc.',
+            // a search inside dates the user chose: the order may be outside them
+            filter.q && !filter.defaultRange && (filter.from || filter.to) ? h('span', { 'data-fact': 'try-without-dates' }, ' Không thấy? Thử bỏ khoảng ngày.') : null));
       }
       tbody.append(...page.items.map(saleRow));
       shown += page.items.length;
@@ -357,6 +375,8 @@ export function salesView(api: AdminApi, filter: SalesFilter, hooks: SalesViewHo
 
   const el = h('div', { class: 'sales' },
     summaryBox,
+    searchesAllTime(filter) ? h('p', { class: 'muted small', role: 'status', 'data-fact': 'all-time-search' },
+      `Đang tìm trong mọi thời gian (ô tìm không bị giới hạn bởi ${SALES_DEFAULT_DAYS} ngày mặc định; chọn ngày nếu muốn giới hạn).`) : null,
     h('div', { class: 'show-head' }, h('h3', {}, 'Danh sách vé'), h('div', { class: 'row' }, csvNote, csvBtn)),
     h('p', { class: 'muted small' }, 'Mỗi dòng là một vé. Tiền của đơn (tổng thu, phí thanh toán) xem ở bảng tổng hợp phía trên.'),
     listBox, moreBox);
@@ -403,7 +423,10 @@ export function salesFilterForm(filter: SalesFilter, o: SalesFormOptions): HTMLF
     h('div', { class: 'row' }, h('button', { type: 'submit' }, 'Lọc'), h('a', { href: '#/sales', class: 'button secondary' }, 'Đặt lại')));
   const read = (): SalesFilter => {
     const v = (name: string) => (form.elements.namedItem(name) as HTMLInputElement | HTMLSelectElement).value.trim();
-    return { eventId: v('eventId'), showId: v('showId'), provider: v('provider'), status: v('status'), from: v('from'), to: v('to'), q: v('q') };
+    const f: SalesFilter = { eventId: v('eventId'), showId: v('showId'), provider: v('provider'), status: v('status'), from: v('from'), to: v('to'), q: v('q') };
+    // the default period left as it was is still the default (not a choice of dates)
+    if (filter.defaultRange && f.from === filter.from && f.to === filter.to) f.defaultRange = true;
+    return f;
   };
   form.addEventListener('submit', (ev) => { ev.preventDefault(); o.onSubmit(read()); });
   form.querySelector('[name="eventId"]')!.addEventListener('change', () => o.onSubmit({ ...read(), showId: '' }));

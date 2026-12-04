@@ -97,14 +97,33 @@ describe('sales: filter', () => {
     const now = new Date('2026-12-04T18:30:00Z'); // 01:30 on 5 December in Vietnam
     expect(vnDaysAgo(now, 30)).toBe('2026-11-06');
     expect(vnDaysAgo(now, 1)).toBe('2026-12-05');
-    expect(salesFilterFromParams(new URLSearchParams(''), now)).toEqual(filter({ from: '2026-11-06' }));
-    expect(salesFilterFromParams(new URLSearchParams(`eventId=${EVENT}`), now)).toEqual(filter({ eventId: EVENT, from: '2026-11-06' }));
+    expect(salesFilterFromParams(new URLSearchParams(''), now)).toEqual(filter({ from: '2026-11-06', defaultRange: true }));
+    expect(salesFilterFromParams(new URLSearchParams(`eventId=${EVENT}`), now)).toEqual(filter({ eventId: EVENT, from: '2026-11-06', defaultRange: true }));
+    // the default is not written to the hash, so it is still the default when read back
+    expect(salesHash(filter({ from: '2026-11-06', defaultRange: true }))).toBe('#/sales');
+    expect(salesHash(filter({ from: '2026-11-06', defaultRange: true, q: 'DT1' }))).toBe('#/sales?q=DT1');
     // dates in the hash are kept as they are; clearing both in the form writes range=all, which stays unbounded
     expect(salesFilterFromParams(new URLSearchParams('to=2026-12-01'), now)).toEqual(filter({ to: '2026-12-01' }));
     expect(salesHash(filter())).toBe('#/sales?range=all');
     expect(salesHash(filter({ eventId: EVENT }))).toBe(`#/sales?eventId=${EVENT}&range=all`);
     expect(salesFilterFromParams(new URLSearchParams('range=all'), now)).toEqual(filter());
     expect(salesFilterFromParams(new URLSearchParams(salesHash(filter({ from: '2026-11-06' })).split('?')[1]), now)).toEqual(filter({ from: '2026-11-06' }));
+  });
+
+  it('N3: a search with only the default period is sent without dates; chosen dates are sent', () => {
+    const now = new Date('2026-12-04T05:00:00Z');
+    const dflt = salesFilterFromParams(new URLSearchParams('q=DT261001OLDCODE'), now);
+    expect(dflt.defaultRange).toBe(true);
+    expect(dflt.from).toBe('2026-11-05'); // still shown in the form
+    expect(salesPath(dflt)).toBe('/v1/admin/sales?q=DT261001OLDCODE');
+    expect(salesSummaryPath(dflt)).toBe('/v1/admin/sales/summary?q=DT261001OLDCODE');
+    expect(salesCsvPath(dflt)).toBe('/v1/admin/sales/export.csv?q=DT261001OLDCODE');
+    // no search: the default period limits the report
+    expect(salesPath(salesFilterFromParams(new URLSearchParams(''), now))).toBe('/v1/admin/sales?from=2026-11-05T00%3A00%3A00%2B07%3A00');
+    // dates in the URL are the user's: respected with q
+    const chosen = salesFilterFromParams(new URLSearchParams('q=DT261001OLDCODE&from=2026-11-05'), now);
+    expect(chosen.defaultRange).toBeUndefined();
+    expect(salesPath(chosen)).toBe('/v1/admin/sales?from=2026-11-05T00%3A00%3A00%2B07%3A00&q=DT261001OLDCODE');
   });
 
   it('says what the dates filter: payment time, or creation time for an unpaid status', () => {
@@ -162,6 +181,25 @@ describe('sales: filter form', () => {
     set(form, 'eventId', '');
     form.querySelector('[name="eventId"]')!.dispatchEvent(new Event('change'));
     expect(onSubmit).toHaveBeenCalledWith(filter());
+  });
+
+  it('N3: the default period left alone stays the default on submit; a changed date is a choice', () => {
+    const onSubmit = vi.fn();
+    const dflt = filter({ from: '2026-11-05', defaultRange: true });
+    const form = salesFilterForm(dflt, { events, shows: [], onSubmit });
+    expect((form.elements.namedItem('from') as HTMLInputElement).value).toBe('2026-11-05');
+    set(form, 'q', 'DT261001OLDCODE');
+    form.dispatchEvent(new Event('submit', { cancelable: true }));
+    const sent = onSubmit.mock.calls[0]![0];
+    expect(sent).toEqual(filter({ from: '2026-11-05', q: 'DT261001OLDCODE', defaultRange: true }));
+    expect(salesHash(sent)).toBe('#/sales?q=DT261001OLDCODE');
+    set(form, 'from', '2026-10-01');
+    form.dispatchEvent(new Event('submit', { cancelable: true }));
+    expect(onSubmit.mock.calls[1]![0]).toEqual(filter({ from: '2026-10-01', q: 'DT261001OLDCODE' }));
+    expect(salesHash(onSubmit.mock.calls[1]![0])).toBe('#/sales?from=2026-10-01&q=DT261001OLDCODE');
+    set(form, 'from', '');
+    form.dispatchEvent(new Event('submit', { cancelable: true }));
+    expect(salesHash(onSubmit.mock.calls[2]![0])).toBe('#/sales?q=DT261001OLDCODE&range=all');
   });
 
   it('the date hint follows the chosen status', () => {
@@ -236,6 +274,29 @@ describe('sales: summary', () => {
     expect(vnd(rows[1]!)).toContain('190.000 ₫ (2)');
     expect(vnd(sec.querySelector('[data-fact="gateway-collected"]'))).toBe(
       'Tổng cổng đã thu = thu theo đơn + giao dịch ngoài đơn: 3.100.000 ₫ = 2.810.000 ₫ + 290.000 ₫');
+  });
+
+  it('N4: a group without a paid order is not a payment row, and the tile counts paid orders', () => {
+    // q found one paid order and one never-paid order (a late payment): the api groups the second under no gateway
+    const none = { provider: null, method: null, orders: 1, paidOrders: 0, ticketsSold: 0, ticketsRefunded: 0, grossAmount: 0, gatewayAmount: 0,
+      paymentFeeAmount: 0, providerFeeEstimateAmount: 0, refundedAmount: 0, netAmount: 0 };
+    const v = summaryView({ ...summary, totals: { ...summary.totals, orders: 4 }, byPayment: [...summary.byPayment, none] });
+    expect(v.querySelectorAll('[data-by="payment"] tbody tr')).toHaveLength(2);
+    expect(v.querySelector('[data-by="payment"]')!.textContent).not.toContain('Không qua cổng');
+    const tileText = v.querySelector('[data-total="paidOrders"]')!.textContent!;
+    expect(tileText).toContain('3');
+    expect(tileText).not.toContain('đơn khớp bộ lọc');
+    // a paid order without a gateway attempt is still a row
+    const offline = summaryView({ ...summary, byPayment: [{ ...none, paidOrders: 1, grossAmount: 100000, netAmount: 100000 }] });
+    expect(offline.querySelector('[data-by="payment"] tbody tr')!.textContent).toContain('Không qua cổng');
+    // only never-paid orders: no payment table, and the tile says so
+    const unpaid = summaryView({ ...summary, totals: { ...summary.totals, orders: 2, paidOrders: 0 }, byPayment: [{ ...none, orders: 2 }] });
+    expect(unpaid.querySelector('[data-by="payment"]')).toBeNull();
+    expect(unpaid.querySelector('[data-total="paidOrders"]')!.textContent).toContain('2 đơn khớp bộ lọc, chưa đơn nào thanh toán.');
+  });
+
+  it('N6: the refunds of the period say they include the payments outside the orders', () => {
+    expect(summaryView(summary).querySelector('[data-total="refundsInPeriod"]')!.textContent).toContain('gồm cả hoàn tiền của giao dịch ngoài đơn');
   });
 
   it('warns when the gateway amount differs from the orders total', () => {
@@ -315,6 +376,32 @@ describe('sales: view', () => {
     await v.ready;
     expect(v.el.querySelector('[data-state="empty"]')!.textContent).toBe('Không có vé nào khớp bộ lọc.');
     expect(v.el.querySelector('[data-sales]')).toBeNull();
+  });
+
+  it('N3: a search with the default period says it looks at all time, and asks the api without dates', async () => {
+    const { api, calls } = fakeApi(answers(() => ({ items: [row()], nextCursor: null })));
+    const v = salesView(api, filter({ q: 'DT261001OLDCODE', from: '2026-11-05', defaultRange: true }));
+    await v.ready;
+    expect(calls.map((c) => c.path).sort()).toEqual(['/v1/admin/sales/summary?q=DT261001OLDCODE', '/v1/admin/sales?q=DT261001OLDCODE']);
+    expect(v.el.querySelector('[data-fact="all-time-search"]')!.textContent).toContain('Đang tìm trong mọi thời gian');
+    // without a search the default period applies and nothing is said
+    const plain = salesView(fakeApi(answers(() => ({ items: [], nextCursor: null }))).api, filter({ from: '2026-11-05', defaultRange: true }));
+    await plain.ready;
+    expect(plain.el.querySelector('[data-fact="all-time-search"]')).toBeNull();
+    expect(plain.el.querySelector('[data-fact="try-without-dates"]')).toBeNull();
+  });
+
+  it('N3: an empty search inside chosen dates suggests dropping them', async () => {
+    const { api, calls } = fakeApi(answers(() => ({ items: [], nextCursor: null })));
+    const v = salesView(api, filter({ q: 'DT261001OLDCODE', from: '2026-11-05' }));
+    await v.ready;
+    expect(calls.some((c) => c.path === '/v1/admin/sales?from=2026-11-05T00%3A00%3A00%2B07%3A00&q=DT261001OLDCODE')).toBe(true);
+    expect(v.el.querySelector('[data-state="empty"]')!.textContent).toBe('Không có vé nào khớp bộ lọc. Không thấy? Thử bỏ khoảng ngày.');
+    expect(v.el.querySelector('[data-fact="all-time-search"]')).toBeNull();
+    // an empty all-time search has no dates to drop
+    const all = salesView(fakeApi(answers(() => ({ items: [], nextCursor: null }))).api, filter({ q: 'DT261001OLDCODE', from: '2026-11-05', defaultRange: true }));
+    await all.ready;
+    expect(all.el.querySelector('[data-state="empty"]')!.textContent).toBe('Không có vé nào khớp bộ lọc.');
   });
 
   it('shows the error with "Thử lại", which loads again', async () => {
