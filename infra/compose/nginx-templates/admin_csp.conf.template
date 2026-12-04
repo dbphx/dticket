@@ -1,0 +1,3 @@
+# Backoffice CSP. ADMIN_MEDIA_ORIGIN: the public origin the cover thumbnails are served from when it is not
+# http://localhost:8090 (dev through a tunnel: the MEDIA_PUBLIC_BASE_URL of .env; default: the dev CDN again).
+add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: http://localhost:8090 ${ADMIN_MEDIA_ORIGIN}; connect-src 'self' http://localhost:9000; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'" always;

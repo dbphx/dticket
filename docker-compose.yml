@@ -510,6 +510,7 @@ services:
       - "127.0.0.1:4020:4020" # the api facade: /dev/* + the :80 and :8081 API tables, for the e2e helpers, tools and k6
     environment:
       # GO-API-124 F6: the buyer edge's per-IP limits of /wr/v1/join and /wr/v1/redeem (load tests from one IP raise them)
+      ADMIN_MEDIA_ORIGIN: ${MEDIA_PUBLIC_BASE_URL:-http://localhost:8090} # backoffice CSP img-src follows the media origin (tunnel)
       WR_EDGE_JOIN_RATE: ${WR_EDGE_JOIN_RATE:-5r/s}
       WR_EDGE_JOIN_BURST: ${WR_EDGE_JOIN_BURST:-20}
       WR_EDGE_REDEEM_RATE: ${WR_EDGE_REDEEM_RATE:-10r/s}

@@ -35,6 +35,8 @@ ENV NGINX_ENVSUBST_OUTPUT_DIR=/etc/nginx/wr
 RUN mkdir -p /etc/nginx/wr
 # per device (IP + X-Device-Hash) and per IP (a cap for ~1 000 buyers behind one carrier NAT IP); see
 # infra/compose/nginx-templates/wr_limit_zones.conf.template
+# backoffice CSP img-src: the media origin when it is not the dev CDN (nginx-templates/admin_csp.conf.template)
+ENV ADMIN_MEDIA_ORIGIN=http://localhost:8090
 ENV WR_EDGE_JOIN_RATE=5r/s
 ENV WR_EDGE_JOIN_BURST=20
 ENV WR_EDGE_JOIN_IP_RATE=50r/s
