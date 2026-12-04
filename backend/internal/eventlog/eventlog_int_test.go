@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -184,6 +185,75 @@ func TestEventlogIntegration(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, got, 1)
 		require.Equal(t, rows[7], got[0])
+	})
+
+	t.Run("a row the real store refuses is isolated, the rest is stored", func(t *testing.T) {
+		s := intStore(t, ch, "ev_refuse", 90, 400)
+		_, err := s.Migrate(ctx)
+		require.NoError(t, err)
+		at := time.Date(2026, 12, 4, 3, 0, 0, 0, time.UTC)
+		// A value the Go client can send and this schema refuses does not exist (every column takes any string /
+		// integer; an out-of-range time is not an error for the client: Decode rejects it before). The test
+		// table gets a CHECK constraint so that the real server refuses one row with a real row-level error.
+		require.NoError(t, s.conn.Exec(ctx, "ALTER TABLE ev_refuse.events ADD CONSTRAINT no_poison CHECK order_id != 'o-2-777'"))
+		good := Row{TS: at, Source: SourceDomain, Topic: "t", Type: "order.created", Payload: "{}"}
+		bad := good
+		bad.Offset, bad.OrderID = 1, "o-2-777"
+		err = s.Insert(ctx, []Row{good, bad}, nil)
+		require.Error(t, err)
+		table, code, row := rowLevel(err)
+		t.Logf("the store's error for a refused row: %v (table %s, code %s, row-level %v)", err, table, code, row)
+		require.True(t, row)
+		require.Equal(t, "events", table)
+		require.Equal(t, "ch-469", code)
+		require.EqualValues(t, 0, count(t, s, "SELECT count() FROM ev_refuse.events"), "the refused insert stored nothing")
+
+		// a member whose sink is the real store: 20 000 records, one of them refused
+		commits := map[int32]int64{}
+		var commitCalls int
+		cfg := ConsumerConfig{Sink: s, Log: slog.New(slog.NewTextHandler(testWriter{t}, &slog.HandlerOptions{Level: slog.LevelError})),
+			Backoff: []time.Duration{10 * time.Millisecond}, IsolateAfter: 2}
+		cfg.defaults()
+		registerMetrics()
+		m := newMember(&cfg, cfg.Log, func(_ context.Context, last []*kgo.Record) error {
+			commitCalls++
+			for _, r := range last {
+				commits[r.Partition] = r.Offset + 1
+			}
+			return nil
+		})
+		for p := int32(0); p < 4; p++ {
+			m.assign([]topicPartition{{outboxrelay.TopicOrder, p}})
+			var recs []*kgo.Record
+			for o := 0; o < 5000; o++ {
+				r := kMsg(t, outboxrelay.TopicOrder, fmt.Sprintf("key-%d-%d", p, o), "order.created", at.Add(time.Duration(o)*time.Millisecond),
+					&eventsv1.OrderCreated{OrderId: fmt.Sprintf("o-%d-%d", p, o), CustomerId: "c", Channel: strings.Repeat("x", 30)})
+				r.Partition, r.Offset = p, int64(o)
+				if p == 2 && o == 777 {
+					r.Value = []byte(`{"orderId":"o-2-777","buyerEmail":"an@example.com","channel":"` + strings.Repeat("y", 8000) + `"}`)
+				}
+				recs = append(recs, r)
+			}
+			m.add(topicPartition{outboxrelay.TopicOrder, p}, recs, 5000)
+		}
+		fctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		defer cancel()
+		require.True(t, m.flush(fctx))
+		require.Equal(t, map[int32]int64{0: 5000, 1: 5000, 2: 5000, 3: 5000}, commits)
+		require.Equal(t, 1, commitCalls, "committed once, after everything was stored")
+		require.EqualValues(t, 19999, count(t, s, "SELECT count() FROM ev_refuse.events FINAL WHERE order_id LIKE 'o-%'"))
+		require.EqualValues(t, 0, count(t, s, "SELECT count() FROM ev_refuse.events WHERE order_id = 'o-2-777'"))
+		var key, reason, payload string
+		var part int32
+		var off int64
+		require.EqualValues(t, 1, count(t, s, "SELECT count() FROM ev_refuse.rejected FINAL"))
+		require.NoError(t, s.conn.QueryRow(ctx, "SELECT key, reason, payload, `partition`, `offset` FROM ev_refuse.rejected FINAL").Scan(&key, &reason, &payload, &part, &off))
+		require.Equal(t, "key-2-777", key)
+		require.EqualValues(t, 2, part)
+		require.EqualValues(t, 777, off)
+		require.Contains(t, reason, "store refused the row ("+code+")")
+		require.Greater(t, len(payload), 8000, "the whole payload, to replay by hand")
+		require.Contains(t, payload, "a***@example.com")
 	})
 
 	t.Run("kafka to clickhouse to the trace api, a bad record, clickhouse down and back", func(t *testing.T) {

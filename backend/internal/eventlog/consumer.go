@@ -20,12 +20,6 @@ type Sink interface {
 	Insert(ctx context.Context, rows []Row, rejected []Rejected) error
 }
 
-// pinger is the optional health probe of a Sink: with it, a batch that keeps failing while the store answers
-// is searched for the rows the store refuses (member.isolate).
-type pinger interface {
-	Ping(ctx context.Context) error
-}
-
 // ConsumerConfig configures NewConsumer.
 type ConsumerConfig struct {
 	Brokers  []string
@@ -50,9 +44,13 @@ type ConsumerConfig struct {
 	// revoked or of a shutdown (0 = 5 s).
 	InsertTimeout time.Duration
 	FinalTimeout  time.Duration
-	// IsolateAfter: after this many failed tries in a row, when the sink answers a ping, the batch is split to
-	// find the rows the store refuses; they go to rejected (0 = 3).
-	IsolateAfter int
+	// IsolateAfter: after this many tries in a row that failed with a row-level error (rowerr.go: the store
+	// refused the content of a row), the batch is searched for the refused rows (member.isolate) (0 = 3).
+	// IsolateBudget bounds the time of one search (0 = 2 min).
+	IsolateAfter  int
+	IsolateBudget time.Duration
+	// StuckAfter: a member that could not store its batch for this long says so at ERROR, once a minute (0 = 60 s).
+	StuckAfter time.Duration
 }
 
 // DefaultBackoff are the waits after a failed insert.
@@ -85,6 +83,12 @@ func (c *ConsumerConfig) defaults() {
 	}
 	if c.IsolateAfter <= 0 {
 		c.IsolateAfter = 3
+	}
+	if c.IsolateBudget <= 0 {
+		c.IsolateBudget = 2 * time.Minute
+	}
+	if c.StuckAfter <= 0 {
+		c.StuckAfter = time.Minute
 	}
 	if c.Log == nil {
 		c.Log = slog.Default()

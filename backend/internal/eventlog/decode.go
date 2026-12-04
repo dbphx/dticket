@@ -62,33 +62,36 @@ func Decode(r kafkax.Record) (row *Row, rej *Rejected, skip bool) {
 	}
 	ts := occurredAt(r)
 	typ := r.EventType()
-	reject := func(reason string) (*Row, *Rejected, bool) {
-		return nil, NewRejected(r.Topic, r.Partition, r.Offset, r.Key, typ, ts, reason, r.Value), false
+	reject := func(class, reason string) (*Row, *Rejected, bool) {
+		rej := NewRejected(r.Topic, r.Partition, r.Offset, r.Key, typ, ts, reason, r.Value)
+		rej.Class = class
+		return nil, rej, false
 	}
 	if !inRange(ts) { // a time ClickHouse cannot store would fail the whole batch, for ever
 		ts = r.Timestamp.UTC().Truncate(time.Millisecond)
-		return reject("event time outside 1900..2299")
+		return reject("time_out_of_range", "event time outside 1900..2299")
 	}
 	dec := json.NewDecoder(bytes.NewReader(r.Value))
 	dec.UseNumber()
 	var generic any
 	if err := dec.Decode(&generic); err != nil {
-		return reject("payload is not JSON")
+		return reject("not_json", "payload is not JSON")
 	}
 	obj, ok := generic.(map[string]any)
 	if !ok || dec.More() {
-		return reject("payload is not one JSON object")
+		return reject("not_json", "payload is not one JSON object")
 	}
-	row = &Row{TS: ts, Source: SourceDomain, Service: serviceOf(r.Topic), Type: typ, Topic: r.Topic, Partition: r.Partition, Offset: r.Offset}
+	row = &Row{TS: ts, Source: SourceDomain, Service: serviceOf(r.Topic), Type: typ, Topic: r.Topic, Partition: r.Partition, Offset: r.Offset,
+		Key: strings.ToValidUTF8(r.Key, "?")}
 	if msg := messageFor(r); msg != nil {
 		if err := unmarshal.Unmarshal(r.Value, msg); err != nil {
-			return reject(fmt.Sprintf("payload is not a %s", msg.ProtoReflect().Descriptor().FullName()))
+			return reject("schema_mismatch", fmt.Sprintf("payload is not a %s", msg.ProtoReflect().Descriptor().FullName()))
 		}
 		keys(row, msg)
 	}
 	b, err := json.Marshal(pii.Mask(obj, maskRules...))
 	if err != nil {
-		return reject("payload cannot be re-encoded")
+		return reject("not_json", "payload cannot be re-encoded")
 	}
 	row.Payload = string(b)
 	return row, nil, false

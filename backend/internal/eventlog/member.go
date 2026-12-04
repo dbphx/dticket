@@ -3,14 +3,16 @@ package eventlog
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
+	"math/bits"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
 
 	"github.com/dticket/backend/internal/platform/kafkax"
+	"github.com/dticket/backend/internal/platform/pii"
 )
 
 // member is the batch of one group member, across all the partitions it owns, and the rules that keep the log
@@ -33,8 +35,12 @@ type member struct {
 	// flushMu serialises the inserts (flush, revoke, final): at most one is in flight, with its commit.
 	flushMu sync.Mutex
 
-	mu       sync.Mutex
-	owned    map[topicPartition]bool
+	mu sync.Mutex
+	// owned: partition → the number of the assignment it is owned under (absent: not owned). A commit names a
+	// partition only under the assignment its records were read in.
+	owned    map[topicPartition]uint64
+	assigns  uint64
+	gen      uint64 // grows when partitions are taken out of the batch (revoke, lose)
 	rows     []Row
 	rejected []Rejected
 	bytes    int
@@ -53,7 +59,7 @@ type member struct {
 }
 
 func newMember(cfg *ConsumerConfig, log *slog.Logger, commit func(context.Context, []*kgo.Record) error) *member {
-	m := &member{cfg: cfg, log: log, commit: commit, owned: map[topicPartition]bool{}, last: map[topicPartition]*kgo.Record{},
+	m := &member{cfg: cfg, log: log, commit: commit, owned: map[topicPartition]uint64{}, last: map[topicPartition]*kgo.Record{},
 		skipped: map[topicPartition]int{}, hw: map[topicPartition]int64{}}
 	m.revoked = sync.NewCond(&m.mu)
 	return m
@@ -63,7 +69,10 @@ func (m *member) assign(ts []topicPartition) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, t := range ts {
-		m.owned[t] = true
+		if m.owned[t] == 0 {
+			m.assigns++
+			m.owned[t] = m.assigns
+		}
 	}
 }
 
@@ -72,7 +81,7 @@ func (m *member) assign(ts []topicPartition) {
 func (m *member) add(t topicPartition, recs []*kgo.Record, highWatermark int64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !m.owned[t] {
+	if m.owned[t] == 0 {
 		return
 	}
 	m.hw[t] = highWatermark
@@ -89,7 +98,7 @@ func (m *member) add(t topicPartition, recs []*kgo.Record, highWatermark int64) 
 			m.bytes += rowBytes(row)
 		case rej != nil:
 			m.rejected = append(m.rejected, *rej)
-			m.bytes += len(rej.Payload) + len(rej.Key) + len(rej.Reason) + 96
+			m.bytes += rejBytes(rej)
 			m.log.Warn("record rejected", "topic", kr.Topic, "partition", kr.Partition, "offset", kr.Offset, "type", rej.Type, "reason", rej.Reason)
 		default:
 			m.skipped[t]++
@@ -99,12 +108,15 @@ func (m *member) add(t topicPartition, recs []*kgo.Record, highWatermark int64) 
 	}
 	if m.first.IsZero() && len(m.last) > 0 {
 		m.first = time.Now()
+		oldestHeld.Store(m.first.UnixNano())
 	}
 }
 
+func rejBytes(r *Rejected) int { return len(r.Payload) + len(r.Key) + len(r.Reason) + 96 }
+
 // rowBytes is about what a row holds in memory.
 func rowBytes(r *Row) int {
-	return 160 + len(r.Payload) + len(r.Type) + len(r.Topic) + len(r.RequestID) + len(r.OrderID) + len(r.OrderCode) + len(r.CustomerID) +
+	return 160 + len(r.Payload) + len(r.Key) + len(r.Type) + len(r.Topic) + len(r.RequestID) + len(r.OrderID) + len(r.OrderCode) + len(r.CustomerID) +
 		len(r.AttemptID) + len(r.ProviderTxnID) + len(r.ProviderRef) + len(r.AdmissionJTI) + len(r.QueueID) + len(r.EventID) + len(r.ShowID) +
 		len(r.SeatID) + len(r.TicketID) + len(r.IP) + len(r.DeviceHash)
 }
@@ -150,12 +162,13 @@ type snapshot struct {
 	rows     []Row
 	rejected []Rejected
 	last     map[topicPartition]*kgo.Record
-	skipped  map[string]int // topic → tombstones
+	owner    map[topicPartition]uint64 // the assignment each partition was owned under when taken
+	skipped  map[string]int            // topic → tombstones
 }
 
 // take copies the batch, or only the partitions of only (nil = all).
 func (m *member) take(only map[topicPartition]bool) snapshot {
-	s := snapshot{last: map[topicPartition]*kgo.Record{}, skipped: map[string]int{}}
+	s := snapshot{last: map[topicPartition]*kgo.Record{}, owner: map[topicPartition]uint64{}, skipped: map[string]int{}}
 	in := func(t topicPartition) bool { return only == nil || only[t] }
 	for i := range m.rows {
 		if in(topicPartition{m.rows[i].Topic, m.rows[i].Partition}) {
@@ -170,6 +183,7 @@ func (m *member) take(only map[topicPartition]bool) snapshot {
 	for t, r := range m.last {
 		if in(t) {
 			s.last[t] = r
+			s.owner[t] = m.owned[t]
 		}
 	}
 	for t, n := range m.skipped {
@@ -199,7 +213,7 @@ func (m *member) drop(upTo map[topicPartition]int64) {
 		if o, ok := upTo[topicPartition{m.rejected[i].Topic, m.rejected[i].Partition}]; ok && m.rejected[i].Offset <= o {
 			continue
 		}
-		bytes += len(m.rejected[i].Payload) + len(m.rejected[i].Key) + len(m.rejected[i].Reason) + 96
+		bytes += rejBytes(&m.rejected[i])
 		rej = append(rej, m.rejected[i])
 	}
 	clear(m.rejected[len(rej):])
@@ -214,6 +228,7 @@ func (m *member) drop(upTo map[topicPartition]int64) {
 	}
 	if len(m.last) == 0 {
 		m.first = time.Time{}
+		oldestHeld.Store(0)
 	}
 }
 
@@ -264,7 +279,8 @@ func (m *member) stored(s snapshot, took time.Duration) {
 	var commits []*kgo.Record
 	for t, r := range s.last {
 		upTo[t] = r.Offset
-		if m.owned[t] { // a partition lost meanwhile is stored (harmless) and not committed
+		// a partition lost (or lost and assigned again) meanwhile is stored (harmless) and not committed
+		if o := m.owned[t]; o != 0 && o == s.owner[t] {
 			commits = append(commits, r)
 		}
 	}
@@ -282,7 +298,11 @@ func (m *member) stored(s snapshot, took time.Duration) {
 		rowsInserted.WithLabelValues(s.rows[i].Topic).Inc()
 	}
 	for i := range s.rejected {
-		rowsRejected.WithLabelValues(s.rejected[i].Topic).Inc()
+		class := s.rejected[i].Class
+		if class == "" {
+			class = "other"
+		}
+		rowsRejected.WithLabelValues(s.rejected[i].Topic, class).Inc()
 	}
 	for t, n := range s.skipped {
 		recordsSkipped.WithLabelValues(t).Add(float64(n))
@@ -305,7 +325,14 @@ func (m *member) stored(s snapshot, took time.Duration) {
 
 // flush stores the batch, retrying with back-off until the store acknowledges it. false: ctx ended first;
 // the batch is kept and nothing was committed. Only the poll goroutine calls it.
+//
+// A failed insert is an outage unless its error is about the content of a row (rowLevel): an outage is
+// retried for ever and never rejects or commits anything. A row-level error from the events insert starts,
+// after IsolateAfter of them in a row, the search for the refused rows (isolate); one from the rejected
+// insert makes the rejected rows of the batch minimal, once.
 func (m *member) flush(ctx context.Context) bool {
+	var failingSince, lastAlert time.Time
+	rowTries, minimal := 0, false
 	for try := 0; ; {
 		m.flushMu.Lock()
 		err := m.attempt(ctx, nil, m.cfg.InsertTimeout)
@@ -322,13 +349,33 @@ func (m *member) flush(ctx context.Context) bool {
 		}
 		insertErrors.Inc()
 		try++
-		if try >= m.cfg.IsolateAfter && m.isolate(ctx) {
-			continue // the refused rows are in rejected now: the next try stores the batch
+		if failingSince.IsZero() {
+			failingSince = time.Now()
+		}
+		table, code, row := rowLevel(err)
+		switch {
+		case row && table == "rejected" && !minimal:
+			minimal = true
+			m.minimalRejected(code, err)
+			continue
+		case row && table == "events":
+			if rowTries++; rowTries >= m.cfg.IsolateAfter && m.isolate(ctx) {
+				rowTries = 0
+				continue // the refused rows are in rejected now: the next try stores the batch
+			}
+		default:
+			rowTries = 0
 		}
 		wait := m.cfg.Backoff[min(try-1, len(m.cfg.Backoff)-1)]
+		n, b := m.held()
 		if try <= 3 || try%8 == 0 { // the first tries, then one line in eight: an outage of hours must not flood the log
-			n, b := m.held()
-			m.log.Warn("insert failed, retrying; offsets not committed", "records", n, "bytes", b, "try", try, "retry_in", wait.String(), "err", err.Error())
+			m.log.Warn("insert failed, retrying; offsets not committed", "records", n, "bytes", b, "try", try, "row_level", row,
+				"retry_in", wait.String(), "err", err.Error())
+		}
+		if since := time.Since(failingSince); since >= m.cfg.StuckAfter && time.Since(lastAlert) >= time.Minute {
+			lastAlert = time.Now()
+			m.log.Error("eventlog cannot store its batch", "alert", "P2", "for", since.Round(time.Second).String(), "records", n,
+				"tries", try, "err", err.Error())
 		}
 		t := time.NewTimer(wait)
 		select {
@@ -340,83 +387,234 @@ func (m *member) flush(ctx context.Context) bool {
 	}
 }
 
-// isolate looks for rows the store refuses while it is otherwise healthy (it answers a ping): the batch is
-// split in halves until the failing rows stand alone; each becomes a rejected record with the store's error
-// as the reason, so its partition is not held for ever by one row. Rows stored on the way are stored again by
-// the next insert (harmless). false: the store does not answer, or nothing could be isolated.
+// maxRefusedPayload caps the payload kept with a row the store refused: the whole masked payload in practice
+// (a Kafka record is at most ~1 MB), so that it can be replayed by hand.
+const maxRefusedPayload = 1 << 20
+
+// isolate finds the rows of the batch that the store refuses and moves them to rejected, so that one row
+// cannot hold the member for ever. It is called only after row-level errors, and it never trusts a single
+// failure:
+//
+//   - the batch is halved until failing rows stand alone (a half is not probed when its sibling passed: the
+//     failure is in it);
+//   - a row is moved only when it fails alone TWICE with the same row-level code, and between the two an
+//     insert succeeded (a row of the batch already stored by this search, stored again; with no such row, the
+//     row's own record in rejected): proof that the store takes inserts at that moment;
+//   - any error that is not row-level, a different code the second time, a failed proof: the search stops,
+//     nothing is moved, the caller retries with back-off as for an outage;
+//   - at most 2·log2(n)+16 inserts and IsolateBudget of time: more bad rows than a few is not something to
+//     settle row by row;
+//   - each probe takes the insert lock on its own and can be cut like any insert: a revoke, a lost partition
+//     or a shutdown ends the search at once.
+//
+// Rows stored by passing probes are stored again by the next insert (the table collapses them). true: at
+// least one row was moved.
 func (m *member) isolate(ctx context.Context) bool {
-	p, ok := m.cfg.Sink.(pinger)
-	if !ok {
-		return false
-	}
-	healthy := func() bool {
-		pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		defer cancel()
-		return p.Ping(pctx) == nil
-	}
-	if !healthy() {
-		return false
-	}
-	m.flushMu.Lock()
-	defer m.flushMu.Unlock()
 	m.mu.Lock()
 	rows := append([]Row(nil), m.rows...)
+	gen := m.gen
 	m.mu.Unlock()
-
-	var bad []Row
-	var reasons []string
-	aborted := false
-	var search func(part []Row)
-	search = func(part []Row) {
-		if aborted || len(part) == 0 {
-			return
-		}
-		ictx, cancel := context.WithTimeout(ctx, m.cfg.InsertTimeout)
-		err := m.cfg.Sink.Insert(ictx, part, nil)
-		cancel()
-		if err == nil {
-			return
-		}
-		if ctx.Err() != nil || !healthy() { // the store went away: this is an outage, not a bad row
-			aborted = true
-			return
-		}
-		if len(part) == 1 {
-			bad = append(bad, part[0])
-			reasons = append(reasons, err.Error())
-			return
-		}
-		search(part[:len(part)/2])
-		search(part[len(part)/2:])
-	}
-	search(rows)
-	if aborted || len(bad) == 0 {
+	if len(rows) == 0 {
 		return false
 	}
+	budget := 2*bits.Len(uint(len(rows))) + 16
+	deadline := time.Now().Add(m.cfg.IsolateBudget)
+	probes := 0
+	errAbort := errors.New("abort")
+	// probe is one insert: nil = stored; errAbort = stop the search; else the row-level code is in code.
+	probe := func(part []Row, rej []Rejected) (code string, err error) {
+		left := time.Until(deadline)
+		if probes >= budget || left <= 0 {
+			return "", errAbort
+		}
+		probes++
+		m.flushMu.Lock()
+		defer m.flushMu.Unlock()
+		m.mu.Lock()
+		if ctx.Err() != nil || m.revoking > 0 || m.gen != gen {
+			m.mu.Unlock()
+			return "", errAbort
+		}
+		actx, cancel := context.WithTimeout(ctx, min(m.cfg.InsertTimeout, left))
+		m.cancelAttempt, m.interrupted = cancel, false
+		m.mu.Unlock()
+		ierr := m.cfg.Sink.Insert(actx, part, rej)
+		cancel()
+		m.mu.Lock()
+		m.cancelAttempt = nil
+		interrupted := m.interrupted
+		m.mu.Unlock()
+		if ierr == nil {
+			return "", nil
+		}
+		if _, c, ok := rowLevel(ierr); ok && !interrupted {
+			return c, ierr
+		}
+		return "", errAbort
+	}
+
+	type candidate struct {
+		i    int
+		code string // of its first failure alone ("" when inferred from its sibling)
+		text string
+	}
+	var cands []candidate
+	good := -1 // a row a probe stored
+	aborted := false
+	// search(lo, hi, failed): failed = the range is known to hold a refused row without having been probed
+	var search func(lo, hi int, failed bool) bool
+	search = func(lo, hi int, failed bool) (hadFailure bool) {
+		if aborted || lo >= hi {
+			return false
+		}
+		var code, text string
+		if !failed {
+			c, err := probe(rows[lo:hi], nil)
+			if err == nil {
+				good = lo
+				return false
+			}
+			if errors.Is(err, errAbort) {
+				aborted = true
+				return false
+			}
+			code, text = c, err.Error()
+		}
+		if hi-lo == 1 {
+			cands = append(cands, candidate{lo, code, text})
+			return true
+		}
+		mid := lo + (hi-lo)/2
+		leftFailed := search(lo, mid, false)
+		if aborted {
+			return true
+		}
+		search(mid, hi, !leftFailed)
+		return true
+	}
+	search(0, len(rows), true) // the caller's insert of the whole batch has just failed
+	if aborted || len(cands) == 0 {
+		return false
+	}
+
+	var bad []candidate
+	for _, c := range cands {
+		if c.code == "" { // first failure alone
+			code, err := probe(rows[c.i:c.i+1], nil)
+			if err == nil {
+				good = c.i
+				continue // it stores: not this row
+			}
+			if errors.Is(err, errAbort) {
+				return false
+			}
+			c.code, c.text = code, err.Error()
+		}
+		// the proof: an insert that succeeds now
+		var err error
+		if good >= 0 {
+			_, err = probe(rows[good:good+1], nil)
+		} else {
+			_, err = probe(nil, []Rejected{*refused(&rows[c.i], c.code, c.text)})
+		}
+		if err != nil {
+			return false
+		}
+		// second failure alone, same code
+		code, err := probe(rows[c.i:c.i+1], nil)
+		if err == nil {
+			good = c.i
+			m.log.Warn("a row the store refused once was stored on the second try: not rejected", "topic", rows[c.i].Topic,
+				"partition", rows[c.i].Partition, "offset", rows[c.i].Offset)
+			continue
+		}
+		if errors.Is(err, errAbort) || code != c.code {
+			return false
+		}
+		bad = append(bad, c)
+	}
+	if len(bad) == 0 {
+		return false
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	isBad := make(map[[2]string]int, len(bad)) // (topic/partition, offset) → index
-	for i, r := range bad {
-		isBad[[2]string{fmt.Sprintf("%s/%d", r.Topic, r.Partition), fmt.Sprint(r.Offset)}] = i
+	if m.gen != gen {
+		return false
+	}
+	type at struct {
+		t topicPartition
+		o int64
+	}
+	isBad := make(map[at]candidate, len(bad))
+	for _, c := range bad {
+		isBad[at{topicPartition{rows[c.i].Topic, rows[c.i].Partition}, rows[c.i].Offset}] = c
 	}
 	kept := m.rows[:0]
 	for i := range m.rows {
 		r := m.rows[i]
-		j, found := isBad[[2]string{fmt.Sprintf("%s/%d", r.Topic, r.Partition), fmt.Sprint(r.Offset)}]
+		c, found := isBad[at{topicPartition{r.Topic, r.Partition}, r.Offset}]
 		if !found {
 			kept = append(kept, r)
 			continue
 		}
-		reason := reasons[j]
-		if len(reason) > 300 {
-			reason = reason[:300]
-		}
-		m.rejected = append(m.rejected, *NewRejected(r.Topic, r.Partition, r.Offset, "", r.Type, r.TS, "store refused the row: "+reason, []byte(r.Payload)))
-		m.log.Error("row refused by the store, moved to rejected", "topic", r.Topic, "partition", r.Partition, "offset", r.Offset, "type", r.Type, "err", reason)
+		rej := refused(&r, c.code, c.text)
+		m.rejected = append(m.rejected, *rej)
+		m.bytes += rejBytes(rej) - rowBytes(&r)
+		m.log.Error("row refused by the store, moved to rejected", "topic", r.Topic, "partition", r.Partition, "offset", r.Offset,
+			"type", r.Type, "code", c.code, "err", rej.Reason)
 	}
 	clear(m.rows[len(kept):])
 	m.rows = kept
 	return true
+}
+
+// refused is the rejected record of a row the store refused: the Kafka key, the whole masked payload and the
+// store's error (code and text, addresses masked), enough to fix the cause and replay the record by hand.
+func refused(r *Row, code, text string) *Rejected {
+	text = pii.Text(strings.ToValidUTF8(text, "?"))
+	if len(text) > 600 {
+		text = text[:600]
+	}
+	ts := r.TS
+	if !inRange(ts) {
+		ts = time.Unix(0, 0).UTC()
+	}
+	payload := r.Payload
+	if len(payload) > maxRefusedPayload {
+		payload = strings.ToValidUTF8(payload[:maxRefusedPayload], "")
+	}
+	return &Rejected{TS: ts, Topic: r.Topic, Partition: r.Partition, Offset: r.Offset, Key: r.Key, Type: r.Type,
+		Reason: "store refused the row (" + code + "): " + text, Payload: payload, Class: "store_refused"}
+}
+
+// minimalRejected runs when the store refused a row of the rejected insert itself: every rejected record of
+// the batch is reduced to what cannot be refused (topic, partition, offset, a time in range, an ASCII reason;
+// key, type and payload left out), so that the record that explains a problem cannot become one. The records
+// are still on Kafka.
+func (m *member) minimalRejected(code string, cause error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.rejected {
+		r := &m.rejected[i]
+		reason := []byte(r.Reason)
+		for j, c := range reason {
+			if c < 0x20 || c > 0x7e {
+				reason[j] = '?'
+			}
+		}
+		if len(reason) > 200 {
+			reason = reason[:200]
+		}
+		if !inRange(r.TS) {
+			r.TS = time.Unix(0, 0).UTC()
+		}
+		r.Key, r.Type, r.Payload = "", "", ""
+		r.Reason = string(reason) + " [key, type and payload omitted: the store refused the full rejected row, " + code + "]"
+		r.Class = "payload_omitted"
+	}
+	m.log.Error("the store refused a rejected row; the batch's rejected rows are stored without key, type and payload",
+		"rows", len(m.rejected), "code", code, "err", cause.Error())
 }
 
 // revoke runs inside the group's revoke callback, while the member still owns ts: an insert in flight is cut
@@ -451,13 +649,23 @@ func (m *member) revoke(ts []topicPartition) {
 	m.forget(ts)
 }
 
-// lose: the partitions already belong to another member (the session expired): what is held for them is
-// dropped, nothing is stored or committed for them from now on.
-func (m *member) lose(ts []topicPartition) { m.forget(ts) }
+// lose: the partitions already belong to another member (the session expired): an insert in flight is cut
+// (as in revoke: it must not end, and commit, after the partition came back under a new assignment), what
+// is held for them is dropped, nothing is stored or committed for them from now on.
+func (m *member) lose(ts []topicPartition) {
+	m.mu.Lock()
+	m.interrupted = true
+	if m.cancelAttempt != nil {
+		m.cancelAttempt()
+	}
+	m.mu.Unlock()
+	m.forget(ts)
+}
 
 func (m *member) forget(ts []topicPartition) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.gen++
 	all := make(map[topicPartition]int64, len(ts))
 	for _, t := range ts {
 		delete(m.owned, t)

@@ -41,7 +41,7 @@ func rec(t testing.TB, topic, typ string, m proto.Message) kafkax.Record {
 
 func TestDecodeKeysPerEventType(t *testing.T) {
 	base := func(topic, service, typ string) Row {
-		return Row{TS: time.Date(2026, 12, 4, 3, 0, 0, 123_000_000, time.UTC), Source: SourceDomain, Service: service, Type: typ, Topic: topic, Partition: 2, Offset: 41}
+		return Row{TS: time.Date(2026, 12, 4, 3, 0, 0, 123_000_000, time.UTC), Source: SourceDomain, Service: service, Type: typ, Topic: topic, Partition: 2, Offset: 41, Key: "k"}
 	}
 	with := func(r Row, f func(*Row)) Row { f(&r); return r }
 	cases := []struct {

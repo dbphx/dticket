@@ -47,6 +47,9 @@ type Row struct {
 	DurationMS    uint32
 	// Payload is the record's value as JSON, masked (platform/pii).
 	Payload string
+	// Key is the Kafka record key. Not a column of events: it is kept so that a row the store refuses can be
+	// written to rejected with everything needed to replay it by hand.
+	Key string
 }
 
 // Rejected is one row of eventlog.rejected: a record that could not be decoded, with the reason.
@@ -60,4 +63,7 @@ type Rejected struct {
 	Reason    string
 	// Payload is the value, masked when it is JSON, else its first bytes with e-mail addresses masked.
 	Payload string
+	// Class is why, as a metric label (not stored): not_json, schema_mismatch, time_out_of_range,
+	// store_refused, payload_omitted.
+	Class string
 }

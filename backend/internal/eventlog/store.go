@@ -276,7 +276,7 @@ func (s *Store) Insert(ctx context.Context, rows []Row, rejected []Rejected) err
 	if len(rows) > 0 {
 		b, err := s.conn.PrepareBatch(ctx, "INSERT INTO "+s.table("events")+" ("+eventColumns+")")
 		if err != nil {
-			return fmt.Errorf("prepare events: %w", err)
+			return &InsertError{Table: "events", Err: fmt.Errorf("prepare: %w", err)}
 		}
 		for i := range rows {
 			r := &rows[i]
@@ -284,27 +284,27 @@ func (s *Store) Insert(ctx context.Context, rows []Row, rejected []Rejected) err
 				r.CustomerID, r.AttemptID, r.Provider, r.ProviderTxnID, r.ProviderRef, r.AdmissionJTI, r.QueueID, r.EventID, r.ShowID,
 				r.SeatID, r.TicketID, r.IP, r.DeviceHash, r.Status, r.ErrorCode, r.DurationMS, r.Payload); err != nil {
 				_ = b.Abort()
-				return fmt.Errorf("append event %s/%d@%d: %w", r.Topic, r.Partition, r.Offset, err)
+				return &InsertError{Table: "events", Err: &AppendError{Topic: r.Topic, Partition: r.Partition, Offset: r.Offset, Err: err}}
 			}
 		}
 		if err := b.Send(); err != nil {
-			return fmt.Errorf("insert events: %w", err)
+			return &InsertError{Table: "events", Err: err}
 		}
 	}
 	if len(rejected) > 0 {
 		b, err := s.conn.PrepareBatch(ctx, "INSERT INTO "+s.table("rejected")+" (ts, topic, `partition`, `offset`, key, type, reason, payload)")
 		if err != nil {
-			return fmt.Errorf("prepare rejected: %w", err)
+			return &InsertError{Table: "rejected", Err: fmt.Errorf("prepare: %w", err)}
 		}
 		for i := range rejected {
 			r := &rejected[i]
 			if err := b.Append(r.TS, r.Topic, r.Partition, r.Offset, r.Key, r.Type, r.Reason, r.Payload); err != nil {
 				_ = b.Abort()
-				return fmt.Errorf("append rejected %s/%d@%d: %w", r.Topic, r.Partition, r.Offset, err)
+				return &InsertError{Table: "rejected", Err: &AppendError{Topic: r.Topic, Partition: r.Partition, Offset: r.Offset, Err: err}}
 			}
 		}
 		if err := b.Send(); err != nil {
-			return fmt.Errorf("insert rejected: %w", err)
+			return &InsertError{Table: "rejected", Err: err}
 		}
 	}
 	return nil

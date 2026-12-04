@@ -1,16 +1,19 @@
 package eventlog
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"sort"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
@@ -32,10 +35,16 @@ type fakeStore struct {
 	calls   int
 	pingErr error
 	broken  bool // set when the invariant was violated
+	// blockFrom: calls from this number on wait for their ctx (0: none); ignoreCtx: a blocked call waits for
+	// block only, as an insert that cannot be cut
+	blockFrom int
+	ignoreCtx bool
+	asRow     map[string]int // "p/offset" → times stored as a row of events
+	lastRej   []Rejected     // the rejected records of the last acknowledged insert that had some
 }
 
 func newFakeStore(t *testing.T) *fakeStore {
-	return &fakeStore{t: t, stored: map[string]int{}, nothing: map[string]bool{}}
+	return &fakeStore{t: t, stored: map[string]int{}, nothing: map[string]bool{}, asRow: map[string]int{}}
 }
 
 func spans(offsets map[int32][]int64) string {
@@ -60,9 +69,16 @@ func spans(offsets map[int32][]int64) string {
 func (f *fakeStore) Insert(ctx context.Context, rows []Row, rejected []Rejected) error {
 	f.mu.Lock()
 	f.calls++
-	fail, block := f.fail, f.block
+	fail, block, call := f.fail, f.block, f.calls
 	f.mu.Unlock()
-	if block != nil {
+	if f.blockFrom > 0 && call >= f.blockFrom {
+		<-ctx.Done()
+		f.log("insert-cut")
+		return ctx.Err()
+	}
+	if block != nil && f.ignoreCtx {
+		<-block
+	} else if block != nil {
 		select {
 		case <-block:
 		case <-ctx.Done():
@@ -81,7 +97,11 @@ func (f *fakeStore) Insert(ctx context.Context, rows []Row, rejected []Rejected)
 	ro, re := map[int32][]int64{}, map[int32][]int64{}
 	for _, r := range rows {
 		f.stored[fmt.Sprintf("%d/%d", r.Partition, r.Offset)]++
+		f.asRow[fmt.Sprintf("%d/%d", r.Partition, r.Offset)]++
 		ro[r.Partition] = append(ro[r.Partition], r.Offset)
+	}
+	if len(rejected) > 0 {
+		f.lastRej = append([]Rejected(nil), rejected...)
 	}
 	for _, r := range rejected {
 		f.stored[fmt.Sprintf("%d/%d", r.Partition, r.Offset)]++
@@ -346,8 +366,9 @@ func TestMemberRevokeCutsTheInsertInFlight(t *testing.T) {
 	}
 }
 
-// A lost partition (the session expired, another member owns it): what is held is dropped; an insert in flight
-// that still carries its records may store them, but its offset is not committed.
+// A lost partition (the session expired, another member owns it): what is held is dropped and an insert in
+// flight is cut; its offset is never committed (an insert that cannot be cut:
+// TestMemberLostAndReassignedDuringAnInsertIsNotCommitted).
 func TestMemberLostPartitionIsNeverCommitted(t *testing.T) {
 	f := newFakeStore(t)
 	m := newTestMember(t, f, ConsumerConfig{}, 2)
@@ -369,7 +390,8 @@ func TestMemberLostPartitionIsNeverCommitted(t *testing.T) {
 	m2.lose([]topicPartition{tp(1)})
 	close(f2.block)
 	require.True(t, <-done)
-	require.Equal(t, []string{"insert p0@0-2 p1@0-1", "commit p0@3"}, f2.journal())
+	// the insert in flight carried the lost partition: it is cut and tried again without it
+	require.Equal(t, []string{"insert-cut", "insert p0@0-2", "commit p0@3"}, f2.journal())
 }
 
 // SIGTERM in the middle of a batch: the flush gives up with ctx, and final stores and commits what is held
@@ -425,47 +447,356 @@ func TestMemberRejectedAndTombstonesAdvanceTheOffset(t *testing.T) {
 	require.Equal(t, 1, f.calls)
 }
 
-// A row the store refuses (while it answers pings) must not hold its partition for ever: after IsolateAfter
-// failed tries the batch is split, the row goes to rejected with the store's error, everything else is stored
-// and every offset is committed.
-func TestMemberIsolatesARowTheStoreRefuses(t *testing.T) {
-	f := newFakeStore(t)
-	f.fail = func(rows []Row, _ []Rejected) error {
+func (f *fakeStore) count(prefix string) (n int) {
+	for _, e := range f.journal() {
+		if strings.HasPrefix(e, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+// refuse is a sink failure that refuses the rows for which bad is true with a row-level error, as ClickHouse
+// does (TYPE_MISMATCH).
+func refuse(bad func(r Row) bool) func([]Row, []Rejected) error {
+	return func(rows []Row, _ []Rejected) error {
 		for _, r := range rows {
-			if r.Partition == 1 && r.Offset == 2 {
-				return errors.New("code: 53, Type mismatch for an@example.com")
+			if bad(r) {
+				return &InsertError{Table: "events", Err: &clickhouse.Exception{Code: 53, Name: "TYPE_MISMATCH", Message: "Type mismatch for an@example.com"}}
 			}
 		}
 		return nil
 	}
-	m := newTestMember(t, f, ConsumerConfig{Backoff: []time.Duration{time.Millisecond}, IsolateAfter: 2}, 2)
-	m.add(tp(0), kRecs(0, 0, 5), 5)
-	m.add(tp(1), kRecs(1, 0, 5), 5)
+}
+
+// Every error that is not about a row is an outage, however long ClickHouse keeps answering with it: nothing
+// is rejected, nothing is committed, and when it ends everything is stored once and committed once.
+func TestMemberOutageErrorsNeverRejectOrCommit(t *testing.T) {
+	outages := map[string]error{
+		"TOO_MANY_PARTS":                &clickhouse.Exception{Code: 252, Message: "Too many parts (300)"},
+		"MEMORY_LIMIT_EXCEEDED":         &clickhouse.Exception{Code: 241, Message: "Memory limit exceeded"},
+		"TOO_MANY_SIMULTANEOUS_QUERIES": &clickhouse.Exception{Code: 202},
+		"TIMEOUT_EXCEEDED":              &clickhouse.Exception{Code: 159},
+		"TOO_SLOW":                      &clickhouse.Exception{Code: 160},
+		"SOCKET_TIMEOUT":                &clickhouse.Exception{Code: 209},
+		"NETWORK_ERROR":                 &clickhouse.Exception{Code: 210},
+		"NOT_ENOUGH_SPACE":              &clickhouse.Exception{Code: 243},
+		"UNKNOWN_TABLE":                 &clickhouse.Exception{Code: 60},
+		"UNKNOWN_DATABASE":              &clickhouse.Exception{Code: 81},
+		"READONLY":                      &clickhouse.Exception{Code: 164},
+		"an unknown code":               &clickhouse.Exception{Code: 99999},
+		"wrapped by the store":          &InsertError{Table: "events", Err: &clickhouse.Exception{Code: 252}},
+		"insert timeout":                fmt.Errorf("insert events: %w", context.DeadlineExceeded),
+		"connection refused":            &net.OpError{Op: "dial", Err: errors.New("connection refused")},
+		"eof":                           errors.New("read: EOF"),
+		"acquire conn timeout":          clickhouse.ErrAcquireConnTimeout,
+	}
+	for name, outage := range outages {
+		t.Run(name, func(t *testing.T) {
+			_, _, row := rowLevel(outage)
+			require.False(t, row)
+			f := newFakeStore(t)
+			left := 12
+			f.fail = func([]Row, []Rejected) error {
+				if left > 0 {
+					left--
+					return outage
+				}
+				return nil
+			}
+			m := newTestMember(t, f, ConsumerConfig{Backoff: []time.Duration{time.Millisecond}, IsolateAfter: 2}, 3)
+			m.add(tp(0), kRecs(0, 0, 40), 40)
+			m.add(tp(1), kRecs(1, 0, 40), 40)
+			m.add(tp(2), kRecs(2, 0, 40), 40)
+			require.True(t, m.flush(context.Background()))
+			j := f.journal()
+			require.Len(t, j, 14, "12 failed inserts of the whole batch, no probe, then one insert and one commit: %v", j)
+			for _, e := range j[:12] {
+				require.Equal(t, "insert-failed", e)
+			}
+			require.Equal(t, []string{"insert p0@0-39 p1@0-39 p2@0-39", "commit p0@40 p1@40 p2@40"}, j[12:])
+			require.Empty(t, f.lastRej)
+			require.Equal(t, 1, f.times(1, 7))
+		})
+	}
+	// and the allow-list is what rowerr.go says
+	for _, code := range []int32{6, 26, 27, 38, 41, 53, 69, 70, 72, 117, 131, 321, 349, 407, 469} {
+		tb, c, row := rowLevel(&InsertError{Table: "events", Err: &clickhouse.Exception{Code: code}})
+		require.True(t, row, code)
+		require.Equal(t, "events", tb)
+		require.Equal(t, fmt.Sprintf("ch-%d", code), c)
+	}
+	_, c, row := rowLevel(&InsertError{Table: "rejected", Err: &AppendError{Err: errors.New("converting string to DateTime64")}})
+	require.True(t, row)
+	require.Equal(t, "append", c)
+	require.Len(t, rowCodes, 15)
+}
+
+// One row ClickHouse refuses among 20 000 records of four partitions: exactly that row goes to rejected,
+// with its key, its whole payload and the store's error; every other row is in events; each partition is
+// committed once; the search costs a few dozen inserts.
+func TestMemberIsolatesExactlyTheRefusedRowAmong20000(t *testing.T) {
+	f := newFakeStore(t)
+	f.fail = refuse(func(r Row) bool { return r.Partition == 2 && r.Offset == 1234 })
+	m := newTestMember(t, f, ConsumerConfig{Backoff: []time.Duration{time.Millisecond}, IsolateAfter: 3}, 4)
+	for p := int32(0); p < 4; p++ {
+		recs := kRecs(p, 0, 5000)
+		if p == 2 {
+			recs[1234].Key = []byte("order-key-1234")
+			recs[1234].Value = []byte(`{"orderId":"o","buyerEmail":"an@example.com","note":"` + strings.Repeat("x", 10_000) + `"}`)
+		}
+		m.add(tp(p), recs, 5000)
+	}
 	require.True(t, m.flush(context.Background()))
 	j := f.journal()
-	require.Equal(t, []string{"insert p0@0-4 p1@0-4 | rej p1@2", "commit p0@5 p1@5"}, j[len(j)-2:])
-	require.Equal(t, "insert-failed", j[0])
-	require.Equal(t, "insert-failed", j[1])
-	// the last insert carried offset 2 of partition 1 as a rejected record only
+	require.Equal(t, []string{"insert p0@0-4999 p1@0-4999 p2@0-4999 p3@0-4999 | rej p2@1234", "commit p0@5000 p1@5000 p2@5000 p3@5000"}, j[len(j)-2:])
+	require.Equal(t, 1, f.count("commit"), "offsets are committed once, after everything is stored")
+	require.Equal(t, 0, f.asRow["2/1234"], "the refused row is never in events")
+	for _, k := range []string{"0/0", "1/4999", "2/1233", "2/1235", "3/2500"} {
+		require.GreaterOrEqual(t, f.asRow[k], 1, k)
+	}
+	require.LessOrEqual(t, f.calls, 3+2*15+16+1, "the tries, the bounded search, the final insert")
+	require.Len(t, f.lastRej, 1)
+	rej := f.lastRej[0]
+	require.Equal(t, "order-key-1234", rej.Key)
+	require.EqualValues(t, 1234, rej.Offset)
+	require.Greater(t, len(rej.Payload), 10_000, "the whole masked payload, not the 4 KiB cut")
+	require.Contains(t, rej.Payload, `"buyerEmail":"a***@example.com"`)
+	require.Contains(t, rej.Reason, "store refused the row (ch-53)")
+	require.Contains(t, rej.Reason, "Type mismatch")
+	require.NotContains(t, rej.Reason, "an@example.com")
+	require.Equal(t, "store_refused", rej.Class)
+	require.False(t, f.broken)
+}
+
+// A batch of one refused row has no stored neighbour to prove the store is up: the proof is the insert of its
+// own rejected record.
+func TestMemberIsolatesASoleRefusedRow(t *testing.T) {
+	f := newFakeStore(t)
+	f.fail = refuse(func(r Row) bool { return true })
+	m := newTestMember(t, f, ConsumerConfig{Backoff: []time.Duration{time.Millisecond}, IsolateAfter: 2}, 1)
+	m.add(tp(0), kRecs(0, 0, 1), 1)
+	require.True(t, m.flush(context.Background()))
+	j := f.journal()
+	require.Equal(t, "commit p0@1", j[len(j)-1])
+	require.Equal(t, 0, f.asRow["0/0"])
+	require.Len(t, f.lastRej, 1)
+}
+
+// More refused rows than a few is not settled row by row: the probe budget ends the search, nothing is
+// rejected, nothing is committed.
+func TestMemberProbeBudgetExceededRejectsNothing(t *testing.T) {
+	f := newFakeStore(t)
+	f.fail = refuse(func(r Row) bool { return r.Offset%2 == 0 })
+	m := newTestMember(t, f, ConsumerConfig{Backoff: []time.Duration{time.Millisecond}, IsolateAfter: 2}, 1)
+	m.add(tp(0), kRecs(0, 0, 2000), 2000)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	require.False(t, m.flush(ctx))
+	require.Zero(t, f.count("commit"))
+	require.Empty(t, f.lastRej)
 	m.mu.Lock()
-	require.Empty(t, m.rows)
+	require.Len(t, m.rows, 2000)
 	require.Empty(t, m.rejected)
 	m.mu.Unlock()
-	require.False(t, f.broken)
+}
 
-	// the same failure while the store does not answer a ping is an outage: nothing is rejected
-	out := newFakeStore(t)
-	out.fail = func([]Row, []Rejected) error { return errors.New("connection refused") }
-	out.pingErr = errors.New("connection refused")
-	m2 := newTestMember(t, out, ConsumerConfig{Backoff: []time.Duration{time.Millisecond}, IsolateAfter: 2}, 1)
-	m2.add(tp(0), kRecs(0, 0, 4), 4)
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
-	defer cancel()
-	require.False(t, m2.flush(ctx))
-	m2.mu.Lock()
-	require.Len(t, m2.rows, 4)
-	require.Empty(t, m2.rejected)
-	m2.mu.Unlock()
+// A row-level error that is not tied to a row (it stops on its own), and an outage that begins in the
+// middle of a search: no row is rejected on one failure.
+func TestMemberDoesNotRejectOnATransientRowError(t *testing.T) {
+	f := newFakeStore(t)
+	left := 4
+	f.fail = func([]Row, []Rejected) error {
+		if left > 0 {
+			left--
+			return &clickhouse.Exception{Code: 53}
+		}
+		return nil
+	}
+	m := newTestMember(t, f, ConsumerConfig{Backoff: []time.Duration{time.Millisecond}, IsolateAfter: 2}, 2)
+	m.add(tp(0), kRecs(0, 0, 100), 100)
+	m.add(tp(1), kRecs(1, 0, 100), 100)
+	require.True(t, m.flush(context.Background()))
+	require.Empty(t, f.lastRej)
+	require.Equal(t, 1, f.count("commit"))
+	j := f.journal()
+	require.Equal(t, "commit p0@100 p1@100", j[len(j)-1])
+
+	// the store starts refusing everything with TOO_MANY_PARTS while the search is on
+	g := newFakeStore(t)
+	parts := false
+	calls := 0
+	bad := refuse(func(r Row) bool { return r.Offset == 77 })
+	g.fail = func(rows []Row, rej []Rejected) error {
+		calls++
+		if calls >= 5 && calls < 40 {
+			parts = true
+			return &clickhouse.Exception{Code: 252}
+		}
+		return bad(rows, rej)
+	}
+	m2 := newTestMember(t, g, ConsumerConfig{Backoff: []time.Duration{time.Millisecond}, IsolateAfter: 2}, 1)
+	m2.add(tp(0), kRecs(0, 0, 1000), 1000)
+	require.True(t, m2.flush(context.Background()))
+	require.True(t, parts)
+	// in the end exactly the refused row was rejected, once the store took inserts again
+	require.Len(t, g.lastRej, 1)
+	require.EqualValues(t, 77, g.lastRej[0].Offset)
+	require.Equal(t, 0, g.asRow["0/77"])
+	require.Equal(t, 1, g.count("commit"))
+	require.Equal(t, 1, g.count("insert p0@0-999 | rej p0@77"))
+}
+
+// A revoke and a SIGTERM during a search return promptly: a probe is cut like any insert and the search
+// holds no lock between probes.
+func TestMemberRevokeAndShutdownDuringASearch(t *testing.T) {
+	f := newFakeStore(t)
+	f.fail = refuse(func(r Row) bool { return r.Partition == 0 && r.Offset == 3 })
+	f.blockFrom = 4 // the search's probes hang
+	m := newTestMember(t, f, ConsumerConfig{Backoff: []time.Duration{time.Millisecond}, IsolateAfter: 2, InsertTimeout: time.Hour,
+		IsolateBudget: time.Hour, FinalTimeout: 30 * time.Millisecond}, 2)
+	m.add(tp(0), kRecs(0, 0, 50), 50)
+	m.add(tp(1), kRecs(1, 0, 50), 50)
+	ctx, sigterm := context.WithCancel(context.Background())
+	done := make(chan bool, 1)
+	go func() { done <- m.flush(ctx) }()
+	require.Eventually(t, func() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.calls >= 4 }, 2*time.Second, time.Millisecond)
+	start := time.Now()
+	m.revoke([]topicPartition{tp(1)})
+	require.Less(t, time.Since(start), time.Second, "the revoke cut the probe and had its own bounded try")
+	n, _ := m.held()
+	require.Equal(t, 50, n)
+	start = time.Now()
+	sigterm()
+	select {
+	case ok := <-done:
+		require.False(t, ok)
+	case <-time.After(2 * time.Second):
+		t.Fatal("flush did not return after ctx ended")
+	}
+	require.Less(t, time.Since(start), time.Second)
+	require.Zero(t, f.count("commit"))
+	require.Empty(t, f.lastRej)
+}
+
+// A rejected record ClickHouse refuses must not hold the member either: the batch's rejected records are
+// stored without key, type and payload, and the member goes on.
+func TestMemberStoresAMinimalRejectedRowWhenTheStoreRefusesIt(t *testing.T) {
+	f := newFakeStore(t)
+	f.fail = func(_ []Row, rej []Rejected) error {
+		for _, r := range rej {
+			if r.Payload != "" {
+				return &InsertError{Table: "rejected", Err: &clickhouse.Exception{Code: 131, Message: "Too large string size"}}
+			}
+		}
+		return nil
+	}
+	m := newTestMember(t, f, ConsumerConfig{Backoff: []time.Duration{time.Hour}}, 1)
+	recs := kRecs(0, 0, 3)
+	recs[1].Value = []byte("not json é")
+	recs[1].Key = []byte("k1")
+	m.add(tp(0), recs, 3)
+	require.True(t, m.flush(context.Background()))
+	require.Equal(t, []string{"insert-failed", "insert p0@0-2 | rej p0@1", "commit p0@3"}, f.journal())
+	require.Len(t, f.lastRej, 1)
+	rej := f.lastRej[0]
+	require.Equal(t, "", rej.Payload)
+	require.Equal(t, "", rej.Key)
+	require.EqualValues(t, 1, rej.Offset)
+	require.Contains(t, rej.Reason, "payload is not JSON")
+	require.Contains(t, rej.Reason, "omitted")
+	require.Equal(t, "payload_omitted", rej.Class)
+}
+
+// A partition is lost and comes back under a new assignment while an insert that cannot be cut is still in
+// flight: when it ends, the offsets it read under the old assignment are not committed.
+func TestMemberLostAndReassignedDuringAnInsertIsNotCommitted(t *testing.T) {
+	f := newFakeStore(t)
+	f.block = make(chan struct{})
+	f.ignoreCtx = true
+	m := newTestMember(t, f, ConsumerConfig{}, 2)
+	m.add(tp(0), kRecs(0, 0, 3), 3)
+	m.add(tp(1), kRecs(1, 0, 2), 2)
+	done := make(chan bool, 1)
+	go func() { done <- m.flush(context.Background()) }()
+	require.Eventually(t, func() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.calls == 1 }, time.Second, time.Millisecond)
+	m.lose([]topicPartition{tp(1)})
+	m.assign([]topicPartition{tp(1)}) // back, under a new assignment; it will be read from the committed offset
+	close(f.block)
+	require.True(t, <-done)
+	require.Equal(t, []string{"insert p0@0-2 p1@0-1", "commit p0@3"}, f.journal())
+
+	// an insert that can be cut is cut by the loss, and tried again without the lost partition
+	g := newFakeStore(t)
+	g.block = make(chan struct{})
+	m2 := newTestMember(t, g, ConsumerConfig{InsertTimeout: time.Hour}, 2)
+	m2.add(tp(0), kRecs(0, 0, 3), 3)
+	m2.add(tp(1), kRecs(1, 0, 2), 2)
+	go func() { done <- m2.flush(context.Background()) }()
+	require.Eventually(t, func() bool { g.mu.Lock(); defer g.mu.Unlock(); return g.calls == 1 }, time.Second, time.Millisecond)
+	m2.lose([]topicPartition{tp(1)})
+	require.Eventually(t, func() bool { return g.count("insert-cut") == 1 }, time.Second, time.Millisecond)
+	g.mu.Lock()
+	close(g.block)
+	g.block = nil
+	g.mu.Unlock()
+	require.True(t, <-done)
+	j := g.journal()
+	require.Equal(t, []string{"insert p0@0-2", "commit p0@3"}, j[len(j)-2:])
+}
+
+// A member that cannot store for StuckAfter says so at ERROR, and the stuck gauge follows the oldest record
+// held.
+func TestMemberReportsBeingStuck(t *testing.T) {
+	var buf bytes.Buffer
+	var bufMu sync.Mutex
+	f := newFakeStore(t)
+	down := true
+	f.fail = func([]Row, []Rejected) error {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if down {
+			return &clickhouse.Exception{Code: 252, Message: "Too many parts"}
+		}
+		return nil
+	}
+	registerMetrics()
+	cfg := ConsumerConfig{Sink: f, Backoff: []time.Duration{2 * time.Millisecond}, StuckAfter: 20 * time.Millisecond,
+		Log: slog.New(slog.NewJSONHandler(lockedWriter{&buf, &bufMu}, nil))}
+	cfg.defaults()
+	m := newMember(&cfg, cfg.Log, f.commit)
+	m.assign([]topicPartition{tp(0)})
+	require.Zero(t, oldestHeld.Load())
+	m.add(tp(0), kRecs(0, 0, 5), 5)
+	require.NotZero(t, oldestHeld.Load())
+	done := make(chan bool, 1)
+	go func() { done <- m.flush(context.Background()) }()
+	require.Eventually(t, func() bool {
+		bufMu.Lock()
+		defer bufMu.Unlock()
+		return strings.Contains(buf.String(), `"msg":"eventlog cannot store its batch"`)
+	}, 2*time.Second, 5*time.Millisecond)
+	bufMu.Lock()
+	require.Contains(t, buf.String(), `"level":"ERROR"`)
+	require.Contains(t, buf.String(), `"alert":"P2"`)
+	require.Equal(t, 1, strings.Count(buf.String(), "eventlog cannot store its batch"), "once a minute, not once a try")
+	bufMu.Unlock()
+	f.mu.Lock()
+	down = false
+	f.mu.Unlock()
+	require.True(t, <-done)
+	require.Zero(t, oldestHeld.Load(), "nothing held: not stuck")
+}
+
+type lockedWriter struct {
+	b  *bytes.Buffer
+	mu *sync.Mutex
+}
+
+func (w lockedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.b.Write(p)
 }
 
 func TestNewConsumerValidates(t *testing.T) {
