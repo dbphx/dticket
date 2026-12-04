@@ -6,10 +6,10 @@ import { type AdminApi, ApiError } from './api.js';
 import { h } from './dom.js';
 import { errorMessage } from './format.js';
 
-export type TraceKind = 'orderCode' | 'orderId' | 'customerId' | 'txn' | 'jti' | 'requestId' | 'deviceHash' | 'ip';
+export type TraceKind = 'id' | 'orderCode' | 'orderId' | 'customerId' | 'txn' | 'jti' | 'requestId' | 'deviceHash' | 'ip';
 
 export const TRACE_KINDS: [TraceKind | 'auto', string][] = [
-  ['auto', 'Tự nhận diện'], ['orderCode', 'Mã đơn (DT…)'], ['orderId', 'ID đơn hàng (UUID)'], ['customerId', 'ID khách hàng (UUID)'],
+  ['auto', 'Tự nhận diện'], ['id', 'UUID bất kỳ (đơn, khách, vé, lần thanh toán)'], ['orderCode', 'Mã đơn (DT…)'], ['orderId', 'ID đơn hàng (UUID)'], ['customerId', 'ID khách hàng (UUID)'],
   ['txn', 'Mã giao dịch cổng thanh toán'], ['jti', 'Lượt vào phòng chờ (jti)'], ['requestId', 'Request ID'],
   ['deviceHash', 'Thiết bị (device hash)'], ['ip', 'Địa chỉ IP'],
 ];
@@ -30,7 +30,7 @@ export interface TraceItem {
   payload: unknown;
 }
 export interface TraceLinks { orderIds: string[]; orderCodes: string[]; customerIds: string[]; attemptIds: string[]; ticketIds: string[] }
-export interface TraceResponse { items: TraceItem[]; truncated: boolean; from: string; to: string; links: TraceLinks }
+export interface TraceResponse { items: TraceItem[]; truncated: boolean; from: string; to: string; links: TraceLinks; matched?: string[] }
 
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -38,11 +38,15 @@ const ORDER_CODE_RE = /^DT\d{6}[0-9A-Z]{6}$/i;
 const IPV4_RE = /^(\d{1,3}\.){3}\d{1,3}$/;
 const IPV6_RE = /^[0-9a-f:]+:[0-9a-f:.]*$/i;
 
-/** What an identifier typed without a kind is: an order code (DT…), an order id (any UUID), an IP, else a gateway transaction id. */
+/**
+ * What an identifier typed without a kind is: an order code (DT…), an IP, else a gateway transaction id. A UUID
+ * alone does not say what it names: it is looked up as an order, a customer, a ticket or a payment attempt
+ * (kind `id`, one query) and the answer says which it was.
+ */
 export function detectKind(q: string): TraceKind {
   const v = q.trim();
   if (ORDER_CODE_RE.test(v)) return 'orderCode';
-  if (UUID_RE.test(v)) return 'orderId';
+  if (UUID_RE.test(v)) return 'id';
   if (IPV4_RE.test(v) || (v.includes(':') && IPV6_RE.test(v))) return 'ip';
   return 'txn';
 }
@@ -82,7 +86,7 @@ export function traceFilterProblem(f: TraceFilter): string | null {
   const q = f.q.trim();
   if (!q) return '';
   const kind = traceKind(f);
-  if ((kind === 'orderId' || kind === 'customerId') && !UUID_RE.test(q)) return 'Mã này phải là một UUID (ví dụ 0f8fad5b-d9cb-469f-a165-70867728950e).';
+  if ((kind === 'id' || kind === 'orderId' || kind === 'customerId') && !UUID_RE.test(q)) return 'Mã này phải là một UUID (ví dụ 0f8fad5b-d9cb-469f-a165-70867728950e).';
   if (kind === 'orderCode' && !/^[0-9A-Z]{6,32}$/i.test(q)) return 'Mã đơn chỉ gồm chữ và số (ví dụ DT261204TFFZQK).';
   if (kind === 'ip' && !(IPV4_RE.test(q) || IPV6_RE.test(q))) return 'Địa chỉ IP chưa đúng (ví dụ 203.0.113.9).';
   if (['txn', 'jti', 'requestId', 'deviceHash'].includes(kind) && !/^[A-Za-z0-9._:-]{1,128}$/.test(q)) {
@@ -192,6 +196,11 @@ function traceRow(it: TraceItem): HTMLElement {
         h('pre', { class: 'trace-payload', 'data-payload': true }, payloadText(it.payload)))));
 }
 
+/** What a UUID looked up without a kind turned out to be, in words. */
+export const MATCHED_LABEL: Record<string, string> = {
+  orderId: 'ID đơn hàng', customerId: 'ID khách hàng', ticketId: 'ID vé', attemptId: 'ID lần thanh toán',
+};
+
 const isUnauthenticated = (e: unknown) => e instanceof ApiError && e.code === 'UNAUTHENTICATED';
 
 export interface TraceViewHooks { onUnauthenticated?: () => void }
@@ -202,7 +211,7 @@ function linksLine(links: TraceLinks, f: TraceFilter): HTMLElement | null {
   const out: HTMLElement[] = [];
   const add = (k: TraceKind, label: string, ids: string[]) => {
     for (const id of ids.slice(0, 5)) {
-      if (k === kind && id.toLowerCase() === q) continue;
+      if ((k === kind || kind === 'id') && id.toLowerCase() === q) continue;
       out.push(h('a', { href: traceHash({ kind: k, q: id, from: f.from, to: f.to }), 'data-link': k }, `${label} ${id.length > 13 ? `${id.slice(0, 8)}…` : id}`));
     }
   };
@@ -240,6 +249,8 @@ export function traceView(api: AdminApi, filter: TraceFilter, hooks: TraceViewHo
         h('p', { class: 'muted small', 'data-fact': 'count' }, res.truncated
           ? `Chỉ hiện ${res.items.length} sự kiện đầu tiên: thu hẹp khoảng ngày để xem phần sau.`
           : `${res.items.length} sự kiện, cũ nhất ở trên. Giờ Việt Nam.`),
+        traceKind(filter) === 'id' && res.matched?.length
+          ? h('p', { class: 'small', 'data-fact': 'matched' }, `Mã này khớp theo: ${res.matched.map((m) => MATCHED_LABEL[m] ?? m).join(', ')}.`) : '',
         linksLine(res.links, filter) ?? '',
         h('div', { class: 'sales-scroll' },
           h('table', { class: 'grid trace-table', 'data-trace-table': true },

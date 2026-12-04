@@ -2,6 +2,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { AdminApi } from '../src/api.js';
 import { emailsTable } from '../src/emails.js';
+import { riskFlagsView } from '../src/risk.js';
 import {
   EMPTY_TRACE_FILTER, TRACE_LIMIT, type TraceFilter, type TraceItem, type TraceResponse, detectKind, eventLabel, formatVnInstant, payloadText,
   traceFilterFromParams, traceFilterProblem, traceForm, traceHash, tracePath, traceView,
@@ -40,8 +41,8 @@ describe('trace: the filter', () => {
   it('detects the kind of an identifier', () => {
     expect(detectKind('DT261204TFFZQK')).toBe('orderCode');
     expect(detectKind(' dt261204tffzqk ')).toBe('orderCode');
-    expect(detectKind(ORDER)).toBe('orderId');
-    expect(detectKind(ORDER.toUpperCase())).toBe('orderId');
+    expect(detectKind(ORDER)).toBe('id'); // a bare UUID: order, customer, ticket or attempt
+    expect(detectKind(ORDER.toUpperCase())).toBe('id');
     expect(detectKind('203.0.113.9')).toBe('ip');
     expect(detectKind('2001:db8::1')).toBe('ip');
     expect(detectKind('15758914')).toBe('txn');
@@ -59,7 +60,8 @@ describe('trace: the filter', () => {
 
   it('builds the api path: the detected kind, the code in upper case, the days as Vietnam instants', () => {
     expect(tracePath(filter({ q: 'dt261204tffzqk' }))).toBe(`/v1/admin/trace?orderCode=DT261204TFFZQK&limit=${TRACE_LIMIT}`);
-    expect(tracePath(filter({ q: ORDER }))).toBe(`/v1/admin/trace?orderId=${ORDER}&limit=${TRACE_LIMIT}`);
+    expect(tracePath(filter({ q: ORDER }))).toBe(`/v1/admin/trace?id=${ORDER}&limit=${TRACE_LIMIT}`);
+    expect(tracePath(filter({ kind: 'orderId', q: ORDER }))).toBe(`/v1/admin/trace?orderId=${ORDER}&limit=${TRACE_LIMIT}`);
     expect(tracePath(filter({ kind: 'customerId', q: CUSTOMER, from: '2026-12-01', to: '2026-12-04' })))
       .toBe(`/v1/admin/trace?customerId=${CUSTOMER}&from=2026-12-01T00%3A00%3A00%2B07%3A00&to=2026-12-05T00%3A00%3A00%2B07%3A00&limit=${TRACE_LIMIT}`);
   });
@@ -68,6 +70,7 @@ describe('trace: the filter', () => {
     expect(traceFilterProblem(filter())).toBe(''); // nothing to search yet
     expect(traceFilterProblem(filter({ q: 'DT261204TFFZQK' }))).toBeNull();
     expect(traceFilterProblem(filter({ kind: 'customerId', q: 'abc' }))).toContain('UUID');
+    expect(traceFilterProblem(filter({ kind: 'id', q: 'abc' }))).toContain('UUID');
     expect(traceFilterProblem(filter({ kind: 'txn', q: "a' OR 1=1" }))).toContain('chữ, số');
     expect(traceFilterProblem(filter({ q: '203.0.113.9' }))).toContain('Từ ngày');
     expect(traceFilterProblem(filter({ q: '203.0.113.9', from: '2026-12-01' }))).toBeNull();
@@ -96,7 +99,7 @@ describe('trace: the form', () => {
     const q = form.querySelector<HTMLInputElement>('[name="q"]')!;
     q.value = ORDER;
     q.dispatchEvent(new Event('input'));
-    expect(form.querySelector('[data-fact="detected"]')!.textContent).toBe('Nhận diện: ID đơn hàng (UUID)');
+    expect(form.querySelector('[data-fact="detected"]')!.textContent).toBe('Nhận diện: UUID bất kỳ (đơn, khách, vé, lần thanh toán)');
     const kind = form.querySelector<HTMLSelectElement>('[name="kind"]')!;
     kind.value = 'customerId';
     kind.dispatchEvent(new Event('change'));
@@ -170,11 +173,25 @@ describe('trace: the timeline', () => {
     await none.ready;
     expect(none.el.querySelector('[data-state="empty"]')!.textContent).toContain('Không có sự kiện nào');
     expect(none.el.querySelector('table')).toBeNull();
-    const cut = traceView(fakeApi(() => json(200, answer([item()], { truncated: true }))).api, filter({ q: ORDER }));
+    const cut = traceView(fakeApi(() => json(200, answer([item()], { truncated: true }))).api, filter({ kind: 'orderId', q: ORDER }));
     await cut.ready;
     expect(cut.el.querySelector('[data-fact="count"]')!.textContent).toContain('Chỉ hiện 1 sự kiện đầu tiên');
     // searched by the order id: the same order is not offered again
     expect([...cut.el.querySelectorAll('[data-fact="links"] a')].map((a) => a.getAttribute('data-link'))).toEqual(['customerId']);
+    expect(cut.el.querySelector('[data-fact="matched"]')).toBeNull();
+  });
+
+  it('a bare UUID is looked up as any id, and the page says what it matched', async () => {
+    const { api, calls } = fakeApi(() => json(200, answer([item()], { matched: ['customerId'] })));
+    const v = traceView(api, filter({ q: CUSTOMER }));
+    await v.ready;
+    expect(calls).toEqual([`/v1/admin/trace?id=${CUSTOMER}&limit=${TRACE_LIMIT}`]);
+    expect(v.el.querySelector('[data-fact="matched"]')!.textContent).toBe('Mã này khớp theo: ID khách hàng.');
+    // the id itself is not offered again, whatever it was
+    expect([...v.el.querySelectorAll('[data-fact="links"] a')].map((a) => a.getAttribute('href'))).toEqual([`#/trace?kind=orderId&q=${ORDER}`]);
+    const both = traceView(fakeApi(() => json(200, answer([item()], { matched: ['orderId', 'ticketId'] }))).api, filter({ kind: 'id', q: ORDER }));
+    await both.ready;
+    expect(both.el.querySelector('[data-fact="matched"]')!.textContent).toBe('Mã này khớp theo: ID đơn hàng, ID vé.');
   });
 
   it('shows the store being down with "Thử lại", which loads again; 401 goes to the login', async () => {
@@ -199,6 +216,14 @@ describe('trace: the timeline', () => {
 });
 
 describe('trace: links from other pages', () => {
+  it('a risk-flag customer links to the trace of that customer', async () => {
+    const f = { id: 'f1', customerId: CUSTOMER, customerName: 'Khách', customerEmail: 'k@x.vn', customerStatus: 'active', showId: ORDER, orderId: null,
+      rule: 'TYPE_SWEEP', score: 40, details: {}, status: 'OPEN', createdAt: '2026-12-04T03:00:00Z', resolvedAt: null, resolvedBy: null, customerScore: 40, blocked: false };
+    const el = await riskFlagsView(fakeApi(() => json(200, { items: [f], blockScore: 100 })).api, { showId: '', status: '' },
+      { onChange: () => {}, confirm: () => true, onError: () => {} });
+    expect(el.querySelector(`[data-customer="${CUSTOMER}"] a[data-link="trace"]`)!.getAttribute('href')).toBe(`#/trace?kind=customerId&q=${CUSTOMER}`);
+  });
+
   it('an e-mail row links to the trace of its order', async () => {
     const mail = { id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee', orderId: ORDER, eventId: '', to: 'a@b.vn', subject: 'Vé', status: 'SENT', attempts: 1,
       lastError: null, createdAt: '2026-12-04T03:00:00Z', sentAt: null, ticketCodes: [] };

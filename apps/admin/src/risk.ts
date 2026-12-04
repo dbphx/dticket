@@ -4,6 +4,7 @@
 import { type AdminApi } from './api.js';
 import { h } from './dom.js';
 import { errorMessage, formatVnTime } from './format.js';
+import { traceHash } from './trace.js';
 
 export interface RiskFlag {
   id: string; customerId: string; customerName: string | null; customerEmail: string | null; customerStatus: string;
@@ -114,7 +115,8 @@ export async function riskFlagsView(api: AdminApi, filter: { showId: string; sta
       h('div', { class: 'show-head' },
         h('div', {},
           h('h3', {}, g.name ?? g.email ?? g.customerId),
-          h('div', { class: 'muted small' }, `${g.email ?? ''} · suất ${g.showId.slice(0, 8)} · tài khoản ${g.customerStatus === 'locked' ? 'đã chặn' : g.customerStatus}`)),
+          h('div', { class: 'muted small' }, `${g.email ?? ''} · suất ${g.showId.slice(0, 8)} · tài khoản ${g.customerStatus === 'locked' ? 'đã chặn' : g.customerStatus} · `,
+            h('a', { href: traceHash({ kind: 'customerId', q: g.customerId }), 'data-link': 'trace' }, 'Truy vết'))),
         h('div', { class: 'event-stats' },
           h('strong', { class: 'risk-score' }, `${g.score} điểm`),
           g.blocked ? h('span', { class: 'badge badge-cancelled' }, 'Chặn mua') : null)),
