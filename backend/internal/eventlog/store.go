@@ -14,6 +14,8 @@ import (
 
 	"github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
+
+	"github.com/dticket/backend/internal/platform/kafkax"
 )
 
 //go:embed schema/*.sql
@@ -26,8 +28,8 @@ type StoreConfig struct {
 	Username string
 	Password string
 	TLS      bool
-	// TTLShortDays is how long http and limit rows are kept (phase 2 sources), TTLLongDays every other row
-	// and the rejected records. Applied to the tables at every start.
+	// TTLShortDays is how long http and limit rows are kept (and the rejected records of the audit topic that
+	// are not gateway records), TTLLongDays every other row and every other rejected record. Applied to the tables at every start.
 	TTLShortDays int
 	TTLLongDays  int
 }
@@ -141,7 +143,11 @@ func (s *Store) Migrate(ctx context.Context) (changed []string, err error) {
 	}{
 		{"events", []int{short, long}, fmt.Sprintf("toDateTime(ts) + INTERVAL %d DAY DELETE WHERE source IN ('http', 'limit'), "+
 			"toDateTime(ts) + INTERVAL %d DAY DELETE WHERE source NOT IN ('http', 'limit')", short, long)},
-		{"rejected", []int{long}, fmt.Sprintf("toDateTime(ts) + INTERVAL %d DAY", long)},
+		// rejected audit records are kept like the rows they would have been: http and limit records (and a
+		// record of the audit topic whose kind cannot be told) the short time, gateway records and every
+		// domain record the long one. The type of a rejected audit record is its dt-event-type: audit.<kind>.
+		{"rejected", []int{short, long}, fmt.Sprintf("toDateTime(ts) + INTERVAL %d DAY DELETE WHERE topic = '%s' AND type != 'audit.gateway', "+
+			"toDateTime(ts) + INTERVAL %d DAY DELETE WHERE NOT (topic = '%s' AND type != 'audit.gateway')", short, kafkax.AuditTopic, long, kafkax.AuditTopic)},
 	} {
 		have, err := s.ttlDays(ctx, t.table)
 		if err != nil {

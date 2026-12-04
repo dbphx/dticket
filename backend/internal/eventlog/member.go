@@ -289,7 +289,8 @@ func (m *member) stored(s snapshot, took time.Duration) {
 	}
 	m.drop(upTo)
 	if n := len(s.rows); n > 0 {
-		m.proof = &s.rows[n-1]
+		last := s.rows[n-1] // a copy: a pointer into s.rows would keep the whole batch alive
+		m.proof = &last
 	}
 	hw := make(map[topicPartition]int64, len(commits))
 	for _, r := range commits {

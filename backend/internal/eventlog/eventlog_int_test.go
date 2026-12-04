@@ -99,7 +99,7 @@ func TestEventlogIntegration(t *testing.T) {
 		require.Eventually(t, func() bool { return s.Ping(ctx) == nil }, 60*time.Second, 200*time.Millisecond)
 		changed, err := s.Migrate(ctx)
 		require.NoError(t, err)
-		require.Equal(t, []string{"0001_init", "0002_id_indexes", "ttl events 90/400", "ttl rejected 400"}, changed)
+		require.Equal(t, []string{"0001_init", "0002_id_indexes", "ttl events 90/400", "ttl rejected 90/400"}, changed)
 		changed, err = s.Migrate(ctx)
 		require.NoError(t, err)
 		require.Empty(t, changed, "a second run changes nothing")
@@ -133,13 +133,21 @@ func TestEventlogIntegration(t *testing.T) {
 		require.NoError(t, err2)
 		require.NoError(t, err3)
 		require.Contains(t, append(ch2, ch3...), "ttl events 30/60")
-		require.Contains(t, append(ch2, ch3...), "ttl rejected 60")
+		require.Contains(t, append(ch2, ch3...), "ttl rejected 30/60")
 		changed, err = s2.Migrate(ctx)
 		require.NoError(t, err)
 		require.Empty(t, changed)
 		have, err := s2.ttlDays(ctx, "events")
 		require.NoError(t, err)
 		require.Equal(t, []int{30, 60}, have)
+		// rejected rows follow their source: audit http / limit records the short time, the rest the long one
+		have, err = s2.ttlDays(ctx, "rejected")
+		require.NoError(t, err)
+		require.Equal(t, []int{30, 60}, have)
+		var rddl string
+		require.NoError(t, s.conn.QueryRow(ctx, "SELECT create_table_query FROM system.tables WHERE database = 'ev_schema' AND name = 'rejected'").Scan(&rddl))
+		require.Contains(t, rddl, "topic = 'dticket.log.audit.v1'")
+		require.Contains(t, rddl, "audit.gateway")
 		require.EqualValues(t, 0, count(t, s, "SELECT count() FROM system.mutations WHERE database = 'ev_schema'"), "a TTL change starts no mutation")
 
 		// replicas starting together on an empty store

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -189,7 +190,8 @@ func TestAuditRecordsReachTheTraceInterleavedWithDomainEvents(t *testing.T) {
 	require.Equal(t, "201", create.Status)
 	require.Equal(t, customer, create.CustomerID)
 	require.Equal(t, "jti-a", create.AdmissionJTI)
-	require.Equal(t, "req-create-1", create.RequestID)
+	require.NotEqual(t, "req-create-1", create.RequestID, "the server's id, not the client's X-Request-Id")
+	require.Contains(t, string(create.Payload), `"client_request_id":"req-create-1"`)
 	gw := byOrder.Items[5]
 	require.Equal(t, "VNPAY", gw.Provider)
 	require.Equal(t, "14099001", gw.ProviderTxnID)
@@ -198,20 +200,29 @@ func TestAuditRecordsReachTheTraceInterleavedWithDomainEvents(t *testing.T) {
 	require.Contains(t, string(gw.Payload), `"signatureValid":true`)
 
 	// the other lookups phase 1 could not answer
-	require.Equal(t, []string{"http POST /v1/me/orders/{id}/payments", "gateway vnpay.create"}, line(trace("requestId=req-pay-1")))
+	payReq := byOrder.Items[2].RequestID
+	require.NotEmpty(t, payReq)
+	require.Equal(t, []string{"http POST /v1/me/orders/{id}/payments", "gateway vnpay.create"}, line(trace("requestId="+url.QueryEscape(payReq))))
+	require.Empty(t, trace("requestId=req-pay-1").Items, "a client's own id finds nothing: it is not a trace key")
 	require.Equal(t, []string{"gateway vnpay.ipn"}, line(trace("txn=14099001")))
 	require.Equal(t, []string{"gateway vnpay.create", "gateway vnpay.ipn"}, line(trace("txn=DTA-1")), "by the provider reference")
 	from := "&from=" + time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
 	byIP := trace("ip=203.0.113.77" + from)
 	require.Len(t, byIP.Items, 7, "every audit record of that address: 4 http, 2 gateway, 1 limit")
 	require.Len(t, trace("deviceHash=device-hash-1"+from).Items, 7)
-	refused := trace("requestId=req-redeem-1")
+	var redeemReq string
+	for _, it := range byIP.Items {
+		if it.Type == "POST /wr/v1/redeem" {
+			redeemReq = it.RequestID
+		}
+	}
+	refused := trace("requestId=" + url.QueryEscape(redeemReq))
 	require.Equal(t, []string{"http POST /wr/v1/redeem", "limit wr.account_limit"}, line(refused))
 	require.Equal(t, "429", refused.Items[0].Status)
 	require.Equal(t, "RATE_LIMITED", refused.Items[0].ErrorCode, "read from the error envelope")
 	require.Equal(t, "REFUSED", refused.Items[1].Status)
 	require.Equal(t, "RATE_LIMITED", refused.Items[1].ErrorCode)
 	require.Equal(t, customer, refused.Items[1].CustomerID)
-	require.Empty(t, trace("requestId=req-catalogue-1").Items, "a catalogue read is not logged")
+	require.EqualValues(t, 0, count(t, s, "SELECT count() FROM ev_audit.events FINAL WHERE type LIKE '%/v1/events%'"), "a catalogue read is not logged")
 	require.Len(t, trace("customerId="+customer).Items, 8, "everything but the gateway's own callback, which has no customer")
 }

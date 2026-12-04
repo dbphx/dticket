@@ -99,7 +99,7 @@ func Decode(r kafkax.Record) (row *Row, rej *Rejected, skip bool) {
 			return reject("schema_mismatch", "audit record of an unknown kind")
 		}
 	}
-	b, err := json.Marshal(pii.Mask(obj, maskRules...))
+	b, err := json.Marshal(maskFor(r.Topic)(obj, maskRules...))
 	if err != nil {
 		return reject("not_json", "payload cannot be re-encoded")
 	}
@@ -259,12 +259,22 @@ func serviceOf(topic string) string {
 	return ""
 }
 
-func rejectedPayload(v []byte) string {
+// maskFor is the masking of a topic's payloads: HTTP material (pii.MaskHTTP: a bare code, sessionId and denied
+// URL parameters go too) for the audit topic, whatever its producer already did; pii.Mask for the domain
+// topics, where code and sessionId are ordinary fields.
+func maskFor(topic string) func(any, ...pii.Rule) any {
+	if topic == kafkax.AuditTopic {
+		return pii.MaskHTTP
+	}
+	return pii.Mask
+}
+
+func rejectedPayload(topic string, v []byte) string {
 	dec := json.NewDecoder(bytes.NewReader(v))
 	dec.UseNumber()
 	var generic any
 	if err := dec.Decode(&generic); err == nil && !dec.More() {
-		if b, err := json.Marshal(pii.Mask(generic, maskRules...)); err == nil {
+		if b, err := json.Marshal(maskFor(topic)(generic, maskRules...)); err == nil {
 			return capText(string(b)) // cut JSON is still the masked one
 		}
 	}
@@ -290,5 +300,5 @@ func NewRejected(topic string, partition int32, offset int64, key, typ string, t
 		ts = time.Unix(0, 0).UTC()
 	}
 	return &Rejected{TS: ts, Topic: topic, Partition: partition, Offset: offset, Key: strings.ToValidUTF8(key, "?"), Type: typ,
-		Reason: reason, Payload: rejectedPayload(value)}
+		Reason: reason, Payload: rejectedPayload(topic, value)}
 }

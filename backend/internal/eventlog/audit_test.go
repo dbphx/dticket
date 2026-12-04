@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -144,4 +145,36 @@ func TestParseQueryRequestID(t *testing.T) {
 	}
 	_, issues := ParseQuery(url.Values{"txn": {"a/b"}}, now)
 	require.NotEmpty(t, issues, "only a request id may hold a slash")
+}
+
+// The consumer masks audit payloads as HTTP material whatever the producer did (a producer of an older build,
+// or another writer on the topic): a bare code, a sessionId and a signed URL do not reach the store, in events
+// or in rejected. Domain payloads keep their code and sessionId.
+func TestDecodeMasksAuditPayloadsAsHTTPMaterial(t *testing.T) {
+	raw := `{"kind":"gateway","service":"commerce","provider":"VNPAY","operation":"return","attrs":{"code":"OAUTH-CODE","sessionId":"LOGIN-SESSION","note":"kept"},` +
+		`"request":{"vnp_TxnRef":"R1","returnUrl":"https://shop.example/r?vnp_TxnRef=R1&vnp_SecureHash=SIGNED"}}`
+	r := kafkax.Record{Topic: kafkax.AuditTopic, Partition: 1, Offset: 9, Value: []byte(raw), Timestamp: time.UnixMilli(1_800_000_000_000), Headers: map[string]string{}}
+	row, rej, _ := Decode(r)
+	require.Nil(t, rej)
+	for _, s := range []string{"OAUTH-CODE", "LOGIN-SESSION", "SIGNED"} {
+		require.NotContains(t, row.Payload, s)
+	}
+	require.Contains(t, row.Payload, `"note":"kept"`)
+	require.Contains(t, row.Payload, `"returnUrl":"https://shop.example/r?vnp_TxnRef=R1"`)
+	// rejected (an unknown kind): the same masking
+	bad := r
+	bad.Value = []byte(strings.Replace(raw, `"kind":"gateway"`, `"kind":"debug"`, 1))
+	_, rej, _ = Decode(bad)
+	require.NotNil(t, rej)
+	for _, s := range []string{"OAUTH-CODE", "LOGIN-SESSION", "SIGNED"} {
+		require.NotContains(t, rej.Payload, s)
+	}
+	require.Contains(t, rej.Payload, `"note":"kept"`)
+	// a domain record is masked as before: its code and sessionId are fields, not credentials
+	dom := kafkax.Record{Topic: "dticket.catalog.event.v1", Value: []byte(`{"code":"GA","sessionId":"wr-session-1"}`), Timestamp: time.UnixMilli(1_800_000_000_000),
+		Headers: map[string]string{kafkax.HeaderEventType: "catalog.something"}}
+	row, rej, _ = Decode(dom)
+	require.Nil(t, rej)
+	require.Contains(t, row.Payload, `"code":"GA"`)
+	require.Contains(t, row.Payload, `"sessionId":"wr-session-1"`)
 }
