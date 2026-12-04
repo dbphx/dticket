@@ -1,0 +1,215 @@
+package eventlog
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
+
+	eventsv1 "github.com/dticket/backend/gen/dticket/events/v1"
+	"github.com/dticket/backend/internal/platform/kafkax"
+	"github.com/dticket/backend/internal/platform/outboxrelay"
+	"github.com/dticket/backend/internal/platform/pii"
+)
+
+// maxRejectedPayload caps the payload kept with a rejected record.
+const maxRejectedPayload = 4 << 10
+
+var unmarshal = protojson.UnmarshalOptions{DiscardUnknown: true}
+
+// Topics are the source topics of phase 1: every domain topic of the topic table. The DLQ topics are not
+// read: their records are copies of records of these topics.
+func Topics() []string {
+	var out []string
+	for _, t := range kafkax.Topics {
+		if !strings.HasPrefix(t.Name, "dticket.dlq.") {
+			out = append(out, t.Name)
+		}
+	}
+	return out
+}
+
+// Decode turns a record into what is stored for it: a Row, a Rejected (the value is not a JSON object, or does
+// not parse as the proto message its headers name), or nothing (skip: a tombstone of a compacted topic).
+// An event type without a known schema is still a Row: payload, topic, partition, offset and time, no keys.
+// Decode is deterministic: a replayed record gives the same row (the storage collapses it).
+func Decode(r kafkax.Record) (row *Row, rej *Rejected, skip bool) {
+	if len(r.Value) == 0 {
+		return nil, nil, true
+	}
+	ts := occurredAt(r)
+	typ := r.EventType()
+	reject := func(reason string) (*Row, *Rejected, bool) {
+		return nil, &Rejected{TS: ts, Topic: r.Topic, Partition: r.Partition, Offset: r.Offset, Key: r.Key, Type: typ,
+			Reason: reason, Payload: rejectedPayload(r.Value)}, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(r.Value))
+	dec.UseNumber()
+	var generic any
+	if err := dec.Decode(&generic); err != nil {
+		return reject("payload is not JSON")
+	}
+	obj, ok := generic.(map[string]any)
+	if !ok || dec.More() {
+		return reject("payload is not one JSON object")
+	}
+	row = &Row{TS: ts, Source: SourceDomain, Service: serviceOf(r.Topic), Type: typ, Topic: r.Topic, Partition: r.Partition, Offset: r.Offset}
+	if msg := messageFor(r); msg != nil {
+		if err := unmarshal.Unmarshal(r.Value, msg); err != nil {
+			return reject(fmt.Sprintf("payload is not a %s", msg.ProtoReflect().Descriptor().FullName()))
+		}
+		keys(row, msg)
+	}
+	b, err := json.Marshal(pii.Mask(obj))
+	if err != nil {
+		return reject("payload cannot be re-encoded")
+	}
+	row.Payload = string(b)
+	return row, nil, false
+}
+
+// messageFor is a new message of the record's schema: the dt-schema header, else the schema of its
+// dt-event-type (outboxrelay.Schemas); nil when neither names a generated type.
+func messageFor(r kafkax.Record) proto.Message {
+	name := r.Headers[kafkax.HeaderSchema]
+	if name == "" {
+		name = outboxrelay.Schemas[r.EventType()]
+	}
+	if name == "" {
+		return nil
+	}
+	mt, err := protoregistry.GlobalTypes.FindMessageByName(protoreflect.FullName(name))
+	if err != nil {
+		return nil
+	}
+	return mt.New().Interface()
+}
+
+// keys fills the id columns of row from the event. One switch case per generated event type; a type added
+// to the protos and not here is stored without keys (TestKeysCoverEveryEventMessage fails until it is listed).
+func keys(row *Row, m proto.Message) {
+	switch e := m.(type) {
+	case *eventsv1.OrderCreated:
+		row.OrderID, row.CustomerID, row.ShowID, row.EventID, row.AdmissionJTI = e.GetOrderId(), e.GetCustomerId(), e.GetShowId(), e.GetEventId(), e.GetAdmissionJti()
+	case *eventsv1.OrderPaid:
+		row.OrderID, row.CustomerID, row.ShowID, row.EventID, row.AdmissionJTI = e.GetOrderId(), e.GetCustomerId(), e.GetShowId(), e.GetEventId(), e.GetAdmissionJti()
+		row.AttemptID = e.GetPaidAttemptId()
+		if s := e.GetSnapshot(); s != nil {
+			row.OrderCode = s.GetOrderCode()
+			if row.EventID == "" {
+				row.EventID = s.GetEventId()
+			}
+			var seats []string
+			for _, it := range s.GetItems() {
+				if it.GetShowSeatId() != "" {
+					seats = append(seats, it.GetShowSeatId())
+				}
+			}
+			row.SeatID = only(seats)
+		}
+	case *eventsv1.OrderCancelled:
+		row.OrderID, row.CustomerID, row.ShowID = e.GetOrderId(), e.GetCustomerId(), e.GetShowId()
+	case *eventsv1.OrderExpired:
+		row.OrderID, row.CustomerID, row.ShowID = e.GetOrderId(), e.GetCustomerId(), e.GetShowId()
+	case *eventsv1.OrderRefunded:
+		row.OrderID, row.CustomerID, row.ShowID, row.AttemptID = e.GetOrderId(), e.GetCustomerId(), e.GetShowId(), e.GetAttemptId()
+	case *eventsv1.RefundEvent:
+		row.OrderID = e.GetOrderId()
+		if row.Type == "refund.failed" {
+			row.Status = "FAILED"
+		}
+	case *eventsv1.PaymentEvent:
+		row.OrderID, row.AttemptID, row.ErrorCode = e.GetOrderId(), e.GetAttemptId(), e.GetResultCode()
+		if row.Type == "payment.attempt_failed" {
+			row.Status = "FAILED"
+		}
+	case *eventsv1.TicketsIssued:
+		row.OrderID, row.CustomerID, row.EventID, row.ShowID, row.OrderCode = e.GetOrderId(), e.GetCustomerId(), e.GetEventId(), e.GetShowId(), e.GetOrderCode()
+		row.TicketID = only(e.GetTicketIds())
+	case *eventsv1.TicketVoided:
+		row.TicketID, row.OrderID, row.ShowID = e.GetTicketId(), e.GetOrderId(), e.GetShowId()
+	case *eventsv1.TicketCheckedIn:
+		row.TicketID, row.OrderID, row.ShowID = e.GetTicketId(), e.GetOrderId(), e.GetShowId()
+	case *eventsv1.CheckinDuplicateDetected:
+		row.TicketID, row.OrderID, row.ShowID = e.GetTicketId(), e.GetOrderId(), e.GetShowId()
+	case *eventsv1.EmailEvent:
+		row.OrderID, row.Status = e.GetOrderId(), e.GetStatus()
+	case *eventsv1.EventState:
+		row.EventID, row.Status = e.GetEventId(), e.GetStatus()
+	case *eventsv1.CatalogFact:
+		row.EventID, row.ShowID = e.GetEventId(), e.GetShowId()
+	case *eventsv1.CustomerState:
+		row.CustomerID, row.Status = e.GetCustomerId(), e.GetStatus()
+	case *eventsv1.SessionState:
+		row.QueueID, row.EventID, row.Status = e.GetQueueId(), e.GetEventId(), e.GetState()
+	case *eventsv1.Revocation:
+		row.QueueID, row.CustomerID, row.AdmissionJTI = e.GetQueueId(), e.GetCustomerId(), e.GetJti()
+	case *eventsv1.Availability:
+		row.ShowID, row.EventID = e.GetShowId(), e.GetEventId()
+	}
+}
+
+// only is the single distinct value of ids, "" when there are none or several (seat_id and ticket_id name one
+// seat / ticket; an event about several keeps them in its payload).
+func only(ids []string) string {
+	if len(ids) == 0 {
+		return ""
+	}
+	for _, id := range ids[1:] {
+		if id != ids[0] {
+			return ""
+		}
+	}
+	return ids[0]
+}
+
+// occurredAt is the event's time: the dt-occurred-at header (the outbox row's created_at), else the record's
+// timestamp; milliseconds, UTC.
+func occurredAt(r kafkax.Record) time.Time {
+	if v := r.Headers[kafkax.HeaderOccurredAt]; v != "" {
+		if t, err := time.Parse(time.RFC3339Nano, v); err == nil {
+			return t.UTC().Truncate(time.Millisecond)
+		}
+	}
+	return r.Timestamp.UTC().Truncate(time.Millisecond)
+}
+
+// serviceOf is the service segment of a topic name: dticket.commerce.order.v1 → commerce.
+func serviceOf(topic string) string {
+	p := strings.Split(topic, ".")
+	if len(p) >= 3 && p[0] == "dticket" {
+		return p[1]
+	}
+	return ""
+}
+
+func rejectedPayload(v []byte) string {
+	dec := json.NewDecoder(bytes.NewReader(v))
+	dec.UseNumber()
+	var generic any
+	if err := dec.Decode(&generic); err == nil && !dec.More() {
+		if b, err := json.Marshal(pii.Mask(generic)); err == nil {
+			return capText(string(b)) // cut JSON is still the masked one
+		}
+	}
+	return capText(pii.Text(strings.ToValidUTF8(string(v[:min(len(v), 2*maxRejectedPayload)]), string(utf8.RuneError))))
+}
+
+// capText cuts s to maxRejectedPayload bytes on a rune boundary.
+func capText(s string) string {
+	if len(s) <= maxRejectedPayload {
+		return s
+	}
+	s = s[:maxRejectedPayload]
+	for len(s) > 0 && !utf8.ValidString(s) {
+		s = s[:len(s)-1]
+	}
+	return s
+}

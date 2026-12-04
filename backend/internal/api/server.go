@@ -45,6 +45,8 @@ type Deps struct {
 	Commerce Module
 	// Tickets is ticketing's public routes (internal/tickets/http): the buyer's "Vé của tôi" (cmd/ticketing).
 	Tickets Module
+	// Trace is the event log's backoffice route (internal/eventlog: GET /v1/admin/trace), mounted by cmd/eventlog.
+	Trace Module
 	// Service names the process in traces ("" = "api").
 	Service string
 }
@@ -73,7 +75,7 @@ func NewServer(d Deps) http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
-	for _, m := range []Module{d.Guard, d.Identity, d.Catalog, d.Orders, d.Payments, d.Admin, d.Notification, d.Commerce, d.Tickets} {
+	for _, m := range []Module{d.Guard, d.Identity, d.Catalog, d.Orders, d.Payments, d.Admin, d.Notification, d.Commerce, d.Tickets, d.Trace} {
 		if m != nil {
 			m.Mount(r)
 		}
