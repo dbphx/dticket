@@ -132,7 +132,7 @@ routes by `tools/gateway/routes.test.mjs`):
 | buyer edge | `^~ /v1/admin/`, any other `/v1/` | 404 |
 | backoffice | `~ ^/v1/admin/(shows/[^/]+/(checkin\|attendees)\|checkin/)` | ticketing |
 | backoffice | `/v1/admin/emails` | notification (commerce as backup) |
-| backoffice | `/v1/admin/risk-flags` | commerce |
+| backoffice | `/v1/admin/risk-flags`, `/v1/admin/sales` | commerce |
 | backoffice | `/v1/admin/` (rest; seat map upload ≤ 3 MB) | catalog |
 | backoffice | `/admin/v1/waiting-room/` | queue-http |
 
