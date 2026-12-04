@@ -14,6 +14,8 @@
 // announced once. Only when there is nothing inline to announce (a message without a home, or one inside a
 // hidden container) is the bar's text itself the alert; a countdown in it ticks with aria-live=off, like
 // retry-countdown.ts does inline.
+// Escape closes the bar (not while a dialog is open or focused: Escape is that dialog's). The key is only
+// listened to, never preventDefault-ed or stopped: the page's own Escape handlers run as well.
 // The same file serves apps/web and apps/waiting-page (the apps share no code: keep the two copies identical).
 
 export interface Box { left: number; top: number; right: number; bottom: number }
@@ -81,6 +83,9 @@ export const ERROR_SELECTOR = '.error, [role="alert"], [data-error-visible]';
 export const PRESS_MS = 5_000;
 /** The inline message must stay in view this long before the bar goes (a flick past it does not count). */
 export const SEEN_MS = 500;
+/** A catch-all message goes with the buyer's next press only once it has been up this long (a stray tap right
+ *  after it appeared must not take away the only trace of a fault); × and Escape close it at any time. */
+export const READ_MS = 4_000;
 const SCROLL_SETTLE_MS = 700;
 const GAP = 12;
 const SCROLL_KEYS = new Set(['PageUp', 'PageDown', 'Home', 'End', 'ArrowUp', 'ArrowDown', ' ']);
@@ -180,6 +185,8 @@ interface Active {
   /** Since when the inline element has been in view while the bar shows (ms), or null. */
   seenSince: number | null;
   untilPress: boolean;
+  /** When show() put it up (ms). */
+  shownAt: number;
 }
 
 interface Press {
@@ -270,14 +277,19 @@ export class ErrorVisibility {
       if (k.key === 'Escape') return this.escape(k, t);
       if (SCROLL_KEYS.has(k.key) && !t?.closest(`${TYPING}, button, a[href], [role="button"]`)) scrolled();
     });
-    const moved = () => this.onMoved();
+    // … and dragging the page's scrollbar: a mouse button pressed on the document element itself (the scrollbar
+    // belongs to no content element), and the page scrolling while it is the last thing pressed
+    let onScrollbar = false;
+    on(doc, 'mousedown', (ev) => { onScrollbar = ev.target === doc.documentElement; }, { capture: true });
+    on(doc, 'mouseup', () => { onScrollbar = false; }, { capture: true });
+    const moved = () => { if (onScrollbar) scrolled(); this.onMoved(); };
     on(win, 'scroll', moved, { capture: true, passive: true });
     on(win, 'resize', moved);
     on(win?.visualViewport, 'resize', moved);
     on(win?.visualViewport, 'scroll', moved);
     this.observer = new MutationObserver((records) => this.observed(records));
     this.observer.observe(doc.documentElement, {
-      subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['hidden', 'class', 'open'],
+      subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['hidden', 'class', 'open', 'role', 'data-error-visible'],
     });
     this.scan();
     return this;
@@ -294,8 +306,10 @@ export class ErrorVisibility {
 
   private pressed(target: EventTarget | null): void {
     if (!(target instanceof Element) || this.bar.contains(target)) return;
-    this.press = { at: this.env.now(), scope: scopeOf(target), moved: false };
-    if (this.active?.el === null && this.active.untilPress) this.end();
+    const now = this.env.now();
+    this.press = { at: now, scope: scopeOf(target), moved: false };
+    const a = this.active;
+    if (a?.el === null && a.untilPress && now - a.shownAt >= READ_MS) this.end();
   }
 
   /** Escape closes the bar, unless a dialog is open or has the focus (Escape is its own to close with). */
@@ -326,7 +340,7 @@ export class ErrorVisibility {
       if (r.type === 'childList' && (r.addedNodes[0] ?? r.removedNodes[0]) === this.bar && r.addedNodes.length + r.removedNodes.length === 1) continue; // the bar being moved
       const el = n.closest(ERROR_SELECTOR);
       if (el && !el.closest(OFF)) {
-        // a `hidden` / `class` change counts for the element itself only (an ancestor's does not rewrite it)
+        // a `hidden` / `class` / `role` change counts for the element itself only (an ancestor's does not rewrite it)
         if (r.type !== 'attributes' || el === n) this.touched.add(el as HTMLElement);
       } else if (r.type === 'attributes' && this.last.has(n)) {
         this.touched.add(n as HTMLElement); // it lost the class that made it an error
@@ -417,7 +431,7 @@ export class ErrorVisibility {
     const a = this.active;
     if (a && a.el === null && a.text === text) return;
     this.serial++;
-    this.active = { el: null, text, barred: false, dismissed: false, seenSince: null, untilPress: !!o.untilPress };
+    this.active = { el: null, text, barred: false, dismissed: false, seenSince: null, untilPress: !!o.untilPress, shownAt: this.env.now() };
     this.raise();
   }
 
@@ -437,7 +451,7 @@ export class ErrorVisibility {
     const serial = ++this.serial;
     const now = env.now();
     this.episodeAt.set(el, now);
-    this.active = { el, text: this.shown(el), barred: false, dismissed: false, seenSince: null, untilPress: false };
+    this.active = { el, text: this.shown(el), barred: false, dismissed: false, seenSince: null, untilPress: false, shownAt: now };
     const state = seen(el, env);
     if (state === 'visible') return this.lower();
     if (state === 'unrendered' || o.scroll === false || !this.answersPress(el, now)) return this.raise();
@@ -637,7 +651,10 @@ export const LEAVING_MS = 5_000;
  * A failure no code caught (a rejected promise, an exception in a handler) leaves a button that seems dead: the
  * bar says so, in the words `text` gives. Not everything unhandled is a failure the buyer should hear of:
  *   - an AbortError is a request somebody cancelled on purpose;
- *   - while the page is hidden or being left (pagehide, beforeunload), requests die with the navigation;
+ *   - while the page is being left (pagehide; 5 s after beforeunload), requests die with the navigation. A leave
+ *     that was cancelled (the buyer stayed) is over at their next pointerdown or keydown: the page is evidently
+ *     still here, and a failure from then on is said;
+ *   - while the tab is hidden nothing is shown, but the last failure is kept and said when the tab shows again;
  *   - an exception of a script that is not this site's (an extension, a third-party widget: another origin's
  *     file, or no file and no stack of ours) is not ours to report.
  * The message goes with the buyer's next press (they try again; a new failure says so itself) and with a page
@@ -648,21 +665,40 @@ export function catchUnexpected(win: Window, v: ErrorVisibility, text: (reason: 
   const origin = win.location.origin;
   let leftAt = -Infinity;
   let gone = false;
+  /** The last failure that came while the tab was hidden (its text), for when it shows again. */
+  let kept: string | null = null;
   const quiet = (reason: unknown): boolean =>
-    (reason as { name?: unknown } | null)?.name === 'AbortError' || doc.visibilityState === 'hidden' || gone || now() - leftAt < LEAVING_MS;
+    (reason as { name?: unknown } | null)?.name === 'AbortError' || gone || now() - leftAt < LEAVING_MS;
   const ours = (ev: ErrorEvent): boolean => {
     if (!(ev.error instanceof Error)) return false; // "Script error." of another origin, a resource that failed
     if (ev.filename) return ev.filename.startsWith(`${origin}/`);
     return !!ev.error.stack && ev.error.stack.includes(origin);
   };
-  const say = (reason: unknown) => { if (!quiet(reason)) v.show(text(reason), { untilPress: true }); };
+  const say = (reason: unknown) => {
+    if (quiet(reason)) return;
+    if (doc.visibilityState === 'hidden') kept = text(reason);
+    else v.show(text(reason), { untilPress: true });
+  };
+  const here = () => { leftAt = -Infinity; };
+  const visible = () => {
+    if (doc.visibilityState === 'hidden' || kept === null) return;
+    const t = kept;
+    kept = null;
+    if (!gone) v.show(t, { untilPress: true });
+  };
   const listeners: Array<[string, (ev: Event) => void]> = [
     ['unhandledrejection', (ev) => say((ev as PromiseRejectionEvent).reason)],
     ['error', (ev) => { if (ours(ev as ErrorEvent)) say((ev as ErrorEvent).error); }],
     ['beforeunload', () => { leftAt = now(); }],
-    ['pagehide', () => { gone = true; }],
+    ['pagehide', () => { gone = true; kept = null; }],
+    ['pointerdown', here],
+    ['keydown', here],
     ['pageshow', (ev) => { gone = false; leftAt = -Infinity; if ((ev as PageTransitionEvent).persisted) v.clear(); }],
   ];
-  for (const [type, fn] of listeners) win.addEventListener(type, fn);
-  return () => { for (const [type, fn] of listeners) win.removeEventListener(type, fn); };
+  for (const [type, fn] of listeners) win.addEventListener(type, fn, true);
+  doc.addEventListener('visibilitychange', visible);
+  return () => {
+    for (const [type, fn] of listeners) win.removeEventListener(type, fn, true);
+    doc.removeEventListener('visibilitychange', visible);
+  };
 }

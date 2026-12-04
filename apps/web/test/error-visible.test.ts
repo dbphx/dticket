@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { ErrorVisibility, LEAVING_MS, PRESS_MS, SEEN_MS, catchUnexpected, inside, scopeOf, seen, watchErrors, type Box, type Env } from '../src/error-visible.js';
+import { ErrorVisibility, LEAVING_MS, PRESS_MS, READ_MS, SEEN_MS, catchUnexpected, inside, scopeOf, seen, watchErrors, type Box, type Env } from '../src/error-visible.js';
 
 const VP: Box = { left: 0, top: 0, right: 375, bottom: 667 };
 const IN: Box = { left: 20, top: 300, right: 355, bottom: 324 };
@@ -640,6 +640,25 @@ describe('does the error answer a press (only then is the page scrolled)', () =>
     }
   });
 
+  it('dragging the page\'s scrollbar (a mouse button down on the document element, then the page scrolls) is the buyer scrolling', async () => {
+    document.getElementById('go')!.click();
+    document.documentElement.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+    window.dispatchEvent(new Event('scroll'));
+    say(box, 'Hệ thống đang quá tải.');
+    await flush();
+    expect(lay.scrolls).toEqual([]);
+    expect(barText()).toBe('Hệ thống đang quá tải.');
+    // a mouse button down on content, then the page scrolling by itself, is not
+    say(box, null);
+    await flush();
+    document.getElementById('go')!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+    document.getElementById('go')!.click();
+    window.dispatchEvent(new Event('scroll'));
+    say(box, 'Hệ thống đang quá tải.');
+    await flush();
+    expect(lay.scrolls.length).toBe(1);
+  });
+
   it('the page\'s own scrolling (focus, scrollIntoView) and typing keys are not the buyer scrolling', async () => {
     document.getElementById('go')!.click();
     window.dispatchEvent(new Event('scroll'));
@@ -739,6 +758,25 @@ describe('the observer\'s cost', () => {
     await flush();
     expect(barText()).toBeNull();
   });
+
+  it('an element that becomes an alert (role, data-error-visible) is noticed, and one that stops being it', async () => {
+    document.querySelector('main')!.insertAdjacentHTML('beforeend', '<p id="note">Phiên đã hết hạn.</p><p id="lead">Đơn đã hết thời gian giữ.</p>');
+    const note = document.getElementById('note')!;
+    const lead = document.getElementById('lead')!;
+    lay.boxes.set(note, BELOW);
+    lay.boxes.set(lead, { ...BELOW, top: 1000, bottom: 1024 });
+    await flush();
+    expect(barText()).toBeNull();
+    note.setAttribute('role', 'alert');
+    await flush();
+    expect(barText()).toBe('Phiên đã hết hạn.');
+    note.removeAttribute('role');
+    await flush();
+    expect(barText()).toBeNull();
+    lead.setAttribute('data-error-visible', '');
+    await flush();
+    expect(barText()).toBe('Đơn đã hết thời gian giữ.');
+  });
 });
 
 describe('failures nobody caught (catchUnexpected)', () => {
@@ -774,13 +812,47 @@ describe('failures nobody caught (catchUnexpected)', () => {
     expect(barText()).toBeNull();
   });
 
-  it('while the page is hidden: nothing', () => {
+  it('while the tab is hidden: nothing is shown; the last failure is said once when the tab shows again', () => {
     hidden = true;
     reject(new Error('x'));
+    reject(new Error('api'));
+    expect(barText()).toBeNull();
+    document.dispatchEvent(new Event('visibilitychange')); // still hidden
     expect(barText()).toBeNull();
     hidden = false;
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(barText()).toBe('Mất kết nối.');
+    expect(document.querySelectorAll('.error-bar').length).toBe(1);
+    v.bar.querySelector('button')!.click();
+    document.dispatchEvent(new Event('visibilitychange')); // nothing kept any more
+    expect(barText()).toBeNull();
+  });
+
+  it('a cancelled request while hidden is not kept, and a page left while hidden says nothing later', () => {
+    hidden = true;
+    reject(new DOMException('aborted', 'AbortError'));
+    hidden = false;
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(barText()).toBeNull();
+    hidden = true;
     reject(new Error('x'));
-    expect(barText()).not.toBeNull();
+    window.dispatchEvent(new Event('pagehide'));
+    window.dispatchEvent(new Event('pageshow'));
+    hidden = false;
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(barText()).toBeNull();
+  });
+
+  it('a leave that was cancelled is over at the buyer\'s next pointerdown or keydown: a fault after it is said', () => {
+    for (const input of ['pointerdown', 'keydown']) {
+      window.dispatchEvent(new Event('beforeunload'));
+      reject(new Error('x'));
+      expect(barText()).toBeNull();
+      document.body.dispatchEvent(new Event(input, { bubbles: true }));
+      reject(new Error('x'));
+      expect(barText()).not.toBeNull();
+      v.clear();
+    }
   });
 
   it('while the page is being left (beforeunload, pagehide): nothing; a leave that was cancelled ends', () => {
@@ -833,11 +905,19 @@ describe('failures nobody caught (catchUnexpected)', () => {
   it('it goes with the buyer\'s next press (and can then be said again), and with a page restored from the back/forward cache', () => {
     reject(new Error('x'));
     expect(barText()).not.toBeNull();
+    lay.advance(READ_MS - 1);
+    press(); // a stray tap before it could be read: it stays
+    expect(barText()).not.toBeNull();
+    lay.advance(1);
     press();
     expect(barText()).toBeNull();
     reject(new Error('x'));
     expect(barText()).not.toBeNull();
     window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }));
+    expect(barText()).toBeNull();
+    // × and Escape close it at once, however new it is
+    reject(new Error('x'));
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     expect(barText()).toBeNull();
   });
 
