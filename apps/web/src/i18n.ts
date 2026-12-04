@@ -212,6 +212,8 @@ export interface Strings {
   canRetry: string;
   /** The close button of the error bar (error-visible.ts): its accessible name. */
   closeError: string;
+  /** A failure no code caught and that has no reference code to quote (error-visible.ts catchUnexpected). */
+  unexpected: string;
   generic: (ref: string) => string;
   /** A 5xx without a known code: a temporary fault, with the reference for support. */
   serverError: (ref: string) => string;
@@ -579,6 +581,7 @@ export const VI: Strings = {
   network: 'Mất kết nối. Kiểm tra mạng rồi thử lại.',
   canRetry: 'Bạn có thể thử lại.',
   closeError: 'Đóng thông báo lỗi',
+  unexpected: 'Đã có lỗi xảy ra. Vui lòng thử lại.',
   generic: (ref) => `Đã có lỗi xảy ra. Vui lòng thử lại; nếu vẫn lỗi, hãy liên hệ hỗ trợ kèm mã tham chiếu ${ref}.`,
   serverError: (ref) => `Hệ thống đang gặp sự cố tạm thời. Vui lòng thử lại sau ít phút (mã tham chiếu ${ref}).`,
 };
@@ -869,6 +872,7 @@ export const EN: Strings = {
   network: 'Connection lost. Check your network and try again.',
   canRetry: 'You can try again now.',
   closeError: 'Dismiss error message',
+  unexpected: 'Something went wrong. Please try again.',
   generic: (ref) => `Something went wrong. Please try again; if it keeps failing, contact support with reference ${ref}.`,
   serverError: (ref) => `We are having a temporary problem. Please try again in a few minutes (reference ${ref}).`,
 };
@@ -890,6 +894,12 @@ export function canonicalCode(e: ApiError): string {
 }
 
 /** Spec 04 §3.3: code → message; unknown → a plain message with the code as reference (never the code alone). */
+/** The message for a failure nobody caught: the api's own wording when it is an api error (it has a code), else a
+ *  plain one; never a reference code that does not exist ("UNKNOWN"). */
+export function unexpectedMessage(t: Strings, e: unknown): string {
+  return e instanceof ApiError ? errorMessage(t, e) : t.unexpected;
+}
+
 export function errorMessage(t: Strings, e: unknown): string {
   if (!(e instanceof ApiError)) return t.generic('UNKNOWN');
   if (e.code === 'NETWORK') return t.network;

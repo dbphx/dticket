@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { ErrorVisibility, GESTURE_MS, SEEN_MS, inside, seen, watchErrors, type Box, type Env } from '../src/error-visible.js';
+import { ErrorVisibility, LEAVING_MS, PRESS_MS, SEEN_MS, catchUnexpected, inside, scopeOf, seen, watchErrors, type Box, type Env } from '../src/error-visible.js';
 
 const VP: Box = { left: 0, top: 0, right: 375, bottom: 667 };
 const IN: Box = { left: 20, top: 300, right: 355, bottom: 324 };
@@ -20,6 +22,9 @@ class FakeLayout implements Env {
   /** Where a scroll puts the element (null: the page cannot bring it into view). */
   scrollsTo: Box | null = IN;
   private pending: Array<() => void> = [];
+  private frames: Array<() => void> = [];
+  /** How many frames were asked for (the observer's work is done once per frame). */
+  framesAsked = 0;
   private timers: Array<{ at: number; fn: () => void }> = [];
   constructor(private readonly bar: () => Element) {}
 
@@ -46,10 +51,12 @@ class FakeLayout implements Env {
   }
   settled(_smooth: boolean, then: () => void): void { this.pending.push(then); }
   now(): number { return this.t; }
-  frame(fn: () => void): void { this.pending.push(fn); }
+  frame(fn: () => void): void { this.framesAsked++; this.frames.push(fn); }
+  /** The next frame came. */
+  paint(): void { for (const f of this.frames.splice(0)) f(); }
   later(fn: () => void, ms: number): void { this.timers.push({ at: this.t + ms, fn }); }
-  /** The scroll is over / the next frame came. */
-  settle(): void { for (const f of this.pending.splice(0)) f(); }
+  /** The next frame came and the scroll is over. */
+  settle(): void { this.paint(); for (const f of this.pending.splice(0)) f(); }
   advance(ms: number): void {
     this.t += ms;
     const due = this.timers.filter((x) => x.at <= this.t);
@@ -75,8 +82,8 @@ function say(el: HTMLElement, text: string | null): void {
   el.hidden = !text;
 }
 
-/** The mutation observer's turn. */
-const flush = () => new Promise<void>((r) => setTimeout(r, 0));
+/** The mutation observer's turn, then the frame its work waits for. */
+const flush = async () => { await new Promise<void>((r) => setTimeout(r, 0)); lay.paint(); };
 const press = () => document.getElementById('go')!.click();
 const barText = () => (v.bar.hidden || !v.bar.isConnected ? null : v.bar.querySelector('.error-bar-text')!.textContent);
 /** How many elements announce `text` as an alert to a screen reader. */
@@ -203,7 +210,7 @@ describe('an error that appears', () => {
   it('a press long ago is not its cause', async () => {
     lay.boxes.set(box, BELOW);
     press();
-    lay.advance(GESTURE_MS + 1);
+    lay.advance(PRESS_MS + 1);
     say(box, 'Phiên mua vé đã hết.');
     await flush();
     expect(lay.scrolls).toEqual([]);
@@ -483,22 +490,57 @@ describe('where the bar is', () => {
     await flush();
     expect(v.bar.parentElement).toBe(document.body);
     expect(barText()).toBe('Hết vé.');
+    // back in the page, next to the live inline alert: a copy for the eyes again
+    expect(v.bar.querySelector('.error-bar-text')!.getAttribute('aria-hidden')).toBe('true');
+    expect(v.bar.querySelector('.error-bar-text')!.hasAttribute('role')).toBe(false);
+    expect(alerts('Hết vé.')).toBe(1);
   });
 
-  it('inside the apps\' own modal (role=dialog aria-modal) while it is open', async () => {
+  it('inside the apps\' own modal (role=dialog aria-modal) when it is an overlay over the whole screen', async () => {
     document.body.insertAdjacentHTML('beforeend', '<div id="m" role="dialog" aria-modal="true" hidden><p>Rời trang?</p></div>');
     const m = document.getElementById('m')!;
     m.hidden = false;
     lay.boxes.set(m, { left: 0, top: 0, right: 375, bottom: 667 });
+    lay.positions.set(m, 'fixed');
     lay.covers = [m];
     lay.boxes.set(box, IN);
     say(box, 'Hết vé.');
     await flush();
     expect(v.bar.parentElement).toBe(m);
+    expect(v.bar.querySelector('.error-bar-text')!.getAttribute('role')).toBe('alert');
     m.hidden = true;
+    lay.covers = [];
     lay.boxes.set(box, BELOW);
     await flush();
     expect(v.bar.parentElement).toBe(document.body);
+    expect(v.bar.querySelector('.error-bar-text')!.getAttribute('aria-hidden')).toBe('true');
+  });
+
+  it('an aria-modal box that sits in the page (the waiting page\'s confirm) is no host: the inline alert stays the only one', async () => {
+    document.querySelector('main')!.insertAdjacentHTML('beforeend', '<div id="confirm" role="dialog" aria-modal="true"><p>Rời hàng?</p></div>');
+    const c = document.getElementById('confirm')!;
+    lay.boxes.set(c, { left: 20, top: 400, right: 355, bottom: 520 });
+    lay.boxes.set(box, BELOW);
+    say(box, 'Hệ thống đang quá tải.');
+    await flush();
+    expect(barText()).toBe('Hệ thống đang quá tải.');
+    expect(v.bar.parentElement).toBe(document.body);
+    expect(v.bar.querySelector('.error-bar-text')!.getAttribute('aria-hidden')).toBe('true');
+    expect(alerts('Hệ thống đang quá tải.')).toBe(1);
+  });
+
+  it('a modal opening while the bar is up: the bar moves into it and becomes the alert (the page behind is inert)', async () => {
+    lay.boxes.set(box, BELOW);
+    say(box, 'Hết vé.');
+    await flush();
+    const text = v.bar.querySelector('.error-bar-text')!;
+    expect(text.getAttribute('aria-hidden')).toBe('true');
+    document.body.insertAdjacentHTML('beforeend', '<dialog id="d" open><p>…</p></dialog>');
+    await flush();
+    expect(v.bar.parentElement).toBe(document.getElementById('d'));
+    expect(text.getAttribute('role')).toBe('alert');
+    expect(text.hasAttribute('aria-hidden')).toBe(false);
+    expect(text.textContent).toBe('Hết vé.');
   });
 });
 
@@ -529,6 +571,297 @@ describe('messages without a place in the page', () => {
     result.textContent = 'Đang đặt vé…';
     await flush();
     expect(barText()).toBeNull();
+  });
+});
+
+describe('does the error answer a press (only then is the page scrolled)', () => {
+  const HTML = '<main data-error-scope><form id="f"><section id="seats" data-error-scope><button type="button" id="seat">A1</button></section>'
+    + '<input id="name"><button type="button" id="go">Go</button></form><p class="error" id="error" role="alert" hidden></p></main>'
+    + '<aside><button type="button" id="far">Far</button></aside>';
+  beforeEach(() => { setup(HTML); lay.boxes.set(box, BELOW); });
+
+  it('the part of the page a control acts on', () => {
+    const main = document.querySelector('main')!;
+    expect(scopeOf(document.getElementById('seat')!)).toBe(document.getElementById('seats'));
+    expect(scopeOf(document.getElementById('go')!)).toBe(main); // the nearest [data-error-scope] wins over the form
+    setup('<main><form id="f"><button type="button" id="go"></button></form><section id="s"><i id="i"></i></section><b id="b"></b><p class="error" id="error" hidden></p></main><u id="u"></u>');
+    expect(scopeOf(document.getElementById('go')!)).toBe(document.getElementById('f'));
+    expect(scopeOf(document.getElementById('i')!)).toBe(document.getElementById('s'));
+    expect(scopeOf(document.getElementById('b')!)).toBe(document.querySelector('main')); // fallback: the page's main
+    expect(scopeOf(document.getElementById('u')!)).toBeNull(); // outside main (the top bar): no error answers it
+  });
+
+  it('pressed in the same part, just now, not scrolled since: scrolled to', async () => {
+    document.getElementById('go')!.click();
+    lay.advance(PRESS_MS);
+    say(box, 'Hết vé.');
+    await flush();
+    expect(lay.scrolls.length).toBe(1);
+  });
+
+  it('pressed more than 5 s ago: the bar, the page stays', async () => {
+    document.getElementById('go')!.click();
+    lay.advance(PRESS_MS + 1);
+    say(box, 'Hết vé.');
+    await flush();
+    expect(lay.scrolls).toEqual([]);
+    expect(barText()).toBe('Hết vé.');
+  });
+
+  it('pressed in another part (a seat on the map, a control elsewhere): the bar, the page stays', async () => {
+    document.getElementById('seat')!.click();
+    say(box, 'Ghế A1 vừa có người khác giữ.');
+    await flush();
+    expect(lay.scrolls).toEqual([]);
+    expect(barText()).toBe('Ghế A1 vừa có người khác giữ.');
+    say(box, null);
+    await flush();
+    document.getElementById('far')!.click();
+    say(box, 'Mất kết nối.');
+    await flush();
+    expect(lay.scrolls).toEqual([]);
+    expect(barText()).toBe('Mất kết nối.');
+  });
+
+  it('the buyer scrolled since the press (wheel, touch, a scroll key): the bar, the page stays', async () => {
+    for (const move of [
+      () => window.dispatchEvent(new Event('wheel')),
+      () => window.dispatchEvent(new Event('touchmove')),
+      () => document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'PageUp', bubbles: true })),
+    ]) {
+      say(box, null);
+      await flush();
+      document.getElementById('go')!.click();
+      move();
+      say(box, 'Hệ thống đang quá tải.');
+      await flush();
+      expect(lay.scrolls).toEqual([]);
+      expect(barText()).toBe('Hệ thống đang quá tải.');
+    }
+  });
+
+  it('the page\'s own scrolling (focus, scrollIntoView) and typing keys are not the buyer scrolling', async () => {
+    document.getElementById('go')!.click();
+    window.dispatchEvent(new Event('scroll'));
+    document.getElementById('name')!.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+    document.getElementById('name')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    say(box, 'Hết vé.');
+    await flush();
+    expect(lay.scrolls.length).toBe(1);
+  });
+
+  it('Enter while merely typing is no press; Enter that submits the form is', async () => {
+    const input = document.getElementById('name')!;
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    say(box, 'Hết vé.');
+    await flush();
+    expect(lay.scrolls).toEqual([]);
+    expect(barText()).toBe('Hết vé.');
+    say(box, null);
+    await flush();
+    document.getElementById('f')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    say(box, 'Hết vé.');
+    await flush();
+    expect(lay.scrolls.length).toBe(1); // the form's scope is main: the error line is in it
+  });
+
+  it('the control was redrawn before the answer came: its part of the page was read at the press', async () => {
+    const go = document.getElementById('go')!;
+    go.click();
+    go.remove();
+    say(box, 'Hết vé.');
+    await flush();
+    expect(lay.scrolls.length).toBe(1);
+  });
+});
+
+describe('the close button and Escape', () => {
+  beforeEach(async () => {
+    lay.boxes.set(box, BELOW);
+    say(box, 'Hết vé.');
+    await flush();
+  });
+
+  it('the button is described by the message it closes', () => {
+    const close = v.bar.querySelector('button')!;
+    const text = v.bar.querySelector('.error-bar-text')!;
+    expect(text.id).not.toBe('');
+    expect(close.getAttribute('aria-describedby')).toBe(text.id);
+    expect(close.getAttribute('aria-label')).toBe('Đóng thông báo lỗi');
+  });
+
+  it('Escape closes the bar; the inline message stays', () => {
+    document.getElementById('name')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(barText()).toBeNull();
+    expect(box.hidden).toBe(false);
+  });
+
+  it('not when a dialog has the focus (Escape closes that), nor when a handler already used it', () => {
+    document.body.insertAdjacentHTML('beforeend', '<div id="confirm" role="dialog" aria-modal="true"><button type="button" id="no">Ở lại</button></div>');
+    document.getElementById('no')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(barText()).toBe('Hết vé.');
+    const used = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    used.preventDefault();
+    document.getElementById('name')!.dispatchEvent(used);
+    expect(barText()).toBe('Hết vé.');
+  });
+});
+
+describe('the observer\'s cost', () => {
+  it('changes outside the error elements ask for no frame and no work', async () => {
+    document.querySelector('main')!.insertAdjacentHTML('beforeend', '<div id="map">' + '<i class="seat"></i>'.repeat(50) + '</div>');
+    await flush();
+    const asked = lay.framesAsked;
+    for (const seat of document.querySelectorAll('.seat')) seat.classList.toggle('sel');
+    document.getElementById('name')!.setAttribute('class', 'x');
+    await flush();
+    expect(lay.framesAsked).toBe(asked);
+  });
+
+  it('many changes of an error element in one turn are one frame of work', async () => {
+    lay.boxes.set(box, BELOW);
+    const asked = lay.framesAsked;
+    for (let i = 0; i < 20; i++) say(box, `Lỗi ${i}`);
+    await flush();
+    expect(lay.framesAsked).toBe(asked + 1);
+    expect(barText()).toBe('Lỗi 19');
+  });
+
+  it('an error element added later, and one that stops being an error, are still followed', async () => {
+    const p = document.createElement('p');
+    p.className = 'error';
+    p.textContent = 'Không tải được vé.';
+    lay.boxes.set(p, BELOW);
+    document.querySelector('main')!.append(p);
+    await flush();
+    expect(barText()).toBe('Không tải được vé.');
+    p.className = 'muted';
+    await flush();
+    expect(barText()).toBeNull();
+  });
+});
+
+describe('failures nobody caught (catchUnexpected)', () => {
+  let stopCatching: () => void;
+  let hidden = false;
+  const text = (e: unknown) => (e instanceof Error && e.message === 'api' ? 'Mất kết nối.' : 'Đã có lỗi xảy ra. Vui lòng thử lại.');
+  const reject = (reason: unknown) => window.dispatchEvent(Object.assign(new Event('unhandledrejection'), { reason }));
+  const thrown = (error: unknown, filename: string) => window.dispatchEvent(Object.assign(new Event('error'), { error, filename }));
+  beforeEach(() => {
+    hidden = false;
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => (hidden ? 'hidden' : 'visible') });
+    stopCatching = catchUnexpected(window, v, text, () => lay.now());
+  });
+  afterEach(() => {
+    stopCatching();
+    delete (document as unknown as Record<string, unknown>).visibilityState;
+  });
+
+  it('a rejected promise: the bar says so, as the alert, in the words given (no reference nobody has)', () => {
+    reject(new TypeError('Failed to fetch'));
+    expect(barText()).toBe('Đã có lỗi xảy ra. Vui lòng thử lại.');
+    expect(alerts('Đã có lỗi xảy ra. Vui lòng thử lại.')).toBe(1);
+    reject('x');
+    expect(barText()).toBe('Đã có lỗi xảy ra. Vui lòng thử lại.');
+    v.clear();
+    reject(new Error('api'));
+    expect(barText()).toBe('Mất kết nối.');
+  });
+
+  it('an AbortError is a request cancelled on purpose: nothing', () => {
+    reject(new DOMException('aborted', 'AbortError'));
+    reject({ name: 'AbortError' });
+    expect(barText()).toBeNull();
+  });
+
+  it('while the page is hidden: nothing', () => {
+    hidden = true;
+    reject(new Error('x'));
+    expect(barText()).toBeNull();
+    hidden = false;
+    reject(new Error('x'));
+    expect(barText()).not.toBeNull();
+  });
+
+  it('while the page is being left (beforeunload, pagehide): nothing; a leave that was cancelled ends', () => {
+    window.dispatchEvent(new Event('beforeunload'));
+    reject(new Error('x'));
+    expect(barText()).toBeNull();
+    lay.advance(LEAVING_MS);
+    reject(new Error('x'));
+    expect(barText()).not.toBeNull();
+    v.clear();
+    window.dispatchEvent(new Event('pagehide'));
+    lay.advance(60_000);
+    reject(new Error('x'));
+    expect(barText()).toBeNull();
+    window.dispatchEvent(new Event('pageshow'));
+    reject(new Error('x'));
+    expect(barText()).not.toBeNull();
+  });
+
+  it('an exception in this site\'s own script: said; another origin\'s (an extension, a widget), or one without an error object: nothing', () => {
+    thrown(new Error('boom'), 'chrome-extension://abcdef/content.js');
+    thrown(new Error('boom'), 'https://challenges.cloudflare.com/turnstile/v0/api.js');
+    thrown(null, `${location.origin}/_web/checkout.js`); // "Script error."
+    thrown('a string', `${location.origin}/_web/checkout.js`);
+    const foreign = new Error('boom');
+    foreign.stack = 'Error: boom\n    at https://example.org/x.js:1:1';
+    thrown(foreign, '');
+    expect(barText()).toBeNull();
+    thrown(new Error('boom'), `${location.origin}/_web/checkout.js`);
+    expect(barText()).toBe('Đã có lỗi xảy ra. Vui lòng thử lại.');
+    v.clear();
+    const mine = new Error('boom');
+    mine.stack = `Error: boom\n    at ${location.origin}/_web/checkout.js:1:1`;
+    thrown(mine, '');
+    expect(barText()).toBe('Đã có lỗi xảy ra. Vui lòng thử lại.');
+  });
+
+  it('the same failure again and again: one bar, written once, and not brought back once closed', () => {
+    reject(new Error('x'));
+    const node = v.bar.querySelector('.error-bar-text')!.firstChild;
+    reject(new Error('y'));
+    reject(new Error('z'));
+    expect(v.bar.querySelector('.error-bar-text')!.firstChild).toBe(node);
+    expect(document.querySelectorAll('.error-bar').length).toBe(1);
+    v.bar.querySelector('button')!.click();
+    reject(new Error('x'));
+    expect(barText()).toBeNull();
+  });
+
+  it('it goes with the buyer\'s next press (and can then be said again), and with a page restored from the back/forward cache', () => {
+    reject(new Error('x'));
+    expect(barText()).not.toBeNull();
+    press();
+    expect(barText()).toBeNull();
+    reject(new Error('x'));
+    expect(barText()).not.toBeNull();
+    window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }));
+    expect(barText()).toBeNull();
+  });
+
+  it('closing the bar is not a press: an inline error\'s scroll rule is untouched by it', () => {
+    reject(new Error('x'));
+    v.bar.querySelector('button')!.click();
+    reject(new Error('x'));
+    expect(barText()).toBeNull(); // still the same, closed message
+  });
+
+  it('after stopping, nothing is listened to', () => {
+    stopCatching();
+    reject(new Error('x'));
+    expect(barText()).toBeNull();
+  });
+});
+
+describe('the two copies of the module', () => {
+  it('apps/web and apps/waiting-page have the same error-visible.ts', () => {
+    const here = resolve(process.cwd(), 'src/error-visible.ts');
+    const web = readFileSync(resolve(process.cwd(), '../web/src/error-visible.ts'), 'utf8');
+    const waiting = readFileSync(resolve(process.cwd(), '../waiting-page/src/error-visible.ts'), 'utf8');
+    expect(readFileSync(here, 'utf8')).toBe(web);
+    expect(waiting).toBe(web);
   });
 });
 
