@@ -60,38 +60,47 @@ func TestParseSalesFilter(t *testing.T) {
 }
 
 func TestSalesWhere(t *testing.T) {
-	f, _ := parse(t, "")
-	where, args := f.where(nil)
-	require.Equal(t, "o.paid_at IS NOT NULL", where)
+	where := func(raw string) (string, []any) {
+		f, issues := parse(t, raw)
+		require.Empty(t, issues)
+		a := &sqlArgs{}
+		return f.where(a), a.v
+	}
+	w, args := where("")
+	require.Equal(t, "o.paid_at IS NOT NULL", w)
 	require.Empty(t, args)
 
-	f, _ = parse(t, "eventId="+testEvent+"&provider=MOMO&q=0912345678&from=2026-12-01T00:00:00Z")
-	where, args = f.where(nil)
-	require.Contains(t, where, "o.event_id = $1::uuid")
-	require.Contains(t, where, "pa.provider = $2::payment_provider")
-	require.Contains(t, where, "o.paid_at >= $3")
-	require.Contains(t, where, "buyer_phone = ANY($7::text[])")
-	require.NotContains(t, where, "LIKE") // exact lookups only
-	require.Len(t, args, 7)
-	require.Equal(t, []string{"0912345678", "+84912345678"}, args[6])
+	w, args = where("eventId=" + testEvent + "&provider=MOMO&from=2026-12-01T00:00:00Z")
+	require.Equal(t, "o.paid_at IS NOT NULL AND o.event_id = $1::uuid AND pa.provider = $2::payment_provider AND o.paid_at >= $3", w)
+	require.Len(t, args, 3)
 
-	// not a phone number: no phone branch
-	f, _ = parse(t, "q=An@Example.com")
-	where, args = f.where(nil)
-	require.NotContains(t, where, "buyer_phone")
-	require.Equal(t, []any{"An@Example.com", "AN@EXAMPLE.COM", "an@example.com"}, args)
+	// q: exact lookups only; without a status the orders never paid whose named attempt took money are in too,
+	// so the sort time falls back to created_at
+	w, args = where("q=0912345678")
+	require.NotContains(t, w, "LIKE")
+	require.Contains(t, w, "(o.paid_at IS NOT NULL OR o.id IN (")
+	require.Contains(t, w, "status IN ('SUCCEEDED', 'AMOUNT_MISMATCH')")
+	require.Contains(t, w, "buyer_phone = ANY($5::text[])")
+	require.Equal(t, []any{"0912345678", "0912345678", "0912345678", "0912345678", []string{"0912345678", "+84912345678"}}, args)
+	f, _ := parse(t, "q=0912345678")
+	require.Equal(t, "COALESCE(o.paid_at, o.created_at)", f.timeCol())
 
-	f, _ = parse(t, "status=CANCELLED&showId="+testEvent+"&to=2026-12-01T00:00:00Z")
-	where, _ = f.where(nil)
-	require.NotContains(t, where, "paid_at IS NOT NULL")
-	require.Contains(t, where, "o.status = $1::order_status")
-	require.Contains(t, where, "o.created_at < $3")
+	// not a phone number: no phone branch; a paid status keeps paid orders only
+	w, args = where("q=An@Example.com&status=PAID")
+	require.NotContains(t, w, "buyer_phone")
+	require.True(t, strings.HasPrefix(w, "o.paid_at IS NOT NULL AND o.status = $1::order_status AND o.id IN ("), w)
+	require.Equal(t, []any{"PAID", "An@Example.com", "AN@EXAMPLE.COM", "an@example.com"}, args)
+
+	w, _ = where("status=CANCELLED&showId=" + testEvent + "&to=2026-12-01T00:00:00Z")
+	require.Equal(t, "o.status = $1::order_status AND o.show_id = $2::uuid AND o.created_at < $3", w)
 }
 
 func TestPhoneVariants(t *testing.T) {
 	require.Equal(t, []string{"0912345678", "+84912345678"}, phoneVariants("0912 345.678"))
 	require.Equal(t, []string{"84912345678", "+84912345678"}, phoneVariants("84912345678"))
 	require.Equal(t, []string{"+84912345678"}, phoneVariants("+84912345678"))
+	require.Equal(t, []string{"912345678", "+84912345678"}, phoneVariants("912345678")) // a mobile without its 0
+	require.Equal(t, []string{"15758914", "+15758914"}, phoneVariants("15758914"))      // 8 digits: not a VN mobile
 	require.Nil(t, phoneVariants("DT261204TFFZQK"))
 	require.Nil(t, phoneVariants("12345"))
 }
@@ -111,7 +120,14 @@ func TestSalesCursor(t *testing.T) {
 
 func TestSalesCSVCells(t *testing.T) {
 	for in, want := range map[string]string{"": "", "An": "An", "=1+1": "'=1+1", "+84912345678": "'+84912345678", "-x": "'-x",
-		"@cmd": "'@cmd", "\tx": "'\tx", "\rx": "'\rx", "a=b": "a=b"} {
+		"@cmd": "'@cmd", "a=b": "a=b", "   ": "   ", "\tx": "\tx", "\rx": "\rx",
+		// the first character after leading white space / control characters decides
+		"\n=HYPERLINK(\"http://x\")": "'\n=HYPERLINK(\"http://x\")", " =1+1": "' =1+1", "\t@x": "'\t@x", "\r\n +1": "'\r\n +1",
+		"\x01=1": "'\x01=1", "\u00a0-1": "'\u00a0-1",
+		// full-width forms
+		"\uFF1D1+1": "'\uFF1D1+1", "\uFF0B1": "'\uFF0B1", "\uFF0D1": "'\uFF0D1", " \uFF20x": "' \uFF20x",
+		// text that only looks negative is guarded like any leading "-"; a "-" further in is not
+		"-10% khi mua 2": "'-10% khi mua 2", "Giảm -10%": "Giảm -10%", "A-12": "A-12"} {
 		require.Equal(t, want, csvCell(in), in)
 	}
 	name, phone, txn := "=HYPERLINK(\"http://x\")", "+84912345678", "-15758914"
@@ -139,4 +155,13 @@ func TestSalesCSVCells(t *testing.T) {
 	require.Equal(t, "11000", col("payment_fee"))
 	require.Equal(t, "", col("attempt_amount"))
 	require.Equal(t, "511000", col("order_total"))
+	require.Equal(t, "", col("matched_other_attempt_txn_id"))
+	other := "=dup"
+	rec = salesCSVRecord(SaleRow{MatchedAttempt: &MatchedAttempt{Provider: "VNPAY", ProviderRef: "REF2", ProviderTxnID: &other,
+		Status: "SUCCEEDED", Amount: 480000}})
+	require.Len(t, rec, len(salesCSVHeader))
+	require.Equal(t, "'=dup", col("matched_other_attempt_txn_id"))
+	require.Equal(t, "REF2", col("matched_other_attempt_ref"))
+	require.Equal(t, "SUCCEEDED", col("matched_other_attempt_status"))
+	require.Equal(t, "480000", col("matched_other_attempt_amount"))
 }

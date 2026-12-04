@@ -38,6 +38,8 @@ type Module struct {
 	log   *slog.Logger
 	// salesExportMax: the row cap of /v1/admin/sales/export.csv; 0 = SalesExportMaxRows (tests lower it)
 	salesExportMax int
+	// salesExportRow: a test seam, called for every row of an export before it is written (nil in production)
+	salesExportRow func(n int) error
 }
 
 var _ api.Module = (*Module)(nil)
