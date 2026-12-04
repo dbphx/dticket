@@ -293,7 +293,7 @@ Biện pháp: Server Components cho phần tĩnh, font Be Vietnam Pro tự host 
 
 ### 3.1 Client API
 - `packages/contracts` sinh OpenAPI (§6 spec nền); từ đó sinh **types bằng `openapi-typescript`** và client **`openapi-fetch`**, xuất ra `@dticket/contracts/client`. Không viết tay kiểu response. CI chạy lại generator và fail nếu có diff chưa commit.
-- Lớp mỏng `apiClient` đặt ở `apps/{web,admin}/lib/api.ts`: gắn `Authorization: Bearer`, `Accept-Language`, `X-Request-Id`, tự sinh `Idempotency-Key` cho các POST được đánh dấu idempotent trong OpenAPI (`x-idempotent: true`), ép lỗi về kiểu `ApiError { code, message, details, status }`.
+- Lớp mỏng `apiClient` đặt ở `apps/{web,admin}/lib/api.ts`: gắn `Authorization: Bearer`, `Accept-Language`, `X-Request-Id` (tuỳ chọn: server không dùng nó làm request id, chỉ lưu ở `attrs.client_request_id` của bản ghi audit), tự sinh `Idempotency-Key` cho các POST được đánh dấu idempotent trong OpenAPI (`x-idempotent: true`), ép lỗi về kiểu `ApiError { code, message, details, status }`.
 - **Refresh token single-flight:** khi nhận 401 `TOKEN_EXPIRED`, mọi request chờ một promise `POST /v1/auth/refresh` duy nhất, rồi phát lại; refresh thất bại → xoá trạng thái, chuyển `/login?next=`.
 - Access token chỉ nằm trong bộ nhớ (biến module), không vào localStorage. Khi tải trang, client gọi refresh (cookie httpOnly) để lấy access token.
 
@@ -312,7 +312,7 @@ Biện pháp: Server Components cho phần tĩnh, font Be Vietnam Pro tự host 
 - Admin: thêm TanStack Table, form bằng `react-hook-form` + `zodResolver` dùng chính zod schema trong contracts.
 
 ### 3.3 Mã lỗi → thông điệp người dùng
-Danh sách `code` là một phần của contracts (§6). Bản dịch nằm trong `messages/*.json` dưới khoá `errors.{CODE}`; mã chưa biết → thông điệp chung + hiển thị `X-Request-Id` để báo hỗ trợ.
+Danh sách `code` là một phần của contracts (§6). Bản dịch nằm trong `messages/*.json` dưới khoá `errors.{CODE}`; mã chưa biết → thông điệp chung. (Backend Go hiện không trả request id trong response; request id do server sinh, `X-Request-Id` client gửi chỉ được giữ ở `attrs.client_request_id` của bản ghi audit, không đánh index — xem 05 §logging. Hỗ trợ tra theo thời điểm + tài khoản ở trang Truy vết.)
 
 | `code` (chủ sở hữu) | Thông điệp (vi) | Hành vi UI |
 |---|---|---|

@@ -601,7 +601,7 @@ Không thu thập dữ liệu nhạy cảm ở MVP. Vé định danh P3 (nếu c
 ### 7.2 Log có cấu trúc (pino JSON)
 
 Trường bắt buộc: `ts, level, service, env, version, trace_id, span_id, correlation_id, msg`. Trường ngữ cảnh khi có: `customer_id, staff_id, device_id, event_id, show_id, ticket_type_id, hold_id, order_id, payment_attempt_id, provider, provider_txn_id, idempotency_key, job_name, job_id`.
-- `correlation_id`: lấy từ header `X-Request-Id` (CloudFront request id nếu có) hoặc sinh mới; trả lại trong response; truyền vào job BullMQ và bản ghi outbox.
+- `correlation_id`: **luôn do server sinh** cho mỗi request (request id của chi, `auditlog.RequestID`; GO-API-131). Header `X-Request-Id` client gửi không bao giờ thành request id (nó là khoá truy vết, client không được chọn): giá trị hợp lệ (≤ 64 ký tự) chỉ được giữ ở `attrs.client_request_id` của bản ghi audit `http`, không đánh index. Id này có trong log request của dịch vụ và trong bản ghi audit; hiện **không** trả lại trong response, chưa truyền vào job hay outbox.
 - Redact: `email`, `phone`, `authorization`, `cookie`, `otp`, chữ ký/secret provider, chuỗi giống số thẻ. Không log body request mặc định.
 - Mức: `info` cho chuyển trạng thái đơn/vé (một dòng/chuyển), `warn` cho lỗi nghiệp vụ bất thường, `error` cho lỗi hệ thống.
 
