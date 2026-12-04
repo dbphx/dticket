@@ -15,12 +15,18 @@ export interface SaleRow {
   buyerName: string | null; buyerEmail: string | null; buyerPhone: string | null; customerId: string;
   createdAt: string; paidAt: string | null;
   provider: string | null; method: string | null; providerRef: string | null; providerTxnId: string | null;
-  attemptAmount: number | null; paymentFeeAmount: number | null; orderTotalAmount: number; orderRefundedAmount: number;
+  attemptAmount: number | null; paymentFeeAmount: number | null; providerFeeEstimate?: number | null;
+  orderTotalAmount: number; orderRefundedAmount: number;
+  /** `q` named another attempt of the order than the paid one (a duplicate / late payment): its money is not the order's. */
+  matchedAttempt?: MatchedAttempt | null;
+}
+export interface MatchedAttempt {
+  provider: string; providerRef: string; providerTxnId: string | null; status: string; amount: number; isPaidAttempt: boolean;
 }
 
 export interface SalesTotals {
   orders: number; paidOrders: number; ticketsSold: number; ticketsRefunded: number; grossAmount: number; gatewayAmount: number;
-  paymentFeeAmount: number; refundedAmount: number; netAmount: number;
+  paymentFeeAmount: number; providerFeeEstimateAmount: number; refundedAmount: number; netAmount: number;
 }
 export interface SalesByPayment extends SalesTotals { provider: string | null; method: string | null }
 export interface SalesByTicketType {
@@ -28,8 +34,20 @@ export interface SalesByTicketType {
   showStartsAt: string | null; tickets: number; ticketsRefunded: number; unitPriceAmount: number; discountAmount: number;
   serviceFeeAmount: number; refundedAmount: number; netAmount: number;
 }
+/** Money a gateway took through attempts that are not their order's paid attempt (duplicate / late / mismatch). */
+export interface OtherPayments {
+  attempts: number; amount: number; mismatchAttempts: number; mismatchReceivedAmount: number;
+  refundsCompleted: number; refundsCompletedAmount: number; refundsOpen: number; refundsOpenAmount: number;
+  refundsRejected: number; refundsRejectedAmount: number;
+}
+export interface RefundCount { count: number; amount: number }
 export interface SalesSummary {
   totals: SalesTotals; byPayment: SalesByPayment[]; byTicketType: SalesByTicketType[]; byTicketTypeTruncated: boolean;
+  otherPayments: { totals: OtherPayments; byProvider: (OtherPayments & { provider: string })[] };
+  /** totals.gatewayAmount + otherPayments (amount + mismatchReceivedAmount). */
+  gatewayCollectedAmount: number;
+  /** Refunds by their own date (completed in the period / requested in the period and still open). */
+  refundsInPeriod: { completed: RefundCount; open: RefundCount };
 }
 
 /** The page's filter, as it is in the hash: `from` / `to` are days (YYYY-MM-DD, Vietnam time, both included). */
@@ -66,22 +84,34 @@ export function vnDayStart(day: string, addDays = 0): string | null {
   return `${d.toISOString().slice(0, 10)}T00:00:00+07:00`;
 }
 
-/** The filter out of a hash query: anything not understood is dropped. */
-export function salesFilterFromParams(p: URLSearchParams): SalesFilter {
+/** The days the page shows when the hash names no dates. */
+export const SALES_DEFAULT_DAYS = 30;
+
+/** `days` days ending today, in Vietnam time: the first of them as YYYY-MM-DD. */
+export function vnDaysAgo(now: Date, days: number): string {
+  return new Date(now.getTime() + 7 * 3600_000 - (days - 1) * 86_400_000).toISOString().slice(0, 10);
+}
+
+/**
+ * The filter out of a hash query: anything not understood is dropped. Without `from` / `to` the last
+ * SALES_DEFAULT_DAYS days are shown (an unbounded report reads every order ever paid); `range=all` asks for that.
+ */
+export function salesFilterFromParams(p: URLSearchParams, now: Date = new Date()): SalesFilter {
   const get = (k: string) => (p.get(k) ?? '').trim();
   const id = (k: string) => { const v = get(k).toLowerCase(); return UUID_RE.test(v) ? v : ''; };
   const day = (k: string) => (vnDayStart(get(k)) ? get(k) : '');
   const oneOf = (k: string, list: [string, string][]) => (list.some(([v]) => v === get(k)) ? get(k) : '');
+  const dated = p.has('from') || p.has('to') || get('range') === 'all';
   return { eventId: id('eventId'), showId: id('showId'), provider: oneOf('provider', SALES_PROVIDERS), status: oneOf('status', SALES_STATUSES),
-    from: day('from'), to: day('to'), q: get('q').slice(0, 100) };
+    from: dated ? day('from') : vnDaysAgo(now, SALES_DEFAULT_DAYS), to: day('to'), q: get('q').slice(0, 100) };
 }
 
-/** `#/sales?…` for a filter (empty fields left out). */
+/** `#/sales?…` for a filter (empty fields left out); no dates at all is `range=all` (a bare #/sales is the default period). */
 export function salesHash(f: Partial<SalesFilter>): string {
   const q = new URLSearchParams();
   for (const k of ['eventId', 'showId', 'provider', 'status', 'from', 'to', 'q'] as const) if (f[k]) q.set(k, f[k]!);
-  const s = q.toString();
-  return s ? `#/sales?${s}` : '#/sales';
+  if (!f.from && !f.to) q.set('range', 'all');
+  return `#/sales?${q.toString()}`;
 }
 
 /** The api's query string of a filter: the days become instants (`to` is the end of that day, excluded). */
@@ -141,8 +171,21 @@ function saleRow(s: SaleRow): HTMLElement {
     h('td', { class: 'num' }, formatVnd(s.unitPrice), fees ? h('div', { class: 'muted small' }, fees) : null),
     h('td', {}, providerLabel(s.provider, s.method)),
     h('td', { class: 'small' }, s.providerTxnId ? h('code', {}, s.providerTxnId) : '—',
-      s.providerRef ? h('div', { class: 'muted' }, `Mã gửi cổng: ${s.providerRef}`) : null),
+      s.providerRef ? h('div', { class: 'muted' }, `Mã gửi cổng: ${s.providerRef}`) : null,
+      s.matchedAttempt ? matchedNote(s.matchedAttempt) : null),
     h('td', {}, statusBadge(s.orderStatus)));
+}
+
+export const ATTEMPT_STATUS: Record<string, string> = {
+  CREATED: 'mới tạo', PENDING: 'đang chờ', SUCCEEDED: 'đã thu tiền', FAILED: 'thất bại', EXPIRED: 'hết hạn', AMOUNT_MISMATCH: 'sai số tiền',
+};
+
+/** The warning under a row found through an attempt that did not pay its order. */
+function matchedNote(a: MatchedAttempt): HTMLElement {
+  return h('div', { class: 'flash flash-warn sales-other-attempt', role: 'note', 'data-fact': 'matched-attempt' },
+    h('strong', {}, 'Mã tìm thấy thuộc giao dịch khác của đơn (trả trùng/trả muộn)'), ': ',
+    `${providerLabel(a.provider, null)} `, h('code', {}, a.providerTxnId ?? a.providerRef),
+    ` · ${formatVnd(a.amount)} · ${ATTEMPT_STATUS[a.status] ?? a.status}. Tiền của giao dịch này không tính vào đơn.`);
 }
 
 const tile = (key: string, label: string, value: string, hint: string) => h('div', { class: 'tile', 'data-total': key },
@@ -152,21 +195,29 @@ const tile = (key: string, label: string, value: string, hint: string) => h('div
 export function summaryView(s: SalesSummary): HTMLElement {
   const t = s.totals;
   const mismatch = t.gatewayAmount !== t.grossAmount;
+  const rp = s.refundsInPeriod;
+  const op = s.otherPayments;
+  const hasOther = op.totals.attempts > 0 || op.totals.mismatchAttempts > 0;
   return h('div', { 'data-sales-summary': true },
     h('section', { class: 'card', 'aria-label': 'Tổng hợp' },
       h('div', { class: 'tiles' },
         tile('paidOrders', 'Đơn đã thanh toán', String(t.paidOrders), t.orders !== t.paidOrders ? `Trong ${t.orders} đơn khớp bộ lọc.` : 'Tính theo đơn, không theo vé.'),
         tile('ticketsSold', 'Vé đã bán', String(t.ticketsSold), t.ticketsRefunded ? `Trong đó ${t.ticketsRefunded} vé đã hoàn.` : 'Vé của các đơn đã thanh toán.'),
         tile('grossAmount', 'Tổng thu', formatVnd(t.grossAmount), 'Tổng tiền khách đã trả (gồm cả phí).'),
-        tile('paymentFeeAmount', 'Phí thanh toán', formatVnd(t.paymentFeeAmount), 'Phí thanh toán khách trả, đã nằm trong tổng thu.'),
-        tile('refundedAmount', 'Đã hoàn', formatVnd(t.refundedAmount), 'Tiền đã hoàn lại cho khách.'),
-        tile('netAmount', 'Thực thu', formatVnd(t.netAmount), 'Tổng thu trừ đã hoàn.')),
+        tile('paymentFeeAmount', 'Phí thanh toán (khách trả)', formatVnd(t.paymentFeeAmount), 'Đã nằm trong tổng thu.'),
+        t.providerFeeEstimateAmount ? tile('providerFeeEstimateAmount', 'Phí cổng (ước tính)', formatVnd(t.providerFeeEstimateAmount),
+          'Ước tính phí cổng thu của ban tổ chức, theo cấu hình phương thức; số thật xem sao kê.') : null,
+        tile('refundedAmount', 'Đã hoàn (của các đơn thanh toán trong kỳ)', formatVnd(t.refundedAmount), 'Tính theo đơn, dù hoàn vào ngày nào.'),
+        tile('refundsInPeriod', 'Hoàn tiền trong kỳ (theo ngày hoàn)', formatVnd(rp.completed.amount),
+          `${rp.completed.count} lần hoàn xong trong kỳ, của đơn thanh toán bất kỳ lúc nào.`
+          + (rp.open.count ? ` Còn ${rp.open.count} lần chưa xong (${formatVnd(rp.open.amount)}).` : '')),
+        tile('netAmount', 'Doanh thu sau hoàn', formatVnd(t.netAmount), 'Tổng thu trừ "Đã hoàn" của các đơn này.')),
       mismatch ? h('p', { class: 'flash flash-warn', 'data-fact': 'gateway-mismatch' },
-        `Số tiền cổng thanh toán ghi nhận (${formatVnd(t.gatewayAmount)}) khác tổng tiền các đơn (${formatVnd(t.grossAmount)}): cần kiểm tra.`) : null),
+        `Tổng số tiền của các giao dịch thanh toán được ghi nhận cho đơn (${formatVnd(t.gatewayAmount)}) khác tổng tiền các đơn (${formatVnd(t.grossAmount)}): cần kiểm tra.`) : null),
     h('section', { class: 'card', 'aria-label': 'Theo cổng thanh toán' },
       h('h3', {}, 'Theo cổng thanh toán'),
       s.byPayment.length ? h('table', { class: 'grid', 'data-by': 'payment' },
-        h('thead', {}, h('tr', {}, ...['Cổng · phương thức', 'Đơn', 'Vé', 'Tổng thu', 'Cổng ghi nhận', 'Phí thanh toán', 'Đã hoàn', 'Thực thu'].map((x) => h('th', {}, x)))),
+        h('thead', {}, h('tr', {}, ...['Cổng · phương thức', 'Đơn', 'Vé', 'Tổng thu', 'Giao dịch ghi nhận cho đơn', 'Phí thanh toán (khách trả)', 'Đã hoàn', 'Doanh thu sau hoàn'].map((x) => h('th', {}, x)))),
         h('tbody', {}, ...s.byPayment.map((g) => h('tr', { 'data-provider': g.provider ?? '' },
           h('td', {}, providerLabel(g.provider, g.method)),
           h('td', { class: 'num' }, g.paidOrders),
@@ -176,7 +227,25 @@ export function summaryView(s: SalesSummary): HTMLElement {
           h('td', { class: 'num' }, formatVnd(g.paymentFeeAmount)),
           h('td', { class: 'num' }, formatVnd(g.refundedAmount)),
           h('td', { class: 'num' }, formatVnd(g.netAmount))))))
-        : h('p', { class: 'muted small' }, 'Chưa có đơn nào.')),
+        : h('p', { class: 'muted small' }, 'Chưa có đơn nào.'),
+      h('p', { class: 'muted small' }, '"Giao dịch ghi nhận cho đơn" là tổng số tiền của giao dịch thanh toán được ghi nhận cho từng đơn, chưa gồm giao dịch ngoài đơn.')),
+    hasOther ? h('section', { class: 'card', 'aria-label': 'Giao dịch ngoài đơn', 'data-other-payments': true },
+      h('h3', {}, 'Giao dịch ngoài đơn (trả trùng / trả muộn)'),
+      h('p', { class: 'muted small' }, 'Tiền cổng đã thu nhưng không phải là thanh toán của đơn nào: khách trả hai lần, trả sau khi đơn hết hạn / bị huỷ, hoặc trả sai số tiền. Hệ thống hoàn lại các khoản này; chúng có trên sao kê của cổng nhưng không nằm trong tổng thu.'),
+      h('table', { class: 'grid', 'data-by': 'other-payments' },
+        h('thead', {}, h('tr', {}, ...['Cổng', 'Giao dịch', 'Số tiền', 'Sai số tiền', 'Tiền nhận (sai số)', 'Đã hoàn xong', 'Đang chờ hoàn', 'Từ chối hoàn'].map((x) => h('th', {}, x)))),
+        h('tbody', {}, ...op.byProvider.map((g) => h('tr', { 'data-provider': g.provider },
+          h('td', {}, providerLabel(g.provider, null)),
+          h('td', { class: 'num' }, g.attempts),
+          h('td', { class: 'num' }, formatVnd(g.amount)),
+          h('td', { class: 'num' }, g.mismatchAttempts),
+          h('td', { class: 'num' }, formatVnd(g.mismatchReceivedAmount)),
+          h('td', { class: 'num' }, `${formatVnd(g.refundsCompletedAmount)} (${g.refundsCompleted})`),
+          h('td', { class: 'num' }, `${formatVnd(g.refundsOpenAmount)} (${g.refundsOpen})`),
+          h('td', { class: 'num' }, `${formatVnd(g.refundsRejectedAmount)} (${g.refundsRejected})`))))),
+      h('p', { 'data-fact': 'gateway-collected' }, 'Tổng cổng đã thu = thu theo đơn + giao dịch ngoài đơn: ',
+        h('strong', {}, formatVnd(s.gatewayCollectedAmount)),
+        ` = ${formatVnd(t.gatewayAmount)} + ${formatVnd(op.totals.amount + op.totals.mismatchReceivedAmount)}`)) : null,
     h('section', { class: 'card', 'aria-label': 'Theo loại vé' },
       h('h3', {}, 'Theo loại vé'),
       s.byTicketType.length ? h('table', { class: 'grid', 'data-by': 'ticket-type' },
@@ -293,6 +362,13 @@ export function salesView(api: AdminApi, filter: SalesFilter, hooks: SalesViewHo
   return { el, ready: Promise.all([loadSummary(), loadPage('')]).then(() => undefined) };
 }
 
+/** What the two dates filter: the payment time, or the order's creation time for a status of unpaid orders (as the api does). */
+export function salesDateHint(status: string): string {
+  const by = UNPAID_STATUSES.includes(status) ? 'lúc tạo đơn (đơn chưa thanh toán không có giờ thanh toán)' : 'lúc thanh toán';
+  return `Ngày tính theo giờ Việt Nam, theo ${by}. Không có ngày trên đường dẫn thì xem ${SALES_DEFAULT_DAYS} ngày gần nhất; xoá cả hai ô ngày rồi bấm Lọc để xem mọi thời gian. `
+    + 'Ô tìm cần nhập đủ (khớp chính xác), không tìm một phần.';
+}
+
 export interface SalesFormOptions {
   events: { id: string; title: string }[];
   /** The shows of the chosen event ([] while none is chosen). */
@@ -312,6 +388,7 @@ export function salesFilterForm(filter: SalesFilter, o: SalesFormOptions): HTMLF
   const shows: [string, string][] = [['', filter.eventId ? 'Mọi suất' : 'Chọn sự kiện trước'],
     ...o.shows.map((s, i): [string, string] => [s.id, `${s.name?.trim() || `Suất ${i + 1}`} · ${formatVnTime(s.startsAt)}`])];
   if (filter.showId && !o.shows.some((s) => s.id === filter.showId)) shows.push([filter.showId, `Suất ${filter.showId.slice(0, 8)}`]);
+  const hint = h('p', { class: 'muted small', 'data-fact': 'date-hint' }, salesDateHint(filter.status));
   const form = h('form', { class: 'card sales-filter', 'aria-label': 'Bộ lọc' },
     h('div', { class: 'sales-filter-grid' },
       select('eventId', 'Sự kiện', events, filter.eventId),
@@ -321,13 +398,14 @@ export function salesFilterForm(filter: SalesFilter, o: SalesFormOptions): HTMLF
       input('from', 'Từ ngày', { type: 'date', value: filter.from }),
       input('to', 'Đến ngày', { type: 'date', value: filter.to }),
       input('q', 'Tìm', { type: 'search', value: filter.q, placeholder: 'Mã đơn / email / SĐT / mã giao dịch', spellcheck: 'false', maxlength: '100' })),
-    h('p', { class: 'muted small' }, 'Ngày tính theo giờ Việt Nam, theo lúc thanh toán. Ô tìm cần nhập đủ (khớp chính xác), không tìm một phần.'),
-    h('div', { class: 'row' }, h('button', { type: 'submit' }, 'Lọc'), h('a', { href: '#/sales', class: 'button secondary' }, 'Xoá lọc')));
+    hint,
+    h('div', { class: 'row' }, h('button', { type: 'submit' }, 'Lọc'), h('a', { href: '#/sales', class: 'button secondary' }, 'Đặt lại')));
   const read = (): SalesFilter => {
     const v = (name: string) => (form.elements.namedItem(name) as HTMLInputElement | HTMLSelectElement).value.trim();
     return { eventId: v('eventId'), showId: v('showId'), provider: v('provider'), status: v('status'), from: v('from'), to: v('to'), q: v('q') };
   };
   form.addEventListener('submit', (ev) => { ev.preventDefault(); o.onSubmit(read()); });
   form.querySelector('[name="eventId"]')!.addEventListener('change', () => o.onSubmit({ ...read(), showId: '' }));
+  form.querySelector('[name="status"]')!.addEventListener('change', () => { hint.textContent = salesDateHint(read().status); });
   return form;
 }

@@ -263,3 +263,4 @@ button[aria-busy="true"] { cursor: progress; }
 .sales td code { white-space: nowrap; }
 .sales .badge { white-space: nowrap; }
 .sales-filter-grid input[type="search"] { box-sizing: border-box; }
+.sales-other-attempt { margin: 6px 0 0; padding: 6px 8px; font-size: 12px; max-width: 320px; }

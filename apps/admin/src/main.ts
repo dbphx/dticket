@@ -409,7 +409,7 @@ async function overviewTab(ev: EventView, wr: WrViewData | null): Promise<HTMLEl
     stoppedLine(ev) ? h('p', { class: 'flash flash-warn', 'data-fact': 'sale-stopped' }, `${stoppedLine(ev)}. `,
       'Khách thấy "Hết vé" và không đặt được vé mới; đơn đang chờ thanh toán vẫn thanh toán được. Bấm "Mở bán lại" để bán tiếp.') : null,
     facts, shows, wrCard,
-    h('p', { class: 'small' }, h('a', { href: `#/sales?eventId=${ev.id}`, 'data-link': 'sales' }, 'Đối soát bán vé'), ' · ',
+    h('p', { class: 'small' }, h('a', { href: salesHash({ eventId: ev.id }), 'data-link': 'sales' }, 'Đối soát bán vé'), ' · ',
       h('a', { href: `#/emails?eventId=${ev.id}`, 'data-link': 'emails' }, 'Email đã gửi')));
 }
 

@@ -4,8 +4,8 @@ import { AdminApi } from '../src/api.js';
 import { errorMessage } from '../src/format.js';
 import { ApiError } from '../src/api.js';
 import {
-  EMPTY_SALES_FILTER, type SaleRow, type SalesFilter, type SalesSummary, providerLabel, salesCsvPath, salesFilterForm, salesFilterFromParams,
-  salesFilterProblem, salesHash, salesPath, salesSummaryPath, salesView, summaryView, vnDayStart,
+  EMPTY_SALES_FILTER, type OtherPayments, type SaleRow, type SalesFilter, type SalesSummary, providerLabel, salesCsvPath, salesFilterForm, salesFilterFromParams,
+  salesDateHint, salesFilterProblem, salesHash, salesPath, salesSummaryPath, salesView, summaryView, vnDayStart, vnDaysAgo,
 } from '../src/sales.js';
 
 function memStorage(): Storage {
@@ -31,19 +31,24 @@ const row = (over: Partial<SaleRow> = {}): SaleRow => ({
   orderTotalAmount: 480000, orderRefundedAmount: 0, ...over,
 });
 
+const NO_OTHER: OtherPayments = { attempts: 0, amount: 0, mismatchAttempts: 0, mismatchReceivedAmount: 0, refundsCompleted: 0,
+  refundsCompletedAmount: 0, refundsOpen: 0, refundsOpenAmount: 0, refundsRejected: 0, refundsRejectedAmount: 0 };
 const summary: SalesSummary = {
   totals: { orders: 3, paidOrders: 3, ticketsSold: 5, ticketsRefunded: 1, grossAmount: 2810000, gatewayAmount: 2810000, paymentFeeAmount: 10000,
-    refundedAmount: 500000, netAmount: 2310000 },
+    providerFeeEstimateAmount: 0, refundedAmount: 500000, netAmount: 2310000 },
   byPayment: [
     { provider: 'MOMO', method: 'MOMO_WALLET', orders: 1, paidOrders: 1, ticketsSold: 2, ticketsRefunded: 1, grossAmount: 1000000, gatewayAmount: 1000000,
-      paymentFeeAmount: 0, refundedAmount: 500000, netAmount: 500000 },
+      paymentFeeAmount: 0, providerFeeEstimateAmount: 0, refundedAmount: 500000, netAmount: 500000 },
     { provider: 'VNPAY', method: 'VNPAY', orders: 2, paidOrders: 2, ticketsSold: 3, ticketsRefunded: 0, grossAmount: 1810000, gatewayAmount: 1810000,
-      paymentFeeAmount: 10000, refundedAmount: 0, netAmount: 1810000 },
+      paymentFeeAmount: 10000, providerFeeEstimateAmount: 0, refundedAmount: 0, netAmount: 1810000 },
   ],
   byTicketType: [{ ticketTypeId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee', ticketTypeName: 'Thường', eventId: EVENT, eventTitle: 'Đêm nhạc', showId: SHOW,
     showName: null, showStartsAt: '2026-12-20T12:30:00Z', tickets: 3, ticketsRefunded: 1, unitPriceAmount: 1500000, discountAmount: 0,
     serviceFeeAmount: 0, refundedAmount: 500000, netAmount: 1000000 }],
   byTicketTypeTruncated: false,
+  otherPayments: { totals: { ...NO_OTHER }, byProvider: [] },
+  gatewayCollectedAmount: 2810000,
+  refundsInPeriod: { completed: { count: 2, amount: 700000 }, open: { count: 0, amount: 0 } },
 };
 const vnd = (el: Element | null) => (el?.textContent ?? '').replace(/\s/g, ' ');
 
@@ -86,7 +91,28 @@ describe('sales: filter', () => {
     const f = salesFilterFromParams(new URLSearchParams(`eventId=${EVENT.toUpperCase()}&showId=nope&provider=PAYPAL&status=REFUNDED&from=2026-12-01&to=x&q=+DT1234+`));
     expect(f).toEqual(filter({ eventId: EVENT, status: 'REFUNDED', from: '2026-12-01', q: 'DT1234' }));
     expect(salesHash(f)).toBe(`#/sales?eventId=${EVENT}&status=REFUNDED&from=2026-12-01&q=DT1234`);
-    expect(salesHash(filter())).toBe('#/sales');
+  });
+
+  it('shows the last 30 days (Vietnam time) when the hash names no dates; range=all lifts it', () => {
+    const now = new Date('2026-12-04T18:30:00Z'); // 01:30 on 5 December in Vietnam
+    expect(vnDaysAgo(now, 30)).toBe('2026-11-06');
+    expect(vnDaysAgo(now, 1)).toBe('2026-12-05');
+    expect(salesFilterFromParams(new URLSearchParams(''), now)).toEqual(filter({ from: '2026-11-06' }));
+    expect(salesFilterFromParams(new URLSearchParams(`eventId=${EVENT}`), now)).toEqual(filter({ eventId: EVENT, from: '2026-11-06' }));
+    // dates in the hash are kept as they are; clearing both in the form writes range=all, which stays unbounded
+    expect(salesFilterFromParams(new URLSearchParams('to=2026-12-01'), now)).toEqual(filter({ to: '2026-12-01' }));
+    expect(salesHash(filter())).toBe('#/sales?range=all');
+    expect(salesHash(filter({ eventId: EVENT }))).toBe(`#/sales?eventId=${EVENT}&range=all`);
+    expect(salesFilterFromParams(new URLSearchParams('range=all'), now)).toEqual(filter());
+    expect(salesFilterFromParams(new URLSearchParams(salesHash(filter({ from: '2026-11-06' })).split('?')[1]), now)).toEqual(filter({ from: '2026-11-06' }));
+  });
+
+  it('says what the dates filter: payment time, or creation time for an unpaid status', () => {
+    expect(salesDateHint('')).toContain('theo lúc thanh toán');
+    expect(salesDateHint('REFUNDED')).toContain('theo lúc thanh toán');
+    expect(salesDateHint('EXPIRED')).toContain('theo lúc tạo đơn');
+    expect(salesDateHint('EXPIRED')).not.toContain('theo lúc thanh toán');
+    expect(salesDateHint('')).toContain('30 ngày gần nhất');
   });
 
   it('names a problem before asking the api', () => {
@@ -138,6 +164,17 @@ describe('sales: filter form', () => {
     expect(onSubmit).toHaveBeenCalledWith(filter());
   });
 
+  it('the date hint follows the chosen status', () => {
+    const form = salesFilterForm(filter({ eventId: EVENT }), { events, shows, onSubmit: vi.fn() });
+    const hint = form.querySelector('[data-fact="date-hint"]')!;
+    expect(hint.textContent).toContain('theo lúc thanh toán');
+    set(form, 'status', 'PENDING_PAYMENT');
+    form.querySelector('[name="status"]')!.dispatchEvent(new Event('change'));
+    expect(hint.textContent).toContain('theo lúc tạo đơn');
+    expect(salesFilterForm(filter({ eventId: EVENT, status: 'CANCELLED' }), { events, shows, onSubmit: vi.fn() })
+      .querySelector('[data-fact="date-hint"]')!.textContent).toContain('theo lúc tạo đơn');
+  });
+
   it('keeps an event or show it could not load as an option', () => {
     const form = salesFilterForm(filter({ eventId: EVENT, showId: SHOW }), { events: [], shows: [], onSubmit: vi.fn() });
     expect((form.elements.namedItem('eventId') as HTMLSelectElement).value).toBe(EVENT);
@@ -146,7 +183,7 @@ describe('sales: filter form', () => {
 });
 
 describe('sales: summary', () => {
-  it('shows the six totals and the two breakdowns, money in VND', () => {
+  it('shows the totals and the two breakdowns, money in VND', () => {
     const v = summaryView(summary);
     const total = (k: string) => vnd(v.querySelector(`[data-total="${k}"] strong`));
     expect(total('paidOrders')).toBe('3');
@@ -156,7 +193,14 @@ describe('sales: summary', () => {
     expect(total('refundedAmount')).toBe('500.000 ₫');
     expect(total('netAmount')).toBe('2.310.000 ₫');
     expect([...v.querySelectorAll('.tile-label')].map((x) => x.textContent)).toEqual(
-      ['Đơn đã thanh toán', 'Vé đã bán', 'Tổng thu', 'Phí thanh toán', 'Đã hoàn', 'Thực thu']);
+      ['Đơn đã thanh toán', 'Vé đã bán', 'Tổng thu', 'Phí thanh toán (khách trả)', 'Đã hoàn (của các đơn thanh toán trong kỳ)',
+        'Hoàn tiền trong kỳ (theo ngày hoàn)', 'Doanh thu sau hoàn']);
+    // refunds by their own date are a figure of their own, not the per-order one
+    expect(total('refundsInPeriod')).toBe('700.000 ₫');
+    expect(v.querySelector('[data-total="refundsInPeriod"]')!.textContent).toContain('2 lần hoàn xong');
+    expect(v.querySelector('[data-total="providerFeeEstimateAmount"]')).toBeNull(); // 0: not shown
+    expect(v.querySelector('[data-other-payments]')).toBeNull(); // nothing outside the orders: no section
+    expect([...v.querySelectorAll('[data-by="payment"] th')].map((x) => x.textContent)).toContain('Giao dịch ghi nhận cho đơn');
     expect(v.querySelector('[data-total="ticketsSold"]')!.textContent).toContain('1 vé đã hoàn');
     const pay = v.querySelectorAll('[data-by="payment"] tbody tr');
     expect(pay).toHaveLength(2);
@@ -166,6 +210,32 @@ describe('sales: summary', () => {
     expect(vnd(type)).toContain('Thường');
     expect(vnd(type)).toContain('1.500.000 ₫');
     expect(v.querySelector('[data-fact="gateway-mismatch"]')).toBeNull();
+  });
+
+  it('shows the gateway fee estimate and the open refunds only when there are some', () => {
+    const v = summaryView({ ...summary, totals: { ...summary.totals, providerFeeEstimateAmount: 30910 },
+      refundsInPeriod: { completed: { count: 1, amount: 100000 }, open: { count: 2, amount: 190000 } } });
+    expect(vnd(v.querySelector('[data-total="providerFeeEstimateAmount"] strong'))).toBe('30.910 ₫');
+    expect(v.querySelector('[data-total="providerFeeEstimateAmount"] .tile-label')!.textContent).toBe('Phí cổng (ước tính)');
+    expect(vnd(v.querySelector('[data-total="refundsInPeriod"]'))).toContain('Còn 2 lần chưa xong (190.000 ₫)');
+  });
+
+  it('lists the money taken outside the orders and adds it up to what the gateway collected', () => {
+    const momo = { ...NO_OTHER, attempts: 1, amount: 100000, refundsCompleted: 1, refundsCompletedAmount: 100000 };
+    const vnpay = { ...NO_OTHER, attempts: 1, amount: 100000, mismatchAttempts: 1, mismatchReceivedAmount: 90000, refundsOpen: 2, refundsOpenAmount: 190000 };
+    const v = summaryView({ ...summary, gatewayCollectedAmount: 3100000,
+      otherPayments: { byProvider: [{ provider: 'MOMO', ...momo }, { provider: 'VNPAY', ...vnpay }],
+        totals: { ...NO_OTHER, attempts: 2, amount: 200000, mismatchAttempts: 1, mismatchReceivedAmount: 90000, refundsCompleted: 1,
+          refundsCompletedAmount: 100000, refundsOpen: 2, refundsOpenAmount: 190000 } } });
+    const sec = v.querySelector('[data-other-payments]')!;
+    expect(sec.querySelector('h3')!.textContent).toBe('Giao dịch ngoài đơn (trả trùng / trả muộn)');
+    const rows = sec.querySelectorAll('tbody tr');
+    expect(rows).toHaveLength(2);
+    expect(vnd(rows[0]!)).toContain('MoMo');
+    expect(vnd(rows[0]!)).toContain('100.000 ₫ (1)');
+    expect(vnd(rows[1]!)).toContain('190.000 ₫ (2)');
+    expect(vnd(sec.querySelector('[data-fact="gateway-collected"]'))).toBe(
+      'Tổng cổng đã thu = thu theo đơn + giao dịch ngoài đơn: 3.100.000 ₫ = 2.810.000 ₫ + 290.000 ₫');
   });
 
   it('warns when the gateway amount differs from the orders total', () => {
@@ -205,6 +275,19 @@ describe('sales: view', () => {
     expect(cells[8]).toBe('Đã thanh toán');
     expect(v.el.querySelector('[data-act="more"]')).toBeNull();
     expect(v.el.querySelector('[data-fact="shown"]')!.textContent).toBe('Đã hiện hết: 1 vé.');
+  });
+
+  it('marks a row found through an attempt that is not the order\'s payment', async () => {
+    const other = row({ matchedAttempt: { provider: 'MOMO', providerRef: 'REF2', providerTxnId: 'DUP-TXN', status: 'SUCCEEDED', amount: 480000, isPaidAttempt: false } });
+    const { api } = fakeApi(answers(() => ({ items: [other, row({ itemId: '22222222-2222-4222-8222-222222222222' })], nextCursor: null })));
+    const v = salesView(api, filter({ q: 'DUP-TXN' }));
+    await v.ready;
+    const trs = v.el.querySelectorAll('[data-sales] tbody tr');
+    const note = trs[0]!.querySelector('[data-fact="matched-attempt"]')!;
+    expect(vnd(note)).toContain('Mã tìm thấy thuộc giao dịch khác của đơn (trả trùng/trả muộn)');
+    expect(vnd(note)).toContain('MoMo DUP-TXN · 480.000 ₫ · đã thu tiền');
+    expect(trs[0]!.textContent).toContain('15758914'); // the order's own transaction stays the row's
+    expect(trs[1]!.querySelector('[data-fact="matched-attempt"]')).toBeNull();
   });
 
   it('"Tải thêm" appends the next page with the cursor', async () => {
