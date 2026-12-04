@@ -4,6 +4,7 @@
 import { type AdminApi } from './api.js';
 import { askInPage, h } from './dom.js';
 import { errorMessage, formatVnTime } from './format.js';
+import { traceHash } from './trace.js';
 
 export interface EmailItem {
   id: string; orderId: string; eventId: string; to: string; subject: string; status: string; attempts: number;
@@ -47,7 +48,7 @@ export async function emailsTable(api: AdminApi, filter: Partial<EmailFilter>, d
   const data = await api.call<{ items: EmailItem[] }>('GET', emailsPath(filter));
   if (!data.items.length) return h('p', { class: 'empty' }, 'Chưa có email nào.');
   return h('table', { class: 'grid', 'data-emails': true },
-    h('thead', {}, h('tr', {}, ...['Thời gian', 'Người nhận', 'Tiêu đề', 'Trạng thái', 'Số lần', 'Lỗi', 'Mã vé'].map((x) => h('th', {}, x)))),
+    h('thead', {}, h('tr', {}, ...['Thời gian', 'Người nhận', 'Tiêu đề', 'Trạng thái', 'Số lần', 'Lỗi', 'Mã vé', 'Đơn'].map((x) => h('th', {}, x)))),
     h('tbody', {}, ...data.items.map((m) => h('tr', { 'data-email': m.id, 'data-order': m.orderId },
       h('td', { class: 'small' }, h('a', { href: detailHref(m.id) }, formatVnTime(m.createdAt))),
       h('td', {}, m.to),
@@ -55,7 +56,8 @@ export async function emailsTable(api: AdminApi, filter: Partial<EmailFilter>, d
       h('td', {}, statusBadge(m.status)),
       h('td', { class: 'num' }, m.attempts),
       h('td', { class: 'small err-text' }, m.lastError ?? ''),
-      h('td', {}, h('code', { class: 'small' }, m.ticketCodes.join(' ')))))));
+      h('td', {}, h('code', { class: 'small' }, m.ticketCodes.join(' '))),
+      h('td', { class: 'small' }, m.orderId ? h('a', { href: traceHash({ kind: 'orderId', q: m.orderId }), 'data-link': 'trace' }, 'Truy vết') : '')))));
 }
 
 export interface EmailDetailHooks {

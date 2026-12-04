@@ -10,6 +10,7 @@
 //   #/risk             checkout anti-bot flags (07 §8.1): score per customer, dismiss / block the customer
 //   #/sales            sales reconciliation (GO-API-129): sold tickets with buyer + payment, totals, CSV; filters in the hash
 //   #/emails           ticket e-mails (status / orderId / eventId filters); #/emails/{id}: preview, text, resend
+//   #/trace            event trace (GO-API-131, "Truy vết"): every event of one order / customer / transaction / jti / IP, in time order
 import { currentTrigger, trackTriggers, withBusy } from './busy.js';
 import './style.css';
 import { AdminApi, ApiError } from './api.js';
@@ -22,6 +23,7 @@ import { checkinTab } from './checkin.js';
 import { riskFlagsView } from './risk.js';
 import { EMAIL_FILTERS, emailDetailView, emailsTable } from './emails.js';
 import { salesFilterForm, salesFilterFromParams, salesHash, salesView } from './sales.js';
+import { traceFilterFromParams, traceForm, traceHash, traceView } from './trace.js';
 import { publicEventUrl } from './public-site.js';
 import { codeFromName, readiness, type EventTab } from './readiness.js';
 import { earlySaleNotice, effectiveMaxActive, gateLabel, liveBox, loadGate, waitingRoomTab, type WrViewData } from './waitingroom.js';
@@ -102,7 +104,8 @@ function shell(...content: (Node | null)[]): void {
           h('a', { href: '#/venues', class: here.startsWith('#/venues') ? 'active' : '' }, 'Địa điểm & sơ đồ ghế'),
           h('a', { href: '#/risk', class: here.startsWith('#/risk') ? 'active' : '' }, 'Cờ chống bot'),
           h('a', { href: '#/sales', class: here.startsWith('#/sales') ? 'active' : '' }, 'Đối soát bán vé'),
-          h('a', { href: '#/emails', class: here.startsWith('#/emails') ? 'active' : '' }, 'Email đã gửi')),
+          h('a', { href: '#/emails', class: here.startsWith('#/emails') ? 'active' : '' }, 'Email đã gửi'),
+          h('a', { href: '#/trace', class: here.startsWith('#/trace') ? 'active' : '' }, 'Truy vết')),
         h('div', { class: 'who' },
           h('span', { class: 'small muted' }, 'Nhân viên'),
           h('code', { title: api.staff() ?? '' }, staffShort(api.staff())),
@@ -1080,6 +1083,18 @@ async function renderSales(): Promise<void> {
   );
 }
 
+// ---------- event trace ----------
+
+function renderTrace(): void {
+  const filter = traceFilterFromParams(new URLSearchParams(location.hash.split('?')[1] ?? ''));
+  const view = traceView(api, filter, { onUnauthenticated: () => { api.setStaff(null); go('#/login'); } });
+  shell(
+    h('div', { class: 'page-head' }, h('h1', {}, 'Truy vết')),
+    h('p', { class: 'muted small' }, 'Dòng sự kiện của một đơn hàng, khách hàng hay giao dịch qua các dịch vụ (đơn hàng, thanh toán, vé, email, phòng chờ), để tìm nguyên nhân khi có sự cố. Chỉ để tra cứu: số liệu tiền xem ở Đối soát bán vé.'),
+    traceForm(filter, (f) => go(traceHash(f))), view.el,
+  );
+}
+
 // ---------- ticket e-mails ----------
 
 async function renderEmails(): Promise<void> {
@@ -1145,6 +1160,7 @@ async function route(): Promise<void> {
   if (path === '/venues') return renderVenues();
   if (path === '/risk') return renderRisk();
   if (path === '/sales') return renderSales();
+  if (path === '/trace') return renderTrace();
   if (path === '/emails') return renderEmails();
   const em = /^\/emails\/([0-9a-f-]{36})$/.exec(path);
   if (em) return renderEmail(em[1]!);

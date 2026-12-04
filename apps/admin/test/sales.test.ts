@@ -261,7 +261,9 @@ describe('sales: view', () => {
     const tr = v.el.querySelector('[data-sales] tbody tr')!;
     const cells = [...tr.querySelectorAll('td')].map((td) => vnd(td));
     expect(cells[0]).toBe('10:00 · 04/12/2026'); // Asia/Ho_Chi_Minh
-    expect(cells[1]).toBe('DT261204TFFZQK');
+    expect(tr.querySelector('td:nth-child(2) code')!.textContent).toBe('DT261204TFFZQK');
+    // GO-API-131: the order's event trace, by order id
+    expect(tr.querySelector('a[data-link="trace"]')!.getAttribute('href')).toBe('#/trace?kind=orderId&q=dddddddd-dddd-4ddd-8ddd-dddddddddddd');
     expect(cells[2]).toContain('Nguyễn An');
     expect(cells[2]).toContain('an@example.com');
     expect(cells[2]).toContain('+84912345678');

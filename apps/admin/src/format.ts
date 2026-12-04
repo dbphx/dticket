@@ -103,6 +103,7 @@ const MESSAGES: Record<string, string> = {
   RISK_FLAG_NOT_FOUND: 'Không tìm thấy cờ.',
   RISK_FLAG_NOT_OPEN: 'Cờ này đã được người khác xử lý.',
   CUSTOMER_NOT_FOUND: 'Tài khoản khách không còn tồn tại.',
+  EVENTLOG_UNAVAILABLE: 'Kho nhật ký sự kiện đang không truy cập được, thử lại sau ít phút. Việc bán vé không bị ảnh hưởng.',
   REPORT_TIMEOUT: 'Báo cáo mất quá nhiều thời gian: thu hẹp bộ lọc (chọn sự kiện hoặc khoảng ngày ngắn hơn) rồi thử lại.',
 };
 

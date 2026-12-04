@@ -6,6 +6,7 @@ import { type AdminApi } from './api.js';
 import { saveBlob } from './checkin.js';
 import { h } from './dom.js';
 import { errorMessage, formatVnTime, formatVnd } from './format.js';
+import { traceHash } from './trace.js';
 
 export interface SaleRow {
   itemId: string; itemStatus: string; orderId: string; orderCode: string; orderStatus: string;
@@ -163,7 +164,7 @@ function saleRow(s: SaleRow): HTMLElement {
     s.refundedAmount ? `đã hoàn ${formatVnd(s.refundedAmount)}` : ''].filter(Boolean).join(' · ');
   return h('tr', { 'data-sale': s.itemId, 'data-order': s.orderId },
     h('td', { class: 'small' }, formatVnTime(s.paidAt), s.paidAt ? null : h('div', { class: 'muted' }, `tạo ${formatVnTime(s.createdAt)}`)),
-    h('td', {}, h('code', {}, s.orderCode)),
+    h('td', {}, h('code', {}, s.orderCode), h('div', { class: 'small' }, h('a', { href: traceHash({ kind: 'orderId', q: s.orderId }), 'data-link': 'trace' }, 'Truy vết'))),
     h('td', {}, s.buyerName ?? '—', h('div', { class: 'muted small' }, s.buyerEmail ?? ''), h('div', { class: 'muted small' }, s.buyerPhone ?? '')),
     h('td', {}, s.eventTitle ?? s.eventId.slice(0, 8), h('div', { class: 'muted small' }, showLine(s.showName, s.showStartsAt))),
     h('td', {}, s.ticketTypeName, s.seatLabel ? h('div', { class: 'muted small' }, `Ghế ${s.seatLabel}`) : null,

@@ -1,0 +1,210 @@
+// @vitest-environment jsdom
+import { describe, expect, it, vi } from 'vitest';
+import { AdminApi } from '../src/api.js';
+import { emailsTable } from '../src/emails.js';
+import {
+  EMPTY_TRACE_FILTER, TRACE_LIMIT, type TraceFilter, type TraceItem, type TraceResponse, detectKind, eventLabel, formatVnInstant, payloadText,
+  traceFilterFromParams, traceFilterProblem, traceForm, traceHash, tracePath, traceView,
+} from '../src/trace.js';
+
+function memStorage(): Storage {
+  const m = new Map<string, string>();
+  return {
+    get length() { return m.size; }, clear: () => m.clear(), getItem: (k) => m.get(k) ?? null, key: (i) => [...m.keys()][i] ?? null,
+    removeItem: (k) => { m.delete(k); }, setItem: (k, v) => { m.set(k, v); },
+  };
+}
+const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+const ORDER = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const CUSTOMER = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+const filter = (f: Partial<TraceFilter> = {}): TraceFilter => ({ ...EMPTY_TRACE_FILTER, ...f });
+
+const item = (over: Partial<TraceItem> = {}): TraceItem => ({
+  ts: '2026-12-04T03:02:03.123Z', source: 'domain', service: 'commerce', type: 'order.created', topic: 'dticket.commerce.order.v1', partition: 1,
+  offset: 10, status: '', errorCode: '', durationMs: 0, requestId: '', orderId: ORDER, orderCode: '', customerId: CUSTOMER, attemptId: '',
+  provider: '', providerTxnId: '', providerRef: '', admissionJti: '', queueId: '', eventId: '', showId: '', seatId: '', ticketId: '', ip: '',
+  deviceHash: '', payload: { orderId: ORDER }, ...over,
+});
+const answer = (items: TraceItem[], over: Partial<TraceResponse> = {}): TraceResponse => ({
+  items, truncated: false, from: '2026-11-04T03:00:00Z', to: '2026-12-04T03:00:00Z',
+  links: { orderIds: [ORDER], orderCodes: ['DT261204TFFZQK'], customerIds: [CUSTOMER], attemptIds: [], ticketIds: [] }, ...over,
+});
+
+function fakeApi(respond: (path: string) => Response | Promise<Response>) {
+  const calls: string[] = [];
+  const api = new AdminApi({ storage: memStorage(), fetch: (async (path: string) => { calls.push(path); return respond(path); }) as unknown as typeof fetch });
+  return { api, calls };
+}
+
+describe('trace: the filter', () => {
+  it('detects the kind of an identifier', () => {
+    expect(detectKind('DT261204TFFZQK')).toBe('orderCode');
+    expect(detectKind(' dt261204tffzqk ')).toBe('orderCode');
+    expect(detectKind(ORDER)).toBe('orderId');
+    expect(detectKind(ORDER.toUpperCase())).toBe('orderId');
+    expect(detectKind('203.0.113.9')).toBe('ip');
+    expect(detectKind('2001:db8::1')).toBe('ip');
+    expect(detectKind('15758914')).toBe('txn');
+    expect(detectKind('XU644RTYWRMS')).toBe('txn');
+  });
+
+  it('reads and writes the hash', () => {
+    expect(traceHash({})).toBe('#/trace');
+    expect(traceHash({ kind: 'auto', q: 'DT261204TFFZQK' })).toBe('#/trace?q=DT261204TFFZQK');
+    expect(traceHash({ kind: 'orderId', q: ORDER })).toBe(`#/trace?kind=orderId&q=${ORDER}`);
+    const f = traceFilterFromParams(new URLSearchParams(`kind=customerId&q=${CUSTOMER}&from=2026-12-01&to=2026-02-31`));
+    expect(f).toEqual({ kind: 'customerId', q: CUSTOMER, from: '2026-12-01', to: '' }); // a day that does not exist is dropped
+    expect(traceFilterFromParams(new URLSearchParams('kind=nope&q=x')).kind).toBe('auto');
+  });
+
+  it('builds the api path: the detected kind, the code in upper case, the days as Vietnam instants', () => {
+    expect(tracePath(filter({ q: 'dt261204tffzqk' }))).toBe(`/v1/admin/trace?orderCode=DT261204TFFZQK&limit=${TRACE_LIMIT}`);
+    expect(tracePath(filter({ q: ORDER }))).toBe(`/v1/admin/trace?orderId=${ORDER}&limit=${TRACE_LIMIT}`);
+    expect(tracePath(filter({ kind: 'customerId', q: CUSTOMER, from: '2026-12-01', to: '2026-12-04' })))
+      .toBe(`/v1/admin/trace?customerId=${CUSTOMER}&from=2026-12-01T00%3A00%3A00%2B07%3A00&to=2026-12-05T00%3A00%3A00%2B07%3A00&limit=${TRACE_LIMIT}`);
+  });
+
+  it('names what is wrong before anything is sent', () => {
+    expect(traceFilterProblem(filter())).toBe(''); // nothing to search yet
+    expect(traceFilterProblem(filter({ q: 'DT261204TFFZQK' }))).toBeNull();
+    expect(traceFilterProblem(filter({ kind: 'customerId', q: 'abc' }))).toContain('UUID');
+    expect(traceFilterProblem(filter({ kind: 'txn', q: "a' OR 1=1" }))).toContain('chữ, số');
+    expect(traceFilterProblem(filter({ q: '203.0.113.9' }))).toContain('Từ ngày');
+    expect(traceFilterProblem(filter({ q: '203.0.113.9', from: '2026-12-01' }))).toBeNull();
+    expect(traceFilterProblem(filter({ kind: 'deviceHash', q: 'abc123' }))).toContain('Từ ngày');
+    expect(traceFilterProblem(filter({ q: ORDER, from: '2026-12-04', to: '2026-12-01' }))).toContain('Đến ngày');
+  });
+
+  it('formats an instant in Vietnam time with seconds, and labels event types', () => {
+    expect(formatVnInstant('2026-12-04T03:02:03.123Z')).toBe('10:02:03.123 · 04/12/2026');
+    expect(formatVnInstant('2026-12-31T17:00:00Z')).toBe('00:00:00.000 · 01/01/2027');
+    expect(formatVnInstant('nope')).toBe('—');
+    expect(eventLabel('order.paid')).toBe('Đơn đã thanh toán');
+    expect(eventLabel('tickets.issued')).toBe('Xuất vé');
+    expect(eventLabel('something.new')).toBe('something.new');
+    expect(payloadText({ a: 1 })).toBe('{\n  "a": 1\n}');
+    expect(payloadText('raw')).toBe('raw');
+  });
+});
+
+describe('trace: the form', () => {
+  it('shows what auto would pick and submits the fields', () => {
+    const onSubmit = vi.fn();
+    const form = traceForm(filter({ q: 'DT261204TFFZQK' }), onSubmit);
+    document.body.replaceChildren(form);
+    expect(form.querySelector('[data-fact="detected"]')!.textContent).toBe('Nhận diện: Mã đơn (DT…)');
+    const q = form.querySelector<HTMLInputElement>('[name="q"]')!;
+    q.value = ORDER;
+    q.dispatchEvent(new Event('input'));
+    expect(form.querySelector('[data-fact="detected"]')!.textContent).toBe('Nhận diện: ID đơn hàng (UUID)');
+    const kind = form.querySelector<HTMLSelectElement>('[name="kind"]')!;
+    kind.value = 'customerId';
+    kind.dispatchEvent(new Event('change'));
+    expect(form.querySelector('[data-fact="detected"]')!.textContent).toBe('');
+    form.querySelector<HTMLInputElement>('[name="from"]')!.value = '2026-12-01';
+    form.dispatchEvent(new Event('submit', { cancelable: true }));
+    expect(onSubmit).toHaveBeenCalledWith({ kind: 'customerId', q: ORDER, from: '2026-12-01', to: '' });
+  });
+});
+
+describe('trace: the timeline', () => {
+  it('asks for nothing without an identifier, and names an invalid one', async () => {
+    const { api, calls } = fakeApi(() => json(200, answer([])));
+    const idle = traceView(api, filter());
+    await idle.ready;
+    expect(idle.el.querySelector('[data-state="idle"]')).not.toBeNull();
+    const bad = traceView(api, filter({ kind: 'orderId', q: 'abc' }));
+    await bad.ready;
+    expect(bad.el.querySelector('[data-state="invalid"]')!.textContent).toContain('UUID');
+    expect(calls).toEqual([]);
+  });
+
+  it('paints "loading", then the events in the order given, with Vietnam time, labels, status and the payload as text', async () => {
+    let release!: (r: Response) => void;
+    const { api, calls } = fakeApi(() => new Promise<Response>((res) => { release = res; }));
+    const v = traceView(api, filter({ q: 'DT261204TFFZQK' }));
+    expect(v.el.querySelector('[data-state="loading"]')!.textContent).toContain('Đang tải');
+    release(json(200, answer([
+      item(),
+      item({ ts: '2026-12-04T03:02:05Z', type: 'order.paid', offset: 11, orderCode: 'DT261204TFFZQK', attemptId: 'att-1',
+        payload: { snapshot: { buyerEmail: 'a***@example.com', note: '<img src=x onerror=alert(1)>' } } }),
+      item({ ts: '2026-12-04T03:02:06Z', service: 'ticketing', type: 'tickets.issued', topic: 'dticket.ticketing.ticket.v1', ticketId: 't-1' }),
+      item({ ts: '2026-12-04T03:02:07Z', service: 'notification', type: 'email.sent', topic: 'dticket.notification.email.v1', status: 'SENT' }),
+      item({ ts: '2026-12-04T03:02:08Z', type: 'payment.attempt_failed', status: 'FAILED', errorCode: '24' }),
+      item({ ts: '2026-12-04T03:02:09Z', type: 'order.something_new', payload: 'not json' }),
+    ])));
+    await v.ready;
+    expect(calls).toEqual([`/v1/admin/trace?orderCode=DT261204TFFZQK&limit=${TRACE_LIMIT}`]);
+    const rows = [...v.el.querySelectorAll('tr[data-trace]')];
+    expect(rows.map((r) => r.getAttribute('data-type'))).toEqual(['order.created', 'order.paid', 'tickets.issued', 'email.sent', 'payment.attempt_failed', 'order.something_new']);
+    expect(rows[0]!.textContent).toContain('10:02:03.123 · 04/12/2026');
+    expect(rows[0]!.textContent).toContain('Tạo đơn hàng');
+    expect(rows[0]!.textContent).toContain('commerce');
+    expect(rows[1]!.textContent).toContain('Đơn đã thanh toán');
+    expect(rows[2]!.textContent).toContain('Xuất vé');
+    expect(rows[3]!.querySelector('[data-status="SENT"]')!.className).toBe('badge');
+    expect(rows[4]!.querySelector('[data-status="FAILED"]')!.className).toContain('badge-cancelled');
+    expect(rows[4]!.querySelector('[data-fact="error-code"]')!.textContent).toBe('Mã lỗi: 24');
+    expect(rows[5]!.textContent).toContain('order.something_new'); // an unknown type is shown as it is
+
+    // the payload is collapsed, and is text: markup inside it is never parsed
+    const detail = rows[1]!.querySelector('details')!;
+    expect(detail.open).toBe(false);
+    const pre = detail.querySelector('pre[data-payload]')!;
+    expect(pre.textContent).toContain('"buyerEmail": "a***@example.com"');
+    expect(pre.textContent).toContain('<img src=x onerror=alert(1)>');
+    expect(pre.querySelector('img')).toBeNull();
+    expect(pre.children.length).toBe(0);
+    expect(detail.querySelector('dl')!.textContent).toContain('att-1');
+    expect(detail.querySelector('dl')!.textContent).toContain('dticket.commerce.order.v1 / 1 @ 11');
+    expect(rows[5]!.querySelector('pre')!.textContent).toBe('not json');
+
+    expect(v.el.querySelector('[data-fact="count"]')!.textContent).toContain('6 sự kiện');
+    // what to trace next: the customer (the order itself is what was searched by code, so it is offered too)
+    const links = [...v.el.querySelectorAll('[data-fact="links"] a')].map((a) => a.getAttribute('href'));
+    expect(links).toEqual([`#/trace?kind=orderId&q=${ORDER}`, `#/trace?kind=customerId&q=${CUSTOMER}`]);
+  });
+
+  it('says so when nothing is found, and when the list is cut', async () => {
+    const none = traceView(fakeApi(() => json(200, answer([], { links: { orderIds: [], orderCodes: [], customerIds: [], attemptIds: [], ticketIds: [] } }))).api, filter({ q: ORDER }));
+    await none.ready;
+    expect(none.el.querySelector('[data-state="empty"]')!.textContent).toContain('Không có sự kiện nào');
+    expect(none.el.querySelector('table')).toBeNull();
+    const cut = traceView(fakeApi(() => json(200, answer([item()], { truncated: true }))).api, filter({ q: ORDER }));
+    await cut.ready;
+    expect(cut.el.querySelector('[data-fact="count"]')!.textContent).toContain('Chỉ hiện 1 sự kiện đầu tiên');
+    // searched by the order id: the same order is not offered again
+    expect([...cut.el.querySelectorAll('[data-fact="links"] a')].map((a) => a.getAttribute('data-link'))).toEqual(['customerId']);
+  });
+
+  it('shows the store being down with "Thử lại", which loads again; 401 goes to the login', async () => {
+    let n = 0;
+    const { api, calls } = fakeApi(() => (++n === 1
+      ? json(503, { error: { code: 'EVENTLOG_UNAVAILABLE', message: 'x', details: {} } })
+      : json(200, answer([item()]))));
+    const v = traceView(api, filter({ q: ORDER }));
+    await v.ready;
+    const err = v.el.querySelector('[data-state="error"]')!;
+    expect(err.textContent).toContain('Kho nhật ký sự kiện đang không truy cập được');
+    expect(err.textContent).toContain('Việc bán vé không bị ảnh hưởng');
+    err.querySelector<HTMLButtonElement>('[data-act="retry"]')!.click();
+    await vi.waitFor(() => expect(v.el.querySelector('tr[data-trace]')).not.toBeNull());
+    expect(calls).toHaveLength(2);
+
+    const onUnauthenticated = vi.fn();
+    const out = traceView(fakeApi(() => json(401, { error: { code: 'UNAUTHENTICATED', message: 'x', details: {} } })).api, filter({ q: ORDER }), { onUnauthenticated });
+    await out.ready;
+    expect(onUnauthenticated).toHaveBeenCalled();
+  });
+});
+
+describe('trace: links from other pages', () => {
+  it('an e-mail row links to the trace of its order', async () => {
+    const mail = { id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee', orderId: ORDER, eventId: '', to: 'a@b.vn', subject: 'Vé', status: 'SENT', attempts: 1,
+      lastError: null, createdAt: '2026-12-04T03:00:00Z', sentAt: null, ticketCodes: [] };
+    const t = await emailsTable(fakeApi(() => json(200, { items: [mail, { ...mail, id: 'ffffffff-ffff-4fff-8fff-ffffffffffff', orderId: '' }] })).api, {}, (id) => `#/emails/${id}`);
+    const rows = t.querySelectorAll('tr[data-email]');
+    expect(rows[0]!.querySelector('a[data-link="trace"]')!.getAttribute('href')).toBe(`#/trace?kind=orderId&q=${ORDER}`);
+    expect(rows[1]!.querySelector('a[data-link="trace"]')).toBeNull();
+  });
+});

@@ -264,3 +264,15 @@ button[aria-busy="true"] { cursor: progress; }
 .sales .badge { white-space: nowrap; }
 .sales-filter-grid input[type="search"] { box-sizing: border-box; }
 .sales-other-attempt { margin: 6px 0 0; padding: 6px 8px; font-size: 12px; max-width: 320px; }
+
+/* event trace (#/trace) */
+.trace-search { display: grid; grid-template-columns: minmax(170px, 220px) minmax(240px, 1fr) 160px 160px; gap: 0 12px; }
+.trace-search .field select, .trace-search .field input { width: 100%; box-sizing: border-box; }
+@media (max-width: 760px) { .trace-search { grid-template-columns: 1fr; } }
+.trace-time { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.trace-detail summary { cursor: pointer; color: var(--brand); }
+.trace-ids { display: grid; grid-template-columns: max-content 1fr; gap: 2px 10px; margin: 8px 0; }
+.trace-ids dt { color: var(--muted); }
+.trace-ids dd { margin: 0; overflow-wrap: anywhere; }
+.trace-payload { margin: 0; padding: 10px; max-width: 560px; max-height: 360px; overflow: auto; font-size: 12px; line-height: 1.45;
+  background: var(--bg, #f6f7f9); border: 1px solid var(--line); border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
