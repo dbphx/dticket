@@ -113,6 +113,32 @@ Compose truyền `${SMTP_*:-}` vào notification (và commerce cho rollback); kh
 
 **Đọc mail ở dev (`LOGGED`):** không có hộp thư. Xem trong backoffice mục "Email đã gửi" (`#/emails`, kèm nội dung html và text), hoặc `SELECT to_addr, subject, status, attempts, last_error FROM notification.email_message ORDER BY created_at DESC;` hoặc `GET /v1/admin/emails/{id}` (header `X-Dev-Staff` khi `STAFF_AUTH_MODE=mock`). Log chỉ có to (che phần trước `@`, dạng `n***@example.com`), subject và message id; `last_error` cũng che địa chỉ. Mail `FAILED` gửi lại bằng nút "Gửi lại" (đơn `PAID` hoặc `FULFILLED`, mail không đang `QUEUED`; nếu không thì `409 ORDER_NOT_PAID` / `EMAIL_QUEUED`). Người mua tạo bằng `/dev/token` không có e-mail nên không có `email_message`.
 
+### eventlog (`cmd/eventlog`, GO-API-131)
+| Biến | Mặc định | Ghi chú |
+|---|---|---|
+| `EVENTLOG_HTTP_ADDR` / `EVENTLOG_INTERNAL_ADDR` | `:4026` / `:9126` | route `/v1/admin/trace`; nội bộ: `/healthz`, `/readyz` (Kafka + ClickHouse), `/metrics` |
+| `EVENTLOG_CLICKHOUSE_ADDR` | `127.0.0.1:19000` | giao thức native; compose: `clickhouse:9000` |
+| `EVENTLOG_CLICKHOUSE_USER` / `EVENTLOG_CLICKHOUSE_PASSWORD` | `eventlog` / – | mật khẩu bắt buộc ngoài dev/test; compose lấy `CLICKHOUSE_USER` / `CLICKHOUSE_PASSWORD` (mặc định dev `dticket-clickhouse-dev`), cùng giá trị container `clickhouse` dùng để tạo user |
+| `EVENTLOG_CLICKHOUSE_DATABASE` | `eventlog` | dịch vụ tự tạo database và bảng lúc khởi động |
+| `EVENTLOG_CLICKHOUSE_TLS` | `false` | `true` cho ClickHouse quản lý (cổng 9440) |
+| `EVENTLOG_TTL_SHORT_DAYS` / `EVENTLOG_TTL_LONG_DAYS` | 90 / 400 | thời hạn giữ: dòng `http` + `limit` (giai đoạn 2) / mọi dòng khác và `rejected`. Đổi rồi khởi động lại: dịch vụ `ALTER TABLE … MODIFY TTL`. **Thời hạn theo quy định kế toán cần chốt trước prod.** |
+| `EVENTLOG_BATCH_ROWS` / `EVENTLOG_FLUSH_MS` | 5000 / 1000 | batch của một partition được ghi khi chạm một trong hai |
+| `KAFKA_*`, `STAFF_AUTH_MODE`, `LOG_LEVEL` | như các dịch vụ khác | |
+
+**Chạy:** `pnpm full:up` dựng luôn `clickhouse` và `eventlog`. Thêm vào stack đang chạy mà không đụng service khác: `docker compose -p dticket-full -f docker-compose.yml -f docker-compose.scale.yml --profile full up -d --build --wait --no-deps clickhouse eventlog web` (`web` chỉ khi nginx hoặc admin đổi). Chạy trên máy (`pnpm dev`): `docker compose --profile eventlog up -d clickhouse` rồi `go run ./backend/cmd/eventlog -envfile` (gateway dev trỏ `/v1/admin/trace` tới `host.docker.internal:4026`; không chạy thì route trả 502). Xem dữ liệu: `docker compose -p dticket-full exec clickhouse clickhouse-client --user eventlog --password dticket-clickhouse-dev`.
+
+**Khi một phần chết** (bán vé không bị ảnh hưởng trong mọi trường hợp; eventlog không nằm trên đường mua):
+
+| Chết | Hiện tượng | Tự hồi phục |
+|---|---|---|
+| ClickHouse | `dticket_eventlog_insert_errors_total` tăng, `dticket_eventlog_lag_records` tăng, log WARN "insert failed, retrying; offsets not committed"; `/v1/admin/trace` → `503 EVENTLOG_UNAVAILABLE`; `/readyz` của eventlog fail (container vẫn healthy: healthcheck là `/healthz`) | có: mỗi partition giữ batch đang dở (tối đa ~5 000 dòng + một lần fetch), tạm dừng fetch, thử lại mỗi ≤ 15 s; ClickHouse lên lại thì ghi tiếp rồi mới commit. Kafka giữ bản ghi 7 ngày: ClickHouse chết lâu hơn thì mất phần quá hạn của các topic `delete` |
+| eventlog | trang Truy vết lỗi 502 / 503; lag của group `eventlog` tăng | có: khởi động lại đọc tiếp từ offset đã commit; phần đã insert mà chưa commit được ghi lại và bảng tự gộp |
+| Kafka | eventlog chờ; không có gì mới để ghi | có: sự kiện domain nằm trong outbox, tới sau |
+
+**Giữ dữ liệu:** TTL ở trên; ClickHouse xoá theo part khi merge (không tức thì). **Dung lượng** (đo ở dev 2026-12-04): 613 088 sự kiện ≈ 40 MiB trên đĩa sau khi gộp (~65 byte / sự kiện; payload 255 MiB nén còn 39 MiB). Ngay sau một lần đọc lại, volume lớn hơn vài lần cho tới khi ClickHouse gộp và dọn part cũ (~8 phút). Reset kho log, đọc lại từ đầu, kiểm không mất: [ops/runbooks/eventlog.md](../../ops/runbooks/eventlog.md).
+
+**k8s: chưa có.** Giai đoạn 1 chỉ có compose. Trước khi đưa image `web` build từ commit này lên k8s phải thêm `upstream eventlog` vào `deploy/k8s/components/web-upstreams/configmap.yaml` (nginx không khởi động nếu `proxy_pass` trỏ tới upstream chưa khai báo) cùng Deployment / Service / NetworkPolicy của eventlog; ClickHouse ở prod (ClickHouse Cloud hay tự chạy trên GKE) là quyết định còn mở.
+
 ### queue (`cmd/queue`)
 `QUEUE_HTTP_PORT` (3000), `WR_ROLE`, `WR_HTTP_INTERNAL_ADDR` (`:3090`), `WR_CONTROLLER_METRICS_PORT` (3100), `WAITINGROOM_DATABASE_URL` (`svc_waitingroom`, `search_path=waitingroom`; thiếu thì lấy `DATABASE_URL` và ép `search_path`), `INTERNAL_TOKEN`, `WR_TICKET_KEYS`, `WR_TICKET_ACTIVE_KID`, `WR_TICKET_COMPROMISED_KIDS`, `WR_ADMISSION_KEYS`, `WR_ADMISSION_ACTIVE_KID`, `IDENTITY_JWKS_URL/ISSUER/AUDIENCE`, `IDENTITY_GRPC` (`CustomerAdminService`), `IDENTITY_GRPC_SERVER_NAME`, `IDENTITY_MODE` (`mock|real`: adapter verify token của queue, **khác nghĩa** với `IDENTITY_MODE` của commerce; commerce đọc `mock`/`real` là `remote`), `TURNSTILE_MODE`, `METRICS_MODE`, `PG_POOL_MAX` (25 cho http, 10 cho controller), `PG_CONNECT_TIMEOUT_MS`, `TRUST_*`, `KAFKA_BROKERS`, `WR_ORDER_EVENTS`, `WR_ORDER_EVENTS_LOOKBACK` (`30m`, tối thiểu `15m`), `WR_AVAILABILITY_SOURCE` (biến riêng của queue; trống thì đọc `AVAILABILITY_SOURCE` cũ), `WR_FLAG_CHALLENGE_SCORE` (điểm cờ bot tại đó redeem đòi Turnstile; mặc định tắt, dev có verifier mock thì 50), `WR_FLAG_CHALLENGE_PAGE_READY` (`true` mới cho bật với Turnstile thật), `WR_RL_ME` / `WR_RL_REDEEM` / `WR_RL_RELEASE` (giới hạn theo tài khoản, dạng `N/khoảng`). Chi tiết trong `.env.example` và spec 06.
 
@@ -315,6 +341,10 @@ Mỗi dịch vụ phục vụ `/metrics` (Prometheus), `/healthz`, `/readyz` tr�
 ### Metric chính
 | Metric | Nhãn | Ở đâu | Nghĩa |
 |---|---|---|---|
+| `dticket_eventlog_lag_records` | `topic`, `partition` | eventlog | bản ghi chưa lưu và commit (high watermark − offset đã commit, ở lần fetch gần nhất); tăng đều = ClickHouse hoặc eventlog có vấn đề ([runbook](../../ops/runbooks/eventlog.md)) |
+| `dticket_eventlog_insert_errors_total` | – | eventlog | lần insert ClickHouse lỗi (được thử lại, chưa commit offset) |
+| `dticket_eventlog_rejected_total` | `topic` | eventlog | bản ghi không giải mã được, đã vào `eventlog.rejected` |
+| `dticket_eventlog_rows_inserted_total`, `dticket_eventlog_batch_seconds` | `topic` / – | eventlog | dòng đã ghi; thời gian một lần insert |
 | `dticket_outbox_pending` | `schema` | leader relay | dòng chưa gửi (đã có route, chưa park) |
 | `dticket_outbox_oldest_pending_seconds` | `schema` | leader relay | tuổi dòng chưa gửi cũ nhất (0 khi không có) |
 | `dticket_outbox_parked` | `schema` | leader relay | dòng broker từ chối vĩnh viễn (key bị dừng) |
@@ -378,6 +408,7 @@ Ngoài metric, đặt rule trên log ERROR có `alert=P1` (điều kiện go-liv
 - `ops/runbooks/projection-rebuild.md`: consumer bị chặn, drift catalog ↔ commerce, dựng lại projection.
 - `ops/runbooks/kafka-outage.md`: Kafka chết, broker mất dữ liệu.
 - `ops/runbooks/waiting-room-local.md`: vận hành phòng chờ ở máy dev (dựng stack theo các dịch vụ sau khi tách).
+- `ops/runbooks/eventlog.md`: kho log sự kiện (ClickHouse + eventlog): lag, insert lỗi, bản ghi bị từ chối, reset kho và đọc lại, kiểm không mất dữ liệu.
 - `ops/runbooks/payments.md`: mất IPN (`PAYMENT_UNCONFIRMED`), hoàn tiền kẹt (`REFUND_STALLED`, `MANUAL_REQUIRED`), trả hai lần (`DUPLICATE_PAYMENT`), duyệt refund lệch số tiền (`AMOUNT_MISMATCH`), API cổng chết, cách phát lại một kết quả thanh toán.
 
 ## Khoảng trống đã biết

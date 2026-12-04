@@ -45,6 +45,7 @@ flowchart LR
 | waiting-room | `cmd/queue` (`WR_ROLE=http` \| `controller`) | `wr/*` | `waitingroom` / `svc_waitingroom` | `/wr/v1/*`, `/admin/v1/waiting-room/*` (:8081), `/internal/*` | – | session-state, revocation (relay ở controller) | `waitingroom.orders`, `waitingroom.availability`, `waitingroom.event-state` (controller) |
 | ticketing | `cmd/ticketing` | `tickets` | `ticketing` / `svc_ticketing` | `^~ /v1/me/tickets` (Vé của tôi) | – (9024 dành sẵn) | ticketing.ticket | `ticketing`, `ticketing.show-schedule` |
 | notification | `cmd/notification` | `notification`, `notification/admin`, `mail` | `notification` / `svc_notification` | `/v1/admin/emails*` (:8081; commerce là backup) | – (9025 dành sẵn) | notification.email (khai báo, chưa ghi) | `notification` |
+| eventlog (GO-API-131) | `cmd/eventlog` | `eventlog`, `platform/pii` | không dùng Postgres; ClickHouse database `eventlog` | `/v1/admin/trace` (:8081) | – | – | `eventlog` (10 topic domain) |
 
 Mọi dịch vụ đọc JWT người mua bằng JWKS của identity (`platform/jwks`: cache 5 phút, kid lạ refetch tối đa 1 lần/30 s, identity chết vẫn dùng khoá đã cache thêm 1 giờ); không gọi identity theo từng request.
 
@@ -57,6 +58,8 @@ Mọi dịch vụ đọc JWT người mua bằng JWKS của identity (`platform/
 | commerce | 4023 (`API_PORT`) | 9023 (`API_GRPC_ADDR`) | 9020 (`API_INTERNAL_ADDR`) |
 | ticketing | 4024 (`TICKETING_HTTP_ADDR`) | – (9024 dành sẵn) | 9124 (`TICKETING_INTERNAL_ADDR`) |
 | notification | 4025 (`NOTIFICATION_HTTP_ADDR`) | – (9025 dành sẵn) | 9125 (`NOTIFICATION_INTERNAL_ADDR`) |
+| eventlog | 4026 (`EVENTLOG_HTTP_ADDR`) | – | 9126 (`EVENTLOG_INTERNAL_ADDR`) |
+| clickhouse | native `clickhouse:9000` (host `127.0.0.1:19000`), HTTP `clickhouse:8123` (host `127.0.0.1:18123`); chỉ eventlog nối tới | | |
 | queue-http | 3000 (`QUEUE_HTTP_PORT`) | – | 3090 (`WR_HTTP_INTERNAL_ADDR`) |
 | queue-controller | – | – | 3100 (`WR_CONTROLLER_METRICS_PORT`) |
 | kafka | `kafka:9092` trong mạng compose, host `127.0.0.1:19092` (listener EXTERNAL cho công cụ); cả hai là SASL_SSL (TLS bằng CA dev, SASL PLAIN), như Managed Kafka của prod; controller 9093 và inter-broker 9095 là plaintext nội bộ | | |
@@ -119,6 +122,7 @@ Không gửi: `inventory.hold.*`, `inventory.sold.*`, `catalog.show.rescheduled`
 | `waitingroom.availability` | queue-controller | commerce.availability, catalog.event-state | `waitingroom.event_availability` (guard `asOf` / version) | DLQ sau 5 lần |
 | `waitingroom.event-state` | queue-controller | catalog.event-state | `waitingroom.event_state`; CANCELLED / ENDED → kết thúc phiên sống | **chặn**, `alert=P1` |
 | `catalog.availability` | catalog | commerce.availability | `catalog.availability_proj` (guard `asOf`) | DLQ sau 5 lần |
+| `eventlog` | eventlog (×N) | cả 10 topic domain (không đọc DLQ), từ đầu topic | batch theo partition (5 000 dòng hoặc 1 s) → ClickHouse `eventlog.events`; **commit offset sau khi insert được xác nhận** | insert lỗi: thử lại mãi với back-off, không commit, không chặn dịch vụ nào khác; bản ghi không giải mã được → `eventlog.rejected`, đi tiếp |
 
 Group chặn không có DLQ vì bỏ qua một bản ghi là sai nghiệp vụ (bỏ một lệnh huỷ = bán suất đã huỷ, bỏ một lệnh khoá = khách bị khoá vẫn mua). Runbook: `ops/runbooks/projection-rebuild.md`, `dlq-replay.md`.
 
@@ -158,6 +162,8 @@ Group chặn không có DLQ vì bỏ qua một bản ghi là sai nghiệp vụ (
 | `commerce` | `full` | `dticket-commerce:local` | – | 1 replica (3 với `docker-compose.scale.yml`); số replica đang sống do heartbeat Postgres đếm, `API_TASK_COUNT` chỉ là giá trị dự phòng |
 | `ticketing` | `full` | `dticket-ticketing:local` | – | |
 | `notification` | `full` | `dticket-notification:local` | – | |
+| `clickhouse` | `full`, `eventlog` | `clickhouse/clickhouse-server:26.8.54.12-alpine@sha256:0837…` (dòng LTS 26.8; cùng image với `testkit.ClickHouseImage`) | 127.0.0.1:19000 (native), 127.0.0.1:18123 (HTTP) | kho log sự kiện (database `eventlog`); một node, volume `clickhouse`, user `eventlog` + mật khẩu (`CLICKHOUSE_PASSWORD`, mặc định dev `dticket-clickhouse-dev`), tối đa 1 GiB RAM, tắt mọi bảng `system.*_log` (`infra/clickhouse/config.xml`) |
+| `eventlog` | `full` | `dticket-eventlog:local` | – | 1 replica (2 với `docker-compose.scale.yml`); group `eventlog` → ClickHouse; `/v1/admin/trace` sau gateway :8081 |
 | `web` | `full` | `dticket-web:local` | 127.0.0.1:8080, :8081, :3000, :4020 | gateway; :4020 là facade dev |
 
 Compose mặc định chạy **một replica** mỗi dịch vụ (máy dev 1 node). `docker-compose.scale.yml` là override cho chaos / scale: commerce ×3, queue-http ×2, queue-controller ×2 (`pnpm full:up:scale`, rồi `pnpm e2e:chaos` / `pnpm e2e:scale`). Nginx của `web` nạp `real_ip.conf` và `upstreams.conf` (include; k8s thay bằng ConfigMap).
@@ -182,7 +188,7 @@ Bảng route cuối (GO-API-92), được `tools/gateway/routes.test.mjs` (`pnpm
 - **`:8081`, backoffice, chỉ bind 127.0.0.1**
   - `/backoffice/` phục vụ SPA staff. Có CSP.
   - `~ ^/v1/admin/(shows/[^/]+/(checkin|attendees)|checkin/)` → `ticketing` (cổng, thiết bị soát vé; regex nên thắng prefix `/v1/admin/`).
-  - `/v1/admin/emails` → `notification` (commerce là server `backup`), `/v1/admin/risk-flags` và `/v1/admin/sales` → `commerce`, `/v1/admin/` còn lại → `catalog` (body tối đa 3 MB cho `PUT /v1/admin/venues/{id}/seatmap`).
+  - `/v1/admin/emails` → `notification` (commerce là server `backup`), `/v1/admin/trace` → `eventlog` (không có backup: eventlog chết thì chỉ trang Truy vết lỗi), `/v1/admin/risk-flags` và `/v1/admin/sales` → `commerce`, `/v1/admin/` còn lại → `catalog` (body tối đa 3 MB cho `PUT /v1/admin/venues/{id}/seatmap`).
   - `/admin/v1/waiting-room/` → `queue_http`.
 - **`:3000`**: queue-http, dùng cho admin API phòng chờ và công cụ dev.
 - **`:4020`** (chỉ dev/compose, loopback): `/dev/` → `identity`, rồi bảng :80 và :8081 gộp lại; đường dẫn khác → 404. e2e, tools và k6 (`API`) gọi qua đây.
@@ -226,6 +232,7 @@ Việc của queue-controller (`backend/internal/wr/controller/`): leader lock; 
 | Postgres | một schema mỗi dịch vụ (bảng chi tiết ở [data-model.md](data-model.md)); mỗi schema có `outbox`, `inbox`, `job`, `periodic_lease`, `audit_log` riêng. `public` chỉ còn bảng lịch sử rỗng và `goose_db_version` | không SQL chéo schema (role chặn) |
 | Redis | trạng thái hàng chờ, van 2 (`holdBudget`, `holdRate`), token bucket rate limit, marker chặn khách, rate limit OTP / mật khẩu, cfg và dấu `armed` của cổng | **không giữ số vé** (spec 07 D1). Mất Redis không làm sai tồn kho |
 | Kafka | sự kiện và snapshot trạng thái giữa dịch vụ | không là nguồn đúng: mọi sự kiện còn trong outbox ≥ 7 ngày sau khi gửi |
+| ClickHouse (database `eventlog`, GO-API-131) | bản sao chỉ-ghi-thêm của sự kiện domain (payload đã che e-mail / số điện thoại, bỏ trường bí mật), 400 ngày; bản ghi không giải mã được (`rejected`) | **không là nguồn đúng**, không dùng để đối soát tiền (trang Đối soát đọc Postgres). Mất cả volume: dựng lại được phần Kafka còn giữ (7 ngày; topic compact: trạng thái mới nhất) |
 | Kho S3 (dev SeaweedFS, prod S3), hai bucket | ảnh gốc đã encode lại và các cỡ w480/w960/w1600 | dữ liệu nghiệp vụ |
 
 **Redis dùng chung (ngoại lệ có chủ ý):** guard của commerce chạy Lua của phòng chờ và đọc khoá theo hàng (`cfg`, `boot`, `e:{cid}`, `rv`, `rvc`, `bucket2`, `stats`, `armed`); commerce ghi sức khoẻ route cho phanh của controller. Hợp đồng: `internal/contracts/wrredis` (phòng chờ sở hữu), golden test hai phía.

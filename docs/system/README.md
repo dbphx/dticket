@@ -19,6 +19,7 @@ Backend viết bằng Go, từ plan services-split (GO-API-77…93, 30/11–01/1
 | waiting-room (`cmd/queue`, role `http` và `controller`) | phòng chờ |
 | ticketing (`cmd/ticketing`) | phát vé từ `order.paid` |
 | notification (`cmd/notification`) | e-mail vé, trang "Email đã gửi" |
+| eventlog (`cmd/eventlog`, GO-API-131, sau commit gốc của tài liệu) | bản sao sự kiện Kafka vào ClickHouse để truy vết, trang "Truy vết"; không nằm trên đường mua ([modules.md](modules.md), [operations.md](operations.md)) |
 
 Đồng bộ giữa dịch vụ bằng gRPC (không có trên đường mua), bất đồng bộ bằng Kafka qua outbox của từng dịch vụ. Bản vẽ: artifact "dticket" (private) https://claude.ai/artifact/JReMQG8MBUSEpMLqqbrgM3. Quyết định và cái giá: [ADR 2026-11-30](adr/2026-11-30-services-split.md).
 

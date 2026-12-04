@@ -14,6 +14,7 @@ Một module Go (`github.com/dticket/backend`), mỗi dịch vụ một binary. 
 | waiting-room (`cmd/queue`) | `wr/*` | `waitingroom` |
 | ticketing (`cmd/ticketing`) | `tickets` | `ticketing` |
 | notification (`cmd/notification`) | `notification`, `notification/admin`, `mail` | `notification` |
+| eventlog (`cmd/eventlog`, GO-API-131) | `eventlog`, `platform/pii` | không có schema Postgres; ClickHouse database `eventlog` |
 | dùng chung | `platform/*`, `pgerr`, `jobs`, `outbox`, `api` (config, router, `RenderError`, `BuyerAuth`), `contracts/wrredis`, `testkit` | – |
 
 Các rollback `*_MODE=inprocess` cho commerce chạy luôn package của dịch vụ khác (`tickets`, `mail`, `identity`) trên pool `search_path` của schema đó, nên cần DSN owner ([operations.md](operations.md#cờ-khởi-động-và-rollback)).
@@ -279,6 +280,37 @@ Spec: `06-waiting-room.md`.
 - **Nội dung:** tiếng Việt, kèm tên sự kiện, suất, giờ (ICT), địa điểm, từng vé (loại, ghế/khu, mã), mã đơn, tổng tiền. `OneLine` gộp mọi xuống dòng trong tiêu đề và các trường một dòng.
 - **Bảng (schema `notification`):** `email_message`.
 
+### `eventlog`, `platform/pii` (eventlog, GO-API-131 giai đoạn 1)
+- **Trách nhiệm:** bản sao chỉ-ghi-thêm của mọi sự kiện domain trên Kafka vào ClickHouse để truy vết sự cố (giao dịch lỗi, trả hai lần, vé phát hai lần, dấu hiệu bot). **Không** nằm trên đường mua, **không** là nguồn đúng (Postgres quyết định tiền, tồn kho, vé). Thiết kế: `docs/superpowers/specs/2026-12-04-eventlog-clickhouse-design.md`.
+- **Consumer `eventlog`** (`eventlog/consumer.go`): group `eventlog` đọc 10 topic domain của `kafkax.Topics` (không đọc các topic DLQ: bản sao của bản ghi đã có) từ đầu topic. Mỗi partition một batcher: ghi khi đủ 5 000 dòng hoặc sau 1 s (`EVENTLOG_BATCH_ROWS`, `EVENTLOG_FLUSH_MS`). **Offset chỉ commit sau khi ClickHouse xác nhận insert.** Insert lỗi → thử lại với back-off (200 ms, 1 s, 5 s, rồi 15 s mãi), partition đó tạm dừng fetch (Kafka là bộ đệm, giữ 7 ngày), không commit, không crash. Bị thu hồi partition (rebalance) hay tắt dịch vụ: thử ghi phần đang giữ đúng một lần (≤ 5 s), được thì commit, không thì bỏ và chủ mới đọc lại; partition bị mất (`lost`) thì không ghi, không commit. Giao ít nhất một lần; trùng thì bảng tự gộp.
+- **Giải mã** (`eventlog/decode.go`): value là protojson; kiểu lấy từ header `dt-schema` (hoặc `outboxrelay.Schemas[dt-event-type]`) và parse bằng type sinh ra từ proto để rút khoá. Thời điểm = header `dt-occurred-at` (không có thì timestamp của bản ghi), `service` = đoạn thứ hai của tên topic. Kiểu sự kiện chưa biết vẫn được lưu (payload, topic / partition / offset, thời gian) với khoá rỗng. Value không phải một JSON object, hoặc không khớp schema đã nêu → một dòng `eventlog.rejected` kèm lý do, consumer đi tiếp. Tombstone (value rỗng của topic compact) bỏ qua, offset vẫn tiến.
+
+  | Kiểu (message) | Khoá được rút |
+  |---|---|
+  | `order.created` (`OrderCreated`) | `order_id`, `customer_id`, `show_id`, `event_id`, `admission_jti` |
+  | `order.paid` (`OrderPaid`) | như trên + `attempt_id` (= `paid_attempt_id`), `order_code` (từ snapshot), `seat_id` khi đơn có đúng một ghế |
+  | `order.cancelled`, `order.expired` | `order_id`, `customer_id`, `show_id` |
+  | `order.refunded`, `order.partially_refunded`, `order.late_payment_refunded` (`OrderRefunded`) | `order_id`, `customer_id`, `show_id`, `attempt_id` |
+  | `refund.approved` / `completed` / `failed` (`RefundEvent`) | `order_id`; `status=FAILED` cho `refund.failed` |
+  | `payment.attempt_failed`, `payment.incident_opened` (`PaymentEvent`) | `order_id`, `attempt_id`, `error_code` (= `result_code`); `status=FAILED` cho `attempt_failed` |
+  | `tickets.issued` (`TicketsIssued`) | `order_id`, `order_code`, `customer_id`, `event_id`, `show_id`, `ticket_id` khi đúng một vé |
+  | `ticket.voided`, `ticket.checked_in`, `checkin.duplicate_detected` | `ticket_id`, `order_id`, `show_id` |
+  | `email.sent`, `email.failed` (`EmailEvent`; hiện chưa dịch vụ nào ghi) | `order_id`, `status` |
+  | `catalog.event.state` (`EventState`) | `event_id`, `status` |
+  | `catalog.event.*`, `catalog.show.cancelled` (`CatalogFact`) | `event_id`, `show_id` |
+  | `identity.customer.state` (`CustomerState`) | `customer_id`, `status` |
+  | `waitingroom.session.state` (`SessionState`) | `queue_id`, `event_id`, `status` (= `state`) |
+  | `waitingroom.admission.revoked`, `waitingroom.customer.revoked` (`Revocation`) | `queue_id`, `customer_id`, `admission_jti` (= `jti`) |
+  | `inventory.availability` (`Availability`) | `show_id`, `event_id` |
+
+  `provider`, `provider_txn_id`, `provider_ref`, `request_id`, `ip`, `device_hash`, `duration_ms` chưa có nguồn ở giai đoạn 1 (sự kiện domain không mang chúng): tìm theo `txn`, `requestId`, `ip`, `deviceHash` trả rỗng cho tới giai đoạn 2 (topic `dticket.log.audit.v1`). Thêm message mới vào proto mà chưa thêm vào `keys()` thì `TestKeysCoverEveryEventMessage` đỏ.
+- **Che dữ liệu cá nhân** (`platform/pii`, dùng lại cho producer ở giai đoạn 2): trước khi lưu payload, e-mail → `a***@domain`, số điện thoại → `***` + 3 số cuối, bỏ mọi trường có tên chứa `token` / `secret` / `signature` / `password` / `otp` / `card` / `cvv` / `authorization` / `cookie` / `apikey` … (đệ quy, không phân biệt hoa thường và dấu gạch); id và IP giữ nguyên. Tên người mua **không** bị che.
+- **Schema ClickHouse** (`eventlog/schema/NNNN_*.sql`, nhúng trong binary, áp lúc khởi động, ghi vào `eventlog.schema_version`; mọi lệnh `IF NOT EXISTS`, nhiều replica chạy cùng lúc vẫn đúng): `events` (`ReplacingMergeTree`, `PARTITION BY toYYYYMM(ts)`, `ORDER BY (toDate(ts), source, type, ts, topic, partition, offset)`, bloom filter trên `order_id`, `order_code`, `customer_id`, `provider_txn_id`, `provider_ref`, `request_id`, `admission_jti`, `device_hash`, `ip`, `seat_id`; payload `ZSTD(3)`), `rejected` (`ORDER BY (topic, partition, offset)`). TTL không nằm trong file SQL: mỗi lần khởi động dịch vụ so TTL của bảng với `EVENTLOG_TTL_SHORT_DAYS` (90: dòng `http` / `limit` của giai đoạn 2) và `EVENTLOG_TTL_LONG_DAYS` (400: dòng còn lại và `rejected`), khác thì `ALTER TABLE … MODIFY TTL`. Đọc dùng `FINAL` (truy vết) hoặc `uniqExact(topic, partition, offset)` (đếm).
+- **API** (`eventlog/trace.go`): `GET /v1/admin/trace?orderId|orderCode|txn|customerId|requestId|jti|deviceHash|ip&from&to&limit`, chỉ trên listener backoffice, staff auth như các route admin khác. Ít nhất một mã (nhiều mã thì AND); `from` / `to` RFC 3339, mặc định 30 ngày gần nhất, `from` bắt buộc với `ip` / `deviceHash`; `limit` 1–1000 (mặc định 200). Trả `items` theo thời gian tăng dần (`ts`, `source`, `service`, `type`, `topic`, `partition`, `offset`, `status`, `errorCode`, các cột id, `payload` đã che), `truncated`, `from`, `to`, `links` (các `orderIds`, `orderCodes`, `customerIds`, `attemptIds`, `ticketIds` có trong kết quả). `orderCode` đi một bước: tìm `order_id` của các sự kiện mang mã đó (`order.paid`, `tickets.issued`) rồi trả mọi sự kiện của đơn; không lan sang đơn khác của cùng khách. Mọi giá trị là tham số ràng buộc phía server (`{name:Type}`), không ghép vào SQL. Sai tham số → `400 VALIDATION_FAILED` (`details.issues`); ClickHouse không trả lời trong 3 s → `503 EVENTLOG_UNAVAILABLE` + `Retry-After: 5`.
+- **Metric** (cổng nội bộ `:9126/metrics`): `dticket_eventlog_rows_inserted_total{topic}`, `dticket_eventlog_rejected_total{topic}`, `dticket_eventlog_skipped_total{topic}`, `dticket_eventlog_insert_errors_total`, `dticket_eventlog_batch_seconds` (histogram), `dticket_eventlog_committed_offset{topic,partition}`, `dticket_eventlog_lag_records{topic,partition}`. `/readyz`: Kafka và ClickHouse trả lời.
+- **Backoffice:** trang `#/trace` "Truy vết" (`apps/admin/src/trace.ts`): một ô tìm + loại mã (tự nhận diện mã đơn `DT…`, UUID → id đơn, IP, còn lại → mã giao dịch cổng), khoảng ngày, dòng thời gian (giờ Việt Nam đến mili giây, dịch vụ, tên sự kiện tiếng Việt, trạng thái), payload JSON mở ra dạng text. Dòng của "Đối soát bán vé" và "Email đã gửi" có link "Truy vết" theo id đơn.
+- **Chưa làm (giai đoạn 2–3):** thư viện producer + topic `dticket.log.audit.v1` (bản ghi `http`, `gateway`, `limit`), sự kiện tồn kho, `GET /v1/admin/trace/checks`, manifest k8s.
+
 ### `risk`
 - **Trách nhiệm:** luật gắn cờ bot ở checkout (`rules.go`: các hàm thuần và bảng điểm), lưu cờ, tính điểm, chặn.
 - **API:** `EvaluateCheckout`, `EvaluatePaid`, `Record` (advisory xact lock, mỗi luật chỉ tính một lần), `Score`, `Blocked`, `Dismiss`, `Action` (chặn khách qua blocklist), `CleanupCheckoutEvents`.
@@ -291,4 +323,4 @@ Spec: `06-waiting-room.md`.
 - **Khi Redis lỗi:** cho request đi qua, log WARN và đếm counter.
 
 ### `testkit`
-- **Trách nhiệm:** testcontainers cho Postgres 16, Redis 7 và kho S3. `StartS3` chạy SeaweedFS 3.97 (image khoá digest, ghi đè bằng `S3_IMAGE`) với hai bucket; `StartMinio` đã bỏ (f325cd3).
+- **Trách nhiệm:** testcontainers cho Postgres 16, Redis 7, Kafka, ClickHouse (`StartClickHouse`: cùng image với compose; `Stop` / `Start` giữ dữ liệu và địa chỉ, để test "kho log mất rồi có lại") và kho S3. `StartS3` chạy SeaweedFS 3.97 (image khoá digest, ghi đè bằng `S3_IMAGE`) với hai bucket; `StartMinio` đã bỏ (f325cd3).
