@@ -47,14 +47,41 @@ func TestWords(t *testing.T) {
 	}
 }
 
-func TestDeniedMatchesWholeWords(t *testing.T) {
+func TestDenied(t *testing.T) {
 	for _, k := range []string{"token", "accessToken", "refresh_token", "client_secret", "vnp_SecureHash", "signature", "X-Signature",
 		"password", "passwordHash", "otp", "otpCode", "OTP", "card", "card_number", "cardNumber", "cvv", "Authorization", "Set-Cookie",
-		"api_key", "apiKey", "apikey", "privateKey", "SECRET_KEY"} {
+		"api_key", "apiKey", "apikey", "privateKey", "SECRET_KEY", "pin", "pinCode", "credentials",
+		// one lower-case word, no boundary to split on
+		"passwordhash", "refreshtoken", "accesstoken", "clientsecret", "creditcard", "securehash", "cardnumber", "PASSWORDHASH"} {
 		require.True(t, Denied(k), k)
 	}
-	for _, k := range []string{"orderId", "customer_id", "ip", "admissionJti", "deviceHash", "buyerEmail", "phone", "total", "idempotencyKey",
-		"notPaid", "discard", "discarded", "hotpath", "tokenizer", "scorecard", "keyboard", "secretary", "code", "orderCode"} {
+	// short words are whole words only
+	for _, k := range []string{"notPaid", "discard", "discarded", "hotpath", "scorecard", "keyboard", "shipping", "pinned", "opinion", "spinner"} {
+		require.False(t, Denied(k), k)
+	}
+	// accepted false positives of the substring match: more is dropped, nothing leaks
+	for _, k := range []string{"tokenizer", "secretary"} {
+		require.True(t, Denied(k), k)
+	}
+}
+
+// Every key of every event message (backend/gen/dticket/events/v1, protojson names and proto names) and the
+// keys phase 2 will send must survive: an id or a lookup key dropped by the deny-list would break the trace.
+func TestDeniedKeepsTheEventKeys(t *testing.T) {
+	for _, k := range []string{"orderId", "order_id", "orderCode", "customerId", "showId", "eventId", "channel", "total", "admissionJti", "admission_jti",
+		"holdExpiresAt", "paidAttemptId", "late", "snapshot", "buyerEmail", "buyerName", "items", "paidAt", "eventTitle", "showName", "showStartsAt",
+		"venueName", "venueAddress", "orderItemId", "ticketTypeId", "ticketTypeName", "showSeatId", "seatLabel", "unitPrice", "zoneCode",
+		"ticketTypeNo", "reason", "refundId", "amount", "refundedAmount", "attemptId", "orderItemIds", "refundKind", "kind", "voidReason",
+		"completedAt", "permanent", "resultCode", "incidentId", "type", "ticketIds", "tickets", "ticketId", "code", "gateId", "scannedAt",
+		"scanId", "deviceId", "scanIds", "gateIds", "emailId", "status", "error", "version", "slug", "title", "saleStoppedAt", "shows",
+		"holdTtlSeconds", "maxPerCustomerPerShow", "isListed", "venueId", "startsAt", "endsAt", "maxPerCustomer", "seatmapViewBox", "ticketTypes",
+		"name", "seqNo", "description", "price", "mode", "saleStartsAt", "saleEndsAt", "sortOrder", "minPerOrder", "maxPerOrder",
+		"initialCapacity", "inventoryBuckets", "asOf", "seatsAvailable", "capacity", "available", "phoneVerified", "fullName", "email", "phone",
+		"queueId", "epoch", "sessionId", "state", "requirePhoneVerified", "turnstileMode", "opensAt", "closesAt", "prequeueAt", "holdBudget",
+		"holdRate", "jti", "revokedAt", "expiresAt",
+		// phase 2 (audit records)
+		"requestId", "ip", "deviceHash", "idempotencyKeyHash", "idempotencyKey", "provider", "providerRef", "providerTxnId", "durationMs",
+		"userAgent", "route", "method", "instance", "service"} {
 		require.False(t, Denied(k), k)
 	}
 }

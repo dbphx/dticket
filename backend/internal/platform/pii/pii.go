@@ -1,8 +1,11 @@
 // Package pii masks personal data and drops secrets before a record is stored outside the service that owns it
 // (the event log, docs/superpowers/specs/2026-12-04-eventlog-clickhouse-design.md):
 //
-//   - a field whose key names a token, secret, signature, password, OTP, card or cookie is removed (whole
-//     words of the key: accessToken, card_number, vnp_SecureHash; not notPaid or discard);
+//   - a field whose key names a token, secret, signature, password, credential, cookie, OTP, PIN or card is
+//     removed. The long words are matched anywhere in the key, whatever its case and separators (accessToken,
+//     refresh_token, passwordhash, clientsecret, vnp_SecureHash, creditcard); the short ones only as whole
+//     words (otp, pin, card, cvv: not notPaid, shipping or discard). Dropping too much is accepted
+//     (tokenizer, secretary); a key that must be kept and is dropped shows in TestDeniedKeepsTheEventKeys;
 //   - an e-mail keeps its first character and its domain, a phone its last 3 digits, a person's name its
 //     initials ("Nguyen Van A" → "N. V. A.");
 //   - a value at a path the caller names is masked by the caller's rule (Rule: tickets[].code → its last 3
@@ -20,13 +23,12 @@ import (
 	"unicode/utf8"
 )
 
-// deniedWords drop a field when one of them is a whole word of its key; deniedPairs when both words follow
-// each other (api_key, privateKey, vnp_SecureHash).
+// deniedParts drop a field when the key, lower-cased and reduced to letters and digits, contains one of them;
+// deniedWords when one of them is a whole word of the key (too short to be matched inside other words).
 var (
-	deniedWords = map[string]bool{"token": true, "tokens": true, "secret": true, "secrets": true, "signature": true, "password": true,
-		"passwd": true, "pwd": true, "otp": true, "card": true, "cards": true, "cvv": true, "cvc": true, "authorization": true,
-		"cookie": true, "cookies": true, "apikey": true, "securehash": true, "privatekey": true}
-	deniedPairs = map[[2]string]bool{{"api", "key"}: true, {"private", "key"}: true, {"secret", "key"}: true, {"secure", "hash"}: true}
+	deniedParts = []string{"token", "secret", "password", "passwd", "signature", "cookie", "authorization", "credential",
+		"apikey", "privatekey", "securehash", "creditcard", "debitcard", "cardnumber", "cardholder"}
+	deniedWords = map[string]bool{"otp": true, "card": true, "cards": true, "pwd": true, "cvv": true, "cvc": true, "pin": true}
 	// nameOwners: a key with the word "name" and one of these is a person's name (fullName, buyer_name); eventTitle,
 	// showName, venueName, ticketTypeName are not.
 	nameOwners = map[string]bool{"full": true, "buyer": true, "customer": true, "holder": true, "first": true, "last": true, "given": true,
@@ -78,8 +80,14 @@ func Words(key string) []string {
 // Denied reports whether a field named key is dropped.
 func Denied(key string) bool {
 	w := Words(key)
-	for i, x := range w {
-		if deniedWords[x] || (i+1 < len(w) && deniedPairs[[2]string{x, w[i+1]}]) {
+	joined := strings.Join(w, "")
+	for _, p := range deniedParts {
+		if strings.Contains(joined, p) {
+			return true
+		}
+	}
+	for _, x := range w {
+		if deniedWords[x] {
 			return true
 		}
 	}
@@ -97,7 +105,7 @@ func has(words []string, w string) bool {
 
 // personName reports whether key names a person's name.
 func personName(words []string) bool {
-	if has(words, "fullname") || has(words, "cardholder") {
+	if has(words, "fullname") {
 		return true
 	}
 	if !has(words, "name") {
