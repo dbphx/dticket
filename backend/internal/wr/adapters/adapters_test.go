@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -259,7 +260,7 @@ func TestTurnstile_CheckVerdicts(t *testing.T) {
 	require.Equal(t, TurnstileFail, mk(resp(200, `{"success":true,"action":"wr-join"}`)).Check(ctx, "t", TurnstileCheckout, "i"))
 	require.Equal(t, TurnstileFail, mk(resp(200, `{"success":false,"error-codes":["timeout-or-duplicate"]}`)).Check(ctx, "t", TurnstileCheckout, "i"))
 	require.Equal(t, TurnstileUnavailable, mk(resp(500, "x")).Check(ctx, "t", TurnstileCheckout, "i"))
-	require.Equal(t, TurnstileUnavailable, mk(resp(200, "not json")).Check(ctx, "t", TurnstileCheckout, "i"))
+	require.Equal(t, TurnstileFail, mk(resp(200, "not json")).Check(ctx, "t", TurnstileCheckout, "i"), "review I1: not client-triggerable")
 	require.Equal(t, TurnstileUnavailable, mk(func() (*http.Response, error) { return nil, errors.New("net") }).Check(ctx, "t", TurnstileCheckout, "i"))
 	f := &fakeDoer{fn: resp(200, `{}`)}
 	require.Equal(t, TurnstileFail, NewRealTurnstileVerifier("s", f).Check(ctx, "", TurnstileCheckout, "i"))
@@ -366,7 +367,7 @@ func TestNew_MockIdentityHonoursIssuerAudienceEnv(t *testing.T) {
 func TestNew_RealTurnstileRequiresSecretRealModesSelected(t *testing.T) {
 	_, err := New(map[string]string{"APP_ENV": "test", "TURNSTILE_MODE": "real"})
 	require.ErrorContains(t, err, "TURNSTILE_SECRET")
-	a, err := New(map[string]string{"IDENTITY_MODE": "real", "TURNSTILE_MODE": "real", "TURNSTILE_SECRET": "s", "METRICS_MODE": "real", "STAFF_AUTH_MODE": "real",
+	a, err := New(map[string]string{"IDENTITY_MODE": "real", "TURNSTILE_MODE": "real", "TURNSTILE_SECRET": "s", "TURNSTILE_HOSTNAMES": "tickets.example.vn", "METRICS_MODE": "real", "STAFF_AUTH_MODE": "real",
 		"IDENTITY_JWKS_URL": "http://x/jwks", "IDENTITY_ISSUER": "i", "IDENTITY_AUDIENCE": "a"})
 	require.NoError(t, err)
 	require.IsType(t, &RealTurnstileVerifier{}, a.Turnstile)
@@ -380,16 +381,16 @@ func TestNew_ProductionFailsClosed(t *testing.T) {
 	require.Error(t, err)
 	require.Regexp(t, `(?s)IDENTITY_MODE is unset.*IDENTITY_JWKS_URL is unset`, err.Error())
 	_, err = New(map[string]string{"NODE_ENV": "production", "IDENTITY_MODE": "real", "TURNSTILE_MODE": "real", "METRICS_MODE": "real", "STAFF_AUTH_MODE": "mock",
-		"IDENTITY_JWKS_URL": "http://x/j", "IDENTITY_ISSUER": "i", "IDENTITY_AUDIENCE": "a", "TURNSTILE_SECRET": "s"})
+		"IDENTITY_JWKS_URL": "http://x/j", "IDENTITY_ISSUER": "i", "IDENTITY_AUDIENCE": "a", "TURNSTILE_SECRET": "s", "TURNSTILE_HOSTNAMES": "tickets.example.vn"})
 	require.ErrorContains(t, err, "STAFF_AUTH_MODE=mock")
 	_, err = New(map[string]string{"NODE_ENV": "production", "IDENTITY_MODE": "real", "TURNSTILE_MODE": "real", "METRICS_MODE": "real", "STAFF_AUTH_MODE": "real",
-		"IDENTITY_ISSUER": "i", "IDENTITY_AUDIENCE": "a", "TURNSTILE_SECRET": "s"})
+		"IDENTITY_ISSUER": "i", "IDENTITY_AUDIENCE": "a", "TURNSTILE_SECRET": "s", "TURNSTILE_HOSTNAMES": "tickets.example.vn"})
 	require.ErrorContains(t, err, "IDENTITY_JWKS_URL is unset")
 }
 
 func TestNew_ProductionAllRealAccepted(t *testing.T) {
 	_, err := New(map[string]string{"NODE_ENV": "production", "IDENTITY_MODE": "real", "TURNSTILE_MODE": "real", "METRICS_MODE": "real", "STAFF_AUTH_MODE": "real",
-		"IDENTITY_JWKS_URL": "http://x/j", "IDENTITY_ISSUER": "i", "IDENTITY_AUDIENCE": "a", "TURNSTILE_SECRET": "s"})
+		"IDENTITY_JWKS_URL": "http://x/j", "IDENTITY_ISSUER": "i", "IDENTITY_AUDIENCE": "a", "TURNSTILE_SECRET": "s", "TURNSTILE_HOSTNAMES": "tickets.example.vn"})
 	require.NoError(t, err)
 }
 
@@ -638,10 +639,12 @@ func TestTurnstile_NewRealOptions(t *testing.T) {
 	}
 	_, err := New(with("TURNSTILE_SECRET", "1x0000000000000000000000000000000AA"))
 	require.ErrorContains(t, err, "test secret")
-	a, err := New(with("TURNSTILE_SECRET", "real-secret"))
+	_, err = New(with("TURNSTILE_SECRET", "real-secret"))
+	require.ErrorContains(t, err, "TURNSTILE_HOSTNAMES is required in production", "review I4: no placeholder default")
+	a, err := New(with("TURNSTILE_SECRET", "real-secret", "TURNSTILE_HOSTNAMES", "tickets.example.vn"))
 	require.NoError(t, err)
 	rv := a.Turnstile.(*RealTurnstileVerifier)
-	require.Equal(t, ProdTurnstileHostnames, rv.opts.Hostnames)
+	require.Equal(t, []string{"tickets.example.vn"}, rv.opts.Hostnames)
 	require.Equal(t, TurnstileTokenMaxAge, rv.opts.MaxAge)
 	require.False(t, rv.opts.TestSecretsOK)
 	a, err = New(with("TURNSTILE_SECRET", "real-secret", "TURNSTILE_HOSTNAMES", "Tickets.Example.vn, ,www.example.vn"))
@@ -652,4 +655,71 @@ func TestTurnstile_NewRealOptions(t *testing.T) {
 	rv = a.Turnstile.(*RealTurnstileVerifier)
 	require.True(t, rv.opts.TestSecretsOK)
 	require.Equal(t, DevTurnstileHostnames, rv.opts.Hostnames)
+}
+
+// Review I1: the body is read whatever the status. Only Cloudflare's side (5xx, 429, network, deadline,
+// internal-error) is Unavailable; 4xx and junk are Fail; a refused secret is Misconfigured (Check: Unavailable).
+func TestTurnstile_SiteverifyClassification(t *testing.T) {
+	sv := func(status int, body string) TurnstileVerdict {
+		return NewRealTurnstileVerifierWith("s", &fakeDoer{fn: resp(status, body)}, TurnstileOptions{}).Siteverify(ctx, "t", TurnstileJoin, "i")
+	}
+	require.Equal(t, TurnstileUnavailable, sv(500, ""))
+	require.Equal(t, TurnstileUnavailable, sv(503, `{"success":false}`))
+	require.Equal(t, TurnstileUnavailable, sv(429, ""))
+	require.Equal(t, TurnstileFail, sv(400, `{"success":false,"error-codes":["bad-request"]}`))
+	require.Equal(t, TurnstileFail, sv(403, "<html>blocked</html>"))
+	require.Equal(t, TurnstileFail, sv(404, ""))
+	require.Equal(t, TurnstileFail, sv(200, "<html>captive portal</html>"))
+	require.Equal(t, TurnstileFail, sv(200, `{"success":false,"error-codes":["internal-error","invalid-input-response"]}`))
+	require.Equal(t, TurnstileUnavailable, sv(200, `{"success":false,"error-codes":["internal-error"]}`))
+	before := TurnstileMisconfiguredTotal.Load()
+	require.Equal(t, TurnstileMisconfigured, sv(200, `{"success":false,"error-codes":["invalid-input-secret"]}`))
+	require.Equal(t, TurnstileMisconfigured, sv(400, `{"success":false,"error-codes":["missing-input-secret"]}`))
+	require.Equal(t, before+2, TurnstileMisconfiguredTotal.Load())
+	c := NewRealTurnstileVerifierWith("s", &fakeDoer{fn: resp(200, `{"success":false,"error-codes":["invalid-input-secret"]}`)}, TurnstileOptions{})
+	require.Equal(t, TurnstileUnavailable, c.Check(ctx, "t", TurnstileCheckout, "i"), "the checkout: 503, never a 403 for everyone")
+}
+
+// The breaker's probe: any JSON answer is "Cloudflare answers"; no answer / 5xx / 429 is not.
+func TestTurnstile_Probe(t *testing.T) {
+	probe := func(fn func() (*http.Response, error)) (bool, *fakeDoer) {
+		f := &fakeDoer{fn: fn}
+		return NewRealTurnstileVerifierWith("sec", f, TurnstileOptions{}).Probe(ctx), f
+	}
+	ok, f := probe(resp(200, `{"success":false,"error-codes":["invalid-input-response"]}`))
+	require.True(t, ok)
+	form, _ := url.ParseQuery(f.bodies[0])
+	require.Equal(t, "sec", form.Get("secret"))
+	require.Equal(t, TurnstileProbeToken, form.Get("response"))
+	ok, _ = probe(resp(400, `{"success":false,"error-codes":["bad-request"]}`))
+	require.True(t, ok)
+	for _, fn := range []func() (*http.Response, error){resp(502, ""), resp(429, ""), resp(200, "junk"),
+		func() (*http.Response, error) { return nil, errors.New("net") }} {
+		ok, _ = probe(fn)
+		require.False(t, ok)
+	}
+}
+
+// Review I1: the verifier's own pool keeps connections alive (one TLS handshake for many checks).
+func TestTurnstile_TransportReuse(t *testing.T) {
+	tr := NewTurnstileTransport()
+	require.Equal(t, 256, tr.MaxIdleConnsPerHost)
+	require.NotNil(t, tr.TLSClientConfig.ClientSessionCache)
+	var conns atomic.Int64
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"success":true,"action":"wr-join"}`))
+	}))
+	srv.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		if st == http.StateNew {
+			conns.Add(1)
+		}
+	}
+	srv.StartTLS()
+	defer srv.Close()
+	tr.TLSClientConfig.RootCAs = srv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+	v := NewRealTurnstileVerifierWith("s", &http.Client{Transport: tr}, TurnstileOptions{URL: srv.URL})
+	for range 50 {
+		require.Equal(t, TurnstilePass, v.Check(ctx, "tok", TurnstileJoin, "i"))
+	}
+	require.EqualValues(t, 1, conns.Load(), "kept alive: one connection for 50 sequential checks")
 }

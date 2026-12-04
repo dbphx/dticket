@@ -109,8 +109,12 @@ func New(env map[string]string) (Adapters, error) {
 		if prod && IsTurnstileTestSecret(env["TURNSTILE_SECRET"]) {
 			return zero, errors.New("TURNSTILE_SECRET is a Cloudflare test secret: refused in production")
 		}
+		hosts, err := TurnstileHostnames(env, prod)
+		if err != nil {
+			return zero, err
+		}
 		a.Turnstile = NewRealTurnstileVerifierWith(env["TURNSTILE_SECRET"], nil, TurnstileOptions{
-			Hostnames: TurnstileHostnames(env, prod), MaxAge: TurnstileTokenMaxAge, TestSecretsOK: !prod,
+			Hostnames: hosts, MaxAge: TurnstileTokenMaxAge, TestSecretsOK: !prod,
 		})
 	}
 
@@ -130,13 +134,10 @@ func New(env map[string]string) (Adapters, error) {
 // is unset (the compose stack and the dev tunnel).
 var DevTurnstileHostnames = []string{"localhost", "127.0.0.1", "dticket-dev.dcompa.online"}
 
-// ProdTurnstileHostnames: the production default when TURNSTILE_HOSTNAMES is unset. A placeholder for the
-// production domain (05 names dticket.vn): set TURNSTILE_HOSTNAMES to the real site hostnames at launch.
-var ProdTurnstileHostnames = []string{"dticket.vn", "www.dticket.vn"}
-
 // TurnstileHostnames is TURNSTILE_HOSTNAMES (comma list): the hostnames the widget may have been solved on (the
-// siteverify answer's hostname). Unset: DevTurnstileHostnames, or ProdTurnstileHostnames in production.
-func TurnstileHostnames(env map[string]string, prod bool) []string {
+// siteverify answer's hostname). Unset: DevTurnstileHostnames outside production; production refuses to start
+// without it (GO-API-132 review I4: no placeholder default).
+func TurnstileHostnames(env map[string]string, prod bool) ([]string, error) {
 	var out []string
 	for _, h := range strings.Split(env["TURNSTILE_HOSTNAMES"], ",") {
 		if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
@@ -144,10 +145,10 @@ func TurnstileHostnames(env map[string]string, prod bool) []string {
 		}
 	}
 	if len(out) > 0 {
-		return out
+		return out, nil
 	}
 	if prod {
-		return append([]string(nil), ProdTurnstileHostnames...)
+		return nil, errors.New("TURNSTILE_HOSTNAMES is required in production when TURNSTILE_MODE=real (the site's hostnames, e.g. tickets.example.vn)")
 	}
-	return append([]string(nil), DevTurnstileHostnames...)
+	return append([]string(nil), DevTurnstileHostnames...), nil
 }

@@ -787,7 +787,7 @@ test('SEC-15b identity (and commerce in the inprocess rollback) refuses to boot 
     // production: mTLS to identity's gRPC (the files are only read after the configuration check)
     GRPC_TLS_CERT: '/tls/queue.pem', GRPC_TLS_KEY: '/tls/queue-key.pem', GRPC_TLS_CA: '/tls/ca.pem',
   };
-  const realModes = { IDENTITY_MODE: 'real', TURNSTILE_MODE: 'real', TURNSTILE_SECRET: 's', METRICS_MODE: 'real', STAFF_AUTH_MODE: 'real' };
+  const realModes = { IDENTITY_MODE: 'real', TURNSTILE_MODE: 'real', TURNSTILE_SECRET: 's', TURNSTILE_HOSTNAMES: 'tickets.example.vn', METRICS_MODE: 'real', STAFF_AUTH_MODE: 'real' };
   for (const mode of ['IDENTITY_MODE', 'TURNSTILE_MODE', 'METRICS_MODE', 'STAFF_AUTH_MODE']) {
     const r = await runImage('dticket-queue:local', { ...queueBase, ...realModes, [mode]: 'mock' });
     expect(r.code, r.out).not.toBe(0);

@@ -398,6 +398,9 @@ func TestLoadConfigAntiBot(t *testing.T) {
 	require.ErrorContains(t, err, "TURNSTILE_MODE=mock")
 	_, err = prod(map[string]string{"CHECKOUT_TURNSTILE": "log", "TURNSTILE_SECRET": "s"})
 	require.NoError(t, err)
+	// GO-API-132: a Cloudflare test secret passes every token: refused in production, as the queue does
+	_, err = prod(map[string]string{"TURNSTILE_SECRET": "1x0000000000000000000000000000000AA"})
+	require.ErrorContains(t, err, "Cloudflare test secret")
 }
 
 // Ticket e-mail: SMTP_HOST unset means LOGGED; SMTP_PORT default 587; SMTP_FROM default and validated.

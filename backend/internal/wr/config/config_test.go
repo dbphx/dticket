@@ -47,7 +47,7 @@ func base(t *testing.T) map[string]string {
 
 var prodAdapters = map[string]string{
 	"IDENTITY_MODE": "real", "TURNSTILE_MODE": "real", "METRICS_MODE": "real", "STAFF_AUTH_MODE": "real",
-	"IDENTITY_JWKS_URL": "http://x/j", "IDENTITY_ISSUER": "i", "IDENTITY_AUDIENCE": "a", "TURNSTILE_SECRET": "s",
+	"IDENTITY_JWKS_URL": "http://x/j", "IDENTITY_ISSUER": "i", "IDENTITY_AUDIENCE": "a", "TURNSTILE_SECRET": "s", "TURNSTILE_HOSTNAMES": "tickets.example.vn",
 	// production: mTLS to identity's CustomerAdminService (plan services-split Task 8)
 	"GRPC_TLS_CERT": "/tls/queue.pem", "GRPC_TLS_KEY": "/tls/queue-key.pem", "GRPC_TLS_CA": "/tls/ca.pem",
 }

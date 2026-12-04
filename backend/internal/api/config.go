@@ -3,6 +3,8 @@
 package api
 
 import (
+	wradapters "github.com/dticket/backend/internal/wr/adapters"
+
 	"errors"
 	"fmt"
 	"github.com/dticket/backend/internal/platform"
@@ -518,6 +520,10 @@ func loadAntiBot(c *Config, get func(...string) string) error {
 		return fmt.Errorf("TURNSTILE_MODE: unknown %q (mock | real)", c.TurnstileMode)
 	}
 	c.TurnstileSecret = get("TURNSTILE_SECRET")
+	if !c.DevEnv && wradapters.IsTurnstileTestSecret(c.TurnstileSecret) {
+		// GO-API-132: Cloudflare's test secrets pass (or fail) every token: never outside development / test
+		return fmt.Errorf("TURNSTILE_SECRET is a Cloudflare test secret: refused outside APP_ENV=development or test (APP_ENV=%q)", c.AppEnv)
+	}
 	if c.TurnstileMode == "real" && c.CheckoutTurnstile != "off" && c.TurnstileSecret == "" {
 		return fmt.Errorf("TURNSTILE_SECRET is required when TURNSTILE_MODE=real and CHECKOUT_TURNSTILE=%s", c.CheckoutTurnstile)
 	}

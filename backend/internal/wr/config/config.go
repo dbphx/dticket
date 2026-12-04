@@ -337,8 +337,9 @@ func Load(rawEnv map[string]string) (Config, error) {
 	c.Adapters = ad
 	// The flag challenge (GO-API-124 F7, review round 1): off unless configured. Dev (APP_ENV development / test with
 	// the mock Turnstile verifier, which accepts the waiting page's dev token) defaults it on. With a real verifier
-	// it needs WR_FLAG_CHALLENGE_PAGE_READY=true (the waiting page renders the Turnstile widget on BOT_CHECK_FAILED
-	// FLAGGED); otherwise the queue refuses to start, since every flagged buyer would be refused forever.
+	// it needs WR_FLAG_CHALLENGE_PAGE_READY=true: the waiting page solves a wr-redeem challenge on BOT_CHECK_FAILED
+	// FLAGGED since GO-API-132, but only when its build has VITE_TURNSTILE_SITE_KEY; the flag confirms that build
+	// is deployed. Otherwise the queue refuses to start, since every flagged buyer would be refused forever.
 	_, mockTurnstile := ad.Turnstile.(adapters.MockTurnstileVerifier)
 	devEnv := env["APP_ENV"] == "development" || env["APP_ENV"] == "test"
 	if !challengeSet && devEnv && mockTurnstile {
@@ -346,7 +347,7 @@ func Load(rawEnv map[string]string) (Config, error) {
 	}
 	if c.FlagChallengeScore > 0 && !mockTurnstile && env["WR_FLAG_CHALLENGE_PAGE_READY"] != "true" {
 		problems = append(problems, "WR_FLAG_CHALLENGE_SCORE > 0 with a real Turnstile verifier needs WR_FLAG_CHALLENGE_PAGE_READY=true "+
-			"(set it only once the waiting page renders the Turnstile widget on BOT_CHECK_FAILED FLAGGED)")
+			"(set it once the deployed waiting page is built with VITE_TURNSTILE_SITE_KEY: it then solves the wr-redeem challenge, GO-API-132)")
 	}
 	if role == "http" {
 		ring, err := keys.LoadTicketKeyring(env)

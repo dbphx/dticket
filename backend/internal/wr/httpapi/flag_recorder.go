@@ -89,13 +89,27 @@ type FlagRecorder struct {
 	quit     chan struct{}
 	quitOnce sync.Once
 	loop     sync.WaitGroup
+
+	// breaker is the Cloudflare health breaker (GO-API-132): it lives here because the recorder is the one piece
+	// of background work every queue's service shares, started and stopped with the server.
+	breaker *TurnstileBreaker
 }
 
 func newFlagRecorder(d Deps, repo *DeadlineRepo, log *slog.Logger) *FlagRecorder {
-	return &FlagRecorder{redis: d.Redis, repo: repo, log: log, quit: make(chan struct{})}
+	return &FlagRecorder{redis: d.Redis, repo: repo, log: log, quit: make(chan struct{}),
+		breaker: newTurnstileBreaker(d.Redis, d.Adapters.Turnstile, log)}
+}
+
+// Breaker is the Cloudflare health breaker (nil-safe: a nil recorder has a nil, always closed, breaker).
+func (f *FlagRecorder) Breaker() *TurnstileBreaker {
+	if f == nil {
+		return nil
+	}
+	return f.breaker
 }
 
 func (f *FlagRecorder) start() {
+	f.breaker.start()
 	f.loop.Add(1)
 	go func() {
 		defer f.loop.Done()
@@ -113,6 +127,7 @@ func (f *FlagRecorder) start() {
 }
 
 func (f *FlagRecorder) stop(ctx context.Context) {
+	f.breaker.stop()
 	f.quitOnce.Do(func() { close(f.quit) })
 	f.loop.Wait()
 	settled := make(chan struct{})
@@ -357,9 +372,26 @@ func (f *FlagRecorder) addScore(ctx context.Context, k core.Keys, sessionID, cid
 // unverifiedField: the field of the score hash marking a customer whose join skipped Turnstile (GO-API-132).
 func unverifiedField(cid string) string { return "u:" + cid }
 
-// OnUnverified after a join let in while siteverify could not answer (turnstile.go): the TURNSTILE_UNVERIFIED
-// flag (waiting_room_flag, audit) and the marker that makes redeem challenge the customer. Detached.
-func (f *FlagRecorder) OnUnverified(k core.Keys, cfg *store.WrCfg, who Caller) {
+// MarkUnverified writes, synchronously and before the join is answered (review I2), the marker that makes redeem
+// challenge a customer whose join skipped Turnstile. An error means the join must not go on (503). Degraded
+// mode: a Redis FLUSH / failover recovery loses the marker, and that customer redeems without the challenge (the
+// PG flag row of OnUnverified remains for staff).
+func (f *FlagRecorder) MarkUnverified(ctx context.Context, k core.Keys, sessionID, cid string) error {
+	if f == nil || sessionID == "" {
+		return nil
+	}
+	key := scoreKey(k, sessionID)
+	_, err := f.redis.TxPipelined(ctx, func(p redis.Pipeliner) error {
+		p.HSet(ctx, key, unverifiedField(cid), 1)
+		p.Expire(ctx, key, deviceTTL)
+		return nil
+	})
+	return err
+}
+
+// OnUnverified after such a join: the TURNSTILE_UNVERIFIED flag (waiting_room_flag) and its audit record.
+// Detached; the marker itself is MarkUnverified's.
+func (f *FlagRecorder) OnUnverified(cfg *store.WrCfg, who Caller) {
 	if f == nil || cfg.SessionID == "" {
 		return
 	}
@@ -369,20 +401,11 @@ func (f *FlagRecorder) OnUnverified(k core.Keys, cfg *store.WrCfg, who Caller) {
 		defer f.inflight.Done()
 		defer func() {
 			if r := recover(); r != nil {
-				f.log.Warn("flags: unverified mark failed", "err", r)
+				f.log.Warn("flags: unverified flag failed", "err", r)
 			}
 		}()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		key := scoreKey(k, sessionID)
-		_, err := f.redis.TxPipelined(ctx, func(p redis.Pipeliner) error {
-			p.HSet(ctx, key, unverifiedField(who.Cid), 1)
-			p.Expire(ctx, key, deviceTTL)
-			return nil
-		})
-		if err != nil {
-			f.log.Warn("flags: unverified mark failed", "err", err.Error())
-		}
 		hit := controller.FlagHit{Rule: controller.FlagTurnstileUnverified, Score: 0,
 			Details: map[string]any{"reason": "siteverify_unavailable"}}
 		f.push(pendingFlag{sessionID: sessionID, customerID: who.Cid, hit: hit})

@@ -45,6 +45,7 @@ var messages = map[string]string{
 	"WR_REVOKED":             "Access to this sale has been revoked.",
 	"WR_BUSY":                "Checkout is busy; retry after the given delay.",
 	"BOT_CHECK_FAILED":       "The bot check failed.",
+	"BOT_CHECK_UNAVAILABLE":  "The bot check is unavailable right now; retry shortly.",
 	"PHONE_NOT_VERIFIED":     "A verified phone number is required.",
 	"ACCOUNT_BLOCKED":        "This account is blocked.",
 	"RATE_LIMITED":           "Too many requests.",

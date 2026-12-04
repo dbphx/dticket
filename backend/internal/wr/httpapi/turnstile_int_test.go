@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -25,9 +26,11 @@ import (
 type fakeSiteverify struct {
 	srv  *httptest.Server
 	down atomic.Bool
-	mu   sync.Mutex
-	used map[string]bool
-	reqs []url.Values
+	// status4xx: answer 400 bad-request (Cloudflare refusing the request: a Fail, never a fail-open)
+	status4xx atomic.Bool
+	mu        sync.Mutex
+	used      map[string]bool
+	reqs      []url.Values
 }
 
 func startFakeSiteverify(t *testing.T) *fakeSiteverify {
@@ -39,6 +42,11 @@ func startFakeSiteverify(t *testing.T) *fakeSiteverify {
 		f.mu.Unlock()
 		if f.down.Load() {
 			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if f.status4xx.Load() {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"success":false,"error-codes":["bad-request"]}`))
 			return
 		}
 		tok := r.PostForm.Get("response")
@@ -53,9 +61,9 @@ func startFakeSiteverify(t *testing.T) *fakeSiteverify {
 			ans = map[string]any{"success": false, "error-codes": []string{"invalid-input-secret"}}
 		case reused:
 			ans = map[string]any{"success": false, "error-codes": []string{"timeout-or-duplicate"}}
-		case tok == "ok-wr-join" || tok == "ok-wr-join-2" || tok == "ok-wr-join-3":
+		case strings.HasPrefix(tok, "ok-wr-join"):
 			ans = map[string]any{"success": true, "action": "wr-join", "hostname": "localhost", "challenge_ts": now}
-		case tok == "ok-wr-redeem" || tok == "ok-wr-redeem-2":
+		case strings.HasPrefix(tok, "ok-wr-redeem"):
 			ans = map[string]any{"success": true, "action": "wr-redeem", "hostname": "localhost", "challenge_ts": now}
 		case tok == "host-evil":
 			ans = map[string]any{"success": true, "action": "wr-join", "hostname": "evil.example", "challenge_ts": now}
@@ -78,11 +86,49 @@ func (f *fakeSiteverify) requests() []url.Values {
 
 // realTurnstile is the verifier TURNSTILE_MODE=real builds (adapters.New options), pointed at the fake.
 func realTurnstile(f *fakeSiteverify) func(*Deps) {
+	return realTurnstileSecret(f, "real-secret")
+}
+
+func realTurnstileSecret(f *fakeSiteverify, secret string) func(*Deps) {
 	return func(d *Deps) {
-		d.Adapters.Turnstile = adapters.NewRealTurnstileVerifierWith("real-secret", f.srv.Client(), adapters.TurnstileOptions{
+		d.Adapters.Turnstile = adapters.NewRealTurnstileVerifierWith(secret, f.srv.Client(), adapters.TurnstileOptions{
 			URL: f.srv.URL, Hostnames: adapters.DevTurnstileHostnames, MaxAge: adapters.TurnstileTokenMaxAge,
 		})
 	}
+}
+
+// openBreaker: siteverify down, three probes: the breaker opens (shared key set); the cache is dropped.
+func openBreaker(t *testing.T, a *app, f *fakeSiteverify) {
+	t.Helper()
+	f.down.Store(true)
+	for range BreakerOpenProbes {
+		a.srv.Flags().Breaker().ProbeOnce(bg)
+	}
+	require.True(t, a.srv.Flags().Breaker().Open(bg))
+}
+
+func closeBreaker(t *testing.T, a *app, f *fakeSiteverify) {
+	t.Helper()
+	f.down.Store(false)
+	for range BreakerCloseProbes {
+		a.srv.Flags().Breaker().ProbeOnce(bg)
+	}
+	require.False(t, a.srv.Flags().Breaker().Open(bg))
+}
+
+// calledAt: makes the customer's number called (serving and passed) so it may redeem.
+func (e *env) calledAt(t *testing.T, j map[string]any) {
+	t.Helper()
+	seq := int64(j["seq"].(float64))
+	e.setServing(t, seq)
+	e.addPassed(t, 0, seq)
+}
+
+func (e *env) unverifiedMarker(t *testing.T, sid, cid string) bool {
+	t.Helper()
+	n, err := e.rdb.HExists(bg, scoreKey(e.k, sid), unverifiedField(cid)).Result()
+	require.NoError(t, err)
+	return n
 }
 
 // GO-API-132: with the real verifier a bot calling /wr/v1/join directly (no token, the dev "pass", a forged,
@@ -135,65 +181,195 @@ func TestTurnstileRealRefusesDirectBots(t *testing.T) {
 	require.True(t, sawIP, "remoteip is sent")
 }
 
-// GO-API-132 failure policy: siteverify unreachable (5xx / timeout) fails OPEN for join (spec 06 §8.1 is
-// silent; an outage must not stop a sale), counted and flagged TURNSTILE_UNVERIFIED; the buyer is challenged at
-// redeem once Cloudflare answers again (403 FLAGGED without a token, 200 with one); a redeem challenge that still
-// cannot be verified fails open too. A definitive "no" stays a refusal throughout.
-func TestTurnstileFailOpenWhenSiteverifyDown(t *testing.T) {
+// Review I1 / I3: with the breaker CLOSED nothing fails open. siteverify down → 503 BOT_CHECK_UNAVAILABLE +
+// Retry-After (the client retries); a 4xx from siteverify → 403 (never a fail-open); a refused secret → 503 and
+// the misconfigured metric; the page's sentinel while Cloudflare answers → 403 BOT_CHECK_UNAVAILABLE.
+func TestTurnstileClosedBreakerFailsClosed(t *testing.T) {
 	e := startEnv(t)
-	sid := e.seed(t, "")
+	e.seed(t, "")
 	f := startFakeSiteverify(t)
 	a := e.makeApp(t, realTurnstile(f))
 
 	f.down.Store(true)
+	_, auth := e.token(t)
+	r := a.join(auth, map[string]any{"turnstileToken": "ok-wr-join-down"})
+	require.Equal(t, 503, r.code, string(r.body))
+	require.Equal(t, "BOT_CHECK_UNAVAILABLE", r.errCode(t))
+	require.Equal(t, "2", r.header.Get("Retry-After"))
+	f.down.Store(false)
+
+	f.status4xx.Store(true)
+	_, auth = e.token(t)
+	r = a.join(auth, map[string]any{"turnstileToken": "ok-wr-join-4xx"})
+	require.Equal(t, 403, r.code, string(r.body))
+	require.Equal(t, "BOT_CHECK_FAILED", r.errCode(t))
+	f.status4xx.Store(false)
+
+	_, auth = e.token(t)
+	r = a.join(auth, map[string]any{"turnstileToken": TurnstileUnavailableToken})
+	require.Equal(t, 403, r.code, string(r.body))
+	require.Equal(t, "BOT_CHECK_UNAVAILABLE", r.errCode(t))
+	require.Contains(t, r.json(t)["error"].(map[string]any)["message"], "challenges.cloudflare.com")
+
+	bad := e.makeApp(t, realTurnstileSecret(f, "wrong-secret"))
+	before := adapters.TurnstileMisconfiguredTotal.Load()
+	beforeJoin := TurnstileCount("wr-join", "misconfigured")
+	_, auth = e.token(t)
+	r = bad.join(auth, map[string]any{"turnstileToken": "ok-wr-join-misconf"})
+	require.Equal(t, 503, r.code, string(r.body))
+	require.Equal(t, "BOT_CHECK_UNAVAILABLE", r.errCode(t))
+	require.Equal(t, before+1, adapters.TurnstileMisconfiguredTotal.Load())
+	require.Equal(t, beforeJoin+1, TurnstileCount("wr-join", "misconfigured"))
+	issued, _ := e.rdb.Get(bg, e.k.Issued).Int64()
+	require.Zero(t, issued, "nobody joined")
+}
+
+// C1 / I2: the breaker OPEN (siteverify down for 3 probes): a join without a token (the page's sentinel) or with
+// one siteverify cannot judge fails open; the TURNSTILE_UNVERIFIED marker is in Redis before the join is
+// answered; the PG flag follows; Cloudflare back: the redeem is challenged (403 FLAGGED, then 200 with a token).
+// While the breaker is open the marker-only challenge fails open too. A 4xx stays a refusal even when open.
+func TestTurnstileOpenBreakerFailsOpen(t *testing.T) {
+	e := startEnv(t)
+	sid := e.seed(t, "")
+	f := startFakeSiteverify(t)
+	a := e.makeApp(t, realTurnstile(f))
+	openBreaker(t, a, f)
+
 	before := TurnstileCount("wr-join", "fail_open")
 	cid, auth := e.token(t)
-	r := a.join(auth, map[string]any{"turnstileToken": "whatever-cloudflare-cannot-judge"})
+	r := a.join(auth, map[string]any{"turnstileToken": TurnstileUnavailableToken})
 	require.Equal(t, 200, r.code, string(r.body))
+	require.True(t, e.unverifiedMarker(t, sid, cid), "the marker is written before the join answers")
 	j := r.json(t)
-	require.Equal(t, before+1, TurnstileCount("wr-join", "fail_open"))
-	// an empty token is a definitive no even during an outage (nothing to verify)
+	cid2, auth2 := e.token(t)
+	r = a.join(auth2, map[string]any{"turnstileToken": "ok-wr-join-undecidable"})
+	require.Equal(t, 200, r.code, string(r.body))
+	require.True(t, e.unverifiedMarker(t, sid, cid2))
+	j2 := r.json(t)
+	require.Equal(t, before+2, TurnstileCount("wr-join", "fail_open"))
 	_, bot := e.token(t)
-	require.Equal(t, 403, a.join(bot, map[string]any{}).code)
+	require.Equal(t, 403, a.join(bot, map[string]any{}).code, "an empty token is a definitive no, even now")
 
 	a.srv.Flags().Settle()
 	a.srv.Flags().Flush(bg)
 	require.Contains(t, e.flagRows(t, sid), flagRow{customerID: cid, rule: "TURNSTILE_UNVERIFIED", score: 0, status: "OPEN"})
 
-	seq := int64(j["seq"].(float64))
-	e.setServing(t, seq)
-	e.addPassed(t, 0, seq)
+	// still open: the marker-only challenge fails open (the sale goes on)
+	e.calledAt(t, j2)
+	r = a.do("POST", "/wr/v1/redeem", map[string]any{"ticket": j2["ticket"], "turnstileToken": TurnstileUnavailableToken}, authH(auth2))
+	require.Equal(t, 200, r.code, string(r.body))
+
+	// Cloudflare back: the unverified buyer must solve the challenge
+	closeBreaker(t, a, f)
+	e.calledAt(t, j)
 	redeem := func(token string) *resp {
 		return a.do("POST", "/wr/v1/redeem", map[string]any{"ticket": j["ticket"], "turnstileToken": token}, authH(auth))
 	}
-
-	// Cloudflare is back: the unverified buyer must solve the challenge at redeem
-	f.down.Store(false)
 	r = redeem("")
 	require.Equal(t, 403, r.code, string(r.body))
 	require.Equal(t, "BOT_CHECK_FAILED", r.errCode(t))
 	require.Equal(t, "FLAGGED", r.errDetails(t)["reason"])
-	require.Equal(t, 403, redeem("ok-wr-join-2").code, "a token of another action")
-	require.EqualValues(t, 0, e.rdb.ZCard(bg, e.k.Active).Val(), "no admission without the challenge")
+	r = redeem(TurnstileUnavailableToken)
+	require.Equal(t, 403, r.code, "the sentinel while Cloudflare answers")
+	require.Equal(t, "BOT_CHECK_UNAVAILABLE", r.errCode(t))
+	f.down.Store(true) // siteverify fails again, the breaker not (yet) open: 503, retry
+	r = redeem("ok-wr-redeem-3")
+	require.Equal(t, 503, r.code, string(r.body))
+	require.Equal(t, "BOT_CHECK_UNAVAILABLE", r.errCode(t))
+	f.down.Store(false)
 	require.Equal(t, 200, redeem("ok-wr-redeem").code)
 
-	// a second unverified buyer whose redeem challenge meets another outage: fails open (the sale goes on)
-	f.down.Store(true)
-	_, auth2 := e.token(t)
-	r = a.join(auth2, map[string]any{"turnstileToken": "x"})
-	require.Equal(t, 200, r.code, string(r.body))
-	j2 := r.json(t)
-	a.srv.Flags().Settle()
-	seq2 := int64(j2["seq"].(float64))
-	e.setServing(t, seq2)
-	e.addPassed(t, 0, seq2)
-	beforeRedeem := TurnstileCount("wr-redeem-flagged", "fail_open")
-	r = a.do("POST", "/wr/v1/redeem", map[string]any{"ticket": j2["ticket"], "turnstileToken": "y"}, authH(auth2))
-	require.Equal(t, 200, r.code, string(r.body))
-	require.Equal(t, beforeRedeem+1, TurnstileCount("wr-redeem-flagged", "fail_open"))
+	// a 4xx is a refusal whatever the breaker says
+	openBreaker(t, a, f)
+	f.down.Store(false)
+	f.status4xx.Store(true)
+	_, auth3 := e.token(t)
+	require.Equal(t, 403, a.join(auth3, map[string]any{"turnstileToken": "ok-wr-join-4xx-open"}).code)
 }
 
-// The siteverify wait is bounded (TurnstileTimeout): a hanging Cloudflare fails open in about 2 s, not 10.
+// C1: the breaker state is shared through Redis: replica B follows what replica A observed (within the 2 s cache).
+func TestTurnstileBreakerSharedAcrossReplicas(t *testing.T) {
+	e := startEnv(t)
+	e.seed(t, "")
+	f := startFakeSiteverify(t)
+	a := e.makeApp(t, realTurnstile(f))
+	b := e.makeApp(t, realTurnstile(f))
+	require.False(t, b.srv.Flags().Breaker().Open(bg))
+	openBreaker(t, a, f)
+	require.EqualValues(t, 1, e.rdb.Exists(bg, BreakerKey).Val())
+	ttl := e.rdb.TTL(bg, BreakerKey).Val()
+	require.Greater(t, ttl, time.Duration(0))
+	require.LessOrEqual(t, ttl, BreakerTTL)
+	time.Sleep(BreakerCacheFor + 100*time.Millisecond)
+	_, auth := e.token(t)
+	r := b.join(auth, map[string]any{"turnstileToken": TurnstileUnavailableToken})
+	require.Equal(t, 200, r.code, "replica B fails open too: %s", r.body)
+	closeBreaker(t, a, f)
+	require.EqualValues(t, 0, e.rdb.Exists(bg, BreakerKey).Val())
+	time.Sleep(BreakerCacheFor + 100*time.Millisecond)
+	_, auth = e.token(t)
+	require.Equal(t, 403, b.join(auth, map[string]any{"turnstileToken": TurnstileUnavailableToken}).code)
+}
+
+// I2: the marker write fails → 503, and the customer is not in the queue.
+func TestTurnstileMarkerWriteFailsRefusesJoin(t *testing.T) {
+	e := startEnv(t)
+	sid := e.seed(t, "")
+	f := startFakeSiteverify(t)
+	a := e.makeApp(t, realTurnstile(f))
+	openBreaker(t, a, f)
+	require.NoError(t, e.rdb.Set(bg, scoreKey(e.k, sid), "not-a-hash", 0).Err()) // HSET → WRONGTYPE
+	cid, auth := e.token(t)
+	r := a.join(auth, map[string]any{"turnstileToken": TurnstileUnavailableToken})
+	require.Equal(t, 503, r.code, string(r.body))
+	require.Nil(t, e.entry(t, cid), "no entry without the marker")
+}
+
+// I3: GO-API-124 F7 restored: a score-flagged customer, and a strict session, never fail open: siteverify down
+// (breaker open or not) → 503 BOT_CHECK_UNAVAILABLE + Retry-After, the sentinel too; never a 403, never admitted.
+func TestTurnstileFlaggedAndStrictFailClosed(t *testing.T) {
+	e := startEnv(t)
+	e.seed(t, "")
+	f := startFakeSiteverify(t)
+	a := e.makeApp(t, func(d *Deps) { realTurnstile(f)(d); d.FlagChallengeScore = 50 })
+	var last map[string]any
+	var auth string
+	for i := range 4 { // the 4th account of one device: DEVICE_FANOUT (50)
+		_, auth = e.token(t)
+		last = a.join(auth, map[string]any{"turnstileToken": "ok-wr-join-dev-" + string(rune('a'+i))}, "x-device-hash", "bot-dev").json(t)
+		a.srv.Flags().Settle()
+	}
+	e.calledAt(t, last)
+	redeem := func(token string) *resp {
+		return a.do("POST", "/wr/v1/redeem", map[string]any{"ticket": last["ticket"], "turnstileToken": token}, authH(auth, "x-device-hash", "bot-dev"))
+	}
+	openBreaker(t, a, f)
+	for _, tok := range []string{"ok-wr-redeem-x", TurnstileUnavailableToken} {
+		r := redeem(tok)
+		require.Equal(t, 503, r.code, "%s: %s", tok, r.body)
+		require.Equal(t, "BOT_CHECK_UNAVAILABLE", r.errCode(t))
+		require.Equal(t, "2", r.header.Get("Retry-After"))
+	}
+	require.EqualValues(t, 0, e.rdb.ZCard(bg, e.k.Active).Val(), "a flagged customer is never admitted unverified")
+	closeBreaker(t, a, f)
+	require.Equal(t, 200, redeem("ok-wr-redeem-4").code)
+
+	// strict (a new session: the first app's writer is closed before its session is truncated)
+	a.close(t)
+	e.seed(t, "", func(c *store.WrCfg) { c.TurnstileMode = "strict" })
+	s := e.makeApp(t, realTurnstile(f))
+	_, sauth := e.token(t)
+	sj := s.join(sauth, map[string]any{"turnstileToken": "ok-wr-join-strict"}).json(t)
+	e.calledAt(t, sj)
+	openBreaker(t, s, f)
+	for _, tok := range []string{"ok-wr-redeem-y", TurnstileUnavailableToken} {
+		r := s.do("POST", "/wr/v1/redeem", map[string]any{"ticket": sj["ticket"], "turnstileToken": tok}, authH(sauth))
+		require.Equal(t, 503, r.code, "%s: %s", tok, r.body)
+		require.Equal(t, "BOT_CHECK_UNAVAILABLE", r.errCode(t))
+	}
+}
+
+// The siteverify wait is bounded (TurnstileTimeout): a hanging Cloudflare answers 503 in about 2 s, not 10.
 func TestTurnstileSiteverifyTimeoutBounded(t *testing.T) {
 	e := startEnv(t)
 	e.seed(t, "")
@@ -211,7 +387,7 @@ func TestTurnstileSiteverifyTimeoutBounded(t *testing.T) {
 	start := time.Now()
 	r := a.join(auth, map[string]any{"turnstileToken": "t"})
 	took := time.Since(start)
-	require.Equal(t, 200, r.code, string(r.body))
+	require.Equal(t, 503, r.code, string(r.body))
 	require.GreaterOrEqual(t, took, TurnstileTimeout-100*time.Millisecond)
 	require.Less(t, took, TurnstileTimeout+3*time.Second)
 }
@@ -224,9 +400,7 @@ func TestTurnstileStrictRedeemReal(t *testing.T) {
 	a := e.makeApp(t, realTurnstile(f))
 	_, auth := e.token(t)
 	j := a.join(auth, map[string]any{"turnstileToken": "ok-wr-join-3"}).json(t)
-	seq := int64(j["seq"].(float64))
-	e.setServing(t, seq)
-	e.addPassed(t, 0, seq)
+	e.calledAt(t, j)
 	r := a.do("POST", "/wr/v1/redeem", map[string]any{"ticket": j["ticket"]}, authH(auth))
 	require.Equal(t, 403, r.code, string(r.body))
 	require.Equal(t, "BOT_CHECK_FAILED", r.errCode(t))
