@@ -133,7 +133,7 @@ func (s *Server) routes() chi.Router {
 	// the audit log (platform/auditlog; GO-API-131 phase 2): a request id, then one http record per request of
 	// join / redeem / release / me and of the admin writes, queued in memory after the handler returned. The
 	// status poll and the JWKS never enter it. No response is changed.
-	r.Use(middleware.RequestID, auditlog.Middleware(auditlog.HTTPOptions{ClientIP: func(req *http.Request) string {
+	r.Use(auditlog.RequestID, auditlog.Middleware(auditlog.HTTPOptions{ClientIP: func(req *http.Request) string {
 		if ip := clientIP(req, s.tp, s.d.TrustCloudfrontHeader); ip != nil {
 			return *ip
 		}
