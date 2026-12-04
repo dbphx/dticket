@@ -98,11 +98,11 @@ func TestEventlogIntegration(t *testing.T) {
 		require.Eventually(t, func() bool { return s.Ping(ctx) == nil }, 60*time.Second, 200*time.Millisecond)
 		changed, err := s.Migrate(ctx)
 		require.NoError(t, err)
-		require.Equal(t, []string{"0001_init", "ttl events 90/400", "ttl rejected 400"}, changed)
+		require.Equal(t, []string{"0001_init", "0002_id_indexes", "ttl events 90/400", "ttl rejected 400"}, changed)
 		changed, err = s.Migrate(ctx)
 		require.NoError(t, err)
 		require.Empty(t, changed, "a second run changes nothing")
-		require.EqualValues(t, 1, count(t, s, "SELECT count() FROM ev_schema.schema_version FINAL"))
+		require.EqualValues(t, 2, count(t, s, "SELECT count() FROM ev_schema.schema_version FINAL"))
 
 		var ddl string
 		require.NoError(t, s.conn.QueryRow(ctx, "SELECT create_table_query FROM system.tables WHERE database = 'ev_schema' AND name = 'events'").Scan(&ddl))
@@ -112,18 +112,34 @@ func TestEventlogIntegration(t *testing.T) {
 		for _, col := range []string{"order_id", "order_code", "customer_id", "provider_txn_id", "provider_ref", "request_id", "admission_jti", "device_hash", "ip", "seat_id"} {
 			require.Contains(t, ddl, "INDEX ix_"+col+" "+col+" TYPE bloom_filter", col)
 		}
+		require.Contains(t, ddl, "INDEX ix_ticket_id ticket_id TYPE bloom_filter")
+		require.Contains(t, ddl, "INDEX ix_attempt_id attempt_id TYPE bloom_filter")
 		require.Contains(t, ddl, "toIntervalDay(90)")
 		require.Contains(t, ddl, "toIntervalDay(400)")
 		t.Log(ddl)
 
-		// another retention: only the TTLs change, once
-		s2 := intStore(t, ch, "ev_schema", 30, 60)
-		changed, err = s2.Migrate(ctx)
-		require.NoError(t, err)
-		require.Equal(t, []string{"ttl events 30/60", "ttl rejected 60"}, changed)
+		// another retention, with rows in the table: only the TTLs change, once, and no part is rewritten for
+		// it (no MATERIALIZE TTL mutation), also when two replicas start with the new value at the same moment
+		require.NoError(t, s.Insert(ctx, []Row{{TS: time.Now().UTC(), Source: SourceDomain, Topic: "t", Type: "x", Payload: "{}"}}, nil))
+		s2, s3 := intStore(t, ch, "ev_schema", 30, 60), intStore(t, ch, "ev_schema", 30, 60)
+		var both sync.WaitGroup
+		var ch2, ch3 []string
+		var err2, err3 error
+		both.Add(2)
+		go func() { defer both.Done(); ch2, err2 = s2.Migrate(ctx) }()
+		go func() { defer both.Done(); ch3, err3 = s3.Migrate(ctx) }()
+		both.Wait()
+		require.NoError(t, err2)
+		require.NoError(t, err3)
+		require.Contains(t, append(ch2, ch3...), "ttl events 30/60")
+		require.Contains(t, append(ch2, ch3...), "ttl rejected 60")
 		changed, err = s2.Migrate(ctx)
 		require.NoError(t, err)
 		require.Empty(t, changed)
+		have, err := s2.ttlDays(ctx, "events")
+		require.NoError(t, err)
+		require.Equal(t, []int{30, 60}, have)
+		require.EqualValues(t, 0, count(t, s, "SELECT count() FROM system.mutations WHERE database = 'ev_schema'"), "a TTL change starts no mutation")
 
 		// replicas starting together on an empty store
 		fresh := intStore(t, ch, "ev_schema_race", 90, 400)
@@ -137,7 +153,8 @@ func TestEventlogIntegration(t *testing.T) {
 		for _, err := range errs {
 			require.NoError(t, err)
 		}
-		require.EqualValues(t, 1, count(t, fresh, "SELECT count() FROM ev_schema_race.schema_version FINAL"))
+		require.EqualValues(t, 2, count(t, fresh, "SELECT count() FROM ev_schema_race.schema_version FINAL"))
+		require.EqualValues(t, 0, count(t, fresh, "SELECT count() FROM system.mutations WHERE database = 'ev_schema_race'"))
 		changed, err = fresh.Migrate(ctx)
 		require.NoError(t, err)
 		require.Empty(t, changed)
@@ -186,15 +203,16 @@ func TestEventlogIntegration(t *testing.T) {
 			orderA, orderB = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 			customer       = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
 			codeA          = "DT261204TFFZQK"
+			ticket         = "99999999-9999-4999-8999-999999999999"
 		)
 		at := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Millisecond)
 		recs := []*kgo.Record{
 			kMsg(t, outboxrelay.TopicOrder, orderA, "order.created", at, &eventsv1.OrderCreated{OrderId: orderA, CustomerId: customer, AdmissionJti: "jti-a"}),
 			kMsg(t, outboxrelay.TopicOrder, orderB, "order.created", at.Add(time.Second), &eventsv1.OrderCreated{OrderId: orderB, CustomerId: customer}),
 			kMsg(t, outboxrelay.TopicOrder, orderA, "order.paid", at.Add(2*time.Second), &eventsv1.OrderPaid{OrderId: orderA, CustomerId: customer, PaidAttemptId: "att-1",
-				Snapshot: &eventsv1.OrderSnapshot{OrderId: orderA, OrderCode: codeA, BuyerEmail: "an@example.com"}}),
+				Snapshot: &eventsv1.OrderSnapshot{OrderId: orderA, OrderCode: codeA, BuyerEmail: "an@example.com", BuyerName: "Nguyễn Văn An"}}),
 			kMsg(t, outboxrelay.TopicTicket, orderA, "tickets.issued", at.Add(3*time.Second), &eventsv1.TicketsIssued{OrderId: orderA, CustomerId: customer, OrderCode: codeA,
-				TicketIds: []string{"t-1"}, BuyerEmail: "an@example.com"}),
+				TicketIds: []string{ticket}, BuyerEmail: "an@example.com", Tickets: []*eventsv1.IssuedTicket{{TicketId: ticket, Code: "DY31QSN2WT"}}}),
 			kMsg(t, "dticket.notification.email.v1", orderA, "email.sent", at.Add(4*time.Second), &eventsv1.EmailEvent{EmailId: "e-1", OrderId: orderA, Status: "SENT"}),
 			kMsg(t, outboxrelay.TopicOrder, orderB, "order.expired", at.Add(5*time.Second), &eventsv1.OrderExpired{OrderId: orderB, CustomerId: customer}),
 			// a record that is not JSON, and a tombstone of a compacted topic
@@ -253,10 +271,26 @@ func TestEventlogIntegration(t *testing.T) {
 		require.Equal(t, []string{orderA}, byCode.Links.OrderIDs)
 		require.Equal(t, []string{customer}, byCode.Links.CustomerIDs)
 		require.Equal(t, []string{"att-1"}, byCode.Links.AttemptIDs)
-		require.Equal(t, []string{"t-1"}, byCode.Links.TicketIDs)
+		require.Equal(t, []string{ticket}, byCode.Links.TicketIDs)
 		require.True(t, byCode.Items[0].TS.Equal(at))
-		require.JSONEq(t, `{"orderId":"`+orderA+`","customerId":"`+customer+`","orderCode":"`+codeA+`","ticketIds":["t-1"],"buyerEmail":"a***@example.com"}`,
-			string(byCode.Items[2].Payload))
+		// stored masked: e-mail, the ticket code (an entry credential) and the buyer's name
+		require.JSONEq(t, `{"orderId":"`+orderA+`","customerId":"`+customer+`","orderCode":"`+codeA+`","ticketIds":["`+ticket+`"],"buyerEmail":"a***@example.com",
+			"tickets":[{"ticketId":"`+ticket+`","code":"*******2WT"}]}`, string(byCode.Items[2].Payload))
+		require.Contains(t, string(byCode.Items[1].Payload), `"buyerName":"N. V. A."`)
+		require.EqualValues(t, 0, count(t, s, "SELECT count() FROM ev_e2e.events WHERE position(payload, 'DY31QSN2WT') > 0 OR position(payload, 'Nguyễn Văn An') > 0 OR position(payload, 'an@example.com') > 0"))
+		// a UUID without a kind: found as what it is
+		st, anyID, _ := trace("id=" + ticket)
+		require.Equal(t, 200, st)
+		require.Equal(t, []string{"tickets.issued"}, types(anyID))
+		require.Equal(t, []string{"ticketId"}, anyID.Matched)
+		st, anyID, _ = trace("id=" + customer)
+		require.Equal(t, 200, st)
+		require.Len(t, anyID.Items, 5)
+		require.Equal(t, []string{"customerId"}, anyID.Matched)
+		st, anyID, _ = trace("id=" + orderA)
+		require.Equal(t, 200, st)
+		require.Equal(t, types(byCode), types(anyID))
+		require.Equal(t, []string{"orderId"}, anyID.Matched)
 		st, byID, _ := trace("orderId=" + orderA)
 		require.Equal(t, 200, st)
 		require.Equal(t, types(byCode), types(byID))
@@ -295,10 +329,25 @@ func TestEventlogIntegration(t *testing.T) {
 		require.Equal(t, "EVENTLOG_UNAVAILABLE", code)
 		require.Error(t, s.Ping(ctx))
 
+		// a second member joins while the store is down: the group rebalances, the first member's revoked
+		// partitions are dropped uncommitted (their one try fails), still nothing is committed
+		cons2, err := NewConsumer(ConsumerConfig{Brokers: []string{brokers}, Sink: s, Log: log, MaxRows: 50, FlushInterval: 100 * time.Millisecond,
+			Backoff: []time.Duration{100 * time.Millisecond, 300 * time.Millisecond}, FinalTimeout: time.Second})
+		require.NoError(t, err)
+		run2, stop2 := context.WithCancel(ctx)
+		done2 := make(chan struct{})
+		go func() { defer close(done2); _ = cons2.Run(run2) }()
+		defer stop2()
+		time.Sleep(6 * time.Second) // join, rebalance
+		lag, _ = groupLag(t, adm, Group, Topics())
+		require.EqualValues(t, 120, lag, "a rebalance while the store is down commits nothing")
+
 		// ---- and comes back: the held batches are stored, then committed ----
 		ch.Start(t)
 		require.Eventually(t, func() bool { lag, _, ok := lagOf(adm, Group, Topics()); return ok && lag == 0 }, 90*time.Second, 200*time.Millisecond)
 		require.EqualValues(t, 126, count(t, s, "SELECT count() FROM ev_e2e.events FINAL"))
+		// one insert carries many partitions: far fewer parts than partitions × flushes
+		t.Logf("parts written for ev_e2e.events so far: %d", count(t, s, "SELECT count() FROM system.parts WHERE database = 'ev_e2e' AND table = 'events'"))
 		require.EqualValues(t, 120, count(t, s, "SELECT uniqExact(order_id) FROM ev_e2e.events WHERE order_id LIKE 'dddddddd-%'"))
 		st, byCustomer, _ = trace("customerId=" + customer + "&limit=1000")
 		require.Equal(t, 200, st)
@@ -307,25 +356,30 @@ func TestEventlogIntegration(t *testing.T) {
 			require.False(t, byCustomer.Items[i].TS.Before(byCustomer.Items[i-1].TS), "time order")
 		}
 
-		// a second member joins: the group rebalances, nothing is lost or left uncommitted
-		cons2, err := NewConsumer(ConsumerConfig{Brokers: []string{brokers}, Sink: s, Log: log, MaxRows: 50, FlushInterval: 100 * time.Millisecond})
+		// two members now; a third joins and the second leaves while records keep coming: nothing is lost or
+		// left uncommitted
+		cons3, err := NewConsumer(ConsumerConfig{Brokers: []string{brokers}, Sink: s, Log: log, MaxRows: 50, FlushInterval: 100 * time.Millisecond})
 		require.NoError(t, err)
-		run2, stop2 := context.WithCancel(ctx)
-		done2 := make(chan struct{})
-		go func() { defer close(done2); _ = cons2.Run(run2) }()
+		run3, stop3 := context.WithCancel(ctx)
+		done3 := make(chan struct{})
+		go func() { defer close(done3); _ = cons3.Run(run3) }()
 		var burst []*kgo.Record
 		for i := 0; i < 300; i++ {
 			burst = append(burst, kMsg(t, outboxrelay.TopicOrder, fmt.Sprintf("r-%d", i), "order.created", at.Add(2*time.Minute+time.Duration(i)*time.Millisecond),
 				&eventsv1.OrderCreated{OrderId: fmt.Sprintf("eeeeeeee-eeee-4eee-8eee-%012d", i), CustomerId: customer}))
 		}
-		for i := 0; i < len(burst); i += 50 { // while the rebalance is going on
+		for i := 0; i < len(burst); i += 50 { // while the rebalances are going on
 			require.NoError(t, cl.ProduceSync(ctx, burst[i:i+50]...).FirstErr())
 			time.Sleep(150 * time.Millisecond)
+			if i == 100 { // a member leaves (SIGTERM): it stores and commits what it holds, the others take over
+				stop2()
+				<-done2
+			}
 		}
 		require.Eventually(t, func() bool { lag, _, ok := lagOf(adm, Group, Topics()); return ok && lag == 0 }, 90*time.Second, 200*time.Millisecond)
 		require.EqualValues(t, 300, count(t, s, "SELECT uniqExact(order_id) FROM ev_e2e.events WHERE order_id LIKE 'eeeeeeee-%'"))
-		stop2()
-		<-done2
+		stop3()
+		<-done3
 		_, end = groupLag(t, adm, Group, Topics())
 		// every record of the topics is one row, one rejected row or the one tombstone
 		require.EqualValues(t, end, count(t, s, "SELECT count() FROM ev_e2e.events FINAL")+count(t, s, "SELECT count() FROM ev_e2e.rejected FINAL")+1)

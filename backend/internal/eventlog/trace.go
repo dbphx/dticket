@@ -3,6 +3,8 @@ package eventlog
 // GET /v1/admin/trace: the events of one identifier, in time order (spec "Reading it (staff)").
 //
 //	orderId | orderCode | txn | customerId | requestId | jti | deviceHash | ip   at least one; several are ANDed
+//	id         a UUID whose kind is not known: events where it is the order, the customer, the ticket or the
+//	           payment attempt (one query); `matched` says which of them it was
 //	from, to   RFC 3339; default the last 30 days; from is required with ip / deviceHash
 //	limit      1..1000 (default 200)
 //
@@ -10,11 +12,14 @@ package eventlog
 // (order.paid, tickets.issued) and returns every event of those orders. Nothing fans out further (a
 // customer's other orders are not included); `links` lists the ids the returned events carry, to search next.
 // Backoffice listener only, staff auth like the other admin routes. ClickHouse unreachable or slower than
-// TraceTimeout → 503 EVENTLOG_UNAVAILABLE.
+// TraceTimeout → 503 EVENTLOG_UNAVAILABLE; any other failure of the query → 500 INTERNAL (the cause is logged,
+// never sent). Every lookup writes one log line with the staff id and the parameters (who looked at whom),
+// until phase 2's audit topic carries it.
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/netip"
@@ -49,6 +54,8 @@ var (
 
 // Query is a validated trace query.
 type Query struct {
+	// AnyID is a UUID looked up as order_id, customer_id, ticket_id or attempt_id.
+	AnyID      string
 	OrderID    string
 	OrderCode  string
 	Txn        string
@@ -61,7 +68,7 @@ type Query struct {
 	Limit      int
 }
 
-var traceParams = map[string]bool{"orderId": true, "orderCode": true, "txn": true, "customerId": true, "requestId": true, "jti": true,
+var traceParams = map[string]bool{"id": true, "orderId": true, "orderCode": true, "txn": true, "customerId": true, "requestId": true, "jti": true,
 	"deviceHash": true, "ip": true, "from": true, "to": true, "limit": true}
 
 // ParseQuery validates the query string; issues is empty when q is usable.
@@ -79,6 +86,12 @@ func ParseQuery(v url.Values, now time.Time) (q Query, issues []string) {
 			issues = append(issues, "orderId: must be a UUID")
 		}
 		q.OrderID = strings.ToLower(s)
+	}
+	if s := get("id"); s != "" {
+		if !uuidRe.MatchString(s) {
+			issues = append(issues, "id: must be a UUID")
+		}
+		q.AnyID = strings.ToLower(s)
 	}
 	if s := get("customerId"); s != "" {
 		if !uuidRe.MatchString(s) {
@@ -111,8 +124,8 @@ func ParseQuery(v url.Values, now time.Time) (q Query, issues []string) {
 			q.IP = a.Unmap().String()
 		}
 	}
-	if q.OrderID == "" && q.OrderCode == "" && q.Txn == "" && q.CustomerID == "" && q.RequestID == "" && q.JTI == "" && q.DeviceHash == "" && get("ip") == "" {
-		issues = append(issues, "one of orderId, orderCode, txn, customerId, requestId, jti, deviceHash, ip is required")
+	if q.AnyID == "" && q.OrderID == "" && q.OrderCode == "" && q.Txn == "" && q.CustomerID == "" && q.RequestID == "" && q.JTI == "" && q.DeviceHash == "" && get("ip") == "" {
+		issues = append(issues, "one of id, orderId, orderCode, txn, customerId, requestId, jti, deviceHash, ip is required")
 	}
 	q.To = now
 	if s := get("to"); s != "" {
@@ -161,6 +174,7 @@ func (q Query) where(events string) (string, []any) {
 			args = append(args, clickhouse.Named(name, val))
 		}
 	}
+	add("(order_id = {id:String} OR customer_id = {id:String} OR ticket_id = {id:String} OR attempt_id = {id:String})", "id", q.AnyID)
 	add("order_id = {orderId:String}", "orderId", q.OrderID)
 	// one hop: the orders whose events carry the code (looked up over all time: a code names one order)
 	add("(order_code = {orderCode:String} OR order_id IN (SELECT order_id FROM "+events+
@@ -250,10 +264,14 @@ type TraceResponse struct {
 	From      time.Time  `json:"from"`
 	To        time.Time  `json:"to"`
 	Links     TraceLinks `json:"links"`
+	// Matched: for a lookup by `id`, what the id is in the returned events: any of "orderId", "customerId",
+	// "ticketId", "attemptId" (in that order); empty for the other lookups.
+	Matched []string `json:"matched"`
 }
 
 func (m *Module) trace(w http.ResponseWriter, r *http.Request) {
-	if _, err := m.staff.Verify(r.Context(), r.Header); err != nil {
+	staff, err := m.staff.Verify(r.Context(), r.Header)
+	if err != nil {
 		api.RenderError(w, http.StatusUnauthorized, "UNAUTHENTICATED", "Staff authentication required.", nil)
 		return
 	}
@@ -262,6 +280,15 @@ func (m *Module) trace(w http.ResponseWriter, r *http.Request) {
 		api.RenderError(w, http.StatusBadRequest, "VALIDATION_FAILED", "Invalid request.", map[string]any{"issues": issues})
 		return
 	}
+	// who looked up what: one line per lookup (the values are ids and codes, as validated above)
+	start := time.Now()
+	audit := []any{"staff", staff, "from", q.From.UTC().Format(time.RFC3339), "to", q.To.UTC().Format(time.RFC3339), "limit", q.Limit}
+	for _, f := range [][2]string{{"id", q.AnyID}, {"order_id", q.OrderID}, {"order_code", q.OrderCode}, {"txn", q.Txn}, {"customer_id", q.CustomerID},
+		{"request_id", q.RequestID}, {"jti", q.JTI}, {"device_hash", q.DeviceHash}, {"ip", q.IP}} {
+		if f[1] != "" {
+			audit = append(audit, f[0], f[1])
+		}
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), TraceTimeout)
 	defer cancel()
 	rows, err := m.store.Trace(ctx, q)
@@ -269,12 +296,18 @@ func (m *Module) trace(w http.ResponseWriter, r *http.Request) {
 		if r.Context().Err() != nil { // the client went away
 			return
 		}
-		m.log.Warn("trace query failed", "err", err.Error())
-		w.Header().Set("Retry-After", "5")
-		api.RenderError(w, http.StatusServiceUnavailable, "EVENTLOG_UNAVAILABLE", "The event log store is not reachable, try again shortly.", nil)
+		if errors.Is(err, ErrUnavailable) || errors.Is(err, context.DeadlineExceeded) {
+			m.log.Warn("trace lookup", append(audit, "result", "unavailable", "ms", time.Since(start).Milliseconds(), "err", err.Error())...)
+			w.Header().Set("Retry-After", "5")
+			api.RenderError(w, http.StatusServiceUnavailable, "EVENTLOG_UNAVAILABLE", "The event log store is not reachable, try again shortly.", nil)
+			return
+		}
+		m.log.Error("trace lookup", append(audit, "result", "error", "ms", time.Since(start).Milliseconds(), "err", err.Error())...)
+		api.RenderError(w, http.StatusInternalServerError, "INTERNAL", "Internal error.", nil)
 		return
 	}
-	resp := TraceResponse{Items: make([]TraceItem, 0, len(rows)), From: q.From.UTC(), To: q.To.UTC()}
+	m.log.Info("trace lookup", append(audit, "result", "ok", "events", min(len(rows), q.Limit), "ms", time.Since(start).Milliseconds())...)
+	resp := TraceResponse{Items: make([]TraceItem, 0, len(rows)), From: q.From.UTC(), To: q.To.UTC(), Matched: []string{}}
 	if len(rows) > q.Limit {
 		rows, resp.Truncated = rows[:q.Limit], true
 	}
@@ -293,6 +326,16 @@ func (m *Module) trace(w http.ResponseWriter, r *http.Request) {
 		for i, id := range [5]string{x.OrderID, x.OrderCode, x.CustomerID, x.AttemptID, x.TicketID} {
 			if id != "" {
 				sets[i][id] = true
+			}
+		}
+	}
+	if q.AnyID != "" {
+		for _, c := range []struct {
+			name string
+			set  map[string]bool
+		}{{"orderId", sets[0]}, {"customerId", sets[2]}, {"ticketId", sets[4]}, {"attemptId", sets[3]}} {
+			if c.set[q.AnyID] {
+				resp.Matched = append(resp.Matched, c.name)
 			}
 		}
 	}

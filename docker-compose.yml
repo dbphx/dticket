@@ -540,9 +540,14 @@ services:
       EVENTLOG_CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-dticket-clickhouse-dev}
       EVENTLOG_TTL_SHORT_DAYS: ${EVENTLOG_TTL_SHORT_DAYS:-90} # http / limit rows (phase 2)
       EVENTLOG_TTL_LONG_DAYS: ${EVENTLOG_TTL_LONG_DAYS:-400} # domain events and rejected records
+      # one insert per member per second at most; rows and bytes also bound what a member holds while ClickHouse is down
+      EVENTLOG_BATCH_ROWS: ${EVENTLOG_BATCH_ROWS:-20000}
+      EVENTLOG_BATCH_BYTES: ${EVENTLOG_BATCH_BYTES:-33554432}
+      GOMEMLIMIT: 200MiB # the Go runtime collects before the container limit below
       EVENTLOG_HTTP_ADDR: ":4026" # the trace route, reached through the gateway only (not published)
       EVENTLOG_INTERNAL_ADDR: ":9126" # health, metrics
     volumes: ["./.dev/tls:/tls:ro"]
+    mem_limit: 320m # batch 32 MiB + its copy in the insert + the client's fetch buffer (16 MiB) + runtime
     healthcheck:
       test: ["CMD", "/app", "-healthcheck"]
       interval: 2s

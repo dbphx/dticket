@@ -142,6 +142,7 @@ func TestDecodeSeveralSeatsOrTicketsLeaveTheSingleColumnsEmpty(t *testing.T) {
 func TestDecodeMasksThePayload(t *testing.T) {
 	row, _, _ := Decode(rec(t, outboxrelay.TopicCustomer, "identity.customer.state",
 		&eventsv1.CustomerState{CustomerId: tCustomer, Status: "ACTIVE", Email: "an.nguyen@example.com", Phone: "+84912345678", FullName: "Nguyễn An"}))
+	require.NotContains(t, row.Payload, "Nguyễn An")
 	require.NotContains(t, row.Payload, "an.nguyen@example.com")
 	require.NotContains(t, row.Payload, "912345")
 	var p map[string]any
@@ -202,6 +203,73 @@ func TestDecodeRejects(t *testing.T) {
 	}
 	_, rej, _ := Decode(kafkax.Record{Topic: "t", Value: []byte(strings.Repeat("x", 3*maxRejectedPayload))})
 	require.Len(t, rej.Payload, maxRejectedPayload)
+}
+
+// A time ClickHouse cannot store would fail every insert of its batch: the record is rejected instead, with a
+// time that can be stored.
+func TestDecodeRejectsATimeOutsideTheStoreRange(t *testing.T) {
+	for _, at := range []string{"1899-12-31T23:59:59Z", "2300-01-01T00:00:00Z", "0001-01-01T00:00:00Z", "9999-12-31T23:59:59Z"} {
+		r := rec(t, outboxrelay.TopicOrder, "order.created", &eventsv1.OrderCreated{OrderId: tOrder})
+		r.Headers[kafkax.HeaderOccurredAt] = at
+		row, rej, skip := Decode(r)
+		require.Nil(t, row, at)
+		require.False(t, skip)
+		require.Equal(t, "event time outside 1900..2299", rej.Reason)
+		require.Equal(t, time.UnixMilli(1_800_000_000_000).UTC(), rej.TS, "the record's own timestamp")
+	}
+	// neither time is usable: the rejected row still has one the store accepts
+	r := rec(t, outboxrelay.TopicOrder, "order.created", &eventsv1.OrderCreated{OrderId: tOrder})
+	r.Headers[kafkax.HeaderOccurredAt] = "2300-01-01T00:00:00Z"
+	r.Timestamp = time.Date(1500, 1, 1, 0, 0, 0, 0, time.UTC)
+	_, rej, _ := Decode(r)
+	require.True(t, inRange(rej.TS))
+	// the edges are inside
+	for _, at := range []string{"1900-01-01T00:00:00Z", "2299-12-30T23:59:59.999Z"} {
+		r := rec(t, outboxrelay.TopicOrder, "order.created", &eventsv1.OrderCreated{OrderId: tOrder})
+		r.Headers[kafkax.HeaderOccurredAt] = at
+		row, rej, _ := Decode(r)
+		require.Nil(t, rej, at)
+		require.NotNil(t, row)
+	}
+}
+
+// The ticket code is an entry credential (the check-in app takes it typed by hand): only its last 3 characters
+// are stored; the buyer's name is stored as initials. Order codes and catalogue codes are not touched.
+func TestDecodeMasksTicketCodesAndNames(t *testing.T) {
+	row, _, _ := Decode(rec(t, outboxrelay.TopicTicket, "tickets.issued", &eventsv1.TicketsIssued{OrderId: tOrder, OrderCode: "DT261204TFFZQK",
+		BuyerEmail: "an@example.com", TicketIds: []string{tTicket},
+		Tickets: []*eventsv1.IssuedTicket{{TicketId: tTicket, Code: "DY31QSN2WT", ZoneCode: "A", SeatLabel: "A-12", TicketTypeName: "Vé thường"}}}))
+	require.NotContains(t, row.Payload, "DY31QSN2WT")
+	var p map[string]any
+	require.NoError(t, json.Unmarshal([]byte(row.Payload), &p))
+	tk := p["tickets"].([]any)[0].(map[string]any)
+	require.Equal(t, "*******2WT", tk["code"])
+	require.Equal(t, "A", tk["zoneCode"])
+	require.Equal(t, tTicket, tk["ticketId"])
+	require.Equal(t, "Vé thường", tk["ticketTypeName"])
+	require.Equal(t, "DT261204TFFZQK", p["orderCode"])
+	require.Equal(t, "DT261204TFFZQK", row.OrderCode)
+
+	row, _, _ = Decode(rec(t, outboxrelay.TopicOrder, "order.paid", &eventsv1.OrderPaid{OrderId: tOrder,
+		Snapshot: &eventsv1.OrderSnapshot{BuyerName: "Nguyễn Văn An", BuyerEmail: "an@example.com", EventTitle: "Đêm nhạc", VenueName: "Nhà hát Lớn"}}))
+	require.NotContains(t, row.Payload, "Nguyễn Văn An")
+	require.Contains(t, row.Payload, `"buyerName":"N. V. A."`)
+	require.Contains(t, row.Payload, `"eventTitle":"Đêm nhạc"`)
+	require.Contains(t, row.Payload, `"venueName":"Nhà hát Lớn"`)
+
+	row, _, _ = Decode(rec(t, outboxrelay.TopicCustomer, "identity.customer.state", &eventsv1.CustomerState{CustomerId: tCustomer, FullName: "Trần Thị B"}))
+	require.Contains(t, row.Payload, `"fullName":"T. T. B."`)
+
+	// a ticket type's code in the catalogue state is a label, not a credential
+	row, _, _ = Decode(rec(t, outboxrelay.TopicEventState, "catalog.event.state", &eventsv1.EventState{EventId: tEvent,
+		Shows: []*eventsv1.ShowState{{ShowId: tShow, TicketTypes: []*eventsv1.TicketTypeState{{Code: "VIP", Name: "Vé VIP"}}}}}))
+	require.Contains(t, row.Payload, `"code":"VIP"`)
+
+	// a rejected payload is masked by the same rules
+	_, rej, _ := Decode(kafkax.Record{Topic: outboxrelay.TopicTicket, Value: []byte(`{"orderId":{"x":1},"tickets":[{"code":"DY31QSN2WT"}],"buyerName":"Lê Văn C"}`),
+		Headers: map[string]string{kafkax.HeaderSchema: "dticket.events.v1.TicketsIssued"}, Timestamp: time.UnixMilli(5)})
+	require.NotContains(t, rej.Payload, "DY31QSN2WT")
+	require.NotContains(t, rej.Payload, "Lê Văn C")
 }
 
 func TestDecodeSkipsTombstones(t *testing.T) {

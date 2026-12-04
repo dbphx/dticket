@@ -24,6 +24,22 @@ const maxRejectedPayload = 4 << 10
 
 var unmarshal = protojson.UnmarshalOptions{DiscardUnknown: true}
 
+// maskRules are the values masked by where they are, on top of the masking by key name (platform/pii). Audit
+// of backend/gen/dticket/events/v1 (2026-12-04): the only credential in a domain event is the ticket code
+// (TicketsIssued.tickets[].code: the check-in app accepts it typed by hand); it keeps its last 3 characters.
+// Not credentials, kept: order_code (shown to staff, a lookup key), ticket type code and zone_code (catalogue
+// labels), admission jti (the id of a token, not the token), scan / gate / device / session ids. No event
+// carries a QR payload, a token, a device secret, an enroll code or an OTP.
+var maskRules = []pii.Rule{{Path: "tickets[].code", Mask: pii.Tail(3)}}
+
+// ClickHouse DateTime64(3) holds 1900-01-01 .. 2299-12-31: a time outside it cannot be inserted.
+var (
+	minTS = time.Date(1900, 1, 1, 0, 0, 0, 0, time.UTC)
+	maxTS = time.Date(2299, 12, 31, 0, 0, 0, 0, time.UTC)
+)
+
+func inRange(t time.Time) bool { return !t.Before(minTS) && t.Before(maxTS) }
+
 // Topics are the source topics of phase 1: every domain topic of the topic table. The DLQ topics are not
 // read: their records are copies of records of these topics.
 func Topics() []string {
@@ -47,8 +63,11 @@ func Decode(r kafkax.Record) (row *Row, rej *Rejected, skip bool) {
 	ts := occurredAt(r)
 	typ := r.EventType()
 	reject := func(reason string) (*Row, *Rejected, bool) {
-		return nil, &Rejected{TS: ts, Topic: r.Topic, Partition: r.Partition, Offset: r.Offset, Key: r.Key, Type: typ,
-			Reason: reason, Payload: rejectedPayload(r.Value)}, false
+		return nil, NewRejected(r.Topic, r.Partition, r.Offset, r.Key, typ, ts, reason, r.Value), false
+	}
+	if !inRange(ts) { // a time ClickHouse cannot store would fail the whole batch, for ever
+		ts = r.Timestamp.UTC().Truncate(time.Millisecond)
+		return reject("event time outside 1900..2299")
 	}
 	dec := json.NewDecoder(bytes.NewReader(r.Value))
 	dec.UseNumber()
@@ -67,7 +86,7 @@ func Decode(r kafkax.Record) (row *Row, rej *Rejected, skip bool) {
 		}
 		keys(row, msg)
 	}
-	b, err := json.Marshal(pii.Mask(obj))
+	b, err := json.Marshal(pii.Mask(obj, maskRules...))
 	if err != nil {
 		return reject("payload cannot be re-encoded")
 	}
@@ -195,7 +214,7 @@ func rejectedPayload(v []byte) string {
 	dec.UseNumber()
 	var generic any
 	if err := dec.Decode(&generic); err == nil && !dec.More() {
-		if b, err := json.Marshal(pii.Mask(generic)); err == nil {
+		if b, err := json.Marshal(pii.Mask(generic, maskRules...)); err == nil {
 			return capText(string(b)) // cut JSON is still the masked one
 		}
 	}
@@ -212,4 +231,14 @@ func capText(s string) string {
 		s = s[:len(s)-1]
 	}
 	return s
+}
+
+// NewRejected is the rejected row of a record: its time clamped into what ClickHouse stores (a rejected row
+// must always be insertable), its payload masked and capped.
+func NewRejected(topic string, partition int32, offset int64, key, typ string, ts time.Time, reason string, value []byte) *Rejected {
+	if !inRange(ts) {
+		ts = time.Unix(0, 0).UTC()
+	}
+	return &Rejected{TS: ts, Topic: topic, Partition: partition, Offset: offset, Key: strings.ToValidUTF8(key, "?"), Type: typ,
+		Reason: reason, Payload: rejectedPayload(value)}
 }

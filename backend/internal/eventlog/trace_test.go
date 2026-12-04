@@ -1,9 +1,12 @@
 package eventlog
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -11,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dticket/backend/internal/api"
@@ -53,8 +57,9 @@ func TestParseQueryDefaults(t *testing.T) {
 
 func TestParseQueryIssues(t *testing.T) {
 	for qs, want := range map[string]string{
-		"":                                        "one of orderId, orderCode, txn, customerId, requestId, jti, deviceHash, ip is required",
-		"limit=10":                                "one of orderId",
+		"":                                        "one of id, orderId, orderCode, txn, customerId, requestId, jti, deviceHash, ip is required",
+		"id=DT261204TFFZQK":                       "id: must be a UUID",
+		"limit=10":                                "one of id, orderId",
 		"orderId=abc":                             "orderId: must be a UUID",
 		"customerId=1":                            "customerId: must be a UUID",
 		"orderCode=DT-1%27":                       "orderCode: must be 6 to 32 letters and digits",
@@ -85,6 +90,13 @@ func TestWhereBindsEveryValue(t *testing.T) {
 	require.Empty(t, issues)
 	sql, args := q.where("eventlog.events")
 	require.Len(t, args, 10)
+	any, issues := parse(t, "id="+strings.ToUpper(tOrder))
+	require.Empty(t, issues)
+	require.Equal(t, tOrder, any.AnyID)
+	anySQL, anyArgs := any.where("eventlog.events")
+	require.Contains(t, anySQL, "(order_id = {id:String} OR customer_id = {id:String} OR ticket_id = {id:String} OR attempt_id = {id:String})")
+	require.NotContains(t, anySQL, tOrder)
+	require.Len(t, anyArgs, 3)
 	for _, v := range []string{tOrder, "DT261204TFFZQK", "15758914", tCustomer, "203.0.113.9"} {
 		require.NotContains(t, sql, v, "values are bound, never in the SQL text")
 	}
@@ -197,13 +209,76 @@ func TestTraceRouteAuthValidationAndAnswer(t *testing.T) {
 	require.Equal(t, 404, w.Code)
 }
 
-func TestTraceRouteStoreDownIs503(t *testing.T) {
-	h := traceServer(&fakeTracer{err: errors.New("dial tcp: connection refused")})
+func TestTraceRouteStoreDownIs503AndAQueryErrorIs500(t *testing.T) {
+	h := traceServer(&fakeTracer{err: classify(errors.New("dial tcp: connection refused"))})
 	w, body := get(h, "/v1/admin/trace?orderId="+tOrder, tStaff)
 	require.Equal(t, 503, w.Code)
 	require.Equal(t, "5", w.Header().Get("Retry-After"))
 	require.Equal(t, "EVENTLOG_UNAVAILABLE", body["error"].(map[string]any)["code"])
 	require.NotContains(t, w.Body.String(), "connection refused", "the cause is logged, not shown")
+
+	// the store answered, with an error about the query: a bug on our side, 500, and still no ClickHouse text
+	h = traceServer(&fakeTracer{err: classify(&clickhouse.Exception{Code: 62, Name: "SYNTAX_ERROR", Message: "Syntax error: failed at position 7 (eventlog.events)"})})
+	w, body = get(h, "/v1/admin/trace?orderId="+tOrder, tStaff)
+	require.Equal(t, 500, w.Code)
+	require.Equal(t, "INTERNAL", body["error"].(map[string]any)["code"])
+	require.Empty(t, w.Header().Get("Retry-After"))
+	require.NotContains(t, w.Body.String(), "Syntax")
+	require.NotContains(t, w.Body.String(), "eventlog.events")
+
+	// the server's own time limit, or its memory limit, is "not now"
+	for _, code := range []int32{159, 241, 202} {
+		h = traceServer(&fakeTracer{err: classify(&clickhouse.Exception{Code: code, Message: "x"})})
+		w, _ = get(h, "/v1/admin/trace?orderId="+tOrder, tStaff)
+		require.Equal(t, 503, w.Code, code)
+	}
+	// slower than TraceTimeout
+	slow := &fakeTracer{wait: TraceTimeout + 500*time.Millisecond}
+	w, body = get(traceServer(slow), "/v1/admin/trace?orderId="+tOrder, tStaff)
+	require.Equal(t, 503, w.Code)
+	require.Equal(t, "EVENTLOG_UNAVAILABLE", body["error"].(map[string]any)["code"])
+	require.Less(t, traceMaxExecution*int(time.Second), int(TraceTimeout), "the server gives up before the request does")
+}
+
+func TestClassify(t *testing.T) {
+	require.NoError(t, classify(nil))
+	require.ErrorIs(t, classify(errors.New("read: EOF")), ErrUnavailable)
+	require.ErrorIs(t, classify(context.DeadlineExceeded), ErrUnavailable)
+	require.ErrorIs(t, classify(context.DeadlineExceeded), context.DeadlineExceeded)
+	require.NotErrorIs(t, classify(&clickhouse.Exception{Code: 47, Message: "Unknown identifier"}), ErrUnavailable)
+	require.ErrorIs(t, classify(fmt.Errorf("query: %w", &clickhouse.Exception{Code: 159})), ErrUnavailable)
+}
+
+// One structured line per lookup: the staff id and what was looked up.
+func TestTraceRouteLogsWhoLookedUpWhat(t *testing.T) {
+	var buf bytes.Buffer
+	f := &fakeTracer{rows: []Row{{TS: tNow, OrderID: tOrder, CustomerID: tCustomer, TicketID: tTicket, Payload: `{}`}}}
+	m := NewModule(f, adapters.MockStaffAuth{}, slog.New(slog.NewJSONHandler(&buf, nil)))
+	m.now = func() time.Time { return tNow }
+	h := http.HandlerFunc(m.trace)
+	w, body := get(h, "/v1/admin/trace?id="+tCustomer+"&limit=50", tStaff)
+	require.Equal(t, 200, w.Code)
+	// the id is the customer of the returned event, not its order or ticket
+	require.Equal(t, []any{"customerId"}, body["matched"])
+	var line map[string]any
+	require.NoError(t, json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &line), buf.String())
+	require.Equal(t, "trace lookup", line["msg"])
+	require.Equal(t, tStaff, line["staff"])
+	require.Equal(t, tCustomer, line["id"])
+	require.Equal(t, "ok", line["result"])
+	require.EqualValues(t, 1, line["events"])
+	require.EqualValues(t, 50, line["limit"])
+	require.NotContains(t, line, "order_code")
+
+	// nothing is logged for a request that is refused before the lookup
+	buf.Reset()
+	get(h, "/v1/admin/trace?id="+tCustomer, "")
+	get(h, "/v1/admin/trace?id=x", tStaff)
+	require.Empty(t, buf.String())
+
+	// by a kind other than id: matched is empty
+	_, body = get(h, "/v1/admin/trace?orderId="+tOrder, tStaff)
+	require.Equal(t, []any{}, body["matched"])
 }
 
 func TestSchemaFilesAndStatements(t *testing.T) {
@@ -223,6 +298,8 @@ func TestSchemaFilesAndStatements(t *testing.T) {
 		}
 	}
 	require.Len(t, files[0].statements("evtest"), 2)
+	require.Equal(t, "0002_id_indexes", files[1].name)
+	require.Len(t, files[1].statements("evtest"), 2)
 }
 
 func TestOpenStoreValidates(t *testing.T) {

@@ -150,7 +150,14 @@ func (s *Store) Migrate(ctx context.Context) (changed []string, err error) {
 		if equalInts(have, t.want) {
 			continue
 		}
-		if err := s.conn.Exec(ctx, "ALTER TABLE "+s.table(t.table)+" MODIFY TTL "+t.ttl); err != nil {
+		// materialize_ttl_after_modify = 0: only the table's metadata changes. The default (1) starts a
+		// MATERIALIZE TTL mutation that rewrites every part, once per replica that starts; rows written before
+		// follow the new TTL when their part is next merged.
+		if err := s.conn.Exec(ctx, "ALTER TABLE "+s.table(t.table)+" MODIFY TTL "+t.ttl+" SETTINGS materialize_ttl_after_modify = 0"); err != nil {
+			// another replica starting at the same moment may have made the same change: equal now is fine
+			if now, rerr := s.ttlDays(ctx, t.table); rerr == nil && equalInts(now, t.want) {
+				continue
+			}
 			return changed, fmt.Errorf("ttl %s: %w", t.table, err)
 		}
 		parts := make([]string, len(t.want))
@@ -232,6 +239,7 @@ func schemaFiles() ([]schemaFile, error) {
 }
 
 // statements are the file's statements with {db} replaced: comment lines dropped, split at a ";" that ends a line.
+// (A ";" inside a statement must not end a line.)
 func (f schemaFile) statements(db string) []string {
 	var out []string
 	var cur []string
@@ -302,6 +310,31 @@ func (s *Store) Insert(ctx context.Context, rows []Row, rejected []Rejected) err
 	return nil
 }
 
+// ErrUnavailable marks an error of the store that is about reaching it or its capacity (no connection, a
+// timeout, the server over its limits), not about the query: the caller answers 503 and the same request may
+// be sent again.
+var ErrUnavailable = errors.New("eventlog: store unavailable")
+
+// overloadCodes are the ClickHouse exception codes that mean "not now": TIMEOUT_EXCEEDED, MEMORY_LIMIT_EXCEEDED,
+// TOO_MANY_SIMULTANEOUS_QUERIES, SOCKET_TIMEOUT, NETWORK_ERROR, ALL_CONNECTION_TRIES_FAILED, TOO_SLOW.
+var overloadCodes = map[int32]bool{159: true, 241: true, 202: true, 209: true, 210: true, 279: true, 160: true}
+
+// classify wraps err with ErrUnavailable unless the server answered with an error about the query itself.
+func classify(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ex *clickhouse.Exception
+	if errors.As(err, &ex) && !overloadCodes[ex.Code] {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrUnavailable, err)
+}
+
+// traceMaxExecution is the server-side limit of the trace query, below TraceTimeout so that a slow query ends
+// with the server's own TIMEOUT_EXCEEDED before the request's context does.
+const traceMaxExecution = 2 // seconds
+
 // Trace returns the events of q in time order (then topic, partition, offset), at most q.Limit+1 (the extra
 // one tells the caller there are more). FINAL: a replayed record is one row.
 func (s *Store) Trace(ctx context.Context, q Query) ([]Row, error) {
@@ -310,13 +343,13 @@ func (s *Store) Trace(ctx context.Context, q Query) ([]Row, error) {
 		" ORDER BY ts, topic, `partition`, `offset` LIMIT {lim:UInt32}"
 	args = append(args, clickhouse.Named("lim", strconv.Itoa(q.Limit+1)))
 	ctx = clickhouse.Context(ctx, clickhouse.WithSettings(clickhouse.Settings{
-		"max_execution_time": 5,
+		"max_execution_time": traceMaxExecution,
 		// a replay lands in the partition of its first copy (same ts): FINAL need not merge across partitions
 		"do_not_merge_across_partitions_select_final": 1,
 	}))
 	rs, err := s.conn.Query(ctx, sql, args...)
 	if err != nil {
-		return nil, err
+		return nil, classify(err)
 	}
 	defer rs.Close()
 	var out []Row
@@ -325,9 +358,9 @@ func (s *Store) Trace(ctx context.Context, q Query) ([]Row, error) {
 		if err := rs.Scan(&r.TS, &r.Source, &r.Service, &r.Type, &r.Topic, &r.Partition, &r.Offset, &r.RequestID, &r.OrderID, &r.OrderCode,
 			&r.CustomerID, &r.AttemptID, &r.Provider, &r.ProviderTxnID, &r.ProviderRef, &r.AdmissionJTI, &r.QueueID, &r.EventID, &r.ShowID,
 			&r.SeatID, &r.TicketID, &r.IP, &r.DeviceHash, &r.Status, &r.ErrorCode, &r.DurationMS, &r.Payload); err != nil {
-			return nil, err
+			return nil, classify(err)
 		}
 		out = append(out, r)
 	}
-	return out, rs.Err()
+	return out, classify(rs.Err())
 }

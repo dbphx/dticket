@@ -14,8 +14,9 @@
 //     test), EVENTLOG_CLICKHOUSE_DATABASE (default eventlog), EVENTLOG_CLICKHOUSE_TLS (true | false).
 //   - EVENTLOG_TTL_SHORT_DAYS (default 90: http and limit rows, phase 2), EVENTLOG_TTL_LONG_DAYS (default 400:
 //     every other row): applied to the tables at start.
-//   - EVENTLOG_BATCH_ROWS (default 5000), EVENTLOG_FLUSH_MS (default 1000): a partition's batch is stored at
-//     the first of the two.
+//   - EVENTLOG_BATCH_ROWS (default 20000), EVENTLOG_BATCH_BYTES (default 33554432 = 32 MiB), EVENTLOG_FLUSH_MS
+//     (default 1000): the member's batch, across all its partitions, is stored with one insert at the first of
+//     the three; rows and bytes are also what the process holds while ClickHouse is down.
 //   - KAFKA_BROKERS, KAFKA_TLS, KAFKA_CA_FILE, KAFKA_SASL_*, STAFF_AUTH_MODE (real | mock; mock only in
 //     development / test), LOG_LEVEL.
 //
@@ -56,11 +57,12 @@ type config struct {
 	store        eventlog.StoreConfig
 	staffMock    bool
 	batchRows    int
+	batchBytes   int
 	flush        time.Duration
 }
 
 func loadConfig(env map[string]string) (config, error) {
-	c := config{addr: env["EVENTLOG_HTTP_ADDR"], internalAddr: env["EVENTLOG_INTERNAL_ADDR"], batchRows: 5000, flush: time.Second,
+	c := config{addr: env["EVENTLOG_HTTP_ADDR"], internalAddr: env["EVENTLOG_INTERNAL_ADDR"], batchRows: 20000, batchBytes: 32 << 20, flush: time.Second,
 		store: eventlog.StoreConfig{Addr: strings.TrimSpace(env["EVENTLOG_CLICKHOUSE_ADDR"]), Database: strings.TrimSpace(env["EVENTLOG_CLICKHOUSE_DATABASE"]),
 			Username: env["EVENTLOG_CLICKHOUSE_USER"], Password: env["EVENTLOG_CLICKHOUSE_PASSWORD"], TTLShortDays: 90, TTLLongDays: 400}}
 	dev := platform.IsDevelopment(env)
@@ -109,7 +111,8 @@ func loadConfig(env map[string]string) (config, error) {
 	}{
 		{"EVENTLOG_TTL_SHORT_DAYS", &c.store.TTLShortDays, 1, 3650},
 		{"EVENTLOG_TTL_LONG_DAYS", &c.store.TTLLongDays, 1, 3650},
-		{"EVENTLOG_BATCH_ROWS", &c.batchRows, 1, 100000},
+		{"EVENTLOG_BATCH_ROWS", &c.batchRows, 1, 1000000},
+		{"EVENTLOG_BATCH_BYTES", &c.batchBytes, 64 << 10, 1 << 30},
 	} {
 		if v := strings.TrimSpace(env[f.name]); v != "" {
 			n, err := strconv.Atoi(v)
@@ -194,7 +197,7 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 	}
 	defer func() { _ = store.Close() }()
 	cons, err := eventlog.NewConsumer(eventlog.ConsumerConfig{Brokers: cfg.brokers, Security: cfg.security, Sink: store, Log: log,
-		MaxRows: cfg.batchRows, FlushInterval: cfg.flush})
+		MaxRows: cfg.batchRows, MaxBytes: cfg.batchBytes, FlushInterval: cfg.flush})
 	if err != nil {
 		return err
 	}
