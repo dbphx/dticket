@@ -40,6 +40,8 @@ type Module struct {
 	salesExportMax int
 	// salesExportRow: a test seam, called for every row of an export before it is written (nil in production)
 	salesExportRow func(n int) error
+	// salesExports: the exports this process builds at once (SalesExportConcurrency slots, never waited for)
+	salesExports chan struct{}
 }
 
 var _ api.Module = (*Module)(nil)
@@ -49,7 +51,7 @@ func New(pool *pgxpool.Pool, staff adapters.StaffAuth, log *slog.Logger) *Module
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Module{pool: pool, staff: staff, log: log}
+	return &Module{pool: pool, staff: staff, log: log, salesExports: make(chan struct{}, SalesExportConcurrency)}
 }
 
 // WithRisk enables the risk-flag routes.

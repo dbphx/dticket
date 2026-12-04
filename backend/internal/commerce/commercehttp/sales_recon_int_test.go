@@ -142,6 +142,12 @@ func TestAdminSalesReconciliation(t *testing.T) {
 	gAtt := s.attempt(g, 1, "VNPAY", "AMOUNT_MISMATCH", "MISMATCH-TXN", 100000, day(time.December, 8, 3), false)
 	s.refund(g, gAtt, "AMOUNT_MISMATCH", "REQUESTED", 90000, day(time.December, 8, 3), nil)
 
+	// H: another mismatch, recorded (and its refund requested) on 30 November; the attempt row was touched again on
+	// 2 December (a later gateway query): it is November's
+	hh := s.order("EXPIRED", nil, 1, 100000, 0, "ACTIVE")
+	hAtt := s.attempt(hh, 1, "VNPAY", "AMOUNT_MISMATCH", "MISMATCH-NOV", 100000, day(time.December, 2, 3), false)
+	s.refund(hh, hAtt, "AMOUNT_MISMATCH", "REQUESTED", 80000, day(time.November, 30, 3), nil)
+
 	december := "from=" + url.QueryEscape("2026-12-01T00:00:00+07:00") + "&to=" + url.QueryEscape("2027-01-01T00:00:00+07:00")
 	november := "from=" + url.QueryEscape("2026-11-01T00:00:00+07:00") + "&to=" + url.QueryEscape("2026-12-01T00:00:00+07:00")
 	summary := func(query string) map[string]any {
@@ -216,7 +222,10 @@ func TestAdminSalesReconciliation(t *testing.T) {
 	}
 	require.Equal(t, int64(0), num(t, nov, "refundsInPeriod", "completed", "count"))
 	require.Equal(t, int64(0), num(t, nov, "otherPayments", "totals", "attempts"))
-	require.Equal(t, int64(200000), num(t, nov, "gatewayCollectedAmount"))
+	require.Equal(t, int64(1), num(t, nov, "otherPayments", "totals", "mismatchAttempts")) // H, by its refund's date
+	require.Equal(t, int64(80000), num(t, nov, "otherPayments", "totals", "mismatchReceivedAmount"))
+	require.Equal(t, int64(1), num(t, nov, "refundsInPeriod", "open", "count"))
+	require.Equal(t, int64(200000+80000), num(t, nov, "gatewayCollectedAmount"))
 
 	// ----- no dates: everything once -----
 	all := summary("eventId=" + s.event)
@@ -225,7 +234,7 @@ func TestAdminSalesReconciliation(t *testing.T) {
 	require.Equal(t, int64(200000), num(t, all, "totals", "refundedAmount"))
 	require.Equal(t, int64(600000), num(t, all, "totals", "netAmount"))
 	require.Equal(t, int64(300000), num(t, all, "refundsInPeriod", "completed", "amount"))
-	require.Equal(t, int64(700000+200000+90000), num(t, all, "gatewayCollectedAmount"))
+	require.Equal(t, int64(700000+200000+90000+80000), num(t, all, "gatewayCollectedAmount"))
 
 	// ----- the provider filter reaches the two new blocks through the attempt -----
 	momo := summary(december + "&provider=MOMO")
@@ -385,12 +394,35 @@ func TestAdminSalesReconciliation(t *testing.T) {
 	require.Contains(t, rec.Body.String(), `"INTERNAL"`)
 	require.EqualValues(t, 1, e.scalar(t, `SELECT count(*) FROM audit_log WHERE action = 'SALES_EXPORT'`))
 	m.salesExportRow = nil
+	require.Empty(t, m.salesExports) // the failed build gave its slot back
+
+	// ----- at most SalesExportConcurrency exports at once: the next is told to come back, and is not audited -----
+	require.Equal(t, 2, cap(m.salesExports))
+	m.salesExports <- struct{}{}
+	m.salesExports <- struct{}{}
+	rec = httptest.NewRecorder()
+	e.h.ServeHTTP(rec, req)
+	require.Equal(t, 503, rec.Code, rec.Body.String())
+	require.Equal(t, "10", rec.Header().Get("Retry-After"))
+	require.Contains(t, rec.Header().Get("Content-Type"), "application/json")
+	require.Contains(t, rec.Body.String(), `"EXPORT_BUSY"`)
+	require.EqualValues(t, 1, e.scalar(t, `SELECT count(*) FROM audit_log WHERE action = 'SALES_EXPORT'`))
+	require.Len(t, m.salesExports, 2) // a refused export takes nothing and frees nothing
+	<-m.salesExports
+	rec = httptest.NewRecorder() // one slot free: served, and the slot comes back
+	e.h.ServeHTTP(rec, req)
+	require.Equal(t, 200, rec.Code, rec.Body.String())
+	require.Equal(t, strconv.Itoa(rec.Body.Len()), rec.Header().Get("Content-Length"))
+	require.Len(t, m.salesExports, 1)
+	<-m.salesExports
+	require.EqualValues(t, 2, e.scalar(t, `SELECT count(*) FROM audit_log WHERE action = 'SALES_EXPORT'`))
 	// a result that grows past the cap after the count is refused too, not cut
 	m.salesExportMax = 6
 	big := e.api("GET", "/v1/admin/sales/export.csv?"+december, nil)
 	require.Equal(t, 422, big.code, big.raw)
 	require.Equal(t, "EXPORT_TOO_LARGE", big.errCode())
-	require.EqualValues(t, 1, e.scalar(t, `SELECT count(*) FROM audit_log WHERE action = 'SALES_EXPORT'`))
+	require.EqualValues(t, 2, e.scalar(t, `SELECT count(*) FROM audit_log WHERE action = 'SALES_EXPORT'`))
+	require.Empty(t, m.salesExports)
 }
 
 func uniq(in []string) map[string]bool {

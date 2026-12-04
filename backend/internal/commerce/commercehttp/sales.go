@@ -64,6 +64,13 @@ const (
 	SalesMaxLimit = 200
 	// SalesExportMaxRows is the most rows export.csv writes; a larger result is refused (422 EXPORT_TOO_LARGE).
 	SalesExportMaxRows = 50000
+	// SalesExportConcurrency is how many exports one process builds at the same time: each holds its file in
+	// memory (tens of MB at the row cap) and a pooled connection for up to salesExportTimeout, on the process
+	// that also serves checkout and IPNs. One more is refused at once: 503 EXPORT_BUSY, Retry-After 10 s.
+	SalesExportConcurrency = 2
+	salesExportRetryAfter  = "10"
+	// salesCSVRowBytes: the buffer of an export is allocated once from its row count (no doubling peak)
+	salesCSVRowBytes = 450
 	// salesTypeGroupsMax caps byTicketType of the summary (byTicketTypeTruncated says when it cut).
 	salesTypeGroupsMax = 500
 
@@ -576,7 +583,10 @@ type SalesByTicketType struct {
 // payment after the sale was cancelled) and AMOUNT_MISMATCH ones (MismatchReceivedAmount = what was received,
 // from the refund payments.Apply requested for it). payments.Apply refunds all of them: Refunds* are the
 // refund rows of those attempts by status (completed = SUCCEEDED, rejected = REJECTED, open = any other).
-// from / to are on the attempt's succeeded_at (updated_at for AMOUNT_MISMATCH); status is not applied.
+// from / to are on the attempt's succeeded_at; an AMOUNT_MISMATCH attempt has none and is dated by the
+// created_at of its AMOUNT_MISMATCH refund (written in the transaction that recorded the mismatch; the
+// attempt's updated_at moves with later updates and is only the fallback when nothing was received, so no
+// refund exists). status is not applied.
 type OtherPayments struct {
 	Attempts               int64 `json:"attempts"`
 	Amount                 int64 `json:"amount"`
@@ -749,7 +759,7 @@ func otherPayments(ctx context.Context, tx pgx.Tx, f salesFilter) (OtherPayments
 	out := OtherPaymentsBlock{ByProvider: []OtherPaymentsByProvider{}}
 	a := &sqlArgs{}
 	conds := append([]string{"pa.status IN ('SUCCEEDED', 'AMOUNT_MISMATCH')", "pa.id IS DISTINCT FROM o.paid_attempt_id"},
-		f.scope(a, "pa", "COALESCE(pa.succeeded_at, pa.updated_at)")...)
+		f.scope(a, "pa", "COALESCE(pa.succeeded_at, rf.mismatch_at, pa.updated_at)")...)
 	rows, err := tx.Query(ctx, `SELECT pa.provider::text,
       count(*) FILTER (WHERE pa.status = 'SUCCEEDED'),
       COALESCE(sum(pa.amount) FILTER (WHERE pa.status = 'SUCCEEDED'), 0)::bigint,
@@ -764,7 +774,8 @@ func otherPayments(ctx context.Context, tx pgx.Tx, f salesFilter) (OtherPayments
           count(*) FILTER (WHERE status NOT IN ('SUCCEEDED', 'REJECTED')) AS n_open,
           sum(amount) FILTER (WHERE status NOT IN ('SUCCEEDED', 'REJECTED')) AS amt_open,
           count(*) FILTER (WHERE status = 'REJECTED') AS n_rejected, sum(amount) FILTER (WHERE status = 'REJECTED') AS amt_rejected,
-          max(amount) FILTER (WHERE kind = 'AMOUNT_MISMATCH') AS mismatch_amount
+          max(amount) FILTER (WHERE kind = 'AMOUNT_MISMATCH') AS mismatch_amount,
+          min(created_at) FILTER (WHERE kind = 'AMOUNT_MISMATCH') AS mismatch_at
         FROM refund GROUP BY payment_attempt_id) rf ON rf.payment_attempt_id = pa.id
     WHERE `+strings.Join(conds, " AND ")+` GROUP BY pa.provider ORDER BY pa.provider`, a.v...)
 	if err != nil {
@@ -867,13 +878,14 @@ func exportTooLarge(limit int) *httpErr {
 
 // buildSalesCSV is the whole file in memory (≤ limit rows, about 300 bytes each): it is sent only when it
 // is complete. More rows than limit is EXPORT_TOO_LARGE.
-func (m *Module) buildSalesCSV(ctx context.Context, tx pgx.Tx, f salesFilter, limit int) (*bytes.Buffer, int, error) {
+func (m *Module) buildSalesCSV(ctx context.Context, tx pgx.Tx, f salesFilter, limit, expect int) (*bytes.Buffer, int, error) {
 	rows, err := querySales(ctx, tx, f, nil, limit+1)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer rows.Close()
 	buf := &bytes.Buffer{}
+	buf.Grow((min(max(expect, 0), limit) + 2) * salesCSVRowBytes) // expect: the count taken just before
 	buf.WriteString("\xEF\xBB\xBF")
 	cw := csv.NewWriter(buf)
 	_ = cw.Write(salesCSVHeader)
@@ -903,7 +915,8 @@ func (m *Module) buildSalesCSV(ctx context.Context, tx pgx.Tx, f salesFilter, li
 // is built: a refusal (more than the cap: 422 EXPORT_TOO_LARGE, counted first so a huge result is refused
 // cheaply), a timeout or any query error is a JSON error, never a short file with a 200. The export shows
 // buyers' names, e-mails and phones, so it is written to audit_log (SALES_EXPORT, with the filter and the row
-// count) once the file is built and before its first byte; without the audit row there is no export.
+// count) once the file is built and before its first byte; without the audit row there is no export. Exports
+// are limited to SalesExportConcurrency at a time per process (503 EXPORT_BUSY).
 func (m *Module) exportSales(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	staff, err := m.staff.Verify(ctx, r.Header)
@@ -915,6 +928,16 @@ func (m *Module) exportSales(w http.ResponseWriter, r *http.Request) {
 	f, issues := parseSalesFilter(r.URL.Query())
 	if len(issues) > 0 {
 		m.render(w, invalid(issues...))
+		return
+	}
+	// at most SalesExportConcurrency exports at once in this process; never queued (a waiting request would
+	// hold its connection and pile up): the next one is told to come back
+	select {
+	case m.salesExports <- struct{}{}:
+		defer func() { <-m.salesExports }() // every path out, a panic too
+	default:
+		w.Header().Set("Retry-After", salesExportRetryAfter)
+		m.render(w, fail(503, "EXPORT_BUSY", "Other exports are running: try again shortly.", map[string]any{"retryAfter": 10}))
 		return
 	}
 	limit := m.salesExportMax
@@ -938,7 +961,7 @@ func (m *Module) exportSales(w http.ResponseWriter, r *http.Request) {
 	var file *bytes.Buffer
 	err = m.salesReadTx(ctx, salesExportTimeout, func(tx pgx.Tx) error {
 		var err error
-		file, n, err = m.buildSalesCSV(ctx, tx, f, limit)
+		file, n, err = m.buildSalesCSV(ctx, tx, f, limit, n)
 		return err
 	})
 	if err != nil {
