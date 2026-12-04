@@ -343,7 +343,8 @@ Mỗi dịch vụ phục vụ `/metrics` (Prometheus), `/healthz`, `/readyz` tr�
 |---|---|---|---|
 | `dticket_eventlog_lag_records` | `topic`, `partition` | eventlog | bản ghi chưa lưu và commit (high watermark − offset đã commit, ở lần fetch gần nhất); tăng đều = ClickHouse hoặc eventlog có vấn đề ([runbook](../../ops/runbooks/eventlog.md)) |
 | `dticket_eventlog_insert_errors_total` | – | eventlog | lần insert ClickHouse lỗi (được thử lại, chưa commit offset) |
-| `dticket_eventlog_rejected_total` | `topic` | eventlog | bản ghi không giải mã được, đã vào `eventlog.rejected` |
+| `dticket_eventlog_insert_stuck_seconds` | – | eventlog | giây kể từ khi bản ghi cũ nhất member đang giữ được poll mà chưa ghi được (0: không giữ gì; bình thường < 1–2 s). **Cảnh báo gợi ý:** `max(dticket_eventlog_insert_stuck_seconds) > 60` trong 2 phút → P2 (kho log đứng; bán vé không ảnh hưởng); kèm `absent(dticket_eventlog_insert_stuck_seconds)` 5 phút → eventlog không chạy. Cùng lúc eventlog ghi log ERROR `eventlog cannot store its batch` (`alert=P2`), mỗi phút một dòng |
+| `dticket_eventlog_rejected_total` | `topic`, `reason` | eventlog | bản ghi vào `eventlog.rejected` thay vì `events`: `not_json` / `schema_mismatch` / `time_out_of_range` (lúc giải mã), `store_refused` (ClickHouse từ chối đúng dòng đó, đã kiểm chứng), `payload_omitted`. **Cảnh báo gợi ý:** `increase(dticket_eventlog_rejected_total{reason="store_refused"}[10m]) > 0` → P2 (bug ở decode / schema, cần xem và nạp lại tay) |
 | `dticket_eventlog_rows_inserted_total`, `dticket_eventlog_batch_seconds` | `topic` / – | eventlog | dòng đã ghi; thời gian một lần insert |
 | `dticket_outbox_pending` | `schema` | leader relay | dòng chưa gửi (đã có route, chưa park) |
 | `dticket_outbox_oldest_pending_seconds` | `schema` | leader relay | tuổi dòng chưa gửi cũ nhất (0 khi không có) |

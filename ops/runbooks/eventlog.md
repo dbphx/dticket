@@ -19,6 +19,7 @@ kg() { docker compose -p dticket-full exec -T kafka /opt/kafka/bin/kafka-consume
 | Trang Truy vết lỗi 502 | eventlog không chạy (gateway không tới được `eventlog:4026`) |
 | `dticket_eventlog_insert_errors_total` tăng, log WARN `insert failed, retrying; offsets not committed` | insert ClickHouse lỗi; batch đang được giữ và thử lại (dòng log: 3 lần đầu, rồi 1 trong 8 lần) |
 | `dticket_eventlog_lag_records` tăng / lag của group `eventlog` tăng | eventlog chậm hơn nguồn hoặc đang chờ ClickHouse |
+| `dticket_eventlog_insert_stuck_seconds` > 60, log ERROR `eventlog cannot store its batch` (`alert=P2`, mỗi phút một dòng, có `err`) | member không ghi được batch hơn 60 s: đọc `err`. Lỗi kho (`Too many parts`, `Memory limit`, không nối được…) → mục "ClickHouse chết hoặc đầy"; eventlog tự ghi tiếp khi kho nhận lại, không mất gì. Cảnh báo gợi ý: `max(dticket_eventlog_insert_stuck_seconds) > 60` trong 2 phút → P2 |
 | `dticket_eventlog_rejected_total` tăng, log WARN `record rejected` | có bản ghi không giải mã được (xem "Bản ghi bị từ chối") |
 | Truy vết một đơn mới mà thiếu sự kiện | xem lag trước; sự kiện tới ClickHouse chậm nhất ~1 s sau Kafka khi bình thường |
 
@@ -38,6 +39,7 @@ kg() { docker compose -p dticket-full exec -T kafka /opt/kafka/bin/kafka-consume
 
 - eventlog tự chờ: mỗi member giữ batch đang dở (≤ 20 000 bản ghi / 32 MiB), không poll thêm, thử lại mỗi ≤ 15 s, **không commit offset**. Không cần khởi động lại eventlog. Khi ClickHouse lên, lag về 0 trong vài chục giây (đo ở dev: 597 000 bản ghi trong ~30 s).
 - Giới hạn: Kafka giữ bản ghi 7 ngày. ClickHouse chết lâu hơn thì phần quá hạn của các topic `delete` (đơn, thanh toán, vé…) không vào được kho log nữa (dữ liệu nghiệp vụ vẫn nguyên trong Postgres).
+- `Too many parts` (252): ClickHouse từ chối insert cho tới khi merge kịp; eventlog chờ và thử lại (không loại dòng). Kéo dài → xem `ch "SELECT count() FROM system.parts WHERE database = 'eventlog' AND active"`, số replica eventlog và `EVENTLOG_FLUSH_MS` (mỗi member tối đa một insert mỗi giây).
 - Hết bộ nhớ (container bị kill, `mem_limit` 1280 MB): xem log `clickhouse`; giảm tải đọc (truy vấn tay nặng) hoặc tăng `max_server_memory_usage` trong `infra/clickhouse/config.xml` cùng `mem_limit`.
 - Đầy đĩa: giảm thời hạn giữ (`EVENTLOG_TTL_LONG_DAYS`, khởi động lại eventlog để nó `MODIFY TTL`), hoặc xoá partition cũ: `ch "ALTER TABLE eventlog.events DROP PARTITION 202611"` (theo tháng `YYYYMM` của `ts`).
 
@@ -53,7 +55,20 @@ kg() { docker compose -p dticket-full exec -T kafka /opt/kafka/bin/kafka-consume
 ch "SELECT ts, topic, \`partition\`, \`offset\`, type, reason, substring(payload, 1, 200) FROM eventlog.rejected FINAL ORDER BY ts DESC LIMIT 20"
 ```
 
-Bản ghi vẫn nằm trên Kafka; consumer đã đi tiếp. `payload is not JSON` / `not one JSON object`: bên ghi sai định dạng. `payload is not a dticket.events.v1.X`: payload không khớp proto mà header `dt-schema` nêu (thường là binary cũ / mới lệch nhau). `event time outside 1900..2299`: header `dt-occurred-at` ngoài khoảng ClickHouse lưu được. `store refused the row: …`: ClickHouse từ chối đúng dòng đó trong khi vẫn khoẻ (eventlog đã chia batch để tìm ra nó, log ERROR `row refused by the store, moved to rejected`); đọc lỗi kèm theo, đây là bug cần sửa ở `decode.go` / schema. Sửa bên ghi; muốn nạp lại sau khi sửa eventlog thì đọc lại từ đầu (mục dưới). Kiểu sự kiện **chưa biết** không bị từ chối: nó vào `events` với khoá rỗng; thêm khoá cho nó ở `backend/internal/eventlog/decode.go` (`keys`).
+Bản ghi vẫn nằm trên Kafka; consumer đã đi tiếp. `payload is not JSON` / `not one JSON object`: bên ghi sai định dạng. `payload is not a dticket.events.v1.X`: payload không khớp proto mà header `dt-schema` nêu (thường là binary cũ / mới lệch nhau). `event time outside 1900..2299`: header `dt-occurred-at` ngoài khoảng ClickHouse lưu được. `store refused the row (<mã>): …`: ClickHouse từ chối đúng dòng đó (mục dưới).
+
+### Dòng bị kho từ chối (`reason` bắt đầu bằng `store refused the row`)
+
+eventlog chỉ chuyển một dòng sang `rejected` khi lỗi thuộc lớp "nội dung dòng" (client không encode được, hoặc mã ClickHouse trong danh sách cho phép ở `backend/internal/eventlog/rowerr.go`: parse / kiểu / giá trị ngoài miền / vi phạm constraint) **và** đã kiểm chứng: dòng đó đứng một mình lỗi hai lần cùng mã, giữa hai lần có một insert khác thành công. Mọi lỗi khác (`TOO_MANY_PARTS`, hết bộ nhớ, hết đĩa, quá tải, mất bảng, readonly, mạng, quá hạn, mã lạ) là sự cố kho: eventlog chỉ thử lại, không loại dòng nào, không commit. Log ERROR `row refused by the store, moved to rejected` và `dticket_eventlog_rejected_total{reason="store_refused"}` báo mỗi lần.
+
+Dòng `rejected` loại này giữ **nguyên payload đã che**, key Kafka, `topic` / `partition` / `offset`, và mã + nội dung lỗi của kho. Nạp lại tay:
+
+1. Đọc lỗi: `ch "SELECT topic, \`partition\`, \`offset\`, key, type, reason FROM eventlog.rejected FINAL WHERE reason LIKE 'store refused%' ORDER BY ts DESC LIMIT 20"`. Đây là bug của `decode.go` hoặc schema (một giá trị cột không ghi được): sửa và deploy eventlog.
+2. Trong 7 ngày (Kafka còn giữ bản ghi): **đọc lại từ đầu** (mục dưới; an toàn, bản trùng được gộp). Bản ghi gốc sẽ vào `events` với bản sửa.
+3. Quá 7 ngày: bản ghi gốc không còn trên Kafka; phần còn lại là dòng `rejected` (payload đã che đủ để tra cứu, không đủ để dựng lại nguyên bản). Cần sự kiện đó trong `events` thì chèn tay từ dòng `rejected` (cùng `topic` / `partition` / `offset` / `ts`, `source = 'domain'`, `type`, `payload`, và các cột id lấy từ payload): `ch "INSERT INTO eventlog.events (ts, source, service, type, topic, \`partition\`, \`offset\`, order_id, payload) SELECT ts, 'domain', splitByChar('.', topic)[2], type, topic, \`partition\`, \`offset\`, JSONExtractString(payload, 'orderId'), payload FROM eventlog.rejected FINAL WHERE topic = '…' AND \`partition\` = … AND \`offset\` = …"` (thêm cột id khác nếu sự kiện có).
+4. Dọn dòng `rejected` đã xử lý (tuỳ chọn): `ch "ALTER TABLE eventlog.rejected DELETE WHERE topic = '…' AND \`partition\` = … AND \`offset\` = …"`.
+
+`… [key, type and payload omitted: the store refused the full rejected row, <mã>]`: chính dòng `rejected` bị kho từ chối nên được ghi tối giản; bản ghi gốc vẫn ở Kafka theo `topic` / `partition` / `offset`. Sửa bên ghi; muốn nạp lại sau khi sửa eventlog thì đọc lại từ đầu (mục dưới). Kiểu sự kiện **chưa biết** không bị từ chối: nó vào `events` với khoá rỗng; thêm khoá cho nó ở `backend/internal/eventlog/decode.go` (`keys`).
 
 ## Kiểm không mất dữ liệu
 
@@ -95,6 +110,18 @@ docker compose -p dticket-full start eventlog    # tự tạo lại database, b�
 ```
 
 **Tuyệt đối không** `docker compose down -v` để reset kho log: lệnh đó xoá cả Postgres, Kafka và khoá.
+
+## Index của schema v2 trên kho không reset
+
+Schema v2 thêm bloom filter cho `ticket_id` và `attempt_id` (tra cứu `id=<uuid>`). Index chỉ có ở part ghi sau khi v2 được áp; part cũ vẫn đọc được nhưng không có index (quét cả part trong cửa sổ thời gian). eventlog **không** tự materialize lúc khởi động (viết lại mọi part). Trên một kho đã có dữ liệu từ trước v2 và không reset, chạy tay một lần lúc vắng:
+
+```sh
+ch "ALTER TABLE eventlog.events MATERIALIZE INDEX ix_ticket_id"
+ch "ALTER TABLE eventlog.events MATERIALIZE INDEX ix_attempt_id"
+ch "SELECT command, is_done, parts_to_do FROM system.mutations WHERE database = 'eventlog' AND NOT is_done"   # theo dõi
+```
+
+(Kho dev đã được làm rỗng và đọc lại sau v2 nên không cần.)
 
 ## Đổi thời hạn giữ
 
