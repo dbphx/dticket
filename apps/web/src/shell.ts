@@ -1,7 +1,8 @@
 // What every page shares: strings, the api client on this tab's storage, the top bar.
 import { clearBuyerState } from './admission.js';
 import { Api } from './api.js';
-import { pickStrings, type Strings } from './i18n.js';
+import { catchUnexpected, watchErrors } from './error-visible.js';
+import { errorMessage, pickStrings, type Strings } from './i18n.js';
 import { chosenLang, langSwitch } from './lang.js';
 import { loginUrl, signupUrl, TICKETS_URL } from './nav.js';
 import { forgetMine } from './my-tickets-store.js';
@@ -38,6 +39,10 @@ export function shell(page: Page, title: string): Shell {
   const api = new Api({ storage });
   document.documentElement.lang = t.lang;
   document.title = `${title} — DTicket`;
+  // every page: an error is seen also when its place is scrolled away or covered, and a failure nobody caught
+  // still tells the buyer (error-visible.ts)
+  const errors = watchErrors(document, { closeLabel: t.closeError });
+  if (errors) catchUnexpected(window, errors, (e) => errorMessage(t, e));
 
   const nav = $('nav');
   // who is signed in (GET /v1/me), read once for the page's life

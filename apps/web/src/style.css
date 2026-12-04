@@ -525,3 +525,19 @@ body.qr-open { overflow: hidden; }
 .mini .badge.soon { background: #e2e8f0; color: #1e293b; }
 .mini .badge.out { background: #b3261e; color: #ffffff; }
 .all-h { font-size: 1.25rem; margin: 32px 0 0; letter-spacing: -0.01em; }
+
+/* ---------- errors always in view (GO-API-130, error-visible.ts) ---------- */
+/* the one fixed bar that repeats an error the page cannot show where it is written (scrolled away, under a bar
+   or an overlay); above everything the site stacks (the QR full screen is 100). Its left / right / bottom come
+   from the visual viewport (above the soft keyboard and a bar pinned to the bottom); these are the fallback. */
+.error-bar { position: fixed; left: 12px; right: 12px; bottom: 12px; z-index: 1000; box-sizing: border-box; max-width: 36rem; max-height: 40vh; overflow: auto;
+  margin: 0 auto; padding: 12px 6px 12px 14px; display: flex; align-items: flex-start; gap: 10px; border-radius: 12px;
+  background: var(--danger); color: var(--danger-ink); font-weight: 600; line-height: 1.4; text-align: left;
+  box-shadow: 0 14px 34px -14px rgba(10, 30, 22, .65); animation: error-bar-in .18s ease-out; }
+.error-bar-icon { flex: none; width: 22px; height: 22px; margin-top: 1px; }
+.error-bar-text { flex: 1 1 auto; min-width: 0; margin: 0; color: inherit; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+button.error-bar-close { flex: none; min-width: 44px; min-height: 44px; margin: -10px 0; padding: 0; border: 0; border-radius: 10px; background: transparent;
+  color: inherit; font-size: 1.5rem; line-height: 1; cursor: pointer; }
+button.error-bar-close:hover { background: color-mix(in srgb, var(--danger-ink) 18%, transparent); }
+button.error-bar-close:focus-visible { outline: 3px solid var(--danger-ink); outline-offset: -3px; }
+@keyframes error-bar-in { from { transform: translateY(8px); opacity: 0; } }

@@ -210,6 +210,8 @@ export interface Strings {
   network: string;
   /** A wait shown in an error ran out (the live countdown's last text). */
   canRetry: string;
+  /** The close button of the error bar (error-visible.ts): its accessible name. */
+  closeError: string;
   generic: (ref: string) => string;
   /** A 5xx without a known code: a temporary fault, with the reference for support. */
   serverError: (ref: string) => string;
@@ -576,6 +578,7 @@ export const VI: Strings = {
   },
   network: 'Mất kết nối. Kiểm tra mạng rồi thử lại.',
   canRetry: 'Bạn có thể thử lại.',
+  closeError: 'Đóng thông báo lỗi',
   generic: (ref) => `Đã có lỗi xảy ra. Vui lòng thử lại; nếu vẫn lỗi, hãy liên hệ hỗ trợ kèm mã tham chiếu ${ref}.`,
   serverError: (ref) => `Hệ thống đang gặp sự cố tạm thời. Vui lòng thử lại sau ít phút (mã tham chiếu ${ref}).`,
 };
@@ -865,6 +868,7 @@ export const EN: Strings = {
   },
   network: 'Connection lost. Check your network and try again.',
   canRetry: 'You can try again now.',
+  closeError: 'Dismiss error message',
   generic: (ref) => `Something went wrong. Please try again; if it keeps failing, contact support with reference ${ref}.`,
   serverError: (ref) => `We are having a temporary problem. Please try again in a few minutes (reference ${ref}).`,
 };

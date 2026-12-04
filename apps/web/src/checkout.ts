@@ -10,6 +10,7 @@
 import { admissionForEvent, clearAdmissionForEvent, clearOrder, readOrder, releasePath, saveOrder } from './admission.js';
 import { ADMISSION_WARN_MS, admissionDeadline, lapsedUrl, soldOut } from './admission-timer.js';
 import { showWithCountdown, stopCountdown as stopRetryCountdown } from './retry-countdown.js';
+import { revealError } from './error-visible.js';
 import { ZoneMap, zoneOpen, zoneTypes, type MapData, type Zone } from './zonemap.js';
 import { ApiError } from './api.js';
 import { checkoutMessage, holdRetryMs, queueNotOpen, spendsAdmission, unavailableSeatIds } from './checkout-codes.js';
@@ -442,7 +443,8 @@ async function loadSeats(fresh = false): Promise<void> {
       // GA tickets of the same order count against the same limit
       max: () => MAX_PER_ORDER - gaTotal(),
       onChange: () => { clearError(); updateSum(); renderGa(); },
-      onLimit: () => { say(gaTotal() > 0 ? tc.orderLimit(MAX_PER_ORDER) : tc.seatLimit(MAX_PER_ORDER)); },
+      // the refusal is written at the top of the page, the seat pressed is far below: shown in view, no scrolling away
+      onLimit: () => { say(gaTotal() > 0 ? tc.orderLimit(MAX_PER_ORDER) : tc.seatLimit(MAX_PER_ORDER)); revealError(result, { scroll: false }); },
       selectable: (seat) => !!seat.ticketTypeId && onSale.has(seat.ticketTypeId),
       label: (seat) => tc.seatLabel(seat.row, seat.number),
     });
@@ -482,6 +484,7 @@ async function refreshSeats(): Promise<void> {
       errorBox.textContent = msg;
       errorBox.hidden = false;
       say(msg);
+      revealError(errorBox, { scroll: false }); // it came by itself: the buyer stays on the seat map
     }
   } catch {
     // offline or busy: the next round tries again
@@ -531,6 +534,7 @@ async function admissionLapsed(): Promise<void> {
     errorBox.textContent = tc.admissionSoldOut;
     errorBox.hidden = false;
     say(tc.admissionSoldOut);
+    revealError(errorBox, { scroll: false }); // the timer ran out by itself: shown in view, the page is not moved
     return;
   }
   body.dataset.result = 'ADMISSION_LAPSED';
@@ -761,6 +765,7 @@ function holdExpired(): void {
   say(tc.holdExpired);
   detail.textContent = tc.holdExpired;
   detail.hidden = false;
+  revealError(detail, { scroll: false }); // the buttons just went off by themselves: say why where the buyer is looking
   pickAgainBtn.hidden = false;
 }
 
