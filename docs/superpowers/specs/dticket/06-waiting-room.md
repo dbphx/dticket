@@ -468,7 +468,7 @@ Response `200`:
 
 ### 7.3 `POST /wr/v1/redeem`
 
-Request `{ ticket, turnstileToken? }`. Turnstile bắt buộc khi `turnstileMode = strict`.
+Request `{ ticket, turnstileToken? }`. Turnstile bắt buộc khi `turnstileMode = strict`, và với khách bị gắn cờ tới ngưỡng thách thức hoặc có join `TURNSTILE_UNVERIFIED` (§8.1, §8.2).
 
 Kiểm chữ ký ticket, `cid == sub` của phiên đăng nhập, `ep == epoch`. Rồi Lua `redeem(cid, ticketSeq, now)`, **theo đúng thứ tự**:
 
@@ -591,6 +591,15 @@ Câu "fail closed" (D5) nghĩa là: khi có sự cố, **không ai mới vào đ
 | Ràng buộc | Ticket, admission và bản ghi khách đều gắn `cid`. Mỗi tài khoản một bản ghi mỗi session |
 | Giới hạn mua | `holdBudget`, `customer_show_quota`, "1 hold đang hiệu lực cho mỗi suất" (`01`) |
 | Phát hiện | §8.2 → `waiting_room_flag` → người thu hồi |
+
+**Turnstile trên trang chờ (GO-API-132).** Trước "Vào hàng chờ" trang chờ chạy widget Turnstile **managed** (`appearance: interaction-only`: đa số khách không thấy gì, chỉ hiện ô kiểm khi Cloudflare chưa chắc; `theme: auto`, ngôn ngữ vi/en, cỡ `compact` khi màn hình hẹp), action `wr-join`, lấy **token mới cho mỗi lần join** (token dùng một lần, sống ~300 s); `BOT_CHECK_FAILED` → reset widget, báo lỗi. Redeem gửi token action `wr-redeem` khi server đòi (phiên `strict`, hoặc `403 BOT_CHECK_FAILED {reason: FLAGGED}`); trang không biết `turnstileMode` (status không có trường này) nên lần redeem đầu không mang token, bị từ chối thì giải widget rồi thử lại một lần, các lần sau của trang luôn mang token. Script Turnstile không tải được (mạng, trình chặn quảng cáo) → `BOT_CHECK_UNAVAILABLE`, nút vẫn bấm được để thử lại. Site key lúc build `VITE_TURNSTILE_SITE_KEY` (cùng biến với web); không có site key thì trang gửi token dev `pass` (chỉ verifier mock nhận). Mock nhận `pass` và token giả `XXXX.DUMMY.TOKEN.XXXX` của site key thử nghiệm Cloudflare.
+
+Kiểm phía server (`TURNSTILE_MODE=real`): siteverify với `secret`, `response`, `remoteip`, `idempotency_key`; qua khi `success`, `action` đúng, `hostname` thuộc `TURNSTILE_HOSTNAMES` (mặc định dev: `localhost,127.0.0.1,dticket-dev.dcompa.online`; production: `dticket.vn,www.dticket.vn` là **placeholder**, phải đặt `TURNSTILE_HOSTNAMES` khi lên thật) và `challenge_ts` không cũ quá 300 s (+30 s lệch giờ). Chờ siteverify tối đa 2 s. Secret thử nghiệm của Cloudflare (trả `hostname: example.com`, không có `action`) chỉ được nhận ngoài production, khi đó bỏ qua kiểm action/hostname/thời gian.
+
+**Chính sách lỗi Turnstile** (bảng trên không nói tới sự cố Cloudflare; quyết định GO-API-132):
+- Token rỗng, sai, hết hạn, đã dùng (`timeout-or-duplicate`), sai action/hostname, `challenge_ts` cũ → `403 BOT_CHECK_FAILED` (**fail closed**). Bot gọi thẳng `/wr/v1/join` không có token hợp lệ luôn bị từ chối.
+- siteverify không trả lời được (lỗi mạng, quá 2 s, 5xx, body hỏng, `internal-error`) → **fail open**: sự cố Cloudflare không được làm dừng đợt bán. Mỗi lần ghi bản ghi `limit` của audit log (`rule=turnstile`, `status=FAIL_OPEN`, `code=BOT_CHECK_UNAVAILABLE`), đếm `dticket_wr_turnstile_total{outcome="<action>.fail_open"}`. Join được cho qua kiểu này bị gắn cờ `TURNSTILE_UNVERIFIED` (điểm 0, `waiting_room_flag`) và đánh dấu `u:{cid}` trong `wr:{qid}:fl:{sessionId}:score`: tới redeem khách phải qua Turnstile như thách thức F7 (`403 BOT_CHECK_FAILED {reason: FLAGGED}` khi chưa qua). Thách thức ở redeem gặp siteverify vẫn sập cũng fail open (khách đã được gọi số không bị kẹt), có ghi nhận như trên.
+- Đòn bẩy vận hành khi nghi bot lúc Cloudflare sập: `turnstileMode = strict` không giúp (cũng fail open); dùng `/flags` (lọc `TURNSTILE_UNVERIFIED`) và thu hồi theo lô.
 
 ### 8.2 Luật phát hiện (chỉ gắn cờ, không tự thu hồi)
 
