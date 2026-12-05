@@ -691,13 +691,50 @@ func TestTurnstile_Probe(t *testing.T) {
 	form, _ := url.ParseQuery(f.bodies[0])
 	require.Equal(t, "sec", form.Get("secret"))
 	require.Equal(t, TurnstileProbeToken, form.Get("response"))
-	ok, _ = probe(resp(400, `{"success":false,"error-codes":["bad-request"]}`))
-	require.True(t, ok)
-	for _, fn := range []func() (*http.Response, error){resp(502, ""), resp(429, ""), resp(200, "junk"),
+	// review N1: any answer below 500 with a body is healthy (4xx and 429 included: Cloudflare is up)
+	for _, fn := range []func() (*http.Response, error){resp(400, `{"success":false,"error-codes":["bad-request"]}`),
+		resp(429, "slow down"), resp(200, "junk")} {
+		ok, _ = probe(fn)
+		require.True(t, ok)
+	}
+	for _, fn := range []func() (*http.Response, error){resp(502, "bad gateway"), resp(503, ""), resp(200, ""),
 		func() (*http.Response, error) { return nil, errors.New("net") }} {
 		ok, _ = probe(fn)
 		require.False(t, ok)
 	}
+}
+
+// Review N1: for the breaker, 429 and internal-error are answers (a client can drive them); only no answer
+// (network, deadline, 5xx) is "not answered". The verdict of the call itself stays Unavailable (503).
+func TestTurnstile_SiteverifyAnswered(t *testing.T) {
+	sv := func(fn func() (*http.Response, error)) (TurnstileVerdict, bool) {
+		return NewRealTurnstileVerifierWith("s", &fakeDoer{fn: fn}, TurnstileOptions{}).SiteverifyAnswered(ctx, "t", TurnstileJoin, "i")
+	}
+	v, ans := sv(resp(429, ""))
+	require.Equal(t, TurnstileUnavailable, v)
+	require.True(t, ans)
+	v, ans = sv(resp(200, `{"success":false,"error-codes":["internal-error"]}`))
+	require.Equal(t, TurnstileUnavailable, v)
+	require.True(t, ans)
+	v, ans = sv(resp(503, ""))
+	require.Equal(t, TurnstileUnavailable, v)
+	require.False(t, ans)
+	v, ans = sv(func() (*http.Response, error) { return nil, context.DeadlineExceeded })
+	require.Equal(t, TurnstileUnavailable, v)
+	require.False(t, ans)
+	v, ans = sv(resp(200, `{"success":false,"error-codes":["invalid-input-response"]}`))
+	require.Equal(t, TurnstileFail, v)
+	require.True(t, ans)
+}
+
+// Review N1: the probe has its own small pool, apart from the request pool.
+func TestTurnstile_ProbeOwnPool(t *testing.T) {
+	v := NewRealTurnstileVerifierWith("s", nil, TurnstileOptions{})
+	req := v.client.(*http.Client).Transport.(*http.Transport)
+	probe := v.probe.(*http.Client).Transport.(*http.Transport)
+	require.NotSame(t, req, probe)
+	require.Equal(t, 256, req.MaxIdleConnsPerHost)
+	require.Equal(t, 2, probe.MaxIdleConnsPerHost)
 }
 
 // Review I1: the verifier's own pool keeps connections alive (one TLS handshake for many checks).

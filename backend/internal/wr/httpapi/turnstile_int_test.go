@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,9 +29,12 @@ type fakeSiteverify struct {
 	down atomic.Bool
 	// status4xx: answer 400 bad-request (Cloudflare refusing the request: a Fail, never a fail-open)
 	status4xx atomic.Bool
-	mu        sync.Mutex
-	used      map[string]bool
-	reqs      []url.Values
+	// rate429 / internalErr / hangTokens: client-drivable failures of real calls (review N1); probes still answered
+	rate429, internalErr, hangTokens atomic.Bool
+	probes                           atomic.Int64
+	mu                               sync.Mutex
+	used                             map[string]bool
+	reqs                             []url.Values
 }
 
 func startFakeSiteverify(t *testing.T) *fakeSiteverify {
@@ -42,6 +46,25 @@ func startFakeSiteverify(t *testing.T) *fakeSiteverify {
 		f.mu.Unlock()
 		if f.down.Load() {
 			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if r.PostForm.Get("response") == adapters.TurnstileProbeToken {
+			f.probes.Add(1)
+		}
+		if f.rate429.Load() {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte("rate limited"))
+			return
+		}
+		if f.internalErr.Load() {
+			_, _ = w.Write([]byte(`{"success":false,"error-codes":["internal-error"]}`))
+			return
+		}
+		if f.hangTokens.Load() && r.PostForm.Get("response") != adapters.TurnstileProbeToken {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(TurnstileTimeout + time.Second):
+			}
 			return
 		}
 		if f.status4xx.Load() {
@@ -83,6 +106,10 @@ func (f *fakeSiteverify) requests() []url.Values {
 	defer f.mu.Unlock()
 	return append([]url.Values(nil), f.reqs...)
 }
+
+// The tests drive the probes themselves (ProbeOnce); the background period is out of their way. Triggered probes
+// (an unanswered call) still run, as in production.
+func init() { TurnstileProbeEvery = time.Hour }
 
 // realTurnstile is the verifier TURNSTILE_MODE=real builds (adapters.New options), pointed at the fake.
 func realTurnstile(f *fakeSiteverify) func(*Deps) {
@@ -287,28 +314,184 @@ func TestTurnstileOpenBreakerFailsOpen(t *testing.T) {
 	require.Equal(t, 403, a.join(auth3, map[string]any{"turnstileToken": "ok-wr-join-4xx-open"}).code)
 }
 
-// C1: the breaker state is shared through Redis: replica B follows what replica A observed (within the 2 s cache).
-func TestTurnstileBreakerSharedAcrossReplicas(t *testing.T) {
+// Review N2: replicas vote; the global state needs ≥ 2 unhealthy voters and a strict majority (1 of 1 alone).
+// Replica B follows the votes within the 2 s cache; nobody deletes another's vote.
+func TestTurnstileBreakerVotesAcrossReplicas(t *testing.T) {
 	e := startEnv(t)
 	e.seed(t, "")
 	f := startFakeSiteverify(t)
 	a := e.makeApp(t, realTurnstile(f))
 	b := e.makeApp(t, realTurnstile(f))
 	require.False(t, b.srv.Flags().Breaker().Open(bg))
-	openBreaker(t, a, f)
-	require.EqualValues(t, 1, e.rdb.Exists(bg, BreakerKey).Val())
-	ttl := e.rdb.TTL(bg, BreakerKey).Val()
-	require.Greater(t, ttl, time.Duration(0))
-	require.LessOrEqual(t, ttl, BreakerTTL)
+	f.down.Store(true)
+	for range BreakerOpenProbes {
+		a.srv.Flags().Breaker().ProbeOnce(bg)
+		b.srv.Flags().Breaker().ProbeOnce(bg)
+	}
+	votes := e.rdb.HGetAll(bg, BreakerVotesKey).Val()
+	require.Len(t, votes, 2, "one field per replica")
+	for _, v := range votes {
+		require.True(t, strings.HasPrefix(v, "u:"), v)
+	}
+	ttl := e.rdb.PTTL(bg, BreakerVotesKey).Val()
+	require.Greater(t, ttl, BreakerVoteTTL)
+	a.srv.Flags().Breaker().forgetCache() // a's view is up to 2 s old (it read before b's third vote)
+	require.True(t, a.srv.Flags().Breaker().Open(bg))
+	require.Equal(t, "open", e.rdb.Get(bg, BreakerStateKey).Val(), "the transition is recorded once")
 	time.Sleep(BreakerCacheFor + 100*time.Millisecond)
 	_, auth := e.token(t)
 	r := b.join(auth, map[string]any{"turnstileToken": TurnstileUnavailableToken})
 	require.Equal(t, 200, r.code, "replica B fails open too: %s", r.body)
-	closeBreaker(t, a, f)
-	require.EqualValues(t, 0, e.rdb.Exists(bg, BreakerKey).Val())
+	f.down.Store(false)
+	for range BreakerCloseProbes {
+		a.srv.Flags().Breaker().ProbeOnce(bg)
+		b.srv.Flags().Breaker().ProbeOnce(bg)
+	}
+	require.Len(t, e.rdb.HGetAll(bg, BreakerVotesKey).Val(), 2, "votes are overwritten, never deleted")
 	time.Sleep(BreakerCacheFor + 100*time.Millisecond)
+	require.False(t, b.srv.Flags().Breaker().Open(bg))
+	require.Equal(t, "closed", e.rdb.Get(bg, BreakerStateKey).Val())
 	_, auth = e.token(t)
 	require.Equal(t, 403, b.join(auth, map[string]any{"turnstileToken": TurnstileUnavailableToken}).code)
+}
+
+// Review N2: one replica with broken egress (its own siteverify down) does not open the breaker for anyone, never
+// accepts the sentinel itself (503 at once for real tokens: localOpen), and the state does not flap over cycles;
+// a second sick replica out of three opens it.
+func TestTurnstileOneSickReplicaDoesNotOpen(t *testing.T) {
+	e := startEnv(t)
+	e.seed(t, "")
+	sick, ok1, ok2 := startFakeSiteverify(t), startFakeSiteverify(t), startFakeSiteverify(t)
+	a := e.makeApp(t, realTurnstile(sick))
+	b := e.makeApp(t, realTurnstile(ok1))
+	c := e.makeApp(t, realTurnstile(ok2))
+	sick.down.Store(true)
+	for cycle := range 10 { // ten probe periods of every replica
+		a.srv.Flags().Breaker().ProbeOnce(bg)
+		b.srv.Flags().Breaker().ProbeOnce(bg)
+		c.srv.Flags().Breaker().ProbeOnce(bg)
+		for _, x := range []*app{a, b, c} {
+			x.srv.Flags().Breaker().forgetCache()
+			require.False(t, x.srv.Flags().Breaker().Open(bg), "cycle %d: never open", cycle)
+		}
+		st, _ := e.rdb.Get(bg, BreakerStateKey).Result()
+		require.NotEqual(t, "open", st, "cycle %d: no flapping", cycle)
+	}
+	require.True(t, a.srv.Flags().Breaker().LocalUnhealthy())
+	_, auth := e.token(t)
+	r := a.join(auth, map[string]any{"turnstileToken": TurnstileUnavailableToken})
+	require.Equal(t, 403, r.code, "localOpen never accepts the sentinel: %s", r.body)
+	before := TurnstileCount("wr-join", "local_unhealthy")
+	_, auth = e.token(t)
+	r = a.join(auth, map[string]any{"turnstileToken": "ok-wr-join-sick"})
+	require.Equal(t, 503, r.code, string(r.body))
+	require.Equal(t, before+1, TurnstileCount("wr-join", "local_unhealthy"), "answered at once, siteverify not called")
+
+	// stale votes are absent: two old unhealthy fields change nothing
+	now := time.Now()
+	old := strconv.FormatInt(now.Add(-BreakerVoteTTL-time.Second).UnixMilli(), 10)
+	require.NoError(t, e.rdb.HSet(bg, BreakerVotesKey, "ghost-1", "u:"+old, "ghost-2", "u:"+old).Err())
+	b.srv.Flags().Breaker().forgetCache()
+	require.False(t, b.srv.Flags().Breaker().Open(bg))
+
+	// a second replica sick: 2 of 3 → open everywhere
+	ok2.down.Store(true)
+	for range BreakerOpenProbes {
+		c.srv.Flags().Breaker().ProbeOnce(bg)
+	}
+	b.srv.Flags().Breaker().forgetCache()
+	require.True(t, b.srv.Flags().Breaker().Open(bg))
+}
+
+// Review N1: client-drivable failures of real calls never open the breaker: a 429 flood, an internal-error flood
+// and a flood past our own 2 s deadline each answer 503 to the calls and only trigger probes, which Cloudflare
+// answers. The probes triggered are rate-limited (≤ 1 per 2 s per process).
+func TestTurnstilePassiveFloodsNeverOpen(t *testing.T) {
+	e := startEnv(t)
+	e.seed(t, "")
+	f := startFakeSiteverify(t)
+	a := e.makeApp(t, realTurnstile(f))
+	br := a.srv.Flags().Breaker()
+	flood := func(name string, n int) {
+		t.Helper()
+		var wg sync.WaitGroup
+		codes := make([]int, n)
+		for i := range n {
+			_, auth := e.token(t)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				codes[i] = a.join(auth, map[string]any{"turnstileToken": "ok-wr-join-" + name + strconv.Itoa(i)}).code
+			}()
+		}
+		wg.Wait()
+		for i, c := range codes {
+			require.Equal(t, 503, c, "%s %d", name, i)
+		}
+		time.Sleep(300 * time.Millisecond) // a triggered probe runs
+		br.forgetCache()
+		require.False(t, br.LocalUnhealthy(), name)
+		require.False(t, br.Open(bg), name)
+	}
+	f.rate429.Store(true)
+	before := f.probes.Load()
+	flood("429-", 40) // 429 is an answer (Cloudflare is up): 503 to the calls, no probe, nothing opens
+	require.Equal(t, before, f.probes.Load())
+	f.rate429.Store(false)
+	f.internalErr.Store(true)
+	flood("ie-", 40) // internal-error too
+	require.Equal(t, before, f.probes.Load())
+	f.internalErr.Store(false)
+	f.hangTokens.Store(true)
+	flood("slow-", 20) // every call hits our 2 s deadline: unanswered → a probe, which Cloudflare answers
+	triggered := f.probes.Load() - before
+	require.GreaterOrEqual(t, triggered, int64(1), "an unanswered call triggers a probe")
+	require.LessOrEqual(t, triggered, int64(2), "≤ 1 triggered probe per 2 s")
+	f.hangTokens.Store(false)
+	require.Empty(t, e.rdb.Get(bg, BreakerStateKey).Val())
+}
+
+// Review N1: over TurnstileMaxInFlight a call is shed: 503, siteverify not called, nothing observed.
+func TestTurnstileShedOverCap(t *testing.T) {
+	e := startEnv(t)
+	e.seed(t, "")
+	f := startFakeSiteverify(t)
+	a := e.makeApp(t, realTurnstile(f))
+	br := a.srv.Flags().Breaker()
+	for range TurnstileMaxInFlight {
+		require.True(t, br.tryAcquire())
+	}
+	calls := len(f.requests())
+	before := TurnstileCount("wr-join", "shed")
+	_, auth := e.token(t)
+	r := a.join(auth, map[string]any{"turnstileToken": "ok-wr-join-shed"})
+	require.Equal(t, 503, r.code, string(r.body))
+	require.Equal(t, "2", r.header.Get("Retry-After"))
+	require.Equal(t, before+1, TurnstileCount("wr-join", "shed"))
+	require.Equal(t, calls, len(f.requests()), "siteverify not called")
+	require.Empty(t, br.trigger, "not observed: no probe triggered")
+	for range TurnstileMaxInFlight {
+		br.release()
+	}
+	_, auth = e.token(t)
+	require.Equal(t, 200, a.join(auth, map[string]any{"turnstileToken": "ok-wr-join-after-shed"}).code)
+}
+
+// Review minor: a challenge read that fails (HMGET error) challenges the customer instead of skipping it.
+func TestTurnstileChallengeReadErrorChallenges(t *testing.T) {
+	e := startEnv(t)
+	sid := e.seed(t, "")
+	f := startFakeSiteverify(t)
+	a := e.makeApp(t, realTurnstile(f))
+	_, auth := e.token(t)
+	j := a.join(auth, map[string]any{"turnstileToken": "ok-wr-join-hmget"}).json(t)
+	e.calledAt(t, j)
+	require.NoError(t, e.rdb.Set(bg, scoreKey(e.k, sid), "not-a-hash", 0).Err()) // HMGET → WRONGTYPE
+	r := a.do("POST", "/wr/v1/redeem", map[string]any{"ticket": j["ticket"]}, authH(auth))
+	require.Equal(t, 403, r.code, string(r.body))
+	require.Equal(t, "FLAGGED", r.errDetails(t)["reason"])
+	r = a.do("POST", "/wr/v1/redeem", map[string]any{"ticket": j["ticket"], "turnstileToken": "ok-wr-redeem-hmget"}, authH(auth))
+	require.Equal(t, 200, r.code, string(r.body))
 }
 
 // I2: the marker write fails → 503, and the customer is not in the queue.

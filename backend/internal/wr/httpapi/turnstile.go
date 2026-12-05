@@ -10,7 +10,7 @@ package httpapi
 //   - siteverify cannot answer (network error, TurnstileTimeout, 5xx, 429, internal-error), or the page could
 //     not run the widget and sent TurnstileUnavailableToken: a check that may fail open (a join, or the redeem
 //     challenge of a customer whose only reason is TURNSTILE_UNVERIFIED) fails open ONLY while the Cloudflare
-//     breaker is open (turnstile_breaker.go); otherwise 503 BOT_CHECK_UNAVAILABLE + Retry-After (siteverify
+//     breaker is open globally (turnstile_breaker.go: probe votes of the replicas); otherwise 503 BOT_CHECK_UNAVAILABLE + Retry-After (siteverify
 //     down) or 403 BOT_CHECK_UNAVAILABLE (the sentinel while Cloudflare answers: the buyer's browser blocks it).
 //     Strict sessions and score-flagged customers (GO-API-124 F7) never fail open: 503, they retry.
 //   - a join let in by a fail-open writes the TURNSTILE_UNVERIFIED marker synchronously before it is answered
@@ -56,7 +56,8 @@ const (
 	turnstileBlocked
 )
 
-// turnstileCounts is dticket_wr_turnstile_total{outcome}: "<action>.<pass|fail|fail_open|unavailable|blocked|misconfigured>".
+// turnstileCounts is dticket_wr_turnstile_total{outcome}:
+// "<action>.<pass|fail|fail_open|unavailable|blocked|misconfigured|shed|local_unhealthy>".
 var turnstileCounts sync.Map // string → *atomic.Int64
 
 func countTurnstile(action, outcome string) {
@@ -113,11 +114,18 @@ func (s *QueueService) turnstile(ctx context.Context, token, action, ip string, 
 		}
 	case token == "":
 		out, status, metric = turnstileRefused, "FAIL", "fail" // nothing to ask Cloudflare
+	case br.LocalUnhealthy() && !br.Open(ctx):
+		// this replica's probes see siteverify down, the others do not: answer 503 now, never fail open (review N2)
+		out, status, metric = turnstileUnavailable, "UNAVAILABLE", "local_unhealthy"
+	case !br.tryAcquire():
+		// over TurnstileMaxInFlight: shed, not observed (a flood must not look like an outage)
+		out, status, metric = turnstileUnavailable, "UNAVAILABLE", "shed"
 	default:
 		c, cancel := context.WithTimeout(ctx, TurnstileTimeout)
-		verdict := siteverify(c, s.d.Adapters.Turnstile, token, verifyAction, ip)
+		verdict, answered := siteverify(c, s.d.Adapters.Turnstile, token, verifyAction, ip)
 		cancel()
-		br.Observe(ctx, verdict != adapters.TurnstileUnavailable)
+		br.release()
+		br.Observe(ctx, answered)
 		switch verdict {
 		case adapters.TurnstilePass:
 			out, status, metric = turnstilePassed, "PASS", "pass"
@@ -167,16 +175,18 @@ func botCheckError(out turnstileOutcome, details map[string]any) error {
 	return nil
 }
 
-// siteverify asks for the four-way verdict; a verifier without it is read through Check / Verify.
-func siteverify(ctx context.Context, v adapters.TurnstileVerifier, token string, action adapters.TurnstileAction, ip string) adapters.TurnstileVerdict {
+// siteverify asks for the four-way verdict and whether Cloudflare answered; a verifier without it is read through
+// Check / Verify (Unavailable = not answered).
+func siteverify(ctx context.Context, v adapters.TurnstileVerifier, token string, action adapters.TurnstileAction, ip string) (adapters.TurnstileVerdict, bool) {
 	if c, ok := v.(adapters.TurnstileSiteverifier); ok {
-		return c.Siteverify(ctx, token, action, ip)
+		return c.SiteverifyAnswered(ctx, token, action, ip)
 	}
 	if c, ok := v.(adapters.TurnstileChecker); ok {
-		return c.Check(ctx, token, action, ip)
+		verdict := c.Check(ctx, token, action, ip)
+		return verdict, verdict != adapters.TurnstileUnavailable
 	}
 	if v.Verify(ctx, token, action, ip) {
-		return adapters.TurnstilePass
+		return adapters.TurnstilePass, true
 	}
-	return adapters.TurnstileFail
+	return adapters.TurnstileFail, true
 }

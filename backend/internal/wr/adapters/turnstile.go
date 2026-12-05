@@ -47,9 +47,10 @@ const (
 	TurnstileMisconfigured
 )
 
-// TurnstileSiteverifier is the four-way check of the waiting room (Misconfigured apart from Unavailable).
+// TurnstileSiteverifier is the four-way check of the waiting room (Misconfigured apart from Unavailable), with
+// whether Cloudflare answered at all (the breaker's view: 429 and internal-error are answers).
 type TurnstileSiteverifier interface {
-	Siteverify(ctx context.Context, token string, action TurnstileAction, ip string) TurnstileVerdict
+	SiteverifyAnswered(ctx context.Context, token string, action TurnstileAction, ip string) (TurnstileVerdict, bool)
 }
 
 // TurnstileProber is the waiting room breaker's active probe: is siteverify answering at all?
@@ -89,9 +90,9 @@ func (MockTurnstileVerifier) Check(_ context.Context, token string, _ TurnstileA
 	return TurnstileFail
 }
 
-// Siteverify: as Check (the mock never sees an outage).
-func (m MockTurnstileVerifier) Siteverify(ctx context.Context, token string, a TurnstileAction, ip string) TurnstileVerdict {
-	return m.Check(ctx, token, a, ip)
+// SiteverifyAnswered: as Check, always answered (the mock never sees an outage).
+func (m MockTurnstileVerifier) SiteverifyAnswered(ctx context.Context, token string, a TurnstileAction, ip string) (TurnstileVerdict, bool) {
+	return m.Check(ctx, token, a, ip), true
 }
 
 const TurnstileSiteverifyURL = "https://challenges.cloudflare.com/turnstile/v0/siteverify"
@@ -138,6 +139,8 @@ type RealTurnstileVerifier struct {
 	secret string
 	client HTTPDoer
 	opts   TurnstileOptions
+	// probe is the breaker probe's own small pool (review N1): a request flood saturating client cannot slow it.
+	probe HTTPDoer
 }
 
 // NewRealTurnstileVerifier checks success and action only (the checkout's verifier, 07 §8.1).
@@ -149,13 +152,15 @@ func NewRealTurnstileVerifier(secret string, client HTTPDoer) *RealTurnstileVeri
 // NewTurnstileTransport is the verifier's own connection pool (review I1): a join flood reuses kept-alive TLS
 // connections to challenges.cloudflare.com (and resumes TLS sessions) instead of paying a handshake per join
 // and running into the 2 s bound.
-func NewTurnstileTransport() *http.Transport {
+func NewTurnstileTransport() *http.Transport { return newTurnstileTransport(256) }
+
+func newTurnstileTransport(perHost int) *http.Transport {
 	return &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           (&net.Dialer{Timeout: 2 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          512,
-		MaxIdleConnsPerHost:   256,
+		MaxIdleConns:          2 * perHost,
+		MaxIdleConnsPerHost:   perHost,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   2 * time.Second,
 		ExpectContinueTimeout: time.Second,
@@ -164,8 +169,10 @@ func NewTurnstileTransport() *http.Transport {
 }
 
 func NewRealTurnstileVerifierWith(secret string, client HTTPDoer, opts TurnstileOptions) *RealTurnstileVerifier {
+	probe := client // a client given by the caller (tests) serves the probe too
 	if client == nil {
 		client = &http.Client{Timeout: 10 * time.Second, Transport: NewTurnstileTransport()}
+		probe = &http.Client{Timeout: 10 * time.Second, Transport: newTurnstileTransport(2)}
 	}
 	if opts.URL == "" {
 		opts.URL = TurnstileSiteverifyURL
@@ -180,7 +187,7 @@ func NewRealTurnstileVerifierWith(secret string, client HTTPDoer, opts Turnstile
 		}
 	}
 	opts.Hostnames = hs
-	return &RealTurnstileVerifier{secret: secret, client: client, opts: opts}
+	return &RealTurnstileVerifier{secret: secret, client: client, opts: opts, probe: probe}
 }
 
 // Verify fails closed: only a Pass verdict passes.
@@ -202,57 +209,69 @@ func (r *RealTurnstileVerifier) Check(ctx context.Context, token string, action 
 	return TurnstileUnavailable
 }
 
-// Siteverify posts the token with secret, response, remoteip and an idempotency_key (single use: a reused or
-// expired token answers success:false timeout-or-duplicate → Fail). Pass needs success, the expected action and,
-// when configured, an allowed hostname and a fresh challenge_ts. The body is read whatever the status (review I1):
-//   - 5xx, 429, a network error or the caller's deadline → Unavailable (Cloudflare's side, never the client's);
-//   - invalid-input-secret / missing-input-secret → Misconfigured;
-//   - any other 4xx, an unreadable 2xx body, success:false (except internal-error alone) → Fail.
+// Siteverify is SiteverifyAnswered without the answered flag.
 func (r *RealTurnstileVerifier) Siteverify(ctx context.Context, token string, action TurnstileAction, ip string) TurnstileVerdict {
+	v, _ := r.SiteverifyAnswered(ctx, token, action, ip)
+	return v
+}
+
+// SiteverifyAnswered posts the token with secret, response, remoteip and an idempotency_key (single use: a reused
+// or expired token answers success:false timeout-or-duplicate → Fail). Pass needs success, the expected action and,
+// when configured, an allowed hostname and a fresh challenge_ts. The body is read whatever the status (review I1):
+//   - a network error, the caller's deadline or 5xx → Unavailable, not answered;
+//   - 429, or success:false internal-error alone → Unavailable but answered (Cloudflare is up; review N1: a
+//     client can drive these, so they never count against Cloudflare's health);
+//   - invalid-input-secret / missing-input-secret → Misconfigured;
+//   - any other 4xx, an unreadable answer, success:false → Fail.
+func (r *RealTurnstileVerifier) SiteverifyAnswered(ctx context.Context, token string, action TurnstileAction, ip string) (TurnstileVerdict, bool) {
 	if token == "" || len(token) > maxTokenLen {
-		return TurnstileFail
+		return TurnstileFail, true
 	}
-	j, status, err := r.post(ctx, token, ip)
-	if err != nil {
-		return TurnstileUnavailable
+	j, status, _, err := r.post(ctx, r.client, token, ip)
+	if err != nil || status >= 500 {
+		return TurnstileUnavailable, false
 	}
-	if status >= 500 || status == http.StatusTooManyRequests {
-		return TurnstileUnavailable
+	if status == http.StatusTooManyRequests {
+		return TurnstileUnavailable, true
 	}
 	if j == nil {
-		return TurnstileFail // a non-5xx answer that is not siteverify JSON
+		return TurnstileFail, true // a non-5xx answer that is not siteverify JSON
 	}
 	if slices.Contains(j.ErrorCodes, "invalid-input-secret") || slices.Contains(j.ErrorCodes, "missing-input-secret") {
 		TurnstileMisconfiguredTotal.Add(1)
-		return TurnstileMisconfigured
+		return TurnstileMisconfigured, true
 	}
 	if status < 200 || status > 299 {
-		return TurnstileFail
+		return TurnstileFail, true
 	}
 	if !j.Success {
 		// internal-error alone: Cloudflare could not judge the token (its own fault, not the buyer's)
 		if len(j.ErrorCodes) == 1 && j.ErrorCodes[0] == "internal-error" {
-			return TurnstileUnavailable
+			return TurnstileUnavailable, true
 		}
-		return TurnstileFail
+		return TurnstileFail, true
 	}
 	if r.opts.TestSecretsOK && IsTurnstileTestSecret(r.secret) {
-		return TurnstilePass // a test secret's answer has no action and hostname example.com
+		return TurnstilePass, true // a test secret's answer has no action and hostname example.com
 	}
 	if j.Action != string(action) || !r.hostAllowed(j.Hostname) || !r.fresh(j.ChallengeTS) {
-		return TurnstileFail
+		return TurnstileFail, true
 	}
-	return TurnstilePass
+	return TurnstilePass, true
 }
 
-// Probe asks siteverify about TurnstileProbeToken: any 2xx / 4xx JSON answer (success:false included) means
-// Cloudflare answers; a network error, a timeout, 5xx or 429 means it does not.
+// Probe asks siteverify about TurnstileProbeToken over the probe's own pool (review N1): any HTTP answer with a body
+// below 500 (2xx, 4xx, 429 included) is healthy; a network / DNS / TLS error, a timeout or a 5xx is not.
 func (r *RealTurnstileVerifier) Probe(ctx context.Context) bool {
-	j, status, err := r.post(ctx, TurnstileProbeToken, "")
-	if err != nil || status >= 500 || status == http.StatusTooManyRequests || j == nil {
+	c := r.probe
+	if c == nil {
+		c = r.client
+	}
+	j, status, n, err := r.post(ctx, c, TurnstileProbeToken, "")
+	if err != nil || status >= 500 || n == 0 {
 		return false
 	}
-	if slices.Contains(j.ErrorCodes, "invalid-input-secret") || slices.Contains(j.ErrorCodes, "missing-input-secret") {
+	if j != nil && (slices.Contains(j.ErrorCodes, "invalid-input-secret") || slices.Contains(j.ErrorCodes, "missing-input-secret")) {
 		TurnstileMisconfiguredTotal.Add(1)
 	}
 	return true
@@ -266,34 +285,35 @@ type siteverifyAnswer struct {
 	ErrorCodes  []string `json:"error-codes"`
 }
 
-// post: the answer (nil when the body is not siteverify JSON) and the status; err only when no answer came.
-func (r *RealTurnstileVerifier) post(ctx context.Context, token, ip string) (*siteverifyAnswer, int, error) {
+// post: the answer (nil when the body is not siteverify JSON), the status and the body length; err only when no
+// answer came.
+func (r *RealTurnstileVerifier) post(ctx context.Context, c HTTPDoer, token, ip string) (*siteverifyAnswer, int, int, error) {
 	form := url.Values{"secret": {r.secret}, "response": {token}, "idempotency_key": {uuid.NewString()}}
 	if ip != "" {
 		form.Set("remoteip", ip)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.urlOrDefault(), strings.NewReader(form.Encode()))
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	res, err := r.client.Do(req)
+	res, err := c.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 	defer res.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(res.Body, 64<<10))
 	if err != nil {
 		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
-			return nil, 0, err // cut off mid-body by the deadline: no answer
+			return nil, 0, 0, err // cut off mid-body by the deadline: no answer
 		}
-		return nil, res.StatusCode, nil
+		return nil, res.StatusCode, len(body), nil
 	}
 	var j siteverifyAnswer
 	if json.Unmarshal(body, &j) != nil {
-		return nil, res.StatusCode, nil
+		return nil, res.StatusCode, len(body), nil
 	}
-	return &j, res.StatusCode, nil
+	return &j, res.StatusCode, len(body), nil
 }
 
 func (r *RealTurnstileVerifier) urlOrDefault() string {

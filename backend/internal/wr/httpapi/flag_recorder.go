@@ -7,6 +7,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"regexp"
 	"strconv"
@@ -97,7 +98,7 @@ type FlagRecorder struct {
 
 func newFlagRecorder(d Deps, repo *DeadlineRepo, log *slog.Logger) *FlagRecorder {
 	return &FlagRecorder{redis: d.Redis, repo: repo, log: log, quit: make(chan struct{}),
-		breaker: newTurnstileBreaker(d.Redis, d.Adapters.Turnstile, log)}
+		breaker: newTurnstileBreaker(d.Redis, d.Adapters.Turnstile, d.InstanceID, log)}
 }
 
 // Breaker is the Cloudflare health breaker (nil-safe: a nil recorder has a nil, always closed, breaker).
@@ -378,7 +379,8 @@ func unverifiedField(cid string) string { return "u:" + cid }
 // PG flag row of OnUnverified remains for staff).
 func (f *FlagRecorder) MarkUnverified(ctx context.Context, k core.Keys, sessionID, cid string) error {
 	if f == nil || sessionID == "" {
-		return nil
+		// no recorder or no session: nowhere to keep the marker, so no unverified join (review minor)
+		return errNoUnverifiedMarker
 	}
 	key := scoreKey(k, sessionID)
 	_, err := f.redis.TxPipelined(ctx, func(p redis.Pipeliner) error {
@@ -388,6 +390,8 @@ func (f *FlagRecorder) MarkUnverified(ctx context.Context, k core.Keys, sessionI
 	})
 	return err
 }
+
+var errNoUnverifiedMarker = errors.New("turnstile: no session to keep the unverified marker in")
 
 // OnUnverified after such a join: the TURNSTILE_UNVERIFIED flag (waiting_room_flag) and its audit record.
 // Detached; the marker itself is MarkUnverified's.
@@ -418,14 +422,15 @@ func (f *FlagRecorder) OnUnverified(cfg *store.WrCfg, who Caller) {
 }
 
 // Challenge reads, in one command, the customer's flag score in the session and whether its join skipped
-// Turnstile (0, false when none or unreadable: a Redis error never blocks).
+// Turnstile. A read error counts as unverified (review minor: challenge rather than skip; the challenge itself
+// may fail open only while the breaker is open globally).
 func (f *FlagRecorder) Challenge(ctx context.Context, k core.Keys, sessionID, cid string) (int, bool) {
 	if f == nil || sessionID == "" {
 		return 0, false
 	}
 	v, err := f.redis.HMGet(ctx, scoreKey(k, sessionID), cid, unverifiedField(cid)).Result()
 	if err != nil || len(v) != 2 {
-		return 0, false
+		return 0, true
 	}
 	score := 0
 	if s, ok := v[0].(string); ok {
