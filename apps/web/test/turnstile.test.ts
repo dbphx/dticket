@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { TurnstileWidget, type TurnstileApi, type TurnstileOptions } from '../src/turnstile.js';
+import { loadTurnstile, TurnstileWidget, type TurnstileApi, type TurnstileOptions } from '../src/turnstile.js';
 
 function fakeApi() {
   let opts: TurnstileOptions | null = null;
@@ -125,5 +125,22 @@ describe('Turnstile widget callbacks (GO-API-132, shared with the waiting page)'
     expect(api.opts()).toMatchObject({ action: 'checkout', language: 'en' });
     expect(api.opts().appearance).toBeUndefined();
     expect(api.opts().theme).toBeUndefined();
+  });
+});
+
+describe('loadTurnstile: an element with id="turnstile" is not the api', () => {
+  it('window.turnstile being the widget box (named access) still loads the script', async () => {
+    const g = globalThis as unknown as { turnstile?: unknown };
+    g.turnstile = document.createElement('div'); // what a browser's named access gives for <div id="turnstile">
+    try {
+      const doc = document.implementation.createHTMLDocument('t');
+      const p = loadTurnstile(doc, 1_000);
+      const s = doc.head.querySelector('script');
+      expect(s?.src).toContain('challenges.cloudflare.com/turnstile');
+      s!.onerror!(new Event('error'));
+      await expect(p).rejects.toThrow('turnstile: load failed');
+    } finally {
+      delete g.turnstile;
+    }
   });
 });

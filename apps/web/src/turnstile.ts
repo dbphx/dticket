@@ -54,10 +54,19 @@ const SCRIPT = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=exp
 const SETTLE_MS = 300;
 const IDLE_WAIT_MS = 2_000;
 
+/**
+ * window.turnstile once the script has run. Not just "set": a browser exposes an element with id="turnstile" (the
+ * checkout's widget box) as window.turnstile too, and that is no api.
+ */
+function turnstileApi(): TurnstileApi | null {
+  const t = (globalThis as unknown as { turnstile?: unknown }).turnstile as Partial<TurnstileApi> | undefined;
+  return t && typeof t.render === 'function' ? (t as TurnstileApi) : null;
+}
+
 /** Loads the Turnstile script once and resolves with window.turnstile. */
 export function loadTurnstile(doc: Document = document, timeoutMs = 15_000): Promise<TurnstileApi> {
-  const w = globalThis as unknown as { turnstile?: TurnstileApi };
-  if (w.turnstile) return Promise.resolve(w.turnstile);
+  const loaded = turnstileApi();
+  if (loaded) return Promise.resolve(loaded);
   return new Promise((resolve, reject) => {
     const s = doc.createElement('script');
     s.src = SCRIPT;
@@ -68,7 +77,8 @@ export function loadTurnstile(doc: Document = document, timeoutMs = 15_000): Pro
     }, timeoutMs);
     s.onload = () => {
       clearTimeout(timer);
-      if (w.turnstile) resolve(w.turnstile);
+      const api = turnstileApi();
+      if (api) resolve(api);
       else reject(new Error('turnstile: no api'));
     };
     s.onerror = () => {
