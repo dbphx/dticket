@@ -148,8 +148,9 @@ input[type="text"], input[type="email"], input[type="tel"] {
 }
 input:focus-visible { outline: 3px solid var(--focus); outline-offset: 1px; border-color: transparent; box-shadow: 0 0 0 6px color-mix(in srgb, var(--focus) 14%, transparent); }
 input[aria-invalid="true"] { border-color: var(--danger); }
-/* the 6-digit code: one input drawn as six cells (one field keeps SMS autofill and paste simple) */
-.code {
+/* the 6-digit code: one input drawn as six cells (one field keeps SMS autofill and paste simple); input only, so
+   the ticket code on "Vé của tôi" and the full-screen QR is not drawn as cells */
+input.code {
   --cell: 2.6rem; --gap: .45rem;
   font-family: var(--mono) !important; font-size: 1.5rem !important; font-weight: 700; font-variant-numeric: tabular-nums;
   letter-spacing: calc(var(--cell) + var(--gap) - 1ch); padding: 10px 0 10px calc((var(--cell) - 1ch) / 2) !important;
@@ -160,7 +161,7 @@ input[aria-invalid="true"] { border-color: var(--danger); }
   color: var(--fg) !important; box-shadow: inset 0 -3px 0 var(--violet);
   clip-path: inset(0 round 10px);
 }
-.code:focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
+input.code:focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
 
 /* buttons (waiting page) */
 .actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
@@ -254,7 +255,10 @@ button:disabled { cursor: progress; }
   .buybar { position: fixed; top: auto; left: 0; right: 0; bottom: 0; margin: 0; z-index: 10; }
   .buybar .card { border-radius: 22px 22px 0 0; padding: 14px max(16px, env(safe-area-inset-left, 0px)) max(14px, env(safe-area-inset-bottom, 0px)); flex-direction: row; align-items: center; justify-content: space-between; box-shadow: 0 -12px 30px -16px rgba(var(--shadow), .5); }
   .buybar .note { display: none; }
-  .buybar .primary { flex: 0 0 auto; }
+  /* the price and the button share the row: the button may wrap its words, never run off the screen (320 px) */
+  .buybar .card > * { min-width: 0; }
+  .buybar .from { font-size: 1.3rem; }
+  .buybar .primary { flex: 0 1 auto; padding: 12px 16px; font-size: 1rem; }
 }
 .note { font-size: .85rem; color: var(--muted); }
 
@@ -484,6 +488,7 @@ select[aria-invalid="true"] { border-color: var(--danger); }
 .my-ticket .qr-box { grid-row: span 2; width: min(46vw, 180px); background: #ffffff; border-radius: 10px; line-height: 0; }
 .my-ticket svg.qr { width: 100%; height: auto; display: block; }
 .my-ticket .zoom { justify-self: start; }
+.my-ticket .code { font-family: var(--mono); font-weight: 800; letter-spacing: .04em; overflow-wrap: anywhere; }
 @media (max-width: 420px) {
   .my-ticket { grid-template-columns: 1fr; }
   .my-ticket .qr-box { grid-row: auto; width: 100%; max-width: 280px; justify-self: center; }
