@@ -96,8 +96,13 @@ describe('execute mode (the waiting page)', () => {
     return api;
   }
 
-  it('renders idle (execute, manual refresh); runs the challenge only inside token(); no reset after use', async () => {
+  it('renders idle (execute, manual refresh); runs the challenge only inside token(); resets only after a hand-out, and the next execute waits for the reset to settle', async () => {
     const api = execApi();
+    let response: string | undefined;
+    api.getResponse = vi.fn(() => response);
+    const order: string[] = [];
+    (api.reset as ReturnType<typeof vi.fn>).mockImplementation(() => { order.push('reset'); response = undefined; });
+    api.execute.mockImplementation(() => order.push('execute'));
     const w = new TurnstileWidget('0xKEY', document.createElement('div'), async () => api, 'vi',
       { action: 'wr-join', execution: 'execute', appearance: 'interaction-only' });
     await w.ready();
@@ -105,18 +110,36 @@ describe('execute mode (the waiting page)', () => {
     expect(api.execute).not.toHaveBeenCalled(); // nothing solves while the buyer reads the page
     const p = w.token();
     await tick();
-    expect(api.execute).toHaveBeenCalledTimes(1);
+    expect(order).toEqual(['execute']); // first attempt: no reset before it
+    response = 't1';
     api.opts().callback!('t1');
     expect(await p).toBe('t1');
-    const resets = (api.reset as ReturnType<typeof vi.fn>).mock.calls.length;
-    await tick();
+    expect(order).toEqual(['execute', 'reset']); // reset once the token is handed out: idle, nothing solves
+    await new Promise((r) => setTimeout(r, 400));
     expect(api.execute).toHaveBeenCalledTimes(1);
-    expect((api.reset as ReturnType<typeof vi.fn>).mock.calls.length).toBe(resets); // idle after the join
-    const q = w.token(); // the next attempt solves anew
+    const q = w.token();
     await tick();
-    expect(api.execute).toHaveBeenCalledTimes(2);
+    expect(order).toEqual(['execute', 'reset', 'execute']); // settled: the next attempt solves anew
     api.opts().callback!('t2');
     expect(await q).toBe('t2');
+  });
+
+  it('execute waits while the widget still holds a token or a reset is settling', async () => {
+    const api = execApi();
+    let response: string | undefined = 'stale';
+    api.getResponse = vi.fn(() => response);
+    const w = new TurnstileWidget('0xKEY', document.createElement('div'), async () => api, 'vi',
+      { action: 'wr-join', execution: 'execute' });
+    await w.ready();
+    w.reset(); // e.g. after BOT_CHECK_FAILED
+    const p = w.token();
+    await new Promise((r) => setTimeout(r, 100));
+    expect(api.execute).not.toHaveBeenCalled(); // settling, and getResponse still answers
+    response = undefined;
+    await new Promise((r) => setTimeout(r, 350));
+    expect(api.execute).toHaveBeenCalledTimes(1);
+    api.opts().callback!('fresh');
+    expect(await p).toBe('fresh');
   });
 
   it('the interactive state is reported while an attempt waits (the page shows its line)', async () => {

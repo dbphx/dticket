@@ -27,6 +27,8 @@ export interface TurnstileApi {
   reset(id?: string): void;
   /** Runs the challenge of a widget rendered with execution: 'execute'. */
   execute?(id?: string): void;
+  /** The widget's current token (undefined once reset). */
+  getResponse?(id?: string): string | undefined;
 }
 
 /** What the widget is doing, for a page that shows its state (the waiting page's verification step). */
@@ -48,6 +50,9 @@ export interface TurnstileConfig {
 }
 
 const SCRIPT = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+/** Execute mode: how long a reset is given to settle, and the longest wait for an idle widget. */
+const SETTLE_MS = 300;
+const IDLE_WAIT_MS = 2_000;
 
 /** Loads the Turnstile script once and resolves with window.turnstile. */
 export function loadTurnstile(doc: Document = document, timeoutMs = 15_000): Promise<TurnstileApi> {
@@ -84,6 +89,8 @@ export class TurnstileWidget {
   private current: string | null = null;
   /** The widget failed (error / timeout) and has not produced a token since: the next attempt is told at once. */
   private failed: string | null = null;
+  /** When the widget was last reset (execute mode waits for it to settle before running a challenge). */
+  private resetAt = 0;
   private waiters: Waiter[] = [];
   private loading: Promise<void> | null = null;
 
@@ -128,7 +135,7 @@ export class TurnstileWidget {
           // an interactive challenge nobody solved in time: start a new one for the next attempt
           this.current = null;
           c.onState?.('timeout');
-          this.api?.reset(this.id);
+          this.resetWidget();
           this.fail('BOT_CHECK_PENDING');
         },
         'before-interactive-callback': () => c.onState?.('interactive'),
@@ -158,16 +165,12 @@ export class TurnstileWidget {
       // the widget failed before this attempt: say so now and let it start over for the next one
       const code = this.failed;
       this.failed = null;
-      this.api?.reset(this.id);
+      this.resetWidget();
       throw new Error(code);
     }
+    const execute = this.config.execution === 'execute';
     if (!t) {
-      const run = this.config.execution === 'execute';
-      if (run) {
-        // idle until now: start a challenge for this attempt (reset first: the previous token was used)
-        this.api?.reset(this.id);
-        this.api?.execute?.(this.id);
-      }
+      if (execute) await this.idle(); // execute only on an idle, settled widget (never right after a reset)
       t = await new Promise<string>((resolve, reject) => {
         const w: Waiter = {
           resolve: (v) => { clearTimeout(timer); resolve(v); },
@@ -178,10 +181,12 @@ export class TurnstileWidget {
           reject(new Error('BOT_CHECK_PENDING'));
         }, timeoutMs);
         this.waiters.push(w);
+        if (execute) this.api?.execute?.(this.id); // the waiter is in place before the challenge can answer
       });
     }
-    // single-use: the checkout's widget fetches the next one now; an 'execute' widget stays idle until asked
-    if (this.config.execution !== 'execute') this.api?.reset(this.id);
+    // single-use: reset only once the token is handed out. The checkout's widget then solves the next one at once;
+    // an 'execute' widget goes back to idle and solves nothing until the next attempt asks.
+    this.resetWidget();
     return t;
   }
 
@@ -189,7 +194,28 @@ export class TurnstileWidget {
   reset(): void {
     this.current = null;
     this.failed = null;
-    this.api?.reset(this.id);
+    this.resetWidget();
+  }
+
+  private resetWidget(): void {
+    if (!this.api) return;
+    this.api.reset(this.id);
+    this.resetAt = Date.now();
+  }
+
+  /**
+   * Execute mode: wait until the widget is idle — the reset's iframe reload has settled (SETTLE_MS) and it holds
+   * no token (getResponse) — at most IDLE_WAIT_MS. Cloudflare documents no "idle" callback; calling execute() on a
+   * widget that still holds a token returns that token again ("already executed").
+   */
+  private async idle(): Promise<void> {
+    const until = Date.now() + IDLE_WAIT_MS;
+    while (Date.now() < until) {
+      const settled = Date.now() - this.resetAt >= SETTLE_MS;
+      const empty = !this.api?.getResponse?.(this.id);
+      if (settled && empty) return;
+      await new Promise((r) => setTimeout(r, 50));
+    }
   }
 
   private fail(code: string): void {
