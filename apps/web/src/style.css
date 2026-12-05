@@ -276,6 +276,9 @@ button:disabled { cursor: progress; }
 /* covers load when scrolled near (lazy-img.ts): a soft tinted placeholder fills the reserved box until the picture is in */
 .card-cover.lazy { background: linear-gradient(120deg, var(--accent-soft), var(--violet-soft)); }
 .card-cover.lazy.loaded { background: none; }
+/* no src yet (below the fold): draw a transparent pixel instead of the browser's broken-image icon, so only the
+   placeholder shows (content on <img> replaces what is drawn in Chrome and Safari; the box and background stay) */
+img.lazy:not([src]) { content: url("data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"); }
 
 /* checkout (Task 12): quantities, seat map, order awaiting payment */
 .pick h2, #order h2 { font-size: 1.1rem; margin-bottom: 8px; }

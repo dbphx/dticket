@@ -58,3 +58,14 @@ describe('lazyImg', () => {
     expect(img.getAttribute('src')).toBe('/media/a_w960.jpg');
   });
 });
+
+// Final review: a cover with no src yet (below the fold) must not show the browser's broken-image icon; the
+// placeholder background stays (checked in Chromium on a local page: icon gone, gradient kept, image drawn on load).
+describe('lazy cover without src: no broken-image icon', () => {
+  it('style.css draws a transparent pixel for img.lazy:not([src]) and keeps the placeholder background', async () => {
+    const { readFileSync } = await import('node:fs');
+    const css = readFileSync(`${process.cwd()}/src/style.css`, 'utf8');
+    expect(css).toMatch(/img\.lazy:not\(\[src\]\)\s*\{\s*content:\s*url\("data:image\/gif;base64,[^"]+"\);\s*\}/);
+    expect(css).toMatch(/\.card-cover\.lazy \{ background: linear-gradient/);
+  });
+});
