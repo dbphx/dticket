@@ -1,4 +1,5 @@
-// "Bé Tích", dticket's mascot: a paper ticket stub with side notches and a tear line, drawn as inline SVG so it
+// "Bé Tích", dticket's mascot: a chubby chibi paper ticket with side notches, a tear line and a little leaf sprout
+// on top (the mint / sky theme), dot eyes with a shine and pink blush, drawn as inline SVG so it
 // takes the page's colours (CSS custom properties --m-*) and animates with CSS (style.css `.mascot`). Decorative
 // only: always aria-hidden, the text next to it says what happened. Keep this file the same as
 // apps/web/src/mascot.ts (the two apps share no package).
@@ -7,11 +8,15 @@ export type Pose = 'wait' | 'party' | 'sleepy' | 'sorry' | 'confused';
 
 export const POSES: readonly Pose[] = ['wait', 'party', 'sleepy', 'sorry', 'confused'];
 
-// the ticket body: rounded, a half-circle notch on each side, the tear line below the face
-const BODY = 'M38 22H82A8 8 0 0 1 90 30V54A7 7 0 0 0 90 68V92A8 8 0 0 1 82 100H38A8 8 0 0 1 30 92V68A7 7 0 0 0 30 54V30A8 8 0 0 1 38 22Z';
+// the ticket body: very round (chibi) corners, a half-circle notch on each side, the tear line below the face
+const BODY = 'M45 22H75A15 15 0 0 1 90 37V54A7 7 0 0 0 90 68V85A15 15 0 0 1 75 100H45A15 15 0 0 1 30 85V68A7 7 0 0 0 30 54V37A15 15 0 0 1 45 22Z';
+
+// a two-leaf sprout on the top edge and a soft shine on the upper-left corner
+const SPROUT = '<path class="m-stroke" d="M60 22v-7"/><path class="m-leaf" d="M60 16q-11 1-13-8q10-1 13 8Z"/><path class="m-leaf" d="M60 16q9-2 12-10q-10-1-12 10Z"/>';
+const SHINE = '<ellipse class="m-shine" cx="40" cy="32" rx="4" ry="2.4" transform="rotate(-35 40 32)"/>';
 
 const EYES: Record<Pose, string> = {
-  wait: '<g class="m-eyes"><circle cx="50" cy="48" r="4"/><circle cx="70" cy="48" r="4"/><circle cx="51.5" cy="46.5" r="1.3" fill="#fff"/><circle cx="71.5" cy="46.5" r="1.3" fill="#fff"/></g>',
+  wait: '<g class="m-eyes"><circle cx="50" cy="48" r="4.6"/><circle cx="70" cy="48" r="4.6"/><circle cx="51.6" cy="46.4" r="1.6" fill="#fff"/><circle cx="71.6" cy="46.4" r="1.6" fill="#fff"/></g>',
   party: '<path class="m-stroke" d="M45 49q5-6 10 0M65 49q5-6 10 0"/>',
   sleepy: '<path class="m-stroke" d="M45 49q5 4 10 0M65 49q5 4 10 0"/>',
   sorry: '<g class="m-eyes"><circle cx="50" cy="50" r="3.6"/><circle cx="70" cy="50" r="3.6"/></g><path class="m-stroke" d="M45 44l9-3.5M75 44l-9-3.5"/>',
@@ -36,7 +41,7 @@ const ARMS: Record<Pose, string> = {
 
 const EXTRA: Record<Pose, string> = {
   wait: '',
-  party: '<g class="m-confetti"><rect x="14" y="20" width="5" height="9" rx="1.5" transform="rotate(-20 16 24)"/><rect x="100" y="16" width="5" height="9" rx="1.5" transform="rotate(25 102 20)" class="m-c2"/><circle cx="24" cy="40" r="3" class="m-c2"/><circle cx="98" cy="38" r="3"/><rect x="56" y="5" width="5" height="9" rx="1.5" transform="rotate(10 58 9)" class="m-c2"/></g>',
+  party: '<g class="m-confetti"><rect x="14" y="20" width="5" height="9" rx="1.5" transform="rotate(-20 16 24)"/><rect x="100" y="16" width="5" height="9" rx="1.5" transform="rotate(25 102 20)" class="m-c2"/><circle cx="24" cy="40" r="3" class="m-c3"/><circle cx="98" cy="38" r="3"/><rect x="84" y="4" width="5" height="9" rx="1.5" transform="rotate(10 86 8)" class="m-c3"/></g>',
   sleepy: '<g class="m-zz"><text x="88" y="24">z</text><text x="98" y="12" class="m-z2">z</text></g>',
   sorry: '<path class="m-drop" d="M86 34q4 6 0 9q-4-3 0-9Z"/>',
   confused: '<text class="m-q" x="92" y="22">?</text>',
@@ -46,9 +51,9 @@ const EXTRA: Record<Pose, string> = {
 export function mascotSvg(pose: Pose): string {
   return `<svg class="mascot" data-pose="${pose}" viewBox="0 0 120 120" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">`
     + `${EXTRA[pose]}<g class="m-fig"><path class="m-leg" d="M48 100v9M72 100v9"/>${ARMS[pose]}`
-    + `<path class="m-body" d="${BODY}"/><path class="m-tear" d="M37 78H83"/>`
+    + `${SPROUT}<path class="m-body" d="${BODY}"/>${SHINE}<path class="m-tear" d="M37 78H83"/>`
     + '<path class="m-stub" d="M44 87h18M44 92h10"/>'
-    + '<ellipse class="m-cheek" cx="42" cy="58" rx="4" ry="2.6"/><ellipse class="m-cheek" cx="78" cy="58" rx="4" ry="2.6"/>'
+    + '<ellipse class="m-cheek" cx="41" cy="58" rx="5" ry="3.2"/><ellipse class="m-cheek" cx="79" cy="58" rx="5" ry="3.2"/>'
     + `${EYES[pose]}${MOUTH[pose]}</g></svg>`;
 }
 
