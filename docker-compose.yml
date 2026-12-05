@@ -267,7 +267,14 @@ services:
       INTERNAL_TOKEN: dev-internal-token-change-me
       TRUST_PROXY_HOPS: "1" # behind the web nginx
       IDENTITY_MODE: mock
-      TURNSTILE_MODE: mock
+      # GO-API-132: mock (dev default) accepts "pass" and the test site keys' dummy token, so load / chaos tools keep
+      # working. Real keys: TURNSTILE_MODE=real + TURNSTILE_SECRET (+ TURNSTILE_HOSTNAMES) in .env, and the web image
+      # built with the matching VITE_TURNSTILE_SITE_KEY.
+      TURNSTILE_MODE: ${TURNSTILE_MODE:-mock}
+      TURNSTILE_SECRET: ${TURNSTILE_SECRET:-}
+      TURNSTILE_HOSTNAMES: ${TURNSTILE_HOSTNAMES:-}
+      # the waiting page solves the wr-redeem challenge (BOT_CHECK_FAILED FLAGGED) since GO-API-132
+      WR_FLAG_CHALLENGE_PAGE_READY: "true"
       METRICS_MODE: mock
       STAFF_AUTH_MODE: mock
       IDENTITY_JWKS_URL: http://identity:4021/v1/auth/.well-known/jwks.json
@@ -568,7 +575,7 @@ services:
       devtls: { condition: service_completed_successfully } # ./.dev/tls (Kafka CA) written before start
   web: # the edge: nginx with both Vite apps baked in (apps/web/Dockerfile) and infra/compose/nginx.conf
     profiles: ["full"]
-    build: { context: ., dockerfile: apps/web/Dockerfile, args: { VITE_PAYMENT_METHODS: "${VITE_PAYMENT_METHODS:-MOCK}", VITE_PAYMENT_HOSTS: "${VITE_PAYMENT_HOSTS:-}" } }
+    build: { context: ., dockerfile: apps/web/Dockerfile, args: { VITE_PAYMENT_METHODS: "${VITE_PAYMENT_METHODS:-MOCK}", VITE_PAYMENT_HOSTS: "${VITE_PAYMENT_HOSTS:-}", VITE_TURNSTILE_SITE_KEY: "${VITE_TURNSTILE_SITE_KEY:-1x00000000000000000000AA}" } }
     image: dticket-web:local
     ports:
       - "127.0.0.1:8080:80" # buyer edge; loopback only (mock staff auth, dev identity in this stack)
