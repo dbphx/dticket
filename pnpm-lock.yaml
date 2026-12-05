@@ -41,6 +41,9 @@ importers:
 
   apps/admin:
     dependencies:
+      '@fontsource-variable/nunito':
+        specifier: ^5.3.0
+        version: 5.3.0
       qrcode-generator:
         specifier: 1.4.4
         version: 1.4.4
@@ -87,6 +90,10 @@ importers:
         version: 3.2.7(@types/node@24.19.2)(jiti@2.7.0)(jsdom@31.0.1)(tsx@4.23.15)(yaml@2.9.1)
 
   apps/waiting-page:
+    dependencies:
+      '@fontsource-variable/nunito':
+        specifier: ^5.3.0
+        version: 5.3.0
     devDependencies:
       '@dticket/config':
         specifier: workspace:*
@@ -106,6 +113,9 @@ importers:
 
   apps/web:
     dependencies:
+      '@fontsource-variable/nunito':
+        specifier: ^5.3.0
+        version: 5.3.0
       qrcode-generator:
         specifier: 1.4.4
         version: 1.4.4
@@ -310,6 +320,9 @@ packages:
     peerDependenciesMeta:
       '@noble/hashes':
         optional: true
+
+  '@fontsource-variable/nunito@5.3.0':
+    resolution: {integrity: sha512-tw0ch7evIDSwoeUy+0XzocYHfbRWLeCRPJy22KgbrLjDLAbNw/fErBiil10Ssrs3Sjr55zaZrr36a975j8cBkQ==}
 
   '@jridgewell/sourcemap-codec@1.6.0':
     resolution: {integrity: sha512-T7jf+5zgsZHwNJ4lvQ7/aezbyk0nNX+zJVWpmHA7VYsEx7a7qr5Rg5IbtJFqkgze5Y2sruq1RUY8Q837Od7iFw==}
@@ -1122,6 +1135,8 @@ snapshots:
     optional: true
 
   '@exodus/bytes@1.16.0': {}
+
+  '@fontsource-variable/nunito@5.3.0': {}
 
   '@jridgewell/sourcemap-codec@1.6.0': {}
 
