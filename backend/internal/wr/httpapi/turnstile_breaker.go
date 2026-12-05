@@ -59,6 +59,8 @@ const (
 	BreakerCacheFor       = 2 * time.Second
 	TurnstileMaxInFlight  = 256
 	breakerRedisTimeout   = 300 * time.Millisecond
+	// BreakerVotePrune: a field this old (a replica gone without stop(): crash, kill) is deleted by any reader.
+	BreakerVotePrune = 5 * time.Minute
 )
 
 // TurnstileProbeEvery is the probe period (a var: the int tests drive probes themselves).
@@ -67,11 +69,20 @@ var TurnstileProbeEvery = 10 * time.Second
 // breakerOpenGauge: this process's latest view of the global state (1 open, 0 closed).
 var breakerOpenGauge atomic.Int64
 
+// localUnhealthyGauge: this process's own vote (1 = its probes see siteverify down). Per pod: a sick replica shows
+// here while the global state stays closed. Not tied to readiness (an option: fail /readyz on it to drain a pod whose
+// egress to Cloudflare is broken — it would also drain every pod in a real outage, so it is left off).
+var localUnhealthyGauge atomic.Int64
+
 func init() {
 	metrics.Registry().MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 		Name: "dticket_wr_turnstile_breaker_open",
 		Help: "1 while the waiting room's Cloudflare breaker is open globally (probes of a majority of queue-http see siteverify down: joins without a token fail open).",
 	}, func() float64 { return float64(breakerOpenGauge.Load()) }))
+	metrics.Registry().MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "dticket_wr_turnstile_local_unhealthy",
+		Help: "1 while this queue-http process's own probes see Cloudflare siteverify down (its vote), whatever the global state.",
+	}, func() float64 { return float64(localUnhealthyGauge.Load()) }))
 }
 
 // TurnstileBreaker: see the file comment. A nil breaker is always closed and never caps.
@@ -137,6 +148,13 @@ func (b *TurnstileBreaker) stop() {
 	}
 	b.quitOnce.Do(func() { close(b.quit) })
 	b.loop.Wait()
+	if b.prober != nil { // only a prober ever voted: take this replica's vote out (its own field only)
+		c, cancel := context.WithTimeout(context.Background(), breakerRedisTimeout)
+		if err := b.rdb.HDel(c, BreakerVotesKey, b.instance).Err(); err != nil {
+			b.log.Warn("turnstile breaker: own vote not removed at stop", "err", err.Error())
+		}
+		cancel()
+	}
 }
 
 // tryAcquire takes one of the TurnstileMaxInFlight siteverify slots (false: shed the call).
@@ -173,6 +191,7 @@ func (b *TurnstileBreaker) ProbeOnce(ctx context.Context) {
 // transition swap).
 func (b *TurnstileBreaker) applyProbe(ctx context.Context, healthy bool) {
 	b.mu.Lock()
+	was := b.unhealthy
 	if healthy {
 		b.badProbes = 0
 		b.goodProbes++
@@ -184,6 +203,16 @@ func (b *TurnstileBreaker) applyProbe(ctx context.Context, healthy bool) {
 		b.badProbes++
 		if b.badProbes >= BreakerOpenProbes {
 			b.unhealthy = true
+		}
+	}
+	if b.unhealthy != was {
+		// the local vote changed: make a sick replica visible (log + per-pod gauge)
+		if b.unhealthy {
+			localUnhealthyGauge.Store(1)
+			b.log.Error("turnstile breaker: this replica's probes see Cloudflare siteverify down (local vote unhealthy)", "instance", b.instance)
+		} else {
+			localUnhealthyGauge.Store(0)
+			b.log.Warn("turnstile breaker: this replica's probes see Cloudflare siteverify again (local vote healthy)", "instance", b.instance)
 		}
 	}
 	vote := "h:"
@@ -256,6 +285,7 @@ func (b *TurnstileBreaker) Open(ctx context.Context) bool {
 	open := local
 	if err == nil {
 		open = GlobalOpen(votes, b.now())
+		b.prune(ctx, votes)
 	}
 	b.mu.Lock()
 	b.cached, b.cachedAt = open, b.now()
@@ -275,6 +305,25 @@ func (b *TurnstileBreaker) Open(ctx context.Context) bool {
 		b.reportTransition(ctx, open)
 	}
 	return open
+}
+
+// prune deletes fields older than BreakerVotePrune (replicas gone without stop()); best effort, never this
+// replica's own live field.
+func (b *TurnstileBreaker) prune(ctx context.Context, votes map[string]string) {
+	var old []string
+	for f, v := range votes {
+		_, ts, ok := strings.Cut(v, ":")
+		ms, err := strconv.ParseInt(ts, 10, 64)
+		if !ok || err != nil || b.now().Sub(time.UnixMilli(ms)) > BreakerVotePrune {
+			old = append(old, f)
+		}
+	}
+	if len(old) == 0 {
+		return
+	}
+	c, cancel := context.WithTimeout(context.WithoutCancel(ctx), breakerRedisTimeout)
+	_ = b.rdb.HDel(c, BreakerVotesKey, old...).Err()
+	cancel()
 }
 
 // GlobalOpen: the live votes (fields newer than BreakerVoteTTL) say open — at least 2 unhealthy and a strict

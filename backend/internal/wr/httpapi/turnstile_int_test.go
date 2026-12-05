@@ -591,3 +591,29 @@ func TestTurnstileStrictRedeemReal(t *testing.T) {
 	r = a.do("POST", "/wr/v1/redeem", map[string]any{"ticket": j["ticket"], "turnstileToken": "ok-wr-redeem-2"}, authH(auth))
 	require.Equal(t, 200, r.code, string(r.body))
 }
+
+// Final review minor (a): the vote hash is pruned — a replica removes its own field at stop, and a reader deletes
+// fields older than 5 minutes (replicas gone without stop); live fields of others stay.
+func TestTurnstileBreakerVotesPruned(t *testing.T) {
+	e := startEnv(t)
+	e.seed(t, "")
+	f := startFakeSiteverify(t)
+	a := e.makeApp(t, realTurnstile(f))
+	b := e.makeApp(t, realTurnstile(f))
+	a.srv.Flags().Breaker().ProbeOnce(bg)
+	b.srv.Flags().Breaker().ProbeOnce(bg)
+	require.Len(t, e.rdb.HGetAll(bg, BreakerVotesKey).Val(), 2)
+	dead := strconv.FormatInt(time.Now().Add(-BreakerVotePrune-time.Minute).UnixMilli(), 10)
+	recent := strconv.FormatInt(time.Now().Add(-time.Minute).UnixMilli(), 10)
+	require.NoError(t, e.rdb.HSet(bg, BreakerVotesKey, "crashed", "u:"+dead, "junk", "x", "quiet", "h:"+recent).Err())
+	b.srv.Flags().Breaker().forgetCache()
+	b.srv.Flags().Breaker().Open(bg)
+	votes := e.rdb.HGetAll(bg, BreakerVotesKey).Val()
+	require.NotContains(t, votes, "crashed")
+	require.NotContains(t, votes, "junk")
+	require.Contains(t, votes, "quiet", "stale (ignored) but younger than 5 min: kept")
+	a.close(t)
+	votes = e.rdb.HGetAll(bg, BreakerVotesKey).Val()
+	require.NotContains(t, votes, a.srv.Flags().Breaker().instance, "own field removed at stop")
+	require.Contains(t, votes, b.srv.Flags().Breaker().instance, "never another's")
+}

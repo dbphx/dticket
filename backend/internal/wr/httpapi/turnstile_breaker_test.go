@@ -53,6 +53,7 @@ func TestBreakerProbesVote(t *testing.T) {
 	require.False(t, b.LocalUnhealthy())
 	b.ProbeOnce(ctx)
 	require.True(t, b.LocalUnhealthy())
+	require.EqualValues(t, 1, localUnhealthyGauge.Load(), "per-pod gauge: a sick replica is visible")
 	b.forgetCache()
 	require.True(t, b.Open(ctx), "Redis down: this process's own vote")
 	p.healthy.Store(true)
@@ -60,6 +61,7 @@ func TestBreakerProbesVote(t *testing.T) {
 	require.True(t, b.LocalUnhealthy(), "1 healthy probe: the vote stays")
 	b.ProbeOnce(ctx)
 	require.False(t, b.LocalUnhealthy())
+	require.EqualValues(t, 0, localUnhealthyGauge.Load())
 	b.forgetCache()
 	require.False(t, b.Open(ctx))
 }
