@@ -206,15 +206,17 @@ Lệnh huỷ của commerce (`SaleStateService`, chạy trước tx của catalo
 | Kiểm tra | Ở đâu | Bắt cái gì |
 |---|---|---|
 | I1 ×3, I2 ×3, I3, I4 ×2, I6 | `backend/internal/inventory/invariants.sql` (một file duy nhất cho Go, e2e và k6) | bán vượt GA hoặc bucket; tổng bucket lệch với ticket_type; held lệch với các hold ACTIVE; sold lệch với item đã trả; ghế held mà không có hold; quota lệch |
-| M1 | `payments/apply.go:461` | đơn đã trả mà không có lượt SUCCEEDED tương ứng |
-| M2 | `:464` | có lượt SUCCEEDED thừa mà không có refund |
-| M3 | `:470` | tiền về mà không có vé (gồm cả đơn PENDING_PAYMENT) |
-| R1 | `payments/reconcile.go:95` | refund kẹt quá 24 giờ |
-| R2 | `:98` | lượt thanh toán chưa có kết quả cuối sau 72 giờ |
+| M1 | `payments/apply.go` (`moneyInvariants`) | đơn đã trả mà không có lượt SUCCEEDED tương ứng |
+| M2 | như trên | có lượt SUCCEEDED thừa mà không có refund |
+| M3 | như trên | tiền về mà không có vé (gồm cả đơn PENDING_PAYMENT) |
+| R1 | `payments/reconcile.go` (`stuckInvariants`) | refund kẹt quá 24 giờ |
+| R2 | như trên | lượt thanh toán chưa có kết quả cuối sau 72 giờ |
 
 Riêng R2 với lượt EXPIRED: chỉ được miễn khi mã chờ (`pending_code`) cuối cùng sau thời điểm hết hạn là mã "chưa trả tiền" (VNPay 91/01, MoMo 1000/42). Các mã như 07, 7000, 7002, 9000, mã lạ, hay không có mã đều bị báo.
 
-Vi phạm được ghi log ERROR `alert=P1` và counter `ReconcileViolations`. I5 (vé) bị bỏ qua vì module tickets chưa có.
+Vi phạm được ghi log ERROR `alert=P1` và counter `ReconcileViolations`. I5 (ghế ↔ vé) vẫn bỏ qua: `inventory/invariants.sql` còn ghi "tickets out of scope" từ trước khi có ticketing; nay vé ở schema `ticketing`, nên kiểm này sẽ là truy vấn chéo schema (chưa có ai làm, chưa quyết làm ở đâu).
+
+- **Báo cáo đối soát bán vé** (GO-API-129): `GET /v1/admin/sales`, `/summary`, `/export.csv` (`commerce/commercehttp/sales.go`, trang admin `#/sales`). Chỉ đọc, chỉ bảng của commerce (đơn, item, lượt thanh toán, refund); staff đối chiếu với sao kê cổng. Không có bảng `reconciliation_run` / file settlement (spec 02 §1.12 chưa làm).
 
 ## 10. Ghế
 
@@ -280,6 +282,7 @@ Spec 04 §1.3, §4, §7. Code: `backend/internal/identity/{password,profile,rate
 
 Spec `06-waiting-room.md` §3, §7. Khách đi từ trang sự kiện tới checkout như sau:
 
+0. **Turnstile trước khi vào hàng** (GO-API-132, spec 06 §8.1; `wr/httpapi/turnstile.go`, `turnstile_breaker.go`): trang chờ chạy widget (execute mode) rồi gửi `turnstileToken` trong `join`; chỉ được miễn khi gửi kèm `existingTicket` còn hợp lệ. Queue-http gọi siteverify (2 s, action `wr-join`, kiểm `hostname` theo `TURNSTILE_HOSTNAMES`, `challenge_ts`, `idempotency_key`). "Không" rõ ràng → `403 BOT_CHECK_FAILED`; secret sai → `503 BOT_CHECK_UNAVAILABLE`, không bao giờ fail open; Cloudflare không trả lời (hoặc trang gửi sentinel `unavailable`) → chỉ fail open **khi breaker mở toàn cục** (probe của mỗi queue-http bỏ phiếu trong hash Redis `wr:turnstile:votes`; mở khi ≥ 2 voter sống và đa số tuyệt đối báo hỏng, một voter thì một phiếu là đủ), join đó ghi marker `TURNSTILE_UNVERIFIED` trước khi trả lời; breaker đóng → 503 + `Retry-After` (hoặc 403 cho sentinel). **Redeem:** phiên `strict` → mọi redeem cần token `wr-redeem`, không fail open; khách bị gắn cờ (điểm cờ đạt ngưỡng, F7) → token `wr-redeem-flagged`, không fail open; khách chỉ mang `TURNSTILE_UNVERIFIED` → bị thách, fail open được khi breaker mở. Checkout có Turnstile riêng (mục 13).
 1. Link phòng chờ mang `&event=<eventId>`. Trang `/waiting` gọi `GET /wr/v1/status?event=<id>`; `qid` trong body cho biết hàng phục vụ (hàng của sự kiện, hoặc `main`). Query của `status` phải đúng một dạng chuẩn (rỗng, `q=<qid>`, `event=<uuid chữ thường>`, không tham số khác, không mã hoá %, không trùng); dạng khác 400 `WR_QUEUE_INVALID` (`no-store`), vì khoá cache nginx bỏ qua hoa thường của tên tham số.
 2. Các lần sau trang gửi `?q=<qid>` (bỏ khi `main`) cho `join`, `redeem`, `me`, `status`. `q` sai định dạng thì 400 `WR_QUEUE_INVALID`; hàng không sống thì 409 `WR_OFF`.
 3. Ticket lưu ở `dt_wr_ticket:<qid>`, kênh đồng bộ tab `dt-wr:<qid>` (`main` giữ `dt_wr_ticket`, `dt-wr`). Admission mang `qid` của hàng đó.
@@ -294,6 +297,8 @@ Spec `06-waiting-room.md` §3, §7. Khách đi từ trang sự kiện tới chec
    - **Dấu `armed`:** sau khi commit phiên, queue-http ghi `wr:{eventId}:armed` = `<epoch>:<sessionId>` để guard chặn đơn không có admission ngay cả khi queue-controller chết (chưa ai ghi cfg, relay cũng không chạy): 503 tới khi controller ghi cfg. Ghi dấu lỗi → `503 WR_RECOVERING` (`details.reason = GATE_NOT_ARMED`, `Retry-After: 1`; phiên đã có trong PG), bấm bật lại (idempotent, cùng phiên) để ghi lại dấu. Tắt cổng và controller (khi kết thúc phiên trong Redis) xoá dấu; dấu sót lại bị bỏ qua khi projection đã có epoch đó ở trạng thái ENDED. Xoá dấu lỗi khi tắt chỉ log WARN: sự kiện còn bị gác tới khi projection thấy ENDED.
    - **Người đã có đơn khi bật** (carried): đơn `PENDING_PAYMENT` còn hold, không mang admission, của sự kiện E được đồng bộ vào `active` của hàng E (và tập `carried`) mỗi nhịp, nên tính vào `maxActive` và không bị đẩy quá tải; khi cổng tắt hoặc hàng kết thúc thì xoá. Tick: dọn `active` + đồng bộ carried **trước** khi chuyển trạng thái (spec 06 §6.1).
    - **Người mua:** nút "Mua vé" → `/waiting?…&event=E`; status OFF (`qid = E`, không `opensAt`) → thẳng sang checkout; đang xếp hàng mà cổng tắt → "Phòng chờ đã tắt — bạn có thể mua ngay." rồi sang checkout sau 1,5 giây.
+
+9. **Tự dừng và tự chạy lại** (GO-API-136, spec 06 §9.2; `wr/controller/auto_resume.go`, `waitingroom/00005`): leader tự `hardPause` phiên khi PG không ghi được 30 s (`PG_UNWRITABLE`) hoặc writer vé trễ > 30 s (`WRITER_LAG`), audit `WR_AUTO_HARD_PAUSE`, `hard_pause_auto = true`. Khi nguyên nhân khoẻ liên tục mọi tick trong `WR_AUTO_RESUME_HEALTHY_S` (mặc định 60 s; 0 = không bao giờ) leader gỡ dừng như action `resume` của admin, audit `WR_AUTO_RESUME`; tick hỏng hoặc đổi leader thì đếm lại từ đầu (cửa sổ nằm trong bộ nhớ). Dừng thủ công (`hard-pause`) không bao giờ tự gỡ. Mỗi tick leader đăng báo cáo sức khoẻ, GET gate / session của admin trả khối `health` (dòng trạng thái tab Phòng chờ, nút "Tiếp tục gọi số"). Trang chờ báo dừng kỹ thuật sẽ tự chạy lại và không ai mất chỗ. Runbook: [operations.md](operations.md).
 
 ## 17. Vé QR, "Vé của tôi" và soát vé (GO-API-97…104)
 
@@ -378,3 +383,9 @@ Mã: `backend/internal/outbox`, `backend/internal/platform/outboxrelay`.
 2. **Phiên → commerce** (GO-API-91): trigger của `waitingroom/00003` ghi `waitingroom.session.state` vào `waitingroom.outbox` mỗi lần ghi phiên làm đổi thứ guard đọc (trạng thái, `prequeue_at`, `opens_at`, `closes_at`, epoch, hold budget / rate, …; version tăng theo thứ tự commit), và `waitingroom.customer.revoked` / `admission.revoked` mỗi lượt thu hồi, trong tx ghi đó, dưới khoá dòng phiên. Queue-controller relay. Commerce `commerce.wr-projection` ghi `wr_queue` (một dòng mỗi queue, áp khi `(epoch, version)` lớn hơn) và `wr_revocation` (dọn sau 8 ngày khi phiên không còn sống, job `guard.revocation.cleanup`).
 3. **Guard đọc projection** (`GUARD_QUEUE_SOURCE=projection`): Resolve (sự kiện có cổng không, chưa mở → `QUEUE_NOT_OPEN`) và fallback khi Redis chết (phiên sống, epoch, hold budget / rate, danh sách thu hồi). Trễ đo được ≤ 1 s + cache 1 s (`TestProjectionLagBound`). **Không bao giờ mở cửa vì projection chậm:** `wr_queue` không có phiên sống của sự kiện → đọc thêm cfg Redis `wr:{eventId}:cfg` và dấu `armed` (một round trip, chỉ khi làm mới cache 1 s); cfg / dấu chỉ một phiên mà projection chưa thấy kết thúc → gác như khi đọc bảng (`ADMISSION_REQUIRED`, 503 lúc mở…), WARN + `dticket_guard_gate_from_cfg_total`. Redis sống thì guard vẫn quyết theo Redis như trước; Redis chết thì chỉ còn projection.
 4. **Sự kiện → phòng chờ:** consumer `waitingroom.event-state` (chặn) ghi `waitingroom.event_state` (trạng thái, giờ mở bán sớm nhất của các suất chưa huỷ, version) cho công tắc cổng (mục 15.8), và tự kết thúc phiên khi sự kiện `CANCELLED` / `ENDED`.
+
+### 16.6 Log sự kiện và audit (GO-API-131, ngoài đường mua)
+
+1. **Audit:** commerce, queue-http và identity gọi `platform/auditlog` `Emit` (request HTTP của route quan trọng, lần gọi / callback cổng thanh toán, từ chối / cờ chống lạm dụng). `Emit` chỉ đẩy vào hàng đợi trong bộ nhớ (10 000), goroutine riêng ghi thẳng Kafka `dticket.log.audit.v1` (client riêng, `acks=1`, không qua outbox); đầy hoặc Kafka chết → bỏ bản ghi, đếm `dticket_auditlog_dropped_total`. Mất được theo thiết kế; `AUDITLOG_ENABLED` tắt mặc định ở production (operations.md).
+2. **Eventlog:** group `eventlog` đọc 10 topic domain + topic audit, gộp batch (20 000 bản ghi / 32 MiB / 1 s), insert ClickHouse `eventlog.events`, **commit offset sau insert**; insert lỗi → thử lại mãi, không commit. Bản ghi không giải mã được → `eventlog.rejected`. Trùng do giao lại gộp theo `(topic, partition, offset)` ([data-model.md](data-model.md#clickhouse-eventlog-go-api-131)).
+3. **Đọc:** `GET /v1/admin/trace` (trang admin `#/trace`) truy theo id đơn, khách, vé, lượt thanh toán, request. Chỉ để truy vết, không đối soát tiền.
