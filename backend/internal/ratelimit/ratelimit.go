@@ -42,6 +42,8 @@ var (
 	OrderCreate   = Limit{Name: "order.create", Rate: 10.0 / 60, Burst: 10}
 	PaymentCreate = Limit{Name: "payment.create", Rate: 10.0 / 60, Burst: 10}
 	OrderGet      = Limit{Name: "order.get", Rate: 2, Burst: 2}
+	// OrderList: GET /v1/me/orders (the "Đơn hàng" tab and its "Xem thêm" pages)
+	OrderList = Limit{Name: "order.list", Rate: 1, Burst: 5}
 )
 
 // bucketScript: KEYS[1] hash {t: tokens, ts: ms}; ARGV rate (tokens per ms), burst. Clock: Redis TIME, so

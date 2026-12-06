@@ -104,7 +104,7 @@ func (m *Module) WithHealth(rec *apihealth.Recorder) *Module {
 // replay is answered before the guard and costs no hold budget, and needs no new Turnstile token: the
 // request hash ignores turnstileToken) → Turnstile (07 §8.1: a failed check spends no hold budget) → risk
 // score gate (one indexed read) → guard → phone_verified in the customer row (authoritative) → idempotency
-// Begin → handler. Cancel: BuyerAuth → lookup → Begin → handler. GET: BuyerAuth → rate limit (2/s).
+// Begin → handler. Cancel: BuyerAuth → lookup → Begin → handler. GET: BuyerAuth → rate limit (2/s; the list, list.go: 1/s burst 5).
 func (m *Module) Mount(r chi.Router) {
 	customerID := func(r *http.Request) string { return api.CustomerID(r.Context()) }
 	scope := func(r *http.Request) string {
@@ -126,6 +126,7 @@ func (m *Module) Mount(r chi.Router) {
 	r.With(m.auth.Middleware, m.rateLimit(ratelimit.OrderCreate), phoneClaim, createLookup, m.turnstile, m.riskGate,
 		guard.Middleware(m.guard, customerID)).
 		Method(http.MethodPost, "/v1/me/orders", create)
+	r.With(m.auth.Middleware, m.rateLimit(ratelimit.OrderList)).Get("/v1/me/orders", m.list)
 	r.With(m.auth.Middleware, m.rateLimit(ratelimit.OrderGet)).Get("/v1/me/orders/{id}", m.get)
 	r.With(m.auth.Middleware, lookup, begin).Post("/v1/me/orders/{id}/cancel", m.cancel)
 }
