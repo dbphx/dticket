@@ -39,6 +39,8 @@ describe('walkState: far / near / admitted / paused', () => {
   it('admitted when called or admitted', () => {
     expect(walkState(vm('CALLED', 1))).toBe('admitted');
     expect(walkState(vm('ADMITTED', 1))).toBe('admitted');
+    // GO-API-142: called but held for a place in the checkout: almost there, no celebration yet
+    expect(walkState({ ...vm('CALLED', 1), held: true })).toBe('near');
   });
   it('paused for a pause (the organiser\'s or the technical hard pause, both kind PAUSED)', () => {
     expect(walkState(vm('PAUSED', 0.95, 2))).toBe('paused');

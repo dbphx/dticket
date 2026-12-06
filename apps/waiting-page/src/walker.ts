@@ -20,10 +20,11 @@ export function walkPercent(progress: number | null | undefined): number {
 }
 
 /** The walker's state for a screen; null when the bar is not shown. */
-export function walkState(vm: Pick<ViewModel, 'kind' | 'progress' | 'position'>): Walk | null {
+export function walkState(vm: Pick<ViewModel, 'kind' | 'progress' | 'position' | 'held'>): Walk | null {
   if (vm.progress === null) return null;
   switch (vm.kind) {
-    case 'CALLED': case 'ADMITTED': return 'admitted';
+    case 'CALLED': return vm.held ? 'near' : 'admitted'; // held for a place: almost, not in yet (GO-API-142)
+    case 'ADMITTED': return 'admitted';
     case 'PAUSED': return 'paused'; // the organiser's pause and the queue's own technical hard pause (GO-API-136)
     case 'WAITING': {
       const pos = vm.position;

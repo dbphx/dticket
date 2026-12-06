@@ -54,17 +54,27 @@ export interface AdmissionDeps {
   onNotYet(): void;
   onError(e: unknown): void;
   /**
-   * Called but held: the checkout already has maxActive buyers (WR_BUSY CHECKOUT_FULL), with the cap; null once
-   * that is over (admitted, or another answer).
+   * Called but held: the checkout already has maxActive buyers (WR_BUSY CHECKOUT_FULL), or its free places are
+   * kept for lower called numbers still coming (QUEUE_AHEAD, GO-API-142), with the cap; null once that is over
+   * (admitted, or another answer).
    */
-  onFull?(full: { maxActive: number | null } | null): void;
+  onFull?(full: CheckoutFull | null): void;
   random?: () => number;
 }
 
-/** WR_BUSY because the checkout is full (not the per-second valve): the cap the session runs, if given. */
-export function checkoutFull(e: unknown): { maxActive: number | null } | null {
-  if (!(e instanceof WrApiError) || e.code !== 'WR_BUSY' || e.details.reason !== 'CHECKOUT_FULL') return null;
-  return { maxActive: typeof e.details.maxActive === 'number' ? e.details.maxActive : null };
+/** Why a called buyer is held for a place in the checkout, and the cap the session runs (if given). */
+export interface CheckoutFull {
+  maxActive: number | null;
+  /** QUEUE_AHEAD: a place is free but kept for someone with a lower number who is coming (FIFO, GO-API-142). */
+  ahead: boolean;
+}
+
+/** WR_BUSY because of the checkout's places (not the per-second valve): CHECKOUT_FULL or QUEUE_AHEAD. */
+export function checkoutFull(e: unknown): CheckoutFull | null {
+  if (!(e instanceof WrApiError) || e.code !== 'WR_BUSY') return null;
+  const r = e.details.reason;
+  if (r !== 'CHECKOUT_FULL' && r !== 'QUEUE_AHEAD') return null;
+  return { maxActive: typeof e.details.maxActive === 'number' ? e.details.maxActive : null, ahead: r === 'QUEUE_AHEAD' };
 }
 
 export class AdmissionCoordinator {

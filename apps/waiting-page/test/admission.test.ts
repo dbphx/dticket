@@ -115,7 +115,7 @@ describe('AdmissionCoordinator (leader-only redeem, review fix 3)', () => {
     const a = tab(new Bus(), { v: true }, r);
     a.c.want();
     await vi.advanceTimersByTimeAsync(1);
-    expect(a.onFull).toHaveBeenLastCalledWith({ maxActive: 1 });
+    expect(a.onFull).toHaveBeenLastCalledWith({ maxActive: 1, ahead: false });
     await vi.advanceTimersByTimeAsync(2000);
     expect(a.onFull).toHaveBeenLastCalledWith(null); // the per-second valve is not "full"
     await vi.advanceTimersByTimeAsync(300);
@@ -123,9 +123,11 @@ describe('AdmissionCoordinator (leader-only redeem, review fix 3)', () => {
     expect(a.onFull).toHaveBeenLastCalledWith(null);
   });
 
-  it('checkoutFull reads only WR_BUSY CHECKOUT_FULL', () => {
-    expect(checkoutFull(new WrApiError(429, 'WR_BUSY', { reason: 'CHECKOUT_FULL', maxActive: 5 }))).toEqual({ maxActive: 5 });
-    expect(checkoutFull(new WrApiError(429, 'WR_BUSY', { reason: 'CHECKOUT_FULL' }))).toEqual({ maxActive: null });
+  it('checkoutFull reads only WR_BUSY CHECKOUT_FULL / QUEUE_AHEAD', () => {
+    expect(checkoutFull(new WrApiError(429, 'WR_BUSY', { reason: 'CHECKOUT_FULL', maxActive: 5 }))).toEqual({ maxActive: 5, ahead: false });
+    expect(checkoutFull(new WrApiError(429, 'WR_BUSY', { reason: 'CHECKOUT_FULL' }))).toEqual({ maxActive: null, ahead: false });
+    // GO-API-142: a free place kept for a lower called number
+    expect(checkoutFull(new WrApiError(429, 'WR_BUSY', { reason: 'QUEUE_AHEAD', maxActive: 1 }))).toEqual({ maxActive: 1, ahead: true });
     expect(checkoutFull(new WrApiError(429, 'WR_BUSY', { reason: 'RATE' }))).toBeNull();
     expect(checkoutFull(new WrApiError(409, 'WR_NOT_YET', {}))).toBeNull();
     expect(checkoutFull(new Error('x'))).toBeNull();

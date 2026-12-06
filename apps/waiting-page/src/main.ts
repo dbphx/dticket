@@ -1,6 +1,6 @@
 // Waiting page entry (spec 06 §7, §9.2; spec 04 "/waiting"; Task 12 rulings 1–9 and review fixes).
 import { deviceHash } from './device.js';
-import { AdmissionCoordinator, backoffMs, isTransient, type AdmissionInfo } from './admission.js';
+import { AdmissionCoordinator, backoffMs, isTransient, type AdmissionInfo, type CheckoutFull } from './admission.js';
 import { BotCheck, botCheckLine, isBotCheckFailed, type BotCheckPhase } from './bot-check.js';
 import { ServerClock } from './clock.js';
 import { pickStrings } from './i18n.js';
@@ -147,7 +147,7 @@ let error: string | null = null;
 let errorWait: { e: unknown; until: number } | null = null;
 let notice: string | null = null;
 /** Our number was called but the checkout is full (maxActive buyers on it): we wait for a free place. */
-let full: { maxActive: number | null } | null = null;
+let full: CheckoutFull | null = null;
 /** Bumped when the page moves to another queue: work started for the old one does not count for the new one. */
 let queueEpoch = 0;
 let queueKnown = false;
@@ -301,7 +301,7 @@ const newAdmission = (channel: BroadcastChannel) => new AdmissionCoordinator({
   onAuth: () => goLogin(),
   onNotYet: () => void me().catch(() => {}),
   onFull: (f) => {
-    const changed = (f?.maxActive ?? -1) !== (full?.maxActive ?? -1) || !!f !== !!full;
+    const changed = (f?.maxActive ?? -1) !== (full?.maxActive ?? -1) || !!f !== !!full || f?.ahead !== full?.ahead;
     full = f;
     if (changed) render();
   },
@@ -389,7 +389,7 @@ function render(): void {
   const base = view(status, ticket, clock, { strings, pollFailed });
   // called, but every checkout place is taken: say so instead of "taking you to checkout"
   const vm = gateWatch.see(base.kind === 'CALLED' && full
-    ? { ...base, headline: strings.calledFull, detail: strings.calledFullDetail(full.maxActive) }
+    ? { ...base, headline: strings.calledFull, detail: full.ahead ? strings.calledAheadDetail : strings.calledFullDetail(full.maxActive), held: true }
     : base, !!status, strings);
   const turn = vm.kind === 'CALLED' || vm.kind === 'ADMITTED';
   ui.render(vm, {

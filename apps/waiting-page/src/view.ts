@@ -33,6 +33,11 @@ export interface ViewModel {
   redirect: boolean;
   message: string | null;
   events: EventBadge[];
+  /**
+   * CALLED but held for a place in the checkout (WR_BUSY CHECKOUT_FULL / QUEUE_AHEAD): "almost your turn", not
+   * "taking you to checkout" (GO-API-142): no celebration yet.
+   */
+  held?: boolean;
 }
 
 export interface ViewOpts {

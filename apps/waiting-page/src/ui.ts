@@ -149,7 +149,7 @@ export class Ui {
     if (x.errorTicking && e.error.textContent && !e.error.hidden) e.error.setAttribute('aria-live', 'off');
     else e.error.removeAttribute('aria-live');
     show(e.error, x.error);
-    setPose(e.mascot, x.error ? 'sorry' : POSE[vm.kind]);
+    setPose(e.mascot, x.error ? 'sorry' : vm.held ? 'wait' : POSE[vm.kind]);
 
     const waiting = vm.progress !== null && (vm.kind === 'WAITING' || vm.kind === 'PAUSED' || vm.kind === 'CALLED');
     e.waiting.hidden = !waiting;
