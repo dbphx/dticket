@@ -484,15 +484,15 @@ Kiểm chữ ký ticket, `cid == sub` của phiên đăng nhập, `ep == epoch`.
 | 4 | `e.seq == null` | `409 WR_NOT_YET` (nhóm trước, chưa mở cửa) |
 | 5 | `ticketSeq ≠ e.seq` | `409 WR_TICKET_STALE`, `details.ticket` là ticket đúng |
 | 6 | `e.seq > serving` | `409 WR_NOT_YET`, `details.serving` |
-| 7 | `hardPause` hoặc `brakeFactor = 0` | `503 WR_PAUSED` |
+| 7 | `hardPause` hoặc `brakeFactor = 0`. Khách `WAITING` bị từ chối ở đây vẫn được ghi `door` = now và vào `line` (GO-API-142): dừng lâu không làm mất thứ tự | `503 WR_PAUSED` |
 | 8 | Hết hạn: `calledClock = activeClock` đầu tiên trong `passed` có score ≥ `e.seq`; `ref = e.firstTryAt ?? activeClock`; nếu `ref − calledClock > redeemWindow` | đặt `EXPIRED`, `410 WR_TICKET_EXPIRED` |
 | 9 | Lần thử đầu: ghi `e.firstTryAt = activeClock` (nếu chưa có) | — |
-| 10 | `ZCARD active ≥ maxActive` (gồm carried, §5.3) | `429 WR_BUSY` `{reason: CHECKOUT_FULL}` |
-| 10a | (GO-API-142) Chỗ trống `free = maxActive − ZCOUNT active` không lớn hơn số người **còn sống** trong `line` có `seq` nhỏ hơn và đã được gọi. Còn sống = chưa thử và được gọi chưa quá `LineLiveMs` (15 s, `activeClock`), hoặc bị từ chối ở cửa (`door`) trong 15 s gần nhất. `ZCOUNT line` dưới seq < `free` thì bỏ qua (không quét); ngược lại quét tối đa 200 member thấp nhất, xoá member chết | `429 WR_BUSY` `{reason: QUEUE_AHEAD}`, gợi ý thử lại như `CHECKOUT_FULL` |
+| 10 | `ZCOUNT active (now, +inf] ≥ maxActive` (admission còn hạn, gồm carried, §5.3) | `429 WR_BUSY` `{reason: CHECKOUT_FULL}` |
+| 10a | (GO-API-142) Chỗ trống `free = maxActive − ZCOUNT active` không lớn hơn số người **còn sống** trong `line` có `seq` nhỏ hơn và đã được gọi. Còn sống = có mặt ở cửa (`door`, mọi lần bị từ chối kể cả `WR_PAUSED` và lần hoàn tác) trong 15 s gần nhất; nếu chưa từng thử thì được gọi chưa quá `LineLiveMs` (15 s, `activeClock`; không có bản ghi `passed` = chết). `ZCOUNT line` dưới seq < `free` thì bỏ qua (không quét); ngược lại quét tối đa 200 member thấp nhất, xoá member chết | `429 WR_BUSY` `{reason: QUEUE_AHEAD}`, gợi ý thử lại như `CHECKOUT_FULL` |
 | 11 | bucket van 1 (`rate × brakeFactor`/s, `burst`) hết token | `429 WR_BUSY` |
 | 12 | Thành công: sinh `jti`, `exp`; `ZADD active`; `e.status = ADMITTED`, `e.jti`, `e.admExp`, `e.holdsUsed = 0` | — |
 
-- Bước 10a: chỗ trống đi theo thứ tự số trong nhóm đã gọi (FIFO), nguyên tử trong một Lua nên đúng với nhiều queue-http. Người không tới giữ chỗ tối đa 15 s; người đã thử rồi bỏ đi giữ chỗ tối đa 15 s sau lần thử cuối. Họ quay lại trong `redeemWindow` thì chờ chỗ kế tiếp như mọi người. Mọi lần `429` và lần thử bị từ chối đều ghi khách vào `line` (entry có từ trước GO-API-142).
+- Bước 10a: chỗ trống đi theo thứ tự số trong nhóm đã gọi (FIFO), nguyên tử trong một Lua nên đúng với nhiều queue-http. Người không tới giữ chỗ tối đa 15 s; người đã thử rồi bỏ đi giữ chỗ tối đa 15 s sau lần thử cuối. **Cái giá:** mỗi người không tới đứng đầu nhóm làm một chỗ trống bỏ không tối đa 15 s cộng một khoảng gợi ý thử lại (2–10 s) của người sau. Mỗi nhịp controller chạy `prune_line.lua` (leader, ≤ 1.000 member thấp nhất đã gọi) xoá member chết, để nhánh nhanh (`ZCOUNT` < chỗ trống) không bị người không tới chồng lên. Họ quay lại trong `redeemWindow` thì chờ chỗ kế tiếp như mọi người. Mọi lần `429` và lần thử bị từ chối đều ghi khách vào `line` (entry có từ trước GO-API-142).
 - Do dùng `activeClock`, **thời gian `hardPause` và `RECOVERING` không bị tính** vào `redeemWindow`. Lần thử đầu nằm trong hạn thì các lần thử lại do `429` không bao giờ làm hết hạn.
 - `retryAfterMs` cho `429`: `clamp(1000 × backlog / max(effRate, 1), 500, 5000)`, jitter ±30 %.
 - Sau Lua: ký JWT, **INSERT `waiting_room_admission` đồng bộ** (≤ 70 dòng/s). Insert lỗi thì hoàn tác trong Redis (`ZREM active`, `e.status = WAITING`) rồi trả `503`. Ghi `e.admJwt`. Trả `200 { admission, expiresAt }` kèm cookie.
