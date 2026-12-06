@@ -234,6 +234,7 @@ Spec: `06-waiting-room.md`.
 ### `orders`
 - **Route:**
   - `POST /v1/me/orders` (thứ tự middleware ở [flows.md](flows.md#1-tạo-đơn-giữ-chỗ)).
+  - `GET /v1/me/orders` (danh sách đơn của khách, keyset, cursor mờ, `limit` ≤ 50, rate limit `order.list`; [flows.md §4b](flows.md#4b-quản-lý-vé-danh-sách-đơn-của-khách-go-api-144)).
   - `GET /v1/me/orders/{id}` (OrderView có payments và refunds).
   - `POST /v1/me/orders/{id}/cancel`, khi đơn không ở trạng thái chờ thì `ORDER_NOT_PENDING`.
 - **Id tất định:** `OrderID(customerId, key)`, `AttemptID`, `ProviderRef` là UUIDv5.

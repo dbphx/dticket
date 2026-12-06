@@ -188,7 +188,7 @@ Bảng route cuối (GO-API-92), được `tools/gateway/routes.test.mjs` (`pnpm
   - `/v1/events` → `catalog`.
   - `^~ /v1/me/tickets`, `^~ /v1/checkin/` (thiết bị soát vé) → `ticketing`; `= /v1/checkin/enroll` giới hạn 10 r/phút mỗi IP (burst 5), vượt → `429 RATE_LIMITED` (JSON).
   - `^~ /v1/admin/` và mọi `/v1/` khác → **404**. `/dev/*` không có ở đây.
-  - Các trang `/`, `/login`, `/signup`, `/account`, `/events`, `/events/{slug}`, `/checkout/{slug}`, `/payment-result`, `/tickets` ("Vé của tôi", QR vẽ ở client, bản sao offline trong localStorage `dt_my_tickets_v1` gắn với chủ (sub của access token), xoá khi đăng nhập / đăng xuất; service worker `/tickets-sw.js` scope `/tickets`, `Cache-Control: no-cache`), `/waiting` phục vụ file tĩnh; đường dẫn lạ → 404 (không bao giờ là trang chờ).
+  - Các trang `/`, `/login`, `/signup`, `/account`, `/events`, `/events/{slug}`, `/checkout/{slug}`, `/payment-result`, `/tickets` ("Vé của tôi", QR vẽ ở client, bản sao offline trong localStorage `dt_my_tickets_v1` gắn với chủ (sub của access token), xoá khi đăng nhập / đăng xuất; service worker `/tickets-sw.js` scope `/tickets`, `Cache-Control: no-cache`), `/me/tickets` ("Quản lý vé": cùng `tickets.html`, thêm tab Đơn hàng; cùng service worker, scope `/me/tickets`), `/waiting` phục vụ file tĩnh; đường dẫn lạ → 404 (không bao giờ là trang chờ).
   - `/checkin/` → PWA soát vé tĩnh (`apps/checkin/dist` baked vào image `web` tại `/usr/share/nginx/checkin`; dev: mount `apps/checkin/dist`); `= /checkin/`, `/checkin/sw.js`, `manifest.webmanifest` là `no-cache`; `/checkin` → 302 `/checkin/`.
 - **`:8081`, backoffice, chỉ bind 127.0.0.1**
   - `/backoffice/` phục vụ SPA staff. Có CSP.
