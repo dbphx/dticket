@@ -156,6 +156,13 @@ export interface Strings {
     leaveAsk: string;
     leaveStay: string;
     leaveGo: string;
+    /** Leaving while an order of the page still holds tickets (GO-API-143): give them back now? */
+    holdTitle: string;
+    /** `left`: the hold's time left (mm:ss), null when unknown. */
+    holdAsk: (left: string | null) => string;
+    holdRelease: string;
+    holdKeep: string;
+    holdStay: string;
   };
   result: {
     title: string;
@@ -503,6 +510,11 @@ export const VI: Strings = {
     leaveAsk: 'Rời trang mua vé? Bạn sẽ mất lượt mua và người tiếp theo trong hàng chờ sẽ được vào.',
     leaveStay: 'Ở lại',
     leaveGo: 'Rời trang',
+    holdTitle: 'Huỷ giữ vé?',
+    holdAsk: (left) => `Vé bạn đang giữ sẽ được trả lại ngay để người khác mua.${left ? ` Vé còn được giữ cho bạn ${left}.` : ''}`,
+    holdRelease: 'Huỷ giữ vé và rời trang',
+    holdKeep: 'Giữ vé, rời trang',
+    holdStay: 'Ở lại',
   },
   result: {
     title: 'Kết quả thanh toán',
@@ -793,6 +805,11 @@ export const EN: Strings = {
     leaveAsk: 'Leave the ticket page? You will lose your turn and the next person in the queue will get in.',
     leaveStay: 'Stay',
     leaveGo: 'Leave',
+    holdTitle: 'Release your tickets?',
+    holdAsk: (left) => `The tickets you are holding will be released right away for others to buy.${left ? ` They are held for you for another ${left}.` : ''}`,
+    holdRelease: 'Release tickets and leave',
+    holdKeep: 'Keep tickets, leave',
+    holdStay: 'Stay',
   },
   result: {
     title: 'Payment result',

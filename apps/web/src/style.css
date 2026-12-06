@@ -467,6 +467,9 @@ select { font: inherit; padding: 10px 12px; border-radius: 16px; border: 2px sol
   box-shadow: 0 5px 0 var(--edge-2), 0 24px 50px -20px rgba(6, 28, 22, .5); }
 .leave-box p { margin: 0; line-height: 1.5; }
 .leave-box .actions { justify-content: flex-end; }
+.leave-box h2 { font-size: 1.2rem; }
+/* "Huỷ giữ vé?": three choices, stacked full width on a phone */
+@media (max-width: 30rem) { .leave-box .hold-actions { flex-direction: column; align-items: stretch; } }
 
 /* sign-in tabs (login.ts): "Tên đăng nhập" / "Số điện thoại" */
 .tabs { display: flex; gap: 4px; padding: 5px; border-radius: var(--r-pill); background: var(--sky-soft); margin-bottom: 18px; border: 2px solid color-mix(in srgb, var(--sky) 18%, transparent); }

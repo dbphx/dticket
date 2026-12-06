@@ -7,6 +7,9 @@
 // The gateway (or the mock pay page) returns to /payment-result?orderId= (payment-result.ts).
 // While the tab holds a waiting-room admission, leaving the checkout by the site's own links (or "Rời khỏi trang
 // mua vé") asks first, then gives the place back (POST /wr/v1/release) so the next number is called at once.
+// While an order of the page still holds tickets, leaving (the site's links, "Rời khỏi trang mua vé", the
+// browser's Back) asks "Huỷ giữ vé?" first: cancel and go, keep and go, or stay; closing the tab or reloading
+// only gets the browser's own prompt (hold-guard.ts).
 import { admissionForEvent, clearAdmissionForEvent, clearOrder, readOrder, releasePath, saveOrder } from './admission.js';
 import { ADMISSION_WARN_MS, admissionDeadline, lapsedUrl, soldOut } from './admission-timer.js';
 import { showWithCountdown, stopCountdown as stopRetryCountdown } from './retry-countdown.js';
@@ -18,6 +21,7 @@ import { maxQty, MAX_PER_ORDER, orderBody, selectionTotal, validBuyerEmail, type
 import { PAYMENT_HOSTS, PAYMENT_METHODS, TURNSTILE_SITE_KEY } from './config.js';
 import { deviceHash } from './device.js';
 import { go } from './go.js';
+import { holdLeftMs, holdsTickets, LeaveGuard } from './hold-guard.js';
 import { countdown, formatDateTime, formatMoney, formatPrice } from './format.js';
 import { maskContact } from './account.js';
 import { discardIntent, intentKey, keepsIntent } from './intent.js';
@@ -63,6 +67,11 @@ const leaveBtn = $('leave') as HTMLButtonElement;
 const leaveDialog = $('leave-dialog');
 const leaveStay = $('leave-stay') as HTMLButtonElement;
 const leaveGo = $('leave-go') as HTMLButtonElement;
+const holdDialog = $('hold-dialog');
+const holdAsk = $('hold-ask');
+const holdRelease = $('hold-release') as HTMLButtonElement;
+const holdKeep = $('hold-keep') as HTMLButtonElement;
+const holdStay = $('hold-stay') as HTMLButtonElement;
 
 document.title = `${tc.title} — DTicket`;
 $('title').textContent = tc.title;
@@ -91,6 +100,10 @@ leaveBtn.textContent = tc.leave;
 $('leave-ask').textContent = tc.leaveAsk;
 leaveStay.textContent = tc.leaveStay;
 leaveGo.textContent = tc.leaveGo;
+$('hold-title').textContent = tc.holdTitle;
+holdRelease.textContent = tc.holdRelease;
+holdKeep.textContent = tc.holdKeep;
+holdStay.textContent = tc.holdStay;
 $('seatmap').setAttribute('aria-label', tc.seatMapLabel);
 $('zones-h').textContent = tc.zones;
 $('zones-hint').textContent = tc.zonesHint;
@@ -188,8 +201,16 @@ function blockPlace(ms: number): void {
   unblockTimer = setTimeout(() => { if (!busy) placeBtn.disabled = false; }, unblockAt - Date.now());
 }
 
+/** Leaves the page on purpose (the result page, the login, the gateway): no "Huỷ giữ vé?" and no browser prompt. */
+function goTo(url: string, replace = false): void {
+  leaving = true;
+  paintLeave();
+  if (replace) go.replace(url);
+  else go.assign(url);
+}
+
 function toLogin(): void {
-  location.replace(loginUrl(location.pathname + location.search));
+  goTo(loginUrl(location.pathname + location.search), true);
 }
 
 // ------------------------------------------------------------------ step 1: choose
@@ -544,7 +565,11 @@ async function admissionLapsed(): Promise<void> {
   errorBox.hidden = false;
   location.replace(lapsedUrl(slug));
 }
-setInterval(() => { paintAdmission(); paintLeave(); }, 1_000);
+setInterval(() => {
+  paintAdmission();
+  paintLeave();
+  if (!holdDialog.hidden) paintHoldAsk();
+}, 1_000);
 
 function renderLegend(): void {
   const dot = (cls: string, text: string) => el('li', {}, el('span', { class: `dot ${cls}`, 'aria-hidden': 'true' }), text);
@@ -662,7 +687,7 @@ function renderMethods(): void {
 function showOrder(v: OrderView, resumed: boolean): void {
   if (v.status !== 'PENDING_PAYMENT') {
     // paid or refunded elsewhere: the result page tells which (EXPIRED / CANCELLED never get here: resumeOrder)
-    location.assign(paymentResultUrl(v.orderId));
+    goTo(paymentResultUrl(v.orderId));
     return;
   }
   order = v;
@@ -758,6 +783,8 @@ function startCountdown(v: OrderView): void {
 
 function holdExpired(): void {
   stopCountdown();
+  closeHold(); // nothing left to give back
+  paintLeave();
   if (slug) clearOrder(storage, slug);
   payBtn.disabled = true;
   cancelBtn.disabled = true;
@@ -837,6 +864,8 @@ async function pay(): Promise<void> {
       return;
     }
     say(tc.paying);
+    leaving = true; // to the gateway: no "Huỷ giữ vé?", no browser prompt
+    paintLeave();
     await saveProfileEmail(email);
     go.assign(to);
     return; // leaving: the buttons stay off
@@ -845,7 +874,7 @@ async function pay(): Promise<void> {
     const code = e instanceof ApiError ? e.code : '';
     if (code === 'UNAUTHENTICATED') return toLogin();
     if (code === 'ORDER_NOT_PENDING') {
-      location.assign(paymentResultUrl(o.orderId));
+      goTo(paymentResultUrl(o.orderId));
       return;
     }
     showError(e);
@@ -885,7 +914,7 @@ async function cancel(): Promise<void> {
     if (code === 'UNAUTHENTICATED') return toLogin();
     if (code === 'ORDER_NOT_PENDING') {
       // paid, expired or cancelled meanwhile: the result page says which
-      location.assign(paymentResultUrl(o.orderId));
+      goTo(paymentResultUrl(o.orderId));
       return;
     }
     say('');
@@ -917,21 +946,28 @@ function holdsPlace(): boolean {
   return pageAdmission() !== null && order?.status !== 'PAID';
 }
 
+/** The order open on the page still holds tickets (GO-API-143): leaving asks "Huỷ giữ vé?" first. */
+function holdsHere(): boolean {
+  return body.dataset.step === 'ORDER' && holdsTickets(order, leaving, Date.now());
+}
+
 function paintLeave(): void {
   const step = body.dataset.step;
   // hidden while a request of the checkout is on its way ("Đặt vé", pay, cancel): its answer decides first
-  leaveBtn.hidden = !(step === 'PICK' || step === 'ORDER') || busy || !holdsPlace();
+  leaveBtn.hidden = !(step === 'PICK' || step === 'ORDER') || busy || !(holdsPlace() || holdsHere());
+  guard.sync(holdsHere());
 }
 
 /** Where to go once the buyer confirmed (null: the dialog is closed). */
 let leaveTo: (() => void) | null = null;
 let leaving = false;
 
-/** `go` at once when there is no place to give back; otherwise ask in the page first. */
-function askLeave(go: () => void): void {
+/** `to` at once when there is nothing to give back; otherwise ask in the page first. */
+function askLeave(to: () => void): void {
   if (leaving || busy) return;
-  if (!holdsPlace()) return go();
-  leaveTo = go;
+  if (holdsHere()) return askHold(to);
+  if (!holdsPlace()) return to();
+  leaveTo = to;
   leaveDialog.hidden = false;
   leaveStay.focus();
 }
@@ -942,14 +978,8 @@ function stay(): void {
   leaveBtn.focus();
 }
 
-/** Gives the place back (best effort: the buyer goes even if queue-http does not answer), then goes. */
-async function leaveNow(): Promise<void> {
-  const go = leaveTo;
-  if (!go || leaving || busy) return;
-  leaving = true;
-  leaveTo = null;
-  leaveGo.disabled = true;
-  leaveStay.disabled = true;
+/** Gives the checkout place back (best effort: the buyer goes even if queue-http does not answer). */
+async function givePlaceBack(): Promise<void> {
   const adm = pageAdmission();
   if (adm) {
     const release = api.call('POST', releasePath(adm.admission), { auth: true, body: {} }).catch(() => undefined);
@@ -957,34 +987,176 @@ async function leaveNow(): Promise<void> {
   }
   dropAdmission();
   admissionUntil = null;
+}
+
+/** Gives the place back, then goes. */
+async function leaveNow(): Promise<void> {
+  const to = leaveTo;
+  if (!to || leaving || busy) return;
+  leaving = true;
+  leaveTo = null;
+  leaveGo.disabled = true;
+  leaveStay.disabled = true;
+  await givePlaceBack();
   // the memo goes too (the pending order itself is left to expire, or to be cancelled from "Đơn của tôi")
   if (slug && order?.status !== 'PAID') clearOrder(storage, slug);
   leaveDialog.hidden = true;
   body.dataset.result = 'LEFT';
-  go();
+  to();
 }
 /** How long leaving waits for the release before going anyway. */
 const RELEASE_WAIT_MS = 3_000;
 
+// ---- "Huỷ giữ vé?" (GO-API-143)
+
+/** Where "Huỷ giữ vé và rời trang" / "Giữ vé, rời trang" go (null: the dialog is closed). */
+let holdTo: (() => void) | null = null;
+/** The dialog answers the browser's Back: "Ở lại" puts the guard entry back. */
+let holdByBack = false;
+
+/** Back popped the guard entry while the order holds tickets: ask; leaving goes back where the buyer came from. */
+const guard = new LeaveGuard(window, () => {
+  if (busy || leaving) { guard.arm(); return; } // a request on its way decides first
+  if (!leaveDialog.hidden) stay();
+  askHold(() => guard.back(() => go.assign('/events')), true);
+});
+
+function paintHoldAsk(): void {
+  const left = holdLeftMs(order, Date.now());
+  holdAsk.textContent = tc.holdAsk(left === null ? null : countdown(left));
+}
+
+function askHold(to: () => void, byBack = false): void {
+  holdTo = to;
+  holdByBack = byBack;
+  paintHoldAsk();
+  holdDialog.hidden = false;
+  holdStay.focus();
+}
+
+function closeHold(): void {
+  holdTo = null;
+  holdDialog.hidden = true;
+  if (holdByBack) guard.arm();
+  holdByBack = false;
+}
+
+function holdStayNow(): void {
+  closeHold();
+  (leaveBtn.hidden ? payBtn : leaveBtn).focus();
+}
+
+/** "Giữ vé, rời trang": the order, its memo and the admission stay (back on this page, it shows again). */
+function holdKeepNow(): void {
+  const to = holdTo;
+  if (!to || leaving || busy) return;
+  holdTo = null;
+  holdByBack = false;
+  holdDialog.hidden = true;
+  leaving = true;
+  paintLeave();
+  body.dataset.result = 'LEFT';
+  to();
+}
+
+function holdButtons(disabled: boolean): void {
+  for (const b of [holdRelease, holdKeep, holdStay]) b.disabled = disabled;
+}
+
+/**
+ * "Huỷ giữ vé và rời trang": cancels the order (its own Idempotency-Key, as "Huỷ đơn"), gives the checkout place
+ * back, then goes. An order already over (paid, expired, cancelled: ORDER_NOT_PENDING) just goes; any other
+ * failure stays on the page and says why.
+ */
+async function holdReleaseNow(): Promise<void> {
+  const to = holdTo;
+  const o = order;
+  if (!to || !o || leaving || busy) return;
+  setBusy(true);
+  holdButtons(true);
+  payBtn.disabled = true;
+  cancelBtn.disabled = true;
+  clearError();
+  say(tc.cancelling);
+  const scope = `cancel:${o.orderId}`;
+  const key = intentKey(storage, scope, {});
+  try {
+    await api.call('POST', `/v1/me/orders/${encodeURIComponent(o.orderId)}/cancel`, { auth: true, headers: { 'idempotency-key': key } });
+    discardIntent(storage, scope);
+  } catch (e) {
+    if (!keepsIntent(e)) discardIntent(storage, scope);
+    const code = e instanceof ApiError ? e.code : '';
+    if (code !== 'ORDER_NOT_PENDING') {
+      holdButtons(false);
+      setBusy(false);
+      closeHold();
+      if (code === 'UNAUTHENTICATED') return toLogin();
+      payBtn.disabled = payRefused;
+      cancelBtn.disabled = false;
+      say('');
+      showError(e);
+      return;
+    }
+  }
+  // the tickets are back on sale (or the order was over already): the checkout place goes too
+  leaving = true;
+  await givePlaceBack();
+  if (slug) clearOrder(storage, slug);
+  holdTo = null;
+  holdByBack = false;
+  holdDialog.hidden = true;
+  holdButtons(false);
+  setBusy(false);
+  body.dataset.result = 'CANCELLED';
+  to();
+}
+
+/** Keeps Tab inside an open dialog; Escape is "Ở lại". */
+function dialogKeys(dialog: HTMLElement, onEscape: () => void): void {
+  dialog.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      onEscape();
+      return;
+    }
+    if (ev.key !== 'Tab') return;
+    const items = [...dialog.querySelectorAll<HTMLButtonElement>('button')].filter((b) => !b.disabled && !b.hidden);
+    if (items.length === 0) return;
+    const first = items[0]!;
+    const last = items[items.length - 1]!;
+    if (ev.shiftKey && document.activeElement === first) {
+      ev.preventDefault();
+      last.focus();
+    } else if (!ev.shiftKey && document.activeElement === last) {
+      ev.preventDefault();
+      first.focus();
+    }
+  });
+}
+
 // the site's own ways off this page: the logo, the top bar's links (Sự kiện, the account), "Về danh sách sự
-// kiện", and "Đăng xuất". Captured (on body, their ancestor) before their own handlers; a modified click (new
-// tab) leaves this page alone.
+// kiện", "Sửa thông tin" and "Đăng xuất". Captured (on body, their ancestor) before their own handlers; a
+// modified click (new tab) leaves this page alone.
 body.addEventListener('click', (ev) => {
   if (leaving || !(ev.target instanceof Element)) return;
   const link = ev.target.closest<HTMLAnchorElement>('a.logo[href], #nav a[href], #to-events[href], #edit-profile[href]');
   const logout = link ? null : ev.target.closest<HTMLButtonElement>('#logout');
   if (!link && !logout) return;
   if (link && (ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey)) return;
-  if (!holdsPlace()) return;
+  if (!holdsPlace() && !holdsHere()) return;
   ev.preventDefault();
   ev.stopImmediatePropagation();
   if (busy) return; // an order (or payment) on its way: no leaving until it answers
-  askLeave(link ? () => location.assign(link.href) : () => logout!.click());
+  askLeave(link ? () => go.assign(link.href) : () => logout!.click());
 }, true);
-leaveBtn.addEventListener('click', () => askLeave(() => location.assign('/events')));
+leaveBtn.addEventListener('click', () => askLeave(() => go.assign('/events')));
 leaveStay.addEventListener('click', stay);
 leaveGo.addEventListener('click', () => void leaveNow());
-leaveDialog.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') stay(); });
+dialogKeys(leaveDialog, stay);
+holdRelease.addEventListener('click', () => void holdReleaseNow());
+holdKeep.addEventListener('click', holdKeepNow);
+holdStay.addEventListener('click', holdStayNow);
+dialogKeys(holdDialog, () => { if (!busy) holdStayNow(); });
 
 // ------------------------------------------------------------------ load
 

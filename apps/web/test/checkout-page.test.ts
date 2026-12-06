@@ -59,9 +59,17 @@ function json(a: Exclude<Answer, 'network' | 'hang'>): Response {
 // test's DOM by id), so every interval a test starts is stopped after it
 const intervals: ReturnType<typeof setInterval>[] = [];
 const realSetInterval = globalThis.setInterval;
+// and the window listeners of an earlier import (popstate, beforeunload …) would still answer this test's events
+const winListeners: [string, EventListenerOrEventListenerObject][] = [];
+const realAdd = window.addEventListener.bind(window);
 
 beforeEach(() => {
   vi.resetModules();
+  window.addEventListener = ((type: string, fn: EventListenerOrEventListenerObject, o?: AddEventListenerOptions | boolean) => {
+    winListeners.push([type, fn]);
+    realAdd(type, fn, o);
+  }) as typeof window.addEventListener;
+  history.replaceState(null, '', location.href);
   vi.stubGlobal('setInterval', ((fn: () => void, ms?: number) => {
     const id = realSetInterval(fn, ms);
     intervals.push(id);
@@ -124,6 +132,9 @@ beforeEach(() => {
 
 afterEach(() => {
   for (const id of intervals.splice(0)) clearInterval(id);
+  for (const [type, fn] of winListeners.splice(0)) window.removeEventListener(type, fn);
+  window.addEventListener = realAdd;
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -420,6 +431,7 @@ function admitted(token = ADM): void {
 }
 const releases = () => sent.filter((x) => x.method === 'POST' && x.path === '/wr/v1/release');
 const dialog = () => q('#leave-dialog');
+const holdDialog = () => q('#hold-dialog');
 function clickLink(sel: string): MouseEvent {
   const ev = new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });
   q(sel).dispatchEvent(ev);
@@ -528,7 +540,7 @@ describe('leaving the checkout gives the place back', () => {
     expect(document.body.dataset.result).toBe('LEFT');
   });
 
-  it('confirm on the order step: release, admission and order memo cleared, the order itself is not cancelled', async () => {
+  it('on the order step "Huỷ giữ vé và rời trang": the order is cancelled, then the place goes back and the page goes', async () => {
     admitted();
     await open();
     q<HTMLButtonElement>('li[data-tt="ga"] .more').click();
@@ -538,13 +550,35 @@ describe('leaving the checkout gives the place back', () => {
     expect(document.body.dataset.step).toBe('ORDER');
     expect(q('#leave').hidden).toBe(false);
     clickLink('a.logo');
-    q<HTMLButtonElement>('#leave-go').click();
+    expect(dialog().hidden).toBe(true);
+    expect(holdDialog().hidden).toBe(false);
+    q<HTMLButtonElement>('#hold-release').click();
     await settle();
-    expect(releases()).toHaveLength(1);
+    const cancelAt = sent.findIndex((x) => x.path === '/v1/me/orders/o-5/cancel');
+    const releaseAt = sent.findIndex((x) => x.path === '/wr/v1/release');
+    expect(cancelAt).toBeGreaterThan(-1);
+    expect(releaseAt).toBeGreaterThan(cancelAt);
     expect(releases()[0]!.search).toBe(`?q=${EV}`); // back to the event's own queue
     expect(sessionStorage.getItem('dt_wr_admission')).toBeNull();
     expect(sessionStorage.getItem('dt_order:dem-nhac')).toBeNull();
+    expect(nav.to).toEqual(['http://localhost:8080/events']);
+  });
+
+  it('on the order step "Giữ vé, rời trang": nothing is cancelled or released; the order and the admission stay', async () => {
+    admitted();
+    await open();
+    q<HTMLButtonElement>('li[data-tt="ga"] .more').click();
+    orderAnswers = [{ status: 201, body: orderView('o-6') }];
+    submit();
+    await settle();
+    clickLink('#to-events');
+    q<HTMLButtonElement>('#hold-keep').click();
+    await settle();
     expect(sent.some((x) => x.path.endsWith('/cancel'))).toBe(false);
+    expect(releases()).toHaveLength(0);
+    expect(sessionStorage.getItem('dt_wr_admission')).toContain(ADM);
+    expect(sessionStorage.getItem('dt_order:dem-nhac')).toContain('o-6');
+    expect(nav.to).toEqual(['http://localhost:8080/events']);
   });
 
   it('a failed release does not keep the buyer: the admission is cleared and the page goes', async () => {
@@ -660,7 +694,7 @@ describe('leaving while "Đặt vé" is on its way', () => {
     expect(document.body.dataset.step).toBe('ORDER');
     expect(q('#leave').hidden).toBe(false);
     clickLink('#to-events');
-    expect(dialog().hidden).toBe(false);
+    expect(holdDialog().hidden).toBe(false); // an order holds tickets now: "Huỷ giữ vé?"
   });
 });
 
@@ -708,10 +742,10 @@ describe('the checkout reuses the buyer\'s profile (GO-API-68)', () => {
     await settle();
     const ev = clickLink('#edit-profile');
     expect(ev.defaultPrevented).toBe(true);
-    expect(dialog().hidden).toBe(false);
-    q<HTMLButtonElement>('#leave-stay').click();
+    expect(holdDialog().hidden).toBe(false);
+    q<HTMLButtonElement>('#hold-stay').click();
     await settle();
-    expect(dialog().hidden).toBe(true);
+    expect(holdDialog().hidden).toBe(true);
   });
 
   it('a profile without an e-mail: the typed one is PATCHed after the 2xx pay request, then the redirect', async () => {
@@ -794,5 +828,222 @@ describe('the checkout reuses the buyer\'s profile (GO-API-68)', () => {
     expect(Date.now() - t0).toBeLessThanOrEqual(1300);
     const call = (fetch as unknown as { mock: { calls: [string, RequestInit][] } }).mock.calls.find(([u, i]) => u === '/v1/me' && i.method === 'PATCH')!;
     expect(call[1].keepalive).toBe(true);
+  });
+});
+
+describe('"Huỷ giữ vé?": leaving while the order holds tickets (GO-API-143)', () => {
+  const cancels = () => sent.filter((x) => x.method === 'POST' && x.path.endsWith('/cancel'));
+  /** Would the browser ask before unloading? */
+  function unloadAsks(): boolean {
+    const ev = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  }
+  async function toOrder(id = 'o-h'): Promise<void> {
+    await open();
+    q<HTMLButtonElement>('li[data-tt="ga"] .more').click();
+    orderAnswers = [{ status: 201, body: orderView(id) }];
+    submit();
+    await settle();
+    expect(document.body.dataset.step).toBe('ORDER');
+  }
+  const back = () => window.dispatchEvent(new PopStateEvent('popstate', { state: null }));
+
+  it('no order: no question, no browser prompt, the links just go', async () => {
+    await open();
+    expect(unloadAsks()).toBe(false);
+    expect(clickLink('#to-events').defaultPrevented).toBe(false);
+    expect(holdDialog().hidden).toBe(true);
+  });
+
+  it('an order awaiting payment: the links ask "Huỷ giữ vé?" with the time left; the browser prompt is set', async () => {
+    const push = vi.spyOn(history, 'pushState');
+    await toOrder();
+    expect(unloadAsks()).toBe(true);
+    expect(push).toHaveBeenCalledTimes(1); // the guard entry for Back
+    expect(history.state).toEqual({ dtHold: true });
+    expect(q('#leave').hidden).toBe(false); // the page's own way off, also without a queue
+    for (const sel of ['a.logo', '#to-events', '#leave']) {
+      const ev = clickLink(sel);
+      if (sel !== '#leave') expect(ev.defaultPrevented, sel).toBe(true); // a link: held back
+      expect(holdDialog().hidden, sel).toBe(false);
+      expect(holdDialog().getAttribute('role')).toBe('dialog');
+      expect(holdDialog().getAttribute('aria-modal')).toBe('true');
+      expect(q('#hold-title').textContent).toBe('Huỷ giữ vé?');
+      expect(q('#hold-ask').textContent).toMatch(/^Vé bạn đang giữ sẽ được trả lại ngay để người khác mua\. Vé còn được giữ cho bạn (09:5\d|10:00)\.$/);
+      expect(q('#hold-release').textContent).toBe('Huỷ giữ vé và rời trang');
+      expect(q('#hold-keep').textContent).toBe('Giữ vé, rời trang');
+      expect(q('#hold-stay').textContent).toBe('Ở lại');
+      expect(document.activeElement).toBe(q('#hold-stay'));
+      q<HTMLButtonElement>('#hold-stay').click();
+      expect(holdDialog().hidden).toBe(true);
+    }
+    expect(cancels()).toHaveLength(0);
+    expect(nav.to).toEqual([]);
+  });
+
+  it('Escape is "Ở lại"; Tab stays inside the dialog', async () => {
+    await toOrder();
+    clickLink('#to-events');
+    const key = (k: string, shift = false) => {
+      const ev = new KeyboardEvent('keydown', { key: k, shiftKey: shift, bubbles: true, cancelable: true });
+      document.activeElement!.dispatchEvent(ev);
+      return ev;
+    };
+    q<HTMLButtonElement>('#hold-stay').focus();
+    expect(key('Tab').defaultPrevented).toBe(true); // the last button wraps to the first
+    expect(document.activeElement).toBe(q('#hold-release'));
+    expect(key('Tab', true).defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(q('#hold-stay'));
+    key('Escape');
+    expect(holdDialog().hidden).toBe(true);
+    expect(cancels()).toHaveLength(0);
+    expect(nav.to).toEqual([]);
+  });
+
+  it('"Huỷ giữ vé và rời trang": one cancel with an Idempotency-Key (a double click too), then the page goes', async () => {
+    await toOrder('o-r');
+    clickLink('#to-events');
+    q<HTMLButtonElement>('#hold-release').click();
+    q<HTMLButtonElement>('#hold-release').click();
+    await settle();
+    expect(cancels()).toHaveLength(1);
+    expect(cancels()[0]!.path).toBe('/v1/me/orders/o-r/cancel');
+    expect(cancels()[0]!.headers['idempotency-key']).toMatch(/.{16,}/);
+    expect(releases()).toHaveLength(0); // no admission: nothing to give back to a queue
+    expect(sessionStorage.getItem('dt_order:dem-nhac')).toBeNull();
+    expect(document.body.dataset.result).toBe('CANCELLED');
+    expect(nav.to).toEqual(['http://localhost:8080/events']);
+    expect(unloadAsks()).toBe(false); // on the way out: no browser prompt on top
+  });
+
+  it('a cancel that fails stays: the dialog closes, the error shows, the hold and the prompt stay', async () => {
+    await toOrder('o-f');
+    const fetchMock = globalThis.fetch as ReturnType<typeof vi.fn>;
+    const inner = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (url: string, init: RequestInit) => {
+      if (String(url).endsWith('/cancel')) {
+        sent.push({ method: 'POST', path: new URL(url, 'http://localhost:8080').pathname, search: '', headers: init.headers as Record<string, string>, body: undefined });
+        return json({ status: 422, body: { error: { code: 'VALIDATION_FAILED', message: 'x' } } });
+      }
+      return inner(url, init);
+    });
+    clickLink('#to-events');
+    q<HTMLButtonElement>('#hold-release').click();
+    await settle();
+    expect(cancels()).toHaveLength(1);
+    expect(holdDialog().hidden).toBe(true);
+    expect(q('#error').hidden).toBe(false);
+    expect(q('#error').textContent).not.toBe('');
+    expect(nav.to).toEqual([]);
+    expect(document.body.dataset.step).toBe('ORDER');
+    expect(q<HTMLButtonElement>('#pay').disabled).toBe(false);
+    expect(unloadAsks()).toBe(true);
+    clickLink('#to-events'); // and it can be asked again
+    expect(holdDialog().hidden).toBe(false);
+    expect(q<HTMLButtonElement>('#hold-release').disabled).toBe(false);
+  });
+
+  it('the order is already over (ORDER_NOT_PENDING: paid, expired, cancelled): the page just goes', async () => {
+    await toOrder('o-x');
+    const fetchMock = globalThis.fetch as ReturnType<typeof vi.fn>;
+    const inner = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (url: string, init: RequestInit) => {
+      if (String(url).endsWith('/cancel')) return json({ status: 409, body: { error: { code: 'ORDER_NOT_PENDING', message: 'x' } } });
+      return inner(url, init);
+    });
+    clickLink('#to-events');
+    q<HTMLButtonElement>('#hold-release').click();
+    await settle();
+    expect(nav.to).toEqual(['http://localhost:8080/events']);
+    expect(q('#error').hidden).toBe(true);
+  });
+
+  it('"Giữ vé, rời trang": no request, the page goes, the order memo stays for a return', async () => {
+    await toOrder('o-k');
+    clickLink('a.logo');
+    q<HTMLButtonElement>('#hold-keep').click();
+    await settle();
+    expect(cancels()).toHaveLength(0);
+    expect(nav.to).toEqual(['http://localhost:8080/events']);
+    expect(sessionStorage.getItem('dt_order:dem-nhac')).toContain('o-k');
+    expect(unloadAsks()).toBe(false);
+  });
+
+  it('the browser\'s Back asks; "Ở lại" puts the guard entry back; leaving goes back', async () => {
+    const backSpy = vi.spyOn(history, 'back').mockImplementation(() => {});
+    await toOrder('o-b');
+    const push = vi.spyOn(history, 'pushState');
+    history.replaceState(null, '', location.href); // Back popped the guard entry
+    back();
+    expect(holdDialog().hidden).toBe(false);
+    q<HTMLButtonElement>('#hold-stay').click();
+    expect(push).toHaveBeenCalledTimes(1);
+    expect(history.state).toEqual({ dtHold: true });
+    expect(backSpy).not.toHaveBeenCalled();
+    history.replaceState(null, '', location.href);
+    back();
+    q<HTMLButtonElement>('#hold-keep').click();
+    await settle();
+    expect(backSpy).toHaveBeenCalledTimes(1);
+    expect(cancels()).toHaveLength(0);
+    expect(unloadAsks()).toBe(false);
+  });
+
+  it('Back then "Huỷ giữ vé và rời trang": cancel, then back', async () => {
+    const backSpy = vi.spyOn(history, 'back').mockImplementation(() => {});
+    await toOrder('o-bb');
+    history.replaceState(null, '', location.href);
+    back();
+    q<HTMLButtonElement>('#hold-release').click();
+    await settle();
+    expect(cancels()).toHaveLength(1);
+    expect(backSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('"Huỷ đơn" ends the hold: no prompt, and Back passes through the guard entry', async () => {
+    const backSpy = vi.spyOn(history, 'back').mockImplementation(() => {});
+    await toOrder('o-c');
+    q<HTMLButtonElement>('#cancel').click();
+    await settle();
+    expect(document.body.dataset.step).toBe('PICK');
+    expect(unloadAsks()).toBe(false);
+    history.replaceState(null, '', location.href);
+    back();
+    expect(holdDialog().hidden).toBe(true);
+    expect(backSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('on the way to the gateway: no question, no prompt', async () => {
+    await toOrder('o-g');
+    payAnswers = [{ status: 200, body: { attemptId: 'a', payUrl: '/v1/payments/mock/pay?ref=X' } }];
+    q<HTMLButtonElement>('#pay').click();
+    await settle();
+    expect(nav.to).toHaveLength(1);
+    expect(nav.to[0]).toContain('/v1/payments/mock/pay?ref=X');
+    expect(unloadAsks()).toBe(false);
+    back();
+    expect(holdDialog().hidden).toBe(true);
+  });
+
+  it('a paid order (back from the gateway) goes to its result without a prompt', async () => {
+    sessionStorage.setItem('dt_order:dem-nhac', JSON.stringify({ orderId: 'o-paid', status: 'PENDING_PAYMENT' }));
+    orderGet = (id) => ({ ...orderView(id), status: 'PAID' });
+    await import('../src/checkout.js');
+    await settle();
+    expect(nav.to).toEqual(['/payment-result?orderId=o-paid']);
+    expect(unloadAsks()).toBe(false);
+  });
+
+  it('a hold that expired: nothing to give back, no question, no prompt', async () => {
+    await open();
+    q<HTMLButtonElement>('li[data-tt="ga"] .more').click();
+    orderAnswers = [{ status: 201, body: { ...orderView('o-e'), expiresAt: new Date(Date.now() - 1_000).toISOString() } }];
+    submit();
+    await settle();
+    expect(document.body.dataset.result).toBe('EXPIRED');
+    expect(unloadAsks()).toBe(false);
+    clickLink('#to-events');
+    expect(holdDialog().hidden).toBe(true);
   });
 });

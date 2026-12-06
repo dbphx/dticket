@@ -113,6 +113,18 @@
       </div>
     </div>
   </div>
+  <!-- leaving while an order of the page still holds tickets (GO-API-143): give them back now, keep them, or stay -->
+  <div class="leave-dialog" id="hold-dialog" role="dialog" aria-modal="true" aria-labelledby="hold-title" aria-describedby="hold-ask" hidden>
+    <div class="leave-box">
+      <h2 id="hold-title">Huỷ giữ vé?</h2>
+      <p id="hold-ask">Vé bạn đang giữ sẽ được trả lại ngay để người khác mua.</p>
+      <div class="actions hold-actions">
+        <button type="button" class="primary" id="hold-release">Huỷ giữ vé và rời trang</button>
+        <button type="button" class="secondary" id="hold-keep">Giữ vé, rời trang</button>
+        <button type="button" class="secondary" id="hold-stay">Ở lại</button>
+      </div>
+    </div>
+  </div>
 </div>
 <script type="module" src="/src/checkout.ts"></script>
 </body>
