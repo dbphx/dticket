@@ -34,3 +34,7 @@ data:
   # count it uses when that read fails; it is not what the HPA scales to. Keep it at the HPA minimum.
   API_TASK_COUNT: "2"
   TRUST_PROXY_HOPS: "1" # web (nginx) is the one hop between the load balancer's real_ip.conf and the pod
+  # Buyer origins the payment gateways may send the browser back to (exact https origins, comma list). Placeholder:
+  # set the real buyer domain(s), e.g. "https://dticket.vn,https://www.dticket.vn". An origin not listed (or this
+  # left wrong) only falls back to PAYMENT_PUBLIC_BASE_URL; the IPN URL is always PAYMENT_PUBLIC_BASE_URL.
+  PAYMENT_RETURN_ORIGINS: "https://dticket.example.invalid"

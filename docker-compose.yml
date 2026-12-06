@@ -335,6 +335,7 @@ services:
       STAFF_AUTH_MODE: mock # admin event management (X-Dev-Staff); refused outside development / test
       PAYMENT_METHODS: ${PAYMENT_METHODS:-MOCK} # mock gateway (Pay / Fail page); refused outside development / test. Sandbox gateways: set in .env
       PAYMENT_PUBLIC_BASE_URL: ${PAYMENT_PUBLIC_BASE_URL:-http://localhost:8080} # the buyer edge (a public tunnel origin when a real gateway must call the IPN)
+      PAYMENT_RETURN_ORIGINS: ${PAYMENT_RETURN_ORIGINS:-} # empty: localhost:8080, 127.0.0.1:8080 and the public base (the browser returns to the origin it paid from)
       VNPAY_TMN_CODE: ${VNPAY_TMN_CODE:-}
       VNPAY_HASH_SECRET: ${VNPAY_HASH_SECRET:-}
       VNPAY_PAY_URL: ${VNPAY_PAY_URL:-}
