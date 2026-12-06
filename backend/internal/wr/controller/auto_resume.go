@@ -80,11 +80,7 @@ func init() {
 	metrics.Registry().MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 		Name: "dticket_wr_auto_hard_paused",
 		Help: "Queues this controller leads whose session is hard-paused automatically (PG unwritable / writer lag), waiting to resume by itself.",
-	}, func() float64 {
-		n := 0
-		autoPausedQueues.Range(func(any, any) bool { n++; return true })
-		return float64(n)
-	}))
+	}, func() float64 { return float64(autoPausedCount()) }))
 	metrics.CounterFunc("dticket_wr_auto_resume_total",
 		"Automatic hard pauses the controller cleared by itself once the cause stayed healthy (WR_AUTO_RESUME).",
 		func() float64 { return float64(autoResumes.Load()) })
@@ -92,6 +88,13 @@ func init() {
 
 // AutoResumeCount is dticket_wr_auto_resume_total (tests).
 func AutoResumeCount() int64 { return autoResumes.Load() }
+
+// autoPausedCount is dticket_wr_auto_hard_paused.
+func autoPausedCount() int {
+	n := 0
+	autoPausedQueues.Range(func(any, any) bool { n++; return true })
+	return n
+}
 
 func (c *Controller) markAutoPaused(on bool) {
 	if on {

@@ -290,6 +290,7 @@ func (c *Controller) Stop(ctx context.Context) error {
 		stopLoop()
 	}
 	c.abortLeadership()
+	c.markAutoPaused(false) // a stopped role leads nothing: its queue leaves dticket_wr_auto_hard_paused
 
 	var wg sync.WaitGroup
 	errs := make([]error, len(c.sidecars))
@@ -305,8 +306,10 @@ func (c *Controller) Stop(ctx context.Context) error {
 		if done != nil {
 			<-done
 		}
-		// the in-flight tick may have started a job on a fresh leadership ctx after the abort above
+		// the in-flight tick may have started a job on a fresh leadership ctx after the abort above (and marked its
+		// queue auto-paused again)
 		c.abortLeadership()
+		c.markAutoPaused(false)
 		c.jobs.Wait()
 		wg.Wait()
 		close(all)

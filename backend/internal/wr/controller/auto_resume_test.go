@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -76,4 +77,18 @@ func TestAutoPaused(t *testing.T) {
 		auto, _ = autoPaused(cfg, nil)
 		require.False(t, auto)
 	})
+}
+
+// Review: a stopped role (and one that lost the lead) no longer counts in dticket_wr_auto_hard_paused.
+func TestAutoPausedGaugeClearedOnStopAndLostLead(t *testing.T) {
+	c := New(Deps{Qid: "gauge-stop"})
+	base := autoPausedCount()
+	c.markAutoPaused(true)
+	require.Equal(t, base+1, autoPausedCount())
+	require.NoError(t, c.Stop(context.Background()))
+	require.Equal(t, base, autoPausedCount())
+
+	c.markAutoPaused(true)
+	c.resetLeadership()
+	require.Equal(t, base, autoPausedCount())
 }
