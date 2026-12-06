@@ -12,7 +12,7 @@ Một module Go (`github.com/dticket/backend`), mỗi dịch vụ một binary. 
 | catalog (`cmd/catalog`) | `catalog`, `catalogadmin` (trừ e-mail và risk), `media`, `htmlsafe` | `catalog` |
 | commerce (`cmd/commerce`, alias `cmd/api`; khởi tạo ở `commerce/app`) | `orders`, `orders/saleproj`, `inventory`, `inventory/admin`, `inventory/availability`, `payments`, `guard`, `risk`, `idempotency`, `ratelimit`, `commerce/commercehttp`, `wr/apihealth` (bên ghi) | `commerce` |
 | waiting-room (`cmd/queue`) | `wr/*` | `waitingroom` |
-| ticketing (`cmd/ticketing`) | `tickets` | `ticketing` |
+| ticketing (`cmd/ticketing`) | `tickets`, `checkin` (soát vé: cổng, thiết bị, quét, CSV) | `ticketing` |
 | notification (`cmd/notification`) | `notification`, `notification/admin`, `mail` | `notification` |
 | eventlog (`cmd/eventlog`, GO-API-131) | `eventlog`, `platform/pii` | không có schema Postgres; ClickHouse database `eventlog` |
 | dùng chung | `platform/*`, `pgerr`, `jobs`, `outbox`, `api` (config, router, `RenderError`, `BuyerAuth`), `contracts/wrredis`, `testkit` | – |
@@ -48,6 +48,10 @@ Các rollback `*_MODE=inprocess` cho commerce chạy luôn package của dịch 
 - **API:** `Add(ctx, tx, aggregate, key, type, payload)`, id là UUIDv7, `seq` từ sequence của schema. Gọi **sau** khi đã khoá dòng aggregate của `key` (static test kiểm).
 - **Bảng:** `outbox` của schema đang chạy (`id`, `seq`, `aggregate`, `key`, `type`, `payload`, `traceparent`, `created_at`, `published_at`, `topic`, `parked_at`, `parked_reason`; index `outbox_unpublished (seq) WHERE published_at IS NULL`).
 - **Bên đọc:** chỉ relay của dịch vụ đó ([flows.md](flows.md#161-outbox-và-relay)). Rollback `WR_ORDER_EVENTS=outbox` cho phòng chờ poll `commerce.outbox` (`order.paid`).
+
+### `platform/proxyaddr`, `platform/reqinfo`
+- `proxyaddr`: IP client sau proxy tin cậy (đi ngược `X-Forwarded-For`), dùng chung queue và identity.
+- `reqinfo`: IP client + `X-Device-Hash` của request; phòng chờ và checkout (orders, risk) dùng chung để IP / thiết bị cùng nghĩa trong hai bảng cờ.
 
 ### `platform/kafkax`, `platform/outboxrelay`
 - **`kafkax`:** producer idempotent đồng bộ, consumer group (commit sau hiệu ứng, thử 5 lần, DLQ hoặc chặn, `StartLookback`), bảng topic và `EnsureTopics`, `ReplayDLQ`, helper `inbox`. Metric `dticket_kafka_consumer_blocked{group}`, `dticket_kafka_dlq_total{group}`, `dticket_kafka_consumer_retries_total{group}`.
@@ -102,12 +106,12 @@ Các rollback `*_MODE=inprocess` cho commerce chạy luôn package của dịch 
 | `core` | logic thuần: phanh, trạng thái, lỗi (`WR_*`) |
 | `store` | khoá Redis và các script Lua |
 | `pg` | ghi bền `waiting_room_*` |
-| `httpapi` | route `/wr/v1/*` (join có Turnstile, redeem, status, me, release: rời trang mua vé trả suất ngay, spec 06 §7.5a), admin, internal. Mọi route nhận `q` (mặc định `main`; sai thì 400 `WR_QUEUE_INVALID`); `status?event=<uuid>` trả trạng thái hàng đang phục vụ sự kiện (`q` và `event` cùng lúc thì 400). Chỉ `main` và hàng sống có bundle (snapshot 1 s), hàng lạ thì OFF / 409 `WR_OFF`. Cache nginx của status khoá theo `q` và `event`; status chỉ nhận query đúng dạng chuẩn (khác thì 400) |
-| `controller` | supervisor dò hàng sống mỗi 2 s và chạy một role (leader, tick, opening, reconcile 5 s, cờ bot, recovery) cho mỗi hàng cộng `main`; role của hàng đã kết thúc còn chạy thêm 10 phút. Sức khoẻ api và độ trễ writer chỉ theo `main`. Ngoài tick (mọi tiến trình controller, GO-API-90/91): consumer `waitingroom.orders`, `waitingroom.availability`, `waitingroom.event-state`, relay `waitingroom.outbox`, dọn carried mỗi giờ. `WR_ORDER_EVENTS=outbox` (rollback): order consumer cũ poll `commerce.outbox` (một cursor, role main) |
+| `httpapi` | route `/wr/v1/*` (join có Turnstile `wr-join`; redeem có thách `wr-redeem` khi phiên strict / khách bị gắn cờ / join đã fail open; breaker Cloudflare theo phiếu probe của các replica trong Redis `wr:turnstile:votes`, gauge mỗi pod, giới hạn 256 siteverify đang chạy mỗi tiến trình: `turnstile.go`, `turnstile_breaker.go`, GO-API-132; redeem, status, me, release: rời trang mua vé trả suất ngay, spec 06 §7.5a), admin, internal. Mọi route nhận `q` (mặc định `main`; sai thì 400 `WR_QUEUE_INVALID`); `status?event=<uuid>` trả trạng thái hàng đang phục vụ sự kiện (`q` và `event` cùng lúc thì 400). Chỉ `main` và hàng sống có bundle (snapshot 1 s), hàng lạ thì OFF / 409 `WR_OFF`. Cache nginx của status khoá theo `q` và `event`; status chỉ nhận query đúng dạng chuẩn (khác thì 400) |
+| `controller` | supervisor dò hàng sống mỗi 2 s và chạy một role (leader, tick, opening, reconcile 5 s, cờ bot, recovery) cho mỗi hàng cộng `main`; leader tự dừng (PG không ghi được / writer trễ > 30 s) và tự chạy lại sau `WR_AUTO_RESUME_HEALTHY_S` khoẻ, không đụng dừng thủ công, đăng báo cáo sức khoẻ mỗi tick (`auto_resume.go`, GO-API-136); role của hàng đã kết thúc còn chạy thêm 10 phút. Sức khoẻ api và độ trễ writer chỉ theo `main`. Ngoài tick (mọi tiến trình controller, GO-API-90/91): consumer `waitingroom.orders`, `waitingroom.availability`, `waitingroom.event-state`, relay `waitingroom.outbox`, dọn carried mỗi giờ. `WR_ORDER_EVENTS=outbox` (rollback): order consumer cũ poll `commerce.outbox` (một cursor, role main) |
 | `keys` | ký admission JWT và ticket |
 | `adapters` | Turnstile, access-token verifier, staff auth, metrics; projection Kafka: `order_events_kafka.go` (`waitingroom.orders` → nhả admission, `carried_order`), `event_availability_proj.go`, `event_state_proj.go`; bản đọc bảng cho rollback (`PgOutboxSource`, `PgEventAvailability`) |
 | `apihealth` | api ghi sức khoẻ route đặt vé để controller phanh |
-| `admin` | API admin phiên: registry store theo hàng, thao tác trên hàng của chính session; danh sách session qua mọi hàng (`?eventId=`); chặn khách thu hồi ở mọi hàng sống |
+| `admin` | API admin phiên: khối `health` trên GET gate / session (`health.go`, GO-API-136); registry store theo hàng, thao tác trên hàng của chính session; danh sách session qua mọi hàng (`?eventId=`); chặn khách thu hồi ở mọi hàng sống |
 | `config` | env của queue |
 
 **Hàng đợi theo sự kiện (2026-11-28):**

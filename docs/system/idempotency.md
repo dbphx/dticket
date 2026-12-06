@@ -131,6 +131,7 @@ Hạ tầng chung mà nhiều dòng dựa vào (đọc trước):
 | Q10 | `FlagRecorder` (bộ đệm cờ, `flag_recorder.go:172 FlagRecorder.Flush`) | `ON CONFLICT (session_id, customer_id, rule) DO NOTHING`; cờ không thu hồi ai | an toàn |
 | Q11 | `POST /internal/redis-events`, `POST /internal/dev/health` (`server.go:147-149`) | chỉ ghi sự kiện / sức khoẻ giả vào Redis (`internal_routes.go:177 Server.postRedisEvent`); lặp lại chỉ làm recovery chạy thêm một lần | an toàn |
 | Q12 | Bộ nhớ: bundle mỗi hàng + snapshot hàng sống (1 s, `httpapi/queues.go`), `BacklogEstimator` (1 s), `store.Registry`, JWKS | cache làm mới từ PG / Redis; backlog chỉ là gợi ý `Retry-After` | an toàn |
+| Q13 | Phiếu breaker Turnstile (`internal/wr/httpapi/turnstile_breaker.go`; GO-API-132, thêm sau rà soát) | mỗi tiến trình chỉ ghi field của chính nó trong hash `wr:turnstile:votes` (giá trị tuyệt đối `u:<ms>` / `h:<ms>`), field quá hạn bị bỏ qua khi đọc và tỉa; chuyển trạng thái toàn cục báo một lần bằng `SET … GET` trên `wr:turnstile:state` | an toàn (không đụng tiền / vé / tồn kho) |
 
 ## queue-controller (`WR_ROLE=controller`)
 
@@ -142,6 +143,14 @@ Hạ tầng chung mà nhiều dòng dựa vào (đọc trước):
 | R4 | Consumer `waitingroom.event-state` (`event_state_proj.go:36 EventStateProjection.Config`, `pg/event_state.go:59 Repo.ApplyEventState`) | version guard; kết thúc phiên sống lần hai không kết thúc gì thêm | an toàn |
 | R5 | Relay `waitingroom.outbox` + dọn mỗi giờ, dọn `carried_order` mỗi giờ (`cmd/queue/main.go:479 startConsumers`, `:514 startConsumers`) | relay một leader (lease); dọn là `DELETE` theo thời gian (`carried_proj.go:73 CleanupCarried`), chạy ở mọi controller vô hại | an toàn |
 | R6 | Đọc sức khoẻ api (`internal/wr/apihealth`) | mỗi pod api một field trong hash `wr:{qid}:apiHealth`; reader gộp các pod còn sống | an toàn |
+| R7 | Tự chạy lại sau dừng kỹ thuật (`internal/wr/controller/auto_resume.go`, `pg/admin.go:149 Repo.AutoResume`; GO-API-136, thêm sau rà soát 03/12) | chỉ leader của hàng chạy; tx khoá dòng phiên, CAS `hard_pause AND hard_pause_auto` (dừng thủ công, đã resume, phiên ENDED → không làm gì); hai leader chồng nhau lúc đổi leader: bên sau thấy đã gỡ, không ghi audit thứ hai | an toàn |
+
+## eventlog và audit (GO-API-131, thêm sau rà soát 03/12)
+
+| # | Điểm ghi | Bảo vệ | Kết luận |
+|---|---|---|---|
+| E1 | Consumer group `eventlog` (`internal/eventlog/consumer.go`, `member.go`) | ít nhất một lần: commit offset chỉ sau khi ClickHouse xác nhận insert; chết / rebalance giữa insert và commit → ghi lại, `ReplacingMergeTree` gộp theo khoá sắp xếp (cùng `topic, partition, offset`), đọc bằng `FINAL` / `uniqExact` | an toàn (không phải nguồn đúng) |
+| A1 | Producer audit `platform/auditlog` (commerce, queue-http, identity) | không idempotent và mất được theo thiết kế (`acks=1`, hàng đợi đầy / Kafka chết → bỏ, đếm `dticket_auditlog_dropped_total`); trùng thì E1 không gộp được nếu là hai bản ghi Kafka khác offset | chấp nhận (chỉ để truy vết; điều phải không mất đi qua outbox) |
 
 ## Ngoài phạm vi
 
@@ -163,8 +172,9 @@ Không còn mục mở. Hai mục của bản rà soát đầu đã có quyết 
 | commerce | 24 | 23 | 1 | 0 | 0 |
 | ticketing | 12 | 10 | 2 | 0 | 0 |
 | notification | 4 | 3 | 1 | 0 | 0 |
-| queue-http | 12 | 11 | 0 | 1 | 0 |
-| queue-controller | 6 | 6 | 0 | 0 | 0 |
-| **Tổng** | **87** | **78** | **5** | **4** | **0** |
+| queue-http | 13 | 12 | 0 | 1 | 0 |
+| queue-controller | 7 | 7 | 0 | 0 | 0 |
+| eventlog / audit | 2 | 1 | 1 | 0 | 0 |
+| **Tổng** | **91** | **81** | **6** | **4** | **0** |
 
 Cùng nhóm "đã biết, chấp nhận" từ trước: mail vé ít nhất một lần (N2). C6 tính vào "an toàn" với điều kiện cấu hình mà Task 9 đặt và kiểm.

@@ -72,3 +72,17 @@ Plan `docs/superpowers/plans/2026-11-30-services-split.md`, GO-API-77…93. Quy�
 | Gate hold p95 50 ms: chấp nhận bằng so A/B với base trên cùng máy (Task 9, 10, 12, 14), đo lại trên staging ở Task 17 | laptop dev nhiễu (base cũng vượt 50 ms; tải host 14–265) | hồi quy vài ms trên hold lọt qua tới Task 17 |
 | Chaos harness gác bằng cổng của chính sự kiện seed (Task 15); `account.spec` lỗi do khoá dev đọc pepper của compose | `main` không còn gác sự kiện từ GO-API-73 | – |
 | Redis dùng chung guard ↔ phòng chờ giữ lại, hợp đồng ở `contracts/wrredis` | thêm hop gRPC vào đường mua | thay khoá phải đổi hai phía cùng lúc |
+
+## Sau tách dịch vụ (02/12/2026 – 06/12/2026)
+
+Nguồn: spec `2026-12-03-scalable-deploy-gcp-design.md`, `2026-12-04-eventlog-clickhouse-design.md`, spec 06 §8.1 / §9.2, commit của từng GO-API.
+
+| Quyết định | Lý do | Cái giá nếu sai |
+|---|---|---|
+| Số replica commerce đếm bằng heartbeat PG (`commerce.instance_heartbeat`), `API_TASK_COUNT` chỉ là dự phòng (GO-API-112) | HPA đổi số replica; số cố định làm guard chia sai `holdRate` khi Redis chết | sai ≤ 15 s sau khi replica chết / mới lên |
+| `search_path` đặt trên role, kiểm lúc mở pool (00030, GO-API-110); sale lock của catalog nối thẳng Postgres | PgBouncer transaction mode không giữ tham số DSN và không giữ advisory lock phiên | pool trỏ sai schema thì dịch vụ không khởi động (chủ ý) |
+| Audit ghi thẳng Kafka `dticket.log.audit.v1` (`acks=1`, hàng đợi trong bộ nhớ, mất được), không qua outbox; tắt mặc định ở production tới đợt 3 (GO-API-131) | không thêm ghi PG / độ trễ trên đường mua | mất bản ghi audit khi Kafka chết (đếm ở `dticket_auditlog_dropped_total`) |
+| ClickHouse (eventlog) không là nguồn đúng, không dùng đối soát tiền; trang Đối soát (`/v1/admin/sales`) đọc Postgres | ClickHouse giao ít nhất một lần, gộp trùng muộn, có TTL | – |
+| Turnstile trước join; fail open chỉ khi breaker mở theo **đa số phiếu probe** của các queue-http, chỉ cho join (và redeem của khách chỉ mang `TURNSTILE_UNVERIFIED`); phiên strict và khách bị gắn cờ không bao giờ fail open (GO-API-132) | một replica hỏng mạng, ad-blocker hay bot gửi sentinel không được mở cửa; Cloudflare sập thật không được chặn cả hàng | Cloudflare sập: bot vào hàng không bị chặn (rate limit vẫn áp, redeem bị thách) |
+| Dừng kỹ thuật tự gỡ sau `WR_AUTO_RESUME_HEALTHY_S` (60 s) khoẻ; dừng thủ công không bao giờ tự gỡ (GO-API-136) | tránh hàng kẹt cả đêm sau sự cố PG ngắn; admin dừng là chủ ý | nguyên nhân chập chờn → dừng / chạy lặp lại (mỗi lần cần 60 s khoẻ liên tục) |
+| Phát vé mặc định qua Kafka (`TICKETING_MODE=service`: `order.paid` → group `ticketing`); `inprocess` chỉ là rollback | tách dịch vụ | – |
