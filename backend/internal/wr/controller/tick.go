@@ -186,8 +186,13 @@ func (c *Controller) TickOnce(ctx context.Context) (TickReport, error) {
 		return TickReport{}, err
 	}
 	// GO-API-142: drop no-shows from the line so redeem's FIFO check (§7.3 step 10a) stays on its fast path
+	// Best-effort: a failed prune only makes redeem's check more conservative, so it must not stop the tick
+	// (the advance below); only a lost lead ends it.
 	if _, err := c.store.PruneLine(ctx, c.ID()); err != nil {
-		return TickReport{}, err
+		if errors.Is(err, store.ErrNotLeader) {
+			return TickReport{}, err
+		}
+		c.log.Warn("prune line failed; tick continues", "err", err.Error())
 	}
 	if err := c.syncCarried(ctx, cur.SessionID); err != nil {
 		return TickReport{}, err
