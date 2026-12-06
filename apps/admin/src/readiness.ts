@@ -1,6 +1,7 @@
 // "Chuẩn bị mở bán": what an event still needs before it can be published and put on sale, in the words staff
 // use, each with the editor tab that fixes it. The api stays the authority (publish answers why it refuses);
 // this list only tells staff beforehand.
+import { t } from './i18n.js';
 
 export interface ReadyTicketType { mode: 'GA' | 'SEATED'; status: string; zoneCode?: string | null }
 export interface ReadySection { seats: number; assigned: number; code?: string; zone?: boolean }
@@ -15,10 +16,10 @@ export interface ReadyItem { key: string; label: string; done: boolean; hint: st
 export function readiness(ev: ReadyEvent): ReadyItem[] {
   const shows = ev.shows.filter((s) => s.status !== 'CANCELLED');
   const items: ReadyItem[] = [
-    { key: 'cover', label: 'Ảnh bìa', done: !!ev.coverMediaId, hint: 'Tải ảnh bìa ở tab Thông tin.', tab: 'info' },
-    { key: 'show', label: 'Ít nhất một suất diễn', done: shows.length > 0, hint: 'Thêm suất diễn ở tab Thời gian & suất diễn.', tab: 'schedule' },
-    { key: 'tickets', label: 'Mỗi suất có loại vé', done: shows.length > 0 && shows.every((s) => s.ticketTypes.length > 0),
-      hint: 'Thêm loại vé cho từng suất ở tab Loại vé & giá.', tab: 'tickets' },
+    { key: 'cover', label: t('ready.cover'), done: !!ev.coverMediaId, hint: t('ready.coverHint'), tab: 'info' },
+    { key: 'show', label: t('ready.show'), done: shows.length > 0, hint: t('ready.showHint'), tab: 'schedule' },
+    { key: 'tickets', label: t('ready.tickets'), done: shows.length > 0 && shows.every((s) => s.ticketTypes.length > 0),
+      hint: t('ready.ticketsHint'), tab: 'tickets' },
   ];
   const seatSecs = (s: ReadyShow) => s.sections.filter((x) => !x.zone);
   const seated = shows.filter((s) => seatSecs(s).length > 0 || s.ticketTypes.some((t) => t.mode === 'SEATED'));
@@ -26,8 +27,8 @@ export function readiness(ev: ReadyEvent): ReadyItem[] {
     const noSeats = seated.some((s) => seatSecs(s).length === 0);
     const left = seated.reduce((n, s) => n + seatSecs(s).reduce((m, x) => m + (x.seats - x.assigned), 0), 0);
     items.push({
-      key: 'seats', label: 'Ghế đã gán giá', done: !noSeats && left === 0,
-      hint: noSeats ? 'Có suất bán vé chọn ghế nhưng chưa tạo ghế từ sơ đồ.' : `Còn ${left} ghế chưa gán loại vé: chọn khu trên sơ đồ ở tab Sơ đồ ghế.`,
+      key: 'seats', label: t('ready.seats'), done: !noSeats && left === 0,
+      hint: noSeats ? t('ready.seatsNoSeats') : t('ready.seatsLeft', left),
       tab: 'seats',
     });
   }
@@ -35,11 +36,11 @@ export function readiness(ev: ReadyEvent): ReadyItem[] {
   const zoned = shows.filter((s) => s.sections.some((x) => x.zone));
   if (zoned.length) {
     const bare = zoned.reduce((n, s) => n + s.sections.filter((x) => x.zone && !s.ticketTypes.some((t) => t.zoneCode === x.code)).length, 0);
-    items.push({ key: 'zones', label: 'Khu đứng có loại vé', done: bare === 0,
-      hint: `Khu chưa có loại vé: còn ${bare} khu. Thêm loại vé "Theo khu" ở tab Loại vé & giá (khu không có vé thì khách không chọn được).`,
+    items.push({ key: 'zones', label: t('ready.zones'), done: bare === 0,
+      hint: t('ready.zonesHint', bare),
       tab: 'tickets' });
   }
-  items.push({ key: 'saleOpens', label: 'Giờ mở bán', done: !!ev.saleOpensAt, hint: 'Đặt giờ mở bán ở tab Thời gian & suất diễn.', tab: 'schedule' });
+  items.push({ key: 'saleOpens', label: t('ready.saleOpens'), done: !!ev.saleOpensAt, hint: t('ready.saleOpensHint'), tab: 'schedule' });
   return items;
 }
 

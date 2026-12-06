@@ -1,4 +1,5 @@
 // Venues as the event form shows them: which seat map comes with a venue (seatmap/v1, uploaded per venue).
+import { t } from './i18n.js';
 
 export interface VenueOption { id: string; name: string; provinceCode?: string; seats?: number; sections?: number; zones?: number }
 
@@ -10,7 +11,7 @@ export const PROVINCES: [string, string][] = [
 ];
 
 export function provinceName(code: string | undefined): string {
-  return PROVINCES.find(([c]) => c === code)?.[1] ?? (code ? `Mã ${code}` : '—');
+  return PROVINCES.find(([c]) => c === code)?.[1] ?? (code ? t('venue.code', code) : '—');
 }
 
 export function hasSeatMap(v: VenueOption | undefined): boolean {
@@ -21,10 +22,10 @@ export function hasSeatMap(v: VenueOption | undefined): boolean {
 export function seatMapSummary(v: VenueOption): string {
   const seats = v.seats ?? 0;
   const zones = v.zones ?? 0;
-  if (seats > 0 && zones > 0) return `sơ đồ ${seats} ghế, ${v.sections} khu + ${zones} khu đứng`;
-  if (seats > 0) return `sơ đồ ${seats} ghế, ${v.sections} khu`;
-  if (zones > 0) return `sơ đồ ${zones} khu đứng`;
-  return 'không sơ đồ (vé đứng)';
+  if (seats > 0 && zones > 0) return t('venue.sumBoth', seats, String(v.sections), zones);
+  if (seats > 0) return t('venue.sumSeats', seats, String(v.sections));
+  if (zones > 0) return t('venue.sumZones', zones);
+  return t('venue.sumNone');
 }
 
 export function venueLabel(v: VenueOption): string {

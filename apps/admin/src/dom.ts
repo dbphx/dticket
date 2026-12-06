@@ -1,5 +1,6 @@
 // Tiny DOM builder. Text always goes through textContent / attributes, never innerHTML: event titles and
 // descriptions are user input (SEC-18b).
+import { t } from './i18n.js';
 
 type Attrs = Record<string, string | number | boolean | null | undefined | EventListener>;
 type Child = Node | string | number | null | undefined | false;
@@ -48,7 +49,7 @@ export function val(form: HTMLElement, name: string): string {
 }
 
 /**
- * Asks in the page (not window.confirm) before `go`: a warning box before `anchor` with "goLabel" and "Thôi".
+ * Asks in the page (not window.confirm) before `go`: a warning box before `anchor` with "goLabel" and "Thôi" (Cancel).
  * Only one per `key` at a time; a second ask replaces the first.
  */
 export function askInPage(anchor: HTMLElement, text: string, goLabel: string, go: () => void, key = 'main-live'): void {
@@ -57,7 +58,7 @@ export function askInPage(anchor: HTMLElement, text: string, goLabel: string, go
     h('p', {}, text),
     h('div', { class: 'row' },
       h('button', { type: 'button', 'data-warn-go': true, onclick: () => { box.remove(); go(); } }, goLabel),
-      h('button', { type: 'button', class: 'secondary', 'data-warn-cancel': true, onclick: () => box.remove() }, 'Thôi')));
+      h('button', { type: 'button', class: 'secondary', 'data-warn-cancel': true, onclick: () => box.remove() }, t('common.cancel'))));
   anchor.before(box);
   box.querySelector<HTMLButtonElement>('[data-warn-cancel]')?.focus();
 }

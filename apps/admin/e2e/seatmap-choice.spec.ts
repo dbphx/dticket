@@ -121,7 +121,7 @@ test('venues: add a venue; it starts without a seat map', async ({ page }) => {
   await page.goto('/backoffice/');
   await page.getByRole('button', { name: 'Dùng mã dev' }).click();
   await page.getByRole('button', { name: 'Đăng nhập' }).click();
-  await page.getByRole('link', { name: 'Địa điểm & sơ đồ ghế' }).click();
+  await page.getByRole('navigation', { name: 'Mục chính' }).getByRole('link', { name: 'Địa điểm', exact: true }).click();
   await expect(page.locator('[data-venue="01900000-0000-7000-8000-000000000003"]')).toContainText('sơ đồ 272 ghế, 3 khu');
   const name = `E2E nhà hát ${Date.now().toString(36)}`;
   await page.getByLabel('Tên địa điểm').fill(name);

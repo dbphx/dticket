@@ -18,10 +18,12 @@ import { CreateId } from './create-id.js';
 import { countsText, downloadLink, fetchSeatMap, seatMapPreview, seatMapUploader } from './seatmap.js';
 import { askInPage, field, h, slugify, val } from './dom.js';
 import { saleAction, stoppedLine } from './sale.js';
+import { applyDocumentLang, locale, onLangChange, setLang, t } from './i18n.js';
+import { devStaffSource, topBar } from './topbar.js';
 import { MAX_COVER_BYTES, uploadCover, validSlug } from './media.js';
 import { checkinTab } from './checkin.js';
-import { riskFlagsView } from './risk.js';
-import { EMAIL_FILTERS, emailDetailView, emailsTable } from './emails.js';
+import { flagStatusLabel, riskFlagsView } from './risk.js';
+import { emailDetailView, emailFilters, emailsTable } from './emails.js';
 import { salesFilterForm, salesFilterFromParams, salesHash, salesView } from './sales.js';
 import { traceFilterFromParams, traceForm, traceHash, traceView } from './trace.js';
 import { publicEventUrl } from './public-site.js';
@@ -82,35 +84,33 @@ function badge(status: string): HTMLElement {
   return h('span', { class: `badge badge-${status.toLowerCase()}`, 'data-status': status }, statusLabel(status));
 }
 
-/** The signed-in staff id, short ("…0000a1"); the full id is the tooltip. */
-function staffShort(id: string | null): string {
-  return id ? `…${id.slice(-6)}` : '';
+/** Who is signed in: the dev mock for now; a real staff login swaps this source only (topbar.ts). */
+const staffSource = devStaffSource(api);
+
+function signOut(): void {
+  api.setStaff(null);
+  go('#/login');
+}
+
+/** The top bar for the current page (no tabs / user on the sign-in page). */
+function bar(): HTMLElement {
+  return topBar({
+    here: location.hash,
+    user: location.hash.startsWith('#/login') ? null : staffSource.current(),
+    onLang: (l) => setLang(l),
+    onSwitchUser: () => go('#/login?switch=1'),
+    onLogout: signOut,
+  });
 }
 
 function shell(...content: (Node | null)[]): void {
   const box = h('div', { id: 'flash' });
   paintFlash(box);
   flashMsg = null;
-  const here = location.hash.split('?')[0] ?? '';
   app.replaceChildren(
     h('div', { class: 'layout' },
-      h('aside', { class: 'side' },
-        h('a', { href: '#/events', class: 'brand' },
-          h('img', { src: `${import.meta.env.BASE_URL}mark.svg`, alt: '', width: 32, height: 32, class: 'brand-mark' }),
-          h('div', { class: 'brand-text' }, 'DTicket', h('span', {}, 'Ban tổ chức'))),
-        h('a', { href: '#/events/new', class: 'button create' }, '+ Tạo sự kiện'),
-        h('nav', {},
-          h('a', { href: '#/events', class: here === '#/events' || here.startsWith('#/events/') && here !== '#/events/new' ? 'active' : '' }, 'Sự kiện của tôi'),
-          h('a', { href: '#/venues', class: here.startsWith('#/venues') ? 'active' : '' }, 'Địa điểm & sơ đồ ghế'),
-          h('a', { href: '#/risk', class: here.startsWith('#/risk') ? 'active' : '' }, 'Cờ chống bot'),
-          h('a', { href: '#/sales', class: here.startsWith('#/sales') ? 'active' : '' }, 'Đối soát bán vé'),
-          h('a', { href: '#/emails', class: here.startsWith('#/emails') ? 'active' : '' }, 'Email đã gửi'),
-          h('a', { href: '#/trace', class: here.startsWith('#/trace') ? 'active' : '' }, 'Truy vết')),
-        h('div', { class: 'who' },
-          h('span', { class: 'small muted' }, 'Nhân viên'),
-          h('code', { title: api.staff() ?? '' }, staffShort(api.staff())),
-          h('button', { type: 'button', class: 'link', onclick: () => { api.setStaff(null); go('#/login'); } }, 'Đăng xuất'))),
-      h('main', {}, box, ...content.filter((c): c is Node => c !== null))),
+      bar(),
+      h('main', { id: 'main' }, box, ...content.filter((c): c is Node => c !== null))),
   );
 }
 
@@ -137,20 +137,24 @@ async function attempt<T>(fn: () => Promise<T>, ok?: string): Promise<T | null> 
 // ---------- login ----------
 
 function renderLogin(): void {
+  const current = api.staff();
+  const switching = !!current && location.hash.includes('switch=1');
   const input = h('input', { name: 'staff', required: true, placeholder: DEV_STAFF, autocomplete: 'off', spellcheck: 'false' });
   const form = h('form', { class: 'card login' },
-    h('h1', {}, 'Đăng nhập nhân viên'),
-    h('p', { class: 'muted' }, 'Môi trường phát triển: nhập mã nhân viên (UUID). Đăng nhập thật (2FA) sẽ có ở spec 04.'),
-    field('Mã nhân viên', input),
+    h('h1', {}, switching ? t('login.switchTitle') : t('login.title')),
+    h('p', { class: 'muted' }, t('login.lead')),
+    switching ? h('p', { class: 'small', 'data-current-staff': '' }, t('login.current', current!)) : null,
+    field(t('login.staffId'), input),
     h('div', { class: 'row' },
-      h('button', { type: 'submit' }, 'Đăng nhập'),
-      h('button', { type: 'button', class: 'secondary', onclick: () => { input.value = DEV_STAFF; } }, 'Dùng mã dev')),
+      h('button', { type: 'submit' }, t('login.submit')),
+      h('button', { type: 'button', class: 'secondary', onclick: () => { input.value = DEV_STAFF; } }, t('login.useDev')),
+      switching ? h('a', { href: '#/events', class: 'button secondary' }, t('login.back')) : null),
   );
   form.addEventListener('submit', (ev) => {
     ev.preventDefault();
     const id = input.value.trim().toLowerCase();
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)) {
-      flash('err', 'Mã nhân viên phải là một UUID.');
+      flash('err', t('login.badId'));
       return;
     }
     api.setStaff(id);
@@ -159,20 +163,20 @@ function renderLogin(): void {
   const box = h('div', { id: 'flash' });
   paintFlash(box);
   flashMsg = null;
-  app.replaceChildren(h('main', { class: 'center' }, box, form));
+  app.replaceChildren(h('div', { class: 'layout' }, bar(), h('main', { class: 'center', id: 'main' }, box, form)));
 }
 
 // ---------- list ----------
 
-const TABS: [string, string][] = [['', 'Tất cả'], ['ON_SALE', 'Đang bán'], ['PUBLISHED', 'Sắp mở bán'], ['DRAFT', 'Nháp'],
-  ['SOLD_OUT', 'Hết vé'], ['ENDED', 'Đã qua'], ['CANCELLED', 'Đã huỷ']];
+const LIST_TABS = ['', 'ON_SALE', 'PUBLISHED', 'DRAFT', 'SOLD_OUT', 'ENDED', 'CANCELLED'] as const;
+const listTabLabel = (v: (typeof LIST_TABS)[number]) => t(v ? `events.tab.${v}` : 'events.tab.all');
 
 function dateBlock(iso: string | null): HTMLElement {
   const v = toVnInput(iso);
-  if (!v) return h('div', { class: 'date-block empty-date' }, h('b', {}, '—'), h('span', {}, 'chưa có suất'));
+  if (!v) return h('div', { class: 'date-block empty-date' }, h('b', {}, '—'), h('span', {}, t('events.noShow')));
   const [date] = v.split('T');
   const [y, m, d] = date!.split('-');
-  return h('div', { class: 'date-block' }, h('b', {}, d!), h('span', {}, `Th ${Number(m)}/${y}`));
+  return h('div', { class: 'date-block' }, h('b', {}, d!), h('span', {}, t('events.monthYear', m!, y!)));
 }
 
 /** The cover thumbnail of a list row (the CDN's w480), or the date block when there is none. */
@@ -202,22 +206,23 @@ async function renderEvents(): Promise<void> {
       thumb(e.coverUrl, e.firstShowAt),
       h('div', { class: 'event-main' },
         h('a', { href: `#/events/${e.id}`, class: 'event-title' }, e.title),
-        h('div', { class: 'muted small' }, `Suất đầu: ${formatVnTime(e.firstShowAt)} · Mở bán: ${formatVnTime(e.saleOpensAt)} · ${e.showCount} suất`)),
+        h('div', { class: 'muted small' }, t('events.rowLine', formatVnTime(e.firstShowAt), formatVnTime(e.saleOpensAt), e.showCount))),
       h('div', { class: 'event-stats' },
         badge(e.status),
-        h('div', { class: 'small muted' }, `Đã bán ${e.sold} / ${e.capacity}`),
+        h('div', { class: 'small muted' }, t('events.sold', e.sold, e.capacity)),
         meter(e.capacity ? Math.min(100, Math.round((e.sold / e.capacity) * 100)) : 0)),
-      h('a', { class: 'button secondary', href: `#/events/${e.id}` }, 'Quản lý'),
-    )) : [h('p', { class: 'empty' }, n ? 'Không có sự kiện khớp tìm kiếm.' : 'Chưa có sự kiện nào ở mục này.')]));
+      h('a', { class: 'button secondary', href: `#/events/${e.id}` }, t('events.manage')),
+    )) : [h('p', { class: 'empty' }, n ? t('events.noMatch') : t('events.emptyTab'))]));
   };
-  const search = h('input', { type: 'search', placeholder: 'Tìm sự kiện', 'aria-label': 'Tìm sự kiện',
+  const search = h('input', { type: 'search', placeholder: t('events.search'), 'aria-label': t('events.search'),
     oninput: (e: Event) => paint((e.target as HTMLInputElement).value) });
   paint('');
   shell(
-    h('div', { class: 'page-head' }, h('h1', {}, 'Sự kiện của tôi'), search),
-    h('nav', { class: 'tabs', 'aria-label': 'Lọc theo trạng thái' },
-      ...TABS.map(([v, label]) => h('a', { href: v ? `#/events?status=${v}` : '#/events', class: v === status ? 'active' : '',
-        'aria-current': v === status ? 'page' : null }, label))),
+    h('div', { class: 'page-head' }, h('h1', {}, t('events.title')),
+      h('div', { class: 'row' }, search, h('a', { href: '#/events/new', class: 'button create' }, t('events.create')))),
+    h('nav', { class: 'tabs', 'aria-label': t('common.filterByStatus') },
+      ...LIST_TABS.map((v) => h('a', { href: v ? `#/events?status=${v}` : '#/events', class: v === status ? 'active' : '',
+        'aria-current': v === status ? 'page' : null }, listTabLabel(v)))),
     list,
   );
 }
@@ -238,19 +243,19 @@ async function renderNewEvent(): Promise<void> {
   const opts = await loadOptions();
   const title = h('input', { name: 'title', required: true, minlength: 3, maxlength: 200 });
   const slug = h('input', { name: 'slug', required: true, pattern: '[a-z0-9]+(-[a-z0-9]+)*', maxlength: 120 });
-  slug.addEventListener('input', () => slug.setCustomValidity(validSlug(slug.value) ? '' : 'Chỉ chữ thường không dấu, số và dấu gạch giữa các từ.'));
+  slug.addEventListener('input', () => slug.setCustomValidity(validSlug(slug.value) ? '' : t('slug.invalid')));
   let slugTouched = false;
   slug.addEventListener('input', () => { slugTouched = true; });
   title.addEventListener('input', () => { if (!slugTouched) slug.value = slugify(title.value); });
   const form = h('form', { class: 'card' },
-    h('h1', {}, 'Tạo sự kiện'),
-    field('Tên sự kiện', title),
-    field('Đường dẫn', slug, 'Chữ thường, số và dấu gạch: /events/<đường dẫn>'),
-    field('Danh mục', optionSelect('categoryId', opts.categories)),
-    field('Đơn vị tổ chức', h('input', { name: 'organizerName', required: true, maxlength: 200 })),
-    field('Tóm tắt', h('textarea', { name: 'summary', rows: 2, maxlength: 500 })),
-    field('Giờ mở bán (giờ Việt Nam)', h('input', { name: 'saleOpensAt', type: 'datetime-local' })),
-    h('div', { class: 'row' }, h('button', { type: 'submit' }, 'Tạo bản nháp'), h('a', { href: '#/events', class: 'button secondary' }, 'Huỷ')),
+    h('h1', {}, t('new.title')),
+    field(t('field.eventName'), title),
+    field(t('field.slug'), slug, t('new.slugHint')),
+    field(t('field.category'), optionSelect('categoryId', opts.categories)),
+    field(t('field.organizer'), h('input', { name: 'organizerName', required: true, maxlength: 200 })),
+    field(t('field.summary'), h('textarea', { name: 'summary', rows: 2, maxlength: 500 })),
+    field(t('new.saleOpens'), h('input', { name: 'saleOpensAt', type: 'datetime-local' })),
+    h('div', { class: 'row' }, h('button', { type: 'submit' }, t('new.submit')), h('a', { href: '#/events', class: 'button secondary' }, t('common.abort'))),
   );
   form.addEventListener('submit', async (ev) => {
     ev.preventDefault();
@@ -260,7 +265,7 @@ async function renderNewEvent(): Promise<void> {
     };
     const opens = fromVnInput(val(form, 'saleOpensAt'));
     if (opens) body.saleOpensAt = opens;
-    const ev2 = await attempt(() => api.call<EventView>('POST', '/v1/admin/events', body), 'Đã tạo bản nháp.');
+    const ev2 = await attempt(() => api.call<EventView>('POST', '/v1/admin/events', body), t('new.created'));
     if (ev2) go(`#/events/${ev2.id}`);
   });
   shell(form);
@@ -268,17 +273,14 @@ async function renderNewEvent(): Promise<void> {
 
 // ---------- the event page: one workspace per event, a tab per kind of setting ----------
 
-const EVENT_TABS: [EventTab, string][] = [
-  ['overview', 'Tổng quan'], ['info', 'Thông tin'], ['schedule', 'Thời gian & suất diễn'], ['tickets', 'Loại vé & giá'],
-  ['seats', 'Sơ đồ ghế'], ['waiting', 'Phòng chờ'], ['limits', 'Giới hạn mua'], ['risk', 'Chống bot'], ['checkin', 'Soát vé'],
-];
+const EVENT_TABS: EventTab[] = ['overview', 'info', 'schedule', 'tickets', 'seats', 'waiting', 'limits', 'risk', 'checkin'];
 
 /** Stops what the current page keeps running (the waiting room's live poll); route() calls it first. */
 let pageStop: (() => void) | null = null;
 
 function tabOf(hash: string): EventTab {
-  const t = new URLSearchParams(hash.split('?')[1] ?? '').get('tab') ?? '';
-  return (EVENT_TABS.find(([k]) => k === t)?.[0]) ?? 'overview';
+  const tab = new URLSearchParams(hash.split('?')[1] ?? '').get('tab') ?? '';
+  return EVENT_TABS.find((k) => k === tab) ?? 'overview';
 }
 
 async function renderEvent(id: string): Promise<void> {
@@ -288,7 +290,7 @@ async function renderEvent(id: string): Promise<void> {
     tab === 'overview' || tab === 'waiting' || tab === 'tickets' ? loadGate(api, id) : Promise.resolve(null),
   ]);
   if (!ev) {
-    shell(h('p', {}, h('a', { href: '#/events' }, '← Danh sách sự kiện')));
+    shell(h('p', {}, h('a', { href: '#/events' }, t('event.backList'))));
     return;
   }
   const final = ev.status === 'CANCELLED' || ev.status === 'ENDED';
@@ -300,26 +302,26 @@ async function renderEvent(id: string): Promise<void> {
     h('button', { type: 'button', class: cls, onclick: async () => {
       if (await attempt(() => api.call('POST', `/v1/admin/events/${id}/${path}`), ok)) reload();
     } }, label);
-  if (ev.status === 'DRAFT') actions.append(act('Xuất bản', 'publish', 'Đã xuất bản.'));
-  if (ev.status === 'PUBLISHED') actions.append(act('Mở bán ngay', 'start-sale', 'Đã mở bán.'));
+  if (ev.status === 'DRAFT') actions.append(act(t('event.publish'), 'publish', t('event.published')));
+  if (ev.status === 'PUBLISHED') actions.append(act(t('event.startSale'), 'start-sale', t('event.saleStarted')));
   const sale = saleAction(ev);
   if (sale) {
     const run = async () => {
       if (await attempt(() => api.call('POST', `/v1/admin/events/${id}/${sale.path}`), sale.ok)) reload();
     };
     actions.append(h('button', { type: 'button', class: sale.confirm ? 'secondary' : '', 'data-sale-action': sale.path,
-      onclick: () => sale.confirm ? askInPage(document.querySelector<HTMLElement>('nav.tabs') ?? actions, sale.confirm, 'Ngừng bán', () => void run(), 'stop-sale') : void run() },
+      onclick: () => sale.confirm ? askInPage(document.querySelector<HTMLElement>('nav.tabs') ?? actions, sale.confirm, t('sale.stopGo'), () => void run(), 'stop-sale') : void run() },
     sale.label));
   }
-  if (ev.status !== 'DRAFT') actions.append(h('a', { class: 'button secondary', href: publicEventUrl(ev.slug, location, import.meta.env.VITE_PUBLIC_WEB_URL), target: '_blank', rel: 'noopener' }, 'Xem trang công khai'));
+  if (ev.status !== 'DRAFT') actions.append(h('a', { class: 'button secondary', href: publicEventUrl(ev.slug, location, import.meta.env.VITE_PUBLIC_WEB_URL), target: '_blank', rel: 'noopener' }, t('event.viewPublic')));
   if (!final) {
-    const reason = h('input', { name: 'cancelReason', placeholder: 'Lý do huỷ', maxlength: 500 });
+    const reason = h('input', { name: 'cancelReason', placeholder: t('event.cancelReason'), 'aria-label': t('event.cancelReason'), maxlength: 500 });
     const cancelBox = h('div', { class: 'row danger-zone', hidden: true }, reason,
       h('button', { type: 'button', class: 'danger', onclick: async () => {
-        if (!reason.value.trim()) { flash('err', 'Nhập lý do huỷ.'); return; }
-        if (await attempt(() => api.call('POST', `/v1/admin/events/${id}/cancel`, { reason: reason.value.trim() }), 'Đã huỷ sự kiện.')) reload();
-      } }, 'Xác nhận huỷ'));
-    actions.append(h('button', { type: 'button', class: 'danger secondary', onclick: () => { cancelBox.hidden = !cancelBox.hidden; } }, 'Huỷ sự kiện…'), cancelBox);
+        if (!reason.value.trim()) { flash('err', t('event.cancelReasonRequired')); return; }
+        if (await attempt(() => api.call('POST', `/v1/admin/events/${id}/cancel`, { reason: reason.value.trim() }), t('event.cancelled'))) reload();
+      } }, t('event.cancelConfirm')));
+    actions.append(h('button', { type: 'button', class: 'danger secondary', onclick: () => { cancelBox.hidden = !cancelBox.hidden; } }, t('event.cancel')), cancelBox);
   }
 
   let body: HTMLElement;
@@ -348,12 +350,12 @@ async function renderEvent(id: string): Promise<void> {
   }
 
   shell(
-    h('p', {}, h('a', { href: '#/events' }, '← Sự kiện của tôi')),
+    h('p', {}, h('a', { href: '#/events' }, t('event.backMine'))),
     h('div', { class: 'page-head' }, h('h1', {}, ev.title, ' ', badge(ev.status)), actions),
-    ev.cancelReason ? h('p', { class: 'flash flash-err' }, `Lý do huỷ: ${ev.cancelReason}`) : null,
-    h('nav', { class: 'tabs steps', 'aria-label': 'Quản lý sự kiện' },
-      ...EVENT_TABS.map(([v, label]) => h('a', { href: `#/events/${id}?tab=${v}`, class: v === tab ? 'active' : '',
-        'aria-current': v === tab ? 'page' : null }, label))),
+    ev.cancelReason ? h('p', { class: 'flash flash-err' }, t('event.cancelReasonLine', ev.cancelReason)) : null,
+    h('nav', { class: 'tabs steps', 'aria-label': t('event.tabsLabel') },
+      ...EVENT_TABS.map((v) => h('a', { href: `#/events/${id}?tab=${v}`, class: v === tab ? 'active' : '',
+        'aria-current': v === tab ? 'page' : null }, t(`tab.${v}`)))),
     body,
   );
 }
@@ -364,25 +366,25 @@ async function overviewTab(ev: EventView, wr: WrViewData | null): Promise<HTMLEl
   const live = ev.shows.filter((s) => s.status !== 'CANCELLED');
   const sold = live.reduce((n, s) => n + s.ticketTypes.reduce((m, t) => m + t.sold, 0), 0);
   const cap = live.reduce((n, s) => n + s.ticketTypes.reduce((m, t) => m + (t.capacity ?? sectionSeats(s, t.code)), 0), 0);
-  const facts = h('section', { class: 'card', 'aria-label': 'Số liệu chính' },
+  const facts = h('section', { class: 'card', 'aria-label': t('ov.facts') },
     h('div', { class: 'tiles' },
-      h('div', { class: 'tile', 'data-fact': 'sold' }, h('span', { class: 'tile-label' }, 'Đã bán'), h('strong', {}, `${sold} / ${cap}`),
-        h('small', { class: 'muted' }, 'Vé đã thanh toán / tổng số vé (mọi suất).')),
-      h('div', { class: 'tile' }, h('span', { class: 'tile-label' }, 'Mở bán'), h('strong', {}, formatVnTime(ev.saleOpensAt)),
-        h('small', { class: 'muted' }, 'Giờ Việt Nam.')),
-      h('div', { class: 'tile' }, h('span', { class: 'tile-label' }, 'Giới hạn mỗi tài khoản'), h('strong', {}, `${ev.maxTicketsPerCustomerPerShow} vé / suất`),
-        h('small', { class: 'muted' }, h('a', { href: `#/events/${ev.id}?tab=limits` }, 'Đổi ở tab Giới hạn mua'))),
-      h('div', { class: 'tile' }, h('span', { class: 'tile-label' }, 'Giữ vé khi thanh toán'), h('strong', {}, `${Math.round(ev.holdTtlSeconds / 60)} phút`),
-        h('small', { class: 'muted' }, 'Quá thời gian chưa trả tiền thì vé được nhả.'))));
-  const shows = h('section', { class: 'card', 'aria-label': 'Suất diễn và vé' },
-    h('h3', {}, 'Suất diễn và vé'),
+      h('div', { class: 'tile', 'data-fact': 'sold' }, h('span', { class: 'tile-label' }, t('ov.sold')), h('strong', {}, `${sold} / ${cap}`),
+        h('small', { class: 'muted' }, t('ov.soldHint'))),
+      h('div', { class: 'tile' }, h('span', { class: 'tile-label' }, t('ov.saleOpens')), h('strong', {}, formatVnTime(ev.saleOpensAt)),
+        h('small', { class: 'muted' }, t('ov.vnTime'))),
+      h('div', { class: 'tile' }, h('span', { class: 'tile-label' }, t('ov.perAccount')), h('strong', {}, t('ov.perShow', ev.maxTicketsPerCustomerPerShow)),
+        h('small', { class: 'muted' }, h('a', { href: `#/events/${ev.id}?tab=limits` }, t('ov.changeInLimits')))),
+      h('div', { class: 'tile' }, h('span', { class: 'tile-label' }, t('ov.hold')), h('strong', {}, t('ov.minutes', Math.round(ev.holdTtlSeconds / 60))),
+        h('small', { class: 'muted' }, t('ov.holdHint')))));
+  const shows = h('section', { class: 'card', 'aria-label': t('ov.shows') },
+    h('h3', {}, t('ov.shows')),
     ...(ev.shows.length ? ev.shows.map((s) => h('div', { class: 'ov-show', 'data-show': s.id },
-      h('div', {}, h('strong', {}, s.name ?? 'Suất diễn'), ' ', badge(s.status),
+      h('div', {}, h('strong', {}, s.name ?? t('common.show')), ' ', badge(s.status),
         h('div', { class: 'muted small' }, `${formatVnTime(s.startsAt)} → ${formatVnTime(s.endsAt)} · ${s.venueName}`
           + mapLine(s))),
       s.ticketTypes.length
         ? h('table', { class: 'grid' },
-          h('thead', {}, h('tr', {}, ...['Loại vé', 'Giá', 'Đã bán', 'Đang giữ', 'Còn', 'Trạng thái'].map((x) => h('th', {}, x)))),
+          h('thead', {}, h('tr', {}, ...[t('col.ticketType'), t('col.price'), t('col.sold'), t('col.held'), t('col.left'), t('common.status')].map((x) => h('th', {}, x)))),
           h('tbody', {}, ...s.ticketTypes.map((t) => h('tr', { 'data-ticket-type': t.code },
             h('td', {}, `${t.name} `, h('code', { class: 'tt-code small' }, t.code)),
             h('td', {}, formatVnd(t.price)),
@@ -390,37 +392,36 @@ async function overviewTab(ev: EventView, wr: WrViewData | null): Promise<HTMLEl
             h('td', { class: 'num' }, t.held),
             h('td', { class: 'num' }, t.available ?? '—'),
             h('td', {}, statusLabel(t.status))))))
-        : h('p', { class: 'muted small' }, 'Chưa có loại vé. ', h('a', { href: `#/events/${ev.id}?tab=tickets` }, 'Thêm loại vé'))))
-      : [h('p', { class: 'muted' }, 'Chưa có suất diễn. ', h('a', { href: `#/events/${ev.id}?tab=schedule` }, 'Thêm suất diễn'))]));
+        : h('p', { class: 'muted small' }, t('ov.noTypes'), h('a', { href: `#/events/${ev.id}?tab=tickets` }, t('ov.addTypes')))))
+      : [h('p', { class: 'muted' }, t('ov.noShows'), h('a', { href: `#/events/${ev.id}?tab=schedule` }, t('ov.addShows')))]));
   // the waiting room, in one card (the tab has the controls)
   let wrCard: HTMLElement;
   if (!wr || wr.error || !wr.gate) {
-    wrCard = h('section', { class: 'card', 'aria-label': 'Phòng chờ' }, h('h3', {}, 'Phòng chờ'),
-      h('p', { class: 'muted small' }, wr?.error ? `Không đọc được phòng chờ: ${wr.error}` : ''));
+    wrCard = h('section', { class: 'card', 'aria-label': t('wr.title') }, h('h3', {}, t('wr.title')),
+      h('p', { class: 'muted small' }, wr?.error ? t('wr.readFailed', wr.error) : ''));
   } else {
     const mine = wr.gate.on ? wr.gate.session : null;
-    wrCard = h('section', { class: 'card', 'aria-label': 'Phòng chờ', 'data-wr-overview': mine ? 'ON' : 'OFF' },
-      h('div', { class: 'show-head' }, h('h3', {}, gateLabel(!!mine)), h('a', { class: 'button secondary', href: `#/events/${ev.id}?tab=waiting` }, 'Quản lý phòng chờ')),
+    wrCard = h('section', { class: 'card', 'aria-label': t('wr.title'), 'data-wr-overview': mine ? 'ON' : 'OFF' },
+      h('div', { class: 'show-head' }, h('h3', {}, gateLabel(!!mine)), h('a', { class: 'button secondary', href: `#/events/${ev.id}?tab=waiting` }, t('ov.wrManage'))),
       mine
-        ? h('p', { class: 'small' }, `Khách mua vé phải xếp hàng: ${mine.rate} người/giây, `
-          + `tối đa ${effectiveMaxActive(mine)} người mua cùng lúc, mỗi người ${Math.round(mine.admissionTtlS / 60)} phút.`)
-        : h('p', { class: 'muted small' }, 'Khách vào thẳng trang mua vé (không xếp hàng).'),
+        ? h('p', { class: 'small' }, t('ov.wrOn', mine.rate, effectiveMaxActive(mine), Math.round(mine.admissionTtlS / 60)))
+        : h('p', { class: 'muted small' }, t('ov.wrOff')),
       mine ? liveBox(wr.gate.live, mine) : null);
   }
   return h('div', {},
     ev.status === 'DRAFT' || ev.status === 'PUBLISHED' ? readinessCard(ev) : null,
     stoppedLine(ev) ? h('p', { class: 'flash flash-warn', 'data-fact': 'sale-stopped' }, `${stoppedLine(ev)}. `,
-      'Khách thấy "Hết vé" và không đặt được vé mới; đơn đang chờ thanh toán vẫn thanh toán được. Bấm "Mở bán lại" để bán tiếp.') : null,
+      t('ov.stoppedTail')) : null,
     facts, shows, wrCard,
-    h('p', { class: 'small' }, h('a', { href: salesHash({ eventId: ev.id }), 'data-link': 'sales' }, 'Đối soát bán vé'), ' · ',
-      h('a', { href: `#/emails?eventId=${ev.id}`, 'data-link': 'emails' }, 'Email đã gửi')));
+    h('p', { class: 'small' }, h('a', { href: salesHash({ eventId: ev.id }), 'data-link': 'sales' }, t('ov.linkSales')), ' · ',
+      h('a', { href: `#/emails?eventId=${ev.id}`, 'data-link': 'emails' }, t('ov.linkEmails'))));
 }
 
 /** " · sơ đồ 272 ghế" / " · 12 khu đứng" / both, for a show line. */
 function mapLine(s: Show): string {
   const seats = s.sections.reduce((n, x) => n + x.seats, 0);
   const zones = s.sections.filter((x) => x.zone).length;
-  const parts = [seats ? `sơ đồ ${seats} ghế` : '', zones ? `${zones} khu đứng` : ''].filter(Boolean);
+  const parts = [seats ? t('map.seats', seats) : '', zones ? t('map.zones', zones) : ''].filter(Boolean);
   return parts.length ? ` · ${parts.join(', ')}` : '';
 }
 
@@ -436,20 +437,20 @@ function infoForm(ev: EventView, opts: { categories: Option[] }, final: boolean,
   // (the api answers 301 to the new one, 01 §1.5).
   const slugInput = h('input', { name: 'slug', value: ev.slug, required: true, maxlength: 120, disabled: final,
     pattern: '[a-z0-9]+(-[a-z0-9]+)*', 'aria-describedby': 'slug-warn' });
-  slugInput.addEventListener('input', () => slugInput.setCustomValidity(validSlug(slugInput.value) ? '' : 'Chỉ chữ thường không dấu, số và dấu gạch giữa các từ.'));
-  const slugHint = final ? 'Không đổi được khi sự kiện đã kết thúc hoặc đã huỷ.'
-    : ev.status === 'DRAFT' ? '/events/<đường dẫn>' : 'Đổi link sẽ chuyển hướng link cũ sang link mới.';
-  const info = h('form', { class: 'card', 'aria-label': 'Thông tin sự kiện' },
-    field('Tên sự kiện', h('input', { name: 'title', value: ev.title, required: true, minlength: 3, maxlength: 200, disabled: ev.status === 'CANCELLED' })),
-    field('Đường dẫn', slugInput),
+  slugInput.addEventListener('input', () => slugInput.setCustomValidity(validSlug(slugInput.value) ? '' : t('slug.invalid')));
+  const slugHint = final ? t('info.slugFinal')
+    : ev.status === 'DRAFT' ? t('info.slugDraft') : t('info.slugRedirect');
+  const info = h('form', { class: 'card', 'aria-label': t('info.label') },
+    field(t('field.eventName'), h('input', { name: 'title', value: ev.title, required: true, minlength: 3, maxlength: 200, disabled: ev.status === 'CANCELLED' })),
+    field(t('field.slug'), slugInput),
     h('small', { id: 'slug-warn', class: ev.status !== 'DRAFT' && !final ? 'warn' : 'muted', 'data-slug-hint': '' }, slugHint),
     h('div', { class: 'cols' },
-      field('Danh mục', optionSelect('categoryId', opts.categories, ev.categoryId)),
-      field('Đơn vị tổ chức', h('input', { name: 'organizerName', value: ev.organizerName, maxlength: 200 }))),
-    field('Tóm tắt', h('textarea', { name: 'summary', rows: 2, maxlength: 500 }, ev.summary)),
-    field('Mô tả (HTML được lọc khi hiển thị)', h('textarea', { name: 'descriptionHtml', rows: 8 }, ev.descriptionHtml)),
-    h('label', { class: 'check' }, h('input', { name: 'isListed', type: 'checkbox', checked: ev.isListed, disabled: final }), ' Hiện trong danh sách công khai'),
-    final ? null : h('button', { type: 'submit' }, 'Lưu thông tin'),
+      field(t('field.category'), optionSelect('categoryId', opts.categories, ev.categoryId)),
+      field(t('field.organizer'), h('input', { name: 'organizerName', value: ev.organizerName, maxlength: 200 }))),
+    field(t('field.summary'), h('textarea', { name: 'summary', rows: 2, maxlength: 500 }, ev.summary)),
+    field(t('info.description'), h('textarea', { name: 'descriptionHtml', rows: 8 }, ev.descriptionHtml)),
+    h('label', { class: 'check' }, h('input', { name: 'isListed', type: 'checkbox', checked: ev.isListed, disabled: final }), t('info.listed')),
+    final ? null : h('button', { type: 'submit' }, t('info.save')),
   );
   info.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -458,11 +459,11 @@ function infoForm(ev: EventView, opts: { categories: Option[] }, final: boolean,
     if (ev.status !== 'ENDED') Object.assign(body, { categoryId: val(info, 'categoryId'), organizerName: val(info, 'organizerName') });
     const newSlug = val(info, 'slug');
     if (!final && newSlug !== ev.slug) {
-      if (!validSlug(newSlug)) { flash('err', 'Đường dẫn chỉ gồm chữ thường không dấu, số và dấu gạch giữa các từ.'); return; }
-      if (ev.status !== 'DRAFT' && !confirm(`Đổi link thành /events/${newSlug}? Link cũ /events/${ev.slug} sẽ tự chuyển sang link mới.`)) return;
+      if (!validSlug(newSlug)) { flash('err', t('info.slugBad')); return; }
+      if (ev.status !== 'DRAFT' && !confirm(t('info.slugConfirm', newSlug, ev.slug))) return;
       body.slug = newSlug;
     }
-    if (await attempt(() => api.call('PATCH', `/v1/admin/events/${ev.id}`, body), 'Đã lưu.')) reload();
+    if (await attempt(() => api.call('PATCH', `/v1/admin/events/${ev.id}`, body), t('common.saved'))) reload();
   });
   return info;
 }
@@ -470,21 +471,21 @@ function infoForm(ev: EventView, opts: { categories: Option[] }, final: boolean,
 // ---------- tab: Thời gian & suất diễn ----------
 
 function scheduleTab(ev: EventView, opts: { venues: Option[] }, final: boolean, reload: () => void): HTMLElement {
-  const sale = h('form', { class: 'card', 'aria-label': 'Giờ mở bán' },
-    h('h3', {}, 'Giờ mở bán'),
-    field('Giờ mở bán (giờ VN)', h('input', { name: 'saleOpensAt', type: 'datetime-local', value: toVnInput(ev.saleOpensAt), disabled: final }),
-      'Từ giờ này khách mua được (sau khi sự kiện đã xuất bản). "Mở bán ngay" ở đầu trang mở sớm hơn.'),
-    final ? null : h('button', { type: 'submit' }, 'Lưu giờ mở bán'));
+  const sale = h('form', { class: 'card', 'aria-label': t('sch.saleOpens') },
+    h('h3', {}, t('sch.saleOpens')),
+    field(t('sch.saleOpensField'), h('input', { name: 'saleOpensAt', type: 'datetime-local', value: toVnInput(ev.saleOpensAt), disabled: final }),
+      t('sch.saleOpensHint')),
+    final ? null : h('button', { type: 'submit' }, t('sch.save')));
   sale.addEventListener('submit', async (e) => {
     e.preventDefault();
     const at = fromVnInput(val(sale, 'saleOpensAt'));
-    if (!at) { flash('err', 'Nhập giờ mở bán.'); return; }
-    if (await attempt(() => api.call('PATCH', `/v1/admin/events/${ev.id}`, { saleOpensAt: at }), 'Đã lưu giờ mở bán.')) reload();
+    if (!at) { flash('err', t('sch.required')); return; }
+    if (await attempt(() => api.call('PATCH', `/v1/admin/events/${ev.id}`, { saleOpensAt: at }), t('sch.saved'))) reload();
   });
-  return h('section', { 'aria-label': 'Suất diễn' },
+  return h('section', { 'aria-label': t('common.show') },
     sale,
     ...(ev.shows.length ? ev.shows.map((s) => h('article', { class: 'card show', 'data-show': s.id }, showHead(s, reload, final)))
-      : [h('p', { class: 'empty' }, 'Chưa có suất diễn.')]),
+      : [h('p', { class: 'empty' }, t('sch.noShows'))]),
     final ? null : addShowForm(ev.id, opts.venues, reload));
 }
 
@@ -492,18 +493,18 @@ function showHead(s: Show, reload: () => void, final: boolean): HTMLElement {
   const editable = !final && s.status === 'SCHEDULED';
   return h('div', { class: 'show-head' },
     h('div', {},
-      h('strong', {}, s.name ?? 'Suất diễn'), ' ', badge(s.status),
+      h('strong', {}, s.name ?? t('common.show')), ' ', badge(s.status),
       h('div', { class: 'muted' }, `${formatVnTime(s.startsAt)} → ${formatVnTime(s.endsAt)} · ${s.venueName}`),
-      s.rescheduledFrom ? h('div', { class: 'muted small' }, `Đã đổi lịch (trước: ${formatVnTime(s.rescheduledFrom)})`) : null),
+      s.rescheduledFrom ? h('div', { class: 'muted small' }, t('show.rescheduled', formatVnTime(s.rescheduledFrom))) : null),
     editable ? h('button', { type: 'button', class: 'danger secondary', onclick: async () => {
-      if (!confirm('Huỷ suất diễn này? Khách đã mua sẽ được hoàn tiền theo quy trình huỷ suất.')) return;
-      if (await attempt(() => api.call('POST', `/v1/admin/shows/${s.id}/cancel`), 'Đã huỷ suất.')) reload();
-    } }, 'Huỷ suất') : null,
+      if (!confirm(t('show.cancelConfirm'))) return;
+      if (await attempt(() => api.call('POST', `/v1/admin/shows/${s.id}/cancel`), t('show.cancelled'))) reload();
+    } }, t('show.cancel')) : null,
   );
 }
 
 function noShows(ev: EventView): HTMLElement {
-  return h('p', { class: 'empty' }, 'Chưa có suất diễn. ', h('a', { href: `#/events/${ev.id}?tab=schedule` }, 'Thêm suất diễn trước'));
+  return h('p', { class: 'empty' }, t('ov.noShows'), h('a', { href: `#/events/${ev.id}?tab=schedule` }, t('show.addFirst')));
 }
 
 // ---------- tab: Loại vé & giá ----------
@@ -513,18 +514,18 @@ function ticketsTab(ev: EventView, final: boolean, reload: () => void, wr: WrVie
   // informational: a ticket type on sale before the event queue opens sells only once it opens (GO-API-58)
   const mine = wr?.gate?.on ? wr.gate.session : null;
   const early = earlySaleNotice(ev.shows.flatMap((s) => s.ticketTypes), mine);
-  return h('section', { 'aria-label': 'Loại vé' }, early, ...ev.shows.map((s) => {
+  return h('section', { 'aria-label': t('common.ticketType') }, early, ...ev.shows.map((s) => {
     const editable = !final && s.status === 'SCHEDULED';
     const rows = s.ticketTypes.map((t) => ticketRow(ev, t, reload, editable));
     return h('article', { class: 'card show', 'data-show': s.id },
       showHead(s, reload, final),
       h('table', { class: 'grid' },
-        h('thead', {}, h('tr', {}, ...['Mã', 'Tên', 'Giá (đ)', 'Số lượng', 'Đang giữ', 'Đã bán', 'Còn', 'Trạng thái', ''].map((x) => h('th', {}, x)))),
+        h('thead', {}, h('tr', {}, ...[t('col.code'), t('col.name'), t('col.priceVnd'), t('col.quantity'), t('col.held'), t('col.sold'), t('col.left'), t('common.status'), ''].map((x) => h('th', {}, x)))),
         h('tbody', {}, ...rows)),
-      rows.length ? null : h('p', { class: 'muted small' }, 'Suất chưa có loại vé nào.'),
+      rows.length ? null : h('p', { class: 'muted small' }, t('tt.none')),
       editable ? addTicketForm(s, reload) : null,
       s.sections.length && s.ticketTypes.some((t) => t.mode === 'SEATED')
-        ? h('p', { class: 'small' }, 'Gán loại vé "Chọn ghế" cho các khu ở ', h('a', { href: `#/events/${ev.id}?tab=seats` }, 'tab Sơ đồ ghế'), '.')
+        ? h('p', { class: 'small' }, t('tt.assignHint'), h('a', { href: `#/events/${ev.id}?tab=seats` }, t('tt.seatsTabLink')), '.')
         : null);
   }));
 }
@@ -533,17 +534,17 @@ function ticketsTab(ev: EventView, final: boolean, reload: () => void, wr: WrVie
 
 function seatsTab(ev: EventView, opts: { venues: Option[] }, final: boolean, reload: () => void): HTMLElement {
   if (!ev.shows.length) return noShows(ev);
-  return h('section', { 'aria-label': 'Sơ đồ ghế' }, ...ev.shows.map((s) => {
+  return h('section', { 'aria-label': t('tab.seats') }, ...ev.shows.map((s) => {
     const editable = !final && s.status === 'SCHEDULED';
     const venue = opts.venues.find((v) => v.id === s.venueId);
     let panel: HTMLElement;
     if (!s.sections.length && !hasSeatMap(venue)) {
-      panel = h('p', { class: 'muted small', 'data-no-seatmap': '' }, `${s.venueName} chưa có sơ đồ ghế: suất này chỉ bán vé đứng. `,
-        h('a', { href: `#/venues/${s.venueId}` }, 'Tải sơ đồ ghế cho địa điểm'));
+      panel = h('p', { class: 'muted small', 'data-no-seatmap': '' }, t('seats.noMap', s.venueName),
+        h('a', { href: `#/venues/${s.venueId}` }, t('seats.uploadForVenue')));
     } else if (editable) {
       panel = seatsPanel(s, ev.status === 'DRAFT', reload);
     } else {
-      panel = h('p', { class: 'muted small' }, 'Suất không còn sửa được (đã huỷ, đã diễn ra hoặc sự kiện đã kết thúc).');
+      panel = h('p', { class: 'muted small' }, t('seats.locked'));
     }
     return h('article', { class: 'card show', 'data-show': s.id }, showHead(s, reload, final), panel);
   }));
@@ -552,54 +553,52 @@ function seatsTab(ev: EventView, opts: { venues: Option[] }, final: boolean, rel
 // ---------- tab: Giới hạn mua ----------
 
 function limitsTab(ev: EventView, final: boolean, reload: () => void): HTMLElement {
-  const account = h('form', { class: 'card', 'aria-label': 'Giới hạn theo tài khoản' },
-    h('h3', {}, 'Mỗi tài khoản'),
+  const account = h('form', { class: 'card', 'aria-label': t('lim.accountLabel') },
+    h('h3', {}, t('lim.account')),
     h('div', { class: 'cols' },
-      field('Tối đa vé / khách / suất', h('input', { name: 'maxPerShow', type: 'number', min: 1, max: 100, value: ev.maxTicketsPerCustomerPerShow, disabled: final }),
-        'Tổng số vé một tài khoản mua được cho mỗi suất, cộng mọi đơn.'),
-      field('Giữ chỗ khi thanh toán (giây)', h('input', { name: 'holdTtlSeconds', type: 'number', min: 120, max: 1800, value: ev.holdTtlSeconds, disabled: final }),
-        'Sau khi đặt vé, khách có chừng này thời gian để trả tiền (120–1800 giây).')),
-    final ? null : h('button', { type: 'submit' }, 'Lưu giới hạn'));
+      field(t('lim.maxPerShow'), h('input', { name: 'maxPerShow', type: 'number', min: 1, max: 100, value: ev.maxTicketsPerCustomerPerShow, disabled: final }),
+        t('lim.maxPerShowHint')),
+      field(t('lim.hold'), h('input', { name: 'holdTtlSeconds', type: 'number', min: 120, max: 1800, value: ev.holdTtlSeconds, disabled: final }),
+        t('lim.holdHint'))),
+    final ? null : h('button', { type: 'submit' }, t('lim.save')));
   account.addEventListener('submit', async (e) => {
     e.preventDefault();
     const body = { maxTicketsPerCustomerPerShow: Number(val(account, 'maxPerShow')), holdTtlSeconds: Number(val(account, 'holdTtlSeconds')) };
-    if (await attempt(() => api.call('PATCH', `/v1/admin/events/${ev.id}`, body), 'Đã lưu giới hạn.')) reload();
+    if (await attempt(() => api.call('PATCH', `/v1/admin/events/${ev.id}`, body), t('lim.saved'))) reload();
   });
   const perShow = ev.shows.map((s) => {
     const editable = !final && s.status === 'SCHEDULED';
     const own = h('input', { name: 'maxTicketsPerCustomer', type: 'number', min: 1, max: 100, value: s.maxTicketsPerCustomer ?? '',
-      placeholder: `theo sự kiện: ${ev.maxTicketsPerCustomerPerShow}`, disabled: !editable, 'aria-label': `Tối đa vé mỗi khách cho suất ${s.name ?? formatVnTime(s.startsAt)}` });
+      placeholder: t('lim.byEvent', ev.maxTicketsPerCustomerPerShow), disabled: !editable, 'aria-label': t('lim.showAria', s.name ?? formatVnTime(s.startsAt)) });
     const saveShow = h('button', { type: 'button', class: 'secondary', disabled: !editable, onclick: async () => {
       const v = own.value.trim() ? Number(own.value) : null;
-      if (await attempt(() => api.call('PATCH', `/v1/admin/shows/${s.id}`, { maxTicketsPerCustomer: v }), 'Đã lưu giới hạn của suất.')) reload();
-    } }, 'Lưu');
-    const rows = s.ticketTypes.map((t) => {
-      const ttEditable = editable && t.status !== 'DELETED';
-      const maxPer = h('input', { name: 'maxPerOrder', type: 'number', min: t.minPerOrder, max: 50, value: t.maxPerOrder, disabled: !ttEditable,
-        'aria-label': `Tối đa vé mỗi đơn ${t.code}` });
-      return h('tr', { 'data-ticket-type': t.code },
-        h('td', {}, `${t.name} `, h('code', { class: 'tt-code small' }, t.code)),
-        h('td', {}, String(t.minPerOrder)),
+      if (await attempt(() => api.call('PATCH', `/v1/admin/shows/${s.id}`, { maxTicketsPerCustomer: v }), t('lim.showSaved'))) reload();
+    } }, t('common.save'));
+    const rows = s.ticketTypes.map((tt) => {
+      const ttEditable = editable && tt.status !== 'DELETED';
+      const maxPer = h('input', { name: 'maxPerOrder', type: 'number', min: tt.minPerOrder, max: 50, value: tt.maxPerOrder, disabled: !ttEditable,
+        'aria-label': t('lim.orderAria', tt.code) });
+      return h('tr', { 'data-ticket-type': tt.code },
+        h('td', {}, `${tt.name} `, h('code', { class: 'tt-code small' }, tt.code)),
+        h('td', {}, String(tt.minPerOrder)),
         h('td', {}, maxPer),
         h('td', {}, ttEditable ? h('button', { type: 'button', class: 'secondary', onclick: async () => {
-          if (await attempt(() => api.call('PATCH', `/v1/admin/ticket-types/${t.id}`, { maxPerOrder: Number(maxPer.value) }), `Đã lưu giới hạn của ${t.code}.`)) reload();
-        } }, 'Lưu') : null));
+          if (await attempt(() => api.call('PATCH', `/v1/admin/ticket-types/${tt.id}`, { maxPerOrder: Number(maxPer.value) }), t('lim.ttSaved', tt.code))) reload();
+        } }, t('common.save')) : null));
     });
     return h('article', { class: 'card show', 'data-show': s.id },
       showHead(s, reload, true),
-      h('div', { class: 'row' }, h('span', { class: 'small' }, 'Tối đa vé mỗi khách cho suất này'), own, saveShow,
-        h('small', { class: 'muted' }, 'Để trống = dùng giới hạn của sự kiện.')),
+      h('div', { class: 'row' }, h('span', { class: 'small' }, t('lim.showLine')), own, saveShow,
+        h('small', { class: 'muted' }, t('lim.blank'))),
       rows.length
         ? h('table', { class: 'grid' },
-          h('thead', {}, h('tr', {}, ...['Loại vé', 'Tối thiểu mỗi đơn', 'Tối đa mỗi đơn', ''].map((x) => h('th', {}, x)))),
+          h('thead', {}, h('tr', {}, ...[t('col.ticketType'), t('col.minPerOrder'), t('col.maxPerOrder'), ''].map((x) => h('th', {}, x)))),
           h('tbody', {}, ...rows))
-        : h('p', { class: 'muted small' }, 'Chưa có loại vé.'));
+        : h('p', { class: 'muted small' }, t('lim.noTypes')));
   });
-  return h('section', { 'aria-label': 'Giới hạn mua' },
-    h('p', { class: 'muted small' },
-      'Ba lớp giới hạn: mỗi tài khoản mỗi suất (cộng mọi đơn), mỗi đơn theo từng loại vé, và trang mua vé luôn chặn mỗi đơn tối đa 10 vé (cả vé đứng lẫn ghế). ',
-      'Số người được vào mua cùng lúc và thời gian mỗi người được ở trong trang mua vé đặt ở ',
-      h('a', { href: `#/events/${ev.id}?tab=waiting` }, 'tab Phòng chờ'), '.'),
+  return h('section', { 'aria-label': t('tab.limits') },
+    h('p', { class: 'muted small' }, t('lim.intro1'), t('lim.intro2'),
+      h('a', { href: `#/events/${ev.id}?tab=waiting` }, t('lim.introLink')), '.'),
     account, ...perShow);
 }
 
@@ -609,20 +608,20 @@ async function riskTab(ev: EventView): Promise<HTMLElement> {
   if (!ev.shows.length) return noShows(ev);
   const params = new URLSearchParams(location.hash.split('?')[1] ?? '');
   const showId = ev.shows.some((s) => s.id === params.get('show')) ? params.get('show')! : ev.shows[0]!.id;
-  const status = RISK_TABS.some(([v]) => v === params.get('status')) ? params.get('status')! : 'OPEN';
+  const status = (RISK_TABS as readonly string[]).includes(params.get('status') ?? '-') ? params.get('status')! : 'OPEN';
   const link = (show: string, st: string) => `#/events/${ev.id}?tab=risk&show=${show}&status=${st}`;
   const list = await attempt(() => riskFlagsView(api, { showId, status }, {
-    onChange: () => { flash('ok', 'Đã cập nhật cờ.'); void renderEvent(ev.id); },
+    onChange: () => { flash('ok', t('risk.updated')); void renderEvent(ev.id); },
     confirm: (m) => window.confirm(m),
     onError: (m) => flash('err', m),
   }));
-  const pick = h('select', { 'aria-label': 'Chọn suất', onchange: (e: Event) => go(link((e.target as HTMLSelectElement).value, status)) },
-    ...ev.shows.map((s) => h('option', { value: s.id, selected: s.id === showId }, `${s.name ?? 'Suất'} · ${formatVnTime(s.startsAt)}`)));
-  return h('section', { 'aria-label': 'Chống bot' },
-    h('p', { class: 'muted small' }, 'Khách bị hệ thống nghi dùng script mua vé ở các suất của sự kiện này. Bỏ qua nếu không phải bot, hoặc chặn tài khoản.'),
+  const pick = h('select', { 'aria-label': t('risk.pickShow'), onchange: (e: Event) => go(link((e.target as HTMLSelectElement).value, status)) },
+    ...ev.shows.map((s) => h('option', { value: s.id, selected: s.id === showId }, `${s.name ?? t('common.showShort')} · ${formatVnTime(s.startsAt)}`)));
+  return h('section', { 'aria-label': t('tab.risk') },
+    h('p', { class: 'muted small' }, t('risk.intro')),
     h('div', { class: 'row' }, ev.shows.length > 1 ? pick : null,
-      h('nav', { class: 'tabs', 'aria-label': 'Lọc theo trạng thái' },
-        ...RISK_TABS.map(([v, label]) => h('a', { href: link(showId, v), class: v === status ? 'active' : '', 'aria-current': v === status ? 'page' : null }, label)))),
+      h('nav', { class: 'tabs', 'aria-label': t('common.filterByStatus') },
+        ...RISK_TABS.map((v) => h('a', { href: link(showId, v), class: v === status ? 'active' : '', 'aria-current': v === status ? 'page' : null }, riskTabLabel(v))))),
     list);
 }
 
@@ -633,28 +632,27 @@ function readinessCard(ev: EventView): HTMLElement {
   const done = items.filter((i) => i.done).length;
   const all = done === items.length;
   const next = ev.status === 'DRAFT'
-    ? (all ? 'Mọi thứ đã sẵn sàng: bấm "Xuất bản" để sự kiện hiện trên trang bán vé.' : 'Hoàn tất các mục còn thiếu rồi bấm "Xuất bản".')
-    : 'Đã xuất bản: bấm "Mở bán ngay" khi muốn mở bán (hoặc chờ tới giờ mở bán).';
-  return h('section', { class: `card ready${all ? ' ready-all' : ''}`, 'aria-label': 'Chuẩn bị mở bán' },
+    ? (all ? t('ready.allDraft') : t('ready.missingDraft'))
+    : t('ready.published');
+  return h('section', { class: `card ready${all ? ' ready-all' : ''}`, 'aria-label': t('ready.title') },
     h('div', { class: 'ready-head' },
-      h('h3', {}, 'Chuẩn bị mở bán'),
-      h('span', { class: 'ready-count' }, `${done}/${items.length} mục`)),
+      h('h3', {}, t('ready.title')),
+      h('span', { class: 'ready-count' }, t('ready.count', done, items.length))),
     h('div', { class: 'meter' }, (() => { const i = h('i', {}); i.style.width = `${Math.round((100 * done) / items.length)}%`; return i; })()),
     h('ul', { class: 'ready-list' }, ...items.map((i) => h('li', { 'data-ready': i.key, 'data-done': String(i.done) },
       h('span', { class: 'tick', 'aria-hidden': 'true' }, i.done ? '✓' : '○'),
       h('span', {}, h('strong', {}, i.label), i.done ? null : h('span', { class: 'muted small' }, ' — ', i.hint, ' ',
-        h('a', { href: `#/events/${ev.id}?tab=${i.tab}` }, 'Làm ngay'))),
-      h('span', { class: 'sr-only' }, i.done ? 'đã xong' : 'chưa xong')))),
+        h('a', { href: `#/events/${ev.id}?tab=${i.tab}` }, t('ready.doIt')))),
+      h('span', { class: 'sr-only' }, i.done ? t('ready.done') : t('ready.notDone'))))),
     h('p', { class: 'small muted' }, next));
 }
 
 function coverCard(ev: EventView, reload: () => void): HTMLElement {
   const preview = ev.coverUrl
-    ? h('img', { class: 'cover-preview', src: ev.coverUrl, srcset: ev.coverSrcset, sizes: '480px', alt: 'Ảnh bìa hiện tại', 'data-cover': '' })
-    : h('div', { class: 'cover-preview cover-empty' }, 'Chưa có ảnh bìa');
-  const state = h('p', { class: 'muted small', role: 'status', 'aria-live': 'polite' },
-    'JPEG, PNG hoặc WebP, tối đa 10 MB, tối thiểu 320×180 (khuyên dùng 1600×900).');
-  const input = h('input', { type: 'file', name: 'cover', accept: 'image/jpeg,image/png,image/webp', 'aria-label': 'Chọn ảnh bìa',
+    ? h('img', { class: 'cover-preview', src: ev.coverUrl, srcset: ev.coverSrcset, sizes: '480px', alt: t('cover.current'), 'data-cover': '' })
+    : h('div', { class: 'cover-preview cover-empty' }, t('cover.none'));
+  const state = h('p', { class: 'muted small', role: 'status', 'aria-live': 'polite' }, t('cover.rules'));
+  const input = h('input', { type: 'file', name: 'cover', accept: 'image/jpeg,image/png,image/webp', 'aria-label': t('cover.pick'),
     class: 'file-hidden', disabled: ev.status === 'CANCELLED' });
   input.addEventListener('change', async () => {
     const file = input.files?.[0];
@@ -663,10 +661,10 @@ function coverCard(ev: EventView, reload: () => void): HTMLElement {
     input.disabled = true;
     try {
       const media = await uploadCover(file, { api, onStage: (s) => {
-        state.textContent = s === 'uploading' ? 'Đang tải ảnh lên…' : 'Đang xử lý ảnh…';
+        state.textContent = s === 'uploading' ? t('cover.uploading') : t('cover.processing');
       } });
-      if (media.url) preview.replaceWith(h('img', { class: 'cover-preview', src: media.url, alt: 'Ảnh bìa mới' }));
-      if (await attempt(() => api.call('PATCH', `/v1/admin/events/${ev.id}`, { coverMediaId: media.id }), 'Đã cập nhật ảnh bìa.')) reload();
+      if (media.url) preview.replaceWith(h('img', { class: 'cover-preview', src: media.url, alt: t('cover.new') }));
+      if (await attempt(() => api.call('PATCH', `/v1/admin/events/${ev.id}`, { coverMediaId: media.id }), t('cover.updated'))) reload();
     } catch (e) {
       flash('err', errorMessage(e));
       state.textContent = '';
@@ -674,12 +672,12 @@ function coverCard(ev: EventView, reload: () => void): HTMLElement {
       input.disabled = false;
     }
   });
-  return h('section', { class: 'card cover-card', 'aria-label': 'Ảnh bìa' },
-    h('h3', {}, 'Ảnh bìa'),
+  return h('section', { class: 'card cover-card', 'aria-label': t('cover.title') },
+    h('h3', {}, t('cover.title')),
     h('div', { class: 'cover-row' }, preview, h('div', {},
-      h('p', { class: 'small' }, 'Ảnh hiện ở trang sự kiện và danh sách sự kiện.'),
+      h('p', { class: 'small' }, t('cover.where')),
       h('label', { class: `button secondary file-button${ev.status === 'CANCELLED' ? ' disabled' : ''}` }, input,
-        ev.coverUrl ? 'Đổi ảnh bìa…' : 'Chọn ảnh từ máy…'),
+        ev.coverUrl ? t('cover.change') : t('cover.choose')),
       state)));
 }
 
@@ -690,7 +688,7 @@ function addShowForm(eventId: string, venues: Option[], reload: () => void): HTM
     ...venues.map((o) => h('option', { value: o.id, selected: o.id === first?.id }, venueLabel(o))));
   const preview = h('div', { class: 'venue-preview', 'aria-live': 'polite' });
   const makeSeats = h('input', { type: 'checkbox', name: 'materialize', checked: true });
-  const makeSeatsRow = h('label', { class: 'check' }, makeSeats, ' Tạo ghế cho suất từ sơ đồ này ngay');
+  const makeSeatsRow = h('label', { class: 'check' }, makeSeats, t('addShow.makeSeats'));
   let seq = 0;
   const showPreview = async () => {
     const v = venues.find((o) => o.id === venue.value);
@@ -698,31 +696,31 @@ function addShowForm(eventId: string, venues: Option[], reload: () => void): HTM
     makeSeatsRow.hidden = !hasSeatMap(v);
     if (!v) { preview.replaceChildren(); return; }
     if (!hasSeatMap(v)) {
-      preview.replaceChildren(h('p', { class: 'muted small' }, `${v.name} chưa có sơ đồ ghế: suất này chỉ bán vé đứng (GA). `,
-        h('a', { href: `#/venues/${v.id}` }, 'Tải sơ đồ ghế cho địa điểm')));
+      preview.replaceChildren(h('p', { class: 'muted small' }, t('addShow.noMap', v.name),
+        h('a', { href: `#/venues/${v.id}` }, t('seats.uploadForVenue'))));
       return;
     }
-    preview.replaceChildren(h('p', { class: 'muted small' }, 'Đang tải sơ đồ…'));
+    preview.replaceChildren(h('p', { class: 'muted small' }, t('addShow.loadingMap')));
     const map = await fetchSeatMap(api, v.id).catch(() => null);
     if (mine !== seq) return; // another venue was picked meanwhile
     preview.replaceChildren(
-      h('p', { class: 'small' }, h('strong', {}, `Sơ đồ ghế: ${v.name}`), ` — ${seatMapSummary(v)}`,
+      h('p', { class: 'small' }, h('strong', {}, t('addShow.mapOf', v.name)), ` — ${seatMapSummary(v)}`,
         map ? ` (${map.sections.map((x) => `${x.code} ${x.name}`).join(', ')})` : ''),
-      map ? seatMapPreview(map) : h('p', { class: 'muted small' }, 'Không đọc được sơ đồ.'));
+      map ? seatMapPreview(map) : h('p', { class: 'muted small' }, t('addShow.mapUnreadable')));
   };
   venue.addEventListener('change', () => void showPreview());
   void showPreview();
-  const form = h('form', { class: 'card', 'aria-label': 'Thêm suất diễn' },
-    h('h3', {}, 'Thêm suất diễn'),
+  const form = h('form', { class: 'card', 'aria-label': t('addShow.title') },
+    h('h3', {}, t('addShow.title')),
     h('div', { class: 'cols' },
-      field('Địa điểm & sơ đồ ghế', venue, 'Sơ đồ ghế đi theo địa điểm.'),
-      field('Tên suất', h('input', { name: 'name', maxlength: 200, placeholder: 'Suất tối' })),
-      field('Bắt đầu (giờ VN)', h('input', { name: 'startsAt', type: 'datetime-local', required: true })),
-      field('Kết thúc (giờ VN)', h('input', { name: 'endsAt', type: 'datetime-local', required: true }))),
+      field(t('addShow.venue'), venue, t('addShow.venueHint')),
+      field(t('addShow.name'), h('input', { name: 'name', maxlength: 200, placeholder: t('addShow.namePh') })),
+      field(t('addShow.starts'), h('input', { name: 'startsAt', type: 'datetime-local', required: true })),
+      field(t('addShow.ends'), h('input', { name: 'endsAt', type: 'datetime-local', required: true }))),
     preview,
     makeSeatsRow,
-    h('p', { class: 'small' }, h('a', { href: '#/venues' }, 'Thêm địa điểm mới hoặc tải sơ đồ ghế (JSON)')),
-    h('button', { type: 'submit' }, 'Thêm suất'),
+    h('p', { class: 'small' }, h('a', { href: '#/venues' }, t('addShow.venuesLink'))),
+    h('button', { type: 'submit' }, t('addShow.submit')),
   );
   const showId = new CreateId(); // a retried submit sends the same id: the server answers the show it made
   form.addEventListener('submit', async (e) => {
@@ -737,12 +735,10 @@ function addShowForm(eventId: string, venues: Option[], reload: () => void): HTM
     if (hasSeatMap(v) && makeSeats.checked) {
       const r = await attempt(() => api.call<{ seats: number; zones?: number }>('POST', `/v1/admin/shows/${show.id}/seats/materialize`));
       flash(r ? 'ok' : 'err', r
-        ? (r.seats
-          ? `Đã thêm suất và tạo ${r.seats} ghế từ sơ đồ${r.zones ? ` (và ${r.zones} khu đứng)` : ''}. Thêm loại vé "Chọn ghế" rồi gán cho các khu.`
-          : `Đã thêm suất và tạo ${r.zones ?? 0} khu đứng từ sơ đồ. Thêm loại vé "Theo khu" cho từng khu.`)
-        : 'Đã thêm suất, nhưng chưa tạo được ghế: bấm "Tạo ghế cho suất" để thử lại.');
+        ? (r.seats ? t('addShow.doneSeats', r.seats, r.zones ?? 0) : t('addShow.doneZones', r.zones ?? 0))
+        : t('addShow.seatsFailed'));
     } else {
-      flash('ok', 'Đã thêm suất diễn.');
+      flash('ok', t('addShow.done'));
     }
     reload();
   });
@@ -751,8 +747,8 @@ function addShowForm(eventId: string, venues: Option[], reload: () => void): HTM
 
 /** "272 ghế (đang chặn tới khi gán loại vé)" / "12 khu đứng" / both, after materialize. */
 function materializedText(r: { seats: number; zones?: number }): string {
-  const parts = [r.seats ? `${r.seats} ghế (đang chặn cho tới khi gán loại vé)` : '', r.zones ? `${r.zones} khu đứng` : ''].filter(Boolean);
-  return parts.join(' và ') || '0 ghế';
+  const parts = [r.seats ? t('mat.seats', r.seats) : '', r.zones ? t('mat.zones', r.zones) : ''].filter(Boolean);
+  return parts.join(t('mat.and')) || t('mat.none');
 }
 
 /** A section's colour chip (set through CSSOM: the backoffice CSP has no inline style attributes). */
@@ -767,105 +763,103 @@ function seatsPanel(s: Show, draft: boolean, reload: () => void): HTMLElement {
   const seated = s.ticketTypes.filter((t) => t.mode === 'SEATED');
   const made = s.sections.length > 0;
   const materialize = h('button', { type: 'button', class: made ? 'secondary' : '', onclick: async () => {
-    if (made && !confirm('Tạo lại ghế cho suất từ sơ đồ hiện tại của địa điểm? Ghế đã gán loại vé sẽ phải gán lại.')) return;
+    if (made && !confirm(t('sp.remakeConfirm'))) return;
     const r = await attempt(() => api.call<{ seats: number; zones?: number }>('POST', `/v1/admin/shows/${s.id}/seats/materialize`));
-    if (r) { flash('ok', `Đã tạo ${materializedText(r)} cho suất.`); reload(); }
-  } }, made ? 'Tạo lại ghế từ sơ đồ' : 'Tạo ghế cho suất');
+    if (r) { flash('ok', t('sp.made', materializedText(r))); reload(); }
+  } }, made ? t('sp.remake') : t('sp.make'));
   const head = h('div', { class: 'row' },
-    draft ? materialize : h('span', { class: 'muted small' }, 'Chỉ tạo lại ghế được khi sự kiện còn là bản nháp.'),
-    h('a', { class: 'small', href: `#/venues/${s.venueId}` }, `Sơ đồ ghế của ${s.venueName}`));
+    draft ? materialize : h('span', { class: 'muted small' }, t('sp.draftOnly')),
+    h('a', { class: 'small', href: `#/venues/${s.venueId}` }, t('sp.venueMap', s.venueName)));
   if (!made) {
-    return h('div', { class: 'seats-panel' }, h('h4', {}, 'Ghế ngồi'), head,
-      h('p', { class: 'muted small' }, 'Suất chưa có ghế. Nếu địa điểm có sơ đồ, bấm "Tạo ghế cho suất" để dùng sơ đồ đó.'));
+    return h('div', { class: 'seats-panel' }, h('h4', {}, t('sp.title')), head,
+      h('p', { class: 'muted small' }, t('sp.noSeats')));
   }
   const seatSecs = s.sections.filter((x) => !x.zone);
   const zoneTT = (code: string) => s.ticketTypes.find((t) => t.zoneCode === code);
-  const zoneText = (code: string) => { const t = zoneTT(code); return t ? `${t.code} · ${formatVnd(t.price)}` : 'chưa có loại vé'; };
+  const zoneText = (code: string) => { const tt = zoneTT(code); return tt ? `${tt.code} · ${formatVnd(tt.price)}` : t('sp.noTicketType'); };
   const boxes = seatSecs.map((sec) => h('input', { type: 'checkbox', name: 'section', value: sec.code,
-    'aria-label': `Chọn khu ${sec.code}`, checked: sec.assigned === 0 }));
+    'aria-label': t('sp.pickSection', sec.code), checked: sec.assigned === 0 }));
   const box = (code: string) => boxes.find((b) => b.value === code);
   const map = drawable(s.sections, s.seatmapViewBox)
     ? sectionMap(s.sections, s.seatmapViewBox!, (c) => !!box(c)?.checked, (c) => { const b = box(c); if (b) { b.checked = !b.checked; map?.refresh(); } }, zoneText)
     : null;
   for (const b of boxes) b.addEventListener('change', () => map?.refresh());
   const left = seatSecs.reduce((n, x) => n + x.seats - x.assigned, 0);
-  const ticketsLink = h('a', { href: `#/events/${s.eventId}?tab=tickets` }, 'Loại vé & giá');
+  const ticketsLink = h('a', { href: `#/events/${s.eventId}?tab=tickets` }, t('tab.tickets'));
   const table = h('table', { class: 'grid sections' },
-    h('thead', {}, h('tr', {}, ...['', 'Khu', 'Số ghế', 'Đã gán', 'Loại vé'].map((x) => h('th', {}, x)))),
+    h('thead', {}, h('tr', {}, ...['', t('col.section'), t('col.seats'), t('col.assigned'), t('col.ticketType')].map((x) => h('th', {}, x)))),
     h('tbody', {}, ...s.sections.map((sec) => sec.zone
       ? h('tr', { 'data-section': sec.code, 'data-zone': sec.code },
         h('td', {}),
         h('td', {}, swatch(sec.color), ` ${sec.code} · ${sec.name}`),
-        h('td', {}, h('span', { class: 'zone-tag' }, 'Khu đứng')),
+        h('td', {}, h('span', { class: 'zone-tag' }, t('sp.zoneTag'))),
         h('td', { class: 'muted' }, '—'),
-        h('td', {}, zoneTT(sec.code) ? zoneText(sec.code) : h('span', { class: 'muted' }, 'chưa có loại vé — thêm ở ', ticketsLink.cloneNode(true))))
+        h('td', {}, zoneTT(sec.code) ? zoneText(sec.code) : h('span', { class: 'muted' }, t('sp.noTypeAddIn'), ticketsLink.cloneNode(true))))
       : h('tr', { 'data-section': sec.code },
         h('td', {}, box(sec.code)!),
         h('td', {}, swatch(sec.color), ` ${sec.code} · ${sec.name}`),
         h('td', {}, String(sec.seats)),
         h('td', {}, `${sec.assigned}/${sec.seats}`),
-        h('td', {}, sec.ticketTypes.length ? sec.ticketTypes.join(', ') : h('span', { class: 'muted' }, 'chưa gán'))))));
-  const tt = h('select', { name: 'ticketTypeId', 'aria-label': 'Loại vé chọn ghế' },
-    ...seated.map((t) => h('option', { value: t.id }, `${t.code} · ${t.name}`)));
-  const assign = h('form', { class: 'row assign-bar', 'aria-label': 'Gán loại vé theo khu' },
-    h('span', {}, 'Gán các khu đang chọn cho loại vé'), tt, h('button', { type: 'submit', disabled: seated.length === 0 }, 'Gán'));
+        h('td', {}, sec.ticketTypes.length ? sec.ticketTypes.join(', ') : h('span', { class: 'muted' }, t('sp.unassigned')))))));
+  const ttSel = h('select', { name: 'ticketTypeId', 'aria-label': t('sp.seatedType') },
+    ...seated.map((x) => h('option', { value: x.id }, `${x.code} · ${x.name}`)));
+  const assign = h('form', { class: 'row assign-bar', 'aria-label': t('sp.assignLabel') },
+    h('span', {}, t('sp.assignText')), ttSel, h('button', { type: 'submit', disabled: seated.length === 0 }, t('sp.assign')));
   assign.addEventListener('submit', async (e) => {
     e.preventDefault();
     const sectionCodes = boxes.filter((b) => b.checked).map((b) => b.value);
-    if (!sectionCodes.length) { flash('err', 'Chọn ít nhất một khu.'); return; }
+    if (!sectionCodes.length) { flash('err', t('sp.pickOne')); return; }
     const r = await attempt(() => api.call<{ updated: number; skipped: number }>('POST', `/v1/admin/shows/${s.id}/seats/assign`,
-      { ticketTypeId: tt.value, sectionCodes }));
+      { ticketTypeId: ttSel.value, sectionCodes }));
     if (r) {
-      flash('ok', `Đã gán ${r.updated} ghế${r.skipped ? `, bỏ qua ${r.skipped} ghế đang giữ/đã bán/đã chặn` : ''}.`);
+      flash('ok', t('sp.assigned', r.updated, r.skipped));
       reload();
     }
   });
   const zonesNote = s.sections.some((x) => x.zone)
-    ? h('p', { class: 'small muted' }, 'Khu đứng bán theo số lượng, khách chỉ chọn khu: mỗi khu cần một loại vé "Theo khu" ở tab ', ticketsLink, '.')
+    ? h('p', { class: 'small muted' }, t('sp.zonesNote'), ticketsLink, '.')
     : null;
   return h('div', { class: 'seats-panel' },
-    h('h4', {}, 'Ghế ngồi'),
-    seatSecs.length ? h('p', { class: `small ${left ? 'warn' : 'muted'}` }, left
-      ? `Còn ${left} ghế chưa có giá. Bấm chọn khu trên sơ đồ (hoặc tick trong bảng), chọn loại vé rồi bấm "Gán".`
-      : 'Mọi ghế đã có giá. Muốn đổi giá một khu: chọn khu đó rồi gán loại vé khác.') : null,
+    h('h4', {}, t('sp.title')),
+    seatSecs.length ? h('p', { class: `small ${left ? 'warn' : 'muted'}` }, left ? t('sp.left', left) : t('sp.allPriced')) : null,
     zonesNote,
     map ? h('div', { class: 'section-map-wrap' }, map.el,
-      h('div', { class: 'legend small muted' }, h('span', { class: 'lg lg-done' }), 'đã gán giá', h('span', { class: 'lg lg-none' }), 'chưa gán',
-        h('span', { class: 'lg lg-picked' }), 'đang chọn')) : null,
+      h('div', { class: 'legend small muted' }, h('span', { class: 'lg lg-done' }), t('sp.lgDone'), h('span', { class: 'lg lg-none' }), t('sp.unassigned'),
+        h('span', { class: 'lg lg-picked' }), t('sp.lgPicked'))) : null,
     head, table,
-    !seatSecs.length ? null : seated.length ? assign : h('p', { class: 'muted small' }, 'Thêm loại vé "Chọn ghế" (ở tab Loại vé & giá) để gán cho các khu.'));
+    !seatSecs.length ? null : seated.length ? assign : h('p', { class: 'muted small' }, t('sp.addSeatedFirst')));
 }
 
-function ticketRow(ev: EventView, t: TicketType, reload: () => void, editable: boolean): HTMLTableRowElement {
-  const price = h('input', { name: 'price', value: t.price.toLocaleString('vi-VN'), inputmode: 'numeric', size: 10, disabled: !editable, 'aria-label': `Giá ${t.code}` });
-  price.addEventListener('input', () => { const p = parseVnd(price.value); price.value = p === null ? '' : p.toLocaleString('vi-VN'); });
-  const cap = h('input', { name: 'capacity', type: 'number', min: t.held + t.sold, value: t.capacity ?? '', size: 6,
-    disabled: !editable || t.mode === 'SEATED', placeholder: t.mode === 'SEATED' ? 'theo ghế' : null, 'aria-label': `Sức chứa ${t.code}` });
-  const status = h('select', { name: 'status', disabled: !editable, 'aria-label': `Trạng thái ${t.code}` },
-    ...['ACTIVE', 'PAUSED', 'HIDDEN'].map((s) => h('option', { value: s, selected: s === t.status }, statusLabel(s))));
+function ticketRow(ev: EventView, tt: TicketType, reload: () => void, editable: boolean): HTMLTableRowElement {
+  const price = h('input', { name: 'price', value: tt.price.toLocaleString(locale()), inputmode: 'numeric', size: 10, disabled: !editable, 'aria-label': t('tt.priceAria', tt.code) });
+  price.addEventListener('input', () => { const p = parseVnd(price.value); price.value = p === null ? '' : p.toLocaleString(locale()); });
+  const cap = h('input', { name: 'capacity', type: 'number', min: tt.held + tt.sold, value: tt.capacity ?? '', size: 6,
+    disabled: !editable || tt.mode === 'SEATED', placeholder: tt.mode === 'SEATED' ? t('tt.bySeat') : null, 'aria-label': t('tt.capAria', tt.code) });
+  const status = h('select', { name: 'status', disabled: !editable, 'aria-label': t('tt.statusAria', tt.code) },
+    ...['ACTIVE', 'PAUSED', 'HIDDEN'].map((s) => h('option', { value: s, selected: s === tt.status }, statusLabel(s))));
   const save = async () => {
     const p = parseVnd(price.value);
-    if (p === null) { flash('err', 'Giá không hợp lệ.'); return; }
+    if (p === null) { flash('err', t('tt.badPrice')); return; }
     const body: Record<string, unknown> = { price: p, status: status.value };
-    if (t.mode === 'GA') body.capacity = Number(cap.value);
-    if (await attempt(() => api.call('PATCH', `/v1/admin/ticket-types/${t.id}`, body), `Đã lưu loại vé ${t.code}.`)) reload();
+    if (tt.mode === 'GA') body.capacity = Number(cap.value);
+    if (await attempt(() => api.call('PATCH', `/v1/admin/ticket-types/${tt.id}`, body), t('tt.saved', tt.code))) reload();
   };
-  const canDelete = editable && t.held + t.sold === 0 && (ev.status === 'DRAFT' || ev.status === 'PUBLISHED');
-  return h('tr', { 'data-ticket-type': t.code },
-    h('td', {}, h('code', { class: 'tt-code' }, t.code), h('div', { class: 'small muted' },
-      t.mode === 'SEATED' ? 'Chọn ghế' : t.zoneCode ? h('span', { class: 'zone-tag', 'data-zone-code': t.zoneCode }, `Khu ${t.zoneCode}`) : 'Vé đứng')),
-    h('td', {}, t.name, h('div', { class: 'muted small' }, `${t.minPerOrder}–${t.maxPerOrder} vé/đơn · bán ${formatVnTime(t.saleStartsAt)} → ${formatVnTime(t.saleEndsAt)}`)),
-    h('td', {}, price, h('div', { class: 'muted small' }, formatVnd(t.price))),
+  const canDelete = editable && tt.held + tt.sold === 0 && (ev.status === 'DRAFT' || ev.status === 'PUBLISHED');
+  return h('tr', { 'data-ticket-type': tt.code },
+    h('td', {}, h('code', { class: 'tt-code' }, tt.code), h('div', { class: 'small muted' },
+      tt.mode === 'SEATED' ? t('tt.seated') : tt.zoneCode ? h('span', { class: 'zone-tag', 'data-zone-code': tt.zoneCode }, t('tt.zone', tt.zoneCode)) : t('tt.ga'))),
+    h('td', {}, tt.name, h('div', { class: 'muted small' }, t('tt.line', tt.minPerOrder, tt.maxPerOrder, formatVnTime(tt.saleStartsAt), formatVnTime(tt.saleEndsAt)))),
+    h('td', {}, price, h('div', { class: 'muted small' }, formatVnd(tt.price))),
     h('td', {}, cap),
-    h('td', { class: 'num' }, t.held),
-    h('td', { class: 'num' }, t.sold),
-    h('td', { class: 'num' }, t.available ?? '—'),
+    h('td', { class: 'num' }, tt.held),
+    h('td', { class: 'num' }, tt.sold),
+    h('td', { class: 'num' }, tt.available ?? '—'),
     h('td', {}, status),
     h('td', { class: 'row' },
-      editable ? h('button', { type: 'button', onclick: save }, 'Lưu') : null,
+      editable ? h('button', { type: 'button', onclick: save }, t('common.save')) : null,
       canDelete ? h('button', { type: 'button', class: 'danger secondary', onclick: async () => {
-        if (await attempt(() => api.call('DELETE', `/v1/admin/ticket-types/${t.id}`), `Đã xoá ${t.code}.`)) reload();
-      } }, 'Xoá') : null),
+        if (await attempt(() => api.call('DELETE', `/v1/admin/ticket-types/${tt.id}`), t('tt.deleted', tt.code))) reload();
+      } }, t('common.delete')) : null),
   );
 }
 
@@ -877,23 +871,23 @@ function addTicketForm(s: Show, reload: () => void): HTMLElement {
   const hasSeats = s.sections.some((x) => !x.zone);
   const freeZones = s.sections.filter((x) => x.zone && !s.ticketTypes.some((t) => t.zoneCode === x.code));
   const hasZones = freeZones.length > 0;
-  const name = h('input', { name: 'name', required: true, maxlength: 200, placeholder: 'Ví dụ: Vé VIP', 'aria-label': 'Tên loại vé mới' });
-  const price = h('input', { name: 'price', required: true, inputmode: 'numeric', placeholder: '500.000', 'aria-label': 'Giá loại vé mới' });
+  const name = h('input', { name: 'name', required: true, maxlength: 200, placeholder: t('att.namePh'), 'aria-label': t('att.nameAria') });
+  const price = h('input', { name: 'price', required: true, inputmode: 'numeric', placeholder: '500.000', 'aria-label': t('att.priceAria') });
   const priceSay = h('span', { class: 'small muted', 'aria-live': 'polite' }, '');
   price.addEventListener('input', () => {
     const p = parseVnd(price.value);
-    price.value = p === null ? '' : p.toLocaleString('vi-VN');
+    price.value = p === null ? '' : p.toLocaleString(locale());
     priceSay.textContent = p === null ? '' : formatVnd(p);
   });
-  const cap = h('input', { name: 'capacity', type: 'number', min: 1, placeholder: '100', 'aria-label': 'Sức chứa loại vé mới' });
+  const cap = h('input', { name: 'capacity', type: 'number', min: 1, placeholder: '100', 'aria-label': t('att.capAria') });
   const kindGA = h('input', { type: 'radio', name: `kind-${s.id}`, value: 'GA', checked: !hasSeats && !hasZones });
   const kindSeated = h('input', { type: 'radio', name: `kind-${s.id}`, value: 'SEATED', checked: hasSeats && !hasZones, disabled: !hasSeats });
   const kindZone = h('input', { type: 'radio', name: `kind-${s.id}`, value: 'ZONE', checked: hasZones, disabled: !hasZones });
-  const zone = h('select', { name: 'zoneCode', 'aria-label': 'Khu của loại vé mới' },
+  const zone = h('select', { name: 'zoneCode', 'aria-label': t('att.zoneAria') },
     ...freeZones.map((z) => h('option', { value: z.code }, `${z.code} · ${z.name}`)));
-  const zoneField = field('Khu', zone, 'Mỗi khu một loại vé; khách bấm khu trên sơ đồ rồi chọn số lượng.');
-  const capField = field('Số lượng vé', cap);
-  const code = h('input', { name: 'code', maxlength: 20, placeholder: 'tự tạo từ tên', 'aria-label': 'Mã loại vé mới' });
+  const zoneField = field(t('att.zone'), zone, t('att.zoneHint'));
+  const capField = field(t('att.qty'), cap);
+  const code = h('input', { name: 'code', maxlength: 20, placeholder: t('att.codePh'), 'aria-label': t('att.codeAria') });
   let codeTouched = false;
   let nameTouched = false;
   code.addEventListener('input', () => { codeTouched = true; });
@@ -915,54 +909,53 @@ function addTicketForm(s: Show, reload: () => void): HTMLElement {
   kindZone.addEventListener('change', sync);
   zone.addEventListener('change', fromZone);
   sync();
-  const maxPer = h('input', { name: 'maxPerOrder', type: 'number', min: 1, max: 50, value: 10, 'aria-label': 'Tối đa vé mỗi đơn' });
-  const saleStarts = h('input', { name: 'saleStartsAt', type: 'datetime-local', value: toVnInput(new Date().toISOString()), 'aria-label': 'Bắt đầu bán' });
-  const saleEnds = h('input', { name: 'saleEndsAt', type: 'datetime-local', value: toVnInput(s.startsAt), 'aria-label': 'Kết thúc bán' });
-  const form = h('form', { class: 'add-tt', 'aria-label': 'Thêm loại vé' },
-    h('h4', {}, 'Thêm loại vé'),
+  const maxPer = h('input', { name: 'maxPerOrder', type: 'number', min: 1, max: 50, value: 10, 'aria-label': t('att.maxPerOrder') });
+  const saleStarts = h('input', { name: 'saleStartsAt', type: 'datetime-local', value: toVnInput(new Date().toISOString()), 'aria-label': t('att.saleStart') });
+  const saleEnds = h('input', { name: 'saleEndsAt', type: 'datetime-local', value: toVnInput(s.startsAt), 'aria-label': t('att.saleEnd') });
+  const form = h('form', { class: 'add-tt', 'aria-label': t('att.title') },
+    h('h4', {}, t('att.title')),
     h('div', { class: 'cols' },
-      field('Tên loại vé', name),
-      h('div', {}, field('Giá vé (đ)', price), priceSay)),
+      field(t('att.name'), name),
+      h('div', {}, field(t('att.price'), price), priceSay)),
     h('fieldset', { class: 'kinds' },
-      h('legend', {}, 'Khách mua thế nào?'),
-      h('label', { class: 'kind' }, kindGA, h('span', {}, h('strong', {}, 'Vé đứng / không chọn chỗ'), h('small', {}, 'Bán theo số lượng, ai đến trước vào trước.'))),
-      h('label', { class: `kind${hasSeats ? '' : ' disabled'}` }, kindSeated, h('span', {}, h('strong', {}, 'Chọn chỗ trên sơ đồ'),
-        h('small', {}, hasSeats ? 'Khách chọn ghế. Sau khi thêm, chọn khu trên sơ đồ ở tab Sơ đồ ghế để gán giá.'
-          : 'Cần địa điểm có sơ đồ ghế và đã tạo ghế cho suất.'))),
-      h('label', { class: `kind${hasZones ? '' : ' disabled'}` }, kindZone, h('span', {}, h('strong', {}, 'Theo khu (không chọn ghế)'),
-        h('small', {}, hasZones ? 'Khách bấm vào khu trên sơ đồ rồi chọn số lượng, không chọn ghế cụ thể.'
-          : s.sections.some((x) => x.zone) ? 'Mọi khu đứng của suất đã có loại vé.' : 'Cần sơ đồ có khu đứng và đã tạo ghế/khu cho suất.')))),
+      h('legend', {}, t('att.how')),
+      h('label', { class: 'kind' }, kindGA, h('span', {}, h('strong', {}, t('att.gaTitle')), h('small', {}, t('att.gaHint')))),
+      h('label', { class: `kind${hasSeats ? '' : ' disabled'}` }, kindSeated, h('span', {}, h('strong', {}, t('att.seatedTitle')),
+        h('small', {}, hasSeats ? t('att.seatedHint') : t('att.seatedNeed')))),
+      h('label', { class: `kind${hasZones ? '' : ' disabled'}` }, kindZone, h('span', {}, h('strong', {}, t('att.zoneTitle')),
+        h('small', {}, hasZones ? t('att.zoneHintOn')
+          : s.sections.some((x) => x.zone) ? t('att.zoneAllTaken') : t('att.zoneNeed'))))),
     zoneField,
     capField,
     h('details', { class: 'more' },
-      h('summary', {}, 'Tuỳ chọn thêm (mã vé, thời gian bán, giới hạn mỗi đơn)'),
+      h('summary', {}, t('att.more')),
       h('div', { class: 'cols' },
-        field('Mã loại vé', code, 'Chữ in hoa, số, dấu gạch. Để trống: tự tạo từ tên.'),
-        field('Tối đa vé mỗi đơn', maxPer),
-        field('Bắt đầu bán (giờ VN)', saleStarts),
-        field('Kết thúc bán (giờ VN)', saleEnds))),
-    h('button', { type: 'submit' }, 'Thêm loại vé'));
+        field(t('att.code'), code, t('att.codeHint')),
+        field(t('att.maxPerOrder'), maxPer),
+        field(t('att.saleStartVn'), saleStarts),
+        field(t('att.saleEndVn'), saleEnds))),
+    h('button', { type: 'submit' }, t('att.title')));
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     const p = parseVnd(price.value);
-    if (p === null) { flash('err', 'Nhập giá vé.'); return; }
+    if (p === null) { flash('err', t('att.needPrice')); return; }
     const c = (code.value.trim() || codeFromName(name.value)).toUpperCase();
-    if (!c) { flash('err', 'Nhập tên loại vé.'); return; }
+    if (!c) { flash('err', t('att.needName')); return; }
     const mode = kindSeated.checked ? 'SEATED' : 'GA';
     const body: Record<string, unknown> = {
       code: c, name: name.value.trim(), price: p, mode,
       maxPerOrder: Number(maxPer.value), saleStartsAt: fromVnInput(saleStarts.value), saleEndsAt: fromVnInput(saleEnds.value),
     };
     if (kindZone.checked) {
-      if (!zone.value) { flash('err', 'Chọn khu.'); return; }
+      if (!zone.value) { flash('err', t('att.needZone')); return; }
       body.zoneCode = zone.value;
     }
     if (mode === 'GA') {
-      if (!(Number(cap.value) > 0)) { flash('err', 'Nhập số lượng vé.'); return; }
+      if (!(Number(cap.value) > 0)) { flash('err', t('att.needQty')); return; }
       body.capacity = Number(cap.value);
     }
-    const ok = mode === 'SEATED' ? `Đã thêm loại vé ${c}. Giờ chọn khu trên sơ đồ để gán giá ${formatVnd(p)}.`
-      : kindZone.checked ? `Đã thêm loại vé ${c} cho khu ${zone.value}.` : `Đã thêm loại vé ${c}.`;
+    const ok = mode === 'SEATED' ? t('att.addedSeated', c, formatVnd(p))
+      : kindZone.checked ? t('att.addedZone', c, zone.value) : t('att.added', c);
     if (await attempt(() => api.call('POST', `/v1/admin/shows/${s.id}/ticket-types`, body), ok)) reload();
   });
   return form;
@@ -972,26 +965,26 @@ function addTicketForm(s: Show, reload: () => void): HTMLElement {
 
 async function renderVenues(): Promise<void> {
   const opts = await loadOptions();
-  const create = h('form', { class: 'card', 'aria-label': 'Thêm địa điểm' },
-    h('h3', {}, 'Thêm địa điểm'),
+  const create = h('form', { class: 'card', 'aria-label': t('venues.add') },
+    h('h3', {}, t('venues.add')),
     h('div', { class: 'cols' },
-      field('Tên địa điểm', h('input', { name: 'name', required: true, maxlength: 200, placeholder: 'Nhà hát Bến Thành' })),
-      field('Tỉnh/thành', h('select', { name: 'provinceCode', required: true },
+      field(t('venues.name'), h('input', { name: 'name', required: true, maxlength: 200, placeholder: t('venues.namePh') })),
+      field(t('venues.province'), h('select', { name: 'provinceCode', required: true },
         ...PROVINCES.map(([c, n]) => h('option', { value: c }, n))))),
-    h('button', { type: 'submit' }, 'Thêm địa điểm'));
+    h('button', { type: 'submit' }, t('venues.add')));
   const venueId = new CreateId(); // a retried submit sends the same id: the server answers the venue it made
   create.addEventListener('submit', async (e) => {
     e.preventDefault();
     const v = await attempt(() => venueId.run((id) => api.call<{ id: string }>('POST', '/v1/admin/venues',
-      { id, name: val(create, 'name'), provinceCode: val(create, 'provinceCode') })), 'Đã thêm địa điểm. Tải sơ đồ ghế (JSON) nếu có chỗ ngồi.');
+      { id, name: val(create, 'name'), provinceCode: val(create, 'provinceCode') })), t('venues.added'));
     if (v) go(`#/venues/${v.id}`);
   });
   shell(
-    h('div', { class: 'page-head' }, h('h1', {}, 'Địa điểm & sơ đồ ghế')),
+    h('div', { class: 'page-head' }, h('h1', {}, t('venues.title'))),
     h('div', { class: 'event-list' }, ...(opts.venues.length ? opts.venues.map((v) => h('article', { class: 'event-row', 'data-venue': v.id },
       h('div', { class: 'event-main' }, h('a', { href: `#/venues/${v.id}`, class: 'event-title' }, v.name),
         h('div', { class: 'muted small' }, `${provinceName(v.provinceCode)} · ${seatMapSummary(v)}`)),
-      h('a', { class: 'button secondary', href: `#/venues/${v.id}` }, hasSeatMap(v) ? 'Xem / thay sơ đồ' : 'Tải sơ đồ ghế'))) : [h('p', { class: 'empty' }, 'Chưa có địa điểm.')])),
+      h('a', { class: 'button secondary', href: `#/venues/${v.id}` }, hasSeatMap(v) ? t('venues.viewMap') : t('venues.uploadMap')))) : [h('p', { class: 'empty' }, t('venues.empty'))])),
     create,
   );
 }
@@ -1008,16 +1001,16 @@ async function renderVenue(id: string): Promise<void> {
   const seats = map ? map.sections.reduce((n, s) => n + (s.rows ?? []).reduce((m, r) => m + r.seats.length, 0), 0) : 0;
   const zones = map ? map.sections.filter((s) => s.zone).length : 0;
   const current = map
-    ? h('section', { class: 'card', 'aria-label': 'Sơ đồ hiện tại' },
+    ? h('section', { class: 'card', 'aria-label': t('venue.current') },
       h('div', { class: 'show-head' },
-        h('div', {}, h('h3', {}, 'Sơ đồ hiện tại'), h('div', { class: 'muted small' }, countsText({ sections: map.sections.length, seats, zones }))),
+        h('div', {}, h('h3', {}, t('venue.current')), h('div', { class: 'muted small' }, countsText({ sections: map.sections.length, seats, zones }))),
         downloadLink(map, `so-do-ghe-${id.slice(0, 8)}.json`)),
       seatMapPreview(map))
-    : h('p', { class: 'empty' }, 'Địa điểm chưa có sơ đồ ghế.');
-  const upload = seatMapUploader(api, id, () => { flash('ok', 'Đã thay sơ đồ ghế.'); void renderVenue(id); });
+    : h('p', { class: 'empty' }, t('venue.noMap'));
+  const upload = seatMapUploader(api, id, () => { flash('ok', t('venue.replaced')); void renderVenue(id); });
   shell(
-    h('p', {}, h('a', { href: '#/venues' }, '← Địa điểm')),
-    h('div', { class: 'page-head' }, h('h1', {}, venue?.name ?? 'Địa điểm')),
+    h('p', {}, h('a', { href: '#/venues' }, t('venue.back'))),
+    h('div', { class: 'page-head' }, h('h1', {}, venue?.name ?? t('venue.default'))),
     current,
     upload.el,
   );
@@ -1025,7 +1018,8 @@ async function renderVenue(id: string): Promise<void> {
 
 // ---------- checkout anti-bot flags ----------
 
-const RISK_TABS: [string, string][] = [['OPEN', 'Chờ xử lý'], ['DISMISSED', 'Đã bỏ qua'], ['ACTIONED', 'Đã chặn'], ['', 'Tất cả']];
+const RISK_TABS = ['OPEN', 'DISMISSED', 'ACTIONED', ''] as const;
+const riskTabLabel = (v: string) => (v ? flagStatusLabel(v) : t('common.all'));
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 async function renderRisk(): Promise<void> {
@@ -1040,27 +1034,27 @@ async function renderRisk(): Promise<void> {
     return `#/risk?${q.toString()}`;
   };
   const list = await attempt(() => riskFlagsView(api, filter, {
-    onChange: () => { flash('ok', 'Đã cập nhật cờ.'); void renderRisk(); },
+    onChange: () => { flash('ok', t('risk.updated')); void renderRisk(); },
     confirm: (m) => window.confirm(m),
     onError: (m) => flash('err', m),
   }));
-  const showInput = h('input', { name: 'showId', value: filter.showId, placeholder: 'Mã suất (UUID), để trống = mọi suất',
-    'aria-label': 'Lọc theo suất', spellcheck: 'false' });
-  const form = h('form', { class: 'row' }, showInput, h('button', { type: 'submit', class: 'secondary' }, 'Lọc'));
+  const showInput = h('input', { name: 'showId', value: filter.showId, placeholder: t('riskPage.showPh'),
+    'aria-label': t('riskPage.showAria'), spellcheck: 'false' });
+  const form = h('form', { class: 'row' }, showInput, h('button', { type: 'submit', class: 'secondary' }, t('common.filter')));
   form.addEventListener('submit', (ev) => {
     ev.preventDefault();
     const v = showInput.value.trim().toLowerCase();
     if (v && !UUID_RE.test(v)) {
-      flash('err', 'Mã suất phải là một UUID.');
+      flash('err', t('riskPage.badShow'));
       return;
     }
     go(link(status, v));
   });
   shell(
-    h('div', { class: 'page-head' }, h('h1', {}, 'Cờ chống bot ở checkout'), form),
-    h('nav', { class: 'tabs', 'aria-label': 'Lọc theo trạng thái' },
-      ...RISK_TABS.map(([v, label]) => h('a', { href: link(v, filter.showId), class: v === status ? 'active' : '',
-        'aria-current': v === status ? 'page' : null }, label))),
+    h('div', { class: 'page-head' }, h('h1', {}, t('riskPage.title')), form),
+    h('nav', { class: 'tabs', 'aria-label': t('common.filterByStatus') },
+      ...RISK_TABS.map((v) => h('a', { href: link(v, filter.showId), class: v === status ? 'active' : '',
+        'aria-current': v === status ? 'page' : null }, riskTabLabel(v)))),
     list,
   );
 }
@@ -1077,8 +1071,8 @@ async function renderSales(): Promise<void> {
   const form = salesFilterForm(filter, { events: list?.items ?? [], shows: ev?.shows ?? [], onSubmit: (f) => go(salesHash(f)) });
   const view = salesView(api, filter, { onUnauthenticated: () => { api.setStaff(null); go('#/login'); } });
   shell(
-    h('div', { class: 'page-head' }, h('h1', {}, 'Đối soát bán vé')),
-    h('p', { class: 'muted small' }, 'Danh sách vé đã bán kèm người mua và giao dịch thanh toán, để đối chiếu với sao kê của cổng thanh toán.'),
+    h('div', { class: 'page-head' }, h('h1', {}, t('salesPage.title'))),
+    h('p', { class: 'muted small' }, t('salesPage.lead')),
     form, view.el,
   );
 }
@@ -1089,8 +1083,8 @@ function renderTrace(): void {
   const filter = traceFilterFromParams(new URLSearchParams(location.hash.split('?')[1] ?? ''));
   const view = traceView(api, filter, { onUnauthenticated: () => { api.setStaff(null); go('#/login'); } });
   shell(
-    h('div', { class: 'page-head' }, h('h1', {}, 'Truy vết')),
-    h('p', { class: 'muted small' }, 'Dòng sự kiện của một đơn hàng, khách hàng hay giao dịch qua các dịch vụ (đơn hàng, thanh toán, vé, email, phòng chờ), để tìm nguyên nhân khi có sự cố. Chỉ để tra cứu: số liệu tiền xem ở Đối soát bán vé.'),
+    h('div', { class: 'page-head' }, h('h1', {}, t('common.trace'))),
+    h('p', { class: 'muted small' }, t('tracePage.lead')),
     traceForm(filter, (f) => go(traceHash(f))), view.el,
   );
 }
@@ -1112,22 +1106,22 @@ async function renderEmails(): Promise<void> {
     return qs ? `#/emails?${qs}` : '#/emails';
   };
   const table = await attempt(() => emailsTable(api, { status, orderId, eventId }, (id) => `#/emails/${id}`));
-  const orderInput = h('input', { name: 'orderId', value: orderId, placeholder: 'Mã đơn (UUID)', 'aria-label': 'Tìm theo mã đơn', spellcheck: 'false' });
-  const form = h('form', { class: 'row' }, orderInput, h('button', { type: 'submit', class: 'secondary' }, 'Tìm'));
+  const orderInput = h('input', { name: 'orderId', value: orderId, placeholder: t('emailsPage.orderPh'), 'aria-label': t('emailsPage.orderAria'), spellcheck: 'false' });
+  const form = h('form', { class: 'row' }, orderInput, h('button', { type: 'submit', class: 'secondary' }, t('common.search')));
   form.addEventListener('submit', (ev) => {
     ev.preventDefault();
     const v = orderInput.value.trim().toLowerCase();
     if (v && !UUID_RE.test(v)) {
-      flash('err', 'Mã đơn phải là một UUID.');
+      flash('err', t('emailsPage.badOrder'));
       return;
     }
     go(link(status, v, eventId));
   });
   shell(
-    h('div', { class: 'page-head' }, h('h1', {}, 'Email đã gửi'), form),
-    eventId ? h('p', { class: 'muted small' }, `Chỉ email của sự kiện ${eventId.slice(0, 8)}. `, h('a', { href: link(status, orderId, '') }, 'Bỏ lọc sự kiện')) : null,
-    h('nav', { class: 'tabs', 'aria-label': 'Lọc theo trạng thái' },
-      ...EMAIL_FILTERS.map(([v, label]) => h('a', { href: link(v, orderId, eventId), class: v === status ? 'active' : '',
+    h('div', { class: 'page-head' }, h('h1', {}, t('emailsPage.title')), form),
+    eventId ? h('p', { class: 'muted small' }, t('emailsPage.onlyEvent', eventId.slice(0, 8)), h('a', { href: link(status, orderId, '') }, t('emailsPage.dropEvent'))) : null,
+    h('nav', { class: 'tabs', 'aria-label': t('common.filterByStatus') },
+      ...emailFilters().map(([v, label]) => h('a', { href: link(v, orderId, eventId), class: v === status ? 'active' : '',
         'aria-current': v === status ? 'page' : null }, label))),
     table,
   );
@@ -1135,11 +1129,11 @@ async function renderEmails(): Promise<void> {
 
 async function renderEmail(id: string): Promise<void> {
   const view = await attempt(() => emailDetailView(api, id, {
-    onResent: () => { flash('ok', 'Đã xếp lịch gửi lại email.'); void renderEmail(id); },
+    onResent: () => { flash('ok', t('emailsPage.resent')); void renderEmail(id); },
     onError: (m) => flash('err', m),
   }));
   shell(
-    h('p', { class: 'small' }, h('a', { href: '#/emails' }, '← Email đã gửi')),
+    h('p', { class: 'small' }, h('a', { href: '#/emails' }, t('emailsPage.back'))),
     view,
   );
 }
@@ -1172,4 +1166,7 @@ async function route(): Promise<void> {
 }
 
 window.addEventListener('hashchange', () => void route());
+// switching VI / EN re-renders the current view in place (same hash, no reload; unsaved form input is dropped)
+onLangChange(() => void route());
+applyDocumentLang();
 void route();

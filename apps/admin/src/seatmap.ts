@@ -5,6 +5,7 @@
 import { ApiError, type AdminApi } from './api.js';
 import { h } from './dom.js';
 import { errorMessage } from './format.js';
+import { t } from './i18n.js';
 import { pathBox } from './pathbox.js';
 
 export interface SeatMapSeat { number: string; x?: number; y?: number; obstructed?: boolean }
@@ -22,9 +23,9 @@ export function countsText(c: Pick<SeatMapCounts, 'sections' | 'seats' | 'zones'
   const z = c.zones ?? 0;
   const seated = c.sections - z;
   const parts: string[] = [];
-  if (c.seats > 0) parts.push(`${seated} khu, ${c.seats} ghế`);
-  if (z > 0) parts.push(`${z} khu đứng`);
-  return parts.join(', ') || `${c.sections} khu`;
+  if (c.seats > 0) parts.push(t('sm.counts', seated, c.seats));
+  if (z > 0) parts.push(t('sm.zones', z));
+  return parts.join(', ') || t('sm.sections', c.sections);
 }
 
 /** Anything with text(): a File from an <input type=file>, or a stand-in in tests. */
@@ -39,19 +40,19 @@ const seatMapPath = (venueId: string) => `/v1/admin/venues/${encodeURIComponent(
 export function seatMapUploader(api: AdminApi, venueId: string, onDone: (c: SeatMapCounts) => void):
   { el: HTMLElement; load(file: TextSource): Promise<void> } {
   const result = h('div', { class: 'seatmap-result', 'aria-live': 'polite' });
-  const input = h('input', { type: 'file', accept: '.json,application/json', 'aria-label': 'Tệp sơ đồ ghế (JSON)' });
+  const input = h('input', { type: 'file', accept: '.json,application/json', 'aria-label': t('sm.fileAria') });
   const el = h('div', { class: 'card seatmap-upload' },
-    h('h3', {}, 'Tải sơ đồ ghế (JSON)'),
-    h('p', { class: 'muted small' }, 'Định dạng seatmap/v1, tối đa 2 MB. Hệ thống kiểm tra tệp trước, bạn xác nhận rồi mới thay sơ đồ.'),
+    h('h3', {}, t('sm.uploadTitle')),
+    h('p', { class: 'muted small' }, t('sm.uploadHint')),
     input, result);
 
   async function load(file: TextSource): Promise<void> {
-    result.replaceChildren(h('p', { class: 'muted' }, 'Đang kiểm tra tệp…'));
+    result.replaceChildren(h('p', { class: 'muted' }, t('sm.checking')));
     let text: string;
     try {
       text = await file.text();
     } catch {
-      result.replaceChildren(h('p', { class: 'flash flash-err' }, 'Không đọc được tệp.'));
+      result.replaceChildren(h('p', { class: 'flash flash-err' }, t('sm.unreadable')));
       return;
     }
     let dry: SeatMapCounts;
@@ -61,14 +62,14 @@ export function seatMapUploader(api: AdminApi, venueId: string, onDone: (c: Seat
       result.replaceChildren(...failure(e));
       return;
     }
-    const confirm = h('button', { type: 'button', 'data-action': 'confirm' }, 'Xác nhận thay sơ đồ');
-    const cancel = h('button', { type: 'button', class: 'secondary', onclick: () => { result.replaceChildren(); input.value = ''; } }, 'Huỷ');
+    const confirm = h('button', { type: 'button', 'data-action': 'confirm' }, t('sm.confirm'));
+    const cancel = h('button', { type: 'button', class: 'secondary', onclick: () => { result.replaceChildren(); input.value = ''; } }, t('common.abort'));
     confirm.addEventListener('click', async () => {
       confirm.disabled = true;
       try {
         const done = await api.sendJsonText<SeatMapCounts>('PUT', seatMapPath(venueId), text);
         result.replaceChildren(h('p', { class: 'flash flash-ok', role: 'status' },
-          `Đã thay sơ đồ (phiên bản ${done.version}): ${countsText(done)}.`));
+          t('sm.replaced', done.version, countsText(done))));
         onDone(done);
       } catch (e) {
         confirm.disabled = false;
@@ -76,8 +77,8 @@ export function seatMapUploader(api: AdminApi, venueId: string, onDone: (c: Seat
       }
     });
     result.replaceChildren(
-      h('p', {}, `${file.name ? `${file.name}: ` : ''}hợp lệ, sẽ nhập ${countsText(dry)}.`),
-      h('p', { class: 'muted small' }, 'Suất đã tạo ghế giữ nguyên ghế cũ cho tới khi bấm "Tạo ghế cho suất" lại.'),
+      h('p', {}, t('sm.valid', file.name ? `${file.name}: ` : '', countsText(dry))),
+      h('p', { class: 'muted small' }, t('sm.keepNote')),
       h('div', { class: 'row' }, confirm, cancel));
   }
 
@@ -91,7 +92,7 @@ export function seatMapUploader(api: AdminApi, venueId: string, onDone: (c: Seat
 function failure(e: unknown): Node[] {
   if (e instanceof ApiError && e.code === 'SEATMAP_INVALID' && Array.isArray(e.details.issues)) {
     const issues = e.details.issues as string[];
-    return [h('p', { class: 'flash flash-err', role: 'alert' }, `Tệp chưa hợp lệ (${issues.length} lỗi):`),
+    return [h('p', { class: 'flash flash-err', role: 'alert' }, t('sm.invalid', issues.length)),
       h('ul', { class: 'issues' }, ...issues.map((i) => h('li', {}, h('code', {}, i))))];
   }
   return [h('p', { class: 'flash flash-err', role: 'alert' }, errorMessage(e))];
@@ -110,7 +111,7 @@ export async function fetchSeatMap(api: AdminApi, venueId: string): Promise<Seat
 /** A link that downloads the map as a .json file. */
 export function downloadLink(map: SeatMapJson, filename: string): HTMLAnchorElement {
   const url = URL.createObjectURL(new Blob([JSON.stringify(map, null, 2) + '\n'], { type: 'application/json' }));
-  return h('a', { class: 'button secondary', href: url, download: filename }, 'Tải xuống JSON');
+  return h('a', { class: 'button secondary', href: url, download: filename }, t('sm.download'));
 }
 
 const SVG = 'http://www.w3.org/2000/svg';
@@ -127,7 +128,7 @@ function svg<K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string,
  * right of everything else. Section outlines (geometry) are drawn behind the seats.
  */
 export function seatMapPreview(map: SeatMapJson): SVGSVGElement {
-  const root = svg('svg', { class: 'seatmap-preview', role: 'img', 'aria-label': 'Xem trước sơ đồ ghế' });
+  const root = svg('svg', { class: 'seatmap-preview', role: 'img', 'aria-label': t('sm.previewAria') });
   const isPlaced = (s: SeatMapSection) => (s.rows ?? []).every((r) => r.seats.every((seat) => seat.x !== undefined && seat.y !== undefined));
   let gridX = 0; // grid sections start right of every placed seat
   for (const s of map.sections) if (isPlaced(s)) for (const r of s.rows ?? []) for (const seat of r.seats) gridX = Math.max(gridX, seat.x! + 4 * GRID);

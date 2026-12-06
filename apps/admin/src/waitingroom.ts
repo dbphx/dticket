@@ -6,6 +6,7 @@
 import { ApiError, type AdminApi } from './api.js';
 import { askInPage, field, h } from './dom.js';
 import { errorMessage, formatVnTime } from './format.js';
+import { t } from './i18n.js';
 
 export const WR_BASE = '/admin/v1/waiting-room/sessions';
 export const WR_GATE = '/admin/v1/waiting-room/events';
@@ -13,7 +14,6 @@ export const WR_GATE = '/admin/v1/waiting-room/events';
 export const LIVE_POLL_MS = 3_000;
 /** Rounds the poll waits for the tab to reach the page before it gives up. */
 export const DETACHED_ROUNDS = 3;
-export const LIVE_UNAVAILABLE = 'Không đọc được số liệu trực tiếp.';
 
 export interface WrSession {
   id: string; epoch: number; state: string; prequeueAt: string; opensAt: string; closesAt: string | null;
@@ -43,13 +43,8 @@ export interface QueueHealth {
 /** GET …/events/{id}. */
 export interface GateState { on: boolean; session: WrSession | null; live: GateLive; health?: QueueHealth }
 
-export const GATE_ON_CONFIRM = 'Bật phòng chờ? Mọi khách mua vé sự kiện này phải xếp hàng.';
-export const GATE_OFF_CONFIRM = 'Tắt phòng chờ? Khách vào thẳng trang mua vé; người đang xếp hàng được vào mua ngay.';
-export const EVENT_STATE_PENDING = 'Sự kiện vừa cập nhật, thử lại sau vài giây.';
-export const NOT_SELLABLE = 'Sự kiện phải được xuất bản hoặc đang bán để bật phòng chờ.';
-
 export function gateLabel(on: boolean): string {
-  return on ? 'Phòng chờ: Đang bật' : 'Phòng chờ: Đang tắt';
+  return on ? t('wr.gateOn') : t('wr.gateOff');
 }
 
 /** maxActive as the session runs it (NULL = rate × 300, §4.1). */
@@ -61,9 +56,9 @@ export function effectiveMaxActive(s: Pick<WrSession, 'maxActive' | 'rate'>): nu
 export function liveLines(l: GateLive, s: Pick<WrSession, 'maxActive' | 'rate'>): { waiting: string; buying: string; split: string } {
   const max = l.maxActive > 0 ? l.maxActive : effectiveMaxActive(s);
   return {
-    waiting: `Đang chờ: ${l.waiting}`,
-    buying: `Đang mua: ${l.activeAdmissions + l.carried} / ${max}`,
-    split: `qua phòng chờ: ${l.activeAdmissions} · vào trước khi bật: ${l.carried}`,
+    waiting: t('wr.waiting', l.waiting),
+    buying: t('wr.buying', l.activeAdmissions + l.carried, max),
+    split: t('wr.split', l.activeAdmissions, l.carried),
   };
 }
 
@@ -80,17 +75,17 @@ export function settingsPatch(i: GateSettingsInput, s: Pick<WrSession, 'maxActiv
   let maxActive: number | null = null;
   if (i.maxActive.trim()) {
     maxActive = int(i.maxActive);
-    if (!(maxActive >= 1)) return { error: 'Số người mua cùng lúc phải là số nguyên dương (để trống = tự tính).' };
+    if (!(maxActive >= 1)) return { error: t('wr.errMaxActive') };
   }
   const rate = int(i.rate);
-  if (!(rate >= 1 && rate <= 2000)) return { error: 'Tốc độ vào phải từ 1 đến 2000 người/giây.' };
+  if (!(rate >= 1 && rate <= 2000)) return { error: t('wr.errRate') };
   let burst: number | null = null;
   if (i.burst.trim()) {
     burst = int(i.burst);
-    if (!(burst >= 1)) return { error: 'Burst phải là số nguyên dương (để trống = tự tính).' };
+    if (!(burst >= 1)) return { error: t('wr.errBurst') };
   }
   const ttl = int(i.ttlMin);
-  if (!(ttl >= 1 && ttl <= 1440)) return { error: 'Thời gian được mua phải từ 1 đến 1440 phút.' };
+  if (!(ttl >= 1 && ttl <= 1440)) return { error: t('wr.errTtl') };
   if (maxActive !== s.maxActive) body.maxActive = maxActive;
   if (rate !== s.rate) body.rate = rate;
   if (burst !== s.burst) body.burst = burst;
@@ -111,11 +106,10 @@ export function vnClock(iso: string): string {
 export type QueueTone = 'ok' | 'warn' | 'err';
 export interface QueueStatus { tone: QueueTone; text: string; canResume: boolean }
 
-export const RESUME_LABEL = 'Tiếp tục gọi số';
 
 /** The waiting cause of an automatic pause, in the status line. */
 function pauseCause(reason: string | null): string {
-  return reason === 'WRITER_LAG' ? 'chờ hệ thống ghi vé bắt kịp' : 'chờ Postgres ổn định';
+  return reason === 'WRITER_LAG' ? t('wr.causeWriter') : t('wr.causePg');
 }
 
 /**
@@ -128,49 +122,48 @@ export function queueStatus(h: QueueHealth | null | undefined, s: Pick<WrSession
   const paused = !!hp?.on;
   if (h?.pg === 'down') {
     // only the controller's own pause resumes by itself; an admin's stays until someone resumes it
-    const tail = !paused ? '' : hp!.auto ? ' — hàng chờ tạm dừng, sẽ tự tiếp tục khi Postgres ổn định'
-      : ' — hàng chờ đang tạm dừng thủ công';
-    return { tone: 'err', canResume: paused, text: `Mất kết nối Postgres${tail}` };
+    const tail = !paused ? '' : hp!.auto ? t('wr.pgAutoTail') : t('wr.pgManualTail');
+    return { tone: 'err', canResume: paused, text: t('wr.pgDown', tail) };
   }
-  if (h?.redis === 'down') return { tone: 'err', canResume: false, text: 'Mất kết nối Redis — không đọc được trạng thái hàng chờ' };
-  if (hp?.on && !hp.auto) return { tone: 'warn', canResume: true, text: 'Tạm dừng thủ công' };
+  if (h?.redis === 'down') return { tone: 'err', canResume: false, text: t('wr.redisDown') };
+  if (hp?.on && !hp.auto) return { tone: 'warn', canResume: true, text: t('wr.manual') };
   // no leader report (no controller ticking this queue, or it is recovering): nobody is called and nothing resumes
   // by itself, whatever the session row says
   if (h?.pg === 'unknown') {
-    return { tone: 'warn', canResume: paused, text: 'Không có bộ điều khiển — chưa rõ hàng chờ có đang gọi số' };
+    return { tone: 'warn', canResume: paused, text: t('wr.noController') };
   }
   if (hp?.on) {
-    const at = h?.autoResume ? `, tự tiếp tục lúc ${vnClock(h.autoResume.resumesAt)}` : '';
-    return { tone: 'warn', canResume: true, text: `Tạm dừng — ${pauseCause(hp.reason)}${at}` };
+    const at = h?.autoResume ? t('wr.autoAt', vnClock(h.autoResume.resumesAt)) : '';
+    return { tone: 'warn', canResume: true, text: t('wr.paused', pauseCause(hp.reason), at) };
   }
   switch (s.state) {
-    case 'PAUSED': return { tone: 'warn', canResume: true, text: 'Tạm dừng — ban tổ chức tạm ngưng gọi số' };
-    case 'ACTIVE': case 'DRAINING': return { tone: 'ok', canResume: false, text: 'Hàng chờ: Đang gọi số' };
-    default: return { tone: 'ok', canResume: false, text: 'Hàng chờ: Đang nhận người, chưa tới giờ gọi số' };
+    case 'PAUSED': return { tone: 'warn', canResume: true, text: t('wr.pausedByOrganizer') };
+    case 'ACTIVE': case 'DRAINING': return { tone: 'ok', canResume: false, text: t('wr.calling') };
+    default: return { tone: 'ok', canResume: false, text: t('wr.notYet') };
   }
 }
 
 /** 409 CAUSE_PERSISTS of `resume`: the ticket writers still lag; resuming now would pause again at once. */
 export function causePersistsText(details: Record<string, unknown>): string {
   const s = (v: unknown) => (typeof v === 'number' ? Math.round(v / 1000) : '?');
-  return `Hệ thống ghi vé vẫn chậm ${s(details.writerLagMs)} giây (giới hạn ${s(details.limitMs)} giây): tiếp tục bây giờ hàng chờ có thể tạm dừng lại ngay. Vẫn tiếp tục gọi số?`;
+  return t('wr.causePersists', s(details.writerLagMs), s(details.limitMs));
 }
 
 /** The queue's errors in plain words. */
 export function wrError(e: unknown): string {
   if (e instanceof ApiError) {
-    if (e.code === 'EVENT_NOT_SELLABLE') return NOT_SELLABLE;
-    if (e.code === 'EVENT_NOT_FOUND') return 'Không tìm thấy sự kiện.';
+    if (e.code === 'EVENT_NOT_SELLABLE') return t('wr.notSellable');
+    if (e.code === 'EVENT_NOT_FOUND') return t('err.EVENT_NOT_FOUND');
     // the waiting room has not seen the event's latest state yet (just created / published; 503, Retry-After: 1)
-    if (e.code === 'EVENT_STATE_PENDING') return EVENT_STATE_PENDING;
+    if (e.code === 'EVENT_STATE_PENDING') return t('wr.statePending');
     const r = typeof e.details.reason === 'string' ? e.details.reason : '';
     switch (r) {
-      case 'GATE_SWITCHING': return 'Phòng chờ vừa được bật / tắt ở nơi khác. Tải lại trang rồi thử lại.';
-      case 'RATE_CHANGE_NEEDS_CONFIRM': return 'Đổi tốc độ quá 50% một lần: xác nhận lại để áp dụng.';
-      case 'BAD_STATE': return 'Phòng chờ vừa thay đổi trạng thái. Tải lại trang rồi thử lại.';
+      case 'GATE_SWITCHING': return t('wr.GATE_SWITCHING');
+      case 'RATE_CHANGE_NEEDS_CONFIRM': return t('wr.RATE_CHANGE_NEEDS_CONFIRM');
+      case 'BAD_STATE': return t('wr.BAD_STATE');
       case 'CAUSE_PERSISTS': return causePersistsText(e.details);
     }
-    if (e.code === 'NOT_FOUND') return 'Không tìm thấy phòng chờ.';
+    if (e.code === 'NOT_FOUND') return t('wr.notFound');
   }
   return errorMessage(e);
 }
@@ -191,7 +184,7 @@ export interface SaleWindow { name: string; saleStartsAt: string }
 
 /** "Vé loại X mở bán trước giờ mở hàng chờ…": informational, never blocks a save (GO-API-58). */
 export function earlySaleWarning(name: string): string {
-  return `Vé loại ${name} mở bán trước giờ mở hàng chờ — khách chỉ mua được sau khi hàng chờ mở.`;
+  return t('wr.earlySale', name);
 }
 
 /**
@@ -230,21 +223,21 @@ export interface WrHooks {
 
 /** The live numbers box (data-live="waiting|buying|split"). */
 export function liveBox(l: GateLive, s: WrSession): HTMLElement {
-  if (l.unavailable) return h('p', { class: 'flash flash-warn', 'data-live': 'unavailable' }, LIVE_UNAVAILABLE);
-  const t = liveLines(l, s);
+  if (l.unavailable) return h('p', { class: 'flash flash-warn', 'data-live': 'unavailable' }, t('wr.liveUnavailable'));
+  const lines = liveLines(l, s);
   return h('div', { class: 'tiles' },
-    h('div', { class: 'tile', 'data-live': 'waiting' }, h('strong', {}, t.waiting),
-      h('small', { class: 'muted' }, 'Người đang xếp hàng, chưa tới lượt vào.')),
-    h('div', { class: 'tile', 'data-live': 'buying' }, h('strong', {}, t.buying),
-      h('small', { class: 'muted', 'data-live': 'split' }, t.split)));
+    h('div', { class: 'tile', 'data-live': 'waiting' }, h('strong', {}, lines.waiting),
+      h('small', { class: 'muted' }, t('wr.waitingHint'))),
+    h('div', { class: 'tile', 'data-live': 'buying' }, h('strong', {}, lines.buying),
+      h('small', { class: 'muted', 'data-live': 'split' }, lines.split)));
 }
 
 /** The gate's state in one line (the switch shows ON / OFF; this says when it opens). */
 function openLine(s: WrSession): string {
   const opens = Date.parse(s.opensAt);
   return Number.isFinite(opens) && opens > Date.now()
-    ? `Khách xếp hàng từ bây giờ; bắt đầu gọi vào mua lúc ${formatVnTime(s.opensAt)}.`
-    : 'Khách mua vé sự kiện này phải xếp hàng, không có giờ kết thúc.';
+    ? t('wr.opensAt', formatVnTime(s.opensAt))
+    : t('wr.noEnd');
 }
 
 /**
@@ -253,30 +246,28 @@ function openLine(s: WrSession): string {
  */
 export function waitingRoomTab(api: AdminApi, ev: { id: string; status?: string; shows?: { ticketTypes: SaleWindow[] }[] },
   data: WrViewData, hooks: WrHooks): { el: HTMLElement; stop: () => void } {
-  const wrap = h('section', { 'aria-label': 'Phòng chờ' });
+  const wrap = h('section', { 'aria-label': t('wr.title') });
   let timer: ReturnType<typeof setTimeout> | undefined;
   const stopFns: (() => void)[] = [];
   const stop = () => { if (timer) clearTimeout(timer); timer = undefined; stopFns.forEach((f) => f()); };
-  const intro = h('p', { class: 'muted small' },
-    'Khi phòng chờ bật, khách mua vé sự kiện này xếp hàng: mỗi giây chỉ một số người được vào trang mua vé, và không quá một số người đang mua cùng lúc. ',
-    'Khi tắt, khách vào thẳng trang mua vé.');
+  const intro = h('p', { class: 'muted small' }, t('wr.intro1'), t('wr.intro2'));
   if (data.error || !data.gate) {
-    wrap.append(intro, h('p', { class: 'flash flash-err', role: 'alert' }, `Không đọc được phòng chờ: ${data.error ?? ''}`));
+    wrap.append(intro, h('p', { class: 'flash flash-err', role: 'alert' }, t('wr.readFailed', data.error ?? '')));
     return { el: wrap, stop };
   }
   const gate = data.gate;
   const on = gate.on && !!gate.session;
   const sw = h('button', { type: 'button', role: 'switch', 'aria-checked': on ? 'true' : 'false', class: on ? 'switch on' : 'switch',
     'data-gate': on ? 'on' : 'off' }, gateLabel(on));
-  const head = h('section', { class: 'card wr-gate', 'aria-label': 'Công tắc phòng chờ' }, h('div', { class: 'show-head' }, sw));
+  const head = h('section', { class: 'card wr-gate', 'aria-label': t('wr.switchLabel') }, h('div', { class: 'show-head' }, sw));
   sw.addEventListener('click', () => {
-    askInPage(head, on ? GATE_OFF_CONFIRM : GATE_ON_CONFIRM, on ? 'Tắt phòng chờ' : 'Bật phòng chờ', () => void flip(), 'gate');
+    askInPage(head, on ? t('wr.offConfirm') : t('wr.onConfirm'), on ? t('wr.turnOff') : t('wr.turnOn'), () => void flip(), 'gate');
   });
   const flip = async () => {
     sw.disabled = true;
     try {
       await api.call('POST', `${WR_GATE}/${encodeURIComponent(ev.id)}/${on ? 'off' : 'on'}`, {});
-      hooks.ok(on ? 'Đã tắt phòng chờ.' : 'Đã bật phòng chờ.');
+      hooks.ok(on ? t('wr.turnedOff') : t('wr.turnedOn'));
       hooks.reload();
     } catch (e) {
       hooks.err(wrError(e));
@@ -297,7 +288,7 @@ export function waitingRoomTab(api: AdminApi, ev: { id: string; status?: string;
   const early = earlySaleNotice((ev.shows ?? []).flatMap((x) => x.ticketTypes), s);
   if (early) wrap.append(early);
   const box = h('div', { class: 'live-box', 'aria-live': 'polite' }, liveBox(gate.live, s));
-  wrap.append(h('section', { class: 'card', 'aria-label': 'Số liệu phòng chờ' }, h('h3', {}, 'Đang diễn ra'), box));
+  wrap.append(h('section', { class: 'card', 'aria-label': t('wr.liveLabel') }, h('h3', {}, t('wr.live')), box));
   wrap.append(settingsForm(api, s, hooks));
 
   // one GET at a time: the next round is armed only after the answer, so a slow answer never lands on top of a
@@ -335,7 +326,7 @@ export function statusLine(api: AdminApi, s: WrSession, health: QueueHealth | un
   const line = h('div', { class: `flash flash-${st.tone} row`, role: 'status', 'data-wr-status': st.tone },
     h('strong', {}, st.text));
   if (!st.canResume) return line;
-  const btn = h('button', { type: 'button', 'data-wr-resume': true }, RESUME_LABEL);
+  const btn = h('button', { type: 'button', 'data-wr-resume': true }, t('wr.resume'));
   const resume = async (force: boolean) => {
     btn.disabled = true;
     try {
@@ -343,13 +334,13 @@ export function statusLine(api: AdminApi, s: WrSession, health: QueueHealth | un
     } catch (e) {
       btn.disabled = false;
       if (!force && e instanceof ApiError && e.details.reason === 'CAUSE_PERSISTS') {
-        askInPage(anchor, causePersistsText(e.details), 'Vẫn tiếp tục', () => void resume(true), 'wr-resume');
+        askInPage(anchor, causePersistsText(e.details), t('wr.resumeAnyway'), () => void resume(true), 'wr-resume');
         return;
       }
       hooks.err(wrError(e));
       return;
     }
-    hooks.ok('Hàng chờ tiếp tục gọi số.');
+    hooks.ok(t('wr.resumed'));
     hooks.reload();
   };
   btn.addEventListener('click', () => void resume(false));
@@ -358,38 +349,38 @@ export function statusLine(api: AdminApi, s: WrSession, health: QueueHealth | un
 }
 
 function settingsForm(api: AdminApi, s: WrSession, hooks: WrHooks): HTMLElement {
-  const maxActive = h('input', { name: 'maxActive', type: 'number', min: 1, value: s.maxActive ?? '', placeholder: `tự tính: ${s.rate * 300}` });
+  const maxActive = h('input', { name: 'maxActive', type: 'number', min: 1, value: s.maxActive ?? '', placeholder: t('wr.auto', s.rate * 300) });
   const rate = h('input', { name: 'rate', type: 'number', min: 1, max: 2000, value: s.rate });
-  const burst = h('input', { name: 'burst', type: 'number', min: 1, value: s.burst ?? '', placeholder: 'tự tính' });
+  const burst = h('input', { name: 'burst', type: 'number', min: 1, value: s.burst ?? '', placeholder: t('wr.autoPlain') });
   const ttl = h('input', { name: 'ttlMin', type: 'number', min: 1, max: 1440, value: Math.round(s.admissionTtlS / 60) });
-  const form = h('form', { class: 'card wr-edit', 'aria-label': 'Cài đặt phòng chờ' },
-    h('h3', {}, 'Cài đặt'),
+  const form = h('form', { class: 'card wr-edit', 'aria-label': t('wr.settingsLabel') },
+    h('h3', {}, t('wr.settings')),
     h('div', { class: 'cols' },
-      field('Số người mua cùng lúc', maxActive, 'Đủ số này thì người tới lượt sau phải chờ có người mua xong. Để trống = tốc độ × 300.'),
-      field('Tốc độ vào (người/giây)', rate, 'Số người được cho vào trang mua vé mỗi giây.'),
-      field('Burst', burst, 'Số người được cho vào dồn một lúc khi có chỗ. Để trống = tự tính.'),
-      field('Thời gian được mua (phút)', ttl, 'Hết thời gian mà chưa đặt vé thì khách quay lại phòng chờ. Áp dụng cho người vào từ bây giờ.')),
-    h('button', { type: 'submit' }, 'Lưu cài đặt'));
+      field(t('wr.maxActive'), maxActive, t('wr.maxActiveHint')),
+      field(t('wr.rate'), rate, t('wr.rateHint')),
+      field(t('wr.burst'), burst, t('wr.burstHint')),
+      field(t('wr.ttl'), ttl, t('wr.ttlHint'))),
+    h('button', { type: 'submit' }, t('wr.save')));
   const send = async (b: Record<string, unknown>) => {
     try {
       await api.call('PATCH', `${WR_BASE}/${s.id}`, b);
     } catch (err) {
       if (err instanceof ApiError && err.details.reason === 'RATE_CHANGE_NEEDS_CONFIRM' && b.confirm !== true) {
-        askInPage(form, `Đổi tốc độ từ ${String(err.details.from)} lên ${String(err.details.to)} người/giây (hơn 50%)?`,
-          'Vẫn đổi', () => void send({ ...b, confirm: true }), 'rate-confirm');
+        askInPage(form, t('wr.rateAsk', String(err.details.from), String(err.details.to)),
+          t('wr.changeAnyway'), () => void send({ ...b, confirm: true }), 'rate-confirm');
         return;
       }
       hooks.err(wrError(err));
       return;
     }
-    hooks.ok('Đã lưu cài đặt phòng chờ.');
+    hooks.ok(t('wr.saved'));
     hooks.reload();
   };
   form.addEventListener('submit', (e) => {
     e.preventDefault();
     const r = settingsPatch({ maxActive: maxActive.value, rate: rate.value, burst: burst.value, ttlMin: ttl.value }, s);
     if ('error' in r) { hooks.err(r.error); return; }
-    if (!Object.keys(r.body).length) { hooks.ok('Không có gì thay đổi.'); return; }
+    if (!Object.keys(r.body).length) { hooks.ok(t('wr.nothing')); return; }
     void send(r.body);
   });
   return form;

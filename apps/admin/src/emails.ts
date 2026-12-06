@@ -4,6 +4,7 @@
 import { type AdminApi } from './api.js';
 import { askInPage, h } from './dom.js';
 import { errorMessage, formatVnTime } from './format.js';
+import { t, tKey } from './i18n.js';
 import { traceHash } from './trace.js';
 
 export interface EmailItem {
@@ -14,7 +15,10 @@ export interface EmailDetail extends EmailItem { html: string; text: string }
 
 export interface EmailFilter { status: string; orderId: string; eventId: string }
 
-export const EMAIL_STATUS: Record<string, string> = { QUEUED: 'Đang chờ gửi', SENT: 'Đã gửi', LOGGED: 'Đã ghi (chưa gửi thật)', FAILED: 'Thất bại' };
+export const EMAIL_STATUSES = ['QUEUED', 'SENT', 'LOGGED', 'FAILED'] as const;
+
+/** A mail status in words, in the page's language. */
+export const emailStatusLabel = (s: string): string => tKey(`mail.status.${s}`) ?? s;
 
 const CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:";
 
@@ -33,22 +37,22 @@ export function mailFrameDoc(html: string): string {
 }
 
 export function mailFrame(html: string): HTMLIFrameElement {
-  return h('iframe', { sandbox: '', srcdoc: mailFrameDoc(html), title: 'Nội dung email', class: 'mail-frame', 'data-mail-html': true });
+  return h('iframe', { sandbox: '', srcdoc: mailFrameDoc(html), title: t('mail.frame'), class: 'mail-frame', 'data-mail-html': true });
 }
 
 function statusBadge(s: string): HTMLElement {
-  return h('span', { class: `badge badge-mail-${s.toLowerCase()}`, 'data-status': s }, EMAIL_STATUS[s] ?? s);
+  return h('span', { class: `badge badge-mail-${s.toLowerCase()}`, 'data-status': s }, emailStatusLabel(s));
 }
 
-export const EMAIL_FILTERS: [string, string][] = [['', 'Tất cả'], ['QUEUED', EMAIL_STATUS.QUEUED!], ['SENT', EMAIL_STATUS.SENT!],
-  ['LOGGED', EMAIL_STATUS.LOGGED!], ['FAILED', EMAIL_STATUS.FAILED!]];
+/** The status filter tabs of the list ('' = all). */
+export const emailFilters = (): [string, string][] => [['', t('common.all')], ...EMAIL_STATUSES.map((s): [string, string] => [s, emailStatusLabel(s)])];
 
 /** The table of e-mails, newest first; a row opens the detail. */
 export async function emailsTable(api: AdminApi, filter: Partial<EmailFilter>, detailHref: (id: string) => string): Promise<HTMLElement> {
   const data = await api.call<{ items: EmailItem[] }>('GET', emailsPath(filter));
-  if (!data.items.length) return h('p', { class: 'empty' }, 'Chưa có email nào.');
+  if (!data.items.length) return h('p', { class: 'empty' }, t('mail.empty'));
   return h('table', { class: 'grid', 'data-emails': true },
-    h('thead', {}, h('tr', {}, ...['Thời gian', 'Người nhận', 'Tiêu đề', 'Trạng thái', 'Số lần', 'Lỗi', 'Mã vé', 'Đơn'].map((x) => h('th', {}, x)))),
+    h('thead', {}, h('tr', {}, ...[t('common.time'), t('mail.col.to'), t('mail.col.subject'), t('common.status'), t('mail.col.attempts'), t('mail.col.error'), t('mail.col.codes'), t('common.order')].map((x) => h('th', {}, x)))),
     h('tbody', {}, ...data.items.map((m) => h('tr', { 'data-email': m.id, 'data-order': m.orderId },
       h('td', { class: 'small' }, h('a', { href: detailHref(m.id) }, formatVnTime(m.createdAt))),
       h('td', {}, m.to),
@@ -57,7 +61,7 @@ export async function emailsTable(api: AdminApi, filter: Partial<EmailFilter>, d
       h('td', { class: 'num' }, m.attempts),
       h('td', { class: 'small err-text' }, m.lastError ?? ''),
       h('td', {}, h('code', { class: 'small' }, m.ticketCodes.join(' '))),
-      h('td', { class: 'small' }, m.orderId ? h('a', { href: traceHash({ kind: 'orderId', q: m.orderId }), 'data-link': 'trace' }, 'Truy vết') : '')))));
+      h('td', { class: 'small' }, m.orderId ? h('a', { href: traceHash({ kind: 'orderId', q: m.orderId }), 'data-link': 'trace' }, t('common.trace')) : '')))));
 }
 
 export interface EmailDetailHooks {
@@ -69,24 +73,24 @@ export interface EmailDetailHooks {
 export async function emailDetailView(api: AdminApi, id: string, hooks: EmailDetailHooks): Promise<HTMLElement> {
   const m = await api.call<EmailDetail>('GET', `/v1/admin/emails/${id}`);
   const resend = h('button', { type: 'button', 'data-act': 'resend', onclick: () => {
-    askInPage(resend, `Gửi lại email này tới ${m.to}?`, 'Gửi lại', () => {
+    askInPage(resend, t('mail.resendAsk', m.to), t('mail.resend'), () => {
       resend.disabled = true;
       api.call('POST', `/v1/admin/emails/${id}/resend`, {}).then(() => hooks.onResent(), (e) => {
         resend.disabled = false;
         hooks.onError(errorMessage(e));
       });
     }, 'resend-email');
-  } }, 'Gửi lại');
+  } }, t('mail.resend'));
   if (m.status === 'QUEUED') { // a job is already on its way: the api answers 409 EMAIL_QUEUED
     resend.disabled = true;
-    resend.title = 'Email đang chờ gửi';
+    resend.title = t('mail.queuedTitle');
   }
   return h('div', { class: 'email-detail', 'data-email': m.id },
     h('section', { class: 'card' },
       h('div', { class: 'show-head' }, h('h3', {}, m.subject), resend),
-      h('p', { class: 'small' }, `Gửi tới ${m.to} · ${formatVnTime(m.createdAt)} · `, statusBadge(m.status), ` · ${m.attempts} lần`),
-      m.lastError ? h('p', { class: 'small err-text' }, `Lỗi: ${m.lastError}`) : null,
-      h('p', { class: 'small' }, 'Mã vé: ', h('code', {}, m.ticketCodes.join(' ') || '—'), ' · đơn ', h('code', {}, m.orderId))),
-    h('section', { class: 'card' }, h('h3', {}, 'Nội dung (HTML)'), mailFrame(m.html)),
-    h('section', { class: 'card' }, h('h3', {}, 'Nội dung (văn bản)'), h('pre', { class: 'mail-text' }, m.text)));
+      h('p', { class: 'small' }, t('mail.sentTo', m.to, formatVnTime(m.createdAt)), statusBadge(m.status), t('mail.attempts', m.attempts)),
+      m.lastError ? h('p', { class: 'small err-text' }, t('mail.error', m.lastError)) : null,
+      h('p', { class: 'small' }, t('mail.codes'), h('code', {}, m.ticketCodes.join(' ') || '—'), t('mail.order'), h('code', {}, m.orderId))),
+    h('section', { class: 'card' }, h('h3', {}, t('mail.html')), mailFrame(m.html)),
+    h('section', { class: 'card' }, h('h3', {}, t('mail.text')), h('pre', { class: 'mail-text' }, m.text)));
 }

@@ -4,6 +4,7 @@
 import { type AdminApi } from './api.js';
 import { h } from './dom.js';
 import { errorMessage, formatVnTime } from './format.js';
+import { t, tKey } from './i18n.js';
 import { traceHash } from './trace.js';
 
 export interface RiskFlag {
@@ -18,19 +19,13 @@ export interface CustomerGroup {
   score: number; blocked: boolean; flags: RiskFlag[];
 }
 
-const RULES: Record<string, string> = {
-  SUPERHUMAN_CHECKOUT: 'Đặt vé nhanh hơn người thật',
-  TYPE_SWEEP: 'Gom mọi loại vé cùng số lượng',
-  IP_FANOUT_ORDER: 'Nhiều tài khoản cùng IP',
-  DEVICE_FANOUT_ORDER: 'Nhiều tài khoản cùng thiết bị',
-  PAYMENT_FANOUT: 'Nhiều tài khoản cùng người trả tiền',
-  TURNSTILE_LOWSCORE: 'Không qua kiểm tra bot',
-};
-
-const FLAG_STATUS: Record<string, string> = { OPEN: 'Chờ xử lý', DISMISSED: 'Đã bỏ qua', ACTIONED: 'Đã chặn' };
-
 export function ruleLabel(rule: string): string {
-  return RULES[rule] ?? rule;
+  return tKey(`rule.${rule}`) ?? rule;
+}
+
+/** A flag status in words (OPEN / DISMISSED / ACTIONED). */
+export function flagStatusLabel(status: string): string {
+  return tKey(`risk.status.${status}`) ?? status;
 }
 
 export function riskFlagsPath(showId: string, status: string): string {
@@ -45,12 +40,12 @@ export function riskFlagsPath(showId: string, status: string): string {
 export function flagSummary(f: RiskFlag): string {
   const d = f.details ?? {};
   switch (f.rule) {
-    case 'SUPERHUMAN_CHECKOUT': return `Tạo đơn ${String(d.gapMs)} ms sau khi được vào`;
-    case 'TYPE_SWEEP': return `${String(d.types)} loại vé, mỗi loại ${String(d.qty)} vé`;
-    case 'IP_FANOUT_ORDER': return `IP ${String(d.ip)}: ${String(d.customers)} khách trong ${String(d.windowMin ?? 10)} phút`;
-    case 'DEVICE_FANOUT_ORDER': return `Thiết bị ${String(d.deviceHash).slice(0, 16)}…: ${String(d.customers)} khách`;
-    case 'PAYMENT_FANOUT': return `${String(d.fingerprint)}: ${String(d.customers)} khách đã trả`;
-    case 'TURNSTILE_LOWSCORE': return `Token ${d.reason === 'missing' ? 'thiếu' : 'không hợp lệ'} (chế độ ${String(d.mode)})`;
+    case 'SUPERHUMAN_CHECKOUT': return t('flag.superhuman', String(d.gapMs));
+    case 'TYPE_SWEEP': return t('flag.sweep', String(d.types), String(d.qty));
+    case 'IP_FANOUT_ORDER': return t('flag.ip', String(d.ip), String(d.customers), String(d.windowMin ?? 10));
+    case 'DEVICE_FANOUT_ORDER': return t('flag.device', String(d.deviceHash).slice(0, 16), String(d.customers));
+    case 'PAYMENT_FANOUT': return t('flag.payment', String(d.fingerprint), String(d.customers));
+    case 'TURNSTILE_LOWSCORE': return t('flag.turnstile', d.reason === 'missing' ? t('flag.tsMissing') : t('flag.tsInvalid'), String(d.mode));
   }
   return '';
 }
@@ -83,7 +78,7 @@ export async function riskFlagsView(api: AdminApi, filter: { showId: string; sta
   const data = await api.call<{ items: RiskFlag[]; blockScore: number }>('GET', riskFlagsPath(filter.showId, filter.status));
   const groups = groupByCustomer(data.items);
   const decide = async (f: RiskFlag, act: 'dismiss' | 'action', btn: HTMLButtonElement) => {
-    if (act === 'action' && !hooks.confirm(`Chặn tài khoản ${f.customerEmail ?? f.customerId}? Khách sẽ không đăng nhập và mua được nữa.`)) return;
+    if (act === 'action' && !hooks.confirm(t('risk.blockAsk', f.customerEmail ?? f.customerId))) return;
     btn.disabled = true;
     try {
       const body = act === 'action' ? { reason: `Cờ chống bot: ${f.rule}` } : {};
@@ -98,10 +93,10 @@ export async function riskFlagsView(api: AdminApi, filter: { showId: string; sta
     const buttons = f.status === 'OPEN'
       ? h('div', { class: 'row' },
         h('button', { type: 'button', class: 'secondary', 'data-act': 'dismiss',
-          onclick: (e: Event) => void decide(f, 'dismiss', e.currentTarget as HTMLButtonElement) }, 'Bỏ qua'),
+          onclick: (e: Event) => void decide(f, 'dismiss', e.currentTarget as HTMLButtonElement) }, t('risk.dismiss')),
         h('button', { type: 'button', class: 'danger', 'data-act': 'action',
-          onclick: (e: Event) => void decide(f, 'action', e.currentTarget as HTMLButtonElement) }, 'Chặn khách'))
-      : h('span', { class: 'muted small' }, FLAG_STATUS[f.status] ?? f.status);
+          onclick: (e: Event) => void decide(f, 'action', e.currentTarget as HTMLButtonElement) }, t('risk.block')))
+      : h('span', { class: 'muted small' }, flagStatusLabel(f.status));
     return h('tr', { 'data-flag': f.id },
       h('td', {}, ruleLabel(f.rule), h('div', { class: 'muted small' }, flagSummary(f))),
       h('td', {}, `+${f.score}`),
@@ -110,18 +105,18 @@ export async function riskFlagsView(api: AdminApi, filter: { showId: string; sta
       h('td', {}, buttons));
   };
   return h('div', { class: 'risk-list' },
-    h('p', { class: 'muted small' }, `Điểm của một khách trên một suất = tổng các cờ đang chờ xử lý trong 24 giờ. Từ ${data.blockScore} điểm, khách không giữ chỗ mới được cho suất đó (đơn đã trả tiền không bị đụng tới).`),
+    h('p', { class: 'muted small' }, t('risk.scoreNote', data.blockScore)),
     ...(groups.length ? groups.map((g) => h('section', { class: 'card', 'data-customer': g.customerId },
       h('div', { class: 'show-head' },
         h('div', {},
           h('h3', {}, g.name ?? g.email ?? g.customerId),
-          h('div', { class: 'muted small' }, `${g.email ?? ''} · suất ${g.showId.slice(0, 8)} · tài khoản ${g.customerStatus === 'locked' ? 'đã chặn' : g.customerStatus} · `,
-            h('a', { href: traceHash({ kind: 'customerId', q: g.customerId }), 'data-link': 'trace' }, 'Truy vết'))),
+          h('div', { class: 'muted small' }, t('risk.customerLine', g.email ?? '', g.showId.slice(0, 8), g.customerStatus === 'locked' ? t('risk.locked') : g.customerStatus),
+            h('a', { href: traceHash({ kind: 'customerId', q: g.customerId }), 'data-link': 'trace' }, t('common.trace')))),
         h('div', { class: 'event-stats' },
-          h('strong', { class: 'risk-score' }, `${g.score} điểm`),
-          g.blocked ? h('span', { class: 'badge badge-cancelled' }, 'Chặn mua') : null)),
+          h('strong', { class: 'risk-score' }, t('risk.points', g.score)),
+          g.blocked ? h('span', { class: 'badge badge-cancelled' }, t('risk.blockedBadge')) : null)),
       h('table', { class: 'grid' },
-        h('thead', {}, h('tr', {}, h('th', {}, 'Luật'), h('th', {}, 'Điểm'), h('th', {}, 'Lúc'), h('th', {}, 'Đơn'), h('th', {}, ''))),
+        h('thead', {}, h('tr', {}, h('th', {}, t('risk.col.rule')), h('th', {}, t('risk.col.score')), h('th', {}, t('risk.col.at')), h('th', {}, t('common.order')), h('th', {}, ''))),
         h('tbody', {}, ...g.flags.map(flagRow)))))
-      : [h('p', { class: 'empty' }, 'Không có cờ nào.')]));
+      : [h('p', { class: 'empty' }, t('risk.empty'))]));
 }

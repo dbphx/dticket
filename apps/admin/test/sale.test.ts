@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { STOP_SALE_CONFIRM, saleAction, stoppedLine } from '../src/sale.js';
+import { stopSaleConfirm, saleAction, stoppedLine } from '../src/sale.js';
 
 describe('stop / resume sale ("Hết vé") on the event page header', () => {
   it('ON_SALE offers "Ngừng bán (hết vé)" with the in-page confirm', () => {
     expect(saleAction({ status: 'ON_SALE', saleStoppedAt: null })).toEqual({ path: 'stop-sale', label: 'Ngừng bán (hết vé)',
-      ok: 'Đã ngừng bán.', confirm: STOP_SALE_CONFIRM });
-    expect(STOP_SALE_CONFIRM).toBe('Ngừng bán sự kiện này? Khách sẽ không đặt được vé mới; đơn đang chờ thanh toán vẫn thanh toán được.');
+      ok: 'Đã ngừng bán.', confirm: stopSaleConfirm() });
+    expect(stopSaleConfirm()).toBe('Ngừng bán sự kiện này? Khách sẽ không đặt được vé mới; đơn đang chờ thanh toán vẫn thanh toán được.');
   });
   it('a stopped SOLD_OUT offers "Mở bán lại" with no confirm', () => {
     expect(saleAction({ status: 'SOLD_OUT', saleStoppedAt: '2026-11-28T03:00:00Z' }))

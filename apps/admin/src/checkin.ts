@@ -6,6 +6,7 @@ import qrcode from 'qrcode-generator';
 import { ApiError, type AdminApi } from './api.js';
 import { askInPage, h } from './dom.js';
 import { errorMessage, formatVnTime } from './format.js';
+import { locale, t, tKey } from './i18n.js';
 
 export const ENROLL_PREFIX = 'DTENROLL:';
 /** The live numbers are re-read this often while the tab is on screen. */
@@ -44,12 +45,11 @@ interface Anomaly {
   deviceLabel: string | null; scannedAt: string;
 }
 
-export const ANOMALY_KIND: Record<string, string> = {
-  DUPLICATE: 'Quét trùng', VOID: 'Vé đã huỷ', UNKNOWN_TICKET: 'Vé không có trong danh sách', WRONG_SHOW: 'Sai suất', STALE_VERSION: 'Mã QR cũ',
-};
-const STATUS: Record<string, string> = { PENDING: 'Chờ ghép máy', ACTIVE: 'Đang dùng', REVOKED: 'Đã thu hồi', EXPIRED: 'Hết hạn' };
+/** An anomaly / refused-scan kind in words. */
+export const anomalyLabel = (kind: string): string => tKey(`anom.${kind}`) ?? kind;
+const deviceStatus = (s: string): string => tKey(`dev.status.${s}`) ?? s;
 
-export const revokeConfirm = (label: string) => `Thu hồi thiết bị ${label}? Máy sẽ không quét được nữa.`;
+export const revokeConfirm = (label: string) => t('checkin.revokeConfirm', label);
 
 export function isOnline(lastSeenAt: string | null | undefined, now = Date.now()): boolean {
   if (!lastSeenAt) return false;
@@ -60,10 +60,10 @@ export function isOnline(lastSeenAt: string | null | undefined, now = Date.now()
 export function checkinError(e: unknown): string {
   if (e instanceof ApiError) {
     switch (e.code) {
-      case 'GATE_NAME_TAKEN': return 'Tên cổng đã có trong suất này.';
-      case 'GATE_IN_USE': return 'Cổng đang có thiết bị dùng: thu hồi thiết bị trước khi xoá cổng.';
-      case 'DEVICE_NOT_ACTIVE': return 'Thiết bị đã bị thu hồi hoặc hết hạn.';
-      case 'VALIDATION_FAILED': return 'Thông tin chưa hợp lệ.';
+      case 'GATE_NAME_TAKEN': return t('checkin.GATE_NAME_TAKEN');
+      case 'GATE_IN_USE': return t('checkin.GATE_IN_USE');
+      case 'DEVICE_NOT_ACTIVE': return t('checkin.DEVICE_NOT_ACTIVE');
+      case 'VALIDATION_FAILED': return t('checkin.VALIDATION_FAILED');
     }
   }
   return errorMessage(e);
@@ -85,7 +85,7 @@ export function enrollQrSvg(code: string): SVGSVGElement | null {
   svg.setAttribute('viewBox', `0 0 ${n + 2 * pad} ${n + 2 * pad}`);
   svg.setAttribute('shape-rendering', 'crispEdges');
   svg.setAttribute('role', 'img');
-  svg.setAttribute('aria-label', 'Mã QR ghép thiết bị');
+  svg.setAttribute('aria-label', t('checkin.qrAria'));
   svg.setAttribute('data-qr', text);
   svg.setAttribute('width', '220');
   svg.setAttribute('height', '220');
@@ -108,22 +108,21 @@ export function saveBlob(name: string, blob: Blob): void {
 }
 
 const base = (show: string) => `/v1/admin/shows/${encodeURIComponent(show)}/checkin`;
-const showLabel = (s: CheckinShow, i: number) => `${s.name?.trim() || `Suất ${i + 1}`} · ${formatVnTime(s.startsAt)}`;
+const showLabel = (s: CheckinShow, i: number) => `${s.name?.trim() || t('common.showN', i + 1)} · ${formatVnTime(s.startsAt)}`;
 const mmss = (ms: number) => { const s = Math.max(0, Math.ceil(ms / 1000)); return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`; };
 
 export function checkinTab(api: AdminApi, ev: { id: string; shows: CheckinShow[] }, hooks: CheckinHooks): { el: HTMLElement; stop: () => void } {
-  const wrap = h('section', { 'aria-label': 'Soát vé' });
+  const wrap = h('section', { 'aria-label': t('tab.checkin') });
   const save = hooks.save ?? saveBlob;
   const shows = ev.shows.filter((s) => s.status !== 'CANCELLED');
   let stopPanel: () => void = () => {};
   const stop = () => stopPanel();
-  wrap.append(h('p', { class: 'muted small' },
-    'Soát vé theo từng suất: tạo cổng, ghép điện thoại làm máy quét bằng mã hoặc QR, theo dõi số người đã vào.'));
+  wrap.append(h('p', { class: 'muted small' }, t('checkin.intro')));
   if (!shows.length) {
-    wrap.append(h('p', { class: 'empty' }, 'Sự kiện chưa có suất diễn.'));
+    wrap.append(h('p', { class: 'empty' }, t('checkin.noShows')));
     return { el: wrap, stop };
   }
-  const sel = h('select', { name: 'show', 'aria-label': 'Suất diễn' },
+  const sel = h('select', { name: 'show', 'aria-label': t('common.show') },
     ...shows.map((s, i) => h('option', { value: s.id }, showLabel(s, i))));
   const panel = h('div', { 'data-checkin-panel': true });
   const open = (id: string) => {
@@ -132,7 +131,7 @@ export function checkinTab(api: AdminApi, ev: { id: string; shows: CheckinShow[]
     stopPanel = p.stop;
   };
   sel.addEventListener('change', () => open(sel.value));
-  wrap.append(h('label', { class: 'field' }, h('span', { class: 'field-label' }, 'Suất diễn'), sel), panel);
+  wrap.append(h('label', { class: 'field' }, h('span', { class: 'field-label' }, t('common.show')), sel), panel);
   open(sel.value);
   return { el: wrap, stop };
 }
@@ -154,25 +153,25 @@ function showPanel(api: AdminApi, show: CheckinShow, hooks: CheckinHooks, save: 
     const checks = (name: string, items: { v: string; label: string }[], on: string[]) =>
       h('div', { class: 'row checks' }, ...items.map((i) => h('label', { class: 'check' },
         h('input', { type: 'checkbox', name, value: i.v, checked: on.includes(i.v) }), ' ', i.label)));
-    const form = h('form', { class: 'card', 'aria-label': g ? `Sửa cổng ${g.name}` : 'Thêm cổng' },
-      h('label', { class: 'field' }, h('span', { class: 'field-label' }, 'Tên cổng'),
+    const form = h('form', { class: 'card', 'aria-label': g ? t('gate.editLabel', g.name) : t('gate.add') },
+      h('label', { class: 'field' }, h('span', { class: 'field-label' }, t('gate.name')),
         h('input', { name: 'name', value: g?.name ?? '', maxlength: 60, required: true })),
-      h('p', { class: 'field-label' }, 'Loại vé được vào (không chọn = tất cả)'),
+      h('p', { class: 'field-label' }, t('gate.types')),
       checks('ticketType', types.map((t) => ({ v: t.id, label: t.name })), g?.allowedTicketTypeIds ?? []),
-      h('p', { class: 'field-label' }, 'Khu được vào (không chọn = tất cả)'),
+      h('p', { class: 'field-label' }, t('gate.zones')),
       checks('zone', zones.map((z) => ({ v: z.code, label: z.name || z.code })), g?.allowedZoneCodes ?? []),
-      h('div', { class: 'row' }, h('button', { type: 'submit' }, g ? 'Lưu cổng' : 'Thêm cổng'),
-        g ? h('button', { type: 'button', class: 'secondary', onclick: () => renderGates() }, 'Thôi') : null));
+      h('div', { class: 'row' }, h('button', { type: 'submit' }, g ? t('gate.save') : t('gate.add')),
+        g ? h('button', { type: 'button', class: 'secondary', onclick: () => renderGates() }, t('common.cancel')) : null));
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
       const picked = (n: string) => [...form.querySelectorAll<HTMLInputElement>(`input[name="${n}"]:checked`)].map((i) => i.value);
       const body = { name: form.querySelector<HTMLInputElement>('input[name="name"]')!.value.trim(),
         allowedTicketTypeIds: picked('ticketType'), allowedZoneCodes: picked('zone') };
-      if (!body.name) { hooks.err('Nhập tên cổng.'); return; }
+      if (!body.name) { hooks.err(t('gate.needName')); return; }
       try {
         if (g) await api.call('PATCH', `${B}/gates/${encodeURIComponent(g.id)}`, body);
         else await api.call('POST', `${B}/gates`, body);
-        hooks.ok(g ? 'Đã lưu cổng.' : 'Đã thêm cổng.');
+        hooks.ok(g ? t('gate.saved') : t('gate.added'));
         await loadGates();
         await loadDevices();
       } catch (err) { fail(err); }
@@ -180,8 +179,8 @@ function showPanel(api: AdminApi, show: CheckinShow, hooks: CheckinHooks, save: 
     return form;
   };
   const scope = (g: Gate) => {
-    const t = g.allowedTicketTypeIds.map((id) => show.ticketTypes.find((x) => x.id === id)?.name ?? id);
-    return `Vé: ${t.length ? t.join(', ') : 'tất cả'} · Khu: ${g.allowedZoneCodes.length ? g.allowedZoneCodes.join(', ') : 'tất cả'}`;
+    const types = g.allowedTicketTypeIds.map((id) => show.ticketTypes.find((x) => x.id === id)?.name ?? id);
+    return t('gate.scope', types.length ? types.join(', ') : t('gate.all'), g.allowedZoneCodes.length ? g.allowedZoneCodes.join(', ') : t('gate.all'));
   };
   const renderGates = () => {
     const addForm = gateForm(null);
@@ -190,17 +189,17 @@ function showPanel(api: AdminApi, show: CheckinShow, hooks: CheckinHooks, save: 
         const row = h('div', { class: 'card gate-row', 'data-gate': g.id },
           h('div', { class: 'show-head' }, h('strong', {}, g.name),
             h('div', { class: 'row' },
-              h('button', { type: 'button', class: 'secondary', 'data-edit': true, onclick: () => row.replaceWith(gateForm(g)) }, 'Sửa'),
+              h('button', { type: 'button', class: 'secondary', 'data-edit': true, onclick: () => row.replaceWith(gateForm(g)) }, t('common.edit')),
               h('button', { type: 'button', class: 'secondary danger', 'data-delete': true, onclick: () =>
-                askInPage(row, `Xoá cổng ${g.name}?`, 'Xoá cổng', () => void delGate(g), 'gate-delete') }, 'Xoá'))),
+                askInPage(row, t('gate.deleteAsk', g.name), t('gate.delete'), () => void delGate(g), 'gate-delete') }, t('common.delete')))),
           h('p', { class: 'small muted' }, scope(g)));
         return row;
       }),
-      ...(gates.length ? [] : [h('p', { class: 'empty' }, 'Chưa có cổng nào. Thêm cổng rồi ghép thiết bị vào cổng.')]),
+      ...(gates.length ? [] : [h('p', { class: 'empty' }, t('gate.none'))]),
       addForm);
   };
   const delGate = async (g: Gate) => {
-    try { await api.call('DELETE', `${B}/gates/${encodeURIComponent(g.id)}`); hooks.ok('Đã xoá cổng.'); await loadGates(); await loadDevices(); } catch (e) { fail(e); }
+    try { await api.call('DELETE', `${B}/gates/${encodeURIComponent(g.id)}`); hooks.ok(t('gate.deleted')); await loadGates(); await loadDevices(); } catch (e) { fail(e); }
   };
   const loadGates = async () => {
     try { gates = (await api.call<{ gates: Gate[] }>('GET', `${B}/gates`)).gates ?? []; } catch (e) { fail(e); }
@@ -213,23 +212,23 @@ function showPanel(api: AdminApi, show: CheckinShow, hooks: CheckinHooks, save: 
   const enrollBox = h('div', { 'data-enroll-slot': true });
   const devBody = h('tbody', {});
   const devTable = h('table', { class: 'grid', 'data-devices': true },
-    h('thead', {}, h('tr', {}, ...['', 'Thiết bị', 'Cổng', 'Trạng thái', 'Lần cuối', 'Pin', 'Chưa gửi', ''].map((x) => h('th', {}, x)))), devBody);
-  const gateSelect = h('select', { name: 'gate', 'aria-label': 'Cổng của thiết bị' });
+    h('thead', {}, h('tr', {}, ...['', t('dev.col.device'), t('common.gate'), t('common.status'), t('dev.col.lastSeen'), t('dev.col.battery'), t('dev.col.pending'), ''].map((x) => h('th', {}, x)))), devBody);
+  const gateSelect = h('select', { name: 'gate', 'aria-label': t('dev.gateAria') });
   const renderGateSelect = () => {
     const cur = gateSelect.value;
     gateSelect.replaceChildren(...gates.map((g) => h('option', { value: g.id }, g.name)));
     if (gates.some((g) => g.id === cur)) gateSelect.value = cur;
   };
-  const deviceForm = h('form', { class: 'card row', 'aria-label': 'Thêm thiết bị' },
-    h('label', { class: 'field' }, h('span', { class: 'field-label' }, 'Nhãn thiết bị'),
-      h('input', { name: 'label', maxlength: 40, placeholder: 'Ví dụ: A-01', required: true })),
-    h('label', { class: 'field' }, h('span', { class: 'field-label' }, 'Cổng'), gateSelect),
-    h('button', { type: 'submit' }, 'Thêm thiết bị'));
+  const deviceForm = h('form', { class: 'card row', 'aria-label': t('dev.add') },
+    h('label', { class: 'field' }, h('span', { class: 'field-label' }, t('dev.label')),
+      h('input', { name: 'label', maxlength: 40, placeholder: t('dev.labelPh'), required: true })),
+    h('label', { class: 'field' }, h('span', { class: 'field-label' }, t('common.gate')), gateSelect),
+    h('button', { type: 'submit' }, t('dev.add')));
   deviceForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     const label = deviceForm.querySelector<HTMLInputElement>('input[name="label"]')!.value.trim();
-    if (!label) { hooks.err('Nhập nhãn thiết bị.'); return; }
-    if (!gateSelect.value) { hooks.err('Tạo cổng trước, rồi chọn cổng cho thiết bị.'); return; }
+    if (!label) { hooks.err(t('dev.needLabel')); return; }
+    if (!gateSelect.value) { hooks.err(t('dev.needGate')); return; }
     try {
       const r = await api.call<{ deviceId: string; enrollCode: string; expiresAt: string }>('POST', `${B}/devices`, { label, gateId: gateSelect.value });
       showEnroll(label, r.enrollCode, Date.parse(r.expiresAt));
@@ -242,18 +241,18 @@ function showPanel(api: AdminApi, show: CheckinShow, hooks: CheckinHooks, save: 
     const left = h('p', { 'data-countdown': true, 'aria-live': 'polite' });
     const paint = () => {
       const ms = expiresAt - Date.now();
-      left.textContent = ms > 0 ? `Mã còn hiệu lực: ${mmss(ms)}` : 'Mã đã hết hạn. Thêm thiết bị lại để lấy mã mới.';
+      left.textContent = ms > 0 ? t('dev.codeLeft', mmss(ms)) : t('dev.codeExpired');
       if (ms <= 0 && tick) { clearInterval(tick); tick = undefined; }
     };
     paint();
     tick = setInterval(paint, 1000);
     const qr = enrollQrSvg(code);
     enrollBox.replaceChildren(h('div', { class: 'card', 'data-enroll': true },
-      h('h3', {}, `Ghép thiết bị ${label}`),
-      h('p', {}, 'Mở ứng dụng soát vé trên điện thoại, chọn "Ghép thiết bị", rồi quét QR hoặc nhập mã. Mã dùng được một lần.'),
+      h('h3', {}, t('dev.enrollTitle', label)),
+      h('p', {}, t('dev.enrollHow')),
       h('p', { class: 'enroll-code', 'data-enroll-code': true, style: 'font-size:2.2rem;font-weight:700;letter-spacing:.2em;font-family:monospace' }, code),
       qr, left,
-      h('button', { type: 'button', class: 'secondary', onclick: () => { enrollBox.replaceChildren(); if (tick) clearInterval(tick); tick = undefined; } }, 'Đóng')));
+      h('button', { type: 'button', class: 'secondary', onclick: () => { enrollBox.replaceChildren(); if (tick) clearInterval(tick); tick = undefined; } }, t('common.close'))));
   };
   const renderDevices = (list: Device[]) => {
     const now = Date.now();
@@ -261,19 +260,19 @@ function showPanel(api: AdminApi, show: CheckinShow, hooks: CheckinHooks, save: 
       const on = d.status === 'ACTIVE' && isOnline(d.lastSeenAt, now);
       const live = d.status === 'ACTIVE' || d.status === 'PENDING';
       return h('tr', { 'data-device': d.id },
-        h('td', {}, h('span', { 'data-online': on ? 'true' : 'false', title: on ? 'Đang trực tuyến' : 'Không có tín hiệu',
-          'aria-label': on ? 'Trực tuyến' : 'Ngoại tuyến', style: `display:inline-block;width:10px;height:10px;border-radius:50%;background:${on ? '#16a34a' : '#9ca3af'}` })),
-        h('td', {}, d.label), h('td', {}, d.gateName ?? '—'), h('td', {}, STATUS[d.status] ?? d.status),
+        h('td', {}, h('span', { 'data-online': on ? 'true' : 'false', title: on ? t('dev.online') : t('dev.noSignal'),
+          'aria-label': on ? t('dev.onlineAria') : t('dev.offlineAria'), style: `display:inline-block;width:10px;height:10px;border-radius:50%;background:${on ? '#16a34a' : '#9ca3af'}` })),
+        h('td', {}, d.label), h('td', {}, d.gateName ?? '—'), h('td', {}, deviceStatus(d.status)),
         h('td', { class: 'small' }, d.lastSeenAt ? formatVnTime(d.lastSeenAt) : '—'),
         h('td', { class: 'num' }, d.batteryLevel == null ? '—' : `${d.batteryLevel}%`),
         h('td', { class: 'num' }, d.pendingScanCount ?? '—'),
         h('td', {}, live ? h('button', { type: 'button', class: 'secondary danger', 'data-revoke': true, onclick: () =>
-          askInPage(devTable, revokeConfirm(d.label), 'Thu hồi', () => void revoke(d), 'revoke') }, 'Thu hồi') : null));
+          askInPage(devTable, revokeConfirm(d.label), t('dev.revoke'), () => void revoke(d), 'revoke') }, t('dev.revoke')) : null));
     }));
-    if (!list.length) devBody.append(h('tr', {}, h('td', { colspan: 8, class: 'empty' }, 'Chưa có thiết bị nào.')));
+    if (!list.length) devBody.append(h('tr', {}, h('td', { colspan: 8, class: 'empty' }, t('dev.none'))));
   };
   const revoke = async (d: Device) => {
-    try { await api.call('POST', `/v1/admin/checkin/devices/${encodeURIComponent(d.id)}/revoke`, { reason: REVOKE_REASON }); hooks.ok(`Đã thu hồi thiết bị ${d.label}.`); await loadDevices(); } catch (e) { fail(e); }
+    try { await api.call('POST', `/v1/admin/checkin/devices/${encodeURIComponent(d.id)}/revoke`, { reason: REVOKE_REASON }); hooks.ok(t('dev.revoked', d.label)); await loadDevices(); } catch (e) { fail(e); }
   };
   const loadDevices = async () => {
     try {
@@ -289,21 +288,21 @@ function showPanel(api: AdminApi, show: CheckinShow, hooks: CheckinHooks, save: 
   const renderStats = (s: Stats) => {
     const errs = Object.entries(s.errors ?? {});
     statsBox.replaceChildren(
-      h('p', { class: 'stat-big' }, h('strong', { 'data-checked-in': true }, s.checkedIn), ' / ', h('span', { 'data-valid': true }, s.valid), ' vé đã vào'),
-      h('table', { class: 'grid' }, h('thead', {}, h('tr', {}, ...['Cổng', 'Đã vào', 'Lượt quét'].map((x) => h('th', {}, x)))),
+      h('p', { class: 'stat-big' }, h('strong', { 'data-checked-in': true }, s.checkedIn), ' / ', h('span', { 'data-valid': true }, s.valid), t('stats.in')),
+      h('table', { class: 'grid' }, h('thead', {}, h('tr', {}, ...[t('common.gate'), t('stats.checkedIn'), t('stats.scans')].map((x) => h('th', {}, x)))),
         h('tbody', {}, ...s.byGate.map((g) => h('tr', {}, h('td', {}, g.name), h('td', { class: 'num' }, g.checkedIn), h('td', { class: 'num' }, g.scans))))),
-      h('table', { class: 'grid' }, h('thead', {}, h('tr', {}, ...['Loại vé', 'Đã vào', 'Tổng'].map((x) => h('th', {}, x)))),
+      h('table', { class: 'grid' }, h('thead', {}, h('tr', {}, ...[t('common.ticketType'), t('stats.checkedIn'), t('stats.total')].map((x) => h('th', {}, x)))),
         h('tbody', {}, ...s.byTicketType.map((t) => h('tr', {}, h('td', {}, t.ticketTypeName ?? '—'), h('td', { class: 'num' }, t.checkedIn), h('td', { class: 'num' }, t.valid))))),
-      h('p', { class: 'small muted' }, `15 phút qua: ${(s.scansPerMinute15 ?? []).reduce((n, m) => n + m.count, 0)} lượt quét`),
-      ...(errs.length ? [h('p', { class: 'small' }, 'Lượt quét lỗi: ', errs.map(([k, v]) => `${ANOMALY_KIND[k] ?? k} ${v}`).join(' · '))] : []));
+      h('p', { class: 'small muted' }, t('stats.last15', (s.scansPerMinute15 ?? []).reduce((n, m) => n + m.count, 0))),
+      ...(errs.length ? [h('p', { class: 'small' }, t('stats.errors'), errs.map(([k, v]) => `${anomalyLabel(k)} ${v}`).join(' · '))] : []));
   };
   const renderAnomalies = (list: Anomaly[]) => {
     anomBox.replaceChildren(list.length
-      ? h('table', { class: 'grid' }, h('thead', {}, h('tr', {}, ...['Loại', 'Thời gian', 'Mã vé', 'Cổng', 'Máy'].map((x) => h('th', {}, x)))),
+      ? h('table', { class: 'grid' }, h('thead', {}, h('tr', {}, ...[t('stats.kind'), t('common.time'), t('mail.col.codes'), t('common.gate'), t('stats.device')].map((x) => h('th', {}, x)))),
         h('tbody', {}, ...list.map((a) => h('tr', { 'data-anomaly': a.scanId },
-          h('td', {}, ANOMALY_KIND[a.kind] ?? a.kind), h('td', { class: 'small' }, formatVnTime(a.scannedAt)),
+          h('td', {}, anomalyLabel(a.kind)), h('td', { class: 'small' }, formatVnTime(a.scannedAt)),
           h('td', {}, h('code', {}, a.ticketCode ?? '—')), h('td', {}, a.gateName ?? '—'), h('td', {}, a.deviceLabel ?? '—')))))
-      : h('p', { class: 'empty' }, 'Chưa có bất thường.'));
+      : h('p', { class: 'empty' }, t('stats.noAnomalies')));
   };
   const poll = async () => {
     timer = undefined;
@@ -318,9 +317,9 @@ function showPanel(api: AdminApi, show: CheckinShow, hooks: CheckinHooks, save: 
       if (s.status === 'fulfilled') renderStats(s.value);
       if (a.status === 'fulfilled') renderAnomalies(a.value.anomalies ?? []);
       if (d.status === 'fulfilled') renderDevices(d.value.devices ?? []);
-      const at = new Date().toLocaleTimeString('vi-VN', { hour12: false, timeZone: 'Asia/Ho_Chi_Minh' });
+      const at = new Date().toLocaleTimeString(locale(), { hour12: false, timeZone: 'Asia/Ho_Chi_Minh' });
       const failed = [s, a, d].some((x) => x.status === 'rejected');
-      updated.textContent = failed ? `Không tải được số liệu lúc ${at}, đang thử lại` : `Cập nhật lúc ${at}`;
+      updated.textContent = failed ? t('stats.failedAt', at) : t('stats.updatedAt', at);
       updated.setAttribute('data-stale', failed ? 'true' : 'false');
       updated.className = failed ? 'small err-text' : 'small muted';
     }
@@ -336,14 +335,14 @@ function showPanel(api: AdminApi, show: CheckinShow, hooks: CheckinHooks, save: 
   } }, label);
 
   panel.replaceChildren(
-    h('h3', {}, 'Cổng'), gateList,
-    h('h3', {}, 'Thiết bị'), deviceForm, enrollBox, devTable,
-    h('h3', {}, 'Số liệu trực tiếp'), updated, statsBox,
-    h('h3', {}, 'Bất thường'), anomBox,
-    h('h3', {}, 'Xuất dữ liệu'),
+    h('h3', {}, t('checkin.gates')), gateList,
+    h('h3', {}, t('checkin.devices')), deviceForm, enrollBox, devTable,
+    h('h3', {}, t('checkin.live')), updated, statsBox,
+    h('h3', {}, t('checkin.anomalies')), anomBox,
+    h('h3', {}, t('checkin.export')),
     h('div', { class: 'row' },
-      csvBtn('Tải danh sách khách (CSV)', `/v1/admin/shows/${encodeURIComponent(show.id)}/attendees.csv`, `khach-${show.id}.csv`),
-      csvBtn('Tải lịch sử quét (CSV)', `${B}/scans.csv`, `lich-su-quet-${show.id}.csv`)));
+      csvBtn(t('checkin.csvAttendees'), `/v1/admin/shows/${encodeURIComponent(show.id)}/attendees.csv`, `khach-${show.id}.csv`),
+      csvBtn(t('checkin.csvScans'), `${B}/scans.csv`, `lich-su-quet-${show.id}.csv`)));
   void (async () => { await loadGates(); await poll(); })();
   return { stop };
 }
