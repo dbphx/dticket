@@ -3,7 +3,7 @@
 Ngày: 2026-11-20. Trạng thái: **đã triển khai (GO-API-20…31)**, 2026-11-25 (mã task trong git là GO-API-20…31 vì 17–19 đã dùng cho backoffice; bảng §9 giữ đánh số thiết kế).
 
 Khác với thiết kế khi triển khai:
-- **Không phát vé, không mã giảm giá.** Đơn dừng ở `PAID` (không `FULFILLED`, spec 03 chưa làm; bất biến I5 bỏ qua); mọi điểm gọi promotion là no-op (§9 dòng cuối).
+- **Không mã giảm giá.** Mọi điểm gọi promotion là no-op (§9 dòng cuối). Vé: lúc viết spec này chưa phát vé; từ GO-API-60/61 và tách dịch vụ, vé do ticketing phát từ `order.paid` (GO-API-96…104). Đơn vẫn dừng ở `PAID`: `FULFILLED` không dùng (commerce không tiêu thụ `tickets.issued`, `orders/state.go`). Bất biến I5 vẫn bỏ qua (ghi 2026-12-06).
 - **Kiểm thử tranh chấp 2 000 request** đồng thời trên một loại vé (integration test Go, Postgres thật) thay cho bài tải k6 ở môi trường dùng chung; script k6 `tools/loadtest/wr/checkout.js` (`pnpm load wr-checkout`; 100 VU, 1 000 vé GA, 8 bucket) có sẵn, kết quả chỉ ghi vào `docs/benchmarks/` khi đã chạy.
 - **Sơ đồ ghế nhập bằng file JSON** (backoffice `PUT /v1/admin/venues/{id}/seatmap`, `geometry` = SVG path data) thay cho trình soạn sơ đồ; web vẽ SVG từ `GET /v1/shows/{id}/seats` (lưới theo khu/hàng khi thiếu toạ độ).
 - **Object store ở dev là SeaweedFS** (`chrislusf/seaweedfs:3.97`, ghim digest; image MinIO chính thức không còn), hai bucket: `dticket-uploads-dev` (private, presigned PUT, CORS backoffice) và `dticket-media-dev` (ảnh đã xử lý, anonymous chỉ đọc object). **CDN ảnh ở dev là nginx** (`infra/cdn`) đặt trước bucket media, thay CloudFront. Production vẫn là S3 thật qua `S3_*`; không đường code nào phụ thuộc SeaweedFS.
@@ -175,7 +175,7 @@ func (s *Service) Apply(ctx context.Context, r VerifiedResult) (Outcome, error) 
 
 `txRetry` chỉ retry `40P01` (deadlock) và `55P03` (lock timeout) tối đa 2 lần; lỗi khác trả lên. IPN trả mã cổng theo bảng 02 §4.2 (VNPay `00/02/04/97/99`, MoMo `204/400/500`), xử lý trực tiếp trong request, mục tiêu < 2 s.
 
-Sau `PAID`: outbox `order.paid` → (a) controller phòng chờ nhả slot checkout (đã có, `order_consumer.go`, đọc `payload->>'customerId'`); (b) `tickets` (03) phát vé, dedupe theo `order_item_id` (unique), outbox `tickets.issued` → `orders` chuyển `PAID → FULFILLED` (`WHERE status='PAID'`).
+Sau `PAID`: outbox `order.paid` → (a) controller phòng chờ nhả slot checkout (đã có, `order_consumer.go`, đọc `payload->>'customerId'`); (b) `tickets` (03) phát vé, dedupe theo `order_item_id` (unique), outbox `tickets.issued` → ~~`orders` chuyển `PAID → FULFILLED` (`WHERE status='PAID'`)~~ **chưa làm** (2026-12-06): commerce không tiêu thụ `tickets.issued`, đơn ở `PAID`; `tickets.issued` chỉ dẫn tới mail vé (notification).
 
 ### 3.4 Huỷ, thất bại, hết hạn
 

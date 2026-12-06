@@ -1,6 +1,8 @@
 # 04 — Ứng dụng frontend (web, admin), identity, reporting
 
-> Ngày: 2026-11-15 · Trạng thái: bản nháp chờ duyệt
+> Ngày: 2026-11-15 · Trạng thái: đã triển khai một phần; xem [`docs/system/`](../../../system/README.md)
+>
+> **Đã thay thế phần kỹ thuật (ghi 2026-12-06, GO-API-141).** §2 (Next.js App Router, ISR, `next-intl` với tiền tố `/en`, `next/font` Be Vietnam Pro, CloudFront) và §5.1: các app (`apps/web`, `apps/waiting-page`, `apps/admin`, `apps/checkin`) là trang tĩnh Vite nhiều trang, build vào image nginx `web` (`apps/web/Dockerfile`, `infra/compose/nginx.conf`); font Nunito đóng gói (`@fontsource-variable/nunito`); ảnh qua CDN media. Backoffice dùng route hash (`#/events`, `#/venues`, `#/risk`, `#/sales` đối soát bán vé GO-API-129, `#/emails`, `#/trace` truy vết GO-API-131), top bar thay sidebar và chuyển VI / EN lưu ở `localStorage` (`apps/admin/src/topbar.ts`, `i18n.ts`, GO-API-137); sitemap §5.2 là thiết kế cũ. Luồng nghiệp vụ và hợp đồng API vẫn tham chiếu được, code thắng khi lệch.
 > Tài liệu nền: `../2026-11-15-dticket-design.md` (gọi tắt **spec nền**). Spec nền thắng khi mâu thuẫn.
 > Liên quan: `01-catalog-inventory.md` (sự kiện, sơ đồ ghế, giữ chỗ, phòng chờ), `02-orders-payments.md` (đơn, thanh toán, mã giảm giá, hoàn tiền), `03-tickets-checkin.md` (vé QR, PDF, PWA soát vé), `05-platform-nfr.md` (hạ tầng, bảo mật, audit).
 
@@ -145,7 +147,7 @@ UX:
 ```
 
 #### Phòng chờ `/waiting` (P2) — **luồng và API theo `06-waiting-room.md` §7; đoạn dưới đây cũ, khi mâu thuẫn thì `06` thắng**
-- Trang **tĩnh hoàn toàn** (HTML + JS nhỏ, phục vụ từ CloudFront/S3), không phụ thuộc Next.js server — chịu được 50.000 người tải lại.
+- Trang **tĩnh hoàn toàn** (HTML + JS nhỏ; thực tế phục vụ từ nginx `web`, không phải CloudFront/S3), không phụ thuộc Next.js server — chịu được 50.000 người tải lại.
 - Hiện: tên sự kiện, vị trí trong hàng ("Có 12.345 người trước bạn"), thời gian chờ ước tính, thanh tiến độ, thông báo từ ban tổ chức (do admin đặt), "Đừng tải lại trang — bạn sẽ không mất lượt".
 - Client poll endpoint phòng chờ (01) theo khoảng `retryAfter` server trả về (mặc định 5–15 giây, có jitter). Khi được vào: lưu admission token theo hợp đồng 01 (sessionStorage + gửi kèm request giữ chỗ), chuyển về trang chọn vé/ghế, hiện đếm ngược "Lượt vào còn hiệu lực 10:00".
 - Trước giờ mở bán: chế độ "phòng chờ trước" với đồng hồ đếm ngược đến giờ mở; ai vào trước giờ mở được xếp ngẫu nhiên lúc mở (theo 01).

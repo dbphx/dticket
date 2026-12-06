@@ -1,6 +1,8 @@
 # 05 — Nền tảng & yêu cầu phi chức năng (Platform / NFR)
 
 > Ngày: 2026-11-15 · Trạng thái: bản nháp chờ duyệt
+>
+> **Đã thay thế phần nền tảng (ghi 2026-12-06, GO-API-141).** §1–§4 (monorepo Node 24 / NestJS / Prisma / BullMQ / Turborepo, Terraform AWS: ECS Fargate, RDS, hai nhóm ElastiCache `redis-core` / `redis-cache`, CloudFront; CI/CD và migration `prisma migrate deploy` không có down) **không còn đúng**. Thực tế: backend Go, migration goose có Down thật (`cmd/migrate -down-to`), một Redis (`noeviction`, TLS), job queue trên Postgres (`internal/jobs`), Kafka + outbox, k8s Job `migrate` / `kafkatopics`, GCP (`deploy/k8s/overlays/prod-gcp`, spec `../2026-12-03-scalable-deploy-gcp-design.md`). Xem [`docs/system/operations.md`](../../../system/operations.md) và [`architecture.md`](../../../system/architecture.md). Mục tiêu NFR (tải đỉnh, SLO, bảo mật §5–§6 trở đi) vẫn là căn cứ, nhưng chi tiết công cụ trong đó có thể cũ.
 > Spec nền: `../2026-11-15-dticket-design.md` (gọi tắt **master**). Master thắng khi mâu thuẫn; tài liệu này chỉ thêm chi tiết. Bất đồng nằm ở §10.
 > Liên quan: `01-catalog-inventory.md` (tồn kho, phòng chờ), `02-orders-payments.md` (đơn, IPN, đối soát), `03-tickets-checkin.md` (QR, PWA soát vé), `04-frontend-apps.md` (web/admin/checkin, identity). Tài liệu này **không** định nghĩa lại API, schema hay luồng nghiệp vụ của các phân hệ đó — chỉ nêu yêu cầu hạ tầng/NFR mà chúng phải đáp ứng.
 

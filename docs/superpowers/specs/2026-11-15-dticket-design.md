@@ -1,6 +1,8 @@
 # dticket — Spec kỹ thuật tổng thể
 
 > Ngày: 2026-11-15 · Trạng thái: bản nháp chờ duyệt
+>
+> **Đã thay thế một phần (ghi 2026-12-06, GO-API-141).** D2 (TypeScript / NestJS / Next.js) thay bằng backend Go (`backend/cmd/*`, spec `2026-11-17-go-backend-design.md`) và các app web tĩnh Vite sau nginx (`apps/*`). D10 (AWS ECS / RDS / ElastiCache / CloudFront) thay bằng GCP (GKE Autopilot, Cloud SQL, Memorystore, Managed Kafka; overlay `deploy/k8s/overlays/prod-gcp`, spec `2026-12-03-scalable-deploy-gcp-design.md`). Hệ thống như đang chạy: [`docs/system/`](../../system/README.md). Phần còn lại giữ làm lịch sử thiết kế.
 > Tài liệu nền. Spec chi tiết từng phân hệ nằm trong `docs/superpowers/specs/dticket/`:
 >
 > | File | Phạm vi |
@@ -48,7 +50,7 @@ Tham khảo: Ticketbox (ticketbox.vn) — tìm kiếm sự kiện theo danh mụ
 | # | Quyết định | Lý do |
 |---|---|---|
 | D1 | **Modular monolith** (một backend, chia module rõ ràng) thay vì microservices | Một đội nhỏ; ranh giới module cho phép tách sau. Hàng đợi và worker chạy cùng codebase, khác process. |
-| D2 | **TypeScript toàn bộ**: NestJS (API + worker), Next.js (web + admin), monorepo pnpm + Turborepo | Một ngôn ngữ, chia sẻ kiểu dữ liệu/DTO giữa FE và BE. |
+| D2 | ~~**TypeScript toàn bộ**~~ (đã thay: Go + Vite, xem banner):  NestJS (API + worker), Next.js (web + admin), monorepo pnpm + Turborepo | Một ngôn ngữ, chia sẻ kiểu dữ liệu/DTO giữa FE và BE. |
 | D3 | **PostgreSQL 16 là nguồn sự thật** cho tồn kho, đơn, vé. Redis 7 chỉ làm cache, phòng chờ, rate limit, khoá ngắn hạn | Tính đúng đắn tồn kho dựa vào transaction của Postgres, không dựa vào Redis. |
 | D4 | **Chống bán vượt bằng câu UPDATE có điều kiện** trong Postgres (xem §5) | Đơn giản, đúng tuyệt đối. Một dòng mỗi loại vé đủ nhanh dưới ~60 UPDATE/s; trên ngưỡng đó dùng bucket hoặc giảm tốc độ phòng chờ. |
 | D5 | **Phòng chờ ảo (virtual waiting room)**: **một hàng chung cho mọi sự kiện** (`queueId = main`), bật theo đợt mở bán (session). Mô hình **bốc số + con số "đang phục vụ" công bố qua CDN**, van token bucket ở cửa đổi vé, chạy trong dịch vụ riêng `apps/queue`. Chi tiết ở `06-waiting-room.md`. Phải **đăng nhập trước khi vào hàng**; khi Redis lỗi, phòng chờ **đóng (fail closed)**: không ai vào checkout, trang sự kiện và sơ đồ ghế vẫn xem được | Bảo vệ DB khỏi đỉnh tải; công bằng theo thứ tự vào hàng; không để lỗi hạ tầng biến thành cửa mở cho bot. |
@@ -56,7 +58,7 @@ Tham khảo: Ticketbox (ticketbox.vn) — tìm kiếm sự kiện theo danh mụ
 | D7 | **Vé QR ký số Ed25519**, xác thực offline trên thiết bị soát vé | Soát vé không phụ thuộc mạng; vé giả không qua được chữ ký. |
 | D8 | Ứng dụng soát vé là **PWA** (Next.js, camera qua `getUserMedia`, IndexedDB) | Không cần phát hành qua App Store; chạy trên điện thoại Android/iOS của nhân viên. |
 | D9 | Job nền bằng **BullMQ** trên Redis; sự kiện nội bộ qua **transactional outbox** trong Postgres | Không mất sự kiện (gửi email, phát vé) khi process chết giữa chừng. |
-| D10 | Hạ tầng: container (Docker) trên **AWS ap-southeast-1** (ECS Fargate, RDS Postgres, ElastiCache Redis, S3, CloudFront) | Có sẵn dịch vụ quản lý; xem §8 về yêu cầu dữ liệu tại VN. |
+| D10 | ~~Hạ tầng: container (Docker) trên **AWS ap-southeast-1**~~ (đã thay: GCP, xem banner) (ECS Fargate, RDS Postgres, ElastiCache Redis, S3, CloudFront) | Có sẵn dịch vụ quản lý; xem §8 về yêu cầu dữ liệu tại VN. |
 | D11 | Đăng nhập người mua bằng **OTP email / OTP số điện thoại + Google**; không bắt buộc mật khẩu. **Không có guest checkout**: phải đăng nhập và có số điện thoại đã xác minh trước khi giữ chỗ. Turnstile bật cho OTP SMS ngay từ P1 (chống SMS pumping) | Giảm ma sát khi mua; số điện thoại cần cho chống gian lận và giới hạn vé theo người. |
 | D12 | Tiền lưu bằng **số nguyên VND** (`bigint`), không dùng số thực | VND không có phần lẻ; tránh lỗi làm tròn. |
 

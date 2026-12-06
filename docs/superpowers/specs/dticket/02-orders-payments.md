@@ -1,6 +1,6 @@
 # 02 — Đơn hàng, thanh toán, mã giảm giá, hoàn tiền, hoá đơn điện tử
 
-> Ngày: 2026-11-15 · Trạng thái: bản nháp chờ duyệt
+> Ngày: 2026-11-15 · Trạng thái: bản nháp chờ duyệt; đã triển khai một phần trên Go (ghi 2026-12-06), xem [`docs/system/`](../../../system/README.md), code thắng khi lệch
 > Tài liệu nền: `../2026-11-15-dticket-design.md` (gọi tắt **master**). Khi mâu thuẫn, master thắng.
 > Module: `orders`, `payments`, `promotions` (+ `refunds`, `invoicing` là sub-module của `payments`/`orders`).
 > Phụ thuộc: `inventory` / `waiting-room` (xem `01-catalog-inventory.md`), `tickets` (`03-tickets-checkin.md`), outbox + quan sát hệ thống (`05-platform-nfr.md`).
@@ -282,6 +282,8 @@ Ghi chú: idempotency này bảo vệ API của ta. Exactly-once với cổng th
 
 ### 1.12 Đối soát: `reconciliation_run`, `reconciliation_item`
 
+> **Chưa làm (ghi 2026-12-06).** Không có hai bảng này, không nhận file settlement. Đã có: job `payments.reconcile` (QUERY_SWEEP D-1/D-2 + bất biến M1–M3, R1, R2; `internal/payments/reconcile.go`) và báo cáo chỉ đọc `GET /v1/admin/sales*` (GO-API-129). Xem [`docs/system/flows.md`](../../../system/flows.md) §9.
+
 `reconciliation_run`: `provider`, `business_date date`, `source text` (`QUERY_SWEEP | SETTLEMENT_FILE`), `status text` (`RUNNING | DONE | FAILED`), `stats jsonb`, `file_key text null`; `UNIQUE (provider, business_date, source)`.
 
 `reconciliation_item`: `run_id`, `provider_ref`, `provider_txn_id`, `our_status`, `provider_status`, `our_amount bigint`, `provider_amount bigint`, `kind text` (`MISSING_OURS | MISSING_PROVIDER | AMOUNT_DIFF | STATUS_DIFF`), `resolution text null`, `resolved_by`, `resolved_at`. Chỉ ghi dòng lệch (không ghi dòng khớp).
@@ -510,7 +512,7 @@ apply(r):
 Bảo đảm:
 - Khoá `orders FOR UPDATE` tuần tự hoá IPN, polling, đối soát, hết hạn, huỷ của **cùng đơn**.
 - `SUCCEEDED` không bao giờ bị ghi đè ⇒ IPN trùng = no-op; outbox `order.paid` chỉ được insert trong nhánh `transition → PAID` (chuyển trạng thái có điều kiện `WHERE status=...` nên không thể chạy 2 lần).
-- **Bản Go (GO-API-60/61):** `markPaid` enqueue job `tickets.issue` (dedupe `tickets.issue:{orderId}`) **trong cùng tx** với `PAID` và outbox `order.paid`; không có consumer outbox cho việc này. Job phát vé rồi gửi mail, xem `03-tickets-checkin.md` §2.3.
+- **Bản Go (từ tách dịch vụ GO-API-79…91; ghi lại 2026-12-06):** mặc định `TICKETING_MODE=service` (`deploy/k8s/base/commerce/configmap.yaml`, `internal/api/config.go`): `markPaid` chỉ ghi outbox `order.paid` trong tx `PAID`; relay đẩy lên Kafka `dticket.commerce.order.v1`, group `ticketing` (`internal/tickets/consumer.go`) ghi snapshot và xếp job `tickets.issue` trong `ticketing.job`, rồi `tickets.issued` → notification gửi mail. `TICKETING_MODE=inprocess` (chỉ là rollback) giữ đường cũ của GO-API-60/61: enqueue `tickets.issue` (dedupe `tickets.issue:{orderId}`) trong cùng tx với `PAID`. Xem `03-tickets-checkin.md` §2.3.
 - **`buyerEmail` khi thanh toán (GO-API-60, bản Go):** body của `POST /v1/me/orders/{id}/payments` nhận thêm `buyerEmail` tuỳ chọn.
   - Hợp lệ: chỉ ký tự ASCII in được (0x21–0x7e), một `@`, tối đa 254 ký tự, phần local ≤ 64, miền có dấu chấm, không chứa `<>,;"()\`. Sai → `400 VALIDATION_FAILED` (`details.field = "buyerEmail"`).
   - Lưu vào `orders.buyer_email` trong tx tạo attempt (chỉ khi đơn `PENDING_PAYMENT`); không gửi thì giữ giá trị cũ (mặc định là email tài khoản lúc tạo đơn). `GET /v1/me/orders/{id}` trả `buyerEmail`.

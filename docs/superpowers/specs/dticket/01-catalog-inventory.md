@@ -1,6 +1,6 @@
 # dticket — 01. Catalog, Inventory, Waiting room
 
-> Ngày: 2026-11-15 · Trạng thái: bản nháp chờ duyệt
+> Ngày: 2026-11-15 · Trạng thái: bản nháp chờ duyệt; đã triển khai một phần trên Go (ghi 2026-12-06), xem [`docs/system/`](../../../system/README.md), code thắng khi lệch
 > Spec nền: `../2026-11-15-dticket-design.md` (thắng khi mâu thuẫn). Tài liệu này chỉ thêm chi tiết cho module `catalog`, `inventory`, `waiting-room`.
 > Liên quan: `02-orders-payments.md` (sở hữu `order`, `order_item`, `OrderStateMachine`, endpoint `POST /v1/me/orders`), `04-frontend-apps.md` (UI sơ đồ ghế), `05-platform-nfr.md` (hạ tầng, load test).
 

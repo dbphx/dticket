@@ -1,6 +1,6 @@
 # dticket — 06. Phòng chờ ảo (Virtual Waiting Room)
 
-> Ngày: 2026-11-15 · Trạng thái: bản nháp chờ duyệt (bản 2, đã sửa theo builder review) · Giai đoạn: P2
+> Ngày: 2026-11-15 · Trạng thái: bản 2 (đã sửa theo builder review); đã triển khai trên Go, xem [`docs/system/`](../../../system/README.md) · Giai đoạn: P2
 > Spec nền: `../2026-11-15-dticket-design.md` (D3, D5, D11, §5.8). Spec này **thay thế** §4 của `01-catalog-inventory.md`.
 > **Cập nhật 2026-11-29 (GO-API-71..75):** phòng chờ là **công tắc của từng sự kiện**: sự kiện chỉ bị gác bởi hàng của chính nó, `main` không còn gác đơn của sự kiện (§3, §7.7, §7.9); người đã có đơn trong checkout được tính vào `maxActive` (§5.3, §6.3).
 > **Cập nhật 2026-11-28:** hàng đợi **theo từng sự kiện** chạy song song với hàng `main` (các mục đánh dấu "2026-11-28": §0, §1, §3, §4.1, §5.3, §7, §7.9, §13).

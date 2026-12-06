@@ -1,6 +1,6 @@
 # dticket — 03. Vé điện tử, soát vé, thông báo
 
-> Ngày: 2026-11-15 · Trạng thái: bản nháp chờ duyệt
+> Ngày: 2026-11-15 · Trạng thái: bản nháp chờ duyệt; đã triển khai một phần trên Go (ghi 2026-12-06), xem [`docs/system/`](../../../system/README.md), code thắng khi lệch
 > Phạm vi: module `tickets`, `checkin`, `notifications`.
 > Tài liệu nền: `../2026-11-15-dticket-design.md` (gọi tắt là **spec nền**). Khi mâu thuẫn, spec nền thắng; mọi đề xuất sửa spec nền nằm ở §11.
 > Liên quan: `01-catalog-inventory.md` (show, ticket_type, show_seat, venue_section), `02-orders-payments.md` (order, order_item, refund, tên và payload chính xác của event `order.*`, `refund.*`).

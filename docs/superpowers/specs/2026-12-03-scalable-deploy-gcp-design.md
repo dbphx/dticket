@@ -1,6 +1,6 @@
 # Triển khai scale được: dev 1 node (open source), prod GCP managed
 
-Ngày: 2026-12-03. Trạng thái: bản nháp chờ duyệt.
+Ngày: 2026-12-03. Trạng thái: **đã triển khai (code + manifest), GO-API-110…122**: PgBouncer (`infra/pgbouncer`), `search_path` theo role (migration 00030), heartbeat replica commerce (`commerce/00005`), Redis TLS + mật khẩu, Kafka TLS + SASL, overlay `dev`, `dev-hpa`, `prod-gcp` (HPA đúng bảng dưới, `overlays/prod-gcp/hpa.yaml`). Hạ tầng GCP thật chưa dựng (manifest còn placeholder; runbook `ops/runbooks/gcp-setup.md`). Ghi 2026-12-06; hệ thống hiện tại: [`docs/system/`](../../system/README.md).
 
 ## Ý định
 
@@ -132,7 +132,7 @@ Người dùng yêu cầu dev gần mô hình prod nhất có thể. Nguyên t�
 - `overlays/dev`: 1 replica mỗi Deployment, không HPA (cho cluster local nếu cần).
 - `overlays/prod-gcp`:
   - HPA (CPU, tối thiểu 2): gateway nginx, queue-http, commerce, identity, catalog.
-  - ticketing, notification: HPA tối đa 6 (= số partition).
+  - ticketing, notification: HPA tối đa 6. (Ghi 2026-12-06: notification đọc `dticket.ticketing.ticket.v1` = 6 partition ở prod; ticketing đọc `dticket.commerce.order.v1` = 12 partition ở prod (`kafkax/topics.go`), nên có thể nâng tới 12; manifest vẫn để 6.)
   - queue-controller: cố định 2 (một leader).
   - PDB `minAvailable: 1`, trải pod theo zone.
   - `resources` đặt giá trị khởi đầu, ghi rõ là phải chỉnh sau k6 staging.

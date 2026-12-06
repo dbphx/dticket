@@ -1,6 +1,6 @@
 # Event log service (ClickHouse, async over Kafka) — design
 
-Date: 2026-12-04. Requested by the user: "one log service that writes to ClickHouse, async through Kafka", to trace
+Date: 2026-12-04. **Status (2026-12-06): phases 1–2 built (compose only); phase 3 (inventory transitions, checks endpoint, k8s manifests) open.** Current behaviour: `docs/system/` (architecture, operations, data-model). Requested by the user: "one log service that writes to ClickHouse, async through Kafka", to trace
 failed transactions, double charges, a seat issued twice, and bot signals.
 
 ## Intent
@@ -75,7 +75,7 @@ C. A log shipper (Vector / Fluent Bit) from container stdout. Good for raw logs,
 
 - Consumer group `eventlog` on all source topics; scalable (×N replicas share partitions); starts from the
   earliest offset on first run.
-- Batches per partition: flush at 5 000 rows or 1 s; **offsets are committed only after ClickHouse acknowledged the
+- Batches ~~per partition: flush at 5 000 rows or 1 s~~ — as built: one batch per member across its partitions, flushed at 20 000 rows, 32 MiB or 1 s (`EVENTLOG_BATCH_ROWS`, `EVENTLOG_BATCH_BYTES`, `EVENTLOG_FLUSH_MS`; `cmd/eventlog/main.go`, `internal/eventlog/consumer.go`); **offsets are committed only after ClickHouse acknowledged the
   insert**. A failed insert is retried with back-off (the consumer pauses; Kafka retention is the buffer). A record
   that cannot be decoded goes to the table `eventlog.rejected` with the reason — the consumer never stalls on one
   bad record.
@@ -145,7 +145,7 @@ through the outbox.
 - Dev compose: `clickhouse` (official `clickhouse/clickhouse-server`, a pinned LTS tag, one node, named volume,
   password, not published outside localhost) and `eventlog` (1 replica; in `docker-compose.scale.yml` ×2).
   Approved by the user on 2026-12-04 ("ok tôi cần 1 service log như ghi clickhouse và async qua kafka").
-- k8s base + overlays: `eventlog` Deployment, HPA 1–4 on CPU in prod, NetworkPolicy (egress Kafka + ClickHouse,
+- (Phase 3, not built as of 2026-12-06: only the gateway's `upstream eventlog` exists in `deploy/k8s/components/web-upstreams`.) k8s base + overlays: `eventlog` Deployment, HPA 1–4 on CPU in prod, NetworkPolicy (egress Kafka + ClickHouse,
   ingress from the web gateway only for `/v1/admin/trace`). ClickHouse itself in prod is managed (ClickHouse Cloud
   on GCP) or self-hosted on GKE — **open decision for the user before prod**; dev-hpa points at the compose
   ClickHouse.
