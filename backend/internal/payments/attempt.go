@@ -32,6 +32,8 @@ type AttemptInput struct {
 	Entry                            idempotency.Entry
 	ClientIP, UserAgent              string
 	BuyerEmail                       string // validated (orders.NormalizeBuyerEmail), "" = keep the order's
+	// ReturnBase: the allowed origin the buyer started on (Attempt.ReturnBase), "" = the public base.
+	ReturnBase string
 }
 
 // AttemptView is the response of POST /v1/me/orders/{id}/payments.
@@ -87,6 +89,7 @@ func (s *Service) CreateAttempt(ctx context.Context, in AttemptInput) ([]byte, e
 	}
 	switch {
 	case a.Status == attemptCreated:
+		a.ReturnBase = in.ReturnBase
 		gctx, cancel := context.WithTimeout(ctx, gatewayTimeout)
 		payURL, gerr := auditedCreate(gctx, p, a)
 		cancel()

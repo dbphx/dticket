@@ -62,6 +62,8 @@ type Module struct {
 	auth     *api.BuyerAuth
 	clientIP func(*http.Request) string
 	limiter  *ratelimit.Limiter
+	// returnOrigins: the origins a gateway may send the buyer's browser back to (PAYMENT_RETURN_ORIGINS)
+	returnOrigins map[string]bool
 }
 
 var _ api.Module = (*Module)(nil)
@@ -85,6 +87,38 @@ func (m *Module) WithClientIP(f func(*http.Request) string) *Module {
 func (m *Module) WithRateLimit(l *ratelimit.Limiter) *Module {
 	m.limiter = l
 	return m
+}
+
+// WithReturnOrigins sets the allow-list of buyer origins (api.Config.PaymentReturnOrigins, normalized): the
+// return URL of an attempt follows the origin its POST came from when listed, else the public base.
+func (m *Module) WithReturnOrigins(origins []string) *Module {
+	m.returnOrigins = map[string]bool{}
+	for _, o := range origins {
+		if n, ok := api.NormalizeOrigin(o); ok {
+			m.returnOrigins[n] = true
+		}
+	}
+	return m
+}
+
+// returnOrigin is the browser origin of r (Origin header; when absent or "null", the origin of Referer) if it
+// is in the allow-list, else "" (the public base). Never anything outside the list: no open redirect.
+func (m *Module) returnOrigin(r *http.Request) string {
+	if len(m.returnOrigins) == 0 {
+		return ""
+	}
+	o := strings.TrimSpace(r.Header.Get("Origin"))
+	if o == "" || o == "null" {
+		ref, err := url.Parse(strings.TrimSpace(r.Header.Get("Referer")))
+		if err != nil || ref.User != nil || ref.Host == "" {
+			return ""
+		}
+		o = ref.Scheme + "://" + ref.Host
+	}
+	if n, ok := api.NormalizeOrigin(o); ok && m.returnOrigins[n] {
+		return n
+	}
+	return ""
 }
 
 func socketIP(r *http.Request) string {
@@ -150,7 +184,8 @@ func (m *Module) create(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), requestTimeout)
 	defer cancel()
 	body, err := m.svc.CreateAttempt(ctx, AttemptInput{OrderID: id, CustomerID: api.CustomerID(r.Context()),
-		Method: strings.ToUpper(req.Method), Key: e.Key, Entry: e, ClientIP: m.clientIP(r), UserAgent: r.UserAgent(), BuyerEmail: email})
+		Method: strings.ToUpper(req.Method), Key: e.Key, Entry: e, ClientIP: m.clientIP(r), UserAgent: r.UserAgent(), BuyerEmail: email,
+		ReturnBase: m.returnOrigin(r)})
 	if err != nil {
 		m.svc.renderErr(w, r, err)
 		return

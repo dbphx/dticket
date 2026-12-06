@@ -270,6 +270,40 @@ func TestLoadConfigPayments(t *testing.T) {
 	require.ErrorContains(t, err, "PAYMENT_PUBLIC_BASE_URL is required")
 }
 
+// PAYMENT_RETURN_ORIGINS: the browser origins a gateway may send the buyer back to (GO-API-139). Dev default:
+// localhost / 127.0.0.1 :8080 and the public base; elsewhere unset = the public base only; https outside dev.
+func TestLoadConfigPaymentReturnOrigins(t *testing.T) {
+	c, err := LoadConfig(testEnv)
+	require.NoError(t, err)
+	require.Equal(t, []string{"http://localhost:8080", "http://127.0.0.1:8080"}, c.PaymentReturnOrigins)
+
+	c, err = LoadConfig(with(map[string]string{"PAYMENT_PUBLIC_BASE_URL": "https://dticket-dev.dcompa.online/"}))
+	require.NoError(t, err)
+	require.Equal(t, []string{"http://localhost:8080", "http://127.0.0.1:8080", "https://dticket-dev.dcompa.online"},
+		c.PaymentReturnOrigins)
+
+	c, err = LoadConfig(with(map[string]string{"PAYMENT_RETURN_ORIGINS": " HTTP://LocalHost:8080/ , https://a.example:443,,https://a.example"}))
+	require.NoError(t, err)
+	require.Equal(t, []string{"http://localhost:8080", "https://a.example"}, c.PaymentReturnOrigins)
+
+	for _, bad := range []string{"http://a.example/path", "*.example", "http://u@a.example", "null"} {
+		_, err = LoadConfig(with(map[string]string{"PAYMENT_RETURN_ORIGINS": bad}))
+		require.ErrorContains(t, err, "PAYMENT_RETURN_ORIGINS", bad)
+	}
+
+	vnp := map[string]string{"VNPAY_TMN_CODE": "T1", "VNPAY_HASH_SECRET": "s", "VNPAY_PAY_URL": "https://p.example", "VNPAY_API_URL": "https://p.example/api"}
+	prod := map[string]string{"APP_ENV": "production", "OTP_PEPPER": "p", "IDENTITY_PRIVATE_JWK": "{}", "OTP_MODE": "", "TURNSTILE_SECRET": "t",
+		"GRPC_TLS_CERT": "c", "GRPC_TLS_KEY": "k", "GRPC_TLS_CA": "a", "PAYMENT_METHODS": "VNPAY", "PAYMENT_PUBLIC_BASE_URL": "https://dticket.example"}
+	c, err = LoadConfig(merge(prod, vnp))
+	require.NoError(t, err)
+	require.Empty(t, c.PaymentReturnOrigins) // the public base only
+	c, err = LoadConfig(merge(prod, vnp, map[string]string{"PAYMENT_RETURN_ORIGINS": "https://dticket.example,https://www.dticket.example"}))
+	require.NoError(t, err)
+	require.Equal(t, []string{"https://dticket.example", "https://www.dticket.example"}, c.PaymentReturnOrigins)
+	_, err = LoadConfig(merge(prod, vnp, map[string]string{"PAYMENT_RETURN_ORIGINS": "http://localhost:8080"}))
+	require.ErrorContains(t, err, "PAYMENT_RETURN_ORIGINS")
+}
+
 // PAYMENT_UNCONFIRMED_AFTER: how long after its hold expired an attempt with no gateway result opens a
 // PAYMENT_UNCONFIRMED incident (GO-API-127). Default 30 minutes; a Go duration ≥ 1 minute.
 func TestLoadConfigPaymentUnconfirmedAfter(t *testing.T) {

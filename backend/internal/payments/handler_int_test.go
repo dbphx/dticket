@@ -130,6 +130,39 @@ func TestPaymentsHTTP(t *testing.T) {
 		require.Equal(t, http.StatusNotFound, e.do(http.MethodGet, "/v1/payments/mock/pay?ref=NOPE", "", nil).Code)
 	})
 
+	// GO-API-139: the browser comes back to the allowed origin the buyer started on; an origin outside
+	// PAYMENT_RETURN_ORIGINS gets the public base (no open redirect)
+	t.Run("TestReturnURLFollowsAllowedOrigin", func(t *testing.T) {
+		s := seedShow(t, e.pool, 100)
+		payWith := func(o order, key, method string, h map[string]string) attemptResp {
+			h["Authorization"], h["Idempotency-Key"] = o.b.auth, key
+			r := e.do(http.MethodPost, "/v1/me/orders/"+o.id+"/payments", `{"method":"`+method+`"}`, h)
+			require.Equal(t, 200, r.Code, r.Body.String())
+			var a attemptResp
+			require.NoError(t, json.Unmarshal(r.Body.Bytes(), &a))
+			return a
+		}
+		returnURL := func(payURL string) string {
+			u, err := url.Parse(payURL)
+			require.NoError(t, err)
+			q := u.Query()
+			require.Equal(t, hmac512(vnpHashData(q)), q.Get("vnp_SecureHash")) // still signed over the chosen URL
+			return q.Get("vnp_ReturnUrl")
+		}
+		a := payWith(e.newOrder(t, s, 1), "o1", "VNPAY", map[string]string{"Origin": "http://localhost:8080"})
+		require.Equal(t, "http://localhost:8080/v1/payments/vnpay/return", returnURL(a.PayURL))
+		a = payWith(e.newOrder(t, s, 1), "o2", "VNPAY", map[string]string{"Referer": "http://localhost:8080/checkout"})
+		require.Equal(t, "http://localhost:8080/v1/payments/vnpay/return", returnURL(a.PayURL))
+		a = payWith(e.newOrder(t, s, 1), "o3", "VNPAY", map[string]string{"Origin": "https://evil.example"})
+		require.Equal(t, "https://shop.example/v1/payments/vnpay/return", returnURL(a.PayURL))
+		a = payWith(e.newOrder(t, s, 1), "o4", "VNPAY", map[string]string{"Origin": "http://localhost:9999"})
+		require.Equal(t, "https://shop.example/v1/payments/vnpay/return", returnURL(a.PayURL))
+		a = payWith(e.newOrder(t, s, 1), "o5", "VNPAY", map[string]string{})
+		require.Equal(t, "https://shop.example/v1/payments/vnpay/return", returnURL(a.PayURL))
+		a = payWith(e.newOrder(t, s, 1), "o6", "MOCK", map[string]string{"Origin": "http://localhost:8080"})
+		require.True(t, strings.HasPrefix(a.PayURL, "http://localhost:8080/v1/payments/mock/pay?ref="), a.PayURL)
+	})
+
 	t.Run("TestVNPayReturnAndIPN", func(t *testing.T) {
 		s := seedShow(t, e.pool, 100)
 		o := e.newOrder(t, s, 1)

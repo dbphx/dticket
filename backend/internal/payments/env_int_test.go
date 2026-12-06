@@ -152,7 +152,8 @@ func (e *env) build(t *testing.T) {
 	if e.limiter != nil {
 		ord = ord.WithAntiBot(orders.AntiBot{Limiter: e.limiter})
 	}
-	e.h = api.NewServer(api.Deps{Orders: ord, Payments: New(e.svc, auth), Audit: e.audit})
+	e.h = api.NewServer(api.Deps{Orders: ord, Payments: New(e.svc, auth).WithReturnOrigins([]string{"https://shop.example", "http://localhost:8080"}),
+		Audit: e.audit})
 }
 
 var showSeq atomic.Int64

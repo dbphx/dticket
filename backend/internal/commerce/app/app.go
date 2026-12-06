@@ -566,7 +566,7 @@ func Run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	}
 	h := api.NewServer(api.Deps{Pool: pool, Redis: rdb, Log: log, Identity: idModule,
 		Orders:       orders.New(orderSvc, auth, g).WithHealth(health).WithAntiBot(antiBot).WithCustomerSource(customers),
-		Payments:     payments.New(paySvc, auth).WithClientIP(tp.RequestIP).WithRateLimit(limiter),
+		Payments:     payments.New(paySvc, auth).WithClientIP(tp.RequestIP).WithRateLimit(limiter).WithReturnOrigins(cfg.PaymentReturnOrigins),
 		Notification: notifAdmin, Service: Schema,
 		Audit: auditlog.Middleware(auditlog.HTTPOptions{ClientIP: func(r *http.Request) string {
 			if ip := reqinfo.ClientIP(r, tp, false); ip != nil {

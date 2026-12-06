@@ -28,7 +28,7 @@ import (
 type MoMoConfig struct {
 	PartnerCode, AccessKey, SecretKey string
 	Endpoint                          string // https://test-payment.momo.vn (paths /v2/gateway/api/…)
-	PublicBaseURL                     string // redirectUrl / ipnUrl = base + /v1/payments/momo/{return,ipn}
+	PublicBaseURL                     string // ipnUrl = base + /v1/payments/momo/ipn; redirectUrl = base (or Attempt.ReturnBase) + …/return
 	HTTP                              *http.Client
 }
 
@@ -89,7 +89,7 @@ func (m *MoMo) CreatePayment(ctx context.Context, a Attempt) (string, error) {
 		"orderId":     a.ProviderRef,
 		"orderInfo":   orderInfo(a),
 		"partnerCode": m.c.PartnerCode,
-		"redirectUrl": m.base() + "/v1/payments/momo/return",
+		"redirectUrl": returnBase(a, m.c.PublicBaseURL) + "/v1/payments/momo/return",
 		"requestId":   reqID,
 		"requestType": "captureWallet",
 	}

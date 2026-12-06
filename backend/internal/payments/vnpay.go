@@ -33,7 +33,7 @@ type VNPayConfig struct {
 	TmnCode, HashSecret string
 	PayURL              string // https://<host>/paymentv2/vpcpay.html
 	APIURL              string // https://<host>/merchant_webapi/api/transaction
-	PublicBaseURL       string // our public origin: return URL = base + /v1/payments/vnpay/return
+	PublicBaseURL       string // our public origin: return URL = base (or Attempt.ReturnBase) + /v1/payments/vnpay/return
 	HTTP                *http.Client
 }
 
@@ -128,7 +128,7 @@ func (v *VNPay) CreatePayment(_ context.Context, a Attempt) (string, error) {
 	q.Set("vnp_OrderInfo", orderInfo(a))
 	q.Set("vnp_OrderType", "other")
 	q.Set("vnp_Locale", "vn")
-	q.Set("vnp_ReturnUrl", strings.TrimRight(v.c.PublicBaseURL, "/")+"/v1/payments/vnpay/return")
+	q.Set("vnp_ReturnUrl", returnBase(a, v.c.PublicBaseURL)+"/v1/payments/vnpay/return")
 	q.Set("vnp_IpAddr", clientIP(a))
 	q.Set("vnp_CreateDate", vnpDate(a.ProviderCreatedAt))
 	q.Set("vnp_ExpireDate", vnpDate(a.ExpiresAt))

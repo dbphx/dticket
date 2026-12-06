@@ -58,7 +58,8 @@ func (m *Mock) SetResult(r VerifiedResult) {
 }
 
 func (m *Mock) CreatePayment(_ context.Context, a Attempt) (string, error) {
-	return m.base + "/v1/payments/mock/pay?ref=" + url.QueryEscape(a.ProviderRef), nil
+	// the pay page is the buyer's browser page on our side: it follows the buyer's origin like a return URL
+	return returnBase(a, m.base) + "/v1/payments/mock/pay?ref=" + url.QueryEscape(a.ProviderRef), nil
 }
 
 func (m *Mock) VerifyCallback(q url.Values) (VerifiedResult, error) {

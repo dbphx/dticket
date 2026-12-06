@@ -130,8 +130,14 @@ type Config struct {
 	// (default MOCK in a dev environment, none elsewhere; MOCK is refused outside development / test).
 	// PaymentPublicBaseURL: PAYMENT_PUBLIC_BASE_URL, our public origin for gateway return / IPN URLs and the
 	// mock pay URL (https outside dev; dev default http://localhost:8080, the buyer edge).
+	// PaymentReturnOrigins: PAYMENT_RETURN_ORIGINS, comma list of exact http(s) origins (normalized by
+	// NormalizeOrigin; https outside dev) the buyer's browser may be sent back to: the gateway return URL follows
+	// the Origin (else Referer) of POST /v1/me/orders/{id}/payments when it is listed, otherwise
+	// PaymentPublicBaseURL (the IPN URL is always PaymentPublicBaseURL). Dev default: http://localhost:8080,
+	// http://127.0.0.1:8080 and PaymentPublicBaseURL; elsewhere unset means PaymentPublicBaseURL only.
 	PaymentMethods       []string
 	PaymentPublicBaseURL string
+	PaymentReturnOrigins []string
 	MockSecret           string // MOCK_SECRET: HMAC key of the mock gateway's IPN form (dev default)
 	VNPayTmnCode         string // VNPAY_TMN_CODE
 	VNPayHashSecret      string // VNPAY_HASH_SECRET
@@ -683,6 +689,34 @@ func loadPayments(c *Config, get func(...string) string) error {
 		return errors.New("PAYMENT_PUBLIC_BASE_URL must be https outside development / test")
 	}
 	c.PaymentPublicBaseURL = base
+	return loadReturnOrigins(c, get("PAYMENT_RETURN_ORIGINS"))
+}
+
+// loadReturnOrigins reads PAYMENT_RETURN_ORIGINS (see Config.PaymentReturnOrigins) once the public base is known.
+func loadReturnOrigins(c *Config, list string) error {
+	if list == "" {
+		if !c.DevEnv {
+			return nil // the public base only
+		}
+		list = "http://localhost:8080,http://127.0.0.1:8080," + c.PaymentPublicBaseURL
+	}
+	seen := map[string]bool{}
+	for _, v := range strings.Split(list, ",") {
+		if v = strings.TrimSpace(v); v == "" {
+			continue
+		}
+		o, ok := NormalizeOrigin(v)
+		if !ok {
+			return fmt.Errorf("PAYMENT_RETURN_ORIGINS: %q is not an http(s) origin (scheme://host[:port], no path)", v)
+		}
+		if !c.DevEnv && !strings.HasPrefix(o, "https://") {
+			return fmt.Errorf("PAYMENT_RETURN_ORIGINS: %q must be https outside development / test", v)
+		}
+		if !seen[o] {
+			seen[o] = true
+			c.PaymentReturnOrigins = append(c.PaymentReturnOrigins, o)
+		}
+	}
 	return nil
 }
 

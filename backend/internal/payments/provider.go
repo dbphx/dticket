@@ -135,6 +135,18 @@ type Attempt struct {
 	ResultSource string
 	// HandedBack: payment_attempt.handback_since is set (a worker without the gateway handed its job back).
 	HandedBack bool
+	// ReturnBase (not stored) is the origin the buyer's browser comes back to from the gateway (return URL,
+	// mock pay page): the allowed origin the buyer started the payment on (Module.WithReturnOrigins), "" =
+	// the adapter's PublicBaseURL. Server-to-server URLs (IPN) never use it.
+	ReturnBase string
+}
+
+// returnBase is a.ReturnBase, else the adapter's public base, without a trailing '/'.
+func returnBase(a Attempt, public string) string {
+	if a.ReturnBase != "" {
+		return strings.TrimRight(a.ReturnBase, "/")
+	}
+	return strings.TrimRight(public, "/")
 }
 
 // awaitsResult: the gateway may still report a result we lack — CREATED / PENDING, or EXPIRED (the hold ran
