@@ -115,8 +115,9 @@ test('buy flow: OTP login → events → event → Mua vé → waiting room → 
   // a new tab has no access token but the dt_rt cookie: the nav shows "Đăng xuất" after the silent refresh
   const tab = await page.context().newPage();
   await tab.goto('/events');
-  await expect(tab.locator('#logout')).toBeVisible();
+  await expect(tab.locator('#account')).toBeVisible(); // the account menu (Quản lý vé, Tài khoản, Đăng xuất)
   // logout clears this tab's purchase state (order memo, admission); still admitted, it asks first
+  await page.locator('#account').click();
   await page.locator('#logout').click();
   await expect(page.locator('#leave-dialog')).toBeVisible();
   await page.locator('#leave-go').click();

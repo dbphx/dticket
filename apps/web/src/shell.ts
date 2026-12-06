@@ -4,10 +4,11 @@ import { Api } from './api.js';
 import { catchUnexpected, watchErrors } from './error-visible.js';
 import { pickStrings, unexpectedMessage, type Strings } from './i18n.js';
 import { chosenLang, langSwitch } from './lang.js';
-import { loginUrl, signupUrl, TICKETS_URL } from './nav.js';
+import { loginUrl, MANAGE_TICKETS_URL, signupUrl } from './nav.js';
 import { forgetMine } from './my-tickets-store.js';
 import { localStore, tabStorage } from './storage.js';
-import { accountChip, type Me } from './account.js';
+import { type Me } from './account.js';
+import { accountMenu } from './account-menu.js';
 import { setupUrl } from './setup.js';
 import { clampAll } from './clamp.js';
 
@@ -55,10 +56,9 @@ export function shell(page: Page, title: string): Shell {
     const events = el('a', { href: '/events', text: t.nav.events });
     if (page === 'events') events.setAttribute('aria-current', 'page');
     nav.append(events);
-    nav.append(langSwitch(document, lang)); // VI / EN, every page
+    nav.append(langSwitch(document, lang)); // the language flag, every page
     if (page === 'login' || state === 'unknown') return;
     if (state === 'in') {
-      const slot = el('span', { class: 'account-slot' });
       const out = el('button', { type: 'button', id: 'logout', text: t.nav.logout });
       out.addEventListener('click', async () => {
         out.setAttribute('disabled', '');
@@ -67,18 +67,20 @@ export function shell(page: Page, title: string): Shell {
         forgetMine(localStore()); // the QR codes stay with their owner, not on a shared browser
         location.assign('/events');
       });
+      // "Quản lý vé": the tickets with their QR (also offline) and the orders (tickets-page.ts, /me/tickets)
+      const mine = el('a', { href: MANAGE_TICKETS_URL, id: 'tickets-link', text: t.nav.manageTickets });
+      if (page === 'tickets') mine.setAttribute('aria-current', 'page');
       // "Tài khoản": the account page (profile, password)
       const acct = el('a', { href: '/account', id: 'account-link', text: t.nav.account });
       if (page === 'account') acct.setAttribute('aria-current', 'page');
       // an account still without username / password: a quiet reminder (the setup page is never forced on a
       // buyer who is paying, setup.ts)
       const finish = el('span', { class: 'finish-slot' });
-      // "Vé của tôi": the tickets with their QR (also offline, tickets-page.ts)
-      const mine = el('a', { href: TICKETS_URL, id: 'tickets-link', text: t.nav.myTickets });
-      if (page === 'tickets') mine.setAttribute('aria-current', 'page');
-      nav.append(finish, mine, slot, acct, out);
+      // the avatar and name open the menu: Quản lý vé, Tài khoản, Đăng xuất (account-menu.ts)
+      const menu = accountMenu(document, [mine, acct, out], { fallback: t.nav.account, menuLabel: t.nav.accountMenu });
+      nav.append(finish, menu.root);
       void loadMe().then((m) => {
-        if (slot.isConnected) slot.replaceChildren(accountChip(document, m, t.nav.account, t.nav.signedInAs));
+        if (menu.root.isConnected) menu.setMe(m);
         if (finish.isConnected && m?.profileComplete === false && page !== 'account') {
           finish.replaceChildren(el('a', { href: setupUrl(location.pathname + location.search), id: 'finish-account', class: 'nav-cta', text: t.nav.finishAccount }));
         }

@@ -3,6 +3,16 @@
 export const DEFAULT_NEXT = '/events';
 /** "Vé của tôi" (tickets.html; the ticket e-mail links here too). */
 export const TICKETS_URL = '/tickets';
+/** "Quản lý vé" (GO-API-144): the same page (tickets.html) with its three tabs: Vé sắp tới, Đã qua, Đơn hàng. */
+export const MANAGE_TICKETS_URL = '/me/tickets';
+export type TicketsTab = 'upcoming' | 'past' | 'orders';
+
+/** A link into "Quản lý vé": a tab, and for the ticket tabs optionally one show's tickets only. */
+export function manageTicketsUrl(tab: TicketsTab, show?: string): string {
+  const q = new URLSearchParams({ tab });
+  if (show && tab !== 'orders') q.set('show', show);
+  return `${MANAGE_TICKETS_URL}?${q.toString()}`;
+}
 const SLUG_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 
 /** True for an event slug (lower-case words joined by '-'): safe to put in a path. */

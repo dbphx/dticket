@@ -20,6 +20,7 @@ const phone = freshPhone();
 let password = 'matkhau123';
 
 async function signOut(page: Page): Promise<void> {
+  await page.locator('#account').click(); // "Đăng xuất" is in the account menu
   await page.locator('#logout').click();
   await page.waitForURL((u) => u.pathname === '/events');
   await expect(page.locator('#login-link')).toBeVisible();
@@ -103,6 +104,7 @@ test('sign in by phone (the tab is remembered); a complete account goes straight
   await page.getByRole('tab', { name: 'Số điện thoại' }).click();
   await phoneCode(page, phone);
   await page.waitForURL((u) => u.pathname === '/events/dem-nhac-mua-ha');
+  await page.locator('#account').click();
   await page.locator('#logout').click();
   await page.waitForURL((u) => u.pathname === '/events');
   await page.goto('/login');

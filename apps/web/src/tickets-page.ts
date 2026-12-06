@@ -4,15 +4,21 @@
 // gate without network: the last upcoming answer is kept in localStorage (MY_TICKETS_KEY = {data, savedAt}) and
 // shown with "Cập nhật lúc hh:mm" when the api cannot be reached; the page shell itself comes from the /tickets
 // service worker (tickets-sw.ts). Times are Asia/Ho_Chi_Minh.
+// "Quản lý vé" (GO-API-144): the same page at /me/tickets (the account menu's link) with a third tab, "Đơn hàng"
+// (orders-panel.ts); ?tab=upcoming|past|orders picks the tab, ?show=<id> keeps one show's tickets ("Xem vé" of
+// a paid order). /tickets (the ticket e-mail's link) is the same page and keeps its offline shell.
 import { ApiError } from './api.js';
+import { saveOrder } from './admission.js';
 import { formatDateTime, vnParts } from './format.js';
 import { go } from './go.js';
-import { loginUrl } from './nav.js';
+import { loginUrl, MANAGE_TICKETS_URL, type TicketsTab } from './nav.js';
+import { ordersPanel, type OrderSummary } from './orders-panel.js';
 import { qrSvg } from './qr-render.js';
 import { forgetMine, readMine, saveMine, tokenSubject } from './my-tickets-store.js';
 import { mascotEl } from './mascot.js';
 import { $, el, shell } from './shell.js';
 import { localStore } from './storage.js';
+import { clamp } from './clamp.js';
 import { tablist } from './tabs.js';
 
 interface MyTicket {
@@ -26,8 +32,15 @@ interface MyShow {
 interface Mine { shows: MyShow[] }
 type Which = 'upcoming' | 'past';
 
-const { t, api } = shell('tickets', 'Vé của tôi');
+const { t, api, storage } = shell('tickets', 'Vé của tôi');
 const tt = t.tickets;
+const manage = location.pathname.replace(/\/$/, '') === MANAGE_TICKETS_URL;
+const params = new URLSearchParams(location.search);
+const TABS: readonly TicketsTab[] = ['upcoming', 'past', 'orders'];
+const askedTab = TABS.find((x) => x === params.get('tab')) ?? null;
+/** ?show=: only this show's tickets ("Xem vé" of an order); cleared by "Xem tất cả vé". */
+let onlyShow: string | null = params.get('show') || null;
+let onlyTitle = '';
 const lang = t.lang === 'en' ? 'en' : 'vi';
 const local = localStore();
 const body = document.body;
@@ -35,12 +48,15 @@ const offline = $('offline');
 const loadError = $('load-error');
 const full = $('qr-full');
 
-document.title = `${tt.title} — DTicket`;
-$('title').textContent = tt.title;
+const pageTitle = manage ? tt.manageTitle : tt.title;
+document.title = `${pageTitle} — DTicket`;
+$('title').textContent = pageTitle;
 $('hint').textContent = tt.hint;
 $('tabs').setAttribute('aria-label', tt.tabsLabel);
 $('tab-upcoming').textContent = tt.upcoming;
 $('tab-past').textContent = tt.past;
+$('tab-orders').textContent = tt.orders;
+$('filter-clear').textContent = tt.showAll;
 $('checking').textContent = t.loading;
 
 const p2 = (n: number) => String(n).padStart(2, '0');
@@ -120,8 +136,24 @@ function ticketItem(k: MyTicket, s: MyShow): HTMLElement {
   return li;
 }
 
-function render(which: Which, data: Mine): void {
+const shown: Partial<Record<Which, Mine>> = {};
+
+function paintFilter(): void {
+  const bar = $('filter');
+  bar.hidden = !onlyShow;
+  if (onlyShow) clamp($('filter-text'), 1, tt.filtered(onlyTitle || onlyShow));
+}
+
+function render(which: Which, all: Mine): void {
+  shown[which] = all;
   const panel = $(`panel-${which}`);
+  const data = onlyShow ? { shows: all.shows.filter((s) => s.showId === onlyShow) } : all;
+  if (onlyShow && data.shows[0]) onlyTitle = data.shows[0].eventTitle;
+  paintFilter();
+  if (onlyShow && data.shows.length === 0) {
+    panel.replaceChildren(el('div', { class: 'state' }, mascotEl(document, 'confused'), el('p', { class: 'empty muted', text: tt.notFound })));
+    return;
+  }
   if (data.shows.length === 0) {
     panel.replaceChildren(el('div', { class: 'state' }, mascotEl(document, 'sleepy'),
       el('p', { class: 'empty muted', text: which === 'upcoming' ? tt.emptyUpcoming : tt.emptyPast })));
@@ -132,7 +164,7 @@ function render(which: Which, data: Mine): void {
       el('h2', { text: s.eventTitle }));
     if (s.showName) sec.append(el('p', { class: 'show-name', text: s.showName }));
     if (s.startsAt) sec.append(el('p', { class: 'when', text: formatDateTime(s.startsAt, lang) }));
-    sec.append(el('p', { class: 'where', text: [s.venueName, s.venueAddress].filter(Boolean).join(', ') }));
+    sec.append(clamp(el('p', { class: 'where' }), 1, [s.venueName, s.venueAddress].filter(Boolean).join(', ')));
     sec.append(el('ul', { class: 'my-tickets' }, ...s.tickets.map((k) => ticketItem(k, s))));
     return sec;
   }));
@@ -184,7 +216,8 @@ async function loadPast(): Promise<void> {
   if (pastLoaded) return;
   pastLoaded = true;
   try {
-    render('past', await fetchMine('past'));
+    const data = await fetchMine('past');
+    render('past', data);
   } catch (e) {
     if (signedOut(e)) return;
     pastLoaded = false; // try again on the next visit of the tab
@@ -192,13 +225,104 @@ async function loadPast(): Promise<void> {
   }
 }
 
-// the upcoming tab first, always (at the gate); no remembered choice
-tablist($('tabs'), { fallback: 'upcoming', onChange: (id) => { if (id === 'past') void loadPast(); } });
-void loadUpcoming();
+// "Đơn hàng" (orders-panel.ts): loaded on its first view
+const confirmBox = $('cancel-confirm');
+function confirmCancel(code: string, from: HTMLElement): Promise<boolean> {
+  const yes = $('cc-yes') as HTMLButtonElement;
+  const no = $('cc-no') as HTMLButtonElement;
+  $('cc-title').textContent = t.orders.confirmTitle;
+  $('cc-body').textContent = t.orders.confirmBody(code);
+  yes.textContent = t.orders.confirmYes;
+  no.textContent = t.orders.confirmNo;
+  confirmBox.hidden = false;
+  body.classList.add('dialog-open');
+  no.focus(); // the safe answer first
+  return new Promise((done) => {
+    const finish = (ok: boolean) => {
+      confirmBox.hidden = true;
+      body.classList.remove('dialog-open');
+      confirmBox.removeEventListener('keydown', keys);
+      yes.removeEventListener('click', onYes);
+      no.removeEventListener('click', onNo);
+      if (!ok) from.focus();
+      done(ok);
+    };
+    const onYes = () => finish(true);
+    const onNo = () => finish(false);
+    const keys = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+      else if (e.key === 'Tab') { // two buttons: the focus stays in the dialog
+        e.preventDefault();
+        (document.activeElement === yes ? no : yes).focus();
+      }
+    };
+    confirmBox.addEventListener('keydown', keys);
+    yes.addEventListener('click', onYes);
+    no.addEventListener('click', onNo);
+  });
+}
 
+function setUrl(tab: string): void {
+  const q = new URLSearchParams({ tab });
+  if (onlyShow && tab !== 'orders') q.set('show', onlyShow);
+  history.replaceState(history.state, '', `${location.pathname}?${q.toString()}`);
+}
+
+let tabs: ReturnType<typeof tablist> | null = null;
+const orders = ordersPanel({
+  doc: document, panel: $('panel-orders'), api, t, lang, storage,
+  confirm: confirmCancel,
+  signedOut,
+  resume: (o: OrderSummary) => {
+    // the checkout resumes the order it finds in this tab's memo (checkout.ts init)
+    saveOrder(storage, o.eventSlug, { orderId: o.orderId, status: 'PENDING_PAYMENT' });
+    go.assign(`/checkout/${encodeURIComponent(o.eventSlug)}`);
+  },
+  viewTickets: (o: OrderSummary) => void viewShow(o.showId, o.eventTitle),
+});
+
+/** "Xem vé" of an order: its show's tickets in the tab that has them (upcoming first, else past). */
+async function viewShow(showId: string, title: string): Promise<void> {
+  onlyShow = showId;
+  onlyTitle = title;
+  const inUpcoming = shown.upcoming?.shows.some((s) => s.showId === showId);
+  if (inUpcoming || !shown.upcoming) {
+    if (shown.upcoming) render('upcoming', shown.upcoming);
+    tabs?.select('upcoming', { focus: true });
+  } else {
+    if (shown.past) render('past', shown.past);
+    tabs?.select('past', { focus: true });
+  }
+  paintFilter();
+}
+
+$('filter-clear').addEventListener('click', () => {
+  onlyShow = null;
+  onlyTitle = '';
+  for (const w of ['upcoming', 'past'] as const) { const d = shown[w]; if (d) render(w, d); }
+  paintFilter();
+  setUrl(tabs?.current() ?? 'upcoming');
+  $('title').focus();
+});
+
+// the upcoming tab first (at the gate) unless the link asks for another; no remembered choice
+tabs = tablist($('tabs'), {
+  fallback: 'upcoming', initial: askedTab,
+  onChange: (id) => {
+    body.dataset.tab = id;
+    if (id === 'past') void loadPast();
+    if (id === 'orders') void orders.load();
+    if (tabs) setUrl(id);
+  },
+});
+paintFilter();
+void loadUpcoming();
 // the page shell offline (production build only: the worker file exists in dist)
 if (import.meta.env.PROD && 'serviceWorker' in navigator) {
-  navigator.serviceWorker.register('/tickets-sw.js', { scope: '/tickets' }).catch(() => {
-    // no offline shell (private mode, old browser): the page still works online and keeps its copy
-  });
+  // the same worker for both addresses of the page: /tickets (the ticket e-mail) and /me/tickets (Quản lý vé)
+  for (const scope of ['/tickets', MANAGE_TICKETS_URL]) {
+    navigator.serviceWorker.register('/tickets-sw.js', { scope }).catch(() => {
+      // no offline shell (private mode, old browser): the page still works online and keeps its copy
+    });
+  }
 }

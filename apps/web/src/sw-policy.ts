@@ -4,11 +4,14 @@
 
 export const CACHE_PREFIX = 'dt-tickets-';
 
+const SHELL_PATHS = new Set(['/tickets', '/tickets/', '/me/tickets', '/me/tickets/']);
+
 export type SwRoute = 'shell' | 'asset' | 'pass';
 
 export function swRoute(url: URL, method: string, origin: string, mode: RequestMode): SwRoute {
   if (method !== 'GET' || url.origin !== origin) return 'pass';
-  if (mode === 'navigate' && (url.pathname === '/tickets' || url.pathname === '/tickets/')) return 'shell';
+  // the page has two addresses (GO-API-144): /tickets and /me/tickets ("Quản lý vé"), one cached shell (/tickets)
+  if (mode === 'navigate' && SHELL_PATHS.has(url.pathname)) return 'shell';
   if (url.pathname.startsWith('/_web/')) return 'asset';
   return 'pass';
 }

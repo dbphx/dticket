@@ -5,7 +5,7 @@ type D = Record<string, unknown>;
 
 export interface Strings {
   lang: 'vi' | 'en';
-  nav: { events: string; login: string; signup: string; logout: string; account: string; myTickets: string; finishAccount: string; signedInAs: (name: string) => string };
+  nav: { events: string; login: string; signup: string; logout: string; account: string; myTickets: string; manageTickets: string; finishAccount: string; signedInAs: (name: string) => string; accountMenu: (name: string) => string };
   login: {
     title: string;
     lead: string;
@@ -211,6 +211,44 @@ export interface Strings {
     zone: (code: string) => string;
     freeSeating: string;
     qrLabel: (code: string) => string;
+    /** /me/tickets: the page with the three tabs (GO-API-144). */
+    manageTitle: string;
+    orders: string;
+    filtered: (title: string) => string;
+    showAll: string;
+    notFound: string;
+  };
+  /** "Đơn hàng" tab of "Quản lý vé" (orders-panel.ts). */
+  orders: {
+    listLabel: string;
+    status: Record<string, string>;
+    holdLeft: (mmss: string) => string;
+    code: (code: string) => string;
+    qty: (n: number) => string;
+    placedAt: (when: string) => string;
+    refunded: (amount: string) => string;
+    resume: string;
+    cancel: string;
+    viewTickets: string;
+    details: string;
+    hideDetails: string;
+    more: string;
+    empty: string;
+    loadFailed: string;
+    detailFailed: string;
+    retry: string;
+    confirmTitle: string;
+    confirmBody: (code: string) => string;
+    confirmYes: string;
+    confirmNo: string;
+    cancelled: string;
+    items: string;
+    payments: string;
+    noPayments: string;
+    refunds: string;
+    total: string;
+    paymentStatus: Record<string, string>;
+    refundStatus: Record<string, string>;
   };
   loading: string;
   errors: Record<string, (d: D, retryAfterS: number | null) => string>;
@@ -305,7 +343,7 @@ const queueEn = () => 'This event is busy: please go through the waiting room.';
 
 export const VI: Strings = {
   lang: 'vi',
-  nav: { events: 'Sự kiện', login: 'Đăng nhập', signup: 'Đăng ký', logout: 'Đăng xuất', account: 'Tài khoản', myTickets: 'Vé của tôi', finishAccount: 'Hoàn tất tài khoản', signedInAs: (n) => `Đã đăng nhập: ${n}` },
+  nav: { events: 'Sự kiện', login: 'Đăng nhập', signup: 'Đăng ký', logout: 'Đăng xuất', account: 'Tài khoản', myTickets: 'Vé của tôi', manageTickets: 'Quản lý vé', finishAccount: 'Hoàn tất tài khoản', signedInAs: (n) => `Đã đăng nhập: ${n}`, accountMenu: (n) => `Tài khoản: ${n}` },
   login: {
     title: 'Đăng nhập',
     lead: 'Đăng nhập bằng tên đăng nhập và mật khẩu, hoặc bằng mã gửi tới số điện thoại.',
@@ -546,7 +584,7 @@ export const VI: Strings = {
   tickets: {
     title: 'Vé của tôi',
     tabsLabel: 'Suất diễn',
-    upcoming: 'Sắp tới',
+    upcoming: 'Vé sắp tới',
     past: 'Đã qua',
     hint: 'Tăng độ sáng màn hình khi quét vé',
     zoom: 'Phóng to QR',
@@ -562,6 +600,51 @@ export const VI: Strings = {
     zone: (z) => `Khu ${z}`,
     freeSeating: 'Tự do',
     qrLabel: (c) => `Mã QR của vé ${c}`,
+    manageTitle: 'Quản lý vé',
+    orders: 'Đơn hàng',
+    filtered: (t) => `Đang xem vé của: ${t}`,
+    showAll: 'Xem tất cả vé',
+    notFound: 'Chưa thấy vé của đơn này. Vé có thể đang được xuất, hãy tải lại sau ít phút.',
+  },
+  orders: {
+    listLabel: 'Đơn hàng của bạn',
+    status: {
+      PENDING_PAYMENT: 'Chờ thanh toán', PAID: 'Đã thanh toán', FULFILLED: 'Đã thanh toán', EXPIRED: 'Hết hạn',
+      CANCELLED: 'Đã huỷ', REFUNDED: 'Đã hoàn tiền', PARTIALLY_REFUNDED: 'Hoàn tiền một phần',
+    },
+    holdLeft: (t) => `Giữ vé còn ${t}`,
+    code: (c) => `Mã đơn ${c}`,
+    qty: (n) => `${n} vé`,
+    placedAt: (w) => `Đặt lúc ${w}`,
+    refunded: (a) => `Đã hoàn ${a}`,
+    resume: 'Thanh toán tiếp',
+    cancel: 'Huỷ đơn',
+    viewTickets: 'Xem vé',
+    details: 'Chi tiết',
+    hideDetails: 'Ẩn chi tiết',
+    more: 'Xem thêm',
+    empty: 'Bạn chưa có đơn hàng nào.',
+    loadFailed: 'Chưa tải được đơn hàng.',
+    detailFailed: 'Chưa tải được chi tiết đơn.',
+    retry: 'Thử lại',
+    confirmTitle: 'Huỷ đơn này?',
+    confirmBody: (c) => `Đơn ${c} sẽ bị huỷ và vé đang giữ được trả lại. Bạn không thể hoàn tác.`,
+    confirmYes: 'Huỷ đơn',
+    confirmNo: 'Không, giữ đơn',
+    cancelled: 'Đã huỷ đơn.',
+    items: 'Vé trong đơn',
+    payments: 'Thanh toán',
+    noPayments: 'Chưa có lần thanh toán nào.',
+    refunds: 'Hoàn tiền',
+    total: 'Tổng cộng',
+    paymentStatus: {
+      CREATED: 'Mới tạo', PENDING: 'Đang chờ', AWAITING_RESULT: 'Đang chờ kết quả', SUCCEEDED: 'Thành công', FAILED: 'Thất bại',
+      EXPIRED: 'Hết hạn', AMOUNT_MISMATCH: 'Sai số tiền',
+    },
+    refundStatus: {
+      REQUESTED: 'Đã yêu cầu', APPROVED: 'Đã duyệt', PROCESSING: 'Đang xử lý', SUCCEEDED: 'Đã hoàn', FAILED: 'Hoàn thất bại',
+      MANUAL_REQUIRED: 'Đang xử lý thủ công', REJECTED: 'Bị từ chối',
+    },
   },
   loading: 'Đang tải…',
   errors: {
@@ -600,7 +683,7 @@ export const VI: Strings = {
 
 export const EN: Strings = {
   lang: 'en',
-  nav: { events: 'Events', login: 'Sign in', signup: 'Sign up', logout: 'Sign out', account: 'Account', myTickets: 'My tickets', finishAccount: 'Finish your account', signedInAs: (n) => `Signed in as ${n}` },
+  nav: { events: 'Events', login: 'Sign in', signup: 'Sign up', logout: 'Sign out', account: 'Account', myTickets: 'My tickets', manageTickets: 'Manage tickets', finishAccount: 'Finish your account', signedInAs: (n) => `Signed in as ${n}`, accountMenu: (n) => `Account: ${n}` },
   login: {
     title: 'Sign in',
     lead: 'Sign in with your username and password, or with a code sent to your phone.',
@@ -857,6 +940,51 @@ export const EN: Strings = {
     zone: (z) => `Zone ${z}`,
     freeSeating: 'Free seating',
     qrLabel: (c) => `QR code of ticket ${c}`,
+    manageTitle: 'Manage tickets',
+    orders: 'Orders',
+    filtered: (t) => `Showing tickets for: ${t}`,
+    showAll: 'Show all tickets',
+    notFound: 'No tickets for this order yet. They may still be on their way: reload in a few minutes.',
+  },
+  orders: {
+    listLabel: 'Your orders',
+    status: {
+      PENDING_PAYMENT: 'Awaiting payment', PAID: 'Paid', FULFILLED: 'Paid', EXPIRED: 'Expired',
+      CANCELLED: 'Cancelled', REFUNDED: 'Refunded', PARTIALLY_REFUNDED: 'Partly refunded',
+    },
+    holdLeft: (t) => `Held for ${t}`,
+    code: (c) => `Order ${c}`,
+    qty: (n) => `${n} ticket${n === 1 ? '' : 's'}`,
+    placedAt: (w) => `Placed ${w}`,
+    refunded: (a) => `Refunded ${a}`,
+    resume: 'Continue payment',
+    cancel: 'Cancel order',
+    viewTickets: 'View tickets',
+    details: 'Details',
+    hideDetails: 'Hide details',
+    more: 'Show more',
+    empty: 'You have no orders yet.',
+    loadFailed: 'Could not load your orders.',
+    detailFailed: 'Could not load the order details.',
+    retry: 'Try again',
+    confirmTitle: 'Cancel this order?',
+    confirmBody: (c) => `Order ${c} will be cancelled and its held tickets released. This cannot be undone.`,
+    confirmYes: 'Cancel order',
+    confirmNo: 'No, keep it',
+    cancelled: 'Order cancelled.',
+    items: 'Tickets in this order',
+    payments: 'Payment',
+    noPayments: 'No payment attempts yet.',
+    refunds: 'Refunds',
+    total: 'Total',
+    paymentStatus: {
+      CREATED: 'Created', PENDING: 'Pending', AWAITING_RESULT: 'Awaiting result', SUCCEEDED: 'Succeeded', FAILED: 'Failed',
+      EXPIRED: 'Expired', AMOUNT_MISMATCH: 'Amount mismatch',
+    },
+    refundStatus: {
+      REQUESTED: 'Requested', APPROVED: 'Approved', PROCESSING: 'Processing', SUCCEEDED: 'Refunded', FAILED: 'Failed',
+      MANUAL_REQUIRED: 'Handled manually', REJECTED: 'Rejected',
+    },
   },
   loading: 'Loading…',
   errors: {

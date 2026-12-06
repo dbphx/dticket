@@ -107,9 +107,9 @@ p { margin: 0; }
 .logo { font-weight: 900; font-size: 1.2rem; letter-spacing: -0.03em; color: var(--accent); text-decoration: none; }
 .logo b { color: var(--fg); font-weight: 900; }
 .nav { display: flex; align-items: center; gap: 14px; font-size: .8rem; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; }
-.nav a, .nav button { color: var(--muted); text-decoration: none; background: none; border: 0; padding: 4px 0; font: inherit; letter-spacing: inherit; text-transform: inherit; cursor: pointer; }
-.nav a:hover, .nav button:hover { color: var(--fg); }
-.nav [aria-current="page"] { color: var(--fg); box-shadow: inset 0 -4px 0 var(--pop); border-radius: 2px; }
+.nav > a, .nav > button, .nav .finish-slot a { color: var(--muted); text-decoration: none; background: none; border: 0; padding: 4px 0; font: inherit; letter-spacing: inherit; text-transform: inherit; cursor: pointer; }
+.nav > a:hover, .nav > button:hover, .nav .finish-slot a:hover { color: var(--fg); }
+.nav > [aria-current="page"] { color: var(--fg); box-shadow: inset 0 -4px 0 var(--pop); border-radius: 2px; }
 
 /* card */
 .card {
@@ -415,8 +415,20 @@ select { font: inherit; padding: 10px 12px; border-radius: 16px; border: 2px sol
   .checkout-card #order, .checkout-card #detail, .checkout-card #error { max-width: 40rem; }
 }
 
-/* top bar: who is signed in */
-.account-slot { display: inline-flex; min-width: 0; }
+/* top bar: who is signed in, as the menu button of Quản lý vé / Tài khoản / Đăng xuất (account-menu.ts) */
+.account-menu { position: relative; display: inline-flex; min-width: 0; }
+button.account { margin: 0; cursor: pointer; }
+button.account:hover, button.account:focus-visible, button.account[aria-expanded="true"] { border-color: var(--sky); transform: none; }
+.account-caret { flex: none; width: 0; height: 0; border-left: 4px solid transparent; border-right: 4px solid transparent; border-top: 5px solid currentColor; }
+.account-pop { position: absolute; top: calc(100% + 8px); right: 0; z-index: 30; min-width: 12rem; max-width: calc(100vw - 32px); padding: 6px; display: grid; gap: 2px;
+  background: var(--card); border: 2px solid var(--edge); border-radius: 14px; box-shadow: 0 14px 30px -16px rgba(var(--shadow), .6);
+  text-transform: none; letter-spacing: 0; font-size: .95rem; }
+.account-pop[hidden] { display: none; }
+.account-pop .menu-item { display: flex; align-items: center; justify-content: flex-start; width: 100%; min-height: 44px; margin: 0; padding: 8px 12px;
+  border: 0; border-radius: 10px; background: transparent; color: var(--fg); font: inherit; font-weight: 700; text-align: left; text-decoration: none;
+  box-shadow: none; white-space: nowrap; cursor: pointer; }
+.account-pop .menu-item:hover, .account-pop .menu-item:focus-visible { background: var(--sky-soft); transform: none; }
+.account-pop .menu-item[aria-current="page"] { box-shadow: inset 4px 0 0 var(--pop); }
 .account { display: inline-flex; align-items: center; gap: 8px; max-width: 14rem; min-width: 0; padding: 3px 10px 3px 3px; border-radius: 99px;
   background: var(--card); border: 2px solid var(--edge); text-transform: none; letter-spacing: 0; font-size: .88rem; font-weight: 800; color: var(--fg);
   box-shadow: 0 3px 0 var(--edge-2); }
@@ -513,6 +525,57 @@ select[aria-invalid="true"] { border-color: var(--danger); }
    need the contrast in dark mode too); "Phóng to QR" covers the screen with a white QR */
 .tickets-page #hint { margin: 0 0 14px; }
 .tickets-page .offline-banner { margin: 0 0 14px; padding: 8px 14px; border-radius: 16px; background: color-mix(in srgb, var(--warn) 14%, var(--card)); color: var(--fg); font-weight: 600; }
+/* "Quản lý vé" (/me/tickets, GO-API-144): the orders tab, the one-show filter, the "Huỷ đơn" question */
+body[data-tab="orders"] .tickets-page #hint, body[data-tab="orders"] .tickets-page #offline, body[data-tab="orders"] .tickets-page #checking,
+body[data-tab="orders"] .tickets-page #load-error { display: none; }
+.filter-bar { display: flex; align-items: center; gap: 10px; margin: 0 0 12px; padding: 6px 6px 6px 14px; border-radius: 16px; background: var(--sky-soft);
+  color: var(--fg); font-weight: 700; min-width: 0; }
+.filter-bar[hidden] { display: none; }
+.filter-bar > span { flex: 1 1 auto; }
+.btn.ghost, button.ghost { background: transparent; color: var(--fg); border-color: transparent; padding: 8px 14px; box-shadow: none; text-decoration: underline;
+  text-underline-offset: 3px; flex: none; }
+.btn.ghost:hover, button.ghost:hover { color: var(--fg); background: var(--sky-soft); transform: none; }
+.btn.danger, button.danger { background: var(--danger-fill); color: var(--danger-ink); border-color: var(--danger-edge); box-shadow: 0 3px 0 var(--danger-edge); }
+.btn.danger:hover, button.danger:hover { transform: translateY(-1px); }
+.orders { list-style: none; margin: 0; padding: 0; display: grid; gap: 14px; }
+.order { min-width: 0; padding: 14px 16px; border: 2px solid var(--edge); border-radius: var(--r-card); background: var(--card);
+  box-shadow: 0 4px 0 var(--edge-2); outline-offset: 3px; }
+.order .ord-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; min-width: 0; }
+.order h2.ord-title { margin: 0; font-size: 1.08rem; min-width: 0; flex: 1 1 auto; }
+.order p { margin: 3px 0; min-width: 0; }
+.order .ord-show { color: var(--fg); font-weight: 600; }
+.order .ord-meta { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0 10px; color: var(--fg); }
+.order .ord-code { overflow-wrap: anywhere; }
+.order .ord-total { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.order .ord-when { font-size: .9rem; }
+.tickets-page .tabs [role="tab"] { flex: 1 1 auto; white-space: nowrap; padding-left: 8px; padding-right: 8px; }
+@media (max-width: 24rem) { .tickets-page .tabs [role="tab"] { font-size: .85rem; padding-left: 4px; padding-right: 4px; } }
+.order .badge { flex: none; }
+.order .badge.status-pending-payment { background: var(--sky-soft); color: var(--fg); }
+.order .badge.status-paid, .order .badge.status-fulfilled { background: var(--ok-soft); color: var(--ok); }
+.order .badge.status-cancelled, .order .badge.status-expired { background: var(--card); color: var(--muted); box-shadow: inset 0 0 0 2px var(--line-strong); }
+.order .badge.status-refunded, .order .badge.status-partially-refunded { background: var(--sky-soft); color: var(--fg); }
+.order .hold { display: inline-block; margin-top: 6px; padding: 4px 12px; border-radius: var(--r-pill); background: var(--sky-soft); color: var(--fg);
+  font-weight: 800; font-variant-numeric: tabular-nums; }
+.order-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.order-actions .btn { flex: 0 1 auto; font-size: .95rem; padding: 9px 16px; min-height: 44px; }
+.order-actions .btn.primary { flex: 0 1 auto; }
+.btn.danger-ghost { color: var(--fg); }
+.order-detail { margin-top: 10px; padding-top: 10px; border-top: 2px dashed var(--line); }
+.order-detail h3 { margin: 8px 0 4px; font-size: .95rem; }
+.detail-items, .detail-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.detail-items li { display: flex; justify-content: space-between; gap: 12px; min-width: 0; }
+.detail-items .detail-price, .detail-total strong { flex: none; font-variant-numeric: tabular-nums; }
+.detail-total { display: flex; justify-content: space-between; gap: 12px; font-weight: 800; }
+#panel-orders > .more { margin: 16px auto 0; display: flex; }
+#panel-orders > .more[hidden], #panel-orders > [data-act="retry"][hidden] { display: none; }
+.confirm-backdrop { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; padding: 16px; background: rgba(var(--shadow), .55); }
+.confirm-backdrop[hidden] { display: none; }
+.confirm { width: min(26rem, 100%); }
+.confirm h2 { margin: 0 0 8px; }
+.confirm-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; margin-top: 16px; }
+body.dialog-open { overflow: hidden; }
+
 /* shared:clamp:start */
 /* long helper / secondary text cut with "…" (clamp.ts): one line for rows, two for card descriptions; the full
    text is the title, and a tap / Enter shows it whole */
@@ -619,7 +682,6 @@ body.qr-open { overflow: hidden; }
   .nav { flex-wrap: wrap; justify-content: flex-end; gap: 0 14px; }
   .nav > a, .nav > button, .nav .finish-slot a { min-height: 44px; display: inline-flex; align-items: center; white-space: nowrap; }
   .lang { margin: 4px 0; }
-  .account-slot { display: none; } /* "Tài khoản" is right there; the chip only repeats it */
 }
 
 /* friendly states: the mascot next to an empty list or an error */

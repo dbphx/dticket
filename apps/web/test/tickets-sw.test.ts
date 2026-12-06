@@ -14,6 +14,14 @@ describe('tickets service worker policy', () => {
     expect(r('/tickets?x=1', { mode: 'navigate' })).toBe('shell');
     expect(r('/tickets/', { mode: 'navigate' })).toBe('shell');
   });
+  it('"Quản lý vé" (/me/tickets) is the same page: the same cached shell, offline too', () => {
+    expect(r('/me/tickets', { mode: 'navigate' })).toBe('shell');
+    expect(r('/me/tickets?tab=orders', { mode: 'navigate' })).toBe('shell');
+    expect(r('/me/tickets/', { mode: 'navigate' })).toBe('shell');
+    expect(r('/me/tickets')).toBe('pass'); // not a navigation
+    expect(r('/me', { mode: 'navigate' })).toBe('pass');
+    expect(r('/v1/me/orders', { mode: 'cors' })).toBe('pass');
+  });
   it('built assets → the precache', () => {
     expect(r('/_web/tickets-Ab12.js')).toBe('asset');
     expect(r('/_web/style-Cd34.css')).toBe('asset');

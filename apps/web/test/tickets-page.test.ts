@@ -232,7 +232,7 @@ describe('Vé của tôi', () => {
   it('tabs "Sắp tới" / "Đã qua": the past tab loads upcoming=false once', async () => {
     await open();
     const tabs = qa('[role="tab"]');
-    expect(tabs.map((t) => t.textContent)).toEqual(['Sắp tới', 'Đã qua']);
+    expect(tabs.map((t) => t.textContent)).toEqual(['Vé sắp tới', 'Đã qua', 'Đơn hàng']);
     expect(q('#panel-past').hidden).toBe(true);
     (q('#tab-past') as HTMLButtonElement).click();
     await settle();
@@ -264,11 +264,12 @@ describe('Vé của tôi', () => {
     expect(full.hidden).toBe(true);
   });
 
-  it('the nav links to "Vé của tôi" (current page)', async () => {
+  it('the account menu links to "Quản lý vé" (current page)', async () => {
     await open();
     const a = q('#tickets-link');
-    expect(a.getAttribute('href')).toBe('/tickets');
-    expect(a.textContent).toBe('Vé của tôi');
+    expect(a.getAttribute('href')).toBe('/me/tickets');
+    expect(a.textContent).toBe('Quản lý vé');
+    expect(a.getAttribute('role')).toBe('menuitem');
     expect(a.getAttribute('aria-current')).toBe('page');
   });
 });
