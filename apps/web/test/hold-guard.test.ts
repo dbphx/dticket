@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // hold-guard.ts: when the checkout guards a hold, the beforeunload prompt and the Back entry (GO-API-143).
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BEHIND_STATE, HOLD_STATE, holdLeftMs, holdsTickets, LeaveGuard } from '../src/hold-guard.js';
+import { BACK_SAFETY_MS, HOLD_STATE, pageBehind, holdLeftMs, holdsTickets, LeaveGuard } from '../src/hold-guard.js';
 
 const NOW = Date.parse('2026-12-06T10:00:00Z');
 const at = (ms: number) => new Date(NOW + ms).toISOString();
@@ -61,7 +61,7 @@ describe('LeaveGuard', () => {
     expect(g.prompting).toBe(true);
     expect(unloadAsks()).toBe(true);
     expect(push).toHaveBeenCalledTimes(1);
-    expect(history.state).toMatchObject({ [HOLD_STATE]: true });
+    expect(history.state).toEqual({ [HOLD_STATE]: true });
     g.sync(false);
     expect(g.prompting).toBe(false);
     expect(unloadAsks()).toBe(false);
@@ -103,35 +103,54 @@ describe('LeaveGuard', () => {
     expect(back).toHaveBeenCalledTimes(1);
   });
 
-  it('back(): clears the prompt and goes back when a page is behind; the entry remembers it', () => {
-    const back = vi.spyOn(history, 'back').mockImplementation(() => {});
-    vi.spyOn(history, 'length', 'get').mockReturnValue(3);
+  const referrer = (v: string) => Object.defineProperty(document, 'referrer', { value: v, configurable: true });
+  const navigationApi = (canGoBack: boolean | undefined) => Object.defineProperty(window, 'navigation', { value: canGoBack === undefined ? undefined : { canGoBack }, configurable: true });
+  afterEach(() => { referrer(''); navigationApi(undefined); });
+
+  it('pageBehind: the Navigation API wins; else a same-origin referrer; else nothing', () => {
+    navigationApi(false);
+    referrer(`${location.origin}/events`);
+    expect(pageBehind(window)).toBe(false); // e.g. new tab → /events → Back: the checkout is the first entry
+    navigationApi(true);
+    referrer('');
+    expect(pageBehind(window)).toBe(true);
+    navigationApi(undefined);
+    expect(pageBehind(window)).toBe(false);
+    referrer('https://pay.example.com/x');
+    expect(pageBehind(window)).toBe(false);
+    referrer(`${location.origin}/events`);
+    expect(pageBehind(window)).toBe(true);
+  });
+
+  it('back(): clears the prompt and goes back when a page is behind; no fallback once the page is gone', () => {
+    const back = vi.spyOn(history, 'back').mockImplementation(() => { window.dispatchEvent(new Event('pagehide')); });
+    navigationApi(true);
     const fallback = vi.fn();
     const g = new LeaveGuard(window, () => {});
     g.sync(true);
-    expect(history.state).toEqual({ [HOLD_STATE]: true, [BEHIND_STATE]: true });
     g.back(fallback);
     expect(unloadAsks()).toBe(false);
     expect(back).toHaveBeenCalledTimes(1);
-    vi.advanceTimersByTime(10_000);
-    expect(fallback).not.toHaveBeenCalled(); // no timer racing a slow previous page
+    vi.advanceTimersByTime(BACK_SAFETY_MS * 2);
+    expect(fallback).not.toHaveBeenCalled(); // a bfcache restore later does not fire it either
   });
 
-  it('back(): nothing behind (a tab opened on the checkout): the fallback, no history.back', () => {
-    const back = vi.spyOn(history, 'back').mockImplementation(() => {});
-    vi.spyOn(history, 'length', 'get').mockReturnValue(1);
+  it('back(): history.back() went nowhere (the page is still here after the safety delay): the fallback', () => {
+    vi.spyOn(history, 'back').mockImplementation(() => {});
+    navigationApi(true);
     const fallback = vi.fn();
     const g = new LeaveGuard(window, () => {});
     g.sync(true);
     g.back(fallback);
-    expect(back).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(BACK_SAFETY_MS - 1);
+    expect(fallback).not.toHaveBeenCalled(); // a slow previous page gets its time
+    vi.advanceTimersByTime(1);
     expect(fallback).toHaveBeenCalledTimes(1);
   });
 
-  it('a reload on the guard entry keeps what the first load knew (history.length counts the guard entry itself)', () => {
+  it('back(): nothing behind: the fallback at once, no history.back', () => {
     const back = vi.spyOn(history, 'back').mockImplementation(() => {});
-    history.replaceState({ [HOLD_STATE]: true, [BEHIND_STATE]: false }, '', location.href);
-    vi.spyOn(history, 'length', 'get').mockReturnValue(2);
+    navigationApi(false);
     const fallback = vi.fn();
     const g = new LeaveGuard(window, () => {});
     g.sync(true);

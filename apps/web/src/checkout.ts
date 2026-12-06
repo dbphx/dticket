@@ -1198,9 +1198,33 @@ async function restored(): Promise<void> {
   closeDialog(leaveDialog);
   closeHold();
   const id = order?.orderId ?? (slug ? readOrder(storage, slug)?.orderId : undefined);
-  if (id && (await resumeOrder(id))) return; // still awaiting payment: shown again, guard and "Thanh toán" back
-  if (order) await backToPick(); // over meanwhile (cancelled, expired): choose again
+  if (id) await reread(id);
   else paintLeave();
+}
+
+/**
+ * The order read again after a restore. Still awaiting payment: shown again (guard and "Thanh toán" back); paid:
+ * its result; over (EXPIRED / CANCELLED): choosing again. Signed out: the login (the memo stays for the return).
+ * Any other failure (network, 5xx) keeps the order screen and its memo, says why and offers "Thử lại".
+ */
+async function reread(id: string): Promise<void> {
+  let v: OrderView;
+  try {
+    v = (await api.call<OrderView>('GET', `/v1/me/orders/${encodeURIComponent(id)}`, { auth: true })).data;
+  } catch (e) {
+    if (e instanceof ApiError && e.code === 'UNAUTHENTICATED') return toLogin();
+    paintLeave();
+    showError(e, { retry: () => void reread(id) });
+    return;
+  }
+  if (v.status === 'EXPIRED' || v.status === 'CANCELLED') {
+    if (slug) clearOrder(storage, slug);
+    if (order) await backToPick();
+    else paintLeave();
+    return;
+  }
+  if (v.status === 'PENDING_PAYMENT' && slug) saveOrder(storage, slug, { orderId: v.orderId, status: v.status });
+  showOrder(v, true);
 }
 
 // ------------------------------------------------------------------ load

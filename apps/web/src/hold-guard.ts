@@ -10,8 +10,19 @@
 
 /** The history state key of the entry pushed on top of the checkout while it guards a hold. */
 export const HOLD_STATE = 'dtHold';
-/** Kept on the guard entry: whether there was a page before the checkout in this tab (a reload keeps knowing). */
-export const BEHIND_STATE = 'dtBehind';
+/** After history.back(): still here (it went nowhere) this long later → the fallback. */
+export const BACK_SAFETY_MS = 1_500;
+
+/** Is there a page before this entry in the tab? Navigation API when present, else a same-origin referrer. */
+export function pageBehind(win: Window): boolean {
+  const nav = (win as Window & { navigation?: { canGoBack?: boolean } }).navigation;
+  if (nav && typeof nav.canGoBack === 'boolean') return nav.canGoBack;
+  try {
+    return !!win.document.referrer && new URL(win.document.referrer).origin === win.location.origin;
+  } catch {
+    return false;
+  }
+}
 
 export interface HeldOrder {
   status: string;
@@ -43,19 +54,16 @@ export class LeaveGuard {
   private active = false;
   /** This document pushed the guard entry (so a Back onto the page's own entry after the hold ended passes on). */
   private armed = false;
-  /** A page before the checkout in this tab: Back can leave to it (else leaving goes to the fallback). */
-  private readonly behind: boolean;
+  /** The Back-out's safety timer (cleared when the page goes away: a bfcache restore must not fire it). */
+  private safety: number | undefined;
   private readonly unload = (ev: BeforeUnloadEvent): void => {
     ev.preventDefault();
     ev.returnValue = ''; // older browsers show the prompt only with returnValue set
   };
 
   constructor(private readonly win: Window, private readonly onBack: () => void) {
-    const st = win.history.state as Record<string, unknown> | null;
-    // on the guard entry (a reload): what the first load knew; else any entry before this one (a new tab opened
-    // on the checkout has none)
-    this.behind = guardEntry(st) ? st![BEHIND_STATE] === true : win.history.length > 1;
     win.addEventListener('popstate', (ev) => this.popped(ev.state));
+    win.addEventListener('pagehide', () => { win.clearTimeout(this.safety); this.safety = undefined; });
   }
 
   /** Whether the beforeunload prompt is set. */
@@ -80,15 +88,20 @@ export class LeaveGuard {
   arm(): void {
     if (!this.active || guardEntry(this.win.history.state)) return;
     const base = this.win.history.state && typeof this.win.history.state === 'object' ? this.win.history.state as object : {};
-    this.win.history.pushState({ ...base, [HOLD_STATE]: true, [BEHIND_STATE]: this.behind }, '', this.win.location.href);
+    this.win.history.pushState({ ...base, [HOLD_STATE]: true }, '', this.win.location.href);
     this.armed = true;
   }
 
-  /** Leaves by Back (the guard entry is already popped); `fallback` when there is no page to go back to. */
+  /**
+   * Leaves by Back (the guard entry is already popped); `fallback` when there is no page to go back to, or when
+   * the page is still here BACK_SAFETY_MS after history.back() (it went nowhere).
+   */
   back(fallback: () => void): void {
     this.sync(false);
-    if (this.behind) this.win.history.back();
-    else fallback();
+    if (!pageBehind(this.win)) return fallback();
+    this.win.clearTimeout(this.safety);
+    this.safety = this.win.setTimeout(() => { this.safety = undefined; fallback(); }, BACK_SAFETY_MS);
+    this.win.history.back();
   }
 
   private popped(state: unknown): void {

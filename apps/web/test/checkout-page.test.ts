@@ -131,6 +131,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  window.dispatchEvent(new Event('pagehide')); // a Back-out's safety timer must not fire into the next test
+  Object.defineProperty(document, 'referrer', { value: '', configurable: true });
   for (const id of intervals.splice(0)) clearInterval(id);
   for (const [type, fn] of winListeners.splice(0)) window.removeEventListener(type, fn);
   window.addEventListener = realAdd;
@@ -972,6 +974,7 @@ describe('"Huỷ giữ vé?": leaving while the order holds tickets (GO-API-143)
 
   it('the browser\'s Back asks; "Ở lại" puts the guard entry back; leaving goes back', async () => {
     const backSpy = vi.spyOn(history, 'back').mockImplementation(() => {});
+    Object.defineProperty(document, 'referrer', { value: 'http://localhost:8080/events', configurable: true });
     await toOrder('o-b');
     const push = vi.spyOn(history, 'pushState');
     history.replaceState(null, '', location.href); // Back popped the guard entry
@@ -992,6 +995,7 @@ describe('"Huỷ giữ vé?": leaving while the order holds tickets (GO-API-143)
 
   it('Back then "Huỷ giữ vé và rời trang": cancel, then back', async () => {
     const backSpy = vi.spyOn(history, 'back').mockImplementation(() => {});
+    Object.defineProperty(document, 'referrer', { value: 'http://localhost:8080/events', configurable: true });
     await toOrder('o-bb');
     history.replaceState(null, '', location.href);
     back();
@@ -1003,6 +1007,7 @@ describe('"Huỷ giữ vé?": leaving while the order holds tickets (GO-API-143)
 
   it('"Huỷ đơn" ends the hold: no prompt, and Back passes through the guard entry', async () => {
     const backSpy = vi.spyOn(history, 'back').mockImplementation(() => {});
+    Object.defineProperty(document, 'referrer', { value: 'http://localhost:8080/events', configurable: true });
     await toOrder('o-c');
     q<HTMLButtonElement>('#cancel').click();
     await settle();
@@ -1084,6 +1089,60 @@ describe('"Huỷ giữ vé?": leaving while the order holds tickets (GO-API-143)
     restore();
     await settle();
     expect(sent.length).toBe(before);
+  });
+
+  /** Leaves with "Giữ vé, rời trang", then the next GET of the order answers `a` and the page is restored. */
+  async function keepThenRestore(id: string, a: () => Promise<Response>): Promise<void> {
+    await toOrder(id);
+    clickLink('#to-events');
+    q<HTMLButtonElement>('#hold-keep').click();
+    await settle();
+    nav.to = [];
+    const fetchMock = globalThis.fetch as ReturnType<typeof vi.fn>;
+    const inner = fetchMock.getMockImplementation()!;
+    let once = true;
+    fetchMock.mockImplementation(async (url: string, init: RequestInit) => {
+      if (once && String(url).includes(`/v1/me/orders/${id}`) && (init.method ?? 'GET') === 'GET') { once = false; return a(); }
+      if (String(url).includes('/v1/auth/refresh')) return json({ status: 401, body: { error: { code: 'UNAUTHENTICATED', message: 'x' } } });
+      return inner(url, init);
+    });
+    restore();
+    await settle();
+  }
+
+  it('restored, the order cannot be read (network): the order screen and its memo stay, the error shows, "Thử lại" reads again', async () => {
+    await keepThenRestore('o-net', async () => { throw new TypeError('Failed to fetch'); });
+    expect(document.body.dataset.step).toBe('ORDER');
+    expect(sessionStorage.getItem('dt_order:dem-nhac')).toContain('o-net');
+    expect(q('#error').hidden).toBe(false);
+    expect(q('#retry').hidden).toBe(false);
+    expect(unloadAsks()).toBe(true); // still holding: the guard is back
+    expect(nav.to).toEqual([]);
+    q<HTMLButtonElement>('#retry').click();
+    await settle();
+    expect(document.body.dataset.step).toBe('ORDER');
+    expect(q('#error').hidden).toBe(true);
+    expect(q<HTMLButtonElement>('#pay').disabled).toBe(false);
+  });
+
+  it('restored, a 5xx: same, nothing is cleared', async () => {
+    await keepThenRestore('o-5xx', async () => json({ status: 503, body: { error: { code: 'UNAVAILABLE', message: 'x' } } }));
+    expect(document.body.dataset.step).toBe('ORDER');
+    expect(sessionStorage.getItem('dt_order:dem-nhac')).toContain('o-5xx');
+    expect(q('#error').hidden).toBe(false);
+  });
+
+  it('restored, signed out: to the login, the memo stays for the return', async () => {
+    await keepThenRestore('o-401', async () => json({ status: 401, body: { error: { code: 'UNAUTHENTICATED', message: 'x' } } }));
+    expect(nav.to).toHaveLength(1);
+    expect(nav.to[0]).toContain('/login');
+    expect(sessionStorage.getItem('dt_order:dem-nhac')).toContain('o-401');
+  });
+
+  it('restored, the order expired meanwhile: back to choosing, the memo goes', async () => {
+    await keepThenRestore('o-exp', async () => json({ status: 200, body: { ...orderView('o-exp'), status: 'EXPIRED' } }));
+    expect(document.body.dataset.step).toBe('PICK');
+    expect(sessionStorage.getItem('dt_order:dem-nhac')).toBeNull();
   });
 
   it('while open, the page behind is inert; "Ở lại" gives the focus back to what opened the dialog', async () => {
