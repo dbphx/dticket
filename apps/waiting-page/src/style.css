@@ -288,8 +288,12 @@ button.error-bar-close:focus-visible { outline: 3px solid var(--danger-ink); out
    buttons — moves when it changes state. Decorative (aria-hidden); the progressbar keeps its role and value. */
 .progress { margin-top: 48px; }
 .walker-track { position: absolute; left: 0; right: 0; bottom: calc(100% + 1px); height: 0; pointer-events: none; container-type: inline-size; }
-/* slid by --walk-p % of the track (cqw: the track's width, a transform, no layout): the walker's centre sits on the bar's end */
-.walker-pos { position: relative; width: 0; height: 0; transform: translateX(calc(var(--walk-p, 0) * 1cqw)); transition: transform .9s cubic-bezier(.3, .7, .2, 1); }
+/* the walker's centre sits on the bar's end, --walk-p % of the track: slid by a transform (cqw = 1 % of the track's
+   width, no layout); browsers without container units (Chrome < 105, Safari < 16) place it with `left` instead */
+.walker-pos { position: relative; left: calc(var(--walk-p, 0) * 1%); width: 0; height: 0; transition: left .9s cubic-bezier(.3, .7, .2, 1); }
+@supports (width: 1cqw) {
+  .walker-pos { left: 0; transform: translateX(calc(var(--walk-p, 0) * 1cqw)); transition: transform .9s cubic-bezier(.3, .7, .2, 1); }
+}
 .walker { --w: 44px; position: absolute; left: calc(var(--w) / -2); bottom: 0; width: var(--w); height: var(--w); }
 .walker-art { display: block; width: 100%; height: 100%; line-height: 0; }
 .walker .mascot { width: 100%; height: 100%; transform-origin: 50% 100%; }
@@ -321,8 +325,13 @@ button.error-bar-close:focus-visible { outline: 3px solid var(--danger-ink); out
 @keyframes w-step { from { transform: rotate(-24deg); } to { transform: rotate(24deg); } }
 @keyframes w-sway { from { transform: rotate(-9deg); } to { transform: rotate(9deg); } }
 /* the bubble beside the walker, on the side with room (data-side from walker.ts) */
-.walker-bubble { position: absolute; top: 2px; display: none; padding: 2px 9px; border-radius: 999px; white-space: nowrap;
-  font-size: .75rem; font-weight: 900; line-height: 1.4; background: var(--card); color: var(--fg); border: 2px solid var(--edge); box-shadow: 0 2px 0 var(--edge-2); }
+.walker-bubble { position: absolute; top: 2px; display: none; width: max-content; padding: 2px 9px; border-radius: 12px; text-align: center;
+  font-size: .75rem; font-weight: 900; line-height: 1.25; background: var(--card); color: var(--fg); border: 2px solid var(--edge); box-shadow: 0 2px 0 var(--edge-2); }
+/* never past the track: on a narrow bar the bubble wraps into the room left on its side (cqw: the track's width) */
+@supports (width: 1cqw) {
+  .walker[data-side="right"] .walker-bubble { max-width: calc((100 - var(--walk-p, 0)) * 1cqw - var(--w) / 2 - 2px); }
+  .walker[data-side="left"] .walker-bubble { max-width: calc(var(--walk-p, 0) * 1cqw - var(--w) / 2 - 2px); }
+}
 .walker[data-walk="near"] .walker-bubble { display: block; animation: w-pop .5s cubic-bezier(.34, 1.56, .64, 1); }
 .walker[data-side="right"] .walker-bubble { left: calc(100% + 2px); transform-origin: 0 100%; }
 .walker[data-side="left"] .walker-bubble { right: calc(100% + 2px); transform-origin: 100% 100%; }

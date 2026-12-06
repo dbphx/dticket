@@ -2,7 +2,7 @@
 // walks along it like a little GIF, drawn as inline SVG and moved by CSS only (style.css `.walker`): no image
 // request, the page's colours in light and dark, no JS animation loop. Decorative: aria-hidden, the progressbar
 // keeps its role and value; the bubble repeats what the headline already says.
-import { mascotSvg, type Pose } from './mascot.js';
+import { mascotSvg as drawMascot, type Pose } from './mascot.js';
 import type { ViewModel } from './view.js';
 
 /** far: walking, blinking · near: running, blushing, "Sắp tới lượt!" · admitted: jump + confetti · paused: asleep. */
@@ -45,10 +45,17 @@ const SPROUT = '<path class="m-stroke" d="M60 22v-7"/><path class="m-leaf" d="M6
 const CAP = '<g class="m-cap"><path class="m-cap-cone" d="M40 27C41 12 58 4 75 8C88 11 96 19 99 29L82 25C68 21 53 22 40 27Z"/>'
   + '<path class="m-cap-band" d="M39 27Q60 19 82 25"/><circle class="m-cap-pom" cx="100" cy="30" r="5.5"/></g>';
 
+/**
+ * Past this percent the bubble sits left of the walker. Halfway gives the bubble the most room on either side;
+ * where even that is too narrow (320 px, the wider EN text) it wraps to fit (style.css `.walker-bubble`).
+ */
+export const BUBBLE_FLIP = 50;
+
 /** The mascot SVG for `walk`: mascot.ts's art with the legs split, the sprout grouped and (paused) a night cap. */
-export function walkerSvg(walk: Walk): string {
+export function walkerSvg(walk: Walk, mascotSvg: (pose: Pose) => string = drawMascot): string {
   const svg = mascotSvg(POSE_OF[walk]);
-  if (!svg.includes(LEGS) || !svg.includes(SPROUT)) throw new Error('walker: mascot.ts drawing changed'); // test catches it
+  // mascot.ts drew differently: the plain mascot (standing, no cap) rather than a broken page; the tests fail loudly
+  if (!svg.includes(LEGS) || !svg.includes(SPROUT)) return svg;
   const parts = svg.replace(LEGS, LEGS_SPLIT).replace(SPROUT, `<g class="m-sprout">${SPROUT}</g>`);
   return walk === 'paused' ? parts.replace(/<\/g><\/svg>$/, `${CAP}</g></svg>`) : parts;
 }
@@ -85,7 +92,7 @@ export function walker(doc: Document, almost: string): Walker {
       if (walk === null) return;
       const p = walkPercent(pct / 100);
       root.style.setProperty('--walk-p', String(p));
-      fig.dataset.side = p > 50 ? 'left' : 'right'; // the bubble goes where there is room
+      fig.dataset.side = p > BUBBLE_FLIP ? 'left' : 'right'; // the bubble goes where there is room
       if (fig.dataset.walk !== walk) {
         fig.dataset.walk = walk;
         art.innerHTML = walkerSvg(walk);

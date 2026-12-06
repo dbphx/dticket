@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { EN, VI } from '../src/i18n.js';
 import type { ViewKind } from '../src/view.js';
-import { NEAR_POSITION, NEAR_PROGRESS, pauseWhenHidden, walkPercent, walkState, walker, walkerSvg } from '../src/walker.js';
+import { BUBBLE_FLIP, NEAR_POSITION, NEAR_PROGRESS, pauseWhenHidden, walkPercent, walkState, walker, walkerSvg } from '../src/walker.js';
 
 const vm = (kind: ViewKind, progress: number | null, position: number | null = null) => ({ kind, progress, position });
 
@@ -73,6 +73,16 @@ describe('walkerSvg: mascot.ts art, decorative', () => {
     expect(paused).toContain('m-zz');
     expect(walkerSvg('far')).not.toContain('m-cap');
   });
+  it('the paused cap sits inside the figure, before its closing tags', () => {
+    expect(walkerSvg('paused')).toMatch(/<g class="m-cap">.*<\/g><\/g><\/svg>$/);
+  });
+  it('never throws when mascot.ts draws differently: falls back to the plain mascot', () => {
+    const other = (pose: string) => `<svg class="mascot" data-pose="${pose}" aria-hidden="true"><g class="m-fig"><path d="M0 0"/></g></svg>`;
+    for (const w of ['far', 'near', 'admitted', 'paused'] as const) {
+      expect(() => walkerSvg(w, other)).not.toThrow();
+      expect(walkerSvg(w, other)).toBe(other(w === 'admitted' ? 'party' : w === 'paused' ? 'sleepy' : 'wait'));
+    }
+  });
 });
 
 describe('walker element', () => {
@@ -86,6 +96,11 @@ describe('walker element', () => {
     const fig = w.root.querySelector<HTMLElement>('.walker')!;
     expect(fig.dataset.walk).toBe('far');
     expect(fig.dataset.side).toBe('right');
+    w.set('far', BUBBLE_FLIP + 1);
+    expect(fig.dataset.side).toBe('left');
+    w.set('far', BUBBLE_FLIP);
+    expect(fig.dataset.side).toBe('right');
+    w.set('far', 30);
     const svg = fig.querySelector('svg');
     w.set('far', 40);
     expect(fig.querySelector('svg')).toBe(svg); // the walk cycle is not restarted
@@ -122,7 +137,10 @@ describe('walker styles', () => {
     for (const f of frames) {
       for (const prop of f.matchAll(/([a-z-]+):/g)) expect(['transform', 'opacity']).toContain(prop[1]);
     }
-    expect(own).toMatch(/\.walker-pos \{[^}]*transition: transform /);
+    expect(own).toMatch(/@supports \(width: 1cqw\) \{\s*\.walker-pos \{[^}]*transform: translateX\(calc\(var\(--walk-p, 0\) \* 1cqw\)\);[^}]*transition: transform /);
+  });
+  it('without container units the walker still follows the bar (left: --walk-p %)', () => {
+    expect(own).toMatch(/\.walker-pos \{ position: relative; left: calc\(var\(--walk-p, 0\) \* 1%\); width: 0;/);
   });
   it('reduced motion: no confetti (the global rule stops every animation and transition)', () => {
     expect(css).toMatch(/prefers-reduced-motion: reduce\) \{\s*\*, \*::before, \*::after \{ transition: none !important; animation: none !important;/);
