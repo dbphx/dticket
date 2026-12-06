@@ -166,11 +166,6 @@ func ListOrders(ctx context.Context, q querier, src catalog.SaleSource, customer
       LEFT JOIN catalog.venue v ON v.id = s.venue_id`
 		venue = `v.name`
 	}
-	var afterAt *time.Time
-	var afterID *string
-	if lq.After != nil {
-		afterAt, afterID = &lq.After.CreatedAt, &lq.After.ID
-	}
 	var statuses []string
 	for _, s := range lq.Statuses {
 		statuses = append(statuses, string(s))
@@ -179,16 +174,21 @@ func ListOrders(ctx context.Context, q querier, src catalog.SaleSource, customer
 	if limit < 1 || limit > ListMaxLimit {
 		limit = ListDefaultLimit
 	}
+	// two query texts, with and without the cursor: the keyset predicate is never behind an "IS NULL OR" (a generic
+	// plan would then filter instead of using it as an index condition on orders_customer_created)
+	args := []any{cid, statuses, limit + 1}
+	where := ` WHERE o.customer_id = $1 AND ($2::text[] IS NULL OR o.status::text = ANY($2::text[]))`
+	if lq.After != nil {
+		where += ` AND (o.created_at, o.id) < ($4::timestamptz, $5::uuid)`
+		args = append(args, lq.After.CreatedAt, lq.After.ID)
+	}
 	rows, err := q.Query(ctx, `SELECT o.id::text, o.code, o.status::text, o.event_id::text, coalesce(e.title, ''),
         coalesce(e.slug, ''), o.show_id::text, coalesce(s.name, ''), s.starts_at, coalesce(`+venue+`, ''),
         (SELECT count(*) FROM order_item i WHERE i.order_id = o.id)::int, o.total_amount, o.refunded_amount,
         o.created_at, o.expires_at, o.paid_at
-      FROM orders o`+join+`
-     WHERE o.customer_id = $1
-       AND ($2::timestamptz IS NULL OR (o.created_at, o.id) < ($2::timestamptz, $3::uuid))
-       AND ($4::text[] IS NULL OR o.status::text = ANY($4::text[]))
+      FROM orders o`+join+where+`
      ORDER BY o.created_at DESC, o.id DESC
-     LIMIT $5`, cid, afterAt, afterID, statuses, limit+1)
+     LIMIT $3`, args...)
 	if err != nil {
 		return page, err
 	}
