@@ -34,7 +34,6 @@ export const VI = {
   'user.id': (id: S) => `Mã nhân viên: ${id}`,
   'user.switch': 'Đổi người dùng',
   'user.logout': 'Đăng xuất',
-  'lang.label': 'Ngôn ngữ',
 
   // ---------- common ----------
   'common.cancel': 'Thôi',
@@ -958,7 +957,6 @@ export const EN: Dict = {
   'user.id': (id) => `Staff id: ${id}`,
   'user.switch': 'Switch user',
   'user.logout': 'Sign out',
-  'lang.label': 'Language',
 
   // ---------- common ----------
   'common.cancel': 'Cancel',
