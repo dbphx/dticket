@@ -293,10 +293,21 @@ button[aria-busy="true"] { cursor: progress; }
 .burger::before { top: -6px; }
 .burger::after { top: 6px; }
 .topbar-right { display: flex; align-items: center; gap: 12px; margin-left: auto; flex: none; }
-.lang-switch { display: inline-flex; padding: 2px; border: 1.5px solid var(--line-strong); border-radius: 999px; background: var(--bg); }
-.lang-switch .lang-opt { background: transparent; color: var(--muted); border: 0; box-shadow: none; padding: 4px 10px; font-size: 12px; min-height: 30px; }
-.lang-switch .lang-opt:hover { transform: none; color: var(--ink); }
-.lang-switch .lang-opt[aria-pressed="true"] { background: var(--brand); color: var(--brand-ink); }
+/* the language flag (lang-menu.ts, shared with the buyer web and the waiting page): the current flag opens a small menu */
+.lang { position: relative; display: inline-flex; flex: none; }
+.lang-btn { display: inline-flex; align-items: center; gap: 5px; min-height: 36px; min-width: 44px; padding: 4px 9px; margin: 0;
+  border-radius: 999px; border: 1.5px solid var(--line-strong); background: var(--bg); color: var(--muted); box-shadow: none; }
+.lang-btn:hover, .lang-btn:focus-visible, .lang-btn[aria-expanded="true"] { border-color: var(--brand); color: var(--ink); transform: none; box-shadow: none; background: var(--bg); }
+.lang-caret { width: 0; height: 0; border-left: 4px solid transparent; border-right: 4px solid transparent; border-top: 5px solid currentColor; }
+.flag { display: block; flex: none; border-radius: 3px; }
+.lang-menu { position: absolute; top: calc(100% + 6px); right: 0; z-index: 40; min-width: 10.5rem; padding: 6px; display: grid; gap: 2px;
+  background: var(--panel); border: 1.5px solid var(--line-strong); border-radius: 12px; box-shadow: 0 14px 30px -16px rgba(0, 0, 0, .45); }
+.lang-menu[hidden] { display: none; }
+.lang-item { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 38px; padding: 6px 10px; margin: 0; font-weight: 700;
+  text-align: left; border: 0; border-radius: 8px; background: transparent; color: var(--ink); box-shadow: none; white-space: nowrap; }
+.lang-item:hover, .lang-item:focus-visible { background: var(--panel-2); color: var(--ink); transform: none; box-shadow: none; }
+.lang-item[aria-checked="true"] { font-weight: 900; }
+.lang-item[aria-checked="true"]::after { content: "\2713"; margin-left: auto; padding-left: 8px; }
 .user { position: relative; }
 .user-btn { display: inline-flex; align-items: center; gap: 8px; background: transparent; color: var(--ink); border: 1.5px solid var(--line);
   box-shadow: none; padding: 3px 12px 3px 3px; font-family: inherit; font-weight: 600; text-align: left; }

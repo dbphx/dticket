@@ -1,5 +1,7 @@
-// The page language: Vietnamese unless the buyer picked English with the VI / EN switch (no guessing from the
+// The page language: Vietnamese unless the buyer picked English with the language flag (no guessing from the
 // browser). Kept in localStorage under one key shared by the buyer site and the waiting room (same origin).
+
+import { langMenu } from './lang-menu.js';
 
 export const LANG_KEY = 'dt_lang';
 export type Lang = 'vi' | 'en';
@@ -25,19 +27,13 @@ function safeWrite(key: string, v: string): void {
   }
 }
 
-/** The VI / EN switch: shows the other language; picking it stores the choice and reloads the page. */
-export function langSwitch(doc: Document, current: Lang, opts: { write?: (k: string, v: string) => void; reload?: () => void } = {}): HTMLButtonElement {
-  const next: Lang = current === 'vi' ? 'en' : 'vi';
-  const b = doc.createElement('button');
-  b.type = 'button';
-  b.id = 'lang-switch';
-  b.className = 'lang-switch';
-  b.textContent = next.toUpperCase();
-  b.lang = next;
-  b.setAttribute('aria-label', next === 'en' ? 'Switch to English' : 'Chuyển sang tiếng Việt');
-  b.addEventListener('click', () => {
+/**
+ * The language control (lang-menu.ts): the current language's flag opens a menu "Tiếng Việt" / "English"; picking
+ * the other one stores it and reloads the page.
+ */
+export function langSwitch(doc: Document, current: Lang, opts: { write?: (k: string, v: string) => void; reload?: () => void } = {}): HTMLElement {
+  return langMenu(doc, current, (next) => {
     (opts.write ?? safeWrite)(LANG_KEY, next);
     (opts.reload ?? (() => location.reload()))();
   });
-  return b;
 }

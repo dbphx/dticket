@@ -260,14 +260,17 @@ test('VI / EN: Vietnamese by default even in an English browser; the choice stic
   await page.goto('/events');
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Sự kiện đang mở bán');
   await expect(page.locator('html')).toHaveAttribute('lang', 'vi');
-  await page.locator('#lang-switch').click();
+  await expect(page.locator('#lang-switch')).toHaveAttribute('aria-label', 'Ngôn ngữ: Tiếng Việt');
+  await page.locator('#lang-switch').click(); // the flag opens the language menu
+  await page.getByRole('menuitemradio', { name: 'English' }).click();
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Events on sale');
-  await expect(page.locator('#lang-switch')).toHaveText('VI');
+  await expect(page.locator('#lang-switch')).toHaveAttribute('aria-label', 'Language: English');
   await page.goto('/events/dem-nhac-mua-ha');
-  await expect(page.locator('#lang-switch')).toHaveText('VI'); // still English on the next page
+  await expect(page.locator('#lang-switch')).toHaveAttribute('aria-label', 'Language: English'); // still English on the next page
   await page.goto('/login');
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Sign in');
-  await page.locator('#lang-switch').click(); // back to Vietnamese
+  await page.locator('#lang-switch').click();
+  await page.getByRole('menuitemradio', { name: 'Tiếng Việt' }).click(); // back to Vietnamese
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Đăng nhập');
   await ctx.close();
 });

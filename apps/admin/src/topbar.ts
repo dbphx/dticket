@@ -1,4 +1,4 @@
-// The backoffice top bar (GO-API-137): the DTicket mark and the main sections as tabs on the left; the VI / EN switch
+// The backoffice top bar (GO-API-137): the DTicket mark and the main sections as tabs on the left; the language flag
 // and the signed-in staff (avatar with initials, name or id, role, and a menu with "Đổi người dùng" / "Đăng xuất") on
 // the right. At 640 px and below the tabs fold into a menu button.
 //
@@ -8,6 +8,7 @@
 import { type AdminApi } from './api.js';
 import { h } from './dom.js';
 import { type Lang, lang, t } from './i18n.js';
+import { langMenu } from './lang-menu.js';
 
 /** The signed-in staff as the bar shows it. `role` is a role code; `roleLabel` turns it into words. */
 export interface StaffUser { id: string; name: string | null; role: string }
@@ -77,9 +78,9 @@ export function teardownTopBar(): void {
   for (const f of fs) f();
 }
 
-/** After a VI / EN switch has re-rendered the page: focus back on the language button that was pressed. */
+/** After a language switch has re-rendered the page: focus back on the language flag (now showing `l`). */
 export function focusLang(l: Lang, root: ParentNode = document): void {
-  root.querySelector<HTMLButtonElement>(`.lang-opt[data-lang="${l}"]`)?.focus();
+  root.querySelector<HTMLButtonElement>(`.lang-btn[data-lang="${l}"]`)?.focus();
 }
 
 export function topBar(o: TopBarOptions): HTMLElement {
@@ -113,13 +114,9 @@ export function topBar(o: TopBarOptions): HTMLElement {
   return bar;
 }
 
-/** VI | EN: two toggle buttons, the current one pressed. */
+/** The language flag (lang-menu.ts): the current language's flag opens a menu "Tiếng Việt" / "English". */
 function langSwitch(onLang: (l: Lang) => void): HTMLElement {
-  const cur = lang();
-  const b = (l: Lang, text: string, name: string) => h('button', { type: 'button', class: 'lang-opt', lang: l, 'aria-pressed': String(l === cur),
-    'aria-label': name, 'data-lang': l, onclick: () => { if (l !== lang()) onLang(l); } }, text);
-  return h('div', { class: 'lang-switch', role: 'group', 'aria-label': t('lang.label') },
-    b('vi', 'VI', 'Tiếng Việt'), b('en', 'EN', 'English'));
+  return langMenu(document, lang(), (l) => { if (l !== lang()) onLang(l); });
 }
 
 /** The avatar button and its menu (menu button pattern: arrows move, Escape closes, Tab leaves). */

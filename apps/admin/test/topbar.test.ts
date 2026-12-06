@@ -87,28 +87,34 @@ describe('the section tabs', () => {
     const { el } = mount('#/login', null);
     expect(el.querySelector('nav')).toBeNull();
     expect(el.querySelector('.user')).toBeNull();
-    expect(el.querySelectorAll('.lang-opt')).toHaveLength(2);
+    expect(el.querySelectorAll('.lang-btn')).toHaveLength(1);
   });
 });
 
 describe('the language switch', () => {
-  it('shows the current language pressed and asks for the other one', () => {
+  it('shows the current flag; its menu offers both languages and asks for the other one', () => {
     const { el, onLang } = mount('#/events');
-    const [vi, en] = [...el.querySelectorAll<HTMLButtonElement>('.lang-opt')];
-    expect(vi!.getAttribute('aria-pressed')).toBe('true');
-    expect(en!.getAttribute('aria-pressed')).toBe('false');
+    const b = el.querySelector<HTMLButtonElement>('.lang-btn')!;
+    expect(b.getAttribute('aria-label')).toBe('Ngôn ngữ: Tiếng Việt');
+    expect(b.getAttribute('aria-haspopup')).toBe('menu');
+    expect(b.querySelector('svg.flag-vi')).not.toBeNull();
+    b.click();
+    expect(b.getAttribute('aria-expanded')).toBe('true');
+    const [vi, en] = [...el.querySelectorAll<HTMLButtonElement>('.lang-item')];
+    expect(vi!.getAttribute('aria-checked')).toBe('true');
+    expect(en!.getAttribute('aria-checked')).toBe('false');
+    expect(en!.textContent).toBe('English');
     vi!.click();
     expect(onLang).not.toHaveBeenCalled();
+    b.click();
     en!.click();
     expect(onLang).toHaveBeenCalledWith('en');
   });
-});
 
-describe('the language switch', () => {
-  it('focus goes back to the pressed language after the re-render', () => {
+  it('focus goes back to the language flag after the re-render', () => {
     mount('#/events');
-    focusLang('en');
-    expect((document.activeElement as HTMLElement).dataset.lang).toBe('en');
+    focusLang('vi');
+    expect((document.activeElement as HTMLElement).classList.contains('lang-btn')).toBe(true);
   });
 });
 
@@ -139,7 +145,7 @@ describe('the user menu', () => {
   it('opens with the keyboard, moves with the arrows, closes on Escape back to the button', () => {
     const { el } = mount('#/events');
     const btn = el.querySelector<HTMLButtonElement>('.user-btn')!;
-    const menu = el.querySelector<HTMLElement>('[role="menu"]')!;
+    const menu = el.querySelector<HTMLElement>('.user-menu[role="menu"]')!;
     expect(menu.hidden).toBe(true);
     key(btn, 'ArrowDown');
     expect(menu.hidden).toBe(false);
@@ -162,7 +168,7 @@ describe('the user menu', () => {
     btn.click();
     el.querySelector<HTMLButtonElement>('[data-act="switch-user"]')!.click();
     expect(onSwitchUser).toHaveBeenCalledTimes(1);
-    expect(el.querySelector<HTMLElement>('[role="menu"]')!.hidden).toBe(true);
+    expect(el.querySelector<HTMLElement>('.user-menu[role="menu"]')!.hidden).toBe(true);
     btn.click();
     el.querySelector<HTMLButtonElement>('[data-act="logout"]')!.click();
     expect(onLogout).toHaveBeenCalledTimes(1);
@@ -172,6 +178,6 @@ describe('the user menu', () => {
     const { el } = mount('#/events');
     el.querySelector<HTMLButtonElement>('.user-btn')!.click();
     document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
-    expect(el.querySelector<HTMLElement>('[role="menu"]')!.hidden).toBe(true);
+    expect(el.querySelector<HTMLElement>('.user-menu[role="menu"]')!.hidden).toBe(true);
   });
 });

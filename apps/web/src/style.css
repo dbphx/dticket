@@ -430,10 +430,23 @@ select { font: inherit; padding: 10px 12px; border-radius: 16px; border: 2px sol
 }
 @media (max-width: 22rem) { .account .account-name { display: none; } .account { padding-right: 3px; } }
 
-/* VI / EN switch in the top bar */
-.lang-switch { font: inherit; font-size: .75rem; font-weight: 900; letter-spacing: .08em; padding: 4px 10px; border-radius: 999px;
-  border: 2px solid var(--line-strong); background: var(--card); color: var(--muted); cursor: pointer; }
-.lang-switch:hover, .lang-switch:focus-visible { color: var(--sky); border-color: var(--sky); }
+/* shared:lang:start */
+/* the language flag (lang-menu.ts): the current language's flag opens a small menu */
+.lang { position: relative; display: inline-flex; flex: none; }
+.lang-btn { display: inline-flex; align-items: center; gap: 5px; min-height: 36px; min-width: 44px; padding: 4px 9px; margin: 0; font: inherit;
+  border-radius: 999px; border: 2px solid var(--line-strong); background: var(--card); color: var(--muted); cursor: pointer; box-shadow: none; }
+.lang-btn:hover, .lang-btn:focus-visible, .lang-btn[aria-expanded="true"] { border-color: var(--sky); color: var(--fg); transform: none; box-shadow: none; }
+.lang-caret { width: 0; height: 0; border-left: 4px solid transparent; border-right: 4px solid transparent; border-top: 5px solid currentColor; }
+.flag { display: block; flex: none; border-radius: 3px; }
+.lang-menu { position: absolute; top: calc(100% + 6px); right: 0; z-index: 30; min-width: 10.5rem; padding: 6px; display: grid; gap: 2px;
+  background: var(--card); border: 2px solid var(--edge); border-radius: 14px; box-shadow: 0 14px 30px -16px rgba(var(--shadow), .6); }
+.lang-menu[hidden] { display: none; }
+.lang-item { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 40px; padding: 6px 10px; margin: 0; font: inherit; font-weight: 700;
+  text-align: left; border: 0; border-radius: 10px; background: transparent; color: var(--fg); cursor: pointer; box-shadow: none; white-space: nowrap; }
+.lang-item:hover, .lang-item:focus-visible { background: var(--sky-soft); color: var(--fg); transform: none; box-shadow: none; }
+.lang-item[aria-checked="true"] { font-weight: 900; }
+.lang-item[aria-checked="true"]::after { content: "\2713"; margin-left: auto; padding-left: 8px; }
+/* shared:lang:end */
 
 /* checkout step 2 (the order): event line + countdown on top; details left, the order summary right (sticky) */
 .order-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 24px; }
@@ -592,8 +605,8 @@ body.qr-open { overflow: hidden; }
 @media (max-width: 40rem) {
   .top { flex-wrap: wrap; row-gap: 4px; }
   .nav { flex-wrap: wrap; justify-content: flex-end; gap: 0 14px; }
-  .nav a, .nav button:not(.lang-switch) { min-height: 44px; display: inline-flex; align-items: center; white-space: nowrap; }
-  .lang-switch { min-height: 32px; margin: 6px 0; }
+  .nav > a, .nav > button, .nav .finish-slot a { min-height: 44px; display: inline-flex; align-items: center; white-space: nowrap; }
+  .lang { margin: 4px 0; }
   .account-slot { display: none; } /* "Tài khoản" is right there; the chip only repeats it */
 }
 
