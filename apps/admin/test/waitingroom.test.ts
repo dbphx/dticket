@@ -100,6 +100,21 @@ describe('waiting room: the queue status line (GO-API-136)', () => {
     expect(queueStatus(manual, sess({ state: 'PAUSED', hardPause: true }))).toEqual({ tone: 'warn', canResume: true, text: 'Tạm dừng thủ công' });
     expect(queueStatus(ok, sess({ state: 'PAUSED' })).canResume).toBe(true);
   });
+  it('no leader report (pg unknown): never the green "Đang gọi số" (review)', () => {
+    expect(queueStatus({ ...ok, pg: 'unknown' }, sess({}))).toEqual({ tone: 'warn', canResume: false,
+      text: 'Không có bộ điều khiển — chưa rõ hàng chờ có đang gọi số' });
+    expect(queueStatus({ ...auto('PG_UNWRITABLE'), pg: 'unknown' }, sess({}))).toMatchObject({ tone: 'warn', canResume: true,
+      text: 'Không có bộ điều khiển — chưa rõ hàng chờ có đang gọi số' });
+    // a manual pause is known from PG alone
+    const manual: QueueHealth = { ...ok, pg: 'unknown', hardPause: { on: true, auto: false, reason: 'MANUAL', since: null } };
+    expect(queueStatus(manual, sess({ state: 'PAUSED', hardPause: true })).text).toBe('Tạm dừng thủ công');
+  });
+  it('Postgres down with a manual pause never promises to resume by itself (review)', () => {
+    const manual: QueueHealth = { ...ok, pg: 'down', hardPause: { on: true, auto: false, reason: 'MANUAL', since: null } };
+    const st = queueStatus(manual, sess({ state: 'PAUSED', hardPause: true }));
+    expect(st).toEqual({ tone: 'err', canResume: true, text: 'Mất kết nối Postgres — hàng chờ đang tạm dừng thủ công' });
+    expect(st.text).not.toContain('tự tiếp tục');
+  });
   it('Postgres down wins; Redis down cannot resume', () => {
     expect(queueStatus({ ...auto('PG_UNWRITABLE'), pg: 'down' }, sess({}))).toEqual({ tone: 'err', canResume: true,
       text: 'Mất kết nối Postgres — hàng chờ tạm dừng, sẽ tự tiếp tục khi Postgres ổn định' });

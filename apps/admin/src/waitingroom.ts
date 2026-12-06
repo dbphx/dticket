@@ -127,11 +127,18 @@ export function queueStatus(h: QueueHealth | null | undefined, s: Pick<WrSession
   const hp = h ? h.hardPause : s.hardPause ? { on: true, auto: false, reason: null, since: null } : null;
   const paused = !!hp?.on;
   if (h?.pg === 'down') {
-    return { tone: 'err', canResume: paused,
-      text: paused ? 'Mất kết nối Postgres — hàng chờ tạm dừng, sẽ tự tiếp tục khi Postgres ổn định' : 'Mất kết nối Postgres' };
+    // only the controller's own pause resumes by itself; an admin's stays until someone resumes it
+    const tail = !paused ? '' : hp!.auto ? ' — hàng chờ tạm dừng, sẽ tự tiếp tục khi Postgres ổn định'
+      : ' — hàng chờ đang tạm dừng thủ công';
+    return { tone: 'err', canResume: paused, text: `Mất kết nối Postgres${tail}` };
   }
   if (h?.redis === 'down') return { tone: 'err', canResume: false, text: 'Mất kết nối Redis — không đọc được trạng thái hàng chờ' };
   if (hp?.on && !hp.auto) return { tone: 'warn', canResume: true, text: 'Tạm dừng thủ công' };
+  // no leader report (no controller ticking this queue, or it is recovering): nobody is called and nothing resumes
+  // by itself, whatever the session row says
+  if (h?.pg === 'unknown') {
+    return { tone: 'warn', canResume: paused, text: 'Không có bộ điều khiển — chưa rõ hàng chờ có đang gọi số' };
+  }
   if (hp?.on) {
     const at = h?.autoResume ? `, tự tiếp tục lúc ${vnClock(h.autoResume.resumesAt)}` : '';
     return { tone: 'warn', canResume: true, text: `Tạm dừng — ${pauseCause(hp.reason)}${at}` };
