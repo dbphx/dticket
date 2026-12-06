@@ -111,6 +111,17 @@ describe('view()', () => {
     expect(vm.position).toBe(20);
   });
 
+  it('the queue\'s own hard pause (ACTIVE + hardPause): a calm "technical issue, resumes by itself" (GO-API-136)', () => {
+    const vm = view(status({ state: 'ACTIVE', hardPause: true, serving: 10 }), waiting(30), clockAt(NOW));
+    expect(vm.kind).toBe('PAUSED');
+    expect(vm.position).toBe(20);
+    expect(vm.detail).toBe('Hàng chờ tạm dừng do sự cố kỹ thuật, sẽ tự tiếp tục — bạn không mất chỗ.');
+    expect(vm.detail).not.toMatch(/postgres|redis/i);
+    // the organiser's pause (state PAUSED, hard or not) keeps its own words
+    expect(view(status({ state: 'PAUSED', hardPause: true, serving: 10 }), waiting(30), clockAt(NOW)).detail)
+      .toBe('Ban tổ chức đang tạm dừng. Bạn vẫn giữ nguyên vị trí.');
+  });
+
   it('DRAINING without a ticket: closed to new joins; with a ticket: still waiting', () => {
     const closed = view(status({ state: 'DRAINING' }), null, clockAt(NOW));
     expect(closed.kind).toBe('DRAINING');

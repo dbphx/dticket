@@ -156,7 +156,10 @@ export function view(s: StatusJson | null, ticket: TicketView | null, clock: Ser
     eta: etaText(position, s.advancePerSec, t),
   };
   if (s.state === 'PAUSED' || s.hardPause) {
-    return vm({ kind: 'PAUSED', headline: t.paused, detail: t.pausedDetail, ...waitingFields, eta: null });
+    // a hard pause without PAUSED is the queue's own (a technical fault, GO-API-136): it resumes by itself.
+    // The organiser's pause (soft or hard) always moves the state to PAUSED.
+    const detail = s.state === 'PAUSED' ? t.pausedDetail : t.pausedTechDetail;
+    return vm({ kind: 'PAUSED', headline: t.paused, detail, ...waitingFields, eta: null });
   }
   return vm({ kind: 'WAITING', headline: t.position(position.toLocaleString(t.lang === 'en' ? 'en-US' : 'vi-VN')), detail: t.dontReload, ...waitingFields });
 }

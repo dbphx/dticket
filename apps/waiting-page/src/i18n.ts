@@ -33,6 +33,8 @@ export interface Strings {
   admitted: string;
   paused: string;
   pausedDetail: string;
+  /** A hard pause the queue set by itself (a technical fault; state still ACTIVE): it resumes by itself. */
+  pausedTechDetail: string;
   draining: string;
   reconnecting: string;
   reconnectingDetail: string;
@@ -111,6 +113,7 @@ export const VI: Strings = {
   admitted: 'Đến lượt bạn!',
   paused: 'Tạm dừng cho vào',
   pausedDetail: 'Ban tổ chức đang tạm dừng. Bạn vẫn giữ nguyên vị trí.',
+  pausedTechDetail: 'Hàng chờ tạm dừng do sự cố kỹ thuật, sẽ tự tiếp tục — bạn không mất chỗ.',
   draining: 'Hàng chờ đã đóng, không nhận thêm người mới.',
   reconnecting: 'Đang kết nối lại…',
   reconnectingDetail: 'Bạn không mất lượt. Trang sẽ tự cập nhật.',
@@ -181,6 +184,7 @@ export const EN: Strings = {
   admitted: "It's your turn!",
   paused: 'Admissions paused',
   pausedDetail: 'The organiser has paused admissions. You keep your place.',
+  pausedTechDetail: 'The queue is paused by a technical issue and will resume by itself. You keep your place.',
   draining: 'The queue is closed to new customers.',
   reconnecting: 'Reconnecting…',
   reconnectingDetail: "You won't lose your place. This page updates by itself.",
