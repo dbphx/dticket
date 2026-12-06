@@ -67,8 +67,23 @@ export interface TopBarOptions {
 }
 
 let seq = 0;
+/** What the last bar left on `document` (the user menu's outside-click listener): undone when a new bar replaces it. */
+let teardown: (() => void)[] = [];
+
+/** Removes what the current bar registered outside itself; topBar() calls it before building the next one. */
+export function teardownTopBar(): void {
+  const fs = teardown;
+  teardown = [];
+  for (const f of fs) f();
+}
+
+/** After a VI / EN switch has re-rendered the page: focus back on the language button that was pressed. */
+export function focusLang(l: Lang, root: ParentNode = document): void {
+  root.querySelector<HTMLButtonElement>(`.lang-opt[data-lang="${l}"]`)?.focus();
+}
 
 export function topBar(o: TopBarOptions): HTMLElement {
+  teardownTopBar();
   const id = ++seq;
   const active = sectionOf(o.here);
   const bar = h('header', { class: 'topbar', 'data-topbar': '' });
@@ -86,6 +101,7 @@ export function topBar(o: TopBarOptions): HTMLElement {
       'aria-label': t('nav.menu') }, h('span', { class: 'burger', 'aria-hidden': 'true' }));
     const setOpen = (open: boolean) => { nav.classList.toggle('open', open); toggle.setAttribute('aria-expanded', String(open)); };
     toggle.addEventListener('click', () => setOpen(!nav.classList.contains('open')));
+    toggle.addEventListener('keydown', (e) => { if (e.key === 'Escape' && nav.classList.contains('open')) { e.preventDefault(); setOpen(false); } });
     nav.addEventListener('click', (e) => { if ((e.target as Element).closest('a')) setOpen(false); });
     nav.addEventListener('keydown', (e) => { if (e.key === 'Escape' && nav.classList.contains('open')) { setOpen(false); toggle.focus(); } });
     bar.append(toggle, nav);
@@ -123,7 +139,11 @@ function userMenu(u: StaffUser, id: number, o: TopBarOptions): HTMLElement {
     item(t('user.switch'), 'switch-user', o.onSwitchUser),
     item(t('user.logout'), 'logout', o.onLogout));
   const items = () => [...menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
-  const onDoc = (e: MouseEvent) => { if (!wrap.contains(e.target as Node)) close(false); };
+  const onDoc = (e: MouseEvent) => {
+    if (!wrap.isConnected) { document.removeEventListener('mousedown', onDoc); return; } // the bar was replaced
+    if (!wrap.contains(e.target as Node)) close(false);
+  };
+  teardown.push(() => document.removeEventListener('mousedown', onDoc));
   const open = (focus: 'first' | 'last' = 'first') => {
     menu.hidden = false;
     btn.setAttribute('aria-expanded', 'true');

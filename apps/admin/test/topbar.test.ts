@@ -3,12 +3,13 @@
 // menu (keyboard: arrows, Escape) with "Đổi người dùng" / "Đăng xuất".
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setLang } from '../src/i18n.js';
-import { devStaffSource, displayName, initials, roleLabel, sectionOf, topBar, type StaffUser } from '../src/topbar.js';
+import { devStaffSource, displayName, focusLang, initials, roleLabel, sectionOf, teardownTopBar, topBar, type StaffUser } from '../src/topbar.js';
 
 const ID = '00000000-0000-4000-8000-0000000000a1';
 const DEV: StaffUser = { id: ID, name: null, role: 'DEV' };
 
 afterEach(() => {
+  teardownTopBar();
   document.body.replaceChildren();
   setLang('vi', { persist: false });
 });
@@ -73,6 +74,15 @@ describe('the section tabs', () => {
     expect(toggle.getAttribute('aria-expanded')).toBe('false');
   });
 
+  it('Escape on the menu button closes the tabs', () => {
+    const { el } = mount('#/events');
+    const toggle = el.querySelector<HTMLButtonElement>('.topnav-toggle')!;
+    toggle.click();
+    key(toggle, 'Escape');
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(el.querySelector('nav')!.classList.contains('open')).toBe(false);
+  });
+
   it('the sign-in page has no tabs and no user, only the language switch', () => {
     const { el } = mount('#/login', null);
     expect(el.querySelector('nav')).toBeNull();
@@ -94,7 +104,28 @@ describe('the language switch', () => {
   });
 });
 
+describe('the language switch', () => {
+  it('focus goes back to the pressed language after the re-render', () => {
+    mount('#/events');
+    focusLang('en');
+    expect((document.activeElement as HTMLElement).dataset.lang).toBe('en');
+  });
+});
+
 describe('the user menu', () => {
+  it('a bar rebuilt while its menu is open leaves no listener on the document', () => {
+    const add = vi.spyOn(document, 'addEventListener');
+    const remove = vi.spyOn(document, 'removeEventListener');
+    const { el } = mount('#/events');
+    el.querySelector<HTMLButtonElement>('.user-btn')!.click();
+    const onDoc = add.mock.calls.find(([type]) => type === 'mousedown')![1];
+    el.remove();
+    mount('#/events'); // the router rebuilds the bar
+    expect(remove.mock.calls.some(([type, f]) => type === 'mousedown' && f === onDoc)).toBe(true);
+    add.mockRestore();
+    remove.mockRestore();
+  });
+
   it('shows avatar initials, the id and the dev role', () => {
     const { el } = mount('#/events');
     const btn = el.querySelector<HTMLButtonElement>('.user-btn')!;
