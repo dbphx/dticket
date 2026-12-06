@@ -66,7 +66,7 @@ name: `identity`, `catalog`, `commerce`, `notification`, and **`waiting-room` fo
 | `dticket-commerce` | `COMMERCE_DATABASE_URL`, `REDIS_URL`, `TURNSTILE_SECRET`, `PAYMENT_METHODS` (e.g. `VNPAY,MOMO`), and the keys of each gateway it lists: VNPay `VNPAY_TMN_CODE`, `VNPAY_HASH_SECRET`, `VNPAY_PAY_URL`, `VNPAY_API_URL`; MoMo `MOMO_PARTNER_CODE`, `MOMO_ACCESS_KEY`, `MOMO_SECRET_KEY`, `MOMO_ENDPOINT`. Optional: `PAYMENT_PUBLIC_BASE_URL` (overrides the ConfigMap's; the origin the gateways call for IPN / return). Every commerce Pod of a database must get the same gateways: a Pod without one hands that gateway's jobs back every minute (WARN `gateway not enabled in this process`) |
 | `dticket-ticketing` | `TICKETING_DATABASE_URL`, `TICKET_SIGNING_KEYS`, `TICKET_SIGNING_ACTIVE_KID` (the ticket QR keys) |
 | `dticket-notification` | `NOTIFICATION_DATABASE_URL`, `SMTP_*` |
-| `dticket-queue-http`, `dticket-queue-controller` | `WAITINGROOM_DATABASE_URL`, `REDIS_URL`, `INTERNAL_TOKEN`, `WR_TICKET_KEYS`, `WR_ADMISSION_KEYS` (the waiting room signing keys), `TURNSTILE_SECRET`; ConfigMap `TURNSTILE_MODE=real` and `TURNSTILE_HOSTNAMES` (the site hostnames; required in production) |
+| `dticket-queue-http`, `dticket-queue-controller` | `WAITINGROOM_DATABASE_URL`, `REDIS_URL`, `INTERNAL_TOKEN` (queue-http, >= 16 chars), `WR_TICKET_KEYS` + `WR_TICKET_ACTIVE_KID`, `WR_ADMISSION_KEYS` + `WR_ADMISSION_ACTIVE_KID` (the waiting room signing keys, queue-http), `TURNSTILE_SECRET` (both: the controller builds the verifier too; a Cloudflare test secret is refused in production). The base ConfigMaps set the queue's production adapters `IDENTITY_MODE=real` (the queue's `mock`/`real`, not commerce's `remote`), `TURNSTILE_MODE=real`, `METRICS_MODE=real`, and `TURNSTILE_HOSTNAMES` as a placeholder (`dticket.example.invalid`): **set the real buyer hostname(s)** in `overlays/prod-gcp/config.yaml` (both queue ConfigMaps), else every join is refused `BOT_CHECK_FAILED`. Unset or `mock` modes, or no `TURNSTILE_HOSTNAMES`, make the queue refuse to start under `APP_ENV=production` |
 | every service Secret above | prod-gcp adds `KAFKA_SASL_USERNAME`, `KAFKA_SASL_PASSWORD` (Managed Kafka service account key), and `REDIS_URL` is `rediss://` (Memorystore) |
 | `dticket-kafkatopics` | `KAFKA_SASL_USERNAME`, `KAFKA_SASL_PASSWORD` (optional Secret of the `kafkatopics` Job: Managed Kafka needs SASL even to create topics) |
 | `dticket-migrate` | `DATABASE_URL` (the owner role `dticket`) |
@@ -77,7 +77,12 @@ in the namespace: identity, commerce, queue-http and queue-controller mount it a
 Service DSNs through the pooler carry `target_session_attrs=read-write` (samples in `overlays/prod-gcp/config.yaml`).
 
 Not complete for a production launch: the buyer OTP has no provider yet (`OTP_MODE` only accepts `log`, refused
-outside development), and the prod values in the ConfigMaps (`KAFKA_BROKERS`, public URLs) are placeholders.
+outside development: identity does not start under `APP_ENV=production`, i.e. in `overlays/dev` and `overlays/prod-gcp`), and the prod values in the ConfigMaps (`KAFKA_BROKERS`, public URLs, `TURNSTILE_HOSTNAMES`, `PAYMENT_RETURN_ORIGINS`) are placeholders.
+
+Startup check: `go test ./backend/cmd/...` runs `TestK8sOverlaysStart` in each service's package. It renders every
+overlay (`kubectl kustomize`; skipped without kubectl), assembles each Deployment's env from its ConfigMaps plus
+placeholder Secrets (the keys in the table above) and runs the binary's own startup validation, so a missing or
+wrong ConfigMap value that would crash-loop a Pod fails the build (`internal/testkit/k8senv`).
 
 ## Single-leader work with several replicas
 

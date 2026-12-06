@@ -38,3 +38,20 @@ data:
   # set the real buyer domain(s), e.g. "https://dticket.vn,https://www.dticket.vn". An origin not listed (or this
   # left wrong) only falls back to PAYMENT_PUBLIC_BASE_URL; the IPN URL is always PAYMENT_PUBLIC_BASE_URL.
   PAYMENT_RETURN_ORIGINS: "https://dticket.example.invalid"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dticket-queue-http
+data:
+  # Hostnames the Turnstile widget is solved on (the siteverify answer's hostname, comma list, no scheme). Placeholder:
+  # set the real buyer domain(s), e.g. "dticket.vn,www.dticket.vn" (the same hosts as PAYMENT_RETURN_ORIGINS). Wrong
+  # here = every join refused 403 BOT_CHECK_FAILED. TURNSTILE_SECRET is in the Secret dticket-queue-http.
+  TURNSTILE_HOSTNAMES: "dticket.example.invalid"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dticket-queue-controller
+data:
+  TURNSTILE_HOSTNAMES: "dticket.example.invalid" # the same list as dticket-queue-http (the controller builds the verifier too)

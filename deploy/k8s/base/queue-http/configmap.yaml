@@ -10,6 +10,15 @@ data:
   WR_HTTP_INTERNAL_ADDR: ":3090"
   ADMIN_ENABLED: "true"
   NODE_ENV: "production"
+  # The queue's adapters (internal/wr/adapters): production (APP_ENV=production, dticket-common) refuses mock or unset
+  # modes. IDENTITY_MODE here is the queue's mock|real (its token verifier), not commerce's remote|inprocess.
+  # METRICS_MODE=real: the controller reads the api's published health (apihealth), no external pipeline.
+  IDENTITY_MODE: "real"
+  TURNSTILE_MODE: "real" # TURNSTILE_SECRET comes from the Secret dticket-queue-http (README.md)
+  METRICS_MODE: "real"
+  # Hostnames the Turnstile widget may be solved on (siteverify answer's hostname, comma list; required in production,
+  # no default). Placeholder: prod-gcp sets the real buyer domain(s) (overlays/prod-gcp/config.yaml).
+  TURNSTILE_HOSTNAMES: "dticket.example.invalid"
   IDENTITY_JWKS_URL: "http://identity:4021/v1/auth/.well-known/jwks.json"
   IDENTITY_GRPC: "identity:9021"
   TRUST_PROXY_HOPS: "1"
