@@ -3,8 +3,10 @@
 package store_test
 
 import (
+	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
@@ -94,6 +96,78 @@ func TestRedeemFIFO(t *testing.T) {
 		require.Equal(t, store.RedeemReserved, e.redeem(t, "b", b, "jb").Kind) // 2 free, 1 lower alive (a)
 		busy(t, e.redeem(t, "c", c, "jc"), "QUEUE_AHEAD") // 1 free, a still alive
 		require.Equal(t, store.RedeemReserved, e.redeem(t, "a", a, "ja").Kind)
+	})
+
+	e.run(t, "a hard pause longer than the grace keeps the order: waiters refused WR_PAUSED stay alive", func(t *testing.T) {
+		lo, hi := twoCalled(t, 1, 1_000)
+		future := float64(e.redisNowMs(t) + 600_000)
+		require.NoError(t, e.rdb.ZAdd(ctx, e.k.Active, redis.Z{Score: future, Member: "someone"}).Err())
+		busy(t, e.redeem(t, "low", lo, "jl"), "CHECKOUT_FULL")
+		busy(t, e.redeem(t, "high", hi, "jh"), "CHECKOUT_FULL")
+		e.patchCfg(t, "hardPause", "1")
+		// > LineLiveMs of pause: both last seen long ago, then both retry during the pause
+		old := float64(e.redisNowMs(t) - core.LineLiveMs - 5_000)
+		require.NoError(t, e.rdb.ZAdd(ctx, e.k.Door, redis.Z{Score: old, Member: "low"}, redis.Z{Score: old, Member: "high"}).Err())
+		for _, b := range []struct {
+			cid string
+			seq int64
+		}{{"low", lo}, {"high", hi}} {
+			r := e.redeem(t, b.cid, b.seq, "j")
+			require.Equal(t, core.ErrPaused, r.Code, "%+v", r)
+		}
+		// resume with the place free: the higher one retries first and still waits for the lower one
+		e.patchCfg(t, "hardPause", "0")
+		require.NoError(t, e.rdb.ZRem(ctx, e.k.Active, "someone").Err())
+		busy(t, e.redeem(t, "high", hi, "jh"), "QUEUE_AHEAD")
+		require.Equal(t, store.RedeemReserved, e.redeem(t, "low", lo, "jl").Kind)
+	})
+
+	e.run(t, "a rolled-back lower buyer keeps its place for the retry", func(t *testing.T) {
+		lo, hi := twoCalled(t, 1, 1_000)
+		require.Equal(t, store.RedeemReserved, e.redeem(t, "low", lo, "jl").Kind)
+		ok, err := e.s.RollbackAdmission(ctx, "low", "jl")
+		require.NoError(t, err)
+		require.True(t, ok)
+		e.setActiveClock(t, core.LineLiveMs+5_000) // past the called-time grace: the door keeps it alive
+		busy(t, e.redeem(t, "high", hi, "jh"), "QUEUE_AHEAD")
+		require.Equal(t, store.RedeemReserved, e.redeem(t, "low", lo, "jl2").Kind)
+	})
+
+	e.run(t, "a lower member revoked, or rejoined with a new number, does not hold the place", func(t *testing.T) {
+		_, hi := twoCalled(t, 1, 1_000)
+		require.NoError(t, e.s.RevokeCustomer(ctx, "low", nil))
+		require.Equal(t, store.RedeemReserved, e.redeem(t, "high", hi, "jh").Kind)
+
+		require.NoError(t, e.rdb.FlushDB(ctx).Err())
+		e.setCfg(t, 1_000_000)
+		lo, hi := twoCalled(t, 1, 1_000)
+		e.putEntry(t, "low", store.Entry{Seq: i64(lo), Status: core.EntryExpired})
+		require.Greater(t, seqOf(t, e.join(t, "low", nil)), hi) // back at the end of the line
+		require.Equal(t, store.RedeemReserved, e.redeem(t, "high", hi, "jh").Kind)
+	})
+
+	e.run(t, "the tick prunes dead members: more than one scan of no-shows below, the live buyer gets in", func(t *testing.T) {
+		e.leader(t, "L", time.Minute)
+		e.patchCfg(t, "maxActive", 1)
+		const dead = 300
+		for i := 1; i <= dead; i++ {
+			cid := fmt.Sprintf("gone-%d", i)
+			e.putEntry(t, cid, store.Entry{Seq: i64(int64(i)), Status: core.EntryWaiting})
+			require.NoError(t, e.rdb.ZAdd(ctx, e.k.Line, redis.Z{Score: float64(i), Member: cid}).Err())
+		}
+		e.addPassed(t, 0, dead) // the no-shows were called at activeClock 0
+		live := int64(dead + 1)
+		e.putEntry(t, "live", store.Entry{Seq: i64(live), Status: core.EntryWaiting})
+		require.NoError(t, e.rdb.ZAdd(ctx, e.k.Line, redis.Z{Score: float64(live), Member: "live"}).Err())
+		e.addPassed(t, 100_000, live)
+		e.setServing(t, live)
+		e.setActiveClock(t, 100_000)
+		n, err := e.s.PruneLine(ctx, "L")
+		require.NoError(t, err)
+		require.EqualValues(t, dead, n)
+		require.Equal(t, store.RedeemReserved, e.redeem(t, "live", live, "jl").Kind)
+		_, err = e.s.PruneLine(ctx, "other")
+		require.ErrorIs(t, err, store.ErrNotLeader)
 	})
 
 	e.run(t, "concurrent redeems (many queue-http replicas): the lowest called number always gets the one place", func(t *testing.T) {

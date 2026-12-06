@@ -844,6 +844,21 @@ func (s *Store) PruneActive(ctx context.Context, leaderID string) (int64, error)
 	return toInt(r[1]), nil
 }
 
+// PruneLineLimit: the lowest called line members pruneLine looks at per tick (GO-API-142).
+const PruneLineLimit = 1000
+
+// PruneLine removes dead called members from the line (prune_line.lua; leader-gated), at most PruneLineLimit
+// looked at per call. Returns how many were removed.
+func (s *Store) PruneLine(ctx context.Context, leaderID string) (int64, error) {
+	k := s.K
+	r, err := s.runOK(ctx, "pruneLine", wrPruneLine, []string{k.Leader, k.Line, k.Door, k.Passed, k.Serving, k.ActiveClock},
+		leaderID, k.Prefix, fmtInt(core.LineLiveMs), fmtInt(PruneLineLimit))
+	if err != nil {
+		return 0, err
+	}
+	return toInt(r[1]), nil
+}
+
 // SetCeiling is raise-only (§5.5). PG issued_ceiling must already hold value. Returns the ceiling now in Redis.
 func (s *Store) SetCeiling(ctx context.Context, leaderID string, value int64) (int64, error) {
 	r, err := s.runOK(ctx, "setCeiling", wrSetCeiling, []string{s.K.Leader, s.K.Ceiling}, leaderID, fmtInt(value))

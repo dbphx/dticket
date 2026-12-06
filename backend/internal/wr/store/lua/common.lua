@@ -60,10 +60,29 @@ end
 -- whose entry is no longer WAITING with that seq is stale and redeem prunes it.
 local function line_add(ekey, seq)
   local prefix, cid = string.match(ekey, '^(.*)e:([^:]+)$')
-  if prefix and seq and seq ~= '' then redis.call('ZADD', prefix .. 'line', seq, cid) end
+  if prefix and seq and seq ~= '' then
+    redis.call('ZADD', prefix .. 'line', seq, cid)
+    redis.call('EXPIRE', prefix .. 'line', ENTRY_TTL)
+  end
 end
 
 local function line_del(ekey)
   local prefix, cid = string.match(ekey, '^(.*)e:([^:]+)$')
   if prefix then redis.call('ZREM', prefix .. 'line', cid) end
+end
+
+-- line_alive: does line member (cid, seq) still hold its place for the checkout (§7.3 step 10a)? Only a called
+-- (seq <= serving) WAITING entry with that seq. Seen at the door within lineLiveMs (any refusal, WR_PAUSED
+-- included, so a hard pause keeps the waiters alive) → alive. Otherwise only a buyer who never tried: called
+-- within lineLiveMs of activeClock (no passed record → dead). Shared by redeem.lua and prune_line.lua.
+local function line_alive(prefix, cid, seq, serving, clock, now, lineLive, doorKey, passedKey)
+  if seq > serving then return false end
+  local o = redis.call('HMGET', prefix .. 'e:' .. cid, 'status', 'seq', 'firstTryAt')
+  if o[1] ~= 'WAITING' or tonumber(o[2]) ~= seq then return false end
+  local seen = doorKey and tonumber(redis.call('ZSCORE', doorKey, cid))
+  if seen and seen >= now - lineLive then return true end
+  if o[3] and o[3] ~= '' then return false end
+  local h = redis.call('ZRANGEBYSCORE', passedKey, seq, '+inf', 'LIMIT', 0, 1)
+  local calledAt = tonumber(h[1]) or (clock - lineLive - 1)
+  return clock - calledAt <= lineLive
 end

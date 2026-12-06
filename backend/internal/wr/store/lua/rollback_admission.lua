@@ -8,5 +8,11 @@ if v[1] ~= 'ADMITTED' or v[2] ~= ARGV[1] or (v[3] and v[3] ~= '') then return 0 
 redis.call('ZREM', KEYS[2], ARGV[1])
 redis.call('HSET', KEYS[1], 'status', 'WAITING', 'jti', '', 'admExp', '', 'admJwt', '')
 touch(KEYS[1])
+-- back in line, seen at the door now: the buyer was just here, it keeps its place for the retry (GO-API-142)
 line_add(KEYS[1], redis.call('HGET', KEYS[1], 'seq'))
+local prefix, cid = string.match(KEYS[1], '^(.*)e:([^:]+)$')
+if prefix then
+  redis.call('ZADD', prefix .. 'door', now_ms(), cid)
+  redis.call('PEXPIRE', prefix .. 'door', 60000) -- 6 × core.DoorLiveMs, as redeem's at_door
+end
 return 1

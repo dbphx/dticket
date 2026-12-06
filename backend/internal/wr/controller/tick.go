@@ -185,6 +185,10 @@ func (c *Controller) TickOnce(ctx context.Context) (TickReport, error) {
 	if _, err := c.store.PruneActive(ctx, c.ID()); err != nil {
 		return TickReport{}, err
 	}
+	// GO-API-142: drop no-shows from the line so redeem's FIFO check (§7.3 step 10a) stays on its fast path
+	if _, err := c.store.PruneLine(ctx, c.ID()); err != nil {
+		return TickReport{}, err
+	}
 	if err := c.syncCarried(ctx, cur.SessionID); err != nil {
 		return TickReport{}, err
 	}

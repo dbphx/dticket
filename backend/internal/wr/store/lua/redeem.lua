@@ -78,9 +78,17 @@ if state == 'PREQUEUE' or state == 'OPENING' or seq > serving then
   return err('WR_NOT_YET', { serving = serving })
 end
 
--- 7. paused
+-- 7. paused. A called waiter refused here still counts as seen at the door and stays in line (GO-API-142 review):
+-- after a long pause the free places go to the lowest numbers that kept waiting, not to whoever retries first.
 local brake = tonumber(c[3]) or 0
-if c[2] == '1' or brake == 0 then return err('WR_PAUSED') end
+if c[2] == '1' or brake == 0 then
+  if e.status == 'WAITING' and KEYS[9] then
+    redis.call('ZADD', KEYS[9], now, ARGV[4])
+    redis.call('PEXPIRE', KEYS[9], 6 * tonumber(ARGV[5] or '10000'))
+    line_add(ekey, e.seq)
+  end
+  return err('WR_PAUSED')
+end
 
 -- 8. redeem window, measured in activeClock (hardPause/RECOVERING do not count)
 local clock = tonumber(redis.call('GET', KEYS[5]) or '0')
@@ -137,19 +145,7 @@ if redis.call('ZCOUNT', lineKey, '-inf', below) >= free then
   local m = redis.call('ZRANGEBYSCORE', lineKey, '-inf', below, 'WITHSCORES', 'LIMIT', 0, LINE_SCAN)
   for i = 1, #m, 2 do
     local ocid, oseq = m[i], tonumber(m[i + 1])
-    local o = redis.call('HMGET', ARGV[3] .. 'e:' .. ocid, 'status', 'seq', 'firstTryAt')
-    local alive = false
-    if o[1] == 'WAITING' and tonumber(o[2]) == oseq and oseq <= serving then
-      if o[3] and o[3] ~= '' then
-        local seen = KEYS[9] and tonumber(redis.call('ZSCORE', KEYS[9], ocid))
-        alive = seen ~= nil and seen >= now - lineLive
-      else
-        local h = redis.call('ZRANGEBYSCORE', KEYS[6], oseq, '+inf', 'LIMIT', 0, 1)
-        local calledAt = tonumber(h[1]) or clock
-        alive = clock - calledAt <= lineLive
-      end
-    end
-    if alive then
+    if line_alive(ARGV[3], ocid, oseq, serving, clock, now, lineLive, KEYS[9], KEYS[6]) then
       ahead = ahead + 1
       if ahead >= free then break end
     else
