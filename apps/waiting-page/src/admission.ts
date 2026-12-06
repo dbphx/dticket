@@ -65,7 +65,7 @@ export interface AdmissionDeps {
 /** Why a called buyer is held for a place in the checkout, and the cap the session runs (if given). */
 export interface CheckoutFull {
   maxActive: number | null;
-  /** QUEUE_AHEAD: a place is free but kept for someone with a lower number who is coming (FIFO, GO-API-142). */
+  /** QUEUE_AHEAD: free places are kept for people with lower numbers still coming (FIFO, GO-API-142). */
   ahead: boolean;
 }
 
