@@ -47,6 +47,8 @@ type GateState struct {
 	On      bool     `json:"on"`
 	Session *Session `json:"session"`
 	Live    GateLive `json:"live"`
+	// Health is the queue's status line (GO-API-136); nil while the gate is off.
+	Health *Health `json:"health,omitempty"`
 }
 
 // GateOffResult is POST …/off: the session it ended (null when the gate was already off).
@@ -79,7 +81,7 @@ func (s *Service) Gate(ctx context.Context, id string) (GateState, error) {
 		return GateState{}, nil
 	}
 	sess := ToSession(row)
-	out := GateState{On: true, Session: &sess}
+	out := GateState{On: true, Session: &sess, Health: s.health(ctx, row)}
 	// the numbers are this session's only: a Redis cfg of another (the previous, ended) session or none
 	// yet (SCHEDULED before the controller's first tick) answers zeros.
 	// a Redis outage must not hide the switch: OFF only writes PG, so staff can still turn the gate off

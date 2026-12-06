@@ -51,7 +51,7 @@ var Actions = []string{"open-prequeue", "open", "pause", "hard-pause", "resume",
 // ReportEvents are the audit_log actions the report lists as brake / pause / recovery events (§11.3).
 var ReportEvents = []string{
 	"WR_OPENING", "WR_OPENING_RECONCILED", "WR_BRAKE", "WR_AUTO_HARD_PAUSE", "WR_RECOVERY", "WR_OPEN_PREQUEUE", "WR_OPEN", "WR_PAUSE",
-	"WR_HARD_PAUSE", "WR_RESUME", "WR_DRAIN", "WR_END",
+	"WR_HARD_PAUSE", "WR_RESUME", "WR_DRAIN", "WR_END", pg.AutoResumeAuditAction,
 }
 
 // Error is the TS ApiError the service throws: code + status + optional details (nil = absent).
@@ -119,6 +119,8 @@ type Store interface {
 	UnmarkCustomerBlocked(ctx context.Context, cid string) error
 	Arm(ctx context.Context, epoch int64, sessionID string) error
 	Disarm(ctx context.Context, epoch int64, sessionID string) (bool, error)
+	// the controller leader's health report (GO-API-136)
+	ReadQueueHealth(ctx context.Context) (*store.QueueHealth, error)
 }
 
 var (
@@ -262,12 +264,13 @@ func (s *Service) ListSessions(ctx context.Context, eventID, queueID string) ([]
 	return out, nil
 }
 
-func (s *Service) GetSession(ctx context.Context, id string) (Session, error) {
+// GetSession is the session and its health block (GO-API-136).
+func (s *Service) GetSession(ctx context.Context, id string) (SessionDetail, error) {
 	row, err := s.sessionOr404(ctx, id)
 	if err != nil {
-		return Session{}, err
+		return SessionDetail{}, err
 	}
-	return ToSession(row), nil
+	return SessionDetail{Session: ToSession(row), Health: s.health(ctx, row)}, nil
 }
 
 // CreateSession: §4.1 defaults; one live session per queue (wrs_one_live → 409); epoch = max + 1.

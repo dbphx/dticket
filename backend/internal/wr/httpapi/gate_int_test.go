@@ -257,6 +257,20 @@ func TestGateOnOff(t *testing.T) {
 		live := a.api("GET", gateBase+"/"+ev, nil).json(t)["live"].(map[string]any)
 		require.EqualValues(t, 30, live["waiting"])
 		require.EqualValues(t, 30_000, live["maxActive"])
+		// GO-API-136: the status line's health block — calling, then an automatic pause PG has not recorded yet
+		h := a.api("GET", gateBase+"/"+ev, nil).json(t)["health"].(map[string]any)
+		require.Nil(t, h["hardPause"])
+		require.Equal(t, "ok", h["redis"])
+		pausedAt := time.Now().UnixMilli()
+		require.NoError(t, e.rdb.HSet(bg, k.Cfg, "hardPause", "1", "autoHardPausedAt", pausedAt).Err())
+		reason := "PG_UNWRITABLE"
+		require.NoError(t, store.New(e.rdb, ev).WriteQueueHealth(bg, store.QueueHealth{AtMs: pausedAt, Pg: "down", PauseReason: &reason}))
+		h = a.api("GET", gateBase+"/"+ev, nil).json(t)["health"].(map[string]any)
+		require.Equal(t, "down", h["pg"])
+		hp := h["hardPause"].(map[string]any)
+		require.Equal(t, true, hp["auto"])
+		require.Equal(t, "PG_UNWRITABLE", hp["reason"])
+		require.Nil(t, h["autoResume"])
 	})
 
 	t.Run("staff auth is required", func(t *testing.T) {

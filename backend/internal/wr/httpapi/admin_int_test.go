@@ -365,6 +365,48 @@ func TestAdmin(t *testing.T) {
 		require.EqualValues(t, 0, r.json(t)["writerLagMs"])
 	})
 
+	run("GO-API-136: GET session carries the health block — manual pause, automatic pause with its auto-resume window", func(t *testing.T, a *app) {
+		id := sid(a.create(t, nil))
+		e.setState(t, id, "ACTIVE")
+		h := a.api("GET", adminBase+"/"+id, nil).json(t)["health"].(map[string]any)
+		require.Equal(t, "unknown", h["pg"], "no controller report yet")
+		require.Equal(t, "ok", h["redis"])
+		require.Nil(t, h["hardPause"])
+		require.Nil(t, h["autoResume"])
+
+		a.action(id, "hard-pause", nil)
+		h = a.api("GET", adminBase+"/"+id, nil).json(t)["health"].(map[string]any)
+		hp := h["hardPause"].(map[string]any)
+		require.Equal(t, true, hp["on"])
+		require.Equal(t, false, hp["auto"])
+		require.Equal(t, "MANUAL", hp["reason"])
+		require.NotNil(t, hp["since"])
+		a.action(id, "resume", nil)
+		row := e.pgSession(t, id)
+		require.False(t, row.HardPause)
+		require.Nil(t, row.HardPauseReason)
+
+		// the controller's automatic pause (PersistAutoHardPause) and its leader report with a healthy window
+		_, err := e.repo.PersistAutoHardPause(bg, id, time.Now().Add(time.Second), "PG_UNWRITABLE")
+		require.NoError(t, err)
+		since, resumes := time.Now().UnixMilli(), time.Now().Add(time.Minute).UnixMilli()
+		require.NoError(t, e.st.WriteQueueHealth(bg, store.QueueHealth{AtMs: since, Pg: "ok", AutoResumeAfterS: 60,
+			HealthySinceMs: &since, ResumesAtMs: &resumes}))
+		h = a.api("GET", adminBase+"/"+id, nil).json(t)["health"].(map[string]any)
+		require.Equal(t, "ok", h["pg"])
+		hp = h["hardPause"].(map[string]any)
+		require.Equal(t, true, hp["auto"])
+		require.Equal(t, "PG_UNWRITABLE", hp["reason"])
+		ar := h["autoResume"].(map[string]any)
+		require.Equal(t, time.UnixMilli(resumes).UTC().Format("2006-01-02T15:04:05.000Z"), ar["resumesAt"])
+
+		// the admin resume still works on an automatic pause, and clears who paused it
+		require.Equal(t, 200, a.action(id, "resume", nil).code)
+		row = e.pgSession(t, id)
+		require.False(t, row.HardPause)
+		require.False(t, row.HardPauseAuto)
+	})
+
 	run("open-prequeue / open pull prequeueAt / opensAt forward to now", func(t *testing.T, a *app) {
 		// the stamps are Redis TIME (Service.redisNow): compare on that clock, not this host's
 		id := sid(a.create(t, nil))
