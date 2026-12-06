@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { clamp, isCut } from '../src/clamp.js';
+import { clamp, isCut, remeasure } from '../src/clamp.js';
 import { fieldRow } from '../src/account-form.js';
 import { VI } from '../src/i18n.js';
 
@@ -64,6 +64,40 @@ describe('shared:clamp (web, waiting page, admin)', () => {
     const read = (app: string) => readFileSync(resolve(process.cwd(), `../${app}/src/clamp.ts`), 'utf8');
     expect(read('waiting-page')).toBe(read('web'));
     expect(read('admin')).toBe(read('web'));
+  });
+});
+
+describe('clamp: focus and role follow the measure', () => {
+  it('cut: focusable with role=button and aria-expanded; fits: none of them; a repeat clamp() measures again', () => {
+    const p = clamp(document.createElement('p'), 1, 'x'.repeat(200));
+    document.body.append(p);
+    cut(p, true);
+    remeasure(p);
+    expect(p.tabIndex).toBe(0);
+    expect(p.getAttribute('role')).toBe('button');
+    expect(p.getAttribute('aria-expanded')).toBe('false');
+    p.click();
+    expect(p.getAttribute('aria-expanded')).toBe('true');
+    clamp(p, 1, 'ngắn'); // new text: closed again, title follows
+    expect(p.classList.contains('clamp-open')).toBe(false);
+    expect(p.title).toBe('ngắn');
+    cut(p, false);
+    remeasure(p);
+    expect(p.hasAttribute('tabindex')).toBe(false);
+    expect(p.hasAttribute('role')).toBe(false);
+    expect(p.hasAttribute('aria-expanded')).toBe(false);
+  });
+
+  it('inside a link the tap is the link\'s: never focusable on its own', () => {
+    const a = document.createElement('a');
+    a.href = '/events/x';
+    const p = clamp(document.createElement('p'), 1, 'x'.repeat(200));
+    a.append(p);
+    document.body.append(a);
+    cut(p, true);
+    remeasure(p);
+    expect(p.hasAttribute('tabindex')).toBe(false);
+    expect(p.hasAttribute('role')).toBe(false);
   });
 });
 

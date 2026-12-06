@@ -6,6 +6,11 @@
 export type ClampLines = 1 | 2;
 
 /** True when the text does not fit its box (laid out; jsdom never is). */
+/** Measures `el` now (laid out): focusable, role=button and aria-expanded only while its text is cut. */
+export function remeasure(el: HTMLElement): void {
+  update(el);
+}
+
 export function isCut(el: HTMLElement): boolean {
   return el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1;
 }
@@ -17,12 +22,19 @@ function update(el: HTMLElement): void {
   if (el.classList.contains('clamp-open')) return;
   // inside a link or button the tap is theirs (the title and the screen reader still have the whole text)
   if (isCut(el) && !el.parentElement?.closest('a, button')) {
+    // focusable and expandable: a button to assistive technology (aria-expanded needs an interactive role)
     el.tabIndex = 0;
+    el.setAttribute('role', 'button');
     el.setAttribute('aria-expanded', 'false');
   } else {
     el.removeAttribute('tabindex');
+    el.removeAttribute('role');
     el.removeAttribute('aria-expanded');
   }
+}
+
+function measure(el: HTMLElement): void {
+  el.ownerDocument.defaultView?.requestAnimationFrame?.(() => update(el));
 }
 
 function toggle(el: HTMLElement): void {
@@ -40,7 +52,13 @@ export function clamp<T extends HTMLElement>(el: T, lines: ClampLines = 1, text?
   if (text !== undefined) el.textContent = text;
   const full = (el.textContent ?? '').trim();
   if (full) el.title = full;
-  if (watched.has(el)) return el;
+  else el.removeAttribute('title');
+  if (watched.has(el)) {
+    // new text (a re-render): open or not, it is measured again
+    el.classList.remove('clamp-open');
+    measure(el);
+    return el;
+  }
   watched.add(el);
   // the page may set the text later (strings, data): the title follows it when it is about to show
   const retitle = () => { const t = (el.textContent ?? '').trim(); if (t) el.title = t; else el.removeAttribute('title'); };
@@ -57,8 +75,8 @@ export function clamp<T extends HTMLElement>(el: T, lines: ClampLines = 1, text?
     }
   });
   // focusable only while cut: measured once laid out, and again when its box changes size
+  measure(el);
   const win = el.ownerDocument.defaultView;
-  win?.requestAnimationFrame?.(() => update(el));
   if (win && 'ResizeObserver' in win) {
     observer ??= new win.ResizeObserver((entries) => { for (const en of entries) update(en.target as HTMLElement); });
     observer.observe(el);
