@@ -28,8 +28,20 @@ export interface GateLive {
   unavailable?: boolean;
 }
 
+/**
+ * The queue's health (GO-API-136): the controller leader's view of PG, this API's of Redis, the ticket writers' lag,
+ * the hard pause (who set it, why, since when) and, while an automatic pause's cause is healthy, when it resumes.
+ */
+export interface QueueHealth {
+  pg: 'ok' | 'down' | 'unknown';
+  redis: 'ok' | 'down';
+  writerLagMs: number | null;
+  hardPause: { on: boolean; auto: boolean; reason: string | null; since: string | null } | null;
+  autoResume: { healthySince: string; resumesAt: string } | null;
+}
+
 /** GET …/events/{id}. */
-export interface GateState { on: boolean; session: WrSession | null; live: GateLive }
+export interface GateState { on: boolean; session: WrSession | null; live: GateLive; health?: QueueHealth }
 
 export const GATE_ON_CONFIRM = 'Bật phòng chờ? Mọi khách mua vé sự kiện này phải xếp hàng.';
 export const GATE_OFF_CONFIRM = 'Tắt phòng chờ? Khách vào thẳng trang mua vé; người đang xếp hàng được vào mua ngay.';
@@ -86,6 +98,57 @@ export function settingsPatch(i: GateSettingsInput, s: Pick<WrSession, 'maxActiv
   return { body };
 }
 
+/** "HH:MM:SS" in Vietnam time (UTC+7, no DST). */
+export function vnClock(iso: string): string {
+  const t = Date.parse(iso);
+  if (!Number.isFinite(t)) return '—';
+  const d = new Date(t + 7 * 3_600_000);
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}`;
+}
+
+/** The status line's look: ok = calling, warn = paused, err = a dependency is down. */
+export type QueueTone = 'ok' | 'warn' | 'err';
+export interface QueueStatus { tone: QueueTone; text: string; canResume: boolean }
+
+export const RESUME_LABEL = 'Tiếp tục gọi số';
+
+/** The waiting cause of an automatic pause, in the status line. */
+function pauseCause(reason: string | null): string {
+  return reason === 'WRITER_LAG' ? 'chờ hệ thống ghi vé bắt kịp' : 'chờ Postgres ổn định';
+}
+
+/**
+ * The status line of a live gate (GO-API-136): "Hàng chờ: Đang gọi số", "Tạm dừng — chờ Postgres ổn định, tự tiếp
+ * tục lúc HH:MM:SS", "Tạm dừng thủ công", "Mất kết nối Postgres", … and whether "Tiếp tục gọi số" applies. Without a
+ * health block (an older API) the session's own hardPause / state say what they can.
+ */
+export function queueStatus(h: QueueHealth | null | undefined, s: Pick<WrSession, 'state' | 'hardPause'>): QueueStatus {
+  const hp = h ? h.hardPause : s.hardPause ? { on: true, auto: false, reason: null, since: null } : null;
+  const paused = !!hp?.on;
+  if (h?.pg === 'down') {
+    return { tone: 'err', canResume: paused,
+      text: paused ? 'Mất kết nối Postgres — hàng chờ tạm dừng, sẽ tự tiếp tục khi Postgres ổn định' : 'Mất kết nối Postgres' };
+  }
+  if (h?.redis === 'down') return { tone: 'err', canResume: false, text: 'Mất kết nối Redis — không đọc được trạng thái hàng chờ' };
+  if (hp?.on && !hp.auto) return { tone: 'warn', canResume: true, text: 'Tạm dừng thủ công' };
+  if (hp?.on) {
+    const at = h?.autoResume ? `, tự tiếp tục lúc ${vnClock(h.autoResume.resumesAt)}` : '';
+    return { tone: 'warn', canResume: true, text: `Tạm dừng — ${pauseCause(hp.reason)}${at}` };
+  }
+  switch (s.state) {
+    case 'PAUSED': return { tone: 'warn', canResume: true, text: 'Tạm dừng — ban tổ chức tạm ngưng gọi số' };
+    case 'ACTIVE': case 'DRAINING': return { tone: 'ok', canResume: false, text: 'Hàng chờ: Đang gọi số' };
+    default: return { tone: 'ok', canResume: false, text: 'Hàng chờ: Đang nhận người, chưa tới giờ gọi số' };
+  }
+}
+
+/** 409 CAUSE_PERSISTS of `resume`: the ticket writers still lag; resuming now would pause again at once. */
+export function causePersistsText(details: Record<string, unknown>): string {
+  const s = (v: unknown) => (typeof v === 'number' ? Math.round(v / 1000) : '?');
+  return `Hệ thống ghi vé vẫn chậm ${s(details.writerLagMs)} giây (giới hạn ${s(details.limitMs)} giây): tiếp tục bây giờ hàng chờ có thể tạm dừng lại ngay. Vẫn tiếp tục gọi số?`;
+}
+
 /** The queue's errors in plain words. */
 export function wrError(e: unknown): string {
   if (e instanceof ApiError) {
@@ -98,6 +161,7 @@ export function wrError(e: unknown): string {
       case 'GATE_SWITCHING': return 'Phòng chờ vừa được bật / tắt ở nơi khác. Tải lại trang rồi thử lại.';
       case 'RATE_CHANGE_NEEDS_CONFIRM': return 'Đổi tốc độ quá 50% một lần: xác nhận lại để áp dụng.';
       case 'BAD_STATE': return 'Phòng chờ vừa thay đổi trạng thái. Tải lại trang rồi thử lại.';
+      case 'CAUSE_PERSISTS': return causePersistsText(e.details);
     }
     if (e.code === 'NOT_FOUND') return 'Không tìm thấy phòng chờ.';
   }
@@ -219,6 +283,10 @@ export function waitingRoomTab(api: AdminApi, ev: { id: string; status?: string;
 
   const s = gate.session;
   head.append(h('p', { class: 'small', 'data-gate-line': true }, openLine(s)));
+  const status = h('div', { class: 'wr-status', 'aria-live': 'polite' });
+  const showStatus = (health: QueueHealth | undefined, cur: WrSession) => status.replaceChildren(statusLine(api, cur, health, hooks, status));
+  showStatus(gate.health, s);
+  head.append(status);
   const early = earlySaleNotice((ev.shows ?? []).flatMap((x) => x.ticketTypes), s);
   if (early) wrap.append(early);
   const box = h('div', { class: 'live-box', 'aria-live': 'polite' }, liveBox(gate.live, s));
@@ -240,6 +308,7 @@ export function waitingRoomTab(api: AdminApi, ev: { id: string; status?: string;
       if (stopped) return;
       if (!g.on || !g.session || g.session.id !== s.id) { stop(); hooks.reload(); return; } // switched elsewhere
       box.replaceChildren(liveBox(g.live, s));
+      showStatus(g.health, g.session);
     } catch {
       /* next round */
     }
@@ -248,6 +317,37 @@ export function waitingRoomTab(api: AdminApi, ev: { id: string; status?: string;
   stopFns.push(() => { stopped = true; });
   arm();
   return { el: wrap, stop };
+}
+
+/**
+ * The status line (data-wr-status = ok | warn | err) and, while paused, "Tiếp tục gọi số" (the `resume` action). A 409
+ * CAUSE_PERSISTS asks in the page (anchored on `anchor`, which outlives the poll's redraws) before forcing it.
+ */
+export function statusLine(api: AdminApi, s: WrSession, health: QueueHealth | undefined, hooks: WrHooks, anchor: HTMLElement): HTMLElement {
+  const st = queueStatus(health, s);
+  const line = h('div', { class: `flash flash-${st.tone} row`, role: 'status', 'data-wr-status': st.tone },
+    h('strong', {}, st.text));
+  if (!st.canResume) return line;
+  const btn = h('button', { type: 'button', 'data-wr-resume': true }, RESUME_LABEL);
+  const resume = async (force: boolean) => {
+    btn.disabled = true;
+    try {
+      await api.call('POST', `${WR_BASE}/${s.id}/actions/resume`, force ? { force: true } : {});
+    } catch (e) {
+      btn.disabled = false;
+      if (!force && e instanceof ApiError && e.details.reason === 'CAUSE_PERSISTS') {
+        askInPage(anchor, causePersistsText(e.details), 'Vẫn tiếp tục', () => void resume(true), 'wr-resume');
+        return;
+      }
+      hooks.err(wrError(e));
+      return;
+    }
+    hooks.ok('Hàng chờ tiếp tục gọi số.');
+    hooks.reload();
+  };
+  btn.addEventListener('click', () => void resume(false));
+  line.append(btn);
+  return line;
 }
 
 function settingsForm(api: AdminApi, s: WrSession, hooks: WrHooks): HTMLElement {

@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { ApiError, type AdminApi } from '../src/api.js';
 import {
-  earlySaleWarnings, effectiveMaxActive, gateLabel, liveLines, loadGate, settingsPatch, wrError, type GateState, type WrSession,
+  causePersistsText, earlySaleWarnings, effectiveMaxActive, gateLabel, liveLines, loadGate, queueStatus, settingsPatch, vnClock, wrError,
+  type GateState, type QueueHealth, type WrSession,
 } from '../src/waitingroom.js';
 
 const sess = (o: Partial<WrSession>): WrSession => ({
@@ -75,5 +76,44 @@ describe('waiting room: errors and loading', () => {
     expect(calls).toEqual(['GET /admin/v1/waiting-room/events/e%201']);
     const bad = { call: async () => { throw new ApiError(503, 'WR_RECOVERING'); } };
     expect((await loadGate(bad as unknown as AdminApi, 'e1')).gate).toBeNull();
+  });
+});
+
+describe('waiting room: the queue status line (GO-API-136)', () => {
+  const ok: QueueHealth = { pg: 'ok', redis: 'ok', writerLagMs: 0, hardPause: null, autoResume: null };
+  const auto = (reason: string, autoResume: QueueHealth['autoResume'] = null): QueueHealth => ({
+    ...ok, hardPause: { on: true, auto: true, reason, since: '2026-12-04T06:14:00.000Z' }, autoResume,
+  });
+  it('calling: ACTIVE / DRAINING; before opensAt: taking people in', () => {
+    expect(queueStatus(ok, sess({}))).toEqual({ tone: 'ok', canResume: false, text: 'Hàng chờ: Đang gọi số' });
+    expect(queueStatus(ok, sess({ state: 'DRAINING' })).text).toBe('Hàng chờ: Đang gọi số');
+    expect(queueStatus(ok, sess({ state: 'PREQUEUE' })).text).toBe('Hàng chờ: Đang nhận người, chưa tới giờ gọi số');
+  });
+  it('automatic pause: waits for Postgres, says when it resumes by itself (Vietnam time)', () => {
+    expect(queueStatus(auto('PG_UNWRITABLE'), sess({}))).toEqual({ tone: 'warn', canResume: true, text: 'Tạm dừng — chờ Postgres ổn định' });
+    const h = auto('PG_UNWRITABLE', { healthySince: '2026-12-06T03:00:00.000Z', resumesAt: '2026-12-06T03:01:05.000Z' });
+    expect(queueStatus(h, sess({})).text).toBe('Tạm dừng — chờ Postgres ổn định, tự tiếp tục lúc 10:01:05');
+    expect(queueStatus(auto('WRITER_LAG'), sess({})).text).toBe('Tạm dừng — chờ hệ thống ghi vé bắt kịp');
+  });
+  it('manual pause; PAUSED by the organiser', () => {
+    const manual: QueueHealth = { ...ok, hardPause: { on: true, auto: false, reason: 'MANUAL', since: null } };
+    expect(queueStatus(manual, sess({ state: 'PAUSED', hardPause: true }))).toEqual({ tone: 'warn', canResume: true, text: 'Tạm dừng thủ công' });
+    expect(queueStatus(ok, sess({ state: 'PAUSED' })).canResume).toBe(true);
+  });
+  it('Postgres down wins; Redis down cannot resume', () => {
+    expect(queueStatus({ ...auto('PG_UNWRITABLE'), pg: 'down' }, sess({}))).toEqual({ tone: 'err', canResume: true,
+      text: 'Mất kết nối Postgres — hàng chờ tạm dừng, sẽ tự tiếp tục khi Postgres ổn định' });
+    expect(queueStatus({ ...ok, pg: 'down' }, sess({})).text).toBe('Mất kết nối Postgres');
+    expect(queueStatus({ ...ok, redis: 'down' }, sess({}))).toMatchObject({ tone: 'err', canResume: false });
+  });
+  it('no health block (older API): the session\'s hardPause still shows a pause', () => {
+    expect(queueStatus(undefined, sess({ hardPause: true }))).toMatchObject({ tone: 'warn', canResume: true });
+    expect(queueStatus(undefined, sess({})).text).toBe('Hàng chờ: Đang gọi số');
+  });
+  it('vnClock and the CAUSE_PERSISTS reason', () => {
+    expect(vnClock('2026-12-04T17:05:09.000Z')).toBe('00:05:09');
+    expect(vnClock('nope')).toBe('—');
+    expect(causePersistsText({ writerLagMs: 45_000, limitMs: 30_000 })).toContain('chậm 45 giây (giới hạn 30 giây)');
+    expect(wrError(new ApiError(409, 'CONFLICT', { reason: 'CAUSE_PERSISTS', writerLagMs: 45_000, limitMs: 30_000 }))).toContain('Vẫn tiếp tục gọi số?');
   });
 });

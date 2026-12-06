@@ -266,6 +266,8 @@ details.more summary { cursor: pointer; color: var(--brand); font-size: 13px; ma
 .wr-edit { border-top: 1px solid var(--line); padding-top: 12px; margin-top: 12px; }
 .switch { background: var(--panel-2); color: inherit; border: 1px solid var(--line); border-radius: 999px; padding: 8px 18px; font-weight: 600; }
 .switch.on { background: var(--brand); color: var(--brand-ink); border-color: var(--brand-edge); }
+/* the queue's status line under the switch (GO-API-136): flash-ok / flash-warn / flash-err + "Tiếp tục gọi số" */
+.wr-status .flash { justify-content: space-between; margin: 12px 0 0; }
 
 /* zone (standing) areas on the backoffice maps */
 .section-map .sec.zone-area { cursor: default; }
