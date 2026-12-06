@@ -176,7 +176,14 @@ describe('Đơn hàng: the list', () => {
     expect(row('o-1').querySelector('.hold')!.textContent).toBe('Giữ vé còn 09:30');
     await vi.advanceTimersByTimeAsync(30_000);
     expect(row('o-1').querySelector('.hold')!.textContent).toBe('Giữ vé còn 09:00');
+    const li = row('o-1');
+    act('o-1', 'details')!.click(); // an open "Chi tiết" and the focus on "Huỷ đơn" survive the expiry
+    act('o-1', 'cancel')!.focus();
     await vi.advanceTimersByTimeAsync(9 * 60_000 + 1_000);
+    expect(row('o-1')).toBe(li); // the same element, updated in place
+    expect(li.querySelector<HTMLElement>('.order-detail')!.hidden).toBe(false);
+    expect(document.activeElement).toBe(act('o-1', 'details'));
+    expect(li.querySelector('.hold')).toBeNull();
     expect(row('o-1').dataset.status).toBe('EXPIRED');
     expect(row('o-1').querySelector('.badge')!.textContent).toBe('Hết hạn');
     expect(act('o-1', 'resume')).toBeNull();
@@ -253,6 +260,17 @@ describe('Đơn hàng: the actions', () => {
     expect(sessionStorage.getItem('dt_intent:cancel:o-1')).toBeNull();
   });
 
+  it('a cancel leaves the checkout memo of another order of the event alone', async () => {
+    sessionStorage.setItem('dt_order:dem-nhac-mua-ha', JSON.stringify({ orderId: 'o-other', status: 'PENDING_PAYMENT' }));
+    await open();
+    act('o-1', 'cancel')!.click();
+    await settle();
+    q('#cc-yes').click();
+    await settle();
+    expect(row('o-1').dataset.status).toBe('CANCELLED');
+    expect(JSON.parse(sessionStorage.getItem('dt_order:dem-nhac-mua-ha')!).orderId).toBe('o-other');
+  });
+
   it('a cancel lost to the network shows why and retries with the same key', async () => {
     let n = 0;
     routes['POST /v1/me/orders/o-1/cancel'] = () => (++n === 1 ? 'network' : { status: 200, body: { orderId: 'o-1', status: 'CANCELLED' } });
@@ -309,6 +327,40 @@ describe('Đơn hàng: the actions', () => {
     expect(location.search).toBe('?tab=upcoming');
   });
 
+  it('"Xem vé" of a show already played: the past tab, read first, with that show only', async () => {
+    const PAST_SHOW = { showId: 's0', eventId: 'e0', eventTitle: 'Đêm cũ', showName: '', startsAt: '2026-10-01T12:00:00Z', venueName: 'Nhà hát',
+      venueAddress: '', tickets: [{ id: 't0', code: 'PASTPASTPA', status: 'CHECKED_IN', ticketTypeName: 'Vé thường', qr: null }] };
+    routes['GET /v1/me/tickets?upcoming=false'] = () => ({ status: 200, body: { shows: [PAST_SHOW, { ...PAST_SHOW, showId: 's9', eventTitle: 'Khác' }] } });
+    routes['GET /v1/me/orders?limit=20'] = () => ({ status: 200, body: { items: [order({ orderId: 'o-9', showId: 's0', eventTitle: 'Đêm cũ' })], nextCursor: null } });
+    await open();
+    act('o-9', 'tickets')!.click();
+    await settle();
+    expect(keys('GET /v1/me/tickets?upcoming=false')).toHaveLength(1);
+    expect(q('#tab-past').getAttribute('aria-selected')).toBe('true');
+    expect(qa('#panel-past .show').map((s) => s.dataset.show)).toEqual(['s0']);
+    expect(location.search).toBe('?tab=past&show=s0');
+  });
+
+  it('"Xem vé" before the upcoming tickets have answered waits for them', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
+    const real = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (String(url).includes('/v1/me/tickets?upcoming=true')) await gate;
+      return real(url, init);
+    });
+    await open();
+    act('o-2', 'tickets')!.click();
+    await settle();
+    expect(q('#tab-orders').getAttribute('aria-selected')).toBe('true'); // not yet: the tickets are not known
+    release();
+    await settle();
+    expect(q('#tab-upcoming').getAttribute('aria-selected')).toBe('true');
+    expect(qa('#panel-upcoming .show').map((s) => s.dataset.show)).toEqual(['s1']);
+    expect(keys('GET /v1/me/tickets?upcoming=false')).toHaveLength(0);
+  });
+
   it('"Chi tiết": items, payment attempts and refunds from GET /v1/me/orders/{id}, once', async () => {
     await open();
     const b = act('o-2', 'details')!;
@@ -321,7 +373,7 @@ describe('Đơn hàng: the actions', () => {
     expect(box.hidden).toBe(false);
     expect([...box.querySelectorAll('.detail-items li .detail-name')].map((x) => x.textContent)).toEqual(['Vé thường', 'VIP · A-1']);
     expect(box.querySelector('.detail-total')!.textContent).toMatch(/Tổng cộng1\.000\.000/);
-    expect([...box.querySelectorAll('.detail-sec')][1]!.textContent).toBe('Thanh toánVNPAY · Thất bạiMOMO · Thành công');
+    expect([...box.querySelectorAll('.detail-sec')][1]!.textContent).toBe('Thanh toánVNPay · Thất bạiVí MoMo · Thành công'); // method names in words
     expect([...box.querySelectorAll('.detail-sec')][2]!.textContent).toBe('Hoàn tiềnĐang xử lý');
     b.click();
     expect(box.hidden).toBe(true);

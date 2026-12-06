@@ -249,6 +249,8 @@ export interface Strings {
     total: string;
     paymentStatus: Record<string, string>;
     refundStatus: Record<string, string>;
+    /** payment_attempt.method as the buyer knows it. */
+    method: Record<string, string>;
   };
   loading: string;
   errors: Record<string, (d: D, retryAfterS: number | null) => string>;
@@ -645,6 +647,7 @@ export const VI: Strings = {
       REQUESTED: 'Đã yêu cầu', APPROVED: 'Đã duyệt', PROCESSING: 'Đang xử lý', SUCCEEDED: 'Đã hoàn', FAILED: 'Hoàn thất bại',
       MANUAL_REQUIRED: 'Đang xử lý thủ công', REJECTED: 'Bị từ chối',
     },
+    method: { VNPAY: 'VNPay', MOMO: 'Ví MoMo', ZALOPAY: 'ZaloPay', MOCK: 'Thanh toán thử', FREE: 'Miễn phí', OFFLINE: 'Tại quầy' },
   },
   loading: 'Đang tải…',
   errors: {
@@ -985,6 +988,7 @@ export const EN: Strings = {
       REQUESTED: 'Requested', APPROVED: 'Approved', PROCESSING: 'Processing', SUCCEEDED: 'Refunded', FAILED: 'Failed',
       MANUAL_REQUIRED: 'Handled manually', REJECTED: 'Rejected',
     },
+    method: { VNPAY: 'VNPay', MOMO: 'MoMo wallet', ZALOPAY: 'ZaloPay', MOCK: 'Test payment', FREE: 'Free', OFFLINE: 'At the counter' },
   },
   loading: 'Loading…',
   errors: {

@@ -212,7 +212,13 @@ async function loadUpcoming(): Promise<void> {
 }
 
 let pastLoaded = false;
-async function loadPast(): Promise<void> {
+let pastLoading: Promise<void> | null = null;
+/** The past tickets, once (a call while they load waits for the same load). */
+function loadPast(): Promise<void> {
+  pastLoading ??= readPast().finally(() => { pastLoading = null; });
+  return pastLoading;
+}
+async function readPast(): Promise<void> {
   if (pastLoaded) return;
   pastLoaded = true;
   try {
@@ -269,6 +275,7 @@ function setUrl(tab: string): void {
 }
 
 let tabs: ReturnType<typeof tablist> | null = null;
+let upcomingReady: Promise<void> = Promise.resolve();
 const orders = ordersPanel({
   doc: document, panel: $('panel-orders'), api, t, lang, storage,
   confirm: confirmCancel,
@@ -285,14 +292,18 @@ const orders = ordersPanel({
 async function viewShow(showId: string, title: string): Promise<void> {
   onlyShow = showId;
   onlyTitle = title;
-  const inUpcoming = shown.upcoming?.shows.some((s) => s.showId === showId);
-  if (inUpcoming || !shown.upcoming) {
-    if (shown.upcoming) render('upcoming', shown.upcoming);
-    tabs?.select('upcoming', { focus: true });
-  } else {
-    if (shown.past) render('past', shown.past);
-    tabs?.select('past', { focus: true });
+  paintFilter();
+  // the tab that has the show's tickets, once known: upcoming (being read since the page opened), else past
+  await upcomingReady;
+  let tab: Which = 'upcoming';
+  if (!shown.upcoming?.shows.some((s) => s.showId === showId)) {
+    await loadPast();
+    if (shown.past?.shows.some((s) => s.showId === showId)) tab = 'past';
   }
+  if (onlyShow !== showId) return; // "Xem tất cả vé" (or another order) meanwhile
+  const d = shown[tab];
+  if (d) render(tab, d);
+  tabs?.select(tab, { focus: true });
   paintFilter();
 }
 
@@ -316,7 +327,7 @@ tabs = tablist($('tabs'), {
   },
 });
 paintFilter();
-void loadUpcoming();
+upcomingReady = loadUpcoming();
 // the page shell offline (production build only: the worker file exists in dist)
 if (import.meta.env.PROD && 'serviceWorker' in navigator) {
   // the same worker for both addresses of the page: /tickets (the ticket e-mail) and /me/tickets (Quản lý vé)

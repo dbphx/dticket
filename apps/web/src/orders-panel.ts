@@ -5,7 +5,7 @@
 // checkout's scope `cancel:<id>`); a paid one "Xem vé" (the ticket tab, that show only). "Chi tiết" reads GET
 // /v1/me/orders/{id}: the items, the payment attempts and the refunds.
 import { ApiError, type Api } from './api.js';
-import { clearOrder } from './admission.js';
+import { clearOrder, readOrder } from './admission.js';
 import { clamp } from './clamp.js';
 import { countdown, formatDateTime, formatMoney, type Lang } from './format.js';
 import { errorMessage, type Strings } from './i18n.js';
@@ -166,7 +166,7 @@ export function ordersPanel(d: OrdersPanelDeps): OrdersPanel {
       if (!hold) continue;
       const left = Date.parse(hold.dataset.expires!) - now();
       if (!(left > 0)) {
-        put({ ...o, status: 'EXPIRED', expiresAt: null });
+        expire(o, li);
         continue;
       }
       any = true;
@@ -174,6 +174,26 @@ export function ordersPanel(d: OrdersPanelDeps): OrdersPanel {
     }
     if (!any) stop();
     else if (!timer) timer = setInterval(tick, 1000);
+  }
+
+  /**
+   * A hold ran out: the row shows the order as expired in place (the same element: the focus and an open "Chi tiết"
+   * stay); its pay / cancel buttons go, the focus moving to "Chi tiết" when it was on one of them.
+   */
+  function expire(o: OrderSummary, li: HTMLLIElement): void {
+    const x = { ...o, status: 'EXPIRED', expiresAt: null };
+    rows.set(o.orderId, { o: x, li });
+    li.dataset.status = x.status;
+    const badge = li.querySelector<HTMLElement>('.badge');
+    if (badge) {
+      badge.className = 'badge status-expired';
+      badge.textContent = statusLabel(x.status);
+    }
+    li.querySelector('.hold')?.remove();
+    const gone = [...li.querySelectorAll<HTMLButtonElement>('button[data-act="resume"], button[data-act="cancel"]')];
+    const hadFocus = gone.some((b) => b === doc.activeElement);
+    for (const b of gone) b.remove();
+    if (hadFocus) li.querySelector<HTMLButtonElement>('button[data-act="details"]')?.focus();
   }
 
   function stop(): void {
@@ -252,7 +272,8 @@ export function ordersPanel(d: OrdersPanelDeps): OrdersPanel {
     try {
       await api.call('POST', `/v1/me/orders/${encodeURIComponent(o.orderId)}/cancel`, { auth: true, headers: { 'idempotency-key': key } });
       discardIntent(storage, scope);
-      if (o.eventSlug) clearOrder(storage, o.eventSlug); // the checkout's memo of this order: nothing to resume
+      // the checkout's memo of this order: nothing left to resume (a memo of another order of the event stays)
+      if (o.eventSlug && readOrder(storage, o.eventSlug)?.orderId === o.orderId) clearOrder(storage, o.eventSlug);
       put({ ...o, status: 'CANCELLED', expiresAt: null }).focus();
       live.textContent = to.cancelled;
       tick();
@@ -287,7 +308,7 @@ export function ordersPanel(d: OrdersPanelDeps): OrdersPanel {
     total.append(mk('span', '', to.total), mk('strong', '', formatMoney(v.pricing.total)));
     const parts: Node[] = [sec(to.items, items, total)];
     const pays = mk('ul', 'detail-list');
-    for (const p of v.payments) pays.append(mk('li', '', `${p.method} · ${to.paymentStatus[p.status] ?? p.status}`));
+    for (const p of v.payments) pays.append(mk('li', '', `${to.method[p.method] ?? p.method} · ${to.paymentStatus[p.status] ?? p.status}`));
     parts.push(sec(to.payments, v.payments.length ? pays : mk('p', 'muted', to.noPayments)));
     if (v.refunds.length) {
       const rf = mk('ul', 'detail-list');
