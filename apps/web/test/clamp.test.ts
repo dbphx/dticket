@@ -2,6 +2,8 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { clamp, isCut } from '../src/clamp.js';
+import { fieldRow } from '../src/account-form.js';
+import { VI } from '../src/i18n.js';
 
 // Long helper / secondary text cut with "…" (GO-API-144, src/clamp.ts + style.css .clamp-1 / .clamp-2): the full
 // text stays the element's text (screen readers) and its title (mouse); a cut one opens on a tap / Enter.
@@ -62,5 +64,21 @@ describe('shared:clamp (web, waiting page, admin)', () => {
     const read = (app: string) => readFileSync(resolve(process.cwd(), `../${app}/src/clamp.ts`), 'utf8');
     expect(read('waiting-page')).toBe(read('web'));
     expect(read('admin')).toBe(read('web'));
+  });
+});
+
+describe('what is never cut', () => {
+  it('field hints carry rules and warnings ("Không đổi được sau này"): shown whole', () => {
+    const r = fieldRow(document, VI, { id: 'u', label: 'Tên đăng nhập', hint: VI.account.usernameHint });
+    const hint = r.row.querySelector<HTMLElement>('.hint')!;
+    expect(hint.textContent).toBe(VI.account.usernameHint);
+    expect(hint.className).toBe('hint');
+  });
+
+  it('the checkout email hint and the phone format hint are not clamped', () => {
+    for (const f of ['checkout.html', 'login.html']) {
+      const html = readFileSync(resolve(process.cwd(), f), 'utf8');
+      expect(html).not.toMatch(/id="(email-hint|destination-hint)"[^>]*data-clamp/);
+    }
   });
 });
