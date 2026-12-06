@@ -1,6 +1,7 @@
 // Checkout anti-bot flags (07 §8.1): GET /v1/admin/risk-flags, POST …/{id}/dismiss | …/{id}/action.
 // Rules only flag; staff decide. "Bỏ qua" (dismiss): a human, the flag stops counting toward the hold block.
 // "Chặn khách" (action): blocks the customer (the admin block flow). Paid orders are never touched here.
+import { clamp } from './clamp.js';
 import { type AdminApi } from './api.js';
 import { h } from './dom.js';
 import { errorMessage, formatVnTime } from './format.js';
@@ -98,7 +99,7 @@ export async function riskFlagsView(api: AdminApi, filter: { showId: string; sta
           onclick: (e: Event) => void decide(f, 'action', e.currentTarget as HTMLButtonElement) }, t('risk.block')))
       : h('span', { class: 'muted small' }, flagStatusLabel(f.status));
     return h('tr', { 'data-flag': f.id },
-      h('td', {}, ruleLabel(f.rule), h('div', { class: 'muted small' }, flagSummary(f))),
+      h('td', {}, ruleLabel(f.rule), clamp(h('div', { class: 'muted small' }), 1, flagSummary(f))),
       h('td', {}, `+${f.score}`),
       h('td', { class: 'small' }, formatVnTime(f.createdAt)),
       h('td', { class: 'small' }, f.orderId ? h('code', {}, f.orderId.slice(0, 8)) : '—'),

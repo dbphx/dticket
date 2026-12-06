@@ -55,7 +55,7 @@
           <div class="field">
             <label for="destination" id="destination-lbl">Email hoặc số điện thoại</label>
             <input type="text" id="destination" name="destination" autocomplete="tel" autocapitalize="off" spellcheck="false" required aria-describedby="destination-hint dest-error">
-            <span class="hint" id="destination-hint">Số điện thoại Việt Nam, ví dụ 0912 345 678</span>
+            <span class="hint" id="destination-hint" data-clamp="2">Số điện thoại Việt Nam, ví dụ 0912 345 678</span>
           </div>
           <p class="error" id="dest-error" role="alert" hidden></p>
           <div class="actions"><button type="submit" class="primary" id="send">Gửi mã</button></div>

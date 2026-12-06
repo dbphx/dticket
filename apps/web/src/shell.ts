@@ -9,6 +9,7 @@ import { forgetMine } from './my-tickets-store.js';
 import { localStore, tabStorage } from './storage.js';
 import { accountChip, type Me } from './account.js';
 import { setupUrl } from './setup.js';
+import { clampAll } from './clamp.js';
 
 export interface Shell { t: Strings; api: Api; storage: Storage; signedIn: Promise<boolean>; me: () => Promise<Me | null> }
 
@@ -90,6 +91,7 @@ export function shell(page: Page, title: string): Shell {
       );
     }
   };
+  clampAll(document); // long hints / leads in the markup: "…" with the whole text on hover, tap or focus
   const known = !!api.token() || page === 'login';
   renderNav(api.token() ? 'in' : known ? 'out' : 'unknown');
   // signedIn: settles once the session is known (a token in this tab, or the cookie refresh answered); the bar

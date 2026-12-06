@@ -377,3 +377,14 @@ button[aria-busy="true"] { cursor: progress; }
 .trace-ids dd { margin: 0; overflow-wrap: anywhere; }
 .trace-payload { margin: 0; padding: 10px; max-width: 560px; max-height: 360px; overflow: auto; font-size: 12px; line-height: 1.45;
   background: var(--bg); border: 1px solid var(--line); border-radius: 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* long secondary text cut with "…" (clamp.ts, GO-API-144): one line for table cells and rows, two for card
+   descriptions; the full text is the title, and a tap / Enter shows it whole */
+.clamp-1 { display: block; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.clamp-2 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; overflow-wrap: anywhere;
+  min-width: 0; }
+@supports not (-webkit-line-clamp: 2) { .clamp-2 { display: block; max-height: 2.9em; line-height: 1.45; } }
+.clamp-1[tabindex], .clamp-2[tabindex] { cursor: pointer; }
+.clamp-1.clamp-open { white-space: normal; overflow-wrap: anywhere; overflow: visible; }
+.clamp-2.clamp-open { display: block; -webkit-line-clamp: unset; line-clamp: none; overflow: visible; max-height: none; }
+td .clamp-1 { max-width: 22rem; }

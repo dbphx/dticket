@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 // The buyer web and the waiting page share no package: the colour tokens (light and dark) and the mascot styles
 // are copied between apps/web/src/style.css and apps/waiting-page/src/style.css, between /* shared:<name>:start */
 // and /* shared:<name>:end */. This test (the same in both apps) fails when a copy drifts.
-const SHARED = ['tokens', 'mascot', 'lang'];
+const SHARED = ['tokens', 'mascot', 'lang', 'clamp'];
 const web = readFileSync(resolve(process.cwd(), '../web/src/style.css'), 'utf8');
 const waiting = readFileSync(resolve(process.cwd(), '../waiting-page/src/style.css'), 'utf8');
 

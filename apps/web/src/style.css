@@ -513,6 +513,18 @@ select[aria-invalid="true"] { border-color: var(--danger); }
    need the contrast in dark mode too); "Phóng to QR" covers the screen with a white QR */
 .tickets-page #hint { margin: 0 0 14px; }
 .tickets-page .offline-banner { margin: 0 0 14px; padding: 8px 14px; border-radius: 16px; background: color-mix(in srgb, var(--warn) 14%, var(--card)); color: var(--fg); font-weight: 600; }
+/* shared:clamp:start */
+/* long helper / secondary text cut with "…" (clamp.ts): one line for rows, two for card descriptions; the full
+   text is the title, and a tap / Enter shows it whole */
+.clamp-1 { display: block; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.clamp-2 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; overflow-wrap: anywhere;
+  min-width: 0; }
+@supports not (-webkit-line-clamp: 2) { .clamp-2 { display: block; max-height: 2.9em; line-height: 1.45; } }
+.clamp-1[tabindex], .clamp-2[tabindex] { cursor: pointer; }
+.clamp-1.clamp-open { white-space: normal; overflow-wrap: anywhere; overflow: visible; }
+.clamp-2.clamp-open { display: block; -webkit-line-clamp: unset; line-clamp: none; overflow: visible; max-height: none; }
+/* shared:clamp:end */
+
 .tickets-page .show { padding: 18px 0; border-top: 2px dashed var(--line); }
 .tickets-page .show:first-child { border-top: 0; padding-top: 4px; }
 .tickets-page .show h2 { margin: 0 0 4px; font-size: 1.25rem; }

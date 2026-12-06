@@ -154,7 +154,8 @@ body[data-view="PAUSED"] .led { color: var(--board-ink); }
 .message { padding: 12px 16px; border-radius: 18px; background: var(--sky-soft); font-size: .95rem; border: 2px solid color-mix(in srgb, var(--sky) 20%, transparent); }
 .error { color: var(--danger); font-weight: 800; }
 .events { list-style: none; padding: 0; margin: 0; border-top: 2px solid var(--line); }
-.events li { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: 10px 0; border-bottom: 2px solid var(--line); font-size: .95rem; }
+.events li { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: 10px 0; border-bottom: 2px solid var(--line); font-size: .95rem; min-width: 0; }
+.events li .badge { flex: none; }
 .badge { font-size: .75rem; font-weight: 900; padding: 3px 11px; border-radius: 99px; background: color-mix(in srgb, var(--warn) 15%, var(--card)); color: var(--warn); white-space: nowrap; }
 .badge.soldout { background: var(--danger-fill); color: var(--danger-ink); } /* 6.5:1 light, 5.6:1 dark */
 
@@ -211,6 +212,19 @@ header.top > .lang { margin-left: 8px; }
 .lang-item[aria-checked="true"]::after { content: "\2713"; margin-left: auto; padding-left: 8px; }
 /* shared:lang:end */
 .top .room { margin-left: auto; }
+
+/* shared:clamp:start */
+/* long helper / secondary text cut with "…" (clamp.ts): one line for rows, two for card descriptions; the full
+   text is the title, and a tap / Enter shows it whole */
+.clamp-1 { display: block; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.clamp-2 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; overflow-wrap: anywhere;
+  min-width: 0; }
+@supports not (-webkit-line-clamp: 2) { .clamp-2 { display: block; max-height: 2.9em; line-height: 1.45; } }
+.clamp-1[tabindex], .clamp-2[tabindex] { cursor: pointer; }
+.clamp-1.clamp-open { white-space: normal; overflow-wrap: anywhere; overflow: visible; }
+.clamp-2.clamp-open { display: block; -webkit-line-clamp: unset; line-clamp: none; overflow: visible; max-height: none; }
+/* shared:clamp:end */
+
 
 /* shared:mascot:start */
 /* mascot "Bé Tích" (src/mascot.ts): colours from the page tokens, motion only when the buyer allows it */

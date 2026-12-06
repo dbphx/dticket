@@ -1,5 +1,6 @@
 // DOM rendering of a ViewModel. All text goes through textContent (no HTML injection from status.message
 // or event titles).
+import { clamp } from './clamp.js';
 import type { Strings } from './i18n.js';
 import { setPose, type Pose } from './mascot.js';
 import type { ViewKind, ViewModel } from './view.js';
@@ -90,6 +91,7 @@ export class Ui {
 
   constructor(private readonly t: Strings, h: UiHandlers) {
     this.live = new LiveAnnouncer($('live'));
+    clamp(this.els.note, 2); // a long note: two lines and "…"; the whole on hover / tap / focus, and to screen readers
     document.documentElement.lang = t.lang;
     document.title = t.docTitle;
     this.els.confirmText.textContent = t.leaveConfirm;
@@ -144,6 +146,7 @@ export class Ui {
     e.openHere.hidden = !x.otherTab;
     e.retryCheck.hidden = !x.retryCheck;
     show(e.note, vm.note);
+    if (vm.note) e.note.title = vm.note;
     show(e.message, vm.message);
     // announced when it appears (role=alert); the per-second countdown that follows is silent
     if (x.errorTicking && e.error.textContent && !e.error.hidden) e.error.setAttribute('aria-live', 'off');
@@ -182,8 +185,7 @@ export class Ui {
       this.lastEvents = evKey;
       e.events.replaceChildren(...vm.events.map((ev) => {
         const li = document.createElement('li');
-        const name = document.createElement('span');
-        name.textContent = ev.title;
+        const name = clamp(document.createElement('span'), 1, ev.title); // a long title: one line, the whole on hover / tap
         li.append(name);
         if (ev.badge) {
           const b = document.createElement('span');

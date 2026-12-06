@@ -2,6 +2,7 @@
 // /account?setup=1): username, password + confirm, full name, and optional e-mail, date of birth and gender,
 // sent once as PUT /v1/me/account. Also the field builders the account page reuses. Every text is set with
 // textContent; each input has its label, hint and error tied to it (aria-describedby).
+import { clamp } from './clamp.js';
 import { ApiError, type Api } from './api.js';
 import type { Me } from './account.js';
 import { errorMessage, type Strings } from './i18n.js';
@@ -83,7 +84,7 @@ export function fieldRow(doc: Document, t: Strings, o: RowOptions): Row {
     const hint = doc.createElement('span');
     hint.className = 'hint';
     hint.id = `${o.id}-hint`;
-    hint.textContent = o.hint;
+    clamp(hint, 2, o.hint); // a long hint: two lines and "…", whole on hover / tap (and to screen readers)
     row.append(hint);
     described.unshift(hint.id);
   }

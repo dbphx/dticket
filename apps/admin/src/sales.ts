@@ -2,6 +2,7 @@
 // paged), /v1/admin/sales/summary (totals, by gateway + method, by ticket type) and /v1/admin/sales/export.csv.
 // Read-only. Staff compare it with the payment gateway's statement: every row carries the gateway's transaction
 // id. Buyer names, e-mails and phones are shown on purpose (the CSV export is audited by the api).
+import { clamp } from './clamp.js';
 import { type AdminApi } from './api.js';
 import { saveBlob } from './checkin.js';
 import { h } from './dom.js';
@@ -184,8 +185,8 @@ function saleRow(s: SaleRow): HTMLElement {
   return h('tr', { 'data-sale': s.itemId, 'data-order': s.orderId },
     h('td', { class: 'small' }, formatVnTime(s.paidAt), s.paidAt ? null : h('div', { class: 'muted' }, t('sales.createdAt', formatVnTime(s.createdAt)))),
     h('td', {}, h('code', {}, s.orderCode), h('div', { class: 'small' }, h('a', { href: traceHash({ kind: 'orderId', q: s.orderId }), 'data-link': 'trace' }, t('common.trace')))),
-    h('td', {}, s.buyerName ?? '—', h('div', { class: 'muted small' }, s.buyerEmail ?? ''), h('div', { class: 'muted small' }, s.buyerPhone ?? '')),
-    h('td', {}, s.eventTitle ?? s.eventId.slice(0, 8), h('div', { class: 'muted small' }, showLine(s.showName, s.showStartsAt))),
+    h('td', {}, clamp(h('div', {}), 1, s.buyerName ?? '—'), clamp(h('div', { class: 'muted small' }), 1, s.buyerEmail ?? ''), h('div', { class: 'muted small' }, s.buyerPhone ?? '')),
+    h('td', {}, clamp(h('div', {}), 1, s.eventTitle ?? s.eventId.slice(0, 8)), clamp(h('div', { class: 'muted small' }), 1, showLine(s.showName, s.showStartsAt))),
     h('td', {}, s.ticketTypeName, s.seatLabel ? h('div', { class: 'muted small' }, t('sales.seat', s.seatLabel)) : null,
       s.itemStatus === 'REFUNDED' ? h('div', { class: 'small err-text' }, t('sales.ticketRefunded')) : null),
     h('td', { class: 'num' }, formatVnd(s.unitPrice), fees ? h('div', { class: 'muted small' }, fees) : null),
@@ -276,7 +277,7 @@ export function summaryView(s: SalesSummary): HTMLElement {
         h('thead', {}, h('tr', {}, ...[tr('common.ticketType'), tr('sales.col.eventShow'), tr('sales.col.tickets'), tr('sales.col.ticketsRefunded'), tr('sales.col.ticketMoney'), tr('sales.col.discount'), tr('sales.col.serviceFee'), tr('sales.col.refunded'), tr('sales.col.remaining')].map((x) => h('th', {}, x)))),
         h('tbody', {}, ...s.byTicketType.map((g) => h('tr', { 'data-type': g.ticketTypeId },
           h('td', {}, g.ticketTypeName),
-          h('td', {}, g.eventTitle ?? g.eventId.slice(0, 8), h('div', { class: 'muted small' }, showLine(g.showName, g.showStartsAt))),
+          h('td', {}, clamp(h('div', {}), 1, g.eventTitle ?? g.eventId.slice(0, 8)), clamp(h('div', { class: 'muted small' }), 1, showLine(g.showName, g.showStartsAt))),
           h('td', { class: 'num' }, g.tickets),
           h('td', { class: 'num' }, g.ticketsRefunded),
           h('td', { class: 'num' }, formatVnd(g.unitPriceAmount)),

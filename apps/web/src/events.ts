@@ -2,6 +2,7 @@
 // One catalog read (GET /v1/events: PUBLISHED, ON_SALE, SOLD_OUT); the full list keeps only ON_SALE, in the
 // api's order. The waiting room's status (GET /wr/v1/status, CDN-cached) adds "Sắp hết vé" when it lists the
 // event as LOW; when it cannot be read the rails are built without it.
+import { clamp } from './clamp.js';
 import { availabilityMap, hot, upcoming, type Availability, type HotReason, type ListedEvent } from './event-picks.js';
 import { formatDateTime, formatPrice, stubDate } from './format.js';
 import { errorMessage } from './i18n.js';
@@ -41,8 +42,8 @@ function card(e: EventSummary): HTMLLIElement {
   const stub = el('div', { class: 'stub' },
     ...(cover ? [cover] : []),
     el('h2', { text: e.title }),
-    el('p', { class: 'meta', text: [e.firstShowAt ? formatDateTime(e.firstShowAt, t.lang) : '', e.organizerName].filter(Boolean).join(' · ') }),
-    el('p', { class: 'meta', text: e.summary }),
+    clamp(el('p', { class: 'meta' }), 1, [e.firstShowAt ? formatDateTime(e.firstShowAt, t.lang) : '', e.organizerName].filter(Boolean).join(' · ')),
+    clamp(el('p', { class: 'meta' }), 2, e.summary),
     foot);
   const a = el('a', { class: 'event-card', href: `/events/${e.slug}`, 'data-slug': e.slug }, boardSide, stub);
   return el('li', {}, a);
@@ -59,7 +60,7 @@ function mini(e: EventSummary, badge: { text: string; cls: string } | null): HTM
   return el('li', {}, el('a', { class: 'mini', href: `/events/${e.slug}`, 'data-slug': e.slug },
     cover,
     el('h3', { text: e.title }),
-    el('p', { class: 'meta', text: e.firstShowAt ? formatDateTime(e.firstShowAt, t.lang) : '' }),
+    clamp(el('p', { class: 'meta' }), 1, e.firstShowAt ? formatDateTime(e.firstShowAt, t.lang) : ''),
     foot));
 }
 

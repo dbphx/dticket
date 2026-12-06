@@ -1,0 +1,66 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { clamp, isCut } from '../src/clamp.js';
+
+// Long helper / secondary text cut with "…" (GO-API-144, src/clamp.ts + style.css .clamp-1 / .clamp-2): the full
+// text stays the element's text (screen readers) and its title (mouse); a cut one opens on a tap / Enter.
+const css = readFileSync(resolve(process.cwd(), 'src/style.css'), 'utf8');
+
+/** Lays `el` out as cut (jsdom has no layout). */
+function cut(el: HTMLElement, on: boolean): void {
+  Object.defineProperty(el, 'scrollWidth', { configurable: true, value: on ? 400 : 100 });
+  Object.defineProperty(el, 'clientWidth', { configurable: true, value: 100 });
+}
+
+describe('clamp', () => {
+  it('sets the class and keeps the full text as text and title', () => {
+    const long = 'Nhà hát Lớn Hà Nội, số 1 Tràng Tiền, phường Phan Chu Trinh, quận Hoàn Kiếm, Hà Nội';
+    const p = clamp(document.createElement('p'), 1, long);
+    expect(p.classList.contains('clamp-1')).toBe(true);
+    expect(p.textContent).toBe(long);
+    expect(p.title).toBe(long);
+    const d = clamp(document.createElement('p'), 2, 'Mô tả');
+    expect(d.classList.contains('clamp-2')).toBe(true);
+  });
+
+  it('text already in the element is kept; an empty one gets no title', () => {
+    const p = document.createElement('p');
+    p.textContent = 'Gợi ý: mật khẩu ít nhất 8 ký tự';
+    expect(clamp(p).title).toBe('Gợi ý: mật khẩu ít nhất 8 ký tự');
+    expect(clamp(document.createElement('p')).hasAttribute('title')).toBe(false);
+  });
+
+  it('a cut text opens on a click and on Enter; one that fits does nothing', () => {
+    const p = clamp(document.createElement('p'), 1, 'x'.repeat(200));
+    document.body.append(p);
+    cut(p, false);
+    expect(isCut(p)).toBe(false);
+    p.click();
+    expect(p.classList.contains('clamp-open')).toBe(false);
+    cut(p, true);
+    p.click();
+    expect(p.classList.contains('clamp-open')).toBe(true);
+    p.click();
+    expect(p.classList.contains('clamp-open')).toBe(false);
+    p.tabIndex = 0; // made focusable once measured as cut
+    p.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    expect(p.classList.contains('clamp-open')).toBe(true);
+  });
+
+  it('style.css: one line with an ellipsis, two lines with line-clamp and a fallback, open shows all', () => {
+    expect(css).toMatch(/\.clamp-1 \{[^}]*overflow: hidden;[^}]*text-overflow: ellipsis;[^}]*white-space: nowrap;/);
+    expect(css).toMatch(/\.clamp-2 \{[^}]*-webkit-line-clamp: 2;[^}]*overflow: hidden;/);
+    expect(css).toMatch(/@supports not \(-webkit-line-clamp: 2\) \{ \.clamp-2 \{[^}]*max-height:/);
+    expect(css).toMatch(/\.clamp-1\.clamp-open \{[^}]*white-space: normal;/);
+    expect(css).toMatch(/\.clamp-2\.clamp-open \{[^}]*-webkit-line-clamp: unset;/);
+  });
+});
+
+describe('shared:clamp (web, waiting page, admin)', () => {
+  it('clamp.ts is the same file in the three apps', () => {
+    const read = (app: string) => readFileSync(resolve(process.cwd(), `../${app}/src/clamp.ts`), 'utf8');
+    expect(read('waiting-page')).toBe(read('web'));
+    expect(read('admin')).toBe(read('web'));
+  });
+});
