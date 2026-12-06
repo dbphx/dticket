@@ -238,6 +238,8 @@ JWT **EdDSA (Ed25519)**, do `queue` ký. `api` kiểm bằng `GET /wr/v1/.well-k
 | `active` | ZSET | member = `jti` hoặc `carry:{orderId}`, score = `exp`. Người đang trong checkout. Đếm vào `maxActive` cả người đã có đơn (xem `carried`) |
 | `carried` | ZSET | (2026-11-29) bản sao của các member `carry:{orderId}` trong `active`, cùng score. Dùng để đếm bằng ZCOUNT, không quét `active` |
 | `bucket1` | HASH | token bucket van 1 (`tokens`, `ts`) |
+| `door` | ZSET | (GO-API-124) `cid` → lần bị từ chối gần nhất (ms). Người đã gọi đang chờ ở cửa |
+| `line` | ZSET | (GO-API-142) `cid` → `seq` của khách `WAITING` có số. Chỉ mục để redeem thấy những số đã gọi đứng trước (§7.3 bước 10a); member cũ (không còn `WAITING` với seq đó) bị dọn dần |
 | `bucket2` | HASH | token bucket van 2 chung (`holdRate`) |
 | `rv:{jti}`, `rvc:{cid}` | STRING | đánh dấu thu hồi, TTL = `admissionTtl` (jti) hoặc hết session (cid) |
 | `stats:{sec}` | HASH | `joins`, `called`, `redeems`, `redeem429`, `abandons`, `holds`, `hold429` theo từng giây, TTL 1 giờ |
@@ -392,7 +394,9 @@ step        = min(step, issued − N)
 -- N nằm trong đoạn trống thì đẩy thẳng tới hết đoạn trong một nhịp.
 ```
 
-`backlog ≤ effRate × 10` nghĩa là nhóm đã được gọi nhưng chưa đổi vé không vượt khoảng 10 giây lượng người. Trong nhóm này, người nào thử trước thì vào trước (bucket không xếp theo số). Đây là mức lệch thứ tự **chấp nhận** (§1).
+`backlog ≤ effRate × 10` nghĩa là nhóm đã được gọi nhưng chưa đổi vé không vượt khoảng 10 giây lượng người. Trong nhóm này, người nào thử trước thì vào trước **ở van 1** (bucket không xếp theo số). Đây là mức lệch thứ tự **chấp nhận** (§1).
+
+**Sửa GO-API-142 (2026-12-06):** lệch thứ tự này không được áp cho **chỗ trong checkout**. Bước đẩy không tính chỗ trống (`maxActive = 1`, `active = 0` vẫn gọi `rate` số/giây), nên trước đây số 9 thử trước số 8 vài chục ms là chiếm chỗ duy nhất, số 8 nhận `WR_BUSY` hàng phút dù bảng đang gọi số 8 (dev, hàng `01a2350a…`). Nay redeem giữ chỗ trống cho số nhỏ hơn còn sống (§7.3 bước 10a). Không đổi bước đẩy: controller không biết `seq → cid`, chỉ chờ người không tới thì `serving` sẽ đứng tới hết `redeemWindow`.
 
 ### 6.4 Phanh sức khoẻ (`autoBrake`)
 
@@ -483,10 +487,12 @@ Kiểm chữ ký ticket, `cid == sub` của phiên đăng nhập, `ep == epoch`.
 | 7 | `hardPause` hoặc `brakeFactor = 0` | `503 WR_PAUSED` |
 | 8 | Hết hạn: `calledClock = activeClock` đầu tiên trong `passed` có score ≥ `e.seq`; `ref = e.firstTryAt ?? activeClock`; nếu `ref − calledClock > redeemWindow` | đặt `EXPIRED`, `410 WR_TICKET_EXPIRED` |
 | 9 | Lần thử đầu: ghi `e.firstTryAt = activeClock` (nếu chưa có) | — |
-| 10 | `ZCARD active ≥ maxActive` (gồm carried, §5.3) | `429 WR_BUSY` |
+| 10 | `ZCARD active ≥ maxActive` (gồm carried, §5.3) | `429 WR_BUSY` `{reason: CHECKOUT_FULL}` |
+| 10a | (GO-API-142) Chỗ trống `free = maxActive − ZCOUNT active` không lớn hơn số người **còn sống** trong `line` có `seq` nhỏ hơn và đã được gọi. Còn sống = chưa thử và được gọi chưa quá `LineLiveMs` (15 s, `activeClock`), hoặc bị từ chối ở cửa (`door`) trong 15 s gần nhất. `ZCOUNT line` dưới seq < `free` thì bỏ qua (không quét); ngược lại quét tối đa 200 member thấp nhất, xoá member chết | `429 WR_BUSY` `{reason: QUEUE_AHEAD}`, gợi ý thử lại như `CHECKOUT_FULL` |
 | 11 | bucket van 1 (`rate × brakeFactor`/s, `burst`) hết token | `429 WR_BUSY` |
 | 12 | Thành công: sinh `jti`, `exp`; `ZADD active`; `e.status = ADMITTED`, `e.jti`, `e.admExp`, `e.holdsUsed = 0` | — |
 
+- Bước 10a: chỗ trống đi theo thứ tự số trong nhóm đã gọi (FIFO), nguyên tử trong một Lua nên đúng với nhiều queue-http. Người không tới giữ chỗ tối đa 15 s; người đã thử rồi bỏ đi giữ chỗ tối đa 15 s sau lần thử cuối. Họ quay lại trong `redeemWindow` thì chờ chỗ kế tiếp như mọi người. Mọi lần `429` và lần thử bị từ chối đều ghi khách vào `line` (entry có từ trước GO-API-142).
 - Do dùng `activeClock`, **thời gian `hardPause` và `RECOVERING` không bị tính** vào `redeemWindow`. Lần thử đầu nằm trong hạn thì các lần thử lại do `429` không bao giờ làm hết hạn.
 - `retryAfterMs` cho `429`: `clamp(1000 × backlog / max(effRate, 1), 500, 5000)`, jitter ±30 %.
 - Sau Lua: ký JWT, **INSERT `waiting_room_admission` đồng bộ** (≤ 70 dòng/s). Insert lỗi thì hoàn tác trong Redis (`ZREM active`, `e.status = WAITING`) rồi trả `503`. Ghi `e.admJwt`. Trả `200 { admission, expiresAt }` kèm cookie.
