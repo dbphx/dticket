@@ -1,6 +1,6 @@
 # Kiến trúc và tiến trình
 
-Từ plan services-split (GO-API-77…93, 30/11–01/12/2026) backend là sáu dịch vụ Go sau một gateway nginx. Lý do và cái giá: [ADR](adr/2026-11-30-services-split.md). Bản vẽ trực quan: artifact "dticket" (private) https://claude.ai/artifact/JReMQG8MBUSEpMLqqbrgM3 (mục kiến trúc đã vẽ lại theo bản tách).
+Từ plan services-split (GO-API-77…93, 30/11–01/12/2026) backend là sáu dịch vụ Go trên đường mua, cộng eventlog (GO-API-131) ngoài đường mua, sau một gateway nginx. Lý do và cái giá: [ADR](adr/2026-11-30-services-split.md). Bản vẽ trực quan: artifact "dticket" (private) https://claude.ai/artifact/JReMQG8MBUSEpMLqqbrgM3 (mục kiến trúc đã vẽ lại theo bản tách).
 
 ## Sơ đồ
 
@@ -26,7 +26,11 @@ flowchart LR
   QC --- R
   ID & CAT & COM & QC & TKT[ticketing] -->|relay outbox| K[(Kafka)]
   K -->|consumer group| COM & CAT & QC & TKT & NOT
-  ID & CAT & COM & QH & QC & TKT & NOT -->|schema riêng, role riêng| PG[(Postgres 16)]
+  ID & CAT & COM & QH & QC & TKT & NOT -->|schema riêng, role riêng| PGB[PgBouncer<br/>transaction] --> PG[(Postgres 16)]
+  CAT -->|sale lock, nối thẳng| PG
+  COM & QH & ID -->|audit, acks=1, mất được| K
+  K -->|group eventlog| EL[eventlog<br/>compose only] --> CH[(ClickHouse)]
+  GW -->|/v1/admin/trace| EL
   CAT -->|presign, xử lý ảnh| S3[(Kho S3)]
   B -->|GET /media/…| CDN[CDN] --> S3
   COM <-->|tạo GD, query, hoàn / IPN| PAY[VNPay · MoMo · Mock]
@@ -45,7 +49,7 @@ flowchart LR
 | waiting-room | `cmd/queue` (`WR_ROLE=http` \| `controller`) | `wr/*` | `waitingroom` / `svc_waitingroom` | `/wr/v1/*`, `/admin/v1/waiting-room/*` (:8081), `/internal/*` | – | session-state, revocation (relay ở controller) | `waitingroom.orders`, `waitingroom.availability`, `waitingroom.event-state` (controller) |
 | ticketing | `cmd/ticketing` | `tickets` | `ticketing` / `svc_ticketing` | `^~ /v1/me/tickets` (Vé của tôi) | – (9024 dành sẵn) | ticketing.ticket | `ticketing`, `ticketing.show-schedule` |
 | notification | `cmd/notification` | `notification`, `notification/admin`, `mail` | `notification` / `svc_notification` | `/v1/admin/emails*` (:8081; commerce là backup) | – (9025 dành sẵn) | notification.email (khai báo, chưa ghi) | `notification` |
-| eventlog (GO-API-131) | `cmd/eventlog` | `eventlog`, `platform/pii` | không dùng Postgres; ClickHouse database `eventlog` | `/v1/admin/trace` (:8081) | – | – | `eventlog` (10 topic domain + topic audit) |
+| eventlog (GO-API-131; chỉ compose, k8s là đợt 3: `/v1/admin/trace` trả 502 trên k8s) | `cmd/eventlog` | `eventlog`, `platform/pii` | không dùng Postgres; ClickHouse database `eventlog` | `/v1/admin/trace` (:8081) | – | – | `eventlog` (10 topic domain + topic audit) |
 
 Mọi dịch vụ đọc JWT người mua bằng JWKS của identity (`platform/jwks`: cache 5 phút, kid lạ refetch tối đa 1 lần/30 s, identity chết vẫn dùng khoá đã cache thêm 1 giờ); không gọi identity theo từng request.
 
@@ -167,7 +171,7 @@ Group chặn không có DLQ vì bỏ qua một bản ghi là sai nghiệp vụ (
 | `eventlog` | `full` | `dticket-eventlog:local` | – | 1 replica (2 với `docker-compose.scale.yml`), `mem_limit` 320 MB; group `eventlog` → ClickHouse; `/v1/admin/trace` sau gateway :8081 |
 | `web` | `full` | `dticket-web:local` | 127.0.0.1:8080, :8081, :3000, :4020 | gateway; :4020 là facade dev |
 
-Compose mặc định chạy **một replica** mỗi dịch vụ (máy dev 1 node). `docker-compose.scale.yml` là override cho chaos / scale: commerce ×3, queue-http ×2, queue-controller ×2 (`pnpm full:up:scale`, rồi `pnpm e2e:chaos` / `pnpm e2e:scale`). Nginx của `web` nạp `real_ip.conf` và `upstreams.conf` (include; k8s thay bằng ConfigMap).
+Compose mặc định chạy **một replica** mỗi dịch vụ (máy dev 1 node). `docker-compose.scale.yml` là override cho chaos / scale: commerce ×3, queue-http ×2, queue-controller ×2, eventlog ×2 (`pnpm full:up:scale`, rồi `pnpm e2e:chaos` / `pnpm e2e:scale`). Nginx của `web` nạp `real_ip.conf` và `upstreams.conf` (include; k8s thay bằng ConfigMap).
 
 Không dịch vụ nào có `depends_on` lên Kafka: Kafka chết thì dịch vụ vẫn khởi động và phục vụ, sự kiện nằm trong outbox. Mỗi dịch vụ nối PG bằng role của mình (`<SVC>_DATABASE_URL=postgres://svc_<schema>:…?search_path=<schema>`, mật khẩu dev `SVC_DB_PASSWORD`, mặc định `dticket-svc-dev`).
 
@@ -242,6 +246,6 @@ Việc của queue-controller (`backend/internal/wr/controller/`): leader lock; 
 
 - **VNPay, MoMo** (commerce): tạo giao dịch, querydr/query, hoàn tiền. IPN và return vào buyer edge ở `/v1/payments/{provider}/ipn|return`. Mỗi lần gọi cổng có timeout tối đa 10 s.
 - **Mock:** cổng giả, chỉ bật ở dev/test (`PAYMENT_METHODS` chứa `MOCK`). Có trang `/v1/payments/mock/pay`.
-- **Cloudflare Turnstile:** khi vào hàng chờ (queue-http) và khi tạo đơn (commerce, action `checkout`). siteverify có timeout 2 s.
+- **Cloudflare Turnstile:** khi vào hàng chờ (queue-http, action `wr-join`; `wr-redeem` khi phiên strict / khách bị gắn cờ) và khi tạo đơn (commerce, action `checkout`). siteverify có timeout 2 s, kiểm `hostname` theo `TURNSTILE_HOSTNAMES` (`wr/adapters/adapters.go`). Cloudflare sập: breaker theo đa số phiếu probe của các queue-http, chỉ join fail open ([flows.md](flows.md) §15 bước 0, spec 06 §8.1).
 - **SMTP** (notification): mail vé (`email.send`) qua `SMTP_HOST`; chưa đặt thì chỉ ghi log (`LOGGED`). Chưa chọn nhà cung cấp, chưa có bounce hay complaint.
 - **SMS/email OTP** (identity): `OTP_MODE=log` là chế độ duy nhất; chưa có provider thật.
