@@ -19,7 +19,8 @@ import { countsText, downloadLink, fetchSeatMap, seatMapPreview, seatMapUploader
 import { askInPage, field, h, slugify, val } from './dom.js';
 import { saleAction, stoppedLine } from './sale.js';
 import { applyDocumentLang, locale, onLangChange, setLang, t } from './i18n.js';
-import { devStaffSource, topBar } from './topbar.js';
+import { devStaffSource, focusLang, topBar } from './topbar.js';
+import { pageLife } from './pagelife.js';
 import { MAX_COVER_BYTES, uploadCover, validSlug } from './media.js';
 import { checkinTab } from './checkin.js';
 import { flagStatusLabel, riskFlagsView } from './risk.js';
@@ -275,8 +276,8 @@ async function renderNewEvent(): Promise<void> {
 
 const EVENT_TABS: EventTab[] = ['overview', 'info', 'schedule', 'tickets', 'seats', 'waiting', 'limits', 'risk', 'checkin'];
 
-/** Stops what the current page keeps running (the waiting room's live poll); route() calls it first. */
-let pageStop: (() => void) | null = null;
+/** What the current page keeps running (the waiting room's / check-in's live poll): see pagelife.ts. */
+const life = pageLife();
 
 function tabOf(hash: string): EventTab {
   const tab = new URLSearchParams(hash.split('?')[1] ?? '').get('tab') ?? '';
@@ -284,6 +285,7 @@ function tabOf(hash: string): EventTab {
 }
 
 async function renderEvent(id: string): Promise<void> {
+  const gen = life.begin(); // a reload is a new render too: the previous poller stops, a stale one never takes the slot
   const tab = tabOf(location.hash);
   const [ev, opts, wr] = await Promise.all([
     attempt(() => api.call<EventView>('GET', `/v1/admin/events/${id}`)), loadOptions(),
@@ -331,17 +333,17 @@ async function renderEvent(id: string): Promise<void> {
     case 'tickets': body = ticketsTab(ev, final, reload, wr); break;
     case 'seats': body = seatsTab(ev, opts, final, reload); break;
     case 'waiting': {
-      const t = waitingRoomTab(api, ev, wr ?? { gate: null, error: null }, {
+      const pane = waitingRoomTab(api, ev, wr ?? { gate: null, error: null }, {
         ok: (m) => flash('ok', m), err: (m) => flash('err', m), reload,
       });
-      pageStop = t.stop;
-      body = t.el;
+      life.claim(gen, pane.stop);
+      body = pane.el;
       break;
     }
     case 'checkin': {
-      const t = checkinTab(api, ev, { ok: (m) => flash('ok', m), err: (m) => flash('err', m) });
-      pageStop = t.stop;
-      body = t.el;
+      const pane = checkinTab(api, ev, { ok: (m) => flash('ok', m), err: (m) => flash('err', m) });
+      life.claim(gen, pane.stop);
+      body = pane.el;
       break;
     }
     case 'limits': body = limitsTab(ev, final, reload); break;
@@ -1141,8 +1143,7 @@ async function renderEmail(id: string): Promise<void> {
 // ---------- router ----------
 
 async function route(): Promise<void> {
-  pageStop?.();
-  pageStop = null;
+  life.begin();
   const path = location.hash.replace(/^#/, '').split('?')[0] || '/events';
   if (!api.staff() && path !== '/login') {
     go('#/login');
@@ -1167,6 +1168,6 @@ async function route(): Promise<void> {
 
 window.addEventListener('hashchange', () => void route());
 // switching VI / EN re-renders the current view in place (same hash, no reload; unsaved form input is dropped)
-onLangChange(() => void route());
+onLangChange((l) => void route().then(() => focusLang(l)));
 applyDocumentLang();
 void route();
