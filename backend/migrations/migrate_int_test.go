@@ -19,9 +19,9 @@ import (
 	"github.com/dticket/backend/migrations"
 )
 
-// Expected columns transcribed from 00001_waiting_room.sql and 00002_admin.sql.
+// Expected columns transcribed from 00001_waiting_room.sql and 00002_admin.sql (+ waitingroom/00005: hard_pause_*).
 var expected = map[string][]string{
-	"waiting_room_session":       {"id", "queue_id", "epoch", "state", "prequeue_at", "opens_at", "closes_at", "rate", "burst", "max_active", "hold_rate", "hold_budget", "admission_ttl_s", "redeem_window_s", "auto_brake", "hard_pause", "require_phone_verified", "turnstile_mode", "message_vi", "message_en", "issued_ceiling", "created_by", "created_at", "updated_at", "hard_pause_cleared_at", "event_id"},
+	"waiting_room_session":       {"id", "queue_id", "epoch", "state", "prequeue_at", "opens_at", "closes_at", "rate", "burst", "max_active", "hold_rate", "hold_budget", "admission_ttl_s", "redeem_window_s", "auto_brake", "hard_pause", "require_phone_verified", "turnstile_mode", "message_vi", "message_en", "issued_ceiling", "created_by", "created_at", "updated_at", "hard_pause_cleared_at", "event_id", "hard_pause_auto", "hard_pause_reason", "hard_pause_at"},
 	"waiting_room_ticket":        {"session_id", "customer_id", "seq", "status", "first_try_at_clock", "joined_at", "updated_at", "client_ip", "device_hash"},
 	"waiting_room_admission":     {"jti", "session_id", "customer_id", "seq", "kid", "token", "redeemed_at", "expires_at", "holds_used", "released_at", "revoked_at"},
 	"waiting_room_revocation":    {"session_id", "customer_id", "reason", "by_staff", "created_at"},

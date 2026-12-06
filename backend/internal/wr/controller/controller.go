@@ -38,6 +38,8 @@ type Store interface {
 	MaxWriterLagMs(ctx context.Context, nowMs, staleMs int64) (int64, error)
 	RedisTimeMs(ctx context.Context) (int64, error)
 	BootExists(ctx context.Context) (bool, error)
+	// the leader's health report for the admin (auto_resume.go)
+	WriteQueueHealth(ctx context.Context, h store.QueueHealth) error
 	// ticket reconcile (reconcile.go)
 	TouchedPage(ctx context.Context, after store.TouchedCursor, limit int64) ([]store.Touched, error)
 	ReconcileCursor(ctx context.Context) (store.TouchedCursor, bool, error)
@@ -62,7 +64,11 @@ type Repo interface {
 	SyncHoldsUsed(ctx context.Context, rows []pg.HoldsUsed) error
 	LatestServing(ctx context.Context, sessionID string) (*pg.LatestServing, error)
 	OpenBatch(ctx context.Context, sessionID string) (*pg.OpenBatchRow, error)
-	PersistAutoHardPause(ctx context.Context, id string, pausedAt time.Time) (bool, error)
+	PersistAutoHardPause(ctx context.Context, id string, pausedAt time.Time, reason string) (bool, error)
+	// automatic resume (auto_resume.go)
+	ProbeWrite(ctx context.Context, id string) error
+	AutoResume(ctx context.Context, id string, at time.Time, unpersisted bool, actor string,
+		details func(cur *pg.SessionRow) map[string]any) (*pg.SessionRow, error)
 	UpsertTicketsSync(ctx context.Context, sessionID string, rows []pg.TicketRow) error
 	CarriedOrders(ctx context.Context, qid, sessionID string) ([]pg.CarriedOrder, error)
 }
@@ -97,6 +103,9 @@ type Deps struct {
 	// WriterLag reads the ticket writers' lag (§9.2), a global main-keyed hash (wr:main:writerLag);
 	// nil = Store (right for the main queue).
 	WriterLag WriterLagReader
+	// AutoResumeHealthy is WR_AUTO_RESUME_HEALTHY_S: how long the cause of an automatic hard pause must stay healthy
+	// before the leader clears it (auto_resume.go). 0 = never (the zero value: tests opt in).
+	AutoResumeHealthy time.Duration
 }
 
 // WriterLagReader is the main queue's Store as checkWriterLag sees it.
@@ -162,7 +171,13 @@ type Controller struct {
 	pgWriteFailed    bool
 	autoPausePending *autoPause
 	// pendingServing: serving-log rows not written yet (PG slow or down), oldest first
-	pendingServing   []pg.ServingLogRow
+	pendingServing []pg.ServingLogRow
+	// pgWritesOK: PG writes of the current tick that succeeded (the auto-resume window's write check)
+	pgWritesOK int
+	// pgFailsTick: PG calls of the current tick that failed (not merely cut short by the tick budget)
+	pgFailsTick int
+	// window: the healthy streak an automatic hard pause waits for (auto_resume.go)
+	window           healthWindow
 	autoMu           sync.Mutex
 	autoHardPausedAt *int64 // guarded by autoMu (read from other goroutines)
 }
@@ -178,6 +193,7 @@ func New(d Deps) *Controller {
 	c := &Controller{
 		store: d.Store, repo: newTickRepo(d.Repo), metrics: d.Metrics, opening: d.Opening, recovery: d.Recovery, events: d.Events,
 		clock: d.Clock, log: d.Logger, qid: d.Qid, interval: d.Interval, sidecars: d.Sidecars, lag: d.WriterLag,
+		window: healthWindow{need: d.AutoResumeHealthy.Milliseconds()},
 	}
 	if c.lag == nil {
 		c.lag = d.Store
@@ -423,6 +439,8 @@ type RoleOptions struct {
 	Clock       func() time.Time
 	// Stores: the per-queue stores shared by the roles of one process; nil = a private registry.
 	Stores *store.Registry
+	// AutoResumeHealthy is Deps.AutoResumeHealthy (WR_AUTO_RESUME_HEALTHY_S; 0 = off).
+	AutoResumeHealthy time.Duration
 }
 
 // NewRole wires one queue's controller (WR_ROLE=controller runs one per live queue, see Supervisor):
@@ -469,6 +487,7 @@ func NewRole(o RoleOptions) (*Controller, error) {
 	ctl = New(Deps{
 		Store: st, Repo: repo, Metrics: o.Metrics, Opening: opening, Recovery: recovery, Events: o.Events,
 		Qid: qid, Logger: o.Logger, ID: o.ID, Clock: o.Clock, Sidecars: sidecars, WriterLag: stores.For(core.MainQid),
+		AutoResumeHealthy: o.AutoResumeHealthy,
 	})
 	return ctl, nil
 }

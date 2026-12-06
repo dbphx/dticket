@@ -27,7 +27,14 @@ type SessionRow struct {
 	AutoBrake     bool
 	HardPause     bool
 	// HardPauseClearedAt is set by an admin resume; the sync clears an automatic hard-pause only when this is newer.
-	HardPauseClearedAt   *time.Time
+	HardPauseClearedAt *time.Time
+	// HardPauseAuto: the controller set this hard pause (PG unwritable / writer lag) and clears it once the cause
+	// has been healthy long enough (WR_AUTO_RESUME); false = manual (admin `hard-pause`) or not paused.
+	HardPauseAuto bool
+	// HardPauseReason is PG_UNWRITABLE | WRITER_LAG (auto) or MANUAL; nil when not paused.
+	HardPauseReason *string
+	// HardPauseAt is when the pause began (nil when not paused or unknown).
+	HardPauseAt          *time.Time
 	RequirePhoneVerified bool
 	TurnstileMode        string // "managed" | "strict"
 	MessageVi            *string

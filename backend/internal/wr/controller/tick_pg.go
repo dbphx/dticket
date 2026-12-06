@@ -103,8 +103,10 @@ func (t tickRepo) OpenBatch(ctx context.Context, sessionID string) (*pg.OpenBatc
 	return pgDo(ctx, func(ctx context.Context) (*pg.OpenBatchRow, error) { return t.inner.OpenBatch(ctx, sessionID) })
 }
 
-func (t tickRepo) PersistAutoHardPause(ctx context.Context, id string, pausedAt time.Time) (bool, error) {
-	return pgDo(ctx, func(ctx context.Context) (bool, error) { return t.inner.PersistAutoHardPause(ctx, id, pausedAt) })
+func (t tickRepo) PersistAutoHardPause(ctx context.Context, id string, pausedAt time.Time, reason string) (bool, error) {
+	return pgDo(ctx, func(ctx context.Context) (bool, error) {
+		return t.inner.PersistAutoHardPause(ctx, id, pausedAt, reason)
+	})
 }
 
 func (t tickRepo) UpsertTicketsSync(ctx context.Context, sessionID string, rows []pg.TicketRow) error {
@@ -114,5 +116,16 @@ func (t tickRepo) UpsertTicketsSync(ctx context.Context, sessionID string, rows 
 func (t tickRepo) CarriedOrders(ctx context.Context, qid, sessionID string) ([]pg.CarriedOrder, error) {
 	return pgDo(ctx, func(ctx context.Context) ([]pg.CarriedOrder, error) {
 		return t.inner.CarriedOrders(ctx, qid, sessionID)
+	})
+}
+
+func (t tickRepo) ProbeWrite(ctx context.Context, id string) error {
+	return pgDo0(ctx, func(ctx context.Context) error { return t.inner.ProbeWrite(ctx, id) })
+}
+
+func (t tickRepo) AutoResume(ctx context.Context, id string, at time.Time, unpersisted bool, actor string,
+	details func(cur *pg.SessionRow) map[string]any) (*pg.SessionRow, error) {
+	return pgDo(ctx, func(ctx context.Context) (*pg.SessionRow, error) {
+		return t.inner.AutoResume(ctx, id, at, unpersisted, actor, details)
 	})
 }

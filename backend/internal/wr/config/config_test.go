@@ -335,3 +335,20 @@ func TestFlagChallengeDefaults(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 0, c.FlagChallengeScore, "explicit 0 turns it off in dev")
 }
+
+// WR_AUTO_RESUME_HEALTHY_S (GO-API-136): default 60 s, 0 = auto-resume off, negative / non-integer refused.
+func TestAutoResumeHealthy(t *testing.T) {
+	c, err := Load(ctl(t))
+	require.NoError(t, err)
+	require.Equal(t, 60*time.Second, c.AutoResumeHealthy)
+	c, err = Load(merge(ctl(t), map[string]string{"WR_AUTO_RESUME_HEALTHY_S": "0"}))
+	require.NoError(t, err)
+	require.Zero(t, c.AutoResumeHealthy)
+	c, err = Load(merge(ctl(t), map[string]string{"WR_AUTO_RESUME_HEALTHY_S": "120"}))
+	require.NoError(t, err)
+	require.Equal(t, 2*time.Minute, c.AutoResumeHealthy)
+	_, err = Load(merge(ctl(t), map[string]string{"WR_AUTO_RESUME_HEALTHY_S": "-1"}))
+	require.ErrorContains(t, err, "WR_AUTO_RESUME_HEALTHY_S")
+	_, err = Load(merge(ctl(t), map[string]string{"WR_AUTO_RESUME_HEALTHY_S": "1.5"}))
+	require.ErrorContains(t, err, "WR_AUTO_RESUME_HEALTHY_S")
+}

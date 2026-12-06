@@ -84,20 +84,22 @@ func (r *Repo) q(c Querier) Querier {
 
 const sessionCols = `id, queue_id, epoch, state, prequeue_at, opens_at, closes_at, rate, burst, max_active,
  hold_rate, hold_budget, admission_ttl_s, redeem_window_s, auto_brake, hard_pause, hard_pause_cleared_at,
- require_phone_verified, turnstile_mode, message_vi, message_en, issued_ceiling, created_by, created_at, updated_at, event_id::text`
+ require_phone_verified, turnstile_mode, message_vi, message_en, issued_ceiling, created_by, created_at, updated_at, event_id::text,
+ hard_pause_auto, hard_pause_reason, hard_pause_at`
 
 func scanSession(row pgx.Row) (*SessionRow, error) {
 	var s SessionRow
 	var state string
 	err := row.Scan(&s.ID, &s.QueueID, &s.Epoch, &state, &s.PrequeueAt, &s.OpensAt, &s.ClosesAt, &s.Rate, &s.Burst, &s.MaxActive,
 		&s.HoldRate, &s.HoldBudget, &s.AdmissionTtlS, &s.RedeemWindowS, &s.AutoBrake, &s.HardPause, &s.HardPauseClearedAt,
-		&s.RequirePhoneVerified, &s.TurnstileMode, &s.MessageVi, &s.MessageEn, &s.IssuedCeiling, &s.CreatedBy, &s.CreatedAt, &s.UpdatedAt, &s.EventID)
+		&s.RequirePhoneVerified, &s.TurnstileMode, &s.MessageVi, &s.MessageEn, &s.IssuedCeiling, &s.CreatedBy, &s.CreatedAt, &s.UpdatedAt, &s.EventID,
+		&s.HardPauseAuto, &s.HardPauseReason, &s.HardPauseAt)
 	if err != nil {
 		return nil, err
 	}
 	s.State = core.SessionState(state)
 	s.PrequeueAt, s.OpensAt, s.CreatedAt, s.UpdatedAt = utc(s.PrequeueAt), utc(s.OpensAt), utc(s.CreatedAt), utc(s.UpdatedAt)
-	s.ClosesAt, s.HardPauseClearedAt = utcPtr(s.ClosesAt), utcPtr(s.HardPauseClearedAt)
+	s.ClosesAt, s.HardPauseClearedAt, s.HardPauseAt = utcPtr(s.ClosesAt), utcPtr(s.HardPauseClearedAt), utcPtr(s.HardPauseAt)
 	return &s, nil
 }
 
@@ -276,12 +278,24 @@ func (r *Repo) SetHardPause(ctx context.Context, id string, value bool) error {
 	return err
 }
 
-// PersistAutoHardPause persists an automatic hard-pause unless an admin resumed after pausedAt.
-func (r *Repo) PersistAutoHardPause(ctx context.Context, id string, pausedAt time.Time) (bool, error) {
+// PersistAutoHardPause persists an automatic hard-pause (reason PG_UNWRITABLE / WRITER_LAG) unless an admin
+// resumed after pausedAt. A session already hard-paused keeps who paused it (a manual pause stays manual).
+func (r *Repo) PersistAutoHardPause(ctx context.Context, id string, pausedAt time.Time, reason string) (bool, error) {
 	tag, err := r.pool.Exec(ctx,
-		`UPDATE waiting_room_session SET hard_pause = true, updated_at = now()
-       WHERE id = $1 AND (hard_pause_cleared_at IS NULL OR hard_pause_cleared_at <= $2)`, id, pausedAt)
+		`UPDATE waiting_room_session SET hard_pause = true,
+           hard_pause_auto = CASE WHEN hard_pause THEN hard_pause_auto ELSE true END,
+           hard_pause_reason = CASE WHEN hard_pause THEN hard_pause_reason ELSE $3 END,
+           hard_pause_at = CASE WHEN hard_pause THEN hard_pause_at ELSE $2 END,
+           updated_at = now()
+       WHERE id = $1 AND (hard_pause_cleared_at IS NULL OR hard_pause_cleared_at <= $2)`, id, pausedAt, reason)
 	return tag.RowsAffected() > 0, err
+}
+
+// ProbeWrite is the controller's PG write probe while a session is auto-paused (GO-API-136): a no-op UPDATE of the
+// session row (no column changes, so no trigger event and no version bump) that fails exactly when PG cannot write.
+func (r *Repo) ProbeWrite(ctx context.Context, id string) error {
+	_, err := r.pool.Exec(ctx, `UPDATE waiting_room_session SET hard_pause = hard_pause WHERE id = $1`, id)
+	return err
 }
 
 // RaiseCeiling is monotonic: it never lowers the ceiling.

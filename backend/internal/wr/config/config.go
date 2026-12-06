@@ -80,6 +80,10 @@ type Config struct {
 	// waitingroom.orders group reads on its first start (no committed offsets). Above the hold TTL (10 min), so the
 	// carried projection sees every live hold's order.created; committed offsets always win.
 	OrderEventsLookback time.Duration
+	// AutoResumeHealthy is WR_AUTO_RESUME_HEALTHY_S (seconds, default 60, 0 = off): how long the cause of an automatic
+	// hard pause (PG unwritable / ticket writer lag) must stay healthy before the controller resumes the queue by
+	// itself (GO-API-136). A manual hard pause is never resumed automatically.
+	AutoResumeHealthy time.Duration
 	// AvailabilitySource is WR_AVAILABILITY_SOURCE for status.events: projection (default; the
 	// waitingroom.availability consumer) or tables (the rollback: catalog's and commerce's tables, with
 	// ops/grant-commerce-outbox-to-wr.sql). The queue's own variable, so its rollback never reaches catalog
@@ -219,6 +223,12 @@ func Load(rawEnv map[string]string) (Config, error) {
 		problems = append(problems, `WR_ORDER_EVENTS must be "kafka" or "outbox"`)
 	}
 	c.OrderEventsLookback = 30 * time.Minute
+	c.AutoResumeHealthy = 60 * time.Second
+	if v, ok := env["WR_AUTO_RESUME_HEALTHY_S"]; ok {
+		n, msgs := parseNum("WR_AUTO_RESUME_HEALTHY_S", v, ip(0), ip(86_400))
+		problems = append(problems, msgs...)
+		c.AutoResumeHealthy = time.Duration(n) * time.Second
+	}
 	if v := strings.TrimSpace(env["WR_ORDER_EVENTS_LOOKBACK"]); v != "" {
 		d, err := time.ParseDuration(v)
 		switch {

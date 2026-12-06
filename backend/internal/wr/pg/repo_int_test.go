@@ -91,15 +91,77 @@ func TestSession(t *testing.T) {
 		now := time.Now().UTC()
 		_, err := e.pool.Exec(ctx, `UPDATE waiting_room_session SET hard_pause_cleared_at = $2 WHERE id = $1`, e.sid, now)
 		require.NoError(t, err)
-		ok, err := e.repo.PersistAutoHardPause(ctx, e.sid, ms(now, -1000))
+		ok, err := e.repo.PersistAutoHardPause(ctx, e.sid, ms(now, -1000), "PG_UNWRITABLE")
 		require.NoError(t, err)
 		require.False(t, ok)
-		ok, err = e.repo.PersistAutoHardPause(ctx, e.sid, ms(now, 1000))
+		ok, err = e.repo.PersistAutoHardPause(ctx, e.sid, ms(now, 1000), "PG_UNWRITABLE")
 		require.NoError(t, err)
 		require.True(t, ok)
 		s, _ := e.repo.LiveSession(ctx, "main")
 		require.True(t, s.HardPause)
 		require.NotNil(t, s.HardPauseClearedAt)
+		// GO-API-136: the row says the controller set it, why and when
+		require.True(t, s.HardPauseAuto)
+		require.NotNil(t, s.HardPauseReason)
+		require.Equal(t, "PG_UNWRITABLE", *s.HardPauseReason)
+		require.NotNil(t, s.HardPauseAt)
+		require.Equal(t, ms(now, 1000).UnixMilli(), s.HardPauseAt.UnixMilli())
+	})
+
+	t.Run("persistAutoHardPause keeps a manual pause manual", func(t *testing.T) {
+		e := top.reset(t)
+		_, err := e.pool.Exec(ctx, `UPDATE waiting_room_session SET hard_pause = true, hard_pause_reason = 'MANUAL' WHERE id = $1`, e.sid)
+		require.NoError(t, err)
+		ok, err := e.repo.PersistAutoHardPause(ctx, e.sid, time.Now(), "WRITER_LAG")
+		require.NoError(t, err)
+		require.True(t, ok)
+		s, _ := e.repo.LiveSession(ctx, "main")
+		require.False(t, s.HardPauseAuto)
+		require.Equal(t, "MANUAL", *s.HardPauseReason)
+	})
+
+	t.Run("autoResume clears an automatic pause only (CAS), keeps the state and audits WR_AUTO_RESUME", func(t *testing.T) {
+		e := top.reset(t)
+		pausedAt := time.Now().Add(-time.Minute).UTC()
+		_, err := e.repo.PersistAutoHardPause(ctx, e.sid, pausedAt, "PG_UNWRITABLE")
+		require.NoError(t, err)
+		at := time.Now().UTC()
+		details := func(cur *SessionRow) map[string]any { return map[string]any{"reason": *cur.HardPauseReason} }
+		row, err := e.repo.AutoResume(ctx, e.sid, at, false, "00000000-0000-0000-0000-000000000000", details)
+		require.NoError(t, err)
+		require.NotNil(t, row)
+		require.False(t, row.HardPause)
+		require.False(t, row.HardPauseAuto)
+		require.Nil(t, row.HardPauseReason)
+		require.Nil(t, row.HardPauseAt)
+		require.NotNil(t, row.HardPauseClearedAt)
+		require.Equal(t, at.UnixMilli(), row.HardPauseClearedAt.UnixMilli())
+		var n int
+		var reason string
+		require.NoError(t, e.pool.QueryRow(ctx, `SELECT count(*), max(details->>'reason') FROM audit_log WHERE action = 'WR_AUTO_RESUME' AND target = $1`,
+			e.sid).Scan(&n, &reason))
+		require.Equal(t, 1, n)
+		require.Equal(t, "PG_UNWRITABLE", reason)
+		// already resumed: the CAS answers nil, no second audit
+		row, err = e.repo.AutoResume(ctx, e.sid, at, false, "00000000-0000-0000-0000-000000000000", details)
+		require.NoError(t, err)
+		require.Nil(t, row)
+
+		// a manual pause (admin hard-pause) is never cleared, even if an automatic one came first
+		_, err = e.repo.PersistAutoHardPause(ctx, e.sid, at.Add(time.Second), "WRITER_LAG")
+		require.NoError(t, err)
+		on := true
+		require.NoError(t, e.repo.Tx(ctx, func(q Querier) error {
+			_, err := e.repo.ApplyAdminTransition(ctx, q, AdminTransition{ID: e.sid, To: "PAUSED", HardPause: &on, At: time.Now()})
+			return err
+		}))
+		row, err = e.repo.AutoResume(ctx, e.sid, time.Now(), true, "00000000-0000-0000-0000-000000000000", details)
+		require.NoError(t, err)
+		require.Nil(t, row)
+		s, _ := e.repo.LiveSession(ctx, "main")
+		require.True(t, s.HardPause)
+		require.False(t, s.HardPauseAuto)
+		require.Equal(t, "MANUAL", *s.HardPauseReason)
 	})
 
 	t.Run("raiseCeiling never decreases", func(t *testing.T) {

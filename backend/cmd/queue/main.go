@@ -459,7 +459,7 @@ func runController(ctx context.Context, cfg config.Config, o runOptions) error {
 	// runs in another process and reaches the controller through Redis.
 	sup := controller.NewSupervisor(controller.SupervisorOptions{
 		Redis: rdb, Pool: pool, MetricsFor: metricsFor, Events: events, Logger: log, StopTimeout: ControllerStopTimeout,
-		OrderEvents: orderEvents,
+		OrderEvents: orderEvents, AutoResumeHealthy: cfg.AutoResumeHealthy,
 	})
 	serveControllerMetrics(ctx, o.Env, log)
 	o.Lifecycle.Info("queue controller supervisor starting")

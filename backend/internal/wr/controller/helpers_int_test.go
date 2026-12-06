@@ -384,11 +384,24 @@ func (s *spyRepo) LatestServing(ctx context.Context, sid string) (*pg.LatestServ
 	}
 	return s.Repo.LatestServing(ctx, sid)
 }
-func (s *spyRepo) PersistAutoHardPause(ctx context.Context, id string, pausedAt time.Time) (bool, error) {
+func (s *spyRepo) PersistAutoHardPause(ctx context.Context, id string, pausedAt time.Time, reason string) (bool, error) {
 	if err := s.hit("PersistAutoHardPause"); err != nil {
 		return false, err
 	}
-	return s.Repo.PersistAutoHardPause(ctx, id, pausedAt)
+	return s.Repo.PersistAutoHardPause(ctx, id, pausedAt, reason)
+}
+func (s *spyRepo) ProbeWrite(ctx context.Context, id string) error {
+	if err := s.hit("ProbeWrite"); err != nil {
+		return err
+	}
+	return s.Repo.ProbeWrite(ctx, id)
+}
+func (s *spyRepo) AutoResume(ctx context.Context, id string, at time.Time, unpersisted bool, actor string,
+	details func(cur *pg.SessionRow) map[string]any) (*pg.SessionRow, error) {
+	if err := s.hit("AutoResume"); err != nil {
+		return nil, err
+	}
+	return s.Repo.AutoResume(ctx, id, at, unpersisted, actor, details)
 }
 func (s *spyRepo) ActiveAdmissionHolds(ctx context.Context, sid string, now time.Time) ([]pg.AdmissionHold, error) {
 	if err := s.hit("ActiveAdmissionHolds"); err != nil {

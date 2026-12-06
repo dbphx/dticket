@@ -13,6 +13,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/dticket/backend/internal/wr/core"
 )
 
 // FlagRow is waiting_room_flag (types.ts FlagRow).
@@ -135,6 +136,41 @@ func (r *Repo) PatchSession(ctx context.Context, c Querier, id string, set []Col
 		args...))
 }
 
+// AutoResumeAuditAction is the audit_log action of the controller's automatic resume (GO-API-136).
+const AutoResumeAuditAction = "WR_AUTO_RESUME"
+
+// AutoResume is the controller's resume of a hard pause it set itself (GO-API-136): the admin `resume`'s write
+// (ApplyAdminTransition with hard_pause = false, so hard_pause_cleared_at = at) under the session's row lock, plus
+// its WR_AUTO_RESUME audit row, in one transaction. CAS: only a session still hard-paused automatically
+// (hard_pause AND hard_pause_auto) — or, with unpersisted, one PG never saw paused (the pause lives in Redis only:
+// a leader died before persisting it) — is resumed; a manual pause, a resume that already happened or an ENDED
+// session answers nil. The state never changes: an automatic pause never moved it (ACTIVE / DRAINING stay, a
+// PAUSED set by an admin stays PAUSED). details(cur) builds the audit details from the locked row.
+func (r *Repo) AutoResume(ctx context.Context, id string, at time.Time, unpersisted bool, actor string,
+	details func(cur *SessionRow) map[string]any) (*SessionRow, error) {
+	var out *SessionRow
+	err := r.Tx(ctx, func(q Querier) error {
+		cur, err := r.LockSession(ctx, q, id)
+		if err != nil || cur == nil || cur.State == core.SessionEnded {
+			return err
+		}
+		if !(cur.HardPause && cur.HardPauseAuto) && !(unpersisted && !cur.HardPause) {
+			return nil
+		}
+		off := false
+		row, err := r.ApplyAdminTransition(ctx, q, AdminTransition{ID: id, To: string(cur.State), HardPause: &off, At: at})
+		if err != nil {
+			return err
+		}
+		if err := r.Audit(ctx, actor, AutoResumeAuditAction, id, details(cur), q); err != nil {
+			return err
+		}
+		out = row
+		return nil
+	})
+	return out, err
+}
+
 // ApplyAdminTransition writes an admin action's state change (the caller holds the row lock).
 func (r *Repo) ApplyAdminTransition(ctx context.Context, c Querier, t AdminTransition) (*SessionRow, error) {
 	return scanSession(r.q(c).QueryRow(ctx,
@@ -143,6 +179,9 @@ func (r *Repo) ApplyAdminTransition(ctx context.Context, c Querier, t AdminTrans
            opens_at = CASE WHEN $4::boolean THEN LEAST(opens_at, $6::timestamptz) ELSE opens_at END,
            hard_pause = COALESCE($5::boolean, hard_pause),
            hard_pause_cleared_at = CASE WHEN $5::boolean = false THEN $6::timestamptz ELSE hard_pause_cleared_at END,
+           hard_pause_auto = CASE WHEN $5::boolean IS NULL THEN hard_pause_auto ELSE false END,
+           hard_pause_reason = CASE WHEN $5::boolean IS NULL THEN hard_pause_reason WHEN $5::boolean THEN 'MANUAL' END,
+           hard_pause_at = CASE WHEN $5::boolean IS NULL THEN hard_pause_at WHEN $5::boolean THEN $6::timestamptz END,
            updated_at = clock_timestamp()
          WHERE id = $1 RETURNING `+sessionCols,
 		t.ID, t.To, t.PullPrequeue, t.PullOpens, t.HardPause, t.At))

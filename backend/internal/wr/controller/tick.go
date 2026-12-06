@@ -98,6 +98,7 @@ func (c *Controller) TickOnce(ctx context.Context) (TickReport, error) {
 		}
 	}()
 	c.leaderTicks++
+	c.pgWritesOK, c.pgFailsTick = 0, 0
 	dtMs := int64(c.interval / time.Millisecond)
 	if c.lastTickAt != nil {
 		dtMs = min(maxDtMs, max(0, now-*c.lastTickAt))
@@ -108,6 +109,7 @@ func (c *Controller) TickOnce(ctx context.Context) (TickReport, error) {
 	// (no PG reads while it runs)
 	recovering := TickReport{Leader: true, State: core.StateRecovering, BrakeFactor: 1, Recovering: true}
 	if c.recoveryInFlight.Load() {
+		c.window.reset() // the auto-resume window restarts after a recovery
 		return recovering, nil
 	}
 
@@ -327,8 +329,12 @@ func (c *Controller) TickOnce(ctx context.Context) (TickReport, error) {
 		c.kickReconcile()
 	}
 
-	// §9.2: PG unwritable ≥ 30 s → hardPause (never cleared automatically)
+	// §9.2: PG unwritable ≥ 30 s → hardPause; cleared by itself once the cause has been healthy for
+	// WR_AUTO_RESUME_HEALTHY_S (GO-API-136, auto_resume.go), and the leader's health report
 	if cur, err = c.checkPgOutage(ctx, cur, now); err != nil {
+		return TickReport{}, err
+	}
+	if cur, err = c.checkAutoResume(ctx, cur, session, now); err != nil {
 		return TickReport{}, err
 	}
 
@@ -402,6 +408,8 @@ func (c *Controller) resetLeadership() {
 	c.abortLeadership()
 	// whatever we still owed PG belongs to the leadership we lost; the next leader works from PG/Redis
 	c.autoPausePending = nil
+	c.window.reset()
+	c.markAutoPaused(false)
 	c.leaderTicks = 0
 	c.lastTickAt = nil
 	c.steps = nil
@@ -789,7 +797,8 @@ func (c *Controller) checkPgOutage(ctx context.Context, cfg store.WrCfg, now int
 		return cfg, err
 	}
 	if changed {
-		c.log.Error("PG unwritable for 30 s: hardPause set (P1); resume is manual", "failingSinceMs", failingSince)
+		c.log.Error("PG unwritable for 30 s: hardPause set (P1); it resumes by itself once PG stays healthy (WR_AUTO_RESUME_HEALTHY_S)",
+			"failingSinceMs", failingSince)
 	}
 	return next, nil
 }
@@ -813,14 +822,15 @@ func (c *Controller) checkWriterLag(ctx context.Context, cfg store.WrCfg) (store
 		return cfg, err
 	}
 	if changed {
-		c.log.Error("ticket writer lag > 30 s: hardPause set (P1); resume is manual", "writerLagMs", lag)
+		c.log.Error("ticket writer lag > 30 s: hardPause set (P1); it resumes by itself once the lag stays ≤ 30 s (WR_AUTO_RESUME_HEALTHY_S)",
+			"writerLagMs", lag)
 	}
 	return next, nil
 }
 
 // autoHardPause sets hardPause + autoHardPausedAt in Redis (PatchCfg); the PG write and its audit stay
-// pending until PG accepts them (flushAutoPause). Never cleared automatically: only an admin resume newer
-// than `autoHardPausedAt` clears it (syncedHardPause).
+// pending until PG accepts them (flushAutoPause). Cleared by an admin resume newer than `autoHardPausedAt`
+// (syncedHardPause), or by the leader itself once the cause stays healthy (checkAutoResume, GO-API-136).
 func (c *Controller) autoHardPause(ctx context.Context, cfg store.WrCfg, details map[string]any) (store.WrCfg, bool, error) {
 	if cfg.HardPause {
 		return cfg, false, nil
@@ -850,7 +860,8 @@ func (c *Controller) flushAutoPause(ctx context.Context) {
 	}
 	// conditional: an admin resume newer than the pause wins over this late write
 	if !c.pgWrite(func() error {
-		_, err := c.repo.PersistAutoHardPause(ctx, p.sessionID, time.UnixMilli(p.pausedAtMs))
+		reason, _ := p.details["reason"].(string)
+		_, err := c.repo.PersistAutoHardPause(ctx, p.sessionID, time.UnixMilli(p.pausedAtMs), reason)
 		return err
 	}) {
 		return
@@ -888,6 +899,7 @@ func (c *Controller) pgWrite(fn func() error) bool {
 		c.pgFailed(err, true)
 		return false
 	}
+	c.pgWritesOK++
 	c.pgDownSince = nil
 	c.pgWriteFailed = false
 	return true
@@ -913,6 +925,7 @@ func (c *Controller) pgFailed(err error, write bool) {
 		c.log.Warn("PG slow: the tick's PG budget is spent, call skipped", "err", err, "write", write)
 		return
 	}
+	c.pgFailsTick++
 	if c.pgDownSince == nil {
 		now := c.now
 		c.pgDownSince = &now

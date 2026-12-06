@@ -103,11 +103,11 @@ func (s *slowRepo) OpenBatch(ctx context.Context, sid string) (*pg.OpenBatchRow,
 	return s.Repo.OpenBatch(ctx, sid)
 }
 
-func (s *slowRepo) PersistAutoHardPause(ctx context.Context, id string, at time.Time) (bool, error) {
+func (s *slowRepo) PersistAutoHardPause(ctx context.Context, id string, at time.Time, reason string) (bool, error) {
 	if err := s.wait(ctx); err != nil {
 		return false, err
 	}
-	return s.Repo.PersistAutoHardPause(ctx, id, at)
+	return s.Repo.PersistAutoHardPause(ctx, id, at, reason)
 }
 
 func (s *slowRepo) UpsertTicketsSync(ctx context.Context, sid string, rows []pg.TicketRow) error {
