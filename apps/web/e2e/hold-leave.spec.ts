@@ -61,6 +61,12 @@ test('the browser\'s Back asks too; "Giữ vé, rời trang" goes back without c
   await page.locator('#hold-keep').click();
   await page.waitForURL('**/events');
   expect(cancels).toHaveLength(0);
+  // Forward to the checkout again (from the bfcache or loaded again): the order shows and leaving asks again
+  await page.goForward();
+  await expect(page.locator('body')).toHaveAttribute('data-step', 'ORDER');
+  await expect(page.locator('#pay')).toBeEnabled();
+  await page.locator('a.logo').click();
+  await expect(page.locator('#hold-dialog')).toBeVisible();
 });
 
 test('closing the tab gets the browser\'s own prompt, and nothing is cancelled', async ({ page }) => {

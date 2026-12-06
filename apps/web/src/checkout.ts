@@ -968,14 +968,39 @@ function askLeave(to: () => void): void {
   if (holdsHere()) return askHold(to);
   if (!holdsPlace()) return to();
   leaveTo = to;
-  leaveDialog.hidden = false;
+  openDialog(leaveDialog);
   leaveStay.focus();
 }
 
 function stay(): void {
   leaveTo = null;
-  leaveDialog.hidden = true;
-  leaveBtn.focus();
+  closeDialog(leaveDialog);
+  refocus();
+}
+
+/** What had the focus when a dialog opened ("Ở lại" gives it back). */
+let opener: HTMLElement | null = null;
+
+/** Shows `dialog` over the page; everything else in the page is inert meanwhile. */
+function openDialog(dialog: HTMLElement): void {
+  if (dialog.hidden) {
+    const a = document.activeElement;
+    opener = a instanceof HTMLElement && a !== document.body && !dialog.contains(a) ? a : null;
+  }
+  dialog.hidden = false;
+  for (const c of dialog.parentElement?.children ?? []) if (c !== dialog) c.setAttribute('inert', '');
+}
+
+function closeDialog(dialog: HTMLElement): void {
+  dialog.hidden = true;
+  for (const c of dialog.parentElement?.children ?? []) c.removeAttribute('inert');
+}
+
+/** Focus back to what opened the dialog (else "Rời khỏi trang mua vé", else "Thanh toán"). */
+function refocus(): void {
+  const to = opener && opener.isConnected && !opener.hidden ? opener : leaveBtn.hidden ? payBtn : leaveBtn;
+  opener = null;
+  to.focus();
 }
 
 /** Gives the checkout place back (best effort: the buyer goes even if queue-http does not answer). */
@@ -1000,7 +1025,7 @@ async function leaveNow(): Promise<void> {
   await givePlaceBack();
   // the memo goes too (the pending order itself is left to expire, or to be cancelled from "Đơn của tôi")
   if (slug && order?.status !== 'PAID') clearOrder(storage, slug);
-  leaveDialog.hidden = true;
+  closeDialog(leaveDialog);
   body.dataset.result = 'LEFT';
   to();
 }
@@ -1030,20 +1055,20 @@ function askHold(to: () => void, byBack = false): void {
   holdTo = to;
   holdByBack = byBack;
   paintHoldAsk();
-  holdDialog.hidden = false;
+  openDialog(holdDialog);
   holdStay.focus();
 }
 
 function closeHold(): void {
   holdTo = null;
-  holdDialog.hidden = true;
+  closeDialog(holdDialog);
   if (holdByBack) guard.arm();
   holdByBack = false;
 }
 
 function holdStayNow(): void {
   closeHold();
-  (leaveBtn.hidden ? payBtn : leaveBtn).focus();
+  refocus();
 }
 
 /** "Giữ vé, rời trang": the order, its memo and the admission stay (back on this page, it shows again). */
@@ -1052,7 +1077,7 @@ function holdKeepNow(): void {
   if (!to || leaving || busy) return;
   holdTo = null;
   holdByBack = false;
-  holdDialog.hidden = true;
+  closeDialog(holdDialog);
   leaving = true;
   paintLeave();
   body.dataset.result = 'LEFT';
@@ -1073,6 +1098,7 @@ async function holdReleaseNow(): Promise<void> {
   const o = order;
   if (!to || !o || leaving || busy) return;
   setBusy(true);
+  holdDialog.focus(); // the buttons go off while the cancel is on its way: the focus stays in the dialog
   holdButtons(true);
   payBtn.disabled = true;
   cancelBtn.disabled = true;
@@ -1104,7 +1130,7 @@ async function holdReleaseNow(): Promise<void> {
   if (slug) clearOrder(storage, slug);
   holdTo = null;
   holdByBack = false;
-  holdDialog.hidden = true;
+  closeDialog(holdDialog);
   holdButtons(false);
   setBusy(false);
   body.dataset.result = 'CANCELLED';
@@ -1157,6 +1183,25 @@ holdRelease.addEventListener('click', () => void holdReleaseNow());
 holdKeep.addEventListener('click', holdKeepNow);
 holdStay.addEventListener('click', holdStayNow);
 dialogKeys(holdDialog, () => { if (!busy) holdStayNow(); });
+
+// Back from the gateway or from a page left with "Giữ vé, rời trang" may restore this page from the bfcache as it
+// was when it left (leaving set, buttons off): the order is read again and the page painted from it.
+window.addEventListener('pageshow', (ev) => {
+  if (!ev.persisted || !leaving) return;
+  void restored();
+});
+
+async function restored(): Promise<void> {
+  leaving = false;
+  leaveGo.disabled = false;
+  leaveStay.disabled = false;
+  closeDialog(leaveDialog);
+  closeHold();
+  const id = order?.orderId ?? (slug ? readOrder(storage, slug)?.orderId : undefined);
+  if (id && (await resumeOrder(id))) return; // still awaiting payment: shown again, guard and "Thanh toán" back
+  if (order) await backToPick(); // over meanwhile (cancelled, expired): choose again
+  else paintLeave();
+}
 
 // ------------------------------------------------------------------ load
 

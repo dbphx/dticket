@@ -10,8 +10,8 @@
 
 /** The history state key of the entry pushed on top of the checkout while it guards a hold. */
 export const HOLD_STATE = 'dtHold';
-/** How long a Back-out waits for the browser to leave before going to the event list (nothing to go back to). */
-export const BACK_FALLBACK_MS = 600;
+/** Kept on the guard entry: whether there was a page before the checkout in this tab (a reload keeps knowing). */
+export const BEHIND_STATE = 'dtBehind';
 
 export interface HeldOrder {
   status: string;
@@ -43,16 +43,19 @@ export class LeaveGuard {
   private active = false;
   /** This document pushed the guard entry (so a Back onto the page's own entry after the hold ended passes on). */
   private armed = false;
-  private gone = false;
+  /** A page before the checkout in this tab: Back can leave to it (else leaving goes to the fallback). */
+  private readonly behind: boolean;
   private readonly unload = (ev: BeforeUnloadEvent): void => {
     ev.preventDefault();
     ev.returnValue = ''; // older browsers show the prompt only with returnValue set
   };
 
   constructor(private readonly win: Window, private readonly onBack: () => void) {
+    const st = win.history.state as Record<string, unknown> | null;
+    // on the guard entry (a reload): what the first load knew; else any entry before this one (a new tab opened
+    // on the checkout has none)
+    this.behind = guardEntry(st) ? st![BEHIND_STATE] === true : win.history.length > 1;
     win.addEventListener('popstate', (ev) => this.popped(ev.state));
-    win.addEventListener('pagehide', () => { this.gone = true; });
-    win.addEventListener('pageshow', () => { this.gone = false; });
   }
 
   /** Whether the beforeunload prompt is set. */
@@ -77,15 +80,15 @@ export class LeaveGuard {
   arm(): void {
     if (!this.active || guardEntry(this.win.history.state)) return;
     const base = this.win.history.state && typeof this.win.history.state === 'object' ? this.win.history.state as object : {};
-    this.win.history.pushState({ ...base, [HOLD_STATE]: true }, '', this.win.location.href);
+    this.win.history.pushState({ ...base, [HOLD_STATE]: true, [BEHIND_STATE]: this.behind }, '', this.win.location.href);
     this.armed = true;
   }
 
-  /** Leaves by Back (the guard entry is already popped); `fallback` when there is nothing to go back to. */
+  /** Leaves by Back (the guard entry is already popped); `fallback` when there is no page to go back to. */
   back(fallback: () => void): void {
     this.sync(false);
-    this.win.history.back();
-    this.win.setTimeout(() => { if (!this.gone) fallback(); }, BACK_FALLBACK_MS);
+    if (this.behind) this.win.history.back();
+    else fallback();
   }
 
   private popped(state: unknown): void {

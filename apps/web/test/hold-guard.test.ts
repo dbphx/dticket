@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // hold-guard.ts: when the checkout guards a hold, the beforeunload prompt and the Back entry (GO-API-143).
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BACK_FALLBACK_MS, HOLD_STATE, holdLeftMs, holdsTickets, LeaveGuard } from '../src/hold-guard.js';
+import { BEHIND_STATE, HOLD_STATE, holdLeftMs, holdsTickets, LeaveGuard } from '../src/hold-guard.js';
 
 const NOW = Date.parse('2026-12-06T10:00:00Z');
 const at = (ms: number) => new Date(NOW + ms).toISOString();
@@ -61,7 +61,7 @@ describe('LeaveGuard', () => {
     expect(g.prompting).toBe(true);
     expect(unloadAsks()).toBe(true);
     expect(push).toHaveBeenCalledTimes(1);
-    expect(history.state).toEqual({ [HOLD_STATE]: true });
+    expect(history.state).toMatchObject({ [HOLD_STATE]: true });
     g.sync(false);
     expect(g.prompting).toBe(false);
     expect(unloadAsks()).toBe(false);
@@ -103,25 +103,40 @@ describe('LeaveGuard', () => {
     expect(back).toHaveBeenCalledTimes(1);
   });
 
-  it('back(): clears the prompt, goes back, and falls back when the page is still there', () => {
+  it('back(): clears the prompt and goes back when a page is behind; the entry remembers it', () => {
     const back = vi.spyOn(history, 'back').mockImplementation(() => {});
+    vi.spyOn(history, 'length', 'get').mockReturnValue(3);
     const fallback = vi.fn();
     const g = new LeaveGuard(window, () => {});
     g.sync(true);
+    expect(history.state).toEqual({ [HOLD_STATE]: true, [BEHIND_STATE]: true });
     g.back(fallback);
     expect(unloadAsks()).toBe(false);
     expect(back).toHaveBeenCalledTimes(1);
-    vi.advanceTimersByTime(BACK_FALLBACK_MS);
-    expect(fallback).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(10_000);
+    expect(fallback).not.toHaveBeenCalled(); // no timer racing a slow previous page
   });
 
-  it('back(): no fallback once the page is gone', () => {
-    vi.spyOn(history, 'back').mockImplementation(() => { window.dispatchEvent(new Event('pagehide')); });
+  it('back(): nothing behind (a tab opened on the checkout): the fallback, no history.back', () => {
+    const back = vi.spyOn(history, 'back').mockImplementation(() => {});
+    vi.spyOn(history, 'length', 'get').mockReturnValue(1);
     const fallback = vi.fn();
     const g = new LeaveGuard(window, () => {});
     g.sync(true);
     g.back(fallback);
-    vi.advanceTimersByTime(BACK_FALLBACK_MS);
-    expect(fallback).not.toHaveBeenCalled();
+    expect(back).not.toHaveBeenCalled();
+    expect(fallback).toHaveBeenCalledTimes(1);
+  });
+
+  it('a reload on the guard entry keeps what the first load knew (history.length counts the guard entry itself)', () => {
+    const back = vi.spyOn(history, 'back').mockImplementation(() => {});
+    history.replaceState({ [HOLD_STATE]: true, [BEHIND_STATE]: false }, '', location.href);
+    vi.spyOn(history, 'length', 'get').mockReturnValue(2);
+    const fallback = vi.fn();
+    const g = new LeaveGuard(window, () => {});
+    g.sync(true);
+    g.back(fallback);
+    expect(back).not.toHaveBeenCalled();
+    expect(fallback).toHaveBeenCalledTimes(1);
   });
 });

@@ -861,7 +861,7 @@ describe('"Huỷ giữ vé?": leaving while the order holds tickets (GO-API-143)
     await toOrder();
     expect(unloadAsks()).toBe(true);
     expect(push).toHaveBeenCalledTimes(1); // the guard entry for Back
-    expect(history.state).toEqual({ dtHold: true });
+    expect(history.state).toMatchObject({ dtHold: true });
     expect(q('#leave').hidden).toBe(false); // the page's own way off, also without a queue
     for (const sel of ['a.logo', '#to-events', '#leave']) {
       const ev = clickLink(sel);
@@ -979,7 +979,7 @@ describe('"Huỷ giữ vé?": leaving while the order holds tickets (GO-API-143)
     expect(holdDialog().hidden).toBe(false);
     q<HTMLButtonElement>('#hold-stay').click();
     expect(push).toHaveBeenCalledTimes(1);
-    expect(history.state).toEqual({ dtHold: true });
+    expect(history.state).toMatchObject({ dtHold: true });
     expect(backSpy).not.toHaveBeenCalled();
     history.replaceState(null, '', location.href);
     back();
@@ -1033,6 +1033,95 @@ describe('"Huỷ giữ vé?": leaving while the order holds tickets (GO-API-143)
     await settle();
     expect(nav.to).toEqual(['/payment-result?orderId=o-paid']);
     expect(unloadAsks()).toBe(false);
+  });
+
+  const restore = () => {
+    const ev = new Event('pageshow');
+    Object.defineProperty(ev, 'persisted', { value: true });
+    window.dispatchEvent(ev);
+  };
+
+  it('restored from the bfcache after "Giữ vé, rời trang": the order is read again, the guard and "Thanh toán" are back', async () => {
+    await toOrder('o-bf');
+    clickLink('#to-events');
+    q<HTMLButtonElement>('#hold-keep').click();
+    await settle();
+    expect(unloadAsks()).toBe(false);
+    const before = sent.length;
+    restore();
+    await settle();
+    expect(sent.slice(before).some((x) => x.method === 'GET' && x.path === '/v1/me/orders/o-bf')).toBe(true);
+    expect(document.body.dataset.step).toBe('ORDER');
+    expect(unloadAsks()).toBe(true);
+    expect(q<HTMLButtonElement>('#pay').disabled).toBe(false);
+    expect(clickLink('#to-events').defaultPrevented).toBe(true);
+    expect(holdDialog().hidden).toBe(false);
+  });
+
+  it('restored after the gateway redirect: the order still awaits payment, so it shows again with the guard', async () => {
+    await toOrder('o-gw');
+    payAnswers = [{ status: 200, body: { attemptId: 'a', payUrl: '/v1/payments/mock/pay?ref=X' } }];
+    q<HTMLButtonElement>('#pay').click();
+    await settle();
+    expect(unloadAsks()).toBe(false);
+    restore();
+    await settle();
+    expect(unloadAsks()).toBe(true);
+    expect(q<HTMLButtonElement>('#pay').disabled).toBe(false);
+  });
+
+  it('restored after "Huỷ giữ vé và rời trang": the order is over, back to choosing; a restore without a departure does nothing', async () => {
+    await toOrder('o-rc');
+    orderGet = (id) => ({ ...orderView(id), status: 'CANCELLED' });
+    clickLink('#to-events');
+    q<HTMLButtonElement>('#hold-release').click();
+    await settle();
+    restore();
+    await settle();
+    expect(document.body.dataset.step).toBe('PICK');
+    expect(unloadAsks()).toBe(false);
+    const before = sent.length;
+    restore();
+    await settle();
+    expect(sent.length).toBe(before);
+  });
+
+  it('while open, the page behind is inert; "Ở lại" gives the focus back to what opened the dialog', async () => {
+    await toOrder('o-in');
+    const opener = q<HTMLAnchorElement>('#to-events');
+    opener.focus();
+    clickLink('#to-events');
+    const others = [...holdDialog().parentElement!.children].filter((c) => c !== holdDialog());
+    expect(others.length).toBeGreaterThan(0);
+    expect(others.every((c) => c.hasAttribute('inert'))).toBe(true);
+    expect(holdDialog().hasAttribute('inert')).toBe(false);
+    q<HTMLButtonElement>('#hold-stay').click();
+    expect(others.some((c) => c.hasAttribute('inert'))).toBe(false);
+    expect(document.activeElement).toBe(opener);
+  });
+
+  it('while the cancel is on its way the focus stays in the dialog and Escape does nothing', async () => {
+    await toOrder('o-fl');
+    const fetchMock = globalThis.fetch as ReturnType<typeof vi.fn>;
+    const inner = fetchMock.getMockImplementation()!;
+    let answer: (() => void) | null = null;
+    fetchMock.mockImplementation(async (url: string, init: RequestInit) => {
+      if (String(url).endsWith('/cancel')) {
+        await new Promise<void>((r) => { answer = r; });
+        return json({ status: 200, body: { ...orderView('o-fl'), status: 'CANCELLED' } });
+      }
+      return inner(url, init);
+    });
+    clickLink('#to-events');
+    q<HTMLButtonElement>('#hold-release').click();
+    await settle();
+    expect(q<HTMLButtonElement>('#hold-release').disabled).toBe(true);
+    expect(holdDialog().contains(document.activeElement)).toBe(true);
+    holdDialog().dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(holdDialog().hidden).toBe(false);
+    answer!();
+    await settle();
+    expect(nav.to).toEqual(['http://localhost:8080/events']);
   });
 
   it('a hold that expired: nothing to give back, no question, no prompt', async () => {
