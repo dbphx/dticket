@@ -24,14 +24,35 @@ export function useCachedShell(status: number | null): boolean {
   return status === null || status >= 500;
 }
 
-/** The cache of one build (its version: a hash of the page and its assets). */
-export function cacheName(version: string): string {
-  return CACHE_PREFIX + version;
+/**
+ * The worker is registered twice (GO-API-144): scope /tickets (the ticket e-mail's link) and /me/tickets ("Quản lý
+ * vé"). Each registration updates and activates on its own, so each keeps its own cache: one registration's activate
+ * must never delete the cache the other one (maybe still the previous build) serves offline.
+ */
+export type ScopeTag = 'tickets' | 'me-tickets';
+
+/** The tag of a registration scope ("https://…/me/tickets" → me-tickets; anything else → tickets). */
+export function scopeTag(scope: string): ScopeTag {
+  let path = scope;
+  try { path = new URL(scope).pathname; } catch { /* a bare path */ }
+  return path.replace(/\/$/, '') === '/me/tickets' ? 'me-tickets' : 'tickets';
 }
 
-/** This worker's caches of other builds (removed on activate); caches of anything else are left alone. */
-export function staleCaches(names: readonly string[], version: string): string[] {
-  return names.filter((n) => n.startsWith(CACHE_PREFIX) && n !== cacheName(version));
+/** The cache of one build for one registration (its version: a hash of the page and its assets). */
+export function cacheName(version: string, tag: ScopeTag = 'tickets'): string {
+  return `${CACHE_PREFIX}${tag}-${version}`;
+}
+
+/** Caches named before GO-API-144 (one registration, dt-tickets-<version>): the /tickets worker's own old ones. */
+const LEGACY = /^dt-tickets-[0-9a-f]{16}$/;
+
+/**
+ * This registration's caches of other builds (removed on activate). The other registration's caches, whatever their
+ * build, and caches of anything else are left alone.
+ */
+export function staleCaches(names: readonly string[], version: string, tag: ScopeTag = 'tickets'): string[] {
+  const own = `${CACHE_PREFIX}${tag}-`;
+  return names.filter((n) => (n.startsWith(own) && n !== cacheName(version, tag)) || (tag === 'tickets' && LEGACY.test(n)));
 }
 
 /** How long a navigation waits for the network before the cached shell answers (venue "lie-fi"). */

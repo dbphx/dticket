@@ -2,7 +2,7 @@
 // assets only; the api (JSON lives in localStorage, never in the SW cache), other origins and writes go to the
 // network untouched. The cache name carries the build's version, so a deploy installs a new one.
 import { describe, expect, it } from 'vitest';
-import { CACHE_PREFIX, cacheName, shellAnswer, staleCaches, swRoute, useCachedShell } from '../src/sw-policy.js';
+import { CACHE_PREFIX, cacheName, scopeTag, shellAnswer, staleCaches, swRoute, useCachedShell } from '../src/sw-policy.js';
 
 const O = 'http://localhost:8080';
 const r = (path: string, o: { method?: string; mode?: RequestMode; origin?: string } = {}) =>
@@ -41,8 +41,19 @@ describe('tickets service worker policy', () => {
     for (const s of [200, 304, 404, 429]) expect(useCachedShell(s), String(s)).toBe(false);
   });
   it('one cache per version; older ones are stale, foreign caches are left alone', () => {
-    expect(cacheName('abc123')).toBe(`${CACHE_PREFIX}abc123`);
+    expect(cacheName('abc123')).toBe(`${CACHE_PREFIX}tickets-abc123`);
     expect(staleCaches([cacheName('old'), cacheName('abc123'), 'other-app'], 'abc123')).toEqual([cacheName('old')]);
+  });
+  it('two registrations (/tickets, /me/tickets): each its own cache; an activate never deletes the other\'s', () => {
+    expect(scopeTag('http://localhost:8080/tickets')).toBe('tickets');
+    expect(scopeTag('http://localhost:8080/me/tickets')).toBe('me-tickets');
+    expect(scopeTag('http://localhost:8080/me/tickets/')).toBe('me-tickets');
+    expect(cacheName('v2', 'me-tickets')).toBe(`${CACHE_PREFIX}me-tickets-v2`);
+    // a deploy: /tickets activates v2 while /me/tickets still serves v1 (and the reverse)
+    const all = [cacheName('v1', 'tickets'), cacheName('v1', 'me-tickets'), cacheName('v2', 'tickets'), 'dt-tickets-0123456789abcdef', 'other-app'];
+    expect(staleCaches(all, 'v2', 'tickets')).toEqual([cacheName('v1', 'tickets'), 'dt-tickets-0123456789abcdef']);
+    expect(staleCaches(all, 'v2', 'me-tickets')).toEqual([cacheName('v1', 'me-tickets')]);
+    expect(staleCaches([...all, cacheName('v2', 'me-tickets')], 'v2', 'me-tickets')).toEqual([cacheName('v1', 'me-tickets')]);
   });
 });
 
