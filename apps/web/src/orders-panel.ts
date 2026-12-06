@@ -105,7 +105,9 @@ export function ordersPanel(d: OrdersPanelDeps): OrdersPanel {
     li.dataset.status = o.status;
     li.tabIndex = -1;
     const head = mk('div', 'ord-head');
-    const title = clamp(mk('h2', 'ord-title'), 2, o.eventTitle || o.code);
+    // the clamp sits on an inner span: a cut text gets role=button, which must not replace the heading role
+    const title = mk('h2', 'ord-title');
+    title.append(clamp(mk('span', 'ord-title-text'), 2, o.eventTitle || o.code));
     const badge = mk('span', `badge status-${o.status.toLowerCase().replace(/_/g, '-')}`, statusLabel(o.status));
     head.append(title, badge);
     li.append(head);
