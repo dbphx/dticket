@@ -208,14 +208,15 @@ func Logged(method, pattern string) bool {
 // request may be one of Logged's only when it is a write, or a GET of the payment callbacks or of /wr/v1/me.
 // It never says no to a route Logged says yes to (TestCandidateCoversEveryLoggedRoute).
 //
-// One read is admitted although Logged keeps it out of the http records: GET /v1/me/orders/{id}. It is rate
-// limited per customer, and the limit record of a customer hammering it must carry who and from where
-// (customer, request id, IP, device): that needs the request's scope.
+// Two reads are admitted although Logged keeps them out of the http records: GET /v1/me/orders/{id} and the
+// buyer's order list GET /v1/me/orders (GO-API-144, exact path). Both are rate limited per customer, and the limit
+// record of a customer hammering them must carry who and from where (customer, request id, IP, device): that needs
+// the request's scope.
 func Candidate(method, path string) bool {
 	if method != http.MethodGet && method != http.MethodHead && method != http.MethodOptions {
 		return true
 	}
-	return method == http.MethodGet && (path == "/wr/v1/me" || strings.HasPrefix(path, "/v1/payments/") || strings.HasPrefix(path, "/v1/me/orders/"))
+	return method == http.MethodGet && (path == "/wr/v1/me" || strings.HasPrefix(path, "/v1/payments/") || path == "/v1/me/orders" || strings.HasPrefix(path, "/v1/me/orders/"))
 }
 
 type clientRequestIDKey struct{}

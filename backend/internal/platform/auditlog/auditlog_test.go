@@ -531,7 +531,7 @@ func TestLoggedPolicy(t *testing.T) {
 		require.True(t, Logged(m, p), r)
 	}
 	for _, r := range []string{"GET /healthz", "GET /wr/v1/status", "GET /v1/events", "GET /v1/events/{slug}", "GET /v1/shows/{id}/seats",
-		"GET /v1/me/orders/{id}", "GET /v1/me", "GET /v1/admin/sales", "GET /admin/v1/waiting-room/sessions", "POST /dev/token",
+		"GET /v1/me/orders/{id}", "GET /v1/me/orders", "GET /v1/me", "GET /v1/admin/sales", "GET /admin/v1/waiting-room/sessions", "POST /dev/token",
 		"POST /internal/redis-events", "GET /wr/v1/.well-known/jwks.json", "HEAD /v1/admin/sales"} {
 		m, p, _ := strings.Cut(r, " ")
 		require.False(t, Logged(m, p), r)
@@ -549,9 +549,15 @@ func TestCandidateCoversEveryLoggedRoute(t *testing.T) {
 		require.True(t, Candidate(m, p), r)
 	}
 	// the reads that are polled or browsed never enter the middleware
-	for _, p := range []string{"/v1/shows/x/seats", "/v1/events", "/v1/me/tickets", "/v1/admin/sales", "/v1/me", "/v1/me/orders"} {
+	for _, p := range []string{"/v1/shows/x/seats", "/v1/events", "/v1/me/tickets", "/v1/admin/sales", "/v1/me", "/v1/me/ordersx"} {
 		require.False(t, Candidate("GET", p), p)
 	}
+	// the buyer's order reads are rate limited per customer: admitted, so a limit refusal carries who and from where
+	// (GO-API-144: the list too), but never an http record
+	for _, p := range []string{"/v1/me/orders", "/v1/me/orders/0f5a7a3e-1111-4000-8000-000000000001"} {
+		require.True(t, Candidate("GET", p), p)
+	}
+	require.False(t, Logged("GET", "/v1/me/orders"))
 	f := &fakeProducer{}
 	l := newTestLogger(t, f, 10)
 	prev := SetDefault(l)
