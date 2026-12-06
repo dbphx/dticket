@@ -23,3 +23,10 @@ func PlanRatio(w120 Window, sinceOpenSec float64) float64 {
 // refusal) while it retried within this long. The retry hint is at most 5 s ± 30 %, so every live waiter
 // retries well inside it; one who left drops out after it.
 const DoorLiveMs = 10_000
+
+// LineLiveMs (GO-API-142): how long a called buyer holds its place in line for the checkout (redeem.lua step
+// 10a, spec 06 §7.3). A number that has not tried yet holds it for this long after being called (activeClock:
+// the page sees the call on its next status poll, 3 s ± 10 %, then redeems); one refused at the door holds it
+// while it retried within this long (the CHECKOUT_FULL / QUEUE_AHEAD hint is at most 10 s). After that a higher
+// called number may take the place; the late one keeps its redeem window and waits for the next free place.
+const LineLiveMs = 15_000

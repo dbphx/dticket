@@ -4,6 +4,7 @@ local status = redis.call('HGET', KEYS[1], 'status')
 if status ~= 'PRE' and status ~= 'WAITING' then return 0 end
 redis.call('HSET', KEYS[1], 'status', 'ABANDONED')
 touch(KEYS[1])
+line_del(KEYS[1])
 redis.call('SREM', KEYS[2], ARGV[1])
 bump(ARGV[2], 'abandons', 1)
 return 1

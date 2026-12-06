@@ -713,10 +713,11 @@ func (s *QueueService) redeemError(ctx context.Context, cfg *store.WrCfg, who Ca
 		}
 		ms := core.RetryAfterMs(door, cfg.Rate*cfg.BrakeFactor, rand.Float64)
 		d := map[string]any{"retryAfterMs": ms}
-		// why the turn waits: CHECKOUT_FULL (maxActive buyers are on the checkout already) or RATE (valve 1)
+		// why the turn waits: CHECKOUT_FULL (maxActive buyers are on the checkout already), QUEUE_AHEAD (the free
+		// places are kept for lower called numbers still coming, GO-API-142) or RATE (valve 1)
 		if reason, ok := details["reason"].(string); ok {
 			d["reason"] = reason
-			if reason == "CHECKOUT_FULL" {
+			if reason == "CHECKOUT_FULL" || reason == "QUEUE_AHEAD" {
 				if n, ok := details["maxActive"].(float64); ok {
 					d["maxActive"] = int64(n)
 				}

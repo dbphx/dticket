@@ -9,6 +9,7 @@ for i = 3, #ARGV, 2 do
   local key = ARGV[2] .. 'e:' .. ARGV[i]
   if redis.call('HGET', key, 'status') == 'PRE' then
     redis.call('HSET', key, 'seq', ARGV[i + 1], 'status', 'WAITING')
+    line_add(key, ARGV[i + 1])
     touch(key)
     n = n + 1
   else

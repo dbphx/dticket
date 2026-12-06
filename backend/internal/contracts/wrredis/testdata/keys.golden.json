@@ -27,7 +27,8 @@
     "touchedCursor": "wr:main:touchedCursor",
     "carried": "wr:main:carried",
     "armed": "wr:main:armed",
-    "door": "wr:main:door"
+    "door": "wr:main:door",
+    "line": "wr:main:line"
   },
   "keyFns": {
     "entry": "wr:main:e:c1",

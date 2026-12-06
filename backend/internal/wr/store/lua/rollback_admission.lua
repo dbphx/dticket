@@ -8,4 +8,5 @@ if v[1] ~= 'ADMITTED' or v[2] ~= ARGV[1] or (v[3] and v[3] ~= '') then return 0 
 redis.call('ZREM', KEYS[2], ARGV[1])
 redis.call('HSET', KEYS[1], 'status', 'WAITING', 'jti', '', 'admExp', '', 'admJwt', '')
 touch(KEYS[1])
+line_add(KEYS[1], redis.call('HGET', KEYS[1], 'seq'))
 return 1

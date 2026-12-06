@@ -54,3 +54,16 @@ end
 local function is_leader(key, id)
   return redis.call('GET', key) == id
 end
+
+-- line (GO-API-142): {prefix}line, a ZSET {cid: seq} of WAITING buyers with a number, so redeem can see the
+-- called buyers below a seq (§7.3 step 10a). Derived from the entry key like touch. An index only: a member
+-- whose entry is no longer WAITING with that seq is stale and redeem prunes it.
+local function line_add(ekey, seq)
+  local prefix, cid = string.match(ekey, '^(.*)e:([^:]+)$')
+  if prefix and seq and seq ~= '' then redis.call('ZADD', prefix .. 'line', seq, cid) end
+end
+
+local function line_del(ekey)
+  local prefix, cid = string.match(ekey, '^(.*)e:([^:]+)$')
+  if prefix then redis.call('ZREM', prefix .. 'line', cid) end
+end

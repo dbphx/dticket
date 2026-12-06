@@ -53,5 +53,6 @@ redis.call('DEL', KEYS[2])
 redis.call('HSET', KEYS[2], 'seq', fresh.seq, 'status', fresh.status, 'firstTryAt', '', 'jti', '',
   'admExp', '', 'admJwt', '', 'holdsUsed', '0')
 fresh.updatedAt = touch(KEYS[2])
+if status == 'WAITING' then line_add(KEYS[2], seq) end
 bump(ARGV[3], 'joins', 1)
 return entry_reply('NEW', fresh)

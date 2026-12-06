@@ -41,6 +41,10 @@ type Keys struct {
 	// Door is a ZSET {cid: last valve-1 refusal ms}: called buyers waiting for valve 1 (redeem.lua; queue-only,
 	// GO-API-124 F2). Its live members (refused within core.DoorLiveMs) are the stepper's backlog and the retry hint.
 	Door string
+	// Line is a ZSET {cid: seq} of WAITING buyers with a number (queue-only, GO-API-142): written by join,
+	// assignOpen, restore, rollback and redeem's refusals (common.lua line_add), cleared on admission / leave /
+	// expiry, stale members pruned lazily. redeem.lua reads the called part to keep the checkout FIFO (§7.3 10a).
+	Line string
 }
 
 // ArmedValue is the Armed marker of session sessionID of epoch epoch.
@@ -70,7 +74,7 @@ func NewKeys(qid string) Keys {
 		Health: p + "health", Leader: p + "leader", OpenLock: p + "openLock", OpenSeal: p + "openSeal",
 		Gap: p + "gap", Status: p + "status", FailoverEvent: p + "failoverEvent", WriterLag: p + "writerLag",
 		ApiHealth: p + "apiHealth", Touched: p + "touched", TouchedCursor: p + "touchedCursor", Carried: p + "carried",
-		Armed: p + "armed", Door: p + "door",
+		Armed: p + "armed", Door: p + "door", Line: p + "line",
 	}
 }
 

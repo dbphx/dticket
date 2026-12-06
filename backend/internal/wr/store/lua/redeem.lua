@@ -1,6 +1,10 @@
 -- redeem (spec 06 §7.3 steps 1–12). Step order matters.
 -- KEYS: 1 cfg, 2 e:{cid}, 3 rvc:{cid}, 4 serving, 5 activeClock, 6 passed, 7 active, 8 bucket1, 9 door
--- ARGV: 1 ticketSeq, 2 jti, 3 key prefix, 4 cid, 5 doorLiveMs
+-- ARGV: 1 ticketSeq, 2 jti, 3 key prefix, 4 cid, 5 doorLiveMs, 6 lineLiveMs
+-- line (GO-API-142, step 10a): {prefix}line, a ZSET {cid: seq} of WAITING buyers (common.lua line_add). A place
+-- in the checkout goes to the lowest called number that is still alive: a higher number is refused
+-- (WR_BUSY QUEUE_AHEAD) while the free places are no more than the alive called numbers below it. Alive = not
+-- tried yet and called within lineLiveMs (activeClock), or refused at the door within lineLiveMs (wall ms).
 -- door (GO-API-124 F2): a ZSET {cid: last refusal ms}. A refusal by valve 1 (step 11) or a full checkout
 -- (step 10) adds / re-scores the buyer and answers the live door size (refused within doorLiveMs) for the
 -- retry hint; the reservation (step 12) and an expired window (step 8) take the buyer out; members idle for
@@ -87,6 +91,7 @@ local ref = tonumber(e.firstTryAt) or clock
 if ref - calledClock > tonumber(c[8]) * 1000 then
   redis.call('HSET', ekey, 'status', 'EXPIRED')
   touch(ekey)
+  line_del(ekey)
   if KEYS[9] then redis.call('ZREM', KEYS[9], ARGV[4]) end
   return err('WR_TICKET_EXPIRED')
 end
@@ -100,8 +105,10 @@ if e.firstTryAt == '' then
   bump(ARGV[3], 'arrivals', 1)
 end
 
--- at_door: the buyer waits for valve 1 or for a place in the checkout; returns the live door size
+-- at_door: the buyer waits for valve 1 or for a place in the checkout; returns the live door size.
+-- It also keeps the buyer in line (an entry written before GO-API-142, or by a path that missed it).
 local function at_door()
+  line_add(ekey, e.seq)
   local live = tonumber(ARGV[5] or '10000')
   redis.call('ZADD', KEYS[9], now, ARGV[4])
   redis.call('ZREMRANGEBYSCORE', KEYS[9], '-inf', '(' .. int_str(now - 6 * live))
@@ -114,6 +121,46 @@ if redis.call('ZCOUNT', KEYS[7], '(' .. int_str(now), '+inf') >= tonumber(c[6]) 
   bump(ARGV[3], 'redeem429', 1)
   if not KEYS[9] then return err('WR_BUSY', { reason = 'CHECKOUT_FULL', maxActive = tonumber(c[6]) }) end
   return err('WR_BUSY', { reason = 'CHECKOUT_FULL', maxActive = tonumber(c[6]), door = at_door() })
+end
+
+-- 10a. FIFO among the called (GO-API-142): the free places go to the lowest alive called numbers first.
+-- Cheap when places are to spare: ZCOUNT of the line below seq (alive or not) < free → no scan. Otherwise scan
+-- the lowest members (at most LINE_SCAN), prune the dead ones, and refuse while what is left below ≥ free
+-- (members past the scan count as alive: conservative, the next try scans on from a shorter line).
+local LINE_SCAN = 200
+local free = tonumber(c[6]) - redis.call('ZCOUNT', KEYS[7], '(' .. int_str(now), '+inf')
+local lineKey = ARGV[3] .. 'line'
+local below = '(' .. int_str(seq)
+if redis.call('ZCOUNT', lineKey, '-inf', below) >= free then
+  local lineLive = tonumber(ARGV[6] or '15000')
+  local ahead = 0
+  local m = redis.call('ZRANGEBYSCORE', lineKey, '-inf', below, 'WITHSCORES', 'LIMIT', 0, LINE_SCAN)
+  for i = 1, #m, 2 do
+    local ocid, oseq = m[i], tonumber(m[i + 1])
+    local o = redis.call('HMGET', ARGV[3] .. 'e:' .. ocid, 'status', 'seq', 'firstTryAt')
+    local alive = false
+    if o[1] == 'WAITING' and tonumber(o[2]) == oseq and oseq <= serving then
+      if o[3] and o[3] ~= '' then
+        local seen = KEYS[9] and tonumber(redis.call('ZSCORE', KEYS[9], ocid))
+        alive = seen ~= nil and seen >= now - lineLive
+      else
+        local h = redis.call('ZRANGEBYSCORE', KEYS[6], oseq, '+inf', 'LIMIT', 0, 1)
+        local calledAt = tonumber(h[1]) or clock
+        alive = clock - calledAt <= lineLive
+      end
+    end
+    if alive then
+      ahead = ahead + 1
+      if ahead >= free then break end
+    else
+      redis.call('ZREM', lineKey, ocid)
+    end
+  end
+  if redis.call('ZCOUNT', lineKey, '-inf', below) >= free then
+    bump(ARGV[3], 'redeem429', 1)
+    if not KEYS[9] then return err('WR_BUSY', { reason = 'QUEUE_AHEAD', maxActive = tonumber(c[6]) }) end
+    return err('WR_BUSY', { reason = 'QUEUE_AHEAD', maxActive = tonumber(c[6]), door = at_door() })
+  end
 end
 
 -- 11. valve 1: token bucket, refill rate × brakeFactor per second, capacity burst
@@ -138,5 +185,6 @@ redis.call('ZADD', KEYS[7], exp, ARGV[2])
 redis.call('HSET', ekey, 'status', 'ADMITTED', 'jti', ARGV[2], 'admExp', exp, 'admJwt', '', 'holdsUsed', '0',
   'resAt', int_str(now))
 touch(ekey)
+line_del(ekey)
 bump(ARGV[3], 'redeems', 1)
 return out({ 'RESERVED', ARGV[2], exp })

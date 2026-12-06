@@ -515,6 +515,20 @@ func TestAPI(t *testing.T) {
 		}
 		require.NoError(t, e.rdb.ZRem(bg, e.k.Active, "someone-else").Err())
 
+		// GO-API-142: the one free place is kept for a lower called number still at the door → WR_BUSY
+		// QUEUE_AHEAD with the cap, hinted like CHECKOUT_FULL (≥ 2 s)
+		lower := jseq - 1
+		e.putEntry(t, "lower-cid", store.Entry{Seq: &lower, Status: core.EntryWaiting, FirstTryAt: i64(0)})
+		require.NoError(t, e.rdb.ZAdd(bg, e.k.Line, redis.Z{Score: float64(lower), Member: "lower-cid"}).Err())
+		require.NoError(t, e.rdb.ZAdd(bg, e.k.Door, redis.Z{Score: float64(time.Now().UnixMilli()), Member: "lower-cid"}).Err())
+		r = a.redeem(auth, map[string]any{"ticket": jt})
+		require.Equal(t, 429, r.code)
+		require.Equal(t, "WR_BUSY", r.errCode(t))
+		require.Equal(t, "QUEUE_AHEAD", r.errDetails(t)["reason"])
+		require.EqualValues(t, 1, r.errDetails(t)["maxActive"])
+		require.GreaterOrEqual(t, r.errDetails(t)["retryAfterMs"].(float64), float64(2000))
+		require.NoError(t, e.rdb.Del(bg, e.k.Line, e.k.Door, e.k.Entry("lower-cid")).Err())
+
 		e.putEntry(t, cid, store.Entry{Seq: &jseq, Status: core.EntryWaiting, FirstTryAt: i64(700_000)})
 		e.addPassed(t, 0, jseq)
 		r = a.redeem(auth, map[string]any{"ticket": jt})

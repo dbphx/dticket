@@ -17,6 +17,8 @@ for i = 3, #ARGV, 5 do
     redis.call('EXPIRE', key, ENTRY_TTL)
     n = n + 1
   end
+  local st = redis.call('HMGET', key, 'status', 'seq')
+  if st[1] == 'WAITING' then line_add(key, st[2]) end
   if redis.call('HGET', key, 'status') == 'PRE' and redis.call('SISMEMBER', KEYS[3], cid) == 0 then
     redis.call('SADD', KEYS[2], cid)
   end

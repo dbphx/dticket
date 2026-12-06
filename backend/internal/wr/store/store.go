@@ -426,7 +426,7 @@ func (s *Store) Redeem(ctx context.Context, cid string, ticketSeq int64, jti str
 	k := s.K
 	r, err := s.runStrings(ctx, wrRedeem,
 		[]string{k.Cfg, k.Entry(cid), k.RvCid(cid), k.Serving, k.ActiveClock, k.Passed, k.Active, k.Bucket1, k.Door},
-		fmtInt(ticketSeq), jti, k.Prefix, cid, fmtInt(core.DoorLiveMs))
+		fmtInt(ticketSeq), jti, k.Prefix, cid, fmtInt(core.DoorLiveMs), fmtInt(core.LineLiveMs))
 	if err != nil {
 		return RedeemOutcome{}, err
 	}

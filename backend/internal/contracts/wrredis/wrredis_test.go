@@ -33,7 +33,7 @@ func TestKeysGolden(t *testing.T) {
 		"bucket1": k.Bucket1, "bucket2": k.Bucket2, "health": k.Health, "leader": k.Leader, "openLock": k.OpenLock,
 		"openSeal": k.OpenSeal, "gap": k.Gap, "status": k.Status, "failoverEvent": k.FailoverEvent,
 		"writerLag": k.WriterLag, "apiHealth": k.ApiHealth, "touched": k.Touched, "touchedCursor": k.TouchedCursor,
-		"carried": k.Carried, "armed": k.Armed, "door": k.Door,
+		"carried": k.Carried, "armed": k.Armed, "door": k.Door, "line": k.Line,
 	}
 	require.Equal(t, g.Keys, got)
 	require.Equal(t, g.KeyFns, map[string]string{
