@@ -281,3 +281,55 @@ button.error-bar-close:focus-visible { outline: 3px solid var(--danger-ink); out
 @keyframes dots-bounce { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-3px); } }
 .bot-check-text:not([hidden]) + .turnstile:not(:empty) { margin-top: 8px; }
 .turnstile { max-width: 100%; overflow-x: auto; }
+
+/* ---------- Bé Tích on the progress bar (GO-API-138, walker.ts) ---------- */
+/* The mascot stands where the bar ends and walks along it: inline SVG moved by CSS transforms / opacity only.
+   The room it needs is reserved above the bar (a fixed margin), so nothing below — the Turnstile area, the
+   buttons — moves when it changes state. Decorative (aria-hidden); the progressbar keeps its role and value. */
+.progress { margin-top: 48px; }
+.walker-track { position: absolute; left: 0; right: 0; bottom: calc(100% + 1px); height: 0; pointer-events: none; container-type: inline-size; }
+/* slid by --walk-p % of the track (cqw: the track's width, a transform, no layout): the walker's centre sits on the bar's end */
+.walker-pos { position: relative; width: 0; height: 0; transform: translateX(calc(var(--walk-p, 0) * 1cqw)); transition: transform .9s cubic-bezier(.3, .7, .2, 1); }
+.walker { --w: 44px; position: absolute; left: calc(var(--w) / -2); bottom: 0; width: var(--w); height: var(--w); }
+.walker-art { display: block; width: 100%; height: 100%; line-height: 0; }
+.walker .mascot { width: 100%; height: 100%; transform-origin: 50% 100%; }
+.walker .m-leg-l, .walker .m-leg-r, .walker .m-sprout { transform-box: fill-box; }
+.walker .m-leg-l, .walker .m-leg-r { transform-origin: 50% 0; }
+.walker .m-sprout { transform-origin: 50% 100%; }
+/* far: a steady walk, little steps, a bob per step, the sprout swaying, the eyes blinking (wait pose) */
+.walker[data-walk="far"] .mascot .m-fig { animation: m-bob .9s ease-in-out infinite; }
+.walker[data-walk="far"] .m-leg-l { animation: w-step .45s ease-in-out infinite alternate; }
+.walker[data-walk="far"] .m-leg-r { animation: w-step .45s ease-in-out infinite alternate-reverse; }
+.walker[data-walk="far"] .m-sprout { animation: w-sway 1.8s ease-in-out infinite alternate; }
+/* near: running, leaning in, extra blush, "Sắp tới lượt!" */
+.walker[data-walk="near"] .mascot { transform: rotate(6deg); }
+.walker[data-walk="near"] .mascot .m-fig { animation: m-bob .44s ease-in-out infinite; }
+.walker[data-walk="near"] .m-leg-l { animation: w-step .22s ease-in-out infinite alternate; }
+.walker[data-walk="near"] .m-leg-r { animation: w-step .22s ease-in-out infinite alternate-reverse; }
+.walker[data-walk="near"] .m-sprout { animation: w-sway .66s ease-in-out infinite alternate; }
+.walker[data-walk="near"] .mascot .m-cheek { opacity: 1; transform: scale(1.3); transform-box: fill-box; transform-origin: 50% 50%; }
+/* admitted: a few jumps and one confetti burst, then still (the page goes on to the checkout as before) */
+.walker[data-walk="admitted"] .mascot .m-fig { animation: m-jump .9s cubic-bezier(.3, .7, .4, 1) 3; }
+.walker[data-walk="admitted"] .mascot .m-confetti > * { animation: m-fall 1.8s linear 2 forwards; }
+/* paused: sits down (legs tucked), a night cap over the sprout, zzz (sleepy pose) */
+.walker[data-walk="paused"] .mascot { transform: translateY(7%); }
+.walker[data-walk="paused"] .m-leg-l, .walker[data-walk="paused"] .m-leg-r { transform: scaleY(.25); }
+.walker[data-walk="paused"] .m-sprout { opacity: 0; }
+.walker .m-cap-cone { fill: var(--pop-2); stroke: var(--m-ink); stroke-width: 2.5; stroke-linejoin: round; }
+.walker .m-cap-band { fill: none; stroke: #ffffff; stroke-width: 5; stroke-linecap: round; }
+.walker .m-cap-pom { fill: #ffffff; stroke: var(--m-ink); stroke-width: 2.5; }
+@keyframes w-step { from { transform: rotate(-24deg); } to { transform: rotate(24deg); } }
+@keyframes w-sway { from { transform: rotate(-9deg); } to { transform: rotate(9deg); } }
+/* the bubble beside the walker, on the side with room (data-side from walker.ts) */
+.walker-bubble { position: absolute; top: 2px; display: none; padding: 2px 9px; border-radius: 999px; white-space: nowrap;
+  font-size: .75rem; font-weight: 900; line-height: 1.4; background: var(--card); color: var(--fg); border: 2px solid var(--edge); box-shadow: 0 2px 0 var(--edge-2); }
+.walker[data-walk="near"] .walker-bubble { display: block; animation: w-pop .5s cubic-bezier(.34, 1.56, .64, 1); }
+.walker[data-side="right"] .walker-bubble { left: calc(100% + 2px); transform-origin: 0 100%; }
+.walker[data-side="left"] .walker-bubble { right: calc(100% + 2px); transform-origin: 100% 100%; }
+@keyframes w-pop { from { transform: scale(.4); opacity: 0; } }
+/* a hidden tab runs no animation (the page stays open for long stretches) */
+.doc-hidden .walker *, .doc-hidden .walker-pos, .doc-hidden .bar::before { animation-play-state: paused; }
+@media (prefers-reduced-motion: reduce) {
+  /* the global rule above stops every animation and transition: the walker stands still where the bar ends; no confetti */
+  .walker .m-confetti { display: none; }
+}

@@ -53,6 +53,8 @@ export interface Strings {
   soldOut: string;
   low: string;
   progressLabel: string;
+  /** The bubble over Bé Tích on the progress bar when the turn is near (walker.ts). */
+  almostTurn: string;
   room: string;
   yourNumber: string;
   nowServing: string;
@@ -129,6 +131,7 @@ export const VI: Strings = {
   soldOut: 'Hết vé',
   low: 'Sắp hết',
   progressLabel: 'Tiến độ hàng chờ',
+  almostTurn: 'Sắp tới lượt!',
   room: 'Phòng chờ',
   yourNumber: 'Số của bạn',
   nowServing: 'Đang gọi tới số',
@@ -200,6 +203,7 @@ export const EN: Strings = {
   soldOut: 'Sold out',
   low: 'Few left',
   progressLabel: 'Queue progress',
+  almostTurn: 'Almost your turn!',
   room: 'Waiting room',
   yourNumber: 'Your number',
   nowServing: 'Now serving',

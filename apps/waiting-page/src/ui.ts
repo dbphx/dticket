@@ -3,6 +3,7 @@
 import type { Strings } from './i18n.js';
 import { setPose, type Pose } from './mascot.js';
 import type { ViewKind, ViewModel } from './view.js';
+import { pauseWhenHidden, walkPercent, walkState, walker, type Walker } from './walker.js';
 
 /** Position updates reach screen readers at most this often (ruling 8); state changes go at once. */
 export const LIVE_THROTTLE_MS = 30_000;
@@ -84,6 +85,8 @@ export class Ui {
   private lastEvents = '';
   private eventPage: string | null = null;
   private lastServing = '';
+  /** Bé Tích walking on the progress bar (decorative). */
+  private readonly walker: Walker;
 
   constructor(private readonly t: Strings, h: UiHandlers) {
     this.live = new LiveAnnouncer($('live'));
@@ -94,6 +97,9 @@ export class Ui {
     this.els.confirmNo.textContent = t.leaveNo;
     this.els.leave.textContent = t.leave;
     this.els.progress.setAttribute('aria-label', t.progressLabel);
+    this.walker = walker(document, t.almostTurn);
+    this.els.progress.append(this.walker.root);
+    pauseWhenHidden(document);
     this.els.openHere.textContent = t.openHere;
     this.els.toEvent.textContent = t.toEvent;
     $('room').textContent = t.room;
@@ -147,10 +153,12 @@ export class Ui {
 
     const waiting = vm.progress !== null && (vm.kind === 'WAITING' || vm.kind === 'PAUSED' || vm.kind === 'CALLED');
     e.waiting.hidden = !waiting;
+    if (!waiting) this.walker.set(null, 0);
     if (waiting) {
-      const pct = Math.round((vm.progress ?? 0) * 100);
+      const pct = walkPercent(vm.progress);
       e.bar.style.width = `${pct}%`;
       e.progress.setAttribute('aria-valuenow', String(pct));
+      this.walker.set(walkState(vm), pct);
       show(e.eta, vm.eta ? `${this.t.etaLabel}: ${vm.eta}` : null);
       const fmt = (n: number) => n.toLocaleString(this.t.lang === 'en' ? 'en-US' : 'vi-VN');
       const seq = x.seq ?? null;
