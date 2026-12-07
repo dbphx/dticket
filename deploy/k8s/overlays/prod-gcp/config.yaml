@@ -55,3 +55,15 @@ metadata:
   name: dticket-queue-controller
 data:
   TURNSTILE_HOSTNAMES: "dticket.example.invalid" # the same list as dticket-queue-http (the controller builds the verifier too)
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dticket-web
+data:
+  # The backoffice CSP's origins (infra/compose/nginx-templates/admin_csp.conf.template). The prod web image refuses to
+  # start unless both are https and not local (its default is the compose dev stack's localhost). Placeholders: the
+  # media CDN of MEDIA_PUBLIC_BASE_URL (img-src) and the origin of the bucket's presigned upload URLs, i.e.
+  # S3_PUBLIC_ENDPOINT (connect-src; ops/runbooks/gcp-setup.md §7).
+  ADMIN_MEDIA_ORIGIN: "https://media.example.invalid"
+  ADMIN_UPLOAD_ORIGIN: "https://storage.googleapis.com"

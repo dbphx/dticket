@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Plugin, Rollup } from 'vite';
 import { defineConfig } from 'vitest/config';
+import { buildMeta } from '@dticket/config/vite-build-meta';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
 const SW_ENTRY = 'sw';
@@ -44,7 +45,7 @@ export function checkinServiceWorker(): Plugin {
 // window.__dtScan test hook; a production build has neither the flag nor the hook (test/bundle.test.ts).
 export default defineConfig({
   base: BASE,
-  plugins: [checkinServiceWorker()],
+  plugins: [checkinServiceWorker(), buildMeta()],
   define: { __DT_TEST_HOOK__: JSON.stringify(process.env.VITE_CHECKIN_TEST_HOOK === '1') },
   server: { proxy: { '/v1': 'http://localhost:8080' } },
   build: {

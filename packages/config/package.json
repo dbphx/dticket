@@ -3,5 +3,16 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "files": ["tsconfig.json"]
+  "files": [
+    "tsconfig.json",
+    "vite-build-meta.mjs",
+    "vite-build-meta.d.mts"
+  ],
+  "exports": {
+    "./tsconfig.json": "./tsconfig.json",
+    "./vite-build-meta": {
+      "types": "./vite-build-meta.d.mts",
+      "default": "./vite-build-meta.mjs"
+    }
+  }
 }

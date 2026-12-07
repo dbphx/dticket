@@ -52,7 +52,17 @@ docker build --platform linux/amd64 -f apps/web/Dockerfile --build-arg BUILD_MOD
   -t "$REG/web:$TAG" . && docker push "$REG/web:$TAG"
 ```
 
-`VITE_PAYMENT_HOSTS` (nếu host thanh toán khác mặc định) và `VITE_PUBLIC_WEB_URL` (link "Xem trang công khai" của backoffice, `https://…`) là build arg tuỳ chọn. nginx của image prod là `infra/compose/nginx.conf` + `infra/compose/nginx-mode/prod/` (chỉ :80 và :8081; đóng `/v1/payments/mock/*` ở edge); facade dev `:4020` / `:3000` (`nginx-mode/dev/`) chỉ có trong `BUILD_MODE=dev`. Bước cuối của build chạy `nginx -t` và dừng nếu `nginx -T` còn listener :3000 / :4020 hay location `/dev/`. Xem mục [13](#13-danh-sách-go-live) trước khi đẩy `web`.
+`VITE_PAYMENT_HOSTS` (nếu host thanh toán khác mặc định) và `VITE_PUBLIC_WEB_URL` (link "Xem trang công khai" của backoffice, `https://…`) là build arg tuỳ chọn. nginx của image prod là `infra/compose/nginx.conf` + `infra/compose/nginx-mode/prod/` (chỉ :80 và :8081; đóng `/v1/payments/mock*`, mọi kiểu chữ, ở edge); facade dev `:4020` / `:3000` (`nginx-mode/dev/`) chỉ có trong `BUILD_MODE=dev`. Bước cuối của build chạy `dticket-nginx-check` (`infra/compose/nginx-check.sh`): render template, đòi `nginx -T` chạy được, và với prod dừng nếu cổng listen khác đúng `80 8081`, có location `/dev/`, thiếu chặn mock hay CSP còn origin local / http.
+
+Container prod **không khởi động** nếu `ADMIN_MEDIA_ORIGIN` (img-src của CSP backoffice, origin CDN media = `MEDIA_PUBLIC_BASE_URL`) và `ADMIN_UPLOAD_ORIGIN` (connect-src, origin của URL upload presigned = `S3_PUBLIC_ENDPOINT`) không phải origin `https://` thật (mặc định trong image là `http://localhost` của compose). Overlay prod-gcp đặt hai biến này trong ConfigMap `dticket-web` (`config.yaml`; `media.example.invalid` là placeholder). Kiểm image vừa đẩy (phải in `ok`; chạy với image dev thì báo listener :3000 / :4020 và thoát 1):
+
+```bash
+docker run --rm --entrypoint dticket-nginx-check \
+  -e ADMIN_MEDIA_ORIGIN=https://media.DOMAIN -e ADMIN_UPLOAD_ORIGIN=https://storage.googleapis.com \
+  "$REG/web:$TAG" prod
+```
+
+Xem mục [13](#13-danh-sách-go-live) trước khi đẩy `web`.
 
 ## 2. VPC và Private Service Access
 
@@ -441,7 +451,7 @@ gcloud redis instances failover dticket-redis --region="$REGION" --data-protecti
 
 Ngoài [operations.md, điều kiện go-live](../../docs/system/operations.md#điều-kiện-go-live) (sandbox VNPay / MoMo, `CHECKOUT_TURNSTILE=enforce`, SMTP, rule cảnh báo, khoá ký, soát vé), với GCP phải xong:
 
-- [ ] **Image `dticket/web` bản production, không cờ dev.** Bundle: build bằng `--build-arg BUILD_MODE=prod` (mục 1; `pnpm pages:build:prod` tắt `VITE_DEV_TOKEN_FRAGMENT`, `VITE_CHECKIN_TEST_HOOK`, `VITE_PAYMENT_SANDBOX`, đòi `VITE_TURNSTILE_SITE_KEY` thật và `VITE_PAYMENT_METHODS=VNPAY,MOMO`, rồi `tools/web/prod-build.mjs verify` quét `dist/`; kiểm lại một `dist` bất kỳ: `node tools/web/prod-build.mjs verify <dir…>`). nginx: image prod không có listener :3000 / :4020 hay route `/dev/*` (build tự kiểm bằng `nginx -T`; `pnpm test:gateway` kiểm biến thể `[prod]`), vẫn nạp `real_ip.conf` và `upstreams.conf` như bản compose (ConfigMap của overlay thay hai file này). Kiểm image đã build: `docker run --rm --entrypoint sh "$REG/web:$TAG" -c 'nginx -T 2>/dev/null | grep -E "listen +(3000|4020)|/dev/"'` phải rỗng.
+- [ ] **Image `dticket/web` bản production, không cờ dev.** Bundle: build bằng `--build-arg BUILD_MODE=prod` (mục 1; `pnpm pages:build:prod` tắt `VITE_DEV_TOKEN_FRAGMENT`, `VITE_CHECKIN_TEST_HOOK`, `VITE_PAYMENT_SANDBOX`, đòi `VITE_TURNSTILE_SITE_KEY` thật và `VITE_PAYMENT_METHODS=VNPAY,MOMO`, rồi `tools/web/prod-build.mjs verify` quét `dist/`; kiểm lại một `dist` bất kỳ: `node tools/web/prod-build.mjs verify <dir…>`). nginx: image prod không có listener :3000 / :4020 hay route `/dev/*` (build tự kiểm bằng `dticket-nginx-check prod`; `pnpm test:gateway` kiểm biến thể `[prod]`), vẫn nạp `real_ip.conf` và `upstreams.conf` như bản compose (ConfigMap của overlay thay hai file này). Kiểm image đã đẩy bằng lệnh `dticket-nginx-check` ở mục 1 (phải in `ok`). `ADMIN_MEDIA_ORIGIN` / `ADMIN_UPLOAD_ORIGIN` trong ConfigMap `dticket-web` đã thay placeholder bằng origin thật.
 - [ ] `LB_STATIC_IP` đã thay bằng IP tĩnh thật (mục 9); `kubectl -n dticket get pods -l app.kubernetes.io/name=web` không crash-loop.
 - [ ] Cloud SQL: `pool_mode=transaction`, `max_prepared_statements` > 0; role migrate có quyền `ALTER ROLE … SET` (mục 4.2); `SELECT rolconfig FROM pg_roles` đúng sáu schema.
 - [ ] `CATALOG_SALE_LOCK_DATABASE_URL` trỏ thẳng `PG_IP:5432` (không phải `:6432`).

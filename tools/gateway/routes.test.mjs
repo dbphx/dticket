@@ -164,7 +164,7 @@ const isWrAdmin = (p) => p.startsWith('/admin/v1/waiting-room/');
 const isBuyerApi = (p) => (p.startsWith('/v1/') && !isAdminApi(p)) || p.startsWith('/wr/v1/');
 const isDev = (p) => p.startsWith('/dev/');
 // the MOCK gateway (commerce, dev / test only): closed on a production edge (nginx-mode/prod/edge.d)
-const isMockGateway = (p) => p.startsWith('/v1/payments/mock/');
+const isMockGateway = (p) => /^\/v1\/payments\/mock(\/|$)/i.test(p);
 
 // Which routes each listener exposes (the final table): null = must not be proxied there.
 const exposure = {
@@ -475,11 +475,13 @@ for (const { rel: file, mode, ports } of confs) {
         }
       }
       const edge = conf.server(80);
-      for (const p of ['/v1/payments/mock/pay', '/v1/payments/mock/ipn']) {
+      for (const p of ['/v1/payments/mock/pay', '/v1/payments/mock/ipn', '/v1/payments/MOCK/ipn', '/v1/payments/Mock/return', '/v1/payments/mock']) {
         assert.equal(upstreamOf(edge, p).upstream, null, p);
         assert.equal(match(edge, p).ret?.[0], '404', p);
       }
       assert.equal(upstreamOf(edge, '/v1/payments/vnpay/ipn').upstream, 'commerce');
+      assert.equal(upstreamOf(edge, '/v1/payments/mockery/ipn').upstream, 'commerce'); // only the mock segment
+      assert.equal(upstreamOf(edge, '/v1/shows/a1/seats').upstream, 'commerce'); // the other regex still wins its path
       const incs = (s) => s.directives.filter((d) => d.name === 'include').map((d) => d.args[0]);
       assert.ok(incs(edge).includes('/etc/nginx/real_ip.conf'), ':80 real_ip');
       assert.ok(incs(conf.server(8081)).includes('/etc/nginx/real_ip.conf'), ':8081 real_ip');
@@ -488,6 +490,27 @@ for (const { rel: file, mode, ports } of confs) {
     });
   }
 }
+
+// The backoffice CSP renders from the image env: with the Dockerfile's ENV defaults (what compose runs) it is the dev
+// stack's exactly as before the origins became env; the prod values (05-dticket-prod-origins.envsh) leave no local origin.
+test('admin_csp.conf.template: dev defaults unchanged, prod origins only from env', () => {
+  const tpl = readFileSync(join(root, 'infra/compose/nginx-templates/admin_csp.conf.template'), 'utf8');
+  const render = (env) => {
+    const d = parseNginx(tpl.replace(/\$\{(\w+)\}/g, (all, k) => env[k] ?? all)).find((x) => x.name === 'add_header');
+    return d.args[1].replace(/\s+/g, ' ');
+  };
+  assert.equal(
+    render(dockerEnv),
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: http://localhost:8090 http://localhost:8090; connect-src 'self' http://localhost:9000; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'",
+  );
+  const prod = render({ ...dockerEnv, ADMIN_DEV_CDN_ORIGIN: '', ADMIN_MEDIA_ORIGIN: 'https://media.example.invalid', ADMIN_UPLOAD_ORIGIN: 'https://storage.googleapis.com' });
+  assert.doesNotMatch(prod, /localhost|127\.0\.0\.1|http:\/\//);
+  assert.match(prod, /img-src 'self' data: https:\/\/media\.example\.invalid;/);
+  assert.match(prod, /connect-src 'self' https:\/\/storage\.googleapis\.com;/);
+  const guard = readFileSync(join(root, 'infra/compose/nginx-mode/prod/docker-entrypoint.d/05-dticket-prod-origins.envsh'), 'utf8');
+  for (const k of ['ADMIN_MEDIA_ORIGIN', 'ADMIN_UPLOAD_ORIGIN']) assert.match(guard, new RegExp(`dticket_origin_ok ${k} `));
+  assert.match(guard, /export ADMIN_DEV_CDN_ORIGIN=""/);
+});
 
 test('the matcher follows nginx precedence', () => {
   const s = {

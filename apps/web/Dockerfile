@@ -16,8 +16,11 @@
 # nginx: both modes use infra/compose/nginx.conf (the :80 edge and :8081 backoffice, the waiting-room edge limits,
 # real_ip, the backoffice CSP template) plus infra/compose/nginx-mode/$BUILD_MODE/: dev adds the :3000 queue-http
 # tooling port and the :4020 api facade (/dev/*); prod adds no listener and closes the MOCK gateway's
-# /v1/payments/mock/* on the edge. The last step renders the templates and runs `nginx -t`; in prod it also fails on
-# any :3000 / :4020 listener or /dev/ location in the full config (`nginx -T`) or on a missing closure.
+# /v1/payments/mock* (any case) on the edge, and an entrypoint guard: the container refuses to start unless
+# ADMIN_MEDIA_ORIGIN and ADMIN_UPLOAD_ORIGIN (backoffice CSP) are https, non-local origins. The last step runs
+# dticket-nginx-check (infra/compose/nginx-check.sh): renders the templates, requires `nginx -T` to succeed, and in
+# prod fails unless the listen ports are exactly 80 and 8081, no location has /dev/, the closure is there and no CSP
+# names a local or http origin. Check a built image the same way (ops/runbooks/gcp-setup.md §1).
 ARG BUILD_MODE=dev
 FROM node:24-alpine AS build
 RUN corepack enable
@@ -66,8 +69,12 @@ ENV NGINX_ENVSUBST_OUTPUT_DIR=/etc/nginx/wr
 RUN mkdir -p /etc/nginx/wr
 # per device (IP + X-Device-Hash) and per IP (a cap for ~1 000 buyers behind one carrier NAT IP); see
 # infra/compose/nginx-templates/wr_limit_zones.conf.template
-# backoffice CSP img-src: the media origin when it is not the dev CDN (nginx-templates/admin_csp.conf.template)
+# backoffice CSP (nginx-templates/admin_csp.conf.template): the media (img-src) and upload (connect-src) origins.
+# These defaults are the compose dev stack's; a BUILD_MODE=prod container refuses to start until both are set to
+# https origins (nginx-mode/prod/docker-entrypoint.d/05-dticket-prod-origins.envsh), and empties the dev CDN.
 ENV ADMIN_MEDIA_ORIGIN=http://localhost:8090
+ENV ADMIN_DEV_CDN_ORIGIN=http://localhost:8090
+ENV ADMIN_UPLOAD_ORIGIN=http://localhost:9000
 ENV WR_EDGE_JOIN_RATE=5r/s
 ENV WR_EDGE_JOIN_BURST=20
 ENV WR_EDGE_JOIN_IP_RATE=50r/s
@@ -80,23 +87,25 @@ COPY --from=build /src/apps/waiting-page/dist /usr/share/nginx/html
 COPY --from=build /src/apps/web/dist /usr/share/nginx/web
 COPY --from=build /src/apps/admin/dist /usr/share/nginx/admin
 COPY --from=build /src/apps/checkin/dist /usr/share/nginx/checkin
-# The mode's nginx pieces (header), then the config check. The rendered templates are dropped again: the entrypoint
-# renders them at start from the container env.
+# The mode's nginx pieces (header): nginx-mode/<mode>/ goes to /etc/nginx, except its docker-entrypoint.d/ (prod:
+# the origin guard) which joins the image's own. Then the config check (infra/compose/nginx-check.sh, also in the
+# image as dticket-nginx-check for the runbook); prod checks with stand-in https origins, the real ones come at run
+# time. The rendered templates are dropped again: the entrypoint renders them at start from the container env.
+COPY infra/compose/nginx-check.sh /usr/local/bin/dticket-nginx-check
 COPY infra/compose/nginx-mode/ /tmp/nginx-mode/
 ARG BUILD_MODE
 RUN set -e; \
     case "$BUILD_MODE" in dev|prod) ;; *) echo "BUILD_MODE=$BUILD_MODE: want dev or prod" >&2; exit 1 ;; esac; \
     mkdir -p /etc/nginx/listeners.d /etc/nginx/edge.d; \
     cp -R "/tmp/nginx-mode/$BUILD_MODE/." /etc/nginx/; \
+    if [ -d /etc/nginx/docker-entrypoint.d ]; then \
+      chmod 0755 /etc/nginx/docker-entrypoint.d/*; mv /etc/nginx/docker-entrypoint.d/* /docker-entrypoint.d/; rmdir /etc/nginx/docker-entrypoint.d; \
+    fi; \
     rm -rf /tmp/nginx-mode; \
-    /docker-entrypoint.d/20-envsubst-on-templates.sh >/dev/null; \
-    nginx -t -q; \
+    chmod 0755 /usr/local/bin/dticket-nginx-check; \
     if [ "$BUILD_MODE" = prod ]; then \
-      nginx -T 2>/dev/null | sed 's/#.*//' > /tmp/nginx-full.conf; \
-      if grep -nE '^[[:space:]]*listen[[:space:]]+([^;]*:)?(3000|4020)([^0-9]|$)|location[[:space:]][^{]*/dev/' /tmp/nginx-full.conf; then \
-        echo "BUILD_MODE=prod: a dev listener (:3000 / :4020) or /dev/ location is in the nginx config (lines above)" >&2; exit 1; \
-      fi; \
-      grep -q 'location \^~ /v1/payments/mock/' /tmp/nginx-full.conf || { echo "BUILD_MODE=prod: the edge does not close /v1/payments/mock/" >&2; exit 1; }; \
-      rm -f /tmp/nginx-full.conf; \
+      ADMIN_MEDIA_ORIGIN=https://media.build-check.invalid ADMIN_UPLOAD_ORIGIN=https://upload.build-check.invalid dticket-nginx-check prod; \
+    else \
+      dticket-nginx-check dev; \
     fi; \
     rm -f /etc/nginx/wr/*.conf

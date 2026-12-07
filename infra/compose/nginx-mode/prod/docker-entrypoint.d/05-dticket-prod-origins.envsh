@@ -1,0 +1,20 @@
+#!/bin/sh
+# Production image only (apps/web/Dockerfile BUILD_MODE=prod): sourced by the nginx image's entrypoint before the
+# templates are rendered (20-envsubst-on-templates.sh). The backoffice CSP (nginx-templates/admin_csp.conf.template)
+# must name the real media and upload origins: refuse to start on an empty, non-https or local one (the image's
+# ENV defaults are the compose dev stack's http://localhost origins), and drop the dev CDN from img-src.
+dticket_origin_ok() {
+    case "$2" in
+        "") echo "$0: $1 is empty: set the production origin (https://...)" >&2; return 1 ;;
+        *" "*) echo "$0: $1=$2: one origin, no spaces" >&2; return 1 ;;
+        https://*) ;;
+        *) echo "$0: $1=$2: must be an https:// origin" >&2; return 1 ;;
+    esac
+    case "$2" in
+        *localhost*|*127.0.0.1*|*"[::1]"*|*0.0.0.0*) echo "$0: $1=$2: a local origin" >&2; return 1 ;;
+    esac
+    return 0
+}
+dticket_origin_ok ADMIN_MEDIA_ORIGIN "${ADMIN_MEDIA_ORIGIN:-}" || exit 1
+dticket_origin_ok ADMIN_UPLOAD_ORIGIN "${ADMIN_UPLOAD_ORIGIN:-}" || exit 1
+export ADMIN_DEV_CDN_ORIGIN=""

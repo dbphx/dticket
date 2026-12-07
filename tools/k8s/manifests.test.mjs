@@ -264,6 +264,18 @@ test('prod-gcp: Kafka over TLS with SASL PLAIN, Redis CA mounted, no CA file for
   }
 });
 
+// The prod web image refuses to start without https, non-local backoffice CSP origins
+// (infra/compose/nginx-mode/prod/docker-entrypoint.d/05-dticket-prod-origins.envsh).
+test('prod-gcp: the web ConfigMap sets the backoffice CSP origins (https, not local)', () => {
+  const web = cm('dticket-web');
+  for (const k of ['ADMIN_MEDIA_ORIGIN', 'ADMIN_UPLOAD_ORIGIN']) {
+    const m = new RegExp(`${k}: "?(\\S+?)"?\\n`).exec(web);
+    assert.ok(m, `${k} in dticket-web`);
+    assert.match(m[1], /^https:\/\/[^\s/]+$/, k);
+    assert.doesNotMatch(m[1], /localhost|127\.0\.0\.1/, k);
+  }
+});
+
 test('prod-gcp: API_TASK_COUNT is only the heartbeat fallback ("2")', () => {
   assert.match(cm('dticket-commerce'), /API_TASK_COUNT: "2"/);
   assert.match(readText('deploy/k8s/overlays/prod-gcp/config.yaml'), /fallback[^\n]*\n(?:\s*#[^\n]*\n)*\s*API_TASK_COUNT: "2"/i);

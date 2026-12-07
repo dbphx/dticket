@@ -1,3 +1,9 @@
-# Backoffice CSP. ADMIN_MEDIA_ORIGIN: the public origin the cover thumbnails are served from when it is not
-# http://localhost:8090 (dev through a tunnel: the MEDIA_PUBLIC_BASE_URL of .env; default: the dev CDN again).
-add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: http://localhost:8090 ${ADMIN_MEDIA_ORIGIN}; connect-src 'self' http://localhost:9000; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'" always;
+# Backoffice CSP, rendered at start from the container env (apps/web/Dockerfile ENV defaults = the compose dev stack):
+# - ADMIN_MEDIA_ORIGIN: the public origin the cover thumbnails are served from (dev: http://localhost:8090, or the
+#   MEDIA_PUBLIC_BASE_URL of .env through a tunnel; production: the media CDN, e.g. https://media.dticket.vn).
+# - ADMIN_DEV_CDN_ORIGIN: the dev CDN, allowed next to it (http://localhost:8090); a BUILD_MODE=prod image empties it.
+# - ADMIN_UPLOAD_ORIGIN: where the browser PUTs covers to (the presigned URL's origin; dev: the object store
+#   http://localhost:9000; production: the bucket's S3 endpoint, e.g. https://storage.googleapis.com).
+# A BUILD_MODE=prod image refuses to start when either origin is empty, not https or local
+# (docker-entrypoint.d/05-dticket-prod-origins.envsh).
+add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: ${ADMIN_DEV_CDN_ORIGIN} ${ADMIN_MEDIA_ORIGIN}; connect-src 'self' ${ADMIN_UPLOAD_ORIGIN}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'" always;

@@ -6,6 +6,7 @@ import type { Plugin, Rollup } from 'vite';
 type OutputBundle = Rollup.OutputBundle;
 type OutputChunk = Rollup.OutputChunk;
 import { defineConfig } from 'vitest/config';
+import { buildMeta } from '@dticket/config/vite-build-meta';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
 const SW_ENTRY = 'tickets-sw';
@@ -62,7 +63,7 @@ export function ticketsServiceWorker(): Plugin {
 // the /tickets service worker is /tickets-sw.js.
 export default defineConfig({
   base: '/',
-  plugins: [ticketsServiceWorker()],
+  plugins: [ticketsServiceWorker(), buildMeta()],
   build: {
     outDir: 'dist',
     emptyOutDir: true,
