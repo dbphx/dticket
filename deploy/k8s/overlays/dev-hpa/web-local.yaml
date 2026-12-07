@@ -1,6 +1,7 @@
 # The gateway on the Mac's localhost: OrbStack publishes a LoadBalancer Service's ports on localhost. Ports beside
 # compose's (8080 buyer, 8081 backoffice, 4020 api facade) so both stacks run at once. 4020 is nginx's api facade
-# (/dev/* + the API tables, infra/compose/nginx.conf): dev tooling and the e2e helpers (E2E_IDENTITY_URL).
+# (/dev/* + the API tables, infra/compose/nginx-mode/dev/listeners.d/dev-tools.conf; only in the BUILD_MODE=dev image):
+# dev tooling and the e2e helpers (E2E_IDENTITY_URL).
 apiVersion: v1
 kind: Service
 metadata:

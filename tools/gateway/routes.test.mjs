@@ -10,7 +10,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -60,8 +60,32 @@ export function parseNginx(text) {
   return block();
 }
 
-function loadConf(rel) {
-  const tree = parseNginx(readFileSync(join(root, rel), 'utf8'));
+// The web image's mode pieces (apps/web/Dockerfile BUILD_MODE): `include /etc/nginx/listeners.d/*.conf` (http) and
+// `include /etc/nginx/edge.d/*.conf` (the :80 server) load infra/compose/nginx-mode/<mode>/<dir>/*.conf; a dir the
+// mode does not have is an empty glob.
+function modeFiles(mode, dir) {
+  const d = join(root, 'infra/compose/nginx-mode', mode, dir);
+  let names = [];
+  try {
+    names = readdirSync(d).filter((n) => n.endsWith('.conf')).sort();
+  } catch {
+    // no such dir in this mode
+  }
+  return names.map((n) => join(d, n));
+}
+function expandMode(children, mode) {
+  return children.flatMap((d) => {
+    const m = d.name === 'include' && /^\/etc\/nginx\/(listeners\.d|edge\.d)\/\*\.conf$/.exec(d.args[0]);
+    if (m) {
+      assert.ok(mode, `${d.args[0]}: a mode-specific include in a config loaded without a mode`);
+      return modeFiles(mode, m[1]).flatMap((f) => expandMode(parseNginx(readFileSync(f, 'utf8')), mode));
+    }
+    return [d.children ? { ...d, children: expandMode(d.children, mode) } : d];
+  });
+}
+
+function loadConf(rel, mode) {
+  const tree = expandMode(parseNginx(readFileSync(join(root, rel), 'utf8')), mode);
   const http = tree.find((d) => d.name === 'http');
   const upstreams = new Map();
   // the compose config keeps its resolver and upstream groups in /etc/nginx/upstreams.conf (infra/compose/upstreams.conf)
@@ -139,6 +163,8 @@ const isAdminApi = (p) => p.startsWith('/v1/admin/');
 const isWrAdmin = (p) => p.startsWith('/admin/v1/waiting-room/');
 const isBuyerApi = (p) => (p.startsWith('/v1/') && !isAdminApi(p)) || p.startsWith('/wr/v1/');
 const isDev = (p) => p.startsWith('/dev/');
+// the MOCK gateway (commerce, dev / test only): closed on a production edge (nginx-mode/prod/edge.d)
+const isMockGateway = (p) => p.startsWith('/v1/payments/mock/');
 
 // Which routes each listener exposes (the final table): null = must not be proxied there.
 const exposure = {
@@ -169,14 +195,17 @@ test('no route (method + pattern) is served by two services, but /healthz and ba
 });
 
 const confs = [
-  { rel: 'infra/compose/nginx.conf', ports: [80, 8081, 3000, 4020] },
+  // the web image: BUILD_MODE=dev (compose `full`) has the :3000 / :4020 tooling listeners, prod has neither
+  { rel: 'infra/compose/nginx.conf', mode: 'dev', ports: [80, 8081, 3000, 4020] },
+  { rel: 'infra/compose/nginx.conf', mode: 'prod', ports: [80, 8081] },
   { rel: 'infra/local/nginx.conf', ports: [80, 8081, 4020] },
   // the bench stack serves the buyer edge only (k6 and the browsable web pages on :8080)
   { rel: 'tools/loadtest/wr/nginx.bench.conf', ports: [80] },
 ];
 
-for (const { rel, ports } of confs) {
-  const conf = loadConf(rel);
+for (const { rel: file, mode, ports } of confs) {
+  const rel = mode ? `${file} [${mode}]` : file;
+  const conf = loadConf(file, mode);
 
   test(`${rel}: listeners ${ports.join(', ')}`, () => {
     for (const port of ports) assert.ok(conf.server(port), `no server listens on ${port}`);
@@ -198,7 +227,7 @@ for (const { rel, ports } of confs) {
         if (port === 3000 && r.service !== 'queue-http') continue;
         const path = samplePath(r.pattern);
         const { loc, upstream } = upstreamOf(server, path);
-        const want = exposure[port](r.pattern) ? r.upstream : null;
+        const want = exposure[port](r.pattern) && !(mode === 'prod' && isMockGateway(r.pattern)) ? r.upstream : null;
         if (r.pattern === '/healthz' && want) {
           // every Go service answers /healthz on its router: any one of them is fine on the facade
           if (!upstream) errors.push(`${r.method} ${path}: not proxied`);
@@ -424,7 +453,7 @@ for (const { rel, ports } of confs) {
       for (const [path, want] of table) assert.equal(upstreamOf(facade, path).upstream, want, path);
     });
     test(`${rel} :4020: bound to loopback by the stack (dev / compose only)`, () => {
-      const text = readFileSync(join(root, rel), 'utf8');
+      const text = mode ? modeFiles(mode, 'listeners.d').map((f) => readFileSync(f, 'utf8')).join('\n') : readFileSync(join(root, file), 'utf8');
       assert.match(text, /dev \/ compose only/);
     });
   }
@@ -433,6 +462,29 @@ for (const { rel, ports } of confs) {
     test(`${rel} :3000: queue-http only`, () => {
       assert.equal(upstreamOf(conf.server(3000), '/admin/v1/waiting-room/sessions').upstream, 'queue_http');
       assert.equal(upstreamOf(conf.server(3000), '/v1/me/orders').upstream, 'queue_http');
+    });
+  }
+
+  if (mode === 'prod') {
+    test(`${rel}: no dev listener or /dev/ location; the MOCK gateway is closed; the shared pieces stay`, () => {
+      assert.deepEqual(conf.servers.flatMap((s) => s.ports).sort(), ['80', '8081']);
+      for (const s of conf.servers) {
+        for (const l of s.locations) assert.ok(!l.path.includes('/dev/'), `:${s.ports} ${l.text}`);
+        for (const p of ['/dev/token', '/dev/login', '/healthz', '/admin/v1/waiting-room/sessions']) {
+          assert.equal(upstreamOf(s, p).upstream, s.ports.includes('8081') && p.startsWith('/admin/') ? 'queue_http' : null, `:${s.ports} ${p}`);
+        }
+      }
+      const edge = conf.server(80);
+      for (const p of ['/v1/payments/mock/pay', '/v1/payments/mock/ipn']) {
+        assert.equal(upstreamOf(edge, p).upstream, null, p);
+        assert.equal(match(edge, p).ret?.[0], '404', p);
+      }
+      assert.equal(upstreamOf(edge, '/v1/payments/vnpay/ipn').upstream, 'commerce');
+      const incs = (s) => s.directives.filter((d) => d.name === 'include').map((d) => d.args[0]);
+      assert.ok(incs(edge).includes('/etc/nginx/real_ip.conf'), ':80 real_ip');
+      assert.ok(incs(conf.server(8081)).includes('/etc/nginx/real_ip.conf'), ':8081 real_ip');
+      assert.ok(incs(conf.server(8081)).includes('/etc/nginx/wr/admin_csp.conf'), ':8081 CSP');
+      assert.ok(conf.http.children.some((d) => d.name === 'include' && d.args[0] === '/etc/nginx/wr/wr_limit_zones.conf'), 'wr limit zones');
     });
   }
 }

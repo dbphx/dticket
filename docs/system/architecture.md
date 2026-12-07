@@ -169,7 +169,7 @@ Group chặn không có DLQ vì bỏ qua một bản ghi là sai nghiệp vụ (
 | `notification` | `full` | `dticket-notification:local` | – | |
 | `clickhouse` | `full`, `eventlog` | `clickhouse/clickhouse-server:26.8.54.12-alpine@sha256:0837…` (dòng LTS 26.8; cùng image với `testkit.ClickHouseImage`) | 127.0.0.1:19000 (native), 127.0.0.1:18123 (HTTP) | kho log sự kiện (database `eventlog`); một node, volume `clickhouse`, user `eventlog` + mật khẩu (`CLICKHOUSE_PASSWORD`, mặc định dev `dticket-clickhouse-dev`), tối đa 1 GiB RAM, tắt mọi bảng `system.*_log` (`infra/clickhouse/config.xml`) |
 | `eventlog` | `full` | `dticket-eventlog:local` | – | 1 replica (2 với `docker-compose.scale.yml`), `mem_limit` 320 MB; group `eventlog` → ClickHouse; `/v1/admin/trace` sau gateway :8081 |
-| `web` | `full` | `dticket-web:local` | 127.0.0.1:8080, :8081, :3000, :4020 | gateway; :4020 là facade dev |
+| `web` | `full` | `dticket-web:local` | 127.0.0.1:8080, :8081, :3000, :4020 | gateway; :3000 / :4020 (facade dev) chỉ có ở image `BUILD_MODE=dev` (`infra/compose/nginx-mode/dev/`), image prod chỉ :80 và :8081 |
 
 Compose mặc định chạy **một replica** mỗi dịch vụ (máy dev 1 node). `docker-compose.scale.yml` là override cho chaos / scale: commerce ×3, queue-http ×2, queue-controller ×2, eventlog ×2 (`pnpm full:up:scale`, rồi `pnpm e2e:chaos` / `pnpm e2e:scale`). Nginx của `web` nạp `real_ip.conf` và `upstreams.conf` (include; k8s thay bằng ConfigMap).
 

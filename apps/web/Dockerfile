@@ -13,8 +13,12 @@
 #         MOCK, test keys, localhost, source maps) and fails the build on any:
 #   docker build -f apps/web/Dockerfile --build-arg BUILD_MODE=prod --build-arg VITE_PAYMENT_METHODS=VNPAY,MOMO \
 #     --build-arg VITE_TURNSTILE_SITE_KEY="$TURNSTILE_SITE_KEY" -t "$REG/web:$TAG" .
-# Both modes ship the compose nginx config (infra/compose/nginx.conf, with its dev facade listeners :4020 / :3000);
-# BUILD_MODE=prod cleans the bundles only (ops/runbooks/gcp-setup.md, go-live list).
+# nginx: both modes use infra/compose/nginx.conf (the :80 edge and :8081 backoffice, the waiting-room edge limits,
+# real_ip, the backoffice CSP template) plus infra/compose/nginx-mode/$BUILD_MODE/: dev adds the :3000 queue-http
+# tooling port and the :4020 api facade (/dev/*); prod adds no listener and closes the MOCK gateway's
+# /v1/payments/mock/* on the edge. The last step renders the templates and runs `nginx -t`; in prod it also fails on
+# any :3000 / :4020 listener or /dev/ location in the full config (`nginx -T`) or on a missing closure.
+ARG BUILD_MODE=dev
 FROM node:24-alpine AS build
 RUN corepack enable
 WORKDIR /src
@@ -31,7 +35,7 @@ COPY tools/web/prod-build.mjs tools/web/
 RUN --mount=type=cache,target=/root/.local/share/pnpm/store \
     pnpm install --offline --frozen-lockfile --filter "@dticket/web..." --filter "@dticket/waiting-page..." --filter "@dticket/admin..." --filter "@dticket/checkin..."
 # dev | prod (see the header)
-ARG BUILD_MODE=dev
+ARG BUILD_MODE
 # Payment methods the checkout offers (comma list, display order). Empty: MOCK in dev (pnpm pages:build), a build
 # error in prod. E.g. MOCK,VNPAY for the sandbox; VNPAY,MOMO in production.
 ARG VITE_PAYMENT_METHODS=
@@ -76,3 +80,23 @@ COPY --from=build /src/apps/waiting-page/dist /usr/share/nginx/html
 COPY --from=build /src/apps/web/dist /usr/share/nginx/web
 COPY --from=build /src/apps/admin/dist /usr/share/nginx/admin
 COPY --from=build /src/apps/checkin/dist /usr/share/nginx/checkin
+# The mode's nginx pieces (header), then the config check. The rendered templates are dropped again: the entrypoint
+# renders them at start from the container env.
+COPY infra/compose/nginx-mode/ /tmp/nginx-mode/
+ARG BUILD_MODE
+RUN set -e; \
+    case "$BUILD_MODE" in dev|prod) ;; *) echo "BUILD_MODE=$BUILD_MODE: want dev or prod" >&2; exit 1 ;; esac; \
+    mkdir -p /etc/nginx/listeners.d /etc/nginx/edge.d; \
+    cp -R "/tmp/nginx-mode/$BUILD_MODE/." /etc/nginx/; \
+    rm -rf /tmp/nginx-mode; \
+    /docker-entrypoint.d/20-envsubst-on-templates.sh >/dev/null; \
+    nginx -t -q; \
+    if [ "$BUILD_MODE" = prod ]; then \
+      nginx -T 2>/dev/null | sed 's/#.*//' > /tmp/nginx-full.conf; \
+      if grep -nE '^[[:space:]]*listen[[:space:]]+([^;]*:)?(3000|4020)([^0-9]|$)|location[[:space:]][^{]*/dev/' /tmp/nginx-full.conf; then \
+        echo "BUILD_MODE=prod: a dev listener (:3000 / :4020) or /dev/ location is in the nginx config (lines above)" >&2; exit 1; \
+      fi; \
+      grep -q 'location \^~ /v1/payments/mock/' /tmp/nginx-full.conf || { echo "BUILD_MODE=prod: the edge does not close /v1/payments/mock/" >&2; exit 1; }; \
+      rm -f /tmp/nginx-full.conf; \
+    fi; \
+    rm -f /etc/nginx/wr/*.conf

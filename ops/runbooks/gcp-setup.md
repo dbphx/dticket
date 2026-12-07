@@ -52,7 +52,7 @@ docker build --platform linux/amd64 -f apps/web/Dockerfile --build-arg BUILD_MOD
   -t "$REG/web:$TAG" . && docker push "$REG/web:$TAG"
 ```
 
-`VITE_PAYMENT_HOSTS` (nếu host thanh toán khác mặc định) và `VITE_PUBLIC_WEB_URL` (link "Xem trang công khai" của backoffice, `https://…`) là build arg tuỳ chọn. Image vẫn mang `infra/compose/nginx.conf` có facade dev `:4020` / `:3000`: xem mục [13](#13-danh-sách-go-live) trước khi đẩy `web`.
+`VITE_PAYMENT_HOSTS` (nếu host thanh toán khác mặc định) và `VITE_PUBLIC_WEB_URL` (link "Xem trang công khai" của backoffice, `https://…`) là build arg tuỳ chọn. nginx của image prod là `infra/compose/nginx.conf` + `infra/compose/nginx-mode/prod/` (chỉ :80 và :8081; đóng `/v1/payments/mock/*` ở edge); facade dev `:4020` / `:3000` (`nginx-mode/dev/`) chỉ có trong `BUILD_MODE=dev`. Bước cuối của build chạy `nginx -t` và dừng nếu `nginx -T` còn listener :3000 / :4020 hay location `/dev/`. Xem mục [13](#13-danh-sách-go-live) trước khi đẩy `web`.
 
 ## 2. VPC và Private Service Access
 
@@ -441,7 +441,7 @@ gcloud redis instances failover dticket-redis --region="$REGION" --data-protecti
 
 Ngoài [operations.md, điều kiện go-live](../../docs/system/operations.md#điều-kiện-go-live) (sandbox VNPay / MoMo, `CHECKOUT_TURNSTILE=enforce`, SMTP, rule cảnh báo, khoá ký, soát vé), với GCP phải xong:
 
-- [ ] **Image `dticket/web` bản production, không cờ dev.** Bundle: build bằng `--build-arg BUILD_MODE=prod` (mục 1; `pnpm pages:build:prod` tắt `VITE_DEV_TOKEN_FRAGMENT`, `VITE_CHECKIN_TEST_HOOK`, `VITE_PAYMENT_SANDBOX`, đòi `VITE_TURNSTILE_SITE_KEY` thật và `VITE_PAYMENT_METHODS=VNPAY,MOMO`, rồi `tools/web/prod-build.mjs verify` quét `dist/`; kiểm lại một `dist` bất kỳ: `node tools/web/prod-build.mjs verify <dir…>`). **Còn mở:** cả hai mode vẫn dùng `infra/compose/nginx.conf` có facade dev `:4020` / `:3000`; image prod phải không có listener / route `/dev/*` và vẫn nạp `real_ip.conf` và `upstreams.conf` như bản compose (ConfigMap của overlay thay hai file này).
+- [ ] **Image `dticket/web` bản production, không cờ dev.** Bundle: build bằng `--build-arg BUILD_MODE=prod` (mục 1; `pnpm pages:build:prod` tắt `VITE_DEV_TOKEN_FRAGMENT`, `VITE_CHECKIN_TEST_HOOK`, `VITE_PAYMENT_SANDBOX`, đòi `VITE_TURNSTILE_SITE_KEY` thật và `VITE_PAYMENT_METHODS=VNPAY,MOMO`, rồi `tools/web/prod-build.mjs verify` quét `dist/`; kiểm lại một `dist` bất kỳ: `node tools/web/prod-build.mjs verify <dir…>`). nginx: image prod không có listener :3000 / :4020 hay route `/dev/*` (build tự kiểm bằng `nginx -T`; `pnpm test:gateway` kiểm biến thể `[prod]`), vẫn nạp `real_ip.conf` và `upstreams.conf` như bản compose (ConfigMap của overlay thay hai file này). Kiểm image đã build: `docker run --rm --entrypoint sh "$REG/web:$TAG" -c 'nginx -T 2>/dev/null | grep -E "listen +(3000|4020)|/dev/"'` phải rỗng.
 - [ ] `LB_STATIC_IP` đã thay bằng IP tĩnh thật (mục 9); `kubectl -n dticket get pods -l app.kubernetes.io/name=web` không crash-loop.
 - [ ] Cloud SQL: `pool_mode=transaction`, `max_prepared_statements` > 0; role migrate có quyền `ALTER ROLE … SET` (mục 4.2); `SELECT rolconfig FROM pg_roles` đúng sáu schema.
 - [ ] `CATALOG_SALE_LOCK_DATABASE_URL` trỏ thẳng `PG_IP:5432` (không phải `:6432`).
