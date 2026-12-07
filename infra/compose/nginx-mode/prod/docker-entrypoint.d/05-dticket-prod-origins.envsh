@@ -3,15 +3,18 @@
 # templates are rendered (20-envsubst-on-templates.sh). The backoffice CSP (nginx-templates/admin_csp.conf.template)
 # must name the real media and upload origins: refuse to start on an empty, non-https or local one (the image's
 # ENV defaults are the compose dev stack's http://localhost origins), and drop the dev CDN from img-src.
+# One origin, exactly https://host[:port] (letters, digits, dots, dashes): no path, query, userinfo, space, quote or
+# `;` (the value lands inside the CSP header's quoted string), and never a local host.
 dticket_origin_ok() {
     case "$2" in
-        "") echo "$0: $1 is empty: set the production origin (https://...)" >&2; return 1 ;;
-        *" "*) echo "$0: $1=$2: one origin, no spaces" >&2; return 1 ;;
-        https://*) ;;
-        *) echo "$0: $1=$2: must be an https:// origin" >&2; return 1 ;;
+        "") echo "$0: $1 is empty: set the production origin (https://host)" >&2; return 1 ;;
     esac
+    if [ "$(printf '%s' "$2" | wc -l)" -ne 0 ] || ! printf '%s' "$2" | grep -Eq '^https://[A-Za-z0-9.-]+(:[0-9]+)?$'; then
+        echo "$0: $1=$2: must be exactly https://host[:port]" >&2; return 1
+    fi
     case "$2" in
-        *localhost*|*127.0.0.1*|*"[::1]"*|*0.0.0.0*) echo "$0: $1=$2: a local origin" >&2; return 1 ;;
+        https://localhost|https://localhost:*|https://127.*|https://0.0.0.0|https://0.0.0.0:*|*.localhost|*.localhost:*)
+            echo "$0: $1=$2: a local origin" >&2; return 1 ;;
     esac
     return 0
 }

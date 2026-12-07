@@ -465,6 +465,21 @@ for (const { rel: file, mode, ports } of confs) {
     });
   }
 
+  if (file === 'infra/compose/nginx.conf') {
+    // the Vite build record (packages/config/vite-build-meta.mjs) stays in a dev dist on disk; nginx never serves it
+    test(`${rel}: .build-meta.json is 404 on every path of :80 and :8081`, () => {
+      const paths = ['/.build-meta.json', '/checkin/.build-meta.json', '/backoffice/.build-meta.json', '/_web/.build-meta.json', '/x/y/.build-meta.json'];
+      for (const port of [80, 8081]) {
+        for (const p of paths) {
+          const l = match(conf.server(port), p);
+          assert.equal(l?.ret?.[0], '404', `:${port} ${p} → ${l?.text}`);
+          assert.equal(l.proxies.length, 0, `:${port} ${p}`);
+        }
+        assert.notEqual(match(conf.server(port), '/checkin/build-meta.json')?.path, '/\\.build-meta\\.json$', 'only that file name');
+      }
+    });
+  }
+
   if (mode === 'prod') {
     test(`${rel}: no dev listener or /dev/ location; the MOCK gateway is closed; the shared pieces stay`, () => {
       assert.deepEqual(conf.servers.flatMap((s) => s.ports).sort(), ['80', '8081']);
@@ -510,6 +525,34 @@ test('admin_csp.conf.template: dev defaults unchanged, prod origins only from en
   const guard = readFileSync(join(root, 'infra/compose/nginx-mode/prod/docker-entrypoint.d/05-dticket-prod-origins.envsh'), 'utf8');
   for (const k of ['ADMIN_MEDIA_ORIGIN', 'ADMIN_UPLOAD_ORIGIN']) assert.match(guard, new RegExp(`dticket_origin_ok ${k} `));
   assert.match(guard, /export ADMIN_DEV_CDN_ORIGIN=""/);
+});
+
+// The prod origin guard (sourced by the entrypoint and by dticket-nginx-check): one https origin, host[:port] only.
+test('05-dticket-prod-origins.envsh: only an https://host[:port] origin, never a local one', () => {
+  const guard = join(root, 'infra/compose/nginx-mode/prod/docker-entrypoint.d/05-dticket-prod-origins.envsh');
+  const run = (media, upload = 'https://storage.googleapis.com') => {
+    try {
+      const out = execFileSync('sh', ['-c', `. "${guard}"; printf '%s' "$ADMIN_DEV_CDN_ORIGIN"`], {
+        env: { PATH: process.env.PATH, ADMIN_MEDIA_ORIGIN: media, ADMIN_UPLOAD_ORIGIN: upload, ADMIN_DEV_CDN_ORIGIN: 'http://localhost:8090' },
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      return { ok: true, out };
+    } catch {
+      return { ok: false };
+    }
+  };
+  for (const ok of ['https://media.example.invalid', 'https://media.dticket.vn:8443', 'https://cdn-1.dticket.vn']) {
+    assert.deepEqual(run(ok), { ok: true, out: '' }, ok);
+  }
+  const bad = [
+    '', 'http://media.dticket.vn', 'https://', 'https://localhost', 'https://localhost:8090', 'https://127.0.0.1',
+    'https://0.0.0.0', 'https://[::1]', 'https://media.dticket.vn/path', 'https://media.dticket.vn/',
+    'https://media.dticket.vn; script-src *', 'https://a.vn https://b.vn', "https://media.dticket.vn'", 'https://media.dticket.vn"',
+    'https://user@media.dticket.vn', 'https://media.dticket.vn:port', 'https://media.dticket.vn\nhttps://x.vn', ' https://media.dticket.vn',
+  ];
+  for (const b of bad) assert.equal(run(b).ok, false, JSON.stringify(b));
+  assert.equal(run('https://media.dticket.vn', 'https://s3.local host').ok, false, 'upload checked too');
 });
 
 test('the matcher follows nginx precedence', () => {
