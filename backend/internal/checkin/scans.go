@@ -1,6 +1,7 @@
 package checkin
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/hex"
@@ -15,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/dticket/backend/internal/api"
 	"github.com/dticket/backend/internal/outbox"
 )
 
@@ -171,12 +173,22 @@ func (in scanIn) check(now time.Time) (scan, string) {
 
 // scans: POST /v1/checkin/scans. Authenticated here rather than by Middleware, so that the upload of a
 // revoked / expired device (that still signs correctly) is quarantined before its 401.
+//
+// The device deletes the scans it sent when it reads 401 DEVICE_REVOKED (they are handed over), so that answer
+// is given only once the quarantine row is stored. When it cannot be, and the upload carries scans, the answer is
+// 503 SERVICE_UNAVAILABLE + Retry-After: the device keeps its scans and sends them again. An upload with no scans
+// has nothing to lose: it gets 401 DEVICE_REVOKED either way.
 func (m *Module) scans(w http.ResponseWriter, r *http.Request) {
 	d, err := m.auth.Authenticate(r)
 	if errors.Is(err, ErrRevoked) {
 		body, _ := io.ReadAll(r.Body) // restored by Authenticate, ≤ maxSignedBody
 		if qerr := m.quarantine(r.Context(), &d.ID, body, "DEVICE_REVOKED"); qerr != nil {
 			m.log.Error("checkin: revoked device upload not quarantined", "device", d.ID.String(), "err", qerr.Error())
+			if carriesScans(body) {
+				w.Header().Set("Retry-After", "5")
+				api.RenderError(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "Temporarily unavailable, try again shortly.", nil)
+				return
+			}
 		}
 	}
 	if err != nil {
@@ -223,6 +235,21 @@ func (m *Module) scans(w http.ResponseWriter, r *http.Request) {
 		out = append(out, res)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"results": out})
+}
+
+// carriesScans: body may hold scans (anything but an empty body or a JSON object whose scans list is empty or
+// absent). What cannot be read counts as scans: losing it is the worse mistake.
+func carriesScans(body []byte) bool {
+	if len(bytes.TrimSpace(body)) == 0 {
+		return false
+	}
+	var in struct {
+		Scans []json.RawMessage `json:"scans"`
+	}
+	if err := json.Unmarshal(body, &in); err != nil {
+		return true
+	}
+	return len(in.Scans) > 0
 }
 
 // quarantine keeps body in checkin_scan_rejected (as JSON when it is, else as {"base64": …}).

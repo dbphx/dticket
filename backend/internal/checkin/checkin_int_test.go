@@ -42,6 +42,7 @@ var bg = context.Background()
 
 type env struct {
 	pool  *pgxpool.Pool
+	base  string // the owner's URL (DDL a test needs; pool is svc_ticketing)
 	h     http.Handler
 	c     *tickets.Consumer
 	svc   *tickets.Service
@@ -60,7 +61,7 @@ func start(t *testing.T) *env {
 	svc.Signer = testkit.TicketSigner(t)
 	require.NoError(t, tickets.SyncSigningKeys(bg, pool, svc.Signer, true, nil))
 	return &env{pool: pool, h: tickethttp.NewRouter(pool, auth, adapters.MockStaffAuth{}, nil), c: tickets.NewConsumer(pool, nil),
-		svc: svc, staff: uuid.NewString()}
+		svc: svc, staff: uuid.NewString(), base: base}
 }
 
 // buy issues the tickets of a one-item paid order of show starting at startsAt.

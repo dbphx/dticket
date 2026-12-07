@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protojson"
 
@@ -531,6 +532,50 @@ func TestRevokedDeviceScansQuarantined(t *testing.T) {
 	r = e.signed(t, d, other, http.MethodPost, "/v1/checkin/scans", b, time.Now())
 	require.Equal(t, "DEVICE_SIGNATURE_INVALID", r.errCode())
 	require.NoError(t, e.pool.QueryRow(bg, `SELECT count(*) FROM checkin_scan_rejected`).Scan(&n))
+	require.Equal(t, 1, n)
+}
+
+// A revoked device deletes the scans it sent once it reads 401 DEVICE_REVOKED: that answer means "handed over".
+// When the hand-over cannot be stored, the answer must be retryable (503), so the device keeps its scans.
+func TestRevokedDeviceQuarantineFailureIsRetryable(t *testing.T) {
+	e := start(t)
+	show := uuid.NewString()
+	o := e.buyItems(t, show, time.Now().Add(time.Hour), item("Vé thường", "GA", "", 1))
+	tk := e.ticketsOf(t, o)[0]
+	d, _ := e.gateDevice(t, show, "Cổng A", "A-01")
+	r := e.staffDo(t, http.MethodPost, "/v1/admin/checkin/devices/"+d.id+"/revoke", map[string]any{"reason": "lost"})
+	require.Equal(t, http.StatusOK, r.code, r.raw)
+	// the quarantine write fails (a trigger stands in for a full disk, a lost connection …)
+	owner, err := pgx.Connect(bg, e.base)
+	require.NoError(t, err)
+	defer owner.Close(bg)
+	_, err = owner.Exec(bg, `CREATE FUNCTION ticketing.test_reject_fail() RETURNS trigger LANGUAGE plpgsql AS $$
+	  BEGIN RAISE EXCEPTION 'quarantine unavailable'; END $$;
+	  CREATE TRIGGER test_reject_fail BEFORE INSERT ON ticketing.checkin_scan_rejected FOR EACH ROW
+	    EXECUTE FUNCTION ticketing.test_reject_fail()`)
+	require.NoError(t, err)
+
+	r = e.upload(t, d, scan(tk, time.Now()))
+	require.Equal(t, http.StatusServiceUnavailable, r.code, r.raw)
+	require.NotEqual(t, "DEVICE_REVOKED", r.errCode())
+	require.Equal(t, "SERVICE_UNAVAILABLE", r.errCode())
+	require.NotEmpty(t, r.hdr.Get("Retry-After"))
+	var n int
+	require.NoError(t, e.pool.QueryRow(bg, `SELECT count(*) FROM checkin_scan_rejected`).Scan(&n))
+	require.Zero(t, n)
+
+	// an upload with no scans has nothing to lose: 401 DEVICE_REVOKED as before
+	r = e.upload(t, d)
+	require.Equal(t, http.StatusUnauthorized, r.code, r.raw)
+	require.Equal(t, "DEVICE_REVOKED", r.errCode())
+
+	// once the store is back, the retry is quarantined and answered 401 DEVICE_REVOKED
+	_, err = owner.Exec(bg, `DROP TRIGGER test_reject_fail ON ticketing.checkin_scan_rejected`)
+	require.NoError(t, err)
+	r = e.upload(t, d, scan(tk, time.Now()))
+	require.Equal(t, http.StatusUnauthorized, r.code, r.raw)
+	require.Equal(t, "DEVICE_REVOKED", r.errCode())
+	require.NoError(t, e.pool.QueryRow(bg, `SELECT count(*) FROM checkin_scan_rejected WHERE device_id = $1`, d.id).Scan(&n))
 	require.Equal(t, 1, n)
 }
 
