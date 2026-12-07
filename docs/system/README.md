@@ -59,6 +59,7 @@ Docker chạy bằng OrbStack. Makefile của backend tự đặt `DOCKER_HOST=u
 | `pnpm --filter web test`, `pnpm --filter admin test` | vitest của web và admin |
 | `pnpm e2e`, `pnpm e2e:checkout`, `pnpm e2e:chaos`, `pnpm e2e:security` | Playwright; checkout, chaos và security là project bật thêm |
 | `pnpm test:invariants`, `pnpm test:gateway`, `pnpm k8s:validate` | file bất biến dùng chung; bảng route gateway; manifest k8s |
+| `pnpm pages:build:prod`, `pnpm pages:verify:prod`, `pnpm test:web-prod` | build frontend production (không cờ dev, dừng nếu thiếu / sai giá trị) và quét `dist/`; image: `apps/web/Dockerfile --build-arg BUILD_MODE=prod` |
 | `cd backend && make proto-check` | buf lint, breaking, code sinh khớp |
 | `pnpm load`, `pnpm load:stack` | k6 (`tools/loadtest/wr/`) |
 

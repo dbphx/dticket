@@ -39,6 +39,6 @@ pnpm full:down   # add -v to drop its data and dev keys
   ports (`:8080`, `:5432`, `:6379`, `127.0.0.1:3000` admin, `127.0.0.1:4020` api dev routes): stop
   `pnpm dev` and `docker compose --profile dev stop` first.
 - Local only: the web image is built with `pnpm pages:build` (`VITE_DEV_TOKEN_FRAGMENT=1`, the dev
-  `#token=` hand-off) and the api runs with `APP_ENV=development`, `IDENTITY_DEV=1`, `OTP_MODE=log`.
+  `#token=` hand-off; production: `apps/web/Dockerfile --build-arg BUILD_MODE=prod`, i.e. `pnpm pages:build:prod`) and the api runs with `APP_ENV=development`, `IDENTITY_DEV=1`, `OTP_MODE=log`.
 - Images: `backend/Dockerfile` (`--build-arg BIN=queue|api|migrate|keys`, distroless static nonroot,
   12–16 MB), `apps/web/Dockerfile` (nginx alpine, ~50 MB). Both use the repo root as build context.

@@ -2,8 +2,19 @@
 # nginx image serving the buyer web (apps/web), the waiting page (apps/waiting-page), the backoffice
 # (apps/admin, /backoffice/) and the check-in PWA (apps/checkin, /checkin/) with the compose
 # `full` profile's config (infra/compose/nginx.conf). Context: the repo root.
-# Built with `pnpm pages:build`, i.e. VITE_DEV_TOKEN_FRAGMENT=1 (the dev #token= hand-off) and
-# VITE_CHECKIN_TEST_HOOK=1 (the check-in PWA's window.__dtScan e2e hook): a local image, never a production one.
+#
+# BUILD_MODE picks the frontend build (default dev, what docker-compose.yml builds):
+# - dev:  `pnpm pages:build`: VITE_DEV_TOKEN_FRAGMENT=1 (the dev #token= hand-off), VITE_CHECKIN_TEST_HOOK=1 (the
+#         check-in PWA's window.__dtScan e2e hook), VITE_PAYMENT_SANDBOX=1 (gateway sandbox pages), payment methods
+#         MOCK unless set. A local / e2e image, never a production one.
+# - prod: `pnpm pages:build:prod`: every dev switch off. tools/web/prod-build.mjs refuses the build unless
+#         VITE_PAYMENT_METHODS lists real gateways only (no MOCK) and VITE_TURNSTILE_SITE_KEY is a real site key (not
+#         empty, not a Cloudflare test key), then scans the built dist/ for dev markers (__dtScan, the token hand-off,
+#         MOCK, test keys, localhost, source maps) and fails the build on any:
+#   docker build -f apps/web/Dockerfile --build-arg BUILD_MODE=prod --build-arg VITE_PAYMENT_METHODS=VNPAY,MOMO \
+#     --build-arg VITE_TURNSTILE_SITE_KEY="$TURNSTILE_SITE_KEY" -t "$REG/web:$TAG" .
+# Both modes ship the compose nginx config (infra/compose/nginx.conf, with its dev facade listeners :4020 / :3000);
+# BUILD_MODE=prod cleans the bundles only (ops/runbooks/gcp-setup.md, go-live list).
 FROM node:24-alpine AS build
 RUN corepack enable
 WORKDIR /src
@@ -16,16 +27,29 @@ COPY apps/web/ apps/web/
 COPY apps/waiting-page/ apps/waiting-page/
 COPY apps/admin/ apps/admin/
 COPY apps/checkin/ apps/checkin/
+COPY tools/web/prod-build.mjs tools/web/
 RUN --mount=type=cache,target=/root/.local/share/pnpm/store \
     pnpm install --offline --frozen-lockfile --filter "@dticket/web..." --filter "@dticket/waiting-page..." --filter "@dticket/admin..." --filter "@dticket/checkin..."
-# Payment methods the checkout offers (comma list, display order): MOCK by default; e.g. MOCK,VNPAY for the sandbox.
-ARG VITE_PAYMENT_METHODS=MOCK
+# dev | prod (see the header)
+ARG BUILD_MODE=dev
+# Payment methods the checkout offers (comma list, display order). Empty: MOCK in dev (pnpm pages:build), a build
+# error in prod. E.g. MOCK,VNPAY for the sandbox; VNPAY,MOMO in production.
+ARG VITE_PAYMENT_METHODS=
 # Gateway hosts the checkout may redirect to (comma list); empty = the defaults in apps/web/src/config.ts.
 ARG VITE_PAYMENT_HOSTS=
 # Cloudflare Turnstile site key of the checkout and the waiting page (GO-API-132); empty = no widget, the dev token
 # (the queue / api must then run TURNSTILE_MODE=mock). Dev: Cloudflare's test keys (docs/system/testing.md).
+# Prod: required, the site's real key.
 ARG VITE_TURNSTILE_SITE_KEY=
-RUN VITE_PAYMENT_METHODS=$VITE_PAYMENT_METHODS VITE_PAYMENT_HOSTS=$VITE_PAYMENT_HOSTS VITE_TURNSTILE_SITE_KEY=$VITE_TURNSTILE_SITE_KEY pnpm pages:build
+# The backoffice's link to the public site (apps/admin/src/public-site.ts); empty = the host without "admin.".
+ARG VITE_PUBLIC_WEB_URL=
+RUN export VITE_PAYMENT_METHODS="$VITE_PAYMENT_METHODS" VITE_PAYMENT_HOSTS="$VITE_PAYMENT_HOSTS" \
+      VITE_TURNSTILE_SITE_KEY="$VITE_TURNSTILE_SITE_KEY" VITE_PUBLIC_WEB_URL="$VITE_PUBLIC_WEB_URL" && \
+    case "$BUILD_MODE" in \
+      dev) pnpm pages:build ;; \
+      prod) pnpm pages:build:prod ;; \
+      *) echo "BUILD_MODE=$BUILD_MODE: want dev or prod" >&2; exit 1 ;; \
+    esac
 
 FROM nginx:1.27-alpine
 COPY infra/compose/nginx.conf /etc/nginx/nginx.conf

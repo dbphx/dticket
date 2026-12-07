@@ -44,7 +44,15 @@ for BIN in identity catalog commerce ticketing notification queue migrate kafkat
 done
 ```
 
-Image `web` của prod **không** build bằng `apps/web/Dockerfile` hiện tại (nó build bản dev). Xem mục [13](#13-danh-sách-go-live) trước khi đẩy `web`.
+Image `web` của prod build bằng `apps/web/Dockerfile` với `BUILD_MODE=prod` (`pnpm pages:build:prod`; mặc định `dev` là image của compose, **không bao giờ** đẩy lên). Build tự dừng nếu thiếu `VITE_PAYMENT_METHODS` hoặc có `MOCK`, thiếu `VITE_TURNSTILE_SITE_KEY` hoặc là khoá thử nghiệm của Cloudflare, rồi quét `dist/` và dừng nếu còn dấu vết dev (`__dtScan`, hand-off `#token=`, `MOCK`, khoá thử nghiệm, `localhost`, source map; `tools/web/prod-build.mjs`):
+
+```bash
+docker build --platform linux/amd64 -f apps/web/Dockerfile --build-arg BUILD_MODE=prod \
+  --build-arg VITE_PAYMENT_METHODS=VNPAY,MOMO --build-arg VITE_TURNSTILE_SITE_KEY="$TURNSTILE_SITE_KEY" \
+  -t "$REG/web:$TAG" . && docker push "$REG/web:$TAG"
+```
+
+`VITE_PAYMENT_HOSTS` (nếu host thanh toán khác mặc định) và `VITE_PUBLIC_WEB_URL` (link "Xem trang công khai" của backoffice, `https://…`) là build arg tuỳ chọn. Image vẫn mang `infra/compose/nginx.conf` có facade dev `:4020` / `:3000`: xem mục [13](#13-danh-sách-go-live) trước khi đẩy `web`.
 
 ## 2. VPC và Private Service Access
 
@@ -433,7 +441,7 @@ gcloud redis instances failover dticket-redis --region="$REGION" --data-protecti
 
 Ngoài [operations.md, điều kiện go-live](../../docs/system/operations.md#điều-kiện-go-live) (sandbox VNPay / MoMo, `CHECKOUT_TURNSTILE=enforce`, SMTP, rule cảnh báo, khoá ký, soát vé), với GCP phải xong:
 
-- [ ] **Image `dticket/web` bản production, không cờ dev.** `apps/web/Dockerfile` hiện build bản dev (`pnpm pages:build` bật `VITE_DEV_TOKEN_FRAGMENT=1`, `VITE_CHECKIN_TEST_HOOK=1`, và dùng `infra/compose/nginx.conf` có facade dev `:4020` / `:3000`). Image prod phải: build web **không** có `VITE_DEV_TOKEN_FRAGMENT` và **không** có `VITE_CHECKIN_TEST_HOOK` (kiểm `grep -r __dtScan apps/checkin/dist` rỗng), có `VITE_TURNSTILE_SITE_KEY`, `VITE_PAYMENT_METHODS=VNPAY,MOMO`; không có listener / route `/dev/*`; vẫn nạp `real_ip.conf` và `upstreams.conf` như bản compose (ConfigMap của overlay thay hai file này).
+- [ ] **Image `dticket/web` bản production, không cờ dev.** Bundle: build bằng `--build-arg BUILD_MODE=prod` (mục 1; `pnpm pages:build:prod` tắt `VITE_DEV_TOKEN_FRAGMENT`, `VITE_CHECKIN_TEST_HOOK`, `VITE_PAYMENT_SANDBOX`, đòi `VITE_TURNSTILE_SITE_KEY` thật và `VITE_PAYMENT_METHODS=VNPAY,MOMO`, rồi `tools/web/prod-build.mjs verify` quét `dist/`; kiểm lại một `dist` bất kỳ: `node tools/web/prod-build.mjs verify <dir…>`). **Còn mở:** cả hai mode vẫn dùng `infra/compose/nginx.conf` có facade dev `:4020` / `:3000`; image prod phải không có listener / route `/dev/*` và vẫn nạp `real_ip.conf` và `upstreams.conf` như bản compose (ConfigMap của overlay thay hai file này).
 - [ ] `LB_STATIC_IP` đã thay bằng IP tĩnh thật (mục 9); `kubectl -n dticket get pods -l app.kubernetes.io/name=web` không crash-loop.
 - [ ] Cloud SQL: `pool_mode=transaction`, `max_prepared_statements` > 0; role migrate có quyền `ALTER ROLE … SET` (mục 4.2); `SELECT rolconfig FROM pg_roles` đúng sáu schema.
 - [ ] `CATALOG_SALE_LOCK_DATABASE_URL` trỏ thẳng `PG_IP:5432` (không phải `:6432`).

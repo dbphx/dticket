@@ -60,6 +60,9 @@ purgeExpiredAdmission(session, Date.now());
 
 /** Dev/e2e builds only (`pnpm pages:build` sets it): accept the `#token=` hand-off. */
 const DEV_TOKEN_FRAGMENT = import.meta.env.VITE_DEV_TOKEN_FRAGMENT === '1';
+// Says so in the console. The text exists only in a bundle built with the flag (dead code otherwise), so it is
+// also the marker tools/web/prod-build.mjs looks for in a production artifact: keep the env name in it.
+if (DEV_TOKEN_FRAGMENT) console.info('dticket dev build: VITE_DEV_TOKEN_FRAGMENT=1, the #token= hand-off is on');
 
 /**
  * Ruling 2: the token lives in sessionStorage only (ACCESS_KEY, written by the web /login page). In dev

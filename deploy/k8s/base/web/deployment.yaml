@@ -1,6 +1,6 @@
 # web: the nginx gateway and static sites (buyer web, waiting page, backoffice, check-in PWA). It routes to the Go
-# services by their Service names (the final gateway table, deploy/k8s/README.md). Image: apps/web/Dockerfile (the tag
-# is set by the overlay). nginx binds :80 as user 65532 with every capability dropped: the pod sets the (safe)
+# services by their Service names (the final gateway table, deploy/k8s/README.md). Image: apps/web/Dockerfile built with
+# BUILD_MODE=prod (the tag is set by the overlay). nginx binds :80 as user 65532 with every capability dropped: the pod sets the (safe)
 # sysctl net.ipv4.ip_unprivileged_port_start=0.
 # Probes: nginx has no internal listener; `/` serves the SPA from disk, so it answers without any backend.
 apiVersion: apps/v1

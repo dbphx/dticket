@@ -4,7 +4,7 @@
 
 ## Giới hạn đã biết (đọc trước)
 - **Camera chưa kiểm trên iOS Safari và máy thật.** Tự động hoá chỉ chạy camera giả của Chrome. Trước sự kiện thật đầu tiên: thử cả quy trình (enroll, quét vé in và vé trên màn hình, offline) trên **một Android tầm trung và một iPhone**, ở đúng loại ánh sáng của địa điểm.
-- Image web production phải build **không có** `VITE_CHECKIN_TEST_HOOK` (cờ mở `window.__dtScan` cho test). `pnpm pages:build` bật cờ này cho image compose; không dùng nó cho prod. Kiểm: `grep -r __dtScan apps/checkin/dist` phải rỗng.
+- Image web production phải build **không có** `VITE_CHECKIN_TEST_HOOK` (cờ mở `window.__dtScan` cho test): `apps/web/Dockerfile --build-arg BUILD_MODE=prod` (`pnpm pages:build:prod`), build tự dừng nếu bundle còn `__dtScan`. `pnpm pages:build` bật cờ này cho image compose; không dùng nó cho prod. Kiểm lại bản đã build: `node tools/web/prod-build.mjs verify` (hoặc `grep -r __dtScan apps/checkin/dist` phải rỗng).
 - Chưa có PIN ca (nhãn người quét trống), chưa re-entry, chưa tra cứu theo SĐT.
 - Server không ép cổng: máy tự báo `SAI KHU` theo luật của cổng.
 - `/v1/checkin/enroll` giới hạn 10 lần/phút/IP. Nhiều máy cùng một mạng của địa điểm có thể gặp 429: đợi 60 s, enroll lần lượt.

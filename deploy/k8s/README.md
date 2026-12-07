@@ -20,7 +20,7 @@ There is no CI configuration in this repository yet; the CI job runs `pnpm k8s:v
 | `kustomization.yaml` | namespace `dticket`, label `app.kubernetes.io/part-of: dticket`, the image list (one image per binary) |
 | `common/` | ConfigMap `dticket-common` (APP_ENV, LOG_LEVEL, KAFKA_BROKERS, issuer, audience, staff auth) |
 | `<svc>/` | `deployment.yaml`, `service.yaml`, `pdb.yaml`, `configmap.yaml` for identity, catalog, commerce, ticketing, notification, queue-http, queue-controller |
-| `web/` | the nginx gateway (image `dticket/web`, `apps/web/Dockerfile`): `:80` buyer edge, `:8081` backoffice; no Secret, probes `GET /` on `http` |
+| `web/` | the nginx gateway (image `dticket/web`, `apps/web/Dockerfile --build-arg BUILD_MODE=prod`): `:80` buyer edge, `:8081` backoffice; no Secret, probes `GET /` on `http` |
 | `jobs/` | `migrate` (`-service=all -backfill-event-state`) and `kafkatopics` (`ensure -env production`), run before each rollout |
 
 Images: `backend/Dockerfile` with `--build-arg BIN=<identity|catalog|commerce|ticketing|notification|queue|migrate|keys|kafkatopics>`
@@ -120,7 +120,7 @@ prod-gcp details worth knowing:
 
   No service calls commerce from the queue, and web reaches no gRPC port. Add the edge here and in `networkpolicy.yaml` with any new client.
 - The backoffice listener (`:8081`) has no public route: add one only behind a staff IdP.
-- **Go-live requirement:** the `dticket/web` image must be a production build. `apps/web/Dockerfile` builds a dev image (`VITE_DEV_TOKEN_FRAGMENT=1`, `VITE_CHECKIN_TEST_HOOK=1`, the compose `nginx.conf` with its dev facade on :4020/:3000); a prod image without the dev flags is needed before this overlay serves buyers.
+- **Go-live requirement:** the `dticket/web` image must be a production build: `docker build -f apps/web/Dockerfile --build-arg BUILD_MODE=prod --build-arg VITE_PAYMENT_METHODS=VNPAY,MOMO --build-arg VITE_TURNSTILE_SITE_KEY=<real site key> .` (`pnpm pages:build:prod`: no `VITE_DEV_TOKEN_FRAGMENT`, `VITE_CHECKIN_TEST_HOOK`, `VITE_PAYMENT_SANDBOX`; the build fails on MOCK, a missing or Cloudflare test Turnstile key, and on any dev marker left in the bundles, `tools/web/prod-build.mjs`). The default `BUILD_MODE=dev` is the compose image and must never be pushed. Still open: both modes ship the compose `nginx.conf` with its dev facade on :4020/:3000; a prod nginx config without it is needed before this overlay serves buyers.
 
 ## Edge (final gateway table)
 
