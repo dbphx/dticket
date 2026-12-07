@@ -148,6 +148,8 @@ type claimed struct {
 	payload     json.RawMessage
 	attempts    int
 	maxAttempts int
+	// token is this claim's identity (job.claim_token, a fresh uuid per claim): the fence of the finish write.
+	token uuid.UUID
 }
 
 // drain claims and processes batches until the queue has nothing due.
@@ -191,9 +193,9 @@ WITH due AS (
   SELECT id FROM job
    WHERE queue=$1 AND done_at IS NULL AND attempts < max_attempts AND run_at <= now() AND (locked_until IS NULL OR locked_until < now())
    ORDER BY run_at LIMIT $2 FOR UPDATE SKIP LOCKED)
-UPDATE job j SET locked_until = now() + $3::interval, attempts = j.attempts + 1
+UPDATE job j SET locked_until = now() + $3::interval, attempts = j.attempts + 1, claim_token = gen_random_uuid()
   FROM due WHERE j.id = due.id
-RETURNING j.id, j.payload, j.attempts, j.max_attempts`, q.name, q.batch, fmt.Sprintf("%d microseconds", q.lease.Microseconds()))
+RETURNING j.id, j.payload, j.attempts, j.max_attempts, j.claim_token`, q.name, q.batch, fmt.Sprintf("%d microseconds", q.lease.Microseconds()))
 	if err != nil {
 		return nil, err
 	}
@@ -201,7 +203,7 @@ RETURNING j.id, j.payload, j.attempts, j.max_attempts`, q.name, q.batch, fmt.Spr
 	var out []claimed
 	for rows.Next() {
 		var c claimed
-		if err := rows.Scan(&c.id, &c.payload, &c.attempts, &c.maxAttempts); err != nil {
+		if err := rows.Scan(&c.id, &c.payload, &c.attempts, &c.maxAttempts, &c.token); err != nil {
 			return nil, err
 		}
 		out = append(out, c)
@@ -229,31 +231,32 @@ func (r *Runner) process(ctx context.Context, q queueCfg, j claimed) {
 	err := r.safeCall(hctx, q.h, j.payload)
 	cancel()
 	// Finish writes survive shutdown so an in-flight job is never left half-recorded. They are fenced on the
-	// claimed attempts value: a runner whose lease expired and was re-claimed must not overwrite the new owner.
+	// claim's token: a runner whose lease expired and was re-claimed must not overwrite the new owner. Not on
+	// attempts: ErrRetryAt gives the attempt back, so a later claim can carry the stale owner's attempts value.
 	wctx := context.WithoutCancel(ctx)
-	const fence = ` WHERE id=$1 AND attempts=$2 AND done_at IS NULL`
+	const fence = ` WHERE id=$1 AND claim_token=$2 AND done_at IS NULL`
 	var tag pgconn.CommandTag
 	var uerr error
 	var retry ErrRetryAt
 	var retryP *ErrRetryAt
 	switch {
 	case err == nil:
-		tag, uerr = r.pool.Exec(wctx, `UPDATE job SET done_at=now(), locked_until=NULL`+fence, j.id, j.attempts)
+		tag, uerr = r.pool.Exec(wctx, `UPDATE job SET done_at=now(), locked_until=NULL`+fence, j.id, j.token)
 	case errors.As(err, &retry):
-		tag, uerr = r.pool.Exec(wctx, `UPDATE job SET run_at=$3, attempts=attempts-1, locked_until=NULL`+fence, j.id, j.attempts, retry.At)
+		tag, uerr = r.pool.Exec(wctx, `UPDATE job SET run_at=$3, attempts=attempts-1, locked_until=NULL`+fence, j.id, j.token, retry.At)
 	case errors.As(err, &retryP) && retryP != nil:
-		tag, uerr = r.pool.Exec(wctx, `UPDATE job SET run_at=$3, attempts=attempts-1, locked_until=NULL`+fence, j.id, j.attempts, retryP.At)
+		tag, uerr = r.pool.Exec(wctx, `UPDATE job SET run_at=$3, attempts=attempts-1, locked_until=NULL`+fence, j.id, j.token, retryP.At)
 	case ctx.Err() != nil:
 		// Interrupted by shutdown: leave it to the lease to expire, then it is retried.
 		r.log.Warn("job interrupted by shutdown", "queue", q.name, "id", j.id, "err", err)
 		return
 	case j.attempts >= j.maxAttempts:
 		r.log.Error("job failed permanently", "queue", q.name, "id", j.id, "attempts", j.attempts, "err", err)
-		tag, uerr = r.pool.Exec(wctx, `UPDATE job SET done_at=now(), locked_until=NULL, last_error=$3`+fence, j.id, j.attempts, err.Error())
+		tag, uerr = r.pool.Exec(wctx, `UPDATE job SET done_at=now(), locked_until=NULL, last_error=$3`+fence, j.id, j.token, err.Error())
 	default:
 		r.log.Warn("job failed, will retry", "queue", q.name, "id", j.id, "attempts", j.attempts, "err", err)
 		tag, uerr = r.pool.Exec(wctx, `UPDATE job SET run_at=now()+$4::interval, locked_until=NULL, last_error=$3`+fence,
-			j.id, j.attempts, err.Error(), fmt.Sprintf("%d microseconds", backoff(j.attempts).Microseconds()))
+			j.id, j.token, err.Error(), fmt.Sprintf("%d microseconds", backoff(j.attempts).Microseconds()))
 	}
 	if uerr != nil {
 		r.log.Error("job finish update", "queue", q.name, "id", j.id, "err", uerr)

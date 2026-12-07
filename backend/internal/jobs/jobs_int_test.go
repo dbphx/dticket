@@ -477,3 +477,51 @@ func TestErrRetryAtPointer(t *testing.T) {
 	require.NoError(t, pool.QueryRow(ctx, `SELECT attempts FROM job`).Scan(&attempts))
 	require.Equal(t, 0, attempts)
 }
+
+// A stale owner must not finish a job whose newer owner rescheduled it with ErrRetryAt: ErrRetryAt gives the
+// attempt back (attempts-1), so the retry counter is no fence. A claims (attempts 1), its lease runs out, B
+// claims (attempts 2) and reschedules (attempts back to 1), then A finishes: A's write must match nothing.
+func TestFinishFencingAfterRetryAt(t *testing.T) {
+	ctx, pool := setup(t)
+	enqueue(t, ctx, pool, "q", "k", 1, time.Now())
+	at := time.Now().Add(time.Hour).Truncate(time.Second)
+	qa := queueCfg{name: "q", lease: time.Minute, batch: 1, h: func(context.Context, json.RawMessage) error { return nil }}
+	qb := queueCfg{name: "q", lease: time.Minute, batch: 1, h: func(context.Context, json.RawMessage) error { return ErrRetryAt{At: at} }}
+	var logs syncBuf
+	a := NewRunner(pool, slog.New(slog.NewTextHandler(&logs, nil)))
+	b := newRunner(pool)
+	ca, err := a.claim(ctx, qa)
+	require.NoError(t, err)
+	require.Len(t, ca, 1)
+	_, err = pool.Exec(ctx, `UPDATE job SET locked_until = now() - interval '1 second'`) // A's lease ran out
+	require.NoError(t, err)
+	cb, err := b.claim(ctx, qb)
+	require.NoError(t, err)
+	require.Len(t, cb, 1)
+
+	b.process(ctx, qb, cb[0]) // B reschedules: attempts back to 1
+	a.process(ctx, qa, ca[0]) // A, the stale owner, finishes: must be ignored
+
+	var done bool
+	var attempts int
+	var runAt time.Time
+	require.NoError(t, pool.QueryRow(ctx, `SELECT done_at IS NOT NULL, attempts, run_at FROM job`).Scan(&done, &attempts, &runAt))
+	require.False(t, done, "the stale owner finished a job its successor rescheduled")
+	require.Equal(t, 1, attempts, "ErrRetryAt does not count as a failure")
+	require.True(t, runAt.Equal(at), "run_at is B's: %v", runAt)
+	require.Contains(t, logs.String(), "lease lost")
+}
+
+type syncBuf struct {
+	mu sync.Mutex
+	b  []byte
+}
+
+func (s *syncBuf) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.b = append(s.b, p...)
+	return len(p), nil
+}
+
+func (s *syncBuf) String() string { s.mu.Lock(); defer s.mu.Unlock(); return string(s.b) }
