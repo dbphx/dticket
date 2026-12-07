@@ -7,9 +7,9 @@
 -- Locks: goose runs this in one transaction (SET LOCAL ends with it). ADD COLUMN without a default is a catalog
 -- change (no rewrite), but takes ACCESS EXCLUSIVE on the job table, which every runner polls: give up after 5 s
 -- rather than queue the runners behind it, and let the deploy retry (cmd/migrate re-runs on 55P03).
-SET LOCAL lock_timeout = '5s';
+SET LOCAL lock_timeout = '2s';
 ALTER TABLE ticketing.job ADD COLUMN IF NOT EXISTS claim_token uuid;
 
 -- +goose Down
-SET LOCAL lock_timeout = '5s';
+SET LOCAL lock_timeout = '2s';
 ALTER TABLE ticketing.job DROP COLUMN IF EXISTS claim_token;
