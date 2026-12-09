@@ -58,6 +58,8 @@ func TestApply(t *testing.T) {
 		// schema, once — snapshot, state PAID at the seq of order.paid, tickets.issue; replays add nothing
 		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM ticketing.job WHERE queue = 'tickets.issue' AND dedupe_key = $1
             AND payload->>'orderId' = $2`, "tickets.issue:"+o.id, o.id))
+		require.Equal(t, 0, e.count(t, `SELECT count(*) FROM commerce.job WHERE queue = 'tickets.issue'`),
+			"tickets.issue lands in ticketing's own job table, never in the payer's (commerce)")
 		out, err = e.svc.Apply(bg, success(a, SourceReturn))
 		require.NoError(t, err)
 		require.Equal(t, Duplicate, out)

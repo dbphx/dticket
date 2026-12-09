@@ -58,6 +58,8 @@ func TestDatabasesIsolated(t *testing.T) {
 				var db, user string
 				require.NoError(t, conn.QueryRow(ctx, `SELECT current_database(), current_user`).Scan(&db, &user))
 				require.Equal(t, []string{d.Name, r.Role()}, []string{db, user})
+				_, err = conn.Exec(ctx, `CREATE TEMP TABLE tmp_x ()`)
+				require.Equal(t, "42501", sqlState(err), "no TEMPORARY on any database: %v", err)
 				_, err = conn.Exec(ctx, `CREATE TABLE public.x ()`)
 				if d.Kind == migrations.KindExternal {
 					require.NoError(t, err, "Ory's migrations, as %s, create their tables in public", r.Role())
@@ -73,6 +75,7 @@ func TestDatabasesIsolated(t *testing.T) {
 
 	// Service: the shape of a service's DATABASE_URL — its role, its schema, unqualified SQL in its tables
 	for _, d := range migrations.Services() {
+		ownServicePrivileges(t, dbs, d)
 		conn, err := pgx.Connect(ctx, dbs.Service(t, d.Name))
 		require.NoError(t, err, d.Name)
 		var db, user, schema string
@@ -81,9 +84,65 @@ func TestDatabasesIsolated(t *testing.T) {
 		var outbox *string
 		require.NoError(t, conn.QueryRow(ctx, `SELECT to_regclass('outbox')::text`).Scan(&outbox))
 		require.NotNil(t, outbox, "%s: its baseline is applied", d.Name)
+		// one working unqualified write as the service role, rolled back (harmless)
+		tx, err := conn.Begin(ctx)
+		require.NoError(t, err, d.Name)
+		var seq int64
+		require.NoError(t, tx.QueryRow(ctx, `INSERT INTO outbox (id, aggregate, key, type, payload)
+		  VALUES (gen_random_uuid(), 'test', 'k-1', 'test.isolation', '{}') RETURNING seq`).Scan(&seq), d.Name)
+		require.Positive(t, seq, "%s: its own outbox_seq", d.Name)
+		require.NoError(t, tx.Rollback(ctx))
 		_, err = conn.Exec(ctx, `INSERT INTO goose_db_version (version_id, is_applied) VALUES (99, true)`)
 		require.Equal(t, "42501", sqlState(err), "%s: no writes to the migration bookkeeping", d.Name)
 		require.NoError(t, conn.Close(ctx))
+	}
+}
+
+// ownServicePrivileges: in its own database at HEAD, svc_<d> has USAGE, CREATE on schema <d>; SELECT on every
+// relation of it (tables, partitioned tables, views, materialized views) and INSERT, UPDATE, DELETE on each but
+// goose_db_version; USAGE, SELECT on each of its sequences. SELECT is also run as the role.
+func ownServicePrivileges(t *testing.T, dbs *testkit.ServiceDBs, d migrations.Database) {
+	t.Helper()
+	ctx := context.Background()
+	owner, err := pgx.Connect(ctx, dbs.Owner(d.Name))
+	require.NoError(t, err, d.Name)
+	defer owner.Close(ctx)
+	role := d.Role()
+	var usage, create bool
+	require.NoError(t, owner.QueryRow(ctx, `SELECT has_schema_privilege($1, $2, 'USAGE'), has_schema_privilege($1, $2, 'CREATE')`,
+		role, d.Name).Scan(&usage, &create))
+	require.True(t, usage && create, "%s: USAGE, CREATE on its schema", role)
+
+	const rels = `SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname) FROM pg_class c
+	  JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relkind IN (%s) ORDER BY 1`
+	rows, err := owner.Query(ctx, fmt.Sprintf(rels, `'r','p','v','m'`), d.Name)
+	require.NoError(t, err)
+	tables, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	require.NoError(t, err)
+	require.Contains(t, tables, d.Name+".outbox")
+	rows, err = owner.Query(ctx, fmt.Sprintf(rels, `'S'`), d.Name)
+	require.NoError(t, err)
+	sequences, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	require.NoError(t, err)
+	require.Contains(t, sequences, d.Name+".outbox_seq")
+
+	as, err := pgx.Connect(ctx, dbs.Service(t, d.Name))
+	require.NoError(t, err, d.Name)
+	defer as.Close(ctx)
+	for _, tbl := range tables {
+		var sel, ins, upd, del bool
+		require.NoError(t, owner.QueryRow(ctx, `SELECT has_table_privilege($1, $2, 'SELECT'), has_table_privilege($1, $2, 'INSERT'),
+		  has_table_privilege($1, $2, 'UPDATE'), has_table_privilege($1, $2, 'DELETE')`, role, tbl).Scan(&sel, &ins, &upd, &del))
+		writable := tbl != d.Name+".goose_db_version"
+		require.Equal(t, []bool{true, writable, writable, writable}, []bool{sel, ins, upd, del}, "%s: SELECT, INSERT, UPDATE, DELETE on %s", role, tbl)
+		_, err := as.Exec(ctx, `SELECT 1 FROM `+tbl+` LIMIT 0`)
+		require.NoError(t, err, "%s: SELECT %s", role, tbl)
+	}
+	for _, seq := range sequences {
+		var usage, sel bool
+		require.NoError(t, owner.QueryRow(ctx, `SELECT has_sequence_privilege($1, $2, 'USAGE'), has_sequence_privilege($1, $2, 'SELECT')`,
+			role, seq).Scan(&usage, &sel))
+		require.True(t, usage && sel, "%s: USAGE, SELECT on %s", role, seq)
 	}
 }
 
