@@ -16,7 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	wradmin "github.com/dticket/backend/internal/wr/admin"
-	wrrepo "github.com/dticket/backend/internal/wr/pg"
+	wrpg "github.com/dticket/backend/internal/wr/pg"
 	wrstore "github.com/dticket/backend/internal/wr/store"
 )
 
@@ -112,7 +112,7 @@ func TestQueueResolverFollowsTheGateSwitch(t *testing.T) {
 	// the gate switch reads the waiting room's projection of catalog's event (waitingroom.event_state, Task 14)
 	_, err := e.pool.Exec(bg, `INSERT INTO waitingroom.event_state (event_id, status, version) VALUES ($1, 'ON_SALE', 1)`, eventID)
 	require.NoError(t, err)
-	svc := wradmin.New(wradmin.Deps{Repo: wrrepo.NewRepo(e.pool), Store: wrstore.New(e.rdb, "main")})
+	svc := wradmin.New(wradmin.Deps{Repo: wrpg.NewRepo(e.pool), Store: wrstore.New(e.rdb, "main")})
 
 	now := time.Now()
 	q := newQueueResolver(e.pool, e.dirOf(e.pool), "main", func() time.Time { return now }, time.Minute, time.Second)

@@ -298,16 +298,13 @@ func TestIssue(t *testing.T) {
 		require.Len(t, e.codes(t, o), 4)
 	})
 
-	t.Run("through the job runners, e-mail queued in the issuing tx (NOTIFICATION_MODE=inprocess): LOGGED", func(t *testing.T) {
+	t.Run("through the job runners, e-mail from the tickets.issued event: LOGGED", func(t *testing.T) {
 		o, items := e.paidOrder(t, "Đêm nhạc qua hàng đợi", "PAID", &email)
 		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM ticketing.job WHERE dedupe_key = $1`, "tickets.issue:"+o))
 		tr := jobs.NewRunner(e.tpool, e.log)
 		tr.PollInterval = 50 * time.Millisecond
 		ts := tickets.NewService(e.tpool, e.log)
 		ts.Signer = testkit.TicketSigner(t)
-		ts.OnIssued = func(ctx context.Context, tx pgx.Tx, ev *eventsv1.TicketsIssued) error {
-			return mail.ApplyIssued(ctx, tx, ev, time.Now(), e.log, "")
-		}
 		ts.Register(tr)
 		mr := jobs.NewRunner(e.npool, e.log)
 		mr.PollInterval = 50 * time.Millisecond
@@ -319,6 +316,8 @@ func TestIssue(t *testing.T) {
 			go func() { defer wg.Done(); _ = r.Run(ctx) }()
 		}
 		defer func() { cancel(); wg.Wait() }()
+		require.Eventually(t, func() bool { return len(e.codes(t, o)) == items }, 10*time.Second, 50*time.Millisecond)
+		e.mail(t, o) // the notification consumer's effect of tickets.issued
 		require.Eventually(t, func() bool {
 			return e.count(t, `SELECT count(*) FROM notification.email_message WHERE order_id = $1 AND status = 'LOGGED'`, o) == 1
 		}, 10*time.Second, 50*time.Millisecond)

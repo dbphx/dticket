@@ -22,8 +22,6 @@ type RunOptions struct {
 	Brokers  []string
 	Producer *kafkax.Producer // the relay's (ticketing.outbox → dticket.ticketing.ticket.v1)
 	Log      *slog.Logger
-	// OnIssued: Service.OnIssued.
-	OnIssued IssuedHook
 	// PollInterval of the job runner (0 = the runner's default).
 	PollInterval time.Duration
 	// KafkaSecurity is the client security of the consumers (zero = plaintext).
@@ -65,7 +63,6 @@ func Run(ctx context.Context, o RunOptions) error {
 		runner.PollInterval = o.PollInterval
 	}
 	svc := NewService(o.Pool, o.Log)
-	svc.OnIssued = o.OnIssued
 	svc.Signer = o.Signer
 	svc.Register(runner)
 	runner.Every("outbox.cleanup", time.Hour, func(ctx context.Context) error {

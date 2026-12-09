@@ -25,8 +25,7 @@ const ConsumerGroup = "notification"
 const TopicTicket = "dticket.ticketing.ticket.v1"
 
 // Schema holds email_message, the job table of email.send and the inbox of the group (plan services-split
-// Task 6). ApplyIssued writes them schema-qualified, so it also runs in a transaction whose search_path is
-// ticketing (a tickets.IssuedHook, in tests).
+// Task 6). ApplyIssued writes them schema-qualified.
 const Schema = "notification"
 
 var unmarshal = protojson.UnmarshalOptions{DiscardUnknown: true}

@@ -60,6 +60,13 @@ type saleShow struct {
 // the two services' own databases (search_path catalog and commerce: the SQL is unqualified), read one after
 // the other and compared here (each service has its own database since GO-API-147): the audit
 // `commerce -check-projection`, with the owner DSNs CATALOG_OWNER_DATABASE_URL and COMMERCE_OWNER_DATABASE_URL.
+//
+// The two databases are read at different moments (catalog first, then commerce; no snapshot spans two
+// databases), so a change committed in between can be counted once: a catalog change made after the catalog
+// read and projected before the commerce read shows as descriptive drift (commerce newer than what was read),
+// and a sale command committed in commerce between the reads (catalog records it in its own transaction right
+// after) as sale-state drift. DriftSettle only filters catalog rows changed in the last 30 s, not these
+// windows: a count that does not repeat on the next run is such a transient, not drift; act on repeated runs.
 func Drift(ctx context.Context, catalog, commerce *pgxpool.Pool) (map[string]int, error) {
 	settle := DriftSettle.Seconds()
 	rows, err := catalog.Query(ctx, `SELECT id::text, state_version, status::text, sale_stopped_at IS NOT NULL, title, slug,

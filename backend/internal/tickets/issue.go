@@ -33,15 +33,10 @@ type issueJob struct {
 	OrderID string `json:"orderId"`
 }
 
-// errNotYet: the job ran without its order's snapshot or state. Every live path (the order consumer, the
-// in-process hand-over) writes them in the job's transaction, and migration 00028 adopted the legacy jobs, so
+// errNotYet: the job ran without its order's snapshot or state. The live path (the order consumer) writes
+// them in the job's transaction, and migration 00028 adopted the legacy jobs, so
 // this is a job that could not be adopted (alert P1, logged on each run). The runner retries it with backoff.
 var errNotYet = errors.New("tickets.issue: order snapshot not received yet")
-
-// IssuedHook runs in HandleIssue's transaction with the tickets.issued event, when the tickets were created
-// by this run (tests: the e-mail queued in the issuing transaction). It must be idempotent: the Kafka consumer
-// of the event may run it again.
-type IssuedHook func(ctx context.Context, tx pgx.Tx, ev *eventsv1.TicketsIssued) error
 
 // errNoSigner: tickets.issue / tickets.sign_missing ran without signing keys (TICKET_SIGNING_*: dev only, the
 // service refuses to start without them elsewhere). The job fails and is retried: a ticket is never stored
@@ -53,8 +48,6 @@ type Service struct {
 	pool *pgxpool.Pool
 	log  *slog.Logger
 	now  func() time.Time
-	// OnIssued, when set, runs with each new tickets.issued (IssuedHook). Set before Register.
-	OnIssued IssuedHook
 	// Signer signs each ticket's QR in the issuing tx (spec 03 §2.3 step 5). nil: tickets.issue and
 	// tickets.sign_missing fail and are retried (never an unsigned ticket). Set before Register.
 	Signer *qr.Signer
@@ -151,22 +144,7 @@ func (s *Service) issue(ctx context.Context, tx pgx.Tx, orderID string) error {
 	if err != nil {
 		return err
 	}
-	if err := outbox.Add(ctx, tx, "tickets", orderID, "tickets.issued", ev); err != nil {
-		return err
-	}
-	if s.OnIssued == nil {
-		return nil
-	}
-	// the hook gets the event as a consumer decodes it from the record
-	b, err := json.Marshal(ev)
-	if err != nil {
-		return err
-	}
-	var pe eventsv1.TicketsIssued
-	if err := unmarshal.Unmarshal(b, &pe); err != nil {
-		return fmt.Errorf("tickets.issue: event: %w", err)
-	}
-	return s.OnIssued(ctx, tx, &pe)
+	return outbox.Add(ctx, tx, "tickets", orderID, "tickets.issued", ev)
 }
 
 // issueOne creates the ticket of an order item unless it has a live one (true when this call created it):

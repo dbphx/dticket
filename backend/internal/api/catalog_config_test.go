@@ -12,15 +12,13 @@ const catalogDSN = "postgres://u:p@db:5432/catalog"
 // AVAILABILITY_SOURCE=tables is refused (final review I5): under svc_catalog it fails 42501 on commerce's
 // counters, so it would break /v1/events on the next restart. projection (and unset) load.
 func TestCatalogConfigRefusesAvailabilityTables(t *testing.T) {
-	c, err := LoadCatalogConfig(map[string]string{"APP_ENV": "test", "CATALOG_DATABASE_URL": catalogDSN})
+	_, err := LoadCatalogConfig(map[string]string{"APP_ENV": "test", "CATALOG_DATABASE_URL": catalogDSN})
 	require.NoError(t, err)
-	require.Equal(t, "projection", c.AvailabilitySource)
-	c, err = LoadCatalogConfig(map[string]string{"APP_ENV": "test", "CATALOG_DATABASE_URL": catalogDSN, "AVAILABILITY_SOURCE": "projection"})
+	_, err = LoadCatalogConfig(map[string]string{"APP_ENV": "test", "CATALOG_DATABASE_URL": catalogDSN, "AVAILABILITY_SOURCE": "projection"})
 	require.NoError(t, err)
-	require.Equal(t, "projection", c.AvailabilitySource)
 	_, err = LoadCatalogConfig(map[string]string{"APP_ENV": "test", "CATALOG_DATABASE_URL": catalogDSN, "AVAILABILITY_SOURCE": "tables"})
-	require.ErrorContains(t, err, "AVAILABILITY_SOURCE=tables")
-	require.ErrorContains(t, err, "WR_AVAILABILITY_SOURCE")
+	require.ErrorContains(t, err, "AVAILABILITY_SOURCE=tables was removed with database-per-service")
+	require.NotContains(t, err.Error(), "WR_AVAILABILITY_SOURCE", "never points at another removed rollback")
 	_, err = LoadCatalogConfig(map[string]string{"APP_ENV": "test", "CATALOG_DATABASE_URL": catalogDSN, "AVAILABILITY_SOURCE": "file"})
 	require.ErrorContains(t, err, "AVAILABILITY_SOURCE")
 }

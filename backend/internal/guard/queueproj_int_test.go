@@ -29,7 +29,7 @@ import (
 	"github.com/dticket/backend/internal/testkit"
 	wradmin "github.com/dticket/backend/internal/wr/admin"
 	"github.com/dticket/backend/internal/wr/core"
-	wrrepo "github.com/dticket/backend/internal/wr/pg"
+	wrpg "github.com/dticket/backend/internal/wr/pg"
 	wrstore "github.com/dticket/backend/internal/wr/store"
 )
 
@@ -329,7 +329,7 @@ func TestGateArmedWhileControllerDown(t *testing.T) {
 	_, err := e.pool.Exec(bg, `INSERT INTO waitingroom.event_state (event_id, status, version) VALUES ($1, 'ON_SALE', 1)`, ev)
 	require.NoError(t, err)
 	ek := core.NewKeys(ev)
-	svc := wradmin.New(wradmin.Deps{Repo: wrrepo.NewRepo(e.pool), Store: wrstore.New(e.rdb, "main"), Stores: wrstore.NewRegistry(e.rdb)})
+	svc := wradmin.New(wradmin.Deps{Repo: wrpg.NewRepo(e.pool), Store: wrstore.New(e.rdb, "main"), Stores: wrstore.NewRegistry(e.rdb)})
 	stalled := NewQueueDirectory(e.pool, WithGateCfg(e.rdb, 0, nil)) // nothing projects
 	now := time.Now()
 	q := newQueueResolver(e.pool, stalled, "main", func() time.Time { return now }, time.Minute, time.Second)
@@ -368,7 +368,7 @@ func TestGateArmedWhileControllerDown(t *testing.T) {
 	require.False(t, gated(), "the projection holds that epoch ENDED: the stale marker is ignored")
 
 	// the marker write fails: 503, the gate is on in PG; ON again (Redis back) answers the same session, armed
-	dead := wradmin.New(wradmin.Deps{Repo: wrrepo.NewRepo(e.pool), Store: wrstore.New(deadRedis(t), "main"), Stores: wrstore.NewRegistry(deadRedis(t))})
+	dead := wradmin.New(wradmin.Deps{Repo: wrpg.NewRepo(e.pool), Store: wrstore.New(deadRedis(t), "main"), Stores: wrstore.NewRegistry(deadRedis(t))})
 	_, err = dead.GateOn(bg, ev, nil, uuid.NewString())
 	var ae *wradmin.Error
 	require.ErrorAs(t, err, &ae)

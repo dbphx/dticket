@@ -177,7 +177,6 @@ func run(ctx context.Context, cfg api.CatalogConfig, log *slog.Logger, ln net.Li
 	projDone := make(chan struct{})
 	go func() { _ = aproj.Run(actx); close(projDone) }()
 	defer func() { stopProj(); <-projDone }()
-	log.Info("availability source", "mode", cfg.AvailabilitySource)
 
 	staff := staffAuth(cfg.StaffAuthMode)
 	admin := catalogadmin.New(catalogadmin.NewRepo(pool).WithMediaBase(cfg.MediaPublicBaseURL).WithSaleLockPool(lpool), staff, log).

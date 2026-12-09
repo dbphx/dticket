@@ -182,18 +182,6 @@ func applyState(ctx context.Context, tx pgx.Tx, schema, orderID, status string, 
 	return status, nil
 }
 
-// AcceptInProcess hands a paid order to ticketing inside tx without Kafka (tests only since the monolith's
-// TICKETING_MODE=inprocess was removed with database-per-service): snapshot is the order.paid snapshot (its
-// JSON), v the version of that order.paid's outbox row (its schema and seq); the tickets.issue job is queued
-// at once. The ticketing consumer applies the same order.paid later (a no-op).
-func AcceptInProcess(ctx context.Context, tx pgx.Tx, snapshot []byte, v Version, now time.Time) error {
-	var snap eventsv1.OrderSnapshot
-	if err := unmarshal.Unmarshal(snapshot, &snap); err != nil {
-		return fmt.Errorf("tickets: in-process snapshot: %w", err)
-	}
-	return acceptPaid(ctx, tx, Schema, &snap, v, now, nil)
-}
-
 // Retention: ticketing keeps an order's snapshot (the buyer's e-mail: PII) this long after the order reached
 // a final state or got its tickets (topic 7 d, inbox 14 d, DLQ 30 d).
 const Retention = 30 * 24 * time.Hour

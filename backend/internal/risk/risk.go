@@ -12,7 +12,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
@@ -24,7 +26,6 @@ import (
 	"github.com/dticket/backend/internal/pgerr"
 	"github.com/dticket/backend/internal/platform/auditlog"
 	"github.com/dticket/backend/internal/platform/grpcx"
-	wrrepo "github.com/dticket/backend/internal/wr/pg"
 )
 
 // Async evaluation (07 §8.1): the rules run after the order (or payment) committed, in a goroutine on a
@@ -116,7 +117,6 @@ type Service struct {
 	blockScore int
 	sem        chan struct{}
 	wg         sync.WaitGroup
-	wr         *wrrepo.Repo
 	customers  CustomerBlocker
 	// recordTx counts Record transactions (one per hit): tests check the fan-out write bound with it.
 	recordTx atomic.Int64
@@ -136,7 +136,7 @@ func NewService(o Options) *Service {
 		o.EvalPool = o.Pool
 	}
 	return &Service{pool: o.Pool, evalPool: o.EvalPool, rdb: o.Redis, log: o.Log, blockScore: o.BlockScore,
-		sem: make(chan struct{}, o.MaxInFlight), wr: wrrepo.NewRepo(o.Pool), customers: o.Customers}
+		sem: make(chan struct{}, o.MaxInFlight), customers: o.Customers}
 }
 
 // BlockScore is the (customer, show) score at which new holds are refused.
@@ -518,7 +518,7 @@ func (s *Service) List(ctx context.Context, showID, status string) ([]FlagView, 
 	return out, rows.Err()
 }
 
-func (s *Service) get(ctx context.Context, q wrrepo.Querier, id string) (FlagView, error) {
+func (s *Service) get(ctx context.Context, q querier, id string) (FlagView, error) {
 	v, err := s.scanFlag(q.QueryRow(ctx, `SELECT `+flagCols+` FROM risk_flag f LEFT JOIN customer_proj c ON c.customer_id = f.customer_id WHERE f.id = $1`, id))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return v, ErrNotFound
@@ -527,7 +527,7 @@ func (s *Service) get(ctx context.Context, q wrrepo.Querier, id string) (FlagVie
 }
 
 // lockOpen locks an OPEN flag; it returns its customer.
-func lockOpen(ctx context.Context, q wrrepo.Querier, id string) (customerID, showID string, err error) {
+func lockOpen(ctx context.Context, q querier, id string) (customerID, showID string, err error) {
 	var status string
 	err = q.QueryRow(ctx, `SELECT customer_id::text, show_id::text, status FROM risk_flag WHERE id = $1 FOR UPDATE`, id).
 		Scan(&customerID, &showID, &status)
@@ -545,7 +545,7 @@ func lockOpen(ctx context.Context, q wrrepo.Querier, id string) (customerID, sho
 
 // Dismiss: staff decided the flag is a human (audited RISK_FLAG_DISMISS); it no longer counts.
 func (s *Service) Dismiss(ctx context.Context, id, staffID, reason string) (FlagView, error) {
-	err := s.wr.Tx(ctx, func(q wrrepo.Querier) error {
+	err := pgx.BeginFunc(ctx, s.pool, func(q pgx.Tx) error {
 		cid, show, err := lockOpen(ctx, q, id)
 		if err != nil {
 			return err
@@ -554,7 +554,7 @@ func (s *Service) Dismiss(ctx context.Context, id, staffID, reason string) (Flag
 			id, staffID); err != nil {
 			return err
 		}
-		return s.wr.Audit(ctx, staffID, "RISK_FLAG_DISMISS", id, map[string]any{"customerId": cid, "showId": show, "reason": reason}, q)
+		return audit(ctx, q, staffID, "RISK_FLAG_DISMISS", id, map[string]any{"customerId": cid, "showId": show, "reason": reason})
 	})
 	if err != nil {
 		return FlagView{}, err
@@ -575,7 +575,7 @@ func (s *Service) Action(ctx context.Context, id, staffID, reason string) (FlagV
 		return FlagView{}, ErrIdentityUnavailable
 	}
 	var cid string
-	err := s.wr.Tx(ctx, func(q wrrepo.Querier) error {
+	err := pgx.BeginFunc(ctx, s.pool, func(q pgx.Tx) error {
 		c, show, err := lockOpen(ctx, q, id)
 		if err != nil {
 			return err
@@ -588,15 +588,15 @@ func (s *Service) Action(ctx context.Context, id, staffID, reason string) (FlagV
 		if err != nil {
 			return err
 		}
-		if err := s.wr.Audit(ctx, staffID, "CUSTOMER_BLOCK", cid, map[string]any{"reason": reason, "previousStatus": prev,
-			"riskFlagId": id}, q); err != nil {
+		if err := audit(ctx, q, staffID, "CUSTOMER_BLOCK", cid, map[string]any{"reason": reason, "previousStatus": prev,
+			"riskFlagId": id}); err != nil {
 			return err
 		}
 		if _, err := q.Exec(ctx, `UPDATE risk_flag SET status = 'ACTIONED', resolved_at = now(), resolved_by = $2 WHERE id = $1`,
 			id, staffID); err != nil {
 			return err
 		}
-		return s.wr.Audit(ctx, staffID, "RISK_FLAG_ACTION", id, map[string]any{"customerId": cid, "showId": show, "reason": reason}, q)
+		return audit(ctx, q, staffID, "RISK_FLAG_ACTION", id, map[string]any{"customerId": cid, "showId": show, "reason": reason})
 	})
 	if err != nil {
 		return FlagView{}, err
@@ -609,4 +609,22 @@ func (s *Service) Action(ctx context.Context, id, staffID, reason string) (FlagV
 	// the block is committed in identity; the projection learns it from its state event within the relay lag
 	v.CustomerState = "locked"
 	return v, nil
+}
+
+// querier is a pool, a connection or a transaction.
+type querier interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// audit writes one row of commerce's audit_log (unqualified: commerce's search_path) in q.
+func audit(ctx context.Context, q querier, actor, action, target string, details any) error {
+	b, err := json.Marshal(details)
+	if err != nil {
+		return fmt.Errorf("audit details: %w", err)
+	}
+	_, err = q.Exec(ctx, `INSERT INTO audit_log (id, actor, action, target, details) VALUES ($1, $2, $3, $4, $5)`,
+		uuid.NewString(), actor, action, target, string(b))
+	return err
 }
