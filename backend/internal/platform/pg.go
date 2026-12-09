@@ -69,6 +69,40 @@ func VerifySearchPath(ctx context.Context, pool *pgxpool.Pool, want string) erro
 	return nil
 }
 
+// DevTestDatabasePrefix starts the name of the combined test database (testkit.TestDatabase, dticket_test):
+// the only other name VerifyDatabase accepts, and only in development.
+const DevTestDatabasePrefix = "dticket_test"
+
+// VerifyDatabase checks that pool is connected to database want (GO-API-147, database per service). want is
+// the calling service's own constant (app.Schema, api.CatalogSchema, identity.Schema, tickets.Schema,
+// notification.Schema, wr config.Schema), never the DSN's dbname, which could not catch a wrong DSN. With dev
+// (platform.IsDevelopment) a database whose name starts with DevTestDatabasePrefix is accepted too. Called by
+// each service for every pool it opens (NewPGPool does not know the service).
+func VerifyDatabase(ctx context.Context, pool *pgxpool.Pool, want string, dev bool) error {
+	var got string
+	if err := pool.QueryRow(ctx, `SELECT current_database()`).Scan(&got); err != nil {
+		return fmt.Errorf("current_database: %w", err)
+	}
+	if got == want || (dev && strings.HasPrefix(got, DevTestDatabasePrefix)) {
+		return nil
+	}
+	return fmt.Errorf("pg database is %q, want %q: check %s_DATABASE_URL", got, want, strings.ToUpper(want))
+}
+
+// NewServicePGPool is NewPGPool followed by VerifyDatabase(want, dev): the pool constructor of every service
+// pool (request, worker, risk, sale lock), so a DSN on another service's database refuses to start.
+func NewServicePGPool(ctx context.Context, url string, maxConns int32, connectTimeout time.Duration, want string, dev bool) (*pgxpool.Pool, error) {
+	pool, err := NewPGPool(ctx, url, maxConns, connectTimeout)
+	if err != nil {
+		return nil, err
+	}
+	if err := VerifyDatabase(ctx, pool, want, dev); err != nil {
+		pool.Close()
+		return nil, err
+	}
+	return pool, nil
+}
+
 // WithSearchPath returns the postgres URL raw with its search_path parameter set to searchPath (replacing
 // one already there).
 func WithSearchPath(raw, searchPath string) (string, error) {

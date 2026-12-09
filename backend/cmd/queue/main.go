@@ -231,7 +231,7 @@ func connect(ctx context.Context, cfg config.Config, o runOptions) (*redis.Clien
 	if cfg.PgConnectTimeoutMs != nil {
 		connectTimeout = time.Duration(*cfg.PgConnectTimeoutMs) * time.Millisecond
 	}
-	pool, err := platform.NewPGPool(ctx, cfg.DatabaseURL, int32(cfg.PgPoolMax), connectTimeout)
+	pool, err := platform.NewServicePGPool(ctx, cfg.DatabaseURL, int32(cfg.PgPoolMax), connectTimeout, config.Schema, cfg.NodeEnv != "production")
 	if err != nil {
 		_ = rdb.Close()
 		return nil, nil, err

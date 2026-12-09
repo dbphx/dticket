@@ -13,7 +13,7 @@ NS=dticket
 k() { kubectl --context "$CTX" "$@"; }
 
 kubectl config get-contexts "$CTX" >/dev/null 2>&1 || { echo "dev:k8s:up: no kube context '$CTX': run 'orb start k8s'" >&2; exit 1; }
-for c in postgres pgbouncer redis kafka; do
+for c in pg-commerce pg-wrcat pg-core pgbouncer redis kafka; do
   [ "$(docker inspect -f '{{.State.Running}}' "dticket-full-$c-1" 2>/dev/null)" = true ] \
     || { echo "dev:k8s:up: dticket-full-$c-1 is not running: pnpm full:up first" >&2; exit 1; }
 done
@@ -44,15 +44,15 @@ PW=${SVC_DB_PASSWORD:-dticket-svc-dev}
 REDIS_URL="rediss://:${REDIS_PASSWORD:-dticket-redis-dev}@redis.dticket-full.orb.local:6379/0"
 KAFKA_USER=${KAFKA_SASL_USERNAME:-dticket}
 KAFKA_PASS=${KAFKA_SASL_PASSWORD:-dticket-kafka-dev}
-# services through PgBouncer (transaction pooling), read-write; the catalog's sale lock (a session advisory lock)
-# straight to Postgres
-IDENTITY_DATABASE_URL="postgres://svc_identity:${PW}@pgbouncer.dticket-full.orb.local:6432/dticket?search_path=identity&target_session_attrs=read-write"
-CATALOG_DATABASE_URL="postgres://svc_catalog:${PW}@pgbouncer.dticket-full.orb.local:6432/dticket?search_path=catalog&target_session_attrs=read-write"
-CATALOG_SALE_LOCK_DATABASE_URL="postgres://svc_catalog:${PW}@postgres.dticket-full.orb.local:5432/dticket?search_path=catalog"
-COMMERCE_DATABASE_URL="postgres://svc_commerce:${PW}@pgbouncer.dticket-full.orb.local:6432/dticket?search_path=commerce&target_session_attrs=read-write"
-TICKETING_DATABASE_URL="postgres://svc_ticketing:${PW}@pgbouncer.dticket-full.orb.local:6432/dticket?search_path=ticketing&target_session_attrs=read-write"
-NOTIFICATION_DATABASE_URL="postgres://svc_notification:${PW}@pgbouncer.dticket-full.orb.local:6432/dticket?search_path=notification&target_session_attrs=read-write"
-WAITINGROOM_DATABASE_URL="postgres://svc_waitingroom:${PW}@pgbouncer.dticket-full.orb.local:6432/dticket?search_path=waitingroom&target_session_attrs=read-write"
+# one database per service (GO-API-147): each through PgBouncer (transaction pooling, one route per database),
+# read-write; the catalog's sale lock (a session advisory lock) straight to its instance, pg-wrcat
+IDENTITY_DATABASE_URL="postgres://svc_identity:${PW}@pgbouncer.dticket-full.orb.local:6432/identity?search_path=identity&target_session_attrs=read-write"
+CATALOG_DATABASE_URL="postgres://svc_catalog:${PW}@pgbouncer.dticket-full.orb.local:6432/catalog?search_path=catalog&target_session_attrs=read-write"
+CATALOG_SALE_LOCK_DATABASE_URL="postgres://svc_catalog:${PW}@pg-wrcat.dticket-full.orb.local:5432/catalog?search_path=catalog"
+COMMERCE_DATABASE_URL="postgres://svc_commerce:${PW}@pgbouncer.dticket-full.orb.local:6432/commerce?search_path=commerce&target_session_attrs=read-write"
+TICKETING_DATABASE_URL="postgres://svc_ticketing:${PW}@pgbouncer.dticket-full.orb.local:6432/ticketing?search_path=ticketing&target_session_attrs=read-write"
+NOTIFICATION_DATABASE_URL="postgres://svc_notification:${PW}@pgbouncer.dticket-full.orb.local:6432/notification?search_path=notification&target_session_attrs=read-write"
+WAITINGROOM_DATABASE_URL="postgres://svc_waitingroom:${PW}@pgbouncer.dticket-full.orb.local:6432/waitingroom?search_path=waitingroom&target_session_attrs=read-write"
 
 k create namespace "$NS" --dry-run=client -o yaml | k apply -f -
 k -n "$NS" create configmap dticket-dev-ca --from-file=ca.pem=.dev/tls/ca.pem --dry-run=client -o yaml | k apply -f -

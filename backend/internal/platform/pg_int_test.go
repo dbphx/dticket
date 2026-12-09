@@ -64,3 +64,25 @@ func TestNewPGPool_RefusesSearchPathMismatch(t *testing.T) {
 	require.ErrorContains(t, err, `search_path is "s1", want "s2"`)
 	require.ErrorContains(t, err, "connect directly")
 }
+
+// VerifyDatabase compares current_database() with the caller's own constant, never with the DSN's dbname: a
+// pool on commerce's database passes for "commerce" and is refused for "catalog"; the combined test database
+// (testkit.TestDatabase, dticket_test) passes only in development.
+func TestVerifyDatabase(t *testing.T) {
+	ctx := context.Background()
+	dbs := testkit.StartServiceDBs(t)
+	pool, err := pgxpool.New(ctx, dbs.Service(t, "commerce"))
+	require.NoError(t, err)
+	defer pool.Close()
+	require.NoError(t, platform.VerifyDatabase(ctx, pool, "commerce", false))
+	require.NoError(t, platform.VerifyDatabase(ctx, pool, "commerce", true))
+	err = platform.VerifyDatabase(ctx, pool, "catalog", true)
+	require.ErrorContains(t, err, `pg database is "commerce", want "catalog": check CATALOG_DATABASE_URL`)
+
+	combined, err := pgxpool.New(ctx, testkit.StartPG(t))
+	require.NoError(t, err)
+	defer combined.Close()
+	require.NoError(t, platform.VerifyDatabase(ctx, combined, "commerce", true), "dev: the combined test database")
+	err = platform.VerifyDatabase(ctx, combined, "commerce", false)
+	require.ErrorContains(t, err, `pg database is "dticket_test", want "commerce": check COMMERCE_DATABASE_URL`)
+}

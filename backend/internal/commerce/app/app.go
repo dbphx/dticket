@@ -156,7 +156,7 @@ func runCheckProjection(ctx context.Context, env map[string]string, log *slog.Lo
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", key, err)
 		}
-		return platform.NewPGPool(ctx, u, 2, 0)
+		return platform.NewServicePGPool(ctx, u, 2, 0, schema, platform.IsDevelopment(env))
 	}
 	cpool, err := open("CATALOG_OWNER_DATABASE_URL", api.CatalogSchema)
 	if err != nil {
@@ -231,13 +231,13 @@ func Run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 		_ = shutdownTracing(tctx)
 	}()
 	log.Info("tracing", "otlp", tracing.Enabled())
-	pool, err := platform.NewPGPool(ctx, cfg.DatabaseURL, int32(cfg.PGMaxConns), 0)
+	pool, err := platform.NewServicePGPool(ctx, cfg.DatabaseURL, int32(cfg.PGMaxConns), 0, Schema, cfg.DevEnv)
 	if err != nil {
 		return fmt.Errorf("postgres: %w", err)
 	}
 	defer pool.Close()
 	// background workers get their own pool: they never take a request's connection (07 §2)
-	wpool, err := platform.NewPGPool(ctx, cfg.DatabaseURL, int32(cfg.WorkerPGMaxConns), 0)
+	wpool, err := platform.NewServicePGPool(ctx, cfg.DatabaseURL, int32(cfg.WorkerPGMaxConns), 0, Schema, cfg.DevEnv)
 	if err != nil {
 		return fmt.Errorf("postgres (workers): %w", err)
 	}
@@ -331,7 +331,7 @@ func Run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	// checkout anti-bot (07 §8.1): flags and score (risk). The score read and the backoffice use the request
 	// pool; evaluations (async after commit, drained at shutdown) get their own small pool, capped in flight
 	// at its size, so they never compete with hold expiry / payment queries on the worker pool
-	rpool, err := platform.NewPGPool(ctx, cfg.DatabaseURL, int32(cfg.RiskPGMaxConns), 0)
+	rpool, err := platform.NewServicePGPool(ctx, cfg.DatabaseURL, int32(cfg.RiskPGMaxConns), 0, Schema, cfg.DevEnv)
 	if err != nil {
 		return fmt.Errorf("postgres (risk): %w", err)
 	}

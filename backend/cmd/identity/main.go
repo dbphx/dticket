@@ -12,8 +12,9 @@
 // Configuration is the process environment; with -envfile (dev only) the repo's .env.example, .env and
 // .env.local are loaded first (process env wins), as for cmd/api.
 //   - IDENTITY_DATABASE_URL (required; DATABASE_URL is never read): role svc_identity in deployments, e.g.
-//     postgres://svc_identity:…@postgres:5432/dticket?search_path=identity. Without a search_path it is set
-//     to identity; any other search_path is refused.
+//     postgres://svc_identity:…@pgbouncer:6432/identity?search_path=identity. Without a search_path it is set
+//     to identity; any other search_path is refused, and a database other than identity at pool start
+//     (platform.VerifyDatabase).
 //   - The identity settings of cmd/api (api.LoadIdentityConfig): IDENTITY_PRIVATE_JWK, IDENTITY_KID,
 //     IDENTITY_ISSUER, IDENTITY_AUDIENCE, OTP_PEPPER, OTP_MODE, IDENTITY_DEV, COOKIE_INSECURE,
 //     TRUST_PROXY_HOPS / _CIDRS; REDIS_URL, KAFKA_BROKERS, GRPC_TLS_*, IDENTITY_PG_MAX_CONNS (default 10),
@@ -182,7 +183,7 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 		defer cancel()
 		_ = shutdownTracing(tctx)
 	}()
-	pool, err := platform.NewPGPool(ctx, cfg.DatabaseURL, int32(cfg.maxConns), 0)
+	pool, err := platform.NewServicePGPool(ctx, cfg.DatabaseURL, int32(cfg.maxConns), 0, identity.Schema, cfg.DevEnv)
 	if err != nil {
 		return fmt.Errorf("postgres: %w", err)
 	}
@@ -332,7 +333,7 @@ func runBackfill(ctx context.Context, env map[string]string, batch int, log *slo
 	if err != nil {
 		return 0, err
 	}
-	pool, err := platform.NewPGPool(ctx, url, 2, 0)
+	pool, err := platform.NewServicePGPool(ctx, url, 2, 0, identity.Schema, platform.IsDevelopment(env))
 	if err != nil {
 		return 0, fmt.Errorf("postgres: %w", err)
 	}

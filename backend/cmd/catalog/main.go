@@ -99,13 +99,13 @@ func run(ctx context.Context, cfg api.CatalogConfig, log *slog.Logger, ln net.Li
 		defer cancel()
 		_ = shutdownTracing(tctx)
 	}()
-	pool, err := platform.NewPGPool(ctx, cfg.DatabaseURL, int32(cfg.PGMaxConns), 0)
+	pool, err := platform.NewServicePGPool(ctx, cfg.DatabaseURL, int32(cfg.PGMaxConns), 0, api.CatalogSchema, cfg.DevEnv)
 	if err != nil {
 		return fmt.Errorf("postgres: %w", err)
 	}
 	defer pool.Close()
 	// background work (jobs, relay, projection) never takes a request's connection
-	wpool, err := platform.NewPGPool(ctx, cfg.DatabaseURL, int32(cfg.WorkerPGMaxConns), 0)
+	wpool, err := platform.NewServicePGPool(ctx, cfg.DatabaseURL, int32(cfg.WorkerPGMaxConns), 0, api.CatalogSchema, cfg.DevEnv)
 	if err != nil {
 		return fmt.Errorf("postgres (workers): %w", err)
 	}
@@ -117,7 +117,7 @@ func run(ctx context.Context, cfg api.CatalogConfig, log *slog.Logger, ln net.Li
 		log.Warn("CATALOG_SALE_LOCK_DATABASE_URL is not set: the sale-lock pool uses CATALOG_DATABASE_URL; behind a " +
 			"transaction pooler its session advisory locks do not hold (set it to postgres directly, :5432)")
 	}
-	lpool, err := platform.NewPGPool(ctx, cfg.SaleLockDatabaseURL, int32(cfg.SaleLockPGMaxConns), 0)
+	lpool, err := platform.NewServicePGPool(ctx, cfg.SaleLockDatabaseURL, int32(cfg.SaleLockPGMaxConns), 0, api.CatalogSchema, cfg.DevEnv)
 	if err != nil {
 		return fmt.Errorf("postgres (sale locks): %w", err)
 	}

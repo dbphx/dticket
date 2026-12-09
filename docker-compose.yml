@@ -4,12 +4,18 @@
 #              (then `run --build --rm kafka-init`: `up --wait` fails on a one-shot that nothing depends on, so both
 #              scripts start everything else with `--scale kafka-init=0` and run the topic bootstrap after it)
 #              (own project name: own containers and volumes, so `down -v` never touches the dev data).
-#              Same host ports as `pnpm dev` (:8080, :5432, :6379, :3000, :4020, :9000, :8090): never both at once.
+#              Same host ports as `pnpm dev` (:8080, :5441-5443, :6432, :6379, :3000, :4020, :9000, :8090): never both at once.
 #              :4020 is the gateway's api facade (nginx, dev / compose only): /dev/* (identity) and the :80 + :8081
 #              API tables merged (infra/compose/nginx.conf; the final table of plan services-split Task 15).
 #              One service per Go binary (backend/Dockerfile, build arg BIN); k8s manifests: deploy/k8s.
 # Both run the media store (s3, s3-init) and its fake CDN (cdn): cover images, 01 §1.6.
 # Both run Kafka (kafka, single KRaft node) and its topic bootstrap (kafka-init): plan services-split Task 2.
+# Both run three Postgres instances (database per service, GO-API-147, spec 2026-12-09-db-per-service-design §4.1),
+# the shape of prod's three Cloud SQL instances: pg-commerce (A: commerce), pg-wrcat (B: waitingroom, catalog),
+# pg-core (C: identity, ticketing, notification, and the empty Ory Kratos databases kratos_customer / kratos_staff).
+# Every service reaches its own database through PgBouncer (pgbouncer:6432/<svc>, infra/pgbouncer/pgbouncer.ini);
+# owner DSNs (migrate) and catalog's sale lock go to the instance directly. The legacy monolith `postgres`
+# (database dticket) is kept only as an archive: profile legacy, no host port, its anonymous volume untouched.
 # Kafka client security (TLS + SASL PLAIN, the mechanism of GCP Managed Kafka): merged into every service that talks to Kafka.
 x-kafka-client-env: &kafka-client-env
   KAFKA_BROKERS: kafka:9092
@@ -19,21 +25,52 @@ x-kafka-client-env: &kafka-client-env
   KAFKA_SASL_USERNAME: ${KAFKA_SASL_USERNAME:-dticket}
   KAFKA_SASL_PASSWORD: ${KAFKA_SASL_PASSWORD:-dticket-kafka-dev}
 services:
-  postgres:
+  postgres: # legacy monolith database dticket (archive after the cutover, ops/runbooks/db-split.md); never deleted
+    profiles: ["legacy"]
     image: postgres:16-alpine
-    # 200 = PgBouncer's max_db_connections (100, infra/pgbouncer/pgbouncer.ini) + the direct connections (catalog
-    # sale locks 4 per catalog process, migrate, tools, `pnpm dev` beside the full stack) + 3 superuser slots
     command: ["postgres", "-c", "max_connections=200"]
     environment:
       POSTGRES_USER: dticket
       POSTGRES_PASSWORD: dticket
       POSTGRES_DB: dticket
-    ports: ["5432:5432"]
+    # no host port and no named volume: its data stays in the image VOLUME's anonymous volume (do not add one)
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U dticket -d dticket"]
       interval: 2s
       timeout: 3s
       retries: 30
+  # The three instances: superuser dticket (the migration owner, as Cloud SQL's built-in dticket user), maintenance
+  # database postgres; the service databases, their svc_* roles and ACLs come from migrate -create-databases.
+  # max_connections (spec §4.1): PgBouncer's per-database caps (A 60, B 70, C 60) + the direct connections (sale
+  # locks 4 per catalog process on B; migrate, tests, psql; Ory Kratos on C from its phase) + 3 superuser slots.
+  pg-commerce: # instance A: commerce
+    image: postgres:16-alpine
+    command: ["postgres", "-c", "max_connections=150"]
+    environment: &pg-env
+      POSTGRES_USER: dticket
+      POSTGRES_PASSWORD: dticket
+      POSTGRES_DB: postgres
+    ports: ["127.0.0.1:5441:5432"]
+    volumes: ["pg-commerce:/var/lib/postgresql/data"]
+    healthcheck: &pg-health
+      test: ["CMD-SHELL", "pg_isready -U dticket -d postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  pg-wrcat: # instance B: waitingroom, catalog (and catalog's direct sale-lock connections)
+    image: postgres:16-alpine
+    command: ["postgres", "-c", "max_connections=150"]
+    environment: *pg-env
+    ports: ["127.0.0.1:5442:5432"]
+    volumes: ["pg-wrcat:/var/lib/postgresql/data"]
+    healthcheck: *pg-health
+  pg-core: # instance C: identity, ticketing, notification, kratos_customer, kratos_staff (room for Ory Kratos' direct connections)
+    image: postgres:16-alpine
+    command: ["postgres", "-c", "max_connections=200"]
+    environment: *pg-env
+    ports: ["127.0.0.1:5443:5432"]
+    volumes: ["pg-core:/var/lib/postgresql/data"]
+    healthcheck: *pg-health
   pgbouncer: # no profile: dev (services on the host) and full both go through it; transaction pooling, infra/pgbouncer
     build: { context: infra/pgbouncer }
     image: dticket-pgbouncer:local
@@ -42,7 +79,9 @@ services:
       SVC_DB_PASSWORD: ${SVC_DB_PASSWORD:-dticket-svc-dev}
       OWNER_DB_PASSWORD: dticket # = POSTGRES_PASSWORD
     depends_on:
-      postgres: { condition: service_healthy }
+      pg-commerce: { condition: service_healthy }
+      pg-wrcat: { condition: service_healthy }
+      pg-core: { condition: service_healthy }
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 6432"]
       interval: 2s
@@ -230,17 +269,30 @@ services:
     image: dticket-keys:local
     command: ["-out", "/keys/.env.local"]
     volumes: ["keys:/keys"]
-  migrate: # one-shot: goose Up, then the idempotent dev seed and the event state backfill (commerce's sale projection)
+  # one-shot: the databases, roles and ACLs (idempotent), each service's goose chain on its own database, then the
+  # idempotent dev seed (per database, the svc_* LOGIN passwords per instance) and the event state backfill
+  # (commerce's sale projection). The owner DSNs go to the instances directly; the two Kratos ones only create
+  # their empty databases on pg-core (Ory migrates them itself, spec §3.6).
+  migrate:
     profiles: ["full"]
     build: { context: ., dockerfile: backend/Dockerfile, args: { BIN: migrate } }
     image: dticket-migrate:local
-    command: ["-seed", "-backfill-event-state"]
+    command: ["-create-databases", "-service=all", "-seed", "-backfill-event-state"]
     environment:
-      DATABASE_URL: postgres://dticket:dticket@postgres:5432/dticket
+      COMMERCE_OWNER_DATABASE_URL: postgres://dticket:dticket@pg-commerce:5432/commerce
+      WAITINGROOM_OWNER_DATABASE_URL: postgres://dticket:dticket@pg-wrcat:5432/waitingroom
+      CATALOG_OWNER_DATABASE_URL: postgres://dticket:dticket@pg-wrcat:5432/catalog
+      IDENTITY_OWNER_DATABASE_URL: postgres://dticket:dticket@pg-core:5432/identity
+      TICKETING_OWNER_DATABASE_URL: postgres://dticket:dticket@pg-core:5432/ticketing
+      NOTIFICATION_OWNER_DATABASE_URL: postgres://dticket:dticket@pg-core:5432/notification
+      KRATOS_CUSTOMER_OWNER_DATABASE_URL: postgres://dticket:dticket@pg-core:5432/kratos_customer
+      KRATOS_STAFF_OWNER_DATABASE_URL: postgres://dticket:dticket@pg-core:5432/kratos_staff
       APP_ENV: development
       SVC_DB_PASSWORD: ${SVC_DB_PASSWORD:-dticket-svc-dev} # dev LOGIN password of the svc_* roles (seed/roles-dev.sql)
     depends_on:
-      postgres: { condition: service_healthy }
+      pg-commerce: { condition: service_healthy }
+      pg-wrcat: { condition: service_healthy }
+      pg-core: { condition: service_healthy }
   queue-http:
     profiles: ["full"]
     build: { context: ., dockerfile: backend/Dockerfile, args: { BIN: queue } }
@@ -258,9 +310,9 @@ services:
       # false = off (Emit is a no-op). The salt of the e-mail / phone / idempotency-key hashes (a dev default when empty).
       AUDITLOG_ENABLED: ${AUDITLOG_ENABLED:-true}
       AUDITLOG_HASH_SALT: ${AUDITLOG_HASH_SALT:-}
-      # its own role (LOGIN from the migrate seed) and schema (plan services-split Task 14): unqualified SQL lands in
-      # the waiting room's tables only
-      WAITINGROOM_DATABASE_URL: ${WAITINGROOM_DATABASE_URL:-postgres://svc_waitingroom:${SVC_DB_PASSWORD:-dticket-svc-dev}@pgbouncer:6432/dticket?search_path=waitingroom&target_session_attrs=read-write}
+      # its own database, role (LOGIN from the migrate seed) and schema: unqualified SQL lands in the waiting room's
+      # tables only; the pool refuses to start on another database (platform.VerifyDatabase)
+      WAITINGROOM_DATABASE_URL: postgres://svc_waitingroom:${SVC_DB_PASSWORD:-dticket-svc-dev}@pgbouncer:6432/waitingroom?search_path=waitingroom&target_session_attrs=read-write
       REDIS_URL: rediss://:${REDIS_PASSWORD:-dticket-redis-dev}@redis:6379/0
       REDIS_CA_FILE: /tls/ca.pem
       QUEUE_HTTP_PORT: "3000"
@@ -280,21 +332,18 @@ services:
       IDENTITY_JWKS_URL: http://identity:4021/v1/auth/.well-known/jwks.json
       IDENTITY_ISSUER: dticket-identity
       IDENTITY_AUDIENCE: web
-      IDENTITY_GRPC: ${IDENTITY_GRPC:-identity:9021} # CustomerAdminService: the admin block / unblock, the blocklist's locked set (rollback: commerce:9023)
-      IDENTITY_GRPC_SERVER_NAME: ${IDENTITY_GRPC_SERVER_NAME:-} # mTLS server name, default identity (rollback under mTLS: commerce)
+      IDENTITY_GRPC: ${IDENTITY_GRPC:-identity:9021} # CustomerAdminService: the admin block / unblock, the blocklist's locked set
+      IDENTITY_GRPC_SERVER_NAME: ${IDENTITY_GRPC_SERVER_NAME:-} # mTLS server name, default identity
       WR_DEV_EVENTS_PATH: /etc/dticket/events.json
       # the controller's consumer groups (plan services-split Task 13): waitingroom.orders (order.paid releases, the
       # carried projection; a first start reads the last WR_ORDER_EVENTS_LOOKBACK only) and waitingroom.availability
       # (status.events), plus (Task 14) waitingroom.event-state (catalog's events: the gate switch's view, and the end
       # of a cancelled / ended event's gate) and the relay of waitingroom.outbox (the session states and revocations
       # commerce's guard projects). No depends_on on kafka: the controller ticks without it and its consumers wait.
-      # Rollback: WR_ORDER_EVENTS=outbox and/or WR_AVAILABILITY_SOURCE=tables in the shell (the queue's own variable:
-      # catalog never gets it, its AVAILABILITY_SOURCE is fixed below), + ops/grant-commerce-outbox-to-wr.sql (the
-      # queue runs as svc_waitingroom; the script also recreates the outbox poll's cursor table)
+      # These consumers are the only source (the outbox / tables rollbacks were removed with database per service,
+      # GO-API-147: WR_ORDER_EVENTS=outbox or WR_AVAILABILITY_SOURCE=tables refuses to start).
       <<: *kafka-client-env
-      WR_ORDER_EVENTS: ${WR_ORDER_EVENTS:-kafka}
       WR_ORDER_EVENTS_LOOKBACK: ${WR_ORDER_EVENTS_LOOKBACK:-30m}
-      WR_AVAILABILITY_SOURCE: ${WR_AVAILABILITY_SOURCE:-projection}
     volumes: ["keys:/keys:ro", "./.dev/tls:/tls:ro"]
     healthcheck:
       test: ["CMD", "/app", "-healthcheck"]
@@ -349,10 +398,9 @@ services:
       # false = off (Emit is a no-op). The salt of the e-mail / phone / idempotency-key hashes (a dev default when empty).
       AUDITLOG_ENABLED: ${AUDITLOG_ENABLED:-true}
       AUDITLOG_HASH_SALT: ${AUDITLOG_HASH_SALT:-}
-      # its own role (LOGIN from the migrate seed) and schema: unqualified SQL lands in commerce's tables only.
-      # The rollbacks that run another service in commerce (IDENTITY_MODE / TICKETING_MODE / NOTIFICATION_MODE=
-      # inprocess) need the owner here: COMMERCE_DATABASE_URL=postgres://dticket:dticket@postgres:5432/dticket?search_path=commerce
-      COMMERCE_DATABASE_URL: ${COMMERCE_DATABASE_URL:-postgres://svc_commerce:${SVC_DB_PASSWORD:-dticket-svc-dev}@pgbouncer:6432/dticket?search_path=commerce&target_session_attrs=read-write}
+      # its own database, role (LOGIN from the migrate seed) and schema: unqualified SQL lands in commerce's tables
+      # only; its three pools refuse to start on another database (platform.VerifyDatabase)
+      COMMERCE_DATABASE_URL: postgres://svc_commerce:${SVC_DB_PASSWORD:-dticket-svc-dev}@pgbouncer:6432/commerce?search_path=commerce&target_session_attrs=read-write
       REDIS_URL: rediss://:${REDIS_PASSWORD:-dticket-redis-dev}@redis:6379/0
       REDIS_CA_FILE: /tls/ca.pem
       # the outbox relay publishes here. No depends_on on kafka / kafka-init on purpose: the api must start and
@@ -360,31 +408,20 @@ services:
       # (service_healthy / service_completed_successfully) would keep it from starting. The topics come from
       # the separate `run --build --rm kafka-init` step of full:up / dev / run-stack.sh.
       <<: *kafka-client-env
-      TICKETING_MODE: ${TICKETING_MODE:-service} # cmd/ticketing (service below) issues the tickets; inprocess = the rollback
-      NOTIFICATION_MODE: ${NOTIFICATION_MODE:-service} # cmd/notification (service below) owns the ticket e-mail; inprocess = the rollback
-      API_GRPC_ADDR: ":9023" # commerce gRPC (OrderQueryService ← notification; Sale*/InventoryAdmin/Report ← catalog; identity's services in the inprocess rollback): internal network only, never published
-      CUSTOMER_SOURCE: ${CUSTOMER_SOURCE:-projection} # the buy path reads commerce.customer_proj (gRPC fallback to identity); table = the rollback
-      SALE_STATE_SOURCE: ${SALE_STATE_SOURCE:-projection} # the buy path reads commerce.sale_event / sale_show (Task 10); catalog = the rollback
-      # the guard's PG reads of the waiting room (Resolve, the Redis-down fallbacks; Task 14): commerce.wr_queue /
-      # wr_revocation (group commerce.wr-projection); wrpg = the rollback (+ backend/migrations/ops/grant-wr-to-commerce.sql)
-      GUARD_QUEUE_SOURCE: ${GUARD_QUEUE_SOURCE:-projection}
-      # identity (Task 8): remote = cmd/identity (service below) owns the identity routes; buyer tokens are
-      # verified against its JWKS; inprocess = the rollback (the api runs identity; see docs/system/operations.md)
-      IDENTITY_MODE: ${IDENTITY_MODE:-remote}
-      IDENTITY_JWKS_URL: http://identity:4021/v1/auth/.well-known/jwks.json
+      # commerce runs on its projections only: buyers from commerce.customer_proj (gRPC fallback to identity), the
+      # sale state from commerce.sale_event / sale_show, the guard's waiting-room reads from commerce.wr_queue /
+      # wr_revocation; identity, ticketing and notification are their own services below. The in-process and
+      # cross-schema rollbacks (CUSTOMER_SOURCE=table, SALE_STATE_SOURCE=catalog, GUARD_QUEUE_SOURCE=wrpg,
+      # IDENTITY_MODE / TICKETING_MODE / NOTIFICATION_MODE=inprocess) were removed with database per service
+      # (GO-API-147) and refuse to start.
+      API_GRPC_ADDR: ":9023" # commerce gRPC (OrderQueryService ← notification; Sale*/InventoryAdmin/Report ← catalog): internal network only, never published
+      IDENTITY_JWKS_URL: http://identity:4021/v1/auth/.well-known/jwks.json # buyer tokens, verified against identity's JWKS
       IDENTITY_GRPC: ${IDENTITY_GRPC:-identity:9021}
-      IDENTITY_GRPC_SERVER_NAME: ${IDENTITY_GRPC_SERVER_NAME:-} # mTLS server name, default identity (rollback under mTLS: commerce)
+      IDENTITY_GRPC_SERVER_NAME: ${IDENTITY_GRPC_SERVER_NAME:-} # mTLS server name, default identity
       WR_JWKS_URL: http://queue-http:3000/wr/v1/.well-known/jwks.json
       OTP_MODE: log
       TRUST_PROXY_HOPS: "1" # behind the web nginx
       CHECKOUT_TURNSTILE: "off" # 07 §8.1: refused outside development / test; enforce once the web checkout sends a token
-      # ticket e-mail (only with NOTIFICATION_MODE=inprocess): passed through from the shell / .env; SMTP_HOST
-      # empty → messages kept as LOGGED
-      SMTP_HOST: ${SMTP_HOST:-}
-      SMTP_PORT: ${SMTP_PORT:-587}
-      SMTP_USER: ${SMTP_USER:-}
-      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
-      SMTP_FROM: ${SMTP_FROM:-DTicket <no-reply@dticket.local>}
     volumes: ["keys:/keys:ro", "./.dev/tls:/tls:ro"]
     healthcheck:
       test: ["CMD", "/app", "-healthcheck"]
@@ -399,10 +436,11 @@ services:
     environment:
       APP_ENV: development
       STAFF_AUTH_MODE: mock # the backoffice's staff auth (X-Dev-Staff); refused outside development / test
-      # its own role (LOGIN from the migrate seed) and schema: unqualified SQL lands in catalog's tables only
-      # the sale advisory lock is session-scoped: straight to Postgres as svc_catalog, never through the pooler
-      CATALOG_SALE_LOCK_DATABASE_URL: postgres://svc_catalog:${SVC_DB_PASSWORD:-dticket-svc-dev}@postgres:5432/dticket?search_path=catalog
-      CATALOG_DATABASE_URL: postgres://svc_catalog:${SVC_DB_PASSWORD:-dticket-svc-dev}@pgbouncer:6432/dticket?search_path=catalog&target_session_attrs=read-write
+      # its own database, role (LOGIN from the migrate seed) and schema: unqualified SQL lands in catalog's tables
+      # only. The sale advisory lock is session-scoped: straight to instance B (pg-wrcat) as svc_catalog, never
+      # through the pooler. All three pools refuse to start on another database (platform.VerifyDatabase).
+      CATALOG_SALE_LOCK_DATABASE_URL: postgres://svc_catalog:${SVC_DB_PASSWORD:-dticket-svc-dev}@pg-wrcat:5432/catalog?search_path=catalog
+      CATALOG_DATABASE_URL: postgres://svc_catalog:${SVC_DB_PASSWORD:-dticket-svc-dev}@pgbouncer:6432/catalog?search_path=catalog&target_session_attrs=read-write
       <<: *kafka-client-env # no depends_on on kafka, as for commerce: the relay waits, catalog serves without it
       CATALOG_HTTP_ADDR: ":4022" # the routes, reached through the gateway only (not published)
       CATALOG_GRPC_ADDR: ":9022" # grpc.health.v1: internal network only, never published
@@ -439,8 +477,8 @@ services:
     command: ["-envfile", "-root", "/keys"]
     environment:
       APP_ENV: development
-      # its own role (LOGIN from the migrate seed) and schema: unqualified SQL lands in identity's tables only
-      IDENTITY_DATABASE_URL: postgres://svc_identity:${SVC_DB_PASSWORD:-dticket-svc-dev}@pgbouncer:6432/dticket?search_path=identity&target_session_attrs=read-write
+      # its own database, role (LOGIN from the migrate seed) and schema: unqualified SQL lands in identity's tables only
+      IDENTITY_DATABASE_URL: postgres://svc_identity:${SVC_DB_PASSWORD:-dticket-svc-dev}@pgbouncer:6432/identity?search_path=identity&target_session_attrs=read-write
       REDIS_URL: rediss://:${REDIS_PASSWORD:-dticket-redis-dev}@redis:6379/0
       REDIS_CA_FILE: /tls/ca.pem
       <<: *kafka-client-env # no depends_on on kafka, as for commerce: the relay waits, identity serves without it
@@ -466,8 +504,8 @@ services:
     command: ["-envfile", "-root", "/keys"]
     environment:
       APP_ENV: development
-      # its own role (LOGIN from the migrate seed) and schema: unqualified SQL lands in ticketing's tables only
-      TICKETING_DATABASE_URL: postgres://svc_ticketing:${SVC_DB_PASSWORD:-dticket-svc-dev}@pgbouncer:6432/dticket?search_path=ticketing&target_session_attrs=read-write
+      # its own database, role (LOGIN from the migrate seed) and schema: unqualified SQL lands in ticketing's tables only
+      TICKETING_DATABASE_URL: postgres://svc_ticketing:${SVC_DB_PASSWORD:-dticket-svc-dev}@pgbouncer:6432/ticketing?search_path=ticketing&target_session_attrs=read-write
       <<: *kafka-client-env # no depends_on on kafka, as for the api: it waits for Kafka, healthy without it
       TICKETING_HTTP_ADDR: ":4024" # the routes (/v1/me/tickets*, /v1/checkin/*, check-in admin), reached through the gateway (:80, :4020 facade); not published
       TICKETING_INTERNAL_ADDR: ":9124" # health, metrics
@@ -494,8 +532,8 @@ services:
     environment:
       APP_ENV: development
       STAFF_AUTH_MODE: mock # the backoffice's staff auth (X-Dev-Staff); refused outside development / test
-      # its own role (LOGIN from the migrate seed) and schema: unqualified SQL lands in notification's tables only
-      NOTIFICATION_DATABASE_URL: postgres://svc_notification:${SVC_DB_PASSWORD:-dticket-svc-dev}@pgbouncer:6432/dticket?search_path=notification&target_session_attrs=read-write
+      # its own database, role (LOGIN from the migrate seed) and schema: unqualified SQL lands in notification's tables only
+      NOTIFICATION_DATABASE_URL: postgres://svc_notification:${SVC_DB_PASSWORD:-dticket-svc-dev}@pgbouncer:6432/notification?search_path=notification&target_session_attrs=read-write
       <<: *kafka-client-env # no depends_on on kafka, as for the api: it waits for Kafka, healthy without it
       COMMERCE_GRPC_ADDR: commerce:9023 # the resend's order status (no depends_on: commerce down → 503 on resend only)
       NOTIFICATION_HTTP_ADDR: ":4025" # the e-mail routes, reached through the gateway only (not published)
@@ -601,13 +639,18 @@ services:
       catalog: { condition: service_healthy } # /v1/events*, the backoffice catalog API
       identity: { condition: service_healthy } # /v1/auth/*, /v1/me*, /dev/* and the :4020 facade's identity routes
       ticketing: { condition: service_healthy } # /v1/me/tickets*; full:up --wait: the stack is up only with its issuer
-      # the :8081 /v1/admin/emails* upstream. Not a hard dependency of the edge: in the rollback it is scaled
-      # to 0 (the api serves the routes, nginx's backup server), so only "started"
+      # the :8081 /v1/admin/emails* upstream. Not a hard dependency of the edge: without it nginx's backup server
+      # (commerce) answers the routes with a 503, so only "started"
       notification: { condition: service_started, required: false }
       # the :8081 /v1/admin/trace upstream; the edge does not wait for it (the page answers 503 without it)
       eventlog: { condition: service_started, required: false }
 
 volumes:
+  # the three Postgres instances' data (database per service): never delete them without a backup
+  # (tools/dev/db-split/backup.sh)
+  pg-commerce:
+  pg-wrcat:
+  pg-core:
   clickhouse: # the event log store (eventlog.*); safe to delete on its own
   keys:
   s3:

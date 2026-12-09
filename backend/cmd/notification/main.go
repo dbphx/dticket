@@ -10,8 +10,9 @@
 // Configuration is the process environment; with -envfile (dev only) the repo's .env.example, .env and
 // .env.local are loaded first (process env wins), as for cmd/api.
 //   - NOTIFICATION_DATABASE_URL (required; DATABASE_URL is never read): role svc_notification in deployments, e.g.
-//     postgres://svc_notification:…@postgres:5432/dticket?search_path=notification. Without a search_path it
-//     is set to notification; any other search_path is refused.
+//     postgres://svc_notification:…@pgbouncer:6432/notification?search_path=notification. Without a search_path
+//     it is set to notification; any other search_path is refused, and a database other than notification at
+//     pool start (platform.VerifyDatabase).
 //   - COMMERCE_GRPC_ADDR (default 127.0.0.1:9023): commerce's gRPC (the api until Task 12). GRPC_TLS_CERT /
 //     KEY / CA: the client's mTLS, required outside development / test.
 //   - STAFF_AUTH_MODE (real | mock; mock only in development / test), KAFKA_BROKERS, SMTP_HOST, SMTP_PORT,
@@ -47,6 +48,7 @@ import (
 )
 
 type config struct {
+	dev          bool // platform.IsDevelopment: also VerifyDatabase's dev exception
 	databaseURL  string
 	brokers      []string
 	security     kafkax.Security
@@ -66,6 +68,7 @@ func loadConfig(env map[string]string) (config, error) {
 		internalAddr: env["NOTIFICATION_INTERNAL_ADDR"], commerceAddr: env["COMMERCE_GRPC_ADDR"], logLevel: env["LOG_LEVEL"],
 		maxConns: 8, tls: grpcx.TLSFilesFromEnv(env)}
 	dev := platform.IsDevelopment(env)
+	c.dev = dev
 	if c.databaseURL == "" { // its own database (GO-API-147): DATABASE_URL is never read
 		return c, errors.New("NOTIFICATION_DATABASE_URL is required")
 	}
@@ -187,7 +190,7 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 		defer cancel()
 		_ = shutdownTracing(tctx)
 	}()
-	pool, err := platform.NewPGPool(ctx, cfg.databaseURL, int32(cfg.maxConns), 0)
+	pool, err := platform.NewServicePGPool(ctx, cfg.databaseURL, int32(cfg.maxConns), 0, notification.Schema, cfg.dev)
 	if err != nil {
 		return fmt.Errorf("postgres: %w", err)
 	}

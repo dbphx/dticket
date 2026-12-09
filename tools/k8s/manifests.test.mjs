@@ -16,6 +16,30 @@ const render = (path) => execFileSync('kubectl', ['kustomize', path], { cwd: roo
     name: /^metadata:\n(?:  .*\n)*?  name: (\S+)$/m.exec(text)?.[1],
   }));
 const docs = render('deploy/k8s/base');
+
+// ---- database per service (GO-API-147, spec 2026-12-09-db-per-service-design §1, §4.1) ----
+// the instance (compose service) of each of the eight databases
+const INSTANCE = {
+  commerce: 'pg-commerce', waitingroom: 'pg-wrcat', catalog: 'pg-wrcat',
+  identity: 'pg-core', ticketing: 'pg-core', notification: 'pg-core', kratos_customer: 'pg-core', kratos_staff: 'pg-core',
+};
+// a service's own DSN key → its database (= its schema, its role svc_<db>)
+const SERVICE_DSN = Object.fromEntries(['identity', 'catalog', 'commerce', 'waitingroom', 'ticketing', 'notification']
+  .map((s) => [`${s.toUpperCase()}_DATABASE_URL`, s]));
+const OWNER_DSN = Object.fromEntries(Object.keys(INSTANCE).map((db) => [`${db.toUpperCase()}_OWNER_DATABASE_URL`, db]));
+// user, host:port and /path of a DSN (compose interpolations such as ${SVC_DB_PASSWORD:-…} sit in the password)
+const parseDSN = (dsn) => {
+  const m = /^postgres(?:ql)?:\/\/([^:@]+)(?::[^@]*)?@([^/]+)(\/[^?}\s"']*)/.exec(dsn);
+  assert.ok(m, `not a DSN: ${dsn}`);
+  return { user: m[1], host: m[2], path: m[3] };
+};
+// the legacy monolith database: only the legacy profile's postgres may still hold it, never a DSN
+const LEGACY_DSN = /postgres(?:ql)?:\/\/\S*\/dticket(?:[?"'}\s]|$)/m;
+// compose `KEY: value` (or `KEY=value` in a shell script) pairs whose value holds a DSN, also inside ${KEY:-dsn}
+const dsnsIn = (text) => [...text.matchAll(/([A-Z_]*DATABASE_URL)["']?\s*[:=]\s*["']?(?:\$\{[A-Z_]+:-)?(postgres(?:ql)?:\/\/[^\s"']+)/g)]
+  .map((m) => [m[1], m[2]]);
+// a top-level service block of a compose file (two-space key up to the next one)
+const composeService = (text, name) => new RegExp(`^  ${name}:.*\\n((?:(?:    .*|\\s*)\\n)*)`, 'm').exec(text)?.[1] ?? '';
 const of = (kind, set = docs) => set.filter((d) => d.kind === kind);
 
 const GO_SERVICES = ['identity', 'catalog', 'commerce', 'ticketing', 'notification', 'queue-http', 'queue-controller'];
@@ -201,7 +225,7 @@ test('dev-hpa: development mode, Kafka K8S listener and Redis over the OrbStack 
   }
 });
 
-test('dev-hpa: up.sh builds DSNs through PgBouncer (read-write), the sale lock straight to Postgres; down.sh only deletes k8s objects', () => {
+test('dev-hpa: up.sh builds DSNs through PgBouncer (read-write, one database per service), the sale lock straight to pg-wrcat; down.sh only deletes k8s objects', () => {
   const up = readText('tools/dev/autoscale/up.sh');
   const down = readText('tools/dev/autoscale/down.sh');
   assert.match(up, /orbstack/, 'checks the kube context');
@@ -210,14 +234,19 @@ test('dev-hpa: up.sh builds DSNs through PgBouncer (read-write), the sale lock s
   const dsns = [...up.matchAll(/([A-Z_]+_DATABASE_URL)=["']?(postgres(?:ql)?:\/\/[^"'\s]+)/g)];
   assert.ok(dsns.length >= 7, `a DSN per service, found ${dsns.length}`);
   for (const [, key, dsn] of dsns) {
+    const d = parseDSN(dsn);
     if (key === 'CATALOG_SALE_LOCK_DATABASE_URL') {
-      assert.match(dsn, /@postgres\.dticket-full\.orb\.local:5432\//, key);
+      assert.equal(`${d.host}${d.path}`, 'pg-wrcat.dticket-full.orb.local:5432/catalog', key);
     } else {
-      assert.match(dsn, /@pgbouncer\.dticket-full\.orb\.local:6432\//, key);
+      const svc = SERVICE_DSN[key];
+      assert.ok(svc, `${key}: not a service DSN`);
+      assert.equal(`${d.host}${d.path}`, `pgbouncer.dticket-full.orb.local:6432/${svc}`, key);
+      assert.equal(d.user, `svc_${svc}`, key);
       assert.match(dsn, /target_session_attrs=read-write/, key);
     }
     assert.doesNotMatch(dsn, /default_query_exec_mode/, key);
   }
+  assert.doesNotMatch(up, LEGACY_DSN, 'no DSN on the legacy dticket database');
   for (const t of [up, down]) assert.doesNotMatch(t, /docker (compose|stop|rm|kill|volume)|--scale|\bdown -v/, 'never touches the compose stack');
   assert.match(down, /kubectl[^\n]*delete -k deploy\/k8s\/overlays\/dev-hpa/);
 });
@@ -418,4 +447,76 @@ test('prod-gcp: one NetworkPolicy per Go service lets only its real callers reac
   assert.ok(!nps.some((d) => d.name === 'services-from-dticket'), 'the blanket policy is gone');
   // Jobs (migrate, kafkatopics) take no ingress: no policy names them
   for (const np of nps) assert.doesNotMatch(np.text, /name: (migrate|kafkatopics)\n/);
+});
+
+// ---- compose: three Postgres instances, PgBouncer routes per database (GO-API-147, spec §4.1) ----
+test('compose: every DSN names its own database on the right instance; no DSN on the legacy dticket database', () => {
+  for (const file of ['docker-compose.yml', 'docker-compose.scale.yml']) {
+    const text = readText(file);
+    assert.doesNotMatch(text, LEGACY_DSN, `${file}: a DSN on /dticket`);
+    for (const [key, dsn] of dsnsIn(text)) {
+      const d = parseDSN(dsn);
+      if (key === 'CATALOG_SALE_LOCK_DATABASE_URL') {
+        // a session advisory lock: straight to instance B, never through the transaction pooler
+        assert.equal(`${d.user}@${d.host}${d.path}`, 'svc_catalog@pg-wrcat:5432/catalog', `${file} ${key}`);
+        assert.match(dsn, /search_path=catalog\b/, `${file} ${key}`);
+      } else if (OWNER_DSN[key]) {
+        const db = OWNER_DSN[key];
+        assert.equal(`${d.user}@${d.host}${d.path}`, `dticket@${INSTANCE[db]}:5432/${db}`, `${file} ${key}`);
+      } else {
+        const svc = SERVICE_DSN[key];
+        assert.ok(svc, `${file}: ${key} is neither a service, an owner nor the sale-lock DSN`);
+        assert.equal(`${d.user}@${d.host}${d.path}`, `svc_${svc}@pgbouncer:6432/${svc}`, `${file} ${key}`);
+        assert.match(dsn, new RegExp(`search_path=${svc}&target_session_attrs=read-write`), `${file} ${key}`);
+      }
+    }
+  }
+  const compose = readText('docker-compose.yml');
+  const keys = dsnsIn(compose).map(([k]) => k);
+  for (const k of [...Object.keys(SERVICE_DSN), ...Object.keys(OWNER_DSN), 'CATALOG_SALE_LOCK_DATABASE_URL']) {
+    assert.ok(keys.includes(k), `docker-compose.yml sets ${k}`);
+  }
+  const migrate = composeService(compose, 'migrate');
+  assert.match(migrate, /command: \["-create-databases", "-service=all", "-seed", "-backfill-event-state"\]/);
+  assert.deepEqual(dsnsIn(migrate).map(([k]) => k).sort(), Object.keys(OWNER_DSN).sort(), 'migrate gets the eight owner DSNs, nothing else');
+  for (const inst of ['pg-commerce', 'pg-wrcat', 'pg-core']) assert.match(migrate, new RegExp(`${inst}: \\{ condition: service_healthy \\}`), `migrate after ${inst}`);
+});
+
+test('compose: pg-commerce, pg-wrcat, pg-core on postgres:16-alpine with named volumes; the legacy postgres only in profile legacy', () => {
+  const compose = readText('docker-compose.yml');
+  const want = { 'pg-commerce': [5441, 150], 'pg-wrcat': [5442, 150], 'pg-core': [5443, 200] };
+  for (const [name, [port, max]] of Object.entries(want)) {
+    const s = composeService(compose, name);
+    assert.match(s, /image: postgres:16-alpine$/m, name);
+    assert.match(s, new RegExp(`max_connections=${max}"`), `${name} max_connections`);
+    assert.match(s, new RegExp(`ports: \\["127\\.0\\.0\\.1:${port}:5432"\\]`), `${name} port`);
+    assert.match(s, new RegExp(`volumes: \\["${name}:/var/lib/postgresql/data"\\]`), `${name} volume`);
+    // the first instance defines the shared healthcheck (&pg-health), the others reuse it
+    assert.match(s, /healthcheck: (?:\*pg-health$|&pg-health\n\s+test: \["CMD-SHELL", "pg_isready)/m, `${name} healthcheck`);
+    assert.doesNotMatch(s, /profiles:/, `${name} runs in every profile`);
+    assert.match(compose, new RegExp(`^  ${name}:`, 'm'), `volume ${name}`);
+  }
+  const volumes = /^volumes:\n((?:  .*\n?)*)/m.exec(compose)?.[1] ?? '';
+  for (const name of Object.keys(want)) assert.match(volumes, new RegExp(`^  ${name}:`, 'm'), `named volume ${name}`);
+  const legacy = composeService(compose, 'postgres');
+  assert.match(legacy, /profiles: \["legacy"\]/);
+  assert.doesNotMatch(legacy, /ports:/, 'the legacy database publishes no host port');
+  assert.doesNotMatch(legacy, /volumes:/, 'its anonymous volume (image VOLUME) stays as it is');
+  const bouncer = composeService(compose, 'pgbouncer');
+  for (const inst of Object.keys(want)) assert.match(bouncer, new RegExp(`${inst}: \\{ condition: service_healthy \\}`), `pgbouncer after ${inst}`);
+  assert.doesNotMatch(bouncer, /postgres: \{/, 'pgbouncer never waits for the legacy database');
+});
+
+test('pgbouncer.ini: explicit routes per database (an unknown name is refused), per-database caps, no global cap', () => {
+  const ini = readText('infra/pgbouncer/pgbouncer.ini');
+  const section = (name) => new RegExp(`^\\[${name}\\]\\n((?:(?!\\[)[^\\n]*\\n)*)`, 'm').exec(ini)?.[1] ?? '';
+  const routes = section('databases').split('\n').filter((l) => l.trim() && !l.startsWith(';'))
+    .map((l) => l.replace(/\s+/g, ' ').trim()).sort();
+  const caps = { commerce: 60, waitingroom: 40, catalog: 30, identity: 25, ticketing: 25, notification: 10 };
+  assert.deepEqual(routes, Object.entries(caps)
+    .map(([db, cap]) => `${db} = host=${INSTANCE[db]} port=5432 dbname=${db} max_db_connections=${cap}`).sort());
+  assert.doesNotMatch(section('pgbouncer'), /^max_db_connections/m, 'the per-database caps replace the global one');
+  for (const [role, cap] of Object.entries({ svc_commerce: 20, svc_waitingroom: 20, svc_catalog: 15, svc_identity: 15, svc_ticketing: 15, svc_notification: 5, dticket: 5 })) {
+    assert.match(section('users'), new RegExp(`^${role} = max_user_connections=${cap}$`, 'm'), role);
+  }
 });

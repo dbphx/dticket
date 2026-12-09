@@ -9,8 +9,9 @@
 // Configuration is the process environment; with -envfile (dev only) the repo's .env.example, .env and
 // .env.local are loaded first (process env wins), as for cmd/api.
 //   - TICKETING_DATABASE_URL (required; DATABASE_URL is never read): the service's DSN, role svc_ticketing in deployments, e.g.
-//     postgres://svc_ticketing:…@postgres:5432/dticket?search_path=ticketing. Without a search_path it is set to
-//     ticketing; any other search_path is refused (unqualified SQL must land in the ticketing tables).
+//     postgres://svc_ticketing:…@pgbouncer:6432/ticketing?search_path=ticketing. Without a search_path it is set to
+//     ticketing; any other search_path is refused (unqualified SQL must land in the ticketing tables), and a
+//     database other than ticketing at pool start (platform.VerifyDatabase).
 //   - KAFKA_BROKERS (default 127.0.0.1:19092), TICKETING_PG_MAX_CONNS (default 8), LOG_LEVEL.
 //   - IDENTITY_JWKS_URL (default http://localhost:4021/v1/auth/.well-known/jwks.json), IDENTITY_ISSUER (default
 //     dticket-identity), IDENTITY_AUDIENCE (default web): the buyer tokens (verified locally, cached JWKS). No
@@ -199,7 +200,7 @@ func run(ctx context.Context, cfg config, signer *qr.Signer, log *slog.Logger) e
 		defer cancel()
 		_ = shutdownTracing(tctx)
 	}()
-	pool, err := platform.NewPGPool(ctx, cfg.databaseURL, int32(cfg.maxConns), 0)
+	pool, err := platform.NewServicePGPool(ctx, cfg.databaseURL, int32(cfg.maxConns), 0, tickets.Schema, cfg.dev)
 	if err != nil {
 		return fmt.Errorf("postgres: %w", err)
 	}
