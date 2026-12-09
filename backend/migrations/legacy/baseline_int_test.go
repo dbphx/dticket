@@ -515,7 +515,7 @@ func TestUpServiceRefusesLegacyDB(t *testing.T) {
 	for _, d := range migrations.Services() {
 		err := migrations.UpService(context.Background(), d, L.url(t, "legacy"))
 		require.True(t, errors.Is(err, migrations.ErrLegacyDatabase), "%s: %v", d.Name, err)
-		require.ErrorContains(t, err, "ops/runbooks/db-split.md")
+		require.ErrorContains(t, err, "tools/dev/db-split/README.md")
 	}
 }
 

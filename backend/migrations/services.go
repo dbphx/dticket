@@ -73,7 +73,7 @@ var (
 	// ErrExternalDatabase: UpService was given a KindExternal database.
 	ErrExternalDatabase = errors.New("external database: migrated by its own tool")
 	// ErrLegacyDatabase: the target is the legacy monolith (public.goose_db_version exists).
-	ErrLegacyDatabase = errors.New("legacy monolith database: see ops/runbooks/db-split.md")
+	ErrLegacyDatabase = errors.New("legacy monolith database: run the dev cutover first, see tools/dev/db-split/README.md")
 )
 
 // UpService applies d's chain to its head on ownerURL (the database's owner DSN): CREATE SCHEMA IF NOT EXISTS
