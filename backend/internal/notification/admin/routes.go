@@ -1,7 +1,6 @@
 // Package admin is the notification service's backoffice API: the ticket e-mails (emails.go), moved from
 // catalogadmin (plan services-split Task 6). The gateway routes /v1/admin/emails* on the backoffice listener
-// (:8081) to the notification service; the api mounts the same module only in NOTIFICATION_MODE=inprocess
-// (the rollback).
+// (:8081) to the notification service; commerce, its backup server there, answers 503 (NewUnavailable).
 //
 // Staff auth is the backoffice's (adapters.StaffAuth: mock X-Dev-Staff only in dev, real = 401 until spec 04);
 // writes take application/json (415) and no fields; every resend writes an audit_log row of the notification

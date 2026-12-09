@@ -42,32 +42,12 @@ type CustomerSource interface {
 	Get(ctx context.Context, customerID string, tokenVersion int64) (Buyer, CustomerStatus, error)
 }
 
-// TableSource reads identity's customer row directly (CUSTOMER_SOURCE=table: the read before the projection,
-// kept as the rollback). The table is identity's (schema identity since 00022): the api's role needs
-// migrations/ops/grant-identity-to-commerce.sql when it is not the owner.
-type TableSource struct{ Pool *pgxpool.Pool }
-
-// Get implements CustomerSource. A missing row is CustomerStatus{} without error.
-func (s TableSource) Get(ctx context.Context, customerID string, _ int64) (Buyer, CustomerStatus, error) {
-	var b Buyer
-	var st CustomerStatus
-	if _, err := uuid.Parse(customerID); err != nil {
-		return b, st, nil
-	}
-	err := s.Pool.QueryRow(ctx, `SELECT status, phone_verified_at IS NOT NULL, full_name, COALESCE(contact_email, email)::text, phone
-              FROM identity.customer WHERE id = $1`, customerID).Scan(&st.Status, &st.PhoneVerified, &b.Name, &b.Email, &b.Phone)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Buyer{}, CustomerStatus{}, nil
-	}
-	return b, st, err
-}
-
 // ProfileTimeout is the deadline of the GetBuyerProfile fallback (plan "gRPC rules": profile reads 300 ms;
 // the client retries UNAVAILABLE inside it).
 const ProfileTimeout = 300 * time.Millisecond
 
-// ProjectionSource reads commerce.customer_proj (CUSTOMER_SOURCE=projection): one indexed read on the buy
-// path's own database, as the customer read was before. The row is used when its version is at least the
+// ProjectionSource reads commerce.customer_proj: one indexed read on the buy path's own database (the read of
+// identity's own customer table, CUSTOMER_SOURCE=table, was removed with database-per-service, GO-API-147). The row is used when its version is at least the
 // token's cv. Otherwise (no row yet, or a row older than a change the token was minted after: the buyer
 // verified the phone or completed the profile less than the relay lag ago) it asks identity
 // (ProfileService.GetBuyerProfile, ProfileTimeout), counts it in dticket_customer_proj_fallback_total and
@@ -80,7 +60,8 @@ const ProfileTimeout = 300 * time.Millisecond
 // identity mints no new token for a locked customer (refresh refuses). A token minted after an unblock
 // carries the new cv, so a row that still says locked is re-read from identity.
 type ProjectionSource struct {
-	Pool     *pgxpool.Pool
+	Pool *pgxpool.Pool
+	// Profiles is identity's ProfileService (the fallback); nil = none: a miss or a stale row is an error (503).
 	Profiles identityv1.ProfileServiceClient
 	Timeout  time.Duration // 0 = ProfileTimeout
 	Log      *slog.Logger
@@ -125,6 +106,9 @@ func (s *ProjectionSource) Get(ctx context.Context, customerID string, tokenVers
 		fallbackMiss.Add(1)
 	default:
 		return Buyer{}, CustomerStatus{}, fmt.Errorf("customer_proj: %w", err)
+	}
+	if s.Profiles == nil { // no identity client (orders.New's default): the answer is unknown, fail closed
+		return Buyer{}, CustomerStatus{}, errors.New("customer_proj: no current row and no identity client")
 	}
 	timeout := s.Timeout
 	if timeout <= 0 {

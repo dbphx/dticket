@@ -116,19 +116,11 @@ func carriedIDs(rows []CarriedOrder) []string {
 
 func sorted(xs ...string) []string { slices.Sort(xs); return xs }
 
-// TestCarriedOrders runs on both sources: the waitingroom.carried_order projection (WR_ORDER_EVENTS=kafka, the
-// default) and commerce's hold / orders (outbox, the rollback); same orders, same answers.
+// TestCarriedOrders: the waitingroom.carried_order projection (the read of commerce's hold / orders,
+// WR_ORDER_EVENTS=outbox, was removed with database-per-service).
 func TestCarriedOrders(t *testing.T) {
 	c := startPgCtx(t)
-	for _, src := range []string{"projection", "commerce"} {
-		t.Run(src, func(t *testing.T) {
-			repo := NewRepo(c.pool)
-			if src == "commerce" {
-				repo.WithCommerceCarried()
-			}
-			testCarriedOrders(t, c, repo, src)
-		})
-	}
+	testCarriedOrders(t, c, NewRepo(c.pool), "projection")
 }
 
 func resetCarried(t *testing.T, c *pgCtx) {
@@ -260,16 +252,9 @@ func testCarriedOrders(t *testing.T, c *pgCtx, repo *Repo, src string) {
 			require.NoError(t, rows.Err())
 			return plan
 		}
-		if src == "projection" {
-			plan := explain(carriedProjSQL, s.EventID, uuid.NewString())
-			require.NotContains(t, plan, "Seq Scan", plan)
-			require.Contains(t, plan, "carried_order_live", plan)
-			return
-		}
-		for _, plan := range []string{explain(carriedEventSQL, s.EventID, uuid.NewString())} {
-			require.NotContains(t, plan, "Seq Scan", plan)
-			require.True(t, strings.Contains(plan, "orders_pending_expiry") || strings.Contains(plan, "hold_expiry_idx"), plan)
-		}
+		plan := explain(carriedProjSQL, s.EventID, uuid.NewString())
+		require.NotContains(t, plan, "Seq Scan", plan)
+		require.Contains(t, plan, "carried_order_live", plan)
 	})
 }
 

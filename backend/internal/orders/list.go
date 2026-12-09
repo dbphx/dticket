@@ -21,7 +21,6 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/dticket/backend/internal/api"
-	"github.com/dticket/backend/internal/catalog"
 )
 
 const (
@@ -150,22 +149,15 @@ func ParseListQuery(q map[string][]string) (ListQuery, error) {
 	return out, nil
 }
 
-// ListOrders reads one page of customerID's orders. The event and show display come from src's rows
-// (commerce's sale_event / sale_show; catalog's event / show / venue in the rollback); an order whose event
-// has no row yet shows empty fields.
-func ListOrders(ctx context.Context, q querier, src catalog.SaleSource, customerID string, lq ListQuery) (OrderPage, error) {
+// ListOrders reads one page of customerID's orders. The event and show display come from commerce's
+// sale_event / sale_show; an order whose event has no row yet shows empty fields.
+func ListOrders(ctx context.Context, q querier, customerID string, lq ListQuery) (OrderPage, error) {
 	page := OrderPage{Items: []OrderSummary{}}
 	cid, err := uuid.Parse(customerID)
 	if err != nil { // a token whose sub is not a customer id owns no order
 		return page, nil
 	}
 	join := ` LEFT JOIN sale_event e ON e.id = o.event_id LEFT JOIN sale_show s ON s.id = o.show_id`
-	venue := `s.venue_name`
-	if !src.Projection() {
-		join = ` LEFT JOIN catalog.event e ON e.id = o.event_id LEFT JOIN catalog.show s ON s.id = o.show_id
-      LEFT JOIN catalog.venue v ON v.id = s.venue_id`
-		venue = `v.name`
-	}
 	var statuses []string
 	for _, s := range lq.Statuses {
 		statuses = append(statuses, string(s))
@@ -183,7 +175,7 @@ func ListOrders(ctx context.Context, q querier, src catalog.SaleSource, customer
 		args = append(args, lq.After.CreatedAt, lq.After.ID)
 	}
 	rows, err := q.Query(ctx, `SELECT o.id::text, o.code, o.status::text, o.event_id::text, coalesce(e.title, ''),
-        coalesce(e.slug, ''), o.show_id::text, coalesce(s.name, ''), s.starts_at, coalesce(`+venue+`, ''),
+        coalesce(e.slug, ''), o.show_id::text, coalesce(s.name, ''), s.starts_at, coalesce(s.venue_name, ''),
         (SELECT count(*) FROM order_item i WHERE i.order_id = o.id)::int, o.total_amount, o.refunded_amount,
         o.created_at, o.expires_at, o.paid_at
       FROM orders o`+join+where+`
@@ -230,7 +222,7 @@ func (m *Module) list(w http.ResponseWriter, r *http.Request) {
 		m.svc.renderErr(w, r, err)
 		return
 	}
-	p, err := ListOrders(r.Context(), m.svc.pool, m.svc.Sale, api.CustomerID(r.Context()), lq)
+	p, err := ListOrders(r.Context(), m.svc.pool, api.CustomerID(r.Context()), lq)
 	if err != nil {
 		m.svc.renderErr(w, r, err)
 		return

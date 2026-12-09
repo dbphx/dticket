@@ -57,10 +57,10 @@ func TestPaymentCreateRateLimited(t *testing.T) {
 	e := startEnv(t)
 	tun := guard.DefaultTuning()
 	tun.RedisTimeout = 2 * time.Second
-	g := guard.New(guard.Deps{Redis: e.rdb, Pool: e.pool, QueueSource: guard.QueueSourceWRPG, // the order path's tests seed the waiting room's tables; the projection source is internal/guard's (both sources)
+	g := guard.New(guard.Deps{Redis: e.rdb, Pool: e.pool, Directory: wrTables{e.pool}, // the order path's tests seed the waiting room's tables (wrtables_int_test.go)
 		JwksURL: e.queue.url, Tuning: &tun, Log: e.log})
 	auth := api.NewRemoteBuyerAuth(e.identity.url, "mock-identity", "dticket", e.log)
-	e.h = api.NewServer(api.Deps{Orders: orders.New(e.osvc, auth, g),
+	e.h = api.NewServer(api.Deps{Orders: orders.New(e.osvc, auth, g).WithCustomerSource(customerTable{e.pool}),
 		Payments: New(e.svc, auth).WithRateLimit(ratelimit.New(e.rdb, e.log))})
 	s := seedShow(t, e.pool, 100)
 	o := e.newOrder(t, s, 1)

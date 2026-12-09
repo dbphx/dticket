@@ -48,57 +48,18 @@ type SaleLocker interface {
 	LockForSale(ctx context.Context, tx pgx.Tx, showID string) (SaleState, error)
 }
 
-// SaleSource is SALE_STATE_SOURCE: which rows the sale paths (holds, orders, payments, the guard's show →
-// event lookup) read. It is itself a SaleLocker.
-//   - SaleFromProjection (the default; the zero value): commerce's commerce.sale_event / sale_show, whose sale
-//     state commerce's SaleStateService owns (internal/orders/saleproj) and whose descriptive columns are
-//     catalog's snapshots.
-//   - SaleFromCatalog (the rollback): catalog's event / show tables.
+// SaleSource is the SaleLocker of the sale paths (holds, orders, payments): commerce's commerce.sale_event /
+// sale_show, whose sale state commerce's SaleStateService owns (internal/orders/saleproj) and whose descriptive
+// columns are catalog's snapshots. SaleFromProjection is the only value (the zero value too): the rollback to
+// catalog's own tables (SALE_STATE_SOURCE=catalog) was removed with database-per-service (GO-API-147).
 type SaleSource string
 
-const (
-	SaleFromProjection SaleSource = "projection"
-	SaleFromCatalog    SaleSource = "catalog"
-)
+// SaleFromProjection is commerce's sale projection.
+const SaleFromProjection SaleSource = "projection"
 
-// Projection reports whether s reads commerce's sale projection (anything but catalog: the zero value too).
-func (s SaleSource) Projection() bool { return s != SaleFromCatalog }
-
-// LockForSale implements SaleLocker with the locker of s.
+// LockForSale implements SaleLocker on commerce's sale projection.
 func (s SaleSource) LockForSale(ctx context.Context, tx pgx.Tx, showID string) (SaleState, error) {
-	if s.Projection() {
-		return projectionLocker{}.LockForSale(ctx, tx, showID)
-	}
-	return catalogTablesLocker{}.LockForSale(ctx, tx, showID)
-}
-
-// catalogTablesLocker locks catalog's event, then show FOR SHARE. An admin cancel / pause locks the same rows
-// FOR UPDATE (internal/catalogadmin: event → show → ticket_type). Since the catalog extraction (Task 12) those
-// rows are in schema catalog, read across the schemas on purpose: commerce's role needs
-// ops/grant-catalog-to-commerce.sql (SELECT, and UPDATE (id) for the row lock).
-type catalogTablesLocker struct{}
-
-func (catalogTablesLocker) LockForSale(ctx context.Context, tx pgx.Tx, showID string) (SaleState, error) {
-	var st SaleState
-	err := tx.QueryRow(ctx, `SELECT event_id::text FROM catalog.show WHERE id = $1`, showID).Scan(&st.EventID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return st, ErrSalesClosed
-	}
-	if err != nil {
-		return st, err
-	}
-	if err := tx.QueryRow(ctx, `SELECT status::text, sale_stopped_at IS NOT NULL FROM catalog.event WHERE id = $1 FOR SHARE`,
-		st.EventID).Scan(&st.EventStatus, &st.Stopped); err != nil {
-		return st, err
-	}
-	if err := tx.QueryRow(ctx, `SELECT status::text, starts_at <= now() FROM catalog.show WHERE id = $1 FOR SHARE`, showID).
-		Scan(&st.ShowStatus, &st.Started); err != nil {
-		return st, err
-	}
-	if !st.open() {
-		return st, ErrSalesClosed
-	}
-	return st, nil
+	return projectionLocker{}.LockForSale(ctx, tx, showID)
 }
 
 // projectionLocker locks commerce's sale_event, then sale_show FOR SHARE (unqualified: commerce's search_path) (SaleStateService's commands

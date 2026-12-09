@@ -16,9 +16,7 @@ import (
 
 // ProfileServer is dticket.identity.v1.ProfileService over the customer table (plan services-split "Proto
 // packages"). Callers (grpcx.Allowlist): commerce, catalog, notification, waiting-room. cmd/identity serves
-// it (IDENTITY_GRPC_ADDR, :9021); in the api's IDENTITY_MODE=inprocess rollback the api registers it on its
-// own gRPC server (API_GRPC_ADDR). Callers reach it only through a gRPC client, so where it runs is a
-// deployment choice.
+// it (IDENTITY_GRPC_ADDR, :9021). Callers reach it only through a gRPC client.
 type ProfileServer struct {
 	identityv1.UnimplementedProfileServiceServer
 	DB Querier

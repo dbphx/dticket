@@ -8,21 +8,18 @@ import (
 	"errors"
 	"fmt"
 	"github.com/dticket/backend/internal/platform"
-	"log/slog"
 	"net"
 	"net/mail"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
-	ticketmail "github.com/dticket/backend/internal/mail"
 	"github.com/dticket/backend/internal/platform/auditlog"
 	"github.com/dticket/backend/internal/platform/grpcx"
 	"github.com/dticket/backend/internal/platform/kafkax"
 	"github.com/dticket/backend/internal/platform/proxyaddr"
-	"github.com/dticket/backend/internal/tickets"
-	"github.com/dticket/backend/internal/tickets/qr"
 )
 
 // Config is the api process configuration, read from the environment by LoadConfig.
@@ -31,9 +28,11 @@ type Config struct {
 	// InternalAddr is API_INTERNAL_ADDR (default ":9020"): the internal listener (/healthz, /readyz,
 	// /metrics), never published or routed by the gateway.
 	InternalAddr string
-	DatabaseURL  string // DATABASE_URL
-	RedisURL     string // REDIS_URL
-	RedisCAFile  string // REDIS_CA_FILE: CA of a rediss:// server (the dev CA; empty = system roots)
+	// DatabaseURL is the caller's (commerce: COMMERCE_DATABASE_URL, app.LoadConfig); LoadConfig never reads
+	// DATABASE_URL (GO-API-147: every service has its own database and DSN).
+	DatabaseURL string
+	RedisURL    string // REDIS_URL
+	RedisCAFile string // REDIS_CA_FILE: CA of a rediss:// server (the dev CA; empty = system roots)
 	// KafkaBrokers is KAFKA_BROKERS (comma list of host:port, default 127.0.0.1:19092, the compose EXTERNAL
 	// listener). The outbox relay publishes there (never on a request path); the api starts and serves
 	// without a reachable Kafka, and the outbox rows wait.
@@ -43,58 +42,24 @@ type Config struct {
 	// Audit is the audit log's producer (AUDITLOG_ENABLED, AUDITLOG_HASH_SALT, AUDITLOG_QUEUE_SIZE,
 	// AUDITLOG_KAFKA_BROKERS; platform/auditlog). The zero value is off. The service sets Audit.Service.
 	Audit auditlog.Config
-	// TicketingMode is TICKETING_MODE: "service" (default: the ticketing service issues the tickets from
-	// order.paid on Kafka; the api runs nothing of ticketing) or "inprocess" (the rollback: payments queues
-	// tickets.issue in the ticketing schema with PAID and the api runs ticketing itself).
-	TicketingMode string
-	// TicketSigner signs the ticket QRs when TicketingMode is inprocess (TICKET_SIGNING_KEYS,
-	// TICKET_SIGNING_ACTIVE_KID; required then outside development / test; nil in development without them:
-	// tickets.issue retries). nil with TicketingMode service (cmd/ticketing signs).
-	TicketSigner *qr.Signer
-	// NotificationMode is NOTIFICATION_MODE: "service" (default: cmd/notification consumes tickets.issued,
-	// sends the ticket e-mail and serves /v1/admin/emails*; the api runs nothing of it) or "inprocess" (the
-	// rollback: the api runs the notification consumer, the email.send runner on the notification schema and
-	// the e-mail routes; with TICKETING_MODE=inprocess its ticketing also queues the e-mail in the issuing
-	// transaction). "kafka" (Task 5's name for the consumer-in-the-api mode) is read as "service".
-	NotificationMode string
-	// WebBaseURL is WEB_BASE_URL (mail.ParseWebBaseURL), read with NotificationMode inprocess only: the ticket
-	// e-mail links to {WebBaseURL}/tickets.
-	WebBaseURL string
 	// GRPCAddr is API_GRPC_ADDR (default ":9023"): the commerce gRPC server (OrderQueryService ←
 	// notification), never published. Outside DevEnv it needs GRPCTLS (mTLS, the caller is the certificate
 	// SAN); in dev it is plaintext and the caller is the x-dticket-caller header.
 	GRPCAddr string
 	GRPCTLS  grpcx.TLSFiles // GRPC_TLS_CERT, GRPC_TLS_KEY, GRPC_TLS_CA
-	// CustomerSource is CUSTOMER_SOURCE: "projection" (default: POST /v1/me/orders reads its buyer from
-	// commerce.customer_proj, with ProfileService.GetBuyerProfile on a miss or a row older than the token's
-	// cv) or "table" (the rollback: identity's customer row, read directly while it shares the database).
-	CustomerSource string
-	// SaleStateSource is SALE_STATE_SOURCE: "projection" (default since plan services-split Task 10: holds,
-	// orders, payments and the guard lock / read commerce.sale_event / sale_show, the orders.cancel_show job
-	// closes the orders of a cancel) or "catalog" (the rollback: they read catalog's event / show rows; the
-	// cancel job then waits until catalog's rows show the cancel too).
-	SaleStateSource string
-	// GuardQueueSource is GUARD_QUEUE_SOURCE: "projection" (default since plan services-split Task 14: the
-	// guard's PG reads of the waiting room, Resolve and the Redis-down fallbacks, go to commerce.wr_queue /
-	// wr_revocation, fed by the consumer group commerce.wr-projection) or "wrpg" (the rollback: the waiting
-	// room's own tables, with ops/grant-wr-to-commerce.sql).
-	GuardQueueSource string
-	// IdentityMode is IDENTITY_MODE: "remote" (default: cmd/identity serves /v1/auth/*, /v1/me, /dev/* and the
-	// identity gRPC; the api mounts no identity route, verifies buyer tokens against IdentityJwksURL and calls
-	// IdentityGRPCAddr) or "inprocess" (the rollback: the api runs identity on its own pool with
-	// search_path=identity, registers its gRPC services on API_GRPC_ADDR and relays identity.outbox). The
-	// queue's adapter values of the same variable (mock, real), which a shared env file carries, read as remote.
-	IdentityMode string
+	// The cross-database rollbacks CUSTOMER_SOURCE=table, SALE_STATE_SOURCE=catalog, GUARD_QUEUE_SOURCE=wrpg,
+	// IDENTITY_MODE / TICKETING_MODE / NOTIFICATION_MODE=inprocess are startup errors since GO-API-147
+	// (platform.RemovedMode): commerce reads identity, catalog and the waiting room only through its projections
+	// (customer_proj, sale_event / sale_show, wr_queue / wr_revocation) and their gRPC; ticketing, notification
+	// and identity run in their own services.
 	// IdentityJwksURL is IDENTITY_JWKS_URL (default http://localhost:4021/v1/auth/.well-known/jwks.json):
-	// identity's key set, cached (jwks.BuyerOptions), in remote mode.
+	// identity's key set, cached (jwks.BuyerOptions).
 	IdentityJwksURL string
-	// IdentityGRPCAddr is IDENTITY_GRPC (default localhost:9021 in remote
-	// mode): identity's gRPC (ProfileService for the customer_proj fallback, CustomerAdminService for a risk
-	// flag's block). inprocess with it unset = this api's own gRPC server.
+	// IdentityGRPCAddr is IDENTITY_GRPC (default localhost:9021): identity's gRPC (ProfileService for the
+	// customer_proj fallback, CustomerAdminService for a risk flag's block).
 	IdentityGRPCAddr string
-	// IdentityGRPCServerName is IDENTITY_GRPC_SERVER_NAME: the certificate name the mTLS client of identity's
-	// gRPC expects. Default: identity when IDENTITY_GRPC names a server, commerce when the api dials its own
-	// (inprocess, IDENTITY_GRPC unset). The rollback with IDENTITY_GRPC=api:9023 sets commerce.
+	// IdentityGRPCServerName is IDENTITY_GRPC_SERVER_NAME (default identity): the certificate name the mTLS
+	// client of identity's gRPC expects.
 	IdentityGRPCServerName string
 
 	WrJwksURL    string // WR_JWKS_URL (admission tokens), default http://localhost:$QUEUE_HTTP_PORT/wr/v1/.well-known/jwks.json
@@ -106,8 +71,8 @@ type Config struct {
 	// it an expiry wave at a sale's end waits on the pool instead of on PG.
 	WorkerPGMaxConns int
 
-	// Buyer access tokens are issued by the identity module in this process (iss/aud below) and verified
-	// against its own key; the queue verifies them through IDENTITY_JWKS_URL (this api's JWKS route).
+	// Buyer access tokens are issued by the identity service (iss/aud below); commerce and the queue verify them
+	// through IDENTITY_JWKS_URL. The signing key, OTP and dev switches are identity's (LoadIdentityConfig).
 	IdentityIssuer   string // IDENTITY_ISSUER, default dticket-identity
 	IdentityAudience string // IDENTITY_AUDIENCE, default web
 	OtpMode          string // OTP_MODE: log (real is refused until a provider exists)
@@ -254,10 +219,6 @@ func LoadConfig(env map[string]string) (Config, error) {
 	if c.WorkerPGMaxConns < 2 {
 		return Config{}, errors.New("WORKER_PG_MAX_CONNS must be >= 2")
 	}
-	c.DatabaseURL = get("DATABASE_URL")
-	if c.DatabaseURL == "" {
-		c.DatabaseURL = "postgres://dticket:dticket@localhost:5432/dticket"
-	}
 	c.RedisURL = get("REDIS_URL")
 	if c.RedisURL == "" {
 		c.RedisURL = "redis://localhost:6379"
@@ -269,24 +230,8 @@ func LoadConfig(env map[string]string) (Config, error) {
 	if c.KafkaSecurity, err = kafkax.SecurityFromGetter(func(k string) string { return get(k) }); err != nil {
 		return Config{}, err
 	}
-	switch c.TicketingMode = get("TICKETING_MODE"); c.TicketingMode {
-	case "":
-		c.TicketingMode = "service"
-	case "service", "inprocess":
-	default:
-		return Config{}, fmt.Errorf("TICKETING_MODE: %q is not service or inprocess", c.TicketingMode)
-	}
-	switch c.NotificationMode = get("NOTIFICATION_MODE"); c.NotificationMode {
-	case "", "kafka":
-		c.NotificationMode = "service"
-	case "service", "inprocess":
-	default:
-		return Config{}, fmt.Errorf("NOTIFICATION_MODE: %q is not service or inprocess", c.NotificationMode)
-	}
-	if c.NotificationMode == "inprocess" {
-		if c.WebBaseURL, err = ticketmail.ParseWebBaseURL(get("WEB_BASE_URL"), platform.IsDevelopment(env)); err != nil {
-			return Config{}, err
-		}
+	if err := removedModes(get); err != nil {
+		return Config{}, err
 	}
 	c.GRPCAddr = ":9023"
 	if v := get("API_GRPC_ADDR"); v != "" {
@@ -297,49 +242,16 @@ func LoadConfig(env map[string]string) (Config, error) {
 	} else if _, ip, _ := net.SplitHostPort(c.InternalAddr); p == strconv.Itoa(c.Port) || p == ip {
 		return Config{}, fmt.Errorf("API_GRPC_ADDR: %q uses API_PORT or API_INTERNAL_ADDR's port", c.GRPCAddr)
 	}
-	switch c.CustomerSource = get("CUSTOMER_SOURCE"); c.CustomerSource {
-	case "":
-		c.CustomerSource = "projection"
-	case "projection", "table":
-	default:
-		return Config{}, fmt.Errorf("CUSTOMER_SOURCE: %q is not projection or table", c.CustomerSource)
-	}
-	switch c.SaleStateSource = get("SALE_STATE_SOURCE"); c.SaleStateSource {
-	case "":
-		c.SaleStateSource = "projection"
-	case "catalog", "projection":
-	default:
-		return Config{}, fmt.Errorf("SALE_STATE_SOURCE: %q is not catalog or projection", c.SaleStateSource)
-	}
-	switch c.GuardQueueSource = get("GUARD_QUEUE_SOURCE"); c.GuardQueueSource {
-	case "":
-		c.GuardQueueSource = "projection"
-	case "projection", "wrpg":
-	default:
-		return Config{}, fmt.Errorf("GUARD_QUEUE_SOURCE: %q is not projection or wrpg", c.GuardQueueSource)
-	}
-	switch c.IdentityMode = get("IDENTITY_MODE"); c.IdentityMode {
-	case "", "mock", "real": // unset, or the queue's adapter mode from a shared env file
-		c.IdentityMode = "remote"
-	case "remote", "inprocess":
-	default:
-		return Config{}, fmt.Errorf("IDENTITY_MODE: %q is not remote or inprocess", c.IdentityMode)
-	}
 	// IDENTITY_GRPC only: IDENTITY_GRPC_ADDR is cmd/identity's own listen address (Task 7's api name for this
 	// client is gone, so a shared env file cannot point the api at a bare ":9021")
-	if c.IdentityGRPCAddr = get("IDENTITY_GRPC"); c.IdentityGRPCAddr == "" && c.IdentityMode == "remote" {
+	if c.IdentityGRPCAddr = get("IDENTITY_GRPC"); c.IdentityGRPCAddr == "" {
 		c.IdentityGRPCAddr = "localhost:9021"
 	}
-	if c.IdentityGRPCAddr != "" {
-		if _, p, err := net.SplitHostPort(c.IdentityGRPCAddr); err != nil || p == "" {
-			return Config{}, fmt.Errorf("IDENTITY_GRPC: %q is not host:port", c.IdentityGRPCAddr)
-		}
+	if _, p, err := net.SplitHostPort(c.IdentityGRPCAddr); err != nil || p == "" {
+		return Config{}, fmt.Errorf("IDENTITY_GRPC: %q is not host:port", c.IdentityGRPCAddr)
 	}
 	if c.IdentityGRPCServerName = get("IDENTITY_GRPC_SERVER_NAME"); c.IdentityGRPCServerName == "" {
 		c.IdentityGRPCServerName = "identity"
-		if c.IdentityGRPCAddr == "" {
-			c.IdentityGRPCServerName = "commerce" // its own server, its own certificate
-		}
 	}
 	if c.IdentityJwksURL = get("IDENTITY_JWKS_URL"); c.IdentityJwksURL == "" {
 		c.IdentityJwksURL = "http://localhost:4021/v1/auth/.well-known/jwks.json"
@@ -366,11 +278,6 @@ func LoadConfig(env map[string]string) (Config, error) {
 	if c.Audit, err = auditlog.FromEnv(func(k string) string { return get(k) }, "", c.KafkaBrokers, c.KafkaSecurity, !c.DevEnv, nil); err != nil {
 		return Config{}, err
 	}
-	if c.TicketingMode == "inprocess" {
-		if c.TicketSigner, err = tickets.LoadSigner(func(k string) string { return env[k] }, c.DevEnv, slog.Default()); err != nil {
-			return Config{}, fmt.Errorf("TICKETING_MODE=inprocess: %w", err)
-		}
-	}
 	switch c.StaffAuthMode = get("STAFF_AUTH_MODE"); c.StaffAuthMode {
 	case "", "real":
 		c.StaffAuthMode = "real"
@@ -384,10 +291,9 @@ func LoadConfig(env map[string]string) (Config, error) {
 	if err := loadPayments(&c, get); err != nil {
 		return Config{}, err
 	}
-	// identity's own settings: always the token's iss / aud (BuyerAuth checks them) and the client-IP rule;
-	// the signing key, OTP and dev switches only when identity runs here (the rollback): cmd/identity checks
-	// them otherwise (LoadIdentityConfig)
-	if err := loadIdentity(&c, get, atoi, c.IdentityMode == "inprocess"); err != nil {
+	// identity's settings the api needs: the token's iss / aud (BuyerAuth checks them) and the client-IP rule;
+	// the signing key, OTP and dev switches are cmd/identity's (LoadIdentityConfig)
+	if err := loadIdentity(&c, get, atoi, false); err != nil {
 		return Config{}, err
 	}
 	c.LogLevel = get("LOG_LEVEL")
@@ -404,8 +310,9 @@ func LoadConfig(env map[string]string) (Config, error) {
 	return c, nil
 }
 
-// loadIdentity reads the identity settings (see Config.IdentityIssuer …). own: identity runs in this process,
-// so its signing key, OTP and dev switches are read and checked too. Uses c.DevEnv and c.AppEnv.
+// loadIdentity reads the identity settings (see Config.IdentityIssuer …). own: the identity service itself
+// (LoadIdentityConfig), so its signing key, OTP and dev switches are read and checked too. Uses c.DevEnv and
+// c.AppEnv.
 func loadIdentity(c *Config, get func(...string) string, atoi func(int, string, ...string) (int, error), own bool) error {
 	var err error
 	c.IdentityIssuer = get("IDENTITY_ISSUER")
@@ -744,7 +651,7 @@ func LoadIdentityConfig(env map[string]string) (Config, error) {
 		}
 		return n, nil
 	}
-	c := Config{AppEnv: get("APP_ENV"), DevEnv: platform.IsDevelopment(env), LogLevel: get("LOG_LEVEL"), IdentityMode: "inprocess"}
+	c := Config{AppEnv: get("APP_ENV"), DevEnv: platform.IsDevelopment(env), LogLevel: get("LOG_LEVEL")}
 	if c.RedisURL = get("REDIS_URL"); c.RedisURL == "" {
 		c.RedisURL = "redis://localhost:6379"
 	}
@@ -770,4 +677,32 @@ func LoadIdentityConfig(env map[string]string) (Config, error) {
 		return Config{}, errors.New("GRPC_TLS_CERT, GRPC_TLS_KEY and GRPC_TLS_CA are required outside development / test (the gRPC server's mTLS)")
 	}
 	return c, nil
+}
+
+// removedModes refuses the cross-database rollbacks removed with database-per-service (GO-API-147), naming the
+// replacement (platform.RemovedMode). The values that stay are accepted and need no field: commerce always runs
+// on its projections, with identity, ticketing and notification in their own services. IDENTITY_MODE also
+// accepts the queue's adapter values (mock, real) a shared env file carries.
+func removedModes(get func(...string) string) error {
+	for _, m := range []struct {
+		name, removed string
+		keep          []string
+	}{
+		{"CUSTOMER_SOURCE", "table", []string{"projection"}},
+		{"SALE_STATE_SOURCE", "catalog", []string{"projection"}},
+		{"GUARD_QUEUE_SOURCE", "wrpg", []string{"projection"}},
+		{"IDENTITY_MODE", "inprocess", []string{"remote", "mock", "real"}},
+		{"TICKETING_MODE", "inprocess", []string{"service"}},
+		{"NOTIFICATION_MODE", "inprocess", []string{"service", "kafka"}},
+	} {
+		v := get(m.name)
+		if v == "" || slices.Contains(m.keep, v) {
+			continue
+		}
+		if v == m.removed {
+			return platform.RemovedMode(m.name, v)
+		}
+		return fmt.Errorf("%s: %q is not %s", m.name, v, m.keep[0])
+	}
+	return nil
 }

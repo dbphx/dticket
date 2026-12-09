@@ -25,16 +25,15 @@ const ConsumerGroup = "notification"
 const TopicTicket = "dticket.ticketing.ticket.v1"
 
 // Schema holds email_message, the job table of email.send and the inbox of the group (plan services-split
-// Task 6). ApplyIssued writes them schema-qualified: it also runs in a transaction whose search_path is
-// ticketing (IssuedHook of the api's TICKETING_MODE=inprocess with NOTIFICATION_MODE=inprocess).
+// Task 6). ApplyIssued writes them schema-qualified, so it also runs in a transaction whose search_path is
+// ticketing (a tickets.IssuedHook, in tests).
 const Schema = "notification"
 
 var unmarshal = protojson.UnmarshalOptions{DiscardUnknown: true}
 
 // Consumer turns tickets.issued into the ticket e-mail (plan services-split, Consumer groups
 // "notification"): email_message once per order (ON CONFLICT (order_id) DO NOTHING) with its email.send
-// job, and the inbox row, in one transaction. Runs in cmd/notification, or in cmd/api with
-// NOTIFICATION_MODE=inprocess (the rollback).
+// job, and the inbox row, in one transaction. Runs in cmd/notification.
 type Consumer struct {
 	pool *pgxpool.Pool
 	log  *slog.Logger

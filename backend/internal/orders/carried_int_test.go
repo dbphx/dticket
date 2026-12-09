@@ -17,7 +17,7 @@ import (
 	eventsv1 "github.com/dticket/backend/gen/dticket/events/v1"
 
 	"github.com/dticket/backend/internal/wr/core"
-	wrpg "github.com/dticket/backend/internal/wr/pg"
+	wrrepo "github.com/dticket/backend/internal/wr/pg"
 )
 
 func TestCarriedBuyerAtGoLive(t *testing.T) {
@@ -54,14 +54,14 @@ func TestCarriedBuyerAtGoLive(t *testing.T) {
 		placed.OrderID).Scan(&raw))
 	var oc eventsv1.OrderCreated
 	require.NoError(t, protojson.Unmarshal(raw, &oc), string(raw))
-	require.NoError(t, wrpg.ApplyCarriedCreated(bg, e.pool, wrpg.CarriedCreated{OrderID: oc.GetOrderId(), EventID: oc.GetEventId(),
+	require.NoError(t, wrrepo.ApplyCarriedCreated(bg, e.pool, wrrepo.CarriedCreated{OrderID: oc.GetOrderId(), EventID: oc.GetEventId(),
 		Jti: oc.GetAdmissionJti(), HoldExpiresAt: oc.GetHoldExpiresAt().AsTime()}))
 
 	// the order placed before go-live is what E's queue counts as carried (main counts none)
-	main, err := wrpg.NewRepo(e.pool).CarriedOrders(bg, core.MainQid, uuid.NewString())
+	main, err := wrrepo.NewRepo(e.pool).CarriedOrders(bg, core.MainQid, uuid.NewString())
 	require.NoError(t, err)
 	require.Empty(t, main)
-	rows, err := wrpg.NewRepo(e.pool).CarriedOrders(bg, e.show.EventID, uuid.NewString())
+	rows, err := wrrepo.NewRepo(e.pool).CarriedOrders(bg, e.show.EventID, uuid.NewString())
 	require.NoError(t, err)
 	var ids []string
 	for _, x := range rows {

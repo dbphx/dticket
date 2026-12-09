@@ -101,8 +101,7 @@ func startEnvQid(t *testing.T, qid string) *env {
 	if t.Failed() {
 		t.FailNow()
 	}
-	// the queue's search_path (its tables first); the outbox rollback's cursor table from its ops script
-	testkit.ApplyOps(t, purl, "grant-commerce-outbox-to-wr.sql")
+	// the queue's search_path (its tables first)
 	purl = testkit.WaitingRoomURL(t, purl)
 	rdb, err := platform.NewRedis(rurl, platform.RedisTuning{})
 	require.NoError(t, err)
@@ -136,7 +135,7 @@ func (e *env) reset(t *testing.T) {
 	require.NoError(t, e.rdb.Set(bg, e.k.Boot, "test-boot", 0).Err())
 	_, err := e.pool.Exec(bg, `TRUNCATE waiting_room_ticket, waiting_room_admission, waiting_room_revocation,
       waiting_room_serving_log, waiting_room_open_batch, waiting_room_flag, audit_log,
-      outbox, commerce.outbox, waiting_room_outbox_cursor, waiting_room_session CASCADE`)
+      outbox, commerce.outbox, waiting_room_session CASCADE`)
 	require.NoError(t, err)
 }
 
@@ -415,11 +414,11 @@ func (s *spyRepo) CarriedOrders(ctx context.Context, qid, sessionID string) ([]p
 	}
 	return s.Repo.CarriedOrders(ctx, qid, sessionID)
 }
-func (s *spyRepo) MarkReleasedAndAdvance(ctx context.Context, ended, released []string, consumer string, cur *pg.OutboxCursor) error {
-	if err := s.hit("MarkReleasedAndAdvance"); err != nil {
+func (s *spyRepo) MarkPaid(ctx context.Context, ended, released []string) error {
+	if err := s.hit("MarkPaid"); err != nil {
 		return err
 	}
-	return s.Repo.MarkReleasedAndAdvance(ctx, ended, released, consumer, cur)
+	return s.Repo.MarkPaid(ctx, ended, released)
 }
 
 // spyStore: hooks run around the real call; a hook gets the original and decides.

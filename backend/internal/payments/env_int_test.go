@@ -134,7 +134,7 @@ func (e *env) build(t *testing.T) {
 	t.Helper()
 	tun := guard.DefaultTuning()
 	tun.RedisTimeout = 2 * time.Second
-	g := guard.New(guard.Deps{Redis: e.rdb, Pool: e.pool, QueueSource: guard.QueueSourceWRPG, // the order path's tests seed the waiting room's tables; the projection source is internal/guard's (both sources)
+	g := guard.New(guard.Deps{Redis: e.rdb, Pool: e.pool, Directory: wrTables{e.pool}, // the order path's tests seed the waiting room's tables (wrtables_int_test.go)
 		JwksURL: e.queue.url, Tuning: &tun, Log: e.log})
 	auth := api.NewRemoteBuyerAuth(e.identity.url, "mock-identity", "dticket", e.log)
 	auth.SetBlocked(func(_ context.Context, cid string) (bool, error) {
@@ -148,7 +148,7 @@ func (e *env) build(t *testing.T) {
 	e.svc = NewService(e.pool, e.log, e.mock, e.vnpay)
 	e.osvc = orders.NewService(e.pool, e.log)
 	e.osvc.Payments = e.svc
-	ord := orders.New(e.osvc, auth, g)
+	ord := orders.New(e.osvc, auth, g).WithCustomerSource(customerTable{e.pool})
 	if e.limiter != nil {
 		ord = ord.WithAntiBot(orders.AntiBot{Limiter: e.limiter})
 	}

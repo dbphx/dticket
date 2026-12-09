@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/dticket/backend/internal/commerce/app"
+	"github.com/dticket/backend/internal/identity/identitytest"
 	"github.com/dticket/backend/internal/platform"
 	"github.com/dticket/backend/internal/testkit"
 	"github.com/dticket/backend/internal/wr/core"
@@ -76,6 +77,9 @@ func TestRunGuardRedisDown(t *testing.T) {
 		t.FailNow()
 	}
 	queue := keyServer(t, "/wr/v1/.well-known/jwks.json", "wra-1")
+	// identity is its own service (the IDENTITY_MODE=inprocess rollback was removed with database-per-service):
+	// its JWKS signs the buyer tokens, its gRPC answers the customer_proj fallback
+	ident := keyServer(t, "/v1/auth/.well-known/jwks.json", "dticket-identity-1")
 
 	// seed: a live PG session, the Redis cfg, two admitted buyers (entry in Redis, admission row in PG)
 	pool, err := platform.NewPGPool(ctx, purl, 2, 3*time.Second)
@@ -99,10 +103,8 @@ func TestRunGuardRedisDown(t *testing.T) {
 	require.NoError(t, rdb.HSet(ctx, k.Cfg, "state", "ACTIVE", "epoch", "7", "sessionId", sid, "holdRate", "150", "holdBudget", "6").Err())
 
 	cfg, err := app.LoadConfig(map[string]string{
-		"COMMERCE_DATABASE_URL": commerceOwnerURL(t, purl), "REDIS_URL": rurl, "WR_JWKS_URL": queue.url, "APP_ENV": "test", "IDENTITY_DEV": "1",
-		// the rollback wiring (plan services-split Task 8): identity in the api, on its own schema; the
-		// customer_proj fallback and a block reach it over this api's own gRPC
-		"IDENTITY_MODE": "inprocess",
+		"COMMERCE_DATABASE_URL": commerceOwnerURL(t, purl), "REDIS_URL": rurl, "WR_JWKS_URL": queue.url, "APP_ENV": "test",
+		"IDENTITY_JWKS_URL": ident.url, "IDENTITY_GRPC": identitytest.Serve(t, purl, nil),
 	})
 	require.NoError(t, err)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -116,22 +118,12 @@ func TestRunGuardRedisDown(t *testing.T) {
 	})
 	base := "http://" + ln.Addr().String()
 
-	// buyer tokens come from the api's own identity module (POST /dev/token, IDENTITY_DEV=1) and are
-	// verified in process
+	// buyer tokens: identity's (verified against its JWKS, cached)
 	devToken := func(cid string) string {
-		res, err := http.Post(base+"/dev/token", "application/json", strings.NewReader(`{"customerId":"`+cid+`"}`))
-		require.NoError(t, err)
-		defer res.Body.Close()
-		require.Equal(t, 200, res.StatusCode)
-		var out struct{ AccessToken, CustomerID string }
-		require.NoError(t, json.NewDecoder(res.Body).Decode(&out))
-		require.Equal(t, cid, out.CustomerID)
-		return out.AccessToken
+		now := time.Now().Unix()
+		return ident.sign(t, jwt.MapClaims{"iss": "dticket-identity", "aud": "web", "sub": cid, "phone_verified": true,
+			"blocked": false, "iat": now, "exp": now + 900})
 	}
-	jw, err := http.Get(base + "/v1/auth/.well-known/jwks.json")
-	require.NoError(t, err)
-	_ = jw.Body.Close()
-	require.Equal(t, 200, jw.StatusCode)
 
 	// a show on sale (orders hold real tickets now)
 	var showID, ttID string
@@ -225,16 +217,5 @@ func TestRunGuardRedisDown(t *testing.T) {
 	start := time.Now()
 	code, body = order(b)
 	require.Equal(t, 201, code, "Redis down must use the in-process fallback, not 503: %s", body)
-	require.Less(t, time.Since(start), 2*time.Second)
-
-	// I4: identity on Redis down answers 503 with Retry-After, fast (own client: no retry, one dial)
-	start = time.Now()
-	res, err = http.Post(base+"/v1/auth/otp/request", "application/json",
-		strings.NewReader(`{"channel":"email","destination":"down@redis.test","purpose":"login"}`))
-	require.NoError(t, err)
-	body2, _ := io.ReadAll(res.Body)
-	_ = res.Body.Close()
-	require.Equal(t, 503, res.StatusCode, string(body2))
-	require.NotEmpty(t, res.Header.Get("Retry-After"))
 	require.Less(t, time.Since(start), 2*time.Second)
 }

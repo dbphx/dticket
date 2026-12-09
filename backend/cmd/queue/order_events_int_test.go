@@ -27,21 +27,18 @@ import (
 	"github.com/dticket/backend/internal/wr/store"
 )
 
-// The controller process under both WR_ORDER_EVENTS values (plan services-split Task 13): an order.paid that
-// commerce writes to commerce.outbox frees the buyer's checkout slot within the e2e budget (3 s) — through the
-// relay and the waitingroom.orders consumer (kafka, the default), or through the main role's outbox poll
-// (outbox, the rollback) — and the process stops within its budget either way.
+// The controller process (plan services-split Task 13): an order.paid that commerce writes to commerce.outbox
+// frees the buyer's checkout slot within the e2e budget (3 s) through the relay and the waitingroom.orders
+// consumer, and the process stops within its budget. (The outbox poll, WR_ORDER_EVENTS=outbox, was removed with
+// database-per-service.)
 func TestControllerOrderEventsModes(t *testing.T) {
-	for _, mode := range []string{"kafka", "outbox"} {
+	for _, mode := range []string{"kafka"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			base, rurl := testkit.StartPG(t), testkit.StartRedis(t)
-			// the queue's own role and schema (Task 14); the outbox rollback runs with its ops script, as in production
-			env := map[string]string{"WR_ROLE": "controller", "DATABASE_URL": testkit.ServiceURL(t, base, "waitingroom"), "REDIS_URL": rurl,
+			// the queue's own role and schema (Task 14)
+			env := map[string]string{"WR_ROLE": "controller", "WAITINGROOM_DATABASE_URL": testkit.ServiceURL(t, base, "waitingroom"), "REDIS_URL": rurl,
 				"APP_ENV": "test", "WR_ORDER_EVENTS": mode, "KAFKA_BROKERS": "127.0.0.1:1"}
-			if mode == "outbox" {
-				testkit.ApplyOps(t, base, "grant-commerce-outbox-to-wr.sql")
-			}
 			if mode == "kafka" {
 				brokers := testkit.StartKafka(t)
 				env["KAFKA_BROKERS"] = brokers

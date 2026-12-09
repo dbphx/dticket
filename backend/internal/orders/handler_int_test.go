@@ -11,6 +11,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -25,6 +26,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
@@ -132,13 +134,32 @@ func dialProfiles(t *testing.T, addr string) identityv1.ProfileServiceClient {
 }
 
 // customerSource is the module's customer read in these tests: CUSTOMER_SOURCE=projection runs the suites
-// on the projection (every first read of a customer falls back to the in-process ProfileService); anything
-// else on the table (the default).
+// on commerce's projection (every first read of a customer falls back to the in-process ProfileService);
+// anything else reads identity's customer row on the combined test database (customerTable), so a fixture's
+// UPDATE of identity.customer applies at once.
 func (e *env) customerSource() CustomerSource {
 	if os.Getenv("CUSTOMER_SOURCE") == "projection" {
 		return &ProjectionSource{Pool: e.pool, Profiles: e.profiles}
 	}
-	return TableSource{Pool: e.pool}
+	return customerTable{pool: e.pool}
+}
+
+// customerTable reads identity's customer row directly: test-only (commerce reads its buyer from
+// customer_proj; CUSTOMER_SOURCE=table was removed with database-per-service).
+type customerTable struct{ pool *pgxpool.Pool }
+
+func (s customerTable) Get(ctx context.Context, customerID string, _ int64) (Buyer, CustomerStatus, error) {
+	var b Buyer
+	var st CustomerStatus
+	if _, err := uuid.Parse(customerID); err != nil {
+		return b, st, nil
+	}
+	err := s.pool.QueryRow(ctx, `SELECT status, phone_verified_at IS NOT NULL, full_name, COALESCE(contact_email, email)::text, phone
+              FROM identity.customer WHERE id = $1`, customerID).Scan(&st.Status, &st.PhoneVerified, &b.Name, &b.Email, &b.Phone)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Buyer{}, CustomerStatus{}, nil
+	}
+	return b, st, err
 }
 
 func startEnv(t *testing.T) *env {
@@ -179,7 +200,7 @@ func (e *env) reset(t *testing.T) {
 	require.NoError(t, err)
 	tun := guard.DefaultTuning()
 	tun.RedisTimeout = redisTimeout
-	g := guard.New(guard.Deps{Redis: e.rdb, Pool: e.pool, QueueSource: guard.QueueSourceWRPG, // the order path's tests seed the waiting room's tables; the projection source is internal/guard's (both sources)
+	g := guard.New(guard.Deps{Redis: e.rdb, Pool: e.pool, Directory: wrTables{e.pool}, // the order path's tests seed the waiting room's tables (wrtables_int_test.go)
 		JwksURL: e.queue.url, Tuning: &tun,
 		Log: slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))})
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))

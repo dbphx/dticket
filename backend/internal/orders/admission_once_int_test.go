@@ -37,7 +37,7 @@ func (e *env) withSpacing(d time.Duration) {
 	tun.RedisTimeout = redisTimeout
 	tun.HoldSpacing = d
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
-	e.guard = guard.New(guard.Deps{Redis: e.rdb, Pool: e.pool, QueueSource: guard.QueueSourceWRPG, JwksURL: e.queue.url,
+	e.guard = guard.New(guard.Deps{Redis: e.rdb, Pool: e.pool, Directory: wrTables{e.pool}, JwksURL: e.queue.url,
 		Tuning: &tun, Log: log})
 	e.h = api.NewServer(api.Deps{Orders: New(e.svc, e.auth, e.guard).WithCustomerSource(e.customerSource())})
 }

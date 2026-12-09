@@ -194,8 +194,7 @@ func run(ctx context.Context, cfg api.CatalogConfig, log *slog.Logger, ln net.Li
 	go func() { _ = runner.Run(wctx); close(workersDone) }()
 	defer func() { stopWorkers(); <-workersDone }()
 	h := api.NewServer(api.Deps{Pool: pool, Log: log, Service: "catalog", Admin: admin,
-		Catalog: catalog.New(catalog.NewRepo(pool).WithMediaBase(cfg.MediaPublicBaseURL).
-			WithAvailability(catalog.AvailabilitySource(cfg.AvailabilitySource)), log)})
+		Catalog: catalog.New(catalog.NewRepo(pool).WithMediaBase(cfg.MediaPublicBaseURL), log)})
 
 	// readiness: PG fatal; Kafka reported, never fatal (the relay keeps the rows)
 	ready := platformhealth.New(platformhealth.Ping("postgres", pool.Ping), platformhealth.Optional("kafka", producer.Ping)).WithLog(log)

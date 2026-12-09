@@ -8,7 +8,7 @@
 //
 // Configuration is the process environment; with -envfile (dev only) the repo's .env.example, .env and
 // .env.local are loaded first (process env wins), as for cmd/api.
-//   - TICKETING_DATABASE_URL (else DATABASE_URL): the service's DSN, role svc_ticketing in deployments, e.g.
+//   - TICKETING_DATABASE_URL (required; DATABASE_URL is never read): the service's DSN, role svc_ticketing in deployments, e.g.
 //     postgres://svc_ticketing:…@postgres:5432/dticket?search_path=ticketing. Without a search_path it is set to
 //     ticketing; any other search_path is refused (unqualified SQL must land in the ticketing tables).
 //   - KAFKA_BROKERS (default 127.0.0.1:19092), TICKETING_PG_MAX_CONNS (default 8), LOG_LEVEL.
@@ -22,9 +22,6 @@
 //     in dev). Required outside APP_ENV=development / test (no start without them); in development their absence
 //     is a WARN and paid orders wait for tickets (tickets.issue retries). The public keys are recorded in
 //     ticket_signing_key at start.
-//
-// Run it only with TICKETING_MODE=service in the api (the default): with the api in inprocess both issue,
-// which is safe (one set of tickets, one tickets.issued) but needless.
 package main
 
 import (
@@ -74,11 +71,8 @@ func loadConfig(env map[string]string) (config, error) {
 	c := config{databaseURL: env["TICKETING_DATABASE_URL"], addr: env["TICKETING_HTTP_ADDR"], internal: env["TICKETING_INTERNAL_ADDR"],
 		jwksURL: env["IDENTITY_JWKS_URL"], issuer: env["IDENTITY_ISSUER"], audience: env["IDENTITY_AUDIENCE"],
 		logLevel: env["LOG_LEVEL"], maxConns: 8}
-	if c.databaseURL == "" {
-		c.databaseURL = env["DATABASE_URL"]
-	}
-	if c.databaseURL == "" {
-		return c, errors.New("TICKETING_DATABASE_URL (or DATABASE_URL) is required")
+	if c.databaseURL == "" { // its own database (GO-API-147): DATABASE_URL is never read
+		return c, errors.New("TICKETING_DATABASE_URL is required")
 	}
 	switch sp := platform.SearchPathOf(c.databaseURL); sp {
 	case "":

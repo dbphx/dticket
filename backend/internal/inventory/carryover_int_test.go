@@ -9,8 +9,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
-
-	"github.com/dticket/backend/internal/catalog"
 )
 
 // Task 3 review carry-over: QUANTITY_LIMIT_EXCEEDED from the total > limit pre-check carries used (01 §3.4
@@ -60,7 +58,7 @@ func TestActiveOrderExistsFallback(t *testing.T) {
 	txA, err := pool.Begin(ctx)
 	require.NoError(t, err)
 	defer func() { _ = txA.Rollback(ctx) }()
-	_, err = catalog.SaleFromCatalog.LockForSale(ctx, txA, s.ShowID)
+	_, err = lockSale(ctx, txA, s.ShowID)
 	require.NoError(t, err)
 	_, err = CreateHold(ctx, txA, a)
 	require.NoError(t, err)
@@ -74,7 +72,7 @@ func TestActiveOrderExistsFallback(t *testing.T) {
 				return err
 			}
 			close(ready)
-			if _, err := catalog.SaleFromCatalog.LockForSale(ctx, tx, s.ShowID); err != nil {
+			if _, err := lockSale(ctx, tx, s.ShowID); err != nil {
 				return err
 			}
 			_, err := CreateHold(ctx, tx, holdReq(s, cust, 1, 10))

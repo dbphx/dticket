@@ -30,8 +30,8 @@ func Enqueue(ctx context.Context, tx pgx.Tx, queue, dedupeKey string, payload an
 	return EnqueueIn(ctx, tx, "", queue, dedupeKey, payload, runAt)
 }
 
-// EnqueueIn is Enqueue into schema's job table ("" = the job table of the search_path). For a process that
-// enqueues into another schema's runner during a split (the monolith's TICKETING_MODE=inprocess).
+// EnqueueIn is Enqueue into schema's job table ("" = the job table of the search_path): a schema-qualified
+// job table of the transaction's own database.
 func EnqueueIn(ctx context.Context, tx pgx.Tx, schema, queue, dedupeKey string, payload any, runAt time.Time) error {
 	table := "job"
 	if schema != "" {

@@ -23,6 +23,19 @@ import (
 // of a block (nil: none).
 func Start(t testing.TB, pgURL string, rdb redis.Cmdable, caller string) *grpc.ClientConn {
 	t.Helper()
+	cc, err := grpcx.Dial(context.Background(), Serve(t, pgURL, rdb), grpcx.ClientOptions{Caller: caller,
+		RetryReads: grpcx.ReadMethods(identityv1.ProfileService_ServiceDesc)})
+	if err != nil {
+		t.Fatalf("identitytest: dial: %v", err)
+	}
+	t.Cleanup(func() { _ = cc.Close() })
+	return cc
+}
+
+// Serve is Start's server alone: identity's gRPC on a loopback port, its address (host:port) for a process
+// under test that dials IDENTITY_GRPC itself.
+func Serve(t testing.TB, pgURL string, rdb redis.Cmdable) string {
+	t.Helper()
 	u, err := platform.WithSearchPath(pgURL, identity.Schema)
 	if err != nil {
 		t.Fatalf("identitytest: %v", err)
@@ -46,11 +59,5 @@ func Start(t testing.TB, pgURL string, rdb redis.Cmdable, caller string) *grpc.C
 	}
 	go func() { _ = gs.Serve(ln) }()
 	t.Cleanup(gs.Stop)
-	cc, err := grpcx.Dial(context.Background(), ln.Addr().String(), grpcx.ClientOptions{Caller: caller,
-		RetryReads: grpcx.ReadMethods(identityv1.ProfileService_ServiceDesc)})
-	if err != nil {
-		t.Fatalf("identitytest: dial: %v", err)
-	}
-	t.Cleanup(func() { _ = cc.Close() })
-	return cc
+	return ln.Addr().String()
 }

@@ -31,8 +31,8 @@ type LiveSession struct {
 	HoldRate   float64
 }
 
-// LiveSessionReader reads the live session from PG (its QueueDirectory: commerce's projection, or the waiting
-// room's tables in the wrpg rollback), cached in process. Get fails when PG fails.
+// LiveSessionReader reads the live session from PG (its QueueDirectory: commerce's projection), cached in
+// process. Get fails when PG fails.
 type LiveSessionReader struct {
 	dir   QueueDirectory
 	qid   string
@@ -115,7 +115,7 @@ type StateSnapshot struct {
 type StateResolverOptions struct {
 	Redis redis.UniversalClient
 	Pool  *pgxpool.Pool
-	// Directory answers the PG fallback; nil = the projection on Pool (NewQueueDirectory(Pool, "")).
+	// Directory answers the PG fallback; nil = the projection on Pool (NewQueueDirectory(Pool)).
 	Directory QueueDirectory
 	Qid   string // default "main"
 	Now   func() time.Time

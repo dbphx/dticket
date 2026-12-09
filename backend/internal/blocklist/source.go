@@ -14,7 +14,7 @@ import (
 
 // LockedSource is where a Checker reloads the set of locked customers from (Run, every RefreshEvery; plan
 // services-split Task 8, cross-module row #13). Each process reads the copy it owns:
-//   - identity: TableSource, its own customer table;
+//   - identity: identity.LockedCustomers, its own customer table;
 //   - commerce (the api): ProjectionSource, commerce.customer_proj (fed by identity.customer.state);
 //   - waiting-room (the queue): GRPCSource, identity's CustomerAdminService.ListLockedCustomers.
 //
@@ -24,22 +24,10 @@ type LockedSource interface {
 }
 
 // StatusSource is a LockedSource that can also answer for one customer: the Checker's read when Redis
-// cannot answer (TableSource, ProjectionSource). Without it the Checker answers from the last locked set.
+// cannot answer (identity.LockedCustomers, ProjectionSource). Without it the Checker answers from the last locked set.
 type StatusSource interface {
 	LockedSource
 	IsLocked(ctx context.Context, customerID string) (bool, error)
-}
-
-// TableSource reads identity.customer (status = 'locked'): identity's own table, on any pool that may read
-// it (svc_identity, or the owner role in tests and tools).
-type TableSource struct{ Pool *pgxpool.Pool }
-
-func (s TableSource) Locked(ctx context.Context) (map[string]struct{}, error) {
-	return collectIDs(ctx, s.Pool, `SELECT id::text FROM identity.customer WHERE status = 'locked'`)
-}
-
-func (s TableSource) IsLocked(ctx context.Context, cid string) (bool, error) {
-	return oneStatus(ctx, s.Pool, `SELECT status = 'locked' FROM identity.customer WHERE id = $1`, cid)
 }
 
 // ProjectionSource reads commerce.customer_proj (status = 'locked'): commerce's copy of identity's customer
@@ -47,11 +35,11 @@ func (s TableSource) IsLocked(ctx context.Context, cid string) (bool, error) {
 type ProjectionSource struct{ Pool *pgxpool.Pool }
 
 func (s ProjectionSource) Locked(ctx context.Context) (map[string]struct{}, error) {
-	return collectIDs(ctx, s.Pool, `SELECT customer_id::text FROM customer_proj WHERE status = 'locked'`)
+	return CollectIDs(ctx, s.Pool, `SELECT customer_id::text FROM customer_proj WHERE status = 'locked'`)
 }
 
 func (s ProjectionSource) IsLocked(ctx context.Context, cid string) (bool, error) {
-	return oneStatus(ctx, s.Pool, `SELECT status = 'locked' FROM customer_proj WHERE customer_id = $1`, cid)
+	return OneStatus(ctx, s.Pool, `SELECT status = 'locked' FROM customer_proj WHERE customer_id = $1`, cid)
 }
 
 // GRPCPageSize is the page of GRPCSource (the RPC's maximum).
@@ -94,7 +82,8 @@ func (s GRPCSource) Locked(ctx context.Context) (map[string]struct{}, error) {
 	}
 }
 
-func collectIDs(ctx context.Context, pool *pgxpool.Pool, sql string) (map[string]struct{}, error) {
+// CollectIDs runs sql (one text column of customer ids) on pool: the set a LockedSource returns.
+func CollectIDs(ctx context.Context, pool *pgxpool.Pool, sql string) (map[string]struct{}, error) {
 	rows, err := pool.Query(ctx, sql)
 	if err != nil {
 		return nil, err
@@ -110,7 +99,8 @@ func collectIDs(ctx context.Context, pool *pgxpool.Pool, sql string) (map[string
 	return set, nil
 }
 
-func oneStatus(ctx context.Context, pool *pgxpool.Pool, sql, cid string) (bool, error) {
+// OneStatus runs sql (one boolean column, $1 = cid) on pool: a StatusSource's IsLocked (no row: false).
+func OneStatus(ctx context.Context, pool *pgxpool.Pool, sql, cid string) (bool, error) {
 	var locked bool
 	err := pool.QueryRow(ctx, sql, cid).Scan(&locked)
 	if errors.Is(err, pgx.ErrNoRows) {

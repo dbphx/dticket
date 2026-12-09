@@ -5,8 +5,12 @@ package catalogadmin
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/dticket/backend/internal/catalog"
+	"github.com/dticket/backend/internal/inventory/availability"
 )
 
 // Stop sale ("Hết vé"): ON_SALE → SOLD_OUT with sale_stopped_at, resume back to ON_SALE; both audited, wrong
@@ -100,6 +104,16 @@ func TestResumeSaleKeepsInventorySoldOut(t *testing.T) {
 	e.exec(`UPDATE commerce.ticket_type SET sold_count = capacity WHERE show_id IN (SELECT id FROM show WHERE event_id = $1)`, id)
 	r := e.api("POST", "/v1/admin/events/"+id+"/resume-sale", nil)
 	require.Equal(t, 200, r.code, r.raw)
+	// commerce's availability snapshot reaches catalog.availability_proj (publisher + catalog.availability
+	// consumer; catalog reads commerce's counters only through it)
+	shows, err := availability.ChangedShows(bg, e.commerce, time.Unix(0, 0))
+	require.NoError(t, err)
+	snaps, err := availability.Snapshot(bg, e.commerce, shows, time.Now().UnixMilli())
+	require.NoError(t, err)
+	for _, a := range snaps {
+		_, err := catalog.ApplyAvailability(bg, e.pool, a)
+		require.NoError(t, err)
+	}
 	rec := e.public("het-ve-that")
 	var b map[string]any
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &b))

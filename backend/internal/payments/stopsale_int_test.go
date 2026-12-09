@@ -12,7 +12,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
-	"github.com/dticket/backend/internal/catalog"
 	"github.com/dticket/backend/internal/orders/saleproj"
 )
 
@@ -61,10 +60,8 @@ func mustDetails(t *testing.T, body []byte) string {
 }
 
 // A payment for a hold whose show commerce has cancelled, before catalog has recorded anything (its
-// transaction runs after the command): Apply locks commerce's rows (SALE_STATE_SOURCE=projection), sees the
-// cancel and refunds (SALE_CANCELLED), the order never becomes PAID. Under the rollback (catalog) the same
-// payment still pays (catalog's rows say on sale), and the orders.cancel_show job refunds it once catalog has
-// recorded the cancel.
+// transaction runs after the command): Apply locks commerce's rows (its sale projection), sees the
+// cancel and refunds (SALE_CANCELLED), the order never becomes PAID.
 func TestApplyOnCancelledProjectionRefunds(t *testing.T) {
 	e := startEnv(t)
 	t.Cleanup(func() { e.healthy(t) })
@@ -85,22 +82,4 @@ func TestApplyOnCancelledProjectionRefunds(t *testing.T) {
         AND status = 'APPROVED'`, a.id))
 	require.Equal(t, 0, e.count(t, `SELECT count(*) FROM outbox WHERE type = 'order.paid' AND payload->>'orderId' = $1`, o.id))
 	require.Equal(t, 0, e.count(t, `SELECT held_count + sold_count FROM ticket_type WHERE id = $1`, s.TTID))
-
-	// the rollback: catalog's rows decide
-	e.svc.Sale, e.osvc.Sale = catalog.SaleFromCatalog, catalog.SaleFromCatalog
-	t.Cleanup(func() { e.svc.Sale, e.osvc.Sale = "", "" })
-	s = seedShow(t, e.pool, 10)
-	o = e.newOrder(t, s, 2)
-	a = e.attempt(t, o)
-	_, err = cmd.CancelShow(bg, s.EventID, s.ShowID, false)
-	require.NoError(t, err)
-	out, err = e.svc.Apply(bg, success(a, SourceIPN))
-	require.NoError(t, err)
-	require.Equal(t, Applied, out)
-	require.Equal(t, "PAID", e.orderStatus(t, o.id))
-	_, err = e.pool.Exec(bg, `UPDATE show SET status = 'CANCELLED' WHERE id = $1`, s.ShowID)
-	require.NoError(t, err)
-	e.runCancelJob(t, s)
-	require.Equal(t, 1, e.count(t, `SELECT count(*) FROM refund WHERE payment_attempt_id = $1 AND kind = 'SALE_CANCELLED'
-        AND status = 'APPROVED'`, a.id))
 }

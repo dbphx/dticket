@@ -143,7 +143,7 @@ func TestCapacityWhileHolding(t *testing.T) {
 			defer wg.Done()
 			for ctx.Err() == nil {
 				_, err := pgerr.TxRetry(bg, e.pool, true, func(tx pgx.Tx) (inventory.Hold, error) {
-					if _, err := catalog.SaleFromCatalog.LockForSale(bg, tx, show); err != nil {
+					if _, err := catalog.SaleFromProjection.LockForSale(bg, tx, show); err != nil {
 						return inventory.Hold{}, err
 					}
 					return inventory.CreateHold(bg, tx, inventory.HoldRequest{OrderID: uuid.NewString(), ShowID: show,
@@ -292,7 +292,10 @@ func TestAdminLockWaitBoundedBehindAdmin(t *testing.T) {
 	share, err := e.pool.Begin(bg)
 	require.NoError(t, err)
 	defer func() { _ = share.Rollback(bg) }()
-	_, err = catalog.SaleFromCatalog.LockForSale(bg, share, showID)
+	// a transaction holding catalog's event and show rows FOR SHARE (the rows an admin write locks FOR UPDATE)
+	_, err = share.Exec(bg, `SELECT 1 FROM event WHERE id = (SELECT event_id FROM show WHERE id = $1) FOR SHARE`, showID)
+	require.NoError(t, err)
+	_, err = share.Exec(bg, `SELECT 1 FROM show WHERE id = $1 FOR SHARE`, showID)
 	require.NoError(t, err)
 
 	var a, b resp

@@ -43,8 +43,6 @@ type SupervisorOptions struct {
 	// Metrics is then unused.
 	MetricsFor func(qid string) adapters.MetricsProvider
 	Events     adapters.EventAvailabilitySource
-	// OrderEvents is WR_ORDER_EVENTS (RoleOptions.OrderEventsMode).
-	OrderEvents OrderEvents
 	// AutoResumeHealthy is WR_AUTO_RESUME_HEALTHY_S (RoleOptions.AutoResumeHealthy; 0 = off).
 	AutoResumeHealthy time.Duration
 	Logger            *slog.Logger
@@ -105,7 +103,7 @@ func NewSupervisor(o SupervisorOptions) *Supervisor {
 			metrics = o.MetricsFor(qid)
 		}
 		return NewRole(RoleOptions{
-			Redis: o.Redis, Pool: o.Pool, Metrics: metrics, Events: o.Events, Qid: qid, Stores: stores, OrderEventsMode: o.OrderEvents,
+			Redis: o.Redis, Pool: o.Pool, Metrics: metrics, Events: o.Events, Qid: qid, Stores: stores,
 			AutoResumeHealthy: o.AutoResumeHealthy,
 			Logger:            s.log.With("qid", qid),
 		})

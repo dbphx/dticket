@@ -64,7 +64,7 @@ func TestRunServesHealthAndGRPC(t *testing.T) {
 	require.NoError(t, err)
 	_, err = api.LoadCatalogConfig(map[string]string{"CATALOG_DATABASE_URL": base, "APP_ENV": "test"})
 	require.ErrorContains(t, err, `want "catalog"`)
-	_, err = api.LoadCatalogConfig(map[string]string{"APP_ENV": "test", "INVENTORY_ADMIN": "inprocess"})
+	_, err = api.LoadCatalogConfig(map[string]string{"APP_ENV": "test", "CATALOG_DATABASE_URL": "postgres://u:p@h:5432/catalog", "INVENTORY_ADMIN": "inprocess"})
 	require.ErrorContains(t, err, "INVENTORY_ADMIN=inprocess")
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)

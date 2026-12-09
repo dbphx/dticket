@@ -17,8 +17,7 @@ import (
 
 // RunOptions configures Run.
 type RunOptions struct {
-	// Pool reaches the ticketing schema through its search_path (svc_ticketing in cmd/ticketing; the owner
-	// with search_path=ticketing in cmd/api's TICKETING_MODE=inprocess).
+	// Pool reaches the ticketing schema through its search_path (svc_ticketing in cmd/ticketing).
 	Pool     *pgxpool.Pool
 	Brokers  []string
 	Producer *kafkax.Producer // the relay's (ticketing.outbox → dticket.ticketing.ticket.v1)

@@ -35,7 +35,9 @@ import (
 	"github.com/dticket/backend/internal/wr/adapters"
 )
 
-var saleSources = []catalog.SaleSource{catalog.SaleFromProjection, catalog.SaleFromCatalog}
+// saleSources: commerce's sale projection only (the rollback to catalog's tables, SALE_STATE_SOURCE=catalog, was
+// removed with database-per-service).
+var saleSources = []catalog.SaleSource{catalog.SaleFromProjection}
 
 // adminRouter is catalog's admin routes (on catalog's search_path) with commerce's sale services in-process.
 func (e *env) adminRouter(t *testing.T) http.Handler {
@@ -340,9 +342,6 @@ func TestCancelShowJob(t *testing.T) {
 			t.Run("TestCancelShowJobEventScopeShowWithoutSaleRow", func(t *testing.T) {
 				// Task 10 review: an event cancel's order on a show commerce has no sale_show row for (the
 				// projection locker finds nothing) is decided by the event's cancelled flag, not left blocked
-				if src != catalog.SaleFromProjection {
-					t.Skip("the catalog locker always finds catalog's show")
-				}
 				s := seedShow(t, e.pool, showOpts{Capacity: 10})
 				var venue, show2, tt2 string
 				require.NoError(t, e.pool.QueryRow(bg, `SELECT venue_id::text FROM show WHERE id = $1`, s.ShowID).Scan(&venue))
@@ -370,9 +369,6 @@ func TestCancelShowJob(t *testing.T) {
 			t.Run("TestCancelShowJobUnknownShow", func(t *testing.T) {
 				// a job of a show commerce has no row for: the event's cancelled flag settles it; otherwise
 				// the job is rescheduled (alert P1), never finished with the cancel unapplied
-				if src != catalog.SaleFromProjection {
-					t.Skip("projection rows only")
-				}
 				s := seedShow(t, e.pool, showOpts{Capacity: 10})
 				_, live, _ := e.newOrder(t, s, 1)
 				ghost := uuid.NewString()
@@ -391,34 +387,18 @@ func TestCancelShowJob(t *testing.T) {
 				checkInvariants(t, e.pool)
 			})
 
-			t.Run("TestCancelShowJobWaitsForCatalog", func(t *testing.T) {
+			t.Run("TestCancelShowJobRefusesHoldsAtOnce", func(t *testing.T) {
 				// commerce's command has committed, catalog has not recorded the cancel yet (its transaction runs
-				// after the command). Projection: holds lock commerce's rows, so a hold is refused at once and the
-				// job closes the order made before. Catalog (the rollback): holds still pass on catalog's rows, so
-				// the job closes nothing and waits (rescheduled, even with no order yet) until catalog's rows show
-				// the cancel; then it closes the orders, also one taken in between.
+				// after the command): holds lock commerce's rows, so a hold is refused at once and the job closes
+				// the order made before.
 				s := seedShow(t, e.pool, showOpts{Capacity: 10})
-				if src.Projection() {
-					_, before, _ := e.newOrder(t, s, 1)
-					_, err := cmd.CancelShow(bg, s.EventID, s.ShowID, false)
-					require.NoError(t, err)
-					r := e.create(e.buyer(t), "after-"+uuid.NewString(), gaBody(s, 1))
-					require.Equal(t, 409, r.Code, r.Body.String())
-					require.NoError(t, e.svc.HandleCancelShow(bg, cancelPayload(s.EventID, s.ShowID)))
-					require.Equal(t, "CANCELLED", e.orderStatus(t, before))
-					return
-				}
+				_, before, _ := e.newOrder(t, s, 1)
 				_, err := cmd.CancelShow(bg, s.EventID, s.ShowID, false)
 				require.NoError(t, err)
-				err = e.svc.HandleCancelShow(bg, cancelPayload(s.EventID, s.ShowID)) // no order yet: still waits
-				require.True(t, blockedJob(err), "the job waits for catalog, got %v", err)
-				_, between, _ := e.newOrder(t, s, 1) // catalog's rows still say on sale
-				_, err = e.pool.Exec(bg, `UPDATE show SET status = 'CANCELLED' WHERE id = $1`, s.ShowID)
-				require.NoError(t, err)
+				r := e.create(e.buyer(t), "after-"+uuid.NewString(), gaBody(s, 1))
+				require.Equal(t, 409, r.Code, r.Body.String())
 				require.NoError(t, e.svc.HandleCancelShow(bg, cancelPayload(s.EventID, s.ShowID)))
-				require.Equal(t, "CANCELLED", e.orderStatus(t, between))
-				_, ok := e.svc.cancelFails.Load("wait:" + s.ShowID)
-				require.False(t, ok)
+				require.Equal(t, "CANCELLED", e.orderStatus(t, before))
 			})
 
 			t.Run("TestHoldVsAdminCancelRace", func(t *testing.T) {

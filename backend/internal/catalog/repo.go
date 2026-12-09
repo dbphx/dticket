@@ -16,13 +16,6 @@ import (
 type Repo struct {
 	pool      *pgxpool.Pool
 	mediaBase string // MEDIA_PUBLIC_BASE_URL (the CDN); "" = no cover URLs
-	avail     AvailabilitySource
-}
-
-// WithAvailability sets AVAILABILITY_SOURCE (the zero value: the projection).
-func (r *Repo) WithAvailability(s AvailabilitySource) *Repo {
-	r.avail = s
-	return r
 }
 
 // WithMediaBase sets the public base URL of media keys, for coverUrl / coverSrcset.
@@ -178,21 +171,14 @@ func (r *Repo) Get(ctx context.Context, slug string) (*EventDetail, error) {
 		return nil, err
 	}
 	// definitions are catalog's (ticket_type); what is left to sell is commerce's: its snapshots in
-	// availability_proj (AVAILABILITY_SOURCE=projection, at most ~1 s behind), or its counters (tables)
-	// (a ticket type no snapshot has carried yet, a new one: its initial capacity, until the first snapshot
-	// lands ~1 s later; the hold itself decides anyway)
-	avail, from := `coalesce((SELECT greatest((ap.ticket_types -> tt.id::text ->> 'available')::int, 0)
-        FROM availability_proj ap WHERE ap.show_id = tt.show_id), tt.initial_capacity)`, ``
-	if !r.avail.Projection() {
-		avail = `greatest(inv.capacity - inv.held_count - inv.sold_count
-        - coalesce((SELECT sum(b.held_count + b.sold_count) FROM commerce.ticket_type_bucket b WHERE b.ticket_type_id = inv.id), 0), 0)::int`
-		// the rollback reads commerce's counters across the schemas (an owner DSN; plan Task 17 removes it)
-		from = ` LEFT JOIN commerce.ticket_type inv ON inv.id = tt.id`
-	}
+	// availability_proj (at most ~1 s behind; a ticket type no snapshot has carried yet, a new one: its initial
+	// capacity, until the first snapshot lands ~1 s later; the hold itself decides anyway)
+	const avail = `coalesce((SELECT greatest((ap.ticket_types -> tt.id::text ->> 'available')::int, 0)
+        FROM availability_proj ap WHERE ap.show_id = tt.show_id), tt.initial_capacity)`
 	trows, err := r.pool.Query(ctx, `SELECT tt.show_id::text, tt.id::text, tt.mode::text,
       now() >= tt.sale_starts_at AND now() < tt.sale_ends_at AND e.sale_stopped_at IS NULL, tt.code, tt.name, tt.price,
       CASE WHEN tt.mode = 'GA' THEN `+avail+` END, tt.zone_code
-    FROM ticket_type tt JOIN show s ON s.id = tt.show_id JOIN event e ON e.id = s.event_id`+from+`
+    FROM ticket_type tt JOIN show s ON s.id = tt.show_id JOIN event e ON e.id = s.event_id
     WHERE s.event_id = $1 AND s.status = 'SCHEDULED' AND tt.status = 'ACTIVE' ORDER BY tt.sort_order, tt.seq_no`, id)
 	if err != nil {
 		return nil, err

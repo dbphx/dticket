@@ -11,7 +11,7 @@
 //
 // Configuration is the process environment; with -envfile (dev only) the repo's .env.example, .env and
 // .env.local are loaded first (process env wins), as for cmd/api.
-//   - IDENTITY_DATABASE_URL (else DATABASE_URL): role svc_identity in deployments, e.g.
+//   - IDENTITY_DATABASE_URL (required; DATABASE_URL is never read): role svc_identity in deployments, e.g.
 //     postgres://svc_identity:…@postgres:5432/dticket?search_path=identity. Without a search_path it is set
 //     to identity; any other search_path is refused.
 //   - The identity settings of cmd/api (api.LoadIdentityConfig): IDENTITY_PRIVATE_JWK, IDENTITY_KID,
@@ -100,14 +100,12 @@ func loadConfig(env map[string]string) (config, error) {
 	return c, nil
 }
 
-// databaseURL is IDENTITY_DATABASE_URL (else DATABASE_URL) with search_path identity.
+// databaseURL is IDENTITY_DATABASE_URL (required; DATABASE_URL is never read, GO-API-147) with search_path
+// identity.
 func databaseURL(env map[string]string) (string, error) {
 	u := env["IDENTITY_DATABASE_URL"]
 	if u == "" {
-		u = env["DATABASE_URL"]
-	}
-	if u == "" {
-		return "", errors.New("IDENTITY_DATABASE_URL (or DATABASE_URL) is required")
+		return "", errors.New("IDENTITY_DATABASE_URL is required")
 	}
 	switch sp := platform.SearchPathOf(u); sp {
 	case "":
@@ -214,7 +212,7 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 	id := identity.New(identity.Options{Pool: pool, Redis: rdb, Log: log, Signer: signer, Pepper: cfg.OtpPepper,
 		Dev: cfg.IdentityDev, CookieInsecure: cfg.CookieInsecure, OtpMode: cfg.OtpMode, TrustProxy: tp})
 	// /v1/me: identity's own keys and its own locked set (its customer table, every 2 s) beside the marker
-	blocked := blocklist.New(blocklist.Options{Redis: rdb, Source: blocklist.TableSource{Pool: pool}, Log: log})
+	blocked := blocklist.New(blocklist.Options{Redis: rdb, Source: identity.LockedCustomers{Pool: pool}, Log: log})
 	bctx, stopBlocked := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopBlocked()
 	go blocked.Run(bctx)

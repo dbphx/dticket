@@ -262,9 +262,4 @@ func TestCatalogAvailabilityWithin2s(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, applied)
 	require.EqualValues(t, 47, *avail())
-
-	// AVAILABILITY_SOURCE=tables reads commerce's counters directly (the rollback): the same number
-	d, err := catalog.NewRepo(cpool).WithAvailability(catalog.AvailabilityFromTables).Get(bg, "dem-nhac")
-	require.NoError(t, err)
-	require.EqualValues(t, 47, *d.Shows[0].TicketTypes[0].Available)
 }

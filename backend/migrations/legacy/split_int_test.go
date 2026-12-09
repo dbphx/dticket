@@ -6,7 +6,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -23,12 +22,10 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	eventsv1 "github.com/dticket/backend/gen/dticket/events/v1"
-	"github.com/dticket/backend/internal/catalog"
 	"github.com/dticket/backend/internal/inventory"
 	"github.com/dticket/backend/internal/mail"
 	"github.com/dticket/backend/internal/platform"
 	"github.com/dticket/backend/internal/platform/kafkax"
-	"github.com/dticket/backend/internal/guard"
 	"github.com/dticket/backend/internal/testkit"
 	"github.com/dticket/backend/internal/tickets"
 	"github.com/dticket/backend/migrations/legacy"
@@ -352,41 +349,6 @@ func TestCommerceOutboxSeqAbovePublic(t *testing.T) {
 	require.Equal(t, stale, tickets.StaleEvents(), "not counted stale")
 }
 
-// The SALE_STATE_SOURCE=catalog rollback after the move (plan "Risks and rollback", catalog step): with
-// ops/grant-catalog-to-commerce.sql, commerce's role locks a show for sale on catalog's own tables (FOR SHARE
-// needs UPDATE on a column) and reads the definitions' names; without it the same read is refused.
-func TestGrantCatalogToCommerceRollback(t *testing.T) {
-	ctx := context.Background()
-	base := startLegacyPG(t)
-	owner := connPath(t, base, "public")
-	_, err := owner.Exec(ctx, `
-	  INSERT INTO catalog.category (id, name) VALUES ('00000000-0000-4000-8000-000000000001', 'c');
-	  INSERT INTO catalog.venue (id, name, province_code) VALUES ('00000000-0000-4000-8000-000000000002', 'v', '79');
-	  INSERT INTO catalog.event (id, slug, title, category_id, organizer_name, status) VALUES
-	    ('00000000-0000-4000-8000-000000000006', 'rb-ev', 'Rollback event', '00000000-0000-4000-8000-000000000001', 'org', 'ON_SALE');
-	  INSERT INTO catalog.show (id, event_id, venue_id, starts_at, ends_at) VALUES ('00000000-0000-4000-8000-000000000007',
-	    '00000000-0000-4000-8000-000000000006', '00000000-0000-4000-8000-000000000002', now() + interval '1 day', now() + interval '2 days')`)
-	require.NoError(t, err)
-	svc, err := pgxpool.New(ctx, testkit.ServiceURL(t, base, "commerce"))
-	require.NoError(t, err)
-	defer svc.Close()
-	lock := func() error {
-		return pgx.BeginFunc(ctx, svc, func(tx pgx.Tx) error {
-			_, err := catalog.SaleSource("catalog").LockForSale(ctx, tx, "00000000-0000-4000-8000-000000000007")
-			return err
-		})
-	}
-	require.Equal(t, "42501", pgCode(lock()), "isolated: no read of catalog's tables")
-
-	b, err := os.ReadFile("../ops/grant-catalog-to-commerce.sql")
-	require.NoError(t, err)
-	_, err = owner.Exec(ctx, string(b))
-	require.NoError(t, err)
-	require.NoError(t, lock(), "the rollback grant: FOR SHARE on catalog.event / catalog.show")
-	var names int
-	require.NoError(t, svc.QueryRow(ctx, `SELECT count(*) FROM catalog.ticket_type`).Scan(&names), "the definitions' names (readShow)")
-}
-
 // The rollback after Task 12 (docs/system/operations.md): -down-service=commerce, -down-service=catalog, then
 // the legacy Down of 00027 / 00026. Nothing is lost: the moved tables are back in public with their rows, and
 // every row of the two schemas' shared tables (the ones moved by their 00002 and those written after the split,
@@ -622,130 +584,6 @@ func TestLegacyTicketJobsAdopted(t *testing.T) {
 		var n int
 		require.NoError(t, owner.QueryRow(ctx, q).Scan(&n), q)
 		require.Equal(t, want, n, q)
-	}
-}
-
-// Task 13 revoked svc_waitingroom's reads of commerce (waitingroom/00002); the rollback to WR_ORDER_EVENTS=outbox /
-// AVAILABILITY_SOURCE=tables runs ops/grant-commerce-outbox-to-wr.sql, which gives them back (read only). The gate
-// switch's FOR SHARE on catalog.event works throughout (UPDATE (id), kept until Task 14).
-func TestGrantCommerceOutboxToWRRollback(t *testing.T) {
-	ctx := context.Background()
-	base := startLegacyPG(t)
-	owner := connPath(t, base, "public")
-	_, err := owner.Exec(ctx, `
-	  INSERT INTO catalog.category (id, name) VALUES ('00000000-0000-4000-8000-000000000001', 'c');
-	  INSERT INTO catalog.event (id, slug, title, category_id, organizer_name, status) VALUES
-	    ('00000000-0000-4000-8000-000000000006', 'rb-wr', 'Rollback', '00000000-0000-4000-8000-000000000001', 'org', 'ON_SALE')`)
-	require.NoError(t, err)
-	svc, err := pgxpool.New(ctx, testkit.ServiceURL(t, base, "waitingroom"))
-	require.NoError(t, err)
-	defer svc.Close()
-	reads := []string{`SELECT 1 FROM commerce.outbox LIMIT 0`, `SELECT 1 FROM commerce.hold h JOIN commerce.orders o ON o.id = h.order_id LIMIT 0`,
-		`SELECT 1 FROM commerce.ticket_type tt JOIN commerce.ticket_type_bucket b ON b.ticket_type_id = tt.id LIMIT 0`,
-		`SELECT 1 FROM commerce.show_seat LIMIT 0`, `SELECT 1 FROM catalog.event e JOIN catalog.show s ON s.event_id = e.id LIMIT 0`}
-	// the gate switch's lock (Task 14): its own projection of catalog's event, never catalog's row
-	gate := func() error {
-		return pgx.BeginFunc(ctx, svc, func(tx pgx.Tx) error {
-			_, err := tx.Exec(ctx, `SELECT status FROM event_state WHERE event_id = '00000000-0000-4000-8000-000000000006' FOR SHARE`)
-			return err
-		})
-	}
-	catalogLock := func() error {
-		return pgx.BeginFunc(ctx, svc, func(tx pgx.Tx) error {
-			_, err := tx.Exec(ctx, `SELECT 1 FROM catalog.event e WHERE e.id = '00000000-0000-4000-8000-000000000006' FOR SHARE OF e`)
-			return err
-		})
-	}
-	require.NoError(t, gate())
-	require.Equal(t, "42501", pgCode(catalogLock()), "no lock (nor read) of catalog's event row since Task 14")
-	for _, q := range reads {
-		_, err := svc.Exec(ctx, q)
-		require.Equal(t, "42501", pgCode(err), "isolated: %s", q)
-	}
-	_, err = svc.Exec(ctx, `SELECT 1 FROM waitingroom.carried_order, waitingroom.event_availability, waitingroom.event_state LIMIT 0`)
-	require.NoError(t, err, "its own projections")
-	_, err = svc.Exec(ctx, `SELECT 1 FROM waiting_room_outbox_cursor LIMIT 0`)
-	require.Equal(t, "42P01", pgCode(err), "the outbox poll's cursor table is gone with kafka mode (00029)")
-
-	b, err := os.ReadFile("../ops/grant-commerce-outbox-to-wr.sql")
-	require.NoError(t, err)
-	for range 2 { // re-runnable
-		_, err = owner.Exec(ctx, string(b))
-		require.NoError(t, err)
-	}
-	for _, q := range reads {
-		_, err := svc.Exec(ctx, q)
-		require.NoError(t, err, "the rollback grant: %s", q)
-	}
-	_, err = svc.Exec(ctx, `UPDATE commerce.orders SET status = status WHERE false`)
-	require.Equal(t, "42501", pgCode(err), "read only")
-	require.Equal(t, "42501", pgCode(catalogLock()), "read only: no row lock on catalog's event either")
-	require.NoError(t, gate())
-	// the outbox poll's cursor, recreated (seeded 30 minutes back) and writable by the queue
-	var since time.Duration
-	require.NoError(t, svc.QueryRow(ctx, `SELECT extract(epoch FROM now() - last_created_at)::int * interval '1 second'
-	  FROM waiting_room_outbox_cursor WHERE consumer = 'waiting-room'`).Scan(&since))
-	require.InDelta(t, 30*time.Minute, since, float64(time.Minute))
-	_, err = svc.Exec(ctx, `UPDATE waiting_room_outbox_cursor SET last_created_at = now() WHERE consumer = 'waiting-room'`)
-	require.NoError(t, err)
-}
-
-// GUARD_QUEUE_SOURCE=wrpg (the rollback of Task 14): with ops/grant-wr-to-commerce.sql, commerce's role reads the
-// waiting room's session, revocation and admission rows the guard's wrpg directory reads (schema-qualified), and
-// nothing else of the waiting room; without it, it reads none of them (TestServiceRolesIsolated: an empty
-// transitional list). The default projection directory needs no grant.
-func TestGrantWRToCommerceRollback(t *testing.T) {
-	ctx := context.Background()
-	base := startLegacyPG(t)
-	owner := connPath(t, base, "public")
-	const ev, sid, cid, jti = "00000000-0000-4000-8000-0000000000e1", "00000000-0000-4000-8000-0000000000e2",
-		"00000000-0000-4000-8000-0000000000e3", "00000000-0000-4000-8000-0000000000e4"
-	_, err := owner.Exec(ctx, `
-	  INSERT INTO waitingroom.waiting_room_session (id, queue_id, epoch, state, prequeue_at, opens_at, rate, created_by, event_id)
-	    VALUES ('`+sid+`', '`+ev+`', 3, 'ACTIVE', now() - interval '1 minute', now(), 70, gen_random_uuid(), '`+ev+`');
-	  INSERT INTO waitingroom.waiting_room_revocation (session_id, customer_id, reason, by_staff) VALUES ('`+sid+`', '`+cid+`', 'bot', gen_random_uuid());
-	  INSERT INTO waitingroom.waiting_room_admission (jti, session_id, customer_id, seq, kid, token, redeemed_at, expires_at, revoked_at)
-	    VALUES ('`+jti+`', '`+sid+`', gen_random_uuid(), 1, 'k', 't', now(), now() + interval '10 minutes', now())`)
-	require.NoError(t, err)
-	svc, err := pgxpool.New(ctx, testkit.ServiceURL(t, base, "commerce"))
-	require.NoError(t, err)
-	defer svc.Close()
-	wrpg, err := guard.NewQueueDirectory(svc, guard.QueueSourceWRPG)
-	require.NoError(t, err)
-	proj, err := guard.NewQueueDirectory(svc, guard.QueueSourceProjection)
-	require.NoError(t, err)
-	read := func(d guard.QueueDirectory) error {
-		if _, err := d.EventQueueSession(ctx, ev); err != nil {
-			return err
-		}
-		if _, err := d.LiveSession(ctx, ev); err != nil {
-			return err
-		}
-		_, _, err := d.Revoked(ctx, sid)
-		return err
-	}
-	require.Equal(t, "42501", pgCode(read(wrpg)), "isolated: no read of the waiting room's tables")
-	require.NoError(t, read(proj), "the projection is commerce's own")
-
-	b, err := os.ReadFile("../ops/grant-wr-to-commerce.sql")
-	require.NoError(t, err)
-	for range 2 { // re-runnable
-		_, err = owner.Exec(ctx, string(b))
-		require.NoError(t, err)
-	}
-	require.NoError(t, read(wrpg), "the rollback grant")
-	live, err := wrpg.LiveSession(ctx, ev)
-	require.NoError(t, err)
-	require.Equal(t, &guard.LiveSession{ID: sid, Epoch: 3, HoldBudget: 6, HoldRate: 150}, live)
-	cids, jtis, err := wrpg.Revoked(ctx, sid)
-	require.NoError(t, err)
-	require.Equal(t, map[string]bool{cid: true}, cids)
-	require.Equal(t, map[string]bool{jti: true}, jtis)
-	_, err = svc.Exec(ctx, `UPDATE waitingroom.waiting_room_session SET state = state WHERE false`)
-	require.Equal(t, "42501", pgCode(err), "read only")
-	for _, tbl := range []string{"waitingroom.waiting_room_ticket", "waitingroom.audit_log", "waitingroom.outbox"} {
-		_, err = svc.Exec(ctx, `SELECT 1 FROM `+tbl+` LIMIT 0`)
-		require.Equal(t, "42501", pgCode(err), "only the three tables: %s", tbl)
 	}
 }
 

@@ -12,7 +12,7 @@ import (
 // only in development / test.
 func TestStaffAuthMode(t *testing.T) {
 	base := func(kv ...string) map[string]string {
-		m := map[string]string{"DATABASE_URL": "postgres://u:p@h:5432/d"}
+		m := map[string]string{"TICKETING_DATABASE_URL": "postgres://u:p@h:5432/d"}
 		for i := 0; i < len(kv); i += 2 {
 			m[kv[i]] = kv[i+1]
 		}
@@ -31,4 +31,10 @@ func TestStaffAuthMode(t *testing.T) {
 	require.ErrorContains(t, err, "STAFF_AUTH_MODE=mock is only accepted with APP_ENV=development or test")
 	_, err = loadConfig(base("STAFF_AUTH_MODE", "nope", "APP_ENV", "development"))
 	require.ErrorContains(t, err, "STAFF_AUTH_MODE: unknown")
+}
+
+// GO-API-147: ticketing requires its own TICKETING_DATABASE_URL; DATABASE_URL is never read.
+func TestLoadConfig_NoDatabaseURLFallback(t *testing.T) {
+	_, err := loadConfig(map[string]string{"DATABASE_URL": "postgres://u:p@h:5432/dticket"})
+	require.ErrorContains(t, err, "TICKETING_DATABASE_URL is required")
 }

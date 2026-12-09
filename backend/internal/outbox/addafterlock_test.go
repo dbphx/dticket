@@ -51,13 +51,10 @@ var golden = []string{
 	"payments/unconfirmed.go:openUnconfirmed payment.incident_opened", // orders.LockOrder first, same tx
 	"tickets/issue.go:issue tickets.issued",                           // ticketing: under the order_state row lock
 	"tickets/void.go:voidTickets ticket.voided",                       // ticketing: lockOrderState, then the ticket rows by id
-	"wr/adapters/order_events.go:InsertOrderEvent <typ>",
 }
 
 // unlocked are call sites with no aggregate row to lock (dev / test writers).
-var unlocked = map[string]string{
-	"wr/adapters/order_events.go:InsertOrderEvent": "dev/test: a synthetic event, no order row",
-}
+var unlocked = map[string]string{}
 
 // lock is what serializes the transactions of one key: calls of the key's row-lock functions, and (for the
 // event that creates the aggregate) the SQL that inserts its row, invisible to every other transaction

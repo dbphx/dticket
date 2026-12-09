@@ -96,24 +96,19 @@ func (s *Service) readShow(ctx context.Context, showID string) (showInfo, error)
 	var si showInfo
 	var ttl int
 	var err error
-	if s.Sale.Projection() {
-		// a placeholder (a command's row before its first snapshot) has no slug / TTL yet: not on sale
-		var slug *string
-		var ttlp, limit *int
-		err = s.pool.QueryRow(ctx, `SELECT s.event_id::text, e.slug, e.hold_ttl_seconds,
+	// commerce's sale projection; a placeholder (a command's row before its first snapshot) has no slug / TTL
+	// yet: not on sale
+	var slug *string
+	var ttlp, limit *int
+	err = s.pool.QueryRow(ctx, `SELECT s.event_id::text, e.slug, e.hold_ttl_seconds,
             coalesce(s.max_per_customer, e.max_per_customer_per_show)
           FROM sale_show s JOIN sale_event e ON e.id = s.event_id WHERE s.id = $1`, showID).
-			Scan(&si.EventID, &slug, &ttlp, &limit)
-		if err == nil && (slug == nil || ttlp == nil || limit == nil) {
-			return si, catalog.ErrSalesClosed
-		}
-		if err == nil {
-			si.Slug, ttl, si.Limit = *slug, *ttlp, *limit
-		}
-	} else {
-		err = s.pool.QueryRow(ctx, `SELECT s.event_id::text, e.slug, e.hold_ttl_seconds,
-            coalesce(s.max_tickets_per_customer, e.max_tickets_per_customer_per_show)
-          FROM catalog.show s JOIN catalog.event e ON e.id = s.event_id WHERE s.id = $1`, showID).Scan(&si.EventID, &si.Slug, &ttl, &si.Limit)
+		Scan(&si.EventID, &slug, &ttlp, &limit)
+	if err == nil && (slug == nil || ttlp == nil || limit == nil) {
+		return si, catalog.ErrSalesClosed
+	}
+	if err == nil {
+		si.Slug, ttl, si.Limit = *slug, *ttlp, *limit
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		return si, catalog.ErrSalesClosed
@@ -123,12 +118,8 @@ func (s *Service) readShow(ctx context.Context, showID string) (showInfo, error)
 	}
 	si.TTL = time.Duration(ttl) * time.Second
 	// ticket type names: commerce's inventory rows carry catalog's definition columns (projected from the
-	// event-state snapshot, plan services-split Task 11); the rollback reads catalog's definitions
-	names := `SELECT id::text, name FROM ticket_type WHERE show_id = $1`
-	if !s.Sale.Projection() {
-		names = `SELECT id::text, name FROM catalog.ticket_type WHERE show_id = $1`
-	}
-	rows, err := s.pool.Query(ctx, names, showID)
+	// event-state snapshot, plan services-split Task 11)
+	rows, err := s.pool.Query(ctx, `SELECT id::text, name FROM ticket_type WHERE show_id = $1`, showID)
 	if err != nil {
 		return si, err
 	}
@@ -253,7 +244,7 @@ func ownOrderExists(err error, orderID string) bool {
 // customer id) and records that answer for the key.
 func (s *Service) recoverOrder(ctx context.Context, in CreateInput, orderID string) (int, []byte, error) {
 	body, err := pgerr.TxRetry(ctx, s.pool, false, func(tx pgx.Tx) ([]byte, error) {
-		v, err := LoadView(ctx, tx, s.Sale, orderID, in.CustomerID)
+		v, err := LoadView(ctx, tx, orderID, in.CustomerID)
 		if errors.Is(err, ErrNotFound) {
 			// a hold carries our order id but no order row exists: should never happen (they commit together)
 			s.log.Error("orders: hold without its order", "orderId", orderID, "customerId", in.CustomerID)
@@ -438,7 +429,7 @@ func (s *Service) Cancel(ctx context.Context, orderID, customerID string, e idem
 			return nil, &apiError{Status: http.StatusConflict, Code: "ORDER_NOT_PENDING",
 				Message: "This order is no longer waiting for payment.", Details: map[string]any{"status": o.Status}}
 		}
-		v, err := LoadView(ctx, tx, s.Sale, orderID, customerID)
+		v, err := LoadView(ctx, tx, orderID, customerID)
 		if err != nil {
 			return nil, err
 		}

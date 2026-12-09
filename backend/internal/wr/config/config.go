@@ -38,7 +38,8 @@ type Config struct {
 	// InternalAddr is WR_HTTP_INTERNAL_ADDR (default ":3090"): the http role's internal listener (/healthz,
 	// /readyz, /metrics), never published or routed by the gateway.
 	InternalAddr string
-	// DatabaseURL is WAITINGROOM_DATABASE_URL (else DATABASE_URL) with search_path=waitingroom.
+	// DatabaseURL is WAITINGROOM_DATABASE_URL (required; DATABASE_URL is never read, GO-API-147) with
+	// search_path=waitingroom.
 	DatabaseURL string
 	RedisURL    string
 	RedisCAFile string // REDIS_CA_FILE: CA of a rediss:// server (empty = system roots)
@@ -69,13 +70,9 @@ type Config struct {
 	// GRPC_TLS_CERT / KEY / CA: the client's mTLS (caller waiting-room), required in production.
 	IdentityGRPCAddr string
 	// IdentityGRPCServerName is IDENTITY_GRPC_SERVER_NAME (default identity): the certificate name the mTLS
-	// client expects. The IDENTITY_MODE=inprocess rollback sets commerce: the api then serves identity's
-	// services with its own (commerce) certificate.
+	// client expects.
 	IdentityGRPCServerName string
 	GRPCTLS                grpcx.TLSFiles
-	// OrderEvents is WR_ORDER_EVENTS: kafka (default; the waitingroom.orders consumer and the carried projection)
-	// or outbox (the rollback: the commerce.outbox poll and commerce's tables; ops/grant-commerce-outbox-to-wr.sql).
-	OrderEvents string
 	// OrderEventsLookback is WR_ORDER_EVENTS_LOOKBACK (Go duration, default 30m, at least 15m): how far back the
 	// waitingroom.orders group reads on its first start (no committed offsets). Above the hold TTL (10 min), so the
 	// carried projection sees every live hold's order.created; committed offsets always win.
@@ -84,11 +81,6 @@ type Config struct {
 	// hard pause (PG unwritable / ticket writer lag) must stay healthy before the controller resumes the queue by
 	// itself (GO-API-136). A manual hard pause is never resumed automatically.
 	AutoResumeHealthy time.Duration
-	// AvailabilitySource is WR_AVAILABILITY_SOURCE for status.events: projection (default; the
-	// waitingroom.availability consumer) or tables (the rollback: catalog's and commerce's tables, with
-	// ops/grant-commerce-outbox-to-wr.sql). The queue's own variable, so its rollback never reaches catalog
-	// (final review I5); AVAILABILITY_SOURCE is still read when WR_AVAILABILITY_SOURCE is unset (older configs).
-	AvailabilitySource string
 	// KafkaBrokers is KAFKA_BROKERS (default 127.0.0.1:19092): the controller's consumers.
 	KafkaBrokers []string
 	// KafkaSecurity is KAFKA_TLS / KAFKA_CA_FILE / KAFKA_SASL_* (zero = plaintext).
@@ -151,14 +143,12 @@ func Load(rawEnv map[string]string) (Config, error) {
 	c.Role = role
 	// the waiting room's own DSN (plan services-split Task 14): role svc_waitingroom in deployments,
 	// search_path=waitingroom always (added when the URL names none), so unqualified SQL lands in its tables only
-	dbKey := "WAITINGROOM_DATABASE_URL"
+	// (its own database since GO-API-147: no DATABASE_URL fallback)
+	const dbKey = "WAITINGROOM_DATABASE_URL"
 	c.DatabaseURL = env[dbKey]
-	if c.DatabaseURL == "" {
-		dbKey, c.DatabaseURL = "DATABASE_URL", env["DATABASE_URL"]
-	}
 	switch {
 	case c.DatabaseURL == "":
-		problems = append(problems, "WAITINGROOM_DATABASE_URL (or DATABASE_URL) is required")
+		problems = append(problems, "WAITINGROOM_DATABASE_URL is required")
 	case !validURL(c.DatabaseURL):
 		problems = append(problems, dbKey+" must be a URL")
 	default:
@@ -215,12 +205,27 @@ func Load(rawEnv map[string]string) (Config, error) {
 	if c.IdentityGRPCServerName = strings.TrimSpace(env["IDENTITY_GRPC_SERVER_NAME"]); c.IdentityGRPCServerName == "" {
 		c.IdentityGRPCServerName = "identity"
 	}
-	switch c.OrderEvents = strings.TrimSpace(env["WR_ORDER_EVENTS"]); c.OrderEvents {
-	case "":
-		c.OrderEvents = "kafka"
-	case "kafka", "outbox":
+	// the cross-database rollbacks (the commerce.outbox poll; catalog's and commerce's tables for status.events)
+	// were removed with database-per-service (GO-API-147): the Kafka consumers and the projections only.
+	// AVAILABILITY_SOURCE is the older shared name, read when WR_AVAILABILITY_SOURCE is unset.
+	switch v := strings.TrimSpace(env["WR_ORDER_EVENTS"]); v {
+	case "", "kafka":
+	case "outbox":
+		problems = append(problems, platform.RemovedMode("WR_ORDER_EVENTS", v).Error())
 	default:
-		problems = append(problems, `WR_ORDER_EVENTS must be "kafka" or "outbox"`)
+		problems = append(problems, `WR_ORDER_EVENTS must be "kafka"`)
+	}
+	availKey := "WR_AVAILABILITY_SOURCE"
+	avail := strings.TrimSpace(env[availKey])
+	if avail == "" {
+		availKey, avail = "AVAILABILITY_SOURCE", strings.TrimSpace(env["AVAILABILITY_SOURCE"])
+	}
+	switch avail {
+	case "", "projection":
+	case "tables":
+		problems = append(problems, platform.RemovedMode(availKey, avail).Error())
+	default:
+		problems = append(problems, availKey+` must be "projection"`)
 	}
 	c.OrderEventsLookback = 30 * time.Minute
 	c.AutoResumeHealthy = 60 * time.Second
@@ -239,17 +244,6 @@ func Load(rawEnv map[string]string) (Config, error) {
 		default:
 			c.OrderEventsLookback = d
 		}
-	}
-	c.AvailabilitySource = strings.TrimSpace(env["WR_AVAILABILITY_SOURCE"])
-	if c.AvailabilitySource == "" {
-		c.AvailabilitySource = strings.TrimSpace(env["AVAILABILITY_SOURCE"])
-	}
-	switch c.AvailabilitySource {
-	case "":
-		c.AvailabilitySource = "projection"
-	case "projection", "tables":
-	default:
-		problems = append(problems, `WR_AVAILABILITY_SOURCE must be "projection" or "tables"`)
 	}
 	if b, err := kafkax.ParseBrokers(env["KAFKA_BROKERS"]); err != nil {
 		problems = append(problems, "KAFKA_BROKERS: "+err.Error())

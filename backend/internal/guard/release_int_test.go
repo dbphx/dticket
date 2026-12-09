@@ -143,7 +143,7 @@ func TestRevokedListSkipsExpiredAdmissions(t *testing.T) {
 	dir := e.dirOf(e.pool)
 	cids, jtis, err := dir.Revoked(bg, sid)
 	require.NoError(t, err)
-	if e.source != "wrpg" {
+	{
 		_, err = e.pool.Exec(bg, `UPDATE commerce.wr_revocation SET expires_at = now() - interval '1 second' WHERE subject = $1`, gone.jti)
 		require.NoError(t, err)
 		cids, jtis, err = dir.Revoked(bg, sid)
@@ -156,7 +156,7 @@ func TestRevokedListSkipsExpiredAdmissions(t *testing.T) {
 	require.False(t, jtis[strings.ToLower(gone.jti)], "expired: not in the list")
 	require.True(t, cids[strings.ToLower(cust.cid)])
 
-	if e.source != "wrpg" {
+	{
 		n, err := CleanupRevocations(bg, e.pool)
 		require.NoError(t, err)
 		require.EqualValues(t, 1, n)

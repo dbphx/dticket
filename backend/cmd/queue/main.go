@@ -192,7 +192,7 @@ func dialIdentity(cfg config.Config) (*grpc.ClientConn, error) {
 	o := grpcx.ClientOptions{Caller: "waiting-room",
 		RetryReads: []string{identityv1.CustomerAdminService_ListLockedCustomers_FullMethodName, "dticket.identity.v1.ProfileService/*"}}
 	if cfg.GRPCTLS.Set() {
-		tc, err := grpcx.ClientTLS(cfg.GRPCTLS, cfg.IdentityGRPCServerName) // "commerce" in the inprocess rollback
+		tc, err := grpcx.ClientTLS(cfg.GRPCTLS, cfg.IdentityGRPCServerName)
 		if err != nil {
 			return nil, err
 		}
@@ -440,12 +440,8 @@ func runController(ctx context.Context, cfg config.Config, o runOptions) error {
 		return apiHealth
 	}
 	// status.events: the catalog's events on sale and what is left of them (spec 06 §7.1, spec 01), from the
-	// waitingroom.event_availability projection (AVAILABILITY_SOURCE=projection) or the tables (the rollback)
+	// waitingroom.event_availability projection
 	var events adapters.EventAvailabilitySource = adapters.NewProjEventAvailability(pool, nil)
-	if adapters.AvailabilitySource(cfg.AvailabilitySource).Tables() {
-		events = adapters.NewPgEventAvailability(pool, nil)
-	}
-	orderEvents := controller.OrderEvents(cfg.OrderEvents)
 	cctx, stopConsumers := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopConsumers()
 	consumersDone, err := startConsumers(cctx, cfg, pool, rdb, log)
@@ -454,12 +450,12 @@ func runController(ctx context.Context, cfg config.Config, o runOptions) error {
 	}
 	// One controller role per live queue: `main` always, plus each event queue with a non-ENDED session
 	// (spec: per-event waiting rooms). Every role reads the global brake input above (wr:main:apiHealth) and
-	// the ticket writers' lag (wr:main:writerLag); the order.paid consumer runs once, in the main role.
+	// the ticket writers' lag (wr:main:writerLag); order.paid comes from the waitingroom.orders consumer below.
 	// RedisEvents stays nil (a private sink per role, TS `new RedisEventSink()`): POST /internal/redis-events
 	// runs in another process and reaches the controller through Redis.
 	sup := controller.NewSupervisor(controller.SupervisorOptions{
 		Redis: rdb, Pool: pool, MetricsFor: metricsFor, Events: events, Logger: log, StopTimeout: ControllerStopTimeout,
-		OrderEvents: orderEvents, AutoResumeHealthy: cfg.AutoResumeHealthy,
+		AutoResumeHealthy: cfg.AutoResumeHealthy,
 	})
 	serveControllerMetrics(ctx, o.Env, log)
 	o.Lifecycle.Info("queue controller supervisor starting")
@@ -483,10 +479,10 @@ const carriedCleanupEvery = time.Hour
 // startConsumers starts the controller's Kafka consumer groups (plan services-split Task 13) until ctx is done;
 // the returned channel closes once all of them have stopped. Every controller process runs them (Kafka spreads
 // the partitions; the effects are idempotent):
-//   - waitingroom.orders (WR_ORDER_EVENTS=kafka): order.paid frees the admission, order.* keep the carried
+//   - waitingroom.orders: order.paid frees the admission, order.* keep the carried
 //     projection (controller.OrderSink), plus the projection's hourly cleanup; a first start reads only the last
 //     WR_ORDER_EVENTS_LOOKBACK (30m) of the topic, committed offsets always win;
-//   - waitingroom.availability (AVAILABILITY_SOURCE=projection): status.events' projection;
+//   - waitingroom.availability: status.events' projection;
 //   - waitingroom.event-state (always; plan services-split Task 14): catalog's events → waitingroom.event_state,
 //     the gate switch's view of them, and the end of an event's gate when it is CANCELLED or ENDED (blocking);
 //   - the relay of waitingroom.outbox (always): the session states and revocations commerce's guard projects
@@ -496,36 +492,32 @@ const carriedCleanupEvery = time.Hour
 // status.events from the last rows).
 func startConsumers(ctx context.Context, cfg config.Config, pool *pgxpool.Pool, rdb *redis.Client, log *slog.Logger) (<-chan struct{}, error) {
 	var runs []func(context.Context) error
-	if !controller.OrderEvents(cfg.OrderEvents).Outbox() {
-		sink := controller.NewOrderSink(controller.OrderSinkDeps{Stores: store.NewRegistry(rdb), Repo: pg.NewRepo(pool), Logger: log})
-		c, err := kafkax.NewConsumer((&adapters.KafkaOrderSource{Sink: sink, Log: log, Lookback: cfg.OrderEventsLookback}).Config(cfg.KafkaBrokers).WithSecurity(cfg.KafkaSecurity))
-		if err != nil {
-			return nil, err
-		}
-		runs = append(runs, c.Run, func(ctx context.Context) error {
-			t := time.NewTicker(carriedCleanupEvery)
-			defer t.Stop()
-			for {
-				select {
-				case <-ctx.Done():
-					return nil
-				case <-t.C:
-					if n, err := pg.CleanupCarried(ctx, pool); err != nil {
-						log.Warn("carried projection cleanup failed", "err", err.Error())
-					} else if n > 0 {
-						log.Info("carried projection cleaned up", "rows", n)
-					}
+	sink := controller.NewOrderSink(controller.OrderSinkDeps{Stores: store.NewRegistry(rdb), Repo: pg.NewRepo(pool), Logger: log})
+	oc, err := kafkax.NewConsumer((&adapters.KafkaOrderSource{Sink: sink, Log: log, Lookback: cfg.OrderEventsLookback}).Config(cfg.KafkaBrokers).WithSecurity(cfg.KafkaSecurity))
+	if err != nil {
+		return nil, err
+	}
+	runs = append(runs, oc.Run, func(ctx context.Context) error {
+		t := time.NewTicker(carriedCleanupEvery)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-t.C:
+				if n, err := pg.CleanupCarried(ctx, pool); err != nil {
+					log.Warn("carried projection cleanup failed", "err", err.Error())
+				} else if n > 0 {
+					log.Info("carried projection cleaned up", "rows", n)
 				}
 			}
-		})
-	}
-	if !adapters.AvailabilitySource(cfg.AvailabilitySource).Tables() {
-		c, err := kafkax.NewConsumer((&adapters.AvailabilityProjection{Pool: pool, Log: log}).Config(cfg.KafkaBrokers).WithSecurity(cfg.KafkaSecurity))
-		if err != nil {
-			return nil, err
 		}
-		runs = append(runs, c.Run)
+	})
+	ac, err := kafkax.NewConsumer((&adapters.AvailabilityProjection{Pool: pool, Log: log}).Config(cfg.KafkaBrokers).WithSecurity(cfg.KafkaSecurity))
+	if err != nil {
+		return nil, err
 	}
+	runs = append(runs, ac.Run)
 	es, err := kafkax.NewConsumer((&adapters.EventStateProjection{Repo: pg.NewRepo(pool), Actor: controller.SystemActor, Log: log}).
 		Config(cfg.KafkaBrokers).WithSecurity(cfg.KafkaSecurity))
 	if err != nil {
@@ -558,7 +550,6 @@ func startConsumers(ctx context.Context, cfg config.Config, pool *pgxpool.Pool, 
 		go func() { defer wg.Done(); _ = run(ctx) }()
 	}
 	go func() { wg.Wait(); producer.Close(); close(done) }()
-	log.Info("queue controller consumers", "orderEvents", cfg.OrderEvents, "availability", cfg.AvailabilitySource,
-		"brokers", strings.Join(cfg.KafkaBrokers, ","))
+	log.Info("queue controller consumers", "brokers", strings.Join(cfg.KafkaBrokers, ","))
 	return done, nil
 }

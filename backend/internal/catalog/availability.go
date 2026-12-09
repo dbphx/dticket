@@ -28,19 +28,6 @@ const (
 	AvailabilityEventType = "inventory.availability"
 )
 
-// AvailabilitySource is AVAILABILITY_SOURCE: where the public catalog reads "available".
-type AvailabilitySource string
-
-const (
-	// AvailabilityFromProjection (the default; the zero value): availability_proj.
-	AvailabilityFromProjection AvailabilitySource = "projection"
-	// AvailabilityFromTables (the rollback): commerce's ticket_type / ticket_type_bucket counters.
-	AvailabilityFromTables AvailabilitySource = "tables"
-)
-
-// Projection reports whether s reads the projection (anything but tables: the zero value too).
-func (s AvailabilitySource) Projection() bool { return s != AvailabilityFromTables }
-
 // AvailabilityProjection is the consumer of the group.
 type AvailabilityProjection struct {
 	Pool *pgxpool.Pool

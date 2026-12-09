@@ -276,7 +276,7 @@ func TestDuplicatePaidIdempotent(t *testing.T) {
 	require.False(t, e.released(t, second))
 }
 
-// The hazard PgOutboxSource's 30 s overlap re-read covered: an order.paid whose transaction began first but
+// The hazard the removed commerce.outbox poll covered with a 30 s overlap re-read: an order.paid whose transaction began first but
 // commits after later rows were already consumed. The relay publishes it when it commits, so it is released.
 func TestLateCommittedOrderStillReleases(t *testing.T) {
 	e := startKafkaEnv(t)

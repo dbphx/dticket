@@ -23,14 +23,13 @@ import (
 )
 
 func setup(t *testing.T) (http.Handler, *pgxpool.Pool) {
-	h, pool, _ := setupSource(t, AvailabilityFromProjection)
+	h, pool, _ := setupSource(t)
 	return h, pool
 }
 
-// setupSource is the seeded catalog with AVAILABILITY_SOURCE src. publish brings catalog.availability_proj up
-// to date the way commerce's publisher and the catalog.availability consumer do (a snapshot of every show,
-// applied with a newer as_of); with tables it does nothing.
-func setupSource(t *testing.T, src AvailabilitySource) (h http.Handler, pool *pgxpool.Pool, publish func()) {
+// setupSource is the seeded catalog. publish brings catalog.availability_proj up to date the way commerce's
+// publisher and the catalog.availability consumer do (a snapshot of every show, applied with a newer as_of).
+func setupSource(t *testing.T) (h http.Handler, pool *pgxpool.Pool, publish func()) {
 	t.Helper()
 	ctx := context.Background()
 	url := testkit.StartPG(t)
@@ -49,9 +48,6 @@ func setupSource(t *testing.T, src AvailabilitySource) (h http.Handler, pool *pg
 	require.NoError(t, err)
 	asOf := time.Now().UnixMilli()
 	publish = func() {
-		if !src.Projection() {
-			return
-		}
 		shows, err := availability.ChangedShows(ctx, cpool, time.Unix(0, 0))
 		require.NoError(t, err)
 		asOf++
@@ -63,7 +59,7 @@ func setupSource(t *testing.T, src AvailabilitySource) (h http.Handler, pool *pg
 		}
 	}
 	publish()
-	return api.NewServer(api.Deps{Pool: pool, Catalog: New(NewRepo(pool).WithAvailability(src), nil)}), pool, publish
+	return api.NewServer(api.Deps{Pool: pool, Catalog: New(NewRepo(pool), nil)}), pool, publish
 }
 
 func get(h http.Handler, path string) *httptest.ResponseRecorder {
@@ -111,17 +107,10 @@ func TestListExcludesUnlisted(t *testing.T) {
 	require.Equal(t, "lien-hoan-am-nhac-thanh-pho", b.Items[0]["slug"])
 }
 
-// TestEventDetail runs under both AVAILABILITY_SOURCE values: the definitions (names, prices, status) are
-// catalog's own; "available" is commerce's, through its availability snapshots (projection) or read from its
-// counters (tables, the rollback).
+// TestEventDetail: the definitions (names, prices, status) are catalog's own; "available" is commerce's,
+// through its availability snapshots.
 func TestEventDetail(t *testing.T) {
-	for _, src := range []AvailabilitySource{AvailabilityFromProjection, AvailabilityFromTables} {
-		t.Run(string(src), func(t *testing.T) { testEventDetail(t, src) })
-	}
-}
-
-func testEventDetail(t *testing.T, src AvailabilitySource) {
-	h, pool, publish := setupSource(t, src)
+	h, pool, publish := setupSource(t)
 	ctx := context.Background()
 	// GA availability = capacity - held - sold; a PAUSED type is hidden; VIP sorts after GA
 	_, err := pool.Exec(ctx, `UPDATE commerce.ticket_type SET held_count = 100, sold_count = 50 WHERE code = 'GA' AND show_id = '01900000-0000-7000-8000-000000000022'`)
@@ -194,13 +183,7 @@ func TestEventDetailServesSanitisedDescription(t *testing.T) {
 // A bucketed GA type keeps its counters in ticket_type_bucket (ticket_type.held/sold stay 0): availability must
 // still subtract them, and a sold-out bucketed type reads 0.
 func TestEventDetailBucketedAvailability(t *testing.T) {
-	for _, src := range []AvailabilitySource{AvailabilityFromProjection, AvailabilityFromTables} {
-		t.Run(string(src), func(t *testing.T) { testEventDetailBucketedAvailability(t, src) })
-	}
-}
-
-func testEventDetailBucketedAvailability(t *testing.T, src AvailabilitySource) {
-	h, pool, publish := setupSource(t, src)
+	h, pool, publish := setupSource(t)
 	ctx := context.Background()
 	const ga = `SELECT id FROM commerce.ticket_type WHERE code = 'GA' AND show_id = '01900000-0000-7000-8000-000000000022'`
 	_, err := pool.Exec(ctx, `UPDATE commerce.ticket_type SET inventory_buckets = 4, capacity = 1000 WHERE id = (`+ga+`)`)

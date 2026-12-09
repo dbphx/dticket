@@ -1,11 +1,11 @@
 package adapters
 
-// Commerce's order events from Kafka (plan services-split Task 13, WR_ORDER_EVENTS=kafka, the default): the
-// consumer group waitingroom.orders reads dticket.commerce.order.v1 and pushes each record to an OrderEventSink
-// (the controller's, internal/wr/controller.OrderSink): order.paid frees the admission it was bought under,
-// and order.created / paid / cancelled / expired keep the carried-buyer projection. It replaces PgOutboxSource
-// (the poll of commerce.outbox, kept for WR_ORDER_EVENTS=outbox): the relay publishes a late-committing row when
-// it commits, so the poll's 30 s overlap re-read is not needed.
+// Commerce's order events from Kafka (plan services-split Task 13): the consumer group waitingroom.orders reads
+// dticket.commerce.order.v1 and pushes each record to an OrderEventSink (the controller's,
+// internal/wr/controller.OrderSink): order.paid frees the admission it was bought under, and order.created /
+// paid / cancelled / expired keep the carried-buyer projection. It replaced the poll of commerce.outbox
+// (WR_ORDER_EVENTS=outbox, removed with database-per-service, GO-API-147): the relay publishes a
+// late-committing row when it commits, so no overlap re-read is needed.
 
 import (
 	"context"
@@ -19,6 +19,9 @@ import (
 	eventsv1 "github.com/dticket/backend/gen/dticket/events/v1"
 	"github.com/dticket/backend/internal/platform/kafkax"
 )
+
+// OrderPaid is the event type of a paid order.
+const OrderPaid = "order.paid"
 
 const (
 	// OrderEventsGroup is the consumer group (DLQ after 5 tries: a lost order.paid degrades to the admission's

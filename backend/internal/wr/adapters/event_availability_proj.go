@@ -1,7 +1,7 @@
 package adapters
 
-// status.events from the waiting room's own projection (plan services-split Task 13, #27; AVAILABILITY_SOURCE=
-// projection, the default; tables = PgEventAvailability, the rollback). The consumer group
+// status.events from the waiting room's own projection (plan services-split Task 13, #27; the read of catalog's
+// and commerce's tables, WR_AVAILABILITY_SOURCE=tables, was removed with database-per-service). The consumer group
 // waitingroom.availability keeps waitingroom.event_availability, one row per event:
 //   - payload.event ← catalog.event.state (dticket.catalog.event-state.v1, key event id): slug, title, status,
 //     listed, the first scheduled show's start, and per show whether it is SCHEDULED and its ACTIVE GA and its
@@ -10,10 +10,9 @@ package adapters
 //   - payload.shows.<showId> ← inventory.availability (dticket.commerce.availability.v1, key show id, every
 //     500 ms per changed show): per ticket type capacity / available; applied when its asOf is newer than the
 //     show's. Aggregated per event at read time.
-// ProjEventAvailability computes the same labels as PgEventAvailability's SQL (TestAvailabilityFromProjection):
-// GA = the ACTIVE GA types of the scheduled shows (capacity, what is left); seated = the seats assigned to a
-// SEATED type of the scheduled shows (their count, the available ones). One difference: the table version
-// counts a blocked seat in the total, the snapshot does not (a LOW threshold a few seats apart).
+// ProjEventAvailability's labels (TestAvailabilityFromProjection): GA = the ACTIVE GA types of the scheduled
+// shows (capacity, what is left); seated = the seats assigned to a SEATED type of the scheduled shows (their
+// count, the available ones; a blocked seat is not in the total).
 
 import (
 	"context"
@@ -44,19 +43,20 @@ const (
 	eventStateType   = "catalog.event.state"
 )
 
-// AvailabilitySource is AVAILABILITY_SOURCE for the queue: where status.events comes from.
-type AvailabilitySource string
+// lowShare: at most this share of the tickets left reads as LOW ("sắp hết").
+const lowShare = 0.1
 
-const (
-	// AvailabilityFromProjection (the default; the zero value): waitingroom.event_availability.
-	AvailabilityFromProjection AvailabilitySource = "projection"
-	// AvailabilityFromTables (the rollback): catalog's and commerce's tables (needs
-	// ops/grant-commerce-outbox-to-wr.sql for svc_waitingroom).
-	AvailabilityFromTables AvailabilitySource = "tables"
-)
-
-// Tables reports whether s is the tables rollback.
-func (s AvailabilitySource) Tables() bool { return s == AvailabilityFromTables }
+// AvailabilityStatus is the label for what is left: SOLD_OUT at 0 (or the event says so), LOW at ≤ 10 %.
+func AvailabilityStatus(eventStatus string, left, total int64) string {
+	switch {
+	case eventStatus == "SOLD_OUT" || (total > 0 && left <= 0):
+		return "SOLD_OUT"
+	case total > 0 && float64(left) <= float64(total)*lowShare:
+		return "LOW"
+	default:
+		return "AVAILABLE"
+	}
+}
 
 // projShow is one show of payload.event.
 type projShow struct {
@@ -192,7 +192,7 @@ func (p *AvailabilityProjection) Handle(ctx context.Context, r kafkax.Record) er
 
 // ProjEventAvailability is status.events read from waitingroom.event_availability: the listed events ON_SALE
 // or SOLD_OUT, soonest first, at most 20, labelled by AvailabilityStatus. Cached 5 s; a failed read keeps the
-// last good list (as PgEventAvailability).
+// last good list.
 type ProjEventAvailability struct {
 	pool  *pgxpool.Pool
 	clock func() int64

@@ -29,7 +29,7 @@ import (
 	"github.com/dticket/backend/internal/testkit"
 	wradmin "github.com/dticket/backend/internal/wr/admin"
 	"github.com/dticket/backend/internal/wr/core"
-	wrpg "github.com/dticket/backend/internal/wr/pg"
+	wrrepo "github.com/dticket/backend/internal/wr/pg"
 	wrstore "github.com/dticket/backend/internal/wr/store"
 )
 
@@ -67,7 +67,6 @@ func orderFor(show string) *http.Request {
 // through the events its triggers write (applied by WRProjection.Handle).
 func TestResolveFromProjection(t *testing.T) {
 	e := startEnv(t)
-	e.source = QueueSourceProjection
 	e.reset(t)
 	ev := uuid.NewString()
 	show := seedSaleShow(t, e.pool, ev, "proj-resolve")
@@ -126,7 +125,6 @@ func TestResolveFromProjection(t *testing.T) {
 // list; an untouched admission of the same session passes, and the epoch comes from the projected session.
 func TestRevocationFallbackFromProjection(t *testing.T) {
 	e := startEnv(t)
-	e.source = QueueSourceProjection
 	e.reset(t)
 	sid := e.seedLive(t, liveOpts{epoch: i64(7)})
 	ok := e.admit(t, admitOpts{sessionID: sid})
@@ -194,8 +192,7 @@ func TestProjectionLagBound(t *testing.T) {
 
 	ev := uuid.NewString()
 	show := seedSaleShow(t, e.pool, ev, "proj-lag")
-	dir, err := NewQueueDirectory(e.pool, QueueSourceProjection)
-	require.NoError(t, err)
+	dir := NewQueueDirectory(e.pool)
 	q := newQueueResolver(e.pool, dir, "main", time.Now, time.Minute, DefaultTuning().QueueCache)
 	projected := func(state string) bool {
 		var s string
@@ -256,9 +253,9 @@ func (h *cfgReadCounter) ProcessPipelineHook(next redis.ProcessPipelineHook) red
 
 // Fix round 1 (I1): the projection stalled (relay, queue controller or commerce.wr-projection down: nothing
 // reaches commerce.wr_queue) while staff switch an event's gate on. The guard must not fail open: the event
-// queue's Redis cfg runs the new session, so the order without an admission is refused, exactly as the wrpg
-// source decides; switched off (the controller ends the cfg), it passes again. A projected ENDED session whose
-// cfg has not caught up yet is not a gate. The witness reads Redis once per 1 s event → queue cache refill only.
+// queue's Redis cfg runs the new session, so the order without an admission is refused, exactly as the
+// waiting room's own rows would decide; switched off (the controller ends the cfg), it passes again. A
+// projected ENDED session whose cfg has not caught up yet is not a gate. The witness reads Redis once per 1 s event → queue cache refill only.
 func TestGateWhileProjectionStalled(t *testing.T) {
 	e := startEnv(t)
 	e.reset(t)
@@ -269,8 +266,7 @@ func TestGateWhileProjectionStalled(t *testing.T) {
 	rdb := redis.NewClient(e.rdb.Options())
 	t.Cleanup(func() { _ = rdb.Close() })
 	rdb.AddHook(hook)
-	stalled, err := NewQueueDirectory(e.pool, QueueSourceProjection, WithGateCfg(rdb, 0, nil)) // nothing projects
-	require.NoError(t, err)
+	stalled := NewQueueDirectory(e.pool, WithGateCfg(rdb, 0, nil)) // nothing projects
 	tun := DefaultTuning()
 	g := New(Deps{Redis: rdb, Pool: e.pool, Directory: stalled, JwksURL: e.issuer.jwksURL, Tuning: &tun})
 	check := func() error { return g.Check(bg, orderFor(show), uuid.NewString()) }
@@ -293,7 +289,7 @@ func TestGateWhileProjectionStalled(t *testing.T) {
 	require.LessOrEqual(t, hook.n.Load()-before, int64(1), "the witness read is cached with the event's gate (1 s), never per request")
 
 	// the projection catches up with an ENDED of that very session while Redis still runs it: not a gate
-	_, err = e.pool.Exec(bg, `INSERT INTO commerce.wr_queue (queue_id, session_id, event_id, state, prequeue_at, opens_at, epoch, hold_budget, hold_rate, version)
+	_, err := e.pool.Exec(bg, `INSERT INTO commerce.wr_queue (queue_id, session_id, event_id, state, prequeue_at, opens_at, epoch, hold_budget, hold_rate, version)
 		VALUES ($1, $2, $3, 'ENDED', now() - interval '1 minute', now(), 1, 6, 150, 9)`, ev, sid, ev)
 	require.NoError(t, err)
 	waitCache()
@@ -314,8 +310,7 @@ func TestGateWhileProjectionStalled(t *testing.T) {
 	require.NoError(t, check())
 
 	// Redis down: the projection is the only witness left (no gate there → passes; the state step is not reached)
-	dead, err := NewQueueDirectory(e.pool, QueueSourceProjection, WithGateCfg(deadRedis(t), 0, nil))
-	require.NoError(t, err)
+	dead := NewQueueDirectory(e.pool, WithGateCfg(deadRedis(t), 0, nil))
 	s, err := dead.EventQueueSession(bg, ev)
 	require.NoError(t, err)
 	require.Nil(t, s)
@@ -334,9 +329,8 @@ func TestGateArmedWhileControllerDown(t *testing.T) {
 	_, err := e.pool.Exec(bg, `INSERT INTO waitingroom.event_state (event_id, status, version) VALUES ($1, 'ON_SALE', 1)`, ev)
 	require.NoError(t, err)
 	ek := core.NewKeys(ev)
-	svc := wradmin.New(wradmin.Deps{Repo: wrpg.NewRepo(e.pool), Store: wrstore.New(e.rdb, "main"), Stores: wrstore.NewRegistry(e.rdb)})
-	stalled, err := NewQueueDirectory(e.pool, QueueSourceProjection, WithGateCfg(e.rdb, 0, nil)) // nothing projects
-	require.NoError(t, err)
+	svc := wradmin.New(wradmin.Deps{Repo: wrrepo.NewRepo(e.pool), Store: wrstore.New(e.rdb, "main"), Stores: wrstore.NewRegistry(e.rdb)})
+	stalled := NewQueueDirectory(e.pool, WithGateCfg(e.rdb, 0, nil)) // nothing projects
 	now := time.Now()
 	q := newQueueResolver(e.pool, stalled, "main", func() time.Time { return now }, time.Minute, time.Second)
 	gated := func() bool {
@@ -374,7 +368,7 @@ func TestGateArmedWhileControllerDown(t *testing.T) {
 	require.False(t, gated(), "the projection holds that epoch ENDED: the stale marker is ignored")
 
 	// the marker write fails: 503, the gate is on in PG; ON again (Redis back) answers the same session, armed
-	dead := wradmin.New(wradmin.Deps{Repo: wrpg.NewRepo(e.pool), Store: wrstore.New(deadRedis(t), "main"), Stores: wrstore.NewRegistry(deadRedis(t))})
+	dead := wradmin.New(wradmin.Deps{Repo: wrrepo.NewRepo(e.pool), Store: wrstore.New(deadRedis(t), "main"), Stores: wrstore.NewRegistry(deadRedis(t))})
 	_, err = dead.GateOn(bg, ev, nil, uuid.NewString())
 	var ae *wradmin.Error
 	require.ErrorAs(t, err, &ae)
@@ -407,8 +401,7 @@ func TestGateWitnessUsesBreaker(t *testing.T) {
 	hook := &countPipelines{}
 	rdb.AddHook(hook)
 	b := NewBreaker(nil)
-	dir, err := NewQueueDirectory(e.pool, QueueSourceProjection, WithGateCfg(rdb, 0, nil), WithBreaker(b))
-	require.NoError(t, err)
+	dir := NewQueueDirectory(e.pool, WithGateCfg(rdb, 0, nil), WithBreaker(b))
 	for i := 0; i < 5; i++ {
 		s, err := dir.EventQueueSession(bg, ev)
 		require.NoError(t, err)

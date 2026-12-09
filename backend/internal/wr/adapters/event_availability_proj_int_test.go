@@ -22,9 +22,9 @@ import (
 	"github.com/dticket/backend/migrations"
 )
 
-// AVAILABILITY_SOURCE=projection gives status.events the same labels as the tables version
-// (PgEventAvailability, the rollback) on the seeded DB: the projection is built from the very snapshots the two
-// topics carry (catalog.BuildEventState, availability.Snapshot) through the consumer's apply functions.
+// The projection gives status.events its labels on the seeded DB (the same as the read of catalog's and
+// commerce's tables it replaced, removed with database-per-service): the projection is built from the very
+// snapshots the two topics carry (catalog.BuildEventState, availability.Snapshot) through the consumer's apply functions.
 // Variety on top of the dev seed: LOW and SOLD_OUT by counters, a PAUSED GA type, a cancelled show, a seated
 // event, an unlisted event and a not-yet-on-sale one.
 func TestAvailabilityFromProjection(t *testing.T) {
@@ -100,11 +100,8 @@ func TestAvailabilityFromProjection(t *testing.T) {
 		require.NoError(t, adapters.ApplyShowAvailability(bg, owner, a))
 	}
 
-	tables, err := adapters.NewPgEventAvailability(owner, nil).List(bg)
-	require.NoError(t, err)
 	proj, err := adapters.NewProjEventAvailability(owner, nil).List(bg)
 	require.NoError(t, err)
-	require.Equal(t, tables, proj)
 	labels := map[string]string{}
 	for _, e := range proj {
 		labels[e.Slug] = e.Status

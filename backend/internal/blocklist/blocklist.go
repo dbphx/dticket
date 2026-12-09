@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -46,11 +45,9 @@ func Unmark(ctx context.Context, rdb redis.Cmdable, cid string) error {
 
 type Options struct {
 	Redis redis.Cmdable
-	// Source is where the locked set comes from (nil: TableSource on Pool when Pool is set, else none).
+	// Source is where the locked set comes from (nil: none, the marker and the last set only).
 	Source LockedSource
-	// Pool: shorthand for Source = TableSource{Pool} (identity's own table).
-	Pool *pgxpool.Pool
-	Now  func() time.Time
+	Now    func() time.Time
 	// MaxEntries bounds the cache (default 100 000); a full cache is reset.
 	MaxEntries int
 	Log        *slog.Logger
@@ -78,9 +75,6 @@ func New(o Options) *Checker {
 	}
 	if o.Log == nil {
 		o.Log = slog.New(slog.DiscardHandler)
-	}
-	if o.Source == nil && o.Pool != nil {
-		o.Source = TableSource{Pool: o.Pool}
 	}
 	return &Checker{o: o, cache: map[string]entry{}}
 }

@@ -31,19 +31,9 @@ type Querier interface {
 // Repo is the waiting-room PG repository (WrRepo in TS).
 type Repo struct {
 	pool *pgxpool.Pool
-	// carriedFromCommerce: CarriedOrders joins commerce's hold / orders (WR_ORDER_EVENTS=outbox, the rollback)
-	// instead of the waitingroom.carried_order projection (kafka, the default).
-	carriedFromCommerce bool
 }
 
 func NewRepo(pool *pgxpool.Pool) *Repo { return &Repo{pool: pool} }
-
-// WithCommerceCarried makes CarriedOrders read commerce's hold / orders (WR_ORDER_EVENTS=outbox: nothing feeds
-// the projection then; needs ops/grant-commerce-outbox-to-wr.sql for svc_waitingroom).
-func (r *Repo) WithCommerceCarried() *Repo {
-	r.carriedFromCommerce = true
-	return r
-}
 
 // Pool returns the underlying pool.
 func (r *Repo) Pool() *pgxpool.Pool { return r.pool }
@@ -531,29 +521,10 @@ type CarriedOrder struct {
 	ExpiresAtMs int64
 }
 
-// carriedEventSQL (WR_ORDER_EVENTS=outbox only): served by the existing partial indexes over in-flight rows only (orders_pending_expiry or
-// hold_expiry_idx, i.e. the people in the checkout right now) plus the unique order_id / pkey lookups; it
-// never reads paid or ended rows, so no index of its own is needed. An event queue E covers E's orders;
-// main covers none (an event is gated only by its own queue). Past MaxCarried the rows whose hold lasts
-// longest are kept (they would hold a place longest). commerce's hold / orders, read across the schemas
-// (transitional, #26; Task 13 replaces it with waitingroom.carried_order).
-var carriedEventSQL = fmt.Sprintf(`SELECT o.id::text, floor(extract(epoch FROM h.expires_at) * 1000)::bigint
-     FROM commerce.hold h JOIN commerce.orders o ON o.id = h.order_id
-     WHERE h.status = 'ACTIVE' AND h.expires_at > now()
-       AND o.status = 'PENDING_PAYMENT'
-       AND o.event_id = $1::uuid
-       -- carried unless its jti is a LIVE admission of the CURRENT session (that buyer is already in the active set
-       -- as a member under the jti; an older session's jti, or a released / expired / revoked one, is not)
-       AND (coalesce(o.admission_jti, '') = '' OR NOT EXISTS (
-         SELECT 1 FROM waiting_room_admission a
-         WHERE a.jti::text = o.admission_jti AND a.session_id = $2::uuid
-           AND a.released_at IS NULL AND a.revoked_at IS NULL AND a.expires_at > now()))
-     ORDER BY h.expires_at DESC
-     LIMIT %d`, MaxCarried)
-
 // CarriedOrders are the carried buyers queue qid covers (spec 06 §6: they count against maxActive). main
 // covers no event, so its carried set is always empty. Read from the waitingroom.carried_order projection
-// (carriedProjSQL), or from commerce's tables under WithCommerceCarried (carriedEventSQL).
+// (carriedProjSQL; the read of commerce's hold / orders, WR_ORDER_EVENTS=outbox, was removed with
+// database-per-service, GO-API-147).
 func (r *Repo) CarriedOrders(ctx context.Context, qid, sessionID string) ([]CarriedOrder, error) {
 	switch {
 	case qid == "" || qid == core.MainQid:
@@ -561,11 +532,7 @@ func (r *Repo) CarriedOrders(ctx context.Context, qid, sessionID string) ([]Carr
 	case !core.ValidQid(qid):
 		return nil, fmt.Errorf("carriedOrders: invalid qid %q", qid)
 	}
-	q := carriedProjSQL
-	if r.carriedFromCommerce {
-		q = carriedEventSQL
-	}
-	rows, err := r.pool.Query(ctx, q, qid, sessionID)
+	rows, err := r.pool.Query(ctx, carriedProjSQL, qid, sessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -632,12 +599,12 @@ func (r *Repo) MarkReleased(ctx context.Context, jti string) error {
 	return err
 }
 
-// MarkReleasedAndAdvance (§7.6 order.paid), bulk and idempotent. ended (the order named the admission) are ended:
+// MarkPaid (§7.6 order.paid), bulk and idempotent. ended (the order named the admission) are ended:
 // released_at (no longer holds a place) and revoked_at (GO-API-106: the guard's PG list, recovery's rv:{jti} and
 // the waitingroom.admission.revoked event keep the token dead; the buyer joins again to buy more). Only the jtis:
 // no waiting_room_revocation row. released (the no-jti customer match) only get released_at: their token lives
-// on. The consumer's outbox cursor (nil = unchanged) moves in the same transaction.
-func (r *Repo) MarkReleasedAndAdvance(ctx context.Context, ended, released []string, consumer string, cursor *OutboxCursor) error {
+// on. One transaction.
+func (r *Repo) MarkPaid(ctx context.Context, ended, released []string) error {
 	return r.Tx(ctx, func(c Querier) error {
 		if len(ended) > 0 {
 			if _, err := c.Exec(ctx,
@@ -653,14 +620,7 @@ func (r *Repo) MarkReleasedAndAdvance(ctx context.Context, ended, released []str
 				return err
 			}
 		}
-		if cursor == nil {
-			return nil
-		}
-		_, err := c.Exec(ctx,
-			`INSERT INTO waiting_room_outbox_cursor (consumer, last_id, last_created_at) VALUES ($1, $2, $3::timestamptz)
-         ON CONFLICT (consumer) DO UPDATE SET last_id = EXCLUDED.last_id, last_created_at = EXCLUDED.last_created_at`,
-			consumer, cursor.ID, cursor.CreatedAt)
-		return err
+		return nil
 	})
 }
 
@@ -675,7 +635,7 @@ type PaidRelease struct {
 	End bool
 }
 
-// paidReleasesSQL is PgOutboxSource's match for one order.paid (WR_ORDER_EVENTS=kafka): with a jti, that
+// paidReleasesSQL is the match for one order.paid (the waitingroom.orders consumer's OrderSink): with a jti, that
 // admission (in its own queue); without one, the customer's admissions in `main` only. Only admissions still
 // unrevoked and unexpired in a non-ENDED session, redeemed before the payment was recorded (a redelivered event
 // never frees an admission taken after it); the no-jti match also needs it unreleased, while a named jti is
@@ -713,25 +673,6 @@ func (r *Repo) ApplyCarriedCreated(ctx context.Context, c CarriedCreated) error 
 
 func (r *Repo) ApplyCarriedEnded(ctx context.Context, orderID, eventID, status string) error {
 	return ApplyCarriedEnded(ctx, r.pool, orderID, eventID, status)
-}
-
-func (r *Repo) OutboxCursor(ctx context.Context, consumer string) (*OutboxCursor, error) {
-	var id *string
-	var at *string
-	err := r.pool.QueryRow(ctx,
-		`SELECT last_id, last_created_at::text AS last_created_at FROM waiting_room_outbox_cursor WHERE consumer = $1`,
-		consumer).Scan(&id, &at)
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && id == nil) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	c := OutboxCursor{ID: *id}
-	if at != nil {
-		c.CreatedAt = *at
-	}
-	return &c, nil
 }
 
 // ---- serving log

@@ -6,14 +6,16 @@
 //
 // Configuration is the process environment (internal/api LoadConfig). With -envfile (dev only), the repo's
 // .env.example, .env and .env.local are loaded first, precedence: process env > .env.local > .env >
-// .env.example (same as cmd/queue). The database is COMMERCE_DATABASE_URL (else DATABASE_URL): role
-// svc_commerce in deployments, e.g. postgres://svc_commerce:…@postgres:5432/dticket?search_path=commerce.
-// Without a search_path it is set to commerce; any other is refused. The rollbacks that run another service
-// here (IDENTITY_MODE, TICKETING_MODE, NOTIFICATION_MODE=inprocess, SALE_STATE_SOURCE=catalog) need the owner
-// role or the ops/ grants (docs/system/operations.md).
+// .env.example (same as cmd/queue). The database is COMMERCE_DATABASE_URL (required; DATABASE_URL is never
+// read, GO-API-147): role svc_commerce in deployments, e.g.
+// postgres://svc_commerce:…@pgbouncer:6432/commerce?search_path=commerce. Without a search_path it is set to
+// commerce; any other is refused. Commerce reads identity, catalog and the waiting room only through its
+// projections and their gRPC: the rollbacks that ran another service here or read its schema were removed
+// with database-per-service (api.LoadConfig refuses them).
 //
-// -check-projection (an audit, owner DSN): compares commerce's sale projection with catalog's tables
-// (saleproj.Drift), prints the counts per kind and exits 1 when any is non-zero.
+// -check-projection (an audit): compares commerce's sale projection (COMMERCE_OWNER_DATABASE_URL) with
+// catalog's tables (CATALOG_OWNER_DATABASE_URL), saleproj.Drift, prints the counts per kind and exits 1 when
+// any is non-zero.
 package app
 
 import (
@@ -35,28 +37,22 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 	"google.golang.org/grpc"
 
-	eventsv1 "github.com/dticket/backend/gen/dticket/events/v1"
 	identityv1 "github.com/dticket/backend/gen/dticket/identity/v1"
 
 	"github.com/dticket/backend/internal/api"
 	"github.com/dticket/backend/internal/blocklist"
-	"github.com/dticket/backend/internal/catalog"
 	"github.com/dticket/backend/internal/commerce"
 	"github.com/dticket/backend/internal/commerce/commercehttp"
 	"github.com/dticket/backend/internal/commerce/instances"
 	"github.com/dticket/backend/internal/guard"
 	"github.com/dticket/backend/internal/idempotency"
-	"github.com/dticket/backend/internal/identity"
 	invadmin "github.com/dticket/backend/internal/inventory/admin"
 	"github.com/dticket/backend/internal/inventory/availability"
 	"github.com/dticket/backend/internal/jobs"
-	"github.com/dticket/backend/internal/mail"
-	"github.com/dticket/backend/internal/notification"
 	notifadmin "github.com/dticket/backend/internal/notification/admin"
 	"github.com/dticket/backend/internal/orders"
 	"github.com/dticket/backend/internal/orders/saleproj"
@@ -72,7 +68,6 @@ import (
 	"github.com/dticket/backend/internal/platform/tracing"
 	"github.com/dticket/backend/internal/ratelimit"
 	"github.com/dticket/backend/internal/risk"
-	"github.com/dticket/backend/internal/tickets"
 	"github.com/dticket/backend/internal/wr/adapters"
 	"github.com/dticket/backend/internal/wr/apihealth"
 )
@@ -89,7 +84,7 @@ func Main(name, deprecated string) {
 	envfile := flag.Bool("envfile", false, "dev: load <root>/.env.example, .env, .env.local (process env wins)")
 	root := flag.String("root", "", "repo root for -envfile (default: nearest ancestor of the cwd with .env.example)")
 	healthcheck := flag.Bool("healthcheck", false, "GET this host's API_PORT /healthz; exit 0 on 2xx (container HEALTHCHECK)")
-	checkProjection := flag.Bool("check-projection", false, "audit: compare commerce's sale projection with catalog's tables (owner DSN), exit 1 on drift")
+	checkProjection := flag.Bool("check-projection", false, "audit: compare commerce's sale projection with catalog's tables (CATALOG_ / COMMERCE_OWNER_DATABASE_URL), exit 1 on drift")
 	flag.Parse()
 
 	if *envfile {
@@ -127,15 +122,14 @@ func Main(name, deprecated string) {
 	}
 }
 
-// LoadConfig is api.LoadConfig with DatabaseURL = COMMERCE_DATABASE_URL (else DATABASE_URL), search_path
-// commerce.
+// LoadConfig is api.LoadConfig with DatabaseURL = COMMERCE_DATABASE_URL (required), search_path commerce.
 func LoadConfig(env map[string]string) (api.Config, error) {
 	cfg, err := api.LoadConfig(env)
 	if err != nil {
 		return cfg, err
 	}
-	if u := strings.TrimSpace(env["COMMERCE_DATABASE_URL"]); u != "" {
-		cfg.DatabaseURL = u
+	if cfg.DatabaseURL = strings.TrimSpace(env["COMMERCE_DATABASE_URL"]); cfg.DatabaseURL == "" {
+		return cfg, errors.New("COMMERCE_DATABASE_URL is required")
 	}
 	switch sp := platform.SearchPathOf(cfg.DatabaseURL); sp {
 	case "":
@@ -149,19 +143,34 @@ func LoadConfig(env map[string]string) (api.Config, error) {
 	return cfg, nil
 }
 
-// runCheckProjection is -check-projection: saleproj.Drift on DATABASE_URL (the owner: it reads both schemas).
+// runCheckProjection is -check-projection: saleproj.Drift on catalog's database (CATALOG_OWNER_DATABASE_URL,
+// search_path catalog) and commerce's (COMMERCE_OWNER_DATABASE_URL, search_path commerce), the owner DSNs of
+// cmd/migrate; exit 2 when either is missing or unreachable.
 func runCheckProjection(ctx context.Context, env map[string]string, log *slog.Logger) int {
-	u := env["DATABASE_URL"]
-	if u == "" {
-		u = "postgres://dticket:dticket@localhost:5432/dticket"
+	open := func(key, schema string) (*pgxpool.Pool, error) {
+		u := strings.TrimSpace(env[key])
+		if u == "" {
+			return nil, fmt.Errorf("%s is required", key)
+		}
+		u, err := platform.WithSearchPath(u, schema)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", key, err)
+		}
+		return platform.NewPGPool(ctx, u, 2, 0)
 	}
-	pool, err := platform.NewPGPool(ctx, u, 2, 0)
+	cpool, err := open("CATALOG_OWNER_DATABASE_URL", api.CatalogSchema)
 	if err != nil {
-		log.Error("check-projection: postgres", "err", err.Error())
+		log.Error("check-projection: postgres (catalog)", "err", err.Error())
+		return 2
+	}
+	defer cpool.Close()
+	pool, err := open("COMMERCE_OWNER_DATABASE_URL", Schema)
+	if err != nil {
+		log.Error("check-projection: postgres (commerce)", "err", err.Error())
 		return 2
 	}
 	defer pool.Close()
-	d, err := saleproj.Drift(ctx, pool)
+	d, err := saleproj.Drift(ctx, cpool, pool)
 	if err != nil {
 		log.Error("check-projection", "err", err.Error())
 		return 2
@@ -245,11 +254,9 @@ func Run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 		return fmt.Errorf("guard redis: %w", err)
 	}
 	defer grdb.Close()
-	// SALE_STATE_SOURCE (plan services-split Task 10): the rows holds, orders, payments and the guard's show →
-	// event lookup read: commerce's sale projection (default) or catalog's tables (the rollback)
-	sale := catalog.SaleSource(cfg.SaleStateSource)
-	// GUARD_QUEUE_SOURCE (plan services-split Task 14): the guard's PG reads of the waiting room (Resolve, the
-	// Redis-down fallbacks): commerce.wr_queue / wr_revocation (default) or the waiting room's tables (the rollback)
+	// holds, orders, payments and the guard's show → event lookup read commerce's sale projection (sale_event /
+	// sale_show, plan services-split Task 10); the guard's PG reads of the waiting room (Resolve, the Redis-down
+	// fallbacks) commerce.wr_queue / wr_revocation (Task 14).
 	// live replica count (Postgres heartbeat): the Redis-down hold limiter shares holdRate over it; API_TASK_COUNT
 	// is only the fallback while no good count is known
 	hostname, _ := os.Hostname()
@@ -260,8 +267,7 @@ func Run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	replicasDone := make(chan struct{})
 	go func() { replicas.Run(rctx0); close(replicasDone) }()
 	defer func() { stopReplicas(); <-replicasDone }()
-	g := guard.New(guard.Deps{Redis: grdb, Pool: pool, JwksURL: cfg.WrJwksURL, TaskCount: replicas.Count, Log: log,
-		SaleFromCatalog: !sale.Projection(), QueueSource: cfg.GuardQueueSource})
+	g := guard.New(guard.Deps{Redis: grdb, Pool: pool, JwksURL: cfg.WrJwksURL, TaskCount: replicas.Count, Log: log})
 	tp, err := proxyaddr.New(&cfg.TrustProxyHops, cfg.TrustProxyCIDRs)
 	if err != nil {
 		return err
@@ -276,65 +282,34 @@ func Run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 		return fmt.Errorf("audit log: %w", err)
 	}
 	defer stopAudit()
-	// the identity Redis client (rate limits, risk; identity itself in the inprocess rollback): short
-	// timeouts, no command retry (I4, M1)
+	// the identity Redis client (rate limits, risk, the blocklist marker): short timeouts, no command retry
+	// (I4, M1)
 	irdb, err := newIdentityRedis(cfg.RedisURL, cfg.RedisCAFile)
 	if err != nil {
 		return fmt.Errorf("identity redis: %w", err)
 	}
 	defer irdb.Close()
-	// identity (plan services-split Task 8). remote (default): cmd/identity owns /v1/auth/*, /v1/me and /dev/*;
-	// buyer tokens are verified against its JWKS (cached: max-age 5 min, an unknown kid refetches at most once
-	// per 30 s, stale-if-error 1 h; no per-request call to identity) and the blocklist's locked set comes from
-	// commerce.customer_proj. inprocess (the rollback): the api runs identity on its own pool (search_path
-	// identity), with its in-process keys and identity's table as the locked set.
-	var (
-		id      *identity.Module
-		ipool   *pgxpool.Pool
-		auth    *api.BuyerAuth
-		blocked *blocklist.Checker
-	)
-	if cfg.IdentityMode == "inprocess" {
-		signer, err := newSigner(cfg, log)
-		if err != nil {
-			return err
-		}
-		iurl, err := platform.WithSearchPath(cfg.DatabaseURL, identity.Schema)
-		if err != nil {
-			return fmt.Errorf("DATABASE_URL: %w", err)
-		}
-		if ipool, err = platform.NewPGPool(ctx, iurl, int32(cfg.PGMaxConns), 0); err != nil {
-			return fmt.Errorf("postgres (identity): %w", err)
-		}
-		defer ipool.Close()
-		id = identity.New(identity.Options{Pool: ipool, Redis: irdb, Log: log, Signer: signer, Pepper: cfg.OtpPepper,
-			Dev: cfg.IdentityDev, CookieInsecure: cfg.CookieInsecure, OtpMode: cfg.OtpMode, TrustProxy: tp})
-		auth = api.NewBuyerAuth(api.BuyerAuthOptions{Issuer: cfg.IdentityIssuer, Audience: cfg.IdentityAudience, Keys: id.Keys, Log: log})
-		blocked = blocklist.New(blocklist.Options{Redis: irdb, Source: blocklist.TableSource{Pool: ipool}, Log: log})
-	} else {
-		auth = api.NewRemoteBuyerAuth(cfg.IdentityJwksURL, cfg.IdentityIssuer, cfg.IdentityAudience, log)
-		blocked = blocklist.New(blocklist.Options{Redis: irdb, Source: blocklist.ProjectionSource{Pool: pool}, Log: log})
-	}
+	// identity (plan services-split Task 8): cmd/identity owns /v1/auth/*, /v1/me and /dev/*; buyer tokens are
+	// verified against its JWKS (cached: max-age 5 min, an unknown kid refetches at most once per 30 s,
+	// stale-if-error 1 h; no per-request call to identity) and the blocklist's locked set comes from
+	// commerce.customer_proj.
+	auth := api.NewRemoteBuyerAuth(cfg.IdentityJwksURL, cfg.IdentityIssuer, cfg.IdentityAudience, log)
+	blocked := blocklist.New(blocklist.Options{Redis: irdb, Source: blocklist.ProjectionSource{Pool: pool}, Log: log})
 	// an admin block holds at once (Redis marker, identity client: short timeouts, no retry) and survives a
 	// Redis data loss (the locked set, refreshed every 2 s; round 5 I5)
 	bctx, stopBlocked := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopBlocked()
 	go blocked.Run(bctx)
 	auth.SetBlocked(blocked.Blocked)
-	if id != nil {
-		id.WithAuth(auth.Middleware) // GET/PATCH /v1/me (the buyer's profile)
-	}
-	log.Info("identity", "mode", cfg.IdentityMode, "jwks", cfg.IdentityJwksURL, "grpc", cfg.IdentityGRPCAddr)
+	log.Info("identity", "jwks", cfg.IdentityJwksURL, "grpc", cfg.IdentityGRPCAddr)
 
-	// the gRPC listener first: identity's client (the customer_proj fallback, a risk flag's block) dials this
-	// process's own server in the inprocess rollback when IDENTITY_GRPC is unset
 	grpcAddr := testAddr(cfg.GRPCAddr, ln)
 	gln, err := net.Listen("tcp", grpcAddr)
 	if err != nil {
 		return fmt.Errorf("grpc listener: %w", err)
 	}
 	defer func() { _ = gln.Close() }()
-	icc, err := dialIdentity(cfg, gln.Addr())
+	icc, err := dialIdentity(cfg)
 	if err != nil {
 		return err
 	}
@@ -352,7 +327,6 @@ func Run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	providers := paymentProviders(cfg)
 	runner := jobs.NewRunner(wpool, log)
 	payWorker := payments.NewService(wpool, log, providers...)
-	payWorker.Sale = sale
 	payWorker.UnconfirmedAfter = cfg.PaymentUnconfirmedAfter // PAYMENT_UNCONFIRMED incidents (GO-API-127)
 	// checkout anti-bot (07 §8.1): flags and score (risk). The score read and the backoffice use the request
 	// pool; evaluations (async after commit, drained at shutdown) get their own small pool, capped in flight
@@ -369,16 +343,11 @@ func Run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	// payment.query, refund.execute, payments.reconcile (daily after 03:00 ICT), inventory.invariants (hourly)
 	payWorker.Register(runner)
 	orderWorker := orders.NewService(wpool, log)
-	orderWorker.Sale = sale
 	orderWorker.Payments = payWorker // hold expiry step (1): query PENDING attempts first
 	// hold.expire, inventory.sweeper, orders.cancel_show (closing the orders of a show / event cancel, queued by
 	// commerce's SaleStateService)
 	orderWorker.Register(runner)
-	// ticketing (plan services-split Task 5): TICKETING_MODE=service (default) leaves it to cmd/ticketing
-	// (order.paid on Kafka); inprocess (the rollback) queues tickets.issue in the ticketing schema with PAID
-	// and runs ticketing below.
-	ticketsInProcess := cfg.TicketingMode == "inprocess"
-	payWorker.TicketsInProcess = ticketsInProcess
+	// ticketing is cmd/ticketing's (order.paid on Kafka, plan services-split Task 5)
 	idemStore := idempotency.NewStore(wpool)
 	runner.Every("idempotency.cleanup", time.Hour, func(ctx context.Context) error {
 		_, err := idemStore.DeleteExpired(ctx)
@@ -418,62 +387,9 @@ func Run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 		_, err := outboxrelay.Cleanup(ctx, wpool)
 		return err
 	})
-	// notification (plan services-split Task 6): NOTIFICATION_MODE=service (default) leaves the ticket e-mail
-	// and /v1/admin/emails* to cmd/notification; inprocess (the rollback) runs them here, on the notification
-	// schema (owner pool with search_path=notification: unqualified email_message / job / inbox / audit_log
-	// are notification's), with the order status read locally (commerce.PGOrders).
-	var npool *pgxpool.Pool
-	if cfg.NotificationMode == "inprocess" {
-		sender, err := mailSender(cfg, log)
-		if err != nil {
-			return err
-		}
-		nurl, err := platform.WithSearchPath(cfg.DatabaseURL, notification.Schema)
-		if err != nil {
-			return fmt.Errorf("DATABASE_URL: %w", err)
-		}
-		if npool, err = platform.NewPGPool(ctx, nurl, 4, 0); err != nil {
-			return fmt.Errorf("postgres (notification): %w", err)
-		}
-		defer npool.Close()
-		nctx, stopNotif := context.WithCancel(context.WithoutCancel(ctx))
-		notifDone := make(chan struct{})
-		go func() {
-			_ = notification.Run(nctx, notification.RunOptions{Pool: npool, Brokers: cfg.KafkaBrokers, KafkaSecurity: cfg.KafkaSecurity, Sender: sender, Log: log,
-				WebBaseURL: cfg.WebBaseURL})
-			close(notifDone)
-		}()
-		defer func() { stopNotif(); <-notifDone }()
-	}
-	notifAdmin := emailRoutes(cfg.NotificationMode, npool, staffAuth(cfg.StaffAuthMode), commerce.PGOrders{Pool: pool}, log)
-	if ticketsInProcess {
-		turl, err := platform.WithSearchPath(cfg.DatabaseURL, tickets.Schema)
-		if err != nil {
-			return fmt.Errorf("DATABASE_URL: %w", err)
-		}
-		tpool, err := platform.NewPGPool(ctx, turl, 4, 0)
-		if err != nil {
-			return fmt.Errorf("postgres (ticketing): %w", err)
-		}
-		defer tpool.Close()
-		var onIssued tickets.IssuedHook
-		if cfg.NotificationMode == "inprocess" { // the e-mail in the issuing tx: no Kafka on the way
-			onIssued = func(ctx context.Context, tx pgx.Tx, ev *eventsv1.TicketsIssued) error {
-				return mail.ApplyIssued(ctx, tx, ev, time.Now(), log, cfg.WebBaseURL)
-			}
-		}
-		tctx, stopTicketing := context.WithCancel(context.WithoutCancel(ctx))
-		ticketingDone := make(chan struct{})
-		go func() {
-			if err := tickets.Run(tctx, tickets.RunOptions{Pool: tpool, Brokers: cfg.KafkaBrokers, KafkaSecurity: cfg.KafkaSecurity, Producer: producer, Log: log,
-				OnIssued: onIssued, Signer: cfg.TicketSigner, Dev: cfg.DevEnv}); err != nil {
-				log.Error("ticketing (inprocess) stopped: no tickets are issued", "alert", "P1", "err", err.Error())
-			}
-			close(ticketingDone)
-		}()
-		defer func() { stopTicketing(); <-ticketingDone }()
-	}
-	log.Info("ticketing", "mode", cfg.TicketingMode, "notification", cfg.NotificationMode)
+	// notification (plan services-split Task 6): cmd/notification owns the ticket e-mail and /v1/admin/emails*;
+	// the gateway's backup route to commerce answers 503 (emailRoutes)
+	notifAdmin := emailRoutes(staffAuth(cfg.StaffAuthMode), log)
 	wctx, stopWorkers := context.WithCancel(context.WithoutCancel(ctx))
 	workersDone := make(chan struct{})
 	go func() { _ = runner.Run(wctx); close(workersDone) }()
@@ -493,9 +409,9 @@ func Run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	}
 	log.Info("checkout anti-bot", "turnstile", cfg.CheckoutTurnstile, "verifier", cfg.TurnstileMode, "riskBlockScore", cfg.RiskBlockScore)
 
-	customers := customerSource(cfg, pool, icc, log)
-	// identity.customer.state → commerce.customer_proj (group commerce.customer-projection, blocking), in
-	// either CUSTOMER_SOURCE mode, so that a flip back to projection finds it current
+	// the buy path's customer read: commerce.customer_proj, identity's ProfileService on a miss or a stale row
+	customers := &orders.ProjectionSource{Pool: pool, Profiles: identityv1.NewProfileServiceClient(icc), Log: log}
+	// identity.customer.state → commerce.customer_proj (group commerce.customer-projection, blocking)
 	proj, err := kafkax.NewConsumer((&orders.CustomerProjection{Pool: wpool, Log: log}).Config(cfg.KafkaBrokers).WithSecurity(cfg.KafkaSecurity))
 	if err != nil {
 		return fmt.Errorf("customer projection consumer: %w", err)
@@ -504,7 +420,6 @@ func Run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	projDone := make(chan struct{})
 	go func() { _ = proj.Run(cpctx); close(projDone) }()
 	defer func() { stopProj(); <-projDone }()
-	log.Info("customer source", "mode", cfg.CustomerSource, "identity_grpc", identityTarget(cfg, gln.Addr()))
 	// catalog.event.state → commerce.sale_event / sale_show (group commerce.catalog-projection, blocking: no DLQ)
 	sproj, err := kafkax.NewConsumer((&saleproj.Projection{Pool: wpool, Log: log}).Config(cfg.KafkaBrokers).WithSecurity(cfg.KafkaSecurity))
 	if err != nil {
@@ -514,10 +429,8 @@ func Run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	saleProjDone := make(chan struct{})
 	go func() { _ = sproj.Run(spctx); close(saleProjDone) }()
 	defer func() { stopSaleProj(); <-saleProjDone }()
-	log.Info("sale state source", "mode", cfg.SaleStateSource)
 	// the waiting room's session states and revocations → commerce.wr_queue / wr_revocation (group
-	// commerce.wr-projection, blocking: no DLQ), in either GUARD_QUEUE_SOURCE mode, so that a flip back to
-	// projection finds it current
+	// commerce.wr-projection, blocking: no DLQ)
 	wproj, err := kafkax.NewConsumer((&guard.WRProjection{Pool: wpool, Log: log}).Config(cfg.KafkaBrokers).WithSecurity(cfg.KafkaSecurity))
 	if err != nil {
 		return fmt.Errorf("waiting-room projection consumer: %w", err)
@@ -526,45 +439,12 @@ func Run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	wrProjDone := make(chan struct{})
 	go func() { _ = wproj.Run(wpctx); close(wrProjDone) }()
 	defer func() { stopWRProj(); <-wrProjDone }()
-	log.Info("guard queue source", "mode", cfg.GuardQueueSource)
-	if cfg.IdentityMode == "inprocess" {
-		// identity.outbox → Kafka (identity.customer.state), as cmd/identity's relay does: one leader per
-		// schema (periodic_lease in identity), so a cmd/identity left running would share the work, not double it
-		irelay := outboxrelay.New(outboxrelay.Options{Pool: ipool, Producer: producer, Routes: outboxrelay.IdentityRoutes,
-			Schema: identity.Schema, Log: log})
-		irctx, stopIRelay := context.WithCancel(context.WithoutCancel(ctx))
-		irelayDone := make(chan struct{})
-		go func() { _ = irelay.Run(irctx); close(irelayDone) }()
-		defer func() { stopIRelay(); <-irelayDone }()
-		go func() { // identity.outbox retention (cmd/identity's hourly cleanup)
-			t := time.NewTicker(time.Hour)
-			defer t.Stop()
-			for {
-				select {
-				case <-irctx.Done():
-					return
-				case <-t.C:
-					if _, err := outboxrelay.Cleanup(irctx, ipool); err != nil && irctx.Err() == nil {
-						log.Warn("identity outbox cleanup failed", "err", err.Error())
-					}
-				}
-			}
-		}()
-	}
-
 	paySvc := payments.NewService(pool, log, providers...)
-	paySvc.Sale = sale
 	paySvc.Risk = riskSvc
-	paySvc.TicketsInProcess = ticketsInProcess
 	orderSvc := orders.NewService(pool, log)
-	orderSvc.Sale = sale
 	orderSvc.Payments = paySvc
 	invSvc := &invadmin.Service{Pool: pool, Log: log}
-	var idModule api.Module
-	if id != nil {
-		idModule = id
-	}
-	h := api.NewServer(api.Deps{Pool: pool, Redis: rdb, Log: log, Identity: idModule,
+	h := api.NewServer(api.Deps{Pool: pool, Redis: rdb, Log: log,
 		Orders:       orders.New(orderSvc, auth, g).WithHealth(health).WithAntiBot(antiBot).WithCustomerSource(customers),
 		Payments:     payments.New(paySvc, auth).WithClientIP(tp.RequestIP).WithRateLimit(limiter).WithReturnOrigins(cfg.PaymentReturnOrigins),
 		Notification: notifAdmin, Service: Schema,
@@ -592,18 +472,12 @@ func Run(ctx context.Context, cfg api.Config, log *slog.Logger, ln net.Listener)
 	go func() { _ = ihs.Serve(iln) }()
 	defer func() { _ = ihs.Close() }()
 	log.Info("commerce internal listening", "addr", iln.Addr().String())
-	// commerce gRPC (plan services-split, dticket.commerce.v1): OrderQueryService ← notification; in the
-	// IDENTITY_MODE=inprocess rollback also identity's ProfileService and CustomerAdminService (the queue's
-	// IDENTITY_GRPC then names this port). Internal only (never published, never routed by the gateway);
+	// commerce gRPC (plan services-split, dticket.commerce.v1): OrderQueryService ← notification. Internal only (never published, never routed by the gateway);
 	// plaintext with the header identity in dev, mTLS outside. Its grpc.health.v1 follows the same readiness.
 	// SaleStateService, SaleControlService, InventoryAdminService and ReportService ← catalog (cmd/catalog)
 	register := []func(grpc.ServiceRegistrar){
 		func(s grpc.ServiceRegistrar) { saleproj.Register(s, pool, log) },
 		func(s grpc.ServiceRegistrar) { invadmin.Register(s, invSvc) },
-	}
-	if ipool != nil {
-		admin := &identity.Admin{Pool: ipool, Redis: irdb, Log: log}
-		register = append(register, func(s grpc.ServiceRegistrar) { identity.RegisterServices(s, admin) })
 	}
 	gs, err := commerce.NewGRPCServer(commerce.ServerOptions{Log: log, Dev: cfg.DevEnv, TLS: cfg.GRPCTLS,
 		Orders: commerce.PGOrders{Pool: pool}, Register: register})
@@ -659,21 +533,11 @@ func stopGRPC(s *grpc.Server, d time.Duration) {
 	}
 }
 
-// identityTarget is identity's gRPC address: IDENTITY_GRPC, else (the inprocess rollback) this process's own
-// gRPC listener, dialled on loopback.
-func identityTarget(cfg api.Config, own net.Addr) string {
-	if cfg.IdentityGRPCAddr != "" {
-		return cfg.IdentityGRPCAddr
-	}
-	_, port, _ := net.SplitHostPort(own.String())
-	return net.JoinHostPort("127.0.0.1", port)
-}
-
-// dialIdentity is the api's one client of identity's gRPC (caller commerce): ProfileService (the
-// customer_proj fallback, a retried read) and CustomerAdminService (a risk flag's block, never retried).
+// dialIdentity is commerce's one client of identity's gRPC (IDENTITY_GRPC, caller commerce): ProfileService
+// (the customer_proj fallback, a retried read) and CustomerAdminService (a risk flag's block, never retried).
 // Outside dev it is mTLS to the server named IDENTITY_GRPC_SERVER_NAME (default "identity", cmd/identity's
-// certificate; "commerce" when it dials its own server in the inprocess rollback).
-func dialIdentity(cfg api.Config, own net.Addr) (*grpc.ClientConn, error) {
+// certificate).
+func dialIdentity(cfg api.Config) (*grpc.ClientConn, error) {
 	o := grpcx.ClientOptions{Caller: "commerce", RetryReads: grpcx.ReadMethods(identityv1.ProfileService_ServiceDesc)}
 	if cfg.GRPCTLS.Set() {
 		tc, err := grpcx.ClientTLS(cfg.GRPCTLS, cfg.IdentityGRPCServerName)
@@ -682,57 +546,19 @@ func dialIdentity(cfg api.Config, own net.Addr) (*grpc.ClientConn, error) {
 		}
 		o.TLS = tc
 	}
-	cc, err := grpcx.Dial(context.Background(), identityTarget(cfg, own), o)
+	cc, err := grpcx.Dial(context.Background(), cfg.IdentityGRPCAddr, o)
 	if err != nil {
 		return nil, fmt.Errorf("identity grpc: %w", err)
 	}
 	return cc, nil
 }
 
-// customerSource is the buy path's customer read (CUSTOMER_SOURCE): the projection with identity's
-// ProfileService as its miss / stale fallback (ProfileTimeout, retried on UNAVAILABLE inside it), or
-// identity's table (the rollback, identity.customer; ops/grant-identity-to-commerce.sql for a non-owner role).
-func customerSource(cfg api.Config, pool *pgxpool.Pool, icc *grpc.ClientConn, log *slog.Logger) orders.CustomerSource {
-	if cfg.CustomerSource == "table" {
-		return orders.TableSource{Pool: pool}
-	}
-	return &orders.ProjectionSource{Pool: pool, Profiles: identityv1.NewProfileServiceClient(icc), Log: log}
-}
-
-// emailRoutes is the api's /v1/admin/emails*. inprocess (the rollback): the real routes on npool (search_path
-// notification). service: the gateway's upstream notification has the api as backup server, so a request gets
-// here only while the notification service is unreachable: a stub that answers 503 SERVICE_UNAVAILABLE
-// (Retry-After 1, WARN, dticket_notification_backup_hits_total) behind the staff auth, never a silent 404.
-func emailRoutes(mode string, npool *pgxpool.Pool, staff adapters.StaffAuth, orders notifadmin.OrderSource, log *slog.Logger) api.Module {
-	if mode == "inprocess" {
-		return notifadmin.New(npool, staff, orders, log)
-	}
+// emailRoutes is commerce's /v1/admin/emails*: the gateway's upstream notification has commerce as backup
+// server, so a request gets here only while the notification service is unreachable: a stub that answers 503
+// SERVICE_UNAVAILABLE (Retry-After 1, WARN, dticket_notification_backup_hits_total) behind the staff auth,
+// never a silent 404.
+func emailRoutes(staff adapters.StaffAuth, log *slog.Logger) api.Module {
 	return notifadmin.NewUnavailable(staff, log)
-}
-
-// mailSender is the ticket e-mail's delivery: over SMTP when SMTP_HOST is set, else kept as LOGGED.
-func mailSender(cfg api.Config, log *slog.Logger) (mail.Sender, error) {
-	if cfg.SMTPHost == "" {
-		log.Warn("ticket e-mail not sent: SMTP_HOST unset, messages are kept as LOGGED")
-		return mail.LogSender{Log: log}, nil
-	}
-	s, err := mail.NewSMTPSender(mail.SMTPConfig{Host: cfg.SMTPHost, Port: cfg.SMTPPort, User: cfg.SMTPUser,
-		Password: cfg.SMTPPassword, From: cfg.SMTPFrom})
-	if err != nil {
-		return nil, err
-	}
-	log.Info("ticket e-mail over SMTP", "host", cfg.SMTPHost, "port", cfg.SMTPPort, "auth", cfg.SMTPUser != "")
-	return s, nil
-}
-
-// newSigner loads IDENTITY_PRIVATE_JWK; without it (dev / test only, LoadConfig enforces that) the key is
-// generated per boot, so tokens die with the process.
-func newSigner(cfg api.Config, log *slog.Logger) (*identity.Signer, error) {
-	if cfg.PrivateJWK != "" {
-		return identity.NewSigner(cfg.PrivateJWK, cfg.Kid, cfg.IdentityIssuer, cfg.IdentityAudience)
-	}
-	log.Warn("IDENTITY_PRIVATE_JWK unset: using an ephemeral signing key (dev only; run pnpm keys:dev)")
-	return identity.GenerateSigner(cfg.Kid, cfg.IdentityIssuer, cfg.IdentityAudience)
 }
 
 // Identity Redis tuning: every OTP / rate-limit call is a single small command or script.

@@ -40,7 +40,7 @@ func base(t *testing.T) map[string]string {
 	_, _ = rand.Read(b)
 	keys, _ := json.Marshal(map[string]string{"t1": base64.StdEncoding.EncodeToString(b)})
 	return map[string]string{
-		"DATABASE_URL": "postgres://u:p@localhost:5432/d", "REDIS_URL": "redis://localhost:6379",
+		"WAITINGROOM_DATABASE_URL": "postgres://u:p@localhost:5432/d", "REDIS_URL": "redis://localhost:6379",
 		"WR_TICKET_KEYS": string(keys), "WR_TICKET_ACTIVE_KID": "t1", "APP_ENV": "test",
 	}
 }
@@ -54,7 +54,7 @@ var prodAdapters = map[string]string{
 
 func ctl(t *testing.T) map[string]string {
 	b := base(t)
-	return map[string]string{"DATABASE_URL": b["DATABASE_URL"], "REDIS_URL": b["REDIS_URL"], "WR_ROLE": "controller", "APP_ENV": "test"}
+	return map[string]string{"WAITINGROOM_DATABASE_URL": b["WAITINGROOM_DATABASE_URL"], "REDIS_URL": b["REDIS_URL"], "WR_ROLE": "controller", "APP_ENV": "test"}
 }
 
 func TestHTTPRoleParsesEnvAndBuildsKeys(t *testing.T) {
@@ -234,31 +234,24 @@ func TestInternalAddr(t *testing.T) {
 	require.ErrorContains(t, err, "must not use the public PORT")
 }
 
-// WR_ORDER_EVENTS (kafka | outbox, default kafka), WR_AVAILABILITY_SOURCE (projection | tables, default projection;
-// AVAILABILITY_SOURCE when unset)
-// and KAFKA_BROKERS (default the compose host listener) of the controller (plan services-split Task 13).
+// WR_ORDER_EVENTS (kafka only, the default), WR_AVAILABILITY_SOURCE (projection only, the default;
+// AVAILABILITY_SOURCE when unset), WR_ORDER_EVENTS_LOOKBACK and KAFKA_BROKERS (default the compose host
+// listener) of the controller (plan services-split Task 13).
 func TestControllerOrderEventsAndAvailability(t *testing.T) {
 	c, err := Load(ctl(t))
 	require.NoError(t, err)
-	require.Equal(t, "kafka", c.OrderEvents)
-	require.Equal(t, "projection", c.AvailabilitySource)
 	require.Equal(t, []string{"127.0.0.1:19092"}, c.KafkaBrokers)
 	require.Equal(t, 30*time.Minute, c.OrderEventsLookback)
 
-	c, err = Load(merge(ctl(t), map[string]string{"WR_ORDER_EVENTS": "outbox", "WR_AVAILABILITY_SOURCE": "tables",
+	c, err = Load(merge(ctl(t), map[string]string{"WR_ORDER_EVENTS": "kafka", "WR_AVAILABILITY_SOURCE": "projection",
 		"KAFKA_BROKERS": "kafka:9092, k2:9092", "WR_ORDER_EVENTS_LOOKBACK": "2h"}))
 	require.NoError(t, err)
 	require.Equal(t, 2*time.Hour, c.OrderEventsLookback)
-	require.Equal(t, []string{"outbox", "tables"}, []string{c.OrderEvents, c.AvailabilitySource})
 	require.Equal(t, []string{"kafka:9092", "k2:9092"}, c.KafkaBrokers)
 
-	// the older shared name still works when the queue's own is unset; the queue's own wins
-	c, err = Load(merge(ctl(t), map[string]string{"AVAILABILITY_SOURCE": "tables"}))
+	// the older shared name is read when the queue's own is unset; the queue's own wins
+	_, err = Load(merge(ctl(t), map[string]string{"AVAILABILITY_SOURCE": "tables", "WR_AVAILABILITY_SOURCE": "projection"}))
 	require.NoError(t, err)
-	require.Equal(t, "tables", c.AvailabilitySource)
-	c, err = Load(merge(ctl(t), map[string]string{"AVAILABILITY_SOURCE": "tables", "WR_AVAILABILITY_SOURCE": "projection"}))
-	require.NoError(t, err)
-	require.Equal(t, "projection", c.AvailabilitySource)
 
 	_, err = Load(merge(ctl(t), map[string]string{"WR_ORDER_EVENTS": "poll", "WR_AVAILABILITY_SOURCE": "file", "KAFKA_BROKERS": "nohost"}))
 	require.ErrorContains(t, err, "WR_ORDER_EVENTS")
@@ -281,10 +274,10 @@ func TestWaitingRoomDatabaseURL(t *testing.T) {
 		"WAITINGROOM_DATABASE_URL": "postgres://svc_waitingroom:x@db:5432/d?search_path=waitingroom"}))
 	require.NoError(t, err)
 	require.Equal(t, "postgres://svc_waitingroom:x@db:5432/d?search_path=waitingroom", c.DatabaseURL)
-	_, err = Load(merge(ctl(t), map[string]string{"DATABASE_URL": "postgres://u:p@localhost:5432/d?search_path=public"}))
+	_, err = Load(merge(ctl(t), map[string]string{"WAITINGROOM_DATABASE_URL": "postgres://u:p@localhost:5432/d?search_path=public"}))
 	require.ErrorContains(t, err, `search_path "public", want "waitingroom"`)
-	_, err = Load(merge(ctl(t), map[string]string{"DATABASE_URL": ""}))
-	require.ErrorContains(t, err, "WAITINGROOM_DATABASE_URL (or DATABASE_URL) is required")
+	_, err = Load(merge(ctl(t), map[string]string{"WAITINGROOM_DATABASE_URL": ""}))
+	require.ErrorContains(t, err, "WAITINGROOM_DATABASE_URL is required")
 }
 
 // GO-API-124 F6: the per-account limits of /me, /redeem, /release from WR_RL_* ("N/window"); unset = zero
@@ -351,4 +344,29 @@ func TestAutoResumeHealthy(t *testing.T) {
 	require.ErrorContains(t, err, "WR_AUTO_RESUME_HEALTHY_S")
 	_, err = Load(merge(ctl(t), map[string]string{"WR_AUTO_RESUME_HEALTHY_S": "1.5"}))
 	require.ErrorContains(t, err, "WR_AUTO_RESUME_HEALTHY_S")
+}
+
+// GO-API-147: the queue's cross-database rollbacks (the commerce.outbox poll, catalog's and commerce's tables
+// for status.events) are startup errors naming the replacement (spec db-per-service §3.4).
+func TestLoadConfig_RemovedRollbackModes(t *testing.T) {
+	for _, kv := range [][2]string{
+		{"WR_ORDER_EVENTS", "outbox"},
+		{"WR_AVAILABILITY_SOURCE", "tables"},
+		{"AVAILABILITY_SOURCE", "tables"},
+	} {
+		_, err := Load(merge(ctl(t), map[string]string{kv[0]: kv[1]}))
+		require.ErrorContains(t, err, kv[0]+"="+kv[1]+" was removed with database-per-service", kv[0])
+		require.ErrorContains(t, err, "docs/system/operations.md", kv[0])
+	}
+	_, err := Load(merge(ctl(t), map[string]string{"WR_ORDER_EVENTS": "kafka", "WR_AVAILABILITY_SOURCE": "projection"}))
+	require.NoError(t, err)
+}
+
+// GO-API-147: the queue requires its own WAITINGROOM_DATABASE_URL; DATABASE_URL is never read.
+func TestLoadConfig_NoDatabaseURLFallback(t *testing.T) {
+	env := ctl(t)
+	delete(env, "WAITINGROOM_DATABASE_URL")
+	env["DATABASE_URL"] = "postgres://u:p@localhost:5432/dticket"
+	_, err := Load(env)
+	require.ErrorContains(t, err, "WAITINGROOM_DATABASE_URL is required")
 }

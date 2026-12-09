@@ -122,8 +122,7 @@ type env struct {
 	rdb      *redis.Client
 	pool     *pgxpool.Pool
 	issuer   *issuer
-	// source is the GUARD_QUEUE_SOURCE the tests run (testQueueSource); projMu serializes instantProjection
-	source string
+	// projMu serializes instantProjection
 	projMu sync.Mutex
 }
 
@@ -144,7 +143,7 @@ func startEnv(t *testing.T) *env {
 	pool, err := platform.NewPGPool(bg, purl, 10, 3*time.Second)
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
-	return &env{redisURL: rurl, rdb: rdb, pool: pool, issuer: startIssuer(t), source: testQueueSource()}
+	return &env{redisURL: rurl, rdb: rdb, pool: pool, issuer: startIssuer(t)}
 }
 
 // clientOf builds a guard-style client (TuneRedisOptions): fails fast once the connection is gone.

@@ -14,7 +14,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 
-	"github.com/dticket/backend/internal/catalog"
 	"github.com/dticket/backend/internal/pgerr"
 	"github.com/dticket/backend/internal/testkit"
 )
@@ -117,10 +116,21 @@ func holdReq(s seeded, customer string, qty, limit int) HoldRequest {
 		Items: []Item{{TicketTypeID: s.TTID, Qty: qty}}, TTL: 10 * time.Minute, Limit: limit}
 }
 
-// hold runs CreateHold in its own hot tx after catalog.LockForSale, the lock order orders will use.
+// lockSale takes catalog's event, then show row FOR SHARE: the sale lock these fixtures (catalog's rows only, no
+// commerce sale projection) put in front of CreateHold, in the lock order of the hold path. The sale paths
+// themselves lock commerce's sale_event / sale_show (catalog.SaleFromProjection).
+func lockSale(ctx context.Context, tx pgx.Tx, showID string) (struct{}, error) {
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM catalog.event WHERE id = (SELECT event_id FROM catalog.show WHERE id = $1) FOR SHARE`, showID); err != nil {
+		return struct{}{}, err
+	}
+	_, err := tx.Exec(ctx, `SELECT 1 FROM catalog.show WHERE id = $1 FOR SHARE`, showID)
+	return struct{}{}, err
+}
+
+// hold runs CreateHold in its own hot tx after lockSale, the lock order orders will use.
 func hold(ctx context.Context, pool *pgxpool.Pool, r HoldRequest) (Hold, error) {
 	return pgerr.TxRetry(ctx, pool, true, func(tx pgx.Tx) (Hold, error) {
-		if _, err := catalog.SaleFromCatalog.LockForSale(ctx, tx, r.ShowID); err != nil {
+		if _, err := lockSale(ctx, tx, r.ShowID); err != nil {
 			return Hold{}, err
 		}
 		return CreateHold(ctx, tx, r)

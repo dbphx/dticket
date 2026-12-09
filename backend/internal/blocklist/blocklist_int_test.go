@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 
@@ -17,6 +18,18 @@ import (
 )
 
 var bg = context.Background()
+
+// customerTable is identity's own source (identity.LockedCustomers, which imports this package) for these
+// tests: identity.customer on StartPG's database.
+type customerTable struct{ pool *pgxpool.Pool }
+
+func (s customerTable) Locked(ctx context.Context) (map[string]struct{}, error) {
+	return CollectIDs(ctx, s.pool, `SELECT id::text FROM identity.customer WHERE status = 'locked'`)
+}
+
+func (s customerTable) IsLocked(ctx context.Context, cid string) (bool, error) {
+	return OneStatus(ctx, s.pool, `SELECT status = 'locked' FROM identity.customer WHERE id = $1`, cid)
+}
 
 func TestChecker(t *testing.T) {
 	var purl, rurl string
@@ -38,7 +51,7 @@ func TestChecker(t *testing.T) {
 
 	now := time.Unix(1_800_000_000, 0)
 	clock := func() time.Time { return now }
-	c := New(Options{Redis: rdb, Pool: pool, Now: clock}) // TableSource: identity.customer
+	c := New(Options{Redis: rdb, Source: customerTable{pool}, Now: clock}) // identity.customer
 
 	cid := uuid.NewString()
 	_, err = pool.Exec(bg, `INSERT INTO identity.customer (id, email) VALUES ($1, $2)`, cid, cid+"@x.vn")
@@ -63,7 +76,7 @@ func TestChecker(t *testing.T) {
 	b, _ = c.Blocked(bg, cid)
 	require.False(t, b)
 
-	// Redis down: the source (identity.customer.status, TableSource) answers for the customer
+	// Redis down: the source (identity.customer.status, customerTable) answers for the customer
 	_, err = pool.Exec(bg, `UPDATE identity.customer SET status = 'locked' WHERE id = $1`, cid)
 	require.NoError(t, err)
 	other := uuid.NewString() // no customer row: not blocked
@@ -100,7 +113,7 @@ func TestCheckerSurvivesRedisLoss(t *testing.T) {
 	rdb := redis.NewClient(opt)
 	t.Cleanup(func() { _ = rdb.Close() })
 	now := time.Unix(1_800_000_000, 0)
-	c := New(Options{Redis: rdb, Pool: pool, Now: func() time.Time { return now }})
+	c := New(Options{Redis: rdb, Source: customerTable{pool}, Now: func() time.Time { return now }})
 
 	cid := uuid.NewString()
 	_, err = pool.Exec(bg, `INSERT INTO identity.customer (id, email, status) VALUES ($1, $2, 'locked')`, cid, cid+"@x.vn")
@@ -125,7 +138,7 @@ func TestCheckerSurvivesRedisLoss(t *testing.T) {
 	require.LessOrEqual(t, RefreshEvery, 2*time.Second)
 	ctx, cancel := context.WithCancel(bg)
 	defer cancel()
-	real := New(Options{Redis: rdb, Pool: pool})
+	real := New(Options{Redis: rdb, Source: customerTable{pool}})
 	go real.Run(ctx)
 	_, err = pool.Exec(bg, `UPDATE identity.customer SET status = 'locked' WHERE id = $1`, cid)
 	require.NoError(t, err)

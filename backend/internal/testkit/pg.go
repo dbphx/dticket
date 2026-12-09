@@ -195,22 +195,3 @@ func CatalogPool(t testing.TB, pool *pgxpool.Pool) *pgxpool.Pool {
 	t.Cleanup(p.Close)
 	return p
 }
-
-// ApplyOps runs the rollback script migrations/ops/<name> as the owner on baseURL's database (as the runbook
-// does by hand): a test of a rollback mode (WR_ORDER_EVENTS=outbox, GUARD_QUEUE_SOURCE=wrpg …) gets exactly the
-// grants and tables the script gives.
-func ApplyOps(t testing.TB, baseURL, name string) {
-	t.Helper()
-	b, err := migrations.OpsFS.ReadFile("ops/" + name)
-	if err != nil {
-		t.Fatalf("ops %s: %v", name, err)
-	}
-	conn, err := pgx.Connect(context.Background(), withSearchPath(t, baseURL, "", "public"))
-	if err != nil {
-		t.Fatalf("ops %s: %v", name, err)
-	}
-	defer conn.Close(context.Background())
-	if _, err := conn.Exec(context.Background(), string(b)); err != nil {
-		t.Fatalf("ops %s: %v", name, err)
-	}
-}

@@ -19,8 +19,8 @@ const CatalogSchema = "catalog"
 // public catalog (/v1/events*), the backoffice catalog API (/v1/admin/* but e-mails and risk flags), cover
 // images (media.process, media.abandoned), the relay of catalog.outbox and the availability projection.
 type CatalogConfig struct {
-	// DatabaseURL is CATALOG_DATABASE_URL (else DATABASE_URL) with search_path catalog: role svc_catalog in
-	// deployments. Without a search_path it is set to catalog; any other is refused.
+	// DatabaseURL is CATALOG_DATABASE_URL (required; DATABASE_URL is never read) with search_path catalog: role
+	// svc_catalog in deployments. Without a search_path it is set to catalog; any other is refused.
 	DatabaseURL string
 	// SaleLockDatabaseURL is CATALOG_SALE_LOCK_DATABASE_URL (default DatabaseURL), same search_path rule: the
 	// sale-lock pool holds session advisory locks, which a transaction pooler does not keep, so in a pooled
@@ -83,9 +83,9 @@ func LoadCatalogConfig(env map[string]string) (CatalogConfig, error) {
 	c := CatalogConfig{AppEnv: get("APP_ENV"), DevEnv: platform.IsDevelopment(env), LogLevel: get("LOG_LEVEL"),
 		HTTPAddr: ":4022", GRPCAddr: ":9022", InternalAddr: ":9122", CommerceGRPCAddr: "localhost:9023",
 		CommerceGRPCServerName: "commerce", PGMaxConns: 10, WorkerPGMaxConns: 4, SaleLockPGMaxConns: 4}
-	c.DatabaseURL = get("CATALOG_DATABASE_URL", "DATABASE_URL")
-	if c.DatabaseURL == "" {
-		c.DatabaseURL = "postgres://dticket:dticket@localhost:5432/dticket"
+	// its own database only (GO-API-147): no DATABASE_URL fallback, no default
+	if c.DatabaseURL = get("CATALOG_DATABASE_URL"); c.DatabaseURL == "" {
+		return c, errors.New("CATALOG_DATABASE_URL is required")
 	}
 	var err error
 	if c.DatabaseURL, err = catalogSearchPath("CATALOG_DATABASE_URL", c.DatabaseURL); err != nil {

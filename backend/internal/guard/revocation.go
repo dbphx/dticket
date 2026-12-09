@@ -24,7 +24,7 @@ const slowPgMaxAge = 5 * time.Second
 type RevocationOptions struct {
 	Redis redis.UniversalClient
 	Pool  *pgxpool.Pool
-	// Directory answers the PG list; nil = the projection on Pool (NewQueueDirectory(Pool, "")).
+	// Directory answers the PG list; nil = the projection on Pool (NewQueueDirectory(Pool)).
 	Directory QueueDirectory
 	Qid   string // default "main"
 	Now   func() time.Time

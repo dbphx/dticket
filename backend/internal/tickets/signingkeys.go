@@ -115,8 +115,8 @@ func SyncSigningKeys(ctx context.Context, pool *pgxpool.Pool, s *qr.Signer, dev 
 // ErrSigningRequired: ticketing outside development / test without TICKET_SIGNING_* (it would never issue).
 var ErrSigningRequired = errors.New("TICKET_SIGNING_KEYS and TICKET_SIGNING_ACTIVE_KID are required outside development / test")
 
-// LoadSigner reads the ticket signing keys from env for a process that runs ticketing (cmd/ticketing, or
-// commerce in TICKETING_MODE=inprocess). Not configured: ErrSigningRequired outside development / test; in
+// LoadSigner reads the ticket signing keys from env for the process that runs ticketing (cmd/ticketing). Not
+// configured: ErrSigningRequired outside development / test; in
 // development a nil signer and a WARN (tickets.issue jobs fail and are retried until keys are set: never an
 // unsigned ticket).
 func LoadSigner(env func(string) string, dev bool, log *slog.Logger) (*qr.Signer, error) {

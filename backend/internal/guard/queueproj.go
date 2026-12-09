@@ -3,14 +3,11 @@ package guard
 // What the guard reads of the waiting room in PG (plan services-split Task 14, cross-module SQL #24): which
 // session gates an event (Resolve), the live session a queue's Redis-down state fallback names (id, epoch, valve
 // 2 limits), and the revoked customers / admissions of the Redis-down revocation fallback. A QueueDirectory
-// answers them from one of two places (GUARD_QUEUE_SOURCE):
-//   - projection (the default): commerce's own tables wr_queue / wr_revocation, kept by the consumer group
-//     commerce.wr-projection from the waiting room's events (waitingroom.session.state, waitingroom.customer.
-//     revoked, waitingroom.admission.revoked). No read leaves commerce's schema.
-//   - wrpg (the rollback): the waiting room's tables (waitingroom.waiting_room_session / _revocation /
-//     _admission), schema-qualified; svc_commerce needs ops/grant-wr-to-commerce.sql.
-// Both answer the same questions with the same rules; the projection trails the waiting room by the relay and
-// consumer lag (TestProjectionLagBound: a session's end is seen ≤ 1 s after its commit, plus the guard's 1 s
+// answers them from commerce's own tables wr_queue / wr_revocation, kept by the consumer group
+// commerce.wr-projection from the waiting room's events (waitingroom.session.state, waitingroom.customer.revoked,
+// waitingroom.admission.revoked). No read leaves commerce's database (the rollback to the waiting room's tables,
+// GUARD_QUEUE_SOURCE=wrpg, was removed with database-per-service, GO-API-147). The projection trails the waiting
+// room by the relay and consumer lag (TestProjectionLagBound: a session's end is seen ≤ 1 s after its commit, plus the guard's 1 s
 // queue cache). The Redis path, which decides while Redis is up, is unchanged.
 
 import (
@@ -34,12 +31,6 @@ import (
 	"github.com/dticket/backend/internal/platform/metrics"
 	"github.com/dticket/backend/internal/platform/kafkax"
 	"github.com/dticket/backend/internal/wr/core"
-)
-
-// GUARD_QUEUE_SOURCE values.
-const (
-	QueueSourceProjection = "projection"
-	QueueSourceWRPG       = "wrpg"
 )
 
 // EventQueueSession is an event queue's non-ENDED session as the guard needs it: Live once prequeue_at has come
@@ -68,8 +59,7 @@ type DirectoryOption func(*projectionDirectory)
 // ENDED) is behind or stalled when the event queue's cfg runs a session the projection has not seen ended, and
 // the event is then gated (fix round 1, I1: the guard never fails open for a gate switched on while the relay,
 // the queue controller or commerce.wr-projection is down). timeout bounds the read (0 = 250 ms); a failed read
-// leaves the projection's answer (Redis down: the projection is the only witness left). The wrpg rollback reads
-// the waiting room's own rows and needs no witness.
+// leaves the projection's answer (Redis down: the projection is the only witness left).
 func WithGateCfg(rdb redis.UniversalClient, timeout time.Duration, log *slog.Logger) DirectoryOption {
 	return func(d *projectionDirectory) {
 		if timeout <= 0 {
@@ -86,19 +76,13 @@ func WithBreaker(b *Breaker) DirectoryOption {
 	return func(d *projectionDirectory) { d.breaker = b }
 }
 
-// NewQueueDirectory returns source's directory on pool ("" = projection).
-func NewQueueDirectory(pool *pgxpool.Pool, source string, opts ...DirectoryOption) (QueueDirectory, error) {
-	switch source {
-	case "", QueueSourceProjection:
-		d := projectionDirectory{pool: pool}
-		for _, o := range opts {
-			o(&d)
-		}
-		return d, nil
-	case QueueSourceWRPG:
-		return wrpgDirectory{pool: pool}, nil
+// NewQueueDirectory returns the projection's directory on pool.
+func NewQueueDirectory(pool *pgxpool.Pool, opts ...DirectoryOption) QueueDirectory {
+	d := projectionDirectory{pool: pool}
+	for _, o := range opts {
+		o(&d)
 	}
-	return nil, fmt.Errorf("guard: queue source %q is not %s or %s", source, QueueSourceProjection, QueueSourceWRPG)
+	return d
 }
 
 func isEventQueue(eventID string) bool {
@@ -144,44 +128,7 @@ func idSet(rows pgx.Rows) (map[string]bool, error) {
 	return out, nil
 }
 
-// ---------- wrpg: the waiting room's tables (the rollback) ----------
-
-type wrpgDirectory struct{ pool *pgxpool.Pool }
-
-func (d wrpgDirectory) EventQueueSession(ctx context.Context, eventID string) (*EventQueueSession, error) {
-	if !isEventQueue(eventID) {
-		return nil, nil
-	}
-	return scanEventQueueSession(d.pool.QueryRow(ctx, `SELECT prequeue_at, opens_at, prequeue_at <= now()
-		FROM waitingroom.waiting_room_session WHERE queue_id = $1 AND state <> 'ENDED' ORDER BY prequeue_at DESC LIMIT 1`, eventID))
-}
-
-func (d wrpgDirectory) LiveSession(ctx context.Context, qid string) (*LiveSession, error) {
-	return scanLiveSession(d.pool.QueryRow(ctx, `SELECT id::text, epoch, hold_budget, hold_rate FROM waitingroom.waiting_room_session
-		WHERE queue_id = $1 AND state <> 'ENDED' AND prequeue_at <= now() ORDER BY prequeue_at DESC LIMIT 1`, qid))
-}
-
-func (d wrpgDirectory) Revoked(ctx context.Context, sessionID string) (map[string]bool, map[string]bool, error) {
-	rows, err := d.pool.Query(ctx, `SELECT customer_id::text FROM waitingroom.waiting_room_revocation WHERE session_id = $1`, sessionID)
-	if err != nil {
-		return nil, nil, err
-	}
-	cids, err := idSet(rows)
-	if err != nil {
-		return nil, nil, err
-	}
-	// only unexpired admissions: an expired token is refused by its exp anyway, and order.paid revokes one admission
-	// per paid order (GO-API-106), so the full set would grow with the sale
-	rows, err = d.pool.Query(ctx, `SELECT jti::text FROM waitingroom.waiting_room_admission
-		WHERE session_id = $1 AND revoked_at IS NOT NULL AND expires_at > now()`, sessionID)
-	if err != nil {
-		return nil, nil, err
-	}
-	jtis, err := idSet(rows)
-	return cids, jtis, err
-}
-
-// ---------- projection: commerce.wr_queue / wr_revocation (the default) ----------
+// ---------- projection: commerce.wr_queue / wr_revocation ----------
 
 type projectionDirectory struct {
 	pool *pgxpool.Pool

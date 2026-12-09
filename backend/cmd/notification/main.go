@@ -9,18 +9,13 @@
 //
 // Configuration is the process environment; with -envfile (dev only) the repo's .env.example, .env and
 // .env.local are loaded first (process env wins), as for cmd/api.
-//   - NOTIFICATION_DATABASE_URL (else DATABASE_URL): role svc_notification in deployments, e.g.
+//   - NOTIFICATION_DATABASE_URL (required; DATABASE_URL is never read): role svc_notification in deployments, e.g.
 //     postgres://svc_notification:…@postgres:5432/dticket?search_path=notification. Without a search_path it
 //     is set to notification; any other search_path is refused.
 //   - COMMERCE_GRPC_ADDR (default 127.0.0.1:9023): commerce's gRPC (the api until Task 12). GRPC_TLS_CERT /
 //     KEY / CA: the client's mTLS, required outside development / test.
 //   - STAFF_AUTH_MODE (real | mock; mock only in development / test), KAFKA_BROKERS, SMTP_HOST, SMTP_PORT,
 //     SMTP_USER, SMTP_PASSWORD, SMTP_FROM (as cmd/api), NOTIFICATION_PG_MAX_CONNS (default 8), LOG_LEVEL.
-//
-// Run it with NOTIFICATION_MODE=service in the api (the default). In the rollback (api NOTIFICATION_MODE=
-// inprocess) scale it to 0: both would share the group, the job queue and the rows (no duplicate e-mail, the
-// order is unique and a job runs once), but the backoffice routes would be served by whichever the gateway
-// reaches.
 package main
 
 import (
@@ -71,11 +66,8 @@ func loadConfig(env map[string]string) (config, error) {
 		internalAddr: env["NOTIFICATION_INTERNAL_ADDR"], commerceAddr: env["COMMERCE_GRPC_ADDR"], logLevel: env["LOG_LEVEL"],
 		maxConns: 8, tls: grpcx.TLSFilesFromEnv(env)}
 	dev := platform.IsDevelopment(env)
-	if c.databaseURL == "" {
-		c.databaseURL = env["DATABASE_URL"]
-	}
-	if c.databaseURL == "" {
-		return c, errors.New("NOTIFICATION_DATABASE_URL (or DATABASE_URL) is required")
+	if c.databaseURL == "" { // its own database (GO-API-147): DATABASE_URL is never read
+		return c, errors.New("NOTIFICATION_DATABASE_URL is required")
 	}
 	switch sp := platform.SearchPathOf(c.databaseURL); sp {
 	case "":

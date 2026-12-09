@@ -24,7 +24,7 @@ import (
 	"github.com/dticket/backend/internal/pgerr"
 	"github.com/dticket/backend/internal/platform/auditlog"
 	"github.com/dticket/backend/internal/platform/grpcx"
-	wrpg "github.com/dticket/backend/internal/wr/pg"
+	wrrepo "github.com/dticket/backend/internal/wr/pg"
 )
 
 // Async evaluation (07 §8.1): the rules run after the order (or payment) committed, in a goroutine on a
@@ -116,7 +116,7 @@ type Service struct {
 	blockScore int
 	sem        chan struct{}
 	wg         sync.WaitGroup
-	wr         *wrpg.Repo
+	wr         *wrrepo.Repo
 	customers  CustomerBlocker
 	// recordTx counts Record transactions (one per hit): tests check the fan-out write bound with it.
 	recordTx atomic.Int64
@@ -136,7 +136,7 @@ func NewService(o Options) *Service {
 		o.EvalPool = o.Pool
 	}
 	return &Service{pool: o.Pool, evalPool: o.EvalPool, rdb: o.Redis, log: o.Log, blockScore: o.BlockScore,
-		sem: make(chan struct{}, o.MaxInFlight), wr: wrpg.NewRepo(o.Pool), customers: o.Customers}
+		sem: make(chan struct{}, o.MaxInFlight), wr: wrrepo.NewRepo(o.Pool), customers: o.Customers}
 }
 
 // BlockScore is the (customer, show) score at which new holds are refused.
@@ -518,7 +518,7 @@ func (s *Service) List(ctx context.Context, showID, status string) ([]FlagView, 
 	return out, rows.Err()
 }
 
-func (s *Service) get(ctx context.Context, q wrpg.Querier, id string) (FlagView, error) {
+func (s *Service) get(ctx context.Context, q wrrepo.Querier, id string) (FlagView, error) {
 	v, err := s.scanFlag(q.QueryRow(ctx, `SELECT `+flagCols+` FROM risk_flag f LEFT JOIN customer_proj c ON c.customer_id = f.customer_id WHERE f.id = $1`, id))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return v, ErrNotFound
@@ -527,7 +527,7 @@ func (s *Service) get(ctx context.Context, q wrpg.Querier, id string) (FlagView,
 }
 
 // lockOpen locks an OPEN flag; it returns its customer.
-func lockOpen(ctx context.Context, q wrpg.Querier, id string) (customerID, showID string, err error) {
+func lockOpen(ctx context.Context, q wrrepo.Querier, id string) (customerID, showID string, err error) {
 	var status string
 	err = q.QueryRow(ctx, `SELECT customer_id::text, show_id::text, status FROM risk_flag WHERE id = $1 FOR UPDATE`, id).
 		Scan(&customerID, &showID, &status)
@@ -545,7 +545,7 @@ func lockOpen(ctx context.Context, q wrpg.Querier, id string) (customerID, showI
 
 // Dismiss: staff decided the flag is a human (audited RISK_FLAG_DISMISS); it no longer counts.
 func (s *Service) Dismiss(ctx context.Context, id, staffID, reason string) (FlagView, error) {
-	err := s.wr.Tx(ctx, func(q wrpg.Querier) error {
+	err := s.wr.Tx(ctx, func(q wrrepo.Querier) error {
 		cid, show, err := lockOpen(ctx, q, id)
 		if err != nil {
 			return err
@@ -575,7 +575,7 @@ func (s *Service) Action(ctx context.Context, id, staffID, reason string) (FlagV
 		return FlagView{}, ErrIdentityUnavailable
 	}
 	var cid string
-	err := s.wr.Tx(ctx, func(q wrpg.Querier) error {
+	err := s.wr.Tx(ctx, func(q wrrepo.Querier) error {
 		c, show, err := lockOpen(ctx, q, id)
 		if err != nil {
 			return err

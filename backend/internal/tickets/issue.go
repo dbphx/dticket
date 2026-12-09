@@ -39,8 +39,8 @@ type issueJob struct {
 var errNotYet = errors.New("tickets.issue: order snapshot not received yet")
 
 // IssuedHook runs in HandleIssue's transaction with the tickets.issued event, when the tickets were created
-// by this run (TICKETING_MODE=inprocess with NOTIFICATION_MODE=inprocess: the monolith queues the e-mail
-// without waiting for Kafka). It must be idempotent: the Kafka consumer of the event may run it again.
+// by this run (tests: the e-mail queued in the issuing transaction). It must be idempotent: the Kafka consumer
+// of the event may run it again.
 type IssuedHook func(ctx context.Context, tx pgx.Tx, ev *eventsv1.TicketsIssued) error
 
 // errNoSigner: tickets.issue / tickets.sign_missing ran without signing keys (TICKET_SIGNING_*: dev only, the

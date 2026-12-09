@@ -19,8 +19,7 @@ import (
 )
 
 // Schema is the PG schema of ticketing (tables ticket, order_snapshot, order_state and its own outbox, inbox,
-// job, periodic_lease). The service's pool reaches it through its search_path; the monolith in
-// TICKETING_MODE=inprocess writes it schema-qualified from its own (public) transactions.
+// job, periodic_lease). The service's pool reaches it through its search_path.
 const Schema = "ticketing"
 
 // Order statuses ticketing keeps in order_state, from the order.* events (the commerce order_status values).
@@ -183,11 +182,10 @@ func applyState(ctx context.Context, tx pgx.Tx, schema, orderID, status string, 
 	return status, nil
 }
 
-// AcceptInProcess is the TICKETING_MODE=inprocess path, run by payments in the transaction that makes the
-// order PAID (the owner role, so the ticketing tables are written schema-qualified): snapshot is the
-// order.paid snapshot (its JSON), v the version of that order.paid's outbox row (its schema and seq). The
-// tickets.issue job then runs in the monolith's ticketing runner without waiting for Kafka. The ticketing
-// consumer applies the same order.paid later (a no-op).
+// AcceptInProcess hands a paid order to ticketing inside tx without Kafka (tests only since the monolith's
+// TICKETING_MODE=inprocess was removed with database-per-service): snapshot is the order.paid snapshot (its
+// JSON), v the version of that order.paid's outbox row (its schema and seq); the tickets.issue job is queued
+// at once. The ticketing consumer applies the same order.paid later (a no-op).
 func AcceptInProcess(ctx context.Context, tx pgx.Tx, snapshot []byte, v Version, now time.Time) error {
 	var snap eventsv1.OrderSnapshot
 	if err := unmarshal.Unmarshal(snapshot, &snap); err != nil {

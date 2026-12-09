@@ -78,14 +78,9 @@ type Deps struct {
 	Tuning *Tuning
 	// HTTPClient for the JWKS fetch (tests); nil = default.
 	HTTPClient *http.Client
-	// QueueSource is GUARD_QUEUE_SOURCE: where the PG reads of the waiting room go (Resolve and the Redis-down
-	// fallbacks): "projection" ("" too: commerce.wr_queue / wr_revocation) or "wrpg" (the rollback: the waiting
-	// room's tables, ops/grant-wr-to-commerce.sql). Directory, when set, wins (tests).
-	QueueSource string
-	Directory   QueueDirectory
-	// SaleFromCatalog (SALE_STATE_SOURCE=catalog, the rollback): the show → event lookup reads catalog's show /
-	// event tables. false (the default): commerce's sale projection (commerce.sale_show / sale_event).
-	SaleFromCatalog bool
+	// Directory answers the PG reads of the waiting room (Resolve and the Redis-down fallbacks); nil = the
+	// projection on Pool (commerce.wr_queue / wr_revocation, NewQueueDirectory). Tests set it.
+	Directory QueueDirectory
 }
 
 // TuneRedisOptions fits a go-redis client to the guard's down / slow split (B1). go-redis defaults retry a
@@ -144,10 +139,7 @@ func New(d Deps) *Guard {
 	breaker := NewBreaker(d.Now)
 	dir := d.Directory
 	if dir == nil {
-		var err error
-		if dir, err = NewQueueDirectory(d.Pool, d.QueueSource, WithGateCfg(d.Redis, t.RedisTimeout, log), WithBreaker(breaker)); err != nil {
-			panic(err) // a config bug: LoadConfig validates GUARD_QUEUE_SOURCE
-		}
+		dir = NewQueueDirectory(d.Pool, WithGateCfg(d.Redis, t.RedisTimeout, log), WithBreaker(breaker))
 	}
 	newParts := func(qid string) *queueParts {
 		return &queueParts{
@@ -168,7 +160,7 @@ func New(d Deps) *Guard {
 		Valve:       main.valve,
 		Breaker:     breaker,
 		log:         log,
-		queues:      newQueueResolver(d.Pool, dir, d.Qid, d.Now, t.ShowCache, t.QueueCache).fromCatalog(d.SaleFromCatalog),
+		queues:      newQueueResolver(d.Pool, dir, d.Qid, d.Now, t.ShowCache, t.QueueCache),
 		newParts:    newParts,
 		parts:       map[string]*queueParts{d.Qid: main},
 	}

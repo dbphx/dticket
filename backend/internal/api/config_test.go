@@ -28,20 +28,12 @@ func TestLoadConfigDefaults(t *testing.T) {
 	c, err = LoadConfig(testEnv)
 	require.NoError(t, err)
 	require.Equal(t, 4023, c.Port, "the gateway's facade owns 4020 (plan services-split Task 8)")
-	require.Equal(t, "remote", c.IdentityMode)
-	require.Equal(t, "projection", c.SaleStateSource, "the sale paths read commerce's projection (plan services-split Task 10)")
-	c, err = LoadConfig(with(map[string]string{"SALE_STATE_SOURCE": "catalog"}))
+	require.Empty(t, c.DatabaseURL, "the caller's (COMMERCE_DATABASE_URL); DATABASE_URL is never read")
+	c, err = LoadConfig(with(map[string]string{"DATABASE_URL": "postgres://u:p@h:5432/dticket"}))
 	require.NoError(t, err)
-	require.Equal(t, "catalog", c.SaleStateSource, "the rollback")
-	c, err = LoadConfig(testEnv)
-	require.NoError(t, err)
-	require.Equal(t, "projection", c.GuardQueueSource, "the guard reads commerce.wr_queue / wr_revocation (plan services-split Task 14)")
-	c, err = LoadConfig(with(map[string]string{"GUARD_QUEUE_SOURCE": "wrpg"}))
-	require.NoError(t, err)
-	require.Equal(t, "wrpg", c.GuardQueueSource, "the rollback")
-	c, err = LoadConfig(testEnv)
-	require.NoError(t, err)
+	require.Empty(t, c.DatabaseURL)
 	require.Equal(t, "localhost:9021", c.IdentityGRPCAddr)
+	require.Equal(t, "identity", c.IdentityGRPCServerName)
 	require.Equal(t, "http://localhost:4021/v1/auth/.well-known/jwks.json", c.IdentityJwksURL)
 	require.Equal(t, 1, c.ApiTaskCount)
 	require.Equal(t, 10, c.PGMaxConns)
@@ -79,17 +71,10 @@ func TestLoadConfigDefaults(t *testing.T) {
 	require.Equal(t, "k9", c.Kid)
 }
 
-// identityLoaders are the two places identity's settings are checked: the identity service, and the api in
-// the IDENTITY_MODE=inprocess rollback.
+// identityLoaders are the places identity's settings are checked: the identity service only (the api's
+// IDENTITY_MODE=inprocess rollback was removed with database-per-service).
 var identityLoaders = map[string]func(map[string]string) (Config, error){
 	"identity": LoadIdentityConfig,
-	"api inprocess": func(env map[string]string) (Config, error) {
-		e := map[string]string{"IDENTITY_MODE": "inprocess"}
-		for k, v := range env {
-			e[k] = v
-		}
-		return LoadConfig(e)
-	},
 }
 
 func TestLoadConfigRejects(t *testing.T) {
@@ -148,13 +133,9 @@ func TestLoadConfigRejects(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, c.IdentityDev, "remote: the api mounts no identity route")
 	for _, m := range []string{"mock", "real"} { // the queue's adapter mode from a shared env file
-		c, err = LoadConfig(with(map[string]string{"IDENTITY_MODE": m}))
+		_, err = LoadConfig(with(map[string]string{"IDENTITY_MODE": m}))
 		require.NoError(t, err)
-		require.Equal(t, "remote", c.IdentityMode)
 	}
-	c, err = LoadConfig(with(map[string]string{"IDENTITY_MODE": "inprocess"}))
-	require.NoError(t, err)
-	require.Empty(t, c.IdentityGRPCAddr, "inprocess: the api's own gRPC unless IDENTITY_GRPC names one")
 	c, err = LoadConfig(with(map[string]string{"IDENTITY_GRPC": "id:9021", "IDENTITY_GRPC_ADDR": ":9999"}))
 	require.NoError(t, err)
 	require.Equal(t, "id:9021", c.IdentityGRPCAddr, "IDENTITY_GRPC_ADDR is identity's listener, never the api's client")
@@ -476,4 +457,37 @@ func TestInternalAddr(t *testing.T) {
 	require.ErrorContains(t, err, "API_INTERNAL_ADDR")
 	_, err = LoadConfig(with(map[string]string{"API_INTERNAL_ADDR": ":4023"}))
 	require.ErrorContains(t, err, "uses API_PORT")
+}
+
+// GO-API-147: every mode that read or wrote another service's schema is a startup error naming the
+// replacement (spec db-per-service §3.4).
+func TestLoadConfig_RemovedRollbackModes(t *testing.T) {
+	for _, kv := range [][2]string{
+		{"CUSTOMER_SOURCE", "table"},
+		{"SALE_STATE_SOURCE", "catalog"},
+		{"GUARD_QUEUE_SOURCE", "wrpg"},
+		{"IDENTITY_MODE", "inprocess"},
+		{"TICKETING_MODE", "inprocess"},
+		{"NOTIFICATION_MODE", "inprocess"},
+	} {
+		_, err := LoadConfig(with(map[string]string{kv[0]: kv[1]}))
+		require.ErrorContains(t, err, kv[0]+"="+kv[1]+" was removed with database-per-service", kv[0])
+		require.ErrorContains(t, err, "docs/system/operations.md", kv[0])
+	}
+	// the values that stay are still accepted
+	for _, kv := range [][2]string{{"CUSTOMER_SOURCE", "projection"}, {"SALE_STATE_SOURCE", "projection"},
+		{"GUARD_QUEUE_SOURCE", "projection"}, {"IDENTITY_MODE", "remote"}, {"IDENTITY_MODE", "mock"},
+		{"TICKETING_MODE", "service"}, {"NOTIFICATION_MODE", "service"}, {"NOTIFICATION_MODE", "kafka"}} {
+		_, err := LoadConfig(with(map[string]string{kv[0]: kv[1]}))
+		require.NoError(t, err, kv[0]+"="+kv[1])
+	}
+}
+
+// GO-API-147: catalog requires its own CATALOG_DATABASE_URL; DATABASE_URL (the shared monolith DSN) is never
+// read.
+func TestLoadConfig_NoDatabaseURLFallback(t *testing.T) {
+	_, err := LoadCatalogConfig(map[string]string{"APP_ENV": "test", "DATABASE_URL": "postgres://u:p@db:5432/dticket"})
+	require.ErrorContains(t, err, "CATALOG_DATABASE_URL")
+	_, err = LoadCatalogConfig(map[string]string{"APP_ENV": "test"})
+	require.ErrorContains(t, err, "CATALOG_DATABASE_URL", "no localhost default either")
 }

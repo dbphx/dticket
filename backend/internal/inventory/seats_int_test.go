@@ -16,7 +16,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 
-	"github.com/dticket/backend/internal/catalog"
 	"github.com/dticket/backend/internal/pgerr"
 )
 
@@ -233,7 +232,7 @@ func TestCreateHoldSeatTaken(t *testing.T) {
 	defer func() { _ = tx.Rollback(ctx) }()
 	_, err = tx.Exec(ctx, `SET LOCAL lock_timeout = '2s'`)
 	require.NoError(t, err)
-	_, err = catalog.SaleFromCatalog.LockForSale(ctx, tx, s.ShowID)
+	_, err = lockSale(ctx, tx, s.ShowID)
 	require.NoError(t, err)
 	r = seatReq(s, cust, g.ids("A/A-7", "A/A-6", "A/A-5")...)
 	r.Items = []Item{{TicketTypeID: s.TTID, Qty: 2}}
@@ -553,7 +552,7 @@ func plainHold(ctx context.Context, pool *pgxpool.Pool, r HoldRequest) (Hold, er
 			return Hold{}, err
 		}
 	}
-	if _, err := catalog.SaleFromCatalog.LockForSale(ctx, tx, r.ShowID); err != nil {
+	if _, err := lockSale(ctx, tx, r.ShowID); err != nil {
 		return Hold{}, err
 	}
 	h, err := CreateHold(ctx, tx, r)

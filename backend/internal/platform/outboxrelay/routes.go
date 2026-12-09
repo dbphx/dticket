@@ -26,8 +26,7 @@ var WaitingRoomRoutes = map[string]string{
 	"waitingroom.customer.revoked":  TopicRevocation,
 }
 
-// TicketingRoutes routes the outbox of the ticketing schema (the ticketing service, or the monolith with
-// TICKETING_MODE=inprocess).
+// TicketingRoutes routes the outbox of the ticketing schema (the ticketing service).
 var TicketingRoutes = map[string]string{
 	"tickets.issued":             TopicTicket,
 	"ticket.voided":              TopicTicket,
@@ -35,8 +34,7 @@ var TicketingRoutes = map[string]string{
 	"checkin.duplicate_detected": TopicTicket,
 }
 
-// IdentityRoutes routes the outbox of the identity schema (cmd/identity, or the api in the IDENTITY_MODE=
-// inprocess rollback).
+// IdentityRoutes routes the outbox of the identity schema (cmd/identity).
 var IdentityRoutes = map[string]string{
 	"identity.customer.state": TopicCustomer,
 }

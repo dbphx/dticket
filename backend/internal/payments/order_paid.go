@@ -2,7 +2,6 @@ package payments
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -13,7 +12,6 @@ import (
 
 	"github.com/dticket/backend/internal/orders"
 	"github.com/dticket/backend/internal/platform/metrics"
-	"github.com/dticket/backend/internal/tickets"
 )
 
 // orderPaid is the order.paid payload: the protojson of dticket.events.v1.OrderPaid (JSON names of its
@@ -138,19 +136,4 @@ func deref(s *string) string {
 		return ""
 	}
 	return *s
-}
-
-// ticketsInProcess hands the paid order to ticketing in tx (tickets.AcceptInProcess: snapshot, state PAID at
-// the seq of order.paid outbox row id, the tickets.issue job), so the tickets do not wait for Kafka.
-func (s *Service) ticketsInProcess(ctx context.Context, tx pgx.Tx, id string, snap *orderSnapshot) error {
-	var seq int64
-	if err := tx.QueryRow(ctx, `SELECT seq FROM outbox WHERE id = $1`, id).Scan(&seq); err != nil {
-		return err
-	}
-	b, err := json.Marshal(snap)
-	if err != nil {
-		return err
-	}
-	// payments' outbox is commerce's (search_path commerce): the relay sends it with dt-seq-src "commerce"
-	return tickets.AcceptInProcess(ctx, tx, b, tickets.Version{Src: "commerce", Seq: seq}, s.now())
 }

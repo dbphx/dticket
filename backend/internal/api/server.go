@@ -38,8 +38,8 @@ type Deps struct {
 	Payments Module
 	// Admin is the staff catalog API (internal/catalogadmin): events, shows, ticket types.
 	Admin Module
-	// Notification is the backoffice e-mail API (internal/notification/admin): mounted by cmd/notification,
-	// and by the api only in NOTIFICATION_MODE=inprocess.
+	// Notification is the backoffice e-mail API (internal/notification/admin): mounted by cmd/notification;
+	// commerce mounts its 503 stand-in (the gateway's backup server).
 	Notification Module
 	// Commerce is the commerce router's own routes (internal/commerce/commercehttp): the public seat map of a
 	// show and the risk-flag backoffice (plan services-split Task 11).

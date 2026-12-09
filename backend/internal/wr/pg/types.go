@@ -113,12 +113,6 @@ type RevokedAdmission struct {
 	ExpiresAt  time.Time
 }
 
-// OutboxCursor.CreatedAt is PG text (microseconds kept; a time.Time round trip could lose them and replay the row).
-type OutboxCursor struct {
-	ID        string
-	CreatedAt string
-}
-
 // Audit is the optional audit_log row Revoke writes in its transaction.
 type Audit struct {
 	Action  string

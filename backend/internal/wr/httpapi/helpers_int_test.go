@@ -33,6 +33,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	identityv1 "github.com/dticket/backend/gen/dticket/identity/v1"
+	"github.com/dticket/backend/internal/identity"
 	"github.com/dticket/backend/internal/identity/identitytest"
 	"github.com/dticket/backend/internal/platform"
 	"github.com/dticket/backend/internal/testkit"
@@ -123,9 +124,8 @@ func startEnv(t *testing.T) *env {
 	rdb, err := platform.NewRedis(testkit.StartRedis(t), platform.RedisTuning{})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = rdb.Close() })
-	// the queue's search_path (its tables first); the outbox rollback's cursor table from its ops script
+	// the queue's search_path (its tables first)
 	purl := testkit.StartPG(t)
-	testkit.ApplyOps(t, purl, "grant-commerce-outbox-to-wr.sql")
 	pool, err := platform.NewPGPool(bg, testkit.WaitingRoomURL(t, purl), 25, 3*time.Second)
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
@@ -154,7 +154,7 @@ func (e *env) reset(t *testing.T) {
 	require.NoError(t, e.rdb.Set(bg, e.k.Boot, "test-boot", 0).Err())
 	_, err := e.pool.Exec(bg, `TRUNCATE waiting_room_ticket, waiting_room_admission, waiting_room_revocation,
       waiting_room_serving_log, waiting_room_open_batch, waiting_room_flag, audit_log,
-      outbox, commerce.outbox, waiting_room_outbox_cursor, waiting_room_session CASCADE`)
+      outbox, commerce.outbox, waiting_room_session CASCADE`)
 	require.NoError(t, err)
 }
 
@@ -489,7 +489,7 @@ func (e *env) makeApp(t *testing.T, over func(*Deps)) *app {
 		},
 		InstanceID: "http-test", Qid: "main", WriterLagInterval: time.Hour, Log: log,
 		AdminRepo: e.repo, AdminStore: e.st,
-		Blocked: blocklist.New(blocklist.Options{Redis: e.rdb, Pool: e.pool}).Blocked,
+		Blocked: blocklist.New(blocklist.Options{Redis: e.rdb, Source: identity.LockedCustomers{Pool: e.pool}}).Blocked,
 		// identity's CustomerAdminService over real gRPC (caller waiting-room), on the same database
 		Customers: admin.GRPCCustomers{Client: identityv1.NewCustomerAdminServiceClient(
 			identitytest.Start(t, e.pool.Config().ConnString(), e.rdb, "waiting-room"))},

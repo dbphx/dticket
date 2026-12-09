@@ -30,10 +30,6 @@ type Service struct {
 	idem      *idempotency.Store
 	log       *slog.Logger
 	providers map[Method]Provider
-	// TicketsInProcess (TICKETING_MODE=inprocess, the rollback of the ticketing extraction): markPaid also
-	// queues tickets.issue in the ticketing schema in its tx, for the monolith's in-process ticketing runner.
-	// Set before serving.
-	TicketsInProcess bool
 	// Risk evaluates PAYMENT_FANOUT after an order became PAID (async, best effort; nil = skipped). Set before
 	// serving.
 	Risk PaidHook
@@ -273,8 +269,7 @@ func (s *Service) apply(ctx context.Context, r VerifiedResult) (ApplyOutcome, st
 
 // markPaid makes the order PAID by attempt a (PENDING_PAYMENT, or EXPIRED after Reacquire) and writes
 // order.paid with the order snapshot — the only place it is written; the conditional transition succeeds
-// once. Ticketing issues the tickets from it (TICKETING_MODE=service); with TicketsInProcess the paid order
-// is also handed to the ticketing schema in this tx (tickets.issue queued at once).
+// once. Ticketing issues the tickets from it (cmd/ticketing, order.paid on Kafka).
 func (s *Service) markPaid(ctx context.Context, tx pgx.Tx, o orders.Order, a Attempt, late bool) error {
 	if _, err := tx.Exec(ctx, `UPDATE orders SET paid_attempt_id = $2, payment_fee_amount = $3, pricing_locked = true,
         total_amount = subtotal_amount - discount_amount + service_fee_amount + $3 WHERE id = $1`, o.ID, a.ID, a.PaymentFee); err != nil {
@@ -298,13 +293,9 @@ func (s *Service) markPaid(ctx context.Context, tx pgx.Tx, o orders.Order, a Att
 	if err != nil {
 		return err
 	}
-	id, err := outbox.AddID(ctx, tx, "order", o.ID, "order.paid", orderPaid{OrderID: o.ID, CustomerID: o.CustomerID,
+	return outbox.Add(ctx, tx, "order", o.ID, "order.paid", orderPaid{OrderID: o.ID, CustomerID: o.CustomerID,
 		AdmissionJti: o.AdmissionJti, ShowID: o.ShowID, EventID: o.EventID, Total: orders.Money(a.Amount), PaidAttemptID: a.ID,
 		Late: late, Snapshot: snap})
-	if err != nil || !s.TicketsInProcess {
-		return err
-	}
-	return s.ticketsInProcess(ctx, tx, id, snap)
 }
 
 // failed records a FAILED result (02 §4.1): a final attempt is a duplicate; else the attempt goes FAILED and

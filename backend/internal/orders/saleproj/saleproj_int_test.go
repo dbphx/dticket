@@ -362,49 +362,6 @@ func (e *env) catalogEvent(t *testing.T) (string, []string) {
 	return ev, shows
 }
 
-func TestDriftZeroAfterBackfill(t *testing.T) {
-	e := startEnv(t)
-	ev, shows := e.catalogEvent(t)
-	ev2, _ := e.catalogEvent(t)
-	e.exec(`UPDATE event SET status = 'SOLD_OUT', sale_stopped_at = now() WHERE id = $1`, ev2)
-
-	d, err := Drift(bg, e.pool)
-	require.NoError(t, err)
-	require.Equal(t, 2, d[DriftMissing], "nothing projected yet")
-
-	n, err := catalog.BackfillEventState(bg, e.catalog, 1, func(ctx context.Context, st *eventsv1.EventState) error {
-		_, err := ApplyEventState(ctx, e.pool, st)
-		return err
-	}, slog.New(slog.DiscardHandler))
-	require.NoError(t, err)
-	require.Equal(t, 2, n)
-	require.EqualValues(t, 2, e.scalar(`SELECT count(*) FROM catalog.outbox WHERE type = 'catalog.event.state'`))
-	d, err = Drift(bg, e.pool)
-	require.NoError(t, err)
-	require.Equal(t, map[string]int{DriftMissing: 0, DriftVersion: 0, DriftDescriptive: 0, DriftSaleState: 0}, d)
-	require.Equal(t, true, e.scalar(`SELECT sale_stopped FROM commerce.sale_event WHERE id = $1`, ev2))
-
-	// a catalog change not applied (an old enough version gap) is version drift
-	e.exec(`UPDATE event SET state_version = state_version + 1, title = 'Đổi tên', updated_at = now() - interval '1 minute' WHERE id = $1`, ev)
-	d, err = Drift(bg, e.pool)
-	require.NoError(t, err)
-	require.Equal(t, 1, d[DriftVersion])
-	// a sale state that disagrees (catalog stopped without the command)
-	e.exec(`UPDATE event SET sale_stopped_at = now(), updated_at = now() - interval '1 minute' WHERE id = $1`, ev)
-	e.exec(`UPDATE commerce.sale_show SET venue_name = 'khác' WHERE id = $1`, shows[1])
-	e.exec(`UPDATE commerce.sale_event SET version = (SELECT state_version FROM event WHERE id = $1) WHERE id = $1`, ev)
-	d, err = Drift(bg, e.pool)
-	require.NoError(t, err)
-	require.Equal(t, 0, d[DriftVersion])
-	require.Equal(t, 1, d[DriftSaleState])
-	require.Equal(t, 2, d[DriftDescriptive], "the event's title and a show's venue")
-	// a change younger than the settle window is not drift yet
-	e.exec(`UPDATE event SET updated_at = now() WHERE id = $1`, ev)
-	d, err = Drift(bg, e.pool)
-	require.NoError(t, err)
-	require.Equal(t, map[string]int{DriftMissing: 0, DriftVersion: 0, DriftDescriptive: 0, DriftSaleState: 0}, d)
-}
-
 // The consumer: a record applies; a malformed one is permanent (the blocking group stops on it).
 func TestProjectionHandle(t *testing.T) {
 	e := startEnv(t)

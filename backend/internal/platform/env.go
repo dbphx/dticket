@@ -1,6 +1,9 @@
 package platform
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+)
 
 func normEnv(v string) string { return strings.ToLower(strings.TrimSpace(v)) }
 
@@ -14,3 +17,10 @@ func IsDevelopment(env map[string]string) bool {
 
 // IsProduction fails closed: anything that is not explicitly development / test is production.
 func IsProduction(env map[string]string) bool { return !IsDevelopment(env) }
+
+// RemovedMode is the startup error of a configuration value removed with database-per-service (GO-API-147):
+// name=value read or wrote another service's schema, which lives in another database now.
+func RemovedMode(name, value string) error {
+	return fmt.Errorf("%s=%s was removed with database-per-service (GO-API-147): services read each other only "+
+		"through their projections; rollback = previous image (docs/system/operations.md)", name, value)
+}

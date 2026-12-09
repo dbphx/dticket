@@ -65,7 +65,8 @@ type Module struct {
 	guard  *guard.Guard
 	health *apihealth.Recorder
 	ab     AntiBot
-	// customers answers the authoritative customer check (TableSource unless WithCustomerSource)
+	// customers answers the authoritative customer check (WithCustomerSource; default: the projection without
+	// identity's fallback)
 	customers CustomerSource
 }
 
@@ -78,11 +79,11 @@ func New(svc *Service, auth *api.BuyerAuth, g *guard.Guard) *Module {
 		panic("orders.New: service, buyer auth and guard are required")
 	}
 	return &Module{svc: svc, auth: auth, guard: g, ab: AntiBot{Turnstile: TurnstileOff, ClientIP: socketIP},
-		customers: TableSource{Pool: svc.pool}}
+		customers: &ProjectionSource{Pool: svc.pool}}
 }
 
-// WithCustomerSource sets where the create route reads its buyer (CUSTOMER_SOURCE: TableSource, the default,
-// or a ProjectionSource). nil panics: the check is never skipped.
+// WithCustomerSource sets where the create route reads its buyer (commerce: a ProjectionSource with identity's
+// ProfileService as its fallback). nil panics: the check is never skipped.
 func (m *Module) WithCustomerSource(src CustomerSource) *Module {
 	if src == nil {
 		panic("orders.WithCustomerSource: nil source")
@@ -184,7 +185,7 @@ func (m *Module) get(w http.ResponseWriter, r *http.Request) {
 		notFound(w)
 		return
 	}
-	v, err := LoadView(r.Context(), m.svc.pool, m.svc.Sale, id, api.CustomerID(r.Context()))
+	v, err := LoadView(r.Context(), m.svc.pool, id, api.CustomerID(r.Context()))
 	if errors.Is(err, ErrNotFound) {
 		notFound(w)
 		return

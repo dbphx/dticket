@@ -22,8 +22,7 @@ const Schema = "notification"
 
 // RunOptions configures Run.
 type RunOptions struct {
-	// Pool reaches the notification schema through its search_path (svc_notification in cmd/notification; the
-	// owner with search_path=notification in the api's NOTIFICATION_MODE=inprocess).
+	// Pool reaches the notification schema through its search_path (svc_notification in cmd/notification).
 	Pool    *pgxpool.Pool
 	Brokers []string
 	// Sender delivers email.send (SMTP, or mail.LogSender: kept as LOGGED).

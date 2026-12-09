@@ -6,8 +6,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-
-	"github.com/dticket/backend/internal/catalog"
 )
 
 // ErrNotFound: no such order (for this customer).
@@ -120,19 +118,14 @@ type PaymentView struct {
 }
 
 // LoadView reads the view of orderID owned by customerID ("" = any owner). ErrNotFound when absent. The event
-// slug comes from src's rows (commerce's sale_event, or catalog.event in the rollback); an event commerce
-// has no slug for yet gives "".
-func LoadView(ctx context.Context, q querier, src catalog.SaleSource, orderID, customerID string) (OrderView, error) {
+// slug comes from commerce's sale_event; an event commerce has no slug for yet gives "".
+func LoadView(ctx context.Context, q querier, orderID, customerID string) (OrderView, error) {
 	var v OrderView
 	var st string
 	var sub, pay, disc, total int64
-	events := "catalog.event" // the rollback: ops/grant-catalog-to-commerce.sql
-	if src.Projection() {
-		events = "sale_event"
-	}
 	err := q.QueryRow(ctx, `SELECT o.id::text, o.status::text, o.show_id::text, coalesce(e.slug, ''), o.subtotal_amount,
         o.payment_fee_amount, o.discount_amount, o.total_amount, o.expires_at, nullif(o.buyer_email, '')
-      FROM orders o LEFT JOIN `+events+` e ON e.id = o.event_id
+      FROM orders o LEFT JOIN sale_event e ON e.id = o.event_id
      WHERE o.id = $1 AND ($2 = '' OR o.customer_id::text = $2)`, orderID, customerID).
 		Scan(&v.OrderID, &st, &v.ShowID, &v.EventSlug, &sub, &pay, &disc, &total, &v.ExpiresAt, &v.BuyerEmail)
 	if errors.Is(err, pgx.ErrNoRows) {

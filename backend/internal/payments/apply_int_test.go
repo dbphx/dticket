@@ -20,8 +20,6 @@ func TestApply(t *testing.T) {
 	t.Cleanup(func() { e.healthy(t) })
 
 	t.Run("TestApplySuccess", func(t *testing.T) {
-		e.svc.TicketsInProcess = true
-		defer func() { e.svc.TicketsInProcess = false }()
 		s := seedShow(t, e.pool, 100)
 		o := e.newOrder(t, s, 2)
 		a := e.attempt(t, o)
@@ -54,20 +52,17 @@ func TestApply(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, Duplicate, out)
 		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM outbox WHERE type = 'order.paid' AND payload->>'orderId' = $1`, o.id))
-		// TICKETING_MODE=inprocess (set for this order): ticketing got the order with PAID, in the ticketing
-		// schema, once — snapshot, state PAID at the seq of order.paid, tickets.issue; replays add nothing
-		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM ticketing.job WHERE queue = 'tickets.issue' AND dedupe_key = $1
-            AND payload->>'orderId' = $2`, "tickets.issue:"+o.id, o.id))
+		// ticketing gets the order from order.paid on Kafka (cmd/ticketing): nothing of ticketing is written here
 		require.Equal(t, 0, e.count(t, `SELECT count(*) FROM commerce.job WHERE queue = 'tickets.issue'`),
-			"tickets.issue lands in ticketing's own job table, never in the payer's (commerce)")
+			"tickets.issue is never in the payer's (commerce) job table")
+		require.Equal(t, 0, e.count(t, `SELECT count(*) FROM ticketing.job WHERE payload->>'orderId' = $1`, o.id),
+			"nor in ticketing's: the TICKETING_MODE=inprocess hand-over was removed with database-per-service")
 		out, err = e.svc.Apply(bg, success(a, SourceReturn))
 		require.NoError(t, err)
 		require.Equal(t, Duplicate, out)
-		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM ticketing.job WHERE queue = 'tickets.issue' AND payload->>'orderId' = $1`, o.id))
-		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM ticketing.order_state st JOIN outbox ob ON ob.seq = st.version_seq
-            WHERE st.order_id = $1 AND st.status = 'PAID' AND ob.type = 'order.paid' AND ob.key = $2`, o.id, o.id))
-		require.Equal(t, o.b.cid+"@test.local", e.str(t, `SELECT payload->>'buyerEmail' FROM ticketing.order_snapshot WHERE order_id = $1`, o.id),
-			"the tickets go to the e-mail the order took from the account")
+		require.Equal(t, 1, e.count(t, `SELECT count(*) FROM outbox WHERE type = 'order.paid' AND key = $1`, o.id), "replays add nothing")
+		require.Equal(t, o.b.cid+"@test.local", e.str(t, `SELECT payload->'snapshot'->>'buyerEmail' FROM outbox
+            WHERE type = 'order.paid' AND key = $1`, o.id), "the tickets go to the e-mail the order took from the account")
 		require.Equal(t, "PAID", e.orderStatus(t, o.id))
 		// unknown reference
 		out, err = e.svc.Apply(bg, VerifiedResult{Provider: MethodMock, ProviderRef: "NOPE", Outcome: OutcomeSuccess, Amount: 1})

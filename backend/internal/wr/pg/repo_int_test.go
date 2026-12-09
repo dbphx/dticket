@@ -553,19 +553,11 @@ func TestAdmissionsEtc(t *testing.T) {
 		require.Equal(t, 1, n)
 	})
 
-	t.Run("markReleasedAndAdvance and outboxCursor", func(t *testing.T) {
+	t.Run("markPaid", func(t *testing.T) {
 		e := top.reset(t)
 		a := adm(e, nil)
 		require.NoError(t, e.repo.InsertAdmission(ctx, a))
-		c, err := e.repo.OutboxCursor(ctx, "c1")
-		require.NoError(t, err)
-		require.Nil(t, c)
-		cur := OutboxCursor{ID: uuid.NewString(), CreatedAt: "2026-11-17 10:00:00.123456+00"}
-		require.NoError(t, e.repo.MarkReleasedAndAdvance(ctx, []string{a.JTI}, nil, "c1", &cur))
-		c, err = e.repo.OutboxCursor(ctx, "c1")
-		require.NoError(t, err)
-		require.Equal(t, cur.ID, c.ID)
-		require.Contains(t, c.CreatedAt, ".123456") // microseconds kept
+		require.NoError(t, e.repo.MarkPaid(ctx, []string{a.JTI}, nil))
 		act, _ := e.repo.ActiveAdmissions(ctx, e.sid, time.Now())
 		require.Empty(t, act)
 		// GO-API-106: a paid admission is ended, not only released: revoked_at keeps its token dead (guard's PG list,
@@ -578,9 +570,9 @@ func TestAdmissionsEtc(t *testing.T) {
 		var rvc int
 		require.NoError(t, e.pool.QueryRow(ctx, `SELECT count(*)::int FROM waiting_room_revocation`).Scan(&rvc))
 		require.Zero(t, rvc)
-		require.NoError(t, e.repo.MarkReleasedAndAdvance(ctx, nil, nil, "c1", nil))
+		require.NoError(t, e.repo.MarkPaid(ctx, nil, nil))
 		// idempotent: a replay keeps the first stamps
-		require.NoError(t, e.repo.MarkReleasedAndAdvance(ctx, []string{a.JTI}, nil, "c1", nil))
+		require.NoError(t, e.repo.MarkPaid(ctx, []string{a.JTI}, nil))
 		var revoked2 *time.Time
 		require.NoError(t, e.pool.QueryRow(ctx, `SELECT revoked_at FROM waiting_room_admission WHERE jti = $1`, a.JTI).Scan(&revoked2))
 		require.True(t, revoked.Equal(*revoked2))
@@ -588,7 +580,7 @@ func TestAdmissionsEtc(t *testing.T) {
 		// the no-jti customer match only releases: the token lives on
 		b := adm(e, func(x *AdmissionRow) { x.Seq = 4 })
 		require.NoError(t, e.repo.InsertAdmission(ctx, b))
-		require.NoError(t, e.repo.MarkReleasedAndAdvance(ctx, nil, []string{b.JTI}, "c1", nil))
+		require.NoError(t, e.repo.MarkPaid(ctx, nil, []string{b.JTI}))
 		require.NoError(t, e.pool.QueryRow(ctx, `SELECT released_at, revoked_at FROM waiting_room_admission WHERE jti = $1`, b.JTI).
 			Scan(&released, &revoked))
 		require.NotNil(t, released)

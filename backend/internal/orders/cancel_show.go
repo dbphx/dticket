@@ -19,10 +19,6 @@ package orders
 // sale_event → sale_show (FOR SHARE) → orders FOR UPDATE, the transition is conditional and refund_auto_uq
 // allows one SALE_CANCELLED refund per attempt.
 //
-// SALE_STATE_SOURCE=catalog (the rollback): holds lock catalog's rows, and catalog records the cancel only
-// after commerce's command committed. Until catalog's rows show it, a hold can still be taken, so the job
-// waits (rescheduled with backoff) and closes nothing before catalog has recorded the cancel.
-//
 // An order that cannot be closed is logged at ERROR (alert=P1) with its consecutive-failure count; the job is
 // then rescheduled with backoff and never given up (it stays blocked until every order is closed).
 
@@ -51,12 +47,9 @@ const (
 	ReasonSaleCancelled = "SALE_CANCELLED"
 
 	cancelOrderBatch = 500
-	// waitAlertAfter: consecutive "catalog has not recorded the cancel yet" runs before it alerts (with the
-	// runner's backoff, about 17 minutes).
-	waitAlertAfter = 10
 )
 
-// errNotCancelled: the catalog rows (SALE_STATE_SOURCE=catalog) do not show the cancel yet.
+// errNotCancelled: commerce's sale rows do not show the cancel under the sale lock.
 var errNotCancelled = errors.New("orders.cancel_show: the sale is not cancelled under the sale lock")
 
 // HandleCancelShow is the orders.cancel_show job handler (payload {showId, eventId}). See the file comment.
@@ -102,25 +95,6 @@ func (s *Service) HandleCancelShow(ctx context.Context, payload json.RawMessage)
 			"showId", p.ShowID, "eventId", eventID)
 		return nil
 	}
-	// (d) the rollback: wait until the rows holds lock (catalog's) show the cancel too
-	if !s.Sale.Projection() {
-		closed, err := s.saleClosed(ctx, p.ShowID)
-		if err != nil {
-			return s.blocked(ctx, "show:"+p.ShowID, p.ShowID, err)
-		}
-		if !closed {
-			n := s.cancelFailed("wait:" + p.ShowID)
-			if n >= waitAlertAfter {
-				s.log.Error("orders.cancel_show: catalog has not recorded the cancel, waiting (repeat the admin cancel)",
-					"alert", "P1", "showId", p.ShowID, "eventId", eventID, "consecutive", n)
-			} else {
-				s.log.Warn("orders.cancel_show: catalog has not recorded the cancel yet, waiting", "showId", p.ShowID,
-					"eventId", eventID, "consecutive", n)
-			}
-			return jobs.ErrRetryAt{At: time.Now().Add(jobs.Backoff(int(n)))}
-		}
-		s.cancelFails.Delete("wait:" + p.ShowID)
-	}
 	if err := s.cancelOrders(ctx, p.ShowID, scopeEvent, scopeShow); err != nil {
 		return s.blocked(ctx, "show:"+p.ShowID, p.ShowID, err)
 	}
@@ -152,20 +126,6 @@ func (s *Service) blocked(ctx context.Context, key, showID string, err error) er
 	n := s.cancelFailed(key)
 	s.log.Error("orders.cancel_show: job blocked", "alert", "P1", "showId", showID, "consecutiveFailures", n, "err", err.Error())
 	return jobs.ErrRetryAt{At: time.Now().Add(jobs.Backoff(int(n)))}
-}
-
-// saleClosed reads the sale state of showID under the sale lock (s.Sale's rows).
-func (s *Service) saleClosed(ctx context.Context, showID string) (bool, error) {
-	var closed bool
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		st, err := s.Sale.LockForSale(ctx, tx, showID)
-		if err != nil && !errors.Is(err, catalog.ErrSalesClosed) {
-			return err
-		}
-		closed = st.Closed()
-		return nil
-	})
-	return closed, err
 }
 
 // cancelFailed counts one more consecutive failure of key and returns the count.
@@ -235,7 +195,7 @@ func (s *Service) cancelForSale(ctx context.Context, orderID, showID, eventScope
 		if err != nil && !errors.Is(err, catalog.ErrSalesClosed) {
 			return struct{}{}, err
 		}
-		if !sale.Closed() && sale.EventID == "" && eventScope != "" && s.Sale.Projection() {
+		if !sale.Closed() && sale.EventID == "" && eventScope != "" {
 			var cancelled bool
 			err := tx.QueryRow(ctx, `SELECT cancelled FROM sale_event WHERE id = $1 FOR SHARE`, eventScope).Scan(&cancelled)
 			if err != nil && !errors.Is(err, pgx.ErrNoRows) {

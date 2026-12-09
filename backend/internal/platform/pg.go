@@ -70,8 +70,7 @@ func VerifySearchPath(ctx context.Context, pool *pgxpool.Pool, want string) erro
 }
 
 // WithSearchPath returns the postgres URL raw with its search_path parameter set to searchPath (replacing
-// one already there). For a second pool of one process on another schema (the monolith's ticketing pool in
-// TICKETING_MODE=inprocess).
+// one already there).
 func WithSearchPath(raw, searchPath string) (string, error) {
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
