@@ -89,8 +89,8 @@ func TestVerifyDatabase(t *testing.T) {
 	require.ErrorContains(t, err, `pg database is "dticket_test", want "commerce": check COMMERCE_DATABASE_URL`)
 }
 
-// TestServicePoolGauges: a real pool opened by NewNamedServicePGPool is on /metrics with db, instance (PG_INSTANCE)
-// and pool labels, and a closed pool does not break the scrape.
+// TestServicePoolGauges: a real pool opened by NewNamedServicePGPool is on /metrics with db, pg_instance
+// (PG_INSTANCE) and pool labels; a closed pool does not break the scrape and keeps its series (Stat does not panic).
 func TestServicePoolGauges(t *testing.T) {
 	t.Setenv("PG_INSTANCE", "pg-commerce")
 	dbs := testkit.StartServiceDBs(t)
@@ -101,7 +101,9 @@ func TestServicePoolGauges(t *testing.T) {
 		metrics.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
 		return rec.Body.String()
 	}
-	require.Contains(t, scrape(), `dticket_pg_pool_max_conns{db="commerce",instance="pg-commerce",pool="request"} 3`)
+	require.Contains(t, scrape(), `dticket_pg_pool_max_conns{db="commerce",pg_instance="pg-commerce",pool="request"} 3`)
 	pool.Close()
-	require.Contains(t, scrape(), "go_goroutines")
+	out := scrape()
+	require.Contains(t, out, "go_goroutines")
+	require.Contains(t, out, `dticket_pg_pool_total_conns{db="commerce",pg_instance="pg-commerce",pool="request"} 0`, "closed: still scraped, no connection")
 }

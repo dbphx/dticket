@@ -21,7 +21,9 @@ type poolKey struct{ db, instance, pool string }
 
 var pools = func() *poolCollector {
 	c := &poolCollector{snaps: map[poolKey]func() PoolSnapshot{}}
-	lbl := []string{"db", "instance", "pool"}
+	// pg_instance, not instance: Prometheus sets instance on every scraped series (the target), and a series label of
+	// that name would be stored as exported_instance
+	lbl := []string{"db", "pg_instance", "pool"}
 	c.acquired = prometheus.NewDesc("dticket_pg_pool_acquired_conns", "Connections of the pgx pool in use.", lbl, nil)
 	c.idle = prometheus.NewDesc("dticket_pg_pool_idle_conns", "Idle connections of the pgx pool.", lbl, nil)
 	c.total = prometheus.NewDesc("dticket_pg_pool_total_conns", "Open connections of the pgx pool.", lbl, nil)
@@ -34,9 +36,10 @@ var pools = func() *poolCollector {
 }()
 
 // RegisterPool exports the gauges of one pgx pool, read from snap at scrape time, labelled with the pool's
-// verified database db, the Postgres instance (empty → "unknown") and the pool's name within its service.
-// Registering the same (db, instance, pool) again replaces the earlier registration (never panics). A snap that
-// panics (a closed pool) just drops that pool from the scrape.
+// verified database db, the Postgres instance pg_instance (empty → "unknown") and the pool's name within its
+// service. Registering the same (db, instance, pool) again replaces the earlier registration (never panics). A
+// registration is never removed: a closed pgxpool still answers Stat (no panic), so its series stay, at zero
+// connections. A snap that does panic only drops that pool from the scrape.
 func RegisterPool(db, instance, pool string, snap func() PoolSnapshot) {
 	if instance == "" {
 		instance = "unknown"
