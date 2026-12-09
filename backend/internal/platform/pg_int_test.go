@@ -4,6 +4,7 @@ package platform_test
 
 import (
 	"context"
+	"net/http/httptest"
 	"net/url"
 	"testing"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/dticket/backend/internal/platform"
+	"github.com/dticket/backend/internal/platform/metrics"
 	"github.com/dticket/backend/internal/testkit"
 )
 
@@ -85,4 +87,21 @@ func TestVerifyDatabase(t *testing.T) {
 	require.NoError(t, platform.VerifyDatabase(ctx, combined, "commerce", true), "dev: the combined test database")
 	err = platform.VerifyDatabase(ctx, combined, "commerce", false)
 	require.ErrorContains(t, err, `pg database is "dticket_test", want "commerce": check COMMERCE_DATABASE_URL`)
+}
+
+// TestServicePoolGauges: a real pool opened by NewNamedServicePGPool is on /metrics with db, instance (PG_INSTANCE)
+// and pool labels, and a closed pool does not break the scrape.
+func TestServicePoolGauges(t *testing.T) {
+	t.Setenv("PG_INSTANCE", "pg-commerce")
+	dbs := testkit.StartServiceDBs(t)
+	pool, err := platform.NewNamedServicePGPool(context.Background(), dbs.Service(t, "commerce"), 3, 0, "commerce", true, "request")
+	require.NoError(t, err)
+	scrape := func() string {
+		rec := httptest.NewRecorder()
+		metrics.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+		return rec.Body.String()
+	}
+	require.Contains(t, scrape(), `dticket_pg_pool_max_conns{db="commerce",instance="pg-commerce",pool="request"} 3`)
+	pool.Close()
+	require.Contains(t, scrape(), "go_goroutines")
 }

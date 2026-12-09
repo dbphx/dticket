@@ -17,7 +17,7 @@ docker=${DOCKER:-docker}
 c="$project-postgres-1"
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
 marker="$root/.dev/db-split/$project.switched"
-how="run the cutover first: tools/dev/db-split/split.sh -p $project (ops/runbooks/db-split.md)"
+how="run the cutover first: tools/dev/db-split/split.sh -p $project (tools/dev/db-split/README.md)"
 
 running=$("$docker" inspect -f '{{.State.Running}}' "$c" 2>/dev/null) || exit 0
 if [ "$running" = true ]; then

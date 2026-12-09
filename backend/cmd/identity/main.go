@@ -333,7 +333,7 @@ func runBackfill(ctx context.Context, env map[string]string, batch int, log *slo
 	if err != nil {
 		return 0, err
 	}
-	pool, err := platform.NewServicePGPool(ctx, url, 2, 0, identity.Schema, platform.IsDevelopment(env))
+	pool, err := platform.NewNamedServicePGPool(ctx, url, 2, 0, identity.Schema, platform.IsDevelopment(env), "backfill")
 	if err != nil {
 		return 0, fmt.Errorf("postgres: %w", err)
 	}

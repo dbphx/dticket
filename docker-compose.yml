@@ -25,7 +25,7 @@ x-kafka-client-env: &kafka-client-env
   KAFKA_SASL_USERNAME: ${KAFKA_SASL_USERNAME:-dticket}
   KAFKA_SASL_PASSWORD: ${KAFKA_SASL_PASSWORD:-dticket-kafka-dev}
 services:
-  postgres: # legacy monolith database dticket (archive after the cutover, ops/runbooks/db-split.md); never deleted
+  postgres: # legacy monolith database dticket (archive after the cutover, tools/dev/db-split/README.md); never deleted
     profiles: ["legacy"]
     image: postgres:16-alpine
     command: ["postgres", "-c", "max_connections=200"]
@@ -313,6 +313,7 @@ services:
       # its own database, role (LOGIN from the migrate seed) and schema: unqualified SQL lands in the waiting room's
       # tables only; the pool refuses to start on another database (platform.VerifyDatabase)
       WAITINGROOM_DATABASE_URL: postgres://svc_waitingroom:${SVC_DB_PASSWORD:-dticket-svc-dev}@pgbouncer:6432/waitingroom?search_path=waitingroom&target_session_attrs=read-write
+      PG_INSTANCE: pg-wrcat # label of the pool gauges (dticket_pg_pool_*)
       REDIS_URL: rediss://:${REDIS_PASSWORD:-dticket-redis-dev}@redis:6379/0
       REDIS_CA_FILE: /tls/ca.pem
       QUEUE_HTTP_PORT: "3000"
@@ -401,6 +402,7 @@ services:
       # its own database, role (LOGIN from the migrate seed) and schema: unqualified SQL lands in commerce's tables
       # only; its three pools refuse to start on another database (platform.VerifyDatabase)
       COMMERCE_DATABASE_URL: postgres://svc_commerce:${SVC_DB_PASSWORD:-dticket-svc-dev}@pgbouncer:6432/commerce?search_path=commerce&target_session_attrs=read-write
+      PG_INSTANCE: pg-commerce # label of the pool gauges (dticket_pg_pool_*)
       REDIS_URL: rediss://:${REDIS_PASSWORD:-dticket-redis-dev}@redis:6379/0
       REDIS_CA_FILE: /tls/ca.pem
       # the outbox relay publishes here. No depends_on on kafka / kafka-init on purpose: the api must start and
@@ -441,6 +443,7 @@ services:
       # through the pooler. All three pools refuse to start on another database (platform.VerifyDatabase).
       CATALOG_SALE_LOCK_DATABASE_URL: postgres://svc_catalog:${SVC_DB_PASSWORD:-dticket-svc-dev}@pg-wrcat:5432/catalog?search_path=catalog
       CATALOG_DATABASE_URL: postgres://svc_catalog:${SVC_DB_PASSWORD:-dticket-svc-dev}@pgbouncer:6432/catalog?search_path=catalog&target_session_attrs=read-write
+      PG_INSTANCE: pg-wrcat # label of the pool gauges (dticket_pg_pool_*)
       <<: *kafka-client-env # no depends_on on kafka, as for commerce: the relay waits, catalog serves without it
       CATALOG_HTTP_ADDR: ":4022" # the routes, reached through the gateway only (not published)
       CATALOG_GRPC_ADDR: ":9022" # grpc.health.v1: internal network only, never published
@@ -479,6 +482,7 @@ services:
       APP_ENV: development
       # its own database, role (LOGIN from the migrate seed) and schema: unqualified SQL lands in identity's tables only
       IDENTITY_DATABASE_URL: postgres://svc_identity:${SVC_DB_PASSWORD:-dticket-svc-dev}@pgbouncer:6432/identity?search_path=identity&target_session_attrs=read-write
+      PG_INSTANCE: pg-core # label of the pool gauges (dticket_pg_pool_*)
       REDIS_URL: rediss://:${REDIS_PASSWORD:-dticket-redis-dev}@redis:6379/0
       REDIS_CA_FILE: /tls/ca.pem
       <<: *kafka-client-env # no depends_on on kafka, as for commerce: the relay waits, identity serves without it
@@ -506,6 +510,7 @@ services:
       APP_ENV: development
       # its own database, role (LOGIN from the migrate seed) and schema: unqualified SQL lands in ticketing's tables only
       TICKETING_DATABASE_URL: postgres://svc_ticketing:${SVC_DB_PASSWORD:-dticket-svc-dev}@pgbouncer:6432/ticketing?search_path=ticketing&target_session_attrs=read-write
+      PG_INSTANCE: pg-core # label of the pool gauges (dticket_pg_pool_*)
       <<: *kafka-client-env # no depends_on on kafka, as for the api: it waits for Kafka, healthy without it
       TICKETING_HTTP_ADDR: ":4024" # the routes (/v1/me/tickets*, /v1/checkin/*, check-in admin), reached through the gateway (:80, :4020 facade); not published
       TICKETING_INTERNAL_ADDR: ":9124" # health, metrics
@@ -534,6 +539,7 @@ services:
       STAFF_AUTH_MODE: mock # the backoffice's staff auth (X-Dev-Staff); refused outside development / test
       # its own database, role (LOGIN from the migrate seed) and schema: unqualified SQL lands in notification's tables only
       NOTIFICATION_DATABASE_URL: postgres://svc_notification:${SVC_DB_PASSWORD:-dticket-svc-dev}@pgbouncer:6432/notification?search_path=notification&target_session_attrs=read-write
+      PG_INSTANCE: pg-core # label of the pool gauges (dticket_pg_pool_*)
       <<: *kafka-client-env # no depends_on on kafka, as for the api: it waits for Kafka, healthy without it
       COMMERCE_GRPC_ADDR: commerce:9023 # the resend's order status (no depends_on: commerce down → 503 on resend only)
       NOTIFICATION_HTTP_ADDR: ":4025" # the e-mail routes, reached through the gateway only (not published)

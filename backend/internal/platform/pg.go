@@ -5,10 +5,13 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/dticket/backend/internal/platform/metrics"
 )
 
 // DefaultSearchPath is the search_path of a pool whose DSN names none: the legacy schema, where the tables
@@ -89,9 +92,19 @@ func VerifyDatabase(ctx context.Context, pool *pgxpool.Pool, want string, dev bo
 	return fmt.Errorf("pg database is %q, want %q: check %s_DATABASE_URL", got, want, strings.ToUpper(want))
 }
 
+// DefaultPoolName is the pool label of a service that opens one pool.
+const DefaultPoolName = "main"
+
 // NewServicePGPool is NewPGPool followed by VerifyDatabase(want, dev): the pool constructor of every service
-// pool (request, worker, risk, sale lock), so a DSN on another service's database refuses to start.
+// pool (request, worker, risk, sale lock), so a DSN on another service's database refuses to start. The pool is
+// exported on /metrics as pool "main" (NewNamedServicePGPool for a service with several).
 func NewServicePGPool(ctx context.Context, url string, maxConns int32, connectTimeout time.Duration, want string, dev bool) (*pgxpool.Pool, error) {
+	return NewNamedServicePGPool(ctx, url, maxConns, connectTimeout, want, dev, DefaultPoolName)
+}
+
+// NewNamedServicePGPool is NewServicePGPool for a service that opens several pools on one database: name tells
+// them apart in the pool gauges (labels db = want, instance = PG_INSTANCE or "unknown", pool = name).
+func NewNamedServicePGPool(ctx context.Context, url string, maxConns int32, connectTimeout time.Duration, want string, dev bool, name string) (*pgxpool.Pool, error) {
 	pool, err := NewPGPool(ctx, url, maxConns, connectTimeout)
 	if err != nil {
 		return nil, err
@@ -100,7 +113,18 @@ func NewServicePGPool(ctx context.Context, url string, maxConns int32, connectTi
 		pool.Close()
 		return nil, err
 	}
+	RegisterPoolMetrics(pool, want, name)
 	return pool, nil
+}
+
+// RegisterPoolMetrics exports pool's pgxpool stats on /metrics (metrics.RegisterPool) with db = the database
+// VerifyDatabase accepted (want), instance = env PG_INSTANCE (empty → "unknown"; never an error) and pool = name.
+func RegisterPoolMetrics(pool *pgxpool.Pool, db, name string) {
+	metrics.RegisterPool(db, os.Getenv("PG_INSTANCE"), name, func() metrics.PoolSnapshot {
+		s := pool.Stat()
+		return metrics.PoolSnapshot{Acquired: s.AcquiredConns(), Idle: s.IdleConns(), Total: s.TotalConns(), Max: s.MaxConns(),
+			AcquireCount: s.AcquireCount(), AcquireDuration: s.AcquireDuration(), EmptyAcquireCount: s.EmptyAcquireCount()}
+	})
 }
 
 // WithSearchPath returns the postgres URL raw with its search_path parameter set to searchPath (replacing
