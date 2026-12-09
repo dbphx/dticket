@@ -169,7 +169,7 @@ gcloud sql users create dticket --instance=dticket-pg-commerce --password="$PW_O
 gcloud sql users create dticket --instance=dticket-pg-wrcat    --password="$PW_OWNER_B"
 gcloud sql users create dticket --instance=dticket-pg-core     --password="$PW_OWNER_C"
 ```
-Giữ shell này tới hết mục 4.4. Mất biến thì đọc lại: `PW_OWNER_A=$(gcloud secrets versions access latest --secret=dticket-pg-owner-a)` (tương tự `-b`, `-c`). Chạy lại sau lỗi: `gcloud sql users create` báo user đã có thì dùng `gcloud sql users set-password dticket --instance=… --password="$PW_OWNER_X"` với mật khẩu đã lưu (không sinh lại).
+Giữ shell này tới hết mục 4.4. Mất biến thì đọc lại: `PW_OWNER_A=$(gcloud secrets versions access latest --secret=dticket-pg-owner-a)` (tương tự `-b`, `-c`). Chạy lại sau lỗi: `gcloud sql users create` báo user đã có thì dùng `gcloud sql users set-password dticket --instance=… --password="<mật khẩu đã lưu ở Secret Manager>"` (không sinh lại).
 
 User tạo bằng `gcloud sql users create` thuộc `cloudsqlsuperuser` (có `CREATEROLE`), **không phải superuser thật**. Điều code thực sự làm (`backend/migrations/bootstrap.go`, các `00001_baseline.sql`):
 
