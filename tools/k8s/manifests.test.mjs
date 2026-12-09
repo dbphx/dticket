@@ -689,6 +689,50 @@ test('guard.sh: no legacy container passes; running and not read-only refuses; r
   }
 });
 
+test('split.sh switch(): after the read-only ALTER, a final dump of the legacy database, then the marker, then the stop', async () => {
+  const { mkdtempSync, writeFileSync, mkdirSync, rmSync, readFileSync: rf } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const dir = mkdtempSync(join(tmpdir(), 'split-switch-'));
+  mkdirSync(join(dir, 'root/tools/dev/db-split'), { recursive: true });
+  writeFileSync(join(dir, 'root/tools/dev/db-split/guard.sh'), 'echo "guard $1" >>"$CALLS"\n');
+  // the functions switch() calls, stubbed after sourcing; dc logs every call and answers the dump commands
+  const script = `set -euo pipefail
+. tools/dev/db-split/split.sh
+D=${JSON.stringify(dir)}; export CALLS="$D/calls"
+P=t LU=dticket LID=abc LNAME=t-postgres-1 LVOLUME=vol BK="$D/bk" MARKER="$D/marker" SPLIT_ROOT="$D/root"
+mkdir -p "$BK"
+require_no_legacy_clients() { echo "noclients" >>"$CALLS"; }
+legacy_ro() { echo on; }
+docker() { echo exited; }
+dc() {
+  echo "dc $*" >>"$CALLS"
+  case "$*" in
+    *pg_dumpall*) echo "CREATE ROLE dticket;" ;;
+    *"pg_dump "*) echo DUMP ;;
+    *"pg_restore -l"*) printf '1; 0 0 TABLE DATA public a dticket\\n2; 0 0 TABLE DATA public b dticket\\n' ;;
+  esac
+}
+switch`;
+  try {
+    execFileSync('bash', ['-c', script], { cwd: root, stdio: 'pipe' });
+    const calls = rf(join(dir, 'calls'), 'utf8').trim().split('\n');
+    const at = (re) => calls.findIndex((c) => re.test(c));
+    const alter = at(/ALTER DATABASE dticket SET default_transaction_read_only = on/);
+    const globals = at(/exec -T postgres pg_dumpall -U dticket --globals-only/);
+    const dump = at(/exec -T postgres pg_dump -U dticket -d dticket -Fc/);
+    const stop = at(/^dc stop postgres$/);
+    assert.ok(alter >= 0 && alter < globals && alter < dump, 'the final dump runs after the read-only switch');
+    assert.ok(globals < stop && dump < stop, 'and before the legacy container is stopped');
+    assert.ok(stop < at(/^guard t$/), 'guard.sh last');
+    assert.equal(rf(join(dir, 'bk/dticket-final-readonly.dump'), 'utf8'), 'DUMP\n');
+    assert.match(rf(join(dir, 'bk/globals-final.sql'), 'utf8'), /CREATE ROLE/);
+    assert.match(rf(join(dir, 'bk/dticket-final-readonly.toc'), 'utf8'), / TABLE DATA /);
+    assert.match(rf(join(dir, 'marker'), 'utf8'), /^final_dump=.*dticket-final-readonly\.dump$/m);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('host-run DSNs (.env.example, pnpm db:migrate / db:seed): each names its database on the right local port', () => {
   const PORT = { 'pg-commerce': 5441, 'pg-wrcat': 5442, 'pg-core': 5443 };
   const scripts = JSON.parse(readText('package.json')).scripts;

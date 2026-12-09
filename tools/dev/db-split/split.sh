@@ -22,8 +22,9 @@
 #   5 copy          per service, inside its instance: pg_dump -Fc --data-only -n <svc> (no goose table) from
 #                   postgres:5432 | pg_restore | psql --single-transaction under session_replication_role=replica
 #   6 verify        migrate -verify-copy -service=all → verify.json (exit 1 on any mismatch); counts-after.json
-#   7 switch        legacy database dticket default_transaction_read_only=on, marker .dev/db-split/<project>.switched,
-#                   compose stop postgres (never removed); guard.sh <project> must pass
+#   7 switch        legacy database dticket default_transaction_read_only=on; a final dump of it, now read-only
+#                   (dticket-final-readonly.dump, globals-final.sql, pg_restore -l checked); marker
+#                   .dev/db-split/<project>.switched; compose stop postgres (never removed); guard.sh <project> must pass
 # Step 7 re-checks "no client session" right before its read-only ALTER. On any failure or interrupt, on_exit
 # first ends a copy still running inside a new instance (terminates its sessions: it rolls back), then restarts
 # the services step 3 stopped if the legacy database is still writable (SHOW default_transaction_read_only = off;
@@ -397,16 +398,31 @@ legacy_ro() {
   dc exec -T postgres psql -X -At -U "$LU" -d dticket -c 'SHOW default_transaction_read_only' 2>/dev/null || echo unknown
 }
 
+# final_dump: step 2's backup taken before the quiesce may miss the last writes; this one, of the database already
+# read-only, holds exactly what the copy saw. Same checks as backup_legacy. Before the stop: it needs the container.
+final_dump() {
+  log "  final dump of the read-only legacy database → $BK/dticket-final-readonly.dump, globals-final.sql"
+  ( umask 077
+    dc exec -T postgres pg_dumpall -U "$LU" --globals-only >"$BK/globals-final.sql"
+    dc exec -T postgres pg_dump -U "$LU" -d dticket -Fc >"$BK/dticket-final-readonly.dump" )
+  [ -s "$BK/globals-final.sql" ] && [ -s "$BK/dticket-final-readonly.dump" ] || die "empty final dump file in $BK"
+  dc exec -T postgres pg_restore -l <"$BK/dticket-final-readonly.dump" >"$BK/dticket-final-readonly.toc" ||
+    die "pg_restore -l failed on $BK/dticket-final-readonly.dump"
+  grep -q ' TABLE DATA ' "$BK/dticket-final-readonly.toc" || die "$BK/dticket-final-readonly.dump lists no table data"
+  log "  $(grep -c ' TABLE DATA ' "$BK/dticket-final-readonly.toc") table data entries"
+}
+
 switch() {
-  log "7 switch: legacy dticket read-only, marker, stop postgres (not removed)"
+  log "7 switch: legacy dticket read-only, final dump, marker, stop postgres (not removed)"
   require_no_legacy_clients "before the read-only switch"
   dc exec -T postgres psql -X -q -v ON_ERROR_STOP=1 -U "$LU" -d postgres \
     -c 'ALTER DATABASE dticket SET default_transaction_read_only = on'
   [ "$(legacy_ro)" = on ] || die "database dticket is not read-only after the ALTER"
   SWITCHING=1
+  final_dump
   mkdir -p "$(dirname "$MARKER")"
-  printf 'switched=%s\nbackup=%s\nlegacy_container=%s\nlegacy_volume=%s\n' \
-    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$BK" "$LNAME" "$LVOLUME" >"$MARKER"
+  printf 'switched=%s\nbackup=%s\nfinal_dump=%s\nlegacy_container=%s\nlegacy_volume=%s\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$BK" "$BK/dticket-final-readonly.dump" "$LNAME" "$LVOLUME" >"$MARKER"
   dc stop postgres
   [ "$(docker inspect -f '{{.State.Status}}' "$LID")" = exited ] || die "$LNAME is not stopped"
   bash "$SPLIT_ROOT/tools/dev/db-split/guard.sh" "$P" || die "guard.sh $P refuses after the switch"
@@ -477,8 +493,9 @@ print_plan() {
   4  migrate -create-databases -service=all; every target table empty
   5  copy per service: $(copy_cmd '<svc>' "$LU")
   6  migrate -verify-copy -service=all → verify.json; counts-after.json
-  7  no client session on dticket; ALTER DATABASE dticket SET default_transaction_read_only = on; write .dev/db-split/$P.switched;
-     docker compose -p $P stop postgres; guard.sh $P
+  7  no client session on dticket; ALTER DATABASE dticket SET default_transaction_read_only = on;
+     final dump of the read-only database → dticket-final-readonly.dump, globals-final.sql (pg_restore -l checked);
+     write .dev/db-split/$P.switched; docker compose -p $P stop postgres; guard.sh $P
   then: pnpm full:up (or full:up:scale)
 EOF
 }
