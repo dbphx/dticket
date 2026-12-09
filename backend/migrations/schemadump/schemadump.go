@@ -23,6 +23,15 @@ const User = "dticket"
 // Dump runs `pg_dump --schema-only --no-owner -n <schema> -U dticket -d <db>` inside c and returns its
 // Normalize'd output.
 func Dump(ctx context.Context, c testcontainers.Container, db, schema string) (string, error) {
+	out, err := DumpRaw(ctx, c, db, schema)
+	if err != nil {
+		return "", err
+	}
+	return Normalize(out), nil
+}
+
+// DumpRaw is Dump without Normalize: pg_dump's plain output, TOC comments included (Baseline's input).
+func DumpRaw(ctx context.Context, c testcontainers.Container, db, schema string) (string, error) {
 	code, r, err := c.Exec(ctx, []string{
 		"pg_dump", "--schema-only", "--no-owner", "-n", schema, "-U", User, "-d", db,
 	}, exec.Multiplexed())
@@ -36,14 +45,16 @@ func Dump(ctx context.Context, c testcontainers.Container, db, schema string) (s
 	if code != 0 {
 		return "", fmt.Errorf("pg_dump %s/%s: exit %d: %s", db, schema, code, out)
 	}
-	return Normalize(string(out)), nil
+	return string(out), nil
 }
 
 // Normalize drops what differs between two dumps of the same schema without being schema: `--` comment
 // lines, blank lines, `SET …;` and `SELECT pg_catalog.set_config(…)` session settings, the `\restrict` /
 // `\unrestrict` meta-commands (random key per run); and rewrites `ALTER DEFAULT PRIVILEGES FOR ROLE dticket IN
-// SCHEMA` to `ALTER DEFAULT PRIVILEGES IN SCHEMA` (the owner's name is not part of the schema). Every kept line
-// ends with a newline.
+// SCHEMA` to `ALTER DEFAULT PRIVILEGES IN SCHEMA` (the owner's name is not part of the schema); and prints the
+// boolean chains of `CREATE TRIGGER` lines flat (flattenBoolChains: a nested ((a OR b) OR c) and a flat
+// (a OR b OR c) are the same condition, and a pg_dump/restore round trip turns the first into the second).
+// Every kept line ends with a newline.
 func Normalize(dump string) string {
 	var b strings.Builder
 	sc := bufio.NewScanner(strings.NewReader(dump))
@@ -61,6 +72,9 @@ func Normalize(dump string) string {
 		}
 		line = strings.Replace(line, "ALTER DEFAULT PRIVILEGES FOR ROLE dticket IN SCHEMA",
 			"ALTER DEFAULT PRIVILEGES IN SCHEMA", 1)
+		if strings.HasPrefix(line, "CREATE TRIGGER ") {
+			line = flattenBoolChains(line)
+		}
 		b.WriteString(line)
 		b.WriteByte('\n')
 	}
@@ -69,7 +83,8 @@ func Normalize(dump string) string {
 
 // Facts returns, as sorted lines, what `pg_dump -n <schema>` does not show but the schema depends on: the
 // extensions installed in schema, the settings of role svc_<schema> (pg_db_role_setting; "*" = every database,
-// "." = conn's database), and the default privileges defined for schema (pg_default_acl).
+// "." = conn's database), and the default privileges defined for schema (pg_default_acl). Every line ends with a
+// newline, as in Normalize.
 func Facts(ctx context.Context, conn *pgx.Conn, schema string) (string, error) {
 	queries := []struct{ name, sql string }{
 		{"extension", `SELECT e.extname || ' ' || e.extversion
@@ -101,5 +116,10 @@ WHERE n.nspname = $1`},
 		}
 	}
 	sort.Strings(lines)
-	return strings.Join(lines, "\n"), nil
+	var b strings.Builder
+	for _, l := range lines {
+		b.WriteString(l)
+		b.WriteByte('\n')
+	}
+	return b.String(), nil
 }

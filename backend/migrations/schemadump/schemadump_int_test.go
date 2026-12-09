@@ -5,6 +5,7 @@ package schemadump_test
 import (
 	"context"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -44,10 +45,10 @@ func TestDumpDetectsDiff(t *testing.T) {
 
 	da, err := schemadump.Dump(ctx, c, "a", "commerce")
 	require.NoError(t, err)
-	db1, err := schemadump.Dump(ctx, c, "b", "commerce")
+	db, err := schemadump.Dump(ctx, c, "b", "commerce")
 	require.NoError(t, err)
 	require.Contains(t, da, "CREATE TABLE commerce.orders")
-	require.Equal(t, da, db1)
+	require.Equal(t, da, db)
 
 	facts := func(db string) string {
 		conn, err := pgx.Connect(ctx, urls[db])
@@ -58,15 +59,16 @@ func TestDumpDetectsDiff(t *testing.T) {
 		return f
 	}
 	fa := facts("a")
+	require.True(t, strings.HasSuffix(fa, "\n"), "Facts ends every line with a newline, as Normalize does")
 	require.Contains(t, fa, "default_acl")
 	require.Contains(t, fa, "role_setting")
 	require.Equal(t, fa, facts("b"))
 
 	conn, err := pgx.Connect(ctx, urls["b"])
 	require.NoError(t, err)
+	defer conn.Close(ctx)
 	_, err = conn.Exec(ctx, `ALTER TABLE commerce.orders ALTER COLUMN status DROP DEFAULT`)
 	require.NoError(t, err)
-	require.NoError(t, conn.Close(ctx))
 
 	db2, err := schemadump.Dump(ctx, c, "b", "commerce")
 	require.NoError(t, err)
