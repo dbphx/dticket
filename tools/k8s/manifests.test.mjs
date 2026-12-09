@@ -680,3 +680,21 @@ test('host-run DSNs (.env.example, pnpm db:migrate / db:seed): each names its da
   assert.match(scripts['db:migrate'], /migrate -create-databases -service=all$/);
   assert.match(scripts['db:seed'], /migrate -create-databases -service=all -seed -backfill-event-state$/);
 });
+
+// ops/runbooks/gcp-setup.md: a password variable must exist before it is used, and a password that lands in a DSN
+// userinfo is hex (base64 emits / + =, which break an unescaped postgres:// URL)
+test('gcp-setup.md: every $PW_… is assigned earlier in the runbook; no -base64 password for a DSN', () => {
+  const t = readText('ops/runbooks/gcp-setup.md');
+  const assigned = new Set();
+  const lines = t.split('\n');
+  lines.forEach((line, i) => {
+    for (const m of line.matchAll(/\$\{?(PW_[A-Z_]+)\}?/g)) {
+      if (!assigned.has(m[1])) assert.fail(`line ${i + 1}: ${m[1]} used before it is assigned`);
+    }
+    for (const m of line.matchAll(/(?:^|[\s;])(PW_[A-Z_]+)=/g)) assigned.add(m[1]);
+    for (const m of line.matchAll(/declare "(PW_)\$\{?(?:\w+\^\^)\}?=/g)) ['IDENTITY', 'CATALOG', 'COMMERCE', 'WAITINGROOM', 'TICKETING', 'NOTIFICATION'].forEach((s) => assigned.add(`PW_${s}`));
+  });
+  assert.doesNotMatch(t, /PW_[A-Z_]*=\$\(openssl rand -base64|--password="\$\(openssl rand -base64/, 'DB passwords are hex');
+  assert.match(t, /openssl rand -hex 24/);
+  assert.match(t, /### 4\.4[^\n]*\n[\s\S]*NOLOGIN[\s\S]*### 4\.5/, '4.4 explains the NOLOGIN roles');
+});

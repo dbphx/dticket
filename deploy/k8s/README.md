@@ -59,7 +59,7 @@ name: `identity`, `catalog`, `commerce`, `notification`, and **`waiting-room` fo
 
 ## Secrets (provisioned by the platform, never committed)
 
-Every service opens its pools with `VerifyDatabase(ctx, pool, want, dev)` and refuses a pool whose `current_database()` is not its own database (`/commerce`, `/waitingroom`, ...): a wrong DSN path in a Secret is a crash loop, not a silent cross-wiring. Each ConfigMap also sets `PG_INSTANCE` (`pg-commerce`, `pg-wrcat`, `pg-core`: the instance of the service's database, a label of the pool gauges). The settings removed with database-per-service (`CUSTOMER_SOURCE`, `SALE_STATE_SOURCE`, `GUARD_QUEUE_SOURCE`, `TICKETING_MODE`, `NOTIFICATION_MODE`, commerce's `IDENTITY_MODE`, `AVAILABILITY_SOURCE`, `WR_AVAILABILITY_SOURCE`, `WR_ORDER_EVENTS`) are not in any ConfigMap; do not add them back.
+Every service opens its pools with `VerifyDatabase(ctx, pool, want, dev)` and refuses a pool whose `current_database()` is not its own database (`/commerce`, `/waitingroom`, ...): a wrong DSN path in a Secret is a crash loop, not a silent cross-wiring. Each ConfigMap also sets `PG_INSTANCE`: the logical instance name of the service's database (`pg-commerce`, `pg-wrcat`, `pg-core`; the same in dev and prod, not the Cloud SQL instance id), for the pool metrics label of spec §8, which the backend reads from the next task on (nothing reads it yet). The settings removed with database-per-service (`CUSTOMER_SOURCE`, `SALE_STATE_SOURCE`, `GUARD_QUEUE_SOURCE`, `TICKETING_MODE`, `NOTIFICATION_MODE`, commerce's `IDENTITY_MODE`, `AVAILABILITY_SOURCE`, `WR_AVAILABILITY_SOURCE`, `WR_ORDER_EVENTS`) are not in any ConfigMap; do not add them back.
 
 | Secret | Keys (env) |
 |---|---|

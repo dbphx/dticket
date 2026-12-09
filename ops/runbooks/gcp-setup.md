@@ -156,10 +156,17 @@ Ghi lại giá trị đã đặt và chỉnh sau k6 staging.
 Mỗi instance có **một user owner `dticket`** (mật khẩu riêng từng instance, lưu Secret Manager, mục 8). Đó là role chạy `cmd/migrate` trên instance đó, nối **thẳng** `:5432` (không qua pooler); dịch vụ chạy bằng `svc_<db>` qua pooler `:6432`.
 
 ```bash
-for I in commerce wrcat core; do
-  gcloud sql users create dticket --instance="dticket-pg-$I" --password="$(openssl rand -base64 24)"
+# mật khẩu sinh bằng hex: vào thẳng userinfo của DSN (OWN, DSN) nên không được có `/`, `+`, `=` như base64
+PW_OWNER_A=$(openssl rand -hex 24); PW_OWNER_B=$(openssl rand -hex 24); PW_OWNER_C=$(openssl rand -hex 24)
+for P in A B C; do
+  V="PW_OWNER_$P"
+  printf %s "${!V}" | gcloud secrets create "dticket-pg-owner-$P" --data-file=-   # Secret Manager (mục 8); giữ shell này tới hết mục 4.4
 done
+gcloud sql users create dticket --instance=dticket-pg-commerce --password="$PW_OWNER_A"
+gcloud sql users create dticket --instance=dticket-pg-wrcat    --password="$PW_OWNER_B"
+gcloud sql users create dticket --instance=dticket-pg-core     --password="$PW_OWNER_C"
 ```
+(`${!V}` là bash; trong zsh dùng `${(P)V}`. Mất biến thì đọc lại từ Secret Manager: `gcloud secrets versions access latest --secret=dticket-pg-owner-A`.)
 
 User tạo bằng `gcloud sql users create` thuộc `cloudsqlsuperuser` (có `CREATEROLE`), **không phải superuser thật**. Điều code thực sự làm (`backend/migrations/bootstrap.go`, các `00001_baseline.sql`):
 
@@ -194,20 +201,28 @@ SELECT rolname, rolconfig FROM pg_roles WHERE rolname LIKE 'svc\_%' ORDER BY 1;
 -- A: svc_commerce {search_path=commerce}; B: svc_catalog, svc_waitingroom; C: svc_identity, svc_notification, svc_ticketing
 ```
 
-### 4.4 `LOGIN` và mật khẩu cho `svc_*`
+### 4.4 `LOGIN` và mật khẩu cho `svc_*` (bước bắt buộc trước khi apply Deployment)
 
-`-create-databases` tạo role `NOLOGIN`. Sau lần migrate đầu, cho `LOGIN` bằng `dticket` của đúng instance (người tạo có `ADMIN OPTION`, đủ quyền):
+`-create-databases` tạo role `NOLOGIN`: **sau lần migrate đầu, dịch vụ chưa kết nối được cho tới khi làm bước này** (crash loop vì password authentication failed). Làm đúng thứ tự: (1) migrate đầu xong (4.3), (2) bước này, (3) tạo Secret dịch vụ (mục 8) và apply Deployment (mục 10). Sinh mật khẩu hex (vào DSN userinfo nên phải URL-safe), lưu Secret Manager, rồi `ALTER ROLE … LOGIN` bằng `dticket` của đúng instance (người tạo có `ADMIN OPTION`, đủ quyền):
 
 ```bash
-# một pod tạm trong VPC để chạy psql (Cloud SQL chỉ có IP riêng); đổi IP và role theo instance
-kubectl run psql --rm -it --restart=Never --image=postgres:16-alpine -- \
-  psql "host=$A_IP port=5432 dbname=postgres user=dticket sslmode=require"
+for S in identity catalog commerce waitingroom ticketing notification; do
+  declare "PW_${S^^}=$(openssl rand -hex 24)"          # bash 4+; PW_IDENTITY, PW_CATALOG, ... dùng ở mục 8
+  V="PW_${S^^}"; printf %s "${!V}" | gcloud secrets create "dticket-pg-svc-$S" --data-file=-
+done
+# psql một lần mỗi instance, trong một pod tạm ở VPC (Cloud SQL chỉ có IP riêng)
+ALTER() { # $1 IP, $2 mật khẩu owner, rồi các cặp role:mật khẩu
+  local ip=$1 pw=$2 sql=""; shift 2
+  for rp in "$@"; do sql+="ALTER ROLE svc_${rp%%:*} LOGIN PASSWORD '${rp##*:}'; "; done
+  kubectl run psql --rm -i --restart=Never --image=postgres:16-alpine --env=PGPASSWORD="$pw" -- \
+    psql "host=$ip port=5432 dbname=postgres user=dticket sslmode=require" -v ON_ERROR_STOP=1 -c "$sql"
+}
+ALTER $A_IP "$PW_OWNER_A" commerce:$PW_COMMERCE
+ALTER $B_IP "$PW_OWNER_B" waitingroom:$PW_WAITINGROOM catalog:$PW_CATALOG
+ALTER $C_IP "$PW_OWNER_C" identity:$PW_IDENTITY ticketing:$PW_TICKETING notification:$PW_NOTIFICATION
 ```
-```sql
--- A ($A_IP):  ALTER ROLE svc_commerce     LOGIN PASSWORD '…';
--- B ($B_IP):  ALTER ROLE svc_waitingroom  LOGIN PASSWORD '…';  ALTER ROLE svc_catalog LOGIN PASSWORD '…';
--- C ($C_IP):  ALTER ROLE svc_identity     LOGIN PASSWORD '…';  ALTER ROLE svc_ticketing LOGIN PASSWORD '…';  ALTER ROLE svc_notification LOGIN PASSWORD '…';
-```
+
+Kiểm: `SELECT rolname, rolcanlogin FROM pg_roles WHERE rolname LIKE 'svc\_%';` ra `t` cho cả sáu.
 
 **Pha Ory (sau):** thêm `KRATOS_CUSTOMER_OWNER_DATABASE_URL` và `KRATOS_STAFF_OWNER_DATABASE_URL` (instance C, `/kratos_customer`, `/kratos_staff`, `:5432`) vào Secret `dticket-migrate` rồi chạy lại `-create-databases`: tạo database, role `svc_kratos_customer` / `svc_kratos_staff` (`NOLOGIN`), ACL, và `GRANT USAGE, CREATE ON SCHEMA public` (không chuyển owner: trên PG16 `cloudsqlsuperuser` không `ALTER … OWNER TO` được role mà nó không `SET ROLE` tới). Rồi `ALTER ROLE svc_kratos_customer LOGIN PASSWORD '…'` (tương tự staff) trên C. `-service=all` bỏ qua hai database này: Ory tự migrate bằng `kratos migrate sql -e --yes` với DSN `postgres://svc_kratos_customer:PW@$C_IP:5432/kratos_customer?sslmode=require` (**nối thẳng**, không qua pooler).
 
@@ -452,14 +467,14 @@ kubectl -n dticket wait --for=condition=complete job/kafkatopics job/migrate --t
 kubectl -n dticket rollout status deploy/identity deploy/catalog deploy/commerce deploy/ticketing deploy/notification deploy/queue-http deploy/queue-controller deploy/web
 ```
 
-Lần đầu, Deployment và Job chạy cùng lúc: dịch vụ có thể `CrashLoopBackOff` vài phút tới khi `migrate` xong rồi tự khởi động lại (đã chạy migrate tay ở 4.3 thì không). Lần sau theo thứ tự ở [operations.md, Deploy](../../docs/system/operations.md#deploy) (migrate và topic trước, rồi rollout; identity trước commerce; commerce trước queue-controller). Job có pod template bất biến: CD xoá hoặc đổi tên Job trước mỗi bản phát hành.
+Lần đầu, Deployment và Job chạy cùng lúc: dịch vụ có thể `CrashLoopBackOff` vài phút tới khi `migrate` xong rồi tự khởi động lại (đã chạy migrate tay ở 4.3 và đặt `LOGIN` ở 4.4 thì không; chưa làm 4.4 thì dịch vụ crash-loop vì role còn `NOLOGIN`: **làm 4.4 trước khi apply**). Lần sau theo thứ tự ở [operations.md, Deploy](../../docs/system/operations.md#deploy) (migrate và topic trước, rồi rollout; identity trước commerce; commerce trước queue-controller). Job có pod template bất biến: CD xoá hoặc đổi tên Job trước mỗi bản phát hành.
 
 Gateway cấp IP và cert mất vài phút: `kubectl -n dticket get gateway dticket -o wide`, `kubectl -n dticket describe httproute web`.
 
 ## 11. Kiểm sau khi dựng
 
 1. **Pod và probe:** `kubectl -n dticket get pods` (mọi pod `Ready`). Mỗi dịch vụ có `/healthz` và `/readyz` trên cổng internal (bảng cổng ở README k8s): `kubectl -n dticket port-forward deploy/commerce 9020:9020` rồi `curl -s localhost:9020/readyz` (đỏ chỉ khi Postgres mất).
-2. **Role và schema:** log khởi động không có `search_path`; nếu dịch vụ thoát với lỗi `search_path` thì sai bước 4.2 / 4.3 / 4.4.
+2. **Role và schema:** (nếu dịch vụ lỗi xác thực mật khẩu: chưa làm 4.4) log khởi động không có `search_path`; nếu dịch vụ thoát với lỗi `search_path` thì sai bước 4.2 / 4.3 / 4.4.
 3. **Đếm replica:** `kubectl -n dticket logs deploy/commerce | grep "commerce replicas"` ra `count=<số pod commerce>` (không phải số trong `API_TASK_COUNT`); đổi `kubectl scale` thì log đổi sau tối đa 15 giây.
 4. **Qua gateway công khai:** `curl -s https://DOMAIN/wr/v1/status | jq .state`, `curl -s https://DOMAIN/v1/events | jq '.items|length'`.
 5. **IP thật:** gửi 12 request tới `POST https://DOMAIN/v1/checkin/enroll` từ một máy: các request sau thứ 5 trả 429 (10 r/phút mỗi IP, burst 5). Từ máy thứ hai, request đầu vẫn 4xx của nghiệp vụ, không 429: chứng tỏ rate limit theo IP người mua, không theo VIP.
@@ -491,6 +506,7 @@ Ngoài [operations.md, điều kiện go-live](../../docs/system/operations.md#�
 
 - [ ] **Image `dticket/web` bản production, không cờ dev.** Bundle: build bằng `--build-arg BUILD_MODE=prod` (mục 1; `pnpm pages:build:prod` tắt `VITE_DEV_TOKEN_FRAGMENT`, `VITE_CHECKIN_TEST_HOOK`, `VITE_PAYMENT_SANDBOX`, đòi `VITE_TURNSTILE_SITE_KEY` thật và `VITE_PAYMENT_METHODS=VNPAY,MOMO`, rồi `tools/web/prod-build.mjs verify` quét `dist/`; kiểm lại một `dist` bất kỳ: `node tools/web/prod-build.mjs verify <dir…>`). nginx: image prod không có listener :3000 / :4020 hay route `/dev/*` (build tự kiểm bằng `dticket-nginx-check prod`; `pnpm test:gateway` kiểm biến thể `[prod]`), vẫn nạp `real_ip.conf` và `upstreams.conf` như bản compose (ConfigMap của overlay thay hai file này). Kiểm image đã đẩy bằng lệnh `dticket-nginx-check` ở mục 1 (phải in `ok`). `ADMIN_MEDIA_ORIGIN` / `ADMIN_UPLOAD_ORIGIN` trong ConfigMap `dticket-web` đã thay placeholder bằng origin thật.
 - [ ] `LB_STATIC_IP` đã thay bằng IP tĩnh thật (mục 9); `kubectl -n dticket get pods -l app.kubernetes.io/name=web` không crash-loop.
+- [ ] `svc_*` đã `LOGIN` bằng mật khẩu hex (mục 4.4, `rolcanlogin` = `t` cả sáu) **trước** khi apply Deployment.
 - [ ] Cloud SQL: `pool_mode=transaction`, `max_prepared_statements` > 0; trên cả ba instance; `dticket` của từng instance là người tạo các role `svc_*` (mục 4.2); `SELECT rolconfig FROM pg_roles` đúng sáu schema.
 - [ ] `CATALOG_SALE_LOCK_DATABASE_URL` trỏ thẳng `B_IP:5432/catalog` (không phải `:6432`); mỗi DSN dịch vụ có path đúng database của nó (`VerifyDatabase`), IP đúng instance (A commerce; B waitingroom, catalog; C identity, ticketing, notification).
 - [ ] Redis `rediss://` + CA: `redis-ca.pem` chứa mọi CA của `serverCaCerts`; `openssl s_client … -verify_ip "$REDIS_HOST"` trả `0 (ok)` (chứng chỉ Memorystore khớp đúng IP app nối tới, mục 5); log của identity, commerce, queue không có lỗi TLS; Kafka SASL: Job `kafkatopics` hoàn tất, mọi dịch vụ không có lỗi `SASL`.
