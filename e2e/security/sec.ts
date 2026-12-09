@@ -388,10 +388,10 @@ export async function joined(o: DevTokenOpts & { headers?: Record<string, string
 }
 
 /** Redeems until admitted (WR_NOT_YET / WR_BUSY / WR_TICKET_STALE handled like the waiting page). */
-export async function admit(b: Buyer, o: { timeoutMs?: number; extra?: Record<string, unknown>; pollMs?: number } = {}): Promise<Buyer & { admission: string }> {
+export async function admit(b: Buyer, o: { timeoutMs?: number; extra?: Record<string, unknown>; pollMs?: number; headers?: Record<string, string> } = {}): Promise<Buyer & { admission: string }> {
   const until = Date.now() + (o.timeoutMs ?? 30_000);
   for (;;) {
-    const r = await redeem(b.token, b.ticket, o.extra ?? {});
+    const r = await redeem(b.token, b.ticket, o.extra ?? {}, o.headers ?? {});
     if (r.status === 200) {
       b.admission = r.body.admission;
       return b as Buyer & { admission: string };

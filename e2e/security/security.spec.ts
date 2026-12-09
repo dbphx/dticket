@@ -473,7 +473,10 @@ test('SEC-11 SUPERHUMAN_REDEEM: several accounts on one device redeem < 300 ms a
   await redisDelPattern(`wr:${wrQ()}:fl:*`); // per session: wr:{qid}:fl:{sessionId}:fast:dev:…
   const ring = `sec11-ring-${randomUUID()}`;
   const bots = await Promise.all(Array.from({ length: 4 }, () => joined()));
-  const human = await joined({ headers: { 'x-device-hash': `sec11-human-${randomUUID()}` } });
+  // the human is a fifth account on the ring's own device: only its slow redeem (>= 300 ms after its call) keeps it
+  // out of the flag (flag_recorder.go: a redeem >= SuperhumanMs returns before the device's fast set is touched)
+  const human = await joined({ headers: { 'x-device-hash': ring } });
+  const HUMAN_DELAY_MS = 2_500; // reads the page, clicks
   let stop = false;
   const serving = async () => Number((await req('GET', `${QUEUE_URL}/wr/v1/status${qParam()}`)).body.serving ?? 0);
   const botRuns = bots.map(async (b) => {
@@ -489,8 +492,8 @@ test('SEC-11 SUPERHUMAN_REDEEM: several accounts on one device redeem < 300 ms a
   await action(s.id, 'resume');
   const humanRun = (async () => {
     await expect.poll(serving, { timeout: 15_000, intervals: [200] }).toBeGreaterThanOrEqual(human.seq!);
-    await sleep(2_500); // reads the page, clicks
-    return admit(human);
+    await sleep(HUMAN_DELAY_MS);
+    return admit(human, { headers: { 'x-device-hash': ring } });
   })();
   const results = await Promise.race([Promise.all(botRuns), sleep(20_000).then(() => null)]);
   stop = true;
