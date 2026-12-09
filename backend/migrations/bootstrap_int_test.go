@@ -260,3 +260,42 @@ func TestDownServiceTo(t *testing.T) {
 	require.NoError(t, migrations.UpService(ctx, d, dsns[d.Name]))
 	require.True(t, boolQ(t, conn, `SELECT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'hold_line_pkey')`))
 }
+
+// An existing database the migration owner does not own (nor is a member of its owner): REVOKE / GRANT would only
+// raise WARNINGs and leave PUBLIC's CONNECT, so the run fails, naming the owner.
+func TestCreateDatabasesRefusesForeignOwner(t *testing.T) {
+	ctx := context.Background()
+	p := startInstance(t)
+	conn := p.admin(t)
+	for _, q := range []string{
+		`CREATE ROLE migrator LOGIN PASSWORD 'migrator' CREATEDB CREATEROLE`,
+		`CREATE ROLE other NOLOGIN`,
+		`CREATE DATABASE commerce OWNER other`,
+	} {
+		_, err := conn.Exec(ctx, q)
+		require.NoError(t, err, q)
+	}
+	dsns := migrations.ServiceDSNs{"commerce": p.url(t, "migrator", "migrator", "commerce")}
+	err := migrations.CreateDatabases(ctx, dsns)
+	require.ErrorContains(t, err, `owned by "other"`)
+	require.True(t, boolQ(t, conn, `SELECT has_database_privilege('public', 'commerce', 'CONNECT')`), "nothing changed")
+
+	// a member of the owning role may (Cloud SQL: the admin user acting for a role it belongs to)
+	_, err = conn.Exec(ctx, `GRANT other TO migrator`)
+	require.NoError(t, err)
+	require.NoError(t, migrations.CreateDatabases(ctx, dsns))
+	require.False(t, boolQ(t, conn, `SELECT has_database_privilege('public', 'commerce', 'CONNECT')`))
+	require.True(t, boolQ(t, conn, `SELECT has_database_privilege('svc_commerce', 'commerce', 'CONNECT')`))
+}
+
+// An existing svc_<db> role with SUPERUSER would bypass every grant: the run fails.
+func TestCreateDatabasesRefusesSuperuserRole(t *testing.T) {
+	ctx := context.Background()
+	p := startInstance(t)
+	conn := p.admin(t)
+	_, err := conn.Exec(ctx, `CREATE ROLE svc_catalog SUPERUSER NOLOGIN`)
+	require.NoError(t, err)
+	err = migrations.CreateDatabases(ctx, migrations.ServiceDSNs{"catalog": p.url(t, "", "", "catalog")})
+	require.ErrorContains(t, err, "svc_catalog")
+	require.ErrorContains(t, err, "SUPERUSER")
+}
