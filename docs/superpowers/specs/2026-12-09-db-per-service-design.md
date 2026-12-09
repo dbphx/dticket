@@ -110,7 +110,7 @@ image + same DSNs" (code) or "DSN back to the old database" (only before the new
 
 New guard, one definition (the plan uses the same):
 `platform.VerifyDatabase(ctx context.Context, pool *pgxpool.Pool, want string, dev bool) error`. `want` is the
-**service's own constant** (`commerce.Schema`, `catalog.Schema`, … — never derived from the DSN, which could not
+**service's own constant** (`app.Schema` in `internal/commerce/app`, `api.CatalogSchema` in `internal/api/catalog_config.go`, `identity.Schema`, `tickets.Schema`, `notification.Schema`, `config.Schema` in `internal/wr/config` — never derived from the DSN, which could not
 catch a wrong DSN), passed by each service for every pool it opens (request, worker, risk, sale lock).
 `current_database()` must equal `want`; with `dev` (`platform.IsDevelopment`) a name starting with `dticket_test`
 (the combined test DB) is also accepted. No other exception: the per-service images never serve the legacy
@@ -134,7 +134,7 @@ impossible by construction and cross-database access on one instance is refused 
 | Kind | Databases | Created by `-create-databases` | Schema owned by | goose chain | `-service=all` |
 |---|---|---|---|---|---|
 | `Service` | the six of §3.2 | DB, role `svc_<svc>`, ACL | `dticket` (schema `<svc>`, `public` locked) | `migrations/<svc>/` | applies it |
-| `External` | `kratos_customer`, `kratos_staff` | DB, role `svc_<db>`, ACL, then `ALTER SCHEMA public OWNER TO svc_<db>` | the role itself (`public`: Ory's migrations create the tables) | none: `kratos migrate sql -e --yes` (Ory phase) | skips it; `-service=kratos_customer` → exit 2 "external database: migrated by its own tool" |
+| `External` | `kratos_customer`, `kratos_staff` | DB, role `svc_<db>`, ACL, then `GRANT USAGE, CREATE ON SCHEMA public TO svc_<db>` (no ownership transfer: on PG16 a non-superuser `cloudsqlsuperuser` cannot `ALTER … OWNER TO` a role it cannot `SET ROLE` to) | `dticket`; Ory's migrations, running as `svc_<db>`, own the tables they create in `public` | none: `kratos migrate sql -e --yes` (Ory phase) | skips it; `-service=kratos_customer` → exit 2 "external database: migrated by its own tool" |
 
 Env: `KRATOS_CUSTOMER_OWNER_DATABASE_URL`, `KRATOS_STAFF_OWNER_DATABASE_URL` (owner, direct `:5432`, only for
 `-create-databases`). Ory's own DSN (`DSN` in Secret `dticket-kratos-{customer,staff}`) is
@@ -307,12 +307,13 @@ unpublished outbox rows per schema equal; `identity.customer` count by `status` 
 - **Isolation**: `TestDatabasesIsolated` replaces `TestServiceRolesIsolated` — one container, all eight DBs of
   the registry: every `svc_x` connects to its own DB, and connecting to each other DB fails with SQLSTATE
   `42501`; for a `Service` DB `SHOW search_path` = `x` and `svc_x` cannot `CREATE` in `public`; for an `External`
-  DB `svc_x` owns `public`.
+  DB `svc_x` can `CREATE` in `public`.
 - **Static**: `TestNoForeignSchemaSQL` (non-test `.go` under `internal/` **and** `cmd/`): the vocabulary is the
   set of real `<schema>.<object>` names (tables, views, sequences, types, functions) extracted from the six
   baseline files — not a regex over schema names, which would trip on topic names (`dticket.commerce.order.v1`),
   gRPC methods and consumer-group ids. A string literal containing such a name (preceded by neither a letter,
-  digit nor `.`) in a package owned by another service fails (package → owning service map; projections such as
+  digit nor `.`, and followed by none of letter, digit, `_`, `.`, `-` — so event types such as
+  `"catalog.event.state"` and `"identity.customer.state"` are not relations) in a package owned by another service fails (package → owning service map; projections such as
   `commerce.customer_proj` belong to the reader). Guards against what the combined test DB would hide.
 - **Testkit**: `StartPG` keeps its signature and search path but builds one DB `dticket_test` from the six
   baselines (composable, §3.1). New `StartServiceDBs(t) *ServiceDBs` (one container, six DBs, roles LOGIN) for
