@@ -6,7 +6,7 @@ step list is in the header of `split.sh`.
 | Script | Does |
 |---|---|
 | `guard.sh <project>` | Refuses to start the new compose stack while the legacy `postgres` of `<project>` still holds the live data. `pnpm full:up` and `pnpm dev` run it first. |
-| `split.sh -p <project> [--dry-run]` | The cutover. `--dry-run` runs only the read-only preflight and prints the plan. It writes no file and starts, stops or builds nothing. |
+| `split.sh -p <project> [--dry-run] [--compose-override-ok]` | The cutover. `--dry-run` runs only the read-only preflight and prints the plan. It writes no file and starts, stops or builds nothing. |
 | `backup.sh -p <project> [-o <dir>]` | Step 2 alone: a backup of the legacy database. `split.sh` runs it too. |
 
 ## Run
@@ -18,7 +18,15 @@ pnpm full:up                                           # or full:up:scale: the n
 ```
 
 - Run the cutover for `dticket` too, if `docker compose -p dticket ps -a postgres` lists a container.
-- The compose files come from `$COMPOSE_FILE`. The default is `docker-compose.yml:docker-compose.scale.yml`.
+- The compose files are `docker-compose.yml:docker-compose.scale.yml` with the repo `.env`. The script prints the
+  files it uses. A different `COMPOSE_FILE`, or any `COMPOSE_ENV_FILES`, is refused before anything is touched,
+  unless `--compose-override-ok` is passed. That flag is for throwaway projects on shifted ports only.
+- Step 3 stops the Go services, `migrate` and **`pgbouncer`**. In the compose shape of `main`, pgbouncer routes
+  every database to the legacy `postgres`, so it is the way host processes (`pnpm dev` binaries, tools) reach it.
+  - After the stop, no client session at all may remain on `dticket`, idle sessions included.
+  - The same check runs again right before the read-only switch.
+  - Otherwise the run lists each offender (application name, client address, user, state; never the query) and
+    aborts. Stop that client, for example a `pnpm dev` binary or a psql, then re-run.
 - A run that already switched exits 0 and does nothing.
 
 ## Output: `.dev/backups/db-split-<UTC ts>/`
@@ -63,7 +71,15 @@ The marker `.dev/db-split/<project>.switched` records the switch for `guard.sh`.
 ## Re-run after a failure
 
 - **What a failure leaves**
-  - A failure, or a Ctrl-C, before step 7 restarts the services step 3 stopped.
+  - On a failure or a Ctrl-C, the script first ends any copy still running inside a new instance.
+    - It terminates the copy's server sessions (application name `db-split-copy`), so that copy's transaction rolls
+      back and cannot commit later.
+    - It then waits until none of the copy's processes is left. An interrupted `docker compose exec` client alone
+      would not stop them.
+    - It never sends a signal to a process inside a Postgres container. There the postmaster is PID 1 and adopts
+      orphans; an adopted process that dies by a signal makes it crash-restart the whole instance.
+  - It then restarts the services step 3 stopped, **only if** the legacy database is still writable
+    (`SHOW default_transaction_read_only` = `off`).
   - The legacy database is then as before: writable, with the services writing to it.
   - Each service is copied in one transaction. Services copied before the failure keep their rows.
   - The next run refuses with `a target database is not empty` and lists the tables that hold rows.
@@ -84,6 +100,10 @@ The marker `.dev/db-split/<project>.switched` records the switch for `guard.sh`.
 
 ## Switch failed (step 7)
 
+- If the `ALTER DATABASE … read_only` itself failed, the database is still writable. The script restarts the
+  stopped services, no marker is written, and a re-run starts over (README "Re-run").
+- If the database is read-only (or its state cannot be read), the stopped services stay stopped: they would fail
+  on it. Finish by hand as below, or roll back (below).
 - If the read-only `ALTER` worked but the stop did not, `guard.sh` already passes: the database is read-only.
   Stop the container by hand: `docker compose -p <project> stop postgres`.
 - If the marker is missing for a stopped container, write it again from `split.sh` `switch()`, or start the

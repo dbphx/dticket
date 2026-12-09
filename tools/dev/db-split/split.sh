@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# split.sh -p <project> [--dry-run]: the dev cutover of compose project <project> from the legacy monolith database
+# split.sh -p <project> [--dry-run] [--compose-override-ok]: the dev cutover of compose project <project> from the legacy monolith database
 # (service postgres, database dticket, one schema per service) to one database per service on pg-commerce /
 # pg-wrcat / pg-core (GO-API-147, spec docs/superpowers/specs/2026-12-09-db-per-service-design.md §6.1, §6.3).
 # Usage and recovery: tools/dev/db-split/README.md.
@@ -14,22 +14,30 @@
 #                   (schemadump.Normalize + Facts; allowed: role LOGIN, public's ACL) → schema-check.json
 #   2 backup        backup.sh: globals.sql, dticket.dump (pg_restore -l checked), counts-before.json,
 #                   legacy-container.txt (its anonymous data volume: never removed)
-#   3 quiesce       compose stop (not down) of the Go services and migrate; Postgres, Redis, Kafka, ClickHouse,
-#                   s3, pgbouncer and the edge keep running, their state untouched
+#   3 quiesce       compose stop (not down) of the Go services, migrate and pgbouncer (the host's path into the
+#                   legacy database); Postgres, Redis, Kafka, ClickHouse, s3 and the edge keep running, their state
+#                   untouched. Then no client session at all may remain on dticket (idle ones included): the
+#                   offenders (application_name, address, user, state) are listed and the run aborts
 #   4 databases     migrate -create-databases -service=all (no seed); every target table empty (refuse otherwise)
 #   5 copy          per service, inside its instance: pg_dump -Fc --data-only -n <svc> (no goose table) from
 #                   postgres:5432 | pg_restore | psql --single-transaction under session_replication_role=replica
 #   6 verify        migrate -verify-copy -service=all → verify.json (exit 1 on any mismatch); counts-after.json
 #   7 switch        legacy database dticket default_transaction_read_only=on, marker .dev/db-split/<project>.switched,
 #                   compose stop postgres (never removed); guard.sh <project> must pass
-# A failure before step 7 restarts the services step 3 stopped: the legacy database is never written before
-# step 7, so it is as before. The new databases may hold a partial copy: README "Re-run".
+# Step 7 re-checks "no client session" right before its read-only ALTER. On any failure or interrupt, on_exit
+# first ends a copy still running inside a new instance (terminates its sessions: it rolls back), then restarts
+# the services step 3 stopped if the legacy database is still writable (SHOW default_transaction_read_only = off;
+# when it is on, they stay stopped: README "Switch failed"). The legacy database is never written before step 7.
+# The new databases may hold a partial copy: README "Re-run".
 #
-# --dry-run runs step 1 only (read-only: docker inspect, compose ps, SELECT / SHOW in the running legacy and new
+# Compose files: $COMPOSE_FILE (default docker-compose.yml:docker-compose.scale.yml) and $COMPOSE_ENV_FILES are
+# printed; any other value is refused unless --compose-override-ok is given (throwaway projects on shifted ports).
+#
+# --dry-run runs step 1 only (read-only: docker inspect / ps, compose ps, SELECT / SHOW in the running legacy and new
 # containers) and prints the plan; it writes no file and starts, stops or builds nothing.
 #
-# Every docker call is `docker compose -p <project>` (files: $COMPOSE_FILE, default docker-compose.yml +
-# docker-compose.scale.yml) or a read-only `docker inspect`. Sourcing this file defines the functions only (the
+# Every docker call is `docker compose -p <project>` or a read-only `docker inspect` / `docker ps --filter
+# label=…`. Sourcing this file defines the functions only (the
 # Go tests run copy_cmd / schema_dump_cmd from it; backup.sh runs backup_legacy).
 set -euo pipefail
 
@@ -37,11 +45,17 @@ SPLIT_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 SERVICES="identity catalog commerce waitingroom ticketing notification" # migrations.Services() order
 PINS="public:31 identity:3 catalog:3 commerce:13 waitingroom:6 ticketing:8 notification:3" # spec §3.2
 NEW_PGUSER=dticket # superuser of pg-commerce / pg-wrcat / pg-core (docker-compose.yml &pg-env)
-APP_SERVICES="queue-http queue-controller commerce catalog identity ticketing notification eventlog migrate"
-KEEP_RUNNING="postgres pg-commerce pg-wrcat pg-core pgbouncer redis kafka clickhouse s3 cdn web nginx"
+# Stopped in step 3: every writer, and pgbouncer, the one path into the legacy database from the host (pnpm dev
+# binaries, tools). In the compose shape of main its `*` pool routes to postgres:5432; in this branch's shape to the
+# new instances. split.sh itself never goes through pgbouncer (pg_dump and migrate use postgres:5432 directly).
+APP_SERVICES="queue-http queue-controller commerce catalog identity ticketing notification eventlog migrate pgbouncer"
+KEEP_RUNNING="postgres pg-commerce pg-wrcat pg-core redis kafka clickhouse s3 cdn web nginx"
+DEFAULT_COMPOSE_FILE="docker-compose.yml:docker-compose.scale.yml"
+COPY_APP=db-split-copy # application_name of the copy's sessions and a word of its sh -c line (on_exit kills them)
 
 P=""
 DRY=0
+OVERRIDE_OK=0
 BK=""          # backup directory of this run
 LU="" LP=""    # legacy superuser and its password (from the container's env; never printed)
 STOPPED=""     # services step 3 stopped (restarted on a failure before the switch)
@@ -69,7 +83,7 @@ instance_of() {
 copy_cmd() {
   local svc=$1 lu=$2 pre=""
   [ "$svc" = commerce ] && pre="-c 'DELETE FROM commerce.payment_method_config' "
-  printf '%s' "set -euo pipefail; pg_dump -h postgres -U $lu -d dticket -Fc --data-only -n $svc" \
+  printf '%s' "set -euo pipefail; export PGAPPNAME=$COPY_APP; pg_dump -h postgres -U $lu -d dticket -Fc --data-only -n $svc" \
     " --exclude-table=$svc.goose_db_version --exclude-table=$svc.goose_db_version_id_seq" \
     " | pg_restore --data-only -f -" \
     " | PGOPTIONS='-c session_replication_role=replica' psql -X -q -o /dev/null -v ON_ERROR_STOP=1 --single-transaction" \
@@ -120,7 +134,43 @@ lsql() {
 # nsql <instance> <database> <sql>: a query on a new instance
 nsql() { dc exec -T "$1" psql -X -At -v ON_ERROR_STOP=1 -U "$NEW_PGUSER" -d "$2" -c "$3"; }
 
-running() { [ -n "$(dc ps -q --status running "$1" 2>/dev/null)" ]; }
+# running <service>: a container of the service runs (a failing docker call aborts, never reads as "not running")
+running() {
+  local ids
+  ids=$(dc ps -q --status running "$1") || die "docker compose ps $1 failed"
+  [ -n "$ids" ]
+}
+
+# project_services: the services of every running container of the project, from the containers' compose labels
+# (whatever compose file created them: main's shape on the live stack), one per line, deduplicated
+project_services() {
+  local out
+  out=$(docker ps --filter "label=com.docker.compose.project=$P" --format '{{.Label "com.docker.compose.service"}}') ||
+    die "docker ps failed"
+  printf '%s\n' "$out" | sed '/^$/d' | sort -u
+}
+
+# legacy_clients: one line per client session on database dticket but this one: application_name, client_addr,
+# usename, state (never the query text). Empty = no client.
+legacy_clients() {
+  lsql "SELECT format('app=%s addr=%s user=%s state=%s', coalesce(nullif(application_name, ''), '-'),
+  coalesce(client_addr::text, 'local'), usename, coalesce(state, '-')) FROM pg_stat_activity
+WHERE datname = 'dticket' AND backend_type = 'client backend' AND pid <> pg_backend_pid() ORDER BY 1"
+}
+
+# require_no_legacy_clients <when>: no session at all (idle ones included) on dticket, retried for 30 s; else
+# the offenders are listed and the run aborts (on_exit restarts what step 3 stopped)
+require_no_legacy_clients() {
+  local i clients=""
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    clients=$(legacy_clients) || die "cannot list the sessions of the legacy database"
+    [ -z "$clients" ] && { log "  no client session on dticket ($1)"; return 0; }
+    sleep 3
+  done
+  log "  client sessions still on dticket ($1):"
+  printf '%s\n' "$clients" | sed 's/^/    /' >&2
+  die "a client outside split.sh is connected to the legacy database (a writer the stop did not reach): stop it and re-run"
+}
 
 # mrun [run options…] migrate <flags…>: a one-off container of the migrate image (this branch's cmd/migrate) on
 # the project network, its owner URLs from docker-compose.yml, LEGACY_DATABASE_URL passed by name only (the
@@ -134,8 +184,13 @@ mrun() {
 
 init_project() {
   cd "$SPLIT_ROOT"
-  export COMPOSE_FILE=${COMPOSE_FILE:-docker-compose.yml:docker-compose.scale.yml}
-  LID=$(dc ps -a -q postgres)
+  if { [ -n "${COMPOSE_FILE:-}" ] && [ "$COMPOSE_FILE" != "$DEFAULT_COMPOSE_FILE" ]; } || [ -n "${COMPOSE_ENV_FILES:-}" ]; then
+    [ $OVERRIDE_OK = 1 ] || die "COMPOSE_FILE=${COMPOSE_FILE:-} COMPOSE_ENV_FILES=${COMPOSE_ENV_FILES:-} is not the default" \
+      "($DEFAULT_COMPOSE_FILE, the repo .env): unset them, or pass --compose-override-ok (throwaway projects only)"
+  fi
+  export COMPOSE_FILE=${COMPOSE_FILE:-$DEFAULT_COMPOSE_FILE}
+  log "compose files: $COMPOSE_FILE; env files: ${COMPOSE_ENV_FILES:-.env (default)}"
+  LID=$(dc ps -a -q postgres) || die "docker compose ps postgres failed"
   [ -n "$LID" ] || { log "no legacy postgres container in project $P: nothing to split"; exit 0; }
   LNAME=$(docker inspect -f '{{.Name}}' "$LID"); LNAME=${LNAME#/}
   LRUNNING=$(docker inspect -f '{{.State.Running}}' "$LID")
@@ -153,7 +208,8 @@ init_project() {
 already_switched() {
   if [ "$LRUNNING" = true ]; then
     local ro
-    ro=$(dc exec -T postgres psql -X -At -U "$LU" -d dticket -c 'SHOW default_transaction_read_only')
+    ro=$(dc exec -T postgres psql -X -At -U "$LU" -d dticket -c 'SHOW default_transaction_read_only') ||
+      die "cannot read default_transaction_read_only of the legacy database"
     [ "$ro" = on ]
   else
     [ -f "$MARKER" ] || die "$LNAME is stopped and $MARKER is absent: start it (docker compose -p $P start postgres) and re-run"
@@ -185,10 +241,12 @@ preflight_legacy() {
 
 # target_rows <svc>: "<table>=<rows>" lines of the tables of database <svc> that hold rows, but goose's table and
 # commerce.payment_method_config (00003's rows: replaced by the copy). Empty when the database does not exist.
+# A failing query returns non-zero (the caller dies), never "empty".
 target_rows() {
-  local svc=$1 inst
+  local svc=$1 inst exists
   inst=$(instance_of "$svc")
-  [ -n "$(nsql "$inst" postgres "SELECT 1 FROM pg_database WHERE datname = '$svc'")" ] || return 0
+  exists=$(nsql "$inst" postgres "SELECT 1 FROM pg_database WHERE datname = '$svc'") || return 1
+  [ -n "$exists" ] || return 0
   nsql "$inst" "$svc" "SELECT k || '=' || n FROM (SELECT n.nspname || '.' || c.relname AS k,
   (xpath('/row/c/text()', query_to_xml(format('SELECT count(*) AS c FROM %I.%I', n.nspname, c.relname), false, true, '')))[1]::text::bigint AS n
   FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -207,7 +265,7 @@ preflight_targets() {
       log "  $svc: $inst not running yet (created in step 1b)"
       continue
     fi
-    rows=$(target_rows "$svc")
+    rows=$(target_rows "$svc") || die "cannot count the rows of database $svc on $inst"
     if [ -n "$rows" ]; then
       log "  $svc on $inst holds rows: $(printf '%s' "$rows" | tr '\n' ' ')"
       bad=1
@@ -218,9 +276,10 @@ preflight_targets() {
 
 preflight_services() {
   log "1 preflight: running services of $P"
-  local s unknown=""
+  local s svcs unknown=""
   RUNNING_APP=""
-  for s in $(dc ps --services --status running); do
+  svcs=$(project_services)
+  for s in $svcs; do
     case " $APP_SERVICES " in *" $s "*) RUNNING_APP="$RUNNING_APP $s"; continue ;; esac
     case " $KEEP_RUNNING " in *" $s "*) continue ;; esac
     unknown="$unknown $s"
@@ -288,19 +347,12 @@ quiesce() {
     # shellcheck disable=SC2086 # a list of service names
     dc stop $RUNNING_APP
   fi
-  local s
-  for s in $(dc ps --services --status running); do
+  local s svcs
+  svcs=$(project_services)
+  for s in $svcs; do
     case " $KEEP_RUNNING " in *" $s "*) ;; *) die "$s still runs after the stop" ;; esac
   done
-  local i busy
-  for i in 1 2 3 4 5 6 7 8 9 10; do
-    busy=$(lsql "SELECT count(*) FROM pg_stat_activity WHERE datname = 'dticket' AND backend_type = 'client backend'
-      AND pid <> pg_backend_pid() AND state <> 'idle'")
-    [ "$busy" = 0 ] && break
-    log "  $busy busy session(s) on dticket, waiting"
-    sleep 3
-  done
-  [ "$busy" = 0 ] || die "sessions still busy on the legacy database after the stop"
+  require_no_legacy_clients "after the stop"
 }
 
 # ---- 4: databases ----
@@ -340,13 +392,18 @@ verify() {
 
 # ---- 7: switch ----
 
+# legacy_ro: default_transaction_read_only of a new session on dticket (on / off), "unknown" when unreadable
+legacy_ro() {
+  dc exec -T postgres psql -X -At -U "$LU" -d dticket -c 'SHOW default_transaction_read_only' 2>/dev/null || echo unknown
+}
+
 switch() {
-  SWITCHING=1
   log "7 switch: legacy dticket read-only, marker, stop postgres (not removed)"
+  require_no_legacy_clients "before the read-only switch"
   dc exec -T postgres psql -X -q -v ON_ERROR_STOP=1 -U "$LU" -d postgres \
     -c 'ALTER DATABASE dticket SET default_transaction_read_only = on'
-  [ "$(dc exec -T postgres psql -X -At -U "$LU" -d dticket -c 'SHOW default_transaction_read_only')" = on ] ||
-    die "database dticket is not read-only after the ALTER"
+  [ "$(legacy_ro)" = on ] || die "database dticket is not read-only after the ALTER"
+  SWITCHING=1
   mkdir -p "$(dirname "$MARKER")"
   printf 'switched=%s\nbackup=%s\nlegacy_container=%s\nlegacy_volume=%s\n' \
     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$BK" "$LNAME" "$LVOLUME" >"$MARKER"
@@ -356,13 +413,54 @@ switch() {
   log "  guard.sh $P passes"
 }
 
+# COPY_PIDS (run by sh inside a new instance, read-only) prints the pids of the copy's client processes: the sh -c
+# of copy_cmd and its pg_dump -h postgres | pg_restore --data-only | psql … --single-transaction. Matched on the
+# program name (argv[0]) and fixed argument positions, so neither a server process ("postgres: …") nor the sh
+# running this list can match.
+COPY_PIDS="ps -o pid,args | awk '(\$2 == \"sh\" && \$4 == \"set\" && \$5 == \"-euo\" && \$8 == \"PGAPPNAME=$COPY_APP;\") || (\$2 == \"pg_dump\" && \$3 == \"-h\" && \$4 == \"postgres\") || (\$2 == \"pg_restore\" && \$3 == \"--data-only\") || (\$2 == \"psql\" && index(\$0, \"--single-transaction\")) { print \$1 }'"
+
+# stop_copies: end every copy still running in a new instance. An interrupted `docker compose exec` client does not
+# stop it. Its server sessions (application_name db-split-copy) are terminated with pg_terminate_backend: its
+# transaction rolls back and can no longer COMMIT; psql then fails, pg_restore and pg_dump follow, and the copy's
+# sh reaps them all. Then it waits (≤ 30 s) until no copy process is left. No signal is ever sent to a process in a
+# Postgres container: there the postmaster is PID 1 and adopts orphans, and an adopted process that dies by a
+# signal (or exits ≥ 2) makes it crash-restart the whole instance.
+stop_copies() {
+  local inst n i left ids
+  for inst in pg-commerce pg-wrcat pg-core; do
+    ids=$(dc ps -q --status running "$inst" 2>/dev/null) || ids=""
+    [ -n "$ids" ] || continue # (not running(): its die would end on_exit early)
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      n=$(nsql "$inst" postgres "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE application_name = '$COPY_APP'") || n=?
+      left=$(dc exec -T "$inst" sh -c "$COPY_PIDS | wc -l" | tr -d ' ') || left=?
+      [ "$n" = 0 ] && [ "$left" = 0 ] && break
+      log "  $inst: terminated $n copy session(s); $left copy process(es) still ending"
+      sleep 3
+    done
+    if [ "$n" = 0 ] && [ "$left" = 0 ]; then
+      log "  $inst: no copy running"
+    else
+      log "  $inst: a copy may still run: check pg_stat_activity (application_name $COPY_APP) before re-running"
+    fi
+  done
+}
+
 on_exit() {
-  local rc=$?
+  local rc=$? ro
+  trap - INT TERM HUP
   [ $rc = 0 ] && return
-  if [ -n "$STOPPED" ] && [ $SWITCHING = 0 ]; then
-    log "failed before the switch: restarting what step 3 stopped:$STOPPED (the legacy database was not written)"
-    # shellcheck disable=SC2086
-    dc start $STOPPED || log "restart failed: docker compose -p $P start$STOPPED"
+  set +e
+  stop_copies
+  if [ -n "$STOPPED" ]; then
+    # restart the writers only while the legacy database is still writable (the switch never happened)
+    ro=$(legacy_ro)
+    if [ "$ro" = off ]; then
+      log "failed before the switch: restarting what step 3 stopped:$STOPPED (the legacy database was not written)"
+      # shellcheck disable=SC2086
+      dc start $STOPPED || log "restart failed: docker compose -p $P start$STOPPED"
+    else
+      log "the legacy database is read-only=$ro: the services step 3 stopped ($STOPPED) are left stopped: README \"Switch failed\""
+    fi
   fi
   [ $SWITCHING = 1 ] && log "failed during the switch: see README \"Switch failed\""
   [ -n "$BK" ] && log "backup / reports: $BK"
@@ -375,11 +473,11 @@ print_plan() {
   1b docker compose -p $P up -d --no-deps --wait pg-commerce pg-wrcat pg-core; build migrate
      migrate -schema-scratch; pg_dump --schema-only per service (legacy + split_check_<svc>); migrate -verify-schema
   2  backup → .dev/backups/db-split-<UTC ts>/ {globals.sql, dticket.dump, dticket.toc, counts-before.json, legacy-container.txt}
-  3  docker compose -p $P stop${RUNNING_APP:- (nothing running)}
+  3  docker compose -p $P stop${RUNNING_APP:- (nothing running)}; then no client session on dticket
   4  migrate -create-databases -service=all; every target table empty
   5  copy per service: $(copy_cmd '<svc>' "$LU")
   6  migrate -verify-copy -service=all → verify.json; counts-after.json
-  7  ALTER DATABASE dticket SET default_transaction_read_only = on; write .dev/db-split/$P.switched;
+  7  no client session on dticket; ALTER DATABASE dticket SET default_transaction_read_only = on; write .dev/db-split/$P.switched;
      docker compose -p $P stop postgres; guard.sh $P
   then: pnpm full:up (or full:up:scale)
 EOF
@@ -390,10 +488,11 @@ main() {
     case $1 in
       -p) P=${2:?-p needs a project}; shift 2 ;;
       --dry-run) DRY=1; shift ;;
-      *) echo "usage: split.sh -p <compose project> [--dry-run]" >&2; exit 2 ;;
+      --compose-override-ok) OVERRIDE_OK=1; shift ;;
+      *) echo "usage: split.sh -p <compose project> [--dry-run] [--compose-override-ok]" >&2; exit 2 ;;
     esac
   done
-  [ -n "$P" ] || { echo "usage: split.sh -p <compose project> [--dry-run]" >&2; exit 2; }
+  [ -n "$P" ] || { echo "usage: split.sh -p <compose project> [--dry-run] [--compose-override-ok]" >&2; exit 2; }
   init_project
   if already_switched; then
     log "already switched (database dticket read-only, or stopped with $MARKER): nothing to do"

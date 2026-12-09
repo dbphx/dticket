@@ -41,13 +41,20 @@ func splitCmd(t *testing.T, fn string, args ...string) string {
 // returns stdout; a non-zero exit fails the test.
 func shIn(t *testing.T, c testcontainers.Container, script string) string {
 	t.Helper()
+	code, out := shCode(t, c, script)
+	require.Equal(t, 0, code, "sh -c %s:\n%s", script, out)
+	return out
+}
+
+// shCode is shIn returning the exit code instead of failing on it.
+func shCode(t *testing.T, c testcontainers.Container, script string) (int, string) {
+	t.Helper()
 	code, r, err := c.Exec(context.Background(), []string{"sh", "-c", script},
 		tcexec.Multiplexed(), tcexec.WithEnv([]string{"PGPASSWORD=dticket"}))
 	require.NoError(t, err)
 	out, err := io.ReadAll(r)
 	require.NoError(t, err)
-	require.Equal(t, 0, code, "sh -c %s:\n%s", script, out)
-	return string(out)
+	return code, string(out)
 }
 
 // splitEnv is the cutover topology in miniature: the legacy monolith (database dticket, every legacy chain, the
@@ -258,4 +265,29 @@ func TestSplitSchemaPreflight(t *testing.T) {
 	// the scratch databases are gone, the service databases untouched
 	admin := e.newConn(t, "commerce")
 	require.Equal(t, "0", scalar(t, admin, `SELECT count(*)::text FROM pg_database WHERE datname LIKE 'split_check_%'`))
+}
+
+// TestSplitCopyFailureRollsBack: a commerce copy that fails (here a primary key already taken in the target) rolls
+// back as a whole, its DELETE of commerce.payment_method_config included: 00003's rows stay, no legacy row lands,
+// and the copy's sh exits non-zero (split.sh aborts on it).
+func TestSplitCopyFailureRollsBack(t *testing.T) {
+	ctx := context.Background()
+	e := newSplitEnv(t)
+	seedLegacy(t, e)
+	cm := e.newConn(t, "commerce")
+	before := scalar(t, cm, `SELECT string_agg(method || ':' || fee_bps || ':' || label, ',' ORDER BY method) FROM commerce.payment_method_config`)
+	require.Equal(t, "MOMO:0:Ví MoMo,VNPAY:0:VNPay", before, "00003's rows")
+	// the target already holds the id of a legacy order: the copy's COPY into commerce.orders fails
+	id := scalar(t, e.legacy, `SELECT id::text FROM commerce.orders WHERE code = 'SPLIT-1'`)
+	_, err := cm.Exec(ctx, `INSERT INTO commerce.orders (id, code, customer_id, event_id, show_id, status, subtotal_amount, total_amount, pricing_snapshot)
+VALUES ($1, 'TARGET-1', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), 'PAID', 1, 1, '{}')`, id)
+	require.NoError(t, err)
+
+	code, out := shCode(t, e.dbs.Container(), splitCmd(t, "copy_cmd", "commerce", "dticket"))
+	require.NotEqual(t, 0, code, "the copy must fail")
+	require.Contains(t, out, "duplicate key value")
+	require.Equal(t, before, scalar(t, cm, `SELECT string_agg(method || ':' || fee_bps || ':' || label, ',' ORDER BY method) FROM commerce.payment_method_config`),
+		"the DELETE rolled back with the copy")
+	require.Equal(t, "TARGET-1", scalar(t, cm, `SELECT string_agg(code, ',') FROM commerce.orders`), "no legacy row landed")
+	require.Equal(t, "0", scalar(t, cm, `SELECT count(*)::text FROM commerce.outbox`))
 }
