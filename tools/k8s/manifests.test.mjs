@@ -778,3 +778,46 @@ test('gcp-setup.md: every $PW_… is assigned earlier in the runbook; no -base64
   for (const bad of ['${!', '^^}', 'declare ', 'mapfile', 'readarray', '${(P)']) assert.ok(!fences.includes(bad), `shell fence uses ${bad}`);
   assert.match(t, /### 4\.4[^\n]*\n[\s\S]*NOLOGIN[\s\S]*### 4\.5/, '4.4 explains the NOLOGIN roles');
 });
+
+// `kubectl run --overrides` is a JSON merge patch by default: a `containers` array in it replaces the generated
+// container wholesale, so a command given after ` -- ` is dropped and the pod runs the image's entrypoint (GO-API-147
+// final review I2). The command goes inside the override, and the override must parse as JSON.
+// shellWord(t, i): the shell word starting at t[i], quotes removed, every $VAR / ${VAR} / $1 replaced by a dummy
+const shellWord = (t, i) => {
+  let out = '';
+  let q = '';
+  const vars = /^\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*|[0-9])/;
+  for (; i < t.length; i++) {
+    const c = t[i];
+    if (q === "'") { if (c === "'") q = ''; else out += c; continue; }
+    if (c === '$' && vars.test(t.slice(i))) { const m = vars.exec(t.slice(i)); out += 'dummy'; i += m[0].length - 1; continue; }
+    if (q === '"') { if (c === '"') q = ''; else out += c; continue; }
+    if (c === "'" || c === '"') { q = c; continue; }
+    if (/\s/.test(c)) break;
+    out += c;
+  }
+  return out;
+};
+test('gcp-setup.md: every kubectl run --overrides carries its command inside the override (no trailing -- command), and its JSON parses', () => {
+  const t = readText('ops/runbooks/gcp-setup.md');
+  const fences = [...t.matchAll(/```(?:bash|sh)\n([\s\S]*?)```/g)].map((m) => m[1].replace(/\\\n\s*/g, ' '));
+  const runs = fences.flatMap((f) => f.split('\n')).filter((l) => /kubectl\b.*\srun\s.*--overrides=/.test(l));
+  assert.ok(runs.length >= 2, 'the migrate (4.3) and psql (4.4) pods');
+  for (const line of runs) {
+    const at = line.indexOf('--overrides=') + '--overrides='.length;
+    const json = shellWord(line, at);
+    let o;
+    assert.doesNotThrow(() => { o = JSON.parse(json); }, `override parses: ${json}`);
+    const rest = line.slice(at);
+    for (const c of o.spec?.containers ?? []) {
+      assert.ok(c.command || c.args, `${c.name}: command/args inside the override`);
+      assert.doesNotMatch(rest, /\s--\s/, `${c.name}: no command after " -- " (dropped by the containers merge patch)`);
+      // a container that reads stdin (psql -f -) needs stdin and stdinOnce, else it never sees EOF and never ends
+      if ([...(c.command ?? []), ...(c.args ?? [])].includes('-')) assert.ok(c.stdin && c.stdinOnce, `${c.name}: stdin and stdinOnce`);
+    }
+  }
+  assert.match(t, /RUNSQL\(\) \{\n\s*kubectl -n dticket delete secret psql-owner --ignore-not-found\n/, 'RUNSQL first clears a leftover secret');
+  // the parser itself
+  assert.equal(shellWord(`'{"a":"'"$X"'","b":"\${Y}"}' rest`, 0), '{"a":"dummy","b":"${Y}"}');
+  assert.equal(shellWord(`'{"h":"host='"$1"' port=1"}'`, 0), '{"h":"host=dummy port=1"}');
+});

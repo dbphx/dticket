@@ -224,12 +224,15 @@ printf %s "$PW_TICKETING" | SAVE dticket-pg-svc-ticketing
 printf %s "$PW_NOTIFICATION" | SAVE dticket-pg-svc-notification
 
 # RUNSQL <IP instance> <mật khẩu owner> <SQL>: psql trong một pod tạm ở VPC (Cloud SQL chỉ có IP riêng). Mật khẩu owner đi qua
-# một Secret k8s tạm (envFrom), không nằm trong spec của pod; SQL đi qua stdin, không nằm trong args. Secret xoá ngay sau đó.
+# một Secret k8s tạm (envFrom), không nằm trong spec của pod; SQL đi qua stdin, không nằm trong args. Secret xoá ngay sau đó
+# (và xoá trước, phòng lần chạy trước dừng giữa chừng). Lệnh psql nằm TRONG --overrides như mục 4.3: --overrides là JSON merge
+# patch, mảng containers thay cả container sinh ra, nên lệnh viết sau `--` bị bỏ và pod chạy entrypoint mặc định của image.
+# stdinOnce: stdin đóng khi kubectl tách ra, psql thấy EOF và pod kết thúc.
 RUNSQL() {
+  kubectl -n dticket delete secret psql-owner --ignore-not-found
   kubectl -n dticket create secret generic psql-owner --from-literal=PGPASSWORD="$2"
   printf '%s\n' "$3" | kubectl -n dticket run psql --rm -i --restart=Never --image=postgres:16-alpine \
-    --overrides='{"spec":{"containers":[{"name":"psql","image":"postgres:16-alpine","stdin":true,"envFrom":[{"secretRef":{"name":"psql-owner"}}]}]}}' \
-    -- psql "host=$1 port=5432 dbname=postgres user=dticket sslmode=require" -v ON_ERROR_STOP=1 -f -
+    --overrides='{"spec":{"containers":[{"name":"psql","image":"postgres:16-alpine","stdin":true,"stdinOnce":true,"command":["psql"],"args":["host='"$1"' port=5432 dbname=postgres user=dticket sslmode=require","-v","ON_ERROR_STOP=1","-f","-"],"envFrom":[{"secretRef":{"name":"psql-owner"}}]}]}}'
   kubectl -n dticket delete secret psql-owner
 }
 RUNSQL "$A_IP" "$PW_OWNER_A" "ALTER ROLE svc_commerce LOGIN PASSWORD '$PW_COMMERCE';"
