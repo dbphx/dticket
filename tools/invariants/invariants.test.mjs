@@ -147,13 +147,35 @@ export function stringLiterals(src) {
   return out;
 }
 
-/** The calls `name(` of a source: { args: [{ raw, literal }], line } (top-level arguments, literal = text or null). */
+/** The literal operands of a top-level `a + b + …` expression (null when it is not one or has no literal). */
+function concatPieces(raw) {
+  const lits = stringLiterals(raw);
+  const litAt = new Map(lits.map((l) => [l.start, l]));
+  const parts = [];
+  let depth = 0;
+  let from = 0;
+  for (let k = 0; k < raw.length; k++) {
+    const l = litAt.get(k);
+    if (l) { k = l.end - 1; continue; }
+    const c = raw[k];
+    if ('([{'.includes(c)) depth++;
+    else if (')]}'.includes(c)) depth--;
+    else if (c === '+' && depth === 0) { parts.push(raw.slice(from, k).trim()); from = k + 1; }
+  }
+  parts.push(raw.slice(from).trim());
+  if (parts.length < 2) return null;
+  const texts = parts.map((x) => { const l = stringLiterals(x); return l.length === 1 && l[0].start === 0 && l[0].end === x.length ? l[0].text : null; })
+    .filter((x) => x !== null);
+  return texts.length ? texts : null;
+}
+
+/** The calls `name(` (or `name<T>(`) of a source: { args: [{ raw, literal }], line } (top-level arguments, literal = text or null). */
 export function callsOf(src, names) {
   const lits = stringLiterals(src);
   const inLiteral = (k) => lits.some((l) => k > l.start && k < l.end);
   const litAt = new Map(lits.map((l) => [l.start, l]));
   const calls = [];
-  for (const m of src.matchAll(new RegExp(`(?<![\\w.$])(${names.join('|')})\\(`, 'g'))) {
+  for (const m of src.matchAll(new RegExp(`(?<![\\w.$])(${names.join('|')})(?:<[^>]*>)?\\(`, 'g'))) {
     if (inLiteral(m.index) || /function\s+$/.test(src.slice(Math.max(0, m.index - 12), m.index))) continue;
     const args = [];
     let k = m.index + m[0].length;
@@ -169,7 +191,7 @@ export function callsOf(src, names) {
     args.push(src.slice(from, k));
     const parsed = args.map((raw) => raw.trim()).filter((raw, n) => raw !== '' || n === 0).map((raw) => {
       const l = /^[`'"]/.test(raw) ? stringLiterals(raw) : [];
-      return { raw, literal: l.length === 1 && l[0].start === 0 && l[0].end === raw.length ? l[0].text : null };
+      return { raw, literal: l.length === 1 && l[0].start === 0 && l[0].end === raw.length ? l[0].text : null, pieces: concatPieces(raw) };
     });
     if (/^\s*\w+\s*:/.test(args[0] ?? '')) continue; // a declaration `psql(sql: string, …)`
     calls.push({ name: m[1], args: parsed, line: src.slice(0, m.index).split('\n').length });
@@ -201,24 +223,66 @@ test('no SQL string in e2e or tools names two service schemas', () => {
   assert.deepEqual(bad, []);
 });
 
+const UNQUALIFIED = /\b(?:FROM|JOIN|INTO|UPDATE)\s+(?!\(|LATERAL\b|ONLY\b)([a-z_][a-z0-9_]*)\b(?![.(])/gi;
+
+/** sqlValue's body in e2e/checkout-fixtures.ts: `psql(sql, db)` with its own two parameters, nothing else. */
+function passThrough(src, f, c) {
+  if (f !== 'e2e/checkout-fixtures.ts' || c.name !== 'psql' || c.args.map((a) => a.raw).join(',') !== 'sql,db') return false;
+  const lines = src.split('\n');
+  return /^export async function sqlValue\(sql: string, db: ServiceDb = 'commerce'\): Promise<string> \{$/.test(lines[c.line - 2] ?? '');
+}
+
+/** The database findings of one e2e source's psql() / sqlValue() calls ("<file>:<line> <fn>: <problem>"). */
+export function psqlFindings(src, f) {
+  const bad = [];
+  for (const c of callsOf(src, ['psql', 'sqlValue'])) {
+    const where = `${f}:${c.line} ${c.name}`;
+    const [first, second] = c.args;
+    const sql = first?.literal ?? first?.pieces?.join(' ') ?? null;
+    if (sql == null) {
+      // a variable, a builder or a call: its text cannot be read here, so the call names its database as a literal.
+      // The one exception: sqlValue(sql, db) hands its own arguments to psql (e2e/checkout-fixtures.ts).
+      if (second?.literal != null) continue;
+      if (passThrough(src, f, c)) continue;
+      bad.push(`${where}: non-literal SQL must name its database`);
+      continue;
+    }
+    const s = schemasOf(sql);
+    const db = second ? (second.literal ?? `<${second.raw}>`) : 'commerce';
+    if (s.length > 1) bad.push(`${where}: one statement on ${s.join(' + ')}`);
+    else if (s.length === 1 && s[0] !== db) bad.push(`${where}: SQL on ${s[0]}, database ${db}`);
+    const ctes = new Set([...sql.matchAll(/\b(\w+)\s+AS\s*\(/gi)].map((m) => m[1].toLowerCase()));
+    for (const m of sql.matchAll(UNQUALIFIED)) {
+      if (!ctes.has(m[1].toLowerCase()) && !/^(now|unnest|generate_series)$/i.test(m[1])) bad.push(`${where}: unqualified table ${m[1]}`);
+    }
+  }
+  return bad;
+}
+
+test('the psql rule sees through variables, concatenations and type arguments', () => {
+  // (a) SQL in a variable, no database: cannot be checked, so it must name its database
+  assert.deepEqual(psqlFindings('const q = `SELECT 1 FROM ticketing.ticket`;\nawait psql(q);', 'a.ts'),
+    ['a.ts:2 psql: non-literal SQL must name its database']);
+  assert.deepEqual(psqlFindings("const q = `SELECT 1 FROM ticketing.ticket`;\nawait psql(q, 'ticketing');", 'a.ts'), []);
+  // (b) a concatenation is checked on its joined literal pieces
+  assert.deepEqual(psqlFindings("await psql('SELECT 1 FROM commerce.orders o ' + 'JOIN ticketing.ticket t ON t.order_id = o.id');", 'b.ts'),
+    ['b.ts:1 psql: one statement on commerce + ticketing']);
+  assert.deepEqual(psqlFindings("await psql('SELECT 1 FROM catalog.event ' + `WHERE id = '${id}'`);", 'b.ts'),
+    ['b.ts:1 psql: SQL on catalog, database commerce']);
+  // (c) a call with a type argument is a call
+  assert.deepEqual(psqlFindings('await psql<string>(`SELECT 1 FROM catalog.event`);', 'c.ts'), ['c.ts:1 psql: SQL on catalog, database commerce']);
+  assert.deepEqual(psqlFindings("await psql<string>(`SELECT 1 FROM catalog.event`, 'catalog');", 'c.ts'), []);
+  // the one pass-through: sqlValue hands its own (sql, db) to psql
+  assert.deepEqual(psqlFindings('export async function sqlValue(sql: string, db: ServiceDb = \'commerce\'): Promise<string> {\n  return (await psql(sql, db))[0]?.[0] ?? \'\';\n}',
+    'e2e/checkout-fixtures.ts'), []);
+  assert.deepEqual(psqlFindings('async function f(sql: string, db: ServiceDb) { return psql(sql, db); }', 'x.ts'),
+    ['x.ts:1 psql: non-literal SQL must name its database']);
+});
+
 test('every e2e psql() / sqlValue() names the database its SQL needs, and qualifies its tables', () => {
   const bad = [];
-  const UNQUALIFIED = /\b(?:FROM|JOIN|INTO|UPDATE)\s+(?!\(|LATERAL\b|ONLY\b)([a-z_][a-z0-9_]*)\b(?![.(])/gi;
   for (const f of tracked().filter((x) => /^(e2e|apps\/[^/]+\/e2e)\//.test(x) && !x.endsWith('.sh'))) {
-    const src = readFileSync(ROOT + f, 'utf8');
-    for (const c of callsOf(src, ['psql', 'sqlValue'])) {
-      const sql = c.args[0]?.literal;
-      if (sql == null) continue; // a variable or a builder (invariantsUnionSql: commerce)
-      const where = `${f}:${c.line} ${c.name}`;
-      const s = schemasOf(sql);
-      const db = c.args[1] ? (c.args[1].literal ?? `<${c.args[1].raw}>`) : 'commerce';
-      if (s.length > 1) bad.push(`${where}: one statement on ${s.join(' + ')}`);
-      else if (s.length === 1 && s[0] !== db) bad.push(`${where}: SQL on ${s[0]}, database ${db}`);
-      const ctes = new Set([...sql.matchAll(/\b(\w+)\s+AS\s*\(/gi)].map((m) => m[1].toLowerCase()));
-      for (const m of sql.matchAll(UNQUALIFIED)) {
-        if (!ctes.has(m[1].toLowerCase()) && !/^(now|unnest|generate_series)$/i.test(m[1])) bad.push(`${where}: unqualified table ${m[1]}`);
-      }
-    }
+    bad.push(...psqlFindings(readFileSync(ROOT + f, 'utf8'), f));
   }
   assert.deepEqual(bad, []);
 });

@@ -31,7 +31,7 @@ SELECT 'M3 money without ticket: ' || a.id FROM commerce.payment_attempt a JOIN 
 }
 
 async function moneyViolations(showId: string): Promise<string[]> {
-  return (await psql(moneyViolationsSql(showId))).map((r) => r.join('|'));
+  return (await psql(moneyViolationsSql(showId), 'commerce')).map((r) => r.join('|'));
 }
 
 const TERMINAL_BAD = new Set([400, 401, 403, 404, 422]);
