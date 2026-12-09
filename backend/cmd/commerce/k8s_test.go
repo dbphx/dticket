@@ -13,7 +13,7 @@ import (
 // accepts, with the Secret dticket-commerce as placeholders (deploy/k8s/README.md: VNPay as the gateway).
 func TestK8sOverlaysStart(t *testing.T) {
 	secrets := k8senv.Secrets{"dticket-commerce": k8senv.With(map[string]string{
-		"COMMERCE_DATABASE_URL": "postgres://svc_commerce:PASSWORD@10.0.0.1:6432/dticket?search_path=commerce",
+		"COMMERCE_DATABASE_URL": "postgres://svc_commerce:PASSWORD@10.0.0.1:6432/commerce?search_path=commerce",
 		"REDIS_URL":             "rediss://:AUTH@10.0.0.2:6378",
 		"TURNSTILE_SECRET":      "placeholder-turnstile-secret",
 		"PAYMENT_METHODS":       "VNPAY",

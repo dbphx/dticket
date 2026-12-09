@@ -13,8 +13,8 @@ import (
 // accepts, with the Secret dticket-catalog as placeholders (deploy/k8s/README.md).
 func TestK8sOverlaysStart(t *testing.T) {
 	secrets := k8senv.Secrets{"dticket-catalog": k8senv.With(map[string]string{
-		"CATALOG_DATABASE_URL":           "postgres://svc_catalog:PASSWORD@10.0.0.1:6432/dticket?search_path=catalog",
-		"CATALOG_SALE_LOCK_DATABASE_URL": "postgres://svc_catalog:PASSWORD@10.0.0.1:5432/dticket?search_path=catalog",
+		"CATALOG_DATABASE_URL":           "postgres://svc_catalog:PASSWORD@10.0.0.1:6432/catalog?search_path=catalog",
+		"CATALOG_SALE_LOCK_DATABASE_URL": "postgres://svc_catalog:PASSWORD@10.0.0.1:5432/catalog?search_path=catalog",
 		"S3_ACCESS_KEY":                  "placeholder-access-key",
 		"S3_SECRET_KEY":                  "placeholder-secret-key",
 	})}

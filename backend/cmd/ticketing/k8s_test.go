@@ -16,7 +16,7 @@ import (
 // ticket signer), with the Secret dticket-ticketing as placeholders (deploy/k8s/README.md).
 func TestK8sOverlaysStart(t *testing.T) {
 	s := k8senv.With(testkit.TicketSigningEnv())
-	s["TICKETING_DATABASE_URL"] = "postgres://svc_ticketing:PASSWORD@10.0.0.1:6432/dticket?search_path=ticketing"
+	s["TICKETING_DATABASE_URL"] = "postgres://svc_ticketing:PASSWORD@10.0.0.1:6432/ticketing?search_path=ticketing"
 	secrets := k8senv.Secrets{"dticket-ticketing": s}
 	for _, overlay := range k8senv.Overlays(t) {
 		t.Run(overlay, func(t *testing.T) {

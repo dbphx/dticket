@@ -16,7 +16,7 @@ import (
 // overlays still fail on the missing OTP provider (asserted below, so the gap stays visible).
 func TestK8sOverlaysStart(t *testing.T) {
 	secrets := k8senv.Secrets{"dticket-identity": k8senv.With(map[string]string{
-		"IDENTITY_DATABASE_URL": "postgres://svc_identity:PASSWORD@10.0.0.1:6432/dticket?search_path=identity",
+		"IDENTITY_DATABASE_URL": "postgres://svc_identity:PASSWORD@10.0.0.1:6432/identity?search_path=identity",
 		"REDIS_URL":             "rediss://:AUTH@10.0.0.2:6378",
 		"IDENTITY_PRIVATE_JWK":  k8senv.Ed25519JWK(),
 		"OTP_PEPPER":            "placeholder-otp-pepper",

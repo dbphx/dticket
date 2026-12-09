@@ -12,7 +12,7 @@ import (
 // accepts, with the Secret dticket-notification as placeholders (deploy/k8s/README.md).
 func TestK8sOverlaysStart(t *testing.T) {
 	secrets := k8senv.Secrets{"dticket-notification": k8senv.With(map[string]string{
-		"NOTIFICATION_DATABASE_URL": "postgres://svc_notification:PASSWORD@10.0.0.1:6432/dticket?search_path=notification",
+		"NOTIFICATION_DATABASE_URL": "postgres://svc_notification:PASSWORD@10.0.0.1:6432/notification?search_path=notification",
 		"SMTP_HOST":                 "smtp.example.invalid",
 		"SMTP_USER":                 "placeholder-smtp-user",
 		"SMTP_PASSWORD":             "placeholder-smtp-password",

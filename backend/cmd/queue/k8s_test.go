@@ -26,7 +26,7 @@ func queueSecret(t *testing.T) map[string]string {
 	tk, err := json.Marshal(map[string]string{"t1": base64.StdEncoding.EncodeToString(b)})
 	require.NoError(t, err)
 	return k8senv.With(map[string]string{
-		"WAITINGROOM_DATABASE_URL": "postgres://svc_waitingroom:PASSWORD@10.0.0.1:6432/dticket?search_path=waitingroom",
+		"WAITINGROOM_DATABASE_URL": "postgres://svc_waitingroom:PASSWORD@10.0.0.1:6432/waitingroom?search_path=waitingroom",
 		"REDIS_URL":                "rediss://:AUTH@10.0.0.2:6378",
 		"INTERNAL_TOKEN":           "placeholder-internal-token-0123456789",
 		"WR_TICKET_KEYS":           string(tk), "WR_TICKET_ACTIVE_KID": "t1",
