@@ -8,7 +8,7 @@
 #   - $S3_BUCKET: processed media only; anonymous GetObject (no List, no Write) comes from infra/s3/s3.json.
 #     The CDN (infra/cdn/nginx.conf) reads it unsigned (production: CloudFront with OAC, no anonymous access).
 #   - no lifecycle rule: the hourly media.abandoned task deletes the raw upload of every abandoned asset.
-#   - the seed's placeholder covers (infra/s3/seed, rows in backend/migrations/seed/dev.sql) into $S3_BUCKET.
+#   - the seed's placeholder covers (infra/s3/seed, rows in backend/migrations/seed/catalog.sql) into $S3_BUCKET.
 set -eu
 : "${S3_HOST:=s3}" "${S3_PORT:=8333}" "${S3_REGION:=us-east-1}"
 : "${S3_BUCKET:=dticket-media-dev}" "${S3_UPLOAD_BUCKET:=dticket-uploads-dev}" "${CORS_ORIGIN:=http://localhost:8081}"

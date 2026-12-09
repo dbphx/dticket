@@ -1,4 +1,5 @@
--- Dev seed data: run by `cmd/migrate -seed`, never by migrations.Up. Idempotent (fixed UUIDs, ON CONFLICT DO NOTHING).
+-- Dev seed data of database catalog (search_path catalog): run by `cmd/migrate -seed`, never by a migration.
+-- Idempotent (fixed UUIDs, ON CONFLICT DO NOTHING). Its inventory rows are in seed/commerce.sql (same ids).
 INSERT INTO category (id, name) VALUES
   ('01900000-0000-7000-8000-000000000001', 'Âm nhạc')
 ON CONFLICT DO NOTHING;
@@ -51,8 +52,11 @@ INSERT INTO show (id, event_id, venue_id, name, starts_at, ends_at, ticket_type_
    now() + interval '90 days', now() + interval '90 days' + interval '4 hours', 2)
 ON CONFLICT DO NOTHING;
 
-INSERT INTO commerce.ticket_type (id, show_id, seq_no, code, name, price, mode, capacity, color, sale_starts_at, sale_ends_at, sort_order)
-SELECT t.id::uuid, s.id::uuid, t.seq_no, t.code, t.name, t.price, 'GA', t.capacity, t.color,
+-- catalog's ticket type definitions (names, prices, sale windows; plan services-split Tasks 11–12). The same
+-- ids, sale windows and capacities as commerce's inventory rows in seed/commerce.sql: keep the two VALUES lists
+-- equal.
+INSERT INTO ticket_type (id, show_id, seq_no, code, name, price, mode, initial_capacity, sale_starts_at, sale_ends_at, sort_order)
+SELECT t.id::uuid, s.id::uuid, t.seq_no, t.code, t.name, t.price, 'GA', t.capacity,
        now() - interval '1 day', now() + interval '120 days', t.seq_no
 FROM (VALUES
   ('01900000-0000-7000-8000-000000000021'),
@@ -61,27 +65,10 @@ FROM (VALUES
   ('01900000-0000-7000-8000-000000000024')
 ) AS s(id)
 CROSS JOIN LATERAL (VALUES
-  (1, 'GA', 'Vé thường', 500000::bigint, 1000, '#4f46e5'),
-  (2, 'VIP', 'Vé VIP', 1500000::bigint, 200, '#d97706')
-) AS t0(seq_no, code, name, price, capacity, color)
+  (1, 'GA', 'Vé thường', 500000::bigint, 1000),
+  (2, 'VIP', 'Vé VIP', 1500000::bigint, 200)
+) AS t0(seq_no, code, name, price, capacity)
 CROSS JOIN LATERAL (SELECT
   ('01900000-0000-7000-8000-0000000001' || lpad((right(s.id, 2)::int - 20)::text, 1, '0') || t0.seq_no::text) AS id,
-  t0.seq_no, t0.code, t0.name, t0.price, t0.capacity, t0.color) AS t
-ON CONFLICT DO NOTHING;
-
--- catalog's definitions of the same ticket types (catalog.ticket_type, plan services-split Tasks 11–12): the
--- catalog reads names and prices there, the inventory row above (commerce.ticket_type) keeps the counters.
-INSERT INTO catalog.ticket_type (id, show_id, seq_no, code, name, description, price, mode, zone_code, status,
-    sale_starts_at, sale_ends_at, sort_order, min_per_order, max_per_order, initial_capacity, inventory_buckets)
-SELECT id, show_id, seq_no, code, name, description, price, mode::text::catalog.inventory_mode, zone_code, status, sale_starts_at,
-       sale_ends_at, sort_order, min_per_order, max_per_order, capacity, inventory_buckets
-FROM commerce.ticket_type
-WHERE show_id IN ('01900000-0000-7000-8000-000000000021', '01900000-0000-7000-8000-000000000022',
-                  '01900000-0000-7000-8000-000000000023', '01900000-0000-7000-8000-000000000024')
-ON CONFLICT DO NOTHING;
-
--- Payment method MOCK (02 §1.5): the dev gateway, refused by the api outside development / test. VNPAY / MOMO
--- rows come with migration 00005.
-INSERT INTO payment_method_config (method, provider, enabled, fee_bps, fee_fixed, label, sort_order) VALUES
-  ('MOCK', 'MOCK', true, 0, 0, 'Thanh toán thử (dev)', 0)
+  t0.seq_no, t0.code, t0.name, t0.price, t0.capacity) AS t
 ON CONFLICT DO NOTHING;

@@ -38,6 +38,13 @@ var legacyPins = map[string]int64{
 	"public": 31, "identity": 3, "catalog": 3, "commerce": 13, "waitingroom": 6, "ticketing": 8, "notification": 3,
 }
 
+// The public_acl fact of schemadump.Facts: PG16's default (database owner all, PUBLIC usage) in the legacy
+// database, and what a baseline's `REVOKE ALL ON SCHEMA public FROM PUBLIC` leaves.
+const (
+	legacyPublicACL   = "public_acl {pg_database_owner=UC/pg_database_owner,=U/pg_database_owner}\n"
+	baselinePublicACL = "public_acl {pg_database_owner=UC/pg_database_owner}\n"
+)
+
 // pgContainer is one postgres:16-alpine testcontainer (owner dticket) and its base URL (database dticket).
 type pgContainer struct {
 	c    *tcpg.PostgresContainer
@@ -298,6 +305,11 @@ func TestBaselineMatchesLegacy(t *testing.T) {
 			require.NoError(t, err)
 			require.Contains(t, wantF, "role_setting svc_"+d.Name)
 			require.Contains(t, wantF, "default_acl ")
+			require.Contains(t, wantF, "role svc_"+d.Name+" login=false")
+			// the one intended difference (spec §3.2): the legacy database kept PG16's default USAGE for PUBLIC
+			// on schema public (its bookkeeping tables lived there); a baseline revokes everything from PUBLIC
+			require.Contains(t, wantF, legacyPublicACL)
+			wantF = strings.Replace(wantF, legacyPublicACL, baselinePublicACL, 1)
 			requireSameText(t, wantF, gotF, "legacy facts "+d.Name, db+" facts")
 		})
 	}

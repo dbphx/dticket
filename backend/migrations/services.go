@@ -93,35 +93,11 @@ func UpServiceTo(ctx context.Context, d Database, ownerURL string, version int64
 
 // upService: to < 0 means the head.
 func upService(ctx context.Context, d Database, ownerURL string, to int64) error {
-	if d.Kind == KindExternal {
-		return fmt.Errorf("%s: %w", d.Name, ErrExternalDatabase)
-	}
-	if d.FS == nil {
-		return fmt.Errorf("%s: no migrations", d.Name)
-	}
-	db, err := openDB(ownerURL, d.Name)
+	p, db, err := serviceProvider(ctx, d, ownerURL)
 	if err != nil {
-		return fmt.Errorf("%s: open: %w", d.Name, err)
+		return err
 	}
 	defer db.Close()
-	var legacyTable sql.NullString
-	if err := db.QueryRowContext(ctx, `SELECT to_regclass('public.goose_db_version')::text`).Scan(&legacyTable); err != nil {
-		return fmt.Errorf("%s: %w", d.Name, err)
-	}
-	if legacyTable.Valid {
-		return fmt.Errorf("%s: %w", d.Name, ErrLegacyDatabase)
-	}
-	if _, err := db.ExecContext(ctx, "CREATE SCHEMA IF NOT EXISTS "+pgx.Identifier{d.Name}.Sanitize()); err != nil {
-		return fmt.Errorf("%s: create schema: %w", d.Name, err)
-	}
-	store, err := database.NewStore(database.DialectPostgres, d.Name+".goose_db_version")
-	if err != nil {
-		return fmt.Errorf("%s: goose store: %w", d.Name, err)
-	}
-	p, err := goose.NewProvider("", db, d.FS, goose.WithStore(store))
-	if err != nil {
-		return fmt.Errorf("%s: goose provider: %w", d.Name, err)
-	}
 	if to < 0 {
 		_, err = p.Up(ctx)
 	} else {
@@ -129,6 +105,84 @@ func upService(ctx context.Context, d Database, ownerURL string, to int64) error
 	}
 	if err != nil {
 		return fmt.Errorf("%s: goose up: %w", d.Name, err)
+	}
+	return nil
+}
+
+// serviceProvider opens d's database on ownerURL (search_path <name>) after the guards every UpService /
+// DownServiceTo shares (not external, not the legacy monolith), creates schema <name> if absent (goose's table
+// lives there) and returns d's goose provider. The caller closes db.
+func serviceProvider(ctx context.Context, d Database, ownerURL string) (*goose.Provider, *sql.DB, error) {
+	if d.Kind == KindExternal {
+		return nil, nil, fmt.Errorf("%s: %w", d.Name, ErrExternalDatabase)
+	}
+	if d.FS == nil {
+		return nil, nil, fmt.Errorf("%s: no migrations", d.Name)
+	}
+	db, err := openDB(ownerURL, d.Name)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%s: open: %w", d.Name, err)
+	}
+	p, err := func() (*goose.Provider, error) {
+		var legacyTable sql.NullString
+		if err := db.QueryRowContext(ctx, `SELECT to_regclass('public.goose_db_version')::text`).Scan(&legacyTable); err != nil {
+			return nil, err
+		}
+		if legacyTable.Valid {
+			return nil, ErrLegacyDatabase
+		}
+		if _, err := db.ExecContext(ctx, "CREATE SCHEMA IF NOT EXISTS "+pgx.Identifier{d.Name}.Sanitize()); err != nil {
+			return nil, fmt.Errorf("create schema: %w", err)
+		}
+		store, err := database.NewStore(database.DialectPostgres, d.Name+".goose_db_version")
+		if err != nil {
+			return nil, fmt.Errorf("goose store: %w", err)
+		}
+		p, err := goose.NewProvider("", db, d.FS, goose.WithStore(store))
+		if err != nil {
+			return nil, fmt.Errorf("goose provider: %w", err)
+		}
+		return p, nil
+	}()
+	if err != nil {
+		db.Close()
+		return nil, nil, fmt.Errorf("%s: %w", d.Name, err)
+	}
+	return p, db, nil
+}
+
+// DownServiceTo rolls d's chain on ownerURL back to version target, newest migration first, and reports each
+// step (cmd/migrate -down-to=N -service=<svc>). target must be at least 1: the baseline (version 1) is not
+// reversible, a database is dropped as a whole. It refuses a target above the current version (it never
+// applies anything); a target equal to it is a no-op.
+func DownServiceTo(ctx context.Context, d Database, ownerURL string, target int64, report func(string)) error {
+	if target < 1 {
+		return fmt.Errorf("%s: down-to %d: the baseline (version 1) is not reversible: drop the database", d.Name, target)
+	}
+	if report == nil {
+		report = func(string) {}
+	}
+	p, db, err := serviceProvider(ctx, d, ownerURL)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	cur, err := p.GetDBVersion(ctx)
+	if err != nil {
+		return fmt.Errorf("%s: current version: %w", d.Name, err)
+	}
+	if target > cur {
+		return fmt.Errorf("%s: down-to %d is above the current version %d (down-to never applies migrations)", d.Name, target, cur)
+	}
+	report(fmt.Sprintf("%s: version %d → %d", d.Name, cur, target))
+	res, err := p.DownTo(ctx, target)
+	for _, r := range res {
+		if r != nil && r.Source != nil {
+			report(fmt.Sprintf("%s: down %05d %s (%s)", d.Name, r.Source.Version, r.Source.Path, r.Duration))
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("%s: goose down-to %d: %w", d.Name, target, err)
 	}
 	return nil
 }

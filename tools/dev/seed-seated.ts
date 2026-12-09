@@ -7,7 +7,7 @@
 //     per zone (tools/dev/seatmaps/nha-hat-ben-thanh-zones.json): buyers pick an area, then a quantity.
 // Idempotent: an event already on sale on its slug is left as it is; a run that stopped half-way (a draft on the
 // slug) is picked up where it stopped. At the end it runs the demo seed (tools/dev/seed-demo.ts, also `pnpm
-// dev:seed-demo`): their own covers and six GA events. The venues come from the dev seed (backend/migrations/seed/dev.sql); needs
+// dev:seed-demo`): their own covers and six GA events. The venues come from the dev seed (backend/migrations/seed/catalog.sql); needs
 // the stack running (`pnpm full:up` or `pnpm dev`).
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';

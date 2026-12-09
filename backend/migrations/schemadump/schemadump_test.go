@@ -161,7 +161,7 @@ REVOKE ALL ON SCHEMA shop FROM PUBLIC;
 GRANT USAGE, CREATE ON SCHEMA shop TO svc_shop;
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
 SET LOCAL check_function_bodies = false;
-CREATE EXTENSION IF NOT EXISTS citext WITH SCHEMA shop;
+CREATE EXTENSION citext WITH SCHEMA shop;
 
 -- +goose StatementBegin
 CREATE FUNCTION shop.touch() RETURNS trigger

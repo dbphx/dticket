@@ -62,6 +62,8 @@ func TestDumpDetectsDiff(t *testing.T) {
 	require.True(t, strings.HasSuffix(fa, "\n"), "Facts ends every line with a newline, as Normalize does")
 	require.Contains(t, fa, "default_acl")
 	require.Contains(t, fa, "role_setting")
+	require.Contains(t, fa, "public_acl {")
+	require.Contains(t, fa, "role svc_commerce login=false inherit=true")
 	require.Equal(t, fa, facts("b"))
 
 	conn, err := pgx.Connect(ctx, urls["b"])
@@ -73,4 +75,15 @@ func TestDumpDetectsDiff(t *testing.T) {
 	db2, err := schemadump.Dump(ctx, c, "b", "commerce")
 	require.NoError(t, err)
 	require.NotEqual(t, da, db2)
+
+	// the facts see public's ACL and the role's login attribute (neither is in pg_dump -n)
+	_, err = conn.Exec(ctx, `GRANT CREATE ON SCHEMA public TO PUBLIC`)
+	require.NoError(t, err)
+	require.NotEqual(t, fa, facts("b"))
+	_, err = conn.Exec(ctx, `REVOKE CREATE ON SCHEMA public FROM PUBLIC`)
+	require.NoError(t, err)
+	require.Equal(t, fa, facts("b"))
+	_, err = admin.Exec(ctx, `ALTER ROLE svc_commerce LOGIN`)
+	require.NoError(t, err)
+	require.NotEqual(t, fa, facts("b"))
 }

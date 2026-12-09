@@ -17,7 +17,7 @@ REVOKE ALL ON SCHEMA identity FROM PUBLIC;
 GRANT USAGE, CREATE ON SCHEMA identity TO svc_identity;
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
 SET LOCAL check_function_bodies = false;
-CREATE EXTENSION IF NOT EXISTS citext WITH SCHEMA identity;
+CREATE EXTENSION citext WITH SCHEMA identity;
 
 CREATE TABLE identity.audit_log (
     id uuid NOT NULL,

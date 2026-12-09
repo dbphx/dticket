@@ -27,7 +27,7 @@ type tocEntry struct {
 //     creates it before goose, for goose's table; the header keeps the file self-contained), the schema's
 //     grants, REVOKE ALL ON SCHEMA public FROM PUBLIC, `SET LOCAL check_function_bodies = false` (pg_dump's own
 //     preamble setting: a LANGUAGE sql body may name a table pg_dump creates later; goose runs the file in one
-//     transaction, so LOCAL scopes it to the baseline), then CREATE EXTENSION … WITH SCHEMA per extension;
+//     transaction, so LOCAL scopes it to the baseline), then CREATE EXTENSION … WITH SCHEMA per extension (no IF NOT EXISTS);
 //   - dropped: the preamble and trailer (session SET lines, set_config, \restrict / \unrestrict, comments),
 //     the SCHEMA entry (in the header), and every non-ACL entry of <schema>.goose_db_version (goose creates
 //     that table before it runs version 1; its grants stay, so they match the legacy table's);
@@ -112,7 +112,9 @@ REVOKE ALL ON SCHEMA public FROM PUBLIC;
 SET LOCAL check_function_bodies = false;
 `, source, schema, role, role, role, schema, schema, schema, schema, role)
 	for _, ext := range extensions {
-		fmt.Fprintf(&b, "CREATE EXTENSION IF NOT EXISTS %s WITH SCHEMA %s;\n", ext, schema)
+		// no IF NOT EXISTS: an extension already installed in another schema must fail here, not later on a
+		// column type <schema>.<ext> that does not exist
+		fmt.Fprintf(&b, "CREATE EXTENSION %s WITH SCHEMA %s;\n", ext, schema)
 	}
 	for _, s := range body {
 		b.WriteString("\n")

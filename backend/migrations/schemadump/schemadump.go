@@ -82,11 +82,15 @@ func Normalize(dump string) string {
 }
 
 // Facts returns, as sorted lines, what `pg_dump -n <schema>` does not show but the schema depends on: the
-// extensions installed in schema, the settings of role svc_<schema> (pg_db_role_setting; "*" = every database,
-// "." = conn's database), and the default privileges defined for schema (pg_default_acl). Every line ends with a
-// newline, as in Normalize.
+// extensions installed in schema, the role svc_<schema> (its LOGIN and INHERIT attributes, and its settings from
+// pg_db_role_setting: "*" = every database, "." = conn's database), the default privileges defined for schema
+// (pg_default_acl), and the ACL of schema public of conn's database (the baselines lock it). Every line ends with
+// a newline, as in Normalize.
 func Facts(ctx context.Context, conn *pgx.Conn, schema string) (string, error) {
 	queries := []struct{ name, sql string }{
+		{"role", `SELECT rolname || ' login=' || rolcanlogin::text || ' inherit=' || rolinherit::text
+FROM pg_roles WHERE rolname = 'svc_' || $1`},
+		{"public_acl", `SELECT coalesce(nspacl::text, 'NULL') FROM pg_namespace WHERE nspname = 'public' AND $1::text IS NOT NULL`},
 		{"extension", `SELECT e.extname || ' ' || e.extversion
 FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace
 WHERE n.nspname = $1`},
