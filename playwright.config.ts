@@ -1,5 +1,11 @@
 import { defineConfig, devices } from '@playwright/test';
 
+// The stack's published origins: the dticket-full defaults, or another stack's (a throwaway project on shifted host
+// ports: E2E_BASE_URL, E2E_ADMIN_URL, E2E_QUEUE_URL, E2E_IDENTITY_URL, E2E_CDN_URL, E2E_S3_URL, with
+// E2E_COMPOSE_PROJECT / E2E_COMPOSE_FILES naming it for the docker side; apps/waiting-page/e2e/helpers.ts)
+const EDGE = process.env.E2E_BASE_URL ?? 'http://localhost:8080';
+const ADMIN = process.env.E2E_ADMIN_URL ?? 'http://localhost:8081';
+
 // E2E against the whole local stack (Task 12; web buy flow: Plan 2 Task 6). `pnpm e2e` assumes `pnpm dev`
 // is already running (it seeds the catalog); the global setup only checks that it is reachable.
 export default defineConfig({
@@ -12,7 +18,7 @@ export default defineConfig({
   expect: { timeout: 15_000 },
   reporter: [['list']],
   use: {
-    baseURL: 'http://localhost:8080',
+    baseURL: EDGE,
     locale: 'vi-VN', // the page picks its strings from navigator.language
     trace: 'retain-on-failure',
   },
@@ -21,7 +27,7 @@ export default defineConfig({
     { name: 'waiting', testDir: 'apps/waiting-page/e2e', use: { ...devices['Desktop Chrome'], locale: 'vi-VN' } },
     { name: 'web', testDir: 'apps/web/e2e', use: { ...devices['Desktop Chrome'], locale: 'vi-VN' } },
     // backoffice: its own listener (:8081, loopback), never the buyer edge
-    { name: 'admin', testDir: 'apps/admin/e2e', use: { ...devices['Desktop Chrome'], locale: 'vi-VN', baseURL: 'http://localhost:8081' } },
+    { name: 'admin', testDir: 'apps/admin/e2e', use: { ...devices['Desktop Chrome'], locale: 'vi-VN', baseURL: ADMIN } },
     // Check-in PWA (e2e/checkin/checkin.spec.ts, GO-API-103): enroll from the backoffice code, bootstrap, scan with
     // window.__dtScan (only in the e2e image: `pnpm pages:build` sets VITE_CHECKIN_TEST_HOOK=1), offline queue,
     // sync, a voided ticket, a second device. Needs `pnpm full:up` (rebuilt: the web image bakes the PWA in).

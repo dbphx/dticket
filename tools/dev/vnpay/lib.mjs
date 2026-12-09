@@ -4,6 +4,7 @@
 import { createHmac, randomUUID } from 'node:crypto';
 import { readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import pg from 'pg';
+import { ownerClient } from '../servicedb.mjs';
 
 export const EDGE = process.env.EDGE ?? 'http://localhost:8080';
 export const ADMIN = process.env.ADMIN ?? 'http://localhost:8081';
@@ -55,18 +56,23 @@ export async function admin(m, p, b) {
   return a.body ?? {};
 }
 
-let _db;
-export async function db() {
-  if (!_db) { _db = new pg.Client({ connectionString: process.env.DATABASE_URL ?? 'postgres://dticket:dticket@localhost:5432/dticket' }); await _db.connect(); }
-  return _db;
+// one client per service database (tools/dev/servicedb.mjs: <DB>_OWNER_DATABASE_URL, search_path = its schema); a
+// query reads one database, so unqualified names are that service's tables
+const _dbs = new Map();
+export async function db(name = 'commerce') {
+  if (!_dbs.has(name)) {
+    const c = ownerClient(pg, name);
+    _dbs.set(name, c.connect().then(() => c));
+  }
+  return _dbs.get(name);
 }
-export async function q(sql, args = []) { return (await (await db()).query(sql, args)).rows; }
-export async function closeDb() { if (_db) await _db.end(); _db = null; }
+export async function q(sql, args = [], dbName = 'commerce') { return (await (await db(dbName)).query(sql, args)).rows; }
+export async function closeDb() { const all = [..._dbs.values()]; _dbs.clear(); await Promise.all(all.map(async (c) => (await c).end())); }
 
 // createEvent: a published, on-sale [TEST-PAY] event with one show and one GA ticket type.
 export async function createEvent({ holdTtlSeconds, price = 150_000, capacity = 10 } = {}) {
   const venueId = randomUUID();
-  await q('INSERT INTO venue (id, name, province_code) VALUES ($1,$2,$3)', [venueId, `[TEST-PAY] venue ${venueId.slice(0, 8)}`, '79']);
+  await q('INSERT INTO catalog.venue (id, name, province_code) VALUES ($1,$2,$3)', [venueId, `[TEST-PAY] venue ${venueId.slice(0, 8)}`, '79'], 'catalog');
   const now = Date.now(), slug = `test-pay-${now.toString(36)}`;
   const ev = await admin('POST', '/v1/admin/events', { slug, title: `[TEST-PAY] VNPay sandbox ${slug}`, summary: 'VNPay sandbox test',
     categoryId: CATEGORY, organizerName: 'dticket test', saleOpensAt: new Date(now - 60_000).toISOString(), coverMediaId: COVER,
@@ -113,8 +119,8 @@ export async function snapshot(orderId) {
   const refunds = await q(`SELECT id, kind, status, amount, attempt_count, provider_refund_ref, failure_reason, payment_attempt_id
       FROM refund WHERE order_id = $1 ORDER BY created_at`, [orderId]);
   const incidents = await q(`SELECT type, details FROM payment_incident WHERE order_id = $1 ORDER BY created_at`, [orderId]);
-  const tickets = await q(`SELECT status, count(*)::int n FROM ticketing.ticket WHERE order_id = $1 GROUP BY 1`, [orderId]).catch((e) => [{ error: e.message }]);
-  const email = await q(`SELECT status, to_addr, array_length(ticket_codes,1) codes FROM notification.email_message WHERE order_id = $1`, [orderId]);
+  const tickets = await q(`SELECT status, count(*)::int n FROM ticketing.ticket WHERE order_id = $1 GROUP BY 1`, [orderId], 'ticketing').catch((e) => [{ error: e.message }]);
+  const email = await q(`SELECT status, to_addr, array_length(ticket_codes,1) codes FROM notification.email_message WHERE order_id = $1`, [orderId], 'notification');
   const refs = attempts.map((a) => a.provider_ref);
   const callbacks = await q(`SELECT channel, provider_ref, signature_valid, outcome, response_body, payload->>'vnp_ResponseCode' rc,
       payload->>'vnp_TransactionStatus' ts, received_at FROM payment_callback_log WHERE provider_ref = ANY($1) ORDER BY received_at`, [refs]);

@@ -10,6 +10,7 @@
 import { randomUUID } from 'node:crypto';
 import { expect, test } from '@playwright/test';
 import { BuyerApi, admin, createSaleEvent, invariantViolations, mockIpnForm, postIpn, sqlValue, type ApiAnswer, type SaleEvent } from '../checkout-fixtures.js';
+import { EDGE_URL } from '../../apps/waiting-page/e2e/helpers.js';
 import { psql, containers, docker, killContainer, restoreStack, sleep } from '../chaos/harness.js';
 
 /** M1-M3 of backend/internal/payments/apply.go (moneyInvariants), restricted to one show's orders. */
@@ -94,8 +95,8 @@ const orderBody = (ev: SaleEvent, qty = 1) => ({ showId: ev.showId, items: [{ ti
 async function stackReady(): Promise<void> {
   await expect.poll(async () => {
     const r = await Promise.all([
-      fetch('http://localhost:8080/v1/me/orders/00000000-0000-4000-8000-000000000001', { signal: AbortSignal.timeout(5_000) }).then((x) => x.status).catch(() => 0),
-      fetch('http://localhost:8080/v1/events?status=on_sale', { signal: AbortSignal.timeout(5_000) }).then((x) => x.status).catch(() => 0),
+      fetch(`${EDGE_URL}/v1/me/orders/00000000-0000-4000-8000-000000000001`, { signal: AbortSignal.timeout(5_000) }).then((x) => x.status).catch(() => 0),
+      fetch(`${EDGE_URL}/v1/events?status=on_sale`, { signal: AbortSignal.timeout(5_000) }).then((x) => x.status).catch(() => 0),
     ]);
     return r.join(',');
   }, { timeout: 120_000, intervals: [1_000] }).toBe('401,200');
@@ -174,10 +175,10 @@ test('duplicate IPN: one success sent 20 times at once', async () => {
   expect(await sqlValue(`SELECT sold_count || '/' || held_count FROM commerce.ticket_type WHERE id = '${ev.gaId}'`)).toBe('2/0');
   // tickets are issued by ticketing from order.paid (Kafka): one live ticket per order item, one set in all
   const items = await sqlValue(`SELECT count(*) FROM commerce.order_item WHERE order_id = '${orderId}'`);
-  await expect.poll(() => sqlValue(`SELECT count(*) FROM ticketing.ticket WHERE order_id = '${orderId}'`), { timeout: 60_000 }).toBe(items);
+  await expect.poll(() => sqlValue(`SELECT count(*) FROM ticketing.ticket WHERE order_id = '${orderId}'`, 'ticketing'), { timeout: 60_000 }).toBe(items);
   await sleep(3_000); // a duplicate issue would land shortly after the first
-  expect(await sqlValue(`SELECT count(*) FROM ticketing.ticket WHERE order_id = '${orderId}'`)).toBe(items);
-  expect(await sqlValue(`SELECT coalesce(max(n), 0) FROM (SELECT count(*) n FROM ticketing.ticket WHERE order_id = '${orderId}' AND status IN ('VALID','CHECKED_IN') GROUP BY order_item_id) t`)).toBe('1');
+  expect(await sqlValue(`SELECT count(*) FROM ticketing.ticket WHERE order_id = '${orderId}'`, 'ticketing')).toBe(items);
+  expect(await sqlValue(`SELECT coalesce(max(n), 0) FROM (SELECT count(*) n FROM ticketing.ticket WHERE order_id = '${orderId}' AND status IN ('VALID','CHECKED_IN') GROUP BY order_item_id) t`, 'ticketing')).toBe('1');
   expect(await invariantViolations()).toEqual([]);
   expect(await moneyViolations(ev.showId)).toEqual([]);
 });

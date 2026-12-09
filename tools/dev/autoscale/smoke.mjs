@@ -2,9 +2,11 @@
 // ON_SALE event (venue by SQL, the rest by the backoffice API on :18081, X-Dev-Staff), a /dev/token buyer (:14020),
 // order, MOCK payment and its signed success IPN on :18080, then PAID and one issued ticket per item (ticketing
 // consumed order.paid from Kafka: proves the pods' K8S listener). Same steps as e2e/checkout-fixtures.ts, without
-// Playwright. Writes one event and one order to the dev database (nothing is deleted). Exit 1 on any failure.
+// Playwright. Writes one event and one order to the dev databases (nothing is deleted). Exit 1 on any failure.
+// SQL on three service databases (tools/dev/servicedb.mjs: <DB>_OWNER_DATABASE_URL, default the dticket-full instances).
 import { randomUUID } from 'node:crypto';
 import pg from 'pg';
+import { ownerClient } from '../servicedb.mjs';
 
 const EDGE = process.env.DEV_HPA_EDGE ?? 'http://localhost:18080';
 const ADMIN = process.env.DEV_HPA_ADMIN ?? 'http://localhost:18081';
@@ -49,14 +51,14 @@ async function until(what, fn, ok, timeoutMs = 90_000) {
   }
 }
 
-const db = new pg.Client({ connectionString: process.env.DATABASE_URL ?? 'postgres://dticket:dticket@localhost:5432/dticket' });
-await db.connect();
-const one = async (sql, args) => (await db.query(sql, args)).rows[0];
+const dbs = { catalog: ownerClient(pg, 'catalog'), commerce: ownerClient(pg, 'commerce'), ticketing: ownerClient(pg, 'ticketing') };
+await Promise.all(Object.values(dbs).map((c) => c.connect()));
+const one = async (db, sql, args) => (await dbs[db].query(sql, args)).rows[0];
 try {
-  const before = (await one('SELECT count(*)::int AS n FROM commerce.orders')).n;
+  const before = (await one('commerce', 'SELECT count(*)::int AS n FROM commerce.orders')).n;
   // event: venue (no venue admin route), event, show, GA type, publish, start sale
   const venueId = randomUUID();
-  await db.query('INSERT INTO venue (id, name, province_code) VALUES ($1, $2, $3)', [venueId, `dev-hpa smoke ${venueId.slice(0, 8)}`, '79']);
+  await dbs.catalog.query('INSERT INTO catalog.venue (id, name, province_code) VALUES ($1, $2, $3)', [venueId, `dev-hpa smoke ${venueId.slice(0, 8)}`, '79']);
   const now = Date.now();
   const slug = `dev-hpa-smoke-${now.toString(36)}`;
   const ev = await admin('POST', '/v1/admin/events', {
@@ -105,15 +107,15 @@ try {
 
   const paid = await until('PAID', () => call(EDGE, 'GET', `/v1/me/orders/${orderId}`, { headers: auth }), (a) => a.body?.status === 'PAID', 60_000);
   console.log(`order ${orderId} ${paid.body.status}`);
-  const items = (await one('SELECT count(*)::int AS n FROM commerce.order_item WHERE order_id = $1', [orderId])).n;
-  const tickets = await until('tickets issued', async () => (await one('SELECT count(*)::int AS n FROM ticketing.ticket WHERE order_id = $1', [orderId])).n, (n) => n >= items && items > 0, 90_000);
+  const items = (await one('commerce', 'SELECT count(*)::int AS n FROM commerce.order_item WHERE order_id = $1', [orderId])).n;
+  const tickets = await until('tickets issued', async () => (await one('ticketing', 'SELECT count(*)::int AS n FROM ticketing.ticket WHERE order_id = $1', [orderId])).n, (n) => n >= items && items > 0, 90_000);
   const mine = await call(EDGE, 'GET', '/v1/me/tickets', { headers: auth });
   console.log(`tickets issued ${tickets}/${items} items; GET /v1/me/tickets → ${mine.status}`);
-  const after = (await one('SELECT count(*)::int AS n FROM commerce.orders')).n;
+  const after = (await one('commerce', 'SELECT count(*)::int AS n FROM commerce.orders')).n;
   console.log(JSON.stringify({ ok: true, orderId, status: 'PAID', tickets, ordersBefore: before, ordersAfter: after }));
 } catch (e) {
   console.error(`dev:k8s:smoke FAILED: ${e.message}`);
   process.exitCode = 1;
 } finally {
-  await db.end();
+  await Promise.all(Object.values(dbs).map((c) => c.end()));
 }

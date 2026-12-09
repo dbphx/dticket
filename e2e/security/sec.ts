@@ -15,10 +15,12 @@ import { docker, compose, redisCli, psql, sleep } from '../chaos/harness.js';
 export { EDGE_URL, IDENTITY_URL, QUEUE_URL, sleep, psql, redisCli, docker, compose };
 export const MIN = 60_000;
 export const PROJECT = process.env.E2E_COMPOSE_PROJECT ?? 'dticket-full';
+/** A stack image: `dticket-<svc>:local`, or `<E2E_IMAGE_PREFIX>-<svc>:local` (a stack built under other tags). */
+export const image = (svc: string) => `${process.env.E2E_IMAGE_PREFIX ?? 'dticket'}-${svc}:local`;
 export const STAFF = '00000000-0000-4000-8000-0000000000e2';
 export const ADMIN_BASE = `${QUEUE_URL}/admin/v1/waiting-room/sessions`;
 /** The edge's own origin: a legitimate same-origin browser request carries it. */
-export const SITE_ORIGIN = 'http://localhost:8080';
+export const SITE_ORIGIN = new URL(EDGE_URL).origin;
 
 // ---------------------------------------------------------------- HTTP with a 500 log
 
@@ -338,14 +340,20 @@ export function me(token: string, headers: Record<string, string> = {}): Promise
 /** The first on-sale GA ticket type of a scheduled show (the dev seed: Đêm nhạc Mùa Hạ, "Vé thường"), cached. */
 let saleTarget: Promise<{ showId: string; ticketTypeId: string; eventId: string }> | undefined;
 export function orderTarget(): Promise<{ showId: string; ticketTypeId: string; eventId: string }> {
-  saleTarget ??= psql(`SELECT tt.show_id, tt.id, e.id FROM commerce.ticket_type tt JOIN catalog.show s ON s.id = tt.show_id JOIN catalog.event e ON e.id = s.event_id
-      WHERE e.status IN ('ON_SALE','SOLD_OUT') AND s.status = 'SCHEDULED' AND tt.mode = 'GA' AND tt.status = 'ACTIVE'
-        AND now() >= tt.sale_starts_at AND now() < tt.sale_ends_at AND tt.capacity > 0
-      ORDER BY e.slug, s.starts_at, tt.seq_no LIMIT 1`).then((rows) => {
-    const [row] = rows;
-    if (!row) throw new Error('no on-sale GA ticket type: is the dev seed loaded (cmd/migrate -seed)?');
-    return { showId: row[0]!, ticketTypeId: row[1]!, eventId: row[2]! };
-  });
+  // two databases (GO-API-147): the scheduled shows of on-sale events, in order, from catalog; then commerce's
+  // on-sale GA ticket types of those shows; the first show (in catalog's order) with one wins
+  saleTarget ??= (async () => {
+    const shows = await psql(`SELECT s.id, e.id FROM catalog.show s JOIN catalog.event e ON e.id = s.event_id
+      WHERE e.status IN ('ON_SALE','SOLD_OUT') AND s.status = 'SCHEDULED' ORDER BY e.slug, s.starts_at`, 'catalog');
+    const tts = shows.length === 0 ? [] : await psql(`SELECT tt.show_id, tt.id FROM commerce.ticket_type tt
+      WHERE tt.show_id IN (${shows.map(([id]) => `'${id}'`).join(',')}) AND tt.mode = 'GA' AND tt.status = 'ACTIVE'
+        AND now() >= tt.sale_starts_at AND now() < tt.sale_ends_at AND tt.capacity > 0 ORDER BY tt.seq_no`, 'commerce');
+    for (const [showId, eventId] of shows) {
+      const tt = tts.find(([s]) => s === showId);
+      if (tt) return { showId: showId!, ticketTypeId: tt[1]!, eventId: eventId! };
+    }
+    throw new Error('no on-sale GA ticket type: is the dev seed loaded (cmd/migrate -seed)?');
+  })();
   return saleTarget;
 }
 

@@ -11,6 +11,10 @@ export const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
 export const QUEUE_URL = process.env.E2E_QUEUE_URL ?? 'http://localhost:3000';
 export const EDGE_URL = process.env.E2E_BASE_URL ?? 'http://localhost:8080';
 export const IDENTITY_URL = process.env.E2E_IDENTITY_URL ?? 'http://127.0.0.1:4020';
+// the stack's other published origins (a second stack on shifted ports sets them all, see playwright.config.ts)
+export const ADMIN_URL = process.env.E2E_ADMIN_URL ?? 'http://localhost:8081';
+export const CDN_URL = process.env.E2E_CDN_URL ?? 'http://localhost:8090';
+export const S3_URL = process.env.E2E_S3_URL ?? 'http://localhost:9000';
 const STAFF_ID = '00000000-0000-4000-8000-0000000000e2';
 
 export interface Session { id: string; state: string; epoch: number }
@@ -180,8 +184,10 @@ export function redisFlushAll(): void {
   if (!out.includes('OK')) throw new Error(`FLUSHALL: ${out}`);
 }
 
-/** W16b needs `lsof` and POSIX signals (macOS/Linux) to find and pause the controller process. */
+/** W16b needs `lsof` and POSIX signals (macOS/Linux) to find and pause the controller process (`pnpm dev`), or a
+ *  compose stack (`E2E_COMPOSE_PROJECT`: `docker compose pause queue-controller`). */
 export function canPauseController(): boolean {
+  if (process.env.E2E_COMPOSE_PROJECT) return true;
   if (process.platform === 'win32') return false;
   try {
     execFileSync('lsof', ['-v'], { stdio: 'ignore', timeout: 5_000 });
@@ -206,8 +212,9 @@ function sh(cmd: string, args: string[]): string {
  * cannot be read from `ps`.)
  */
 export function controllerPids(): number[] {
-  const httpPid = Number(sh('lsof', ['-nP', '-iTCP:3000', '-sTCP:LISTEN', '-t']).trim().split('\n')[0]);
-  if (!httpPid) throw new Error('queue-http is not listening on :3000');
+  const port = new URL(QUEUE_URL).port || '3000';
+  const httpPid = Number(sh('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t']).trim().split('\n')[0]);
+  if (!httpPid) throw new Error(`queue-http is not listening on :${port}`);
   const rows = sh('ps', ['-axww', '-o', 'pid=,ppid=,command=']).split('\n')
     .map((l) => l.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/)).filter((m): m is RegExpMatchArray => !!m)
     .map((m) => ({ pid: Number(m[1]), cmd: m[3]! }));
@@ -225,6 +232,15 @@ export function controllerPids(): number[] {
  * to 60 s (§9.1), the dev one well under a second.
  */
 export async function withControllerStopped<T>(fn: () => Promise<T>): Promise<T> {
+  if (process.env.E2E_COMPOSE_PROJECT) { // the stack's controller containers, frozen (cgroup freezer) like SIGSTOP
+    const dc = (cmd: string) => execFileSync('docker', composeArgs(cmd, 'queue-controller'), { cwd: REPO_ROOT, env: dockerEnv(), stdio: 'ignore', timeout: 60_000 });
+    dc('pause');
+    try {
+      return await fn();
+    } finally {
+      dc('unpause');
+    }
+  }
   const pids = controllerPids();
   for (const p of pids) process.kill(p, 'SIGSTOP');
   try {
@@ -248,7 +264,7 @@ export async function loginVia(page: Page, customerId: string): Promise<void> {
   const next = new URL(page.url()).searchParams.get('next')!;
   expect(next.startsWith('/waiting')).toBe(true);
   await page.goto(`${next}#token=${encodeURIComponent(await token(customerId))}`);
-  await page.waitForURL((u) => u.port === '8080' && u.pathname === '/waiting', { timeout: 15_000 });
+  await page.waitForURL((u) => u.origin === new URL(EDGE_URL).origin && u.pathname === '/waiting', { timeout: 15_000 });
   // the token is taken from the fragment once and removed from the URL
   await expect.poll(() => new URL(page.url()).hash).toBe('');
 }

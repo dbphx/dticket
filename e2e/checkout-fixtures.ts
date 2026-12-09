@@ -3,11 +3,11 @@
 // Each test gets its own event: a fresh venue (SQL: there is no venue admin route), then the backoffice API
 // (:8081, X-Dev-Staff) for the event, show, ticket types, seat map, publish and sale start — the way staff do it.
 import { randomUUID } from 'node:crypto';
-import { EDGE_URL, token } from '../apps/waiting-page/e2e/helpers.js';
+import { ADMIN_URL, EDGE_URL, token } from '../apps/waiting-page/e2e/helpers.js';
 import { invariantsUnionSql } from '../tools/invariants/invariants.mjs';
-import { psql } from './chaos/harness.js';
+import { psql, type ServiceDb } from './chaos/harness.js';
 
-export const ADMIN_URL = process.env.E2E_ADMIN_URL ?? 'http://localhost:8081';
+export { ADMIN_URL };
 const STAFF_ID = '00000000-0000-4000-8000-0000000000e2';
 const CATEGORY = '01900000-0000-7000-8000-000000000001'; // dev seed "Âm nhạc"
 const COVER = '01900000-0000-7000-8000-000000000031'; // dev seed cover (publish needs one, 01 §1.3)
@@ -43,7 +43,7 @@ export interface SaleEventOptions {
 /** A published, ON_SALE event with one show; returns its ids. */
 export async function createSaleEvent(o: SaleEventOptions): Promise<SaleEvent> {
   const venueId = randomUUID();
-  await psql(`INSERT INTO venue (id, name, province_code) VALUES ('${venueId}', 'E2E venue ${venueId.slice(0, 8)}', '79')`);
+  await psql(`INSERT INTO catalog.venue (id, name, province_code) VALUES ('${venueId}', 'E2E venue ${venueId.slice(0, 8)}', '79')`, 'catalog');
   if (o.seats) {
     const r = await fetch(`${ADMIN_URL}/v1/admin/venues/${venueId}/seatmap`, {
       method: 'PUT',
@@ -166,12 +166,13 @@ export async function postIpn(fields: URLSearchParams): Promise<number> {
   }
 }
 
-/** Every inventory invariant violation as "name: row" (empty = healthy): backend/internal/inventory/invariants.sql. */
+/** Every inventory invariant violation as "name: row" (empty = healthy): backend/internal/inventory/invariants.sql,
+ *  commerce's own checks (unqualified tables: psql's search_path is commerce). */
 export async function invariantViolations(): Promise<string[]> {
-  return (await psql(invariantsUnionSql())).map((r) => r.join('|'));
+  return (await psql(invariantsUnionSql(), 'commerce')).map((r) => r.join('|'));
 }
 
-/** One column of one row (psql -At). */
-export async function sqlValue(sql: string): Promise<string> {
-  return (await psql(sql))[0]?.[0] ?? '';
+/** One column of one row (psql -At) on one service's database. */
+export async function sqlValue(sql: string, db: ServiceDb = 'commerce'): Promise<string> {
+  return (await psql(sql, db))[0]?.[0] ?? '';
 }

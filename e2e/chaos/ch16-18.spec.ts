@@ -10,9 +10,9 @@
 //         invariants empty after recovery.
 import { randomUUID } from 'node:crypto';
 import { expect, test } from '@playwright/test';
-import { endLiveSessions, waitForEdgeState } from '../../apps/waiting-page/e2e/helpers.js';
+import { EDGE_URL, endLiveSessions, waitForEdgeState } from '../../apps/waiting-page/e2e/helpers.js';
 import { BuyerApi, createSaleEvent, invariantViolations, mockIpnForm, postIpn, sqlValue, type ApiAnswer } from '../checkout-fixtures.js';
-import { compose, containers, killContainer, restoreStack, sleep, startContainer, waitHealthy } from './harness.js';
+import { compose, containers, killContainer, PG_SERVICE, restoreStack, sleep, startContainer, waitHealthy } from './harness.js';
 
 test.beforeAll(async () => {
   await restoreStack();
@@ -47,7 +47,7 @@ async function orderUntilAnswered(b: BuyerApi, body: unknown, key: string, deadl
 async function apiAnswers(): Promise<void> {
   await expect.poll(async () => {
     // commerce answers (the catalog routes are another service since Task 12): unauthenticated → 401
-    const r = await fetch('http://localhost:8080/v1/me/orders/00000000-0000-4000-8000-000000000001', { signal: AbortSignal.timeout(5_000) }).catch(() => null);
+    const r = await fetch(`${EDGE_URL}/v1/me/orders/00000000-0000-4000-8000-000000000001`, { signal: AbortSignal.timeout(5_000) }).catch(() => null);
     return r?.status ?? 0;
   }, { timeout: 120_000, intervals: [1_000] }).toBe(401);
 }
@@ -125,13 +125,13 @@ test('CH-18 Postgres restarts during a 50-buyer burst: no oversell, invariants e
   test.setTimeout(6 * 60_000);
   const CAPACITY = 30;
   const ev = await createSaleEvent({ ga: { capacity: CAPACITY }, slugPrefix: 'ch18' });
-  const [pg] = await containers('postgres');
+  const [pg] = await containers(PG_SERVICE.commerce); // commerce's instance: orders, holds, inventory
   const body = { showId: ev.showId, items: [{ ticketTypeId: ev.gaId, qty: 1 }] };
   const buyers = await Promise.all(Array.from({ length: 50 }, () => BuyerApi.create()));
   const deadline = Date.now() + 180_000;
   const burst = buyers.map((b, i) => sleep(i * 20).then(() => orderUntilAnswered(b, body, randomUUID(), deadline)));
   await sleep(400);
-  await compose(['restart', '-t', '5', 'postgres'], { timeoutMs: 120_000 });
+  await compose(['restart', '-t', '5', PG_SERVICE.commerce], { timeoutMs: 120_000 });
   await waitHealthy(pg!);
   const finals = await Promise.all(burst);
   await apiAnswers();

@@ -17,7 +17,8 @@ name="$(basename "$script" .js)"
 run="$name-$(date +%Y%m%d-%H%M%S)${RUN_TAG:+-$RUN_TAG}"
 K6_IMAGE="${K6_IMAGE:-grafana/k6:0.54.0}"
 REDIS=(docker exec dticket-full-redis-1 redis-cli --tls --cacert /tls/ca.pem -a "${REDIS_PASSWORD:-dticket-redis-dev}" --no-auth-warning)
-PSQL=(docker exec dticket-full-postgres-1 psql -U dticket -d dticket -X -A -t -F' ')
+# the backends of every service database, per instance (database per service, GO-API-147)
+PG_INSTANCES=(pg-commerce pg-wrcat pg-core)
 
 (
   while true; do
@@ -33,10 +34,13 @@ statsampler=$!
       echo "$ts q active=$("${REDIS[@]}" zcard "wr:$Q:active" 2>/dev/null) serving=$("${REDIS[@]}" get "wr:$Q:serving" 2>/dev/null) issued=$("${REDIS[@]}" get "wr:$Q:issued" 2>/dev/null) leader=$("${REDIS[@]}" get "wr:$Q:leader" 2>/dev/null) state=$("${REDIS[@]}" hget "wr:$Q:cfg" state 2>/dev/null) brake=$("${REDIS[@]}" hget "wr:$Q:cfg" brakeFactor 2>/dev/null) stats[$((ts-1))]=$("${REDIS[@]}" hgetall "wr:$Q:stats:$((ts-1))" 2>/dev/null | paste -sd, -)"
     fi
     "${REDIS[@]}" info all 2>/dev/null | tr -d '\r' | grep -E '^(connected_clients|blocked_clients|instantaneous_ops_per_sec|used_memory_human|rejected_connections|total_commands_processed|evicted_keys|used_cpu_sys|used_cpu_user):' | sed "s/^/$ts redis /"
-    "${PSQL[@]}" -c "select '$ts pg', usename, coalesce(state,'-'), count(*) from pg_stat_activity where datname='dticket' group by 2,3 order by 2,3" 2>/dev/null
+    for inst in "${PG_INSTANCES[@]}"; do
+      docker exec "dticket-full-$inst-1" psql -U dticket -d postgres -X -A -t -F' ' \
+        -c "select '$ts pg $inst', datname, usename, coalesce(state,'-'), count(*) from pg_stat_activity where datname is not null and datname <> 'postgres' group by 2,3,4 order by 2,3,4" 2>/dev/null
+    done
     # pgbouncer pools: clients waiting for a server connection and the longest wait (svc_waitingroom is shared by
     # every queue-http / queue-controller on this data layer, the k8s dev stack's too)
-    docker exec -e PGPASSWORD=dticket dticket-full-postgres-1 psql -h pgbouncer -p 6432 -U dticket -d pgbouncer -X -A -t -F' ' -c 'SHOW POOLS' 2>/dev/null \
+    docker exec -e PGPASSWORD=dticket dticket-full-pg-commerce-1 psql -h pgbouncer -p 6432 -U dticket -d pgbouncer -X -A -t -F' ' -c 'SHOW POOLS' 2>/dev/null \
       | awk -v ts="$ts" '$2 ~ /^svc_(waitingroom|commerce)$/ {print ts, "pgb", $2, "cl_active=" $3, "cl_waiting=" $4, "sv_active=" $7, "sv_idle=" $10, "maxwait_s=" $14 "." sprintf("%06d", $15)}'
     if [[ -n "${SID:-}" ]]; then
       curl -s -m 2 -H 'x-dev-staff: 00000000-0000-4000-8000-00000000b001' "http://127.0.0.1:3000/admin/v1/waiting-room/sessions/$SID/live" \

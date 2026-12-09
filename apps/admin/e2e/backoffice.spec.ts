@@ -1,5 +1,6 @@
 import { fileURLToPath } from 'node:url';
 import { expect, test } from '@playwright/test';
+import { CDN_URL, EDGE_URL } from '../../waiting-page/e2e/helpers.js';
 
 // Backoffice event management (apps/admin, api /v1/admin/*): a staff member creates an event, a show and a
 // GA ticket type, uploads a cover (presigned PUT to the object store's upload bucket, processed, served by the CDN :8090), publishes it and
@@ -82,7 +83,7 @@ test('backoffice: create, schedule, price, publish, open the sale; the public pa
   await expect(page.locator('#flash').getByRole('status')).toContainText('Đã cập nhật ảnh bìa', { timeout: 40_000 });
   const preview = page.locator('img[data-cover]');
   await expect(preview).toBeVisible();
-  await expect(preview).toHaveAttribute('src', /^http:\/\/localhost:8090\/media\/\d{4}\/\d{2}\/[0-9a-f-]{36}_w960\.jpg$/);
+  await expect(preview).toHaveAttribute('src', new RegExp(`^${CDN_URL}/media/\\d{4}/\\d{2}/[0-9a-f-]{36}_w960\\.jpg$`));
   // the preview has srcset + sizes="480px": its naturalWidth is density-corrected (candidate width / 480 px slot),
   // so it is not the file's width. Decode the files themselves: the w960 key is 960 px wide, and the candidate
   // the browser loaded has the width its name says.
@@ -106,7 +107,7 @@ test('backoffice: create, schedule, price, publish, open the sale; the public pa
   await expect(page.locator('h1 [data-status]')).toHaveAttribute('data-status', 'ON_SALE');
 
   // "Xem trang công khai" opens the buyer site (:8080), not the backoffice (:8081)
-  await expect(page.getByRole('link', { name: 'Xem trang công khai' })).toHaveAttribute('href', `http://localhost:8080/events/${slug}`);
+  await expect(page.getByRole('link', { name: 'Xem trang công khai' })).toHaveAttribute('href', `${EDGE_URL}/events/${slug}`);
   // the list shows it under "Đang bán"
   await page.getByRole('link', { name: '← Sự kiện của tôi' }).click();
   await page.getByRole('link', { name: 'Đang bán' }).click();
@@ -114,7 +115,7 @@ test('backoffice: create, schedule, price, publish, open the sale; the public pa
 
   // buyer site: the title as text (no markup), the price
   const pub = await page.context().newPage();
-  await pub.goto(`http://localhost:8080/events/${slug}`); // the buyer edge
+  await pub.goto(`${EDGE_URL}/events/${slug}`); // the buyer edge
   await expect(pub.getByText(title).first()).toBeVisible();
   await expect(pub.locator('b', { hasText: 'Đêm nhạc' })).toHaveCount(0);
   await expect(pub.locator('body')).toContainText('500.000');
@@ -140,8 +141,8 @@ test('backoffice: create, schedule, price, publish, open the sale; the public pa
   // the same browser may still show the old copy for that second (by design, not a redirect failure)
   const other = await page.context().browser()!.newContext({ locale: 'vi-VN' });
   const old = await other.newPage();
-  await old.goto(`http://localhost:8080/events/${slug}`);
-  await expect(old).toHaveURL(`http://localhost:8080/events/${moved}`);
+  await old.goto(`${EDGE_URL}/events/${slug}`);
+  await expect(old).toHaveURL(`${EDGE_URL}/events/${moved}`);
   await expect(old.getByText(title).first()).toBeVisible();
   await expect(old.locator('img#cover')).toHaveAttribute('src', /_w960\.jpg$/);
   await other.close();

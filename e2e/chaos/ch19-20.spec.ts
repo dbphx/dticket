@@ -59,15 +59,18 @@ const inList = (ids: string[]) => ids.map((id) => `'${id}'`).join(',');
 
 /** Every paid order has exactly one ticket, notification saw it once, and the show has no other ticket. */
 async function ticketsExactlyOnce(ev: SaleEvent, orderIds: string[], timeoutMs: number): Promise<void> {
-  await expect.poll(async () => Number(await sqlValue(`SELECT count(DISTINCT order_id) FROM ticketing.ticket WHERE order_id IN (${inList(orderIds)})`)),
+  await expect.poll(async () => Number(await sqlValue(`SELECT count(DISTINCT order_id) FROM ticketing.ticket WHERE order_id IN (${inList(orderIds)})`, 'ticketing')),
     { timeout: timeoutMs, intervals: [1_000] }).toBe(orderIds.length);
-  expect(Number(await sqlValue(`SELECT count(*) FROM ticketing.ticket WHERE show_id = '${ev.showId}'`)), 'one ticket per order (qty 1), no duplicate')
+  expect(Number(await sqlValue(`SELECT count(*) FROM ticketing.ticket WHERE show_id = '${ev.showId}'`, 'ticketing')), 'one ticket per order (qty 1), no duplicate')
     .toBe(orderIds.length);
   // the notification consumer saw each tickets.issued once (its inbox; the /dev/token buyers have no e-mail address,
-  // so no email_message row is written for them)
-  await expect.poll(async () => Number(await sqlValue(`SELECT count(*) FROM notification.inbox i JOIN ticketing.outbox o ON o.id = i.event_id
-      WHERE o.type = 'tickets.issued' AND o.key IN (${inList(orderIds)})`)),
-  { timeout: timeoutMs, intervals: [1_000] }).toBe(orderIds.length);
+  // so no email_message row is written for them). Two databases: the tickets.issued ids from ticketing's outbox,
+  // then notification's inbox rows of those ids.
+  await expect.poll(async () => {
+    const issued = (await psql(`SELECT id FROM ticketing.outbox WHERE type = 'tickets.issued' AND key IN (${inList(orderIds)})`, 'ticketing')).map((r) => r[0]!);
+    if (issued.length === 0) return 0;
+    return Number(await sqlValue(`SELECT count(*) FROM notification.inbox WHERE event_id IN (${inList(issued)})`, 'notification'));
+  }, { timeout: timeoutMs, intervals: [1_000] }).toBe(orderIds.length);
   expect(await sqlValue(`SELECT count(*) FROM commerce.outbox WHERE published_at IS NULL AND key IN (${inList(orderIds)})`)).toBe('0');
 }
 
@@ -105,11 +108,11 @@ test('CH-19 Kafka stopped 60 s during checkout: no lost tickets, the waiting roo
   // their events wait in the outbox; the waiting room has not seen order.paid, so every admission is still held
   expect(Number(await sqlValue(`SELECT count(*) FROM commerce.outbox WHERE type = 'order.paid' AND published_at IS NULL AND key IN (${inList(orderIds)})`)))
     .toBe(N);
-  expect(Number(await sqlValue(`SELECT count(*) FROM ticketing.ticket WHERE show_id = '${ev.showId}'`))).toBe(0);
+  expect(Number(await sqlValue(`SELECT count(*) FROM ticketing.ticket WHERE show_id = '${ev.showId}'`, 'ticketing'))).toBe(0);
   expect((await liveStats(gate.id)).activeAdmissions, 'no release without Kafka').toBe(N);
   const left = 60_000 - (Date.now() - stoppedAt);
   if (left > 0) await sleep(left);
-  expect(Number(await sqlValue(`SELECT count(*) FROM waitingroom.waiting_room_admission WHERE session_id = '${gate.id}' AND released_at IS NOT NULL`)))
+  expect(Number(await sqlValue(`SELECT count(*) FROM waitingroom.waiting_room_admission WHERE session_id = '${gate.id}' AND released_at IS NOT NULL`, 'waitingroom')))
     .toBe(0);
 
   await compose(['start', 'kafka'], { timeoutMs: 60_000 });
@@ -117,7 +120,7 @@ test('CH-19 Kafka stopped 60 s during checkout: no lost tickets, the waiting roo
   // relays drain, ticketing issues, notification mails, the waiting room releases (waitingroom.orders)
   await ticketsExactlyOnce(ev, orderIds, 180_000);
   await expect.poll(async () => Number(await sqlValue(
-    `SELECT count(*) FROM waitingroom.waiting_room_admission WHERE session_id = '${gate.id}' AND released_at IS NOT NULL`)),
+    `SELECT count(*) FROM waitingroom.waiting_room_admission WHERE session_id = '${gate.id}' AND released_at IS NOT NULL`, 'waitingroom')),
   { timeout: 120_000, intervals: [1_000] }).toBe(N);
   await expect.poll(async () => (await liveStats(gate.id)).activeAdmissions, { timeout: 30_000 }).toBe(0);
   expect(await sqlValue(`SELECT sold_count || '/' || held_count FROM commerce.ticket_type WHERE id = '${ev.gaId}'`)).toBe(`${N}/0`);

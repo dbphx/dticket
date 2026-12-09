@@ -1,6 +1,7 @@
 import { request as httpRequest } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { expect, test, type APIRequestContext } from '@playwright/test';
+import { CDN_URL, S3_URL } from '../../waiting-page/e2e/helpers.js';
 
 // Media store + fake CDN (01 §1.6; docker-compose services s3, s3-init, cdn; `pnpm full:up` or `pnpm dev`):
 // a cover uploaded through the backoffice api (presign → PUT to the upload bucket → complete → media.process,
@@ -8,8 +9,8 @@ import { expect, test, type APIRequestContext } from '@playwright/test';
 // serves nothing but processed media keys, and the store refuses anonymous reads of the upload bucket and any
 // anonymous listing.
 const STAFF = '00000000-0000-4000-8000-0000000000a1';
-const CDN = 'http://localhost:8090';
-const STORE = 'http://localhost:9000';
+const CDN = CDN_URL;
+const STORE = S3_URL;
 const MEDIA_BUCKET = 'dticket-media-dev';
 const UPLOAD_BUCKET = 'dticket-uploads-dev';
 const JPEG = readFileSync(new URL('../../../infra/s3/seed/media/2026/01/01900000-0000-7000-8000-000000000032.jpg', import.meta.url));

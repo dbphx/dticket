@@ -21,7 +21,7 @@ test.beforeAll(async () => {
 
 /** The verify keys of the stack: kid → raw Ed25519 public key (ACTIVE and RETIRED). */
 async function signingKeys(): Promise<Map<number, Uint8Array>> {
-  const rows = await psql(`SELECT kid, encode(public_key, 'hex') FROM ticketing.ticket_signing_key WHERE status <> 'REVOKED'`);
+  const rows = await psql(`SELECT kid, encode(public_key, 'hex') FROM ticketing.ticket_signing_key WHERE status <> 'REVOKED'`, 'ticketing');
   return new Map(rows.map(([kid, hex]) => [Number(kid), Uint8Array.from(Buffer.from(hex!, 'hex'))]));
 }
 
@@ -78,14 +78,14 @@ test('my tickets: buy → /tickets with a QR that verifies; offline reload keeps
   const show = page.locator(`.show[data-show="${ev.showId}"]`);
   await expect(show.locator('h2')).toHaveText(`E2E ${ev.slug}`);
   await expect(show.locator('.when')).toHaveText(/\d\d\/\d\d\/\d{4} · \d\d:\d\d/);
-  await expect(ticket.locator('.code')).toHaveText(await sqlValue(`SELECT code FROM ticketing.ticket WHERE id = '${ticketId}'`));
+  await expect(ticket.locator('.code')).toHaveText(await sqlValue(`SELECT code FROM ticketing.ticket WHERE id = '${ticketId}'`, 'ticketing'));
   await expect(page.locator('#hint')).toHaveText('Tăng độ sáng màn hình khi quét vé');
 
   // the QR on screen is the ticket's signed text, and it verifies offline with the public key
   const svg = `[data-ticket="${ticketId}"] svg.qr`;
   await expect(page.locator(svg)).toHaveAttribute('data-mode', 'alphanumeric');
   const text = await decodeQr(page, svg);
-  expect(text).toBe(await sqlValue(`SELECT qr_payload FROM ticketing.ticket WHERE id = '${ticketId}'`));
+  expect(text).toBe(await sqlValue(`SELECT qr_payload FROM ticketing.ticket WHERE id = '${ticketId}'`, 'ticketing'));
   const v = await verify(text!, await signingKeys());
   expect(v.ok, JSON.stringify(v)).toBe(true);
   if (v.ok) expect(v.payload.showId).toBe(ev.showId);
@@ -147,5 +147,5 @@ test('my tickets: buy → /tickets with a QR that verifies; offline reload keeps
   await expect(voided.locator('.status')).toHaveText('Vé đã huỷ');
   await expect(voided.locator('svg')).toHaveCount(0);
   await expect(voided.getByRole('button', { name: 'Phóng to QR' })).toHaveCount(0);
-  expect(await sqlValue(`SELECT void_reason FROM ticketing.ticket WHERE id = '${ticketId}'`)).toBe('SHOW_CANCELLED');
+  expect(await sqlValue(`SELECT void_reason FROM ticketing.ticket WHERE id = '${ticketId}'`, 'ticketing')).toBe('SHOW_CANCELLED');
 });

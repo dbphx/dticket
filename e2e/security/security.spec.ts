@@ -6,12 +6,12 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join as pathJoin } from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
-import { REPO_ROOT, liveStats, patchSession, waitForEdgeState } from '../../apps/waiting-page/e2e/helpers.js';
+import { ADMIN_URL, REPO_ROOT, liveStats, patchSession, waitForEdgeState } from '../../apps/waiting-page/e2e/helpers.js';
 import { restoreStack } from '../chaos/harness.js';
 import {
   EDGE_URL, IDENTITY_URL, QUEUE_URL, REAL_QH_URL, SITE_ORIGIN, STAFF, action, admin, admit, admitted, clearDestinationLimits,
   clearOtpIpLimit, devKeys, devToken, endLiveSessions, entryField, errCode, expectErr, flags, flipSig, freshEmail, freshPhone, hs256,
-  http500s, inNetwork, jwtParts, join, joined, lastCode, logout, me, openSession, order, otpLogin, otpRequest, otpVerify, psql,
+  http500s, image, inNetwork, jwtParts, join, joined, lastCode, logout, me, openSession, order, otpLogin, otpRequest, otpVerify, psql,
   redeem, redisCli, redisDelPattern, refresh, req, runImage, seen, setRefreshCookie, signAccess, signAdmission, signTicket, sleep,
   qParam, startRealModeQueue, stopRealModeQueue, tamper, ticketPayload, unsigned, wrongCode, wrQ, type Buyer, type Res,
 } from './sec.js';
@@ -85,14 +85,14 @@ test('SEC-01 forged queue ticket (altered seq / HMAC / kid) on /redeem, /join, /
   // a forged existingTicket does not waive Turnstile
   expectErr(await join(c.token, { existingTicket: forged[1]![1] }), 403, 'BOT_CHECK_FAILED', 'forged existingTicket, no turnstile');
 
-  const before = await psql(`SELECT count(*) FROM waiting_room_admission WHERE session_id = '${sid(s)}'`);
+  const before = await psql(`SELECT count(*) FROM waitingroom.waiting_room_admission WHERE session_id = '${sid(s)}'`, 'waitingroom');
   expect(before[0]![0]).toBe('0');
   expect(await entryField(a.cid, 'seq')).toBe(String(a.seq));
   expect(await entryField(a.cid, 'status')).toBe('WAITING');
 
   // the real buyer with the real ticket gets through
   await admit(a);
-  const after = await psql(`SELECT customer_id FROM waiting_room_admission WHERE session_id = '${sid(s)}'`);
+  const after = await psql(`SELECT customer_id FROM waitingroom.waiting_room_admission WHERE session_id = '${sid(s)}'`, 'waitingroom');
   expect(after.map((r) => r[0])).toEqual([a.cid]);
 });
 
@@ -229,7 +229,7 @@ test('SEC-06 admin revokes a customer: admission refused at the guard within the
   expectErr(await me(a.token), 403, 'WR_REVOKED', 'me after revoke');
   await req('DELETE', `${EDGE_URL}/wr/v1/me${qParam()}`, { bearer: a.token });
   expectErr(await join(a.token), 403, 'WR_REVOKED', 'leave, then join again'); // revoked is final for the session
-  const rows = await psql(`SELECT customer_id, reason FROM waiting_room_revocation WHERE session_id = '${s.id}'`);
+  const rows = await psql(`SELECT customer_id, reason FROM waitingroom.waiting_room_revocation WHERE session_id = '${s.id}'`, 'waitingroom');
   expect(rows).toEqual([[a.cid, 'SEC-06 abuse']]);
   expect((await order(b.token, b.admission)).status).toBe(201); // the honest buyer is unaffected
 });
@@ -397,7 +397,7 @@ test('SEC-09 join flood from one customer → 429 RATE_LIMITED after 5/min; one 
   }
   expect(new Set(ok.map((r) => r.body.seq)).size).toBe(1);
   await expect.poll(async () => (await liveStats(s.id)).issued, { timeout: 5_000 }).toBe(issued0 + 1);
-  await expect.poll(async () => (await psql(`SELECT count(*), min(seq) FROM waiting_room_ticket WHERE session_id = '${s.id}' AND customer_id = '${cid}'`))[0],
+  await expect.poll(async () => (await psql(`SELECT count(*), min(seq) FROM waitingroom.waiting_room_ticket WHERE session_id = '${s.id}' AND customer_id = '${cid}'`, 'waitingroom'))[0],
     { timeout: 15_000, intervals: [500] }).toEqual(['1', String(ok[0]!.body.seq)]);
   expectErr(await join(token), 429, 'RATE_LIMITED', 'still limited');
   // no per-IP limit in the app (§7.2: mobile NAT): 30 more buyers from the same IP all get in
@@ -449,11 +449,11 @@ test('SEC-10 multi-account farm: > 8 accounts per IP → IP_FANOUT, > 3 per devi
   const top = got.find((f) => f.customerId === dev[3]!.cid)!;
   expect(top.customerScore).toBe(80);
   expect(top.priority).toBe(true);
-  const pg = await psql(`SELECT rule, count(*) FROM waiting_room_flag WHERE session_id = '${s.id}' GROUP BY rule ORDER BY rule`);
+  const pg = await psql(`SELECT rule, count(*) FROM waitingroom.waiting_room_flag WHERE session_id = '${s.id}' GROUP BY rule ORDER BY rule`, 'waitingroom');
   expect(pg).toEqual([['DEVICE_FANOUT', '1'], ['IP_FANOUT', String(want.IP_FANOUT.size)]]);
 
   // flags never revoke: the most suspicious account still gets admitted and orders
-  expect((await psql(`SELECT count(*) FROM waiting_room_revocation WHERE session_id = '${s.id}'`))[0]![0]).toBe('0');
+  expect((await psql(`SELECT count(*) FROM waitingroom.waiting_room_revocation WHERE session_id = '${s.id}'`, 'waitingroom'))[0]![0]).toBe('0');
   const d4 = await admit(dev[3]!);
   expect((await order(d4.token, d4.admission)).status).toBe(201);
 });
@@ -499,7 +499,7 @@ test('SEC-11 SUPERHUMAN_REDEEM: several accounts from one IP redeem < 300 ms aft
     expect(f.details.accounts).toBeGreaterThanOrEqual(2);
   }
   expect(flagged.has(human.cid)).toBe(false);
-  expect((await psql(`SELECT count(*) FROM waiting_room_revocation WHERE session_id = '${s.id}'`))[0]![0]).toBe('0');
+  expect((await psql(`SELECT count(*) FROM waitingroom.waiting_room_revocation WHERE session_id = '${s.id}'`, 'waitingroom'))[0]![0]).toBe('0');
 });
 
 // ---------------------------------------------------------------- SEC-12 … SEC-14: OTP, sessions, CSRF
@@ -519,7 +519,7 @@ test('SEC-12a OTP: 5 wrong codes kill the challenge, even for the right code', a
   const right = await otpVerify(challengeId, code);
   expectErr(right, 429, 'OTP_LOCKED', 'right code after 5 wrong');
   expect(setRefreshCookie(right)).toBeNull();
-  const row = await psql(`SELECT attempts, consumed_at IS NULL FROM identity.otp_challenge WHERE id = '${challengeId}'`);
+  const row = await psql(`SELECT attempts, consumed_at IS NULL FROM identity.otp_challenge WHERE id = '${challengeId}'`, 'identity');
   expect(row).toEqual([['5', 't']]);
   expectErr(await otpVerify('not-a-uuid', code), 400, 'OTP_INVALID', 'challengeId not a uuid');
   expectErr(await otpVerify(randomUUID(), code), 400, 'OTP_INVALID', 'unknown challenge');
@@ -609,13 +609,13 @@ test('SEC-12d OTP: known and unknown destinations get byte-identical answers; no
     await clearDestinationLimits(known);
     await clearDestinationLimits(unknown);
   }
-  const before = (await psql('SELECT count(*) FROM identity.otp_challenge'))[0]![0];
+  const before = (await psql('SELECT count(*) FROM identity.otp_challenge', 'identity'))[0]![0];
   for (const d of ['+14155550123', '+8613800138000', '+447911123456', '+33612345678', '0084912345678', '+84 12', '+840912345678', '+85291234567']) {
     const r = await otpRequest(d, 'sms');
     expectErr(r, 400, 'VALIDATION_FAILED', `sms to ${d}`);
     expect(r.body.error.details.fields.destination).toMatch(/\+84/);
   }
-  expect((await psql('SELECT count(*) FROM identity.otp_challenge'))[0]![0]).toBe(before);
+  expect((await psql('SELECT count(*) FROM identity.otp_challenge', 'identity'))[0]![0]).toBe(before);
   expect((await otpRequest(`09${String(Date.now()).slice(-8)}`, 'sms')).status).toBe(200); // local 0-prefixed VN number
 });
 
@@ -635,7 +635,7 @@ test('SEC-13 refresh token reuse after rotation revokes the family; logout and l
   expectErr(reuse, 401, 'REFRESH_INVALID', 'rotated token reused after the grace');
   expect(setRefreshCookie(reuse)).toBe('');
   expectErr(await refresh(rt2), 401, 'REFRESH_INVALID', 'the current token of the stolen family');
-  const fam = await psql(`SELECT count(*), count(revoked_at), string_agg(DISTINCT revoke_reason, ',') FROM identity.session WHERE subject_id = '${l.customerId}'`);
+  const fam = await psql(`SELECT count(*), count(revoked_at), string_agg(DISTINCT revoke_reason, ',') FROM identity.session WHERE subject_id = '${l.customerId}'`, 'identity');
   expect(fam).toEqual([['2', '2', 'reuse_detected']]);
 
   const l2 = await otpLogin(freshPhone());
@@ -649,10 +649,10 @@ test('SEC-13 refresh token reuse after rotation revokes the family; logout and l
   const b = await otpLogin(phone); // a second device: another family
   expect(b.customerId).toBe(a.customerId);
   expect((await refresh(b.rt)).status).toBe(200);
-  const b2 = (await psql(`SELECT count(*) FROM identity.session WHERE subject_id = '${a.customerId}' AND revoked_at IS NULL AND rotated_at IS NULL`))[0]![0];
+  const b2 = (await psql(`SELECT count(*) FROM identity.session WHERE subject_id = '${a.customerId}' AND revoked_at IS NULL AND rotated_at IS NULL`, 'identity'))[0]![0];
   expect(b2).toBe('2');
   expect((await logout(a.rt, true)).status).toBe(204);
-  expect((await psql(`SELECT count(*) FROM identity.session WHERE subject_id = '${a.customerId}' AND revoked_at IS NULL`))[0]![0]).toBe('0');
+  expect((await psql(`SELECT count(*) FROM identity.session WHERE subject_id = '${a.customerId}' AND revoked_at IS NULL`, 'identity'))[0]![0]).toBe('0');
 });
 
 test('SEC-14 CSRF on the auth POSTs: non-JSON → 415, cross-site → 403, same-origin JSON passes', async ({ browser }) => {
@@ -724,8 +724,9 @@ test('SEC-15a a production build of the waiting page ignores #token= (and strips
   const check = async (prod: boolean) => {
     const ctx = await browser.newContext();
     if (prod) {
-      await ctx.route(/^http:\/\/localhost:8080\/waiting(\?|$)/, (r) => r.fulfill({ contentType: 'text/html', body: indexHtml }));
-      await ctx.route('http://localhost:8080/assets/**', (r) => {
+      const waitingPage = (u: URL) => u.origin === new URL(EDGE_URL).origin && u.pathname === '/waiting';
+      await ctx.route(waitingPage, (r) => r.fulfill({ contentType: 'text/html', body: indexHtml }));
+      await ctx.route(`${EDGE_URL}/assets/**`, (r) => {
         const f = pathJoin(out, new URL(r.request().url()).pathname);
         if (!existsSync(f)) return r.fallback();
         servedProd++;
@@ -751,7 +752,7 @@ test('SEC-15a a production build of the waiting page ignores #token= (and strips
   expect(new URL(prod.url).searchParams.get('next')).toMatch(/^\/waiting\?return=/);
 });
 
-test('SEC-15b identity (and commerce in the inprocess rollback) refuses to boot with dev settings under APP_ENV=production; the queue refuses mock adapters in production', async () => {
+test('SEC-15b identity refuses to boot with dev settings under APP_ENV=production, commerce refuses the removed inprocess identity, each service refuses the shared DATABASE_URL; the queue refuses mock adapters in production', async () => {
   test.setTimeout(180_000);
   const prodBase = { APP_ENV: 'production', OTP_PEPPER: 'x'.repeat(43), IDENTITY_PRIVATE_JWK: '{"kty":"OKP"}' };
   const api: [string, Record<string, string>, RegExp][] = [
@@ -764,20 +765,40 @@ test('SEC-15b identity (and commerce in the inprocess rollback) refuses to boot 
     ['APP_ENV=development but NODE_ENV=production', { APP_ENV: 'development', NODE_ENV: 'production', IDENTITY_DEV: '1' }, /IDENTITY_DEV=1 is only accepted/],
     ['APP_ENV unset', { IDENTITY_DEV: '1' }, /IDENTITY_DEV=1 is only accepted/],
   ];
-  // identity's settings are checked by the identity service, and by the api only when it runs identity
-  // (IDENTITY_MODE=inprocess, the rollback); the api in remote mode mounts no identity route
-  for (const [image, extra] of [['dticket-identity:local', {}], ['dticket-commerce:local', { IDENTITY_MODE: 'inprocess' }]] as const) {
-    for (const [what, env, msg] of api) {
-      const r = await runImage(image, { ...env, ...extra });
-      expect(r.code, `${image} ${what}: ${r.out}`).not.toBe(0);
-      expect(r.out, `${image} ${what}`).toContain('invalid configuration');
-      expect(r.out, `${image} ${what}`).toMatch(msg);
-    }
-    // control: the same image in a dev env gets past its configuration (then fails on the missing Postgres)
-    const ctl = await runImage(image, { APP_ENV: 'development', IDENTITY_DEV: '1', OTP_MODE: 'log', DATABASE_URL: 'postgres://u:p@127.0.0.1:1/x', ...extra });
-    expect(ctl.out, image).not.toContain('invalid configuration');
-    expect(ctl.code, image).not.toBe(0);
+  // identity's settings are checked by the identity service only: commerce no longer runs identity in process
+  // (IDENTITY_MODE=inprocess was removed with database per service, GO-API-147, and refuses to start)
+  const identityImage = image('identity');
+  const identityDb = { IDENTITY_DATABASE_URL: 'postgres://u:p@127.0.0.1:1/identity' }; // its own database; never reached
+  for (const [what, env, msg] of api) {
+    const r = await runImage(identityImage, { ...env, ...identityDb });
+    expect(r.code, `${identityImage} ${what}: ${r.out}`).not.toBe(0);
+    expect(r.out, `${identityImage} ${what}`).toContain('invalid configuration');
+    expect(r.out, `${identityImage} ${what}`).toMatch(msg);
   }
+  const devIdentity = { APP_ENV: 'development', IDENTITY_DEV: '1', OTP_MODE: 'log' };
+  // control: the same image in a dev env with its own database's DSN gets past its configuration (then fails on the
+  // unreachable Postgres)
+  const ctl = await runImage(identityImage, { ...devIdentity, ...identityDb });
+  expect(ctl.out, identityImage).not.toContain('invalid configuration');
+  expect(ctl.code, identityImage).not.toBe(0);
+  // ... and without it the shared DATABASE_URL is not read (no fallback): a startup error
+  const shared = await runImage(identityImage, { ...devIdentity, DATABASE_URL: 'postgres://u:p@127.0.0.1:1/x' });
+  expect(shared.code, shared.out).not.toBe(0);
+  expect(shared.out).toContain('IDENTITY_DATABASE_URL is required');
+
+  // commerce: the removed in-process identity refuses to start; the same config without it gets past configuration
+  const commerceImage = image('commerce');
+  const commerceDev = { APP_ENV: 'development', COMMERCE_DATABASE_URL: 'postgres://u:p@127.0.0.1:1/commerce' };
+  const inprocess = await runImage(commerceImage, { ...commerceDev, IDENTITY_MODE: 'inprocess' });
+  expect(inprocess.code, inprocess.out).not.toBe(0);
+  expect(inprocess.out).toContain('invalid configuration');
+  expect(inprocess.out).toContain('IDENTITY_MODE=inprocess was removed with database-per-service');
+  const commerceCtl = await runImage(commerceImage, commerceDev);
+  expect(commerceCtl.out, commerceImage).not.toContain('invalid configuration');
+  expect(commerceCtl.code, commerceImage).not.toBe(0);
+  const commerceShared = await runImage(commerceImage, { APP_ENV: 'development', DATABASE_URL: 'postgres://u:p@127.0.0.1:1/x' });
+  expect(commerceShared.code, commerceShared.out).not.toBe(0);
+  expect(commerceShared.out).toContain('COMMERCE_DATABASE_URL is required');
 
   const k = await devKeys();
   const queueBase = {
@@ -789,14 +810,20 @@ test('SEC-15b identity (and commerce in the inprocess rollback) refuses to boot 
   };
   const realModes = { IDENTITY_MODE: 'real', TURNSTILE_MODE: 'real', TURNSTILE_SECRET: 's', TURNSTILE_HOSTNAMES: 'tickets.example.vn', METRICS_MODE: 'real', STAFF_AUTH_MODE: 'real' };
   for (const mode of ['IDENTITY_MODE', 'TURNSTILE_MODE', 'METRICS_MODE', 'STAFF_AUTH_MODE']) {
-    const r = await runImage('dticket-queue:local', { ...queueBase, ...realModes, [mode]: 'mock' });
+    const r = await runImage(image('queue'), { ...queueBase, ...realModes, [mode]: 'mock' });
     expect(r.code, r.out).not.toBe(0);
     expect(r.out).toContain(`refusing to start in production with mock/unset adapters: ${mode}=mock`);
   }
-  const shortToken = await runImage('dticket-queue:local', { ...queueBase, ...realModes, INTERNAL_TOKEN: 'short' });
+  const shortToken = await runImage(image('queue'), { ...queueBase, ...realModes, INTERNAL_TOKEN: 'short' });
   expect(shortToken.out).toContain('INTERNAL_TOKEN (>= 16 chars) is required in production');
-  const all = await runImage('dticket-queue:local', { ...queueBase, ...realModes, REDIS_URL: 'redis://127.0.0.1:1', DATABASE_URL: 'postgres://u:p@127.0.0.1:1/x' });
+  const wrDb = 'postgres://u:p@127.0.0.1:1/waitingroom'; // the waiting room's own database; never reached
+  const all = await runImage(image('queue'), { ...queueBase, ...realModes, REDIS_URL: 'redis://127.0.0.1:1', WAITINGROOM_DATABASE_URL: wrDb });
   expect(all.out).not.toContain('invalid configuration'); // control: all-real config passes, then fails on the network
+  expect(all.code, all.out).not.toBe(0);
+  // the same config with only the shared DATABASE_URL: not read (no fallback), refused at configuration
+  const wrShared = await runImage(image('queue'), { ...queueBase, ...realModes, REDIS_URL: 'redis://127.0.0.1:1', DATABASE_URL: wrDb });
+  expect(wrShared.code, wrShared.out).not.toBe(0);
+  expect(wrShared.out).toContain('WAITINGROOM_DATABASE_URL is required');
 });
 
 test('SEC-16a Turnstile (stack: mock verifier, managed mode): a join without a valid token is refused', async () => {
@@ -944,12 +971,12 @@ test('SEC-18a open redirect: /login?next= and /waiting?return= stay on-site', as
 test('SEC-18b stored XSS: an event title / summary / description and a waiting-room message with HTML render as text', async ({ browser }) => {
   test.setTimeout(120_000);
   const slug = 'lien-hoan-am-nhac-thanh-pho';
-  const orig = (await psql(`SELECT encode(convert_to(title,'UTF8'),'hex'), encode(convert_to(summary,'UTF8'),'hex'), encode(convert_to(description_html,'UTF8'),'hex') FROM event WHERE slug = '${slug}'`))[0]!;
+  const orig = (await psql(`SELECT encode(convert_to(title,'UTF8'),'hex'), encode(convert_to(summary,'UTF8'),'hex'), encode(convert_to(description_html,'UTF8'),'hex') FROM catalog.event WHERE slug = '${slug}'`, 'catalog'))[0]!;
   const title = `<script>window.__xss='title'</script><img src=x onerror="window.__xss='title-img'">Sec`;
   const summary = `<svg onload="window.__xss='summary'"></svg>`;
   const desc = `<p>ok</p><img src=x onerror="window.__xss='desc'"><script>window.__xss='desc-script'</script>`
     + `<a href="javascript:window.__xss='desc-link'">x</a><iframe src="javascript:window.__xss='if'"></iframe>`;
-  await psql(`UPDATE event SET title = $x$${title}$x$, summary = $x$${summary}$x$, description_html = $x$${desc}$x$ WHERE slug = '${slug}'`);
+  await psql(`UPDATE catalog.event SET title = $x$${title}$x$, summary = $x$${summary}$x$, description_html = $x$${desc}$x$ WHERE slug = '${slug}'`, 'catalog');
   const ctx = await browser.newContext();
   try {
     const page = await ctx.newPage();
@@ -979,13 +1006,18 @@ test('SEC-18b stored XSS: an event title / summary / description and a waiting-r
     expect(hits).toEqual([]);
   } finally {
     await ctx.close();
-    await psql(`UPDATE event SET title = convert_from(decode('${orig[0]}','hex'),'UTF8'), summary = convert_from(decode('${orig[1]}','hex'),'UTF8'),
-      description_html = convert_from(decode('${orig[2]}','hex'),'UTF8') WHERE slug = '${slug}'`);
+    await psql(`UPDATE catalog.event SET title = convert_from(decode('${orig[0]}','hex'),'UTF8'), summary = convert_from(decode('${orig[1]}','hex'),'UTF8'),
+      description_html = convert_from(decode('${orig[2]}','hex'),'UTF8') WHERE slug = '${slug}'`, 'catalog');
   }
 });
 
 test('SEC-19a injection hygiene (OTP destination, event slug, admin ids): 4xx, never 500; the database is intact', async () => {
-  const counts = async () => (await psql('SELECT (SELECT count(*) FROM event), (SELECT count(*) FROM identity.customer), (SELECT count(*) FROM waiting_room_session)'))[0];
+  // three services, three databases: one count from each
+  const counts = async () => [
+    (await psql('SELECT count(*) FROM catalog.event', 'catalog'))[0]![0]!,
+    (await psql('SELECT count(*) FROM identity.customer', 'identity'))[0]![0]!,
+    (await psql('SELECT count(*) FROM waitingroom.waiting_room_session', 'waitingroom'))[0]![0]!,
+  ];
   const before = (await counts())!;
   const dests: [string, unknown][] = [
     ['sms', "0912345678' OR '1'='1"], ['sms', '0912345678; DROP TABLE customer;--'], ['sms', '+84912345678\u0000'],
@@ -1055,10 +1087,10 @@ test('SEC-19b X-Device-Hash: SQL-ish, oversized and invalid UTF-8 values → no 
   // honest buyers joining in the same writer batch
   const honest = await Promise.all(Array.from({ length: 5 }, async () => (await joined()).cid));
   const ids = [...buyers, ...honest].map((c) => `'${c}'`).join(',');
-  await expect.poll(async () => (await psql(`SELECT count(*) FROM waiting_room_ticket WHERE session_id = '${s.id}' AND customer_id IN (${ids})`))[0]![0],
+  await expect.poll(async () => (await psql(`SELECT count(*) FROM waitingroom.waiting_room_ticket WHERE session_id = '${s.id}' AND customer_id IN (${ids})`, 'waitingroom'))[0]![0],
     { timeout: 20_000, intervals: [500] }).toBe(String(buyers.length + honest.length));
   for (let i = 0; i < cases.length; i++) {
-    const row = (await psql(`SELECT coalesce(encode(convert_to(device_hash,'UTF8'),'hex'),'<null>') FROM waiting_room_ticket WHERE session_id = '${s.id}' AND customer_id = '${buyers[i]}'`))[0]![0]!;
+    const row = (await psql(`SELECT coalesce(encode(convert_to(device_hash,'UTF8'),'hex'),'<null>') FROM waitingroom.waiting_room_ticket WHERE session_id = '${s.id}' AND customer_id = '${buyers[i]}'`, 'waitingroom'))[0]![0]!;
     cases[i]![2](row === '<null>' ? null : Buffer.from(row, 'hex').toString('utf8'));
   }
   // a header value nginx itself refuses (> 8 KB line) is a 4xx, not a 5xx
@@ -1169,7 +1201,7 @@ test('SEC-20 a blocked customer is stopped at once with no session running: orde
   await clearDestinationLimits(login.destination, ['d60s']);
   const again = await otpLogin(login.destination);
   expect(again.accessToken).toBeTruthy();
-  const audits = await psql(`SELECT action FROM identity.audit_log WHERE target = '${login.customerId}' ORDER BY created_at`);
+  const audits = await psql(`SELECT action FROM identity.audit_log WHERE target = '${login.customerId}' ORDER BY created_at`, 'identity');
   expect(audits.map((r) => r[0])).toEqual(['CUSTOMER_BLOCK', 'CUSTOMER_UNBLOCK']);
   await endLiveSessions();
 });
@@ -1183,7 +1215,7 @@ test('SEC-20b admin writes take application/json only (415 for text/plain and fo
 });
 
 test('SEC-21 the buyer edge (:8080) serves neither the backoffice nor /v1/admin/*; the backoffice listener (:8081) serves only those', async () => {
-  const BACKOFFICE = 'http://127.0.0.1:8081';
+  const BACKOFFICE = ADMIN_URL.replace('//localhost', '//127.0.0.1');
   for (const path of ['/v1/admin/events', '/v1/admin/catalog/options', '/backoffice/', '/backoffice/index.html']) {
     const r = await req('GET', `${EDGE_URL}${path}`, { headers: staffJSON });
     expect(r.status, `${EDGE_URL}${path}`).toBe(404);

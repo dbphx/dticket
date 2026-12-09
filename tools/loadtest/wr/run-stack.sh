@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Starts the load-test ("bench") stack: postgres + pgbouncer (:6432, the svc_* DSNs of .env.example) + redis + kafka (+ kafka-init topics) + nginx (bench config) in docker, then the Go
+# Starts the load-test ("bench") stack: pg-commerce / pg-wrcat / pg-core + pgbouncer (:6432, the svc_* DSNs of .env.example) + redis + kafka (+ kafka-init topics) + nginx (bench config) in docker, then the Go
 # services: queue-http :3000 and :3001 and one queue-controller (backend/bin/queue), identity :4021 (backend/bin/identity:
 # the buyer tokens through POST /dev/token, the JWKS the api and the queue verify, gRPC :9021, health :9121;
 # IDENTITY_DATABASE_URL from .env.example, role svc_identity), catalog :4022 (backend/bin/catalog: the public

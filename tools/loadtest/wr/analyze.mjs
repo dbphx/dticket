@@ -1,6 +1,6 @@
 // Post-hoc assertions for one k6 run (Task 13). Reads results/<run>.json.gz (k6 --out json),
 // results/<run>.summary.json, results/<run>.k6.log (WR_* markers), results/<run>.resources.log, and
-// queries PostgreSQL through `docker compose exec postgres psql`. Writes results/<run>.analysis.json and
+// queries PostgreSQL through `docker compose exec pg-wrcat|pg-commerce psql`, one database per query. Writes results/<run>.analysis.json and
 // prints it. Exit code 0 even when an assertion fails: the verdict is in the JSON ("pass").
 //
 //   node tools/loadtest/wr/analyze.mjs <scenario> <results/run-prefix>
@@ -11,6 +11,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { createGunzip } from 'node:zlib';
 import { loadInvariants } from '../../invariants/invariants.mjs';
+import { PG_INSTANCE } from '../../dev/servicedb.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const [scenario, prefix] = process.argv.slice(2);
@@ -26,13 +27,16 @@ const sid = (marker('WR_SESSION')[0] ?? '').split(' ')[0] || null;
 
 // ---------- PG ----------
 
-function psql(sql) {
-  const out = execFileSync('docker', ['compose', 'exec', '-T', 'postgres', 'psql', '-U', 'dticket', '-d', 'dticket', '-At', '-F', '\t', '-c', sql], {
+// One database per query (GO-API-147): the waiting room's (default: its tables unqualified, search_path
+// waitingroom) or commerce's; the bench stack's compose project (COMPOSE_PROJECT, default dticket: run-stack.sh).
+function psql(sql, db = 'waitingroom') {
+  const out = execFileSync('docker', ['compose', '-p', process.env.COMPOSE_PROJECT || 'dticket', 'exec', '-T', '-e', `PGOPTIONS=-c search_path=${db}`,
+    PG_INSTANCE[db], 'psql', '-U', 'dticket', '-d', db, '-At', '-F', '\t', '-c', sql], {
     cwd: ROOT, encoding: 'utf8', env: { DOCKER_HOST: `unix://${process.env.HOME}/.orbstack/run/docker.sock`, ...process.env },
   });
   return out.trim() ? out.trim().split('\n').map((l) => l.split('\t')) : [];
 }
-const one = (sql) => Number(psql(sql)[0]?.[0] ?? NaN);
+const one = (sql, db = 'waitingroom') => Number(psql(sql, db)[0]?.[0] ?? NaN);
 
 // ---------- k6 json points ----------
 
@@ -199,12 +203,12 @@ const analyses = {
     const capacity = Number(cap);
     const [sold, held] = psql(`SELECT coalesce((SELECT sum(sold_count) FROM commerce.ticket_type_bucket WHERE ticket_type_id = '${ttId}'), sold_count),
         coalesce((SELECT sum(held_count) FROM commerce.ticket_type_bucket WHERE ticket_type_id = '${ttId}'), held_count)
-      FROM commerce.ticket_type WHERE id = '${ttId}'`)[0].map(Number);
-    const paidOrders = one(`SELECT count(*) FROM commerce.orders WHERE show_id = '${showId}' AND status = 'PAID'`);
+      FROM commerce.ticket_type WHERE id = '${ttId}'`, 'commerce')[0].map(Number);
+    const paidOrders = one(`SELECT count(*) FROM commerce.orders WHERE show_id = '${showId}' AND status = 'PAID'`, 'commerce');
     const perCustomer = one(`SELECT coalesce(max(n), 0) FROM (SELECT count(*) n FROM commerce.orders WHERE show_id = '${showId}'
-      AND status IN ('PENDING_PAYMENT','PAID') GROUP BY customer_id) x`);
+      AND status IN ('PENDING_PAYMENT','PAID') GROUP BY customer_id) x`, 'commerce');
     // backend/internal/inventory/invariants.sql, the file the api embeds (all ten checks)
-    const violations = Object.fromEntries(loadInvariants().map(({ name, sql }) => [name, psql(sql).length]));
+    const violations = Object.fromEntries(loadInvariants().map(({ name, sql }) => [name, psql(sql, 'commerce').length]));
     const holdP95 = metric('checkout_hold_ms')?.['p(95)'] ?? null;
     result.data = { showId, ticketTypeId: ttId, capacity, buckets: Number(buckets), sold, held, paidOrders, holdP95Ms: holdP95, violations };
     check('sold = capacity', sold === capacity, { sold, capacity });
@@ -221,7 +225,7 @@ const analyses = {
       const fallback = promSum(text, 'dticket_customer_proj_fallback_total') ?? 0;
       const fallbackErrors = promSum(text, 'dticket_customer_proj_fallback_errors_total') ?? 0;
       const since = promSum(text, 'process_start_time_seconds');
-      const holds = since === null ? NaN : one(`SELECT count(*) FROM commerce.orders WHERE created_at >= to_timestamp(${since})`);
+      const holds = since === null ? NaN : one(`SELECT count(*) FROM commerce.orders WHERE created_at >= to_timestamp(${since})`, 'commerce');
       const ratio = holds > 0 ? fallback / holds : 0;
       result.data.customerProjection = { fallback, fallbackErrors, holds, fallbackPct: ratio * 100 };
       check('customer projection fallback < 0.1 % of holds', holds > 0 && ratio < 0.001, { fallback, holds, fallbackPct: ratio * 100, fallbackErrors });

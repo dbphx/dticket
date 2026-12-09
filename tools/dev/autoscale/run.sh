@@ -17,7 +17,7 @@ OUT="$HERE/results/$STAMP"
 mkdir -p "$OUT"
 OUT_ABS="$(pwd)/$OUT"
 k() { kubectl --context "$CTX" "$@"; }
-pg() { docker exec dticket-full-postgres-1 psql -U dticket -At -c "$1"; }
+pg_commerce() { docker exec dticket-full-pg-commerce-1 psql -U dticket -d commerce -At -c "$1"; } # commerce's own database
 log() { echo "[autoscale $(date +%H:%M:%S)] $*"; }
 
 [ "${APP_ENV:-}" != production ] && [ "${NODE_ENV:-}" != production ] || { echo "dev:autoscale refuses to run in production" >&2; exit 1; }
@@ -39,7 +39,7 @@ for u in http://localhost:18080/wr/v1/status http://localhost:18081/admin/v1/wai
   done
   [ "$code" != 000 ] || { echo "dev:autoscale: $u not reachable" >&2; exit 1; }
 done
-ORDERS_BEFORE=$(pg 'SELECT count(*) FROM commerce.orders')
+ORDERS_BEFORE=$(pg_commerce 'SELECT count(*) FROM commerce.orders')
 log "commerce.orders before: $ORDERS_BEFORE"
 
 PREP=$(node "$HERE/prep.mjs")

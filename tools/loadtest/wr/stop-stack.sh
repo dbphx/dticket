@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Stops the bench stack started by run-stack.sh: the Go services (SIGTERM, then SIGKILL after 15 s),
 # any k6 container still running, and the docker compose services (down).
-# KEEP_DOCKER=1 keeps postgres/redis/nginx up (e.g. to inspect PG after a run).
+# KEEP_DOCKER=1 keeps the pg-* instances/redis/nginx up (e.g. to inspect PG after a run).
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"

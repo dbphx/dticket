@@ -1,6 +1,6 @@
 // Chaos harness for the waiting room (e2e/chaos/README.md): fault injection through docker compose and
 // redis-cli, a swarm of HTTP bots, one real browser buyer, and the invariant checker run after every case.
-// Runs against `pnpm full:up:scale` (compose project dticket-full, profile full). The admin API, tokens, login
+// Runs against `pnpm full:up:scale` (compose project dticket-full, profile full; E2E_COMPOSE_PROJECT names another). The admin API, tokens, login
 // hand-off and edge-state helpers come from apps/waiting-page/e2e/helpers.ts.
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -93,9 +93,21 @@ export async function redisCli(args: string[], opts: { input?: string; timeoutMs
   return (await compose(['exec', '-T', 'redis', 'redis-cli', ...tls, ...args], { timeoutMs: 30_000, ...opts })).stdout;
 }
 
-/** psql -At: rows of '|'-separated columns. */
-export async function psql(sql: string): Promise<string[][]> {
-  const out = (await compose(['exec', '-T', 'postgres', 'psql', '-U', 'dticket', '-d', 'dticket', '-At', '-F', '|', '-v', 'ON_ERROR_STOP=1', '-c', sql], { timeoutMs: 60_000 })).stdout;
+/** A service's own database (database per service, GO-API-147): one statement reaches one of them. */
+export type ServiceDb = 'identity' | 'catalog' | 'commerce' | 'waitingroom' | 'ticketing' | 'notification';
+
+/** The compose Postgres instance that holds each database (spec 2026-12-09-db-per-service §1). */
+export const PG_SERVICE: Record<ServiceDb, 'pg-commerce' | 'pg-wrcat' | 'pg-core'> = {
+  commerce: 'pg-commerce', catalog: 'pg-wrcat', waitingroom: 'pg-wrcat', identity: 'pg-core', ticketing: 'pg-core', notification: 'pg-core',
+};
+
+/**
+ * psql -At on one service's database (the owner role, search_path that schema): rows of '|'-separated columns.
+ * Data of two services is read with two calls and joined in TypeScript, never in one statement.
+ */
+export async function psql(sql: string, db: ServiceDb = 'commerce'): Promise<string[][]> {
+  const out = (await compose(['exec', '-T', '-e', `PGOPTIONS=-c search_path=${db}`, PG_SERVICE[db], 'psql', '-U', 'dticket', '-d', db,
+    '-At', '-F', '|', '-v', 'ON_ERROR_STOP=1', '-c', sql], { timeoutMs: 60_000 })).stdout;
   return out.split('\n').filter((l) => l.length > 0).map((l) => l.split('|'));
 }
 
@@ -107,7 +119,7 @@ export async function leaderContainer(): Promise<{ value: string; container: Con
   return { value, container };
 }
 
-const STACK_SERVICES = ['postgres', 'pgbouncer', 'redis', 'kafka', 'queue-http', 'queue-controller', 'identity', 'catalog', 'commerce', 'ticketing', 'notification', 'web'];
+const STACK_SERVICES = ['pg-commerce', 'pg-wrcat', 'pg-core', 'pgbouncer', 'redis', 'kafka', 'queue-http', 'queue-controller', 'identity', 'catalog', 'commerce', 'ticketing', 'notification', 'web'];
 
 /**
  * Teardown of every case, also after a failure: unpause whatever is paused, reset Redis maxmemory, bring every
@@ -627,11 +639,13 @@ export class Chaos {
       // operator step (runbook): an automatic hard pause (PG down > 30 s) is never cleared by itself
       this.mark('hardPause is on: admin resume');
       // the operator resumes once the cause is gone: resume answers 409 CAUSE_PERSISTS while the ticket writers' lag
-      // is still over its limit (catching up after the outage); retried like the operator would, for up to 2 min
+      // is still over its limit (catching up after the outage), and a 5xx while the queue's pool reconnects (the
+      // waiting room's own instance is back before PgBouncer retries its login: server_login_retry); retried like
+      // the operator would, for up to 2 min
       await expect.poll(async () => {
         try { await action(this.sessionId, 'resume'); return 'resumed'; } catch (e) {
           const m = String(e);
-          if (!m.includes('CAUSE_PERSISTS')) throw e;
+          if (!m.includes('CAUSE_PERSISTS') && !/ → 5\d\d /.test(m)) throw e;
           return m.slice(0, 160);
         }
       }, { timeout: 2 * MIN, intervals: [3_000] }).toBe('resumed');
@@ -684,7 +698,7 @@ export class Chaos {
     let missing: string[] = [];
     const deadline = Date.now() + 45_000;
     for (;;) {
-      pgRows = new Map((await psql(`SELECT customer_id, coalesce(seq::text, ''), status FROM waiting_room_ticket WHERE session_id = '${sid}'`))
+      pgRows = new Map((await psql(`SELECT customer_id, coalesce(seq::text, ''), status FROM waitingroom.waiting_room_ticket WHERE session_id = '${sid}'`, 'waitingroom'))
         .map(([cid, seq, status]) => [cid!, { seq: seq ? Number(seq) : null, status: status! }]));
       missing = people.filter((p) => pgRows.get(p.cid)?.seq !== p.seq).map((p) => `${p.cid.slice(0, 8)} seq ${p.seq} → pg ${pgRows.get(p.cid)?.seq ?? 'none'}${p.changes.length ? ` (got ${p.changes.join(',')} later)` : ''}`);
       if (missing.length === 0 || Date.now() > deadline) break;
@@ -706,12 +720,12 @@ export class Chaos {
     // inv 2: no duplicate seq; no two live admissions of a customer at once. An admission is live from redeemed_at
     // until it expires or is revoked (GO-API-106: a paid order revokes it, and the buyer may queue again for a
     // second admission, so several admissions per customer are fine as long as their live spans do not overlap).
-    const dupSeq = await psql(`SELECT seq, count(*) FROM waiting_room_ticket WHERE session_id = '${sid}' AND seq IS NOT NULL GROUP BY seq HAVING count(*) > 1 LIMIT 20`);
-    const dupAdm = await psql(`SELECT a.customer_id, a.jti, b.jti FROM waiting_room_admission a
-      JOIN waiting_room_admission b ON b.session_id = a.session_id AND b.customer_id = a.customer_id
+    const dupSeq = await psql(`SELECT seq, count(*) FROM waitingroom.waiting_room_ticket WHERE session_id = '${sid}' AND seq IS NOT NULL GROUP BY seq HAVING count(*) > 1 LIMIT 20`, 'waitingroom');
+    const dupAdm = await psql(`SELECT a.customer_id, a.jti, b.jti FROM waitingroom.waiting_room_admission a
+      JOIN waitingroom.waiting_room_admission b ON b.session_id = a.session_id AND b.customer_id = a.customer_id
        AND (b.redeemed_at, b.jti) > (a.redeemed_at, a.jti)
        AND b.redeemed_at < LEAST(a.expires_at, a.revoked_at)
-      WHERE a.session_id = '${sid}' LIMIT 20`);
+      WHERE a.session_id = '${sid}' LIMIT 20`, 'waitingroom');
     this.result('inv2', dupSeq.length === 0 && dupAdm.length === 0, `dup seqs ${JSON.stringify(dupSeq)}; dup admissions ${JSON.stringify(dupAdm)}`);
     expect.soft(dupSeq, 'inv2: no seq handed out twice').toEqual([]);
     expect.soft(dupAdm, 'inv2: no two live admissions of a customer at once').toEqual([]);

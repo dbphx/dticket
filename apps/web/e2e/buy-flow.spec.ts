@@ -281,12 +281,12 @@ test('leaving the checkout gives the place back: maxActive 1, A leaves (confirme
   await endLiveSessions();
   // orders earlier tests left PENDING_PAYMENT (admitted by sessions that have ended) count as carried buyers in
   // the new session and would fill its one place: let their holds lapse now (the sweeper expires them properly)
-  await psql(`UPDATE hold SET expires_at = now() - interval '1 second' WHERE status = 'ACTIVE'
-    AND order_id IN (SELECT id FROM orders WHERE event_id = '${SEED_EVENT}' AND status = 'PENDING_PAYMENT')`);
+  await psql(`UPDATE commerce.hold SET expires_at = now() - interval '1 second' WHERE status = 'ACTIVE'
+    AND order_id IN (SELECT id FROM commerce.orders WHERE event_id = '${SEED_EVENT}' AND status = 'PENDING_PAYMENT')`);
   // the queue counts them from its own projection (plan services-split Task 13: order.created's hold expiry, kept
   // until order.expired arrives), so lapse them there too
   await psql(`UPDATE waitingroom.carried_order SET expires_at = now() - interval '1 second'
-    WHERE event_id = '${SEED_EVENT}' AND status = 'PENDING_PAYMENT'`);
+    WHERE event_id = '${SEED_EVENT}' AND status = 'PENDING_PAYMENT'`, 'waitingroom');
   await openGate(SEED_EVENT, { maxActive: 1 }); // the event's waiting room: one buyer at a time
   const inCheckout = (u: URL) => u.pathname === '/checkout/dem-nhac-mua-ha';
   const ctxA = await browser.newContext();

@@ -6,7 +6,7 @@
 import { expect, test } from '@playwright/test';
 import { bookOne, loginVia, patchSession } from '../../apps/waiting-page/e2e/helpers.js';
 import {
-  CHECKOUT_PATH, Chaos, EDGE_URL, HttpLog, MIN, QID, QUEUE_URL, call, compose, containers, docker, killContainer, leaderContainer, psql,
+  CHECKOUT_PATH, Chaos, EDGE_URL, HttpLog, MIN, QID, QUEUE_URL, call, compose, containers, docker, killContainer, leaderContainer, PG_SERVICE, psql,
   redisCli, restoreStack, sleep, startContainer, stopCases, waitHealthy, watchContext,
 } from './harness.js';
 
@@ -25,7 +25,7 @@ test.afterEach(async () => {
 });
 
 async function auditCount(sid: string, act: string): Promise<number> {
-  return Number((await psql(`SELECT count(*) FROM waitingroom.audit_log WHERE action = '${act}' AND target = '${sid}'`))[0]?.[0] ?? 0);
+  return Number((await psql(`SELECT count(*) FROM waitingroom.audit_log WHERE action = '${act}' AND target = '${sid}'`, 'waitingroom'))[0]?.[0] ?? 0);
 }
 
 async function originStatus(log: HttpLog): Promise<{ status: number; body: any }> {
@@ -96,8 +96,9 @@ test('CH-04 Postgres stopped 30 s: join keeps working, redeem 503, PG gets every
   const [held] = await c.fill(page, { manual: 1 });
   await expect.poll(async () => (await c.live()).serving ?? 0, { timeout: 30_000 }).toBeGreaterThanOrEqual(held!.seq!);
   const probes = await c.swarm.mint(10); // tokens need the api's PG: mint first
-  c.mark('postgres stop');
-  await compose(['stop', 'postgres']);
+  // the waiting room's own instance (waitingroom, with catalog, on pg-wrcat): identity's (tokens) stays up
+  c.mark('postgres stop (pg-wrcat)');
+  await compose(['stop', PG_SERVICE.waitingroom]);
   const t0 = Date.now();
   await c.swarm.joinAll(probes, { deadlineMs: 25_000 });
   const joined = probes.filter((b) => b.firstSeq !== null);
@@ -123,9 +124,9 @@ test('CH-04 Postgres stopped 30 s: join keeps working, redeem 503, PG gets every
   await c.swarm.holdRedeems(false); // the bots redeem again: 503 each, until PG is back
   await sleep(Math.max(0, 30_000 - (Date.now() - t0)));
   expect(c.swarm.admitted(), 'nobody is admitted while PG is down').toBe(admitted);
-  c.mark('postgres start');
-  await compose(['start', 'postgres']);
-  await waitHealthy((await containers('postgres'))[0]!);
+  c.mark('postgres start (pg-wrcat)');
+  await compose(['start', PG_SERVICE.waitingroom]);
+  await waitHealthy((await containers(PG_SERVICE.waitingroom))[0]!);
   held!.manual = false; // the swarm redeems it from now on
   await c.expectBuyerSeq();
   await c.finish();

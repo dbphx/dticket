@@ -1,9 +1,8 @@
 // pnpm dev:order-paid <customerId> [admissionJti]: what commerce writes when an order is paid (an `order.paid` row,
-// with its key, in `commerce.outbox`; qualified, since every service schema has an outbox of its own and the dticket
-// role's search_path keeps public first). commerce's relay publishes it to dticket.commerce.order.v1 and the queue
-// controller's consumer group waitingroom.orders (plan services-split Task 13; WR_ORDER_EVENTS=outbox: the
-// controller's outbox poll) frees the checkout slot within ~1 s: the admission admissionJti names, in its own
-// queue, or without one the customer's admission in `main`.
+// with its key, in `commerce.outbox` on commerce's own database, GO-API-147). commerce's relay publishes it to
+// dticket.commerce.order.v1 and the queue controller's consumer group waitingroom.orders (plan services-split
+// Task 13) frees the checkout slot within ~1 s: the admission admissionJti names, in its own queue, or without one
+// the customer's admission in `main`.
 import { randomUUID } from 'node:crypto';
 import pg from 'pg';
 
@@ -19,7 +18,8 @@ if (!customerId || !UUID.test(customerId) || (admissionJti !== undefined && !UUI
   process.exit(1);
 }
 
-const client = new pg.Client({ connectionString: process.env.DATABASE_URL ?? 'postgres://dticket:dticket@localhost:5432/dticket' });
+// commerce's own database (GO-API-147): the owner DSN of .env.example (pg-commerce on :5441) unless set
+const client = new pg.Client({ connectionString: process.env.COMMERCE_OWNER_DATABASE_URL ?? 'postgres://dticket:dticket@localhost:5441/commerce' });
 await client.connect();
 try {
   const id = randomUUID();

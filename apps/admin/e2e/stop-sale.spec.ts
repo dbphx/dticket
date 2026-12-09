@@ -1,10 +1,11 @@
 import { expect, test } from '@playwright/test';
 import { createSaleEvent } from '../../../e2e/checkout-fixtures.js';
+import { EDGE_URL } from '../../waiting-page/e2e/helpers.js';
 
 // "Ngừng bán (hết vé)" on the event page header (POST /v1/admin/events/{id}/stop-sale): the in-page confirm,
 // SOLD_OUT with "Đã ngừng bán lúc …" on Tổng quan, the buyer page shows "Hết vé" (disabled); "Mở bán lại"
 // puts it back on sale. Needs `pnpm full:up` (the fixture adds a venue over psql).
-const EDGE = process.env.E2E_EDGE_URL ?? 'http://localhost:8080';
+const EDGE = process.env.E2E_EDGE_URL ?? EDGE_URL;
 
 test('stop the sale → the public page shows Hết vé → resume', async ({ page, context }) => {
   const ev = await createSaleEvent({ ga: { capacity: 50 }, slugPrefix: 'e2e-stop-sale' });

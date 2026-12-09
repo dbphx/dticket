@@ -7,7 +7,7 @@
 //   checked in → after its upload the anomaly list shows it and B's screen says so; manual code entry.
 import { randomUUID } from 'node:crypto';
 import { expect, test, type BrowserContext, type Page } from '@playwright/test';
-import { endLiveSessions, waitForEdgeState } from '../../apps/waiting-page/e2e/helpers.js';
+import { EDGE_URL, endLiveSessions, waitForEdgeState } from '../../apps/waiting-page/e2e/helpers.js';
 import { psql } from '../chaos/harness.js';
 import { BuyerApi, admin, createSaleEvent, mockIpnForm, postIpn, sqlValue } from '../checkout-fixtures.js';
 
@@ -31,7 +31,7 @@ test.beforeAll(async ({ browser }) => {
   await endLiveSessions();
   await waitForEdgeState('OFF');
   // two devices, each its own browser profile (a Playwright page of the default context is torn down after each test)
-  const opts = { baseURL: 'http://localhost:8080', locale: 'vi-VN', permissions: ['camera' as const] };
+  const opts = { baseURL: EDGE_URL, locale: 'vi-VN', permissions: ['camera' as const] };
   ctxA = await browser.newContext(opts);
   pageA = await ctxA.newPage();
   ctxB = await browser.newContext(opts);
@@ -78,8 +78,8 @@ test('setup: 25 tickets bought, two gates, the PWA is served and installable', a
     expect(p.status, JSON.stringify(p.body)).toBe(200);
     expect(await postIpn(await mockIpnForm(p.body.payUrl, 'pay'))).toBeLessThan(300);
   }
-  await expect.poll(() => sqlValue(`SELECT count(*) FROM ticketing.ticket WHERE show_id = '${showId}' AND qr_payload IS NOT NULL`), { timeout: 60_000, intervals: [1_000] }).toBe(String(N));
-  tickets = (await psql(`SELECT id, code, qr_payload FROM ticketing.ticket WHERE show_id = '${showId}' ORDER BY code`)).map(([id, code, qr]) => ({ id: id!, code: code!, qr: qr! }));
+  await expect.poll(() => sqlValue(`SELECT count(*) FROM ticketing.ticket WHERE show_id = '${showId}' AND qr_payload IS NOT NULL`, 'ticketing'), { timeout: 60_000, intervals: [1_000] }).toBe(String(N));
+  tickets = (await psql(`SELECT id, code, qr_payload FROM ticketing.ticket WHERE show_id = '${showId}' ORDER BY code`, 'ticketing')).map(([id, code, qr]) => ({ id: id!, code: code!, qr: qr! }));
   expect(tickets).toHaveLength(N);
 
   gateA = (await admin<{ id: string }>('POST', `/v1/admin/shows/${showId}/checkin/gates`, { name: 'Cổng A' })).id;
@@ -202,7 +202,7 @@ test('offline: 20 scans queue and survive a reload; back online they reach the s
   await expect(pageA.locator('#pending')).toHaveAttribute('data-count', '0', { timeout: 60_000 });
   await expect.poll(async () => (await stats()).checkedIn, { timeout: 30_000 }).toBe(21);
   // in order: by scanned_at (and the UUIDv7 ids) the 21 OK scans are the order they were made in
-  const rows = await psql(`SELECT ticket_id, id FROM ticketing.checkin_scan WHERE show_id = '${showId}' AND server_result = 'OK' ORDER BY scanned_at, id`);
+  const rows = await psql(`SELECT ticket_id, id FROM ticketing.checkin_scan WHERE show_id = '${showId}' AND server_result = 'OK' ORDER BY scanned_at, id`, 'ticketing');
   expect(rows.map((r) => r[0])).toEqual(tickets.slice(0, 21).map((t) => t.id));
   const ids = rows.map((r) => r[1]!);
   expect([...ids].sort()).toEqual(ids);
@@ -213,7 +213,7 @@ test('offline: 20 scans queue and survive a reload; back online they reach the s
 test('a ticket voided on the server shows "Vé đã huỷ" after the next sync', async () => {
   const t = tickets[21]!;
   await expect(pageA.locator('#counts')).toContainText(`/ ${N} vé`);
-  await psql(`UPDATE ticketing.ticket SET status = 'VOID', void_reason = 'ADMIN', voided_at = now(), change_seq = nextval('ticketing.ticket_change_seq') WHERE id = '${t.id}'`);
+  await psql(`UPDATE ticketing.ticket SET status = 'VOID', void_reason = 'ADMIN', voided_at = now(), change_seq = nextval('ticketing.ticket_change_seq') WHERE id = '${t.id}'`, 'ticketing');
   await expect(pageA.locator('#counts')).toHaveText(`Đã vào 21 / ${N - 1} vé`, { timeout: 30_000 });
   await scan(pageA, t.qr);
   await expect(result(pageA)).toHaveAttribute('data-kind', 'INVALID');
@@ -244,7 +244,7 @@ test('second device offline scans a ticket device A already checked in: the anom
   const dup = list.find((a) => a.kind === 'DUPLICATE' && a.ticketId === t.id);
   expect(dup, JSON.stringify(list)).toBeTruthy();
   expect(dup).toMatchObject({ deviceLabel: 'B-01', serverResult: 'DUPLICATE' });
-  expect(await sqlValue(`SELECT status FROM ticketing.ticket WHERE id = '${t.id}'`)).toBe('CHECKED_IN');
+  expect(await sqlValue(`SELECT status FROM ticketing.ticket WHERE id = '${t.id}'`, 'ticketing')).toBe('CHECKED_IN');
 });
 
 test('manual code entry: Crockford-normalised, found offline-style, second confirm, MANUAL_CODE scan', async () => {
@@ -256,10 +256,10 @@ test('manual code entry: Crockford-normalised, found offline-style, second confi
   await sheet.getByRole('button', { name: 'Tra mã' }).click();
   await expect(sheet.locator('.card')).toContainText(t.code);
   await expect(sheet.locator('.card')).toContainText('Vé thường');
-  expect(await sqlValue(`SELECT count(*) FROM ticketing.checkin_scan WHERE ticket_id = '${t.id}'`)).toBe('0'); // nothing written before "Cho vào"
+  expect(await sqlValue(`SELECT count(*) FROM ticketing.checkin_scan WHERE ticket_id = '${t.id}'`, 'ticketing')).toBe('0'); // nothing written before "Cho vào"
   await sheet.getByRole('button', { name: 'Cho vào' }).click();
   await expect(result(pageA)).toHaveAttribute('data-kind', 'OK');
-  await expect.poll(() => sqlValue(`SELECT method || '/' || server_result FROM ticketing.checkin_scan WHERE ticket_id = '${t.id}'`), { timeout: 30_000 }).toBe('MANUAL_CODE/OK');
+  await expect.poll(() => sqlValue(`SELECT method || '/' || server_result FROM ticketing.checkin_scan WHERE ticket_id = '${t.id}'`, 'ticketing'), { timeout: 30_000 }).toBe('MANUAL_CODE/OK');
 
   // a typed code of a ticket that is checked in reads like a scan
   await pageA.getByRole('button', { name: 'Nhập mã' }).click();
@@ -288,5 +288,5 @@ test('a ticket QR of this show with a forged signature and plain text are refuse
   await expect(result(pageA).locator('h1')).toHaveText('VÉ KHÔNG HỢP LỆ');
   await expect(result(pageA).locator('p')).toHaveText('Vé giả hoặc đã bị thay thế');
   await result(pageA).click();
-  expect(await sqlValue(`SELECT status FROM ticketing.ticket WHERE id = '${t.id}'`)).toBe('VALID');
+  expect(await sqlValue(`SELECT status FROM ticketing.ticket WHERE id = '${t.id}'`, 'ticketing')).toBe('VALID');
 });
