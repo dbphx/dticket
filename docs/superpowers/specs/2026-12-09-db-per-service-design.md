@@ -16,7 +16,10 @@ DSN alone. Prod runs three Cloud SQL instances:
 |---|---|---|---|
 | A | `dticket-pg-commerce` | `commerce` | hot path: inventory, holds, orders, payments. Must stay one DB: oversell guarantees rely on single-DB transactions and CHECK constraints. |
 | B | `dticket-pg-wrcat` | `waitingroom`, `catalog` | sale-day read/write burst on the queue; catalog's direct sale-lock DSN |
-| C | `dticket-pg-core` | `identity`, `ticketing`, `notification` | steady, low-rate |
+| C | `dticket-pg-core` | `identity`, `ticketing`, `notification`, `kratos_customer`, `kratos_staff` | steady, low-rate (the two Ory Kratos databases: architecture v2 §11, §3.6 here) |
+
+This table is the **canonical database list** (eight databases). `docs/superpowers/specs/2026-12-09-architecture-v2-design.md`
+§11 refers to it; a database added later is added here first.
 
 ## 2. Goals / non-goals
 
@@ -61,8 +64,12 @@ extension, which already lives in schema `identity` since 00022) are in schema `
   container, and writes the file after normalising: drop `SET`/`set_config`/`\restrict`/comment lines, strip
   `FOR ROLE dticket` from `ALTER DEFAULT PRIVILEGES`, wrap `$$`-bodied statements in `StatementBegin/End`, prepend
   `CREATE ROLE svc_<svc> NOLOGIN` (if absent), `ALTER ROLE svc_<svc> SET search_path = <svc>`, the schema grants,
-  and `REVOKE ALL ON SCHEMA public FROM PUBLIC`. `-- +goose Down` refuses while any table of the schema has a row,
-  else drops the schema's objects (never data).
+  and `REVOKE ALL ON SCHEMA public FROM PUBLIC`. `-- +goose Down` always refuses (`RAISE EXCEPTION 'the baseline
+  is not reversible: drop the database'`): an empty database is dropped as a whole, a non-empty one is never
+  dropped by a migration.
+- The baseline file is **never edited by hand** after generation. Any fix (e.g. a missing primary key found by
+  `TestEveryTableHasReplicaIdentity`) is a forward migration `migrations/<svc>/00002_*.sql`, so
+  `TestBaselineMatchesLegacy` (which applies version 1 only) stays a pure equivalence proof.
 - Final legacy versions the baselines represent (pinned in the test and the cutover preflight): public 31,
   identity 3, catalog 3, commerce 13, waitingroom 6, ticketing 8, notification 3.
 - Freeze: after the baseline commit, no new file may be added under `migrations/legacy/` (test
@@ -101,9 +108,15 @@ Also removed: `backend/migrations/ops/*.sql` (all five, incl. `grant-all-dev.sql
 `internal/wr/config`): each service requires its own `<SVC>_DATABASE_URL`. Rollback from now on is "previous
 image + same DSNs" (code) or "DSN back to the old database" (only before the new one took writes, §6).
 
-New guard: `platform.VerifyDatabase(ctx, pool, want string) error` runs at every pool start (next to
-`VerifySearchPath`, incl. catalog's sale-lock pool): `current_database()` must be `want`; a database whose name
-starts with `dticket_test` is accepted only when `APP_ENV` is `development` or `test` (the combined test DB).
+New guard, one definition (the plan uses the same):
+`platform.VerifyDatabase(ctx context.Context, pool *pgxpool.Pool, want string, dev bool) error`. `want` is the
+**service's own constant** (`commerce.Schema`, `catalog.Schema`, … — never derived from the DSN, which could not
+catch a wrong DSN), passed by each service for every pool it opens (request, worker, risk, sale lock).
+`current_database()` must equal `want`; with `dev` (`platform.IsDevelopment`) a name starting with `dticket_test`
+(the combined test DB) is also accepted. No other exception: the per-service images never serve the legacy
+`dticket` database (dev switches all services at once, §6.1; prod is provisioned fresh, §6.2). Only if the
+live-prod path of §6.2 is taken does `PG_LEGACY_DATABASE=dticket` add `dticket` as an accepted name during the
+per-service cutover; it is removed by the follow-up ticket.
 
 ### 3.5 Roles and database ACL
 
@@ -114,6 +127,25 @@ if absent, `REVOKE CONNECT, TEMPORARY ON DATABASE <svc> FROM PUBLIC`, `GRANT CON
 svc_<svc>`. A role exists only on the instance of its database (dev and prod), so cross-instance access is
 impossible by construction and cross-database access on one instance is refused by the ACL.
 
+### 3.6 Registry: service databases and external databases
+
+`migrations.Databases` lists all eight databases of §1 with a kind:
+
+| Kind | Databases | Created by `-create-databases` | Schema owned by | goose chain | `-service=all` |
+|---|---|---|---|---|---|
+| `Service` | the six of §3.2 | DB, role `svc_<svc>`, ACL | `dticket` (schema `<svc>`, `public` locked) | `migrations/<svc>/` | applies it |
+| `External` | `kratos_customer`, `kratos_staff` | DB, role `svc_<db>`, ACL, then `ALTER SCHEMA public OWNER TO svc_<db>` | the role itself (`public`: Ory's migrations create the tables) | none: `kratos migrate sql -e --yes` (Ory phase) | skips it; `-service=kratos_customer` → exit 2 "external database: migrated by its own tool" |
+
+Env: `KRATOS_CUSTOMER_OWNER_DATABASE_URL`, `KRATOS_STAFF_OWNER_DATABASE_URL` (owner, direct `:5432`, only for
+`-create-databases`). Ory's own DSN (`DSN` in Secret `dticket-kratos-{customer,staff}`) is
+`postgres://svc_kratos_customer:PW@C_IP:5432/kratos_customer?sslmode=require` — direct, not through the pooler.
+Roles are `NOLOGIN` when created; the login password comes from `SVC_DB_PASSWORD` via `SeedRoles` in dev and from
+Secret Manager in prod (`ALTER ROLE … LOGIN PASSWORD` in `ops/runbooks/gcp-setup.md` §4.2, like the other six).
+`-create-databases` handles an external entry **only when its owner env is set**, so P0 costs two registry entries
+and two `TestDatabasesIsolated` rows: dev compose sets both URLs in P0 (empty databases on `pg-core`), prod adds
+them to Secret `dticket-migrate` in the Ory phase — the same mechanism, no new tooling. No dticket service holds
+a DSN to them; PgBouncer has no route to them.
+
 ## 4. Topology
 
 ### 4.1 Dev compose
@@ -122,11 +154,12 @@ impossible by construction and cross-database access on one instance is refused 
 |---|---|---|---|
 | `pg-commerce` (A) | named volume `pg-commerce` | `127.0.0.1:5441` | `commerce` |
 | `pg-wrcat` (B) | named volume `pg-wrcat` | `127.0.0.1:5442` | `waitingroom`, `catalog` |
-| `pg-core` (C) | named volume `pg-core` | `127.0.0.1:5443` | `identity`, `ticketing`, `notification` |
+| `pg-core` (C) | named volume `pg-core` | `127.0.0.1:5443` | `identity`, `ticketing`, `notification`, `kratos_customer`, `kratos_staff` (empty until the Ory phase) |
 | `postgres` (legacy) | its existing anonymous volume, untouched | none | `dticket` (read-only archive) — profile `legacy` |
 
 Named volumes fix a latent risk: the old `postgres` service has no named volume (image `VOLUME`), so its data
-lives in an anonymous volume. Each new instance: `max_connections=150`. Healthcheck `pg_isready` per container.
+lives in an anonymous volume. `max_connections`: `pg-commerce` and `pg-wrcat` 150, `pg-core` 200 (room for Ory
+Kratos' direct connections, architecture v2 §11.2). Healthcheck `pg_isready` per container.
 
 PgBouncer (`infra/pgbouncer/pgbouncer.ini`): the wildcard `* = host=postgres` goes; explicit routes, so an
 unknown database name is refused:
@@ -159,8 +192,10 @@ Owner DSNs (migrate, seed, backfill, audit): `<SVC>_OWNER_DATABASE_URL=postgres:
 - Secrets: each service Secret keeps its key name; only host/db change, e.g.
   `COMMERCE_DATABASE_URL=postgres://svc_commerce:PW@A_IP:6432/commerce?search_path=commerce&target_session_attrs=read-write&sslmode=require`,
   `CATALOG_SALE_LOCK_DATABASE_URL=postgres://svc_catalog:PW@B_IP:5432/catalog?search_path=catalog&sslmode=require`.
-  Secret `dticket-migrate`: `DATABASE_URL` removed, six `<SVC>_OWNER_DATABASE_URL` (direct `:5432`) added.
-- `deploy/k8s/base/jobs/migrate.yaml` args: `-create-databases -service=all -backfill-event-state`.
+  Secret `dticket-migrate`: `DATABASE_URL` removed, six `<SVC>_OWNER_DATABASE_URL` (direct `:5432`) added (the
+  two `KRATOS_*_OWNER_DATABASE_URL` join in the Ory phase, §3.6).
+- `deploy/k8s/base/jobs/migrate.yaml` args: `-create-databases -service=all -backfill-event-state`. `-service`
+  defaults to `all` everywhere (compose, k8s, `pnpm db:*`); the manifests spell it out.
 - NetworkPolicy: unchanged (no egress rules on Postgres today).
 
 ### 4.3 Connection budgets per instance (starting values)
@@ -173,10 +208,11 @@ A: commerce 20 × 10 = 200. B: queue-http 25 × 10 + queue-controller 10 × 2 + 
 |---|---|---|---|---|
 | A | 300 | `svc_commerce` 150 | migrate/tools 10 | superuser 3, ops ~137 |
 | B | 300 | `svc_waitingroom` 100, `svc_catalog` 60 | sale lock 4 × 6 = 24, migrate/tools 10 | ~100 |
-| C | 200 | `svc_identity` 50, `svc_ticketing` 40, `svc_notification` 25 | migrate/tools 10 | ~70 |
+| C | 300 | `svc_identity` 50, `svc_ticketing` 40, `svc_notification` 25 (115) | migrate/tools 10; Ory Kratos 79 from its phase (architecture v2 §11.2) | ~95 |
 
-Dev (each container `max_connections=150`): PgBouncer per-db caps above sum per instance A 60, B 70, C 60, plus
-direct (sale locks 4 × up to 4 catalog processes = 16 on B, migrate, tests, psql).
+C is created at 300 in P0 (a flag, no cost) so the Ory phase needs no instance restart.
+Dev: PgBouncer per-db caps above sum per instance A 60, B 70, C 60, plus direct (sale locks 4 × up to 4 catalog
+processes = 16 on B; Ory Kratos on C from its phase; migrate, tests, psql).
 
 ## 5. `cmd/migrate` CLI
 
@@ -186,13 +222,15 @@ Mode is chosen by environment:
   service's new chain to its own DSN (`migrations.UpService(ctx, svc, url)`; creates schema `<svc>` first so
   goose's table can exist). Missing DSN for a selected service → exit 2. Refuses a target that looks legacy
   (`public.goose_db_version` exists) with "legacy monolith database: see ops/runbooks/db-split.md".
-- `-create-databases`: §3.5 on each distinct instance (derived by replacing the dbname with `postgres`).
+- `-create-databases`: §3.5 / §3.6 for every registry entry whose owner URL is set, on each distinct instance
+  (maintenance DB derived by replacing the dbname with `postgres`).
 - `-seed` (APP_ENV dev/test only, unchanged rule): seed is split per database — `seed/catalog.sql`,
   `seed/commerce.sql` (today's `seed/dev.sql` split by table owner); `SVC_DB_PASSWORD` → `SeedRoles(ctx, url, pw,
   roles…)` per instance for the roles living there.
 - `-backfill-event-state`: unchanged logic; catalog pool from `CATALOG_OWNER_DATABASE_URL`, commerce pool from
   `COMMERCE_OWNER_DATABASE_URL` (search_path pinned as today).
-- `-down-to=N -service=<svc>`: as today, per database. `-down-service` is removed (baseline Down refuses with rows).
+- `-down-to=N -service=<svc>`: as today, per database, for versions above 1. `-down-service` is removed (the
+  baseline's Down always refuses, §3.2).
 - `-verify-copy` (new, cutover): needs `LEGACY_DATABASE_URL` + the owner DSNs; prints JSON, exit 1 on any
   mismatch (§6.3).
 - **Legacy mode** (only `DATABASE_URL` set): today's behaviour from package `legacy`, with a deprecation warning.
@@ -224,21 +262,32 @@ Mode is chosen by environment:
 8. Rollback (dev): before step 7's `full:up` succeeds → `git checkout` previous compose + start legacy; after the
    new stack took writes → roll forward only (or restore new DBs from step 5 again; the backup is the floor).
 
-### 6.2 Prod (outline; full text in `ops/runbooks/db-split.md`)
+### 6.2 Prod
+
+**Default path — provision fresh.** Go-live conditions are still open (`docs/system/operations.md`, "Điều kiện
+go-live"), so production is expected to hold no data at P0. Then the three instances are created empty
+(`ops/runbooks/gcp-setup.md` §4), the migrate Job runs `-create-databases -service=all -backfill-event-state`,
+and none of the replication below is written or run. The first task of the prod phase checks this: if the old
+`dticket-pg` instance does not exist or `commerce.orders` and `identity.customer` are empty, take this path.
+
+**Only if prod is live at that time** (outline; full text then goes to `ops/runbooks/db-split.md`):
 
 - DMS is instance-to-instance and cannot split schemas into databases: **not used**. Mechanism: per-service
   **logical replication** — source flag `cloudsql.logical_decoding=on` (restart, in a quiet window), publication
   `CREATE PUBLICATION split_<svc> FOR TABLES IN SCHEMA <svc>` on `dticket`, target DB built by `migrate
   -create-databases -service=<svc>`, `CREATE SUBSCRIPTION … WITH (copy_data = true)`. Every replicated table needs
-  a PK/replica identity (checked by the harness test `TestEveryTableHasReplicaIdentity`).
+  a PK/replica identity: `TestEveryTableHasReplicaIdentity` lists any table without one; on the live source the
+  runbook runs `ALTER TABLE … REPLICA IDENTITY FULL` for it before the publication (the target gets its key from
+  `migrations/<svc>/00002_*`, §3.2). Images run with `PG_LEGACY_DATABASE=dticket` during this window (§3.4).
   `goose_db_version` excluded from the publication (`FOR TABLE` list built from the schema minus it).
 - Per-service cutover, one at a time (Kafka decouples them): notification → ticketing → identity (C), catalog →
   waitingroom (B, outside any sale/queue window), commerce (A) last, in a no-sale window with the gate closed.
   Each: lag 0 → scale service to 0 → final lag 0 → `setval` every sequence from source (logical replication does
   not carry sequences in PG16) → `migrate -verify-copy -service=<svc>` → swap Secret DSN → scale up → smoke.
 - Rollback per service: before the new DB takes writes, swap the DSN back. Once it has, a **reverse**
-  subscription (new → old, created disabled at cutover, enabled right after) keeps the old DB current for 24 h,
-  so the DSN swap back stays lossless; after 24 h, roll forward only. Old instance kept 14 days.
+  subscription (new → old) keeps the old DB current for 24 h: the forward subscription is dropped first, the
+  reverse one is created with `origin = none` and `copy_data = false`, so the DSN swap back stays lossless; after
+  24 h, roll forward only. Old instance kept 14 days.
 
 ### 6.3 `-verify-copy` checks
 
@@ -250,17 +299,21 @@ unpublished outbox rows per schema equal; `identity.customer` count by `status` 
 ## 7. Tests
 
 - **Schema equivalence** (`migrations/legacy`, tag `int`): `TestBaselineMatchesLegacy` — for each service, DB X
-  built from the legacy chains and DB Y from the new baseline; `pg_dump --schema-only --no-owner -n <svc>` (run
+  built from the legacy chains and DB Y from the new chain **at version 1** (the baseline alone); `pg_dump --schema-only --no-owner -n <svc>` (run
   inside the testcontainer, normalised: no comments/`SET`/`\restrict`) must be byte-equal; plus equal
   `pg_extension` rows in `<svc>`, `pg_db_role_setting` of `svc_<svc>`, and `pg_default_acl` for the schema.
 - **No cross-schema dependency**: `TestNoCrossSchemaDependency` — in the legacy-built DB, no `pg_depend`/FK/type/
   function edge from schema `<svc>` to another service schema or to `public`.
-- **Isolation**: `TestDatabasesIsolated` replaces `TestServiceRolesIsolated` — one container, six DBs: every
-  `svc_x` connects to its own DB (search_path `x`), and connecting to each other DB fails with SQLSTATE `42501`;
-  `svc_x` cannot `CREATE` in `public` of its DB.
-- **Static**: `TestNoForeignSchemaSQL` (`internal/`, non-test `.go`): no string literal names another service's
-  schema-qualified relation (package → owning service map; projections such as `commerce.customer_proj` belong to
-  the reader). Guards against what the combined test DB would hide.
+- **Isolation**: `TestDatabasesIsolated` replaces `TestServiceRolesIsolated` — one container, all eight DBs of
+  the registry: every `svc_x` connects to its own DB, and connecting to each other DB fails with SQLSTATE
+  `42501`; for a `Service` DB `SHOW search_path` = `x` and `svc_x` cannot `CREATE` in `public`; for an `External`
+  DB `svc_x` owns `public`.
+- **Static**: `TestNoForeignSchemaSQL` (non-test `.go` under `internal/` **and** `cmd/`): the vocabulary is the
+  set of real `<schema>.<object>` names (tables, views, sequences, types, functions) extracted from the six
+  baseline files — not a regex over schema names, which would trip on topic names (`dticket.commerce.order.v1`),
+  gRPC methods and consumer-group ids. A string literal containing such a name (preceded by neither a letter,
+  digit nor `.`) in a package owned by another service fails (package → owning service map; projections such as
+  `commerce.customer_proj` belong to the reader). Guards against what the combined test DB would hide.
 - **Testkit**: `StartPG` keeps its signature and search path but builds one DB `dticket_test` from the six
   baselines (composable, §3.1). New `StartServiceDBs(t) *ServiceDBs` (one container, six DBs, roles LOGIN) for
   isolation, `cmd/*` smoke and migrate tests.
@@ -300,5 +353,6 @@ unpublished outbox rows per schema equal; `identity.customer` count by `status` 
 4. **Hidden cross-DB SQL** in a rarely used path (only reachable now that the combined test DB hides it) →
    `relation does not exist` in prod. Proof: `TestNoForeignSchemaSQL`, `StartServiceDBs` service smokes, e2e.
 5. **DSN mix-up** (DATABASE_URL fallback, sale lock on the wrong instance, PgBouncer route typo) → writes to the
-   wrong DB or an ineffective sale lock. Proof: `VerifyDatabase` at every pool start (incl. sale lock), fallback
-   removed, explicit PgBouncer routes, `tools/k8s/manifests.test.mjs` DSN assertions.
+   wrong DB or an ineffective sale lock. Proof: `VerifyDatabase` with the service's constant at every pool start
+   (incl. sale lock; `TestServicesRefuseForeignDatabase`), fallback removed, explicit PgBouncer routes,
+   `tools/k8s/manifests.test.mjs` DSN assertions.
