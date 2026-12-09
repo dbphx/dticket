@@ -320,7 +320,7 @@ repo — revisit then.
 
 | | `kratos-customer` | `kratos-staff` |
 |---|---|---|
-| Public API `:4433` reachable from | buyer edge `:80` at `/kratos/` (flow submits via identity, §7.3) | backoffice listener `:8081` at `/kratos/` only (same) |
+| Public API `:4433` reachable from | buyer edge `:80` at `/kratos/` (flow submits via identity, §7.3) | backoffice listener `:8081` at `/kratos/` only (submits via identity's staff route, §7.3) |
 | Admin API `:4434` | cluster-internal, only `identity` (NetworkPolicy) | same |
 | Database | `kratos_customer` | `kratos_staff` (both per the database-per-service spec, §11) |
 | Login methods | `password`; `code` (`passwordless_enabled: true`, `passwordless_via: any`) | `password` + second factor `totp`, `webauthn`, `lookup_secret`; `code` enabled with `passwordless_enabled: false`, `mfa_enabled: false` — it serves **recovery and verification only** |
@@ -379,8 +379,17 @@ per IP (`identity/ratelimit.go`: `passwordAttempt(userHash, ip)`, OTP destinatio
 
 - nginx: `GET` and flow initialisation under `/kratos/` → Ory public API directly (`:80` → `kratos-customer:4433`,
   `:8081` → `kratos-staff:4433`). The **submit POSTs** `^/kratos/self-service/(login|registration|recovery|
-  verification)$` → identity's **flow proxy** (`POST` on identity's public listener, same path; `limit_req` per IP
-  stays in nginx). No route to any `:4434` (`nginx-check.sh`, `tools/k8s/manifests.test.mjs`).
+  verification)$` go to identity's **flow proxy**, and the **listener — never anything the client sends —
+  selects the audience**: identity serves two distinct routes, `/internal/flowproxy/customer/self-service/…`
+  (upstream `kratos-customer`, customer limiter namespace) and `/internal/flowproxy/staff/self-service/…`
+  (upstream `kratos-staff`, staff limiter namespace, no Turnstile bypass). The `:80` server block rewrites the
+  submit path to the first, the `:8081` block to the second; neither prefix is routable directly (no `location`
+  for `/internal/` on any listener), and the route carries no host, header or query input into the choice.
+  `tools/gateway/routes.test.mjs` asserts that no `:80` location reaches `/internal/flowproxy/staff/` or
+  `kratos-staff`, and that `:8081` reaches no customer one; an identity int test asserts the staff route refuses
+  a request that did not arrive from the backoffice listener (the listener sets `X-Dt-Listener`, which `:80`
+  strips and overwrites). `limit_req` per IP stays in nginx. No route to any `:4434` (`nginx-check.sh`,
+  `tools/k8s/manifests.test.mjs`).
 - The flow proxy (identity, `internal/service/flowproxy`) reads the JSON body (≤ 16 KiB), takes `method`,
   `identifier` and whether the step sends a code or checks a secret, and applies, in this order: per-IP limit →
   per-identifier limit and lockout (today's limiter code and keys, hashed identifier) → Turnstile
@@ -443,12 +452,20 @@ refreshed cookie, step 5 relays it. **Fallback:** session and cookie lifespan 90
 idle rule enforced by identity: `identity.customer_session (kratos_session_id pk, customer_id,
 last_exchange_at)`, refresh refused (and the Ory session revoked) when `last_exchange_at` is older than 30 days.
 
-Liveness and revocation on the low-rate identity routes (today `sessionAlive` reads the `session` row,
-`identity/profile.go`): `GET / PATCH /v1/me` and `PUT /v1/me/account` call whoami with the cookie and require
-its session id to equal the token's `sid`. "Revoke every other session on password change" (`profile.go`
-`logout_all`) → Ory `revoke_active_sessions` hook on the settings `password` method. `POST /v1/auth/logout`
-stays (same path and body): identity revokes the current Ory session (`DELETE /admin/sessions/{sid}`) or, with
-`{all: true}`, every session (`DELETE /admin/identities/{id}/sessions`), and clears the cookie.
+Liveness on the two **writing** identity routes only — exactly where `sessionAlive` is called today
+(`identity/profile.go`: `patchMe`, `putAccount`): `PATCH /v1/me` and `PUT /v1/me/account` call whoami with the
+cookie and require its session id to equal the token's `sid`. **`GET /v1/me` stays token-only, as today**
+(`getMe` checks no session): it is called on every page and on checkout (`apps/web/src/shell.ts`,
+`checkout.ts`), so it must not depend on Ory Kratos. The dev exemption is kept: with `IDENTITY_DEV=1` a token
+minted by `/dev/token` has no Ory session and is not checked (today: a token without a `session` row is forgiven
+in dev; e2e and k6 rely on it). Ory unreachable on those two routes → 503 `SERVICE_UNAVAILABLE` + `Retry-After`,
+nothing written; the checkout's `PATCH /v1/me {emailIfUnset}` stays best effort (the web ignores its failure, as
+today), so an Ory outage never blocks a purchase.
+
+Revocation: "revoke every other session on password change" (`profile.go` `logout_all`) → Ory
+`revoke_active_sessions` hook on the settings `password` method. `POST /v1/auth/logout` stays (same path and
+body): identity revokes the current Ory session (`DELETE /admin/sessions/{sid}`) or, with `{all: true}`, every
+session (`DELETE /admin/identities/{id}/sessions`), and clears the cookie.
 
 Staff: `POST /v1/staff/auth/token` (`:8081` only) exchanges `dt_kss` for a token signed by the same key with
 **`aud=backoffice`**, claims `sub = staff.id, roles, aal, auth_time`, 300 s. Refused unless the whoami session
@@ -640,7 +657,9 @@ names do **not** change (`catalog` is not renamed `ticketing-catalog`): the tier
   (whitespace), orders keys by field number, renders 64-bit integers as strings (money is `orders.Money int64`
   and sales totals exceed int32) and cannot express absent / `null` / value. Therefore: (1) codec
   `platform/transport/jsonenc`: protojson marshal → decode → re-encode with `encoding/json` (deterministic, no
-  whitespace) with 64-bit integers written as JSON numbers and `EmitUnpopulated`; key order is not part of the
+  whitespace) with 64-bit integers written as JSON numbers and `EmitUnpopulated` — the encoder walks the
+  message descriptor to know which string values are `int64` / `uint64` fields and writes their digits
+  verbatim (`json.Number`), never through `float64` (precision is lost above 2^53); key order is not part of the
   contract (the golden comparison of §14 is on parsed JSON); proven on one money-bearing route in spike S2;
   (2) routes whose semantics depend on absent-vs-null or on unknown-field errors stay raw handlers: `GET /
   PATCH /v1/me`, `PUT /v1/me/account` (`identity.Fields`); (3) the server's not-found / method-not-allowed /
@@ -790,7 +809,7 @@ Transitions (the complete set; anything else is "unexpected", see the bookkeepin
 | **`COMPENSATED`** | **late capture, `Apply.late` re-acquires** (order `EXPIRED` → `PAID`, reason `LATE_PAYMENT_REHELD`) | **`RUNNING`, `FULFIL`, `past_pivot = true`, `finished_at` cleared** — the saga reopens |
 | `COMPENSATED` | late capture, no stock / show started / admission used / order `CANCELLED` → refund `LATE_PAYMENT` | stays `COMPENSATED` + child RefundSaga |
 | `RUNNING` (post-pivot) or `COMPLETED` | another attempt succeeds → refund `DUPLICATE_PAYMENT` | unchanged + child RefundSaga |
-| any | `Apply` amount mismatch → incident + refund `AMOUNT_MISMATCH` `REQUESTED` | unchanged + child RefundSaga in `APPROVE` |
+| any | `Apply` amount mismatch → incident; refund `AMOUNT_MISMATCH` `REQUESTED` **only when the received amount is > 0** (`payments/apply.go`) | unchanged; + child RefundSaga in `APPROVE` when the refund row exists, else the incident alone |
 | `RUNNING`, `FULFIL` | reply `fulfilment.completed` | `COMPLETED` (order status is **not** changed to `FULFILLED`: no code sets it today and the public contract stays as is) |
 | `RUNNING`, `FULFIL` | deadline passed | `STUCK` (alert); a later reply still completes it |
 | `RUNNING` \| `STUCK`, `FULFIL` | reply `fulfilment.failed` (the app says: permanent, a human is needed — e.g. no signing key, order unknown) | `WAITING_HUMAN` |
@@ -809,7 +828,9 @@ paid attempt"), so the last two steps are conditional:
 | R3 | `APPLY` | **only a refund of the order's paid attempt while the order is `PAID` / `FULFILLED` / `PARTIALLY_REFUNDED`** — today kind `SALE_CANCELLED`; later `CUSTOMER`, `EVENT_CANCELLED` | same tx as the R2 result (`refundOrder`): `ReleaseSold`, lines `REFUNDED`, order `REFUNDED` / `PARTIALLY_REFUNDED`, outbox `order.refunded` | — | — |
 | R4 | `REVERT_FULFILMENT` | same condition as R3 | the app reverts (ticketing: void the tickets of the refunded lines); reply `fulfilment.reverted` / `fulfilment.revert_refused` (ticket already `CHECKED_IN` and reason ≠ show cancelled) | refused → `WAITING_HUMAN` (P1) | 5 min → `STUCK` |
 
-For `LATE_PAYMENT`, `DUPLICATE_PAYMENT` and `AMOUNT_MISMATCH` the saga is **`COMPLETED` at R2 success**: the
+For `LATE_PAYMENT`, `DUPLICATE_PAYMENT` and `AMOUNT_MISMATCH` — and for a `SALE_CANCELLED` refund whose order is
+already `CANCELLED` (a pending order paid after the cancel: `refundOrder` returns unchanged because the refund
+is not of a paid attempt of a PAID order) — the saga is **`COMPLETED` at R2 success**: the
 order is not touched, no `order.refunded` is written, no reply is awaited, and the tickets of a correctly paid
 order whose duplicate payment was refunded stay `VALID`. `refund.completed` (existing, on `commerce.payment`)
 is written for every kind as today.
@@ -889,7 +910,10 @@ CREATE TABLE commerce.saga_step (            -- written only from the pivot on (
   converges. A reply for an unknown saga goes to the DLQ (P1).
 - **Introduction on a live system (order matters):** (1) migration; (2) ticketing and notification deployed
   emitting replies (harmless without a consumer); (3) commerce deployed with `SAGA_CUTOFF=<timestamp>`: sagas
-  are created for orders created after it; (4) `commerce -backfill-sagas`: every order **paid before the
+  are created for orders created after it, and when `Advance` finds **no saga row for an order created before
+  the cutoff** (a pending order reaching `Apply`, cancel or expiry between steps 3 and 4) it creates the row
+  silently in the implied state — no `last_error`, no P1, no `unexpected` metric; only a missing row for a
+  post-cutoff order is "unexpected"; (4) `commerce -backfill-sagas`: every order **paid before the
   cutoff** gets a PurchaseSaga `COMPLETED` with note `pre-saga` (commerce cannot know whether tickets exist and
   must not page for history); pending orders get `RUNNING` at their current step; non-terminal refunds get a
   RefundSaga at their current step; (5) `ticketing -backfill-fulfilment -since <cutoff>` re-emits
@@ -923,8 +947,10 @@ databases and the ticketing app's `ticketing`.
 1. **Ory Kratos databases are "external schema" entries** of the migrate tooling, not services with a goose
    chain: `migrate -create-databases` creates database, role and ACL for them from
    `KRATOS_CUSTOMER_OWNER_DATABASE_URL` / `KRATOS_STAFF_OWNER_DATABASE_URL`; roles `svc_kratos_customer`,
-   `svc_kratos_staff` are **LOGIN** roles that own schema `public` of their database (the one exception to
-   "public is locked"), because Ory's own migrations (`kratos migrate sql -e --yes`, a one-shot compose service /
+   `svc_kratos_staff` are **LOGIN** roles that get `GRANT USAGE, CREATE ON SCHEMA public` in their own database —
+   **not** schema ownership (an `ALTER SCHEMA … OWNER` by the non-superuser Cloud SQL owner would need `SET ROLE`
+   on the target role; the grant is all Ory needs and it then owns its tables; exact statements in the DB spec
+   §3.6). This is the one exception to "public is locked", because Ory's own migrations (`kratos migrate sql -e --yes`, a one-shot compose service /
    k8s Job per deployment, run with the service role's `DSN`) create the tables. `-service=all` **skips** them
    (no chain); `-verify-copy` and the baselines ignore them. Passwords: dev — `SVC_DB_PASSWORD` like every
    `svc_*` role; prod — Secret Manager entries read into the `dticket-kratos-*` Secrets' `DSN`.
@@ -958,7 +984,8 @@ Nothing in this spec may add a cross-database read, not even temporarily.
 - **Ports:** the internal listeners (`identity:9121`, `notification:9125`) stay **scrape-only** (today they
   admit only the Prometheus collector). Hook and courier endpoints get dedicated in-cluster ports:
   `identity:9131` (`IDENTITY_HOOK_ADDR`: `/internal/kratos/hooks/*`), `notification:9135`
-  (`NOTIFICATION_COURIER_ADDR`: `/internal/courier/*`). The flow proxy is on identity's public HTTP port (4021).
+  (`NOTIFICATION_COURIER_ADDR`: `/internal/courier/*`). The flow proxy's two routes (§7.3) are on identity's HTTP
+  port (4021), reached only through nginx's per-listener rewrite.
 - **k8s** (`deploy/k8s/base/kratos-{customer,staff}`, overlays `dev`, `dev-hpa`, `prod-gcp`): Deployment `serve`
   (2+ replicas, PDB, HPA for customer), Deployment courier (1 each), Job migrate, headless gRPC Services (§8.2),
   the backoffice HTTPRoute (§7.10), eventlog manifests (P5). **NetworkPolicy edges added**
@@ -970,7 +997,7 @@ Nothing in this spec may add a cross-database read, not even temporarily.
   | `kratos-customer`, `kratos-staff` | 4434 | `identity` | admin API |
   | `identity` | 9131 | `kratos-customer`, `kratos-staff` | webhooks |
   | `notification` | 9135 | `kratos-customer-courier`, `kratos-staff-courier` | courier HTTP channels |
-  | `identity` | 4021 | `web` (exists) | now also the flow-proxy route |
+  | `identity` | 4021 | `web` (exists) | now also the two flow-proxy routes, selected by listener |
 
   `tools/k8s/manifests.test.mjs` asserts every row, plus: no Gateway / nginx route to `:4434`, `:9131`, `:9135`;
   image pinned by digest; no `--dev`; `SECRETS_*` from Secret; `:8081` reachable only through the backoffice
