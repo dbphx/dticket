@@ -52,7 +52,7 @@ Docker chạy bằng OrbStack. Makefile của backend tự đặt `DOCKER_HOST=u
 | Lệnh | Làm gì |
 |---|---|
 | `pnpm dev` | sinh key dev, build 3 app web, `docker compose --profile dev up` (pg-commerce, pg-wrcat, pg-core, pgbouncer, redis, kafka, nginx, kho S3, CDN), `kafka-init`, seed DB, build Go và chạy queue-http, queue-controller, catalog, commerce, identity, ticketing, notification trên máy (không có eventlog / ClickHouse: profile `eventlog` hoặc `pnpm full:up`) |
-| `pnpm full:up` / `pnpm full:down` | toàn bộ stack trong Docker, project `dticket-full`, profile `full` |
+| `pnpm full:up` / `pnpm full:down` | toàn bộ stack trong Docker, project `dticket-full`, profile `full`; `full:down` chỉ `stop` (không bao giờ `compose down`: [Reset DB dev](operations.md#reset-db-dev)) |
 | `pnpm db:migrate` / `pnpm db:seed` | chạy migration, hoặc migration kèm seed (`APP_ENV=development`) |
 | `cd backend && make test` | Go unit test |
 | `cd backend && make test-int` | Go integration test (tag `int`, testcontainers) |
@@ -63,7 +63,7 @@ Docker chạy bằng OrbStack. Makefile của backend tự đặt `DOCKER_HOST=u
 | `cd backend && make proto-check` | buf lint, breaking, code sinh khớp |
 | `pnpm load`, `pnpm load:stack` | k6 (`tools/loadtest/wr/`) |
 
-`pnpm dev` và `pnpm full:up` dùng chung các cổng host (:8080, :8081, :5432, :6379, :19092, :3000, :4020, :9000, :8090). Không chạy hai lệnh này cùng lúc.
+`pnpm dev` và `pnpm full:up` dùng chung các cổng host (:8080, :8081, :5441, :5442, :5443, :6379, :19092, :3000, :4020, :9000, :8090). Không chạy hai lệnh này cùng lúc.
 
 ## Spec, plan, nhật ký
 

@@ -14,7 +14,7 @@ Có hai cách dựng chạy binary trên máy (bảng dưới), cả hai dùng `
 | Dịch vụ khác (Go) | `pnpm go:build` (→ `backend/bin/{identity,catalog,commerce,ticketing,notification}`), `pnpm dev` chạy mỗi cái với `-envfile` | `go build` → cùng các binary, `-envfile -root <repo>`, `LOG_LEVEL=warn` |
 | queue-http | 1 process `:3000` | 2 process `:3000`, `:3001`, nginx cân bằng tải |
 | nginx | `infra/local/nginx.conf` | `tools/loadtest/wr/nginx.bench.conf` (keepalive upstream, 40k connection, stale khi origin 5xx) |
-| Dừng | Ctrl-C, `docker compose --profile dev down` (thiếu `--profile dev` thì nginx còn chạy) | `pnpm load:stop` |
+| Dừng | Ctrl-C, `docker compose --profile dev stop` (thiếu `--profile dev` thì nginx còn chạy; không `down`: [Reset DB dev](../../docs/system/operations.md#reset-db-dev)) | `pnpm load:stop` (cũng chỉ `stop`) |
 
 Cả hai chạy `APP_ENV=development`. Mọi dịch vụ dùng chung một công tắc production: `APP_ENV=production` hoặc `NODE_ENV=production`. Adapter mock của queue (identity, Turnstile, metrics, staff auth; mặc định khi không đặt `*_MODE`) chỉ được nhận khi `APP_ENV` là `development` hoặc `test`; mọi giá trị khác, kể cả không đặt, làm queue từ chối khởi động.
 
@@ -37,16 +37,16 @@ curl -s localhost:3000/wr/v1/.well-known/jwks.json | jq '.keys[0].kid'
 curl -s -XPOST localhost:4020/dev/token -H 'content-type: application/json' -d '{}' | jq -r .customerId
 ```
 
-Cổng: queue-http `:3000` (bench: thêm `:3001`), identity `:4021`, catalog `:4022`, commerce `:4023`, notification `:4025`, facade nginx `:4020` (bảng route cũ của api: `/dev/*`, `/v1/*`, `/v1/admin/*`), Kafka `:19092` (SASL_SSL: CA dev `.dev/tls/ca.pem`, SASL PLAIN user `dticket`; công cụ chạy từ máy như `kafkatopics` cần `KAFKA_*` của `.env.example` trong môi trường, xem [dlq-replay.md](dlq-replay.md#phát-lại)), PgBouncer `:6432` (các dịch vụ nối qua đây; owner và khoá bán của catalog nối thẳng `:5432`), nginx `127.0.0.1:8080` (edge người mua) và `127.0.0.1:8081` (backoffice), PG `:5432`, Redis `:6379` (chỉ TLS + mật khẩu, `REDIS_CA_FILE=.dev/tls/ca.pem`; `redis-cli --tls --cacert .dev/tls/ca.pem -a <REDIS_PASSWORD>`). Log của bench stack nằm ở `tools/loadtest/wr/results/logs/`.
+Cổng: queue-http `:3000` (bench: thêm `:3001`), identity `:4021`, catalog `:4022`, commerce `:4023`, notification `:4025`, facade nginx `:4020` (bảng route cũ của api: `/dev/*`, `/v1/*`, `/v1/admin/*`), Kafka `:19092` (SASL_SSL: CA dev `.dev/tls/ca.pem`, SASL PLAIN user `dticket`; công cụ chạy từ máy như `kafkatopics` cần `KAFKA_*` của `.env.example` trong môi trường, xem [dlq-replay.md](dlq-replay.md#phát-lại)), PgBouncer `:6432` (các dịch vụ nối qua đây; owner nối thẳng instance `:5441` / `:5442` / `:5443`, khoá bán của catalog thẳng `:5442`), nginx `127.0.0.1:8080` (edge người mua) và `127.0.0.1:8081` (backoffice), PG `:5441` (pg-commerce), `:5442` (pg-wrcat), `:5443` (pg-core), Redis `:6379` (chỉ TLS + mật khẩu, `REDIS_CA_FILE=.dev/tls/ca.pem`; `redis-cli --tls --cacert .dev/tls/ca.pem -a <REDIS_PASSWORD>`). Log của bench stack nằm ở `tools/loadtest/wr/results/logs/`.
 
 Docker: các script dùng OrbStack. Nếu docker context mặc định không phải OrbStack, đặt `DOCKER_HOST=unix://$HOME/.orbstack/run/docker.sock` trước `pnpm dev` (bench script tự đặt).
 
 ### 1.1 Compose (cả hệ thống trong container)
 
-`pnpm full:up` = `docker compose -p dticket-full --profile full up -d --build --wait --scale kafka-init=0`, rồi `run --build --rm kafka-init` (tạo topic Kafka, idempotent); dừng: `pnpm full:down` (thêm `-v` để xoá dữ liệu và khoá dev).
+`pnpm full:up` = `docker compose -p dticket-full --profile full up -d --build --wait --scale kafka-init=0`, rồi `run --build --rm kafka-init` (tạo topic Kafka, idempotent); dừng: `pnpm full:down` (một `stop` với `-f docker-compose.yml -f docker-compose.scale.yml`: giữ container, network, dữ liệu). Xoá dữ liệu dev: [Reset DB dev](../../docs/system/operations.md#reset-db-dev), không bao giờ `down` / `down -v`.
 
-- Project riêng `dticket-full`: container, network, volume (`pg-commerce`, `pg-wrcat`, `pg-core`, `keys`) tách khỏi project `dticket` của `pnpm dev`. Không `down -v` như một bước thường lệ ([operations.md](../../docs/system/operations.md#reset-db-dev)). Mọi lệnh khác cũng cần `-p dticket-full --profile full` (vd. `docker compose -p dticket-full --profile full logs queue-controller`).
-- Cùng cổng host với `pnpm dev` (`:8080`, `:5432`, `:6379`, `:3000`, `:4020`): không chạy song song. Trước khi dựng: dừng `pnpm dev` (Ctrl-C) hoặc `pnpm load:stop`, rồi `docker compose --profile dev stop`.
+- Project riêng `dticket-full`: container, network, volume (`pg-commerce`, `pg-wrcat`, `pg-core`, `keys`) tách khỏi project `dticket` của `pnpm dev`. Không `down` / `down -v` như một bước thường lệ ([operations.md](../../docs/system/operations.md#reset-db-dev)). Mọi lệnh khác cũng cần `-p dticket-full --profile full` (vd. `docker compose -p dticket-full --profile full logs queue-controller`).
+- Cùng cổng host với `pnpm dev` (`:8080`, `:5441` / `:5442` / `:5443`, `:6379`, `:3000`, `:4020`): không chạy song song. Trước khi dựng: dừng `pnpm dev` (Ctrl-C) hoặc `pnpm load:stop`, rồi `docker compose --profile dev stop`.
 - Service (mặc định **một replica** mỗi dịch vụ; `pnpm full:up:scale` = `docker-compose.yml` + `docker-compose.scale.yml`: commerce ×3, queue-http ×2, queue-controller ×2):
   - `devtls` (one-shot): CA dev và chứng chỉ vào `.dev/tls`; `pgbouncer`: pooler transaction `:6432` trước Postgres.
   - `keys` (one-shot): `backend/cmd/keys`, bản Go của `pnpm keys:dev` (cùng tên biến), ghi `/keys/.env.local` vào volume `keys`; lần sau giữ nguyên khoá (`-force` để xoay). Không cần Node.
