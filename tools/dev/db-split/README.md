@@ -111,12 +111,27 @@ The marker `.dev/db-split/<project>.switched` records the switch for `guard.sh`.
 
 ## Roll back (dev, spec §6.1 step 8)
 
-- **Before the new stack took writes:**
-  1. `docker compose -p <project> start postgres`.
-  2. `ALTER DATABASE dticket SET default_transaction_read_only = off`.
-  3. Remove the marker.
-  4. Run the previous compose (`git checkout` of the commit before GO-API-147).
+- **Before the new stack took writes** (ordered; nothing here removes a container or a volume):
+  1. Stop the new stack, without `-v`: `pnpm full:down` (for `<project>` = `dticket`: `docker compose --profile dev down`). This stops the three `pg-*` instances and `pgbouncer` of the new compose; their volumes stay.
+  2. Start the legacy container: `docker start <project>-postgres-1`. It must run before the next step.
+  3. Make the legacy database writable again, **connected to the maintenance database `postgres`**, not to `dticket`:
+
+     ```sh
+     docker exec <project>-postgres-1 psql -U dticket -d postgres -c 'ALTER DATABASE dticket RESET default_transaction_read_only'
+     docker exec <project>-postgres-1 psql -U dticket -d dticket -Atc 'SHOW default_transaction_read_only'   # off
+     ```
+
+     A session connected to `dticket` starts read-only transactions, and PostgreSQL refuses there with
+     `ERROR:  cannot execute ALTER DATABASE in a read-only transaction` (checked on postgres:16-alpine, for `RESET`
+     and for `SET … = off` alike). `dticket` is the container's `POSTGRES_USER` (set in `docker-compose.yml`).
+  4. Remove the marker: `rm .dev/db-split/<project>.switched`. A stale marker would let `guard.sh` pass later while the
+     container is stopped again, and the new stack would start on stale databases.
+  5. Run the previous compose: `git checkout` of the commit before GO-API-147, then its `pnpm full:up`.
+- **Data written to the three new instances since the cutover is not in the legacy database and is lost by this rollback.**
 - **After the new stack took writes:** roll forward only, or reset and copy again.
+- **A later re-cutover after a rollback:** `split.sh` refuses non-empty targets. Reset the new `pg-*` databases first
+  (README "Re-run after a failure", "Reset by hand"); the legacy database must be read-only again, which `split.sh` does
+  itself at step 7.
 
 ## Restore the legacy backup (last resort)
 

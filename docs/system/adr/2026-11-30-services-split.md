@@ -1,5 +1,7 @@
 # ADR 2026-11-30: tách backend thành dịch vụ (gRPC + Kafka)
 
+> Superseded in part by GO-API-147 (database per service, 2026-12-09): the `*_MODE=inprocess` and other cross-schema rollbacks described below were removed; see [operations.md](../operations.md#database-mỗi-dịch-vụ-go-api-147).
+
 - **Trạng thái:** đã thực hiện (GO-API-77 plan, GO-API-78…93; Task 17 dọn fallback chưa làm, có điều kiện).
 - **Plan:** `docs/superpowers/plans/2026-11-30-services-split.md`. Nhật ký và các ruling: `.superpowers/sdd/2026-11-30-services-split/progress.md` (git-ignore).
 - **Liên quan:** [architecture.md](../architecture.md), [flows.md](../flows.md#16-sự-kiện-giữa-các-dịch-vụ), [operations.md](../operations.md), [decisions.md](../decisions.md#tách-dịch-vụ-30112026--01122026).
