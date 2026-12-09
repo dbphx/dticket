@@ -5,7 +5,7 @@ Dùng khi có cảnh báo về tiền của khách: API của cổng (VNPay / Mo
 Nguyên tắc chung:
 - **Không bao giờ hoàn tiền hai lần.** Trước khi làm gì bằng tay, luôn tra trạng thái giao dịch trên cổng (portal merchant hoặc API tra cứu).
 - Mọi kết quả thanh toán đều đi qua `payments.Apply`. Không sửa tay `orders.status` hay `payment_attempt.status`: dùng các cách "phát lại" ở cuối trang để kết quả đi đúng luồng.
-- Các bảng nằm trong schema `commerce`. Câu SQL dưới đây chạy bằng role owner (`dticket`). Ở dev: `docker compose -p dticket-full exec postgres psql -U dticket dticket`.
+- Các bảng nằm trong schema `commerce`. Câu SQL dưới đây chạy bằng role owner (`dticket`). Ở dev (database `commerce` nằm trên instance `pg-commerce`): `docker compose -p dticket-full exec pg-commerce psql -U dticket -d commerce`.
 
 Mã nguồn: `backend/internal/payments/` (`query.go`, `unconfirmed.go`, `refund.go`, `apply.go`). Luồng: [flows.md](../../docs/system/flows.md) mục 3, 6, 7.
 

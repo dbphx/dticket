@@ -26,8 +26,8 @@ flowchart LR
   QC --- R
   ID & CAT & COM & QC & TKT[ticketing] -->|relay outbox| K[(Kafka)]
   K -->|consumer group| COM & CAT & QC & TKT & NOT
-  ID & CAT & COM & QH & QC & TKT & NOT -->|schema riêng, role riêng| PGB[PgBouncer<br/>transaction] --> PG[(Postgres 16)]
-  CAT -->|sale lock, nối thẳng| PG
+  ID & CAT & COM & QH & QC & TKT & NOT -->|database riêng, role riêng| PGB[PgBouncer<br/>transaction] --> PG[(3 instance Postgres 16<br/>commerce · waitingroom+catalog · identity+ticketing+notification)]
+  CAT -->|sale lock, nối thẳng instance B| PG
   COM & QH & ID -->|audit, acks=1, mất được| K
   K -->|group eventlog| EL[eventlog<br/>compose only] --> CH[(ClickHouse)]
   GW -->|/v1/admin/trace| EL
@@ -40,15 +40,15 @@ flowchart LR
 
 ## Bản đồ dịch vụ
 
-| Dịch vụ | Binary | Package chính | Schema / role | HTTP qua gateway | gRPC phục vụ | Sản xuất (topic) | Tiêu thụ (group) |
+| Dịch vụ | Binary | Package chính | Database (schema trùng tên) / role | HTTP qua gateway | gRPC phục vụ | Sản xuất (topic) | Tiêu thụ (group) |
 |---|---|---|---|---|---|---|---|
 | gateway | image `web` (nginx + 3 app Vite) | – | – | :80 buyer, :8081 backoffice, :3000 queue admin, :4020 facade dev | – | – | – |
-| identity | `cmd/identity` | `identity`, `blocklist` (bên ghi) | `identity` / `svc_identity` | `/v1/auth/*`, `= /v1/me`, `/v1/me/account`, `/v1/me/password`, `/dev/*` (chỉ :4020) | `ProfileService.GetBuyerProfile`, `CustomerAdminService.{Block,Unblock}Customer`, `ListLockedCustomers` | customer-state | – |
-| catalog | `cmd/catalog` | `catalog`, `catalogadmin` (trừ e-mail, risk), `media`, `htmlsafe` | `catalog` / `svc_catalog` | `/v1/events*`, `/v1/admin/*` (trừ e-mail, risk-flags, sales) | chỉ `grpc.health.v1` (`CatalogQueryService` có proto, chưa phục vụ: chưa ai gọi) | event-state, catalog.event | `catalog.availability` |
-| commerce | `cmd/commerce` (`cmd/api` là alias, log WARN, bỏ ở Task 17) | `commerce/app`, `orders`, `orders/saleproj`, `inventory`, `inventory/admin`, `inventory/availability`, `payments`, `guard`, `risk`, `idempotency`, `ratelimit`, `commerce/commercehttp`, `wr/apihealth` (bên ghi) | `commerce` / `svc_commerce` | `/v1/me/orders*`, `/v1/payments/*`, `~ ^/v1/shows/[^/]+/seats$`, `/v1/admin/risk-flags*`, `/v1/admin/sales*` (:8081) | `SaleStateService`, `SaleControlService`, `InventoryAdminService`, `ReportService`, `OrderQueryService` | commerce.order, commerce.payment, commerce.availability | `commerce.catalog-projection`, `commerce.customer-projection`, `commerce.wr-projection` |
-| waiting-room | `cmd/queue` (`WR_ROLE=http` \| `controller`) | `wr/*` | `waitingroom` / `svc_waitingroom` | `/wr/v1/*`, `/admin/v1/waiting-room/*` (:8081), `/internal/*` | – | session-state, revocation (relay ở controller) | `waitingroom.orders`, `waitingroom.availability`, `waitingroom.event-state` (controller) |
-| ticketing | `cmd/ticketing` | `tickets` | `ticketing` / `svc_ticketing` | `^~ /v1/me/tickets` (Vé của tôi) | – (9024 dành sẵn) | ticketing.ticket | `ticketing`, `ticketing.show-schedule` |
-| notification | `cmd/notification` | `notification`, `notification/admin`, `mail` | `notification` / `svc_notification` | `/v1/admin/emails*` (:8081; commerce là backup) | – (9025 dành sẵn) | notification.email (khai báo, chưa ghi) | `notification` |
+| identity | `cmd/identity` | `identity`, `blocklist` (bên ghi) | `identity` (C) / `svc_identity` | `/v1/auth/*`, `= /v1/me`, `/v1/me/account`, `/v1/me/password`, `/dev/*` (chỉ :4020) | `ProfileService.GetBuyerProfile`, `CustomerAdminService.{Block,Unblock}Customer`, `ListLockedCustomers` | customer-state | – |
+| catalog | `cmd/catalog` | `catalog`, `catalogadmin` (trừ e-mail, risk), `media`, `htmlsafe` | `catalog` (B) / `svc_catalog` | `/v1/events*`, `/v1/admin/*` (trừ e-mail, risk-flags, sales) | chỉ `grpc.health.v1` (`CatalogQueryService` có proto, chưa phục vụ: chưa ai gọi) | event-state, catalog.event | `catalog.availability` |
+| commerce | `cmd/commerce` (`cmd/api` là alias, log WARN, bỏ ở Task 17) | `commerce/app`, `orders`, `orders/saleproj`, `inventory`, `inventory/admin`, `inventory/availability`, `payments`, `guard`, `risk`, `idempotency`, `ratelimit`, `commerce/commercehttp`, `wr/apihealth` (bên ghi) | `commerce` (A) / `svc_commerce` | `/v1/me/orders*`, `/v1/payments/*`, `~ ^/v1/shows/[^/]+/seats$`, `/v1/admin/risk-flags*`, `/v1/admin/sales*` (:8081) | `SaleStateService`, `SaleControlService`, `InventoryAdminService`, `ReportService`, `OrderQueryService` | commerce.order, commerce.payment, commerce.availability | `commerce.catalog-projection`, `commerce.customer-projection`, `commerce.wr-projection` |
+| waiting-room | `cmd/queue` (`WR_ROLE=http` \| `controller`) | `wr/*` | `waitingroom` (B) / `svc_waitingroom` | `/wr/v1/*`, `/admin/v1/waiting-room/*` (:8081), `/internal/*` | – | session-state, revocation (relay ở controller) | `waitingroom.orders`, `waitingroom.availability`, `waitingroom.event-state` (controller) |
+| ticketing | `cmd/ticketing` | `tickets` | `ticketing` (C) / `svc_ticketing` | `^~ /v1/me/tickets` (Vé của tôi) | – (9024 dành sẵn) | ticketing.ticket | `ticketing`, `ticketing.show-schedule` |
+| notification | `cmd/notification` | `notification`, `notification/admin`, `mail` | `notification` (C) / `svc_notification` | `/v1/admin/emails*` (:8081; commerce là backup) | – (9025 dành sẵn) | notification.email (khai báo, chưa ghi) | `notification` |
 | eventlog (GO-API-131; chỉ compose, k8s là đợt 3: `/v1/admin/trace` trả 502 trên k8s) | `cmd/eventlog` | `eventlog`, `platform/pii` | không dùng Postgres; ClickHouse database `eventlog` | `/v1/admin/trace` (:8081) | – | – | `eventlog` (10 topic domain + topic audit) |
 
 Mọi dịch vụ đọc JWT người mua bằng JWKS của identity (`platform/jwks`: cache 5 phút, kid lạ refetch tối đa 1 lần/30 s, identity chết vẫn dùng khoá đã cache thêm 1 giờ); không gọi identity theo từng request.
@@ -67,7 +67,8 @@ Mọi dịch vụ đọc JWT người mua bằng JWKS của identity (`platform/
 | queue-http | 3000 (`QUEUE_HTTP_PORT`) | – | 3090 (`WR_HTTP_INTERNAL_ADDR`) |
 | queue-controller | – | – | 3100 (`WR_CONTROLLER_METRICS_PORT`) |
 | kafka | `kafka:9092` trong mạng compose, host `127.0.0.1:19092` (listener EXTERNAL cho công cụ); cả hai là SASL_SSL (TLS bằng CA dev, SASL PLAIN), như Managed Kafka của prod; controller 9093 và inter-broker 9095 là plaintext nội bộ | | |
-| pgbouncer | `pgbouncer:6432` (host `127.0.0.1:6432`): mọi dịch vụ nối Postgres qua đây ở chế độ transaction; owner, `cmd/migrate`, rollback `inprocess` và `CATALOG_SALE_LOCK_DATABASE_URL` nối thẳng `postgres:5432` | | |
+| pgbouncer | `pgbouncer:6432` (host `127.0.0.1:6432`): mọi dịch vụ nối Postgres qua đây ở chế độ transaction, mỗi database một route tường minh tới đúng instance (tên lạ bị từ chối); owner (`cmd/migrate`, công cụ) và `CATALOG_SALE_LOCK_DATABASE_URL` nối thẳng `pg-<instance>:5432` | | |
+| pg-commerce / pg-wrcat / pg-core | `pg-*:5432` trong mạng compose; host `127.0.0.1:5441` / `5442` / `5443` (cho owner, công cụ, `psql`) | | |
 
 Compose không publish cổng gRPC và cổng nội bộ ra host. Cổng nội bộ không bao giờ đi qua gateway. k8s: `deploy/k8s/README.md`.
 
@@ -118,7 +119,7 @@ Không gửi: `inventory.hold.*`, `inventory.sold.*`, `catalog.show.rescheduled`
 | Group | Dịch vụ | Topic | Hiệu ứng (một tx PG, rồi commit offset) | Lỗi lặp lại |
 |---|---|---|---|---|
 | `ticketing` | ticketing | commerce.order | `order.paid` → `ticketing.order_snapshot` + `inbox` + job `tickets.issue`; hoàn / huỷ → `ticketing.order_state` | DLQ sau 5 lần, `alert=P1` |
-| `ticketing.show-schedule` | ticketing (cả `TICKETING_MODE=inprocess`) | catalog.event-state | upsert `ticketing.show_schedule` (giờ bắt đầu của suất) khi `version` mới hơn | **chặn**, `alert=P1` (cũ thì "Vé của tôi" / hạn thiết bị dùng giờ trong snapshot đơn) |
+| `ticketing.show-schedule` | ticketing | catalog.event-state | upsert `ticketing.show_schedule` (giờ bắt đầu của suất) khi `version` mới hơn | **chặn**, `alert=P1` (cũ thì "Vé của tôi" / hạn thiết bị dùng giờ trong snapshot đơn) |
 | `notification` | notification | ticketing.ticket | `tickets.issued` → `email_message` (`ON CONFLICT (order_id) DO NOTHING`) + job `email.send` | DLQ sau 5 lần, `alert=P1` |
 | `commerce.catalog-projection` | commerce | catalog.event-state | `ApplyEventState` (version guard; chỉ cột mô tả) | **chặn**, `alert=P1` |
 | `commerce.customer-projection` | commerce | identity.customer-state | upsert `customer_proj` khi `version` mới hơn | **chặn**, `alert=P1` |
@@ -150,8 +151,11 @@ Group chặn không có DLQ vì bỏ qua một bản ghi là sai nghiệp vụ (
 
 | Service | Profile | Image | Cổng host | Vai trò |
 |---|---|---|---|---|
-| `postgres` | luôn chạy | `postgres:16-alpine` | 5432 | dữ liệu chính, một schema mỗi dịch vụ |
-| `pgbouncer` | luôn chạy | `dticket-pgbouncer:local` (PgBouncer 1.22, `infra/pgbouncer`) | 127.0.0.1:6432 | pooler chế độ transaction trước Postgres, `max_prepared_statements=200`; cả `pnpm dev` và `full` đi qua đây (giống Cloud SQL managed pooling ở prod) |
+| `pg-commerce` | luôn chạy | `postgres:16-alpine`, `max_connections=150`, volume `pg-commerce` | 127.0.0.1:5441 | instance A: database `commerce` (đường nóng: tồn kho, hold, đơn, thanh toán; một database để chống bán vượt bằng giao dịch và CHECK trong một DB) |
+| `pg-wrcat` | luôn chạy | như trên, `max_connections=150`, volume `pg-wrcat` | 127.0.0.1:5442 | instance B: `waitingroom`, `catalog` (và các kết nối nối thẳng của sale lock catalog) |
+| `pg-core` | luôn chạy | như trên, `max_connections=200`, volume `pg-core` | 127.0.0.1:5443 | instance C: `identity`, `ticketing`, `notification`, cùng `kratos_customer`, `kratos_staff` (rỗng tới pha Ory) |
+| `postgres` (legacy) | `legacy` | `postgres:16-alpine`, volume ẩn danh cũ | không | database monolith `dticket` cũ, **dừng, chỉ đọc, không bao giờ xoá**: kho lưu và nguồn rollback dữ liệu dev ([operations.md](operations.md#rollback-theo-dịch-vụ)) |
+| `pgbouncer` | luôn chạy | `dticket-pgbouncer:local` (PgBouncer 1.22, `infra/pgbouncer`) | 127.0.0.1:6432 | pooler chế độ transaction trước ba instance (route theo tên database), `max_prepared_statements=200`; cả `pnpm dev` và `full` đi qua đây (giống Cloud SQL managed pooling ở prod) |
 | `devtls` | luôn chạy (one-shot) | `dticket-devtls:local` (`backend/cmd/devtls`) | – | ghi CA dev và chứng chỉ server vào `./.dev/tls` (git-ignored; file có sẵn thì giữ); Redis và Kafka đọc từ đây, dịch vụ đọc CA qua `REDIS_CA_FILE` / `KAFKA_CA_FILE` |
 | `redis` | luôn chạy | `redis:7-alpine`, `noeviction`, chỉ TLS + `requirepass` | 6379 | hàng chờ, van 2, rate limit, marker chặn khách; cổng plaintext tắt, như Memorystore với in-transit encryption |
 | `kafka`, `kafka-init` | luôn chạy | `apache/kafka:4.4.0@sha256:833b…` (KRaft, 1 broker, SASL_SSL), `dticket-kafkatopics:local` | 127.0.0.1:19092 | sự kiện giữa dịch vụ; `kafka-init` chạy `kafkatopics ensure` (`pnpm dev` / `full:up` chạy nó riêng sau `up --wait`) |
@@ -159,7 +163,7 @@ Group chặn không có DLQ vì bỏ qua một bản ghi là sai nghiệp vụ (
 | `cdn` | luôn chạy | `nginx:1.27-alpine` + `infra/cdn/nginx.conf` | 127.0.0.1:8090 | CDN giả: chỉ `GET/HEAD /media/YYYY/MM/<uuid>(.jpg\|.png\|_wN.jpg)`, cache 365 ngày, proxy tới `s3:8333/dticket-media-dev` |
 | `nginx` | `dev` | `nginx:1.27-alpine` + `infra/local/nginx.conf` | 127.0.0.1:8080, :8081, :4020 | gateway cho `pnpm dev`; upstream là tiến trình trên máy |
 | `keys` | `full` | `dticket-keys:local` | – | sinh `.env.local` (khoá JWT, ticket key) |
-| `migrate` | `full` | `dticket-migrate:local` | – | migration mọi schema, seed (`-seed`), `-backfill-event-state` |
+| `migrate` | `full` | `dticket-migrate:local` | – | `-create-databases -service=all` (tạo database, role, ACL rồi áp chuỗi của từng dịch vụ trên DSN owner của nó), seed (`-seed`), `-backfill-event-state` |
 | `queue-http` | `full` | `dticket-queue:local`, `WR_ROLE=http` | – | 1 replica (2 với `docker-compose.scale.yml`) |
 | `queue-controller` | `full` | `dticket-queue:local`, `WR_ROLE=controller` | – | 1 replica (2 với `docker-compose.scale.yml`), một leader lock (tick); consumer và relay chạy ở cả hai (group / lease) |
 | `identity` | `full` | `dticket-identity:local` | – | |
@@ -173,7 +177,7 @@ Group chặn không có DLQ vì bỏ qua một bản ghi là sai nghiệp vụ (
 
 Compose mặc định chạy **một replica** mỗi dịch vụ (máy dev 1 node). `docker-compose.scale.yml` là override cho chaos / scale: commerce ×3, queue-http ×2, queue-controller ×2, eventlog ×2 (`pnpm full:up:scale`, rồi `pnpm e2e:chaos` / `pnpm e2e:scale`). Nginx của `web` nạp `real_ip.conf` và `upstreams.conf` (include; k8s thay bằng ConfigMap).
 
-Không dịch vụ nào có `depends_on` lên Kafka: Kafka chết thì dịch vụ vẫn khởi động và phục vụ, sự kiện nằm trong outbox. Mỗi dịch vụ nối PG bằng role của mình (`<SVC>_DATABASE_URL=postgres://svc_<schema>:…?search_path=<schema>`, mật khẩu dev `SVC_DB_PASSWORD`, mặc định `dticket-svc-dev`).
+Không dịch vụ nào có `depends_on` lên Kafka: Kafka chết thì dịch vụ vẫn khởi động và phục vụ, sự kiện nằm trong outbox. Mỗi dịch vụ nối **database của mình** bằng role của mình (`<SVC>_DATABASE_URL=postgres://svc_<schema>:…@pgbouncer:6432/<schema>?search_path=<schema>&target_session_attrs=read-write`, mật khẩu dev `SVC_DB_PASSWORD`, mặc định `dticket-svc-dev`) và kiểm `current_database()` lúc mở pool; sale lock của catalog đi thẳng `pg-wrcat:5432/catalog`. Stack này giống prod (ba instance Cloud SQL A / B / C); spec `docs/superpowers/specs/2026-12-09-db-per-service-design.md` §4. Khởi động bằng `pnpm full:up:scale` (`pnpm full:up` chạy commerce 1 replica); cả hai chạy `tools/dev/db-split/guard.sh` trước ([operations.md](operations.md#reset-db-dev)).
 
 `pnpm dev` chạy 7 tiến trình trên máy (`concurrently`: queue http, queue controller, catalog, commerce, identity, ticketing, notification, đều `-envfile`) sau gateway `nginx` profile `dev`.
 
@@ -223,7 +227,7 @@ flowchart LR
 
 | Binary | Nội dung |
 |---|---|
-| `cmd/migrate` | `-service=all\|<schema>`: chuỗi legacy (`backend/migrations/*.sql`, bảng `public.goose_db_version`) trước, rồi chuỗi từng schema theo thứ tự identity, catalog, commerce, waitingroom, ticketing, notification (bảng `<schema>.goose_db_version`). `-seed` (chỉ dev), `-backfill-event-state`, `-down-service=<schema>` |
+| `cmd/migrate` | chế độ theo dịch vụ (đặt `<SVC>_OWNER_DATABASE_URL`): `-service=all\|<svc>[,<svc>…]` áp chuỗi `backend/migrations/<svc>/` (baseline + migration tiến) lên database của từng dịch vụ (bảng `<svc>.goose_db_version`); `-create-databases` (database, role `svc_<svc>`, ACL, kể cả hai database ngoài của Kratos khi biến owner của chúng được đặt); `-seed` (chỉ dev), `-backfill-event-state`, `-down-to=N -service=<svc>`; cho cutover dev: `-schema-scratch`, `-verify-schema=DIR`, `-verify-copy` (cần `LEGACY_DATABASE_URL`). Chế độ monolith cũ (chỉ `DATABASE_URL`) còn lại, deprecated ([operations.md](operations.md#rollback-schema)) |
 | `cmd/kafkatopics` | `ensure [-env]`, `list`, `dlq-replay -group <g> [-offset N]` |
 | `cmd/routes` | in bảng route của mọi router dịch vụ (`-json`), cho `routes.test.mjs` |
 | `cmd/keys` | sinh khoá dev ra `-out` |
@@ -234,7 +238,7 @@ Việc của queue-controller (`backend/internal/wr/controller/`): leader lock; 
 
 | Kho | Giữ gì | Không giữ gì |
 |---|---|---|
-| Postgres | một schema mỗi dịch vụ (bảng chi tiết ở [data-model.md](data-model.md)); mỗi schema có `outbox`, `inbox`, `job`, `periodic_lease`, `audit_log` riêng. `public` chỉ còn bảng lịch sử rỗng và `goose_db_version` | không SQL chéo schema (role chặn) |
+| Postgres | **một database mỗi dịch vụ** trên ba instance (A `commerce`; B `waitingroom` + `catalog`; C `identity` + `ticketing` + `notification`), schema trùng tên bên trong (bảng chi tiết ở [data-model.md](data-model.md)); mỗi schema có `outbox`, `inbox`, `job`, `periodic_lease`, `audit_log` riêng; `public` của mỗi database rỗng và khoá | không SQL, FDW hay dblink chéo database: role chỉ `CONNECT` được database của mình, `TestNoForeignSchemaSQL` chặn tên quan hệ ngoại ở code. Dữ liệu giữa dịch vụ chỉ qua outbox → Kafka → projection |
 | Redis | trạng thái hàng chờ, van 2 (`holdBudget`, `holdRate`), token bucket rate limit, marker chặn khách, rate limit OTP / mật khẩu, cfg và dấu `armed` của cổng | **không giữ số vé** (spec 07 D1). Mất Redis không làm sai tồn kho |
 | Kafka | sự kiện và snapshot trạng thái giữa dịch vụ | không là nguồn đúng: mọi sự kiện còn trong outbox ≥ 7 ngày sau khi gửi |
 | ClickHouse (database `eventlog`, GO-API-131) | bản sao chỉ-ghi-thêm của sự kiện domain (payload đã che e-mail / số điện thoại / tên người / mã vé, bỏ trường bí mật), 400 ngày; bản ghi audit: request HTTP và từ chối / cờ (90 ngày), lần gọi và callback cổng thanh toán (400 ngày), không có body, token, chữ ký; bản ghi không giải mã được (`rejected`) | **không là nguồn đúng**, không dùng để đối soát tiền (trang Đối soát đọc Postgres). Mất cả volume: dựng lại được phần Kafka còn giữ (7 ngày; topic compact: trạng thái mới nhất) |

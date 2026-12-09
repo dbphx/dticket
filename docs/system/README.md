@@ -25,7 +25,7 @@ Backend viết bằng Go, từ plan services-split (GO-API-77…93, 30/11–01/1
 
 Phân vai dữ liệu:
 
-- **Postgres** là trọng tài duy nhất về tồn kho, đơn và tiền. Một cluster, mỗi dịch vụ một schema và một role; không SQL chéo schema.
+- **Postgres** là trọng tài duy nhất về tồn kho, đơn và tiền. Ba instance, **mỗi dịch vụ một database** (schema trùng tên bên trong) và một role chỉ nối được database của mình; không SQL chéo database.
 - **Redis** chỉ điều tiết lưu lượng: hàng chờ, van 2, rate limit, cache chặn khách. Guard (commerce) và phòng chờ dùng chung khoá theo hợp đồng `contracts/wrredis`.
 - **Kafka** chở sự kiện và snapshot trạng thái giữa dịch vụ; không là nguồn đúng (sự kiện còn trong outbox).
 - **Kho S3 + CDN** giữ ảnh. Dev dùng SeaweedFS (hai bucket: upload private và media đọc công khai); prod là GCS (API tương thích S3, khoá HMAC) + Cloud CDN.
@@ -37,7 +37,7 @@ Phân vai dữ liệu:
 | [architecture.md](architecture.md) | bản đồ dịch vụ, cổng, gRPC, topic Kafka, consumer group, quy tắc ngừng bán / huỷ, gateway, kho dữ liệu, sơ đồ |
 | [modules.md](modules.md) | package theo dịch vụ; từng package `backend/internal/*`: trách nhiệm, API chính, bảng sở hữu, bất biến |
 | [flows.md](flows.md) | luồng đặt vé, thanh toán, huỷ, hết hạn, hoàn tiền, đối soát, ghế, media, slug, chống bot, thứ tự khoá, sự kiện giữa dịch vụ (outbox, relay, consumer, projection) |
-| [data-model.md](data-model.md) | schema và role, migration 00001–00030 và chuỗi theo schema (commerce đến 00012, waitingroom 00005, ticketing 00007), ClickHouse của eventlog, projection, ràng buộc chống bán vượt, enum trạng thái |
+| [data-model.md](data-model.md) | database, schema và role (một database mỗi dịch vụ, GO-API-147), chuỗi hiện hành `migrations/<svc>/` (baseline + tiến) và chuỗi legacy đóng băng (00001–00031 và theo schema), ClickHouse của eventlog, projection, ràng buộc chống bán vượt, enum trạng thái |
 | [operations.md](operations.md) | biến môi trường theo dịch vụ, kết nối Postgres qua pooler, số replica commerce, scale và graceful shutdown, cờ khởi động và rollback, deploy, job, metric và rule cảnh báo, khoảng trống đã biết, điều kiện go-live, reset DB dev |
 | [decisions.md](decisions.md) | các quyết định đã chốt và chỗ lệch khỏi spec |
 | [idempotency.md](idempotency.md) | rà soát mọi điểm ghi khi chạy N replica hoặc chạy lại: route, consumer, job, relay, gRPC, trạng thái trong tiến trình; chỗ đã sửa và chỗ cần quyết định |
@@ -51,7 +51,7 @@ Docker chạy bằng OrbStack. Makefile của backend tự đặt `DOCKER_HOST=u
 
 | Lệnh | Làm gì |
 |---|---|
-| `pnpm dev` | sinh key dev, build 3 app web, `docker compose --profile dev up` (postgres, pgbouncer, redis, kafka, nginx, kho S3, CDN), `kafka-init`, seed DB, build Go và chạy queue-http, queue-controller, catalog, commerce, identity, ticketing, notification trên máy (không có eventlog / ClickHouse: profile `eventlog` hoặc `pnpm full:up`) |
+| `pnpm dev` | sinh key dev, build 3 app web, `docker compose --profile dev up` (pg-commerce, pg-wrcat, pg-core, pgbouncer, redis, kafka, nginx, kho S3, CDN), `kafka-init`, seed DB, build Go và chạy queue-http, queue-controller, catalog, commerce, identity, ticketing, notification trên máy (không có eventlog / ClickHouse: profile `eventlog` hoặc `pnpm full:up`) |
 | `pnpm full:up` / `pnpm full:down` | toàn bộ stack trong Docker, project `dticket-full`, profile `full` |
 | `pnpm db:migrate` / `pnpm db:seed` | chạy migration, hoặc migration kèm seed (`APP_ENV=development`) |
 | `cd backend && make test` | Go unit test |
@@ -81,6 +81,7 @@ Docker chạy bằng OrbStack. Makefile của backend tự đặt `DOCKER_HOST=u
 - **tách dịch vụ (Task 1–16, 30/11–01/12):** proto / gRPC, Kafka + outbox relay, schema và role mỗi dịch vụ, ticketing, notification, identity, catalog, commerce, phòng chờ thành dịch vụ riêng; gateway cuối, compose theo dịch vụ, manifest k8s; tài liệu này.
 - **vé QR, "Vé của tôi", soát vé** (GO-API-95…105): QR ký, PWA soát vé offline, CSV người tham dự; phát vé qua `order.paid` → Kafka → ticketing.
 - **phòng chờ** (GO-API-106…109, 123, 124, 128): trả tiền xong là hết lượt, hàng theo sự kiện chỉ liệt kê sự kiện đó, brake theo tỉ lệ 5xx từng hàng, Redis treo lỗi trong 3 s, wr-stress.
+- **database per service** (GO-API-147, spec `docs/superpowers/specs/2026-12-09-db-per-service-design.md`): mỗi dịch vụ một database trên ba instance (dev compose `pg-commerce` / `pg-wrcat` / `pg-core`, prod ba Cloud SQL), baseline `migrations/<svc>/00001_baseline.sql`, `VerifyDatabase` ở mọi pool, gỡ mọi rollback xuyên database (`*_MODE=inprocess`, `*_SOURCE`, `WR_ORDER_EVENTS=outbox`, `DATABASE_URL`), cutover dev `tools/dev/db-split/`, manifest k8s ba instance. Còn treo: gauge pool theo database ([operations.md](operations.md#khoảng-trống-đã-biết)) và xoá `migrations/legacy/` sau cutover prod.
 - **scalable-deploy** (GO-API-110…122, spec `2026-12-03-scalable-deploy-gcp-design.md`): `search_path` theo role (migration 00030), PgBouncer transaction mode (`infra/pgbouncer`), heartbeat replica commerce (`commerce/00005`, thay `API_TASK_COUNT`), Redis TLS + mật khẩu, Kafka TLS + SASL, compose một replica + `docker-compose.scale.yml`, overlay k8s `dev`, `dev-hpa` (OrbStack), `prod-gcp` (HPA, Gateway API, Workload Identity).
 - **thanh toán** (GO-API-126, 127, 139): VNPay sandbox end-to-end, incident `PAYMENT_UNCONFIRMED` / `GATEWAY_API_DOWN` / `GATEWAY_NO_WORKER`, back-off refund (`commerce/00008`…`00011`), cổng trả trình duyệt về đúng origin được phép (`PAYMENT_RETURN_ORIGINS`).
 - **đối soát bán vé** (GO-API-129): `GET /v1/admin/sales*`, trang `#/sales`, index `commerce/00012`.
@@ -90,7 +91,7 @@ Docker chạy bằng OrbStack. Makefile của backend tự đặt `DOCKER_HOST=u
 
 Còn treo:
 
-- **Task 17** (xoá fallback, `cmd/api`, grant `backend/migrations/ops/`): chỉ sau 14 ngày xanh ở staging với mọi cờ ở giá trị mới. Kèm đo lại hold p95 trên staging và một lần `pnpm e2e:chaos` xanh trọn vẹn.
+- **Task 17** (xoá fallback, `cmd/api`): chỉ sau 14 ngày xanh ở staging với mọi cờ ở giá trị mới. Kèm đo lại hold p95 trên staging và một lần `pnpm e2e:chaos` xanh trọn vẹn.
 - **eventlog trên k8s** (đợt 3): chưa có Deployment / Service / NetworkPolicy / ClickHouse; `upstream eventlog` đã có trong `web-upstreams`, nên `/v1/admin/trace` trả 502 trên k8s; audit tắt ở prod tới lúc đó.
 - **GCP chưa dựng:** overlay `prod-gcp` có, hạ tầng thật (`ops/runbooks/gcp-setup.md`) chưa chạy.
 - **Tìm kiếm sự kiện (Elasticsearch):** chỉ có spec `2026-12-03-event-search-design.md`, chưa code.

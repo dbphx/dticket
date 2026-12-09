@@ -4,7 +4,7 @@ Mỗi mục ghi bốn thứ: package làm gì, API chính, ai gọi nó, bảng 
 
 ## Package theo dịch vụ (từ plan services-split)
 
-Một module Go (`github.com/dticket/backend`), mỗi dịch vụ một binary. Một package chỉ được dùng bảng của schema dịch vụ chạy nó (role PG chặn phần còn lại). Bảng dịch vụ đầy đủ: [architecture.md](architecture.md#bản-đồ-dịch-vụ).
+Một module Go (`github.com/dticket/backend`), mỗi dịch vụ một binary. Một package chỉ được dùng bảng của schema (và database) của dịch vụ chạy nó: role PG chỉ `CONNECT` được database của mình, và `TestNoForeignSchemaSQL` / `archtest.TestNoForeignSQLPackageImport` chặn tên quan hệ và import gói SQL của dịch vụ khác. Bảng dịch vụ đầy đủ: [architecture.md](architecture.md#bản-đồ-dịch-vụ).
 
 | Dịch vụ (binary) | Package | Schema |
 |---|---|---|
@@ -17,7 +17,7 @@ Một module Go (`github.com/dticket/backend`), mỗi dịch vụ một binary. 
 | eventlog (`cmd/eventlog`, GO-API-131) | `eventlog`, `platform/pii` | không có schema Postgres; ClickHouse database `eventlog` |
 | dùng chung | `platform/*`, `pgerr`, `jobs`, `outbox`, `api` (config, router, `RenderError`, `BuyerAuth`), `contracts/wrredis`, `testkit` | – |
 
-Các rollback `*_MODE=inprocess` cho commerce chạy luôn package của dịch vụ khác (`tickets`, `mail`, `identity`) trên pool `search_path` của schema đó, nên cần DSN owner ([operations.md](operations.md#cờ-khởi-động-và-rollback)).
+Commerce không còn chạy package của dịch vụ khác: rollback `*_MODE=inprocess` (từng chạy `tickets`, `mail`, `identity` trên pool của schema đó) đã gỡ cùng GO-API-147 vì schema đó nằm ở database khác ([operations.md](operations.md#cờ-khởi-động-và-rollback)).
 
 ## Nền tảng
 
@@ -47,7 +47,7 @@ Các rollback `*_MODE=inprocess` cho commerce chạy luôn package của dịch 
 ### `outbox`
 - **API:** `Add(ctx, tx, aggregate, key, type, payload)`, id là UUIDv7, `seq` từ sequence của schema. Gọi **sau** khi đã khoá dòng aggregate của `key` (static test kiểm).
 - **Bảng:** `outbox` của schema đang chạy (`id`, `seq`, `aggregate`, `key`, `type`, `payload`, `traceparent`, `created_at`, `published_at`, `topic`, `parked_at`, `parked_reason`; index `outbox_unpublished (seq) WHERE published_at IS NULL`).
-- **Bên đọc:** chỉ relay của dịch vụ đó ([flows.md](flows.md#161-outbox-và-relay)). Rollback `WR_ORDER_EVENTS=outbox` cho phòng chờ poll `commerce.outbox` (`order.paid`).
+- **Bên đọc:** chỉ relay của dịch vụ đó ([flows.md](flows.md#161-outbox-và-relay)). Rollback `WR_ORDER_EVENTS=outbox` (phòng chờ poll `commerce.outbox`) đã gỡ cùng GO-API-147: phòng chờ nhận `order.paid` chỉ qua Kafka.
 
 ### `platform/proxyaddr`, `platform/reqinfo`
 - `proxyaddr`: IP client sau proxy tin cậy (đi ngược `X-Forwarded-For`), dùng chung queue và identity.
@@ -97,7 +97,7 @@ Các rollback `*_MODE=inprocess` cho commerce chạy luôn package của dịch 
   - **Cửa sổ go-live (2026-11-29):** PG đã chỉ hàng của sự kiện nhưng cfg Redis của hàng còn `OFF` thì `503 INVENTORY_BUSY {retryAfterS:1}` bất kể `main` (không rơi về `main`, không cho qua không hàng). Cửa sổ kết thúc (Redis `OFF` trước khi PG `ENDED`) cũng ~1 giây 503. Hàng chưa mở: xem mục `wr/*` bên dưới (`QUEUE_NOT_OPEN`).
 - **API:** `Middleware`, `AdmissionJti(ctx)`, `AdmissionIssuedAt(ctx)` (ưu tiên `iatMs`).
 - **Hành vi khi Redis lỗi:** lỗi kết nối thì dùng fallback trong tiến trình; OOM thì đóng (fail closed).
-- **Nguồn PG (GO-API-91, `queueproj.go`):** `GUARD_QUEUE_SOURCE=projection` đọc `commerce.wr_queue` / `wr_revocation` (consumer `commerce.wr-projection`); `wrpg` (rollback) đọc thẳng `waitingroom.waiting_room_*`. Show → event đọc `commerce.sale_show`. Khi projection không có phiên sống: đọc cfg Redis + dấu `armed` để không mở cửa ([flows.md](flows.md#165-phòng-chờ--commerce)). Job `guard.revocation.cleanup` mỗi giờ.
+- **Nguồn PG (GO-API-91, `queueproj.go`):** `GUARD_QUEUE_SOURCE=projection` đọc `commerce.wr_queue` / `wr_revocation` (consumer `commerce.wr-projection`); `wrpg` (đọc thẳng `waitingroom.waiting_room_*`) đã gỡ cùng GO-API-147 (database khác). Show → event đọc `commerce.sale_show`. Khi projection không có phiên sống: đọc cfg Redis + dấu `armed` để không mở cửa ([flows.md](flows.md#165-phòng-chờ--commerce)). Job `guard.revocation.cleanup` mỗi giờ.
 - **Bảng:** `wr_queue`, `wr_revocation`.
 
 ### `wr/*` (phòng chờ, binary `cmd/queue`)
@@ -107,7 +107,7 @@ Các rollback `*_MODE=inprocess` cho commerce chạy luôn package của dịch 
 | `store` | khoá Redis và các script Lua |
 | `pg` | ghi bền `waiting_room_*` |
 | `httpapi` | route `/wr/v1/*` (join có Turnstile `wr-join`; redeem có thách `wr-redeem` khi phiên strict / khách bị gắn cờ / join đã fail open; breaker Cloudflare theo phiếu probe của các replica trong Redis `wr:turnstile:votes`, gauge mỗi pod, giới hạn 256 siteverify đang chạy mỗi tiến trình: `turnstile.go`, `turnstile_breaker.go`, GO-API-132; redeem, status, me, release: rời trang mua vé trả suất ngay, spec 06 §7.5a), admin, internal. Mọi route nhận `q` (mặc định `main`; sai thì 400 `WR_QUEUE_INVALID`); `status?event=<uuid>` trả trạng thái hàng đang phục vụ sự kiện (`q` và `event` cùng lúc thì 400). Chỉ `main` và hàng sống có bundle (snapshot 1 s), hàng lạ thì OFF / 409 `WR_OFF`. Cache nginx của status khoá theo `q` và `event`; status chỉ nhận query đúng dạng chuẩn (khác thì 400) |
-| `controller` | supervisor dò hàng sống mỗi 2 s và chạy một role (leader, tick, opening, reconcile 5 s, cờ bot, recovery) cho mỗi hàng cộng `main`; leader tự dừng (PG không ghi được / writer trễ > 30 s) và tự chạy lại sau `WR_AUTO_RESUME_HEALTHY_S` khoẻ, không đụng dừng thủ công, đăng báo cáo sức khoẻ mỗi tick (`auto_resume.go`, GO-API-136); role của hàng đã kết thúc còn chạy thêm 10 phút. Sức khoẻ api và độ trễ writer chỉ theo `main`. Ngoài tick (mọi tiến trình controller, GO-API-90/91): consumer `waitingroom.orders`, `waitingroom.availability`, `waitingroom.event-state`, relay `waitingroom.outbox`, dọn carried mỗi giờ. `WR_ORDER_EVENTS=outbox` (rollback): order consumer cũ poll `commerce.outbox` (một cursor, role main) |
+| `controller` | supervisor dò hàng sống mỗi 2 s và chạy một role (leader, tick, opening, reconcile 5 s, cờ bot, recovery) cho mỗi hàng cộng `main`; leader tự dừng (PG không ghi được / writer trễ > 30 s) và tự chạy lại sau `WR_AUTO_RESUME_HEALTHY_S` khoẻ, không đụng dừng thủ công, đăng báo cáo sức khoẻ mỗi tick (`auto_resume.go`, GO-API-136); role của hàng đã kết thúc còn chạy thêm 10 phút. Sức khoẻ api và độ trễ writer chỉ theo `main`. Ngoài tick (mọi tiến trình controller, GO-API-90/91): consumer `waitingroom.orders`, `waitingroom.availability`, `waitingroom.event-state`, relay `waitingroom.outbox`, dọn carried mỗi giờ. `WR_ORDER_EVENTS=outbox` (order consumer cũ poll `commerce.outbox`) đã gỡ cùng GO-API-147 |
 | `keys` | ký admission JWT và ticket |
 | `adapters` | Turnstile, access-token verifier, staff auth, metrics; projection Kafka: `order_events_kafka.go` (`waitingroom.orders` → nhả admission, `carried_order`), `event_availability_proj.go`, `event_state_proj.go`; bản đọc bảng cho rollback (`PgOutboxSource`, `PgEventAvailability`) |
 | `apihealth` | api ghi sức khoẻ route đặt vé để controller phanh |
@@ -157,7 +157,7 @@ Spec: `06-waiting-room.md`.
 - **Phòng chờ, khi trang mua vé đủ người:** redeem trả `WR_BUSY` kèm `details.reason`.
   - `CHECKOUT_FULL` (kèm `maxActive`, thử lại sau ít nhất 2 giây): trang chờ hiện "Sắp tới lượt bạn: trang mua vé đang đủ N người" thay vì "Đến lượt bạn".
   - `RATE`: van giới hạn số người vào mỗi giây.
-- **Danh sách sự kiện ở phòng chờ** (`status.events`) đọc projection `waitingroom.event_availability` (từ GO-API-90; rollback `WR_AVAILABILITY_SOURCE=tables` đọc bảng catalog + commerce qua `PgEventAvailability`): các sự kiện đang bán hoặc vừa hết vé, gắn nhãn AVAILABLE / LOW (còn ≤ 10%) / SOLD_OUT. File `tools/dev/events.json` chỉ còn dùng trong test.
+- **Danh sách sự kiện ở phòng chờ** (`status.events`) đọc projection `waitingroom.event_availability` (từ GO-API-90; `WR_AVAILABILITY_SOURCE=tables`, đọc bảng catalog + commerce qua `PgEventAvailability`, đã gỡ cùng GO-API-147): các sự kiện đang bán hoặc vừa hết vé, gắn nhãn AVAILABLE / LOW (còn ≤ 10%) / SOLD_OUT. File `tools/dev/events.json` chỉ còn dùng trong test.
 - **Trang quản lý theo sự kiện** (backoffice `#/events/{id}?tab=…`): gồm 8 tab Tổng quan, Thông tin, Thời gian & suất diễn, Loại vé & giá, Sơ đồ ghế, Phòng chờ, Giới hạn mua, Chống bot.
   - Tab Phòng chờ gọi `/admin/v1/waiting-room/*` của queue-http, qua proxy trên :8081.
   - Phiên phòng chờ có `eventId` (migration 00011). Từ 2026-11-28 mỗi sự kiện có hàng riêng (`queue_id = eventId`), chạy song song với `main`.
@@ -259,7 +259,7 @@ Spec: `06-waiting-room.md`.
 - **Bảng:** `payment_attempt`, `payment_callback_log`, `payment_incident`, `payment_method_config`, `refund`, `refund_item`, `refund_batch`.
 
 ### `tickets` (ticketing)
-- **Consumer `ticketing`** (`consumer.go`, topic `dticket.commerce.order.v1`, DLQ): `order.paid` → `order_snapshot` (từ `OrderSnapshot` của sự kiện) + `inbox` + job `tickets.issue` (dedupe `tickets.issue:{orderId}`) trong một tx; sự kiện hoàn / huỷ → `order_state` (so `dt-seq` trong cùng `dt-seq-src`; bản cũ → WARN + `dticket_ticketing_stale_order_event_total`). Khi `TICKETING_MODE=inprocess` (rollback) commerce ghi snapshot + job vào schema ticketing ngay trong tx thanh toán.
+- **Consumer `ticketing`** (`consumer.go`, topic `dticket.commerce.order.v1`, DLQ): `order.paid` → `order_snapshot` (từ `OrderSnapshot` của sự kiện) + `inbox` + job `tickets.issue` (dedupe `tickets.issue:{orderId}`) trong một tx; sự kiện hoàn / huỷ → `order_state` (so `dt-seq` trong cùng `dt-seq-src`; bản cũ → WARN + `dticket_ticketing_stale_order_event_total`). Rollback `TICKETING_MODE=inprocess` (commerce ghi snapshot + job vào schema ticketing ngay trong tx thanh toán) đã gỡ cùng GO-API-147: ticketing ở database riêng.
 - **Job:** `tickets.issue` (lease 60 s, batch 4), `tickets.sign_missing` (60 s).
 - **`HandleIssue`:** một tx; khoá `order_state`, đơn không `PAID` thì không làm gì. Chèn một `ticket` cho mỗi item ACTIVE (`ON CONFLICT (order_item_id) DO NOTHING`); mã trùng thì thử lại tối đa 8 lần; ghi outbox `tickets.issued` (mang mã vé, e-mail, nội dung hiển thị). Chạy lại hay chạy song song vẫn một bộ vé. Mail do notification làm từ `tickets.issued` (mục `mail`).
 - **Dọn:** `tickets.retention` mỗi giờ (sau 30 ngày): xoá snapshot của đơn cuối chưa có vé; đơn đã có vé chỉ bỏ `buyerEmail` / `buyerName` (PII), giữ phần hiển thị cho "Vé của tôi"; giữ `order_state` cuối làm bia mộ (phát lại DLQ không phát vé cho đơn đã hoàn). Migration 00028 giao nốt job `tickets.issue` cũ; job không có đơn → chờ, `last_error` ghi `alert=P1`, ticketing log `alert=P1` mỗi lần chạy.

@@ -26,7 +26,7 @@ Queue chạy từ binary Go (`backend/cmd/queue`; backend TypeScript cũ đã b�
 - `WR_DEV_EVENTS_PATH` thay đường dẫn `tools/dev/events.json` (danh sách sự kiện mock của `/status`) khi chạy binary ở chỗ khác repo.
 - Log JSON (`log/slog`) ra stdout, mức theo `LOG_LEVEL` (mặc định `info`); dòng khởi động/dừng luôn in.
 - SIGTERM/SIGINT: queue-http ngừng nhận kết nối và chờ request đang chạy (`http.Server.Shutdown`), rồi ghi nốt cờ nghi bot và batch ticket còn trong bộ đệm; controller dừng vòng tick, job và order consumer (tối đa 10 s). Tổng cộng phải xong trong 15 s, quá thì thoát mã 1.
-- `pnpm db:migrate` = `go run ./backend/cmd/migrate` (goose, bảng `goose_db_version`); `pnpm db:seed` = như trên kèm `-seed` (`APP_ENV=development`, dữ liệu mẫu idempotent). DB đã migrate bằng Prisma trước đây được nhận lại tự động: các migration Prisma đã chạy được ghi vào `goose_db_version`, không chạy lại.
+- `pnpm db:migrate` = `go run ./backend/cmd/migrate -create-databases -service=all` trên sáu DSN owner (mỗi dịch vụ một database, goose `<schema>.goose_db_version`); `pnpm db:seed` = như trên kèm `-seed` (`APP_ENV=development`, dữ liệu mẫu idempotent).
 - Repo có `go.work` ở gốc (`use ./backend`) để `go run ./backend/...` và gopls chạy được từ thư mục gốc.
 
 Kiểm tra nhanh sau khi dựng:
@@ -45,7 +45,7 @@ Docker: các script dùng OrbStack. Nếu docker context mặc định không ph
 
 `pnpm full:up` = `docker compose -p dticket-full --profile full up -d --build --wait --scale kafka-init=0`, rồi `run --build --rm kafka-init` (tạo topic Kafka, idempotent); dừng: `pnpm full:down` (thêm `-v` để xoá dữ liệu và khoá dev).
 
-- Project riêng `dticket-full`: container, network, volume (postgres, `keys`) tách khỏi project `dticket` của `pnpm dev`, nên `down -v` không đụng dữ liệu dev. Mọi lệnh khác cũng cần `-p dticket-full --profile full` (vd. `docker compose -p dticket-full --profile full logs queue-controller`).
+- Project riêng `dticket-full`: container, network, volume (`pg-commerce`, `pg-wrcat`, `pg-core`, `keys`) tách khỏi project `dticket` của `pnpm dev`. Không `down -v` như một bước thường lệ ([operations.md](../../docs/system/operations.md#reset-db-dev)). Mọi lệnh khác cũng cần `-p dticket-full --profile full` (vd. `docker compose -p dticket-full --profile full logs queue-controller`).
 - Cùng cổng host với `pnpm dev` (`:8080`, `:5432`, `:6379`, `:3000`, `:4020`): không chạy song song. Trước khi dựng: dừng `pnpm dev` (Ctrl-C) hoặc `pnpm load:stop`, rồi `docker compose --profile dev stop`.
 - Service (mặc định **một replica** mỗi dịch vụ; `pnpm full:up:scale` = `docker-compose.yml` + `docker-compose.scale.yml`: commerce ×3, queue-http ×2, queue-controller ×2):
   - `devtls` (one-shot): CA dev và chứng chỉ vào `.dev/tls`; `pgbouncer`: pooler transaction `:6432` trước Postgres.
@@ -145,8 +145,8 @@ pnpm dev:failover --flush   # FLUSHALL Redis trước, rồi gửi sự kiện (
 Cần `INTERNAL_TOKEN` (có sẵn trong `.env.example`). Theo dõi `live()`: `live:false` hoặc `state: RECOVERING` → `ACTIVE` lại, `gen` tăng. Trong lúc khôi phục, queue-http trả `503 WR_RECOVERING`; `/status` vẫn ra bản cũ từ cache (bench nginx; `infra/local/nginx.conf` thì không, xem báo cáo benchmark mục bất thường). Sau đó kiểm tra PG không có admission trùng:
 
 ```bash
-docker compose exec -T postgres psql -U dticket -c \
-  "SELECT customer_id, count(*) FROM waiting_room_admission WHERE session_id='$SID' GROUP BY 1 HAVING count(*) > 1;"
+docker compose exec -T pg-wrcat psql -U dticket -d waitingroom -c \
+  "SELECT customer_id, count(*) FROM waitingroom.waiting_room_admission WHERE session_id='$SID' GROUP BY 1 HAVING count(*) > 1;"
 ```
 
 ### Phanh sức khoẻ (§6.4)

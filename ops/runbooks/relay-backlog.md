@@ -8,8 +8,8 @@ Cảnh báo: `dticket_outbox_oldest_pending_seconds{schema=…} > 5` (P2; `schem
 |---|---|---|
 | `commerce` | commerce (mọi replica tranh lease) | vé chưa phát (`order.paid`), phòng chờ chưa nhả chỗ, carried / availability cũ |
 | `catalog` | catalog | projection bán của commerce chỉ còn push đồng bộ; phòng chờ không thấy publish / huỷ (`waitingroom.event-state`) |
-| `identity` | identity (commerce khi `IDENTITY_MODE=inprocess`) | `customer_proj` cũ → nhiều fallback gRPC hơn (`dticket_customer_proj_fallback_total`) |
-| `ticketing` | ticketing (commerce khi `TICKETING_MODE=inprocess`) | e-mail vé chưa tạo |
+| `identity` | identity | `customer_proj` cũ → nhiều fallback gRPC hơn (`dticket_customer_proj_fallback_total`) |
+| `ticketing` | ticketing | e-mail vé chưa tạo |
 | `waitingroom` | queue-controller | `commerce.wr_queue` cũ; guard dựa vào cfg Redis / dấu armed (`dticket_guard_gate_from_cfg_total` tăng) |
 
 Notification không có relay (`email.sent` / `email.failed` chưa được ghi). Chỉ leader xuất các gauge `dticket_outbox_*`; không leader nào sống → series biến mất (đặt thêm cảnh báo `absent(...)`).

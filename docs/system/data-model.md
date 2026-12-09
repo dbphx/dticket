@@ -1,10 +1,10 @@
 # Mô hình dữ liệu
 
-Migration nằm trong `backend/migrations/`. Đây là migration goose. Trong chuỗi cũ 00001–00016 phần `-- +goose Down` chỉ là `SELECT 1` (trừ 00010, 00015 và 00016, có Down thật); từ 00017 (plan services-split) mọi migration đổi cấu trúc có Down thật: Down chuyển bảng và dòng về chỗ cũ, Down của bảng projection xoá bảng (dựng lại được từ nguồn), 00018 từ chối thay vì xoá dữ liệu; 00027, 00028 và `identity/00002` chỉ ghi dữ liệu, Down là `SELECT 1`. Các migration `00005`–`00007` đã bị sửa trực tiếp nhiều lần trong lúc nhánh chưa release, nên mọi DB dev đã chạy chúng phải reset (xem [operations.md](operations.md#reset-db-dev)). Ngoại lệ có chủ ý duy nhất sau khi phát hành: `commerce/00002` được sửa tại chỗ ở GO-API-90 (thêm grant); `waitingroom/00002` thu hồi lại grant đó.
+Migration nằm trong `backend/migrations/` (goose). Từ GO-API-147 mỗi dịch vụ có **chuỗi riêng** `backend/migrations/<svc>/` chạy trên database `<svc>` của nó: `00001_baseline.sql` (schema đúng bằng chuỗi cũ, sinh bằng máy, không sửa tay) rồi các migration tiến. Chuỗi cũ 00001–00031 (một database `dticket`, schema `public` rồi sáu schema) đã **đóng băng** trong `backend/migrations/legacy/` (mục [Danh sách migration](#danh-sách-migration)). Ghi chú về Down của chuỗi cũ: 00001–00016 chỉ `SELECT 1` (trừ 00010, 00015 và 00016); từ 00017 mọi migration đổi cấu trúc có Down thật (00018 từ chối thay vì xoá dữ liệu; 00027, 00028 và `identity/00002` chỉ ghi dữ liệu, Down là `SELECT 1`). Chuỗi mới: Down của baseline luôn từ chối.
 
-## Schema và role (từ GO-API-81)
+## Database, schema và role (từ GO-API-81; một database mỗi dịch vụ từ GO-API-147)
 
-Một Postgres, mỗi dịch vụ một schema và một role `svc_<schema>` (`USAGE, CREATE` trên schema của mình, DML trên bảng của mình, không gì khác). Migration chạy bằng owner `dticket`. Dev seed (`migrations/seed/roles-dev.sql`) đặt `LOGIN PASSWORD` (`SVC_DB_PASSWORD`, mặc định `dticket-svc-dev`); prod cấp mật khẩu riêng. DSN dịch vụ mang `search_path=<schema>` (tham số runtime của pgx), nên SQL không cần ghi schema.
+**Mỗi dịch vụ một database** `<svc>`, thuộc `dticket` (owner của instance), trên một trong ba instance: A `commerce`; B `waitingroom`, `catalog`; C `identity`, `ticketing`, `notification` (và hai database ngoài `kratos_customer`, `kratos_staff` cho pha Ory, không có chuỗi goose). Danh sách chuẩn tám database: spec `docs/superpowers/specs/2026-12-09-db-per-service-design.md` §1, registry `migrations.Databases`. **Schema giữ nguyên tên bên trong**: database `commerce` chứa schema `commerce` (và `public` rỗng, khoá bằng `REVOKE ALL ON SCHEMA public FROM PUBLIC`), nên SQL và trigger vẫn dùng tên có schema (`waitingroom.event_availability`, `commerce.outbox`), `pg_dump -n <svc>` / `FOR TABLES IN SCHEMA <svc>` ứng 1:1 và sáu baseline vẫn dựng được vào **một** database test (tên schema khác nhau). Mỗi dịch vụ một role `svc_<schema>` (`USAGE, CREATE` trên schema của mình, DML trên bảng của mình, không gì khác), **chỉ `CONNECT` được database của mình**; role chỉ tồn tại trên instance của database đó. Database, role và ACL do `migrate -create-databases` tạo (idempotent). Dev seed (`migrations/seed/roles-dev.sql`) đặt `LOGIN PASSWORD` (`SVC_DB_PASSWORD`, mặc định `dticket-svc-dev`) một lần cho mỗi instance; prod cấp mật khẩu riêng. DSN dịch vụ mang `search_path=<schema>` (tham số runtime của pgx) và role cũng mang nó làm mặc định, nên SQL không cần ghi schema; khi mở pool dịch vụ kiểm cả `current_database()` ([operations.md](operations.md#kết-nối-postgres)).
 
 | Schema | Bảng nghiệp vụ | Bảng hạ tầng (mọi schema) |
 |---|---|---|
@@ -14,14 +14,30 @@ Một Postgres, mỗi dịch vụ một schema và một role `svc_<schema>` (`U
 | `waitingroom` | `waiting_room_session` (+ `hard_pause_auto`, `hard_pause_reason`, `hard_pause_at`), `_ticket`, `_admission`, `_revocation`, `_serving_log`, `_open_batch`, `_flag`; projection `carried_order`, `event_availability`, `event_state` | như trên |
 | `ticketing` | `ticket`, `order_snapshot`, `order_state`, `ticket_signing_key`, `checkin_gate`, `checkin_device`, `checkin_scan`, `checkin_scan_rejected`, `show_schedule` | như trên |
 | `notification` | `email_message` (+ `event_id`, `ticket_codes`) | như trên |
-| `public` | không còn bảng sống từ 00029: chỉ lịch sử (`outbox`, `inbox`, `job`, `periodic_lease`, `audit_log` cũ) và `goose_db_version` của chuỗi legacy | |
+| `public` | trong database mỗi dịch vụ: rỗng và bị khoá. Chỉ database monolith cũ `dticket` (kho lưu chỉ đọc) còn `public.*` lịch sử (`outbox`, `inbox`, `job`, `periodic_lease`, `audit_log`) và `goose_db_version` của chuỗi legacy; nó **không** được chuyển sang database nào | |
 
-- Mọi FK chéo schema đã bỏ (ví dụ `orders.customer_id`, `risk_flag.customer_id`, `ticket.*`, `email_message.order_id`, `show_seat.seat_id → seat`). Id được chép qua sự kiện.
-- `TestServiceRolesIsolated` kiểm mỗi role chỉ đọc / ghi được schema của mình (kể cả quyền theo cột, sequence, view); allow-list chuyển tiếp đã rỗng từ GO-API-91.
-- Role `dticket` (dev, e2e `psql`, công cụ) có `search_path = commerce, catalog, identity, waitingroom, ticketing, notification, public` từ 00029 (trước đó `public` đứng đầu vì còn giữ `outbox`/`job` sống). Bảng trùng tên (`outbox`, `inbox`, `job`, `periodic_lease`, `audit_log`, `ticket_type`) phải ghi rõ schema.
-- Grant tạm cho rollback (không migration nào chạy, chạy tay bằng owner, chạy lại được): `backend/migrations/ops/grant-*.sql` ([operations.md](operations.md#cờ-khởi-động-và-rollback)).
+- Mọi FK chéo schema (nay là chéo database) đã bỏ (ví dụ `orders.customer_id`, `risk_flag.customer_id`, `ticket.*`, `email_message.order_id`, `show_seat.seat_id → seat`). Id được chép qua sự kiện.
+- `TestDatabasesIsolated` (`backend/migrations`, tag `int`; thay `TestServiceRolesIsolated`) dựng đủ tám database trên một instance: mỗi `svc_x` nối được database của mình, nối mọi database khác lỗi SQLSTATE `42501`; ở database dịch vụ `SHOW search_path` = `x` và `svc_x` không `CREATE` được trong `public`; ở database ngoài `svc_x` được `CREATE` trong `public`. Không có SQL, FDW hay dblink chéo database: dữ liệu giữa dịch vụ chỉ đi outbox → Kafka → projection. Phía code, `TestNoForeignSchemaSQL` và `archtest.TestNoForeignSQLPackageImport` chặn tĩnh ([testing.md](testing.md#database-mỗi-dịch-vụ-go-api-147)).
+- Role `dticket` (owner, dev / e2e `psql`, công cụ) nối từng database riêng (`tools/dev/servicedb.mjs`, [operations.md](operations.md#reset-db-dev)); một truy vấn chỉ chạm một database và công cụ đặt `search_path` về schema đó. Bảng trùng tên (`outbox`, `inbox`, `job`, `periodic_lease`, `audit_log`) có ở mọi schema.
+- Không còn grant tạm chéo schema (`backend/migrations/ops/` đã xoá): mọi rollback xuyên database đã gỡ ([operations.md](operations.md#cờ-khởi-động-và-rollback)).
 
 ## Danh sách migration
+
+**Chuỗi hiện hành** (`backend/migrations/<svc>/`, bảng `<svc>.goose_db_version`, áp bởi `migrations.UpService` trên DSN owner của dịch vụ; `-service=all` áp cả sáu):
+
+| Dịch vụ | File |
+|---|---|
+| `identity`, `catalog`, `waitingroom`, `ticketing`, `notification` | `00001_baseline.sql` |
+| `commerce` | `00001_baseline.sql`; `00002_replica_identity.sql` (khoá chính cho `hold_line`, `refund_item` thay cho UNIQUE cùng cột, để mọi bảng có khoá cho sao chép logic); `00003_payment_methods.sql` (dòng tham chiếu VNPAY / MOMO trong `payment_method_config`: baseline chỉ có schema; `ON CONFLICT DO NOTHING`) |
+
+- **Baseline sinh bằng máy**, không sửa tay: `go test -tags int ./migrations/legacy -run TestGenerateBaselines -update` dựng database legacy từ mọi chuỗi cũ, `pg_dump --schema-only --no-owner -n <svc>` trong container test, chuẩn hoá (bỏ `SET` / comment, thêm `CREATE ROLE svc_<svc> NOLOGIN` nếu thiếu, `ALTER ROLE … SET search_path`, grant, `REVOKE ALL ON SCHEMA public FROM PUBLIC`; `backend/migrations/schemadump`). Cờ `-update` là của `TestGenerateBaselines` (không có nó, test đòi file đã commit bằng đúng bản sinh ra: baseline cũ hoặc sửa tay thì đỏ). `Down` của baseline luôn `RAISE EXCEPTION 'the baseline is not reversible: drop the database'`.
+- **Sửa schema về sau** là migration tiến `migrations/<svc>/00002_*` trở đi, không bao giờ sửa baseline: nhờ đó `TestBaselineMatchesLegacy` (chỉ áp version 1) luôn là phép chứng minh tương đương thuần tuý. `TestBaselineMatchesLegacy` so, cho từng dịch vụ, `pg_dump` đã chuẩn hoá của database dựng từ chuỗi legacy với database dựng từ baseline, cộng `pg_extension`, `pg_db_role_setting` của `svc_<svc>` và `pg_default_acl`; `TestNoCrossSchemaDependency` kiểm không đối tượng nào của một schema phụ thuộc schema khác.
+- **Chuỗi legacy** nằm đóng băng ở `backend/migrations/legacy/` (`public/` cho 00001–00031, `<svc>/` cho chuỗi theo schema; package `legacy`; `TestLegacyChainFrozen` ghim danh sách file, không thêm file mới). Chỉ còn dùng cho test tương đương, test chuyển dữ liệu của chính chúng, chế độ monolith deprecated của `cmd/migrate` và cutover dev. Phiên bản cuối mà baseline đại diện: public 31, identity 3, catalog 3, commerce 13, waitingroom 6, ticketing 8, notification 3. Ticket theo dõi xoá chúng sau cutover prod ([operations.md](operations.md#khoảng-trống-đã-biết)).
+- **Dev cutover và kiểm sao chép:** `tools/dev/db-split/` (`split.sh`, `backup.sh`, `guard.sh`, README) dùng `migrate -schema-scratch`, `-verify-schema` (so schema live với baseline) và `-verify-copy` (`migrations/verifycopy.go`: số dòng, checksum, sequence, bất biến miền như phiên phòng chờ theo `state` kể cả ENDED, đơn theo `status`, outbox chưa gửi; xem [operations.md](operations.md#rollback-schema)).
+
+### Chuỗi legacy (đóng băng, `backend/migrations/legacy/`)
+
+Một database `dticket`: các file dưới đây là lịch sử, đã nằm trong baseline; không chạy trên database mới.
 
 | File | Nội dung |
 |---|---|
@@ -56,7 +72,7 @@ Một Postgres, mỗi dịch vụ một schema và một role `svc_<schema>` (`U
 | `00029_waitingroom_schema.sql` | `waiting_room_*` → `waitingroom`; bỏ `waiting_room_outbox_cursor`; `search_path` của role `dticket` đặt các schema dịch vụ trước `public`. Down đưa bảng về `public` và trả lại grant chuyển tiếp của GO-API-90 |
 | `00030_role_search_path.sql` | GO-API-110: `ALTER ROLE svc_<schema> SET search_path = <schema>` (role vắng thì bỏ qua). Sau PgBouncer transaction mode tham số DSN không giữ được, nên schema lấy từ role; `platform.NewPGPool` kiểm `SHOW search_path` lúc khởi động. Down `RESET search_path` |
 
-**Chuỗi theo schema** (`backend/migrations/<schema>/`, bảng `<schema>.goose_db_version`, chạy sau chuỗi legacy theo thứ tự identity, catalog, commerce, waitingroom, ticketing, notification):
+**Chuỗi legacy theo schema** (`backend/migrations/legacy/<schema>/`, bảng `<schema>.goose_db_version`, chạy sau chuỗi `public` theo thứ tự identity, catalog, commerce, waitingroom, ticketing, notification):
 
 | Schema | File |
 |---|---|
@@ -68,7 +84,7 @@ Một Postgres, mỗi dịch vụ một schema và một role `svc_<schema>` (`U
 | `ticketing` | `00002_issue_jobs.sql`: job `tickets.issue` đang chờ (giữ lease). `00003_order_state_src.sql`: `order_state.version_src` (nguồn của `dt-seq`). `00004_ticket_model.sql`: mô hình vé (bên dưới). `00005_checkin.sql`: `checkin_gate`, `checkin_device`. `00006_checkin_scan.sql`: `checkin_scan`, `checkin_scan_rejected`, `ticket.change_xid` + trigger. `00007_show_schedule.sql`: `show_schedule` (giờ bắt đầu hiện tại của suất, từ `catalog.event.state`) |
 | `notification` | `00002_send_jobs.sql`: job `email.send` đang chờ (giữ lease, không gửi đôi) |
 
-Đổi kho S3 sang SeaweedFS không thêm migration. Lưu ý: ràng buộc CHECK `MEDIA_ABANDONED` được sửa trực tiếp trong `00007`, nên volume dev cũ cần `docker compose down -v`.
+Đổi kho S3 sang SeaweedFS không thêm migration. Lưu ý (lịch sử): ràng buộc CHECK `MEDIA_ABANDONED` đã được sửa trực tiếp trong `00007` của chuỗi legacy; baseline hiện hành đã mang bản đúng.
 
 ## ClickHouse (eventlog, GO-API-131)
 
@@ -165,6 +181,6 @@ Nếu lớp 2 có bug thì câu lệnh gặp lỗi `23514`, được ánh xạ t
 
 ## Redis của phòng chờ (2026-11-29)
 
-`wr:{qid}:active` (ZSET) chứa `jti` của admission và `carry:{orderId}` của người đã có đơn (score = hạn). `wr:{qid}:carried` (ZSET, key mới ở `core.Keys.Carried`) là bản sao riêng của các `carry:` để đếm bằng ZCOUNT mà không quét `active`; luôn ghi cùng lúc với `active` bởi `sync_carried.lua`, dọn bởi `prune_active.lua`, xoá bởi `clear_carried.lua`. Mất Redis thì dựng lại ở nhịp kế tiếp hoặc job recovery từ `waitingroom.carried_order` (từ GO-API-90; rollback `WR_ORDER_EVENTS=outbox` đọc đơn `PENDING_PAYMENT` + hold ACTIVE của commerce).
+`wr:{qid}:active` (ZSET) chứa `jti` của admission và `carry:{orderId}` của người đã có đơn (score = hạn). `wr:{qid}:carried` (ZSET, key mới ở `core.Keys.Carried`) là bản sao riêng của các `carry:` để đếm bằng ZCOUNT mà không quét `active`; luôn ghi cùng lúc với `active` bởi `sync_carried.lua`, dọn bởi `prune_active.lua`, xoá bởi `clear_carried.lua`. Mất Redis thì dựng lại ở nhịp kế tiếp hoặc job recovery từ `waitingroom.carried_order` (từ GO-API-90; rollback `WR_ORDER_EVENTS=outbox`, từng đọc thẳng đơn `PENDING_PAYMENT` + hold ACTIVE của commerce, đã gỡ cùng GO-API-147: commerce ở database khác).
 
 Khoá thêm từ GO-API-91: `wr:{eventId}:armed` = `<epoch>:<sessionId>` (queue-http ghi khi bật cổng, xoá khi tắt / khi controller kết thúc phiên). Hợp đồng khoá dùng chung với guard: `internal/contracts/wrredis`.

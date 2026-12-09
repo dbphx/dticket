@@ -22,9 +22,7 @@ Không dịch vụ nào phụ thuộc Kafka để khởi động hay trả lời
 
 ## Làm gì
 
-1. **Không** chuyển cờ nào sang chế độ cũ chỉ vì Kafka chết ngắn: mọi thứ tự phục hồi. Cân nhắc rollback khi sự cố dài (giờ) và ảnh hưởng chấp nhận không được:
-   - vé / e-mail: `TICKETING_MODE=inprocess` (+ `NOTIFICATION_MODE=inprocess`) cho commerce: vé và mail được xếp ngay trong tx thanh toán, không cần Kafka ([operations.md](../../docs/system/operations.md#rollback-theo-dịch-vụ));
-   - nhả chỗ phòng chờ: `WR_ORDER_EVENTS=outbox` cho queue-controller (poll `commerce.outbox`) + `backend/migrations/ops/grant-commerce-outbox-to-wr.sql`.
+1. **Không có chế độ rollback nào bỏ qua Kafka** (`TICKETING_MODE` / `NOTIFICATION_MODE=inprocess` và `WR_ORDER_EVENTS=outbox` đã gỡ cùng GO-API-147: mỗi dịch vụ một database, không đọc chéo; [operations.md](../../docs/system/operations.md#rollback-theo-dịch-vụ)). Mọi thứ tự phục hồi khi Kafka lên lại: sự kiện nằm trong `outbox` của từng dịch vụ, vé / e-mail / nhả chỗ phòng chờ chỉ trễ. Cách giảm ảnh hưởng khi sự cố dài là bước 2.
 2. Đợt mở bán lớn đang chạy: hạ `rate` của phiên để bù số chỗ không được nhả, hoặc giảm `admissionTtlS` cho người vào sau.
 3. Khôi phục Kafka (compose: `docker compose -p dticket-full start kafka`; dev: `docker compose --profile dev up -d kafka`). Topic thiếu: `kafkatopics ensure` (compose `run --build --rm kafka-init`; từ máy dev cần `KAFKA_*`, xem [dlq-replay.md](dlq-replay.md#phát-lại)).
 
@@ -48,6 +46,6 @@ Topic và offset đã commit mất; dòng outbox đã publish thì không tự g
 4. Dựng lại các topic trạng thái compact (mất bản mới nhất của mọi key):
    - `dticket.catalog.event-state.v1`: `go run ./backend/cmd/migrate -backfill-event-state` (DSN owner).
    - `dticket.identity.customer-state.v1`: `cmd/identity -backfill-customer-state`.
-   - `dticket.waitingroom.session-state.v1`: bước 3 với `schema = waitingroom` từ mốc bắt đầu của phiên sống lâu nhất (hoặc `GUARD_QUEUE_SOURCE=wrpg` tới khi phiên kết thúc).
+   - `dticket.waitingroom.session-state.v1`: bước 3 với `schema = waitingroom` từ mốc bắt đầu của phiên sống lâu nhất (Redis và cfg của cổng giữ guard đúng trong lúc đó).
    - `dticket.commerce.availability.v1`: tự có lại khi tồn kho đổi (publisher 500 ms chỉ gửi suất có thay đổi); suất không đổi giữ số cũ ở projection, không sai lệch.
 5. Kiểm như mục trên và [projection-rebuild.md](projection-rebuild.md#kiểm-tra-sau).

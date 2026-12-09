@@ -29,8 +29,8 @@ const (
 // ProfileService answers buyer reads for other services (plan services-split "Proto packages"). Callers:
 // commerce (the customer_proj fallback of POST /v1/me/orders: a missing projection row, or one older than the
 // access token's cv claim), later catalog, notification and waiting-room. Deadline 300 ms, retried on
-// UNAVAILABLE (an idempotent read). Served by cmd/identity on IDENTITY_GRPC_ADDR (:9021); in the api's
-// IDENTITY_MODE=inprocess rollback by the api's own gRPC port (API_GRPC_ADDR, :9023).
+// UNAVAILABLE (an idempotent read). Served by cmd/identity on IDENTITY_GRPC_ADDR (:9021) only: the
+// IDENTITY_MODE=inprocess rollback (commerce serving it) was removed with database-per-service (GO-API-147).
 type ProfileServiceClient interface {
 	// GetBuyerProfile is the buyer's current state, the same snapshot as identity.customer.state. An unknown
 	// customer (or a customer_id that is not a uuid) is NOT_FOUND (reason NOT_FOUND).
@@ -62,8 +62,8 @@ func (c *profileServiceClient) GetBuyerProfile(ctx context.Context, in *GetBuyer
 // ProfileService answers buyer reads for other services (plan services-split "Proto packages"). Callers:
 // commerce (the customer_proj fallback of POST /v1/me/orders: a missing projection row, or one older than the
 // access token's cv claim), later catalog, notification and waiting-room. Deadline 300 ms, retried on
-// UNAVAILABLE (an idempotent read). Served by cmd/identity on IDENTITY_GRPC_ADDR (:9021); in the api's
-// IDENTITY_MODE=inprocess rollback by the api's own gRPC port (API_GRPC_ADDR, :9023).
+// UNAVAILABLE (an idempotent read). Served by cmd/identity on IDENTITY_GRPC_ADDR (:9021) only: the
+// IDENTITY_MODE=inprocess rollback (commerce serving it) was removed with database-per-service (GO-API-147).
 type ProfileServiceServer interface {
 	// GetBuyerProfile is the buyer's current state, the same snapshot as identity.customer.state. An unknown
 	// customer (or a customer_id that is not a uuid) is NOT_FOUND (reason NOT_FOUND).
