@@ -18,19 +18,30 @@ const module = "github.com/dticket/backend/"
 // sqlImports mark a package that runs SQL (pgx, the pool or the shared pool helpers).
 var sqlImports = []string{"github.com/jackc/pgx/v5"}
 
+// adaptersOnly is the reason of every importer of wr/adapters below.
+const adaptersOnly = "wr/adapters' process adapters only (StaffAuth / Turnstile / environment); its waiting-room SQL is wired by cmd/queue alone"
+
 // importAllowed lists the cross-service imports of SQL-running packages that are allowed, each with the reason
 // it never executes the other service's SQL on the importer's pool. Keep it short: a new entry needs a reason a
 // reviewer can check.
-// "* -> X" allows every importer of X.
 var importAllowed = map[string]string{
 	// catalog.SaleSource locks commerce's own sale_event / sale_show (unqualified, on commerce's tx: the sale
 	// lock is defined beside the sale state catalog snapshots); ErrSalesClosed / SaleState are values. No
 	// catalog table is read since SALE_STATE_SOURCE=catalog was removed.
 	"internal/orders -> internal/catalog":   "the sale lock on commerce's own sale projection, and its error / state values",
 	"internal/payments -> internal/catalog": "the sale lock on commerce's own sale projection, and its error / state values",
-	// the importers use wr/adapters' process adapters only (StaffAuth, Turnstile verifiers, IsProduction, metrics);
-	// its SQL (the waiting room's availability projection) is wired by cmd/queue alone
-	"* -> internal/wr/adapters": "staff auth / Turnstile / environment adapters; no waiting-room SQL is called",
+	// wr/adapters mixes SQL-free process adapters (StaffAuth, Turnstile verifiers, IsProduction, metrics) with the
+	// waiting room's availability projection; these importers use only the former
+	"cmd/catalog -> internal/wr/adapters":                    adaptersOnly,
+	"cmd/notification -> internal/wr/adapters":               adaptersOnly,
+	"cmd/ticketing -> internal/wr/adapters":                  adaptersOnly,
+	"internal/catalogadmin -> internal/wr/adapters":          adaptersOnly,
+	"internal/checkin -> internal/wr/adapters":               adaptersOnly,
+	"internal/commerce/app -> internal/wr/adapters":          adaptersOnly,
+	"internal/commerce/commercehttp -> internal/wr/adapters": adaptersOnly,
+	"internal/notification/admin -> internal/wr/adapters":    adaptersOnly,
+	"internal/orders -> internal/wr/adapters":                adaptersOnly,
+	"internal/tickets/http -> internal/wr/adapters":          adaptersOnly,
 	// mail.ProvinceName: a static province table for the venue address in catalog's event-state snapshot
 	"internal/catalog -> internal/mail": "mail.ProvinceName, a static lookup (no SQL)",
 	// notifadmin.NewUnavailable: the 503 stand-in of /v1/admin/emails* on commerce (the gateway's backup server)
@@ -114,13 +125,9 @@ func TestNoForeignSQLPackageImport(t *testing.T) {
 			if !ok || !q.sql || q.owner == Shared || q.owner == p.owner {
 				continue
 			}
-			edge, wild := dir+" -> "+ip, "* -> "+ip
+			edge := dir + " -> " + ip
 			if _, ok := importAllowed[edge]; ok {
 				used[edge] = true
-				continue
-			}
-			if _, ok := importAllowed[wild]; ok {
-				used[wild] = true
 				continue
 			}
 			bad = append(bad, edge+" ("+p.owner+" imports "+q.owner+"'s SQL)")
