@@ -111,7 +111,6 @@ func TestOrderPaidCarriesSnapshot(t *testing.T) {
 	}
 
 	// TICKETING_MODE=service: ticketing takes the order from Kafka; nothing of it in payments' tx
-	require.Equal(t, 0, e.count(t, `SELECT count(*) FROM public.job WHERE queue = 'tickets.issue'`))
 	require.Equal(t, 0, e.count(t, `SELECT count(*) FROM ticketing.job WHERE payload->>'orderId' = $1`, o.id))
 	require.Equal(t, 0, e.count(t, `SELECT count(*) FROM ticketing.order_snapshot WHERE order_id = $1`, o.id))
 }

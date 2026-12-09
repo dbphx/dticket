@@ -15,7 +15,6 @@ import (
 	"github.com/pressly/goose/v3"
 	"github.com/stretchr/testify/require"
 
-	"github.com/dticket/backend/internal/testkit"
 	"github.com/dticket/backend/migrations"
 	"github.com/dticket/backend/migrations/legacy"
 )
@@ -36,7 +35,7 @@ var expected = map[string][]string{
 
 func TestMigrationsMatchPrisma(t *testing.T) {
 	ctx := context.Background()
-	url := testkit.StartPG(t) // already migrated once
+	url := startLegacyPG(t) // already migrated once
 	require.NoError(t, legacy.Up(ctx, url), "second Up must be a no-op")
 
 	conn, err := pgx.Connect(ctx, url)
@@ -82,7 +81,7 @@ func TestExpectedColumnsCountMatchesSQL(t *testing.T) {
 func freshDB(t *testing.T, name string) string {
 	t.Helper()
 	ctx := context.Background()
-	base := testkit.LegacyURL(t, testkit.StartPG(t)) // the legacy chain's goose table is public's
+	base := legacyURL(t, startLegacyPG(t)) // the legacy chain's goose table is public's
 	conn, err := pgx.Connect(ctx, base)
 	require.NoError(t, err)
 	defer conn.Close(ctx)
@@ -155,7 +154,7 @@ func TestUpAdoptsPartialPrismaDB(t *testing.T) {
 
 func TestMigrationsCreateIdentityCatalog(t *testing.T) {
 	ctx := context.Background()
-	url := testkit.StartPG(t)
+	url := startLegacyPG(t)
 	conn, err := pgx.Connect(ctx, url)
 	require.NoError(t, err)
 	defer conn.Close(ctx)
@@ -181,7 +180,7 @@ func TestMigrationsCreateIdentityCatalog(t *testing.T) {
 
 func TestSeedIdempotent(t *testing.T) {
 	ctx := context.Background()
-	url := testkit.StartPG(t)
+	url := startLegacyPG(t)
 	require.NoError(t, migrations.Seed(ctx, url))
 	require.NoError(t, migrations.Seed(ctx, url))
 	conn, err := pgx.Connect(ctx, url)
@@ -210,7 +209,7 @@ func constraintOf(t *testing.T, err error) string {
 
 func TestCheckoutSchema(t *testing.T) {
 	ctx := context.Background()
-	url := testkit.StartPG(t)
+	url := startLegacyPG(t)
 	conn, err := pgx.Connect(ctx, url)
 	require.NoError(t, err)
 	defer conn.Close(ctx)
@@ -276,7 +275,7 @@ func TestCheckoutSchema(t *testing.T) {
 // 00013: event.sale_stopped_at, ticket and email_message (stop sale and ticket e-mail).
 func TestStopSaleEmailSchema(t *testing.T) {
 	ctx := context.Background()
-	url := testkit.StartPG(t)
+	url := startLegacyPG(t)
 	conn, err := pgx.Connect(ctx, url)
 	require.NoError(t, err)
 	defer conn.Close(ctx)
@@ -305,7 +304,7 @@ func TestStopSaleEmailSchema(t *testing.T) {
 // 00014: one ticket e-mail per order (email_message.order_id unique; the table is notification's since 00020).
 func TestEmailOnePerOrder(t *testing.T) {
 	ctx := context.Background()
-	url := testkit.StartPG(t)
+	url := startLegacyPG(t)
 	conn, err := pgx.Connect(ctx, url)
 	require.NoError(t, err)
 	defer conn.Close(ctx)
@@ -331,7 +330,7 @@ func TestEmailOnePerOrder(t *testing.T) {
 // earliest per order, then the unique index is created.
 func TestEmailOnePerOrderDedupes(t *testing.T) {
 	ctx := context.Background()
-	url := testkit.StartPG(t)
+	url := startLegacyPG(t)
 	conn, err := pgx.Connect(ctx, url)
 	require.NoError(t, err)
 	defer conn.Close(ctx)
@@ -375,7 +374,7 @@ func TestEmailOnePerOrderDedupes(t *testing.T) {
 // 00015: password login columns on customer, auth_method 'password' on session.
 func TestPasswordLoginSchema(t *testing.T) {
 	ctx := context.Background()
-	url := testkit.StartPG(t)
+	url := startLegacyPG(t)
 	conn, err := pgx.Connect(ctx, url)
 	require.NoError(t, err)
 	defer conn.Close(ctx)
@@ -438,7 +437,7 @@ func TestPasswordLoginSchema(t *testing.T) {
 // 00016: customer.contact_email, not unique (never a sign-in), at most 254 characters.
 func TestContactEmailSchema(t *testing.T) {
 	ctx := context.Background()
-	url := testkit.StartPG(t)
+	url := startLegacyPG(t)
 	conn, err := pgx.Connect(ctx, url)
 	require.NoError(t, err)
 	defer conn.Close(ctx)
@@ -489,7 +488,7 @@ func TestContactEmailSchema(t *testing.T) {
 // the trigger; no NOTIFY trigger; parked columns; NOT NULL without a validation left behind; inbox.
 func TestOutboxRelaySchema(t *testing.T) {
 	ctx := context.Background()
-	url := testkit.LegacyURL(t, testkit.StartPG(t)) // goose's goose_db_version: the legacy chain's, public
+	url := legacyURL(t, startLegacyPG(t)) // goose's goose_db_version: the legacy chain's, public
 	db, err := sql.Open("pgx", url)
 	require.NoError(t, err)
 	defer db.Close()
@@ -567,7 +566,7 @@ func TestOutboxRelaySchema(t *testing.T) {
 // The step is re-runnable.
 func TestSaleStateSourceMigration(t *testing.T) {
 	ctx := context.Background()
-	url := testkit.StartPG(t)
+	url := startLegacyPG(t)
 	conn, err := pgx.Connect(ctx, url)
 	require.NoError(t, err)
 	defer conn.Close(ctx)
@@ -614,7 +613,7 @@ func TestSaleStateSourceMigration(t *testing.T) {
 // with its role's grant.
 func TestInventorySplitMigration(t *testing.T) {
 	ctx := context.Background()
-	url := testkit.StartPG(t)
+	url := startLegacyPG(t)
 	require.NoError(t, migrations.Seed(ctx, url))
 	conn, err := pgx.Connect(ctx, url)
 	require.NoError(t, err)

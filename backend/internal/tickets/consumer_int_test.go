@@ -352,7 +352,6 @@ func TestSnapshotHasNoCrossSchemaRead(t *testing.T) {
 	require.Equal(t, 3, e.n(t, `SELECT count(*) FROM ticketing.ticket WHERE order_id = $1 AND event_id = $2 AND show_id = $3`,
 		s.OrderId, s.EventId, s.ShowId))
 	require.Equal(t, 0, e.n(t, `SELECT count(*) FROM ticketing.job WHERE last_error IS NOT NULL`), "no failed try (a cross-schema read would be one)")
-	require.Equal(t, 0, e.n(t, `SELECT count(*) FROM public.job WHERE queue = 'tickets.issue'`))
 }
 
 func pgxCollect(p *pgxpool.Pool, dst *[]string, sql string, args ...any) error {

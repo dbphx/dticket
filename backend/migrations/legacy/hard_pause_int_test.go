@@ -10,14 +10,13 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/dticket/backend/internal/testkit"
 	"github.com/dticket/backend/migrations/legacy"
 )
 
 // waitingroom 00005 (GO-API-136): the backfill of who set a session's hard pause, from its latest pause audits.
 func TestHardPauseAutoBackfill(t *testing.T) {
 	ctx := context.Background()
-	u := testkit.StartPG(t)
+	u := startLegacyPG(t)
 	owner := connPath(t, u, "public")
 	waitingroomDownTo(t, u, 4)
 

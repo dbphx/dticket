@@ -10,7 +10,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 
-	"github.com/dticket/backend/internal/testkit"
 	"github.com/dticket/backend/migrations/legacy"
 )
 
@@ -20,7 +19,7 @@ import (
 // brings the old shape back.
 func TestTicketModelBackfill(t *testing.T) {
 	ctx := context.Background()
-	url := testkit.StartPG(t)
+	url := startLegacyPG(t)
 	require.NoError(t, legacy.DownTo(ctx, url, "ticketing", 3, nil))
 	conn, err := pgx.Connect(ctx, url)
 	require.NoError(t, err)

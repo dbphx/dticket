@@ -269,7 +269,7 @@ func TestMoveKeepsData(t *testing.T) {
 // forbidden"; ids of another service are copies).
 func TestNoCrossSchemaFK(t *testing.T) {
 	ctx := context.Background()
-	conn, err := pgx.Connect(ctx, testkit.StartPG(t))
+	conn, err := pgx.Connect(ctx, startLegacyPG(t))
 	require.NoError(t, err)
 	defer conn.Close(ctx)
 	rows, err := conn.Query(ctx, `SELECT c.conname || ': ' || c.conrelid::regclass::text || ' -> ' || c.confrelid::regclass::text
@@ -357,7 +357,7 @@ func TestCommerceOutboxSeqAbovePublic(t *testing.T) {
 // needs UPDATE on a column) and reads the definitions' names; without it the same read is refused.
 func TestGrantCatalogToCommerceRollback(t *testing.T) {
 	ctx := context.Background()
-	base := testkit.StartPG(t)
+	base := startLegacyPG(t)
 	owner := connPath(t, base, "public")
 	_, err := owner.Exec(ctx, `
 	  INSERT INTO catalog.category (id, name) VALUES ('00000000-0000-4000-8000-000000000001', 'c');
@@ -505,7 +505,7 @@ func TestLegacyJobsHandedOver(t *testing.T) {
 // mail.ProvinceName (what catalog's snapshot carries from now on).
 func TestSaleShowVenueAddressBackfill(t *testing.T) {
 	ctx := context.Background()
-	owner := connPath(t, testkit.StartPG(t), "public")
+	owner := connPath(t, startLegacyPG(t), "public")
 	_, err := owner.Exec(ctx, `INSERT INTO catalog.category (id, name) VALUES ('00000000-0000-4000-8000-000000000001', 'c');
 	  INSERT INTO catalog.event (id, slug, title, category_id, organizer_name) VALUES
 	    ('00000000-0000-4000-8000-000000000006', 'addr-ev', 'Địa chỉ', '00000000-0000-4000-8000-000000000001', 'org');
@@ -544,7 +544,7 @@ func TestSaleShowVenueAddressBackfill(t *testing.T) {
 // a job whose order commerce does not have is left pending, named alert=P1 in last_error.
 func TestLegacyTicketJobsAdopted(t *testing.T) {
 	ctx := context.Background()
-	owner := connPath(t, testkit.StartPG(t), "public")
+	owner := connPath(t, startLegacyPG(t), "public")
 	const (
 		paid    = "00000000-0000-4000-8000-000000000022" // full display data
 		orphan  = "00000000-0000-4000-8000-000000000023" // its show is not in catalog
@@ -630,7 +630,7 @@ func TestLegacyTicketJobsAdopted(t *testing.T) {
 // switch's FOR SHARE on catalog.event works throughout (UPDATE (id), kept until Task 14).
 func TestGrantCommerceOutboxToWRRollback(t *testing.T) {
 	ctx := context.Background()
-	base := testkit.StartPG(t)
+	base := startLegacyPG(t)
 	owner := connPath(t, base, "public")
 	_, err := owner.Exec(ctx, `
 	  INSERT INTO catalog.category (id, name) VALUES ('00000000-0000-4000-8000-000000000001', 'c');
@@ -696,7 +696,7 @@ func TestGrantCommerceOutboxToWRRollback(t *testing.T) {
 // transitional list). The default projection directory needs no grant.
 func TestGrantWRToCommerceRollback(t *testing.T) {
 	ctx := context.Background()
-	base := testkit.StartPG(t)
+	base := startLegacyPG(t)
 	owner := connPath(t, base, "public")
 	const ev, sid, cid, jti = "00000000-0000-4000-8000-0000000000e1", "00000000-0000-4000-8000-0000000000e2",
 		"00000000-0000-4000-8000-0000000000e3", "00000000-0000-4000-8000-0000000000e4"
@@ -753,7 +753,7 @@ func TestGrantWRToCommerceRollback(t *testing.T) {
 // predates eventId / holdExpiresAt): the PENDING_PAYMENT orders with a live ACTIVE hold, jti kept.
 func TestCarriedProjectionBackfill(t *testing.T) {
 	ctx := context.Background()
-	u := testkit.StartPG(t)
+	u := startLegacyPG(t)
 	owner := connPath(t, u, "public")
 	wcfg, err := pgx.ParseConfig(u)
 	require.NoError(t, err)

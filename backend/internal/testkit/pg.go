@@ -2,6 +2,7 @@ package testkit
 
 import (
 	"context"
+	"fmt"
 	"net/url"
 	"strings"
 	"testing"
@@ -21,16 +22,18 @@ const ServicePassword = "svc-test"
 // its inventory ticket_type win over the same names elsewhere: the shape of commerce's DSN, which most int
 // tests exercise), then catalog's (unambiguous fixtures: event, show, venue …; catalog's own ticket_type,
 // outbox, job and audit_log need CatalogURL), then waitingroom's (unambiguous fixtures: waiting_room_session …;
-// the waiting room's own outbox and audit_log need WaitingRoomURL), then public (legacy history only).
+// the waiting room's own outbox and audit_log need WaitingRoomURL), then public (empty: the baselines lock it).
 const TestSearchPath = "commerce,catalog,waitingroom,public"
 
-// StartPG starts postgres:16-alpine, applies every migration chain (legacy, then each service schema) and
-// returns the owner's URL with search_path TestSearchPath.
-func StartPG(t testing.TB) string {
+// TestDatabase is StartPG's database: the six service baselines composed into one database (spec §3.1).
+const TestDatabase = "dticket_test"
+
+// startContainer starts postgres:16-alpine (superuser dticket, database db) and returns the superuser's URL.
+func startContainer(t testing.TB, db string) string {
 	t.Helper()
 	ctx := context.Background()
 	c, err := tcpg.Run(ctx, "postgres:16-alpine",
-		tcpg.WithDatabase("dticket"), tcpg.WithUsername("dticket"), tcpg.WithPassword("dticket"),
+		tcpg.WithDatabase(db), tcpg.WithUsername("dticket"), tcpg.WithPassword("dticket"),
 		tcpg.BasicWaitStrategies())
 	if err != nil {
 		t.Fatalf("start postgres: %v", err)
@@ -40,10 +43,82 @@ func StartPG(t testing.TB) string {
 	if err != nil {
 		t.Fatalf("pg url: %v", err)
 	}
-	if err := migrations.UpAll(ctx, base); err != nil {
-		t.Fatalf("migrate: %v", err)
+	return base
+}
+
+// StartPG starts postgres:16-alpine, applies the six service baselines (migrations.UpService, each in its own
+// schema) to one database TestDatabase and returns the owner's URL with search_path TestSearchPath.
+func StartPG(t testing.TB) string {
+	t.Helper()
+	ctx := context.Background()
+	base := startContainer(t, TestDatabase)
+	for _, d := range migrations.Services() {
+		if err := migrations.UpService(ctx, d, base); err != nil {
+			t.Fatalf("migrate: %v", err)
+		}
 	}
 	return withSearchPath(t, base, "", TestSearchPath)
+}
+
+// ServiceDBs is one postgres instance holding every database of migrations.Databases, each created by
+// migrations.CreateDatabases (database, role svc_<db>, ACL), the service ones migrated to their head, every
+// role LOGIN with ServicePassword: the real per-service topology on one instance.
+type ServiceDBs struct{ owner map[string]string }
+
+// StartServiceDBs starts postgres:16-alpine and builds ServiceDBs on it.
+func StartServiceDBs(t testing.TB) *ServiceDBs {
+	t.Helper()
+	ctx := context.Background()
+	base := startContainer(t, "postgres")
+	dsns := migrations.ServiceDSNs{}
+	var roles []string
+	for _, d := range migrations.Databases {
+		dsns[d.Name] = withDatabase(t, base, d.Name)
+		roles = append(roles, d.Role())
+	}
+	if err := migrations.CreateDatabases(ctx, dsns); err != nil {
+		t.Fatalf("create databases: %v", err)
+	}
+	for _, d := range migrations.Services() {
+		if err := migrations.UpService(ctx, d, dsns[d.Name]); err != nil {
+			t.Fatalf("migrate: %v", err)
+		}
+	}
+	if err := migrations.SeedRoles(ctx, base, ServicePassword, roles...); err != nil {
+		t.Fatalf("seed roles: %v", err)
+	}
+	return &ServiceDBs{owner: dsns}
+}
+
+// Owner is the owner URL (the migration owner, no search_path) of database db: its <DB>_OWNER_DATABASE_URL.
+func (s *ServiceDBs) Owner(db string) string {
+	u, ok := s.owner[db]
+	if !ok {
+		panic(fmt.Sprintf("testkit.ServiceDBs: unknown database %q", db))
+	}
+	return u
+}
+
+// Service is the URL of service svc's database for role svc_<svc> with search_path=<svc>: the shape of the
+// service's own DATABASE_URL.
+func (s *ServiceDBs) Service(t testing.TB, svc string) string {
+	t.Helper()
+	d, ok := migrations.Lookup(svc)
+	if !ok || d.Kind != migrations.KindService {
+		t.Fatalf("ServiceDBs.Service: %q is not a service database", svc)
+	}
+	return withSearchPath(t, s.Owner(svc), d.Role(), svc)
+}
+
+// withDatabase is raw with its database replaced by db.
+func withDatabase(t testing.TB, raw, db string) string {
+	t.Helper()
+	u, err := url.Parse(raw)
+	if err != nil || !strings.HasPrefix(u.Scheme, "postgres") {
+		t.Fatalf("pg url %q: %v", raw, err)
+	}
+	u.Path = "/" + db
+	return u.String()
 }
 
 // CatalogURL is baseURL (the owner) with catalog's tables first (its ticket_type definitions, outbox, job,
@@ -52,13 +127,6 @@ func StartPG(t testing.TB) string {
 func CatalogURL(t testing.TB, baseURL string) string {
 	t.Helper()
 	return withSearchPath(t, baseURL, "", "catalog,commerce,public")
-}
-
-// LegacyURL is baseURL (the owner) with search_path=public: the legacy goose chain's bookkeeping
-// (public.goose_db_version).
-func LegacyURL(t testing.TB, baseURL string) string {
-	t.Helper()
-	return withSearchPath(t, baseURL, "", "public")
 }
 
 // WaitingRoomSearchPath is WaitingRoomURL's search_path: the waiting room's tables first (its outbox, audit_log,
