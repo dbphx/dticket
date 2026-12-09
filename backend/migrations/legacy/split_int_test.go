@@ -1,6 +1,6 @@
 //go:build int
 
-package migrations_test
+package legacy_test
 
 import (
 	"context"
@@ -31,8 +31,8 @@ import (
 	"github.com/dticket/backend/internal/guard"
 	"github.com/dticket/backend/internal/testkit"
 	"github.com/dticket/backend/internal/tickets"
-	"github.com/dticket/backend/migrations"
-	"github.com/dticket/backend/migrations/waitingroom"
+	"github.com/dticket/backend/migrations/legacy"
+	"github.com/dticket/backend/migrations/legacy/waitingroom"
 )
 
 // The catalog / commerce move (00026, catalog/00002, commerce/00002) tested from the state before it: the
@@ -61,11 +61,11 @@ func upBeforeSplit(t *testing.T, url string) {
 	db, err := sql.Open("pgx", url)
 	require.NoError(t, err)
 	defer db.Close()
-	p, err := goose.NewProvider(goose.DialectPostgres, db, migrations.FS)
+	p, err := goose.NewProvider(goose.DialectPostgres, db, legacy.FS)
 	require.NoError(t, err)
 	_, err = p.UpTo(ctx, 25)
 	require.NoError(t, err)
-	for _, s := range migrations.Schemas {
+	for _, s := range legacy.Schemas {
 		cfg, err := pgx.ParseConfig(url)
 		require.NoError(t, err)
 		cfg.RuntimeParams["search_path"] = s.Schema
@@ -197,20 +197,20 @@ func TestMoveKeepsData(t *testing.T) {
 	ctx := context.Background()
 	u := freshDB(t, "split_keep")
 	upBeforeSplit(t, u)
-	legacy := connPath(t, u, "public")
-	_, err := legacy.Exec(ctx, splitFixture)
+	pub := connPath(t, u, "public")
+	_, err := pub.Exec(ctx, splitFixture)
 	require.NoError(t, err)
 
 	before := map[string]int{}
 	for _, tb := range catalogMoved {
-		before["catalog."+tb] = countOf(t, legacy, beforeName("catalog", tb))
+		before["catalog."+tb] = countOf(t, pub, beforeName("catalog", tb))
 	}
 	for _, tb := range commerceMoved {
-		before["commerce."+tb] = countOf(t, legacy, beforeName("commerce", tb))
+		before["commerce."+tb] = countOf(t, pub, beforeName("commerce", tb))
 		require.Positive(t, before["commerce."+tb], "the fixture has a row in %s", tb)
 	}
 
-	require.NoError(t, migrations.UpAll(ctx, u))
+	require.NoError(t, legacy.UpAll(ctx, u))
 	owner := connPath(t, u, "public")
 	for name, n := range before {
 		require.Equal(t, n, countOf(t, owner, name), name)
@@ -261,7 +261,7 @@ func TestMoveKeepsData(t *testing.T) {
 
 	// a second run changes nothing (each step is idempotent; cmd/migrate re-runs on a lock timeout)
 	first := dbState(t, owner)
-	require.NoError(t, migrations.UpAll(ctx, u))
+	require.NoError(t, legacy.UpAll(ctx, u))
 	require.Equal(t, first, dbState(t, owner))
 }
 
@@ -288,21 +288,21 @@ func TestCommerceOutboxSeqAbovePublic(t *testing.T) {
 	ctx := context.Background()
 	u := freshDB(t, "split_seq")
 	upBeforeSplit(t, u)
-	legacy := connPath(t, u, "public")
+	pub := connPath(t, u, "public")
 	order := uuid.NewString()
 	var n int64
-	_, err := legacy.Exec(ctx, `SELECT setval('public.outbox_seq', 4242000)`)
+	_, err := pub.Exec(ctx, `SELECT setval('public.outbox_seq', 4242000)`)
 	require.NoError(t, err)
-	require.NoError(t, legacy.QueryRow(ctx, `INSERT INTO outbox (id, aggregate, key, type, payload, published_at)
+	require.NoError(t, pub.QueryRow(ctx, `INSERT INTO outbox (id, aggregate, key, type, payload, published_at)
 	  VALUES (gen_random_uuid(), 'order', $1, 'order.paid', '{}', now()) RETURNING seq`, order).Scan(&n))
 	var pendingA, pendingB string
-	require.NoError(t, legacy.QueryRow(ctx, `INSERT INTO outbox (id, aggregate, key, type, payload)
+	require.NoError(t, pub.QueryRow(ctx, `INSERT INTO outbox (id, aggregate, key, type, payload)
 	  VALUES (gen_random_uuid(), 'order', $1, 'order.created', '{}') RETURNING id::text`, uuid.NewString()).Scan(&pendingA))
-	require.NoError(t, legacy.QueryRow(ctx, `INSERT INTO outbox (id, aggregate, key, type, payload)
+	require.NoError(t, pub.QueryRow(ctx, `INSERT INTO outbox (id, aggregate, key, type, payload)
 	  VALUES (gen_random_uuid(), 'order', $1, 'order.expired', '{}') RETURNING id::text`, uuid.NewString()).Scan(&pendingB))
 	n += 2 // the public sequence's last value
 
-	require.NoError(t, migrations.UpAll(ctx, u))
+	require.NoError(t, legacy.UpAll(ctx, u))
 	owner := connPath(t, u, "public")
 	var seqA, seqB int64
 	require.NoError(t, owner.QueryRow(ctx, `SELECT (SELECT seq FROM commerce.outbox WHERE id = $1), (SELECT seq FROM commerce.outbox WHERE id = $2)`,
@@ -320,7 +320,7 @@ func TestCommerceOutboxSeqAbovePublic(t *testing.T) {
 	require.Greater(t, next, n+1_000_000-1)
 	require.Greater(t, next, seqB)
 	// a re-run (cmd/migrate retries) never lowers the sequence
-	require.NoError(t, migrations.UpAll(ctx, u))
+	require.NoError(t, legacy.UpAll(ctx, u))
 	var again int64
 	require.NoError(t, svc.QueryRow(ctx, `SELECT nextval('outbox_seq')`).Scan(&again))
 	require.Greater(t, again, next)
@@ -378,7 +378,7 @@ func TestGrantCatalogToCommerceRollback(t *testing.T) {
 	}
 	require.Equal(t, "42501", pgCode(lock()), "isolated: no read of catalog's tables")
 
-	b, err := os.ReadFile("ops/grant-catalog-to-commerce.sql")
+	b, err := os.ReadFile("../ops/grant-catalog-to-commerce.sql")
 	require.NoError(t, err)
 	_, err = owner.Exec(ctx, string(b))
 	require.NoError(t, err)
@@ -395,22 +395,22 @@ func TestDownRestoresRows(t *testing.T) {
 	ctx := context.Background()
 	u := freshDB(t, "split_down")
 	upBeforeSplit(t, u)
-	legacy := connPath(t, u, "public")
-	_, err := legacy.Exec(ctx, splitFixture)
+	pub := connPath(t, u, "public")
+	_, err := pub.Exec(ctx, splitFixture)
 	require.NoError(t, err)
 	shared := []string{"public.outbox", "public.job", "public.audit_log", "public.periodic_lease", "public.inbox"}
 	before := map[string]int{}
 	for _, tb := range catalogMoved {
-		before[beforeName("catalog", tb)] = countOf(t, legacy, beforeName("catalog", tb))
+		before[beforeName("catalog", tb)] = countOf(t, pub, beforeName("catalog", tb))
 	}
 	for _, tb := range commerceMoved {
-		before[beforeName("commerce", tb)] = countOf(t, legacy, beforeName("commerce", tb))
+		before[beforeName("commerce", tb)] = countOf(t, pub, beforeName("commerce", tb))
 	}
 	for _, tb := range shared {
-		before[tb] = countOf(t, legacy, tb)
+		before[tb] = countOf(t, pub, tb)
 	}
 
-	require.NoError(t, migrations.UpAll(ctx, u))
+	require.NoError(t, legacy.UpAll(ctx, u))
 	owner := connPath(t, u, "public")
 	// written after the split: a published commerce event, a finished commerce job, a catalog audit row, a
 	// commerce inbox row
@@ -423,13 +423,13 @@ func TestDownRestoresRows(t *testing.T) {
 	  INSERT INTO commerce.inbox (consumer, event_id) VALUES ('commerce.customer-projection', gen_random_uuid())`)
 	require.NoError(t, err)
 
-	require.NoError(t, migrations.DownService(ctx, u, "commerce"))
-	require.NoError(t, migrations.DownService(ctx, u, "catalog"))
+	require.NoError(t, legacy.DownService(ctx, u, "commerce"))
+	require.NoError(t, legacy.DownService(ctx, u, "catalog"))
 	waitingroomDownTo(t, u, 2) // its 00003 hands the waiting room's audit rows back to public (00029 Down needs it)
 	db, err := sql.Open("pgx", u)
 	require.NoError(t, err)
 	defer db.Close()
-	p, err := goose.NewProvider(goose.DialectPostgres, db, migrations.FS)
+	p, err := goose.NewProvider(goose.DialectPostgres, db, legacy.FS)
 	require.NoError(t, err)
 	_, err = p.DownTo(ctx, 25)
 	require.NoError(t, err)
@@ -459,14 +459,14 @@ func TestLegacyJobsHandedOver(t *testing.T) {
 	ctx := context.Background()
 	u := freshDB(t, "split_jobs")
 	upBeforeSplit(t, u)
-	legacy := connPath(t, u, "public")
-	_, err := legacy.Exec(ctx, splitFixture+`
+	pub := connPath(t, u, "public")
+	_, err := pub.Exec(ctx, splitFixture+`
 	  INSERT INTO job (queue, dedupe_key, payload, run_at) VALUES
 	    ('tickets.issue', 'tickets.issue:00000000-0000-4000-8000-000000000022', '{"orderId":"00000000-0000-4000-8000-000000000022"}', now()),
 	    ('email.send', 'email.send:legacy', '{"messageId":"00000000-0000-4000-8000-0000000000e1"}', now());
 	  UPDATE orders SET paid_at = now(), buyer_email = 'mua@b.vn' WHERE id = '00000000-0000-4000-8000-000000000022'`)
 	require.NoError(t, err)
-	require.NoError(t, migrations.UpAll(ctx, u))
+	require.NoError(t, legacy.UpAll(ctx, u))
 
 	owner := connPath(t, u, "public")
 	var raw []byte
@@ -497,7 +497,7 @@ func TestLegacyJobsHandedOver(t *testing.T) {
 	upBeforeSplit(t, u2)
 	_, err = connPath(t, u2, "public").Exec(ctx, `INSERT INTO job (queue, dedupe_key, payload, run_at) VALUES ('mystery.queue', 'm:1', '{}', now())`)
 	require.NoError(t, err)
-	err = migrations.UpAll(ctx, u2)
+	err = legacy.UpAll(ctx, u2)
 	require.ErrorContains(t, err, "mystery.queue")
 }
 
@@ -520,7 +520,7 @@ func TestSaleShowVenueAddressBackfill(t *testing.T) {
 		_, err = owner.Exec(ctx, `INSERT INTO commerce.sale_show (id, event_id) VALUES ($1, '00000000-0000-4000-8000-000000000006')`, show)
 		require.NoError(t, err)
 	}
-	b, err := migrations.FS.ReadFile("00027_sale_show_venue_address.sql")
+	b, err := legacy.FS.ReadFile("00027_sale_show_venue_address.sql")
 	require.NoError(t, err)
 	up, _, _ := strings.Cut(string(b), "-- +goose Down")
 	_, err = owner.Exec(ctx, up)
@@ -582,7 +582,7 @@ func TestLegacyTicketJobsAdopted(t *testing.T) {
 	    ('tickets.issue', 'tickets.issue:none', '{}', now())`))
 	require.NoError(t, err)
 
-	b, err := migrations.FS.ReadFile("00028_ticketing_legacy_adopt.sql")
+	b, err := legacy.FS.ReadFile("00028_ticketing_legacy_adopt.sql")
 	require.NoError(t, err)
 	up, _, _ := strings.Cut(string(b), "-- +goose Down")
 	for range 2 { // re-runnable
@@ -667,7 +667,7 @@ func TestGrantCommerceOutboxToWRRollback(t *testing.T) {
 	_, err = svc.Exec(ctx, `SELECT 1 FROM waiting_room_outbox_cursor LIMIT 0`)
 	require.Equal(t, "42P01", pgCode(err), "the outbox poll's cursor table is gone with kafka mode (00029)")
 
-	b, err := os.ReadFile("ops/grant-commerce-outbox-to-wr.sql")
+	b, err := os.ReadFile("../ops/grant-commerce-outbox-to-wr.sql")
 	require.NoError(t, err)
 	for range 2 { // re-runnable
 		_, err = owner.Exec(ctx, string(b))
@@ -727,7 +727,7 @@ func TestGrantWRToCommerceRollback(t *testing.T) {
 	require.Equal(t, "42501", pgCode(read(wrpg)), "isolated: no read of the waiting room's tables")
 	require.NoError(t, read(proj), "the projection is commerce's own")
 
-	b, err := os.ReadFile("ops/grant-wr-to-commerce.sql")
+	b, err := os.ReadFile("../ops/grant-wr-to-commerce.sql")
 	require.NoError(t, err)
 	for range 2 { // re-runnable
 		_, err = owner.Exec(ctx, string(b))
@@ -777,7 +777,7 @@ func TestCarriedProjectionBackfill(t *testing.T) {
 	    ('00000000-0000-4000-8000-000000000031', '00000000-0000-4000-8000-000000000021', '00000000-0000-4000-8000-000000000007',
 	     '00000000-0000-4000-8000-0000000000c1', 'ACTIVE', now() + interval '5 minutes', 1)`)
 	require.NoError(t, err)
-	require.NoError(t, migrations.UpAll(ctx, u))
+	require.NoError(t, legacy.UpAll(ctx, u))
 	var ev, jti, st string
 	require.NoError(t, owner.QueryRow(ctx, `SELECT event_id::text, admission_jti::text, status FROM waitingroom.carried_order
 	  WHERE order_id = '00000000-0000-4000-8000-000000000021'`).Scan(&ev, &jti, &st))
@@ -809,7 +809,7 @@ func waitingroomDownTo(t *testing.T, u string, v int64) {
 func TestDownToTarget(t *testing.T) {
 	ctx := context.Background()
 	u := freshDB(t, "down_to")
-	require.NoError(t, migrations.UpAll(ctx, u))
+	require.NoError(t, legacy.UpAll(ctx, u))
 	owner := connPath(t, u, "public")
 	version := func(table string) int64 {
 		var v int64
@@ -824,12 +824,12 @@ func TestDownToTarget(t *testing.T) {
 	var steps []string
 	report := func(s string) { steps = append(steps, s) }
 
-	require.ErrorContains(t, migrations.DownTo(ctx, u, "waitingroom", 9, report), "above the current version")
-	require.ErrorContains(t, migrations.DownTo(ctx, u, "all", 1, report), "not all")
-	require.Error(t, migrations.DownTo(ctx, u, "", -1, report))
+	require.ErrorContains(t, legacy.DownTo(ctx, u, "waitingroom", 9, report), "above the current version")
+	require.ErrorContains(t, legacy.DownTo(ctx, u, "all", 1, report), "not all")
+	require.Error(t, legacy.DownTo(ctx, u, "", -1, report))
 	require.Equal(t, int64(6), version("waitingroom.goose_db_version"), "refusals change nothing")
 
-	require.NoError(t, migrations.DownTo(ctx, u, "waitingroom", 2, report))
+	require.NoError(t, legacy.DownTo(ctx, u, "waitingroom", 2, report))
 	require.Equal(t, int64(2), version("waitingroom.goose_db_version"))
 	require.False(t, exists("waitingroom.event_state"), "00003's table is gone")
 	require.True(t, exists("waitingroom.carried_order"), "00002's table stays")
@@ -838,16 +838,16 @@ func TestDownToTarget(t *testing.T) {
 	require.Contains(t, strings.Join(steps, "\n"), "waitingroom: down 00005")
 	require.Contains(t, strings.Join(steps, "\n"), "waitingroom: down 00004")
 	require.Contains(t, strings.Join(steps, "\n"), "waitingroom: down 00003")
-	require.NoError(t, migrations.DownTo(ctx, u, "waitingroom", 2, report), "at the target: no-op")
+	require.NoError(t, legacy.DownTo(ctx, u, "waitingroom", 2, report), "at the target: no-op")
 
-	require.NoError(t, migrations.DownTo(ctx, u, "commerce", 2, report))
+	require.NoError(t, legacy.DownTo(ctx, u, "commerce", 2, report))
 	require.Equal(t, int64(2), version("commerce.goose_db_version"))
 	require.False(t, exists("commerce.wr_queue"), "00004 then 00003 down")
 	require.True(t, exists("commerce.outbox"))
 
 	steps = nil
-	require.ErrorContains(t, migrations.DownTo(ctx, u, "", 32, report), "above the current version")
-	require.NoError(t, migrations.DownTo(ctx, u, "", 28, report))
+	require.ErrorContains(t, legacy.DownTo(ctx, u, "", 32, report), "above the current version")
+	require.NoError(t, legacy.DownTo(ctx, u, "", 28, report))
 	require.Equal(t, int64(28), version("public.goose_db_version"))
 	require.True(t, exists("public.waiting_room_session"), "00029 Down moved the waiting room back to public")
 	require.False(t, exists("waitingroom.waiting_room_session"))

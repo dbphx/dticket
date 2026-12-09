@@ -1,5 +1,5 @@
 // Package commerce embeds the goose migrations of schema commerce (goose table commerce.goose_db_version), applied by
-// migrations.UpAll after the legacy chain.
+// legacy.UpAll after the legacy chain.
 package commerce
 
 import "embed"

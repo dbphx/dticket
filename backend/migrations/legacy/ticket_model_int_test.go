@@ -1,6 +1,6 @@
 //go:build int
 
-package migrations_test
+package legacy_test
 
 import (
 	"context"
@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/dticket/backend/internal/testkit"
-	"github.com/dticket/backend/migrations"
+	"github.com/dticket/backend/migrations/legacy"
 )
 
 // ticketing/00004 on tickets issued before it: issued_at = created_at, the display columns from the stored
@@ -21,7 +21,7 @@ import (
 func TestTicketModelBackfill(t *testing.T) {
 	ctx := context.Background()
 	url := testkit.StartPG(t)
-	require.NoError(t, migrations.DownTo(ctx, url, "ticketing", 3, nil))
+	require.NoError(t, legacy.DownTo(ctx, url, "ticketing", 3, nil))
 	conn, err := pgx.Connect(ctx, url)
 	require.NoError(t, err)
 	defer conn.Close(ctx)
@@ -39,7 +39,7 @@ func TestTicketModelBackfill(t *testing.T) {
             VALUES ($1, $2, gen_random_uuid(), $3, $4, '2026-11-01 10:00:00+00')`, order, item, show, []string{"OLDCODE001", "OLDCODE002"}[i])
 		require.NoError(t, err)
 	}
-	require.NoError(t, migrations.UpAll(ctx, url, "ticketing"))
+	require.NoError(t, legacy.UpAll(ctx, url, "ticketing"))
 
 	type row struct {
 		Status, Owner, TT, Name, Seat, Zone string
@@ -76,14 +76,14 @@ func TestTicketModelBackfill(t *testing.T) {
 	require.ErrorContains(t, err, "check constraint")
 
 	// Down: refused with two tickets of one item; with one, the old shape is back
-	require.Error(t, migrations.DownTo(ctx, url, "ticketing", 3, nil))
+	require.Error(t, legacy.DownTo(ctx, url, "ticketing", 3, nil))
 	_, err = conn.Exec(ctx, `DELETE FROM ticketing.ticket WHERE code = 'NEWCODE002'`)
 	require.NoError(t, err)
-	require.NoError(t, migrations.DownTo(ctx, url, "ticketing", 3, nil))
+	require.NoError(t, legacy.DownTo(ctx, url, "ticketing", 3, nil))
 	var cols int
 	require.NoError(t, conn.QueryRow(ctx, `SELECT count(*) FROM information_schema.columns WHERE table_schema = 'ticketing' AND table_name = 'ticket'`).Scan(&cols))
 	require.Equal(t, 7, cols)
 	require.NoError(t, conn.QueryRow(ctx, `SELECT count(*) FROM pg_constraint WHERE conname = 'ticket_order_item_id_key'`).Scan(&cols))
 	require.Equal(t, 1, cols)
-	require.NoError(t, migrations.UpAll(ctx, url, "ticketing"), "and up again")
+	require.NoError(t, legacy.UpAll(ctx, url, "ticketing"), "and up again")
 }

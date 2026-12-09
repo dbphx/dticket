@@ -1,5 +1,5 @@
 // Package waitingroom embeds the goose migrations of schema waitingroom (goose table waitingroom.goose_db_version), applied by
-// migrations.UpAll after the legacy chain.
+// legacy.UpAll after the legacy chain.
 package waitingroom
 
 import "embed"

@@ -1,6 +1,6 @@
 //go:build int
 
-package migrations_test
+package legacy_test
 
 import (
 	"context"
@@ -20,8 +20,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/dticket/backend/internal/testkit"
-	"github.com/dticket/backend/migrations"
-	"github.com/dticket/backend/migrations/waitingroom"
+	"github.com/dticket/backend/migrations/legacy"
+	"github.com/dticket/backend/migrations/legacy/waitingroom"
 )
 
 // transitionalGrant is one cross-schema privilege a service role may still hold during the split (plan
@@ -52,7 +52,7 @@ func allowed(role, table, priv string) bool {
 
 func schemaNames() []string {
 	var out []string
-	for _, s := range migrations.Schemas {
+	for _, s := range legacy.Schemas {
 		out = append(out, s.Schema)
 	}
 	return out
@@ -121,7 +121,7 @@ func TestUpAllFreshAndRepeat(t *testing.T) {
 	db, err := sql.Open("pgx", u)
 	require.NoError(t, err)
 	defer db.Close()
-	p, err := goose.NewProvider(goose.DialectPostgres, db, migrations.FS)
+	p, err := goose.NewProvider(goose.DialectPostgres, db, legacy.FS)
 	require.NoError(t, err)
 	_, err = p.UpTo(ctx, 17)
 	require.NoError(t, err)
@@ -152,7 +152,7 @@ func TestUpAllFreshAndRepeat(t *testing.T) {
 	_, err = conn.Exec(ctx, `INSERT INTO job (queue, dedupe_key, payload, run_at, locked_until) VALUES ('email.send', 'email.send:' || $1, '{}', now(), now() + interval '1 minute')`, msg)
 	require.NoError(t, err)
 
-	require.NoError(t, migrations.UpAll(ctx, u))
+	require.NoError(t, legacy.UpAll(ctx, u))
 	var gotEv string
 	var codes []string
 	require.NoError(t, conn.QueryRow(ctx, `SELECT event_id::text, ticket_codes FROM notification.email_message WHERE id = $1`, msg).Scan(&gotEv, &codes))
@@ -163,11 +163,11 @@ func TestUpAllFreshAndRepeat(t *testing.T) {
 	require.NoError(t, conn.QueryRow(ctx, `SELECT count(*) FROM public.job WHERE queue = 'email.send'`).Scan(&legacyJobs))
 	require.Equal(t, []int{1, 0}, []int{jobs, legacyJobs}, "the pending send moved with its lease")
 	first := dbState(t, conn)
-	require.NoError(t, migrations.UpAll(ctx, u, "all"))
+	require.NoError(t, legacy.UpAll(ctx, u, "all"))
 	require.Equal(t, first, dbState(t, conn), "a second UpAll changes nothing")
-	require.NoError(t, migrations.UpAll(ctx, u, "commerce"))
+	require.NoError(t, legacy.UpAll(ctx, u, "commerce"))
 	require.Equal(t, first, dbState(t, conn), "-service=commerce changes nothing either")
-	require.Error(t, migrations.UpAll(ctx, u, "billing"), "unknown schema refused")
+	require.Error(t, legacy.UpAll(ctx, u, "billing"), "unknown schema refused")
 
 	require.Contains(t, first, "goose public 18")
 	for _, s := range schemaNames() {
@@ -455,7 +455,7 @@ func TestSchemaLocalSequences(t *testing.T) {
 // Rolling the legacy chain back below 00018 never drops data: with a row in any service-schema table it fails
 // and changes nothing; on an empty install it removes the schemas (init objects and goose tables included),
 // and UpAll afterwards rebuilds the same state. A later per-schema migration must be rolled back first
-// (migrations.DownService, cmd/migrate -down-service).
+// (legacy.DownService, cmd/migrate -down-service).
 func TestSchemasDown(t *testing.T) {
 	ctx := context.Background()
 	u := testkit.LegacyURL(t, testkit.StartPG(t)) // goose's goose_db_version: the legacy chain's, public
@@ -466,7 +466,7 @@ func TestSchemasDown(t *testing.T) {
 	db, err := sql.Open("pgx", u)
 	require.NoError(t, err)
 	defer db.Close()
-	p, err := goose.NewProvider(goose.DialectPostgres, db, migrations.FS)
+	p, err := goose.NewProvider(goose.DialectPostgres, db, legacy.FS)
 	require.NoError(t, err)
 
 	// a schema chain past 00001_init is rolled back first (00029, 00026, 00020 and 00018 Down refuse otherwise,
@@ -476,16 +476,16 @@ func TestSchemasDown(t *testing.T) {
 	waitingroomDownTo(t, u, 2)
 	_, err = p.DownTo(ctx, 17)
 	require.ErrorContains(t, err, "-down-service=commerce")
-	require.NoError(t, migrations.DownService(ctx, u, "commerce"))
+	require.NoError(t, legacy.DownService(ctx, u, "commerce"))
 	_, err = p.DownTo(ctx, 17)
 	require.ErrorContains(t, err, "-down-service=catalog")
-	require.NoError(t, migrations.DownService(ctx, u, "catalog"))
+	require.NoError(t, legacy.DownService(ctx, u, "catalog"))
 	_, err = p.DownTo(ctx, 17)
 	require.ErrorContains(t, err, "-down-service=notification")
-	require.NoError(t, migrations.DownService(ctx, u, "notification"))
+	require.NoError(t, legacy.DownService(ctx, u, "notification"))
 	_, err = p.DownTo(ctx, 17)
 	require.ErrorContains(t, err, "-down-service=identity")
-	require.NoError(t, migrations.DownService(ctx, u, "identity"))
+	require.NoError(t, legacy.DownService(ctx, u, "identity"))
 	_, err = p.DownTo(ctx, 17)
 	require.ErrorContains(t, err, "-down-service=waitingroom") // waitingroom/00002 (Task 13 projections)
 	// back to its 00001_init only (its empty init tables are what the checks below use)
@@ -502,7 +502,7 @@ func TestSchemasDown(t *testing.T) {
 	require.NoError(t, err)
 	_, err = p.DownTo(ctx, 17)
 	require.ErrorContains(t, err, "-down-service=ticketing")
-	require.NoError(t, migrations.DownService(ctx, u, "ticketing"))
+	require.NoError(t, legacy.DownService(ctx, u, "ticketing"))
 
 	_, err = conn.Exec(ctx, `INSERT INTO waitingroom.outbox (id, aggregate, key, type, payload) VALUES (gen_random_uuid(), 'order', 'o-1', 'order.paid', '{}')`)
 	require.NoError(t, err)
@@ -520,15 +520,15 @@ func TestSchemasDown(t *testing.T) {
 	require.NoError(t, conn.QueryRow(ctx, `SELECT count(*) FROM pg_namespace WHERE nspname IN ('`+strings.Join(schemaNames(), "','")+`')`).Scan(&schemas))
 	require.Zero(t, schemas)
 
-	require.NoError(t, migrations.UpAll(ctx, u))
+	require.NoError(t, legacy.UpAll(ctx, u))
 	require.Equal(t, before, dbState(t, conn), "UpAll after the rollback rebuilds the same state")
 
 	// per-schema rollback, then UpAll again
-	require.NoError(t, migrations.DownService(ctx, u, "commerce"))
+	require.NoError(t, legacy.DownService(ctx, u, "commerce"))
 	var outbox *string
 	require.NoError(t, conn.QueryRow(ctx, `SELECT to_regclass('commerce.outbox')::text`).Scan(&outbox))
 	require.Nil(t, outbox, "commerce chain rolled back")
-	require.NoError(t, migrations.UpAll(ctx, u))
+	require.NoError(t, legacy.UpAll(ctx, u))
 	require.Equal(t, before, dbState(t, conn))
-	require.Error(t, migrations.DownService(ctx, u, "billing"))
+	require.Error(t, legacy.DownService(ctx, u, "billing"))
 }

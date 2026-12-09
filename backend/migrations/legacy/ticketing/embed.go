@@ -1,5 +1,5 @@
 // Package ticketing embeds the goose migrations of schema ticketing (goose table ticketing.goose_db_version), applied by
-// migrations.UpAll after the legacy chain.
+// legacy.UpAll after the legacy chain.
 package ticketing
 
 import "embed"

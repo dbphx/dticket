@@ -1,5 +1,5 @@
 // Package notification embeds the goose migrations of schema notification (goose table notification.goose_db_version), applied by
-// migrations.UpAll after the legacy chain.
+// legacy.UpAll after the legacy chain.
 package notification
 
 import "embed"

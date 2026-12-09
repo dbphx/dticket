@@ -1,6 +1,6 @@
 //go:build int
 
-package migrations_test
+package legacy_test
 
 import (
 	"context"
@@ -17,6 +17,7 @@ import (
 
 	"github.com/dticket/backend/internal/testkit"
 	"github.com/dticket/backend/migrations"
+	"github.com/dticket/backend/migrations/legacy"
 )
 
 // Expected columns transcribed from 00001_waiting_room.sql and 00002_admin.sql (+ waitingroom/00005: hard_pause_*).
@@ -36,7 +37,7 @@ var expected = map[string][]string{
 func TestMigrationsMatchPrisma(t *testing.T) {
 	ctx := context.Background()
 	url := testkit.StartPG(t) // already migrated once
-	require.NoError(t, migrations.Up(ctx, url), "second Up must be a no-op")
+	require.NoError(t, legacy.Up(ctx, url), "second Up must be a no-op")
 
 	conn, err := pgx.Connect(ctx, url)
 	require.NoError(t, err)
@@ -72,7 +73,7 @@ func TestMigrationsMatchPrisma(t *testing.T) {
 
 // Guards the hand-transcribed list above against drift from the SQL files.
 func TestExpectedColumnsCountMatchesSQL(t *testing.T) {
-	b, err := migrations.FS.ReadFile("00001_waiting_room.sql")
+	b, err := legacy.FS.ReadFile("00001_waiting_room.sql")
 	require.NoError(t, err)
 	require.Equal(t, len(expected), strings.Count(string(b), "CREATE TABLE "))
 }
@@ -104,7 +105,7 @@ func prismaMigrate(t *testing.T, url string, files ...string) {
     started_at timestamptz NOT NULL DEFAULT now(), applied_steps_count integer NOT NULL DEFAULT 0)`)
 	require.NoError(t, err)
 	for i, f := range files {
-		b, err := migrations.FS.ReadFile(f)
+		b, err := legacy.FS.ReadFile(f)
 		require.NoError(t, err)
 		up, _, _ := strings.Cut(string(b), "-- +goose Down")
 		_, err = conn.Exec(ctx, up)
@@ -134,15 +135,15 @@ func gooseVersions(t *testing.T, url string) []int64 {
 func TestUpAdoptsPrismaMigratedDB(t *testing.T) {
 	url := freshDB(t, "prisma_full")
 	prismaMigrate(t, url, "00001_waiting_room.sql", "00002_admin.sql")
-	require.NoError(t, migrations.Up(context.Background(), url))
+	require.NoError(t, legacy.Up(context.Background(), url))
 	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31}, gooseVersions(t, url))
-	require.NoError(t, migrations.Up(context.Background(), url), "second Up is a no-op")
+	require.NoError(t, legacy.Up(context.Background(), url), "second Up is a no-op")
 }
 
 func TestUpAdoptsPartialPrismaDB(t *testing.T) {
 	url := freshDB(t, "prisma_partial")
 	prismaMigrate(t, url, "00001_waiting_room.sql")
-	require.NoError(t, migrations.Up(context.Background(), url))
+	require.NoError(t, legacy.Up(context.Background(), url))
 	require.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31}, gooseVersions(t, url))
 	conn, err := pgx.Connect(context.Background(), url)
 	require.NoError(t, err)
@@ -356,7 +357,7 @@ func TestEmailOnePerOrderDedupes(t *testing.T) {
 			first = id
 		}
 	}
-	b, err := migrations.FS.ReadFile("00014_email_one_per_order.sql")
+	b, err := legacy.FS.ReadFile("00014_email_one_per_order.sql")
 	require.NoError(t, err)
 	up, _, _ := strings.Cut(string(b), "-- +goose Down")
 	_, err = conn.Exec(ctx, strings.Replace(up, "-- +goose Up", "", 1))
@@ -420,7 +421,7 @@ func TestPasswordLoginSchema(t *testing.T) {
 	require.ElementsMatch(t, []string{"customer_username_format", "customer_password_hash_format", "session_auth_method_check"}, notValid)
 
 	// Down then Up again: password sessions are dropped, the columns go and come back
-	b, err := migrations.FS.ReadFile("00015_password_login.sql")
+	b, err := legacy.FS.ReadFile("00015_password_login.sql")
 	require.NoError(t, err)
 	up, down, _ := strings.Cut(string(b), "-- +goose Down")
 	_, err = conn.Exec(ctx, down)
@@ -452,7 +453,7 @@ func TestContactEmailSchema(t *testing.T) {
 	_, err = conn.Exec(ctx, `INSERT INTO customer (phone, contact_email) VALUES ('+84900000023', $1)`, strings.Repeat("a", 250)+"@b.vn")
 	require.Equal(t, "customer_contact_email_length", constraintOf(t, err))
 
-	b, err := migrations.FS.ReadFile("00016_contact_email.sql")
+	b, err := legacy.FS.ReadFile("00016_contact_email.sql")
 	require.NoError(t, err)
 	up, down, _ := strings.Cut(string(b), "-- +goose Down")
 	_, err = conn.Exec(ctx, down)
@@ -492,15 +493,15 @@ func TestOutboxRelaySchema(t *testing.T) {
 	db, err := sql.Open("pgx", url)
 	require.NoError(t, err)
 	defer db.Close()
-	p, err := goose.NewProvider(goose.DialectPostgres, db, migrations.FS)
+	p, err := goose.NewProvider(goose.DialectPostgres, db, legacy.FS)
 	require.NoError(t, err)
 	// a schema chain past 00001_init goes first (00026 / 00020 / 00018 Down refuse otherwise)
-	require.NoError(t, migrations.DownService(ctx, url, "commerce"))
-	require.NoError(t, migrations.DownService(ctx, url, "catalog"))
-	require.NoError(t, migrations.DownService(ctx, url, "notification"))
-	require.NoError(t, migrations.DownService(ctx, url, "waitingroom"))
-	require.NoError(t, migrations.DownService(ctx, url, "ticketing"))
-	require.NoError(t, migrations.DownService(ctx, url, "identity"))
+	require.NoError(t, legacy.DownService(ctx, url, "commerce"))
+	require.NoError(t, legacy.DownService(ctx, url, "catalog"))
+	require.NoError(t, legacy.DownService(ctx, url, "notification"))
+	require.NoError(t, legacy.DownService(ctx, url, "waitingroom"))
+	require.NoError(t, legacy.DownService(ctx, url, "ticketing"))
+	require.NoError(t, legacy.DownService(ctx, url, "identity"))
 	_, err = p.DownTo(ctx, 16)
 	require.NoError(t, err)
 
@@ -585,7 +586,7 @@ func TestSaleStateSourceMigration(t *testing.T) {
 	    ('orders.cancel_show', 'cancel:b', '{}', now(), 0, NULL, NULL),
 	    ('hold.expire', 'hold:x', '{}', now() - interval '1 day', 1, now() - interval '1 day', NULL)`)
 	require.NoError(t, err)
-	b, err := migrations.FS.ReadFile("00024_sale_state_source.sql")
+	b, err := legacy.FS.ReadFile("00024_sale_state_source.sql")
 	require.NoError(t, err)
 	up, _, _ := strings.Cut(string(b), "-- +goose Down")
 	blocks := strings.Split(up, "-- +goose StatementBegin")

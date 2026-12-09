@@ -1,6 +1,6 @@
 //go:build int
 
-package migrations_test
+package legacy_test
 
 import (
 	"context"
@@ -9,7 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 
-	"github.com/dticket/backend/migrations"
+	"github.com/dticket/backend/migrations/legacy"
 )
 
 // GO-API-124 review round 1, item 2: commerce 00006 adds orders.admission_dup and marks old duplicates (in a
@@ -19,7 +19,7 @@ import (
 func TestOrdersOneLivePerAdmissionIndex(t *testing.T) {
 	ctx := context.Background()
 	u := freshDB(t, "admission_index")
-	require.NoError(t, migrations.UpAll(ctx, u))
+	require.NoError(t, legacy.UpAll(ctx, u))
 	conn, err := pgx.Connect(ctx, u)
 	require.NoError(t, err)
 	defer conn.Close(ctx)
@@ -50,22 +50,22 @@ func TestOrdersOneLivePerAdmissionIndex(t *testing.T) {
 	})
 
 	t.Run("the dev database (index built by the first 00006): 00007 is a no-op", func(t *testing.T) {
-		require.NoError(t, migrations.DownTo(ctx, u, "commerce", 6, nil))
+		require.NoError(t, legacy.DownTo(ctx, u, "commerce", 6, nil))
 		n, _, _ := index(t)
 		require.Equal(t, 0, n, "00007's down drops the index")
 		build(t)
-		require.NoError(t, migrations.UpAll(ctx, u))
+		require.NoError(t, legacy.UpAll(ctx, u))
 		n, valid, _ := index(t)
 		require.Equal(t, 1, n)
 		require.True(t, valid)
 	})
 
 	t.Run("an INVALID index left by a failed concurrent build is dropped and rebuilt", func(t *testing.T) {
-		require.NoError(t, migrations.DownTo(ctx, u, "commerce", 6, nil))
+		require.NoError(t, legacy.DownTo(ctx, u, "commerce", 6, nil))
 		build(t)
 		_, err := conn.Exec(ctx, `UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'commerce.orders_one_live_per_admission'::regclass`)
 		require.NoError(t, err)
-		require.NoError(t, migrations.UpAll(ctx, u))
+		require.NoError(t, legacy.UpAll(ctx, u))
 		n, valid, unique := index(t)
 		require.Equal(t, 1, n)
 		require.True(t, valid)

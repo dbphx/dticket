@@ -1,6 +1,6 @@
 //go:build int
 
-package migrations_test
+package legacy_test
 
 import (
 	"context"
@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/dticket/backend/internal/testkit"
-	"github.com/dticket/backend/migrations"
+	"github.com/dticket/backend/migrations/legacy"
 )
 
 // waitingroom 00005 (GO-API-136): the backfill of who set a session's hard pause, from its latest pause audits.
@@ -59,7 +59,7 @@ func TestHardPauseAutoBackfill(t *testing.T) {
 	notPaused := session("not-paused", false)
 	autoAudit(notPaused, "PG_UNWRITABLE", ago(60), ago(60))
 
-	require.NoError(t, migrations.UpAll(ctx, u))
+	require.NoError(t, legacy.UpAll(ctx, u))
 
 	type row struct {
 		auto   bool

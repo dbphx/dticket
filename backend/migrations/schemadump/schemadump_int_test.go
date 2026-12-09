@@ -1,0 +1,74 @@
+//go:build int
+
+package schemadump_test
+
+import (
+	"context"
+	"net/url"
+	"testing"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/stretchr/testify/require"
+	"github.com/testcontainers/testcontainers-go"
+	tcpg "github.com/testcontainers/testcontainers-go/modules/postgres"
+
+	"github.com/dticket/backend/migrations/legacy"
+	"github.com/dticket/backend/migrations/schemadump"
+)
+
+// TestDumpDetectsDiff: two databases built by the same legacy chains dump equal; one dropped default makes
+// them differ (the harness sees a real schema change, not only noise).
+func TestDumpDetectsDiff(t *testing.T) {
+	ctx := context.Background()
+	c, err := tcpg.Run(ctx, "postgres:16-alpine",
+		tcpg.WithDatabase("dticket"), tcpg.WithUsername("dticket"), tcpg.WithPassword("dticket"),
+		tcpg.BasicWaitStrategies())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = testcontainers.TerminateContainer(c) })
+	base, err := c.ConnectionString(ctx, "sslmode=disable")
+	require.NoError(t, err)
+
+	admin, err := pgx.Connect(ctx, base)
+	require.NoError(t, err)
+	defer admin.Close(ctx)
+	urls := map[string]string{}
+	for _, db := range []string{"a", "b"} {
+		_, err := admin.Exec(ctx, "CREATE DATABASE "+db)
+		require.NoError(t, err)
+		u, err := url.Parse(base)
+		require.NoError(t, err)
+		u.Path = "/" + db
+		urls[db] = u.String()
+		require.NoError(t, legacy.UpAll(ctx, urls[db]), db)
+	}
+
+	da, err := schemadump.Dump(ctx, c, "a", "commerce")
+	require.NoError(t, err)
+	db1, err := schemadump.Dump(ctx, c, "b", "commerce")
+	require.NoError(t, err)
+	require.Contains(t, da, "CREATE TABLE commerce.orders")
+	require.Equal(t, da, db1)
+
+	facts := func(db string) string {
+		conn, err := pgx.Connect(ctx, urls[db])
+		require.NoError(t, err)
+		defer conn.Close(ctx)
+		f, err := schemadump.Facts(ctx, conn, "commerce")
+		require.NoError(t, err)
+		return f
+	}
+	fa := facts("a")
+	require.Contains(t, fa, "default_acl")
+	require.Contains(t, fa, "role_setting")
+	require.Equal(t, fa, facts("b"))
+
+	conn, err := pgx.Connect(ctx, urls["b"])
+	require.NoError(t, err)
+	_, err = conn.Exec(ctx, `ALTER TABLE commerce.orders ALTER COLUMN status DROP DEFAULT`)
+	require.NoError(t, err)
+	require.NoError(t, conn.Close(ctx))
+
+	db2, err := schemadump.Dump(ctx, c, "b", "commerce")
+	require.NoError(t, err)
+	require.NotEqual(t, da, db2)
+}

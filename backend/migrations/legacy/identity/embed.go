@@ -1,5 +1,5 @@
 // Package identity embeds the goose migrations of schema identity (goose table identity.goose_db_version), applied by
-// migrations.UpAll after the legacy chain.
+// legacy.UpAll after the legacy chain.
 package identity
 
 import "embed"
