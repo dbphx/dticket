@@ -157,16 +157,19 @@ Mỗi instance có **một user owner `dticket`** (mật khẩu riêng từng in
 
 ```bash
 # mật khẩu sinh bằng hex: vào thẳng userinfo của DSN (OWN, DSN) nên không được có `/`, `+`, `=` như base64
-PW_OWNER_A=$(openssl rand -hex 24); PW_OWNER_B=$(openssl rand -hex 24); PW_OWNER_C=$(openssl rand -hex 24)
-for P in A B C; do
-  V="PW_OWNER_$P"
-  printf %s "${!V}" | gcloud secrets create "dticket-pg-owner-$P" --data-file=-   # Secret Manager (mục 8); giữ shell này tới hết mục 4.4
-done
+# SAVE <tên secret>: tạo secret, hoặc thêm phiên bản nếu đã có (chạy lại sau lỗi giữa chừng không vỡ); giá trị đọc từ stdin
+SAVE() { if gcloud secrets describe "$1" >/dev/null 2>&1 </dev/null; then gcloud secrets versions add "$1" --data-file=-; else gcloud secrets create "$1" --data-file=-; fi; }
+PW_OWNER_A=$(openssl rand -hex 24)
+PW_OWNER_B=$(openssl rand -hex 24)
+PW_OWNER_C=$(openssl rand -hex 24)
+printf %s "$PW_OWNER_A" | SAVE dticket-pg-owner-a
+printf %s "$PW_OWNER_B" | SAVE dticket-pg-owner-b
+printf %s "$PW_OWNER_C" | SAVE dticket-pg-owner-c
 gcloud sql users create dticket --instance=dticket-pg-commerce --password="$PW_OWNER_A"
 gcloud sql users create dticket --instance=dticket-pg-wrcat    --password="$PW_OWNER_B"
 gcloud sql users create dticket --instance=dticket-pg-core     --password="$PW_OWNER_C"
 ```
-(`${!V}` là bash; trong zsh dùng `${(P)V}`. Mất biến thì đọc lại từ Secret Manager: `gcloud secrets versions access latest --secret=dticket-pg-owner-A`.)
+Giữ shell này tới hết mục 4.4. Mất biến thì đọc lại: `PW_OWNER_A=$(gcloud secrets versions access latest --secret=dticket-pg-owner-a)` (tương tự `-b`, `-c`). Chạy lại sau lỗi: `gcloud sql users create` báo user đã có thì dùng `gcloud sql users set-password dticket --instance=… --password="$PW_OWNER_X"` với mật khẩu đã lưu (không sinh lại).
 
 User tạo bằng `gcloud sql users create` thuộc `cloudsqlsuperuser` (có `CREATEROLE`), **không phải superuser thật**. Điều code thực sự làm (`backend/migrations/bootstrap.go`, các `00001_baseline.sql`):
 
@@ -206,21 +209,35 @@ SELECT rolname, rolconfig FROM pg_roles WHERE rolname LIKE 'svc\_%' ORDER BY 1;
 `-create-databases` tạo role `NOLOGIN`: **sau lần migrate đầu, dịch vụ chưa kết nối được cho tới khi làm bước này** (crash loop vì password authentication failed). Làm đúng thứ tự: (1) migrate đầu xong (4.3), (2) bước này, (3) tạo Secret dịch vụ (mục 8) và apply Deployment (mục 10). Sinh mật khẩu hex (vào DSN userinfo nên phải URL-safe), lưu Secret Manager, rồi `ALTER ROLE … LOGIN` bằng `dticket` của đúng instance (người tạo có `ADMIN OPTION`, đủ quyền):
 
 ```bash
-for S in identity catalog commerce waitingroom ticketing notification; do
-  declare "PW_${S^^}=$(openssl rand -hex 24)"          # bash 4+; PW_IDENTITY, PW_CATALOG, ... dùng ở mục 8
-  V="PW_${S^^}"; printf %s "${!V}" | gcloud secrets create "dticket-pg-svc-$S" --data-file=-
-done
-# psql một lần mỗi instance, trong một pod tạm ở VPC (Cloud SQL chỉ có IP riêng)
-ALTER() { # $1 IP, $2 mật khẩu owner, rồi các cặp role:mật khẩu
-  local ip=$1 pw=$2 sql=""; shift 2
-  for rp in "$@"; do sql+="ALTER ROLE svc_${rp%%:*} LOGIN PASSWORD '${rp##*:}'; "; done
-  kubectl run psql --rm -i --restart=Never --image=postgres:16-alpine --env=PGPASSWORD="$pw" -- \
-    psql "host=$ip port=5432 dbname=postgres user=dticket sslmode=require" -v ON_ERROR_STOP=1 -c "$sql"
+# (SAVE: định nghĩa ở mục 4.2; nếu mở shell mới thì định nghĩa lại và đọc lại PW_OWNER_*)
+PW_IDENTITY=$(openssl rand -hex 24)
+PW_CATALOG=$(openssl rand -hex 24)
+PW_COMMERCE=$(openssl rand -hex 24)
+PW_WAITINGROOM=$(openssl rand -hex 24)
+PW_TICKETING=$(openssl rand -hex 24)
+PW_NOTIFICATION=$(openssl rand -hex 24)
+printf %s "$PW_IDENTITY" | SAVE dticket-pg-svc-identity
+printf %s "$PW_CATALOG" | SAVE dticket-pg-svc-catalog
+printf %s "$PW_COMMERCE" | SAVE dticket-pg-svc-commerce
+printf %s "$PW_WAITINGROOM" | SAVE dticket-pg-svc-waitingroom
+printf %s "$PW_TICKETING" | SAVE dticket-pg-svc-ticketing
+printf %s "$PW_NOTIFICATION" | SAVE dticket-pg-svc-notification
+
+# RUNSQL <IP instance> <mật khẩu owner> <SQL>: psql trong một pod tạm ở VPC (Cloud SQL chỉ có IP riêng). Mật khẩu owner đi qua
+# một Secret k8s tạm (envFrom), không nằm trong spec của pod; SQL đi qua stdin, không nằm trong args. Secret xoá ngay sau đó.
+RUNSQL() {
+  kubectl -n dticket create secret generic psql-owner --from-literal=PGPASSWORD="$2"
+  printf '%s\n' "$3" | kubectl -n dticket run psql --rm -i --restart=Never --image=postgres:16-alpine \
+    --overrides='{"spec":{"containers":[{"name":"psql","image":"postgres:16-alpine","stdin":true,"envFrom":[{"secretRef":{"name":"psql-owner"}}]}]}}' \
+    -- psql "host=$1 port=5432 dbname=postgres user=dticket sslmode=require" -v ON_ERROR_STOP=1 -f -
+  kubectl -n dticket delete secret psql-owner
 }
-ALTER $A_IP "$PW_OWNER_A" commerce:$PW_COMMERCE
-ALTER $B_IP "$PW_OWNER_B" waitingroom:$PW_WAITINGROOM catalog:$PW_CATALOG
-ALTER $C_IP "$PW_OWNER_C" identity:$PW_IDENTITY ticketing:$PW_TICKETING notification:$PW_NOTIFICATION
+RUNSQL "$A_IP" "$PW_OWNER_A" "ALTER ROLE svc_commerce LOGIN PASSWORD '$PW_COMMERCE';"
+RUNSQL "$B_IP" "$PW_OWNER_B" "ALTER ROLE svc_waitingroom LOGIN PASSWORD '$PW_WAITINGROOM'; ALTER ROLE svc_catalog LOGIN PASSWORD '$PW_CATALOG';"
+RUNSQL "$C_IP" "$PW_OWNER_C" "ALTER ROLE svc_identity LOGIN PASSWORD '$PW_IDENTITY'; ALTER ROLE svc_ticketing LOGIN PASSWORD '$PW_TICKETING'; ALTER ROLE svc_notification LOGIN PASSWORD '$PW_NOTIFICATION';"
 ```
+
+Mất shell trước mục 8: đọc lại từng mật khẩu, ví dụ `PW_IDENTITY=$(gcloud secrets versions access latest --secret=dticket-pg-svc-identity)` (tương tự `-catalog`, `-commerce`, `-waitingroom`, `-ticketing`, `-notification`). `ALTER ROLE` chạy lại được; `SAVE` thêm phiên bản mới nếu secret đã có, nên sinh lại mật khẩu rồi chạy lại cả khối là hợp lệ (phiên bản mới nhất khớp với role).
 
 Kiểm: `SELECT rolname, rolcanlogin FROM pg_roles WHERE rolname LIKE 'svc\_%';` ra `t` cho cả sáu.
 

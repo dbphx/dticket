@@ -692,9 +692,11 @@ test('gcp-setup.md: every $PW_… is assigned earlier in the runbook; no -base64
       if (!assigned.has(m[1])) assert.fail(`line ${i + 1}: ${m[1]} used before it is assigned`);
     }
     for (const m of line.matchAll(/(?:^|[\s;])(PW_[A-Z_]+)=/g)) assigned.add(m[1]);
-    for (const m of line.matchAll(/declare "(PW_)\$\{?(?:\w+\^\^)\}?=/g)) ['IDENTITY', 'CATALOG', 'COMMERCE', 'WAITINGROOM', 'TICKETING', 'NOTIFICATION'].forEach((s) => assigned.add(`PW_${s}`));
   });
   assert.doesNotMatch(t, /PW_[A-Z_]*=\$\(openssl rand -base64|--password="\$\(openssl rand -base64/, 'DB passwords are hex');
   assert.match(t, /openssl rand -hex 24/);
+  // the operator's shells are zsh and bash 3.2: only POSIX-ish syntax in the snippets
+  const fences = [...t.matchAll(/```(?:bash|sh)\n([\s\S]*?)```/g)].map((m) => m[1]).join('\n');
+  for (const bad of ['${!', '^^}', 'declare ', 'mapfile', 'readarray', '${(P)']) assert.ok(!fences.includes(bad), `shell fence uses ${bad}`);
   assert.match(t, /### 4\.4[^\n]*\n[\s\S]*NOLOGIN[\s\S]*### 4\.5/, '4.4 explains the NOLOGIN roles');
 });
