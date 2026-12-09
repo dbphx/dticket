@@ -252,7 +252,7 @@ func TestDownServiceTo(t *testing.T) {
 	require.ErrorContains(t, migrations.DownServiceTo(ctx, d, dsns[d.Name], 0, report), "baseline")
 	require.ErrorContains(t, migrations.DownServiceTo(ctx, d, dsns[d.Name], 99, report), "above the current version")
 	require.NoError(t, migrations.DownServiceTo(ctx, d, dsns[d.Name], 1, report))
-	require.Contains(t, lines, "commerce: version 2 → 1")
+	require.Contains(t, lines, "commerce: version 3 → 1")
 	conn, err := pgx.Connect(ctx, dsns[d.Name])
 	require.NoError(t, err)
 	defer conn.Close(ctx)
