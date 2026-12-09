@@ -520,3 +520,93 @@ test('pgbouncer.ini: explicit routes per database (an unknown name is refused), 
     assert.match(section('users'), new RegExp(`^${role} = max_user_connections=${cap}$`, 'm'), role);
   }
 });
+
+// ---- the pre-cutover guard (GO-API-147 Task 6 review I1): never start the per-service stack over live legacy data ----
+const GUARD = 'bash tools/dev/db-split/guard.sh ';
+test('every script that brings a compose stack up runs tools/dev/db-split/guard.sh <project> first', () => {
+  const scripts = JSON.parse(readText('package.json')).scripts;
+  const want = { dev: 'dticket', 'full:up': 'dticket-full', 'full:up:scale': 'dticket-full', 'dev:k8s:up': 'dticket-full', 'e2e:chaos': 'dticket-full', 'e2e:scale': 'dticket-full' };
+  for (const [name, cmd] of Object.entries(scripts)) {
+    if (/docker compose[^&;]*\sup\s/.test(cmd)) assert.ok(name in want, `${name} runs compose up: add it to the guarded list`);
+  }
+  for (const [name, project] of Object.entries(want)) {
+    assert.ok(scripts[name].startsWith(`${GUARD}${project} && `), `${name} starts with the guard for ${project}`);
+    assert.doesNotMatch(scripts[name], /^[^;]*;/, `${name}: nothing runs after a refusal (no ';' in the chain)`);
+  }
+  const bench = readText('tools/loadtest/wr/run-stack.sh');
+  const g = bench.indexOf('tools/dev/db-split/guard.sh" dticket');
+  assert.ok(g > 0 && g < bench.indexOf('"${COMPOSE[@]}" up'), 'run-stack.sh guards project dticket before compose up');
+  assert.doesNotMatch(bench, /COMPOSE\[@\]\}" up[^\n]*\bpostgres\b/, 'the bench stack never starts the legacy postgres');
+});
+
+test('no routine script removes the legacy postgres or a volume (down without -v, never --profile legacy)', () => {
+  const scripts = JSON.parse(readText('package.json')).scripts;
+  const texts = [...Object.entries(scripts).map(([k, v]) => [`package.json ${k}`, v]),
+    ['tools/loadtest/wr/stop-stack.sh', readText('tools/loadtest/wr/stop-stack.sh')]];
+  for (const [where, t] of texts) {
+    for (const line of t.split('\n').filter((l) => /docker compose[^\n]*\b(down|rm)\b/.test(l) && !/^\s*#/.test(l))) {
+      assert.doesNotMatch(line, /\s(-v|--volumes)\b/, `${where}: down without -v`);
+      assert.doesNotMatch(line, /--profile legacy|\brm\b[^\n]*\bpostgres\b/, `${where}: never takes the legacy postgres down`);
+    }
+  }
+});
+
+test('guard.sh: no legacy container passes; running and not read-only refuses; read-only passes; stopped needs the marker', async () => {
+  const { mkdtempSync, writeFileSync, mkdirSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const dir = mkdtempSync(join(tmpdir(), 'guard-'));
+  const fake = join(dir, 'docker');
+  // docker inspect / exec as the guard calls them, driven by FAKE (absent | stopped | on | off)
+  writeFileSync(fake, '#!/bin/sh\ncase "$1" in\n inspect) [ "$FAKE" = absent ] && exit 1; [ "$FAKE" = stopped ] && echo false || echo true ;;\n exec) [ "$FAKE" = on ] && echo on || echo off ;;\n *) exit 9 ;;\nesac\n', { mode: 0o755 });
+  const project = `guardtest-${process.pid}`;
+  const run = (state) => {
+    try {
+      execFileSync('bash', ['tools/dev/db-split/guard.sh', project], { cwd: root, env: { ...process.env, DOCKER: fake, FAKE: state }, stdio: 'pipe' });
+      return { code: 0, err: '' };
+    } catch (e) { return { code: e.status, err: String(e.stderr) }; }
+  };
+  const marker = join(root, '.dev', 'db-split', `${project}.switched`);
+  try {
+    assert.equal(run('absent').code, 0, 'no legacy container');
+    assert.equal(run('on').code, 0, 'legacy database read-only (switched)');
+    const off = run('off');
+    assert.equal(off.code, 1, 'live legacy data');
+    assert.match(off.err, /holds the live data[\s\S]*split\.sh -p guardtest-/);
+    const stopped = run('stopped');
+    assert.equal(stopped.code, 1, 'stopped, no marker');
+    assert.match(stopped.err, /stopped[\s\S]*docker start guardtest-\d+-postgres-1/);
+    mkdirSync(dirname(marker), { recursive: true });
+    writeFileSync(marker, '');
+    assert.equal(run('stopped').code, 0, 'stopped with the cutover marker');
+    assert.equal(run('off').code, 1, 'the flag wins over the marker while it can be read');
+  } finally {
+    rmSync(marker, { force: true });
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('host-run DSNs (.env.example, pnpm db:migrate / db:seed): each names its database on the right local port', () => {
+  const PORT = { 'pg-commerce': 5441, 'pg-wrcat': 5442, 'pg-core': 5443 };
+  const scripts = JSON.parse(readText('package.json')).scripts;
+  for (const [where, text, needService] of [['.env.example', readText('.env.example'), true],
+    ['db:migrate', scripts['db:migrate'], false], ['db:seed', scripts['db:seed'], false]]) {
+    const found = dsnsIn(text);
+    const keys = found.map(([k]) => k);
+    for (const k of Object.keys(OWNER_DSN)) assert.ok(keys.includes(k), `${where} sets ${k}`);
+    if (needService) for (const k of [...Object.keys(SERVICE_DSN), 'CATALOG_SALE_LOCK_DATABASE_URL']) assert.ok(keys.includes(k), `${where} sets ${k}`);
+    for (const [key, dsn] of found) {
+      const d = parseDSN(dsn);
+      if (key === 'CATALOG_SALE_LOCK_DATABASE_URL') assert.equal(`${d.user}@${d.host}${d.path}`, 'svc_catalog@localhost:5442/catalog', `${where} ${key}`);
+      else if (OWNER_DSN[key]) {
+        const db = OWNER_DSN[key];
+        assert.equal(`${d.user}@${d.host}${d.path}`, `dticket@localhost:${PORT[INSTANCE[db]]}/${db}`, `${where} ${key}`);
+      } else {
+        const svc = SERVICE_DSN[key];
+        assert.ok(svc, `${where}: unexpected ${key}`);
+        assert.equal(`${d.user}@${d.host}${d.path}`, `svc_${svc}@localhost:6432/${svc}`, `${where} ${key}`);
+      }
+    }
+  }
+  assert.match(scripts['db:migrate'], /migrate -create-databases -service=all$/);
+  assert.match(scripts['db:seed'], /migrate -create-databases -service=all -seed -backfill-event-state$/);
+});

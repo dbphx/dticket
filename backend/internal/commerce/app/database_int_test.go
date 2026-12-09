@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
@@ -18,7 +19,9 @@ import (
 // (here catalog's, svc_commerce granted CONNECT on it for the test, search_path commerce as the DSN says) passes
 // the search_path check but is refused at pool start by VerifyDatabase with commerce's own constant.
 func TestServicesRefuseForeignDatabase(t *testing.T) {
-	ctx := context.Background()
+	// a refusal regression must fail, not hang serving on the foreign database until go test's timeout
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
 	dbs := testkit.StartServiceDBs(t)
 	owner, err := pgx.Connect(ctx, dbs.Owner("catalog"))
 	require.NoError(t, err)

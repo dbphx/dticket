@@ -418,31 +418,11 @@ func TestLoadConfigAntiBot(t *testing.T) {
 	require.ErrorContains(t, err, "Cloudflare test secret")
 }
 
-// Ticket e-mail: SMTP_HOST unset means LOGGED; SMTP_PORT default 587; SMTP_FROM default and validated.
-func TestLoadConfigSMTP(t *testing.T) {
-	c, err := LoadConfig(testEnv)
+// Commerce sends no mail since GO-API-147 (cmd/notification owns the ticket e-mail): its config no longer reads
+// SMTP_*, so a value only notification would accept or refuse never stops commerce.
+func TestLoadConfigIgnoresSMTP(t *testing.T) {
+	_, err := LoadConfig(with(map[string]string{"SMTP_PORT": "x", "SMTP_FROM": "not an address"}))
 	require.NoError(t, err)
-	require.Equal(t, "", c.SMTPHost)
-	require.Equal(t, 587, c.SMTPPort)
-	require.Equal(t, "DTicket <no-reply@dticket.local>", c.SMTPFrom)
-
-	c, err = LoadConfig(with(map[string]string{"SMTP_HOST": "smtp.example.com", "SMTP_PORT": "2525", "SMTP_USER": "u",
-		"SMTP_PASSWORD": "p", "SMTP_FROM": "Vé <tickets@example.com>"}))
-	require.NoError(t, err)
-	require.Equal(t, "smtp.example.com", c.SMTPHost)
-	require.Equal(t, 2525, c.SMTPPort)
-	require.Equal(t, "u", c.SMTPUser)
-	require.Equal(t, "p", c.SMTPPassword)
-	require.Equal(t, "Vé <tickets@example.com>", c.SMTPFrom)
-
-	for k, v := range map[string]string{"SMTP_PORT": "0", "SMTP_FROM": "not an address"} {
-		_, err := LoadConfig(with(map[string]string{k: v}))
-		require.ErrorContains(t, err, k)
-	}
-	_, err = LoadConfig(with(map[string]string{"SMTP_PORT": "x"}))
-	require.ErrorContains(t, err, "SMTP_PORT")
-	_, err = LoadConfig(with(map[string]string{"SMTP_FROM": "a@b.vn\r\nBcc: x@y.vn"}))
-	require.ErrorContains(t, err, "SMTP_FROM")
 }
 
 // The internal listener (/readyz, /metrics): default :9020, never API_PORT.

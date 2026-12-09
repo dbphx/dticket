@@ -44,6 +44,9 @@ type Config struct {
 	RedisURL    string
 	RedisCAFile string // REDIS_CA_FILE: CA of a rediss:// server (empty = system roots)
 	NodeEnv     string
+	// Dev is platform.IsDevelopment (= !adapters.IsProduction): dev-only exceptions such as VerifyDatabase's
+	// combined test database.
+	Dev bool
 	// InternalToken guards POST /internal/redis-events; empty = the route always answers 401.
 	InternalToken string
 	Qid           string
@@ -265,6 +268,7 @@ func Load(rawEnv map[string]string) (Config, error) {
 	if adapters.IsProduction(env) {
 		c.NodeEnv = "production"
 	}
+	c.Dev = !adapters.IsProduction(env)
 	if a, err := auditlog.FromEnv(func(k string) string { return env[k] }, "queue-http", c.KafkaBrokers, c.KafkaSecurity,
 		adapters.IsProduction(env), nil); err != nil {
 		problems = append(problems, err.Error())

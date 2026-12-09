@@ -39,6 +39,7 @@ import (
 	eventsv1 "github.com/dticket/backend/gen/dticket/events/v1"
 	"github.com/dticket/backend/internal/catalog"
 	"github.com/dticket/backend/internal/orders/saleproj"
+	"github.com/dticket/backend/internal/platform"
 	"github.com/dticket/backend/migrations"
 )
 
@@ -280,7 +281,7 @@ func runServices(ctx context.Context, o options, env map[string]string, stdout, 
 		}
 	}
 	if o.backfill {
-		n, err := backfillEventState(ctx, dsns["catalog"], dsns["commerce"])
+		n, err := backfillEventState(ctx, dsns["catalog"], dsns["commerce"], true)
 		if err != nil {
 			return fmt.Errorf("event state backfill: %w", err)
 		}
@@ -334,7 +335,7 @@ func runLegacy(ctx context.Context, o options, env map[string]string, stdout, st
 		}
 	}
 	if o.backfill {
-		n, err := backfillEventState(ctx, url, url)
+		n, err := backfillEventState(ctx, url, url, false)
 		if err != nil {
 			return fmt.Errorf("event state backfill: %w", err)
 		}
@@ -362,15 +363,24 @@ func checkDownTo(set bool, n int64, others bool) error {
 // backfillEventState runs catalog.BackfillEventState on catalog's tables (a pool on catalogURL with search_path
 // catalog: catalog's event / show / ticket_type and the outbox cmd/catalog relays), applying each snapshot to
 // commerce's projection (a pool on commerceURL with search_path commerce). Both as the owner. In legacy mode the
-// two URLs are the monolith's.
-func backfillEventState(ctx context.Context, catalogURL, commerceURL string) (int, error) {
+// two URLs are the monolith's; in per-service mode (verify) each pool must be on its own database (catalog,
+// commerce: platform.VerifyDatabase), so swapped owner DSNs are refused before any write.
+func backfillEventState(ctx context.Context, catalogURL, commerceURL string, verify bool) (int, error) {
 	pool := func(url, sp string) (*pgxpool.Pool, error) {
 		cfg, err := pgxpool.ParseConfig(url)
 		if err != nil {
 			return nil, err
 		}
 		cfg.ConnConfig.RuntimeParams["search_path"] = sp
-		return pgxpool.NewWithConfig(ctx, cfg)
+		p, err := pgxpool.NewWithConfig(ctx, cfg)
+		if err != nil || !verify {
+			return p, err
+		}
+		if err := platform.VerifyDatabase(ctx, p, sp, false); err != nil {
+			p.Close()
+			return nil, err
+		}
+		return p, nil
 	}
 	cpool, err := pool(catalogURL, "catalog")
 	if err != nil {

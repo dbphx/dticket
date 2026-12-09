@@ -201,6 +201,7 @@ func TestProductionSwitchAndMockAdaptersFailClosed(t *testing.T) {
 		require.NoError(t, err, "APP_ENV=%q", v)
 		require.False(t, c.AdminEnabled, "APP_ENV=%q", v)
 		require.Equal(t, "production", c.NodeEnv, "the production switch the routes read")
+		require.False(t, c.Dev, "APP_ENV=%q: no dev exception (VerifyDatabase)", v)
 		_, err = Load(merge(env, map[string]string{"STAFF_AUTH_MODE": "mock", "INTERNAL_TOKEN": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}))
 		require.ErrorContains(t, err, "refusing to start in production with mock/unset adapters: STAFF_AUTH_MODE=mock")
 	}
@@ -214,6 +215,7 @@ func TestProductionSwitchAndMockAdaptersFailClosed(t *testing.T) {
 		require.NoError(t, err, v)
 		require.True(t, c.AdminEnabled, v)
 		require.NotEqual(t, "production", c.NodeEnv, v)
+		require.True(t, c.Dev, v)
 	}
 	// NODE_ENV=production wins over a dev APP_ENV, as in the api
 	_, err := Load(merge(ctl(t), map[string]string{"APP_ENV": "development", "NODE_ENV": "production"}))

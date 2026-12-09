@@ -119,7 +119,7 @@ func run(ctx context.Context, cfg api.CatalogConfig, log *slog.Logger, ln net.Li
 	}
 	lpool, err := platform.NewServicePGPool(ctx, cfg.SaleLockDatabaseURL, int32(cfg.SaleLockPGMaxConns), 0, api.CatalogSchema, cfg.DevEnv)
 	if err != nil {
-		return fmt.Errorf("postgres (sale locks): %w", err)
+		return fmt.Errorf("postgres (sale locks, CATALOG_SALE_LOCK_DATABASE_URL): %w", err)
 	}
 	defer lpool.Close()
 

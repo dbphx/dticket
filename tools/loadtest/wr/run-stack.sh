@@ -25,6 +25,8 @@ COMPOSE=(docker compose -f "$ROOT/docker-compose.yml" -f "$WR/docker-compose.ben
 HTTP_PORTS="${WR_HTTP_PORTS:-3000 3001}"
 
 cd "$ROOT"
+# compose project dticket (no -p, the repo directory): never start it over a legacy database with live data
+bash "$ROOT/tools/dev/db-split/guard.sh" dticket
 mkdir -p "$STACK" "$LOGS"
 if [[ -s "$STACK/pids" ]]; then
   echo "bench stack already running ($STACK/pids exists); run stop-stack.sh first" >&2
@@ -45,8 +47,8 @@ pnpm -s keys:dev >/dev/null
 pnpm -s build >/dev/null              # turbo build (waiting-page dist served by nginx)
 (cd "$ROOT/backend" && go build -o bin/ ./cmd/queue ./cmd/identity ./cmd/catalog ./cmd/commerce ./cmd/ticketing ./cmd/notification)   # → backend/bin/{queue,identity,catalog,commerce,ticketing,notification}
 
-echo "== docker (postgres, pgbouncer, redis, kafka + topics, nginx bench config)"
-"${COMPOSE[@]}" up -d --wait --force-recreate nginx postgres pgbouncer redis kafka
+echo "== docker (pg-commerce, pg-wrcat, pg-core, pgbouncer, redis, kafka + topics, nginx bench config)"
+"${COMPOSE[@]}" up -d --wait --force-recreate nginx pg-commerce pg-wrcat pg-core pgbouncer redis kafka
 "${COMPOSE[@]}" run --build --rm kafka-init   # topics (idempotent; --build: the topic table is compiled in)
 pnpm -s db:seed   # migrations + the dev seed (the show / ticket type the order scenarios buy)
 

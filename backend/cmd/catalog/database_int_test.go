@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
@@ -20,7 +21,9 @@ import (
 // database (svc_catalog granted CONNECT on it for the test) is refused at pool start with catalog's constant,
 // after the request and worker pools on catalog's own database passed.
 func TestServicesRefuseForeignDatabase(t *testing.T) {
-	ctx := context.Background()
+	// a refusal regression must fail, not hang serving on the foreign database until go test's timeout
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
 	dbs := testkit.StartServiceDBs(t)
 	owner, err := pgx.Connect(ctx, dbs.Owner("waitingroom"))
 	require.NoError(t, err)
@@ -37,5 +40,5 @@ func TestServicesRefuseForeignDatabase(t *testing.T) {
 	require.NoError(t, err)
 	err = run(ctx, cfg, slog.New(slog.DiscardHandler), nil)
 	require.ErrorContains(t, err, `pg database is "waitingroom", want "catalog"`)
-	require.ErrorContains(t, err, "sale locks")
+	require.ErrorContains(t, err, "sale locks, CATALOG_SALE_LOCK_DATABASE_URL")
 }
