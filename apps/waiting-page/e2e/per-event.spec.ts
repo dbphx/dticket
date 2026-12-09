@@ -43,7 +43,9 @@ async function queueFor(browser: Browser, e: SaleEvent, cid: string): Promise<Pa
   await expect.poll(async () => {
     if (page.url().includes(`/checkout/${e.slug}`)) return 'checkout';
     const view = await page.locator('body').getAttribute('data-view').catch(() => null);
-    if (view === 'JOIN') await page.locator('#join').click().catch(() => {});
+    // a bounded click: since the Turnstile step before join (GO-API-132) the button stays disabled on the JOIN view
+    // while the widget runs, and an unbounded click on it would outlive the page's move to the checkout
+    if (view === 'JOIN') await page.locator('#join').click({ timeout: 1_000 }).catch(() => {});
     return view ?? 'loading';
   }, { timeout: 60_000, intervals: [300] }).toBe('checkout');
   return page;

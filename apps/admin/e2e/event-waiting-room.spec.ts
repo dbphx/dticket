@@ -52,11 +52,15 @@ async function joinIfAsked(page: Page, e: SaleEvent): Promise<void> {
   await expect.poll(async () => {
     if (new URL(page.url()).pathname === `/checkout/${e.slug}`) return 'checkout';
     const view = await page.locator('body').getAttribute('data-view').catch(() => null);
-    if (view === 'JOIN') await page.locator('#join').click().catch(() => {});
+    // bounded: the button stays disabled on the JOIN view while the Turnstile step runs (GO-API-132)
+    if (view === 'JOIN') await page.locator('#join').click({ timeout: 1_000 }).catch(() => {});
     const seq = await page.locator('body').getAttribute('data-seq').catch(() => null);
     return seq && /^\d+$/.test(seq) ? 'queued' : view ?? 'loading';
   }, { timeout: 30_000, intervals: [300] }).toMatch(/^(queued|checkout)$/);
 }
+
+/** The page's flash message (#flash). Since GO-API-136 the Phòng chờ tab has a second status region, the queue's status line. */
+const flashStatus = (page: Page) => page.locator('#flash').getByRole('status');
 
 test('switch on (confirm) → a buyer queues and buys; switch off → the queued buyer and a new one go straight to the checkout and buy',
   async ({ page, browser }) => {
@@ -76,7 +80,7 @@ test('switch on (confirm) → a buyer queues and buys; switch off → the queued
     await page.locator('[data-warn="gate"]').getByRole('button', { name: 'Thôi' }).click();
     await expect(sw).toHaveAttribute('aria-checked', 'false');
     await flip(page, 'Bật phòng chờ? Mọi khách mua vé sự kiện này phải xếp hàng.', 'Bật phòng chờ');
-    await expect(page.getByRole('status')).toContainText('Đã bật phòng chờ');
+    await expect(flashStatus(page)).toContainText('Đã bật phòng chờ');
     await expect(page.getByRole('switch')).toHaveText('Phòng chờ: Đang bật');
     await expect(page.getByRole('switch')).toHaveAttribute('aria-checked', 'true');
 
@@ -85,7 +89,7 @@ test('switch on (confirm) → a buyer queues and buys; switch off → the queued
     await form.getByLabel('Số người mua cùng lúc').fill('1');
     await form.getByLabel('Thời gian được mua (phút)').fill('10');
     await form.getByRole('button', { name: 'Lưu cài đặt' }).click();
-    await expect(page.getByRole('status')).toContainText('Đã lưu cài đặt phòng chờ');
+    await expect(flashStatus(page)).toContainText('Đã lưu cài đặt phòng chờ');
     await expect(page.getByRole('form', { name: 'Cài đặt phòng chờ' }).getByLabel('Số người mua cùng lúc')).toHaveValue('1');
     await waitForEdgeState('ACTIVE', undefined, 30_000, { event: ev.eventId, qid: ev.eventId });
 
@@ -112,7 +116,7 @@ test('switch on (confirm) → a buyer queues and buys; switch off → the queued
 
     // switch off: Q is told and sent to the checkout, where the order needs no admission
     await flip(page, 'Tắt phòng chờ? Khách vào thẳng trang mua vé; người đang xếp hàng được vào mua ngay.', 'Tắt phòng chờ');
-    await expect(page.getByRole('status')).toContainText('Đã tắt phòng chờ');
+    await expect(flashStatus(page)).toContainText('Đã tắt phòng chờ');
     await expect(page.getByRole('switch')).toHaveText('Phòng chờ: Đang tắt');
     await expect(qb.locator('#headline')).toHaveText('Phòng chờ đã tắt — bạn có thể mua ngay.', { timeout: 15_000 });
     await qb.waitForURL(`**/checkout/${ev.slug}`, { timeout: 15_000 });
@@ -136,8 +140,15 @@ test('a draft event cannot switch its waiting room on: the page says why', async
   const ev = await newDraft(request);
   await staffSignIn(page);
   await page.goto(`/backoffice/#/events/${ev.id}?tab=waiting`);
-  await flip(page, 'Bật phòng chờ?', 'Bật phòng chờ');
-  await expect(page.locator('#flash')).toContainText('Sự kiện phải được xuất bản hoặc đang bán để bật phòng chờ.');
+  // a just-created event reaches the waiting room's projection by event (catalog relay → Kafka, ~0.5 s); before that
+  // the switch answers 503 EVENT_STATE_PENDING ("thử lại sau vài giây", GO-API-91): retried as the page asks
+  const flash = page.locator('#flash');
+  await expect(async () => {
+    await flip(page, 'Bật phòng chờ?', 'Bật phòng chờ');
+    await expect(flash).not.toHaveText('', { timeout: 5_000 });
+    await expect(flash).not.toContainText('Sự kiện vừa cập nhật', { timeout: 1 });
+  }).toPass({ timeout: 20_000, intervals: [1_000] });
+  await expect(flash).toContainText('Sự kiện phải được xuất bản hoặc đang bán để bật phòng chờ.');
   await expect(page.getByRole('switch')).toHaveAttribute('aria-checked', 'false');
   await request.post(`/v1/admin/events/${ev.id}/cancel`, { headers: { 'x-dev-staff': STAFF }, data: { reason: 'e2e dọn dẹp' } });
 });

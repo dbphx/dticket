@@ -32,7 +32,8 @@ test('a paid order: its ticket e-mail is listed (LOGGED, with codes) and opens i
     await expect(row.locator('[data-status="LOGGED"]')).toBeVisible({ timeout: 1_000 });
   }).toPass({ timeout: 10_000 });
   await expect(row).toContainText('khach-e2e@example.com');
-  const codes = (await row.locator('td').last().textContent())!.trim().split(/\s+/);
+  // the codes cell (its <code>); since GO-API-131 the row's last cell is the "Truy vết" link
+  const codes = (await row.locator('td code').textContent())!.trim().split(/\s+/);
   expect(codes).toHaveLength(2);
   for (const c of codes) expect(c).toMatch(/^[0-9A-HJKMNP-TV-Z]{10}$/);
 
@@ -43,7 +44,7 @@ test('a paid order: its ticket e-mail is listed (LOGGED, with codes) and opens i
   await expect(page.locator(`tr[data-order="${orderId}"]`)).toHaveCount(1);
 
   // detail: sandboxed iframe shows the event title
-  await row.getByRole('link').click();
+  await row.locator('a[href^="#/emails/"]').click(); // the time links to the detail (the row's other link: "Truy vết")
   const frame = page.locator('iframe[data-mail-html]');
   await expect(frame).toHaveAttribute('sandbox', '');
   await expect(page.frameLocator('iframe[data-mail-html]').locator('body')).toContainText(`E2E ${ev.slug}`);

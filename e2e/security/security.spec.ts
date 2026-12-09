@@ -400,8 +400,10 @@ test('SEC-09 join flood from one customer → 429 RATE_LIMITED after 5/min; one 
   await expect.poll(async () => (await psql(`SELECT count(*), min(seq) FROM waitingroom.waiting_room_ticket WHERE session_id = '${s.id}' AND customer_id = '${cid}'`, 'waitingroom'))[0],
     { timeout: 15_000, intervals: [500] }).toEqual(['1', String(ok[0]!.body.seq)]);
   expectErr(await join(token), 429, 'RATE_LIMITED', 'still limited');
-  // no per-IP limit in the app (§7.2: mobile NAT): 30 more buyers from the same IP all get in
-  const others = await Promise.all(Array.from({ length: 30 }, async () => join((await devToken()).token)));
+  // no per-IP limit in the app (§7.2: mobile NAT): 30 more buyers from the same IP all get in. Each is its own
+  // phone (X-Device-Hash): since GO-API-124 the edge limits join per IP + device (5 r/s, burst 20) under a wide per-IP
+  // cap (50 r/s, burst 500), so 30 devices behind one NAT IP are 30 buckets, not one
+  const others = await Promise.all(Array.from({ length: 30 }, async () => join((await devToken()).token, undefined, { 'x-device-hash': `sec09-${randomUUID()}` })));
   expect(others.map((r) => r.status)).toEqual(Array(30).fill(200));
 });
 
@@ -454,31 +456,39 @@ test('SEC-10 multi-account farm: > 8 accounts per IP → IP_FANOUT, > 3 per devi
 
   // flags never revoke: the most suspicious account still gets admitted and orders
   expect((await psql(`SELECT count(*) FROM waitingroom.waiting_room_revocation WHERE session_id = '${s.id}'`, 'waitingroom'))[0]![0]).toBe('0');
-  const d4 = await admit(dev[3]!);
+  // since GO-API-124 (e58e5c7) a flagged buyer (score >= WR_FLAG_CHALLENGE_SCORE) passes Turnstile at redeem: without
+  // a token it is refused (FLAGGED), with one (the stack's mock verifier: 'pass') it is admitted
+  await expect.poll(async () => { const r = await redeem(dev[3]!.token, dev[3]!.ticket); return `${r.status} ${errCode(r)} ${r.body?.error?.details?.reason ?? ''}`.trim(); },
+    { timeout: 30_000, intervals: [1_000] }).toBe('403 BOT_CHECK_FAILED FLAGGED'); // 1/s: under the 60/min per-account limit
+  const d4 = await admit(dev[3]!, { extra: { turnstileToken: 'pass' } });
   expect((await order(d4.token, d4.admission)).status).toBe(201);
 });
 
-test('SEC-11 SUPERHUMAN_REDEEM: several accounts from one IP redeem < 300 ms after being called → flagged; a human is not', async () => {
+test('SEC-11 SUPERHUMAN_REDEEM: several accounts on one device redeem < 300 ms after being called → flagged; a human is not', async () => {
+  // GO-API-124 (e58e5c7): fast redeems are counted per device (3 accounts), not per IP (CGNAT); /redeem is limited
+  // per account (60/min) and per IP + device at the edge. So the ring is one device, and its bots watch the public
+  // status (unlimited, as a bot would) and fire one redeem the moment their number is called.
   test.setTimeout(120_000);
   const s = await openSession({ rate: 50 }, { paused: true });
-  await redisDelPattern(`wr:${wrQ()}:fl:*`); // per session: wr:{qid}:fl:{sessionId}:fast:{ip|dev}:…
+  await redisDelPattern(`wr:${wrQ()}:fl:*`); // per session: wr:{qid}:fl:{sessionId}:fast:dev:…
+  const ring = `sec11-ring-${randomUUID()}`;
   const bots = await Promise.all(Array.from({ length: 4 }, () => joined()));
-  const human = await joined();
-  // bots hammer /redeem every 25 ms; the numbers are called on the first tick after resume
+  const human = await joined({ headers: { 'x-device-hash': `sec11-human-${randomUUID()}` } });
   let stop = false;
+  const serving = async () => Number((await req('GET', `${QUEUE_URL}/wr/v1/status${qParam()}`)).body.serving ?? 0);
   const botRuns = bots.map(async (b) => {
+    while (!stop && (await serving()) < b.seq!) await sleep(25);
     while (!stop) {
-      const r = await redeem(b.token, b.ticket);
+      const r = await redeem(b.token, b.ticket, {}, { 'x-device-hash': ring });
       if (r.status === 200) return r;
-      expect(errCode(r)).toBe('WR_NOT_YET');
+      expect(errCode(r)).toBe('WR_NOT_YET'); // called on the status a moment before the stepper wrote it
       await sleep(25);
     }
     return null;
   });
   await action(s.id, 'resume');
   const humanRun = (async () => {
-    await expect.poll(async () => (await req('GET', `${QUEUE_URL}/wr/v1/status${qParam()}`)).body.serving, { timeout: 15_000, intervals: [200] })
-      .toBeGreaterThanOrEqual(human.seq!);
+    await expect.poll(serving, { timeout: 15_000, intervals: [200] }).toBeGreaterThanOrEqual(human.seq!);
     await sleep(2_500); // reads the page, clicks
     return admit(human);
   })();
@@ -496,7 +506,7 @@ test('SEC-11 SUPERHUMAN_REDEEM: several accounts from one IP redeem < 300 ms aft
   for (const f of sh) {
     expect(bots.map((b) => b.cid)).toContain(f.customerId);
     expect(f.details.latencyMs).toBeLessThan(300);
-    expect(f.details.accounts).toBeGreaterThanOrEqual(2);
+    expect(f.details.accounts).toBeGreaterThanOrEqual(3);
   }
   expect(flagged.has(human.cid)).toBe(false);
   expect((await psql(`SELECT count(*) FROM waitingroom.waiting_room_revocation WHERE session_id = '${s.id}'`, 'waitingroom'))[0]![0]).toBe('0');
@@ -900,9 +910,15 @@ test('SEC-17 admin API without staff auth → 401 on every route (mock stack and
 const EVIL = ['//evil.com', 'https://evil.com', 'http://evil.com/events', '/\\evil.com', '\\\\evil.com', '/%2e//evil.com', '/.//evil.com',
   'javascript:alert(1)', 'http:evil.com', '%2F%2Fevil.com', ' //evil.com', 'https:/\\evil.com', '//localhost:8080@evil.com'];
 
+/** Turnstile's own origin: the pages load its widget since GO-API-132 (the SCRIPT of apps/web and apps/waiting-page src/turnstile.ts); nothing else off-site. */
+const TURNSTILE_ORIGIN = 'https://challenges.cloudflare.com';
+
 function watchEvil(page: Page): string[] {
   const hits: string[] = [];
-  page.on('request', (r) => { if (!new URL(r.url()).hostname.match(/^(localhost|127\.0\.0\.1)$/)) hits.push(r.url()); });
+  page.on('request', (r) => {
+    const u = new URL(r.url());
+    if (!u.hostname.match(/^(localhost|127\.0\.0\.1)$/) && u.origin !== TURNSTILE_ORIGIN) hits.push(r.url());
+  });
   page.on('dialog', (d) => { hits.push(`dialog: ${d.message()}`); void d.dismiss(); });
   return hits;
 }

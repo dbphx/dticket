@@ -65,11 +65,14 @@ test('buy flow: OTP login → events → event → Mua vé → waiting room → 
   expect(access).toBeTruthy();
   const sub = jwtPayload(access!).sub;
   const cards = page.locator('.event-card');
-  await expect(page.getByRole('link', { name: /Đêm nhạc Mùa Hạ/ })).toBeVisible();
+  // its card in the list (since GO-API-125 the hot / upcoming rails above link the same event too)
+  const card = cards.filter({ has: page.getByRole('heading', { name: 'Đêm nhạc Mùa Hạ' }) });
+  await expect(card).toHaveCount(1);
+  await expect(card).toBeVisible();
   expect(await cards.count()).toBeGreaterThanOrEqual(2);
 
   // 3. event detail: shows and ticket types
-  await page.getByRole('link', { name: /Đêm nhạc Mùa Hạ/ }).click();
+  await card.click();
   await page.waitForURL('**/events/dem-nhac-mua-ha');
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Đêm nhạc Mùa Hạ');
   await expect(page.locator('.tt li')).toHaveCount(2);
@@ -116,11 +119,13 @@ test('buy flow: OTP login → events → event → Mua vé → waiting room → 
   const tab = await page.context().newPage();
   await tab.goto('/events');
   await expect(tab.locator('#account')).toBeVisible(); // the account menu (Quản lý vé, Tài khoản, Đăng xuất)
-  // logout clears this tab's purchase state (order memo, admission); still admitted, it asks first
+  // logout clears this tab's purchase state (order memo, admission); holding an unpaid order, it asks first
+  // (GO-API-143: "Huỷ giữ vé?" before the place question; "Huỷ giữ vé" cancels the order, then signs out)
   await page.locator('#account').click();
   await page.locator('#logout').click();
-  await expect(page.locator('#leave-dialog')).toBeVisible();
-  await page.locator('#leave-go').click();
+  await expect(page.locator('#hold-dialog')).toBeVisible();
+  await expect(page.locator('#leave-dialog')).toBeHidden();
+  await page.locator('#hold-release').click();
   await page.waitForURL((u) => u.pathname === '/events');
   expect(await page.evaluate(() => Object.keys(sessionStorage).filter((k) => k.startsWith('dt_order:') || k === 'dt_wr_admission' || k === 'dt_access'))).toEqual([]);
   await tab.close();
@@ -245,7 +250,9 @@ test('waiting room keeps the sign-in: a new tab (cookie only) or a lapsed token 
   tab.on('framenavigated', (f) => { if (f === tab.mainFrame() && new URL(f.url()).pathname === '/login') toLogin.push(f.url()); });
   await tab.goto('/waiting?return=/checkout/dem-nhac-mua-ha');
   await expect(tab.locator('body')).toHaveAttribute('data-view', 'PREQUEUE', { timeout: 30_000 });
-  expect(await tab.evaluate(() => sessionStorage.getItem('dt_access'))).toBeTruthy();
+  // the page shows PREQUEUE from the (unauthenticated) status first and renews the token right after, on its first
+  // render (bootstrap → /wr/v1/me → the cookie refresh): wait for that renewal, do not read the storage before it
+  await expect.poll(() => tab.evaluate(() => sessionStorage.getItem('dt_access')), { timeout: 10_000 }).toBeTruthy();
   // the token lapses (here: replaced by an unusable one) → the next call is renewed, the page stays
   await tab.evaluate(() => sessionStorage.setItem('dt_access', 'eyJhbGciOiJFZERTQSJ9.eyJzdWIiOiJ4IiwiZXhwIjoxfQ.x'));
   await tab.reload();

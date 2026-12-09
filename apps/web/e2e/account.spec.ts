@@ -19,6 +19,14 @@ const username = `e2e${randomUUID().replace(/-/g, '').slice(0, 10)}`;
 const phone = freshPhone();
 let password = 'matkhau123';
 
+/** Signed in: the bar's account menu (GO-API-144: avatar + name as a menu button) holds "Tài khoản". */
+async function expectAccountEntry(page: Page): Promise<void> {
+  await page.locator('#account').click();
+  await expect(page.getByRole('menuitem', { name: 'Tài khoản', exact: true })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('menuitem', { name: 'Tài khoản', exact: true })).toBeHidden();
+}
+
 async function signOut(page: Page): Promise<void> {
   await page.locator('#account').click(); // "Đăng xuất" is in the account menu
   await page.locator('#logout').click();
@@ -58,7 +66,7 @@ test('sign up with a phone → "Thông tin tài khoản" → signed in; the bar 
   await page.getByRole('button', { name: 'Lưu và tiếp tục' }).click();
 
   await page.waitForURL((u) => u.pathname === '/events');
-  await expect(page.getByRole('link', { name: 'Tài khoản', exact: true })).toBeVisible();
+  await expectAccountEntry(page);
   await expect(page.locator('#finish-account')).toHaveCount(0);
   const me = await page.evaluate(async () => {
     const r = await fetch('/v1/me', { headers: { authorization: `Bearer ${sessionStorage.getItem('dt_access')}` } });
@@ -67,7 +75,8 @@ test('sign up with a phone → "Thông tin tài khoản" → signed in; the bar 
   expect(me).toMatchObject({ username, fullName: 'Phạm Thị Hoa', email: 'hoa@example.com', dateOfBirth: '1995-03-08', gender: 'female', hasPassword: true, profileComplete: true });
 
   // the account page: the details, the username read-only
-  await page.getByRole('link', { name: 'Tài khoản', exact: true }).click();
+  await page.locator('#account').click();
+  await page.getByRole('menuitem', { name: 'Tài khoản', exact: true }).click();
   await page.waitForURL((u) => u.pathname === '/account');
   await expect(page.getByRole('heading', { name: 'Thông tin cá nhân' })).toBeVisible();
   await expect(page.locator('#p-username')).toHaveValue(username);
@@ -95,7 +104,7 @@ test('signed out → sign in with username + password; a wrong password gets one
   await page.locator('#password').fill(password);
   await page.getByRole('button', { name: 'Đăng nhập', exact: true }).click();
   await page.waitForURL((u) => u.pathname === '/events');
-  await expect(page.getByRole('link', { name: 'Tài khoản', exact: true })).toBeVisible();
+  await expectAccountEntry(page);
   await signOut(page);
 });
 
