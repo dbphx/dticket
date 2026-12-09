@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -609,16 +609,50 @@ test('every script that brings a compose stack up runs tools/dev/db-split/guard.
   assert.doesNotMatch(bench, /COMPOSE\[@\]\}" up[^\n]*\bpostgres\b/, 'the bench stack never starts the legacy postgres');
 });
 
-test('no routine script removes the legacy postgres or a volume (down without -v, never --profile legacy)', () => {
-  const scripts = JSON.parse(readText('package.json')).scripts;
-  const texts = [...Object.entries(scripts).map(([k, v]) => [`package.json ${k}`, v]),
-    ['tools/loadtest/wr/stop-stack.sh', readText('tools/loadtest/wr/stop-stack.sh')]];
-  for (const [where, t] of texts) {
-    for (const line of t.split('\n').filter((l) => /docker compose[^\n]*\b(down|rm)\b/.test(l) && !/^\s*#/.test(l))) {
-      assert.doesNotMatch(line, /\s(-v|--volumes)\b/, `${where}: down without -v`);
-      assert.doesNotMatch(line, /--profile legacy|\brm\b[^\n]*\bpostgres\b/, `${where}: never takes the legacy postgres down`);
+// `docker compose down` is never routine on a project that can hold the legacy postgres (GO-API-147 final review I1):
+// dticket-full (package.json) and dticket (no -p: the repo directory). Without -f, Compose v2 builds the project from
+// the container labels and removes the stopped legacy container (its anonymous volume left dangling, so a volume
+// prune deletes it); with -f the container stays but `down` still removes the network <project>_default, which the
+// stopped container references by id, and `docker start <project>-postgres-1` then fails. Stop keeps both.
+const sourceFiles = (dir) => {
+  const out = [];
+  const walk = (d) => {
+    for (const n of readdirSync(join(root, d))) {
+      if (n === 'node_modules' || n.startsWith('.')) continue;
+      const p = `${d}/${n}`;
+      if (statSync(join(root, p)).isDirectory()) walk(p);
+      else if (/\.(sh|mjs|cjs|js|ts)$/.test(n)) out.push(p);
     }
+  };
+  walk(dir);
+  return out;
+};
+// the compose commands of a shell text or a package.json script that run the subcommand `down`
+const shellComposeDowns = (t) => t.split('\n').map((l) => l.replace(/(^|\s)#.*$/, '')).flatMap((l) => l.split(/&&|\|\||;/))
+  .filter((c) => /compose|COMPOSE|^\s*dc\s/.test(c) && c.trim().split(/\s+/).includes('down'));
+// the same in TS/JS: compose(['down', …]), composeArgs('down', …), run('docker', ['compose', …, 'down'])
+const codeComposeDowns = (t) => t.match(/compose(?:Args)?\(\s*\[?[^\])]*['"`]down['"`]|['"`]compose['"`][^\]]*['"`]down['"`]/g) ?? [];
+
+test('no package.json script and no file under tools/ or e2e/ runs `docker compose … down`; full:down is a stop with explicit -f files', () => {
+  const scripts = JSON.parse(readText('package.json')).scripts;
+  const bad = [];
+  for (const [name, cmd] of Object.entries(scripts)) for (const c of shellComposeDowns(cmd)) bad.push(`package.json ${name}: ${c.trim()}`);
+  for (const f of [...sourceFiles('tools'), ...sourceFiles('e2e')].filter((f) => f !== 'tools/k8s/manifests.test.mjs')) { // (its samples)
+    const t = readText(f);
+    const hits = f.endsWith('.sh') ? shellComposeDowns(t) : codeComposeDowns(t);
+    for (const c of hits) bad.push(`${f}: ${c.trim()}`);
   }
+  assert.deepEqual(bad, [], 'compose down removes the legacy container or its network: use stop');
+  assert.equal(scripts['full:down'],
+    'docker compose -p dticket-full -f docker-compose.yml -f docker-compose.scale.yml --profile full stop',
+    'full:down stops (containers and network kept), with the files of full:up:scale');
+  // the detectors themselves
+  assert.equal(shellComposeDowns('docker compose -p x --profile full down').length, 1);
+  assert.equal(shellComposeDowns('  "${COMPOSE[@]}" down --remove-orphans # x').length, 1);
+  assert.equal(shellComposeDowns('docker compose stop # then down').length, 0);
+  assert.equal(codeComposeDowns("await compose(['down', '-t', '5'])").length, 1);
+  assert.equal(codeComposeDowns("run('docker', ['compose', '-p', p, 'down'])").length, 1);
+  assert.equal(codeComposeDowns("await compose(['stop', 'redis']); // the api is down").length, 0);
 });
 
 test('guard.sh: no legacy container passes; running and not read-only refuses; read-only passes; stopped needs the marker', async () => {

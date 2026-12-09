@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Stops the bench stack started by run-stack.sh: the Go services (SIGTERM, then SIGKILL after 15 s),
-# any k6 container still running, and the docker compose services (down).
+# any k6 container still running, and the docker compose services (stop: never down, which would remove the
+# network the stopped legacy postgres of project dticket references; tools/dev/db-split/README.md).
 # KEEP_DOCKER=1 keeps the pg-* instances/redis/nginx up (e.g. to inspect PG after a run).
 set -uo pipefail
 
@@ -31,6 +32,6 @@ ids=$(docker ps -q --filter label=dticket.loadtest=wr)
 [[ -n "$ids" ]] && docker rm -f $ids >/dev/null && echo "removed k6 container(s)"
 
 if [[ "${KEEP_DOCKER:-0}" != "1" ]]; then
-  docker compose -f "$ROOT/docker-compose.yml" -f "$WR/docker-compose.bench.yml" --profile dev down --remove-orphans # nginx: profile dev
+  docker compose -f "$ROOT/docker-compose.yml" -f "$WR/docker-compose.bench.yml" --profile dev stop # nginx: profile dev
 fi
 echo "bench stack stopped"
