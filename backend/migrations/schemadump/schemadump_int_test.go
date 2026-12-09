@@ -15,6 +15,7 @@ import (
 
 	"github.com/dticket/backend/migrations/legacy"
 	"github.com/dticket/backend/migrations/schemadump"
+	"github.com/dticket/backend/migrations/schemadump/tcdump"
 )
 
 // TestDumpDetectsDiff: two databases built by the same legacy chains dump equal; one dropped default makes
@@ -43,9 +44,9 @@ func TestDumpDetectsDiff(t *testing.T) {
 		require.NoError(t, legacy.UpAll(ctx, urls[db]), db)
 	}
 
-	da, err := schemadump.Dump(ctx, c, "a", "commerce")
+	da, err := tcdump.Dump(ctx, c, "a", "commerce")
 	require.NoError(t, err)
-	db, err := schemadump.Dump(ctx, c, "b", "commerce")
+	db, err := tcdump.Dump(ctx, c, "b", "commerce")
 	require.NoError(t, err)
 	require.Contains(t, da, "CREATE TABLE commerce.orders")
 	require.Equal(t, da, db)
@@ -72,7 +73,7 @@ func TestDumpDetectsDiff(t *testing.T) {
 	_, err = conn.Exec(ctx, `ALTER TABLE commerce.orders ALTER COLUMN status DROP DEFAULT`)
 	require.NoError(t, err)
 
-	db2, err := schemadump.Dump(ctx, c, "b", "commerce")
+	db2, err := tcdump.Dump(ctx, c, "b", "commerce")
 	require.NoError(t, err)
 	require.NotEqual(t, da, db2)
 

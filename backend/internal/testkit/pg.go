@@ -28,13 +28,15 @@ const TestSearchPath = "commerce,catalog,waitingroom,public"
 // TestDatabase is StartPG's database: the six service baselines composed into one database (spec §3.1).
 const TestDatabase = "dticket_test"
 
-// startContainer starts postgres:16-alpine (superuser dticket, database db) and returns the superuser's URL.
-func startContainer(t testing.TB, db string) string {
+// startContainer starts postgres:16-alpine (superuser dticket, database db; opts add e.g. a network) and returns
+// the container and the superuser's URL.
+func startContainer(t testing.TB, db string, opts ...testcontainers.ContainerCustomizer) (testcontainers.Container, string) {
 	t.Helper()
 	ctx := context.Background()
-	c, err := tcpg.Run(ctx, "postgres:16-alpine",
+	opts = append([]testcontainers.ContainerCustomizer{
 		tcpg.WithDatabase(db), tcpg.WithUsername("dticket"), tcpg.WithPassword("dticket"),
-		tcpg.BasicWaitStrategies())
+		tcpg.BasicWaitStrategies()}, opts...)
+	c, err := tcpg.Run(ctx, "postgres:16-alpine", opts...)
 	if err != nil {
 		t.Fatalf("start postgres: %v", err)
 	}
@@ -43,7 +45,7 @@ func startContainer(t testing.TB, db string) string {
 	if err != nil {
 		t.Fatalf("pg url: %v", err)
 	}
-	return base
+	return c, base
 }
 
 // StartPG starts postgres:16-alpine, applies the six service baselines (migrations.UpService, each in its own
@@ -51,7 +53,7 @@ func startContainer(t testing.TB, db string) string {
 func StartPG(t testing.TB) string {
 	t.Helper()
 	ctx := context.Background()
-	base := startContainer(t, TestDatabase)
+	_, base := startContainer(t, TestDatabase)
 	for _, d := range migrations.Services() {
 		if err := migrations.UpService(ctx, d, base); err != nil {
 			t.Fatalf("migrate: %v", err)
@@ -63,13 +65,17 @@ func StartPG(t testing.TB) string {
 // ServiceDBs is one postgres instance holding every database of migrations.Databases, each created by
 // migrations.CreateDatabases (database, role svc_<db>, ACL), the service ones migrated to their head, every
 // role LOGIN with ServicePassword: the real per-service topology on one instance.
-type ServiceDBs struct{ owner map[string]string }
+type ServiceDBs struct {
+	owner map[string]string
+	c     testcontainers.Container
+}
 
-// StartServiceDBs starts postgres:16-alpine and builds ServiceDBs on it.
-func StartServiceDBs(t testing.TB) *ServiceDBs {
+// StartServiceDBs starts postgres:16-alpine (opts: extra container options, e.g. a network shared with a legacy
+// database for the cutover copy) and builds ServiceDBs on it.
+func StartServiceDBs(t testing.TB, opts ...testcontainers.ContainerCustomizer) *ServiceDBs {
 	t.Helper()
 	ctx := context.Background()
-	base := startContainer(t, "postgres")
+	c, base := startContainer(t, "postgres", opts...)
 	dsns := migrations.ServiceDSNs{}
 	var roles []string
 	for _, d := range migrations.Databases {
@@ -87,8 +93,11 @@ func StartServiceDBs(t testing.TB) *ServiceDBs {
 	if err := migrations.SeedRoles(ctx, base, ServicePassword, roles...); err != nil {
 		t.Fatalf("seed roles: %v", err)
 	}
-	return &ServiceDBs{owner: dsns}
+	return &ServiceDBs{owner: dsns, c: c}
 }
+
+// Container is the instance's container (to run pg_dump / psql inside it, as the cutover does).
+func (s *ServiceDBs) Container() testcontainers.Container { return s.c }
 
 // Owner is the owner URL (the migration owner, no search_path) of database db: its <DB>_OWNER_DATABASE_URL.
 func (s *ServiceDBs) Owner(db string) string {

@@ -29,6 +29,7 @@ import (
 	"github.com/dticket/backend/migrations"
 	"github.com/dticket/backend/migrations/legacy"
 	"github.com/dticket/backend/migrations/schemadump"
+	"github.com/dticket/backend/migrations/schemadump/tcdump"
 )
 
 var update = flag.Bool("update", false, "TestGenerateBaselines: rewrite migrations/<svc>/00001_baseline.sql from the legacy chains")
@@ -242,7 +243,7 @@ func TestGenerateBaselines(t *testing.T) {
 	L := legacyDB(t)
 	conn := L.connect(t, "legacy")
 	for _, d := range migrations.Services() {
-		raw, err := schemadump.DumpRaw(ctx, L.c, "legacy", d.Name)
+		raw, err := tcdump.DumpRaw(ctx, L.c, "legacy", d.Name)
 		require.NoError(t, err)
 		source := fmt.Sprintf("legacy chains public %d, %s %d", legacyPins["public"], d.Name, legacyPins[d.Name])
 		got, err := schemadump.Baseline(raw, d.Name, source, extensionsIn(t, conn, d.Name))
@@ -292,9 +293,9 @@ func TestBaselineMatchesLegacy(t *testing.T) {
 			db := "fresh_" + d.Name
 			require.NoError(t, migrations.UpServiceTo(ctx, d, F.createDB(t, db), 1))
 
-			want, err := schemadump.Dump(ctx, L.c, "legacy", d.Name)
+			want, err := tcdump.Dump(ctx, L.c, "legacy", d.Name)
 			require.NoError(t, err)
-			got, err := schemadump.Dump(ctx, F.c, db, d.Name)
+			got, err := tcdump.Dump(ctx, F.c, db, d.Name)
 			require.NoError(t, err)
 			require.Contains(t, want, "CREATE TABLE "+d.Name+".outbox")
 			requireSameText(t, want, got, "legacy/"+d.Name, db+"/"+d.Name)
@@ -425,7 +426,7 @@ func TestBaselineDownRefuses(t *testing.T) {
 			db := "down_" + d.Name
 			u := P.createDB(t, db)
 			require.NoError(t, migrations.UpServiceTo(ctx, d, u, 1))
-			before, err := schemadump.Dump(ctx, P.c, db, d.Name)
+			before, err := tcdump.Dump(ctx, P.c, db, d.Name)
 			require.NoError(t, err)
 
 			sqlDB, err := sqlOpen(u, d.Name)
@@ -441,7 +442,7 @@ func TestBaselineDownRefuses(t *testing.T) {
 			v, err := p.GetDBVersion(ctx)
 			require.NoError(t, err)
 			require.EqualValues(t, 1, v)
-			after, err := schemadump.Dump(ctx, P.c, db, d.Name)
+			after, err := tcdump.Dump(ctx, P.c, db, d.Name)
 			require.NoError(t, err)
 			requireSameText(t, before, after, "before down", "after down")
 		})

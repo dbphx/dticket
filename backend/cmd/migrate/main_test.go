@@ -189,3 +189,31 @@ func names(ds []migrations.Database) []string {
 	}
 	return out
 }
+
+// The dev cutover modes (tools/dev/db-split/split.sh) run alone, in per-service mode, with LEGACY_DATABASE_URL
+// when they read the legacy database: every other shape is refused (exit 2) before any database is touched.
+func TestCutoverModesRefused(t *testing.T) {
+	withLegacy := ownerEnv()
+	withLegacy["LEGACY_DATABASE_URL"] = "postgres://dticket:dticket@localhost:5432/dticket"
+	for _, c := range []struct {
+		env  map[string]string
+		args []string
+		want string
+	}{
+		{ownerEnv(), []string{"-verify-copy"}, "LEGACY_DATABASE_URL"},
+		{ownerEnv(), []string{"-verify-schema=/tmp/x"}, "LEGACY_DATABASE_URL"},
+		{map[string]string{"LEGACY_DATABASE_URL": "postgres://x/dticket"}, []string{"-verify-copy"}, "owner URLs"},
+		{map[string]string{"DATABASE_URL": "postgres://x/dticket"}, []string{"-schema-scratch"}, "owner URLs"},
+		{withLegacy, []string{"-verify-copy", "-seed"}, "cannot be combined"},
+		{withLegacy, []string{"-verify-copy", "-create-databases"}, "cannot be combined"},
+		{withLegacy, []string{"-verify-copy", "-down-to=1", "-service=commerce"}, "cannot be combined"},
+		{withLegacy, []string{"-verify-copy", "-schema-scratch"}, "one at a time"},
+		{withLegacy, []string{"-verify-copy", "-service=kratos_staff"}, "external database"},
+		{withLegacy, []string{"-verify-copy", "-service=nope"}, "unknown database"},
+		{ownerEnv("commerce"), []string{"-schema-scratch", "-service=commerce"}, "COMMERCE_OWNER_DATABASE_URL is not set"},
+	} {
+		code, stderr := runCode(t, c.env, c.args...)
+		require.Equal(t, 2, code, "%v: %s", c.args, stderr)
+		require.Contains(t, stderr, c.want, c.args)
+	}
+}

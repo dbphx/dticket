@@ -1,52 +1,20 @@
-// Package schemadump compares database schemas: a normalised `pg_dump --schema-only` of one schema (run inside
-// the test's postgres container, so the client matches the server) plus the facts pg_dump -n leaves out
-// (extensions in the schema, the service role's settings, the schema's default privileges). Tests use it to
-// prove that a per-service baseline builds the same schema as the legacy chains.
+// Package schemadump compares database schemas: a normalised `pg_dump --schema-only` of one schema (Normalize;
+// the dump itself runs inside a postgres container, so the client matches the server: package tcdump for tests,
+// tools/dev/db-split/split.sh for the cutover) plus the facts pg_dump -n leaves out (extensions in the schema, the
+// service role's settings, the schema's default privileges). Tests use it to prove that a per-service baseline
+// builds the same schema as the legacy chains; the cutover preflight (migrations.VerifySchema) uses it on the live
+// legacy database. No testcontainers import here: cmd/migrate links this package.
 package schemadump
 
 import (
 	"bufio"
 	"context"
 	"fmt"
-	"io"
 	"sort"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/testcontainers/testcontainers-go"
-	"github.com/testcontainers/testcontainers-go/exec"
 )
-
-// User is the role Dump connects as inside the container (the testkit owner).
-const User = "dticket"
-
-// Dump runs `pg_dump --schema-only --no-owner -n <schema> -U dticket -d <db>` inside c and returns its
-// Normalize'd output.
-func Dump(ctx context.Context, c testcontainers.Container, db, schema string) (string, error) {
-	out, err := DumpRaw(ctx, c, db, schema)
-	if err != nil {
-		return "", err
-	}
-	return Normalize(out), nil
-}
-
-// DumpRaw is Dump without Normalize: pg_dump's plain output, TOC comments included (Baseline's input).
-func DumpRaw(ctx context.Context, c testcontainers.Container, db, schema string) (string, error) {
-	code, r, err := c.Exec(ctx, []string{
-		"pg_dump", "--schema-only", "--no-owner", "-n", schema, "-U", User, "-d", db,
-	}, exec.Multiplexed())
-	if err != nil {
-		return "", fmt.Errorf("pg_dump %s/%s: %w", db, schema, err)
-	}
-	out, err := io.ReadAll(r)
-	if err != nil {
-		return "", fmt.Errorf("pg_dump %s/%s: read: %w", db, schema, err)
-	}
-	if code != 0 {
-		return "", fmt.Errorf("pg_dump %s/%s: exit %d: %s", db, schema, code, out)
-	}
-	return string(out), nil
-}
 
 // Normalize drops what differs between two dumps of the same schema without being schema: `--` comment
 // lines, blank lines, `SET …;` and `SELECT pg_catalog.set_config(…)` session settings, the `\restrict` /

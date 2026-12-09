@@ -16,6 +16,14 @@
 //     commerce pool from COMMERCE_OWNER_DATABASE_URL). Idempotent: run it on deploy.
 //   - -down-to=N -service=<svc> rolls that service's chain back to version N ≥ 1 (the baseline is not
 //     reversible), printing each step, and exits. -down-service is refused (the baseline's Down refuses).
+//   - Dev cutover (tools/dev/db-split/split.sh, spec §6.1, §6.3), each alone, -service narrowing them, the legacy
+//     monolith from LEGACY_DATABASE_URL (read only):
+//   - -schema-scratch (re)creates split_check_<svc> at the service's baseline version 1 on its instance;
+//   - -verify-schema=DIR compares DIR/<svc>.legacy.sql with DIR/<svc>.baseline.sql (pg_dump --schema-only of the
+//     legacy schema and of the scratch database) and the schema facts (migrations.VerifySchema), drops the
+//     scratch databases and prints the report as JSON: exit 1 on any mismatch;
+//   - -verify-copy compares the copied rows, sequences and domain invariants with the legacy database
+//     (migrations.VerifyCopy) and prints the report as JSON: exit 1 on any mismatch.
 //
 // Legacy mode (DEPRECATED: only DATABASE_URL set, or nothing: postgres://dticket:dticket@localhost:5432/dticket)
 // applies the legacy chains of the single monolith database (package legacy), as before the split: -service
@@ -26,12 +34,14 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -70,6 +80,8 @@ func usagef(format string, a ...any) error { return usageError{fmt.Errorf(format
 // options are the parsed flags.
 type options struct {
 	seed, backfill, createDBs bool
+	verifyCopy, schemaScratch bool
+	verifySchema              string
 	service, downService      string
 	downTo                    int64
 	serviceSet, downToSet     bool
@@ -86,6 +98,9 @@ func run(ctx context.Context, args []string, env map[string]string, stdout, stde
 	fs.BoolVar(&o.backfill, "backfill-event-state", false, "then write every event's catalog.event.state snapshot and apply it to commerce's sale projection")
 	fs.Int64Var(&o.downTo, "down-to", 0, "roll one chain back to this version and exit: -service=<svc> (legacy mode: no -service = the legacy chain)")
 	fs.BoolVar(&o.createDBs, "create-databases", false, "per-service mode: first create the databases, roles and ACLs whose owner URL is set (idempotent)")
+	fs.BoolVar(&o.verifyCopy, "verify-copy", false, "cutover: compare the copied service databases with LEGACY_DATABASE_URL (JSON; exit 1 on a mismatch)")
+	fs.BoolVar(&o.schemaScratch, "schema-scratch", false, "cutover: (re)create split_check_<svc> at baseline version 1 for the schema preflight")
+	fs.StringVar(&o.verifySchema, "verify-schema", "", "cutover: compare DIR/<svc>.legacy.sql with DIR/<svc>.baseline.sql and the schema facts (JSON; exit 1 on a mismatch)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -97,6 +112,12 @@ func run(ctx context.Context, args []string, env map[string]string, stdout, stde
 		mode, err := pickMode(env)
 		if err != nil {
 			return usageError{err}
+		}
+		if o.cutover() {
+			if err := checkCutover(o, mode, env); err != nil {
+				return usageError{err}
+			}
+			return runCutover(ctx, o, env, stdout)
 		}
 		if err := checkDownTo(o.downToSet, o.downTo, o.downService != "" || o.seed || o.backfill || o.createDBs); err != nil {
 			return usageError{err}
@@ -340,6 +361,83 @@ func runLegacy(ctx context.Context, o options, env map[string]string, stdout, st
 			return fmt.Errorf("event state backfill: %w", err)
 		}
 		fmt.Fprintf(stdout, "event state backfill: %d events\n", n)
+	}
+	return nil
+}
+
+// cutover: one of the dev cutover modes was asked for.
+func (o options) cutover() bool { return o.verifyCopy || o.schemaScratch || o.verifySchema != "" }
+
+// checkCutover: a cutover mode runs alone, in per-service mode, with LEGACY_DATABASE_URL when it reads the legacy
+// database (-verify-copy, -verify-schema).
+func checkCutover(o options, mode string, env map[string]string) error {
+	n := 0
+	for _, on := range []bool{o.verifyCopy, o.schemaScratch, o.verifySchema != ""} {
+		if on {
+			n++
+		}
+	}
+	switch {
+	case n > 1:
+		return errors.New("-verify-copy, -schema-scratch and -verify-schema run one at a time")
+	case o.seed || o.backfill || o.createDBs || o.downToSet || o.downService != "":
+		return errors.New("-verify-copy / -schema-scratch / -verify-schema cannot be combined with -seed, -backfill-event-state, -create-databases, -down-to or -down-service")
+	case mode != modeServices:
+		return errors.New("-verify-copy / -schema-scratch / -verify-schema need the per-service owner URLs (<SVC>_OWNER_DATABASE_URL)")
+	case !o.schemaScratch && env["LEGACY_DATABASE_URL"] == "":
+		return errors.New("-verify-copy / -verify-schema need LEGACY_DATABASE_URL (the legacy monolith, database dticket)")
+	}
+	return nil
+}
+
+// runCutover runs the cutover mode o asks for on the -service selection.
+func runCutover(ctx context.Context, o options, env map[string]string, stdout io.Writer) error {
+	dsns, err := migrations.ServiceDSNsFromEnv(env)
+	if err != nil {
+		return usageError{err}
+	}
+	sel, err := selectServices(o.service, dsns)
+	if err != nil {
+		return err
+	}
+	var names []string
+	for _, d := range sel {
+		names = append(names, d.Name)
+	}
+	if o.schemaScratch {
+		if err := migrations.BuildSchemaScratch(ctx, dsns, names); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "scratch databases at baseline version 1: %s%s\n", migrations.ScratchPrefix,
+			strings.Join(names, ", "+migrations.ScratchPrefix))
+		return nil
+	}
+	var rep migrations.Report
+	if o.verifyCopy {
+		rep, err = migrations.VerifyCopy(ctx, env["LEGACY_DATABASE_URL"], dsns, names)
+	} else {
+		rep, err = migrations.VerifySchema(ctx, env["LEGACY_DATABASE_URL"], dsns, names, func(svc string) (string, string, error) {
+			l, err := os.ReadFile(filepath.Join(o.verifySchema, svc+".legacy.sql"))
+			if err != nil {
+				return "", "", err
+			}
+			b, err := os.ReadFile(filepath.Join(o.verifySchema, svc+".baseline.sql"))
+			return string(l), string(b), err
+		})
+		if err == nil {
+			err = migrations.DropSchemaScratch(ctx, dsns, names)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	enc := json.NewEncoder(stdout)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(rep); err != nil {
+		return err
+	}
+	if len(rep.Mismatches) > 0 {
+		return fmt.Errorf("%d mismatch(es) with the legacy database", len(rep.Mismatches))
 	}
 	return nil
 }
