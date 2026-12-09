@@ -5,6 +5,7 @@ kind: ConfigMap
 metadata:
   name: dticket-identity
 data:
+  PG_INSTANCE: "pg-core" # spec 2026-12-09 §1: the Postgres instance of this service's database, a label of the pool gauges
   IDENTITY_HTTP_ADDR: ":4021"
   IDENTITY_GRPC_ADDR: ":9021"
   IDENTITY_INTERNAL_ADDR: ":9121"

@@ -5,6 +5,7 @@ kind: ConfigMap
 metadata:
   name: dticket-notification
 data:
+  PG_INSTANCE: "pg-core" # spec 2026-12-09 §1: the Postgres instance of this service's database, a label of the pool gauges
   NOTIFICATION_HTTP_ADDR: ":4025"
   NOTIFICATION_INTERNAL_ADDR: ":9125"
   COMMERCE_GRPC_ADDR: "commerce:9023"

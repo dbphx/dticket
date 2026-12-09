@@ -59,6 +59,8 @@ name: `identity`, `catalog`, `commerce`, `notification`, and **`waiting-room` fo
 
 ## Secrets (provisioned by the platform, never committed)
 
+Every service opens its pools with `VerifyDatabase(ctx, pool, want, dev)` and refuses a pool whose `current_database()` is not its own database (`/commerce`, `/waitingroom`, ...): a wrong DSN path in a Secret is a crash loop, not a silent cross-wiring. Each ConfigMap also sets `PG_INSTANCE` (`pg-commerce`, `pg-wrcat`, `pg-core`: the instance of the service's database, a label of the pool gauges). The settings removed with database-per-service (`CUSTOMER_SOURCE`, `SALE_STATE_SOURCE`, `GUARD_QUEUE_SOURCE`, `TICKETING_MODE`, `NOTIFICATION_MODE`, commerce's `IDENTITY_MODE`, `AVAILABILITY_SOURCE`, `WR_AVAILABILITY_SOURCE`, `WR_ORDER_EVENTS`) are not in any ConfigMap; do not add them back.
+
 | Secret | Keys (env) |
 |---|---|
 | `dticket-identity` | `IDENTITY_DATABASE_URL` (`svc_identity`, `search_path=identity`), `REDIS_URL`, `IDENTITY_PRIVATE_JWK`, `OTP_PEPPER` |
@@ -66,10 +68,10 @@ name: `identity`, `catalog`, `commerce`, `notification`, and **`waiting-room` fo
 | `dticket-commerce` | `COMMERCE_DATABASE_URL`, `REDIS_URL`, `TURNSTILE_SECRET`, `PAYMENT_METHODS` (e.g. `VNPAY,MOMO`), and the keys of each gateway it lists: VNPay `VNPAY_TMN_CODE`, `VNPAY_HASH_SECRET`, `VNPAY_PAY_URL`, `VNPAY_API_URL`; MoMo `MOMO_PARTNER_CODE`, `MOMO_ACCESS_KEY`, `MOMO_SECRET_KEY`, `MOMO_ENDPOINT`. Optional: `PAYMENT_PUBLIC_BASE_URL` (overrides the ConfigMap's; the origin the gateways call for IPN / return). Every commerce Pod of a database must get the same gateways: a Pod without one hands that gateway's jobs back every minute (WARN `gateway not enabled in this process`) |
 | `dticket-ticketing` | `TICKETING_DATABASE_URL`, `TICKET_SIGNING_KEYS`, `TICKET_SIGNING_ACTIVE_KID` (the ticket QR keys) |
 | `dticket-notification` | `NOTIFICATION_DATABASE_URL`, `SMTP_*` |
-| `dticket-queue-http`, `dticket-queue-controller` | `WAITINGROOM_DATABASE_URL`, `REDIS_URL`, `INTERNAL_TOKEN` (queue-http, >= 16 chars), `WR_TICKET_KEYS` + `WR_TICKET_ACTIVE_KID`, `WR_ADMISSION_KEYS` + `WR_ADMISSION_ACTIVE_KID` (the waiting room signing keys, queue-http), `TURNSTILE_SECRET` (both: the controller builds the verifier too; a Cloudflare test secret is refused in production). The base ConfigMaps set the queue's production adapters `IDENTITY_MODE=real` (the queue's `mock`/`real`, not commerce's `remote`), `TURNSTILE_MODE=real`, `METRICS_MODE=real`, and `TURNSTILE_HOSTNAMES` as a placeholder (`dticket.example.invalid`): **set the real buyer hostname(s)** in `overlays/prod-gcp/config.yaml` (both queue ConfigMaps), else every join is refused `BOT_CHECK_FAILED`. Unset or `mock` modes, or no `TURNSTILE_HOSTNAMES`, make the queue refuse to start under `APP_ENV=production` |
+| `dticket-queue-http`, `dticket-queue-controller` | `WAITINGROOM_DATABASE_URL`, `REDIS_URL`, `INTERNAL_TOKEN` (queue-http, >= 16 chars), `WR_TICKET_KEYS` + `WR_TICKET_ACTIVE_KID`, `WR_ADMISSION_KEYS` + `WR_ADMISSION_ACTIVE_KID` (the waiting room signing keys, queue-http), `TURNSTILE_SECRET` (both: the controller builds the verifier too; a Cloudflare test secret is refused in production). The base ConfigMaps set the queue's production adapters `IDENTITY_MODE=real` (the queue's `mock`/`real`), `TURNSTILE_MODE=real`, `METRICS_MODE=real`, and `TURNSTILE_HOSTNAMES` as a placeholder (`dticket.example.invalid`): **set the real buyer hostname(s)** in `overlays/prod-gcp/config.yaml` (both queue ConfigMaps), else every join is refused `BOT_CHECK_FAILED`. Unset or `mock` modes, or no `TURNSTILE_HOSTNAMES`, make the queue refuse to start under `APP_ENV=production` |
 | every service Secret above | prod-gcp adds `KAFKA_SASL_USERNAME`, `KAFKA_SASL_PASSWORD` (Managed Kafka service account key), and `REDIS_URL` is `rediss://` (Memorystore) |
 | `dticket-kafkatopics` | `KAFKA_SASL_USERNAME`, `KAFKA_SASL_PASSWORD` (optional Secret of the `kafkatopics` Job: Managed Kafka needs SASL even to create topics) |
-| `dticket-migrate` | `DATABASE_URL` (the owner role `dticket`) |
+| `dticket-migrate` | the six owner DSNs, direct `:5432`, user `dticket` of the instance: `COMMERCE_OWNER_DATABASE_URL` (A), `WAITINGROOM_OWNER_DATABASE_URL`, `CATALOG_OWNER_DATABASE_URL` (B), `IDENTITY_OWNER_DATABASE_URL`, `TICKETING_OWNER_DATABASE_URL`, `NOTIFICATION_OWNER_DATABASE_URL` (C), each ending `/<svc>`. No `DATABASE_URL` (it selects the removed legacy mode). `KRATOS_CUSTOMER_OWNER_DATABASE_URL` and `KRATOS_STAFF_OWNER_DATABASE_URL` (instance C) join in the Ory phase |
 | `dticket-<svc>-grpc-tls` | `tls.crt`, `tls.key` (SAN: `identity`, `catalog`, `commerce`, `notification`; `waiting-room` for `dticket-queue-http-grpc-tls` and `dticket-queue-controller-grpc-tls`), `ca.crt` |
 
 prod-gcp also needs the ConfigMap `dticket-redis-ca` (key `ca.pem`, the Memorystore server CA, a public certificate)
@@ -78,6 +80,8 @@ Service DSNs through the pooler carry `target_session_attrs=read-write` (samples
 
 Not complete for a production launch: the buyer OTP has no provider yet (`OTP_MODE` only accepts `log`, refused
 outside development: identity does not start under `APP_ENV=production`, i.e. in `overlays/dev` and `overlays/prod-gcp`), and the prod values in the ConfigMaps (`KAFKA_BROKERS`, public URLs, `TURNSTILE_HOSTNAMES`, `PAYMENT_RETURN_ORIGINS`) are placeholders.
+
+Replace before deploy (`overlays/prod-gcp/config.yaml`, all placeholders today): `KAFKA_BROKERS`, `PAYMENT_RETURN_ORIGINS`, `TURNSTILE_HOSTNAMES` (both queue ConfigMaps), `ADMIN_MEDIA_ORIGIN` and `ADMIN_UPLOAD_ORIGIN` (ConfigMap `dticket-web`: the backoffice CSP origins, https and not local, else the prod web image refuses to start), the `*.example.invalid` public URLs of base (`PAYMENT_PUBLIC_BASE_URL`, `MEDIA_PUBLIC_BASE_URL`), and `A_IP` / `B_IP` / `C_IP` in the DSNs of the Secrets (the private IPs of the three Cloud SQL instances).
 
 Startup check: `go test ./backend/cmd/...` runs `TestK8sOverlaysStart` in each service's package. It renders every
 overlay (`kubectl kustomize`; skipped without kubectl), assembles each Deployment's env from its ConfigMaps plus

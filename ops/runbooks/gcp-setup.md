@@ -99,93 +99,131 @@ kubectl get gatewayclass          # phải có gke-l7-global-external-managed (G
 
 Autopilot bật sẵn Workload Identity và chọn node theo `resources` của pod; `topology.yaml` của overlay rải pod theo zone. Cập nhật `resources` placeholder của base sau các lần chạy k6 trên staging.
 
-## 4. Cloud SQL Postgres 16 (Enterprise Plus, HA) và pooler
+## 4. Cloud SQL Postgres 16: ba instance (Enterprise Plus, HA) và pooler
+
+Dựng **mới hoàn toàn**: prod chưa có dữ liệu, ba instance tạo rỗng ở đây và `cmd/migrate` tạo database. Nếu sau này đã có prod đang chạy trên một instance `dticket` duy nhất thì tách theo spec `docs/superpowers/specs/2026-12-09-db-per-service-design.md` §6.2 (không phải runbook này).
+
+Mỗi dịch vụ một database cùng tên (§1 của spec); IP ở bên dưới là placeholder `A_IP`, `B_IP`, `C_IP`:
+
+| Instance | Tên | Tier khởi đầu | Database |
+|---|---|---|---|
+| A | `dticket-pg-commerce` | `db-perf-optimized-N-8` | `commerce` |
+| B | `dticket-pg-wrcat` | `db-perf-optimized-N-4` | `waitingroom`, `catalog` (+ sale lock nối thẳng) |
+| C | `dticket-pg-core` | `db-perf-optimized-N-2` | `identity`, `ticketing`, `notification`; pha Ory: `kratos_customer`, `kratos_staff` |
 
 ```bash
-gcloud sql instances create dticket-pg \
-  --database-version=POSTGRES_16 --edition=ENTERPRISE_PLUS --tier=db-perf-optimized-N-8 \
-  --region="$REGION" --availability-type=REGIONAL \
-  --network="projects/$PROJECT_ID/global/networks/$NET" --no-assign-ip \
-  --enable-point-in-time-recovery --backup-start-time=19:00 \
-  --database-flags=max_connections=500,log_min_duration_statement=500
-
-gcloud sql databases create dticket --instance=dticket-pg
-export PG_IP=$(gcloud sql instances describe dticket-pg --format='value(ipAddresses[0].ipAddress)')
+for I in commerce:N-8 wrcat:N-4 core:N-2; do
+  gcloud sql instances create "dticket-pg-${I%%:*}" \
+    --database-version=POSTGRES_16 --edition=ENTERPRISE_PLUS --tier="db-perf-optimized-${I##*:}" \
+    --region="$REGION" --availability-type=REGIONAL \
+    --network="projects/$PROJECT_ID/global/networks/$NET" --no-assign-ip \
+    --enable-point-in-time-recovery --backup-start-time=19:00 \
+    --database-flags=max_connections=300,log_min_duration_statement=500
+done
+# KHÔNG gcloud sql databases create: -create-databases (mục 4.3) tạo database, role và ACL
+export A_IP=$(gcloud sql instances describe dticket-pg-commerce --format='value(ipAddresses[0].ipAddress)')
+export B_IP=$(gcloud sql instances describe dticket-pg-wrcat --format='value(ipAddresses[0].ipAddress)')
+export C_IP=$(gcloud sql instances describe dticket-pg-core --format='value(ipAddresses[0].ipAddress)')
 ```
 
-### 4.1 Managed connection pooling (bắt buộc: transaction + prepared statements)
+`max_connections=300` cho cả ba (C đặt 300 ngay từ đầu để pha Ory khỏi phải khởi động lại instance). Bật Query Insights, PITR (log 7 ngày, bản sao lưu 14 ngày) và cảnh báo theo spec §8 (CPU > 80 % 10 phút, kết nối > 80 % `max_connections`, đĩa > 80 %, chờ pooler > 1 s).
+
+### 4.1 Managed connection pooling (bắt buộc: transaction + prepared statements), trên từng instance
 
 ```bash
-gcloud sql instances patch dticket-pg --enable-connection-pooling \
-  --connection-pooling-flags=pool_mode=transaction,max_prepared_statements=200
+for I in commerce wrcat core; do
+  gcloud sql instances patch "dticket-pg-$I" --enable-connection-pooling \
+    --connection-pooling-flags=pool_mode=transaction,max_prepared_statements=200
+done
 ```
 
 (Đối chiếu tên cờ như đã ghi ở đầu runbook.) Hai điều kiện, thiếu một là hỏng:
 - **`pool_mode=transaction`**: kết nối thật được giữ theo từng transaction (đủ để HPA mở hàng trăm pod).
 - **`max_prepared_statements` > 0** (dev dùng 200): pgx giữ cache prepared statement mặc định và **không** dùng `default_query_exec_mode=exec` (mất kiểu tham số `jsonb`, lỗi `unknown type (OID 0)`). Pooler không có tham số này thì lỗi `prepared statement "stmtcache_…" does not exist` rải rác dưới tải.
 
-Cỡ pool: khởi đầu **50 kết nối thật mỗi role `svc_*`** (6 × 50 = 300), `max_client_conn` ≥ 710, hàng đợi phía pooler ngắn (tương đương `query_wait_timeout` ≈ 10 s nếu cờ có) để client đang chờ lỗi nhanh và nhận 503 thay vì treo; nếu cờ có giới hạn kết nối thật theo database (tương đương `max_db_connections`) thì đặt ≤ 400. Tổng phải dưới `max_connections=500` trừ các kết nối nối thẳng (sale lock 4 × 6 pod catalog = 24, migrate, công cụ) và chỗ của superuser (công thức ở [operations.md, Kết nối Postgres](../../docs/system/operations.md#kết-nối-postgres)). Ghi lại giá trị đã đặt, và chỉnh sau k6 staging.
+Ngân sách kết nối (spec §4.3; phía client = pool mỗi pod × HPA tối đa). Nếu cờ pooler có giới hạn kết nối thật theo role (`max_db_connections` hoặc tương đương) thì đặt theo cột giữa; `max_client_conn` ≥ tổng client; hàng đợi phía pooler ngắn (`query_wait_timeout` ≈ 10 s nếu có) để client đang chờ lỗi nhanh và nhận 503 thay vì treo:
 
-### 4.2 Role owner và role `svc_*`
+| Instance | Client (pod × HPA max) | Kết nối thật qua pooler, mỗi role | Nối thẳng | Còn lại |
+|---|---|---|---|---|
+| A | commerce 20 × 10 = 200 | `svc_commerce` 150 | migrate/công cụ 10 | superuser 3, ~137 dự phòng |
+| B | queue-http 25 × 10 + queue-controller 10 × 2 + catalog 14 × 6 = 354 | `svc_waitingroom` 100, `svc_catalog` 60 | sale lock 4 × 6 = 24, migrate/công cụ 10 | ~100 |
+| C | identity 10 × 6 + ticketing 8 × 6 + notification 8 × 6 = 156 | `svc_identity` 50, `svc_ticketing` 40, `svc_notification` 25 | migrate/công cụ 10; Ory Kratos 79 từ pha Ory | ~95 |
 
-Role `dticket` là **owner** chạy `cmd/migrate`, nối **thẳng** `:5432` (không qua pooler). Role `svc_<schema>` chạy dịch vụ, qua pooler `:6432`.
+Ghi lại giá trị đã đặt và chỉnh sau k6 staging.
+
+### 4.2 User owner và role `svc_*`
+
+Mỗi instance có **một user owner `dticket`** (mật khẩu riêng từng instance, lưu Secret Manager, mục 8). Đó là role chạy `cmd/migrate` trên instance đó, nối **thẳng** `:5432` (không qua pooler); dịch vụ chạy bằng `svc_<db>` qua pooler `:6432`.
 
 ```bash
-gcloud sql users create dticket --instance=dticket-pg --password="$(openssl rand -base64 24)"   # lưu vào Secret Manager (mục 8)
+for I in commerce wrcat core; do
+  gcloud sql users create dticket --instance="dticket-pg-$I" --password="$(openssl rand -base64 24)"
+done
 ```
 
-User tạo bằng `gcloud sql users create` thuộc `cloudsqlsuperuser` (có `CREATEROLE`), không phải superuser thật. Migration 00018 tạo role thiếu dưới dạng `NOLOGIN`, và **migration 00030 chạy `ALTER ROLE svc_<schema> SET search_path = <schema>`** cho từng role: dịch vụ lấy schema từ role (pooler transaction không giữ tham số `search_path` của DSN) và **từ chối khởi động** nếu `SHOW search_path` sai. Vì vậy:
+User tạo bằng `gcloud sql users create` thuộc `cloudsqlsuperuser` (có `CREATEROLE`), **không phải superuser thật**. Điều code thực sự làm (`backend/migrations/bootstrap.go`, các `00001_baseline.sql`):
 
-- role migrate (`dticket`) phải có quyền `ALTER ROLE … SET` trên sáu role `svc_*`: là thành viên `cloudsqlsuperuser` / có `CREATEROLE`, **và (PG16) là người tạo ra role đó hoặc được `ADMIN OPTION` trên nó**;
-- cách đơn giản nhất: **tạo sáu role bằng chính `dticket`** (người tạo tự có `ADMIN OPTION`), với `LOGIN` và mật khẩu:
+1. `migrate -create-databases` kết nối bằng `<SVC>_OWNER_DATABASE_URL` nhưng sang database bảo trì `postgres` của instance đó. Với từng database của instance: nếu chưa có thì `CREATE DATABASE <db>` (owner là `dticket`); nếu đã có mà `pg_has_role(current_user, datdba, 'USAGE')` sai (owner là role khác mà `dticket` không phải thành viên) thì **dừng với lỗi**, vì `REVOKE`/`GRANT` của người không phải owner chỉ báo WARNING và không đổi gì.
+2. Cũng ở bước này: `CREATE ROLE svc_<db> NOLOGIN` nếu chưa có (từ chối nếu role đó đang là SUPERUSER), `REVOKE CONNECT, TEMPORARY ON DATABASE <db> FROM PUBLIC`, `GRANT CONNECT … TO svc_<db>`, rồi kiểm lại ACL (PUBLIC không còn CONNECT/TEMPORARY, `svc_<db>` có CONNECT). Role chỉ tồn tại trên instance chứa database của nó.
+3. Mỗi `00001_baseline.sql` chạy **bằng chính `dticket`** trong database của dịch vụ: tạo role nếu thiếu, **`ALTER ROLE svc_<db> SET search_path = <db>`** (dịch vụ lấy schema từ role vì pooler transaction không giữ `search_path` của DSN, và từ chối khởi động nếu `SHOW search_path` sai), `GRANT USAGE, CREATE ON SCHEMA`, `REVOKE ALL ON SCHEMA public FROM PUBLIC`.
 
-```bash
-# một pod tạm trong VPC để chạy psql (Cloud SQL chỉ có IP riêng)
-kubectl run psql --rm -it --restart=Never --image=postgres:16-alpine -- \
-  psql "host=$PG_IP port=5432 dbname=dticket user=dticket sslmode=require"
-```
-```sql
-CREATE ROLE svc_identity     LOGIN PASSWORD '…';
-CREATE ROLE svc_catalog      LOGIN PASSWORD '…';
-CREATE ROLE svc_commerce     LOGIN PASSWORD '…';
-CREATE ROLE svc_waitingroom  LOGIN PASSWORD '…';
-CREATE ROLE svc_ticketing    LOGIN PASSWORD '…';
-CREATE ROLE svc_notification LOGIN PASSWORD '…';
-```
-
-Nếu các role đã tạo bằng user khác (vd. `postgres`): `GRANT svc_<schema> TO dticket WITH ADMIN OPTION;` cho từng role, nếu không migration 00030 báo `permission denied to alter role`.
+Trên Cloud SQL (PG16) `ALTER ROLE … SET` cần người chạy có `CREATEROLE` **và** là người tạo role đó hoặc có `ADMIN OPTION` trên nó. Vì `-create-databases` do chính `dticket` chạy nên `dticket` là người tạo mọi role `svc_*` và tự có `ADMIN OPTION`: **không tạo role bằng tay, không dùng user khác để tạo**. Nếu role đã lỡ được tạo bằng user khác (vd. `postgres`): `GRANT svc_<db> TO dticket WITH ADMIN OPTION;` cho từng role (nếu database đã có owner khác thì `dticket` phải là thành viên của owner đó, `GRANT <owner> TO dticket`, nếu không `-create-databases` dừng như bước 1), nếu không baseline báo `permission denied to alter role`.
 
 ### 4.3 Migrate (nối thẳng, `cmd/migrate`)
 
-Lần đầu chạy bằng Job `migrate` ở mục 10 (DSN owner trong Secret `dticket-migrate`). Muốn chạy trước khi có Deployment:
+Secret `dticket-migrate` gồm **sáu** `<SVC>_OWNER_DATABASE_URL` (không có `DATABASE_URL`: biến đó chọn chế độ legacy đã bỏ), mỗi cái trỏ `:5432` của đúng instance và đúng database. Job `migrate` ở mục 10 chạy `-create-databases -service=all -backfill-event-state`. Muốn chạy trước khi có Deployment:
 
 ```bash
+OWN() { echo "postgres://dticket:$3@$1:5432/$2?sslmode=require"; }   # $1 IP instance, $2 database, $3 mật khẩu owner của instance đó
 kubectl create namespace dticket
 kubectl -n dticket create secret generic dticket-migrate \
-  --from-literal=DATABASE_URL="postgres://dticket:OWNER_PASSWORD@$PG_IP:5432/dticket?sslmode=require"
+  --from-literal=COMMERCE_OWNER_DATABASE_URL="$(OWN $A_IP commerce "$PW_OWNER_A")" \
+  --from-literal=WAITINGROOM_OWNER_DATABASE_URL="$(OWN $B_IP waitingroom "$PW_OWNER_B")" \
+  --from-literal=CATALOG_OWNER_DATABASE_URL="$(OWN $B_IP catalog "$PW_OWNER_B")" \
+  --from-literal=IDENTITY_OWNER_DATABASE_URL="$(OWN $C_IP identity "$PW_OWNER_C")" \
+  --from-literal=TICKETING_OWNER_DATABASE_URL="$(OWN $C_IP ticketing "$PW_OWNER_C")" \
+  --from-literal=NOTIFICATION_OWNER_DATABASE_URL="$(OWN $C_IP notification "$PW_OWNER_C")"
 kubectl -n dticket run migrate --rm -i --restart=Never --image="$REG/migrate:$TAG" \
-  --env="DATABASE_URL=postgres://dticket:OWNER_PASSWORD@$PG_IP:5432/dticket?sslmode=require" \
-  -- -service=all -backfill-event-state
+  --overrides='{"spec":{"containers":[{"name":"migrate","image":"'"$REG/migrate:$TAG"'","args":["-create-databases","-service=all","-backfill-event-state"],"envFrom":[{"secretRef":{"name":"dticket-migrate"}}]}]}}'
 ```
 
-Kiểm: schema của từng role đã đặt (dịch vụ sẽ từ chối khởi động nếu sai).
+Kiểm: schema của từng role đã đặt, trên từng instance (dịch vụ sẽ từ chối khởi động nếu sai).
 
 ```sql
 SELECT rolname, rolconfig FROM pg_roles WHERE rolname LIKE 'svc\_%' ORDER BY 1;
--- rolconfig = {search_path=identity} (…catalog, commerce, waitingroom, ticketing, notification)
+-- A: svc_commerce {search_path=commerce}; B: svc_catalog, svc_waitingroom; C: svc_identity, svc_notification, svc_ticketing
 ```
 
-### 4.4 Ba DSN khác nhau
+### 4.4 `LOGIN` và mật khẩu cho `svc_*`
 
-Mỗi dịch vụ đọc DSN từ Secret (mục 8). Mẫu đầy đủ ở `deploy/k8s/overlays/prod-gcp/config.yaml`:
+`-create-databases` tạo role `NOLOGIN`. Sau lần migrate đầu, cho `LOGIN` bằng `dticket` của đúng instance (người tạo có `ADMIN OPTION`, đủ quyền):
+
+```bash
+# một pod tạm trong VPC để chạy psql (Cloud SQL chỉ có IP riêng); đổi IP và role theo instance
+kubectl run psql --rm -it --restart=Never --image=postgres:16-alpine -- \
+  psql "host=$A_IP port=5432 dbname=postgres user=dticket sslmode=require"
+```
+```sql
+-- A ($A_IP):  ALTER ROLE svc_commerce     LOGIN PASSWORD '…';
+-- B ($B_IP):  ALTER ROLE svc_waitingroom  LOGIN PASSWORD '…';  ALTER ROLE svc_catalog LOGIN PASSWORD '…';
+-- C ($C_IP):  ALTER ROLE svc_identity     LOGIN PASSWORD '…';  ALTER ROLE svc_ticketing LOGIN PASSWORD '…';  ALTER ROLE svc_notification LOGIN PASSWORD '…';
+```
+
+**Pha Ory (sau):** thêm `KRATOS_CUSTOMER_OWNER_DATABASE_URL` và `KRATOS_STAFF_OWNER_DATABASE_URL` (instance C, `/kratos_customer`, `/kratos_staff`, `:5432`) vào Secret `dticket-migrate` rồi chạy lại `-create-databases`: tạo database, role `svc_kratos_customer` / `svc_kratos_staff` (`NOLOGIN`), ACL, và `GRANT USAGE, CREATE ON SCHEMA public` (không chuyển owner: trên PG16 `cloudsqlsuperuser` không `ALTER … OWNER TO` được role mà nó không `SET ROLE` tới). Rồi `ALTER ROLE svc_kratos_customer LOGIN PASSWORD '…'` (tương tự staff) trên C. `-service=all` bỏ qua hai database này: Ory tự migrate bằng `kratos migrate sql -e --yes` với DSN `postgres://svc_kratos_customer:PW@$C_IP:5432/kratos_customer?sslmode=require` (**nối thẳng**, không qua pooler).
+
+### 4.5 Ba kiểu DSN
+
+Mỗi dịch vụ đọc DSN từ Secret (mục 8). Mẫu đầy đủ ở `deploy/k8s/overlays/prod-gcp/config.yaml`. Mỗi dịch vụ gọi `VerifyDatabase` lúc khởi động: `current_database()` phải đúng database của nó, **path sai trong Secret là crash loop**.
 
 | Biến | Đi đâu | Ghi chú |
 |---|---|---|
-| `<SVC>_DATABASE_URL`, `WAITINGROOM_DATABASE_URL` | `PG_IP:6432` (pooler) | `?search_path=<schema>&target_session_attrs=read-write&sslmode=require` |
-| `CATALOG_SALE_LOCK_DATABASE_URL` | `PG_IP:5432`, **nối thẳng instance** | khoá lệnh bán là advisory lock theo **phiên**; pooler transaction giao phiên cho client khác thì khoá mất tác dụng. Đặt trong Secret `dticket-catalog`. Thiếu biến này catalog rơi về DSN pooler: **sai** |
-| `DATABASE_URL` của `dticket-migrate` | `PG_IP:5432` | owner |
+| `COMMERCE_DATABASE_URL` | `A_IP:6432/commerce` | `?search_path=commerce&target_session_attrs=read-write&sslmode=require` |
+| `WAITINGROOM_DATABASE_URL`, `CATALOG_DATABASE_URL` | `B_IP:6432/waitingroom`, `B_IP:6432/catalog` | như trên |
+| `IDENTITY_DATABASE_URL`, `TICKETING_DATABASE_URL`, `NOTIFICATION_DATABASE_URL` | `C_IP:6432/<db>` | như trên |
+| `CATALOG_SALE_LOCK_DATABASE_URL` | `B_IP:5432/catalog`, **nối thẳng instance** | khoá lệnh bán là advisory lock theo **phiên**; pooler transaction giao phiên cho client khác thì khoá mất tác dụng. Đặt trong Secret `dticket-catalog`. Thiếu biến này catalog rơi về DSN pooler: **sai** |
+| `<SVC>_OWNER_DATABASE_URL` của `dticket-migrate` | `<IP instance>:5432/<db>` | user `dticket`, mục 4.3 |
 
-Rollback `*_MODE=inprocess` của commerce cần DSN owner nối thẳng `:5432` (xem [operations.md](../../docs/system/operations.md#cờ-khởi-động-và-rollback)).
+Không còn rollback `*_MODE=inprocess` (đã bỏ cùng việc tách database). Rollback là image trước + cùng DSN.
 
 ## 5. Memorystore Redis (Standard, AUTH + mã hoá đường truyền)
 
@@ -311,31 +349,31 @@ Mỗi Secret `dticket-<svc>` (khoá theo [deploy/k8s/README.md](../../deploy/k8s
 ```bash
 KS="--from-literal=KAFKA_SASL_USERNAME=$KAFKA_SASL_USERNAME --from-literal=KAFKA_SASL_PASSWORD=$KAFKA_SASL_PASSWORD"
 RU="rediss://:$REDIS_AUTH@$REDIS_HOST:$REDIS_PORT/0"
-DSN() { echo "postgres://svc_$1:$2@$PG_IP:6432/dticket?search_path=$1&target_session_attrs=read-write&sslmode=require"; }
+DSN() { echo "postgres://svc_$1:$3@$2:6432/$1?search_path=$1&target_session_attrs=read-write&sslmode=require"; }   # DSN <db> <IP instance> <mật khẩu>
 
 kubectl -n dticket create secret generic dticket-identity $KS \
-  --from-literal=IDENTITY_DATABASE_URL="$(DSN identity "$PW_IDENTITY")" --from-literal=REDIS_URL="$RU" \
+  --from-literal=IDENTITY_DATABASE_URL="$(DSN identity $C_IP "$PW_IDENTITY")" --from-literal=REDIS_URL="$RU" \
   --from-literal=IDENTITY_PRIVATE_JWK="$IDENTITY_PRIVATE_JWK" --from-literal=OTP_PEPPER="$OTP_PEPPER"
 
 kubectl -n dticket create secret generic dticket-catalog $KS \
-  --from-literal=CATALOG_DATABASE_URL="$(DSN catalog "$PW_CATALOG")" \
-  --from-literal=CATALOG_SALE_LOCK_DATABASE_URL="postgres://svc_catalog:$PW_CATALOG@$PG_IP:5432/dticket?search_path=catalog&sslmode=require" \
+  --from-literal=CATALOG_DATABASE_URL="$(DSN catalog $B_IP "$PW_CATALOG")" \
+  --from-literal=CATALOG_SALE_LOCK_DATABASE_URL="postgres://svc_catalog:$PW_CATALOG@$B_IP:5432/catalog?search_path=catalog&sslmode=require" \
   --from-literal=S3_ACCESS_KEY="$HMAC_ID" --from-literal=S3_SECRET_KEY="$HMAC_SECRET"      # + S3_* còn lại
 
 kubectl -n dticket create secret generic dticket-commerce $KS \
-  --from-literal=COMMERCE_DATABASE_URL="$(DSN commerce "$PW_COMMERCE")" --from-literal=REDIS_URL="$RU" \
+  --from-literal=COMMERCE_DATABASE_URL="$(DSN commerce $A_IP "$PW_COMMERCE")" --from-literal=REDIS_URL="$RU" \
   --from-literal=PAYMENT_METHODS=VNPAY,MOMO --from-literal=TURNSTILE_SECRET="$TURNSTILE_SECRET"   # + VNPAY_*, MOMO_*
 
 kubectl -n dticket create secret generic dticket-ticketing $KS \
-  --from-literal=TICKETING_DATABASE_URL="$(DSN ticketing "$PW_TICKETING")" \
+  --from-literal=TICKETING_DATABASE_URL="$(DSN ticketing $C_IP "$PW_TICKETING")" \
   --from-literal=TICKET_SIGNING_KEYS="$TICKET_SIGNING_KEYS" --from-literal=TICKET_SIGNING_ACTIVE_KID="$TICKET_SIGNING_ACTIVE_KID"
 
 kubectl -n dticket create secret generic dticket-notification $KS \
-  --from-literal=NOTIFICATION_DATABASE_URL="$(DSN notification "$PW_NOTIFICATION")"                # + SMTP_*
+  --from-literal=NOTIFICATION_DATABASE_URL="$(DSN notification $C_IP "$PW_NOTIFICATION")"                # + SMTP_*
 
 for Q in queue-http queue-controller; do
   kubectl -n dticket create secret generic dticket-$Q $KS \
-    --from-literal=WAITINGROOM_DATABASE_URL="$(DSN waitingroom "$PW_WAITINGROOM")" --from-literal=REDIS_URL="$RU" \
+    --from-literal=WAITINGROOM_DATABASE_URL="$(DSN waitingroom $B_IP "$PW_WAITINGROOM")" --from-literal=REDIS_URL="$RU" \
     --from-literal=INTERNAL_TOKEN="$INTERNAL_TOKEN" --from-literal=WR_TICKET_KEYS="$WR_TICKET_KEYS" \
     --from-literal=WR_ADMISSION_KEYS="$WR_ADMISSION_KEYS" --from-literal=TURNSTILE_SECRET="$TURNSTILE_SECRET"
 done
@@ -421,7 +459,7 @@ Gateway cấp IP và cert mất vài phút: `kubectl -n dticket get gateway dtic
 ## 11. Kiểm sau khi dựng
 
 1. **Pod và probe:** `kubectl -n dticket get pods` (mọi pod `Ready`). Mỗi dịch vụ có `/healthz` và `/readyz` trên cổng internal (bảng cổng ở README k8s): `kubectl -n dticket port-forward deploy/commerce 9020:9020` rồi `curl -s localhost:9020/readyz` (đỏ chỉ khi Postgres mất).
-2. **Role và schema:** log khởi động không có `search_path`; nếu dịch vụ thoát với lỗi `search_path` thì sai bước 4.2 / 4.3.
+2. **Role và schema:** log khởi động không có `search_path`; nếu dịch vụ thoát với lỗi `search_path` thì sai bước 4.2 / 4.3 / 4.4.
 3. **Đếm replica:** `kubectl -n dticket logs deploy/commerce | grep "commerce replicas"` ra `count=<số pod commerce>` (không phải số trong `API_TASK_COUNT`); đổi `kubectl scale` thì log đổi sau tối đa 15 giây.
 4. **Qua gateway công khai:** `curl -s https://DOMAIN/wr/v1/status | jq .state`, `curl -s https://DOMAIN/v1/events | jq '.items|length'`.
 5. **IP thật:** gửi 12 request tới `POST https://DOMAIN/v1/checkin/enroll` từ một máy: các request sau thứ 5 trả 429 (10 r/phút mỗi IP, burst 5). Từ máy thứ hai, request đầu vẫn 4xx của nghiệp vụ, không 429: chứng tỏ rate limit theo IP người mua, không theo VIP.
@@ -435,7 +473,7 @@ Làm trên staging trước, lúc không có tải thật, và ghi thời gian t
 
 ```bash
 # Cloud SQL: chuyển sang bản dự phòng
-gcloud sql instances failover dticket-pg
+for I in commerce wrcat core; do gcloud sql instances failover "dticket-pg-$I"; done   # từng instance một, đo riêng
 # Memorystore Standard: failover tay (limited-data-loss: chỉ lỗi nếu mất dữ liệu trong ngưỡng)
 gcloud redis instances failover dticket-redis --region="$REGION" --data-protection-mode=limited-data-loss
 ```
@@ -453,8 +491,8 @@ Ngoài [operations.md, điều kiện go-live](../../docs/system/operations.md#�
 
 - [ ] **Image `dticket/web` bản production, không cờ dev.** Bundle: build bằng `--build-arg BUILD_MODE=prod` (mục 1; `pnpm pages:build:prod` tắt `VITE_DEV_TOKEN_FRAGMENT`, `VITE_CHECKIN_TEST_HOOK`, `VITE_PAYMENT_SANDBOX`, đòi `VITE_TURNSTILE_SITE_KEY` thật và `VITE_PAYMENT_METHODS=VNPAY,MOMO`, rồi `tools/web/prod-build.mjs verify` quét `dist/`; kiểm lại một `dist` bất kỳ: `node tools/web/prod-build.mjs verify <dir…>`). nginx: image prod không có listener :3000 / :4020 hay route `/dev/*` (build tự kiểm bằng `dticket-nginx-check prod`; `pnpm test:gateway` kiểm biến thể `[prod]`), vẫn nạp `real_ip.conf` và `upstreams.conf` như bản compose (ConfigMap của overlay thay hai file này). Kiểm image đã đẩy bằng lệnh `dticket-nginx-check` ở mục 1 (phải in `ok`). `ADMIN_MEDIA_ORIGIN` / `ADMIN_UPLOAD_ORIGIN` trong ConfigMap `dticket-web` đã thay placeholder bằng origin thật.
 - [ ] `LB_STATIC_IP` đã thay bằng IP tĩnh thật (mục 9); `kubectl -n dticket get pods -l app.kubernetes.io/name=web` không crash-loop.
-- [ ] Cloud SQL: `pool_mode=transaction`, `max_prepared_statements` > 0; role migrate có quyền `ALTER ROLE … SET` (mục 4.2); `SELECT rolconfig FROM pg_roles` đúng sáu schema.
-- [ ] `CATALOG_SALE_LOCK_DATABASE_URL` trỏ thẳng `PG_IP:5432` (không phải `:6432`).
+- [ ] Cloud SQL: `pool_mode=transaction`, `max_prepared_statements` > 0; trên cả ba instance; `dticket` của từng instance là người tạo các role `svc_*` (mục 4.2); `SELECT rolconfig FROM pg_roles` đúng sáu schema.
+- [ ] `CATALOG_SALE_LOCK_DATABASE_URL` trỏ thẳng `B_IP:5432/catalog` (không phải `:6432`); mỗi DSN dịch vụ có path đúng database của nó (`VerifyDatabase`), IP đúng instance (A commerce; B waitingroom, catalog; C identity, ticketing, notification).
 - [ ] Redis `rediss://` + CA: `redis-ca.pem` chứa mọi CA của `serverCaCerts`; `openssl s_client … -verify_ip "$REDIS_HOST"` trả `0 (ok)` (chứng chỉ Memorystore khớp đúng IP app nối tới, mục 5); log của identity, commerce, queue không có lỗi TLS; Kafka SASL: Job `kafkatopics` hoàn tất, mọi dịch vụ không có lỗi `SASL`.
 - [ ] Hoàn tiền gọi lại sau khi pod chết kiểm đúng một lần trên sandbox (mục 11.8).
 - [ ] Bài kiểm GCS (mục 7) và CORS bucket upload.

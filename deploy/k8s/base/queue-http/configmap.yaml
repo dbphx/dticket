@@ -5,13 +5,14 @@ kind: ConfigMap
 metadata:
   name: dticket-queue-http
 data:
+  PG_INSTANCE: "pg-wrcat" # spec 2026-12-09 §1: the Postgres instance of this service's database, a label of the pool gauges
   WR_ROLE: "http"
   QUEUE_HTTP_PORT: "3000"
   WR_HTTP_INTERNAL_ADDR: ":3090"
   ADMIN_ENABLED: "true"
   NODE_ENV: "production"
   # The queue's adapters (internal/wr/adapters): production (APP_ENV=production, dticket-common) refuses mock or unset
-  # modes. IDENTITY_MODE here is the queue's mock|real (its token verifier), not commerce's remote|inprocess.
+  # modes. IDENTITY_MODE here is the queue's mock|real (its token verifier).
   # METRICS_MODE=real: the controller reads the api's published health (apihealth), no external pipeline.
   IDENTITY_MODE: "real"
   TURNSTILE_MODE: "real" # TURNSTILE_SECRET comes from the Secret dticket-queue-http (README.md)
@@ -22,8 +23,6 @@ data:
   IDENTITY_JWKS_URL: "http://identity:4021/v1/auth/.well-known/jwks.json"
   IDENTITY_GRPC: "identity:9021"
   TRUST_PROXY_HOPS: "1"
-  WR_ORDER_EVENTS: "kafka"
-  WR_AVAILABILITY_SOURCE: "projection"
   GRPC_TLS_CERT: "/etc/dticket/grpc-tls/tls.crt"
   GRPC_TLS_KEY: "/etc/dticket/grpc-tls/tls.key"
   GRPC_TLS_CA: "/etc/dticket/grpc-tls/ca.crt"

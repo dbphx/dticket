@@ -5,11 +5,11 @@ kind: ConfigMap
 metadata:
   name: dticket-catalog
 data:
+  PG_INSTANCE: "pg-wrcat" # spec 2026-12-09 §1: the Postgres instance of this service's database, a label of the pool gauges
   CATALOG_HTTP_ADDR: ":4022"
   CATALOG_GRPC_ADDR: ":9022"
   CATALOG_INTERNAL_ADDR: ":9122"
   COMMERCE_GRPC_ADDR: "commerce:9023"
-  AVAILABILITY_SOURCE: "projection"
   MEDIA_PUBLIC_BASE_URL: "https://media.example.invalid"
   GRPC_TLS_CERT: "/etc/dticket/grpc-tls/tls.crt"
   GRPC_TLS_KEY: "/etc/dticket/grpc-tls/tls.key"

@@ -5,6 +5,7 @@ kind: ConfigMap
 metadata:
   name: dticket-ticketing
 data:
+  PG_INSTANCE: "pg-core" # spec 2026-12-09 §1: the Postgres instance of this service's database, a label of the pool gauges
   TICKETING_HTTP_ADDR: ":4024"
   TICKETING_INTERNAL_ADDR: ":9124"
   IDENTITY_JWKS_URL: "http://identity:4021/v1/auth/.well-known/jwks.json"

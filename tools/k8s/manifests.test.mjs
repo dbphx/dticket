@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -58,7 +58,7 @@ test('one Deployment, Service, PodDisruptionBudget and ConfigMap per service', (
   assert.deepEqual(of('Job').map((d) => d.name).sort(), ['kafkatopics', 'migrate']);
   // Deploy step 3 (operations.md): the migrations, then the event state backfill (as compose's migrate does)
   const migrate = of('Job').find((d) => d.name === 'migrate').text;
-  assert.match(migrate, /args:\n\s+- -service=all\n\s+- -backfill-event-state\n/, 'migrate Job args');
+  assert.match(migrate, /args:\n\s+- -create-databases\n\s+- -service=all\n\s+- -backfill-event-state\n/, 'migrate Job args');
   // the kafkatopics Job authenticates to Managed Kafka (SASL) with an optional Secret; beyond the dev case it must stay
   const kt = of('Job').find((d) => d.name === 'kafkatopics').text;
   assert.match(kt, /- secretRef:[^\n]*\n\s+name: dticket-kafkatopics\n\s+optional: true\n/, 'kafkatopics Job envFrom secretRef dticket-kafkatopics (optional)');
@@ -315,12 +315,82 @@ test('prod-gcp: every *_DATABASE_URL sample carries target_session_attrs=read-wr
   const samples = [...files.matchAll(/^.*?([A-Z_]*_DATABASE_URL)\b.*?(postgres(?:ql)?:\/\/\S+)/gm)];
   assert.ok(samples.length >= 7, `expected a DSN sample per service, found ${samples.length}`);
   for (const [, key, dsn] of samples) {
-    if (key === 'CATALOG_SALE_LOCK_DATABASE_URL' || key === 'DATABASE_URL') {
+    if (key === 'CATALOG_SALE_LOCK_DATABASE_URL' || key === 'DATABASE_URL' || key.endsWith('_OWNER_DATABASE_URL')) {
       assert.match(dsn, /:5432\//, `${key} sample goes straight to Postgres :5432`);
     } else {
       assert.match(dsn, /target_session_attrs=read-write/, `${key} sample`);
       assert.doesNotMatch(dsn, /default_query_exec_mode/, `${key} sample`);
     }
+  }
+});
+
+// spec §1 / §4.2: every sample names its own database on its instance placeholder (A commerce; B waitingroom, catalog, the
+// sale lock on :5432; C identity, ticketing, notification); the pooled ones go to :6432
+const INSTANCE_IP = { 'pg-commerce': 'A_IP', 'pg-wrcat': 'B_IP', 'pg-core': 'C_IP' };
+test('prod-gcp: every DSN sample is /<svc> on its instance placeholder (A_IP, B_IP, C_IP), none on /dticket', () => {
+  const text = readText('deploy/k8s/overlays/prod-gcp/config.yaml');
+  const samples = [...text.matchAll(/^#\s+([A-Z_]*DATABASE_URL)=(postgres(?:ql)?:\/\/\S+)/gm)];
+  const seen = new Set();
+  for (const [, key, dsn] of samples) {
+    const d = parseDSN(dsn);
+    const owner = OWNER_DSN[key];
+    const svc = key === 'CATALOG_SALE_LOCK_DATABASE_URL' ? 'catalog' : owner ?? SERVICE_DSN[key];
+    assert.ok(svc, `${key}: not a service DSN`);
+    seen.add(key);
+    const port = key === 'CATALOG_SALE_LOCK_DATABASE_URL' || owner ? 5432 : 6432; // the owner DSN of migrate is direct too
+    assert.equal(d.path, `/${svc}`, key);
+    assert.equal(d.host, `${INSTANCE_IP[INSTANCE[svc]]}:${port}`, key);
+    assert.equal(d.user, owner ? 'dticket' : `svc_${svc}`, key);
+    if (!owner) assert.match(dsn, new RegExp(`search_path=${svc}(&|$)`), key);
+  }
+  for (const k of [...Object.keys(SERVICE_DSN), 'CATALOG_SALE_LOCK_DATABASE_URL']) assert.ok(seen.has(k), `a sample of ${k}`);
+  assert.doesNotMatch(text, LEGACY_DSN);
+  assert.doesNotMatch(text, /PRIVATE_IP|PG_LEGACY_DATABASE/);
+  // fresh provisioning (task 9 ruling): no live-split runbook
+  assert.ok(!existsSync(join(root, 'ops/runbooks/db-split.md')));
+});
+
+test('README: dticket-migrate holds the six <SVC>_OWNER_DATABASE_URL and no DATABASE_URL; a wrong DSN path is a crash loop; the replace list names the admin origins', () => {
+  const readme = readText('deploy/k8s/README.md');
+  const row = /^\| `dticket-migrate` \|(.*)$/m.exec(readme)?.[1];
+  assert.ok(row, 'dticket-migrate row');
+  for (const k of Object.keys(OWNER_DSN).filter((k) => !k.startsWith('KRATOS'))) assert.match(row, new RegExp(`\`${k}\``), k);
+  assert.match(row, /No `DATABASE_URL`/);
+  assert.doesNotMatch(row.replace(/No `DATABASE_URL`/, '').replace(/\w+_OWNER_DATABASE_URL/g, ''), /DATABASE_URL/);
+  assert.match(readme, /VerifyDatabase/);
+  assert.match(readme, /crash loop/i);
+  assert.match(readme, /replace before deploy[\s\S]*ADMIN_MEDIA_ORIGIN[\s\S]*ADMIN_UPLOAD_ORIGIN/i);
+});
+
+// platform.RemovedMode callers (backend/internal/api/config.go removedModes, catalog_config.go, wr/config/config.go): the
+// keys selected a cross-database mode; what is left of each is a single accepted value with no code behind it
+const REMOVED_KEYS = ['CUSTOMER_SOURCE', 'SALE_STATE_SOURCE', 'GUARD_QUEUE_SOURCE', 'TICKETING_MODE', 'NOTIFICATION_MODE',
+  'AVAILABILITY_SOURCE', 'WR_AVAILABILITY_SOURCE', 'WR_ORDER_EVENTS'];
+const REMOVED_VALUES = [['IDENTITY_MODE', 'inprocess'], ['IDENTITY_MODE', 'remote']]; // commerce's IDENTITY_MODE; the queue's real|mock stays
+test('deploy/k8s: no removed cross-database setting (RemovedMode) is set in any ConfigMap, base or overlay', () => {
+  for (const [name, set] of [['base', docs], ['dev', dev], ['dev-hpa', devHpa], ['prod-gcp', prod]]) {
+    for (const c of of('ConfigMap', set)) {
+      for (const k of REMOVED_KEYS) assert.doesNotMatch(c.text, new RegExp(`^\\s+${k}:`, 'm'), `${name} ${c.name} ${k}`);
+      for (const [k, v] of REMOVED_VALUES) assert.doesNotMatch(c.text, new RegExp(`^\\s+${k}:\\s*"?${v}"?\\s*(#.*)?$`, 'm'), `${name} ${c.name} ${k}=${v}`);
+    }
+  }
+  const files = execFileSync('find', ['deploy/k8s', '-type', 'f'], { cwd: root, encoding: 'utf8' }).split('\n').filter(Boolean);
+  for (const f of files) {
+    const t = readText(f);
+    for (const k of REMOVED_KEYS) assert.doesNotMatch(t, new RegExp(`^\\s*(?:-\\s*)?${k}[:=]`, 'm'), `${f} ${k}`);
+  }
+});
+
+// spec §8: the pool gauges carry the instance name; the instance of each service's database is spec §1
+const PG_INSTANCE_OF = { identity: 'identity', catalog: 'catalog', commerce: 'commerce', ticketing: 'ticketing', notification: 'notification',
+  'queue-http': 'waitingroom', 'queue-controller': 'waitingroom' };
+test('every service ConfigMap sets PG_INSTANCE to the instance of its database (spec §1), in base and every overlay', () => {
+  for (const [name, set] of [['base', docs], ['dev', dev], ['dev-hpa', devHpa], ['prod-gcp', prod]]) {
+    for (const [svc, db] of Object.entries(PG_INSTANCE_OF)) {
+      const c = of('ConfigMap', set).find((d) => d.name === `dticket-${svc}`)?.text ?? '';
+      assert.match(c, new RegExp(`^  PG_INSTANCE: "?${INSTANCE[db]}"?$`, 'm'), `${name} dticket-${svc}`);
+    }
+    for (const svc of ['web']) assert.doesNotMatch(of('ConfigMap', set).find((d) => d.name === `dticket-${svc}`)?.text ?? '', /PG_INSTANCE/);
   }
 });
 
