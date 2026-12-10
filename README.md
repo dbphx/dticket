@@ -6,8 +6,9 @@ Ticketing with a virtual waiting room. Backend in Go (`backend/`: `cmd/queue`, `
 
 ## Run locally
 
-- `pnpm dev`: postgres, redis and nginx (`:8080`) in docker (`docker compose --profile dev`), the Go
-  binaries on the host. Stop with Ctrl-C, then `docker compose --profile dev down`.
+- `pnpm dev`: the three Postgres instances, pgbouncer, redis and nginx (`:8080`) in docker (`docker compose --profile dev`), the Go
+  binaries on the host. Stop with Ctrl-C, then `docker compose --profile dev stop` (never `down`:
+  `docs/system/operations.md` "Reset DB dev").
 - `pnpm load:stack` / `pnpm load:stop`: the load-test stack (`tools/loadtest/wr/README.md`).
 
 ## Tests
@@ -34,9 +35,9 @@ pnpm full:down   # a stop (never compose down: docs/system/operations.md "Reset 
 
 - Services: `keys` and `migrate` (one-shots: dev keys into the `keys` volume, goose `Up` + `-seed`),
   `queue-http`, `queue-controller` (one replica each; `pnpm full:up:scale` runs 2 of each plus 3 commerce, one controller logs `became leader`), `commerce`, `web` (nginx with both Vite
-  apps, `infra/compose/nginx.conf`), postgres, redis.
+  apps, `infra/compose/nginx.conf`), `pg-commerce` / `pg-wrcat` / `pg-core`, pgbouncer, redis.
 - Own project name `dticket-full`, so its volumes never touch the `pnpm dev` data. It uses the same host
-  ports (`:8080`, `:5432`, `:6379`, `127.0.0.1:3000` admin, `127.0.0.1:4020` api dev routes): stop
+  ports (`:8080`, `:5441`–`:5443`, `:6432`, `:6379`, `127.0.0.1:3000` admin, `127.0.0.1:4020` api dev routes): stop
   `pnpm dev` and `docker compose --profile dev stop` first.
 - Local only: the web image is built with `pnpm pages:build` (`VITE_DEV_TOKEN_FRAGMENT=1`, the dev
   `#token=` hand-off; production: `apps/web/Dockerfile --build-arg BUILD_MODE=prod`, i.e. `pnpm pages:build:prod`) and the api runs with `APP_ENV=development`, `IDENTITY_DEV=1`, `OTP_MODE=log`.
