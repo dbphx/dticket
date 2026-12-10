@@ -74,8 +74,15 @@ func addID(ctx context.Context, tx pgx.Tx, aggregate, key, typ string, payload a
 	if err != nil {
 		return "", err
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO outbox (id, aggregate, key, type, payload, traceparent, created_at, headers)
-      VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp(), $7::jsonb)`, id, aggregate, key, typ, string(b), traceParent(ctx), hjson)
+	if hjson == nil {
+		// Add / AddID: the statement that existed before the headers column, so it also runs on a database
+		// without it (cmd/migrate's legacy monolith mode writes outbox rows through Add).
+		_, err = tx.Exec(ctx, `INSERT INTO outbox (id, aggregate, key, type, payload, traceparent, created_at)
+      VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp())`, id, aggregate, key, typ, string(b), traceParent(ctx))
+	} else {
+		_, err = tx.Exec(ctx, `INSERT INTO outbox (id, aggregate, key, type, payload, traceparent, created_at, headers)
+      VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp(), $7::jsonb)`, id, aggregate, key, typ, string(b), traceParent(ctx), *hjson)
+	}
 	return id.String(), err
 }
 
