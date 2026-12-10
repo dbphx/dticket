@@ -42,6 +42,7 @@ const CUSTOMERS = Math.max(1, Math.min(envNum('CUSTOMERS', tokens.length - 100),
 
 const holdMs = new Trend('checkout_hold_ms', true);
 const payMs = new Trend('checkout_pay_ms', true);
+const ipnMs = new Trend('checkout_ipn_ms', true); // POST /v1/payments/mock/ipn answered 200 (the IPN apply latency)
 const e5xx = new Rate('checkout_5xx');
 const unexpectedC = new Counter('checkout_unexpected');
 const ticketsHeld = new Counter('checkout_tickets_held');
@@ -148,6 +149,7 @@ function pay(c, orderId) {
   delete fields.browser;
   const ipn = http.post(`${BASE}/v1/payments/mock/ipn`, fields, { tags: { name: 'ipn' }, timeout: '30s' });
   note(ipn, 'ipn');
+  if (ipn.status === 200) ipnMs.add(ipn.timings.duration);
   payMs.add(Date.now() - t0);
   return ipn.status === 200;
 }

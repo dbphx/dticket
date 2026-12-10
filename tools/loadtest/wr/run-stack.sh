@@ -45,7 +45,10 @@ export WR_NGINX_CONF="$STACK/nginx.bench.conf"
 echo "== keys, build"
 pnpm -s keys:dev >/dev/null
 pnpm -s build >/dev/null              # turbo build (waiting-page dist served by nginx)
-(cd "$ROOT/backend" && go build -o bin/ ./cmd/queue ./cmd/identity ./cmd/catalog ./cmd/commerce ./cmd/ticketing ./cmd/notification)   # → backend/bin/{queue,identity,catalog,commerce,ticketing,notification}
+# SKIP_BUILD=1 skips the go build (A/B runs); BIN_DIR (default backend/bin) is where the binaries are started from
+if [[ -z "${SKIP_BUILD:-}" ]]; then
+  (cd "$ROOT/backend" && go build -o bin/ ./cmd/queue ./cmd/identity ./cmd/catalog ./cmd/commerce ./cmd/ticketing ./cmd/notification)   # → backend/bin/{queue,identity,catalog,commerce,ticketing,notification}
+fi
 
 echo "== docker (pg-commerce, pg-wrcat, pg-core, pgbouncer, redis, kafka + topics, nginx bench config)"
 "${COMPOSE[@]}" up -d --wait --force-recreate nginx pg-commerce pg-wrcat pg-core pgbouncer redis kafka
@@ -62,7 +65,7 @@ export IDENTITY_JWKS_URL=http://localhost:4021/v1/auth/.well-known/jwks.json IDE
 
 start_go() { # binary, name, env... (the Go binaries load .env.example/.env/.env.local themselves with -envfile)
   local bin="$1" name="$2"; shift 2
-  env "$@" "$ROOT/backend/bin/$bin" -envfile -root "$ROOT" >"$LOGS/$name.log" 2>&1 </dev/null &
+  env "$@" "${BIN_DIR:-$ROOT/backend/bin}/$bin" -envfile -root "$ROOT" >"$LOGS/$name.log" 2>&1 </dev/null &
   echo "$! $name" >>"$STACK/pids"
 }
 
