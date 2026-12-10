@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"go.opentelemetry.io/otel/propagation"
 
+	"github.com/dticket/backend/internal/platform/kafkax"
 	"github.com/dticket/backend/internal/platform/tracing"
 )
 
@@ -32,6 +33,36 @@ func Add(ctx context.Context, tx pgx.Tx, aggregate, key, typ string, payload any
 
 // AddID is Add returning the row's id.
 func AddID(ctx context.Context, tx pgx.Tx, aggregate, key, typ string, payload any) (string, error) {
+	return addID(ctx, tx, aggregate, key, typ, payload, nil)
+}
+
+// AddWith is Add with Kafka headers for the record: the relay copies them after its own envelope headers
+// (which always win). Only kafkax.OutboxHeaderAllowed names with a non-empty value are accepted; anything
+// else is an error and nothing is inserted. nil or empty headers write NULL, exactly like Add. The lock rule
+// of Add applies (TestOutboxAddAfterLock scans AddWith call sites too).
+func AddWith(ctx context.Context, tx pgx.Tx, aggregate, key, typ string, payload any, headers map[string]string) error {
+	_, err := addID(ctx, tx, aggregate, key, typ, payload, headers)
+	return err
+}
+
+func addID(ctx context.Context, tx pgx.Tx, aggregate, key, typ string, payload any, headers map[string]string) (string, error) {
+	var hjson *string
+	if len(headers) > 0 {
+		for k, v := range headers {
+			if !kafkax.OutboxHeaderAllowed(k) {
+				return "", fmt.Errorf("outbox: header %q is not allowed on %s", k, typ)
+			}
+			if v == "" {
+				return "", fmt.Errorf("outbox: empty value of header %q on %s", k, typ)
+			}
+		}
+		hb, err := json.Marshal(headers)
+		if err != nil {
+			return "", fmt.Errorf("outbox headers marshal: %w", err)
+		}
+		hs := string(hb)
+		hjson = &hs
+	}
 	if key == "" {
 		return "", errors.New("outbox: empty key for " + typ)
 	}
@@ -43,8 +74,8 @@ func AddID(ctx context.Context, tx pgx.Tx, aggregate, key, typ string, payload a
 	if err != nil {
 		return "", err
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO outbox (id, aggregate, key, type, payload, traceparent, created_at)
-      VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp())`, id, aggregate, key, typ, string(b), traceParent(ctx))
+	_, err = tx.Exec(ctx, `INSERT INTO outbox (id, aggregate, key, type, payload, traceparent, created_at, headers)
+      VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp(), $7::jsonb)`, id, aggregate, key, typ, string(b), traceParent(ctx), hjson)
 	return id.String(), err
 }
 

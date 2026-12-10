@@ -37,6 +37,21 @@ const (
 	HeaderTraceState  = "tracestate"
 )
 
+// Headers a producer sets through outbox.AddWith (the outbox.headers column); the relay copies only these.
+const (
+	// HeaderVertical is the vertical of the order an event belongs to (e.g. "merch").
+	HeaderVertical = "dt-vertical"
+	// HeaderIdempotencyKey correlates a saga command with its reply: <sagaId>:<step>:<action>.
+	HeaderIdempotencyKey = "dt-idempotency-key"
+)
+
+// OutboxHeaderAllowed reports whether name may be carried by outbox.headers: exactly HeaderVertical and
+// HeaderIdempotencyKey. Anything else (the fixed envelope headers included) is refused on write and ignored
+// by the relay, so a column can never override dt-event-id, dt-seq, traceparent …
+func OutboxHeaderAllowed(name string) bool {
+	return name == HeaderVertical || name == HeaderIdempotencyKey
+}
+
 // Headers the consumer adds to a record it moves to its group's DLQ topic.
 const (
 	HeaderDLQTopic     = "dt-dlq-topic"

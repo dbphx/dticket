@@ -36,6 +36,7 @@ package outboxrelay
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -315,11 +316,12 @@ type row struct {
 	seq                              int64
 	traceparent                      *string
 	createdAt                        time.Time
+	headers                          []byte // outbox.headers (jsonb), nil when NULL
 }
 
 // readBatchSQL: the unpublished rows of a routed type in seq order, minus every row at or after a parked row
 // of its key (outbox_parked: only parked rows are indexed).
-const readBatchSQL = `SELECT o.id::text, o.seq, o.key, o.type, o.aggregate, o.payload::text, o.traceparent, o.created_at
+const readBatchSQL = `SELECT o.id::text, o.seq, o.key, o.type, o.aggregate, o.payload::text, o.traceparent, o.created_at, o.headers
   FROM outbox o WHERE o.published_at IS NULL AND o.type = ANY($1::text[])
    AND NOT EXISTS (SELECT 1 FROM outbox p WHERE p.parked_at IS NOT NULL AND p.published_at IS NULL
                      AND p.key = o.key AND p.seq <= o.seq)
@@ -345,7 +347,7 @@ func (r *Relay) publishBatch(ctx context.Context) (int, error) {
 	}
 	batch, err := pgx.CollectRows(rows, func(c pgx.CollectableRow) (row, error) {
 		var x row
-		return x, c.Scan(&x.id, &x.seq, &x.key, &x.typ, &x.aggregate, &x.payload, &x.traceparent, &x.createdAt)
+		return x, c.Scan(&x.id, &x.seq, &x.key, &x.typ, &x.aggregate, &x.payload, &x.traceparent, &x.createdAt, &x.headers)
 	})
 	if err != nil || len(batch) == 0 {
 		return 0, err
@@ -363,7 +365,11 @@ func (r *Relay) publishBatch(ctx context.Context) (int, error) {
 			ids, topics = append(ids, x.id), append(topics, "")
 			continue
 		}
-		m := message(topic, r.o.Schema, x)
+		m, refused, herr := message(topic, r.o.Schema, x)
+		if herr != nil || len(refused) > 0 {
+			r.o.Log.Error("outbox relay: outbox.headers refused, record published without them", "schema", r.o.Schema,
+				"id", x.id, "key", x.key, "refused", refused, "err", herr)
+		}
 		if n := recordSize(m); n > MaxRecordBytes {
 			park = append(park, parked{x.id, x.key, fmt.Sprintf("record of %d bytes exceeds %d", n, MaxRecordBytes)})
 			stopped[x.key] = true
@@ -453,8 +459,10 @@ func (r *Relay) publishBatch(ctx context.Context) (int, error) {
 	return len(batch), nil
 }
 
-// message is the Kafka record of x on topic (the plan's envelope).
-func message(topic, schema string, x row) kafkax.Message {
+// message is the Kafka record of x on topic (the plan's envelope) and the names of the x.headers keys it
+// refused (not allow-listed, or a value that is not a non-empty string); err is set when x.headers is not a
+// JSON object of strings (none of it is used). A fixed header always wins over the column.
+func message(topic, schema string, x row) (m kafkax.Message, refused []string, err error) {
 	h := map[string]string{
 		kafkax.HeaderEventID:    x.id,
 		kafkax.HeaderEventType:  x.typ,
@@ -469,7 +477,23 @@ func message(topic, schema string, x row) kafkax.Message {
 	if x.traceparent != nil && *x.traceparent != "" {
 		h[kafkax.HeaderTraceParent] = *x.traceparent
 	}
-	return kafkax.Message{Topic: topic, Key: x.key, Value: []byte(x.payload), Headers: h}
+	if len(x.headers) > 0 {
+		var extra map[string]any
+		if err = json.Unmarshal(x.headers, &extra); err != nil {
+			err = fmt.Errorf("outbox.headers: %w", err)
+		}
+		for k, v := range extra {
+			if s, ok := v.(string); !ok || s == "" || !kafkax.OutboxHeaderAllowed(k) {
+				refused = append(refused, k)
+				continue
+			}
+			if _, fixed := h[k]; !fixed {
+				h[k] = v.(string)
+			}
+		}
+		sort.Strings(refused)
+	}
+	return kafkax.Message{Topic: topic, Key: x.key, Value: []byte(x.payload), Headers: h}, refused, err
 }
 
 // recordSize is m's size in a record batch, rounded up: key, value, header keys and values, a varint

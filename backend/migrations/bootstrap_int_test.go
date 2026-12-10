@@ -19,6 +19,7 @@ import (
 	eventsv1 "github.com/dticket/backend/gen/dticket/events/v1"
 	"github.com/dticket/backend/internal/catalog"
 	"github.com/dticket/backend/internal/orders/saleproj"
+	"github.com/dticket/backend/internal/testkit"
 	"github.com/dticket/backend/migrations"
 )
 
@@ -252,7 +253,7 @@ func TestDownServiceTo(t *testing.T) {
 	require.ErrorContains(t, migrations.DownServiceTo(ctx, d, dsns[d.Name], 0, report), "baseline")
 	require.ErrorContains(t, migrations.DownServiceTo(ctx, d, dsns[d.Name], 99, report), "above the current version")
 	require.NoError(t, migrations.DownServiceTo(ctx, d, dsns[d.Name], 1, report))
-	require.Contains(t, lines, "commerce: version 3 → 1")
+	require.Contains(t, lines, "commerce: version 4 → 1")
 	conn, err := pgx.Connect(ctx, dsns[d.Name])
 	require.NoError(t, err)
 	defer conn.Close(ctx)
@@ -298,4 +299,21 @@ func TestCreateDatabasesRefusesSuperuserRole(t *testing.T) {
 	err = migrations.CreateDatabases(ctx, migrations.ServiceDSNs{"catalog": p.url(t, "", "", "catalog")})
 	require.ErrorContains(t, err, "svc_catalog")
 	require.ErrorContains(t, err, "SUPERUSER")
+}
+
+// Every service's outbox has the nullable jsonb headers column (the saga's correlation headers).
+func TestOutboxHeadersColumnEverywhere(t *testing.T) {
+	dbs := testkit.StartServiceDBs(t)
+	ctx := context.Background()
+	for _, d := range migrations.Services() {
+		conn, err := pgx.Connect(ctx, dbs.Owner(d.Name))
+		require.NoError(t, err)
+		var typ, nullable string
+		err = conn.QueryRow(ctx, `SELECT data_type, is_nullable FROM information_schema.columns
+          WHERE table_schema = $1 AND table_name = 'outbox' AND column_name = 'headers'`, d.Name).Scan(&typ, &nullable)
+		require.NoError(t, err, d.Name)
+		require.Equal(t, "jsonb", typ, d.Name)
+		require.Equal(t, "YES", nullable, d.Name)
+		_ = conn.Close(ctx)
+	}
 }

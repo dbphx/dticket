@@ -92,6 +92,25 @@ func selectedServices(dsns ServiceDSNs, services []string) ([]Database, error) {
 	return out, nil
 }
 
+// newColumns are the columns a forward migration added after the baseline to a table the legacy monolith has
+// too: the copy leaves them NULL (pg_dump names its columns), so the checksum leaves them out. Without it every
+// row of the table would differ in its text.
+var newColumns = map[string][]string{"outbox": {"headers"}} // 00002_outbox_headers (00004 for commerce)
+
+// rowText is the SQL expression of the row text the checksum hashes: the row itself (alias t), or, for a
+// table with newColumns, its JSON without them (both sides run the same query, so both sides agree).
+func rowText(table string) string {
+	cols := newColumns[table]
+	if len(cols) == 0 {
+		return "t::text"
+	}
+	e := "to_jsonb(t)"
+	for _, c := range cols {
+		e += " - '" + c + "'"
+	}
+	return "(" + e + ")::text"
+}
+
 // VerifyCopy compares each of services between the legacy monolith (legacyURL, database dticket, schema <svc>;
 // read-only sessions) and its new database (dsns[svc], the owner URL), each side in one read-only snapshot
 // (spec §6.3):
@@ -170,7 +189,7 @@ func verifyService(ctx context.Context, ltx pgx.Tx, d Database, newURL string, r
 			continue
 		}
 		rep.Tables++
-		q := `SELECT count(*)::text, coalesce(sum(('x' || substr(md5(t::text), 1, 15))::bit(60)::bigint::numeric), 0)::text FROM ` +
+		q := `SELECT count(*)::text, coalesce(sum(('x' || substr(md5(` + rowText(name) + `), 1, 15))::bit(60)::bigint::numeric), 0)::text FROM ` +
 			pgx.Identifier{svc, name}.Sanitize() + ` t`
 		var lc, lsum, nc, nsum string
 		if err := ltx.QueryRow(ctx, q).Scan(&lc, &lsum); err != nil {

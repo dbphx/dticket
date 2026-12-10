@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -470,4 +471,76 @@ func TestRelayBrokerRejectionSplitsBeforeParking(t *testing.T) {
 	var pending bool
 	require.NoError(t, e.pool.QueryRow(ctx, `SELECT published_at IS NULL FROM outbox WHERE id = $1`, next).Scan(&pending))
 	require.True(t, pending, "its key waits")
+}
+
+// syncBuf is a log sink safe for the relay goroutine and the test.
+type syncBuf struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *syncBuf) Write(p []byte) (int, error) { s.mu.Lock(); defer s.mu.Unlock(); return s.b.Write(p) }
+func (s *syncBuf) String() string              { s.mu.Lock(); defer s.mu.Unlock(); return s.b.String() }
+
+// The relay copies the allow-listed headers of the row (dt-vertical, dt-idempotency-key) and nothing else; a
+// fixed header never comes from the column.
+func TestRelayCopiesAllowedHeaders(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	logs := &syncBuf{}
+	p, err := kafkax.NewProducer(kafkax.ProducerConfig{Brokers: []string{e.brokers}, ClientID: "hdrs"})
+	require.NoError(t, err)
+	r := outboxrelay.New(outboxrelay.Options{Pool: e.pool, Producer: p, Routes: outboxrelay.CommerceRoutes,
+		Schema: "public", Holder: "hdrs", Log: slog.New(slog.NewTextHandler(logs, nil))})
+	rctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { _ = r.Run(rctx); close(done) }()
+	t.Cleanup(func() { cancel(); <-done; p.Close() })
+
+	var good string
+	require.NoError(t, pgx.BeginFunc(ctx, e.pool, func(tx pgx.Tx) error {
+		return outbox.AddWith(ctx, tx, "order", "ok-key", "order.paid", map[string]any{"orderId": "ok-key"},
+			map[string]string{kafkax.HeaderVertical: "merch", kafkax.HeaderIdempotencyKey: "saga-1:FULFIL:do"})
+	}))
+	require.NoError(t, e.pool.QueryRow(ctx, `SELECT id::text FROM outbox WHERE key = 'ok-key'`).Scan(&good))
+	plain := e.add(t, "plain-key", "order.paid", map[string]any{"orderId": "plain-key"})
+	var forged string
+	require.NoError(t, e.pool.QueryRow(ctx, `INSERT INTO outbox (id, aggregate, key, type, payload, headers)
+      VALUES (gen_random_uuid(), 'order', 'forged-key', 'order.paid', '{}',
+              '{"dt-event-id":"forged","x-a":"b","dt-vertical":"merch"}') RETURNING id::text`).Scan(&forged))
+
+	rd := e.reader(t, "dticket.commerce.order.v1")
+	got := rd.until(t, 30*time.Second, func(rs []rec) bool {
+		return len(withEventID(rs, good)) > 0 && len(withEventID(rs, plain)) > 0 && len(withEventID(rs, forged)) > 0
+	})
+
+	g := withEventID(got, good)[0].Headers
+	require.Equal(t, "merch", g[kafkax.HeaderVertical])
+	require.Equal(t, "saga-1:FULFIL:do", g[kafkax.HeaderIdempotencyKey])
+	require.Equal(t, "order.paid", g[kafkax.HeaderEventType])
+	require.Equal(t, "order", g[kafkax.HeaderAggregate])
+	require.Equal(t, "public", g[kafkax.HeaderSeqSrc])
+	require.Equal(t, good, g[kafkax.HeaderEventID])
+
+	pl := withEventID(got, plain)[0].Headers
+	require.NotContains(t, pl, kafkax.HeaderVertical)
+	require.NotContains(t, pl, kafkax.HeaderIdempotencyKey)
+
+	f := withEventID(got, forged)[0].Headers
+	require.Equal(t, "merch", f[kafkax.HeaderVertical])
+	require.Equal(t, forged, f[kafkax.HeaderEventID], "the real dt-event-id wins")
+	require.NotContains(t, f, "x-a")
+	require.NotContains(t, f, kafkax.HeaderIdempotencyKey)
+
+	require.Eventually(t, func() bool { return strings.Count(logs.String(), "level=ERROR") >= 1 }, 5*time.Second, 50*time.Millisecond)
+	var errLines []string
+	for _, l := range strings.Split(logs.String(), "\n") {
+		if strings.Contains(l, "level=ERROR") {
+			errLines = append(errLines, l)
+		}
+	}
+	require.Len(t, errLines, 1)
+	require.Contains(t, errLines[0], "dt-event-id")
+	require.Contains(t, errLines[0], "x-a")
+	require.NotContains(t, errLines[0], "dt-vertical")
 }

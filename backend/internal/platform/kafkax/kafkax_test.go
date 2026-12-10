@@ -120,3 +120,14 @@ func TestNewConsumerValidates(t *testing.T) {
 		require.Error(t, err, name)
 	}
 }
+
+func TestOutboxHeaderAllowed(t *testing.T) {
+	require.Equal(t, "dt-vertical", HeaderVertical)
+	require.Equal(t, "dt-idempotency-key", HeaderIdempotencyKey)
+	for _, ok := range []string{"dt-vertical", "dt-idempotency-key"} {
+		require.True(t, OutboxHeaderAllowed(ok), ok)
+	}
+	for _, no := range []string{"dt-event-id", "traceparent", "x", "", "DT-Vertical"} {
+		require.False(t, OutboxHeaderAllowed(no), no)
+	}
+}

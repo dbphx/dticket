@@ -17,9 +17,13 @@ import (
 	"github.com/dticket/backend/internal/platform/outboxrelay"
 )
 
+// addFuncs are the outbox functions that insert a row: AddWith is an Add with headers, same lock rule, same
+// argument positions (aggregate, key, type are args 2-4).
+var addFuncs = map[string]bool{"Add": true, "AddID": true, "AddWith": true}
+
 const outboxImport = "github.com/dticket/backend/internal/outbox"
 
-// golden is every outbox.Add / AddID call site in internal/ ("dir/file.go:Func type"; a non-literal type
+// golden is every outbox.Add / AddID / AddWith call site in internal/ ("dir/file.go:Func type"; a non-literal type
 // is "<expr>"). A new call site fails the test until it is added here, after checking that it follows the
 // aggregate's row lock (TestOutboxAddAfterLock checks that mechanically).
 var golden = []string{
@@ -110,7 +114,7 @@ type pkg struct {
 	files map[string]*ast.File
 }
 
-// TestOutboxAddAfterLock: every outbox.Add (AddID) call site of a published type is preceded, in its
+// TestOutboxAddAfterLock: every outbox.Add (AddID, AddWith) call site of a published type is preceded, in its
 // function, by the row lock of its key (lockFor: LockOrder for orderId keys, lockEvent / lockShow for eventId
 // keys, the orders INSERT only for order.created); in a helper without one, every caller in the package is
 // (recursively). Then two transactions of one key are serialized before they take their seq,
@@ -165,7 +169,7 @@ func TestOutboxAddAfterLock(t *testing.T) {
 						return true
 					}
 					sel, ok := c.Fun.(*ast.SelectorExpr)
-					if !ok || (sel.Sel.Name != "Add" && sel.Sel.Name != "AddID") {
+					if !ok || (!addFuncs[sel.Sel.Name]) {
 						return true
 					}
 					if x, ok := sel.X.(*ast.Ident); !ok || x.Name != alias {
