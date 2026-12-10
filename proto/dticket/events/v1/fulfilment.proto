@@ -1,0 +1,27 @@
+syntax = "proto3";
+
+package dticket.events.v1;
+
+option go_package = "github.com/dticket/backend/gen/dticket/events/v1;eventsv1";
+
+// FulfilmentReply is fulfilment.completed, fulfilment.failed, fulfilment.reverted and
+// fulfilment.revert_refused on dticket.commerce.fulfilment.v1 (key = order_id): ticketing answering commerce.
+message FulfilmentReply {
+  string order_id = 1;
+  // line_ids are the order item ids the reply covers.
+  repeated string line_ids = 2;
+  // reason is set for failed and revert_refused only: an id or a code, never PII.
+  string reason = 3;
+}
+
+// FulfilmentCommand is fulfilment.requested and fulfilment.revert_requested on dticket.commerce.order.v1
+// (key = order_id): commerce asking ticketing to (re)issue or to revert tickets.
+message FulfilmentCommand {
+  string order_id = 1;
+  // line_ids empty = every line of the order.
+  repeated string line_ids = 2;
+  // attempt is saga.attempts after the retry.
+  int32 attempt = 3;
+  // refund_kind is set for revert_requested only.
+  string refund_kind = 4;
+}

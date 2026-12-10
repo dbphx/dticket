@@ -84,7 +84,7 @@ func TestTopicsTable(t *testing.T) {
 		require.GreaterOrEqual(t, tp.PartitionsProd, tp.PartitionsDev, tp.Name)
 		require.Contains(t, []string{"delete", "compact"}, tp.Config["cleanup.policy"], tp.Name)
 	}
-	require.Len(t, Topics, 11+len(DLQGroups))
+	require.Len(t, Topics, 12+len(DLQGroups))
 	require.True(t, seen[AuditTopic])
 	for _, g := range DLQGroups {
 		require.True(t, seen[DLQTopic(g)], g)
@@ -130,4 +130,23 @@ func TestOutboxHeaderAllowed(t *testing.T) {
 	for _, no := range []string{"dt-event-id", "traceparent", "x", "", "DT-Vertical"} {
 		require.False(t, OutboxHeaderAllowed(no), no)
 	}
+}
+
+func TestTopicsHaveFulfilment(t *testing.T) {
+	var found *Topic
+	byName := map[string]bool{}
+	for i, tp := range Topics {
+		byName[tp.Name] = true
+		if tp.Name == "dticket.commerce.fulfilment.v1" {
+			found = &Topics[i]
+		}
+	}
+	require.NotNil(t, found)
+	require.Equal(t, int32(3), found.PartitionsDev)
+	require.Equal(t, int32(6), found.PartitionsProd)
+	require.Equal(t, "delete", found.Config["cleanup.policy"])
+	require.Equal(t, "604800000", found.Config["retention.ms"])
+	require.Contains(t, DLQGroups, "commerce.saga-replies")
+	require.True(t, byName[DLQTopic("commerce.saga-replies")])
+	require.Equal(t, "dticket.dlq.commerce.saga-replies.v1", DLQTopic("commerce.saga-replies"))
 }

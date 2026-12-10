@@ -37,7 +37,7 @@ const AuditTopic = "dticket.log.audit.v1"
 
 // DLQGroups are the consumer groups that move a failing record to their DLQ topic (Consumer groups table);
 // the blocking groups (commerce.*-projection) have none.
-var DLQGroups = []string{"ticketing", "notification", "waitingroom.orders", "waitingroom.availability", "catalog.availability"}
+var DLQGroups = []string{"ticketing", "notification", "waitingroom.orders", "waitingroom.availability", "catalog.availability", "commerce.saga-replies"}
 
 // DLQTopic is the dead-letter topic of group.
 func DLQTopic(group string) string { return "dticket.dlq." + group + ".v1" }
@@ -53,6 +53,7 @@ var Topics = func() []Topic {
 	t := []Topic{
 		{Name: "dticket.commerce.order.v1", PartitionsDev: 6, PartitionsProd: 12, Config: deleteWeek},
 		{Name: "dticket.commerce.payment.v1", PartitionsDev: 3, PartitionsProd: 6, Config: deleteWeek},
+		{Name: "dticket.commerce.fulfilment.v1", PartitionsDev: 3, PartitionsProd: 6, Config: deleteWeek},
 		{Name: "dticket.commerce.availability.v1", PartitionsDev: 3, PartitionsProd: 6, Config: compact},
 		{Name: "dticket.catalog.event-state.v1", PartitionsDev: 3, PartitionsProd: 6,
 			Config: map[string]string{"cleanup.policy": "compact", "min.compaction.lag.ms": "3600000"}},

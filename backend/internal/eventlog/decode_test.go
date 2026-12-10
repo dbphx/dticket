@@ -292,11 +292,33 @@ func TestDecodeIsDeterministic(t *testing.T) {
 
 func TestTopicsAreTheDomainTopics(t *testing.T) {
 	ts := Topics()
-	require.Len(t, ts, 11)
+	require.Len(t, ts, 12)
 	require.Contains(t, ts, kafkax.AuditTopic)
 	for _, n := range ts {
 		require.False(t, strings.HasPrefix(n, "dticket.dlq."), n)
 	}
 	require.Contains(t, ts, "dticket.commerce.order.v1")
 	require.Contains(t, ts, "dticket.notification.email.v1")
+}
+
+func TestEventlogDecodesFulfilment(t *testing.T) {
+	require.Contains(t, Topics(), "dticket.commerce.fulfilment.v1")
+	r := rec(t, outboxrelay.TopicFulfilment, "fulfilment.completed", &eventsv1.FulfilmentReply{OrderId: tOrder, LineIds: []string{"l1", "l2"}})
+	row, rej, skip := Decode(r)
+	require.False(t, skip)
+	require.Nil(t, rej)
+	require.NotNil(t, row)
+	require.Equal(t, "commerce", row.Service)
+	require.Equal(t, "fulfilment.completed", row.Type)
+	require.Equal(t, tOrder, row.OrderID)
+	// without the dt-schema header the type table decides
+	delete(r.Headers, kafkax.HeaderSchema)
+	row, rej, _ = Decode(r)
+	require.Nil(t, rej)
+	require.Equal(t, tOrder, row.OrderID)
+	// a command on the order topic
+	c := rec(t, outboxrelay.TopicOrder, "fulfilment.revert_requested", &eventsv1.FulfilmentCommand{OrderId: tOrder, Attempt: 2, RefundKind: "FULL"})
+	row, rej, _ = Decode(c)
+	require.Nil(t, rej)
+	require.Equal(t, tOrder, row.OrderID)
 }

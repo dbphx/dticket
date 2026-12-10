@@ -13,6 +13,8 @@ const (
 	TopicCatalogEvent = "dticket.catalog.event.v1"
 	TopicEventState   = "dticket.catalog.event-state.v1"
 	TopicTicket       = "dticket.ticketing.ticket.v1"
+	TopicFulfilment   = "dticket.commerce.fulfilment.v1"
+	TopicEmail        = "dticket.notification.email.v1"
 	TopicCustomer     = "dticket.identity.customer-state.v1"
 	TopicSessionState = "dticket.waitingroom.session-state.v1"
 	TopicRevocation   = "dticket.waitingroom.revocation.v1"
@@ -32,6 +34,19 @@ var TicketingRoutes = map[string]string{
 	"ticket.voided":              TopicTicket,
 	"ticket.checked_in":          TopicTicket,
 	"checkin.duplicate_detected": TopicTicket,
+
+	// the replies of the order saga's FULFIL / REVERT_FULFILMENT steps (commerce reads them in group commerce.saga-replies)
+	"fulfilment.completed":      TopicFulfilment,
+	"fulfilment.failed":         TopicFulfilment,
+	"fulfilment.reverted":       TopicFulfilment,
+	"fulfilment.revert_refused": TopicFulfilment,
+}
+
+// NotificationRoutes routes the outbox of the notification schema (the notification service's relay; not wired
+// until the saga's NOTIFY step writes email.* rows).
+var NotificationRoutes = map[string]string{
+	"email.sent":   TopicEmail,
+	"email.failed": TopicEmail,
 }
 
 // IdentityRoutes routes the outbox of the identity schema (cmd/identity).
@@ -50,6 +65,11 @@ var CommerceRoutes = map[string]string{
 	"order.late_payment_refunded": TopicOrder,
 	"order.refunded":              TopicOrder,
 	"order.partially_refunded":    TopicOrder,
+
+	// the saga's commands to ticketing (retry of a failed FULFIL, revert of issued tickets); the order topic's
+	// consumers skip types they do not handle
+	"fulfilment.requested":        TopicOrder,
+	"fulfilment.revert_requested": TopicOrder,
 
 	"refund.approved":         TopicPayment,
 	"refund.completed":        TopicPayment,
@@ -102,6 +122,12 @@ var Schemas = func() map[string]string {
 		"ticket.voided":                 name(&eventsv1.TicketVoided{}),
 		"ticket.checked_in":             name(&eventsv1.TicketCheckedIn{}),
 		"checkin.duplicate_detected":    name(&eventsv1.CheckinDuplicateDetected{}),
+		"fulfilment.completed":          name(&eventsv1.FulfilmentReply{}),
+		"fulfilment.failed":             name(&eventsv1.FulfilmentReply{}),
+		"fulfilment.reverted":           name(&eventsv1.FulfilmentReply{}),
+		"fulfilment.revert_refused":     name(&eventsv1.FulfilmentReply{}),
+		"fulfilment.requested":          name(&eventsv1.FulfilmentCommand{}),
+		"fulfilment.revert_requested":   name(&eventsv1.FulfilmentCommand{}),
 		"email.sent":                    name(&eventsv1.EmailEvent{}),
 		"email.failed":                  name(&eventsv1.EmailEvent{}),
 		"waitingroom.session.state":     name(&eventsv1.SessionState{}),

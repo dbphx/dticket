@@ -171,6 +171,10 @@ func keys(row *Row, m proto.Message) {
 		row.TicketID, row.OrderID, row.ShowID = e.GetTicketId(), e.GetOrderId(), e.GetShowId()
 	case *eventsv1.CheckinDuplicateDetected:
 		row.TicketID, row.OrderID, row.ShowID = e.GetTicketId(), e.GetOrderId(), e.GetShowId()
+	case *eventsv1.FulfilmentReply:
+		row.OrderID = e.GetOrderId()
+	case *eventsv1.FulfilmentCommand:
+		row.OrderID = e.GetOrderId()
 	case *eventsv1.EmailEvent:
 		row.OrderID, row.Status = e.GetOrderId(), e.GetStatus()
 	case *eventsv1.EventState:

@@ -99,14 +99,15 @@ Tạo bởi `cmd/kafkatopics ensure` (idempotent; compose one-shot `kafka-init`,
 
 | Topic | Key | Sự kiện | Partition dev / prod | Giữ | Sản xuất |
 |---|---|---|---|---|---|
-| `dticket.commerce.order.v1` | orderId | `order.created`, `order.paid`, `order.cancelled`, `order.expired`, `order.late_payment_refunded`, `order.refunded`, `order.partially_refunded` | 6 / 12 | 7 ngày | commerce |
+| `dticket.commerce.order.v1` | orderId | `order.created`, `order.paid`, `order.cancelled`, `order.expired`, `order.late_payment_refunded`, `order.refunded`, `order.partially_refunded`, `fulfilment.requested`, `fulfilment.revert_requested` (lệnh của saga tới ticketing, `FulfilmentCommand`) | 6 / 12 | 7 ngày | commerce |
+| `dticket.commerce.fulfilment.v1` | orderId | `fulfilment.completed`, `fulfilment.failed`, `fulfilment.reverted`, `fulfilment.revert_refused` (`FulfilmentReply`: trả lời của ticketing cho saga) | 3 / 6 | 7 ngày | ticketing (group đọc `commerce.saga-replies`) |
 | `dticket.commerce.payment.v1` | orderId | `refund.approved`, `refund.completed`, `refund.failed`, `payment.attempt_failed`, `payment.incident_opened` | 3 / 6 | 7 ngày | commerce (chưa ai đọc) |
 | `dticket.commerce.availability.v1` | showId | `inventory.availability` (snapshot, `asOf` ms) | 3 / 6 | compact | commerce, publisher định kỳ 500 ms (không qua outbox) |
 | `dticket.catalog.event-state.v1` | eventId | `catalog.event.state` (snapshot đầy đủ, `version`) | 3 / 6 | compact, `min.compaction.lag.ms` 1 h | catalog |
 | `dticket.catalog.event.v1` | eventId | `catalog.event.cancelled`, `catalog.show.cancelled`, `catalog.event.sale_stopped`, `catalog.event.sale_resumed` (fact) | 3 / 6 | 7 ngày | catalog (chưa ai đọc) |
 | `dticket.identity.customer-state.v1` | customerId | `identity.customer.state` (snapshot, `version`) | 3 / 6 | compact | identity |
 | `dticket.ticketing.ticket.v1` | orderId | `tickets.issued` | 3 / 6 | 7 ngày | ticketing |
-| `dticket.notification.email.v1` | orderId | `email.sent`, `email.failed` | 3 / 6 | 7 ngày | notification (khai báo, chưa ghi) |
+| `dticket.notification.email.v1` | orderId | `email.sent`, `email.failed` | 3 / 6 | 7 ngày | notification (khai báo, chưa ghi; route `NotificationRoutes` đã có, relay chưa nối) |
 | `dticket.waitingroom.session-state.v1` | queueId | `waitingroom.session.state` (snapshot, `epoch` + `version`) | 3 / 6 | compact | waiting-room |
 | `dticket.waitingroom.revocation.v1` | queueId | `waitingroom.admission.revoked`, `waitingroom.customer.revoked` | 3 / 6 | 7 ngày | waiting-room |
 | `dticket.log.audit.v1` (GO-API-131 giai đoạn 2) | khoá truy vết: orderId, không có thì customerId, không có thì requestId | bản ghi audit `http`, `gateway`, `limit` (`dticket.events.v1.AuditRecord`, header `dt-event-type: audit.<kind>`) | 6 / 12 | 7 ngày | commerce, queue-http, identity: **ghi thẳng** bằng `platform/auditlog` (`acks=1`, không qua outbox, có thể mất bản ghi khi Kafka chết) |
@@ -128,6 +129,7 @@ Không gửi: `inventory.hold.*`, `inventory.sold.*`, `catalog.show.rescheduled`
 | `waitingroom.availability` | queue-controller | commerce.availability, catalog.event-state | `waitingroom.event_availability` (guard `asOf` / version) | DLQ sau 5 lần |
 | `waitingroom.event-state` | queue-controller | catalog.event-state | `waitingroom.event_state`; CANCELLED / ENDED → kết thúc phiên sống | **chặn**, `alert=P1` |
 | `catalog.availability` | catalog | commerce.availability | `catalog.availability_proj` (guard `asOf`) | DLQ sau 5 lần |
+| `commerce.saga-replies` | commerce | commerce.fulfilment | trả lời `fulfilment.*` của ticketing cho saga đơn hàng (khai báo topic và DLQ trước; consumer chưa chạy) | DLQ sau 5 lần (`dticket.dlq.commerce.saga-replies.v1`) |
 | `eventlog` | eventlog (×N) | cả 10 topic domain và `dticket.log.audit.v1` (không đọc DLQ), từ đầu topic | một batch mỗi member gộp mọi partition (20 000 bản ghi, 32 MiB hoặc 1 s) → một insert vào ClickHouse `eventlog.events`; **commit offset sau khi insert được xác nhận** | insert lỗi: thử lại mãi với back-off, không commit, không chặn dịch vụ nào khác; bản ghi không giải mã được → `eventlog.rejected`, đi tiếp |
 
 Group chặn không có DLQ vì bỏ qua một bản ghi là sai nghiệp vụ (bỏ một lệnh huỷ = bán suất đã huỷ, bỏ một lệnh khoá = khách bị khoá vẫn mua). Runbook: `ops/runbooks/projection-rebuild.md`, `dlq-replay.md`.
