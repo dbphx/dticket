@@ -66,7 +66,7 @@ func TestRunBothModes(t *testing.T) {
 
 	code, out, stderr := exec(env, "-down-to=1", "-service=commerce")
 	require.Equal(t, 0, code, stderr)
-	require.Contains(t, out, "commerce: version 3 → 1")
+	require.Contains(t, out, "commerce: version 5 → 1")
 	code, _, stderr = exec(env, "-service=commerce")
 	require.Equal(t, 0, code, stderr)
 

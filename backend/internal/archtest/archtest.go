@@ -105,6 +105,7 @@ var Owner = map[string]string{
 	"internal/outbox":    Shared,
 	"internal/pgerr":     Shared,
 	"internal/platform":  Shared,
+	"internal/saga":      Shared,
 	"internal/testkit":   Shared,
 	"cmd/devtls":         Shared,
 	"cmd/eventlog":       Shared,

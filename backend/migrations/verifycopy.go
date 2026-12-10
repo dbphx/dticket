@@ -95,7 +95,16 @@ func selectedServices(dsns ServiceDSNs, services []string) ([]Database, error) {
 // newColumns are the columns a forward migration added after the baseline to a table the legacy monolith has
 // too: the copy leaves them NULL (pg_dump names its columns), so the checksum leaves them out. Without it every
 // row of the table would differ in its text.
-var newColumns = map[string][]string{"outbox": {"headers"}} // 00002_outbox_headers (00004 for commerce)
+var newColumns = map[string][]string{
+	"outbox": {"headers"},     // 00002_outbox_headers (00004 for commerce)
+	"refund": {"call_budget"}, // commerce 00005_saga: the copy gives it its default 5
+}
+
+// newTables are the tables a forward migration created after the baseline, which the legacy monolith never
+// had: present on the new side only, they are not compared.
+var newTables = map[string]map[string]bool{
+	"commerce": {"saga": true, "saga_step": true}, // 00005_saga
+}
 
 // rowText is the SQL expression of the row text the checksum hashes: the row itself (alias t), or, for a
 // table with newColumns, its JSON without them (both sides run the same query, so both sides agree).
@@ -184,6 +193,9 @@ func verifyService(ctx context.Context, ltx pgx.Tx, d Database, newURL string, r
 	}
 	for _, name := range union(lt, nt) {
 		obj := svc + "." + name
+		if !lt[name] && nt[name] && newTables[svc][name] {
+			continue
+		}
 		if !lt[name] || !nt[name] {
 			add(obj, "exists", fmt.Sprint(lt[name]), fmt.Sprint(nt[name]))
 			continue
